@@ -543,6 +543,32 @@ const queueScope = tagged("kind", 2, [
 const connectProjectRow = row({
   key: text(4106, 1), label: units(100), kind: one("project", "scratch"), defaultBackend: opt(id),
 });
+// CONNECT v10. What a phone may choose for a new thread. Every list comes from
+// the owner's own catalog, and the owner checks each choice against it again.
+const launchAccess = one("default", "auto", "full-access"), launchSpeed = one("standard", "fast", "ultrafast");
+export const maxConnectLaunchModels = 100;
+const connectLaunchProjectRow = row({
+  key: text(4106, 1), label: units(100), kind: one("project", "scratch"), defaultBackend: opt(id),
+  // Where a thread opens. Absent where the project has no choice.
+  workspace: opt(one("local", "worktree")),
+  // The project's own environments, and the one a thread opens on. Absent
+  // where it has none, or where they could not be read in time.
+  environments: opt(array(row({ id, name: opt(units(64)) }), 16, 1)), environment: opt(id),
+});
+const connectLaunchModel = row({
+  id, label: opt(units(64)), group: opt(units(64)),
+  // The level this model opens on, and every level it offers.
+  effort: opt(id), efforts: opt(array(id, 16, 1)), speeds: opt(array(launchSpeed, 3, 2)),
+});
+const connectLaunch = row({
+  models: array(connectLaunchModel, maxConnectLaunchModels), more: opt(u32), model: opt(id), speed: opt(launchSpeed),
+  // Access this provider can run here, and the one a thread opens on.
+  access: opt(array(launchAccess, 3, 1)), opens: opt(launchAccess),
+});
+const connectLaunchMetadata = row({
+  backends: array(row({ id, label: units(64), defaultModel: opt(id), launch: connectLaunch }), 32),
+  defaultBackend: opt(id),
+});
 const connectProjectsMetadata = row({
   backends: array(row({ id, label: units(64), defaultModel: opt(id) }), 32),
   defaultBackend: opt(id),
@@ -576,7 +602,7 @@ function collection<S, T>(profileId: ProfileId, mask: bigint, scope: Schema<S>, 
 export const collections = {
   [Id.THREAD_LIST]: collection(1, 1n, listScope, union(fullRow, compactRow, inventoryRow)),
   [Id.PROJECT_DIRS]: collection(1, 1n, union(
-    row({ kind: lit("roots") }), row({ kind: lit("children"), projectKey: id }),
+    row({ kind: lit("roots"), launch: opt(lit(true)) }), row({ kind: lit("children"), projectKey: id }),
   ), row({ key: id, label, path: id })),
   [Id.WORKSPACE_DIRS]: collection(5, 17n, threadKey, gitSummary),
   [Id.WORKSPACE_BRANCHES]: collection(5, 17n, directory, row({ name: id, flags: u8, lastCommitAtMs: opt(u64) })),
@@ -1172,10 +1198,13 @@ export function workspacePageError(selector: Infer<Workspace["selector"]>, page:
   const size = page.threads.length + page.directories.length + (page.modelGroups?.length ?? 0);
   if (size > (selector.pageSize ?? 100)) return E.ERR_ITEM_TOO_LARGE;
   if (page.modelGroups?.length && selector.query.kind !== "model-inventory") return E.ERR_SCOPE_DENIED;
-  if (page.unchanged && (size || page.nextCursor || page.revision !== selector.completeBaselineRevision)) return E.ERR_SCOPE_DENIED;
+  // An acknowledgement names the content the viewer already holds. A page's
+  // own revision can be a snapshot ID that is new on every owner read.
+  const content = page.identity?.countsRevision ?? page.revision;
+  if (page.unchanged && (size || page.nextCursor || content !== selector.completeBaselineRevision)) return E.ERR_SCOPE_DENIED;
   const ack = page.rangeUnchanged;
   const range = selector.retainedRange;
-  if (ack && (page.unchanged || size || !range || range.revision !== page.revision || range.ownerEpoch !== page.ownerEpoch
+  if (ack && (page.unchanged || size || !range || range.revision !== content || range.ownerEpoch !== page.ownerEpoch
     || range.start !== ack.start || range.count !== ack.count || (page.rangeStart !== undefined && page.rangeStart !== ack.start))) {
     return E.ERR_SCOPE_DENIED;
   }
@@ -1229,6 +1258,7 @@ function buildCommands() {
   const writeGit = command(5, 32n);
   const schedule = command(6, 8n);
   const deliver = command(7, 2048n);
+  const unbind = command(7, Pwf3GrantScope.SCOPE_THREAD_OPERATE | Pwf3GrantScope.SCOPE_MESSAGING_MANAGE);
   const build = command(8, 1024n);
   const investigate = command(9, 1028n);
   const shell = command(10, 64n);
@@ -1532,6 +1562,7 @@ function buildCommands() {
         codexEnvironmentId: opt(id), codexEnvironmentActionId: opt(id), codexEnvironmentExecutionTarget: opt(one("local", "remote")),
         messagingToolUpdateMode: opt(one("show_none", "show_less", "show_some", "show_more", "show_all")),
         tokenMiserEnabled: opt(bool), prAutoDispatchEnabled: opt(bool), ...parent,
+        fullAccess: opt(lit(true)),
       })), agent: opt(agent), ...parent, messageOrigin: opt(attribution), clearDeveloperInstructions: opt(lit(true)),
       scheduledFor: opt(u53), releaseLaunchpadOnSubmit: opt(bool), codexEnvironmentSetupProgressKey: opt(id),
       codexEnvironmentSelector: opt(id), worktreeBase: opt(one("current_branch", "default_branch")),
@@ -1637,6 +1668,7 @@ function buildCommands() {
       automatedInitiator: opt(bool), continuation: opt(row({
         backend: opt(nativeBackend), model: opt(id), reasoningEffort: opt(id), executionMode: opt(one("default", "auto")),
         summaryMode: opt(one("agent", "digest")), instructions: opt(body), runningPolicy: opt(one("wrap_up", "wait", "stop")),
+        fullAccess: opt(lit(true)),
       })),
     }), handoffResult),
     "handoff.import": receiveHandoff(ownerTarget, row({
@@ -1711,6 +1743,10 @@ function buildCommands() {
       ownerWork.operatorRespondRequest, ownerWork.operatorRespondReply),
     "research.apply": investigate(ownerTarget, ownerWork.researchApplyRequest, ownerWork.researchApplyReply),
     "notifications.change": operate(ownerTarget, ownerWork.notificationsChangeRequest, ownerWork.notificationsChangeReply),
+    // A binding ID joins its conversation key and its thread, so it can
+    // outgrow the 512 bytes either part may have.
+    "messaging.unbind": unbind(threadKey, row({ bindingId: text(1024, 1), connectionId: opt(text(1024, 1)) }),
+      row({ outcome: one("revoked", "not_found"), notifiedPlatform: bool })),
   });
   return { ...placementCommands(), ...turnCommands(), ...workspaceCommands(), ...administration() };
 }
@@ -1982,6 +2018,11 @@ function buildRegistry() {
       } else if (key === Id.PROJECT_DIRS && (navigationVersion ?? 0) >= 5) {
         requiredGrantScopes = 3n;
         profileVersion = 5;
+        const selected = collections[Id.PROJECT_DIRS].scope.parse(value.scope, "encode", []).value;
+        if (selected.kind === "roots" && selected.launch) {
+          return { requiredGrantScopes, profileVersion, additionalProfiles: [[ProfileId.CONNECT, 10]] as const,
+            responseSchema: collectionResponse(connectLaunchProjectRow, connectLaunchMetadata) };
+        }
         projection = connectProjectRow;
         metadata = connectProjectsMetadata;
       } else if (key === Id.THREAD_TODOS && (navigationVersion ?? 0) >= 5) {
@@ -2188,15 +2229,22 @@ function buildRegistry() {
     return "target" in input && attached(input.target);
   }
 
+  // These published rows name only Default and Auto. An owner before v6 must
+  // refuse the marker rather than run the thread with less access.
+  function asksFullAccess(input: object): boolean {
+    const marked = (row: unknown) => !!row && typeof row === "object" && "fullAccess" in row;
+    return ("launchpad" in input && marked(input.launchpad)) || ("continuation" in input && marked(input.continuation));
+  }
+
   for (const tag of Object.keys(commands) as CommandTag[]) {
     const { profileId, mask } = commands[tag];
     const { dispatch, lookup, receipt } = commandSchemas(tag);
     const additionalProfiles: Gate["additionalProfiles"] =
-      tag === "tcp.declareLink" || tag === "tcp.stopServer"
+      tag === "tcp.declareLink" || tag === "tcp.stopServer" || tag === "messaging.unbind"
       || tag === "todo.change" || tag === "operator.respond" || tag === "research.apply" || tag === "notifications.change" ? [[2, 5]] : tag === "factory.pr" ? [[5, 1]] : tag === "review.messaging" ? [[7, 1]] : [];
     const shared = {
       variant: tag, additionalProfiles,
-      ...(tag === "tcp.stopServer" && { profileVersion: 3 }),
+      ...((tag === "tcp.stopServer" || tag === "messaging.unbind") && { profileVersion: 3 }),
       coreFeatureBits: tag === "pty.reattach" ? relayFeature : 0n,
     };
     function turnGate(target: object) {
@@ -2294,8 +2342,10 @@ function buildRegistry() {
           return layout && typeof layout === "object" && "displayNames" in layout ? { ...gate, profileVersion: 5 } : gate;
         }
       }
-      if (!attached(v.typedInput)) return gate ?? {};
+      const access = asksFullAccess(v.typedInput) ? { profileVersion: 6 } : {};
+      if (!attached(v.typedInput)) return { ...access, ...gate };
       return {
+        ...access,
         requiredGrantScopes: (gate?.requiredGrantScopes ?? mask) | 512n | (profileId === 7 ? 1n : 0n),
         additionalProfiles: [...(gate?.additionalProfiles ?? additionalProfiles), [2, 2]],
       };

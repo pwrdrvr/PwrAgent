@@ -174,7 +174,7 @@ it.each(offers.flatMap(published => [false, true].map(routed => ({ routed, publi
       expect(calls).toEqual([]);
       continue;
     }
-    if (published && (tag === "tcp.declareLink" || tag === "tcp.stopServer"
+    if (published && (tag === "tcp.declareLink" || tag === "tcp.stopServer" || tag === "messaging.unbind"
       || tag === "todo.change" || tag === "operator.respond" || tag === "research.apply" || tag === "notifications.change")) {
       expect(receipt, tag).toMatchObject({ ok: false, error: { code: E.ERR_PROFILE_UNSUPPORTED } });
       expect(await domain.receipt(key as Dispatch, 5000, signal)).toMatchObject({
@@ -226,15 +226,20 @@ it.each(offers.flatMap(published => [false, true].map(routed => ({ routed, publi
 // Companion to the shared method-to-operation table. Keep inherited calls
 // explicit so extending the old client cannot silently inherit an RPC.
 it("accounts for RFC 8.9, subsequent backend additions and consolidated desktop entry points", () => {
-  const rfc = readFileSync(new URL("../../../../../docs/rfc/pwragent-federation-protocol-v3.md", import.meta.url), "utf8")
-    .split("### 8.9 Complete backend disposition")[1].split("**Outside the 183.")[0];
+  const [baseline, added] = readFileSync(new URL("../../../../../docs/rfc/pwragent-federation-protocol-v3.md", import.meta.url), "utf8")
+    .split("### 8.9 Complete backend disposition")[1].split("**Outside the 183.")[0].split("**Added after the baseline.**")
+    .map(section => Array.from(section.matchAll(/^\| [^|]+ \| ([^|]+) \| (`[^|]+) \|$/gm), ([, disposition, cell]) =>
+      Array.from(cell.matchAll(/`(\w+)`/g), ([, name]) => ({ name, disposition }))).flat());
   const names = Object.keys(FEDERATION_BACKEND_METHODS);
-  const documented = new Set(Array.from(rfc.matchAll(/`(\w+)`/g), match => match[1]));
-  expect(names.filter(name => documented.has(name))).toHaveLength(183);
-  expect(names.filter(name => !documented.has(name)).sort()).toEqual([
+  expect(baseline).toHaveLength(183);
+  expect(added.map(row => row.name).sort()).toEqual([
     "configureFactoryPeer", "createMessagingReviewTodo", "dispatchFactoryPeerThread", "readFactoryPeerStatus",
+    "revokeThreadMessagingBindingV1",
   ]);
-  const retired = new Set(["getNavigationDescendantPage", "getNavigationSnapshot", "listThreads", "manageThreadMergeHolds"]);
+  // Compare lists, not sets: a repeated or stale row is drift too.
+  expect([...baseline, ...added].map(row => row.name).sort()).toEqual([...names].sort());
+  const retired = new Set(baseline.filter(row => row.disposition.startsWith("Retire ")).map(row => row.name));
+  expect([...retired].sort()).toEqual(["getNavigationDescendantPage", "getNavigationSnapshot", "listThreads", "manageThreadMergeHolds"]);
   const combined: Record<string, string[]> = {
     removeNavigationDirectory: ["archiveNavigationDirectory"],
     remoteProject: ["browseRemoteProjectFolders", "cancelRemoteProjectClone", "cloneRemoteProjectRepository",

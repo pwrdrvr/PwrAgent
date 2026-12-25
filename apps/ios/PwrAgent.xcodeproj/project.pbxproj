@@ -11,6 +11,7 @@
 		C7117CFFEB4CCC90C84A512D /* PwrAgent.swift in Sources */ = {isa = PBXBuildFile; fileRef = E063B6F984C8ABE3C8987E89 /* PwrAgent.swift */; };
 		EF08DCA3F77DD111D794F730 /* Access.swift in Sources */ = {isa = PBXBuildFile; fileRef = 992E9AF28388D8494981BBC4 /* Access.swift */; };
 		5B1D0C7E4A9F46D2B7E3A815 /* LinkPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E2F94A6C81B4D50A3D6F1B9 /* LinkPage.swift */; };
+		9C41E7D25F0A4B38A6D2C7F1 /* Photos.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A8D5C20E7B94F16B1C4D9E6 /* Photos.swift */; };
 		FAAE85802F96C0278EE744C3 /* Web in Resources */ = {isa = PBXBuildFile; fileRef = 8447C3EBF22B7656A57BF72F /* Web */; };
 /* End PBXBuildFile section */
 
@@ -22,6 +23,7 @@
 		E063B6F984C8ABE3C8987E89 /* PwrAgent.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = PwrAgent.swift; sourceTree = "<group>"; };
 		992E9AF28388D8494981BBC4 /* Access.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Access.swift; sourceTree = "<group>"; };
 		7E2F94A6C81B4D50A3D6F1B9 /* LinkPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = LinkPage.swift; sourceTree = "<group>"; };
+		3A8D5C20E7B94F16B1C4D9E6 /* Photos.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Photos.swift; sourceTree = "<group>"; };
 		E4DF87FCFF176F760C3177C7 /* Info.plist */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -44,6 +46,7 @@
 				E063B6F984C8ABE3C8987E89 /* PwrAgent.swift */,
 				992E9AF28388D8494981BBC4 /* Access.swift */,
 				7E2F94A6C81B4D50A3D6F1B9 /* LinkPage.swift */,
+				3A8D5C20E7B94F16B1C4D9E6 /* Photos.swift */,
 				EBF923DB13C100F00FAF0855 /* Signing.xcconfig */,
 				E4DF87FCFF176F760C3177C7 /* Info.plist */,
 				4C7A12801C217AEF2E1AEF61 /* icon.icon */,
@@ -166,6 +169,7 @@
 				C7117CFFEB4CCC90C84A512D /* PwrAgent.swift in Sources */,
 				EF08DCA3F77DD111D794F730 /* Access.swift in Sources */,
 				5B1D0C7E4A9F46D2B7E3A815 /* LinkPage.swift in Sources */,
+				9C41E7D25F0A4B38A6D2C7F1 /* Photos.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

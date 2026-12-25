@@ -230,15 +230,17 @@ it.each(["equivalent pins", "renamed pin", "snooze wakes", "overlapping waves"] 
       const invalidations = renderer.filter(({ phase }) => phase === "invalidate");
       const dispatches = renderer.filter(({ phase }) => phase === "dispatch");
       expect(publications.map(({ reconciliation }) => reconciliation)).toMatchObject([
-        { notice: expect.stringMatching(/^[0-9a-f]{16}$/), producer: "owner-reconcile", reason: "row-delta", gap: true, provider: "all", proof: "none", proofKeys: 0 },
+        { notice: expect.stringMatching(/^[0-9a-f]{16}$/), producer: "owner-reconcile", reason: "row-delta", gap: true, provider: "all", proof: "rows", proofKeys: 1 },
         { notice: expect.stringMatching(/^[0-9a-f]{16}$/), producer: "viewer-pins", reason: "pin-recovery", gap: true, provider: "all", proof: "none", proofKeys: 0 },
       ]);
       expect(publications[0]?.reconciliation?.notice).not.toBe(publications[1]?.reconciliation?.notice);
       expect(invalidations.map(({ reconciliation }) => reconciliation?.notice)).toEqual(publications.map(({ reconciliation }) => reconciliation?.notice));
       expect(invalidations.map(({ count, reconciliationFallbacks, reconciliationFenced }) => [count, reconciliationFallbacks, reconciliationFenced]))
-        .toEqual([[demand.size, demand.size, demand.size], [demand.size, demand.size, 0]]);
+        // The owner changed one parent's title, which only its own tray can show.
+        .toEqual([[1, 1, 1], [demand.size, demand.size, demand.size - 1]]);
       expect(dispatches).toHaveLength(demand.size);
-      expect(dispatches.every(({ batch, invalidations: merged }) => batch === invalidations[0]?.batch && merged === 2)).toBe(true);
+      expect(dispatches.map(({ batch, invalidations: merged }) => [batch, merged]).sort((left, right) => left[0]! - right[0]!))
+        .toEqual([[invalidations[0]!.batch, 2], ...Array.from({ length: demand.size - 1 }, () => [invalidations[1]!.batch, 1])]);
       expect(main.filter(({ stage, phase }) => stage === "ipc" && phase === "start")).toHaveLength(demand.size);
       expect(main.filter(({ stage, phase }) => stage === "owner-page" && phase === "start")).toHaveLength(demand.size);
       const serialized = JSON.stringify([main, renderer]);

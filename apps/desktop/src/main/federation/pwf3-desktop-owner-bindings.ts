@@ -1,4 +1,5 @@
 import { ownerWork } from "./pwf3-owner-work";
+import { ownerAccess } from "./pwf3-full-access";
 import { forgeReply } from "@pwragent/shared/contracts/pwf3-forge-reads";
 import { ForgeReadError, validateForgeReadArgs } from "../pr-status/forge-tool-contract";
 import { parsePullRequestReferenceUrl } from "../pr-status/forge-reference";
@@ -38,6 +39,8 @@ import {
 import type { desktopFilePush } from "./pwf3-desktop-resource-adapter";
 import type { ReviewedTodoWorkflow } from "./pwf3-todo-start";
 import type { TurnInputViewers } from "./turn-input-viewers";
+import { projectCreatedThread } from "../app-server/pwf3-owner-projections";
+import { projectReply } from "../app-server/pwf3-reply-drift";
 import type { ReadMcpAppRequest } from "@pwragent/shared/contracts/agent";
 
 type Destination = Extract<Dispatch, { tag: "messaging.upload" }>["target"];
@@ -280,7 +283,7 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
           }
         }
         omitNull(reply);
-        return forgeReply.parse(reply, "encode", []).value;
+        return projectReply("git.forge", forgeReply, reply).value;
       } catch (error) {
         if (error instanceof ForgeReadError) return { error: { code: error.code, message: error.message } };
         throw error;
@@ -398,10 +401,10 @@ function bindWorkspacePorts(desktop: DesktopEngineServices): DesktopPlatformServ
     detach: request => requireFn(backend.detachDirectoryFromThread)(request),
       async materialize({ dirId, launchpad, input, messageOrigin, resolveInput, clearDeveloperInstructions, collaborationMode, ...settings }, caller) {
         if (!caller.threadAuthority) throw new CommandError(E.ERR_SCOPE_DENIED);
-        const { clearSkillProfile, ...draft } = launchpad ?? {};
+        const { clearSkillProfile, fullAccess: _fullAccess, ...draft } = launchpad ?? {};
         const sourceInstanceId = caller.authenticatedOrigin;
         const text = input === undefined ? undefined : [{ type: "text" as const, text: input }];
-        const { scheduledAction, ...created } = await requireFn(backend.materializeDirectoryLaunchpad)({
+        const { scheduledAction, ...local } = await requireFn(backend.materializeDirectoryLaunchpad)({
           ...settings, directoryKey: dirId, input: text,
           reviewTarget: settings.reviewTarget?.type === "commit"
             ? { ...settings.reviewTarget, title: settings.reviewTarget.title ?? null } : settings.reviewTarget,
@@ -412,7 +415,7 @@ function bindWorkspacePorts(desktop: DesktopEngineServices): DesktopPlatformServ
             ...draft, backend: launchpad.backend, directoryKey: dirId, prompt: input ?? "",
             directoryKind: launchpad.directoryKind, directoryLabel: launchpad.directoryLabel,
             createdAt: launchpad.createdAt, updatedAt: launchpad.updatedAt,
-            workMode: launchpad.workMode, executionMode: launchpad.executionMode,
+            workMode: launchpad.workMode, executionMode: launchpad.fullAccess ? "full-access" : launchpad.executionMode,
             ...(clearSkillProfile && { codexSkillProfileId: null }),
           },
         }, {
@@ -420,6 +423,7 @@ function bindWorkspacePorts(desktop: DesktopEngineServices): DesktopPlatformServ
           sourceInstanceId, messageOrigin, resolveInput: resolveInput ?? (text && (async () => text)),
           turnInputSource: federationTurnInputSource(sourceInstanceId, messageOrigin, true),
         });
+        const created = projectCreatedThread("launchpad.materialize", local);
         if (!scheduledAction) return omitUndefinedFields(created);
         const { id, kind, origin, status, scheduledFor, createdAt, updatedAt } = scheduledAction;
         return omitUndefinedFields({ ...created, scheduledAction: { id, kind, origin, status, scheduledFor, createdAt, updatedAt } });
@@ -488,9 +492,6 @@ function scheduledPayload(thread: ThreadKey, write: NonNullable<Infer<typeof com
   viewer: string) {
   const { turn, review } = write;
   if (turn) {
-    if (turn.executionMode === "full-access" || turn.sandbox === "danger-full-access" || turn.steerFallbackInputSource) {
-      throw new CommandError(E.ERR_SCOPE_DENIED);
-    }
     return { turn: { ...turn, ...(turn.messageOrigin && { messageOrigin: authenticateMessageOrigin({
       messageOrigin: turn.messageOrigin, sourceInstanceId: viewer,
     }) }) } };
@@ -1057,7 +1058,9 @@ export function buildDesktopPlatformServices(params: {
               version: 1 as const, directories: result.directoryGitProof.directories.map(([key, hash]): [string, string] => [key, hash]),
             } : undefined,
           } : undefined,
-          revision: result.generation,
+          // Relays and viewers through 1.6.39 require an unchanged page's
+          // revision to echo the baseline. It has no cursor to continue.
+          revision: result.unchanged ? result.countsRevision : result.generation,
           ownerEpoch: result.ownerEpoch,
           nextCursor: result.nextCursor,
           unchanged: result.unchanged,
@@ -1266,9 +1269,10 @@ export function buildDesktopPlatformServices(params: {
       async import(req, caller) {
         return omitUndefinedFields(await handoff(req.automatedInitiator).receive(caller.authenticatedOrigin, req));
       },
-      async send({ threadId, backend: b, ...req }) {
+      async send({ threadId, backend: b, continuation, ...req }) {
         return omitUndefinedFields(await handoff(req.automatedInitiator).send({
           ...req, sourceBackend: b, sourceThreadId: threadId,
+          ...(continuation && { continuation: ownerAccess(continuation) }),
         }));
       },
     },
@@ -1297,6 +1301,9 @@ export function buildDesktopPlatformServices(params: {
           { platform: req.platform, channelId: req.channelId, ...(req.bindingId ? { bindingId: req.bindingId } : {}) },
           { input: req.input, ...(req.resources ? { resources: req.resources } : {}) },
         ) : unsupported(),
+      unbind: (req, caller) => requireFn(backend.revokeThreadMessagingBindingV1)(
+        req, { requesterInstanceId: caller.authenticatedOrigin },
+      ),
       upload,
     },
     factory: bindFactoryPorts(desktop, git),

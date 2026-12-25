@@ -2,6 +2,7 @@ import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { checkoutAction, checkoutOutcome, checkoutQuery, checkoutReply } from "@pwragent/shared/contracts/pwf3-checkouts";
 import type { Infer } from "@pwragent/shared/contracts/pwf3-schema";
+import { projectReply } from "../app-server/pwf3-reply-drift";
 import { omitUndefinedFields } from "./pwf3-desktop-domain-adapter";
 
 type Action = Infer<typeof checkoutAction>;
@@ -51,11 +52,11 @@ export function bindCheckoutAuthority(serve: (viewer: string, request: Operation
       const { operation } = request;
       const value = await serve(viewer, request);
       const key = operation === "catalog" ? "page" : operation === "read" ? "view" : "status";
-      return checkoutReply.parse(omitUndefinedFields({ operation, [key]: value }), "encode", []).value;
+      return projectReply("checkout.reply", checkoutReply, { operation, [key]: value }).value;
     },
     async act(viewer: string, request: Action) {
       const authorityOutcome = await serve(viewer, request);
-      return checkoutOutcome.parse(omitUndefinedFields({ authorityOutcome }), "encode", []).value;
+      return projectReply("checkout.outcome", checkoutOutcome, { authorityOutcome }).value;
     },
   };
 }

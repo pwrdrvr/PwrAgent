@@ -4488,6 +4488,478 @@ describe("DesktopMessagingRuntime", () => {
     expect(result).toEqual({ revoked: false, notifiedPlatform: false });
   });
 
+  describe("Unbind from this window and from a peer's", () => {
+    // The owner's chip on codex:thread-1 is the bound Telegram DM. The peer
+    // binding drives another machine's thread-1 from here, so no row of this
+    // owner shows it. Each scenario's oracle: Unbind revokes exactly the
+    // binding the named row shows as a chip, whichever window asks.
+    type Scenario = {
+      name: string;
+      request: (chipBindingId: string) => { bindingId: string; backend: "codex" | "claude"; threadId: string };
+      revokeFirst?: boolean;
+      chipShown: boolean;
+    };
+    const scenarios: Scenario[] = [
+      { name: "the chip's binding", request: (id) => ({ bindingId: id, backend: "codex", threadId: "thread-1" }), chipShown: true },
+      { name: "another thread's binding", request: (id) => ({ bindingId: id, backend: "codex", threadId: "thread-2" }), chipShown: false },
+      { name: "another backend's thread", request: (id) => ({ bindingId: id, backend: "claude", threadId: "thread-1" }), chipShown: false },
+      { name: "a binding driving a peer's thread",
+        request: () => ({ bindingId: "binding-peer-thread", backend: "codex", threadId: "thread-1" }), chipShown: false },
+      { name: "an unknown binding", request: () => ({ bindingId: "binding:missing", backend: "codex", threadId: "thread-1" }), chipShown: false },
+      { name: "an already revoked binding", request: (id) => ({ bindingId: id, backend: "codex", threadId: "thread-1" }),
+        revokeFirst: true, chipShown: false },
+    ];
+
+    type UnbindPath = "local" | "legacy" | "native" | "native through a gateway";
+    async function runUnbind(scenario: Scenario, path: UnbindPath) {
+      const { runtime, adapter } = await createRuntimeHarness();
+      await runtime.start();
+      await adapter.listener?.(buildCallbackEvent("bind:codex:thread-1", { backend: "codex", threadId: "thread-1" }));
+      const { getDesktopMessagingStore } = await import("../messaging/desktop-messaging-store");
+      const store = getDesktopMessagingStore();
+      const chip = await store.findActiveBindingForChannel({ channel: "telegram", conversation: { id: "chat-1", kind: "dm" } });
+      expect(chip).toBeDefined();
+      await store.upsertBinding({
+        id: "binding-peer-thread",
+        channel: { channel: "telegram", conversation: { kind: "topic", id: "peer-topic", title: "Peer" } },
+        backend: "codex",
+        threadId: "thread-1",
+        federatedThread: { backend: "codex", threadId: "thread-1", target: { scope: "remote", instanceId: "peer-mini" } },
+        authorizedActorIds: ["user-1"],
+        createdAt: 1,
+        updatedAt: 1,
+      });
+      if (scenario.revokeFirst) await store.revokeBinding({ bindingId: chip!.id });
+      const request = scenario.request(chip!.id);
+      const activeBefore = [chip!.id, "binding-peer-thread"];
+      let changes = 0;
+      const unsubscribe = runtime.onBindingsChanged(() => { changes += 1; });
+      adapter.delivered.length = 0;
+
+      let revoked: boolean;
+      if (path === "local") {
+        const { revokeOwnedThreadMessagingBinding } = await import("../messaging/thread-binding-revoke");
+        revoked = (await revokeOwnedThreadMessagingBinding(runtime, request, "ui")).revoked;
+      } else if (path !== "legacy") {
+        // Real PWF3 sessions, authorization, receipts and dispatcher.
+        const { network } = await import("./helpers/pwf3-desktop-network");
+        const { revokePeerThreadMessagingBinding } = await import("../messaging/thread-binding-revoke");
+        const { unbindRemoteThreadMessagingBinding } = await import("../messaging/thread-binding-revoke-federation");
+        const { owner, viewer, gateway, backend, legacy, methods } = await network(path === "native through a gateway");
+        for (const node of [owner, viewer, gateway]) node?.caps.push("messaging_binding_revoke_v1");
+        Object.assign(owner.desktop.backend, {
+          revokeThreadMessagingBindingV1: (forwarded: Parameters<typeof revokePeerThreadMessagingBinding>[1]) =>
+            revokePeerThreadMessagingBinding(runtime, forwarded),
+        });
+        const target = { scope: "remote", instanceId: "owner" } as const;
+        revoked = (await unbindRemoteThreadMessagingBinding({ ...request, federationTarget: target }, target, {
+          connectedPeerTargets: () => [{ target, capabilities: viewer.caps }],
+          remoteBackend: () => backend,
+        })).revoked;
+        expect(methods).toContain("command.dispatch");
+        expect(legacy).not.toHaveBeenCalled();
+      } else {
+        const { FederationRouter } = await import("../federation/federation-router");
+        const { FederationRpcEndpoint } = await import("../federation/federation-rpc");
+        const { FEDERATION_BACKEND_METHOD_CAPABILITIES, FederationRemoteBackendClient, registerFederationBackendHandlers } =
+          await import("../federation/federation-backend-bridge");
+        const { revokePeerThreadMessagingBinding } = await import("../messaging/thread-binding-revoke");
+        const { unbindRemoteThreadMessagingBinding } = await import("../messaging/thread-binding-revoke-federation");
+        const router = new FederationRouter({ localInstanceId: "owner", methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES });
+        const rpc = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: "owner",
+          sendEnvelope: (envelope) => { void router.routeEnvelope({ envelope, sourcePeerId: "viewer" }); } });
+        router.registerConnection({ peerId: "viewer", capabilities: ["turn_control"],
+          sendEnvelope: (envelope) => { rpc.receiveEnvelope(envelope); } });
+        registerFederationBackendHandlers({ router, backend: {
+          revokeThreadMessagingBindingV1: (forwarded: Parameters<typeof revokePeerThreadMessagingBinding>[1]) =>
+            revokePeerThreadMessagingBinding(runtime, forwarded),
+        } as never });
+        const owner = { scope: "remote", instanceId: "owner" } as const;
+        revoked = (await unbindRemoteThreadMessagingBinding({ ...request, federationTarget: owner }, owner, {
+          connectedPeerTargets: () => [{ target: owner, capabilities: ["messaging_binding_revoke_v1", "turn_control"] }],
+          remoteBackend: () => new FederationRemoteBackendClient(rpc),
+        })).revoked;
+      }
+      unsubscribe();
+      const activeAfter: string[] = [];
+      for (const id of activeBefore) {
+        if (!(await store.getBinding(id))?.revokedAt) activeAfter.push(id === chip!.id ? "chip" : id);
+      }
+      await runtime.stop();
+      return {
+        payload: { revoked },
+        values: {
+          revoked,
+          detachedConfirmations: adapter.delivered.filter((intent) => (intent as { title?: string }).title === "Thread detached")
+            .length,
+          bindingsChangedBroadcast: changes > 0,
+          activeAfter,
+        },
+      };
+    }
+
+    it.each(scenarios)("revokes the same bindings either way for $name", async (scenario) => {
+      const { compareParityRecords } = await import("./helpers/differential-parity");
+      const local = await runUnbind(scenario, "local");
+      for (const path of ["legacy", "native", "native through a gateway"] as const) {
+        const peer = await runUnbind(scenario, path);
+        expect(compareParityRecords({ scenario: scenario.name, leftLabel: "local", rightLabel: path, left: local, right: peer }))
+          .toEqual([]);
+      }
+      expect(local.values.revoked).toBe(scenario.chipShown);
+      expect(local.values.detachedConfirmations).toBe(scenario.chipShown ? 1 : 0);
+      expect(local.values.bindingsChangedBroadcast).toBe(scenario.chipShown);
+      // The binding that drives a peer's thread is never this Unbind's to take.
+      expect(local.values.activeAfter).toContain("binding-peer-thread");
+    });
+
+    // Model: a binding is a chip on a thread while it is active, matches the
+    // thread and does not drive a peer's thread. An Unbind, from this window
+    // or a peer's, revokes exactly a chip of the thread it names, posts one
+    // "Thread detached" per revoke, and the chips then match the model.
+    type ModelThread = { backend: "codex" | "claude"; threadId: string };
+    const MODEL_THREADS: ModelThread[] = [
+      { backend: "codex", threadId: "t1" },
+      { backend: "codex", threadId: "t2" },
+      { backend: "claude", threadId: "t1" },
+    ];
+    type Via = "local" | "federated";
+    type ModelCommand =
+      | { kind: "bind"; thread: number; peer: boolean }
+      | { kind: "unbind"; via: Via; binding: number; thread: number }
+      | { kind: "concurrent"; vias: [Via, Via]; binding: number; thread: number }
+      | { kind: "archive"; thread: number }
+      | { kind: "archiveDuringUnbind"; via: Via; binding: number; thread: number }
+      | { kind: "read" };
+
+    async function replayUnbindModel(commands: ModelCommand[]) {
+      const { runtime, adapter } = await createRuntimeHarness();
+      await runtime.start();
+      const { getDesktopMessagingStore } = await import("../messaging/desktop-messaging-store");
+      const { buildNavigationIndexMessagingBindings } = await import("../messaging/messaging-bindings-snapshot");
+      const { FederationRouter } = await import("../federation/federation-router");
+      const { FederationRpcEndpoint } = await import("../federation/federation-rpc");
+      const { FEDERATION_BACKEND_METHOD_CAPABILITIES, FederationRemoteBackendClient, registerFederationBackendHandlers } =
+        await import("../federation/federation-backend-bridge");
+      const { revokeOwnedThreadMessagingBinding, revokePeerThreadMessagingBinding } =
+        await import("../messaging/thread-binding-revoke");
+      const { unbindRemoteThreadMessagingBinding } = await import("../messaging/thread-binding-revoke-federation");
+      const store = getDesktopMessagingStore();
+      const router = new FederationRouter({ localInstanceId: "owner", methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES });
+      const rpc = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: "owner",
+        sendEnvelope: (envelope) => { void router.routeEnvelope({ envelope, sourcePeerId: "viewer" }); } });
+      router.registerConnection({ peerId: "viewer", capabilities: ["turn_control"],
+        sendEnvelope: (envelope) => { rpc.receiveEnvelope(envelope); } });
+      registerFederationBackendHandlers({ router, backend: {
+        revokeThreadMessagingBindingV1: (forwarded: Parameters<typeof revokePeerThreadMessagingBinding>[1]) =>
+          revokePeerThreadMessagingBinding(runtime, forwarded),
+      } as never });
+      const owner = { scope: "remote", instanceId: "owner" } as const;
+      const viewer = {
+        connectedPeerTargets: () => [{ target: owner, capabilities: ["messaging_binding_revoke_v1", "turn_control"] as const }],
+        remoteBackend: () => new FederationRemoteBackendClient(rpc),
+      };
+      const unbind = async (via: Via, request: { bindingId: string; backend: ModelThread["backend"]; threadId: string }) =>
+        via === "local"
+          ? (await revokeOwnedThreadMessagingBinding(runtime, request, "ui")).revoked
+          : (await unbindRemoteThreadMessagingBinding({ ...request, federationTarget: owner }, owner, viewer)).revoked;
+
+      const model = new Map<string, { thread: number; peer: boolean; active: boolean }>();
+      const ids: string[] = [];
+      const shown = (id: string, thread: number) => {
+        const binding = model.get(id);
+        if (!binding?.active || binding.peer) return false;
+        const at = MODEL_THREADS[binding.thread]!;
+        const asked = MODEL_THREADS[thread]!;
+        return at.threadId === asked.threadId && at.backend === asked.backend;
+      };
+      const pick = (index: number) => (ids.length === 0 || index >= ids.length ? "binding:missing" : ids[index]!);
+      let expectedDetached = 0;
+      const detached = () => adapter.delivered
+        .filter((intent) => (intent as { title?: string }).title === "Thread detached").length;
+
+      async function check(label: string) {
+        const rows = MODEL_THREADS.map((thread) => ({ id: thread.threadId, source: thread.backend }));
+        const chips = await buildNavigationIndexMessagingBindings(rows as never);
+        const actual = Object.fromEntries(MODEL_THREADS.map((thread) => [`${thread.backend}:${thread.threadId}`,
+          (chips.get(`${thread.backend}:${thread.threadId}`) ?? []).map((chip) => chip.bindingId).sort()]));
+        const expected = Object.fromEntries(MODEL_THREADS.map((thread, index) => [`${thread.backend}:${thread.threadId}`,
+          ids.filter((id) => shown(id, index)).sort()]));
+        expect({ label, chips: actual, detached: detached() }).toEqual({ label, chips: expected, detached: expectedDetached });
+      }
+
+      try {
+        for (const [step, command] of commands.entries()) {
+          const label = `${step}: ${JSON.stringify(command)}`;
+          if (command.kind === "bind") {
+            const id = `binding-${ids.length}`;
+            const thread = MODEL_THREADS[command.thread]!;
+            await store.upsertBinding({
+              id,
+              channel: { channel: "telegram", conversation: { kind: "topic", id: `topic-${ids.length}`, title: `Topic ${ids.length}` } },
+              backend: thread.backend,
+              threadId: thread.threadId,
+              ...(command.peer
+                ? { federatedThread: { ...thread, target: { scope: "remote" as const, instanceId: "peer-mini" } } }
+                : {}),
+              authorizedActorIds: ["user-1"],
+              createdAt: ids.length + 1,
+              updatedAt: ids.length + 1,
+            });
+            ids.push(id);
+            model.set(id, { thread: command.thread, peer: command.peer, active: true });
+          } else if (command.kind === "unbind") {
+            const id = pick(command.binding);
+            const expected = shown(id, command.thread);
+            const thread = MODEL_THREADS[command.thread]!;
+            expect({ label, revoked: await unbind(command.via, { bindingId: id, ...thread }) })
+              .toEqual({ label, revoked: expected });
+            if (expected) {
+              model.get(id)!.active = false;
+              expectedDetached += 1;
+            }
+            await check(label);
+          } else if (command.kind === "concurrent") {
+            const id = pick(command.binding);
+            const expected = shown(id, command.thread);
+            const thread = MODEL_THREADS[command.thread]!;
+            const results = await Promise.all(command.vias.map((via) => unbind(via, { bindingId: id, ...thread })));
+            // Two windows asking at once: one revoke, one "already gone".
+            expect({ label, revokes: results.filter(Boolean).length }).toEqual({ label, revokes: expected ? 1 : 0 });
+            if (expected) {
+              model.get(id)!.active = false;
+              expectedDetached += 1;
+            }
+            await check(label);
+          } else if (command.kind === "archive" || command.kind === "archiveDuringUnbind") {
+            const thread = MODEL_THREADS[command.thread]!;
+            const archive = runtime.requestBindingRevokeAllForThread({ ...thread, origin: "thread-archive" });
+            if (command.kind === "archiveDuringUnbind") {
+              // Either may retire the chip first; together they retire it once.
+              const [, archived] = await Promise.all([unbind(command.via, { bindingId: pick(command.binding), ...thread }), archive]);
+              expect({ label, notifiedAtMost: archived.revokedCount <= ids.filter((id) => shown(id, command.thread)).length })
+                .toEqual({ label, notifiedAtMost: true });
+            } else {
+              await archive;
+            }
+            for (const id of ids) {
+              if (shown(id, command.thread)) {
+                model.get(id)!.active = false;
+                expectedDetached += 1;
+              }
+            }
+            await check(label);
+          } else {
+            await check(label);
+          }
+        }
+        await check("final");
+      } finally {
+        await runtime.stop();
+      }
+    }
+
+    const modelCommand: fc.Arbitrary<ModelCommand> = fc.oneof(
+      fc.record({ kind: fc.constant("bind" as const), thread: fc.nat({ max: 2 }), peer: fc.boolean() }),
+      fc.record({ kind: fc.constant("unbind" as const), via: fc.constantFrom<Via>("local", "federated"),
+        binding: fc.nat({ max: 4 }), thread: fc.nat({ max: 2 }) }),
+      fc.record({ kind: fc.constant("concurrent" as const),
+        vias: fc.tuple(fc.constantFrom<Via>("local", "federated"), fc.constantFrom<Via>("local", "federated")),
+        binding: fc.nat({ max: 4 }), thread: fc.nat({ max: 2 }) }),
+      fc.record({ kind: fc.constant("archive" as const), thread: fc.nat({ max: 2 }) }),
+      fc.record({ kind: fc.constant("archiveDuringUnbind" as const), via: fc.constantFrom<Via>("local", "federated"),
+        binding: fc.nat({ max: 4 }), thread: fc.nat({ max: 2 }) }),
+      fc.constant({ kind: "read" as const }),
+    );
+
+    // Shrunk counterexamples. Before revokes queued per binding, two requests
+    // for one chip both read it active, both reported a revoke and both
+    // posted "Thread detached".
+    it.each<[string, ModelCommand[]]>([
+      ["two clicks in this window", [{ kind: "bind", thread: 2, peer: false },
+        { kind: "concurrent", vias: ["local", "local"], binding: 0, thread: 2 }]],
+      ["this window and a peer's at once", [{ kind: "bind", thread: 0, peer: false },
+        { kind: "concurrent", vias: ["local", "federated"], binding: 0, thread: 0 }]],
+      ["a peer's Unbind during an archive", [{ kind: "bind", thread: 1, peer: false },
+        { kind: "archiveDuringUnbind", via: "federated", binding: 0, thread: 1 }]],
+    ])("retires a chip once for %s", async (_name, commands) => {
+      await replayUnbindModel(commands);
+    });
+
+    // DST over the revoke queue's real seams. Store reads resolve late with
+    // the value they read, store revokes start late, and generated faults
+    // fail one store revoke, throw from the platform pipeline once,
+    // duplicate a peer's request envelope, or stop the owner's runtime
+    // mid-flight. Promise: every request settles; the binding is retired at
+    // most once with at most one "Thread detached"; the store agrees with
+    // what the requests reported; only an injected fault fails a request.
+    type DstFaults = { storeRevokeFailsOnce: boolean; pipelineThrowsOnce: boolean; duplicateEnvelope: boolean;
+      stopAtStep?: number };
+    type DstRequest = { via: Via; ownThread: boolean };
+
+    async function simulateRacingUnbinds(scheduler: fc.Scheduler, requests: DstRequest[], faults: DstFaults) {
+      const { drainSchedulerUntil } = await import("./helpers/dst-kit");
+      const { runtime, adapter } = await createRuntimeHarness();
+      await runtime.start();
+      const { getDesktopMessagingStore } = await import("../messaging/desktop-messaging-store");
+      const { FederationRouter } = await import("../federation/federation-router");
+      const { FederationRpcEndpoint } = await import("../federation/federation-rpc");
+      const { FEDERATION_BACKEND_METHOD_CAPABILITIES, FederationRemoteBackendClient, registerFederationBackendHandlers } =
+        await import("../federation/federation-backend-bridge");
+      const { revokeOwnedThreadMessagingBinding, revokePeerThreadMessagingBinding } =
+        await import("../messaging/thread-binding-revoke");
+      const { unbindRemoteThreadMessagingBinding } = await import("../messaging/thread-binding-revoke-federation");
+      const store = getDesktopMessagingStore();
+      await store.upsertBinding({
+        id: "binding-dst",
+        channel: { channel: "telegram", conversation: { kind: "topic", id: "topic-dst", title: "DST" } },
+        backend: "codex",
+        threadId: "t1",
+        authorizedActorIds: ["user-1"],
+        createdAt: 1,
+        updatedAt: 1,
+      });
+      const router = new FederationRouter({ localInstanceId: "owner", methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES });
+      const rpc = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: "owner",
+        sendEnvelope: (envelope) => {
+          void router.routeEnvelope({ envelope, sourcePeerId: "viewer" });
+          if (faults.duplicateEnvelope && envelope.kind === "request") void router.routeEnvelope({ envelope, sourcePeerId: "viewer" });
+        } });
+      router.registerConnection({ peerId: "viewer", capabilities: ["turn_control"],
+        sendEnvelope: (envelope) => { rpc.receiveEnvelope(envelope); } });
+      registerFederationBackendHandlers({ router, backend: {
+        revokeThreadMessagingBindingV1: (forwarded: Parameters<typeof revokePeerThreadMessagingBinding>[1]) =>
+          revokePeerThreadMessagingBinding(runtime, forwarded),
+      } as never });
+      const owner = { scope: "remote", instanceId: "owner" } as const;
+      const viewer = {
+        connectedPeerTargets: () => [{ target: owner, capabilities: ["messaging_binding_revoke_v1", "turn_control"] as const }],
+        remoteBackend: () => new FederationRemoteBackendClient(rpc),
+      };
+
+      const getBinding = store.getBinding.bind(store);
+      const revokeBinding = store.revokeBinding.bind(store);
+      let failedRevoke = false;
+      const reads = vi.spyOn(store, "getBinding").mockImplementation((id) => scheduler.schedule(getBinding(id), "read"));
+      const writes = vi.spyOn(store, "revokeBinding").mockImplementation(async (request) => {
+        await scheduler.schedule(Promise.resolve(), "revoke");
+        if (faults.storeRevokeFailsOnce && !failedRevoke) {
+          failedRevoke = true;
+          throw new Error("disk full");
+        }
+        return await revokeBinding(request);
+      });
+      const [controller] = (runtime as unknown as { controllers: Array<{ handleBindingRevokeRequest(binding: unknown): Promise<boolean> }> })
+        .controllers;
+      if (faults.pipelineThrowsOnce && controller) {
+        const handle = controller.handleBindingRevokeRequest.bind(controller);
+        let thrown = false;
+        vi.spyOn(controller, "handleBindingRevokeRequest").mockImplementation(async (binding) => {
+          if (!thrown) {
+            thrown = true;
+            throw new Error("platform unavailable");
+          }
+          return await handle(binding);
+        });
+      }
+      adapter.delivered.length = 0;
+
+      const outcomes: Array<{ settled: boolean; revoked?: boolean; failed?: boolean }> = requests.map(() => ({ settled: false }));
+      requests.forEach((request, index) => {
+        const ask = { bindingId: "binding-dst", backend: "codex" as const, threadId: request.ownThread ? "t1" : "t2" };
+        const sent = request.via === "local"
+          ? revokeOwnedThreadMessagingBinding(runtime, ask, "ui").then((result) => result.revoked)
+          : unbindRemoteThreadMessagingBinding({ ...ask, federationTarget: owner }, owner, viewer).then((result) => result.revoked);
+        sent.then(
+          (revoked) => { outcomes[index] = { settled: true, revoked }; },
+          () => { outcomes[index] = { settled: true, failed: true }; },
+        );
+      });
+      const revokeQueue = (runtime as unknown as { bindingRevokes: Map<string, unknown> }).bindingRevokes;
+      let step = 0;
+      let stopped: Promise<void> | undefined;
+      let stopSettled = faults.stopAtStep === undefined;
+      try {
+        // A duplicated envelope's second revoke can still be running after
+        // the viewer took the first answer, so drain until the owner's queue
+        // is empty too. A queue that never empties times the drain out.
+        await drainSchedulerUntil(scheduler, () => {
+          if (step++ === faults.stopAtStep) {
+            stopped = runtime.stop().finally(() => { stopSettled = true; });
+          }
+          return stopSettled && outcomes.every((outcome) => outcome.settled) && revokeQueue.size === 0;
+        }, 2_000);
+        await stopped;
+        reads.mockRestore();
+        writes.mockRestore();
+        const stored = await store.getBinding("binding-dst");
+        const revokes = outcomes.filter((outcome) => outcome.revoked).length;
+        const failures = outcomes.filter((outcome) => outcome.failed).length;
+        const resolvedOwn = requests.some((request, index) => request.ownThread && outcomes[index]!.revoked !== undefined);
+        const detached = adapter.delivered.filter((intent) => (intent as { title?: string }).title === "Thread detached").length;
+        // A duplicated envelope is a retry the viewer never sees: when the
+        // first copy fails on the injected store fault, the viewer keeps that
+        // answer while the second copy retires the binding.
+        const unseenRetry = faults.duplicateEnvelope
+          && requests.some((request, index) => request.via === "federated" && request.ownThread && outcomes[index]!.failed);
+        expect({
+          atMostOneRevoke: revokes <= 1,
+          atMostOneDetached: detached <= 1,
+          storeAgrees: revokes === 1 ? Boolean(stored?.revokedAt) : !stored?.revokedAt || unseenRetry,
+          ownThreadResolvedMeansRetired: !resolvedOwn || Boolean(stored?.revokedAt),
+          otherThreadNeverRevokes: requests.every((request, index) => request.ownThread || outcomes[index]!.revoked !== true),
+          onlyInjectedFailures: failures <= (faults.storeRevokeFailsOnce ? 1 : 0),
+        }).toEqual({
+          atMostOneRevoke: true, atMostOneDetached: true, storeAgrees: true, ownThreadResolvedMeansRetired: true,
+          otherThreadNeverRevokes: true, onlyInjectedFailures: true,
+        });
+      } finally {
+        reads.mockRestore();
+        writes.mockRestore();
+        if (!stopped) await runtime.stop();
+      }
+    }
+
+    const dstRequests = fc.array(fc.record({ via: fc.constantFrom<Via>("local", "federated"), ownThread: fc.boolean() }),
+      { minLength: 1, maxLength: 4 });
+    const dstFaults: fc.Arbitrary<DstFaults> = fc.record({
+      storeRevokeFailsOnce: fc.boolean(),
+      pipelineThrowsOnce: fc.boolean(),
+      duplicateEnvelope: fc.boolean(),
+      stopAtStep: fc.option(fc.nat({ max: 12 }), { nil: undefined }),
+    }, { requiredKeys: ["storeRevokeFailsOnce", "pipelineThrowsOnce", "duplicateEnvelope"] });
+
+    // Shrunk inputs, each replayed over a few generated schedules. Two clicks
+    // in this window retired the chip twice before revokes queued per
+    // binding. A peer's duplicated request after a failed store write showed
+    // that the second copy can outlive the viewer's answer and retire the
+    // binding the viewer was told stayed bound.
+    it.each<[string, DstRequest[], DstFaults]>([
+      ["two clicks in this window", [{ via: "local", ownThread: true }, { via: "local", ownThread: true }],
+        { storeRevokeFailsOnce: false, pipelineThrowsOnce: false, duplicateEnvelope: false }],
+      ["a peer's duplicated request after a failed store write", [{ via: "federated", ownThread: true }],
+        { storeRevokeFailsOnce: true, pipelineThrowsOnce: false, duplicateEnvelope: true, stopAtStep: 0 }],
+    ])("settles racing Unbinds once for %s", async (_name, requests, faults) => {
+      const { dstRunCount } = await import("./helpers/dst-kit");
+      await fc.assert(fc.asyncProperty(fc.scheduler(), (scheduler) => simulateRacingUnbinds(scheduler, requests, faults)), {
+        numRuns: dstRunCount(3),
+      });
+    });
+
+    it("settles racing Unbinds once under scheduled store, pipeline and transport faults", async () => {
+      const { dstRunCount } = await import("./helpers/dst-kit");
+      await fc.assert(fc.asyncProperty(fc.scheduler(), dstRequests, dstFaults, simulateRacingUnbinds), {
+        numRuns: dstRunCount(5),
+      });
+    }, 120_000);
+
+    it("revokes exactly the named thread's chips across binds, Unbinds and archives", async () => {
+      await fc.assert(fc.asyncProperty(fc.array(modelCommand, { minLength: 1, maxLength: 12, size: "max" }), replayUnbindModel), {
+        numRuns: Number(process.env.MBT_RUNS ?? 5),
+      });
+    }, 120_000);
+  });
+
   it.each(["detach", "archive"] as const)("lists and revokes offline named bindings on %s", async (action) => {
     await prepareRuntimeStore();
     const { DesktopMessagingRuntime: Runtime } = await import("../messaging/messaging-runtime");

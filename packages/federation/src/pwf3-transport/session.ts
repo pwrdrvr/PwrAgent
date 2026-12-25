@@ -504,10 +504,8 @@ export class Session {
         if (required & lost) task.abort();
       }
     } else {
-      for (const [streamId, { remove, required }] of this.pendingRpc) {
-        if (!(required & lost)) continue;
-        remove();
-        this.dispatchError(streamId, E.ERR_SCOPE_DENIED);
+      for (const [streamId, rpc] of this.pendingRpc) {
+        if (rpc.required & lost) this.abandon(streamId, rpc, E.ERR_SCOPE_DENIED);
       }
     }
   }
@@ -528,10 +526,7 @@ export class Session {
     for (const { task } of this.running.values()) task.abort();
     for (const task of this.dataTasks.values()) task.abort();
     for (const task of this.reverseTasks.values()) task.abort();
-    for (const [id, rpc] of this.pendingRpc) {
-      rpc.remove();
-      this.dispatchError(id, code);
-    }
+    for (const [id, rpc] of this.pendingRpc) this.abandon(id, rpc, code);
     this.partial = undefined;
     this.deliveries.clear();
     this.held.length = 0;
@@ -1122,6 +1117,14 @@ export class Session {
       default:
         throw protocol;
     }
+  }
+
+  // End a call the peer may already be serving. The reason belongs to this
+  // link. It is not the owner's answer, so a command never reports it as one:
+  // the caller would take it for a refusal and could repeat finished work.
+  private abandon(streamId: number, { remove, native }: { remove: () => void; native?: NativeCall }, code: E) {
+    remove();
+    this.dispatchError(streamId, native?.method === "command.dispatch" ? E.ERR_PEER_DISCONNECTED : code);
   }
 
   private dispatchError(streamId: number, code: E, remote = false, routed = false) {

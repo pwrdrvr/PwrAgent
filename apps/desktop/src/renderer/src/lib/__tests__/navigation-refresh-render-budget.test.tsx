@@ -291,6 +291,7 @@ it.each([4, 8, 16, 48, 128].flatMap((groups) => [0, 1, 2, 3].map((kind) => ({ gr
         resource.state.request.inventory === "owner" && resource.state.request.federationTarget?.scope === "remote").length;
       read.mockClear(); publish.mockClear(); commits = 0; rowRenders = 0; gated = true;
       if (kind === 2) vi.useFakeTimers();
+      const startedAt = Date.now();
       await act(async () => {
         for (const listener of listeners) listener(event);
         const scheduled = [...tasks]; tasks.clear(); scheduled.forEach((task) => task());
@@ -308,15 +309,17 @@ it.each([4, 8, 16, 48, 128].flatMap((groups) => [0, 1, 2, 3].map((kind) => ({ gr
           .toEqual(threads.filter((thread) => !thread.parentThreadId).map(({ id }) => id).sort());
         expect(requests.every(({ query }) => query.kind !== "directory-index")).toBe(true);
         expect(requests.length).toBeLessThanOrEqual(groups + ownerPages + 2);
-        expect(publish.mock.calls.length).toBeLessThanOrEqual(requests.length + 2);
-        expect(commits).toBeLessThanOrEqual(2 * requests.length + 3);
+        // Invalidation, loading, the last batch, and one publish per 100 ms
+        // batch window. The tray count adds nothing else.
+        expect(publish.mock.calls.length).toBeLessThanOrEqual(3 + Math.floor((Date.now() - startedAt) / 100));
+        expect(commits).toBeLessThanOrEqual(2 * publish.mock.calls.length + 1);
         expect(refreshedPins).toEqual(retainedPins);
       } else {
         expect(childCalls).toHaveLength(0);
         expect(requests).toHaveLength(kind === 2 ? ownerPages : 0);
         expect(requests.every((sent) => sent.inventory === "owner")).toBe(true);
-        expect(publish).toHaveBeenCalledTimes(kind === 2 ? ownerPages + 2 : 0);
-        expect(commits).toBeLessThanOrEqual(kind === 2 ? 2 * ownerPages + 3 : 0);
+        expect(publish).toHaveBeenCalledTimes(kind === 2 ? 3 : 0);
+        expect(commits).toBeLessThanOrEqual(kind === 2 ? 7 : 0);
         expect(refreshedPins).toBe(retainedPins);
       }
       expect(rowRenders).toBe(0);

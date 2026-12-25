@@ -84,7 +84,11 @@ async function connect(from: string, server: DomainServer, scopes = 8191n, dual 
   const inbound = new DomainCommandRpc(receiving, () => ++id);
   onTestFinished(() => { rpc.close(); inbound.close(); sending.close(); receiving.close(); });
   await ready.promise;
-  return { rpc, paths, methods, keys, dropNext() { drop = true; } };
+  return {
+    rpc, paths, methods, keys, dropNext() { drop = true; },
+    cut(code: E) { sending.close(code); rpc.close(); },
+    narrow(scopes: bigint) { a.scopes = scopes; receiving.refresh(); },
+  };
 }
 
 const target = { threadId: "t", backend: "codex" };
@@ -243,6 +247,31 @@ async function attachmentRequest() {
   withFile.payloadHash = await commandHash(withFile, encodeCbor);
   return withFile;
 }
+
+it.each([
+  ["the link closes for a protocol violation", "link", E.ERR_PROTOCOL_VIOLATION],
+  ["the link closes for flow control", "link", E.ERR_FLOW_CONTROL_EXCEEDED],
+  ["the link closes for a denied frame", "link", E.ERR_SCOPE_DENIED],
+  ["the owner withdraws the grant on the link", "grant", 0n],
+  ["the owner revokes the viewer", "owner", 0n],
+  ["the gateway narrows the viewer", "gateway", 0n],
+] as const)("never answers a command that ran with a refusal when %s", async (_name, where, value) => {
+  const owner = host();
+  const gateway = host();
+  const last = await connect("gateway", owner.server);
+  const first = await connect("viewer", { ...gateway.server, local: "gateway", next: () => last.rpc });
+  const run = owner.turnQueue.getMockImplementation()!;
+  owner.turnQueue.mockImplementation(async (...args) => {
+    if (where === "link") first.cut(value);
+    else if (where === "grant") first.narrow(value);
+    else (where === "owner" ? owner : gateway).policy.grants = value;
+    return run(...args);
+  });
+  const result = await first.rpc.dispatch(request(), 3000, signal, route);
+  expect(owner.turnQueue).toHaveBeenCalledTimes(1);
+  // Both codes tell the viewer that the outcome is unknown.
+  expect(result).toMatchObject({ ok: false, error: { code: where === "link" || where === "grant" ? E.ERR_PEER_DISCONNECTED : E.ERR_INTERNAL } });
+});
 
 it("requires the original attachment grant even though Lookup omits the refs", async () => {
   const { server, policy } = host();

@@ -376,6 +376,10 @@ import type {
 } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import type { TodoUnavailableInstance } from "@pwragent/shared/contracts/thread-todos";
 import type { MessagingPlatformStatus } from "@pwragent/shared/contracts/messaging";
+import type {
+  FederationRevokeThreadMessagingBindingRequestV1,
+  FederationRevokeThreadMessagingBindingResultV1,
+} from "@pwragent/shared/contracts/messaging-binding-revoke";
 import type { PwrSnapConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
 import type { OpenDesktopApplicationResponse } from "@pwragent/shared/contracts/settings";
 import {
@@ -964,6 +968,7 @@ export const DEFAULT_CAPABILITIES: FederationCapability[] = [
   "factory_federation_v3",
   "navigation_thread_filter_v2",
   "thread_search_filter_v1",
+  "messaging_binding_revoke_v1",
 ];
 
 const REMOTE_THREAD_SUMMARY_EVENT_CONSUMER_ID =
@@ -7257,6 +7262,7 @@ export class DesktopFederationRuntime {
             draining: () => this.shutdown.draining,
             allowPeerAdmin: (peer, target) => target !== peer && this.nativeAdmins().has(peer)
               && this.peerRole(peer) === "full",
+            executionModes: () => getOwnerHostServices().runtimePolicy?.executionModes,
             desktop: {
               durableTurns: this.durableTurnRequestService(),
               registry: getDesktopBackendRegistry(),
@@ -12304,6 +12310,24 @@ export function setFederationMessagingPlatformStatusReader(
   messagingPlatformStatusReader = reader;
 }
 
+let messagingBindingRevoker:
+  | ((request: FederationRevokeThreadMessagingBindingRequestV1) => Promise<FederationRevokeThreadMessagingBindingResultV1>)
+  | undefined;
+
+/**
+ * Wire the local messaging runtime's thread-scoped Unbind into the federation
+ * backend so a peer's window can unbind this instance's conversations.
+ * Registered by the owner composition root for the same cycle reason as the
+ * status reader.
+ */
+export function setFederationMessagingBindingRevoker(
+  revoker:
+    | ((request: FederationRevokeThreadMessagingBindingRequestV1) => Promise<FederationRevokeThreadMessagingBindingResultV1>)
+    | undefined,
+): void {
+  messagingBindingRevoker = revoker;
+}
+
 async function resolveFederatedWorktreeGitReadContext(request: {
   backend?: ListWorktreeUnpublishedCommitsRequest["backend"];
   threadId?: string;
@@ -12943,6 +12967,27 @@ function localBackendOperations(
       // cycle. An unregistered reader (messaging not wired yet) reads as
       // "no platforms configured", which renders as no MSG chip.
       return await (messagingPlatformStatusReader?.() ?? []);
+    },
+    // A peer's Unbind. The bridge validated the request and the router
+    // required turn_control. The revoker checks the binding is one this
+    // owner's row for the thread shows and runs this owner's own pipeline.
+    async revokeThreadMessagingBindingV1(request, options) {
+      const requester = { bindingId: request.bindingId, requesterInstanceId: options?.requesterInstanceId };
+      let result: FederationRevokeThreadMessagingBindingResultV1;
+      try {
+        if (!messagingBindingRevoker) throw new Error("Messaging is not available on this instance yet.");
+        result = await messagingBindingRevoker(request);
+      } catch (error) {
+        // A native receipt records only that the outcome is uncertain.
+        log.warn("peer messaging unbind failed", { ...requester, error });
+        throw error;
+      }
+      log.info("peer messaging unbind", {
+        ...requester,
+        outcome: result.outcome,
+        notifiedPlatform: result.notifiedPlatform,
+      });
+      return result;
     },
     async readForge(request, options) {
       const deadline = options?.deadlineAt ?? Date.now() + 60_000;

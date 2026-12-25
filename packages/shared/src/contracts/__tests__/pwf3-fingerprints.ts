@@ -18,7 +18,8 @@ export function fingerprints(operations: readonly Operation[], portable = false)
     ], suffixes && ((name, value) => {
       // Strip only the negotiated tail for the historical comparison.
       // The unmodified descriptor is independently pinned in extensions.
-      const tail = ["tcp.declareLink", "tcp.stopServer", "todo.change", "operator.respond", "research.apply", "notifications.change"];
+      const tail = ["tcp.declareLink", "tcp.stopServer", "todo.change", "operator.respond", "research.apply", "notifications.change",
+        "messaging.unbind"];
       if (key === "events.subscribe/command" && value?.kind === "tagged" && value.name === "tag"
         && tail.every((tag, i) => value.cases.at(i - tail.length)?.[0] === tag)) {
         return { ...value, cases: value.cases.slice(0, -tail.length) };
@@ -72,7 +73,7 @@ const optionalSuffixes = new Map([
   ["command.dispatch/dependency.write", ["dependencyReply/2"]],
   ["command.receipt/dependency.write", ["dependencyReply/2"]],
   ["collection.read/1", ["projectPicker/4", "archiveLookup/4", "headCommit/19"]],
-  ["events.subscribe/collection", ["projectPicker/4", "archiveLookup/4", "dependencySelection/3", "inspect/4", "inspection/10", "scheduleSelection/3", "action/6", "headCommit/19"]],
+  ["events.subscribe/collection", ["projectPicker/4", "archiveLookup/4", "dependencySelection/3", "inspect/4", "inspection/10", "scheduleSelection/3", "action/6", "headCommit/19", "launch/2"]],
   ["collection.read/10", ["scheduleSelection/3", "action/6"]],
   ["command.dispatch/schedule.upsert", ["scheduleWrite/5"]],
   ["collection.read/6", ["inspect/4", "inspection/10"]],
@@ -99,6 +100,8 @@ const optionalSuffixes = new Map([
   ["domain.read/launchpad.status", ["creationStatus/2"]],
   ["command.dispatch/launchpad.ensure", ["ensure/1", "ensured/2"]],
   ["command.receipt/launchpad.ensure", ["ensured/2"]],
+  ["command.dispatch/launchpad.materialize", ["fullAccess/31"]],
+  ["command.dispatch/handoff.send", ["fullAccess/8"]],
   ["command.dispatch/launchpad.manage", ["creationStatus/2"]],
   ["command.receipt/launchpad.manage", ["creationStatus/2"]],
   ["command.dispatch/directory.attach", ["attachment/2", "attachedDirectory/2"]],
@@ -324,4 +327,5 @@ const optionalSuffixes = new Map([
   ["search.threads", ["headCommit/19"]],
   ["resource.prepare", ["preview/5", "offset/6", "maxBytes/7", "media/3"]],
   ["thread.history", ["desktop/5", "images/6"]],
+  ["collection.read/2", ["launch/2"]],
 ]);

@@ -90,8 +90,8 @@ export class DraftImages {
   private working: Promise<unknown> = Promise.resolve();
   private loading?: Promise<void>;
   private saving: Promise<void> = Promise.resolve();
-  /** Pastes that the iPhone is still converting. */
-  private readonly pasting = new Set<object>();
+  /** What the iPhone is still handing over, and what to call it meanwhile. */
+  private readonly pasting = new Map<object, string>();
   /** Why something was left out, until the next change. */
   problem = "";
   /** Redraws whatever shows this draft now. */
@@ -103,9 +103,9 @@ export class DraftImages {
 
   get count() { return this.shots.length; }
   /** Whether the person has put anything here, even if it has not arrived yet. */
-  get used() { return !!this.count || this.converting; }
-  get converting() { return !!this.pasting.size; }
-  get waiting() { return this.converting || this.shots.some(shot => !shot.stored || !shot.bytes); }
+  get used() { return !!this.count || !!this.converting; }
+  get converting() { return [...this.pasting.values()].at(-1); }
+  get waiting() { return !!this.converting || this.shots.some(shot => !shot.stored || !shot.bytes); }
   get list(): readonly Readonly<Shot>[] { return this.shots; }
   /** Every file this draft still needs, including one being read. */
   get ids() { return this.shots.map(({ id }) => id); }
@@ -116,7 +116,7 @@ export class DraftImages {
     this.changed();
   }
 
-  /** Add pasted files after what is there. Reads them one at a time. */
+  /** Add files after what is there. Reads them one at a time. */
   add(files: readonly Blob[]) {
     const images = files.filter(({ type }) => type.startsWith("image/"));
     const taken = images.slice(0, Math.max(0, maxConnectImages - this.shots.length));
@@ -149,18 +149,20 @@ export class DraftImages {
   }
 
   /**
-   * Add a paste once the iPhone has answered for what no web page can read.
-   * Until then the message is not complete, so nothing can send it.
+   * Add what the iPhone hands over, once it has: a paste no web page can read,
+   * or photos the person chooses. Until then the message is not complete, so
+   * nothing can send it. An answer in words says why there is nothing.
    */
-  async convert(result: Promise<readonly Blob[]>) {
+  async convert(result: Promise<readonly Blob[] | string>, label = "Pasting…") {
     const paste = {};
-    this.pasting.add(paste);
+    this.pasting.set(paste, label);
     this.problem = "";
     this.changed();
     const files = await result;
     // Clearing the draft gives up on it too.
     if (!this.pasting.delete(paste)) return;
-    if (files.length) this.add(files);
+    if (typeof files === "string") this.say(files);
+    else if (files.length) this.add(files);
     else this.say("Nothing on the clipboard can be pasted here");
   }
 
@@ -271,10 +273,11 @@ export function insertText(field: HTMLTextAreaElement, text: string) {
 }
 
 const SVG = "http://www.w3.org/2000/svg";
-function icon(viewBox: string, path: string) {
+export function icon(viewBox: string, path: string, style = "") {
   const svg = document.createElementNS(SVG, "svg");
   svg.setAttribute("viewBox", viewBox);
   svg.setAttribute("aria-hidden", "true");
+  if (style) svg.setAttribute("class", style);
   svg.append(document.createElementNS(SVG, "path"));
   svg.firstElementChild!.setAttribute("d", path);
   return svg;
@@ -288,10 +291,20 @@ export function imageCount(count: number) {
   return node;
 }
 
-export type Strip = { list: HTMLUListElement; note: HTMLElement; field: HTMLTextAreaElement };
+/** The button that opens the iPhone's photos. */
+export function photosButton() {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "add-photos";
+  button.setAttribute("aria-label", "Add photos");
+  button.append(icon("0 0 24 24", "M6 4.5h12a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3v-9a3 3 0 0 1 3-3zM10.1 9.8a1.6 1.6 0 1 1-3.2 0 1.6 1.6 0 0 1 3.2 0zM4 17l4.8-4.6 3.6 3.4 2.8-2.6 5 4.6"));
+  return button;
+}
+
+export type Strip = { list: HTMLUListElement; note: HTMLElement; field: HTMLTextAreaElement; photos: HTMLButtonElement };
 
 /** Draw one composer's images, and the line that counts them or says what is wrong. */
-export function drawImages({ list, note, field }: Strip, images: DraftImages | undefined, locked: boolean, blocked?: string) {
+export function drawImages({ list, note, field, photos }: Strip, images: DraftImages | undefined, locked: boolean, blocked?: string) {
   const shots = images?.list ?? [];
   const known = new Map([...list.children].map(node => [(node as HTMLElement).dataset.id, node as HTMLElement]));
   const next = shots.map((shot, i) => {
@@ -336,8 +349,9 @@ export function drawImages({ list, note, field }: Strip, images: DraftImages | u
   for (const [id, node] of known) if (!shots.some(shot => shot.id === id)) node.remove();
   next.forEach((node, i) => { if (list.children[i] !== node) list.insertBefore(node, list.children[i] ?? null); });
   list.hidden = !shots.length;
+  photos.disabled = locked || !images || !!images.converting;
   const problem = images?.problem ?? "";
-  const text = blocked || [shots.length ? counted(shots.length) : "", images?.converting ? "Pasting…" : problem].filter(Boolean).join(" · ");
+  const text = blocked || [shots.length ? counted(shots.length) : "", images?.converting ?? problem].filter(Boolean).join(" · ");
   if (note.textContent !== text) note.textContent = text;
   note.className = "shots-note" + (blocked || problem ? " fail" : "");
 }

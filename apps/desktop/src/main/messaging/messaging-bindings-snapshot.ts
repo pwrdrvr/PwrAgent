@@ -8,7 +8,7 @@ import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
 import {
   compareBindingsByCreation,
-  isBindingForThread,
+  isBindingShownOnThread,
 } from "./core/messaging-binding-thread-match";
 import { getDesktopMessagingStore } from "./desktop-messaging-store";
 import { listNamedMessagingBindings } from "./named-messaging-bindings";
@@ -77,10 +77,11 @@ async function readActiveBindings(
 }
 
 /**
- * Group bindings by thread identity. Matching is `isBindingForThread`, the
- * rule the stores' `findActiveBindingsForThread` uses. A binding to a remote
- * federated thread is skipped, and so is a row for another instance's
- * thread: this machine's bindings are not the peer's.
+ * Group bindings by thread identity. Matching is `isBindingShownOnThread`:
+ * the stores' `findActiveBindingsForThread` rule, without a binding to a
+ * remote federated thread. A row for another instance's thread is skipped
+ * too: this machine's bindings are not the peer's. A thread-scoped Unbind
+ * revokes only what this rule shows.
  */
 function groupBindingsByThreadKey(
   threads: readonly BindableThread[],
@@ -89,7 +90,6 @@ function groupBindingsByThreadKey(
   const result = new Map<string, MessagingThreadBindingSummary[]>();
   const byThreadId = new Map<string, MessagingBindingRecord[]>();
   for (const binding of active) {
-    if (binding.federatedThread && isRemoteFederationTarget(binding.federatedThread.target)) continue;
     const list = byThreadId.get(binding.threadId);
     if (list) list.push(binding);
     else byThreadId.set(binding.threadId, [binding]);
@@ -98,7 +98,7 @@ function groupBindingsByThreadKey(
   for (const thread of threads) {
     if (thread.federation && isRemoteFederationTarget(thread.federation.ref.target)) continue;
     const bindings = byThreadId.get(thread.id)
-      ?.filter((binding) => isBindingForThread(binding, { backend: thread.source, threadId: thread.id }))
+      ?.filter((binding) => isBindingShownOnThread(binding, { backend: thread.source, threadId: thread.id }))
       .sort(compareBindingsByCreation);
     if (!bindings?.length) continue;
     result.set(buildThreadIdentityKey(thread.source, thread.id), bindings.map(toMessagingThreadBindingSummary));

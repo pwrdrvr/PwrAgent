@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { hostId } from "@pwragent/federation/connect";
 import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
 import type { Read } from "@pwragent/federation/pwf3-navigation/rpc";
+import { createdSetupFailureField, lastPlainLaunchField, launchFields } from "@pwragent/federation/pwf3-transport/connect-route";
 import { record, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { findLocalNavigationThread, type NavigationQueryIndex as Inventory } from "@pwragent/owner-core/navigation-query-projection";
 import type { CollectionSources } from "@pwragent/owner-core/pwf3-collection-service";
@@ -17,12 +18,16 @@ import {
   type ThreadTodo,
   type ThreadTodoMergeMethod,
 } from "@pwragent/shared/contracts/thread-todos";
-import { formatDirectoryDisplayLabel, SCRATCH_WORKSPACE_LABEL } from "@pwragent/shared/directory-navigation";
+import { directoryOffersWorktree, formatDirectoryDisplayLabel, SCRATCH_WORKSPACE_LABEL } from "@pwragent/shared/directory-navigation";
 import { FALLBACK_PROJECT_UNAVAILABLE_LABEL, sanitizeProjectDisplayName } from "@pwragent/shared/connect-display-labels";
 import { createCollectionService, projectCollection } from "../app-server/pwf3-collection-service";
 import { prSummariesEqual } from "../app-server/thread-pull-request-summaries";
 import { ThreadTodoError } from "../thread-todos/thread-todo-service";
 import { boundedText, threadRow } from "./connect-inventory";
+import {
+  launchRow, maxEnvironmentBytes,
+  type ConnectLaunchOptions, type ConnectLaunchRequest, type ConnectProjectEnvironments,
+} from "./connect-launch";
 import { refusal, refusalCode, type ConnectCaller } from "./connect-threads";
 
 // The phone has no general-purpose owner projection. Bind only the snapshot
@@ -40,6 +45,25 @@ export interface ConnectBackendChoice {
   id: AppServerBackendKind;
   label: string;
   defaultModel?: string;
+}
+
+export interface ConnectLaunchTargets {
+  providers: ReadonlyMap<string, ConnectLaunchOptions>;
+  /** Where New Chat opens a thread in a project that offers a worktree. */
+  workspace: "local" | "worktree";
+}
+
+export type ConnectLaunchChoice = Omit<ConnectLaunchRequest, "model"> & {
+  workMode?: "local" | "worktree";
+  /** An environment's ID, or null for none. Absent, the one New Chat opens on. */
+  environment?: string | null;
+};
+
+/** The thread exists, but its environment is not ready. */
+export interface ConnectSetupFailure {
+  message: string;
+  phase: "setup" | "action";
+  worktreeCleanupAvailable: boolean;
 }
 
 export interface ConnectTodoStartedThread {
@@ -98,13 +122,20 @@ export interface ConnectActionsPort {
   canonicalReview(pr: PrSummary, signal: AbortSignal): Promise<PrSummary | undefined>;
   verify?(thread: NavigationThreadSummary, pr: PrSummary, signal: AbortSignal): Promise<Observation | undefined>;
   backends?(): Promise<readonly ConnectBackendChoice[]> | readonly ConnectBackendChoice[];
+  /** What a new thread can run with, for a phone that asks (CONNECT v10). */
+  launch?(): Promise<ConnectLaunchTargets>;
+  /** The environments of each project that has some. One that is slow to read is left out. */
+  environments?(projects: readonly { key: string; path: string }[]): Promise<ReadonlyMap<string, ConnectProjectEnvironments>>;
   createThread?(request: {
     backend: AppServerBackendKind;
     projectKey?: string;
+    projectLabel?: string;
     cwd?: string;
     model?: string;
     title?: string;
-  }): Promise<{ backend: AppServerBackendKind; threadId: string; executionMode: ThreadExecutionMode }>;
+    /** A v10 phone's settings. Absent, the thread starts on this computer's defaults. */
+    choice?: ConnectLaunchChoice;
+  }): Promise<{ backend: AppServerBackendKind; threadId: string; executionMode: ThreadExecutionMode; setupFailure?: ConnectSetupFailure }>;
   todos?: ConnectTodoPort;
 }
 
@@ -114,12 +145,50 @@ export function isConnectAction(tag: unknown): tag is ConnectActionTag {
   return (actionTags as readonly unknown[]).includes(tag);
 }
 
+const launchInputs = new Set<number>(Object.values(launchFields));
+
+/** The settings in a v10 request. An older phone sends none. */
+function launchChoice(input: ReturnType<typeof record>): ConnectLaunchChoice | undefined {
+  if (![...launchInputs].some(field => input.has(field))) return;
+  const text = (field: number) => input.has(field) ? string(input.get(field)) : undefined;
+  const fastMode = input.get(launchFields.fastMode);
+  // An environment is an ID and nothing else. Its commands come from the project's own files.
+  const environment = input.has(launchFields.environment) ? record(input.get(launchFields.environment)) : undefined;
+  if (environment && (environment.get(3) !== "local" || [...environment.keys()].some(key => key !== 1 && key !== 3))) {
+    throw refusal(E.ERR_INVALID_REQUEST);
+  }
+  if (fastMode !== undefined && typeof fastMode !== "boolean") throw refusal(E.ERR_INVALID_REQUEST);
+  return {
+    executionMode: text(launchFields.executionMode) as ThreadExecutionMode | undefined,
+    serviceTier: text(launchFields.serviceTier),
+    reasoningEffort: text(launchFields.reasoningEffort),
+    fastMode,
+    workMode: text(launchFields.workMode) as ConnectLaunchChoice["workMode"],
+    ...(environment ? { environment: environment.has(1) ? string(environment.get(1)) : null } : {}),
+  };
+}
+
 const maxReceipts = 128;
 const maxReceiptCallers = 64;
+/** A start that takes longer is answered as still running. The phone then asks for its receipt. */
+export const startAnswerMs = 5_000;
+const maxStarting = 8;
 
 type CachedCommand = {
   hash: Buffer;
   snapshot: Map<number, DetCbor>;
+  refused?: undefined;
+} | {
+  /** A start that failed, for a phone that stopped waiting before it did. */
+  hash: Buffer;
+  refused: unknown;
+};
+
+type RunningCommand = {
+  hash: Buffer;
+  promise: Promise<Map<number, DetCbor>>;
+  /** What to answer while a new thread is still starting. */
+  running?: () => Map<number, DetCbor>;
 };
 
 const TODO_PRIORITY: Record<string, number> = {
@@ -306,18 +375,21 @@ function makeReceiptSnapshot(params: {
   result?: Map<number, DetCbor>;
   acceptedAt: number;
   updatedAt: number;
+  running?: boolean;
 }) {
+  // A clock can go back while a start runs.
+  const updatedAt = Math.max(params.acceptedAt, params.updatedAt);
   const snapshot = tuple(
     params.requestId,
     params.localId,
     params.hash,
-    "completed",
+    params.running ? "dispatching" : "completed",
     params.acceptedAt,
-    params.updatedAt,
-    params.updatedAt + 3600_000,
+    updatedAt,
+    updatedAt + 3600_000,
     undefined,
     params.result,
-    "completed",
+    params.running ? undefined : "completed",
     params.tag,
     params.target,
   );
@@ -338,7 +410,7 @@ export class ConnectActions {
   // Bounded per caller. A busy phone never evicts another one's receipts,
   // which would let that phone's retry run a second time.
   private readonly receipts = new Map<string, Map<string, CachedCommand>>();
-  private readonly inFlight = new Map<string, { hash: Buffer; promise: Promise<Map<number, DetCbor>> }>();
+  private readonly inFlight = new Map<string, RunningCommand>();
 
   /** An action reports the thread it changed, or nothing for the whole list. */
   constructor(private readonly port: ConnectActionsPort,
@@ -378,9 +450,12 @@ export class ConnectActions {
 
   // Selectable projects, Scratch and providers for a new thread.
   async projects(caller: ConnectCaller, request: Collection, abort: AbortSignal, page: Parameters<Read>[2]) {
-    const [index, backends] = await Promise.all([
+    // Only a v10 phone asks for launch settings, and only it can read them.
+    const asked = request.scope_params instanceof Map && request.scope_params.has(2);
+    const [index, backends, launch] = await Promise.all([
       this.inventory(abort),
       Promise.resolve(this.port.backends?.() ?? []),
+      asked ? this.port.launch?.() : undefined,
     ]);
     abort.throwIfAborted();
     const seen = new Set<string>();
@@ -393,20 +468,40 @@ export class ConnectActions {
           ?? sanitizeProjectDisplayName(dir.label, { projectKey: dir.key })
           ?? FALLBACK_PROJECT_UNAVAILABLE_LABEL,
         defaultBackend: undefined as string | undefined,
+        workspace: launch && directoryOffersWorktree(dir) ? launch.workspace : undefined,
+        source: { key: dir.key, path: dir.path! },
       }))
       .filter(dir => {
         if (seen.has(dir.key)) return false;
         seen.add(dir.key);
         return true;
       })
-      .sort((a, b) => a.label.localeCompare(b.label));
+      .sort((a, b) => a.label.localeCompare(b.label))
+      .slice(0, 199);
+    const environments = asked ? await this.port.environments?.(dirs.map(dir => dir.source)) : undefined;
+    abort.throwIfAborted();
+    let environmentBytes = maxEnvironmentBytes;
+    const environmentCells = (key: string) => {
+      const found = environments?.get(key);
+      if (!found?.options.length) return [];
+      const options = found.options.map(({ id, name }) => tuple(id, name));
+      environmentBytes -= encodeCbor(options).length;
+      // Past the limit the start still uses the one this computer opens on.
+      return environmentBytes < 0 ? [] : [options, found.opens];
+    };
     const rows = [
       tuple("scratch", SCRATCH_WORKSPACE_LABEL, "scratch"),
-      ...dirs.slice(0, 199).map(dir => tuple(dir.key, boundedText(dir.label, 100), "project", dir.defaultBackend)),
+      ...dirs.map(dir => tuple(dir.key, boundedText(dir.label, 100), "project", dir.defaultBackend, dir.workspace,
+        ...environmentCells(dir.source.key))),
     ];
-    const backendRows = backends.slice(0, 32).map(b => tuple(b.id, boundedText(b.label, 64), b.defaultModel));
+    const backendRows = backends.slice(0, 32).flatMap(b => {
+      const row = tuple(b.id, boundedText(b.label, 64), b.defaultModel);
+      if (!asked) return [row];
+      const options = launch?.providers.get(b.id);
+      return options ? [row.set(4, launchRow(options))] : [];
+    });
     const metadata = tuple(backendRows, backends[0]?.id);
-    const snapshot = projectCollection(rows, 1n, undefined, { scope: tuple("roots"), metadata });
+    const snapshot = projectCollection(rows, 1n, undefined, { scope: tuple("roots", asked || undefined), metadata });
     abort.throwIfAborted();
     if (!caller.allows(3n)) return failure(E.ERR_SCOPE_DENIED);
     return this.collections.read("connect:" + caller.receipts, request, {
@@ -519,8 +614,11 @@ export class ConnectActions {
     // The receipt namespace covers every authority that attested the phone.
     const cacheKey = `${caller.receipts}:${tag}:${requestId}`;
     const existing = this.receipts.get(caller.receipts)?.get(cacheKey);
+    const pending = this.inFlight.get(cacheKey);
     if (!dispatch) {
+      if (pending?.running) return pending.running();
       if (!existing) throw refusal(E.ERR_RESOURCE_NOT_FOUND);
+      if (!("snapshot" in existing)) throw existing.refused;
       return existing.snapshot;
     }
     const createdAt = args.get(4);
@@ -532,26 +630,32 @@ export class ConnectActions {
       || typeof createdAt !== "number" || !Number.isSafeInteger(createdAt)) {
       throw refusal(E.ERR_INVALID_REQUEST);
     }
-    const pending = this.inFlight.get(cacheKey);
-    const known = existing ?? pending;
+    const known = pending ?? existing;
     if (known && !known.hash.equals(digest)) throw refusal(E.ERR_CONFLICT);
-    if (existing) return existing.snapshot;
-    if (pending) return pending.promise;
+    if (pending) return this.answer(pending);
+    // A start that failed made no thread, so the same request may try again.
+    if (existing && "snapshot" in existing) return existing.snapshot;
+    // A phone that chooses its settings also follows a slow start's receipt.
+    const follows = tag === "thread.create" && [...launchInputs].some(field => input.has(field));
+    if (follows && [...this.inFlight.values()].filter(({ running }) => running).length >= maxStarting) {
+      throw Object.assign(new Error(`This computer is already starting ${maxStarting} threads. Try again when one is ready.`),
+        { wireCode: E.ERR_OVERLOADED_BUSY });
+    }
 
     // Decouple accepted in-flight mutation from the first stream's abort signal
     // so an idempotent retry coalesced onto `inFlight` still settles cleanly.
     const opSignal = AbortSignal.timeout(30_000);
+    const acceptedAt = Date.now();
     const execute = async (): Promise<Map<number, DetCbor>> => {
-      const acceptedAt = Date.now();
       if (tag === "thread.create") {
         // Target must be this exact owner. Input may only specify backend,
-        // projectKey (or "scratch"), model, and optional title — never cwd or
-        // elevated executionMode.
+        // projectKey (or "scratch"), model, optional title, and from v10 the
+        // launch settings that `admitLaunch` checks. Never cwd.
         if (target.size !== 1 || target.get(1) !== caller.owner) {
           throw Object.assign(new Error("Owner target mismatch"), { wireCode: E.ERR_SCOPE_DENIED });
         }
         for (const key of input.keys()) {
-          if (key < 1 || key > 4) {
+          if ((key < 1 || key > lastPlainLaunchField) && !launchInputs.has(key)) {
             throw Object.assign(new Error("Disallowed thread creation option"), { wireCode: E.ERR_SCOPE_DENIED });
           }
         }
@@ -564,8 +668,10 @@ export class ConnectActions {
         const projectKeyRaw = input.has(2) ? string(input.get(2)) : undefined;
         const model = input.has(3) ? string(input.get(3)).trim() || undefined : undefined;
         const title = input.has(4) ? string(input.get(4)).trim().slice(0, 200) || undefined : undefined;
+        const choice = launchChoice(input);
+        const worktree = choice?.workMode === "worktree";
         let cwd: string | undefined;
-        let resolvedProjectKey: string | undefined;
+        let project: { key: string; label?: string } | undefined;
         if (projectKeyRaw && projectKeyRaw !== "scratch") {
           const index = await this.inventory(opSignal);
           const dir = (index.directories ?? []).find(candidate =>
@@ -574,21 +680,32 @@ export class ConnectActions {
           if (!dir?.path) {
             throw Object.assign(new Error("Selected project is unavailable on this computer."), { wireCode: E.ERR_SCOPE_DENIED });
           }
+          if (worktree && !directoryOffersWorktree(dir)) {
+            throw Object.assign(new Error("This project can’t start a worktree now. Choose Local."), { wireCode: E.ERR_INVALID_REQUEST });
+          }
           cwd = dir.path;
-          resolvedProjectKey = dir.key;
+          project = dir;
+        } else if (worktree) {
+          throw Object.assign(new Error("Scratch has no worktrees. Choose Local."), { wireCode: E.ERR_INVALID_REQUEST });
         }
         if (!caller.allows(15n)) {
           throw Object.assign(new Error("Send permission revoked"), { wireCode: E.ERR_SCOPE_DENIED });
         }
         const created = await this.port.createThread!({
           backend: backendRaw,
-          projectKey: resolvedProjectKey,
+          projectKey: project?.key,
+          projectLabel: project?.label,
           cwd,
           model,
           title,
+          ...(choice ? { choice } : {}),
         });
         this.changed();
         const result = tuple(created.threadId, created.backend, created.executionMode);
+        if (created.setupFailure) {
+          const { message, phase, worktreeCleanupAvailable } = created.setupFailure;
+          result.set(createdSetupFailureField, tuple(boundedText(message, 500) || "Setup failed.", phase, worktreeCleanupAvailable));
+        }
         return makeReceiptSnapshot({
           requestId, localId: caller.owner, hash: digest, tag, target, result, acceptedAt, updatedAt: Date.now(),
         });
@@ -672,14 +789,32 @@ export class ConnectActions {
       });
     };
 
-    const job = execute();
-    this.inFlight.set(cacheKey, { hash: digest, promise: job });
-    try {
-      const snapshot = await job;
-      this.remember(caller.receipts, cacheKey, { hash: digest, snapshot });
-      return snapshot;
-    } finally {
-      this.inFlight.delete(cacheKey);
-    }
+    // The outcome is kept here, not by whoever waits: the phone may be gone.
+    const job: RunningCommand = {
+      hash: digest,
+      promise: execute().then(snapshot => {
+        this.remember(caller.receipts, cacheKey, { hash: digest, snapshot });
+        return snapshot;
+      }, (refused: unknown) => {
+        if (follows) this.remember(caller.receipts, cacheKey, { hash: digest, refused });
+        throw refused;
+      }).finally(() => this.inFlight.delete(cacheKey)),
+      ...(follows ? { running: () => makeReceiptSnapshot({
+        requestId, localId: caller.owner, hash: digest, tag, target, acceptedAt,
+        updatedAt: Date.now(), running: true,
+      }) } : {}),
+    };
+    this.inFlight.set(cacheKey, job);
+    return this.answer(job);
+  }
+
+  /** The result, or for a new thread that takes a while, that it is still starting. */
+  private answer(job: RunningCommand): Promise<Map<number, DetCbor>> {
+    const { promise, running } = job;
+    if (!running) return promise;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => resolve(running()), startAnswerMs);
+      void promise.then(resolve, reject).finally(() => clearTimeout(timer));
+    });
   }
 }

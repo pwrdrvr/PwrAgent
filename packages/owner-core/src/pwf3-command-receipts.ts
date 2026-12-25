@@ -3,9 +3,9 @@ import {
 } from "@pwragent/shared/contracts/durable-turn-requests";
 import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import {
-  commandSchemas, dispatchHashInput, getPwf3Operation, type Dispatch, type Lookup, type Receipt, type ReplayCursor,
+  commands, commandSchemas, dispatchHashInput, getPwf3Operation, type Dispatch, type Lookup, type Receipt, type ReplayCursor,
 } from "@pwragent/shared/contracts/pwf3-registry";
-import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { encodeValue, projectValue, SchemaError, type Schema } from "@pwragent/shared/contracts/pwf3-schema";
 import type { DurableRequestReceipt } from "./durable-turn-request-storage";
 
 export interface CommandCaller {
@@ -93,14 +93,53 @@ export function hasTransientResult(tag: Receipt["tag"]) {
 
 type Command = Dispatch | Lookup;
 const staleDispatchMs = 5n * 60_000n;
+
+/**
+ * The owner's work ended without an outcome, so no later read can add one. An
+ * uncertain receipt that only went stale can still be completed by its work.
+ */
+export function endedUncertain({ state, acceptedAtMs, updatedAtMs }: Pick<Receipt, "state" | "acceptedAtMs" | "updatedAtMs">) {
+  return state === "uncertain" && updatedAtMs - acceptedAtMs < staleDispatchMs;
+}
+
 type Run = (work: CommandWork, request: Dispatch) => Promise<CommandProgress>;
+
+/** Local fields a finished command's result carried that the wire has no key for. */
+export type ReplyDrift = { dropped: readonly string[]; lost?: string };
 
 export class CommandReceipts {
   private readonly pending = new Map<string, Promise<Receipt>>();
   private nextPruneAt = 0n;
 
   constructor(private readonly owner: string, private readonly store: CommandReceiptStore,
-    private readonly encode: Encode, private readonly now: () => number = Date.now) {}
+    private readonly encode: Encode, private readonly now: () => number = Date.now,
+    private readonly onReplyDrift?: (tag: Receipt["tag"], drift: ReplyDrift) => void) {}
+
+  // The effect already ran, so nothing about its result can fail the command.
+  // A refusal here would tell the caller that finished work never happened, and
+  // a retry would repeat it. Leave out what the wire cannot carry, and keep the
+  // state and outcome even when no result survives.
+  private settle(tag: Receipt["tag"], progress: CommandProgress): CommandProgress {
+    if (progress.result === undefined) return progress;
+    try {
+      const { value, dropped } = projectValue(commands[tag].result as Schema<Receipt["result"]>, progress.result);
+      if (dropped.length) this.report(tag, { dropped });
+      return { ...progress, result: value };
+    } catch (error) {
+      const path = error instanceof SchemaError ? error.path.filter(part => typeof part === "string").join(".") : "";
+      this.report(tag, { dropped: [], lost: path || "result" });
+      const { result: _result, ...rest } = progress;
+      return rest as CommandProgress;
+    }
+  }
+
+  private report(tag: Receipt["tag"], drift: ReplyDrift) {
+    try {
+      this.onReplyDrift?.(tag, drift);
+    } catch {
+      // Diagnostics only. The receipt still has to be saved.
+    }
+  }
 
   private identity(caller: CommandCaller, request: Command) {
     const { authenticatedOrigin, callerNamespace } = caller;
@@ -274,11 +313,12 @@ export class CommandReceipts {
 
   // Queue workers may finish before the dispatch callback returns. A late
   // acknowledgment must never replace a terminal result or a newer work ID.
-  update(work: CommandWork, progress: CommandProgress) {
+  update(work: CommandWork, reported: CommandProgress) {
     return this.store.transaction(() => {
       const now = BigInt(this.now());
       const saved = this.current(work, now);
       const prior = saved.receipt;
+      const progress = this.settle(prior.tag, reported);
       const queued = progress.state === "accepted";
       if (queued && !prior.queueEntryId) throw new CommandError(E.ERR_INVALID_REQUEST);
       if (prior.state === "completed" || prior.state === progress.state

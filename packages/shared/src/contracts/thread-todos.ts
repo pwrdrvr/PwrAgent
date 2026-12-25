@@ -1246,3 +1246,16 @@ export function threadTodoThreadKey(todo: Pick<ThreadTodo, "backend" | "threadId
     ? federatedThreadIdentityKey({ backend: todo.backend, threadId: todo.threadId, target: todo.federationTarget })
     : buildThreadIdentityKey(todo.backend, todo.threadId);
 }
+
+const THREAD_TODO_START_UNCONFIRMED = "Start not confirmed.";
+
+/** The error a card keeps when another machine may have started its thread. */
+export function threadTodoStartUnconfirmedMessage(instanceLabel: string): string {
+  return `${THREAD_TODO_START_UNCONFIRMED} The thread may already be running on ${instanceLabel}. Check there before you start it again.`;
+}
+
+/** What to check, when a card's last error leaves it open whether the thread started. */
+export function threadTodoStartUnconfirmedDetail(error: string | undefined): string | undefined {
+  return error?.startsWith(THREAD_TODO_START_UNCONFIRMED)
+    ? error.slice(THREAD_TODO_START_UNCONFIRMED.length).trim() : undefined;
+}

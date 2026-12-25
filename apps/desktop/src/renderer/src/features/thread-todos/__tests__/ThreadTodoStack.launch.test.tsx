@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
-import { threadTodoThreadKey } from "@pwragent/shared/contracts/thread-todos";
+import { threadTodoStartUnconfirmedMessage, threadTodoThreadKey } from "@pwragent/shared/contracts/thread-todos";
 import { operatorTodoItemKey } from "@pwragent/shared/contracts/operator-requests";
 import { ThreadTodoStack } from "../ThreadTodoStack";
 import { TodoDispatchProvider } from "../TodoDispatchProvider";
@@ -303,6 +303,7 @@ describe("ThreadTodoStack launches", () => {
     { status: "done", label: "Started" },
     { status: "done", setupFailure: "Setup script exited 1.", label: "Started · setup failed" },
     { status: "open", error: "The project moved.", label: "Could not start" },
+    { status: "open", error: threadTodoStartUnconfirmedMessage("Studio"), label: "Start not confirmed" },
     { status: "dismissed", label: undefined },
   ] as const)("reports a late $label after Show card and unmount", async ({ status, label, ...details }) => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });

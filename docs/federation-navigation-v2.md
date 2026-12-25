@@ -84,6 +84,10 @@ selection independently resolves its local viewer mount and remote configuration
   destinations, including name and fetch-remote fallbacks. A disappearing
   placeholder can send a legacy pin to a later linked directory, so those
   names count too. The page's own descriptor remains a dependency.
+  Mounted pins are read in batches of 100 roots. A row-only notice that names
+  one thread re-reads the batches holding it. A membership change, a notice for
+  a shared worktree, directory or pull request, a failed read, a missing root or
+  a lost subscription re-reads every batch.
   Optional Git proofs yield to retained rows and owner
   cursors under memory pressure.
 - Counts and pages identify their generation. Do not combine counts from one

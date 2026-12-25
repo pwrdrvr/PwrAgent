@@ -542,15 +542,27 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 
 **Starting point only.** At `9e206c5bd`, [ProductionPolicy](../../apps/desktop/src/main/federation/pwf3-production-policy.ts) offers `0xa8`, profiles 1–6 v1 and ceiling `1+2+16+64+128+512`. [Session](../../packages/federation/src/pwf3-transport/session.ts) gates relay setup under 1. Neither table defines the native target. §6.3 preserves the existing [collection masks](../../packages/federation/src/pwf3-navigation/policy.ts) and assigns realtime setup and data to 10/11 on every hop.
 
+**Current offers.** An offer states what a build supports. A session uses only the intersection (§6.2). The pin and owner policy narrow its grant further. Profiles are `ID:version`.
+
+| Offer | Core features | Profiles | Scope ceiling |
+|---|---|---|---:|
+| Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
+| Current desktop | `0x1e9` | `{1:2,2:6,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:3,12:1,13:10}` | 8191 |
+| Verified phone | `0x120` | `{1:5,2:1,3:1,13:10}` | 15 |
+
+- *Desktop.* Clear bit 0 when compression is disabled (`0x1e8`). Set bit 9 only while a native QUIC link is available (`0x3e9` with compression).
+- *Verified phone.* The iPhone and the gateway's phone ingress each make this offer. The gateway includes profile 13 only after it verifies Cloudflare Access (§11.3.2), and the phone omits it while pairing. The device pin grants read (3) or read and send (15).
+- *One protocol.* The phone offer is a subset of the profiles and features above, at the versions listed. It uses the same endpoint, handshake, frames, deterministic CBOR, §6.3 registry, typed errors and intersection rules as a desktop. It is not a separate protocol or method table. With neither `CORE_STREAM_RELAY` nor profiles 10 and 11, it has no Lane 4 stream (§8.8).
+
 ### 6.1.1 THREADS_CORE v2 — agent thread inbox (desktop compatibility)
 
 This section describes the desktop compatibility transport. The desktop still uses this encoding for thread files during the native rollout. The resource contract in §8.7 supersedes it when the resource methods are implemented.
 
-**1.6.x production offer.** The bound Phase 1 desktop host offers `0x1e9` by default or `0x1e8` with compression disabled. Both include `CORE_PEER_DIR_DELTA`, `CORE_RPC_CANCEL`, `CORE_BULK_RESUME`, `CORE_STREAM_RELAY` and `CORE_NATIVE`. Only the former includes `CORE_ZSTD`. As in v1.6.32 and v1.6.33, binding the application adds `CORE_BULK_RESUME` to the bare policy mask before the session starts. The host offers NAVIGATION v2, THREADS_CORE v4, CONNECT v3 and v1 of profiles 3 through 12. Negotiate each profile down independently. The v1.6.32 desktop offers NAVIGATION v1 and THREADS_CORE v2. The v1.6.33 desktop also offers CONNECT v3, which selects v3 against this host. Its scope ceiling includes navigation read, transcript read, Git read, PTY, TCP and blob write. A ceiling is an upper bound. The effective grant can be narrower. In particular, support for a codec or a compatibility RPC does not advertise its corresponding optional feature.
+**Phase 1 production offer.** This is the baseline row in §6.1, which also lists the current offers. The bound Phase 1 desktop host offers `0x1e9` by default or `0x1e8` with compression disabled. Both include `CORE_PEER_DIR_DELTA`, `CORE_RPC_CANCEL`, `CORE_BULK_RESUME`, `CORE_STREAM_RELAY` and `CORE_NATIVE`. Only the former includes `CORE_ZSTD`. As in v1.6.32 and v1.6.33, binding the application adds `CORE_BULK_RESUME` to the bare policy mask before the session starts. The host offers NAVIGATION v2, THREADS_CORE v4, CONNECT v3 and v1 of profiles 3 through 12. Negotiate each profile down independently. The v1.6.32 desktop offers NAVIGATION v1 and THREADS_CORE v2. The v1.6.33 desktop also offers CONNECT v3, which selects v3 against this host. Its scope ceiling includes navigation read, transcript read, Git read, PTY, TCP and blob write. A ceiling is an upper bound. The effective grant can be narrower. In particular, support for a codec or a compatibility RPC does not advertise its corresponding optional feature.
 
 **Route admission.** Profile key `0x0002` offers version 2 (DetCBOR singleton profile map `a1 02 02`). Apply §6.2 independently on every hop. The selected version MUST be ≥2 and the live grant MUST include `SCOPE_BLOB_WRITE` (bit 9, mask `0x0200`) for both file data and the subsequent references. The owner must advertise `turn_input_blobs` and each receiving router requires that capability from its incoming peer. Normal origin, relay, target and turn authorization still apply. Recheck the current grant after renewal. Peer directory advertisements cannot substitute for session negotiation.
 
-For B → A → C → D, B can preflight B → A only. A and C must check their incoming and outgoing sessions and D must check its incoming session. If A → C selects v1 or loses blob write, A refuses the transfer or reference. Never send the prompt without its files or fall back to a legacy transport. A v1 selection still permits ordinary v1 composer blobs. The separate `/v3/fed/lite` offer remains at profile 2 version 1 without blob write.
+For B → A → C → D, B can preflight B → A only. A and C must check their incoming and outgoing sessions and D must check its incoming session. If A → C selects v1 or loses blob write, A refuses the transfer or reference. Never send the prompt without its files or fall back to a legacy transport. A v1 selection still permits ordinary v1 composer blobs. The verified phone offer (§6.1) stays at profile 2 version 1 without blob write.
 
 **Data and references.** Use existing Lane 5 (§4.2) and the existing turn-bearing request. There is no new RPC, CBOR key, blob purpose or destination path. The sender authorizes absolute workspace source paths locally. It sends one file per transfer with a fresh `thread-file:`-prefixed ID (desktop appends a UUID). The prefix selects the inbox. Omit `purpose` and never use `file_push`. The owner chooses the destination, so `allow_file_push = false` does not disable inbox delivery.
 
@@ -611,6 +623,7 @@ T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demons
 | 1 NAVIGATION v4 | — | 1 | selected review verification | R→O | One-shot exact summary (§8.1) |
 | 1 NAVIGATION | 3 | 1 | directory topic | G→interested peer | §8.4 PeerDirDelta |
 | 1 NAVIGATION | 5 | 3 | `search.content` | R→O | §8.2 scoped query → hits, end |
+| 1 NAVIGATION v2 + 2 THREADS_CORE v5 | 5 | 3 | `search.threads` | R→O | §8.2 owner-wide search → ranked threads, summary |
 | 1 NAVIGATION | — | 1 / 8 | Q / D | R→O | directory reads / placement and attention commands |
 | 2 THREADS_CORE | — | 1 / 3 | `collection.read` | R→O | queue summary, subagents / audit, queue entry → page variants |
 | 2 THREADS_CORE | — | 1 / 3 | `thread.describe` / `thread.history` | R→O | §8.5 header / history window |
@@ -630,7 +643,7 @@ T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demons
 | 10 REALTIME_PTY | 7 for relay or rebind | 64 | Q, D, `relay.pty` | R→O via optional G | §8.8 terminal control and Lane 4 |
 | 11 REALTIME_TCP | 7 for relay | 128 | Q, D, `relay.tcp` | R→O via optional G | §8.8 service lease and Lane 4 |
 | 12 RESOURCE_CHECKOUTS | — | 1024 | Q, D | R→O | authority v2 state / allocation and generation |
-| 13 CONNECT | — | 3, 7 or 15 within current grants | v2 Lanes 2–3, v3 conditional owner head reads, v5 routed thread access, v6 removal of one owner’s dashboard rows (phone ingress only), v7 routed actions, v8 localhost pages (phone ingress only) | client↔gateway↔owner | trusted dashboard and thread access (§11.3.2) |
+| 13 CONNECT | — | 3, 7 or 15 within current grants | v2 Lanes 2–3, v3 conditional owner head reads, v5 routed thread access, v6 removal of one owner’s dashboard rows (phone ingress only), v7 routed actions, v8 localhost pages (phone ingress only), v9 message images, v10 new-thread settings | client↔gateway↔owner | trusted dashboard and thread access (§11.3.2) |
 | 1 NAVIGATION + admin policy | — | 4096 | Q, D | R→O/G | host, peer and Outpost administration, including shutdown and update snapshots |
 
 Every collection additionally requires profile 1. Bit 2 gates RangeUnchanged and Delta for all collections. Without it return Page or Unchanged. Require bit 5 for cancellable operations and propagate RPC_CANCEL with the original route. Composite operations require the union of prerequisites, e.g. Git write for a Factory PR, profile 2 v2 and blob-write for attached files, transcript access for transcript media. Preserve stricter operation-specific policy. The table assigns **new** native semantics to existing numbers. No grant is inferred from a legacy capability.
@@ -826,6 +839,14 @@ Tags are text literals. Ordered field lists use consecutive positive map keys fr
 
 Content search uses `search.content {1: ThreadKey or project scope, 2: query, 3: limit (1..200)}`. Stream ordered Lane 2 items `{1: ThreadKey, 2: turnId, 3: itemId, 4: excerpt}` and end with RPC_OK carrying the hit count. Propagate RPC_CANCEL through every hop and stop owner work.
 
+**Owner-wide thread search.** `search.threads` runs the owner's full thread search once. It requires NAVIGATION v2, THREADS_CORE v5 and `CORE_RPC_CANCEL` on every hop. The request is `{1: query, 2: limit (1..100), 3: filters, 4?: contentMode, 5?: semanticMode}`. `filters` carries the backend, archive, date, project, directory, model and thread-state filters. The viewer removes its own machine filter before sending.
+
+- The owner MUST list threads under the rules that THREAD_LIST uses for this viewer. It MUST apply every filter before ranking and limiting. Title and other metadata matches count as well as transcript matches.
+- Stream one Lane 2 item per matching thread, in rank order and at most `limit` items. Each item carries the thread identity, title, timestamps, project, score, match reasons and snippets. Scores are canonical decimal text.
+- End with RPC_OK carrying the item count, `truncated`, the applied filters and the searched and unavailable scopes. A receiver MUST reject a count that differs from the items it received.
+- Recheck the viewer's detail grant and route before each item and before the terminal reply. After a withdrawal, end with `ERR_SCOPE_DENIED`. Propagate RPC_CANCEL through every hop and stop owner reads. Closing the session has the same effect.
+- A hop that did not negotiate both profile versions MUST return `ERR_PROFILE_UNSUPPORTED` before the owner lists any thread. The viewer then reports that the owner or a gateway needs an update. It MUST NOT walk threads with `search.content` instead, because that finds a different set.
+
 #### 8.2.1 Trusted Connect dashboard
 
 The gateway owns one THREAD_LIST projection across the caller’s authorized federation. Only direct Connect phone ingress with NAVIGATION ≥3, CONNECT ≥2 and mask 3 may use it. Reject route metadata, ordinary federation requests and older versions. In the following closed maps, fields are numbered from 1 in the order shown.
@@ -924,6 +945,8 @@ Receipt  = {1: requestId, 2: owner, 3: payloadHash, 4: state, 5: acceptedAtMs,
 
 **Desktop V1 durable file variant (THREADS_CORE v3).** Append optional true `durableFiles` to the turn.start target for both submit and lookup. Append a corresponding optional record to typedInput with key 1 optional zero-based text position and key 2 ordered kinds (1–8 entries, each file, sizedFile, image or namedImage). Supply exactly one committed turnInput ref per kind and at most one text item. Omitted text position requires empty input. An unnamed image uses resource name `image`. Only queue policy queue, optional model, clientUserMessageId and new_turn delivery are supported. No Factory or delegated target. Every hop requires mask 519, turn_control, durable_turn_requests_v1 and turn_input_blobs, including receipt reads. Select compatibility before staging for an older first hop or a different V1 input shape. Probe a routed v3 lookup before upload and refuse an unsupported onward link.
 
+**Full Access (THREADS_CORE v6).** A desktop operator can run a remote thread at Full Access wherever a command names an execution mode. `execution.set`, `execution.queue`, `turn.start`, `thread.create`, `thread.fork`, `schedule.upsert` and the `environment.continue` fallback already carry `full-access`. The `launchpad.materialize` draft and the `handoff.send` continuation were published with `default` and `auto` only. For those, send `auto` and append optional true `fullAccess`. Require v6 at each hop, so an older owner refuses the command and never runs it with less access. A viewer whose negotiated route is below v6 asks for an update before it dispatches any Full Access command. An operator's reply omits the mode and runs at the thread's own access; `execution.set` and `execution.queue` change it. The owner refuses Full Access from a delegated caller, and refuses a request attributed to an agent or automation unless the attribution names the to-do card that the operator started. `execution.set`, `execution.queue`, `thread.create` and `thread.fork` carry no attribution. For those, the access ceiling on the agent's own instance applies. The owner refuses a peer without full thread access on a thread that it did not create, and refuses a mode that its own configuration does not allow. It refuses a raw sandbox or approval policy on a scheduled turn. It makes these checks before admission, so a refusal never becomes an `uncertain` receipt.
+
 For this variant alone, Dispatch and Receipt carry the V1 canonical SHA-256 digest. The owner verifies the bytes and reconstructs the ordered canonical request, including names, media types, optional sizes, createdAt and destination, before checking its hash and 64 KiB limit in the existing durable inbox. Transfer IDs and temporary paths never enter the digest. Retain the attachment grant and advance the receipt revision in each existing state commit. A lost reply permits lookup only. A queued receipt keeps its queue identity until independent owner evidence of a turn start.
 
 IDs and tags are nonempty text, times u64. Target is a ThreadKey or registered owner, project, service or allocation selector. `command.dispatch` takes Dispatch and returns Receipt. `command.receipt` takes Lookup and returns the same record under the same grants. Both responses include key 13 captured atomically with the returned receipt state in the command topic's log (§8.5). This read metadata is excluded from the payload hash. Bind the outer idempotency key to requestId. Hash the canonical map of keys 1, 2, 6 and 7 with SHA-256 (32 bytes), including preconditions and committed refs. Keep the original payload hash and lookup semantics for retained pre-cutover receipts.
@@ -931,6 +954,10 @@ IDs and tags are nonempty text, times u64. Target is a ThreadKey or registered o
 The owner authenticates the origin and any delegated caller namespace (preserve `phone:device-<key>` through upgrades and route changes). Never key on last hop or trust a self-asserted namespace. Deduplicate by owner, authenticated origin, caller namespace and request ID, across connections and concurrent paths. Verify tag, target and hash on reuse. Mismatch returns `ERR_CONFLICT`. Atomically persist acceptance and the unique work/queue ID before acknowledging acceptance. Return the existing receipt for identical retries.
 
 A transport ACK confirms delivery only. States are `accepted`, `dispatching`, `dispatched`, `completed` and `uncertain`. Only completed carries a terminal outcome (completed, failed or cancelled). Steer acceptance does not complete the running turn. Preserve queueEntryId for queued work, including durable turns, and seven-day turn receipt retention. After disconnect, timeout or ambiguous dispatch, look up the original receipt. Report uncertainty if the effect cannot be established, including missing or expired evidence. Never automatically resubmit a mutation on that basis. A retryable WireError cannot override this rule.
+
+**Replies after an effect.** An owner validates a request strictly before it runs, and refuses an unregistered field. Once the command has run, its reply cannot fail it. The owner projects its local result onto the closed result schema, keeps any unregistered field off the wire and reports the drift locally. If the wire cannot represent a registered value, the receipt keeps its state and outcome and omits the result. The bytes sent always satisfy the closed schema, so §6.3 still applies to every decoder. A field that some variant of a result registers is never treated as drift, even when its value is invalid.
+
+A closed link, a withdrawn grant or authority that narrows while the command runs is not the owner's answer. A sender that loses a dispatch this way reports `ERR_PEER_DISCONNECTED`, and an owner or relay that must withhold the finished receipt answers `ERR_INTERNAL`. Neither may answer with a refusal. After any dispatch error, unless the requester cancelled, the requester looks up the original receipt. A matching receipt means the owner took the command: return its answer or report uncertainty, never failure. After `ERR_INVALID_REQUEST`, `ERR_ITEM_TOO_LARGE` or `ERR_FRAME_TOO_LARGE`, only a missing receipt proves that nothing ran.
 
 | Command family | Required input and owner rule |
 |---|---|
@@ -971,13 +998,19 @@ Purpose is explicit. Never classify by `thread-file:`, synthetic MIME, extension
 
 Lane 5 BLOB_CHUNK contains only `u64_be(offset) || raw bytes`. Enforce ordered offsets, credit, bounded staging and backpressure. BLOB_ACK records hop progress. STREAM_BARRIER must traverse the downstream chain before success. Recover interrupted commit by status, never infer success from a fragment ACK. Reject foreign, corrupt, mismatched or expired refs. A turn references only committed resources. The owner verifies inbox files, sanitizes names and generates the manifest locally from actual paths, sizes and digests. Ignore peer-supplied manifests. Only the same authorized steer and its immediate, definitively safe fallback may reuse the prepared files. An uncertain steer requires receipt recovery first.
 
+**One exception: images in a phone message.** The verified phone offer stops at THREADS_CORE v1, which has no `resource.*` methods (§6.1). With CONNECT ≥9 the phone sends these images in bounded `connect.image` Lane 2 calls instead, including to another owner through its gateway (§11.3.2). The exception covers no other file and no other device.
+
 ### 8.8 Terminal and service streams
 
 Use profile 10 controls for PTY list, open, snapshot, resize, detach, reattach and close. Bind owner, caller, terminal session, lease and stream before I/O. Open returns a session and initial size. Resize takes positive columns and rows. Reattach uses a snapshot and last output sequence, with an explicit reset if continuity is lost. Profile 11 controls list services and lease, renew, release, open, close or remove an authorized forward. Validate owner-issued lease, service ID, port and expiry. Commands own lifecycle and receipts. Reads return typed listings or snapshots.
 
 A viewer can ask the owner to declare a thread's loopback link with `tcp.declareLink` (profile 11 and THREADS_CORE ≥5). The owner checks the thread, port evidence and forwarding permission. With REALTIME_TCP ≥3 and THREADS_CORE ≥5, `tcp.servers` returns up to 64 listening servers for one visible thread. Each row contains an opaque process identity, port and command name. The receipted `tcp.stopServer` command targets that thread and carries the identity and port. The owner verifies the process start identity, ownership and current authority before signaling. Both controls require mask 128. Never infer authority to stop a process from a lease, a port number or discovery alone.
 
-One bound Lane 4 stream carries raw PTY input and output (eight-byte output sequence prefix) or TCP bytes. PTY_RESIZE and TCP_OPEN apply only to the matching binding. Never mirror bytes over RPC, base64 polling or another window protocol. Detach drops the binding and output interest without closing the shell. Forward exit and interruption explicitly. An owner sends the exit after the viewer has returned credit for all output, or has returned none for 10 seconds. If the link drops first, the exit waits for the viewer to reconnect within the disconnect grace. §11.3 governs relay and credit.
+A viewer can ask the owner to unbind one messaging conversation from a thread with `messaging.unbind` (MESSAGING ≥3 and THREADS_CORE ≥5). The command targets the thread and carries the `bindingId` and, for a named connection, its `connectionId`. It requires masks 4 and 2048, `turn_control` and authority over the thread's origin, and rejects a device namespace. The owner revokes the binding only if its own row for that thread shows it. The receipt's `outcome` is `revoked`, or `not_found` when that thread has no such active binding, and `notifiedPlatform` reports whether the platform got its confirmation. An owner that offers MESSAGING 1 or 2 refuses the tag with `ERR_PROFILE_UNSUPPORTED`.
+
+One bound Lane 4 stream carries raw PTY input and output (eight-byte output sequence prefix) or TCP bytes. PTY_RESIZE and TCP_OPEN apply only to the matching binding. Never mirror bytes over RPC, base64 polling or another window protocol, except for the phone localhost pages below. Detach drops the binding and output interest without closing the shell. Forward exit and interruption explicitly. An owner sends the exit after the viewer has returned credit for all output, or has returned none for 10 seconds. If the link drops first, the exit waits for the viewer to reconnect within the disconnect grace. §11.3 governs relay and credit.
+
+**One exception: localhost pages on a phone.** A phone whose verified ingress negotiated CONNECT ≥8 has no Lane 4. For these pages only, `connect.link` carries TCP bytes in bounded unary Lane 2 calls between the phone and its own gateway (§11.3.2). The gateway terminates those calls. On a native owner leg the same page uses the profile 11 controls and Lane 4 bytes defined here. The exception never covers a PTY, a desktop link, a routed call or an older CONNECT version, and it adds no grant. It is one more typed operation of the same protocol, negotiated like any other (§6.1).
 
 ### 8.9 Complete backend disposition
 
@@ -986,7 +1019,7 @@ The [backend registry](../../packages/federation/src/federation-backend-methods.
 | Profile | Native disposition | Source names |
 |---|---|---|
 | 1 | collection.read THREAD_LIST (lens, project, archive, search, exact) | `getNavigationQueryPage`, `getProjectPage`, `lookupArchivedThreads`, `searchNavigationThreads`, `searchFederatedThreads`, `resolveThread` |
-| 1 | search.content / RPC_CANCEL | `searchThreadContent`, `cancelThreadContentSearch` |
+| 1 | search.threads / RPC_CANCEL | `searchThreadContent`, `cancelThreadContentSearch` |
 | — | Retire upgrade-only handlers. Use bounded THREAD_LIST. | `getNavigationDescendantPage`, `getNavigationSnapshot`, `listThreads` |
 | 1 | Q directory, roots and launchpad | `listRemoteProjectRoots`, `browseRemoteProjectFolders`, `getNavigationLaunchpadConfig` |
 | 1 | D directory registration, removal, archive, seen and attention lease | `registerRemoteProjectFolder`, `removeNavigationDirectory`, `archiveNavigationDirectory`, `markNavigationDirectorySeen`, `releaseNavigationAttentionView` |
@@ -1029,6 +1062,18 @@ The [backend registry](../../packages/federation/src/federation-backend-methods.
 | 1 admin | D MCP reload, app launch, trust, identity and intake | `reloadCodexMcpConfig`, `openApplication`, `trustCodexProject`, `setCelestialIcon`, `setFederationShortName`, `starMapIntake` |
 | 8 | Q items, PR states, projects and policies | `readFactoryPeerLocalItems`, `readFactoryPeerPrStates`, `listFactoryPeerProjects`, `readFactoryPeerPolicies` |
 | 8 | D step, PR, continuation, autopilot and refinery assignment | `advanceFactoryLocalStep`, `openFactoryLocalPullRequest`, `controlFactoryThreadContinuation`, `setFactoryPeerAutopilotMode`, `syncFactoryRefineryAssignment` |
+
+**Added after the baseline.** The registry now contains 188 names: the 183 above and these five. Record a later name here and leave the baseline table unchanged.
+
+| Profile | Native disposition | Source names |
+|---|---|---|
+| 6 | D schedule.upsert for a messaging review to-do (8 + 2048) | `createMessagingReviewTodo` |
+| 8 | Q factory.policies, fleet status | `readFactoryPeerStatus` |
+| 8 | D factory.step, keyed fleet dispatch | `dispatchFactoryPeerThread` |
+| 8 | D factory.autopilot, fleet configuration | `configureFactoryPeer` |
+| 7 + 2 | D messaging.unbind, revoke one binding of an owned thread (4 + 2048) | `revokeThreadMessagingBindingV1` |
+
+The four retired names stay in the baseline table and count toward the 183. [pwf3-tier2-dispatch.test.ts](../../apps/desktop/src/main/__tests__/pwf3-tier2-dispatch.test.ts) reads both tables. It fails when a registry name is missing, repeated or stale here, when a retired name is dropped, or when a live name has no native desktop method.
 
 **Outside the 183.** The following independently registered operations also gate deletion. Keep administrative and owner-only restrictions even if a peer implements the schema.
 
@@ -1276,7 +1321,7 @@ Lane 4 type 7 on stream 1 stays reserved and must not be reused. Those builds ca
 
 #### 11.3.2 Trusted Connect dashboard (CONNECT v2)
 
-Pair once at the trusted gateway. The phone connects through verified Cloudflare Access and pins the gateway on the encrypted PWF3 Lite session. The gateway can read requested content. The phone requests the dashboard without a second switch, an owner list or per-owner phone enrollment. Negotiate CONNECT v2 only where this contract is implemented. The unshipped v2 proposal for Lane 4 kinds 7–12 is retired.
+Pair once at the trusted gateway. The phone connects through verified Cloudflare Access and pins the gateway on an encrypted PWF3 session. That session negotiates the verified phone offer in §6.1, a subset of this same protocol. The gateway can read requested content. The phone requests the dashboard without a second switch, an owner list or per-owner phone enrollment. Negotiate CONNECT v2 only where this contract is implemented. The unshipped v2 proposal for Lane 4 kinds 7–12 is retired.
 
 Derive the caller from the authenticated device and its live gateway binding. Resolve exactly one authorized federation principal under existing policy. Neither an ordinary desktop identity nor the gateway’s privileges can stand in for that principal. Missing, revoked, conflicting or ambiguous bindings fail closed. Never infer additional rights from profile negotiation. Local-only grants stay local. Preserve existing pairing identities, local drafts and pending receipts.
 
@@ -1306,7 +1351,7 @@ The projection reads summaries only. Search spans all authorized targets indepen
 | Operation | Params |
 | --- | --- |
 | `collection.read` THREAD_TODOS | scope {kind: "feed", "connect"} or one thread's to-dos |
-| `collection.read` PROJECT_DIRS | scope {kind: "roots"}: launch projects and ready providers |
+| `collection.read` PROJECT_DIRS | scope {kind: "roots"}: launch projects and ready providers. CONNECT ≥10 adds their settings |
 | `collection.read` THREAD_LIST | scope {kind: "exact", projection: "summary"} with `verify`: one live review check |
 | `command.dispatch`, `command.receipt` | tags `thread.create`, `todo.action`, `todo.resolve`, `todo.check`, `todo.deploy` |
 
@@ -1335,7 +1380,7 @@ Use at most four concurrent upstream reads, 32 owners per view and eight retaine
 
 The comparison with T3 Code's `shell.ts`, `steadyShells.ts`, `ShellStream.ts` and mobile wakeups informs applied-sequence recovery, bounded replay and retained visible rows. Here the bounded merge lives at the gateway. Its epoch belongs to this view and never replaces an owner's own cursor.
 
-**Localhost pages (CONNECT ≥8, verified phone ingress).** A loopback link in a thread names a port on the thread's owner. A phone has no Lane 4, so the TCP streams behind the page travel in unary Lane 2 calls to its gateway. The method is `connect.link` (mask 7, no route):
+**Localhost pages (CONNECT ≥8, verified phone ingress).** A loopback link in a thread names a port on the thread's owner. A phone has no Lane 4, so the TCP streams behind the page travel in unary Lane 2 calls to its gateway. This is the only exception to the Lane 4 rule in §8.8. The method is `connect.link` (mask 7, no route):
 
 | Tag | Params | Result |
 | --- | --- | --- |
@@ -1350,7 +1395,7 @@ A stream change is `{stream: u32, data?: bstr 1–32768, end?, reset?, hold?}`. 
 * *Lifetime.* A link belongs to one session and is never resumed. It ends on `close`, when the session ends, or after 45 seconds without a call. A phone may hold two.
 * *Versions.* Desktop links never carry `connect.link`, whichever version they negotiate. A gateway on v8 opens pages from any owner that can forward a port to it. The gateway terminates phone calls locally. On a native owner leg it uses profile 11 controls and Lane 4 data, including through a relay. Only the standalone legacy transport uses service RPC envelopes.
 
-**Images in a message (CONNECT ≥9, verified phone ingress).** A phone sends the images of one message ahead of it, then names them in the turn. `connect.image` (mask 7, routed like the CONNECT v7 calls) has two variants:
+**Images in a message (CONNECT ≥9, verified phone ingress).** A phone sends the images of one message ahead of it, then names them in the turn. This is the only exception to the Lane 5 rule in §8.7. `connect.image` (mask 7, routed like the CONNECT v7 calls) has two variants:
 
 | Tag | Params | Result |
 | --- | --- | --- |
@@ -1365,6 +1410,18 @@ Offsets are multiples of 60 KiB, and only the last piece is shorter. `turn.start
 * *Refusals.* A refusal of a turn for its images has a message and proves that the turn was not accepted. Any other failure is ambiguous, and the phone looks up the receipt.
 * *Versions.* Links between computers offer v9. A caller never sends these fields on a lower version. The phone says which computer needs an update and still sends text there.
 
+**What a new thread runs with (CONNECT ≥10, verified phone ingress).** A phone can choose the model, reasoning effort, speed, access, workspace and environment of a thread it starts. It adds no operation.
+
+* *Offer.* The PROJECT_DIRS scope takes `{1: roots, 2: true}`. The answer then adds field 5 to a project row, `local` or `worktree`: where a thread opens, absent where the project has no choice. Field 6 lists up to 16 of the project’s environments as `{id, name?}`, and field 7 names the one New Chat opens on there. Both are absent where the project has none, or where its folder did not answer within 1.5 seconds. Field 4 of a backend row lists up to 100 models with their efforts and speeds, how many more there are, the model and speed New Chat would open on, the access the provider has here, and the one New Chat would open on. One answer spends at most 96 KiB on models and 32 KiB on environments. Metadata counts toward the 256 KiB page, and an owner sets its bytes aside before it admits rows. Without field 2 the answer is the v5 one, byte for byte.
+* *Request.* `thread.create` may name input fields 5 (`executionMode`), 6 (`serviceTier`), 7 (`reasoningEffort`), 8 (`fastMode`), 14 (`workMode`) and 22 (`codexEnvironmentRuntime`), which the operation already had. Field 22 holds only an environment ID and the execution target `local`. No ID means no environment, and no field means the one New Chat opens on. The commands always come from the owner’s own files. Any other field past 4 is refused. The command hash covers them all.
+* *Admission.* The owner checks every value against its own catalog when the request arrives, and never against what it offered. It replaces nothing: a model, effort, speed, access level, environment or worktree that is gone refuses the start with a sentence for the person.
+* *Access.* A phone that may start threads may start one with any access the provider has here, `full-access` included. A start that names none runs on `default`. The owner never raises it.
+* *Setup.* The owner runs the environment’s setup in the thread’s workspace, as New Chat does. When it fails the thread still exists, and result field 7 says why. The phone then opens the thread and keeps the first message unsent.
+* *Slow starts.* A start that names any of these settings is answered within 5 seconds. If the owner is still working, the receipt has the state `dispatching` and no result. The caller then asks `command.receipt` until the state is `completed` or the start is refused, and never dispatches again by itself. The owner keeps the outcome for a caller that has left, and runs at most eight such starts at a time. `ERR_RESOURCE_NOT_FOUND` means that it restarted, so the outcome is unknown.
+* *Retry.* A receipt answers a repeated request before admission, so an uncertain start that already ran returns its thread even if its model has gone since.
+* *Memory.* The owner keeps the model, effort, speed, access and workspace of a start as New Chat’s last used for that provider, and the environment as the project’s.
+* *Versions.* Links between computers offer v10. A caller never sends these fields on a lower version. The phone then starts threads on the computer’s defaults and says which computer needs an update.
+
 ### 11.4 Graph acceptance gate
 
 Connect a phone client C to G1 with owners A and B. Add G2, a G1–G2 link and paths from G2 to both owners. Exercise direct and redundant routes in both preference orders. Keep B busy with unrelated turns, Git changes and PTY output. While C watches A's transcript, has an attached PTY and awaits an accepted mutation whose response is withheld, switch preference to the indirect path and disconnect G2. Repeat during replay, grant narrowing and reconnect.
@@ -1374,6 +1431,17 @@ Connect a phone client C to G1 with owners A and B. Add G2, a G1–G2 link and p
 - Through the gateway create a thread on A, attach a verified file, submit and recover a turn, answer an approval, inspect Git status and diff, test stale and valid squash preconditions, open/resize/detach/reattach a PTY and exercise queue, scheduling, todos, dependencies and previews. Use a contract client for screens still pending.
 
 ### 11.5 Release gates
+
+**Evidence so far.** The [Tier 2 verification record](../pwf3-tier2-verification.md) holds the commits, commands, results and limits. It does not close a gate, freeze the wire or change a default. The gates below are unchanged.
+
+| Area | Demonstrated in the record | Still pending |
+|---|---|---|
+| Operations | Every registered query and command, direct and routed, with duplicate IDs, revocation, reconnect and receipt recovery. Owners are recording ports. Selected operations also run against isolated owner services. | Owner-visible effects of every operation and optional field |
+| Mixed versions | v1.6.32 and v1.6.33 source codecs in both directions with generated values. Historical session offers are synthetic. | Historical executables and hosts |
+| Legacy removal | Source, registry and decoded-frame checks that run in CI | Standalone listener removal in 1.7.0 |
+| Graph gate (§11.4) | Four-node runs with isolated owner processes, including gateway loss and concurrent PTY and file load | Matched timings on the merged code. PTY and file latency parity is not established. |
+| Clients | Swift and Python application vectors. The phone's TypeScript client over serialized sessions. | An installed app, a physical phone and a live Cloudflare route |
+| CONNECT v9 and v10 | Not covered. The record stops at v8. | A record for message images and new-thread settings (§11.3.2), which landed later with their own tests |
 
 **Tier 1 — before wire freeze and before default auto**
 
