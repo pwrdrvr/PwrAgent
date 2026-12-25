@@ -17115,6 +17115,14 @@ export class DesktopBackendRegistry {
         threadId: result.threadId,
         overlay,
         preferenceSettings,
+        // Only broadcast a modelSettings update when the turn explicitly passed
+        // a model-setting override; seeding defaults for an unoverlaid thread
+        // persists quietly without emitting a spurious change event.
+        emitUpdate:
+          params.model !== undefined
+          || params.reasoningEffort !== undefined
+          || params.serviceTier !== undefined
+          || params.fastMode !== undefined,
       }),
       persistExecutionMode: () => this.overlayStore.setThreadExecutionMode({
         backend: params.backend,
@@ -17156,8 +17164,9 @@ export class DesktopBackendRegistry {
     threadId: string;
     overlay: ThreadOverlayState | undefined;
     preferenceSettings: Pick<ModelSettings, "model" | "reasoningEffort" | "serviceTier" | "fastMode">;
+    emitUpdate?: boolean;
   }): Promise<void> {
-    const { backend, threadId, overlay, preferenceSettings } = params;
+    const { backend, threadId, overlay, preferenceSettings, emitUpdate = true } = params;
     await this.threadModelSettings.runWithLock({ backend, threadId }, async () => {
       const saved = await this.overlayStore.setThreadModelSettings({
         backend,
@@ -17187,7 +17196,7 @@ export class DesktopBackendRegistry {
         || overlay?.reasoningEffort !== saved.reasoningEffort
         || overlay?.serviceTier !== saved.serviceTier
         || overlay?.fastMode !== saved.fastMode;
-      if (applied && changed) {
+      if (emitUpdate && applied && changed) {
         await this.emit({
           backend,
           notification: {
