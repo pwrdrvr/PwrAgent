@@ -147,11 +147,6 @@ function reviewAutoFixThread(request: { backend?: unknown; threadId?: unknown })
   return { backend: request.backend, threadId: request.threadId };
 }
 
-/**
- * `seenUpdatedAt` is the revision an owner-side caller already checked. The
- * service compares it again under its write lock, because another instance can
- * share this profile. It never comes from a request.
- */
 /** Where a handoff's default environment comes from on this machine. */
 const environmentDefaults: Parameters<typeof listThreadEnvironments>[2] = {
   readThreadEnvironmentId: async (thread) =>
@@ -174,6 +169,11 @@ export async function listLocalThreadEnvironments(
   );
 }
 
+/**
+ * `seenUpdatedAt` is the revision an owner-side caller already checked. The
+ * service compares it again under its write lock, because another instance can
+ * share this profile. It never comes from a request.
+ */
 export const localThreadTodoOperations = {
   listReviews: (request: ListThreadReviewsRequest = {}) => ({ reviews: getThreadReviewService().list(request) }),
   updateReview: (request: UpdateThreadReviewRequest, seenUpdatedAt?: number) => {
