@@ -99,21 +99,20 @@ export class ThreadSearchService {
       signal?.throwIfAborted();
       this.store.upsertThreads(threads.slice(offset, offset + 64));
     }
+    // Scope before the join, so a project search does not read every thread.
+    const scopedThreads = threads.filter((thread) => matchesThreadSearchProjects(thread, projects));
     const filterFacts = mergedThreadFilter && this.readFilterFacts
-      ? await awaitThreadSearchRead(() => this.readFilterFacts!(threads, signal), signal)
+      ? await awaitThreadSearchRead(() => this.readFilterFacts!(scopedThreads, signal), signal)
       : undefined;
     const threadsByIdentity = new Map<string, AppServerThreadSummary>();
-    for (const thread of threads) {
+    for (const thread of scopedThreads) {
       const key = buildThreadIdentityKey(thread.source, thread.id);
       threadsByIdentity.set(key, filterFacts?.get(key)?.row ?? thread);
     }
-    const identityKeys = threads
-      .filter((thread) =>
-        (!projects.length || matchesThreadSearchProjects(thread, projects))
-        && (!mergedThreadFilter || threadPassesNavigationFilter(
-          thread, mergedThreadFilter, filterFacts?.get(buildThreadIdentityKey(thread.source, thread.id)),
-        )),
-      )
+    const identityKeys = scopedThreads
+      .filter((thread) => !mergedThreadFilter || threadPassesNavigationFilter(
+        thread, mergedThreadFilter, filterFacts?.get(buildThreadIdentityKey(thread.source, thread.id)),
+      ))
       .map((thread) => buildThreadIdentityKey(thread.source, thread.id));
     const metadataResults = this.store
       .search({

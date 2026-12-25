@@ -11,6 +11,7 @@ import {
 } from "../app-server/backend-registry";
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
 import { getDesktopAppServerService, resetAppServerServiceForTests } from "../app-server/desktop-app-server-service";
+import { readNavigationFilterFacts } from "../app-server/navigation-filter-facts";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { FederatedSearchService } from "../federation/federated-search-service";
 import { DesktopMessagingBackendBridge } from "../messaging/desktop-backend-bridge";
@@ -46,6 +47,9 @@ let db: StateDb;
 let tempDir: string;
 let registry: DesktopBackendRegistry;
 let index: NavigationQueryIndex;
+let store: SqliteOverlayStore;
+let notify: (notification: AppServerNotification) => void = () => {};
+const approvals = new Set<string>(["codex:approval"]);
 let searches = 0;
 
 const keys = (id: ThreadId): ReadonlySet<string> => new Set([`codex:${id}`]);
@@ -58,7 +62,7 @@ beforeAll(async () => {
   tempDir = temp.tempDir;
   db = StateDb.open(temp.dbPath);
   vi.spyOn(appState, "getAppStateDb").mockReturnValue(db);
-  const store = new SqliteOverlayStore(db);
+  store = new SqliteOverlayStore(db);
   setDesktopOverlayStoreForTests(store);
   const project = path.join(tempDir, "project");
   const worktree = (id: ThreadId) => path.join(tempDir, "trees", id);
@@ -67,7 +71,6 @@ beforeAll(async () => {
     createdAt: 1, updatedAt: UPDATED_AT, projectKey: worktree(id),
     linkedDirectories: [{ id: project, kind: "worktree", label: "project", path: project, worktreePath: worktree(id) }],
   }));
-  let notify: (notification: AppServerNotification) => void = () => {};
   registry = initializeDesktopBackendRegistry(() => createDesktopBackendRegistry({
     codexClient: {
       close: async () => {},
@@ -100,9 +103,9 @@ beforeAll(async () => {
   store.setThreadsSnoozed({ threads: [{ backend: "codex", threadId: "snoozed" }], snoozedUntil: Date.now() + 3_600_000, at: 20 });
   await store.appendTurnFailure({ backend: "codex", threadId: "failed", failure: { id: "f", turnId: "f", occurredAt: 20, message: "Stopped" } as never });
   vi.spyOn(registry, "getHeldQueuedTurnThreadKeys").mockReturnValue(new Set(keys("held")));
-  vi.spyOn(registry, "getNavigationPendingRequestThreadKeysByKind").mockReturnValue({
-    approvalRequestThreadKeys: keys("approval"), userInputRequestThreadKeys: keys("input"),
-  });
+  vi.spyOn(registry, "getNavigationPendingRequestThreadKeysByKind").mockImplementation(() => ({
+    approvalRequestThreadKeys: new Set(approvals), userInputRequestThreadKeys: keys("input"),
+  }));
   vi.spyOn(runtimeStorage, "createThreadDependencyStorage").mockReturnValue({
     activeConsumers: consumers("waiting"), deliveryReviewConsumers: consumers("delivery"), operatorBlockedConsumers: consumers("blocked"),
   } as never);
@@ -223,6 +226,16 @@ describe.each(SURFACES)("%s search", (surface) => {
     const { writes } = await measureSqliteWrites(() => search(surface, { query: "orchard is:review" }));
     expect(writes.commits).toBe(0);
   });
+
+  it("joins filter fields only for the threads in the searched project", async () => {
+    const join = vi.spyOn(store, "readNavigationQueryThreads");
+    try {
+      expect(await search(surface, { query: "orchard @liked -is:running" })).toEqual(["liked"]);
+      expect(join.mock.calls.flatMap(([{ threads }]) => threads.map(({ id }) => id))).toEqual(["liked"]);
+    } finally {
+      join.mockRestore();
+    }
+  });
 });
 
 it("filters an owner search without navigation maintenance", async () => {
@@ -271,4 +284,64 @@ it("still filters the rows of a peer that cannot filter", async () => {
   }] }, { query: "orchard", filters: { threadFilter: { reactions: { include: ["👍"] } } } });
   expect(searchFederatedThreads).toHaveBeenCalledWith(expect.not.objectContaining({ threadFilter: expect.anything() }), expect.anything());
   expect(results).toEqual([{ threadId: "liked" }]);
+});
+
+type Step = "start" | "ask" | "answer" | "complete";
+
+/**
+ * Rule: the state a filter judges is one the thread really had during the
+ * read. An approval exists only while its turn runs, so "idle and waiting for
+ * approval" can only come from two reads on either side of an event.
+ */
+async function readFactsDuring([before, during]: [Step[], Step[]]) {
+  const id = `racer-${++searches}`;
+  const racer = { ...index.threads[0]!, id, threadStatus: "idle" as const };
+  const state = { status: "idle", approval: false };
+  let seen: Array<typeof state> = [];
+  const run = async (steps: Step[]) => {
+    for (const step of steps) {
+      // Skip what a provider cannot send, such as an approval without a turn.
+      if (step === "start" && state.status === "idle") {
+        notify({ method: "turn/started", params: { threadId: id, turn: { id } } } as never);
+        state.status = "active";
+      } else if (step === "ask" && state.status === "active") {
+        approvals.add(`codex:${id}`);
+        state.approval = true;
+      } else if (step === "answer" && state.approval) {
+        approvals.delete(`codex:${id}`);
+        state.approval = false;
+      } else if (step === "complete" && state.status === "active" && !state.approval) {
+        notify({ method: "turn/completed", params: { threadId: id, turnId: id, turn: { id, status: "completed", output: [] } } } as never);
+        state.status = "idle";
+      } else continue;
+      // The registry applies an event later; a state counts once it has.
+      await vi.waitFor(() => expect(registry.navigationThreadStatus(racer)).toBe(state.status), { interval: 1 });
+      seen.push({ ...state });
+    }
+  };
+  await run(before);
+  seen = [{ ...state }];
+  const hydrate = registry.hydrateThreadGitWorkingStates.bind(registry);
+  const seam = vi.spyOn(registry, "hydrateThreadGitWorkingStates").mockImplementation(async (threads, options) => {
+    await run(during);
+    return await hydrate(threads, options);
+  });
+  try {
+    const { row, signals } = (await readNavigationFilterFacts(registry, [racer])).get(`codex:${id}`)!;
+    expect(seen).toContainEqual({ status: row.threadStatus, approval: signals.hasApproval });
+  } finally {
+    seam.mockRestore();
+    await run(["answer", "complete"]);
+  }
+}
+
+// Shrunk from the property below: the status came from the first read, the
+// approval from the last.
+it("never judges a thread as idle and waiting for approval when its turn starts mid-read", async () => {
+  await readFactsDuring([[], ["start", "ask"]]);
+});
+
+it("judges each thread by a state it had during the read", async () => {
+  const steps = fc.array(fc.constantFrom<Step>("start", "ask", "answer", "complete"), { maxLength: 6, size: "max" });
+  await fc.assert(fc.asyncProperty(fc.tuple(steps, steps), readFactsDuring), { numRuns: 5 });
 });

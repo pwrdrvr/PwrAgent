@@ -46,30 +46,39 @@ export async function readNavigationFilterFacts(
   if (threads.length === 0) return facts;
   const overlayStore = getDesktopOverlayStore();
   const rows: NavigationThreadSummary[] = [];
+  const signalsByKey = new Map<string, NavigationThreadStateSignals>();
   // Archived threads can outnumber the navigation inventory, so each slice
   // gets its own metadata budget and the main process can run between them.
+  // A slice must not await: a turn or request that lands between two reads of
+  // one thread would give it a state it never had.
   for (let offset = 0; offset < threads.length; offset += FACTS_SLICE_ROWS) {
     if (offset > 0) await setImmediate();
     signal?.throwIfAborted();
-    rows.push(...overlayStore.readNavigationQueryThreads({
+    const { threads: joined } = overlayStore.readNavigationQueryThreads({
       backend: "all",
       threads: threads.slice(offset, offset + FACTS_SLICE_ROWS)
         .map((thread) => ({ ...thread, threadStatus: registry.navigationThreadStatus(thread) })),
-    }).threads);
+    });
+    const slice = registry.withNavigationSubAgentActivity(
+      registry.withNavigationPrimaryGitRepositories(markHeldAndWaitingRows(joined, registry)),
+    );
+    const requests = {
+      evaluatedAt: Date.now(),
+      inputRequestThreadKeys: registry.getNavigationInputRequestThreadKeys(),
+      ...registry.getNavigationPendingRequestThreadKeysByKind(),
+      openQuestionThreadKeys: getLocalOpenQuestionThreadKeys(),
+    };
+    for (const row of slice) {
+      rows.push(row);
+      signalsByKey.set(buildThreadIdentityKey(row.source, row.id), navigationThreadFilterSignals(row, requests));
+    }
   }
-  const hydrated = await registry.hydrateThreadGitWorkingStates(
-    registry.withNavigationPrimaryGitRepositories(markHeldAndWaitingRows(rows, registry)),
-    { probeMissing: false },
-  );
+  // Adds only the cached working tree, which no other field depends on.
+  const hydrated = await registry.hydrateThreadGitWorkingStates(rows, { probeMissing: false });
   signal?.throwIfAborted();
-  const requests = {
-    evaluatedAt: Date.now(),
-    inputRequestThreadKeys: registry.getNavigationInputRequestThreadKeys(),
-    ...registry.getNavigationPendingRequestThreadKeysByKind(),
-    openQuestionThreadKeys: getLocalOpenQuestionThreadKeys(),
-  };
-  for (const row of registry.withNavigationSubAgentActivity(hydrated)) {
-    facts.set(buildThreadIdentityKey(row.source, row.id), { row, signals: navigationThreadFilterSignals(row, requests) });
+  for (const row of hydrated) {
+    const key = buildThreadIdentityKey(row.source, row.id);
+    facts.set(key, { row, signals: signalsByKey.get(key)! });
   }
   return facts;
 }
