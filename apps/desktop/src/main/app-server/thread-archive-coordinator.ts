@@ -165,7 +165,10 @@ import {
   archiveNotificationWorkspacePaths,
   archiveWorkspacePaths,
   archivedWorktreeKeptReasons,
+  buildCanonicalArchiveOwnershipIndex,
   formatActiveWorktreeBlockerReason,
+  lookupCanonicalArchiveOwnership,
+  type CanonicalArchiveOwnershipIndex,
 } from "./thread-archive-helpers";
 
 const backendRegistryLog = getMainLogger("pwragent:backend-registry");
@@ -488,11 +491,7 @@ export class ThreadArchiveCoordinator {
 
   private readonly archiveReferenceIdentities = new Map<string, { backend: AppServerBackendKind; threadId: string }>();
 
-  private readonly canonicalArchiveOwnership = new WeakMap<AppServerThreadSummary[], Promise<{
-    active: Map<string, AppServerThreadSummary[]>;
-    unknown: AppServerThreadSummary[];
-    external: Map<string, Set<AppServerThreadSummary>>;
-  }>>();
+  private readonly canonicalArchiveOwnership = new WeakMap<AppServerThreadSummary[], Promise<CanonicalArchiveOwnershipIndex>>();
 
   private readonly pendingArchiveCleanupIntents = new Map<string, ArchiveCleanupIntent>();
 
@@ -732,12 +731,16 @@ export class ThreadArchiveCoordinator {
     }
     // Ownership is a checkout-wide decision. Resolve the complete inventory
     // before admitting any receipt, including external owners already archived.
-    const ownership: Pick<ArchiveCleanupMetadata, "activeThreads" | "archivedThreads"> = { activeThreads: [], archivedThreads: [] };
+    const unknownWorkspaceThreads = new Set<AppServerThreadSummary>();
+    const ownership: Pick<ArchiveCleanupMetadata, "activeThreads" | "archivedThreads" | "unknownWorkspaceThreads"> = {
+      activeThreads: [], archivedThreads: [], unknownWorkspaceThreads,
+    };
     for (let offset = 0; offset < candidates.length; offset += ARCHIVE_CANDIDATE_SLICE_SIZE) {
       await checkpoint();
       const slice = this.maintenanceOwnershipInventory(candidates.slice(offset, offset + ARCHIVE_CANDIDATE_SLICE_SIZE));
       ownership.activeThreads.push(...slice.activeThreads);
       ownership.archivedThreads.push(...slice.archivedThreads);
+      for (const thread of slice.unknownWorkspaceThreads ?? []) unknownWorkspaceThreads.add(thread);
     }
     const observations = new Map<string, Promise<boolean>>();
     for (const candidate of candidates) {
@@ -782,19 +785,25 @@ export class ThreadArchiveCoordinator {
   }
 
   private maintenanceOwnershipInventory(candidates: readonly ThreadArchiveCandidate[], current?: ThreadArchiveCandidate):
-    Pick<ArchiveCleanupMetadata, "activeThreads" | "archivedThreads"> {
+    Pick<ArchiveCleanupMetadata, "activeThreads" | "archivedThreads" | "unknownWorkspaceThreads"> {
     const owners = new Map(candidates.map((candidate) => [buildThreadIdentityKey(candidate.thread.source, candidate.thread.id), candidate]));
     if (current) owners.set(buildThreadIdentityKey(current.thread.source, current.thread.id), current);
     const activeThreads: AppServerThreadSummary[] = [];
     const archivedThreads: AppServerThreadSummary[] = [];
+    const unknownWorkspaceThreads = new Set<AppServerThreadSummary>();
     for (const candidate of owners.values()) {
       const { thread, overlay } = candidate;
       const linkedDirectories = withRetainedWorktrees(
         mergeThreadLinkedDirectories([...thread.linkedDirectories, ...overlay?.extraLinkedDirectories ?? []]), overlay,
       );
-      (isArchivedCheckoutOwner(candidate) ? archivedThreads : activeThreads).push({ ...thread, linkedDirectories });
+      const summary = { ...thread, linkedDirectories };
+      if (isArchivedCheckoutOwner(candidate)) archivedThreads.push(summary);
+      else {
+        if (!thread.projectKey && thread.linkedDirectories.length === 0) unknownWorkspaceThreads.add(summary);
+        activeThreads.push(summary);
+      }
     }
-    return { activeThreads, archivedThreads };
+    return { activeThreads, archivedThreads, unknownWorkspaceThreads };
   }
 
   /** Provider cwd summaries are intentionally minimal. Resolve their current
@@ -2391,6 +2400,7 @@ export class ThreadArchiveCoordinator {
             thread: cleanupMetadata.thread, context, codexRolloutMissing, worktreeEvidence: cleanupMetadata.worktreeEvidence,
             deferredWorktrees: params.deferredWorktrees, workspaceRevision: cleanupMetadata.workspaceRevision,
             ownershipPaths: cleanupMetadata.ownershipPaths, overlaysByThreadKey: cleanupMetadata.overlaysByThreadKey,
+            unknownWorkspaceThreads: cleanupMetadata.unknownWorkspaceThreads,
             worktreeOverlayFor: cleanupMetadata.worktreeOverlayFor,
           })
         : this.buildArchiveCleanupMetadataSkippedResult({ backend, threadId: result.threadId, error: cleanupMetadataError }));
@@ -4153,6 +4163,7 @@ export class ThreadArchiveCoordinator {
     deferredWorktrees?: ArchiveCleanupIntent["deferredWorktrees"];
     workspaceRevision?: number;
     ownershipPaths?: ArchiveCleanupMetadata["ownershipPaths"];
+    unknownWorkspaceThreads?: ArchiveCleanupMetadata["unknownWorkspaceThreads"];
     overlaysByThreadKey?: ArchiveCleanupMetadata["overlaysByThreadKey"];
     worktreeOverlayFor?: ArchiveCleanupMetadata["worktreeOverlayFor"];
     /** A reviewed approval for exactly this call's checkouts. */
@@ -4726,13 +4737,13 @@ export class ThreadArchiveCoordinator {
   /** Outside roots, each explicitly external owner must authorize the exact
    * Git checkout. One thread's registration cannot claim another's checkout. */
   private async isManagedArchiveCheckout(
-    params: Pick<ArchiveCleanupMetadata, "activeThreads" | "archivedThreads" | "ownershipPaths">,
+    params: Pick<ArchiveCleanupMetadata, "activeThreads" | "archivedThreads" | "ownershipPaths" | "unknownWorkspaceThreads">,
     worktreePath: string,
   ): Promise<boolean> {
     if (await this.isManagedMaintenanceCheckout(worktreePath)) return true;
-    const { external } = await this.canonicalArchiveOwnershipIndex(params);
+    const { external, canonical } = await this.canonicalArchiveOwnershipIndex(params);
     if (external.has("*")) return false;
-    const checkout = await canonicalWorktreePaths()(worktreePath);
+    const checkout = await canonical(worktreePath);
     const owners = external.get(checkout);
     if (!owners?.size) return false;
     const registrations: ThreadWorktreeRegistration[] = [];
@@ -4755,44 +4766,17 @@ export class ThreadArchiveCoordinator {
   }
 
   private canonicalArchiveOwnershipIndex(
-    params: Pick<ArchiveCleanupMetadata, "activeThreads" | "archivedThreads" | "ownershipPaths">,
-  ) {
+    params: Pick<ArchiveCleanupMetadata, "activeThreads" | "archivedThreads" | "ownershipPaths" | "unknownWorkspaceThreads">,
+  ): Promise<CanonicalArchiveOwnershipIndex> {
     let pending = this.canonicalArchiveOwnership.get(params.activeThreads);
     if (!pending) {
       pending = (async () => {
-        const canonical = canonicalWorktreePaths();
-        const active = new Map<string, AppServerThreadSummary[]>();
-        const unknown: AppServerThreadSummary[] = [];
-        const external = new Map<string, Set<AppServerThreadSummary>>();
         // A monitor worker runs in its parent's checkout. Once its every card
         // has ended it no longer uses that checkout, even though the provider
         // still lists it: workers from before they became ephemeral were
         // never archived, and held their parent's checkout forever.
-        const finishedWorkers = await this.finishedMonitorWorkerKeys(params.activeThreads);
-        for (const thread of params.activeThreads) {
-          if (finishedWorkers.has(buildThreadIdentityKey(thread.source, thread.id))) continue;
-          const paths = archiveWorkspacePaths(thread);
-          if (!paths.length) unknown.push(thread);
-          for (const value of params.ownershipPaths?.get(thread) ?? paths) {
-            try {
-              const key = await canonical(value);
-              const users = active.get(key) ?? [];
-              if (!users.includes(thread)) users.push(thread);
-              active.set(key, users);
-            } catch { if (!unknown.includes(thread)) unknown.push(thread); }
-          }
-        }
-        for (const thread of [...params.activeThreads, ...params.archivedThreads]) for (const directory of thread.linkedDirectories) {
-          if (directory.worktreeOwnership !== "external") continue;
-          const value = linkedDirectoryWorktreePath(directory) ?? directory.path;
-          if (params.ownershipPaths?.get(thread) && !params.ownershipPaths.get(thread)!.includes(value)) continue;
-          let key: string;
-          try { key = await canonical(value); } catch { key = "*"; }
-          const owners = external.get(key) ?? new Set<AppServerThreadSummary>();
-          owners.add(thread);
-          external.set(key, owners);
-        }
-        return { active, unknown, external };
+        const finishedWorkerKeys = await this.finishedMonitorWorkerKeys(params.activeThreads);
+        return await buildCanonicalArchiveOwnershipIndex(params, { finishedWorkerKeys });
       })();
       this.canonicalArchiveOwnership.set(params.activeThreads, pending);
     }
@@ -4800,7 +4784,7 @@ export class ThreadArchiveCoordinator {
   }
 
   private async readCanonicalArchiveOwnership(
-    params: Pick<ArchiveCleanupMetadata, "activeThreads" | "archivedThreads" | "ownershipPaths">,
+    params: Pick<ArchiveCleanupMetadata, "activeThreads" | "archivedThreads" | "ownershipPaths" | "unknownWorkspaceThreads">,
     worktreePath: string,
   ): Promise<{
     users: AppServerThreadSummary[];
@@ -4808,17 +4792,13 @@ export class ThreadArchiveCoordinator {
     unknownUsers: AppServerThreadSummary[];
     external: boolean;
   }> {
-    const { active, unknown, external } = await this.canonicalArchiveOwnershipIndex(params);
-    const key = await canonicalWorktreePaths()(worktreePath);
-    const confirmed = new Set(active.get(key) ?? []);
-    for (const [value, owners] of active) if (value.startsWith(key + path.sep)) for (const owner of owners) confirmed.add(owner);
-    const unknownOnly = unknown.filter((owner) => !confirmed.has(owner));
+    const index = await this.canonicalArchiveOwnershipIndex(params);
+    const { users, confirmedUsers, unknownUsers, hasExternal } = await lookupCanonicalArchiveOwnership(index, worktreePath);
     return {
-      users: [...confirmed, ...unknownOnly],
-      confirmedUsers: [...confirmed],
-      unknownUsers: unknownOnly,
-      external: (external.has(key) || external.has("*"))
-        && !await this.isManagedArchiveCheckout(params, worktreePath),
+      users,
+      confirmedUsers,
+      unknownUsers,
+      external: hasExternal && !await this.isManagedArchiveCheckout(params, worktreePath),
     };
   }
 

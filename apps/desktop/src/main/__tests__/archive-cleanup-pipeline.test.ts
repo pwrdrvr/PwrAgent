@@ -334,6 +334,22 @@ describe("archive cleanup pipeline", () => {
     expect(fixture.archiveWorktree).not.toHaveBeenCalled();
   });
 
+  it("keeps a worktree protected when an active thread with no provider workspace only has unrelated overlay links", async () => {
+    vi.useFakeTimers();
+    const target = codexThread({ id: "target", linkedDirectories: [{ id: "worktree", kind: "worktree", label: "repo", path: "/contrived/repo", worktreePath: "/contrived/worktree" }] });
+    const fixture = build([codexThread({ id: "unknown-with-overlay", linkedDirectories: [] })], target);
+    fixture.overlays.set("unknown-with-overlay", {
+      backend: "codex",
+      threadId: "unknown-with-overlay",
+      extraLinkedDirectories: [{ id: "unrelated", kind: "local", label: "unrelated", path: "/contrived/unrelated" }],
+    });
+    const result = await drivePacer(fixture.registry, fixture.registry.archiveThread({ backend: "codex", threadId: "target" }));
+    expect(result.cleanup[0]?.removedWorktree).toBe(false);
+    expect(result.cleanup[0]?.skippedReason).toBe("Worktree kept because another active thread has an unknown workspace: unknown-with-overlay.");
+    expect(result.cleanup[0]?.blockingThreads).toEqual([{ backend: "codex", threadId: "unknown-with-overlay", title: "unknown-with-overlay" }]);
+    expect(fixture.archiveWorktree).not.toHaveBeenCalled();
+  });
+
   it("reclaims each managed checkout only after its final secondary reference is released", async () => {
     vi.useFakeTimers();
     const directories = ["first", "second"].map((id) => ({

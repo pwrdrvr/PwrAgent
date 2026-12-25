@@ -791,6 +791,9 @@ export type ArchiveCleanupMetadata = {
   /** The paths of each listed thread that can relate to the listed scopes.
    * Absent for a thread: every one of its paths. */
   ownershipPaths?: WeakMap<AppServerThreadSummary, readonly string[]>;
+  /** Active threads whose provider row reported no workspace of its own; overlay
+   * links alone cannot prove them disjoint from a checkout. */
+  unknownWorkspaceThreads?: ReadonlySet<AppServerThreadSummary>;
 };
 
 export type ArchiveCleanupDiscoveryRequest = {

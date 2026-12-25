@@ -1,13 +1,33 @@
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { isPathWithin } from "../../../shared/path-within";
 import type { OwnerHostServices } from "../../owner-host";
 import { PWRAGENT_HOME_ENV, resolvePwragentRoot } from "../../profile";
 
+function resolveCanonicalPath(target: string): string {
+  const absolute = path.resolve(target);
+  const missing: string[] = [];
+  let current = absolute;
+  for (;;) {
+    try {
+      const real = fs.realpathSync(current);
+      return missing.length ? path.join(real, ...missing.reverse()) : real;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") return absolute;
+      const parent = path.dirname(current);
+      if (parent === current) return absolute;
+      missing.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
 function assertDisposablePwragentRoot(): void {
   const fold = (value: string) => (process.platform === "win32" ? value.toLowerCase() : value);
-  const operatorRoot = fold(path.resolve(path.join(os.homedir(), ".pwragent")));
-  const resolvedRoot = fold(path.resolve(resolvePwragentRoot()));
+  const operatorRoot = fold(resolveCanonicalPath(path.join(os.homedir(), ".pwragent")));
+  const resolvedRoot = fold(resolveCanonicalPath(resolvePwragentRoot()));
   if (resolvedRoot === operatorRoot || isPathWithin(operatorRoot, resolvedRoot)) {
     throw new Error(
       `Refusing to install test owner host against operator PwrAgent root (${resolvedRoot}). `

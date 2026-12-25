@@ -140,6 +140,22 @@ describe("installTestOwnerHost operator-home guard", () => {
       { numRuns: 30 },
     );
   });
+
+  it("refuses a symlink whose target resolves to or inside ~/.pwragent", async () => {
+    if (process.platform === "win32") return;
+    const operatorRoot = path.join(os.homedir(), ".pwragent");
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "pwragent-guard-symlink-"));
+    const link = path.join(scratch, "escape");
+    try {
+      fs.symlinkSync(operatorRoot, link);
+      vi.stubEnv(PWRAGENT_HOME_ENV, link);
+      await expect(installTestOwnerHost()).rejects.toThrow(/PWRAGENT_HOME|operator/i);
+      vi.stubEnv(PWRAGENT_HOME_ENV, path.join(link, "profiles", "default"));
+      await expect(installTestOwnerHost()).rejects.toThrow(/PWRAGENT_HOME|operator/i);
+    } finally {
+      fs.rmSync(scratch, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("sandboxed PATH", () => {
