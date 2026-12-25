@@ -161,6 +161,10 @@ export interface Pwf3ObservabilityHooks {
     peerId: string;
     direction: "sent" | "received";
     byteCount: number;
+    dataByteCount: number;
+    lane: number;
+    frameType: number;
+    routed?: boolean;
     at: number;
   }) => void;
   onTrafficRecord?: (
@@ -988,6 +992,10 @@ export class Pwf3ObservabilityHub {
       peerId,
       direction,
       byteCount: safeWireBytes,
+      dataByteCount: uncompressedBytes,
+      lane,
+      frameType,
+      ...(meta?.routed ? { routed: true } : {}),
       at,
     });
 

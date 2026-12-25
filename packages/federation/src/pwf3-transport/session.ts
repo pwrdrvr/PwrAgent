@@ -59,6 +59,7 @@ export interface FrameMeta {
   method?: string;
   error?: E;
   latencyMs?: number;
+  routed?: boolean;
 }
 
 // Only transport metadata crosses this boundary. No payload or endpoint identifiers.
@@ -201,6 +202,9 @@ export class Session {
   private lastRequestId = 0;
   private allocatedId = 0;
   private observer?: FrameObserver;
+  // Server-side replies can flush after `running.delete(streamId)`; track routed
+  // reply stream IDs until their terminal RPC_OK/RPC_ERR frame is written.
+  private readonly routedReplies = new Set<number>();
   // WINDOW_UPDATE returns encoded bytes, which can span multiple writes.
   // Keep only boundaries and callbacks, never the output buffers.
   private readonly realtimeCredit = new Map<number, Set<{ remaining: number; done?: () => void }>>();
@@ -278,13 +282,13 @@ export class Session {
   get closeCode() { return this.closed; }
   private ping?: number;
   private running = new Map<number, {
-    task: AbortController; required: bigint; native?: NativeCall; onReplySettled?: () => void;
+    task: AbortController; required: bigint; native?: NativeCall; routed?: boolean; onReplySettled?: () => void;
   }>();
   private readonly dataTasks = new Map<bigint, AbortController>();
   private readonly reverseTasks = new Map<bigint, AbortController>();
   private lifetime = new AbortController();
   private pendingRpc = new Map<number, {
-    remove: () => void; required: bigint; native?: NativeCall; startedAt: number; method: string;
+    remove: () => void; required: bigint; native?: NativeCall; startedAt: number; method: string; routed?: boolean;
   }>();
   private timer: ReturnType<typeof setInterval>;
   private selected = 0n;
@@ -523,6 +527,7 @@ export class Session {
     this.lifetime.abort();
     this.realtimeCredit.clear();
     this.heldCredit.clear();
+    this.routedReplies.clear();
     this.subscriptions.close();
     for (const { task } of this.running.values()) task.abort();
     for (const task of this.dataTasks.values()) task.abort();
@@ -636,6 +641,7 @@ export class Session {
     };
     this.pendingRpc.set(streamId, {
       remove, required, native, startedAt: this.options.now(), method: boundMethodLabel(method),
+      ...(route ? { routed: true } : {}),
     });
     this.enqueue({ lane: 2, frameType: 1, streamId, flags: 0, payload }, undefined, written);
   }
@@ -765,8 +771,9 @@ export class Session {
         }
       } else if (required === 1n && !this.navigationAllowed(frame, true)) return;
       if (frame.lane === 2) {
-        if (frame.frameType === 1) required = this.pendingRpc.get(frame.streamId)?.required ?? 0n;
-        if (frame.frameType === 2 || frame.frameType === 5) {
+        if (frame.frameType === 1) {
+          required = this.pendingRpc.get(frame.streamId)?.required ?? 0n;
+        } else if (frame.frameType === 2 || frame.frameType === 5) {
           const rpc = this.running.get(frame.streamId);
           if (rpc?.task.signal.aborted) return complete?.(false);
           if (rpc?.native && !responseValid(rpc.native, frame)) {
@@ -775,6 +782,9 @@ export class Session {
             return this.dispatchError(frame.streamId, E.ERR_INVALID_REQUEST, true);
           }
           required = rpc?.required ?? 0n;
+          if (rpc?.routed) this.routedReplies.add(frame.streamId);
+        } else if (frame.frameType === 3) {
+          if (this.running.get(frame.streamId)?.routed) this.routedReplies.add(frame.streamId);
         }
       }
       const bulk = frame.lane === 5 && this.bulk.get(frame.streamId);
@@ -884,6 +894,14 @@ export class Session {
       }
       method = pending ? pending.method : boundMethodLabel(updated?.method);
     }
+    const routed = frame.lane === 2
+      ? (frame.frameType === 1 || frame.frameType === 4
+        ? this.pendingRpc.get(frame.streamId)?.routed === true
+        : this.routedReplies.has(frame.streamId) || this.running.get(frame.streamId)?.routed === true)
+      : (frame.lane === 4 || frame.lane === 5) && frame.streamId >= 0x40000000;
+    if (frame.lane === 2 && (frame.frameType === 2 || frame.frameType === 3)) {
+      this.routedReplies.delete(frame.streamId);
+    }
     let sentMeta: FrameMeta | undefined;
     if (this.observer) {
       let error: E | undefined;
@@ -898,6 +916,7 @@ export class Session {
         compressed: bytes.length >= PWF3_HEADER_BYTES && (bytes[6] & Pwf3Flag.COMPRESSED_ZSTD) !== 0,
         ...(method ? { method } : {}),
         ...(error !== undefined ? { error } : {}),
+        ...(routed ? { routed: true } : {}),
       };
     }
     if (frame.lane !== 1) this.mux.credit.change(frame.lane, frame.streamId, bytes.length);
@@ -1003,9 +1022,13 @@ export class Session {
             : frame.lane === 3 && frame.frameType === Pwf3FrameType.EventStream.SUB_RESET
               ? extractSubResetError(frame.payload)
               : undefined;
-          const pending = frame.lane === 2 && (frame.frameType === 2 || frame.frameType === 3)
+          const pending = frame.lane === 2
+            && (frame.frameType === 2 || frame.frameType === 3 || frame.frameType === 5)
             ? this.pendingRpc.get(frame.streamId)
             : undefined;
+          const routed = pending?.routed === true
+            || (frame.lane === 2 && frame.frameType === 4 && this.running.get(frame.streamId)?.routed === true)
+            || ((frame.lane === 4 || frame.lane === 5) && frame.streamId >= 0x40000000);
           const method = pending?.method;
           const latencyMs = pending ? Math.max(0, this.options.now() - pending.startedAt) : undefined;
           this.observer.received(frame.lane, frame.frameType, data.length, error, {
@@ -1014,6 +1037,7 @@ export class Session {
             ...(method ? { method } : {}),
             ...(error !== undefined ? { error } : {}),
             ...(latencyMs !== undefined ? { latencyMs } : {}),
+            ...(routed ? { routed: true } : {}),
           });
         }
         this.deliver(frame, data.length);
@@ -1197,7 +1221,10 @@ export class Session {
     const discarded = this.mux.cancelReply(streamId);
     if (!task && !discarded) return;
     task?.abort();
-    if (code === undefined) return this.scheduleFlush();
+    if (code === undefined) {
+      this.routedReplies.delete(streamId);
+      return this.scheduleFlush();
+    }
     // Sending an error flushes the mux. Let all listeners on a shared route
     // unlink their replies before any of those writes can start.
     queueMicrotask(() => this.dispatchError(streamId, code, true));
@@ -1284,11 +1311,13 @@ export class Session {
       return this.options.handle(frame, this.lifetime.signal, this);
     }
     const decoded = this.role === PeerRole.client ? undefined : decodeCbor(frame.payload);
+    const routed = Boolean(decoded?.ok && decoded.value instanceof Map && decoded.value.has(5));
     if (this.observer && observedBytes !== undefined) {
       this.observer.received(lane, frameType, observedBytes, undefined, {
         uncompressedBytes: uncompressedFrameSize(frame),
         compressed: (frame.flags & Pwf3Flag.COMPRESSED_ZSTD) !== 0,
         method: decoded?.ok && decoded.value instanceof Map ? boundMethodLabel(decoded.value.get(1)) : "other",
+        ...(routed ? { routed: true } : {}),
       });
     }
     if (!decoded) return this.dispatchError(streamId, E.ERR_SCOPE_DENIED, true);
@@ -1330,7 +1359,7 @@ export class Session {
     if (!left) return this.dispatchError(streamId, E.ERR_DEADLINE_EXCEEDED, true);
     if (this.running.has(streamId)) throw protocol;
     const task = new AbortController();
-    this.running.set(streamId, { task, required: rule[0], native });
+    this.running.set(streamId, { task, required: rule[0], native, ...(routed ? { routed: true } : {}) });
     const timer = setTimeout(() => this.cancelReply(streamId), Math.min(left, 2147483647));
     try {
       await this.options.handle(frame, task.signal, this);

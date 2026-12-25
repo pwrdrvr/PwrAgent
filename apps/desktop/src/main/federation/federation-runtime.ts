@@ -2230,13 +2230,6 @@ export class DesktopFederationRuntime {
       this.migratingPwf3Client = migrating;
       const client = carrier.adaptClient(session, {
         onEnvelope: options.onEnvelope,
-        onEnvelopeTransfer: (info) => {
-          this.activityLedger.record({
-            ...info,
-            peerId: id,
-            localInstanceId: this.ensureLocalInstanceId(),
-          });
-        },
       });
       carrier.ready?.(session);
       relay?.release();
@@ -2612,6 +2605,7 @@ export class DesktopFederationRuntime {
     },
     onWireTransfer: (info) => {
       this.transferLedger.record(info);
+      this.activityLedger.recordPwf3Frame(info);
     },
     appendAudit: (entry) => {
       if (isAppStateInitialized()) {
@@ -7448,9 +7442,6 @@ export class DesktopFederationRuntime {
             },
             callbacks: peerId => ({
               onEnvelope: envelope => { void this.receiveEnvelope(envelope, peerId); },
-              onEnvelopeTransfer: info => {
-                this.activityLedger.record({ ...info, peerId, localInstanceId });
-              },
             }),
             directory: peer => this.buildPeerDirectory(peer),
             canPublishDirectory: () => this.canOriginateNotification(FEDERATION_PEER_DIRECTORY_PAGE_METHOD),

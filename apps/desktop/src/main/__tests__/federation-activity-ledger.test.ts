@@ -1,6 +1,7 @@
 import { inspect } from "node:util";
 import { describe, expect, it } from "vitest";
-import { FederationActivityLedger } from "../federation/federation-activity-ledger";
+import { Pwf3FrameType, Pwf3Lane } from "@pwragent/shared/contracts/pwf3";
+import { FederationActivityLedger, pwf3FrameActivityKind } from "../federation/federation-activity-ledger";
 
 const base = {
   peerId: "gateway", localInstanceId: "local", direction: "sent" as const,
@@ -177,6 +178,50 @@ describe("Federation activity ledger", () => {
       count: 2, averageBytes: 50_000_000, p50Bytes: 50_000_000, minBytes: 50_000_000, maxBytes: 50_000_000,
     });
     expect(snapshot.peers[0].series.sizes).toEqual(snapshot.physical.sizes);
+  });
+
+  it("records PWF3 frames across physical, peer, and direct logical views while excluding routed hops from logical", () => {
+    const ledger = new FederationActivityLedger(0);
+    expect(pwf3FrameActivityKind(Pwf3Lane.InteractiveRpc, Pwf3FrameType.InteractiveRpc.RPC_REQ)).toBe("request");
+    expect(pwf3FrameActivityKind(Pwf3Lane.InteractiveRpc, Pwf3FrameType.InteractiveRpc.RPC_OK)).toBe("response");
+    expect(pwf3FrameActivityKind(Pwf3Lane.InteractiveRpc, Pwf3FrameType.InteractiveRpc.RPC_ERR)).toBe("error");
+    expect(pwf3FrameActivityKind(Pwf3Lane.EventStream, Pwf3FrameType.EventStream.EVENT_BATCH)).toBe("notification");
+    expect(pwf3FrameActivityKind(Pwf3Lane.Control, Pwf3FrameType.Control.PEER_DIR_DELTA)).toBe("notification");
+    expect(pwf3FrameActivityKind(Pwf3Lane.BulkBlob, Pwf3FrameType.BulkBlob.BLOB_CHUNK)).toBe("other");
+
+    // Direct PWF3 request + zstd-compressed response + bulk chunk.
+    ledger.recordPwf3Frame({
+      peerId: "m4-mini", direction: "sent", byteCount: 80, dataByteCount: 120,
+      lane: Pwf3Lane.InteractiveRpc, frameType: Pwf3FrameType.InteractiveRpc.RPC_REQ, at: 1_000,
+    });
+    ledger.recordPwf3Frame({
+      peerId: "m4-mini", direction: "received", byteCount: 300, dataByteCount: 1_200,
+      lane: Pwf3Lane.InteractiveRpc, frameType: Pwf3FrameType.InteractiveRpc.RPC_OK, at: 1_000,
+    });
+    ledger.recordPwf3Frame({
+      peerId: "m4-mini", direction: "received", byteCount: 500, dataByteCount: 520,
+      lane: Pwf3Lane.BulkBlob, frameType: Pwf3FrameType.BulkBlob.BLOB_CHUNK, at: 1_000,
+    });
+    // Routed PWF3 frame over m4-mini: counted physically and under peer m4-mini, excluded from logical m4-mini.
+    ledger.recordPwf3Frame({
+      peerId: "m4-mini", direction: "sent", byteCount: 90, dataByteCount: 150,
+      lane: Pwf3Lane.InteractiveRpc, frameType: Pwf3FrameType.InteractiveRpc.RPC_REQ, routed: true, at: 1_000,
+    });
+
+    const snapshot = ledger.snapshot(1_000);
+    expect(snapshot.physical.windows["1m"].sent).toEqual({
+      requests: 2, responses: 0, notifications: 0, other: 0, dataBytes: 270, wireBytes: 170,
+    });
+    expect(snapshot.physical.windows["1m"].received).toEqual({
+      requests: 0, responses: 1, notifications: 0, other: 1, dataBytes: 1_720, wireBytes: 800,
+    });
+    expect(snapshot.peers[0].series.lifetime).toEqual(snapshot.physical.lifetime);
+    expect(snapshot.logical).toHaveLength(1);
+    expect(snapshot.logical[0].peerId).toBe("m4-mini");
+    expect(snapshot.logical[0].series.lifetime.sent).toEqual({
+      requests: 1, responses: 0, notifications: 0, other: 0, dataBytes: 120, wireBytes: 80,
+    });
+    expect(snapshot.logical[0].series.lifetime.received).toEqual(snapshot.physical.lifetime.received);
   });
 
 });
