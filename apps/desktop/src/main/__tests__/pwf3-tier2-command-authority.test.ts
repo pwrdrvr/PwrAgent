@@ -369,14 +369,20 @@ it("todo.batch settles no card unless every item is current", async () => {
   expect([first, second, theirs].map(({ id }) => cards.get(id).status)).toEqual(["done", "done", "open"]);
 });
 
-it("todo.batch reports an uncertain outcome when the owner settles only some cards", async () => {
-  const { cards, card, change } = await todoGraph();
+it("todo.batch refuses atomically when a card is blocked and reports uncertain if a partial settlement ever occurs", async () => {
+  const { owner, cards, card, change } = await todoGraph();
   const plain = card("t", "Plain");
   const blocked = cards.add({ ...own, input: { title: "Blocked", items: ["Step"] } }).todo;
   const items = [plain, blocked].map(({ id, updatedAt }) => ({ itemId: id, revision: at(updatedAt) }));
   expect(await change("todo.batch", { items: items.slice(1) })).toMatchObject({ outcome: "failed" });
+  expect(await change("todo.batch", { items })).toMatchObject({ state: "completed", outcome: "failed" });
+  expect([plain, blocked].map(({ id }) => cards.get(id).status)).toEqual(["open", "open"]);
+  // Defensive boundary check: if an owner port ever settles only part of a batch, report uncertain.
+  vi.spyOn(owner.desktop.reviews, "resolveTodosBatch").mockReturnValueOnce({
+    todos: [plain],
+    failed: [{ id: blocked.id, error: "Blocked" }],
+  });
   expect(await change("todo.batch", { items })).toMatchObject({ state: "uncertain" });
-  expect([plain, blocked].map(({ id }) => cards.get(id).status)).toEqual(["done", "open"]);
 });
 
 it("todo.access and todo.action refuse what the compact form cannot authorize", async () => {

@@ -1,0 +1,1062 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
+import fc from "fast-check";
+import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
+import {
+  commandHash,
+  type CommandReceiptStore,
+  type StoredCommand,
+} from "@pwragent/owner-core/pwf3-command-receipts";
+import { decideThreadAuthority } from "@pwragent/owner-core/thread-origin";
+import type {
+  InsertThreadTodoRecord,
+  ReplaceThreadTodoContentRecord,
+  ThreadTodoResult,
+  ThreadTodoStorage,
+} from "@pwragent/owner-core/thread-todo-storage";
+import { FEDERATION_CAPABILITIES, type FederationCapability } from "@pwragent/shared/contracts/federation";
+import type { Dispatch, Receipt } from "@pwragent/shared/contracts/pwf3-registry";
+import {
+  THREAD_TODO_ITEM_TEXT_MAX_LENGTH,
+  THREAD_TODO_MAX_ITEMS,
+  type ThreadTodo,
+  type ThreadTodoItem,
+  type ThreadTodoMergeMethod,
+  type ThreadTodoModelSettings,
+  type ThreadTodoStatus,
+} from "@pwragent/shared/contracts/thread-todos";
+import { afterEach, expect, it, vi } from "vitest";
+import * as backendRegistry from "../app-server/backend-registry";
+import type { OwnerContext } from "../app-server/pwf3-domain-dispatch";
+import { createDesktopDomainAdapter } from "../federation/pwf3-desktop-domain-adapter";
+import {
+  buildDesktopPlatformServices,
+  type DesktopEngineServices,
+} from "../federation/pwf3-desktop-owner-bindings";
+import { createDesktopPlatformHandlers } from "../federation/pwf3-desktop-platform-handlers";
+import { todoRevision } from "../federation/pwf3-todo-start";
+import * as runtimeStorage from "../storage/desktop-runtime-storage";
+import { localThreadTodoOperations } from "../thread-todos/thread-todo-operations";
+import type { ThreadTodoProjectCandidate } from "../thread-todos/thread-todo-projects";
+import * as todoRuntime from "../thread-todos/thread-todo-runtime";
+import { ThreadTodoError, type ThreadTodoService } from "../thread-todos/thread-todo-service";
+import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
+
+const OWNER = "owner";
+const VIEWER = "viewer";
+const THREAD = { backend: "codex", threadId: "t" } as const;
+const ALL_GRANTS = 4095n;
+
+const PROJECTS: readonly ThreadTodoProjectCandidate[] = [
+  { key: "directory:/proj/alpha", label: "Alpha", kind: "directory", path: "/proj/alpha" },
+  { key: "directory:/proj/beta", label: "Beta", kind: "directory", path: "/proj/beta" },
+];
+
+/**
+ * Pure in-memory ThreadTodoStorage faithfully matching SQLite ThreadTodoStore:
+ * monotonic `updatedAt = Math.max(now, prev + 1)` and transactional rollback.
+ */
+class MemoryThreadTodoStore implements ThreadTodoStorage {
+  private rows = new Map<string, ThreadTodo>();
+  private modelSettings = new Map<string, ThreadTodoModelSettings>();
+  private mergeMethods = new Map<string, ThreadTodoMergeMethod>();
+  private inTransaction = false;
+  writes = 0;
+  transactions = 0;
+  getsInsideTx = 0;
+
+  snapshot(): ThreadTodo[] {
+    return [...this.rows.values()]
+      .map(row => structuredClone(row))
+      .sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  deleteRow(id: string): void {
+    this.rows.delete(id);
+  }
+
+  transaction<T>(work: () => T): T {
+    this.transactions += 1;
+    const saved = new Map([...this.rows].map(([id, todo]) => [id, structuredClone(todo)]));
+    const prevInTx = this.inTransaction;
+    this.inTransaction = true;
+    try {
+      return work();
+    } catch (error) {
+      this.rows = saved;
+      throw error;
+    } finally {
+      this.inTransaction = prevInTx;
+    }
+  }
+
+  insert(record: InsertThreadTodoRecord): ThreadTodo {
+    this.writes += 1;
+    const todo: ThreadTodo = {
+      id: record.id,
+      backend: record.backend,
+      threadId: record.threadId,
+      ...(record.key ? { key: record.key } : {}),
+      kind: record.kind,
+      status: "open",
+      title: record.title,
+      ...(record.detail ? { detail: record.detail } : {}),
+      ...(record.action ? { action: structuredClone(record.action) } : {}),
+      ...(record.cwd ? { cwd: record.cwd } : {}),
+      createdAt: record.now,
+      updatedAt: record.now,
+      ...(record.sourceProject ? { sourceProject: structuredClone(record.sourceProject) } : {}),
+      ...(record.targetProject ? { targetProject: structuredClone(record.targetProject) } : {}),
+      ...(record.items?.length ? { items: structuredClone(record.items) } : {}),
+      ...(record.dependencyId ? { dependencyId: record.dependencyId } : {}),
+    };
+    this.rows.set(todo.id, todo);
+    return structuredClone(todo);
+  }
+
+  replaceContent(record: ReplaceThreadTodoContentRecord): ThreadTodo {
+    const prev = this.rows.get(record.id);
+    if (!prev) throw new Error(`Missing todo ${record.id}`);
+    this.writes += 1;
+    const next: ThreadTodo = {
+      ...prev,
+      kind: record.kind,
+      title: record.title,
+      ...(record.detail ? { detail: record.detail } : { detail: undefined }),
+      ...(record.items?.length ? { items: structuredClone(record.items) } : { items: undefined }),
+      ...(record.action ? { action: structuredClone(record.action) } : { action: undefined }),
+      ...(record.cwd ? { cwd: record.cwd } : {}),
+      ...(record.sourceProject ? { sourceProject: structuredClone(record.sourceProject) } : {}),
+      targetProject: record.targetProject ? structuredClone(record.targetProject) : undefined,
+      error: undefined,
+      updatedAt: Math.max(record.now, prev.updatedAt + 1),
+    };
+    for (const key of ["detail", "items", "action", "targetProject", "error"] as const) {
+      if (next[key] === undefined) delete next[key];
+    }
+    this.rows.set(record.id, next);
+    return structuredClone(next);
+  }
+
+  setStatus(params: { id: string; status: ThreadTodoStatus; now: number; result?: ThreadTodoResult }): ThreadTodo {
+    const prev = this.rows.get(params.id);
+    if (!prev) throw new Error(`Missing todo ${params.id}`);
+    this.writes += 1;
+    const next: ThreadTodo = {
+      ...prev,
+      status: params.status,
+      updatedAt: Math.max(params.now, prev.updatedAt + 1),
+      ...(params.status === "open" ? {} : { resolvedAt: params.now }),
+      ...(params.status === "open"
+        ? {}
+        : params.result
+          ? { ...(params.result.result ? { result: params.result.result } : {}), ...(params.result.startedThread ? { startedThread: params.result.startedThread } : {}) }
+          : {}),
+    };
+    if (params.status === "open") {
+      delete next.resolvedAt;
+      delete next.result;
+      delete next.startedThread;
+    } else {
+      delete next.error;
+    }
+    this.rows.set(params.id, next);
+    return structuredClone(next);
+  }
+
+  setItems(params: { id: string; items: ThreadTodoItem[]; now: number }): ThreadTodo {
+    const prev = this.rows.get(params.id);
+    if (!prev) throw new Error(`Missing todo ${params.id}`);
+    this.writes += 1;
+    const next: ThreadTodo = {
+      ...prev,
+      items: structuredClone(params.items),
+      updatedAt: Math.max(params.now, prev.updatedAt + 1),
+    };
+    this.rows.set(params.id, next);
+    return structuredClone(next);
+  }
+
+  setError(params: { id: string; error: string; now: number }): ThreadTodo {
+    const prev = this.rows.get(params.id);
+    if (!prev) throw new Error(`Missing todo ${params.id}`);
+    this.writes += 1;
+    const next: ThreadTodo = { ...prev, error: params.error, updatedAt: Math.max(params.now, prev.updatedAt + 1) };
+    this.rows.set(params.id, next);
+    return structuredClone(next);
+  }
+
+  get(id: string): ThreadTodo | undefined {
+    if (this.inTransaction) this.getsInsideTx += 1;
+    const row = this.rows.get(id);
+    return row ? structuredClone(row) : undefined;
+  }
+
+  findByDependency(dependencyId: string): ThreadTodo | undefined {
+    for (const row of this.rows.values()) {
+      if (row.dependencyId === dependencyId) return structuredClone(row);
+    }
+    return undefined;
+  }
+
+  findOpenByKey(params: { backend: ThreadTodo["backend"]; threadId: string; key: string }): ThreadTodo | undefined {
+    for (const row of this.rows.values()) {
+      if (row.status === "open" && row.backend === params.backend && row.threadId === params.threadId && row.key === params.key) {
+        return structuredClone(row);
+      }
+    }
+    return undefined;
+  }
+
+  countOpen(params: { backend: ThreadTodo["backend"]; threadId: string }): number {
+    let count = 0;
+    for (const row of this.rows.values()) {
+      if (row.status === "open" && row.backend === params.backend && row.threadId === params.threadId) count += 1;
+    }
+    return count;
+  }
+
+  list(params: { status?: ThreadTodoStatus | "all"; backend?: ThreadTodo["backend"]; threadId?: string; limit?: number }): ThreadTodo[] {
+    const status = params.status ?? "open";
+    const limit = params.limit ?? 500;
+    const out: ThreadTodo[] = [];
+    for (const row of this.rows.values()) {
+      if (status !== "all" && row.status !== status) continue;
+      if (params.backend && params.threadId && (row.backend !== params.backend || row.threadId !== params.threadId)) continue;
+      out.push(structuredClone(row));
+    }
+    out.sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id));
+    return out.slice(0, limit);
+  }
+
+  listOpenPullRequestCards(): ThreadTodo[] {
+    return this.list({ status: "open" }).filter(row => row.action?.type === "merge_pull_request" || row.dependencyId?.startsWith("pr-offer:"));
+  }
+
+  dismissOpenForThread(params: { backend: ThreadTodo["backend"]; threadId: string; now: number }): number {
+    let count = 0;
+    for (const row of this.rows.values()) {
+      if (row.status === "open" && row.backend === params.backend && row.threadId === params.threadId) {
+        this.setStatus({ id: row.id, status: "dismissed", now: params.now });
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  getThreadModelSettings(backend: ThreadTodo["backend"], threadId: string): ThreadTodoModelSettings | undefined {
+    return this.modelSettings.get(`${backend}:${threadId}`);
+  }
+
+  setThreadModelSettings(backend: ThreadTodo["backend"], threadId: string, settings: ThreadTodoModelSettings): void {
+    this.modelSettings.set(`${backend}:${threadId}`, structuredClone(settings));
+  }
+
+  rememberDispatch(backend: ThreadTodo["backend"], threadId: string, settings: ThreadTodoModelSettings): void {
+    this.setThreadModelSettings(backend, threadId, settings);
+  }
+
+  listProjectMergeMethods(): Record<string, ThreadTodoMergeMethod> {
+    return Object.fromEntries(this.mergeMethods);
+  }
+
+  getProjectMergeMethod(directoryKey: string): ThreadTodoMergeMethod | undefined {
+    return this.mergeMethods.get(directoryKey);
+  }
+
+  setProjectMergeMethod(params: { directoryKey: string; method: ThreadTodoMergeMethod }): boolean {
+    const prev = this.mergeMethods.get(params.directoryKey);
+    this.mergeMethods.set(params.directoryKey, params.method);
+    return prev !== params.method;
+  }
+}
+
+class MemoryReceiptStore implements CommandReceiptStore {
+  private readonly records = new Map<string, StoredCommand>();
+  private seq = 0n;
+
+  transaction<T>(run: () => T): T {
+    return run();
+  }
+
+  read(key: string): StoredCommand | undefined {
+    const record = this.records.get(key);
+    return record ? structuredClone(record) : undefined;
+  }
+
+  readLegacy() {
+    return undefined;
+  }
+
+  writeLegacy() {}
+
+  snapshot() {
+    return { epoch: 1n, seq: this.seq };
+  }
+
+  advance() {
+    this.seq += 1n;
+    return { epoch: 1n, seq: this.seq };
+  }
+
+  write(key: string, record: StoredCommand): void {
+    this.records.set(key, structuredClone(record));
+  }
+
+  pruneExpired(nowMs: bigint): bigint | undefined {
+    let earliest: bigint | undefined;
+    for (const [key, entry] of this.records) {
+      if (entry.receipt.expiresAtMs <= nowMs) {
+        this.records.delete(key);
+      } else if (earliest === undefined || entry.receipt.expiresAtMs < earliest) {
+        earliest = entry.receipt.expiresAtMs;
+      }
+    }
+    return earliest;
+  }
+}
+
+interface OwnerHarness {
+  store: MemoryThreadTodoStore;
+  cards: ThreadTodoService;
+  caps: FederationCapability[];
+  revoked: boolean;
+  waitForScheduledTask: () => Promise<void>;
+  dispatch: (body: Omit<Dispatch, "owner" | "requestId" | "createdAtMs" | "payloadHash">, requestId: string) => Promise<Receipt>;
+  close: () => void;
+}
+
+function makeOwnerHarness(options: {
+  scheduler?: fc.Scheduler;
+  projects?: readonly ThreadTodoProjectCandidate[];
+  workspaceCwd?: string;
+} = {}): OwnerHarness {
+  const store = new MemoryThreadTodoStore();
+  const receiptStore = new MemoryReceiptStore();
+  const projects = options.projects ?? PROJECTS;
+  const scheduledWaiters: Array<() => void> = [];
+  const schedule = <T>(label: string, fn: () => Promise<T> | T): Promise<T> => {
+    if (!options.scheduler) return Promise.resolve().then(fn);
+    const task = options.scheduler.schedule(Promise.resolve().then(fn), label);
+    while (scheduledWaiters.length > 0) scheduledWaiters.shift()!();
+    return task;
+  };
+  const waitForScheduledTask = (): Promise<void> => {
+    if (!options.scheduler || options.scheduler.count() > 0) return Promise.resolve();
+    return new Promise<void>(resolve => { scheduledWaiters.push(resolve); });
+  };
+
+  todoRuntime.resetThreadTodoServiceForTests();
+  const spies: Array<{ mockRestore(): void }> = [
+    vi.spyOn(runtimeStorage, "createThreadTodoStorage").mockReturnValue(store),
+    vi.spyOn(runtimeStorage, "createThreadDependencyStorage").mockReturnValue({
+      get: () => undefined,
+    } as unknown as ReturnType<typeof runtimeStorage.createThreadDependencyStorage>),
+    vi.spyOn(runtimeStorage, "createThreadReviewStorage").mockReturnValue({
+      trackingStartedAt: () => 0,
+      list: () => [],
+      get: () => undefined,
+      insert: () => { throw new Error("unused"); },
+      update: () => { throw new Error("unused"); },
+      findBySourceKey: () => undefined,
+    } as unknown as ReturnType<typeof runtimeStorage.createThreadReviewStorage>),
+  ];
+
+  const registry = {
+    onEvent: () => () => {},
+    setPwrAgentThreadTodoHandler: () => {},
+    resolveThreadWorkspaceCwd: async () => await schedule("resolveThreadWorkspaceCwd", () => options.workspaceCwd),
+    resolveThreadPrimaryDirectory: async () => await schedule("resolveThreadPrimaryDirectory", () => undefined),
+    readThreadHandoffSettings: async () => ({}),
+  };
+  spies.push(
+    vi.spyOn(backendRegistry, "getDesktopBackendRegistry").mockReturnValue(
+      registry as unknown as ReturnType<typeof backendRegistry.getDesktopBackendRegistry>,
+    ),
+  );
+
+  todoRuntime.installThreadTodoRuntime({
+    registry: registry as unknown as Parameters<typeof todoRuntime.installThreadTodoRuntime>[0]["registry"],
+    broadcast: () => {},
+    listProjects: async (key?: string) => await schedule(
+      `listProjects:${key ?? "all"}`,
+      () => key ? projects.filter(project => project.key === key) : [...projects],
+    ),
+    readDefaultMergeMethod: () => "squash",
+    feed: { loadOwners: async () => [], managedThreadKeys: () => new Set(), onDelta: () => {} },
+  });
+
+  const cards = todoRuntime.getThreadTodoService();
+  cards.setRunners({
+    startThread: async () => ({ summary: "Started.", startedThread: { backend: "codex", threadId: "child-1" } }),
+    mergePullRequest: async () => ({ summary: "Merged." }),
+    startReview: async () => ({ summary: "Reviewed." }),
+  } as unknown as Parameters<typeof cards.setRunners>[0]);
+
+  const caps: FederationCapability[] = [...FEDERATION_CAPABILITIES];
+  const state = { revoked: false };
+
+  const desktop = {
+    registry,
+    backend: {},
+    overlay: {},
+    admin: {},
+    recents: {},
+    navigation: {},
+    factoryProjects: async () => ({ projects: [] }),
+    messagingPlatforms: async () => [],
+    projects: { handle: async () => ({}) },
+    reviews: localThreadTodoOperations,
+    reviewedStart: { get: (id: string) => cards.get(id), run: localThreadTodoOperations.runAction },
+    readReview: () => undefined,
+    questions: { list: () => ({ questions: [] }), listPending: () => [], listDismissed: () => [] },
+    notices: async () => ({ ok: true, snapshot: { unread: [], scheduled: [], earlier: [] } }),
+    research: {},
+    handoff: () => undefined,
+    store: receiptStore,
+  } as unknown as DesktopEngineServices;
+
+  const platform = createDesktopPlatformHandlers(buildDesktopPlatformServices({
+    owner: OWNER,
+    desktop,
+    services: {} as Parameters<typeof buildDesktopPlatformServices>[0]["services"],
+    isThreadServices: (s): s is never => Boolean(s && false),
+    pty: {} as Parameters<typeof buildDesktopPlatformServices>[0]["pty"],
+    leaseTarget: new AsyncLocalStorage<string>(),
+    input: {} as Parameters<typeof buildDesktopPlatformServices>[0]["input"],
+    upload: async () => { throw new Error("unused"); },
+  }));
+
+  const dispatcher = createDesktopDomainAdapter({
+    owner: OWNER,
+    store: receiptStore,
+    capabilities: () => [...caps],
+    authorize: () => !state.revoked,
+    ...platform,
+  });
+
+  const authority = decideThreadAuthority({
+    actor: VIEWER,
+    directAdmin: true,
+    fullThreadAccess: true,
+    canOperate: true,
+  });
+
+  const context = (): OwnerContext => ({
+    authenticatedOrigin: VIEWER,
+    grants: ALL_GRANTS,
+    role: 1,
+    threadAuthority: authority,
+    currentAccess: () => state.revoked
+      ? undefined
+      : { caps: [...caps], grants: ALL_GRANTS, threadAuthority: authority },
+  });
+
+  return {
+    store,
+    cards,
+    caps,
+    waitForScheduledTask,
+    get revoked() { return state.revoked; },
+    set revoked(value: boolean) { state.revoked = value; },
+    async dispatch(body, requestId) {
+      const base = {
+        ...body,
+        owner: OWNER,
+        requestId,
+        createdAtMs: BigInt(Date.now()),
+        payloadHash: new Uint8Array(32),
+      } as Dispatch;
+      const hash = await commandHash(base, encodeCbor);
+      return await dispatcher.dispatch({ ...base, payloadHash: hash } as Dispatch, context());
+    },
+    close() {
+      todoRuntime.resetThreadTodoServiceForTests();
+      for (const spy of spies) spy.mockRestore();
+    },
+  };
+}
+
+afterEach(() => {
+  todoRuntime.resetThreadTodoServiceForTests();
+  vi.restoreAllMocks();
+});
+
+// Pinned DST counterexamples
+
+function pinnedScheduler() {
+  return fc.sample(fc.scheduler(), { seed: 1, numRuns: 1 })[0]!;
+}
+
+it("DST pinned: todo.plan writes nothing and reports failed when revoked while resolving placement", async () => {
+  const clock = createSimulatedClock();
+  const scheduler = pinnedScheduler();
+  const owner = makeOwnerHarness({ scheduler, workspaceCwd: "/proj/alpha" });
+  try {
+    let receipt: Receipt | undefined;
+    const pending = owner.dispatch({
+      tag: "todo.plan",
+      target: { kind: "thread", thread: THREAD },
+      typedInput: { itemId: "plan", revision: Buffer.alloc(16), plan: "Ship\nStep 1" },
+    }, "dst-plan-revoke").then(r => { receipt = r; });
+
+    await owner.waitForScheduledTask();
+    expect(scheduler.count()).toBeGreaterThan(0);
+    owner.caps.splice(owner.caps.indexOf("thread_todos"), 1);
+
+    await drainSchedulerUntil(scheduler, () => receipt !== undefined);
+    await pending;
+    expect(receipt).toMatchObject({ state: "completed", outcome: "failed" });
+    expect(owner.store.snapshot()).toEqual([]);
+  } finally {
+    owner.close();
+    clock.restore();
+  }
+});
+
+it("DST pinned: todo.project writes nothing and reports failed when revoked while listing projects", async () => {
+  const clock = createSimulatedClock();
+  const scheduler = pinnedScheduler();
+  const owner = makeOwnerHarness({ scheduler });
+  try {
+    const card = owner.cards.add({ ...THREAD, input: { title: "Move me" } }).todo;
+    let receipt: Receipt | undefined;
+    const pending = owner.dispatch({
+      tag: "todo.project",
+      target: { kind: "thread", thread: THREAD },
+      typedInput: {
+        itemId: card.id,
+        revision: todoRevision(card.updatedAt),
+        projectKey: PROJECTS[0]!.key,
+      },
+    }, "dst-project-revoke").then(r => { receipt = r; });
+
+    await owner.waitForScheduledTask();
+    expect(scheduler.count()).toBeGreaterThan(0);
+    owner.revoked = true;
+
+    await drainSchedulerUntil(scheduler, () => receipt !== undefined);
+    await pending;
+    expect(receipt).toMatchObject({ state: "completed", outcome: "failed" });
+    expect(owner.cards.get(card.id)).toEqual(card);
+  } finally {
+    owner.close();
+    clock.restore();
+  }
+});
+
+it("DST pinned: todo.change raisePlan and setProject write nothing when revoked mid-lookup", async () => {
+  const clock = createSimulatedClock();
+  const scheduler = pinnedScheduler();
+  const owner = makeOwnerHarness({ scheduler, workspaceCwd: "/proj/alpha" });
+  try {
+    const card = owner.cards.add({ ...THREAD, input: { title: "Existing" } }).todo;
+    let planReceipt: Receipt | undefined;
+    const planPending = owner.dispatch({
+      tag: "todo.change",
+      target: { owner: OWNER },
+      typedInput: { kind: "raisePlan", value: { ...THREAD, title: "Revoked plan", items: ["Step 1"] } },
+    }, "dst-change-plan").then(r => { planReceipt = r; });
+
+    await owner.waitForScheduledTask();
+    expect(scheduler.count()).toBeGreaterThan(0);
+    owner.caps.splice(owner.caps.indexOf("thread_todos"), 1);
+
+    await drainSchedulerUntil(scheduler, () => planReceipt !== undefined);
+    await planPending;
+    expect(planReceipt).toMatchObject({ state: "completed", outcome: "failed" });
+    expect(owner.cards.list({ ...THREAD, status: "all" })).toEqual([card]);
+
+    owner.caps.push("thread_todos");
+    let projReceipt: Receipt | undefined;
+    const projPending = owner.dispatch({
+      tag: "todo.change",
+      target: { owner: OWNER },
+      typedInput: { kind: "setProject", value: { id: card.id, projectKey: PROJECTS[0]!.key } },
+    }, "dst-change-project").then(r => { projReceipt = r; });
+
+    await owner.waitForScheduledTask();
+    expect(scheduler.count()).toBeGreaterThan(0);
+    owner.revoked = true;
+
+    await drainSchedulerUntil(scheduler, () => projReceipt !== undefined);
+    await projPending;
+    expect(projReceipt).toMatchObject({ state: "completed", outcome: "failed" });
+    expect(owner.cards.get(card.id)).toEqual(card);
+  } finally {
+    owner.close();
+    clock.restore();
+  }
+});
+
+// Pinned MBT counterexamples
+
+it("MBT pinned: todo.batch refuses atomically without partial commit or uncertain receipt when one card has unchecked steps", async () => {
+  const clock = createSimulatedClock();
+  const owner = makeOwnerHarness();
+  try {
+    const plain = owner.cards.add({ ...THREAD, input: { title: "Plain" } }).todo;
+    const blocked = owner.cards.add({ ...THREAD, input: { title: "Blocked", items: ["Unchecked step"] } }).todo;
+    const before = owner.store.snapshot();
+
+    const receipt = await owner.dispatch({
+      tag: "todo.batch",
+      target: { kind: "thread", thread: THREAD },
+      typedInput: {
+        items: [
+          { itemId: plain.id, revision: todoRevision(plain.updatedAt) },
+          { itemId: blocked.id, revision: todoRevision(blocked.updatedAt) },
+        ],
+      },
+    }, "mbt-batch-partial");
+
+    expect(receipt).toMatchObject({ state: "completed", outcome: "failed" });
+    expect(owner.store.snapshot()).toEqual(before);
+  } finally {
+    owner.close();
+    clock.restore();
+  }
+});
+
+it("MBT pinned: resolveBatch rejects stale seenUpdatedAt even when every card is already resolved", () => {
+  const clock = createSimulatedClock();
+  const owner = makeOwnerHarness();
+  try {
+    const card = owner.cards.add({ ...THREAD, input: { title: "Done already" } }).todo;
+    const staleSeen = card.updatedAt;
+    clock.advance(5);
+    owner.cards.resolve({ id: card.id, status: "done" });
+
+    expect(() => owner.cards.resolveBatch([
+      { id: card.id, status: "done", seenUpdatedAt: staleSeen },
+    ])).toThrow(ThreadTodoError);
+  } finally {
+    owner.close();
+    clock.restore();
+  }
+});
+
+it("MBT pinned: resolveBatch atomic mode without seenUpdatedAt returns failed items on under-lock WAL refusals instead of throwing", () => {
+  for (const mutation of ["dismissed", "deleted", "blocking_step"] as const) {
+    const clock = createSimulatedClock();
+    const owner = makeOwnerHarness();
+    try {
+      const cardA = owner.cards.add({ ...THREAD, input: { title: "Card A" } }).todo;
+      const cardB = owner.cards.add({ ...THREAD, input: { title: "Card B" } }).todo;
+      const origTx = owner.store.transaction.bind(owner.store);
+      let injected = false;
+      owner.store.transaction = <T>(work: () => T): T => {
+        if (!injected) {
+          injected = true;
+          clock.advance(5);
+          if (mutation === "dismissed") {
+            owner.store.setStatus({ id: cardB.id, status: "dismissed", now: clock.now() });
+          } else if (mutation === "deleted") {
+            owner.store.deleteRow(cardB.id);
+          } else {
+            owner.store.setItems({
+              id: cardB.id,
+              items: [{ id: "step-1", text: "Unchecked", checked: false }],
+              now: clock.now(),
+            });
+          }
+        }
+        return origTx(work);
+      };
+
+      const result = owner.cards.resolveBatch(
+        [
+          { id: cardA.id, status: "done" },
+          { id: cardB.id, status: "done" },
+        ],
+        { atomic: true },
+      );
+
+      expect(result.todos, mutation).toEqual([]);
+      expect(result.failed, mutation).toHaveLength(1);
+      expect(result.failed[0]?.id, mutation).toBe(cardB.id);
+      expect(owner.cards.get(cardA.id).status, mutation).toBe("open");
+    } finally {
+      owner.close();
+      clock.restore();
+    }
+  }
+
+  // With seenUpdatedAt supplied, a concurrent revision change before BEGIN IMMEDIATE still throws conflict.
+  const clock = createSimulatedClock();
+  const owner = makeOwnerHarness();
+  try {
+    const cardA = owner.cards.add({ ...THREAD, input: { title: "Card A" } }).todo;
+    const cardB = owner.cards.add({ ...THREAD, input: { title: "Card B" } }).todo;
+    const origTx = owner.store.transaction.bind(owner.store);
+    let injected = false;
+    owner.store.transaction = <T>(work: () => T): T => {
+      if (!injected) {
+        injected = true;
+        clock.advance(5);
+        owner.store.setStatus({ id: cardB.id, status: "dismissed", now: clock.now() });
+      }
+      return origTx(work);
+    };
+
+    expect(() => owner.cards.resolveBatch(
+      [
+        { id: cardA.id, status: "done", seenUpdatedAt: cardA.updatedAt },
+        { id: cardB.id, status: "done", seenUpdatedAt: cardB.updatedAt },
+      ],
+      { atomic: true },
+    )).toThrow(ThreadTodoError);
+    expect(owner.cards.get(cardA.id).status).toBe("open");
+  } finally {
+    owner.close();
+    clock.restore();
+  }
+});
+
+it("MBT pinned: reviewed todo.action refuses whitespace model or reasoningEffort with prelaunchRefusal instead of uncertain", async () => {
+  const clock = createSimulatedClock();
+  const owner = makeOwnerHarness();
+  try {
+    const prompt = "Launch task";
+    const card = owner.cards.add({
+      ...THREAD,
+      input: { title: "Start", action: { type: "start_thread", prompt } },
+    }).todo;
+    const promptHash = createHash("sha256").update(prompt, "utf8").digest();
+
+    for (const [label, start] of [
+      ["blank model", { model: "   ", program: "daybreakBlue" as const }],
+      ["blank reasoningEffort", { model: "gpt-5", reasoningEffort: "   ", program: "daybreakBlue" as const }],
+    ] as const) {
+      const receipt = await owner.dispatch({
+        tag: "todo.action",
+        target: { kind: "thread", thread: THREAD },
+        typedInput: {
+          itemId: card.id,
+          revision: todoRevision(card.updatedAt),
+          actionId: "start_thread",
+          start: { ...start, promptHash, executionMode: "inherit" },
+        },
+      }, "mbt-start-" + label);
+      expect(receipt, label).toMatchObject({
+        state: "completed",
+        outcome: "failed",
+        result: { prelaunchRefusal: true },
+      });
+    }
+    expect(owner.cards.get(card.id)).toEqual(card);
+  } finally {
+    owner.close();
+    clock.restore();
+  }
+});
+
+it("MBT pinned: todo.check preserves colons inside step IDs", async () => {
+  const clock = createSimulatedClock();
+  const owner = makeOwnerHarness();
+  try {
+    const card = owner.store.insert({
+      id: "card-colon-1",
+      ...THREAD,
+      kind: "reminder",
+      title: "Checklist",
+      items: [{ id: "step:alpha:1", text: "Do thing", checked: false }],
+      now: clock.now(),
+    });
+    const receipt = await owner.dispatch({
+      tag: "todo.check",
+      target: { kind: "thread", thread: THREAD },
+      typedInput: {
+        itemId: `${card.id}:step:alpha:1`,
+        revision: todoRevision(card.updatedAt),
+        checked: true,
+      },
+    }, "mbt-colon-step");
+
+    expect(receipt).toMatchObject({ state: "completed", outcome: "completed" });
+    expect(owner.cards.get(card.id).items).toEqual([{ id: "step:alpha:1", text: "Do thing", checked: true }]);
+  } finally {
+    owner.close();
+    clock.restore();
+  }
+});
+
+// Generated DST + MBT properties
+
+it("DST property: scheduled todo.plan and todo.project respect mid-flight revocation, concurrent edits and clock jumps", async () => {
+  const actionArb = fc.oneof(
+    fc.record({
+      kind: fc.constant("plan" as const),
+      viaChange: fc.boolean(),
+      title: fc.constantFrom("Alpha", "Beta", "Gamma"),
+      step: fc.constantFrom("Step 1", "Step 2"),
+    }),
+    fc.record({
+      kind: fc.constant("project" as const),
+      viaChange: fc.boolean(),
+      projectIndex: fc.integer({ min: 0, max: PROJECTS.length - 1 }),
+    }),
+    fc.record({
+      kind: fc.constant("edit" as const),
+      title: fc.constantFrom("Owner Edit A", "Owner Edit B"),
+    }),
+    fc.record({
+      kind: fc.constant("clock" as const),
+      deltaMs: fc.integer({ min: -5000, max: 5000 }),
+    }),
+  );
+
+  await fc.assert(
+    fc.asyncProperty(
+      fc.scheduler(),
+      fc.array(actionArb, { minLength: 2, maxLength: 5, size: "max" }),
+      fc.constantFrom("none" as const, "cap" as const, "trust" as const),
+      async (scheduler, steps, revokeMode) => {
+        const clock = createSimulatedClock();
+        const owner = makeOwnerHarness({ scheduler, workspaceCwd: "/proj/alpha" });
+        try {
+          const baseCard = owner.cards.add({ ...THREAD, input: { title: "Seed" } }).todo;
+          let revokedAtStep = false;
+          let peerWritesAfterRevocation = 0;
+          let ownerEditsActive = false;
+          const origInsert = owner.store.insert.bind(owner.store);
+          const origReplace = owner.store.replaceContent.bind(owner.store);
+          owner.store.insert = (record) => {
+            if (revokedAtStep && !ownerEditsActive) peerWritesAfterRevocation += 1;
+            return origInsert(record);
+          };
+          owner.store.replaceContent = (record) => {
+            if (revokedAtStep && !ownerEditsActive) peerWritesAfterRevocation += 1;
+            return origReplace(record);
+          };
+          let seq = 0;
+          const results: Array<{
+            kind: "plan" | "project";
+            viaChange: boolean;
+            submittedRevision: number;
+            completed: boolean;
+            receipt?: Receipt;
+            error?: unknown;
+          }> = [];
+          const pending: Promise<void>[] = [];
+
+          for (const step of steps) {
+            if (step.kind === "clock") {
+              clock.jump(step.deltaMs);
+              continue;
+            }
+            if (step.kind === "edit") {
+              scheduler.schedule(Promise.resolve().then(() => {
+                ownerEditsActive = true;
+                try {
+                  const prev = owner.cards.get(baseCard.id);
+                  const next = owner.cards.update({ id: baseCard.id, title: step.title });
+                  expect(next.updatedAt).toBeGreaterThan(prev.updatedAt);
+                } finally {
+                  ownerEditsActive = false;
+                }
+              }), `edit:${step.title}`);
+              continue;
+            }
+            if (step.kind === "plan") {
+              const entry: typeof results[number] = {
+                kind: "plan",
+                viaChange: step.viaChange,
+                submittedRevision: 0,
+                completed: false,
+              };
+              results.push(entry);
+              const reqId = `dst-plan-${++seq}`;
+              pending.push((step.viaChange
+                ? owner.dispatch({
+                    tag: "todo.change",
+                    target: { owner: OWNER },
+                    typedInput: { kind: "raisePlan", value: { ...THREAD, title: step.title, items: [step.step] } },
+                  }, reqId)
+                : owner.dispatch({
+                    tag: "todo.plan",
+                    target: { kind: "thread", thread: THREAD },
+                    typedInput: { itemId: "plan", revision: Buffer.alloc(16), plan: `${step.title}\n${step.step}` },
+                  }, reqId)
+              ).then(
+                r => { entry.receipt = r; entry.completed = true; },
+                e => { entry.error = e; entry.completed = true; },
+              ));
+              continue;
+            }
+            const current = owner.cards.get(baseCard.id);
+            const entry: typeof results[number] = {
+              kind: "project",
+              viaChange: step.viaChange,
+              submittedRevision: current.updatedAt,
+              completed: false,
+            };
+            results.push(entry);
+            const reqId = `dst-proj-${++seq}`;
+            const projectKey = PROJECTS[step.projectIndex]!.key;
+            pending.push((step.viaChange
+              ? owner.dispatch({
+                  tag: "todo.change",
+                  target: { owner: OWNER },
+                  typedInput: { kind: "setProject", value: { id: baseCard.id, projectKey } },
+                }, reqId)
+              : owner.dispatch({
+                  tag: "todo.project",
+                  target: { kind: "thread", thread: THREAD },
+                  typedInput: { itemId: baseCard.id, revision: todoRevision(current.updatedAt), projectKey },
+                }, reqId)
+            ).then(
+              r => { entry.receipt = r; entry.completed = true; },
+              e => { entry.error = e; entry.completed = true; },
+            ));
+          }
+
+          // Let dispatches reach their first scheduled async seam before queuing revocation,
+          // so fc.scheduler explores revoking before, between, and after placement/project awaits.
+          if (results.length > 0) await owner.waitForScheduledTask();
+          if (revokeMode !== "none") {
+            scheduler.schedule(Promise.resolve().then(() => {
+              revokedAtStep = true;
+              if (revokeMode === "cap") {
+                const idx = owner.caps.indexOf("thread_todos");
+                if (idx >= 0) owner.caps.splice(idx, 1);
+              } else {
+                owner.revoked = true;
+              }
+            }), `revoke:${revokeMode}`);
+          }
+
+          await drainSchedulerUntil(scheduler, () => results.every(item => item.completed));
+          await Promise.all(pending);
+
+          expect(peerWritesAfterRevocation).toBe(0);
+          for (const item of results) {
+            if (item.receipt) {
+              // Revocation or stale revision must NEVER produce uncertain.
+              expect(item.receipt.state).toBe("completed");
+              expect(item.receipt.outcome === "completed" || item.receipt.outcome === "failed").toBe(true);
+            } else {
+              // Refused before admission is allowed only after revocation.
+              expect(revokedAtStep).toBe(true);
+            }
+          }
+          // Every stored card maintains non-negative monotonic updatedAt.
+          for (const card of owner.store.snapshot()) {
+            expect(card.updatedAt).toBeGreaterThanOrEqual(card.createdAt);
+          }
+        } finally {
+          owner.close();
+          clock.restore();
+        }
+      },
+    ),
+    { numRuns: dstRunCount(25) },
+  );
+});
+
+it("MBT property: todo.batch is strictly all-or-nothing against the independent owner oracle", async () => {
+  const cardSpecArb = fc.record({
+    status: fc.constantFrom("open" as const, "open" as const, "done" as const, "dismissed" as const),
+    hasUncheckedStep: fc.boolean(),
+    staleRevision: fc.constantFrom(false, false, false, false, false, true),
+    wrongThread: fc.constantFrom(false, false, false, false, false, true),
+    selected: fc.constantFrom(true, true, true, false),
+  });
+
+  await fc.assert(
+    fc.asyncProperty(
+      fc.array(cardSpecArb, { minLength: 2, maxLength: 5, size: "max" }),
+      async (specs) => {
+        fc.pre(specs.some(s => s.selected));
+        const clock = createSimulatedClock();
+        const owner = makeOwnerHarness();
+        try {
+          const cards = specs.map((spec, idx) => {
+            const targetThread = spec.wrongThread ? { backend: "codex" as const, threadId: "other" } : THREAD;
+            const created = owner.cards.add({
+              ...targetThread,
+              input: {
+                title: `Card ${idx}`,
+                ...(spec.hasUncheckedStep ? { items: ["Pending step"] } : {}),
+              },
+            }).todo;
+            if (spec.status !== "open") {
+              clock.advance(1);
+              owner.cards.resolve({ id: created.id, status: spec.status, allowOpenItems: true });
+            }
+            const current = owner.cards.get(created.id);
+            return { spec, current };
+          });
+
+          const selected = cards.filter(c => c.spec.selected);
+          const before = owner.store.snapshot();
+          const oracleShouldSucceed = selected.every(({ spec, current }) =>
+            !spec.wrongThread
+            && !spec.staleRevision
+            && (current.status === "done" || (current.status === "open" && !spec.hasUncheckedStep)),
+          );
+
+          const receipt = await owner.dispatch({
+            tag: "todo.batch",
+            target: { kind: "thread", thread: THREAD },
+            typedInput: {
+              items: selected.map(({ spec, current }) => ({
+                itemId: current.id,
+                revision: todoRevision(spec.staleRevision ? current.updatedAt - 1 : current.updatedAt),
+              })),
+            },
+          }, "mbt-batch-prop");
+
+          // Never uncertain on any deterministic card/revision state.
+          expect(receipt.state).toBe("completed");
+          expect(receipt.outcome).toBe(oracleShouldSucceed ? "completed" : "failed");
+
+          if (!oracleShouldSucceed) {
+            expect(owner.store.snapshot()).toEqual(before);
+          } else {
+            for (const { current } of selected) {
+              expect(owner.cards.get(current.id).status).toBe("done");
+            }
+          }
+        } finally {
+          owner.close();
+          clock.restore();
+        }
+      },
+    ),
+    { numRuns: dstRunCount(30) },
+  );
+});
+
+it("MBT property: todo.plan never fabricates cards or returns uncertain for invalid plan bodies", async () => {
+  const invalidPlanArb = fc.oneof(
+    fc.constant(""),
+    fc.array(fc.constantFrom(" ", "\t", "\n", "\r"), { minLength: 1, maxLength: 12 }).map(chars => chars.join("")),
+    fc.integer({ min: THREAD_TODO_MAX_ITEMS + 1, max: THREAD_TODO_MAX_ITEMS + 5 })
+      .map(n => ["Title", ...Array.from({ length: n }, (_, i) => `Step ${i + 1}`)].join("\n")),
+    fc.integer({ min: THREAD_TODO_ITEM_TEXT_MAX_LENGTH + 1, max: THREAD_TODO_ITEM_TEXT_MAX_LENGTH + 20 })
+      .map(len => `Title\n${"x".repeat(len)}`),
+    fc.integer({ min: THREAD_TODO_ITEM_TEXT_MAX_LENGTH + 1, max: THREAD_TODO_ITEM_TEXT_MAX_LENGTH + 20 })
+      .map(len => "y".repeat(len)),
+  );
+
+  await fc.assert(
+    fc.asyncProperty(invalidPlanArb, async (plan) => {
+      const clock = createSimulatedClock();
+      const owner = makeOwnerHarness();
+      try {
+        const receipt = await owner.dispatch({
+          tag: "todo.plan",
+          target: { kind: "thread", thread: THREAD },
+          typedInput: { itemId: "plan", revision: Buffer.alloc(16), plan },
+        }, "mbt-invalid-plan");
+        expect(receipt).toMatchObject({ state: "completed", outcome: "failed" });
+        expect(owner.store.snapshot()).toEqual([]);
+      } finally {
+        owner.close();
+        clock.restore();
+      }
+    }),
+    { numRuns: dstRunCount(30) },
+  );
+});

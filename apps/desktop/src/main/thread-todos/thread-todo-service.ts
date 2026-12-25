@@ -1140,6 +1140,8 @@ export class ThreadTodoService {
    * Resolves multiple open local cards in one IMMEDIATE SQLite transaction
    * (1 commit total for N eligible cards; 0 commits when none are eligible).
    * A card that changed since the caller saw it refuses the whole batch.
+   * When `atomic` is true, any unresolvable card refuses the entire batch with
+   * zero cards mutated.
    */
   resolveBatch(items: readonly {
     id: string;
@@ -1147,7 +1149,7 @@ export class ThreadTodoService {
     resolution?: ThreadTodoResolution;
     allowOpenItems?: boolean;
     seenUpdatedAt?: number;
-  }[]): { todos: ThreadTodo[]; failed: Array<{ id: string; error: string }> } {
+  }[], options?: { atomic?: boolean }): { todos: ThreadTodo[]; failed: Array<{ id: string; error: string }> } {
     if (items.length === 0) return { todos: [], failed: [] };
     const seen = new Set<string>();
     const uniqueItems = items.filter((item) => {
@@ -1157,70 +1159,87 @@ export class ThreadTodoService {
     });
     if (uniqueItems.length === 0) return { todos: [], failed: [] };
 
+    const atomic = options?.atomic === true;
     const updated: ThreadTodo[] = [];
     const failed: Array<{ id: string; error: string }> = [];
     const now = this.now();
-
-    // Check up-front whether any card actually needs a write so a no-op batch
-    // avoids even starting a write transaction (0 SQLite commits).
-    const candidates = uniqueItems.filter((item) => {
-      const current = this.store.get(item.id);
-      if (!current) {
-        failed.push({ id: item.id, error: "To-do not found." });
-        return false;
-      }
-      if (current.status === item.status) {
-        return false;
-      }
-      if (current.status !== "open") {
-        failed.push({ id: item.id, error: `To-do is already ${current.status}.` });
-        return false;
-      }
-      if (this.running.has(current.id)) {
-        failed.push({ id: item.id, error: "This to-do's action is running now." });
-        return false;
-      }
+    const checkResolvable = (
+      item: typeof uniqueItems[number],
+      current: ThreadTodo | undefined,
+    ): "write" | "noop" | { id: string; error: string } => {
+      if (!current) return { id: item.id, error: "To-do not found." };
+      if (current.status === item.status) return "noop";
+      if (current.status !== "open") return { id: item.id, error: `To-do is already ${current.status}.` };
+      if (this.running.has(current.id)) return { id: item.id, error: "This to-do's action is running now." };
       if (item.status === "done" && !item.allowOpenItems) {
         try {
           assertNoBlockingItems(current);
         } catch (error) {
-          failed.push({ id: item.id, error: error instanceof Error ? error.message : String(error) });
-          return false;
+          return { id: item.id, error: error instanceof Error ? error.message : String(error) };
         }
       }
-      return true;
+      return "write";
+    };
+
+    // Check up-front whether any card actually needs a write so a no-op or
+    // deterministically refused batch avoids even starting a write transaction
+    // (0 SQLite commits), while still enforcing caller revision checks.
+    const candidates = uniqueItems.filter((item) => {
+      const current = this.store.get(item.id);
+      if (item.seenUpdatedAt !== undefined) {
+        if (!current) throw new ThreadTodoError("not_found", "To-do not found.");
+        assertSeen(current, item.seenUpdatedAt);
+      }
+      const verdict = checkResolvable(item, current);
+      if (verdict === "write") return true;
+      if (verdict !== "noop") failed.push(verdict);
+      return false;
     });
 
+    if (atomic && failed.length > 0) {
+      return { todos: [], failed };
+    }
     if (candidates.length === 0) {
       return { todos: [], failed };
     }
 
     this.store.transaction(() => {
+      const loaded = new Map<string, ThreadTodo>();
       for (const item of uniqueItems) {
-        if (item.seenUpdatedAt !== undefined) assertSeen(this.require(item.id), item.seenUpdatedAt);
+        const current = this.store.get(item.id);
+        if (item.seenUpdatedAt !== undefined) {
+          if (!current) throw new ThreadTodoError("not_found", "To-do not found.");
+          assertSeen(current, item.seenUpdatedAt);
+        }
+        if (current) loaded.set(item.id, current);
+      }
+      if (atomic) {
+        // Validate every card under the write lock before writing any row so
+        // an atomic batch never partially commits.
+        const toWrite: typeof uniqueItems[number][] = [];
+        for (const item of uniqueItems) {
+          const verdict = checkResolvable(item, loaded.get(item.id));
+          if (verdict === "write") toWrite.push(item);
+          else if (verdict !== "noop") failed.push(verdict);
+        }
+        if (failed.length > 0) return;
+        for (const item of toWrite) {
+          updated.push(this.store.setStatus({
+            id: item.id,
+            status: item.status,
+            now,
+            ...(item.status === "done" && item.resolution
+              ? { result: { result: THREAD_TODO_RESOLUTION_RESULTS[item.resolution] } }
+              : {}),
+          }));
+        }
+        return;
       }
       for (const item of candidates) {
-        const current = this.store.get(item.id);
-        if (!current) {
-          failed.push({ id: item.id, error: "To-do not found." });
+        const verdict = checkResolvable(item, loaded.get(item.id));
+        if (verdict !== "write") {
+          if (verdict !== "noop") failed.push(verdict);
           continue;
-        }
-        if (current.status === item.status) continue;
-        if (current.status !== "open") {
-          failed.push({ id: item.id, error: `To-do is already ${current.status}.` });
-          continue;
-        }
-        if (this.running.has(current.id)) {
-          failed.push({ id: item.id, error: "This to-do's action is running now." });
-          continue;
-        }
-        if (item.status === "done" && !item.allowOpenItems) {
-          try {
-            assertNoBlockingItems(current);
-          } catch (error) {
-            failed.push({ id: item.id, error: error instanceof Error ? error.message : String(error) });
-            continue;
-          }
         }
         const todo = this.store.setStatus({
           id: item.id,

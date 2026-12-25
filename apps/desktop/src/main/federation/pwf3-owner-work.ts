@@ -9,8 +9,11 @@ import {
 } from "./federation-setup-proposals";
 import type { DesktopEngineServices } from "./pwf3-desktop-owner-bindings";
 import { omitUndefinedFields as clean } from "./pwf3-desktop-domain-adapter";
+import { runWithTodoBeforeWrite } from "../thread-todos/thread-todo-runtime";
 
 const completed = { state: "completed", outcome: "completed" } as const;
+const failed = { state: "completed", outcome: "failed" } as const;
+class PreWriteRevokedError extends Error {}
 type Cards = QueryResult<"todo.cards">;
 
 // Materialize each owner read once. Continuations consume a single page,
@@ -135,29 +138,41 @@ export function ownerWork(desktop: Pick<DesktopEngineServices, "registry" | "rev
   const writes: Pick<OwnerCommands, "todoChange" | "operatorRespond" | "researchApply" | "notificationsChange" | "setupDecide"> = {
     async todoChange(_, input, caller) {
       caller.recheck?.();
-      switch (input.kind) {
-        case "updateReview":
-          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.updateReview(input.value)) } };
-        case "resolveTodo":
-          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.resolveTodo(input.value)) } };
-        case "resolveTodosBatch":
-          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.resolveTodosBatch(input.value)) } };
-        case "setItemChecked":
-          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.setItemChecked(input.value)) } };
-        case "setProject":
-          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.setProject(input.value)) } };
-        case "setAccess":
-          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.setAccess(input.value)) } };
-        case "runAction":
-          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.runAction(input.value)) } };
-        case "raisePlan":
-          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.raisePlan(input.value)) } };
-        case "disarmReviewAutoFix":
-          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.disarmReviewAutoFix(input.value)) } };
-        case "reviewCiDeployment":
-          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.reviewCiDeployment(input.value)) } };
-        case "viewerStart":
-          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.viewerStart(input.value)) } };
+      const beforeWrite = () => {
+        try {
+          caller.recheck?.();
+        } catch (error) {
+          throw new PreWriteRevokedError(error instanceof Error ? error.message : String(error));
+        }
+      };
+      try {
+        switch (input.kind) {
+          case "updateReview":
+            return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.updateReview(input.value)) } };
+          case "resolveTodo":
+            return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.resolveTodo(input.value)) } };
+          case "resolveTodosBatch":
+            return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.resolveTodosBatch(input.value)) } };
+          case "setItemChecked":
+            return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.setItemChecked(input.value)) } };
+          case "setProject":
+            return { ...completed, result: { kind: input.kind, value: clean(await runWithTodoBeforeWrite(beforeWrite, () => desktop.reviews.setProject(input.value))) } };
+          case "setAccess":
+            return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.setAccess(input.value)) } };
+          case "runAction":
+            return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.runAction(input.value)) } };
+          case "raisePlan":
+            return { ...completed, result: { kind: input.kind, value: clean(await runWithTodoBeforeWrite(beforeWrite, () => desktop.reviews.raisePlan(input.value))) } };
+          case "disarmReviewAutoFix":
+            return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.disarmReviewAutoFix(input.value)) } };
+          case "reviewCiDeployment":
+            return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.reviewCiDeployment(input.value)) } };
+          case "viewerStart":
+            return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.viewerStart(input.value)) } };
+        }
+      } catch (error) {
+        if (error instanceof PreWriteRevokedError) return failed;
+        throw error;
       }
     },
     async operatorRespond(_, input, caller) {
