@@ -354,6 +354,35 @@ it("continues the same item after a mid-turn snapshot refresh", async () => {
   publisher.dispose();
 });
 
+it.each([0, 1, 2, 3])("sends all the text of a turn whose start is reported after %s pieces", async before => {
+  const { publisher, watch, signal } = fixture();
+  const feed = publisher.thread("a", thread, signal);
+  const { backend, threadId } = thread, from = feed.cursor();
+  const started = (id: string) => publisher.agent("a", { backend, notification: { method: "turn/started", params: { threadId, turnId: id, turn: { id } } } });
+  const text = (turnId: string, delta: string) => publisher.agent("a", { backend, notification: {
+    method: "item/agentMessage/delta", params: { threadId, itemId: "i-" + turnId, turnId, delta },
+  } });
+  // The turn before this one has ended. Its late text never takes the new turn's place.
+  started("old");
+  publisher.agent("a", { backend, notification: { method: "turn/completed", params: { threadId, turnId: "old", turn: { id: "old", status: "completed", output: [] } } } });
+  started("pending:" + threadId);
+  text("old", "late");
+  for (const [i, piece] of ["λ", "two", "three"].entries()) {
+    if (i === before) started("t");
+    text("t", piece);
+  }
+  if (before === 3) started("t");
+  const live = await watch("a", "thread", thread, from);
+  const { seq } = feed.cursor();
+  await vi.waitFor(() => expect((live.batches().at(-1) as { newSeq: bigint } | undefined)?.newSeq).toBe(seq));
+  const events = live.batches().flatMap(batch => (batch as { events: { turnId: string; status?: string; items: { offset: number; content?: string }[] }[] }).events);
+  expect(events.flatMap(({ turnId, items }) => items.map(item => [turnId, item.offset, item.content])))
+    .toEqual([["t", 0, "λ"], ["t", 2, "two"], ["t", 5, "three"]]);
+  expect(events.filter(({ turnId, status }) => turnId === "t" && status)).toMatchObject([{ status: "inProgress" }]);
+  expect(live.reasons()).toEqual([]);
+  publisher.dispose();
+});
+
 it.each([false, true])("requires a fresh snapshot for recovered terminal output without deltas, pending=%s", async pending => {
   const start = "pending:" + thread.threadId;
   const { publisher, watch, signal } = fixture();

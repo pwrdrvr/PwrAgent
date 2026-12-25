@@ -210,6 +210,19 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     const window = new TranscriptWindow();
     let active = initialTurn;
     let streamed: Hash | undefined;
+    let ended: string | undefined;
+    const admitted = "pending:" + scope.threadId;
+    function start(turnId: string) {
+      active = turnId;
+      window.clear(true);
+      streamed = createHash("sha256");
+      log.append({ turnId, items: [], ...(lifecycle && { status: "inProgress" as const }) });
+    }
+    // The owner records a provider's start before it reports it. The turn's
+    // first text does not wait for that, and proves the start as well.
+    function arrived(turnId: string | undefined) {
+      if (active === admitted && turnId && turnId !== active && turnId !== ended) start(turnId);
+    }
     function reset() {
       window.clear();
       active = undefined;
@@ -236,13 +249,11 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
           const { turn } = notification.params;
           if (!turn || typeof turn !== "object" || !("id" in turn) || typeof turn.id !== "string") return reset();
           if (active === turn.id && streamed) return;
-          active = turn.id;
-          window.clear(true);
-          streamed = createHash("sha256");
-          log.append({ turnId: active, items: [], ...(lifecycle && { status: "inProgress" as const }) });
+          start(turn.id);
           return;
         }
         case "item/agentMessage/delta": {
+          arrived(notification.params.turnId ?? undefined);
           const { itemId, delta, turnId = active } = notification.params;
           if (active && turnId && turnId !== active) return;
           if (typeof itemId !== "string" || typeof delta !== "string" || !turnId || turnId !== active) return reset();
@@ -258,6 +269,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
         }
         case "item/completed": {
           const { item, turnId } = notification.params;
+          arrived(turnId ?? undefined);
           if (active && turnId && turnId !== active) return;
           // A full item can establish a missing prefix even while the
           // provider is behind. Never substitute a tool's output for text.
@@ -287,8 +299,9 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
           if (!turnId) return reset();
           // A queued admission can complete before a provider start arrives.
           // Never let another completion replace a concrete active turn.
-          const pending = active === "pending:" + scope.threadId;
+          const pending = active === admitted;
           if (active && turnId !== active && !pending) return;
+          ended = turnId;
           const status = "status" in turn ? turn.status : undefined;
           if ("output" in turn && Array.isArray(turn.output)) {
             // A recovered answer has no canonical item ID. Recover any
