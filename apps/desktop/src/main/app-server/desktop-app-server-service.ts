@@ -747,6 +747,7 @@ import {
 import { getDesktopNavigationQueryStore } from "../app-server/navigation-query-store";
 import { searchNavigationOwners } from "../app-server/navigation-jump-search";
 import { appendViewerNavigationPins, archivedRemoteThreadPinMounts, attachRemoteThreadsToLocalDirectories, loadViewerNavigationPins, loadViewerWatchedNavigationRows } from "../app-server/navigation-viewer-pins";
+import { readNavigationFilterFacts } from "../app-server/navigation-filter-facts";
 import { awaitStartupProviderCoverage, isArchivePlanningQuery, isSidebarDisplayQuery, nonLiveNavigationSummaryRevision, loadLocalNavigationQueryIndex, loadLocalNavigationDisplayIndex, loadSidebarNavigationQueryIndex, navigationPullRequestProjection, isExplicitSettledPrRequest, navigationQueryShowsStacks } from "../app-server/navigation-query-source";
 import { reconcileWindowsDirectoryAliases } from "../app-server/navigation-windows-directory-aliases";
 import { navigationDirectoriesWithActiveDemand, navigationLocalAncestryKnown, navigationSettledThreadResolver, type NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
@@ -2039,6 +2040,7 @@ class DesktopAppServerService {
         new ProviderTranscriptThreadSearchAdapter(
           registryTranscriptReader(async (request) => await getDesktopBackendRegistry().readThread(request)),
         ),
+        async (threads, signal) => await readNavigationFilterFacts(getDesktopBackendRegistry(), threads, signal),
       );
     }
     return this.threadSearchService;

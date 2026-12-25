@@ -93,7 +93,7 @@ import { getDesktopMessagingStore } from "../messaging/desktop-messaging-store";
 import { toMessagingThreadBindingSummary } from "../messaging/messaging-bindings-snapshot";
 import { createThreadSearchStorage, type MessagingStoreLike } from "../storage/desktop-runtime-storage";
 import { ProviderTranscriptThreadSearchAdapter, registryTranscriptReader } from "../thread-search/thread-search-provider-adapters";
-import { ThreadSearchService } from "../thread-search/thread-search-service";
+import { ThreadSearchService, type ThreadSearchFilterFactsReader } from "../thread-search/thread-search-service";
 import type { RegistryHandlers } from "./backend-registry-handlers";
 import { readRecord } from "./backend-registry-notification-values";
 import {
@@ -186,6 +186,7 @@ export interface ThreadInspectionToolsHost extends ThreadMessageExportHost, Pick
     backend: AppServerBackendKind;
     threadId: string;
   }): "running" | "queued" | undefined;
+  readNavigationFilterFacts: ThreadSearchFilterFactsReader;
   readonly federationHandler: RegistryHandlers["federationHandler"];
   readonly federatedThreadInspectionHandler: RegistryHandlers["federatedThreadInspectionHandler"];
   readonly threadDependencyToolHandler: RegistryHandlers["threadDependencyToolHandler"];
@@ -3501,6 +3502,7 @@ export class ThreadInspectionTools {
       new ProviderTranscriptThreadSearchAdapter(
         registryTranscriptReader(async (request) => await this.host().readThread(request)),
       ),
+      async (threads, signal) => await this.host().readNavigationFilterFacts(threads, signal),
     );
     return this.threadInspectionSearchService;
   }
