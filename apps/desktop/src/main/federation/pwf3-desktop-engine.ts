@@ -1034,18 +1034,72 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     if (!session.peer || links.get(session.peer)?.session !== session) track(session, true);
     return client;
   };
+  // Live streaming deltas and non-transcript metadata updates cannot
+  // invalidate a slow provider snapshot read. Active turns already bypass
+  // the history cache and settle via item/completed or turn/completed.
+  const nonTranscriptHistoryCursorMethods: ReadonlySet<string> = new Set([
+    "item/agentMessage/delta",
+    "item/commandExecution/outputDelta",
+    "item/commandExecution/terminalInteraction",
+    "item/fileChange/outputDelta",
+    "item/fileChange/patchUpdated",
+    "item/reasoning/textDelta",
+    "item/reasoning/summaryTextDelta",
+    "item/reasoning/summaryPartAdded",
+    "item/plan/delta",
+    "item/mcpToolCall/progress",
+    "turn/diff/updated",
+    "turn/plan/updated",
+    "turn/safetyBuffering/updated",
+    "thread/tokenUsage/updated",
+    "thread/contextWindow/updated",
+    "thread/pricing/updated",
+    "thread/toolAccounting/updated",
+    "navigation/thread/seen",
+    "thread/todos/changed",
+    "thread/todoDetails/changed",
+    "thread/todos/delta",
+    "thread/operatorRequests/changed",
+    "thread/operatorRequestDetails/changed",
+    "thread/operatorQuestions/changed",
+    "thread/turnQueue/updated",
+    "thread/turnQueue/reordered",
+    "thread/pullRequests/updated",
+    "thread/prWatches/updated",
+    "thread/prAutoDispatch/updated",
+    "thread/prAutoDispatch/pendingUpdated",
+    "thread/pin/added",
+    "thread/pin/removed",
+    "thread/pin/reordered",
+    "thread/settled/updated",
+    "thread/snooze/updated",
+    "thread/parent/set",
+    "thread/parent/cleared",
+    "thread/subthreadOrder/updated",
+    "thread/subthreadsCollapsed/updated",
+    "thread/lock/updated",
+    "thread/subAgentActivity/updated",
+    "thread/backgroundTasks/updated",
+    "thread/sessionWakes/updated",
+    "thread/taskMonitorWakeGuard/updated",
+    "thread/subAgents/updated",
+    "thread/subAgentFailures/dismissed",
+  ]);
   const unsubscribe = registry.onEvent(({ backend, notification, federationTarget }) => {
-    // Active assistant text is overlaid from the committed window. It
-    // cannot invalidate a slow provider read on every keystroke.
-    if (federationTarget || notification.method === "item/agentMessage/delta") return;
+    if (federationTarget) return;
     if (!desktop.durableTurns && notification.method === "thread/turnQueue/updated") {
       const { threadId, queueEntryId, status, turnId } = notification.params;
       if (typeof queueEntryId === "string" && typeof threadId === "string" && typeof status === "string") {
         desktop.turnViewers.queueEntryChanged({ backend, threadId, queueEntryId, status, turnId: turnId ?? undefined });
       }
     }
+    if (nonTranscriptHistoryCursorMethods.has(notification.method)) return;
     const params = notification.params;
     if ("threadId" in params && typeof params.threadId === "string") {
+      if (notification.method === "item/started"
+        && registry.getActiveTurnForThread?.({ backend, threadId: params.threadId })) {
+        return;
+      }
       const current = cursors.get(key(backend, params.threadId));
       if (current) current.seq++;
     }
@@ -3050,98 +3104,121 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   private async readNativeThread(client: Client, request: Input<"readThread">): ThreadRead {
     const backend = request.backend ?? "codex";
     const thread = { threadId: request.threadId, backend };
-    const signal = AbortSignal.timeout(30000);
-    const turns: DecodedNativeTurn[] = [];
+    const budgetMs = 30000;
+    const startedAt = performance.now();
+    const signal = AbortSignal.timeout(budgetMs);
+    const remainingBudgetMs = () => budgetMs - Math.floor(performance.now() - startedAt);
     const limit = request.limit ?? 20;
     const cacheKey = `${backend}:${request.threadId}`;
     const cache = !request.before ? this.nativeLatestCache.get(client) : undefined;
-    const cached = cache?.get(cacheKey);
-    const canProbeLatestTurn = Boolean(
-      cached
-      && limit > 1
-      && cached.trailingActive
-      && cached.prefixSettled
-      && cached.turns.length >= 2
-      && (cached.turns.length >= limit || !cached.hasPreviousPage),
-    );
-    let before = request.before?.slice(historyPrefix.length);
-    let snapshot: ReplayCursor | undefined;
-    const seen = new Set<string>();
-    if (before) seen.add(before);
-    let bytes = 0;
-    let firstPage = true;
-    let restartFullRead = false;
-    do {
-      restartFullRead = false;
-      const probedLatest = firstPage && canProbeLatestTurn;
-      const requestLimit = probedLatest ? 1 : limit - turns.length;
-      firstPage = false;
-      const page = unwrap(await client.history.read({
-        thread, limit: requestLimit, desktop: true, ...(before && { beforeTurnId: before }),
-      }, 30000, signal));
-      if (snapshot && (snapshot.epoch !== page.snapshot.epoch || snapshot.seq !== page.snapshot.seq)) {
-        throw new CommandError(E.ERR_CURSOR_EXPIRED);
-      }
-      snapshot = page.snapshot;
-      for (const turn of page.turns.reverse()) {
-        if (seen.has(turn.turnId)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
-        seen.add(turn.turnId);
-        const items = unwrap(await fillHistoryTurn(page, turn, gapCursor =>
-          client.history.read({ thread, limit: 1, desktop: true, gapCursor }, 30000, signal)));
-        const transfers = new Map<string, ResourceRef>();
-        for (const item of items) {
-          bytes += 128 + (item.entry?.length ?? 0);
-          const ref = item.content;
-          if (typeof ref === "string") bytes += 2 * ref.length;
-          else {
-            const prior = transfers.get(ref.transferId);
-            if (!prior) {
-              transfers.set(ref.transferId, ref);
-              bytes += Number(ref.length);
-            } else if (prior.owner !== ref.owner || prior.purpose !== ref.purpose || prior.length !== ref.length
-              || prior.mediaType !== ref.mediaType || prior.lifetime !== ref.lifetime || !Buffer.from(prior.digest).equals(ref.digest)) {
-              throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+    const maxRetries = 3;
+    let rawTurns: { turnId: string; items: HistorySegment[] }[] = [];
+    let reusedPrefix: DecodedNativeTurn[] | undefined;
+    let before: string | undefined;
+    for (let attempt = 0; ; attempt++) {
+      rawTurns = [];
+      reusedPrefix = undefined;
+      before = request.before?.slice(historyPrefix.length);
+      const cached = cache?.get(cacheKey);
+      const canProbeLatestTurn = Boolean(
+        cached
+        && limit > 1
+        && cached.trailingActive
+        && cached.prefixSettled
+        && cached.turns.length >= 2
+        && (cached.turns.length >= limit || !cached.hasPreviousPage),
+      );
+      let snapshot: ReplayCursor | undefined;
+      const seen = new Set<string>();
+      if (before) seen.add(before);
+      let bytes = 0;
+      let firstPage = true;
+      let restartFullRead = false;
+      try {
+        do {
+          restartFullRead = false;
+          const probedLatest = firstPage && canProbeLatestTurn;
+          const requestLimit = probedLatest ? 1 : limit - rawTurns.length;
+          firstPage = false;
+          const page = unwrap(await client.history.read({
+            thread, limit: requestLimit, desktop: true, ...(before && { beforeTurnId: before }),
+          }, Math.max(1, remainingBudgetMs()), signal));
+          if (snapshot && (snapshot.epoch !== page.snapshot.epoch || snapshot.seq !== page.snapshot.seq)) {
+            throw new CommandError(E.ERR_CURSOR_EXPIRED);
+          }
+          snapshot = page.snapshot;
+          for (const turn of page.turns.reverse()) {
+            if (seen.has(turn.turnId)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+            seen.add(turn.turnId);
+            const items = unwrap(await fillHistoryTurn(page, turn, gapCursor =>
+              client.history.read({ thread, limit: 1, desktop: true, gapCursor }, Math.max(1, remainingBudgetMs()), signal)));
+            const transfers = new Map<string, ResourceRef>();
+            for (const item of items) {
+              bytes += 128 + (item.entry?.length ?? 0);
+              const ref = item.content;
+              if (typeof ref === "string") bytes += 2 * ref.length;
+              else {
+                const prior = transfers.get(ref.transferId);
+                if (!prior) {
+                  transfers.set(ref.transferId, ref);
+                  bytes += Number(ref.length);
+                } else if (prior.owner !== ref.owner || prior.purpose !== ref.purpose || prior.length !== ref.length
+                  || prior.mediaType !== ref.mediaType || prior.lifetime !== ref.lifetime || !Buffer.from(prior.digest).equals(ref.digest)) {
+                  throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+                }
+              }
+              if (bytes > 32 * 1024 * 1024) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+            }
+            rawTurns.push({ turnId: turn.turnId, items });
+          }
+          before = page.earlierTurnId;
+          if (before && before !== page.turns.at(-1)?.turnId) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+          // On a mid-turn latest-page refresh, reuse immutable settled earlier turns
+          // when the single freshly fetched trailing turn still matches the cached
+          // active turn and still has earlier turns behind it.
+          if (probedLatest && cached) {
+            const cachedLatest = cached.turns[cached.turns.length - 1]!;
+            if (rawTurns.length === 1 && rawTurns[0]!.turnId === cachedLatest.turnId && before === cachedLatest.turnId) {
+              const prefixCount = Math.min(limit - 1, cached.turns.length - 1);
+              const startIndex = cached.turns.length - 1 - prefixCount;
+              reusedPrefix = cached.turns.slice(startIndex, cached.turns.length - 1);
+              const hasEarlier = startIndex > 0 || cached.hasPreviousPage;
+              before = hasEarlier ? reusedPrefix[0]?.turnId : undefined;
+              break;
+            }
+            cache?.delete(cacheKey);
+            // On a probe miss where earlier turns still exist, restart cleanly
+            // from scratch so the full `limit` page is fetched under a single
+            // snapshot instead of failing with ERR_CURSOR_EXPIRED across RTTs.
+            if (before && rawTurns.length < limit) {
+              rawTurns.length = 0;
+              seen.clear();
+              bytes = 0;
+              snapshot = undefined;
+              before = undefined;
+              restartFullRead = true;
+              continue;
             }
           }
-          if (bytes > 32 * 1024 * 1024) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
-        }
-        const decoded = await transcript(client, thread, turn.turnId, items, signal, true);
-        turns.push({ turnId: turn.turnId, ...decoded });
+        } while (restartFullRead || (before && rawTurns.length < limit));
+        break;
+      } catch (error) {
+        const retryable = error instanceof Error && "code" in error
+          && (error.code === E.ERR_CONFLICT || error.code === E.ERR_CURSOR_EXPIRED);
+        if (attempt >= maxRetries || signal.aborted || remainingBudgetMs() <= 0 || !retryable) throw error;
       }
-      before = page.earlierTurnId;
-      if (before && before !== page.turns.at(-1)?.turnId) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
-      // On a mid-turn latest-page refresh, reuse immutable settled earlier turns
-      // when the single freshly fetched trailing turn still matches the cached
-      // active turn and still has earlier turns behind it.
-      if (probedLatest && cached) {
-        const cachedLatest = cached.turns[cached.turns.length - 1]!;
-        if (turns.length === 1 && turns[0]!.turnId === cachedLatest.turnId && before === cachedLatest.turnId) {
-          const prefixCount = Math.min(limit - 1, cached.turns.length - 1);
-          const startIndex = cached.turns.length - 1 - prefixCount;
-          const reusablePrefix = cached.turns.slice(startIndex, cached.turns.length - 1);
-          // `turns` is built newest-first before reversing below.
-          for (let i = reusablePrefix.length - 1; i >= 0; i--) {
-            turns.push(reusablePrefix[i]!);
-          }
-          const hasEarlier = startIndex > 0 || cached.hasPreviousPage;
-          before = hasEarlier ? reusablePrefix[0]?.turnId : undefined;
-          break;
-        }
-        cache?.delete(cacheKey);
-        // On a probe miss where earlier turns still exist, restart cleanly
-        // from scratch so the full `limit` page is fetched under a single
-        // snapshot instead of failing with ERR_CURSOR_EXPIRED across RTTs.
-        if (before && turns.length < limit) {
-          turns.length = 0;
-          seen.clear();
-          bytes = 0;
-          snapshot = undefined;
-          before = undefined;
-          restartFullRead = true;
-          continue;
-        }
+    }
+    const turns: DecodedNativeTurn[] = [];
+    for (const turn of rawTurns) {
+      const decoded = await transcript(client, thread, turn.turnId, turn.items, signal, true);
+      turns.push({ turnId: turn.turnId, ...decoded });
+    }
+    if (reusedPrefix) {
+      // `turns` is built newest-first before reversing below.
+      for (let i = reusedPrefix.length - 1; i >= 0; i--) {
+        turns.push(reusedPrefix[i]!);
       }
-    } while (restartFullRead || (before && turns.length < limit));
+    }
     turns.reverse();
     const entries = turns.flatMap(turn => turn.entries);
     const messages = turns.flatMap(turn => turn.messages);
