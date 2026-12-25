@@ -1,3 +1,4 @@
+import { SetupDecisionRefused } from "@pwragent/owner-core/setup-proposal-service";
 import type { FederationCapability } from "@pwragent/shared/contracts/federation";
 import {
   factorySetupGrants,
@@ -42,16 +43,16 @@ const VALID_GRANTS = new Set<string>(factorySetupGrants);
 function parseSpendingApproval(raw: unknown): FactorySpendingApproval | undefined {
   if (raw === undefined) return undefined;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new Error("Invalid setup spending approval.");
+    throw new SetupDecisionRefused("Invalid setup spending approval.");
   }
   const input = raw as Record<string, unknown>;
   for (const key of Object.keys(input)) {
     if (key !== "dailyUsd" && key !== "decisionMaxUsd" && key !== "turnMaxUsd") {
-      throw new Error("Unexpected field in setup spending approval.");
+      throw new SetupDecisionRefused("Unexpected field in setup spending approval.");
     }
     const value = input[key];
     if (value !== undefined && (typeof value !== "number" || !Number.isFinite(value))) {
-      throw new Error("Invalid setup spending amount.");
+      throw new SetupDecisionRefused("Invalid setup spending amount.");
     }
   }
   const { dailyUsd, decisionMaxUsd, turnMaxUsd } = input as FactorySpendingApproval;
@@ -65,22 +66,22 @@ function parseSpendingApproval(raw: unknown): FactorySpendingApproval | undefine
 /** Validate a remote operator's decision payload before touching the owner service. */
 export function parseRemoteSetupProposalDecision(raw: unknown): SetupProposalDecision {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new Error("Invalid setup proposal decision.");
+    throw new SetupDecisionRefused("Invalid setup proposal decision.");
   }
   const input = raw as Record<string, unknown>;
   if (input.federationTarget !== undefined) {
-    throw new Error("Setup proposal requests must terminate at their owner.");
+    throw new SetupDecisionRefused("Setup proposal requests must terminate at their owner.");
   }
   const id = typeof input.id === "string" ? input.id.trim() : "";
   const version = input.version;
   if (!id || typeof version !== "number" || !Number.isSafeInteger(version) || version < 1) {
-    throw new Error("Expected a valid setup proposal id and version.");
+    throw new SetupDecisionRefused("Expected a valid setup proposal id and version.");
   }
   const action = input.action;
   if (action === "approve") {
     if (!Array.isArray(input.grants)
       || input.grants.some((grant) => typeof grant !== "string" || !VALID_GRANTS.has(grant))) {
-      throw new Error("Invalid setup grants.");
+      throw new SetupDecisionRefused("Invalid setup grants.");
     }
     const spending = parseSpendingApproval(input.spending);
     return {
@@ -93,7 +94,7 @@ export function parseRemoteSetupProposalDecision(raw: unknown): SetupProposalDec
   }
   if (action === "deny") {
     if (input.reason !== undefined && typeof input.reason !== "string") {
-      throw new Error("Invalid setup denial reason.");
+      throw new SetupDecisionRefused("Invalid setup denial reason.");
     }
     return {
       id,
@@ -105,7 +106,7 @@ export function parseRemoteSetupProposalDecision(raw: unknown): SetupProposalDec
   if (action === "refresh" || action === "retry") {
     return { id, version, action };
   }
-  throw new Error("Unknown setup proposal action.");
+  throw new SetupDecisionRefused("Unknown setup proposal action.");
 }
 
 export type LocalSetupProposalOwner = () => SetupProposalOperator | undefined;
@@ -126,7 +127,7 @@ export async function decideLocalSetupProposalForFederation(
   now: () => number = Date.now,
 ): Promise<SetupProposalDecideResponse> {
   const service = operator();
-  if (!service) throw new Error("Setup is unavailable on this owner.");
+  if (!service) throw new SetupDecisionRefused("Setup is unavailable on this owner.");
   const decision = parseRemoteSetupProposalDecision(raw);
   const proposal = await service.decide(decision);
   return { proposal, ownerNow: now() };
