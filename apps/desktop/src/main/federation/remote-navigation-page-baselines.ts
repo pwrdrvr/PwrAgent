@@ -165,7 +165,9 @@ export class RemoteNavigationPageBaselines {
         const count = pageRows(page);
         const start = (page.rangeStart ?? 0) + count;
         const digest = cursorKey(page.nextCursor);
-        if (count && Number.isSafeInteger(start) && start > 0) {
+        // A continuation started without a head can finish after a newer
+        // walk recorded the same cursor. Keep that walk's association.
+        if (count && Number.isSafeInteger(start) && start > 0 && (head || !this.continuationOffsets.get(digest)?.head)) {
           const next = { start, head: head ?? "", depth: depth + 1, round: walkRound };
           this.continuationOffsets.set(digest, next, digest.length + next.head.length + 24);
         }

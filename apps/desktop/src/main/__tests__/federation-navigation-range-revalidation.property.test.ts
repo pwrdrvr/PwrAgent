@@ -629,6 +629,49 @@ it.each(["head", "continuation"])("keeps the latest walk's range after an older 
   expect([viewer.traffic.rpcs, viewer.traffic.rows]).toEqual([1, 0]);
 });
 
+it("reprices rows displaced by two pages before rejecting a later source", async () => {
+  const size = 24;
+  const depth = 6 * size;
+  const o = owner(depth + 2 * size, 3900);
+  const viewer = o.connect();
+  await walk(viewer.read, depth, size);
+  // Each new source can shrink the page two positions before it. The last
+  // two pages really are new, and both must fit alongside those references.
+  o.threads.splice(0, 2 * size);
+  o.publish();
+  viewer.clear();
+  const pages = await walk(viewer.read, depth, size);
+  expect(contents(pages)).toEqual(contents(await o.fresh(depth, size)));
+  expect([viewer.traffic.rpcs, viewer.traffic.rows]).toEqual([1, 2 * size]);
+  expect(viewer.traffic.bytes).toBeLessThanOrEqual(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+});
+
+it("keeps the newer walk's cursor when an untracked continuation arrives late", async () => {
+  const o = owner(12);
+  const viewer = o.connect();
+  await walk(viewer.read, 12, 3);
+  o.rename(11, "a new generation");
+  const scheduler = fc.schedulerFor([1, 2, 3]);
+  const read: Read = query => viewer.cache().read(query,
+    sent => scheduler.schedule(viewer.raw(sent), sent.cursor ? "continuation" : "head"), true, true);
+  const older = read(request(3));
+  const newer = read(request(3));
+  await scheduler.waitOne();
+  // The superseded head has no cursor mapping. Its continuation starts
+  // before the current head establishes one, but finishes after page two.
+  const untracked = read(request(3, (await older).nextCursor));
+  await scheduler.waitOne();
+  const pages = [await newer];
+  pages.push(await viewer.read(request(3, pages[0]!.nextCursor)));
+  await scheduler.waitOne();
+  expect((await untracked).nextCursor).toBe(pages[1]!.nextCursor);
+  while (pages.at(-1)!.nextCursor) pages.push(await viewer.read(request(3, pages.at(-1)!.nextCursor)));
+  expect(contents(pages)).toEqual(contents(await o.fresh(12, 3)));
+  viewer.clear();
+  expect(contents(await walk(viewer.read, 12, 3))).toEqual(contents(await o.fresh(12, 3)));
+  expect([viewer.traffic.rpcs, viewer.traffic.rows]).toEqual([1, 0]);
+});
+
 it("keeps the rest of a completed walk when another reader repeats its first cursor", async () => {
   const o = owner(6);
   const viewer = o.connect();
