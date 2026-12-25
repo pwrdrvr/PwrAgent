@@ -152,6 +152,7 @@ export function transitionHydratedInteractions(
 export type HydrationThinkingSettlementInput = {
   lifecycleChangedDuringRead: boolean;
   recoveringStream: boolean;
+  isRemoteThread: boolean;
   responseThreadStatus: AppServerReadThreadResponse["threadStatus"];
   activeTurnId: string | undefined;
   confirmedActiveTurnId: string | undefined;
@@ -207,7 +208,10 @@ export function evaluateHydrationThinkingSettlement(
     && !input.hasOptimisticActiveTurn
     && (
       input.retainedResponseHasActiveTurnInProgress
-      || Boolean(input.activeTurnId && input.confirmedActiveTurnId === input.activeTurnId)
+      || (
+        input.isRemoteThread
+        && Boolean(input.activeTurnId && input.confirmedActiveTurnId === input.activeTurnId)
+      )
     )
     && !input.rawResponseHasActiveTurnCompleted
     && withinOwnUpdateGrace;

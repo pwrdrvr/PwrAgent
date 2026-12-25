@@ -8704,6 +8704,7 @@ export function useThreadSessionState(params: {
           } = evaluateHydrationThinkingSettlement({
             lifecycleChangedDuringRead,
             recoveringStream,
+            isRemoteThread: federationTarget?.scope === "remote",
             responseThreadStatus,
             activeTurnId: current.activeTurnId,
             confirmedActiveTurnId: current.confirmedActiveTurnId,

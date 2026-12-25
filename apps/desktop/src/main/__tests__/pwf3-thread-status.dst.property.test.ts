@@ -379,6 +379,7 @@ describe("PWF3 publisher -> NativeEventSubscriptionManager -> hydration DST", ()
         const settlement = evaluateHydrationThinkingSettlement({
           lifecycleChangedDuringRead,
           recoveringStream,
+          isRemoteThread: true,
           responseThreadStatus: effectiveStatus,
           activeTurnId,
           confirmedActiveTurnId,
@@ -689,11 +690,11 @@ describe("PWF3 publisher -> NativeEventSubscriptionManager -> hydration DST", ()
     }
   }
 
-  it("preserves backendReportedActive and activeTurnId in shared settlement during a lagging idle read within grace", () => {
-    const settlement = evaluateHydrationThinkingSettlement({
+  it("preserves backendReportedActive and activeTurnId on remote lagging idle reads while clearing authoritative local idle reads", () => {
+    const base = {
       lifecycleChangedDuringRead: false,
       recoveringStream: false,
-      responseThreadStatus: "idle",
+      responseThreadStatus: "idle" as const,
       activeTurnId: "turn-2",
       confirmedActiveTurnId: "turn-2",
       backendReportedActive: true,
@@ -712,10 +713,22 @@ describe("PWF3 publisher -> NativeEventSubscriptionManager -> hydration DST", ()
       hasTrailingInProgressTurn: false,
       hasInProgressReviewTurn: false,
       rawResponseHasActiveTurnCompleted: false,
+    };
+    const remoteSettlement = evaluateHydrationThinkingSettlement({
+      ...base,
+      isRemoteThread: true,
     });
-    expect(settlement.ownUpdateStillSettling).toBe(true);
-    expect(settlement.shouldClearStaleThinking).toBe(false);
-    expect(settlement.backendReportedActive).toBe(true);
+    expect(remoteSettlement.ownUpdateStillSettling).toBe(true);
+    expect(remoteSettlement.shouldClearStaleThinking).toBe(false);
+    expect(remoteSettlement.backendReportedActive).toBe(true);
+
+    const localSettlement = evaluateHydrationThinkingSettlement({
+      ...base,
+      isRemoteThread: false,
+    });
+    expect(localSettlement.ownUpdateStillSettling).toBe(false);
+    expect(localSettlement.shouldClearStaleThinking).toBe(true);
+    expect(localSettlement.backendReportedActive).toBe(false);
   });
 
   it("never leaves a finished turn stuck active across reordered, dropped, duplicated, and SUB_RESET PWF3 streams", async () => {
