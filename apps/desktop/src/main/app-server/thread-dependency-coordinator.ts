@@ -37,7 +37,7 @@ import {
   THREAD_DEPENDENCY_MAX_STEPS,
   THREAD_DEPENDENCY_STEP_MAX_LENGTH,
   THREAD_DEPENDENCY_SUBJECT_MAX_LENGTH,
-  threadDependencyMarkDoneIndex,
+  resolveThreadDependencyMarkDoneIndex,
   THREAD_DEPENDENCY_CI_RUN_MAX_ENVIRONMENTS,
   THREAD_DEPENDENCY_CI_RUN_OUTCOMES,
   summarizeThreadDependencyCiRun,
@@ -819,8 +819,9 @@ export class ThreadDependencyCoordinator {
     const item = this.options.store.get(request.backend, request.threadId, request.dependencyId);
     if (isRepeatedSupervisoryReport(item, request.conditionIndex, note)) return;
     if (!item || (item.status !== "waiting" && item.status !== "ready")) throw new Error("This wait is no longer active. The report was not recorded.");
-    const index = threadDependencyMarkDoneIndex(item, request.conditionIndex);
-    if (index === undefined) throw new Error("This wait has no prerequisite left to mark done.");
+    const selected = resolveThreadDependencyMarkDoneIndex(item, request.conditionIndex, { action: "mark_done", actor });
+    if (!selected.ok) throw new Error(selected.message);
+    const index = selected.index;
     const condition = item.conditions[index]!;
     const key = JSON.stringify(condition);
     const marked: ThreadDependencyEvidence = { condition, state: "satisfied", reason: note || "Marked done", observedAt: this.now(), markedDoneBy: actor };
@@ -861,8 +862,9 @@ export class ThreadDependencyCoordinator {
     for (let attempt = 0; attempt < 2; attempt++) {
       const item = this.options.store.get(request.backend, request.threadId, request.dependencyId);
       if (!item || (item.status !== "waiting" && item.status !== "ready")) throw new Error("This wait is no longer active. The hold was not recorded.");
-      const index = threadDependencyMarkDoneIndex(item, request.conditionIndex);
-      if (index === undefined) throw new Error("This wait has no prerequisite left to hold.");
+      const selected = resolveThreadDependencyMarkDoneIndex(item, request.conditionIndex, { action: "hold", actor });
+      if (!selected.ok) throw new Error(selected.message);
+      const index = selected.index;
       const condition = item.conditions[index]!;
       const key = JSON.stringify(condition);
       const at = item.evidence.findIndex((entry) => JSON.stringify(entry.condition) === key);

@@ -17669,7 +17669,7 @@ class DesktopAppServerService {
     const { federationTarget, ...owned } = request;
     const isAgent = actor.startsWith("agent:");
     const runtime = getThreadOwner();
-    const localInstanceId = (await runtime.health().catch(() => undefined))?.instanceId;
+    const localInstanceId = (await runtime.health().catch(() => undefined))?.instanceId ?? runtime.localFederationInstanceId();
     if (federationTarget && isRemoteFederationTarget(federationTarget) && federationTarget.instanceId !== localInstanceId) {
       // The owner sends the contact's tool calls back here for authorization.
       const source = provenance?.causalMessagingSource;
@@ -17684,7 +17684,7 @@ class DesktopAppServerService {
       const remoteResponse = await manageRemoteThreadDependencies(remoteOwned, federationTarget, localInstanceId, runtime, {
         ...provenance,
         ...(source ? { causalMessagingSource: { ...source, instanceId: source.instanceId ?? runtime.localFederationInstanceId() } } : {}),
-      });
+      }, actor);
       return isAgent ? compactAgentDependencyResponse(remoteResponse, remoteOwned) : remoteResponse;
     }
     const response = await this.manageLocalThreadDependencies(owned, provenance, actor);
