@@ -329,14 +329,15 @@ function buildContentCandidates(params: {
   metadataResults: ThreadSearchResponse["results"];
   store: ThreadSearchStorage;
 }): { candidates: ThreadSearchResponse["results"]; omitted: boolean } {
-  // One row past the window shows whether any eligible thread is left out.
+  // Reach past the window and every listed thread, so any eligible thread that
+  // is neither searched nor listed shows up in these rows.
   const recentWindow = params.store
     .search({
       backend: params.backend === "all" ? undefined : params.backend,
       filters: params.filters,
       identityKeys: params.identityKeys,
       includeArchived: params.filters.includeArchived,
-      limit: CONTENT_SEARCH_CANDIDATE_LIMIT + 1,
+      limit: CONTENT_SEARCH_CANDIDATE_LIMIT + params.metadataResults.length + 1,
     })
     .filter((result) => matchesFilters(result, params.filters));
   const recentResults = recentWindow.slice(0, CONTENT_SEARCH_CANDIDATE_LIMIT);
@@ -349,9 +350,10 @@ function buildContentCandidates(params: {
     if (!candidates.has(result.identityKey)) candidates.set(result.identityKey, result);
     if (candidates.size === CONTENT_SEARCH_CANDIDATE_LIMIT) break;
   }
+  const listedKeys = new Set(params.metadataResults.map((result) => result.identityKey));
   return {
     candidates: [...candidates.values()],
-    omitted: recentWindow.length > CONTENT_SEARCH_CANDIDATE_LIMIT,
+    omitted: recentWindow.some(({ identityKey }) => !candidates.has(identityKey) && !listedKeys.has(identityKey)),
   };
 }
 

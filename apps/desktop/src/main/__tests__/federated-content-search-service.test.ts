@@ -75,6 +75,26 @@ describe("federated content search", () => {
     expect((await search).remoteInstances?.every((instance) => !instance.searching)).toBe(true);
   });
 
+  // Found by a scheduler sweep: notices were listed in arrival order.
+  it.each([["local", "a", "b", "down"], ["down", "b", "a", "local"]])(
+    "lists owner notices in one order when owners finish as %s, %s, %s, %s", async (...order) => {
+      const gates = new Map(order.map((id) => [id, Promise.withResolvers<void>()]));
+      const partial = async (id: string): Promise<ThreadSearchResponse> => {
+        await gates.get(id)!.promise;
+        if (id === "down") throw new Error("offline");
+        return { ...response(), unavailableScopes: [{ scope: "provider_content", reason: "not_indexed", message: "partial" }] };
+      };
+      const onProgress = vi.fn();
+      const search = searchFederatedContent({ request: { query: "DKIM" }, onProgress, local: async () => await partial("local"),
+        peers: ["a", "b", "down"].map((id) => peer(id, vi.fn(async () => await partial(id)))) });
+      for (const [index, id] of order.entries()) {
+        gates.get(id)!.resolve();
+        await vi.waitFor(() => expect(onProgress).toHaveBeenCalledTimes(index + 1));
+      }
+      expect((await search).unavailableScopes.map(({ message }) => message))
+        .toEqual(["down: offline", "partial", "a: partial", "b: partial"]);
+    });
+
   it("does not rescore a discarded result when another owner finishes", async () => {
     const pending = Promise.withResolvers<ThreadSearchResponse>();
     const publishedLocal = Promise.withResolvers<void>();

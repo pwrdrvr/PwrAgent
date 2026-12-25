@@ -415,6 +415,15 @@ function parseTranscriptAlternatives(query: string): TranscriptAlternative[] {
       }
     }
 
+    if (!terms.length) {
+      // `C++` or `猫` leaves no token above. Search for it as typed, because
+      // skipping it would read no messages and still report them as searched.
+      for (const { text } of rawTerms) {
+        if (!/[\p{L}\p{N}]/u.test(text) || seen.has(text) || terms.length >= remaining) continue;
+        seen.add(text);
+        terms.push({ kind: "word", bare: text });
+      }
+    }
     if (!terms.length) continue;
     // Derive the exact literal phrase from the original raw terms so dropped
     // single-letter words or punctuation (e.g. `fix a bug`, `foo & bar`) keep

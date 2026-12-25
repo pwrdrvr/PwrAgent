@@ -164,6 +164,18 @@ it.each([
     : []);
 });
 
+// Found by a model hunt: a skipped thread that its title already lists hides nothing.
+it.each([
+  { name: "every skipped thread is listed by title", untitled: 0, scopes: [] },
+  { name: "one skipped thread is unlisted", untitled: 1, scopes: [partialCoverage] },
+])("checks skipped threads against the results when $name", async ({ untitled, scopes }) => {
+  const inventory = Array.from({ length: 80 }, (_, index) => ({ ...quietThread, titled: index < 80 - untitled }));
+  const { response, reads } = await searchInventory(inventory, { query: "needle", limit: 100 });
+  expect(reads).toBe(CANDIDATE_WINDOW);
+  expect(response.results).toHaveLength(80 - untitled);
+  expect(response.unavailableScopes).toEqual(scopes);
+});
+
 it("combines omitted threads and unread history into one entry", async () => {
   const inventory = Array.from({ length: 60 }, (_, index): InventoryThread =>
     index % 10 ? quietThread : { ...quietThread, olderPage: "match" });
@@ -205,15 +217,16 @@ it("discloses partial transcript coverage exactly when a match could have gone u
         },
       });
       expect(reads).toBeLessThanOrEqual(CANDIDATE_WINDOW);
-      const unreadHistory = readIds.some((id) => {
-        const entry = inventory[Number(id.slice(1))]!;
-        return entry.olderPage && !entry.hit && !entry.titled;
+      // A truncated search may stop reading early, so its unread threads vary.
+      if (response.truncated) return;
+      const listed = new Set(response.results.map(({ threadId }) => threadId));
+      const unread = eligible.some((entry) => {
+        const id = `t${inventory.indexOf(entry)}`;
+        return !listed.has(id) && (!readIds.includes(id) || entry.olderPage);
       });
-      if (eligible.length > CANDIDATE_WINDOW || unreadHistory) {
-        expect(response.unavailableScopes).toEqual([partialCoverage]);
-      } else if (!response.truncated) {
-        expect(response.unavailableScopes).toEqual([]);
-        // The rule an operator relies on: an undisclosed answer is complete.
+      expect(response.unavailableScopes).toEqual(unread ? [partialCoverage] : []);
+      // The rule an operator relies on: an undisclosed answer is complete.
+      if (!unread) {
         expect(response.results).toHaveLength(
           eligible.filter((entry) => entry.hit || entry.titled || entry.olderPage === "match").length);
       }

@@ -159,14 +159,15 @@ export async function searchFederatedContent(options: {
   let resultCount = 0;
   let truncated = false;
   const searchedScopes = new Set<ThreadSearchResponse["searchedScopes"][number]>();
-  const reportedUnavailableScopes: ThreadSearchResponse["unavailableScopes"] = [];
+  // One slot per owner, local first, so notices keep one order however owners finish.
+  const reportedUnavailableScopes: Array<ThreadSearchResponse["unavailableScopes"]> = [];
   const instances = new Map<string, ThreadSearchRemoteInstance>(selectedPeers.map((peer) => [peer.instanceId, {
     instanceId: peer.instanceId, instanceLabel: peer.label, resultCount: 0, searching: true,
   }]));
-  const failures: ThreadSearchResponse["unavailableScopes"] = [];
+  const failures: Array<ThreadSearchResponse["unavailableScopes"]> = [];
   const resultTimestamp = (result: ThreadSearchResponse["results"][number]): number =>
     result.updatedAt ?? result.createdAt ?? 0;
-  const addResponse = (response: ThreadSearchResponse): void => {
+  const addResponse = (response: ThreadSearchResponse, slot: number): void => {
     resultCount += response.results.length;
     truncated ||= response.truncated === true;
     if (response.results.length) {
@@ -180,7 +181,7 @@ export async function searchFederatedContent(options: {
       ).slice(0, limit);
     }
     for (const scope of response.searchedScopes) searchedScopes.add(scope);
-    reportedUnavailableScopes.push(...response.unavailableScopes);
+    reportedUnavailableScopes[slot] = response.unavailableScopes;
   };
   const snapshot = (): ThreadSearchResponse => {
     return {
@@ -189,7 +190,7 @@ export async function searchFederatedContent(options: {
       semanticMode: request.semanticMode ?? "disabled", ...localResponse,
       results: [...rankedResults],
       searchedScopes: [...searchedScopes],
-      unavailableScopes: [...failures, ...reportedUnavailableScopes],
+      unavailableScopes: [...failures.flat(), ...reportedUnavailableScopes.flat()],
       remoteInstances: [...instances.values()],
       truncated: resultCount > limit || truncated,
     };
@@ -212,15 +213,15 @@ export async function searchFederatedContent(options: {
             }
           : request;
         localResponse = await options.local(localRequest, signal);
-        addResponse(localResponse);
+        addResponse(localResponse, 0);
       } catch (error) {
-        if (!signal?.aborted) failures.push({ scope: "provider_content", reason: "error",
-          message: `This instance: ${error instanceof Error ? error.message : String(error)}` });
+        if (!signal?.aborted) failures[0] = [{ scope: "provider_content", reason: "error",
+          message: `This instance: ${error instanceof Error ? error.message : String(error)}` }];
       }
       publish();
     })());
   }
-  for (const peer of selectedPeers) {
+  for (const [index, peer] of selectedPeers.entries()) {
     tasks.push((async () => {
       const cancel = (): void => {
         void peer.backend.cancelThreadContentSearch({ searchId }).catch(() => undefined);
@@ -259,7 +260,7 @@ export async function searchFederatedContent(options: {
             return { ...result, identityKey: federatedThreadIdentityKey(ref),
               federation: { ref, instanceLabel: peer.label } };
           }),
-        });
+        }, index + 1);
         instances.set(peer.instanceId, {
           instanceId: peer.instanceId,
           instanceLabel: peer.label,
@@ -271,7 +272,7 @@ export async function searchFederatedContent(options: {
         const message = peerFailureMessage(error);
         instances.set(peer.instanceId, { instanceId: peer.instanceId, instanceLabel: peer.label,
           resultCount: 0, failed: true, error: message });
-        failures.push({ scope: "provider_content", reason: "error", message: `${peer.label}: ${message}` });
+        failures[index + 1] = [{ scope: "provider_content", reason: "error", message: `${peer.label}: ${message}` }];
       } finally {
         signal?.removeEventListener("abort", cancel);
       }
