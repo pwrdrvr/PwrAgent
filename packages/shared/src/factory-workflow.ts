@@ -191,6 +191,8 @@ export interface FactoryProjectSetupSnapshot {
     warnings: string[];
     /** When notices follow the blocking warnings, only the first N explain an incomplete inventory. */
     blockingWarningCount?: number;
+    /** Bounded explanations for local threads held because an offline or unavailable peer owns their branch or PR. */
+    heldThreads?: Record<string, string>;
   };
   eligibleThreadRefs: string[];
   assignment: FactoryProjectWorkflowAssignment;

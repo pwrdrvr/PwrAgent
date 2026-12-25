@@ -84,7 +84,12 @@ import {
 } from "../factory/factory-local-authority";
 import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
 import { classifyFactoryPeerFailure } from "../factory/factory-federation-placement";
-import { checkedPeerInventory, describeFactoryPeerInventoryError, holdAbsentMemberBranches } from "../factory/factory-setup-inventory";
+import {
+  checkedPeerInventory,
+  describeFactoryPeerInventoryError,
+  holdAbsentMemberBranches,
+  isNonOwnedFactoryBranch,
+} from "../factory/factory-setup-inventory";
 import { factorySpentTodayUsd } from "../factory/factory-launch-spend";
 import { factoryFleetMembers } from "@pwragent/owner-core/factory-fleet";
 import { factoryProjectDispatchHolds } from "../factory/factory-dispatch-readiness";
@@ -5082,11 +5087,12 @@ class DesktopAppServerService {
     const label = store.read("federation").instanceLabel?.trim() || defaultInstanceLabel();
     const warnings: string[] = [];
     const notices: string[] = [];
+    const heldThreads: Record<string, string> = {};
     const repositoryKey = origin && normalizeCanonicalRepositoryKey(`${origin.host}/${origin.owner}/${origin.repo}`);
     if (origin && !repositoryKey) warnings.push("Cannot verify the delivery repository for this project.");
     const [rows, summaries, bindings] = await Promise.all([
       this.factoryOwnershipInventory(projectKey, label, {
-        warnings, notices, repositoryKey,
+        warnings, notices, heldThreads, repositoryKey,
         members: factoryFleetMembers(store.read("factory").fleet, { projectKey, repositoryKey }),
       }).catch(() => {
         warnings.push("Local ownership inventory unavailable.");
@@ -5104,8 +5110,9 @@ class DesktopAppServerService {
       ownership: {
         complete: !warnings.length, warnings: [...warnings, ...notices],
         ...(warnings.length && notices.length ? { blockingWarningCount: warnings.length } : {}),
+        ...(Object.keys(heldThreads).length ? { heldThreads } : {}),
       },
-      localThreadRefs: rows.filter((row) => row.adoptionAllowed && !parseThreadUrl(row.threadRef)?.instanceId)
+      localThreadRefs: rows.filter((row) => row.adoptionAllowed && !row.offlineHoldReason && !parseThreadUrl(row.threadRef)?.instanceId)
         .map((row) => row.threadRef),
       config: store.read("factory"), localOnly: !origin, repositoryKey,
       jevModel: bindings?.jev?.model,
@@ -5265,7 +5272,13 @@ class DesktopAppServerService {
 
   private async factoryOwnershipInventory(
     projectKey: string, localHostLabel: string,
-    setup?: { warnings: string[]; notices: string[]; repositoryKey?: string; members: readonly string[] },
+    setup?: {
+      warnings: string[];
+      notices: string[];
+      heldThreads?: Record<string, string>;
+      repositoryKey?: string;
+      members: readonly string[];
+    },
   ) {
     const warnings = setup?.warnings;
     const registry = getDesktopBackendRegistry();
@@ -5275,9 +5288,12 @@ class DesktopAppServerService {
       setup ? setup.repositoryKey : this.resolveCanonicalRepositoryKeyForProject(projectKey),
     ]);
     const federation = existingThreadOwner();
-    const peers = federation?.connectedPeerTargets().filter((peer) =>
-      peer.capabilities.includes(FACTORY_FEDERATION_CAPABILITY) && peer.capabilities.includes("thread_navigation")) ?? [];
-    const peerIds = new Set(peers.map((peer) => peer.target.instanceId));
+    const connectedBefore = federation?.connectedPeerTargets() ?? [];
+    const connectedBeforeIds = new Set(connectedBefore.map((peer) => peer.target.instanceId));
+    const peers = connectedBefore.filter((peer) =>
+      peer.capabilities.includes(FACTORY_FEDERATION_CAPABILITY) && peer.capabilities.includes("thread_navigation"));
+    const answeredPeerIds = new Set<string>();
+    const failedPeerIds = new Set<string>();
     const peerRows = federation && repositoryKey
       ? await Promise.all(peers.map(async (peer) => {
         const backend = federation.remoteBackend(peer.target);
@@ -5285,6 +5301,7 @@ class DesktopAppServerService {
           { repositoryKeys: [repositoryKey], deliveryOwnership: true }, { deadlineAt: Date.now() + 8_000 },
         );
         const threads = checkedPeerInventory(response, repositoryKey, peer.label);
+        answeredPeerIds.add(peer.target.instanceId);
         return threads.map((thread) => {
           const ref = parseThreadUrl(thread.threadRef);
           if (!ref?.backend || ref.instanceId) throw new Error("Invalid owner thread reference in Factory inventory.");
@@ -5295,23 +5312,54 @@ class DesktopAppServerService {
           };
         });
       }).map((pending, index) => pending.catch((error: unknown) => {
+        failedPeerIds.add(peers[index]!.target.instanceId);
         if (!warnings) throw error;
         warnings.push(describeFactoryPeerInventoryError(peers[index]!.label, error));
         return [];
       }))) : [];
+    const connectedAfterIds = federation
+      ? new Set(federation.connectedPeerTargets().map((peer) => peer.target.instanceId))
+      : undefined;
+    const cachedRemote = cachedIndex(projectKey, repositoryKey).flatMap((thread) => {
+      const target = thread.federation?.ref.target;
+      if (!target || target.scope !== "remote") return [thread];
+      if (repositoryKey && answeredPeerIds.has(target.instanceId)) return [];
+      const stillConnected = Boolean(
+        connectedAfterIds && connectedBeforeIds.has(target.instanceId) && connectedAfterIds.has(target.instanceId),
+      );
+      if (!stillConnected || failedPeerIds.has(target.instanceId)) {
+        return [{
+          ...thread,
+          ...(thread.threadStatus === "active" ? { threadStatus: undefined } : {}),
+          ...(thread.hasActiveSubAgent ? { hasActiveSubAgent: false } : {}),
+          ...(thread.hasBackgroundTasks ? { hasBackgroundTasks: false } : {}),
+          federation: {
+            ...thread.federation!,
+            peerStatus: "disconnected" as const,
+          },
+        }];
+      }
+      return [thread];
+    });
     const visible = projectFactoryRepoThreads({
       projectKey, repositoryKey, localHostLabel,
-      threads: [...localIndex(projectKey, repositoryKey), ...cachedIndex(projectKey, repositoryKey).filter((thread) => {
-        const target = thread.federation?.ref.target;
-        return !repositoryKey || target?.scope !== "remote" || !peerIds.has(target.instanceId);
-      })],
+      threads: [...localIndex(projectKey, repositoryKey), ...cachedRemote],
       hasActiveTurn: (ref) => registry.getActiveTurnForThread(ref) !== undefined,
     });
     const rows = [...visible, ...peerRows.flat()];
-    if (!setup) return rows;
-    const held = holdAbsentMemberBranches(rows, setup.members);
-    if (held.unverified) setup.warnings.push("A peer with project threads is offline.");
+    const held = holdAbsentMemberBranches(rows, setup?.members ?? [], {
+      suppressNoticeInstanceIds: failedPeerIds,
+      preserveAdoptionAllowed: !setup,
+    });
+    if (!setup) {
+      if (held.unverified) {
+        throw new Error(held.unverifiedReasons[0] ?? "An offline project thread has no identifiable machine.");
+      }
+      return held.rows;
+    }
+    if (held.unverified) setup.warnings.push(...held.unverifiedReasons);
     setup.notices.push(...held.notices);
+    if (setup.heldThreads) Object.assign(setup.heldThreads, held.heldThreads);
     return held.rows;
   }
 
@@ -6285,10 +6333,16 @@ class DesktopAppServerService {
       ? { status: "blocked" as const, reason: `Factory turn ${activity.latestTurnId} ${activity.latestStatus}.` }
       : undefined;
     const otherPublisher = threads.some((thread) => thread.threadRef !== item.threadRef
-      && (thread.pullRequests.some((pr) => pr.headBranch === item.branch)
-        || thread.branches.includes(item.branch!) && (thread.status === "active" || thread.adoptionAllowed)));
+      && (thread.pullRequests.some((pr) => pr.headBranch === item.branch
+          || owner?.pullRequests.some((mine) => mine.number === pr.number))
+        || (thread.branches.includes(item.branch!)
+          && (thread.status === "active"
+            || thread.adoptionAllowed
+            || Boolean(thread.worktreePath)
+            || (!isNonOwnedFactoryBranch(item.branch)
+              && (thread.status === "offline" || Boolean(parseThreadUrl(thread.threadRef)?.instanceId)))))));
     if (!project?.path || !project.origin || !item.worktreePath || !item.branch || !cwd
-      || own.length !== 1 || !owner?.adoptionAllowed || !owner.worktreePath
+      || own.length !== 1 || !owner?.adoptionAllowed || Boolean(owner.offlineHoldReason) || !owner.worktreePath
       || (owner.status !== "idle" && !(reservation && owner.status === "active"))
       || normalizeWorktreePathForComparison(cwd) !== normalizeWorktreePathForComparison(item.worktreePath)
       || normalizeWorktreePathForComparison(owner.worktreePath) !== normalizeWorktreePathForComparison(cwd)

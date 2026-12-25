@@ -738,7 +738,9 @@ function* iterateFactoryRepoThreads(input: RepoThreadProjection & {
     yield {
       threadRef: buildThreadUrl({ backend: thread.source, threadId: thread.id, ...(instanceId ? { instanceId } : {}) }),
       title: thread.title.trim() || branches[0] || "Untitled thread",
-      hostLabel: thread.federation?.instanceLabel || input.localHostLabel,
+      hostLabel: instanceId
+        ? (thread.federation?.instanceLabel?.trim() || instanceId)
+        : input.localHostLabel,
       status: offline ? "offline" : active ? "active" : "idle",
       adoptionAllowed,
       ...(adoptionAllowed && effectivePath ? { worktreePath: effectivePath } : {}),
