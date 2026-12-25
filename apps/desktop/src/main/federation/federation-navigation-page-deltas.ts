@@ -25,7 +25,7 @@ export class NavigationBaselineCache<T> {
 
   constructor(
     private readonly maxBytes: number,
-    private readonly maxEntries: number,
+    private readonly maxEntries = maxBytes,
     private readonly onDelete?: (key: string) => void,
   ) {}
 

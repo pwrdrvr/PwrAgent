@@ -46,10 +46,12 @@ export class RemoteNavigationPageBaselines {
   // An opaque cursor is only a lookup hint. Retain bounded digests, never
   // cursors or extra row sets. The owner validates the original request.
   private readonly continuationOffsets = new NavigationBaselineCache<Continuation>(16 * 1024, 128);
+  // Budget range history and pending replies by size. A separate walk
+  // count would evict short ranges even while all their pages fit.
   /** Offsets and page sizes only. Tokens stay with their baselines. */
-  private readonly ranges = new NavigationBaselineCache<RangeChain>(64 * 1024, 64);
+  private readonly ranges = new NavigationBaselineCache<RangeChain>(64 * 1024);
   /** Pages a range reply delivered with its head page, used once by their exact continuation request. */
-  private readonly batched = new NavigationBaselineCache<BatchedPage>(4 * 1024 * 1024, 64);
+  private readonly batched = new NavigationBaselineCache<BatchedPage>(4 * 1024 * 1024);
   /** The latest head read of each walk. A later head read retires the pages an earlier one batched. */
   private readonly rounds = new NavigationBaselineCache<number>(16 * 1024, 128);
   private round = 0;
@@ -261,7 +263,7 @@ export class RemoteNavigationPageBaselines {
       const admission = sidebarAdmission(page);
       const bytes = serialize({ page, token: wire.ownerPagePatch?.token, codecBytes: admission?.bytes, rowBytes: admission?.lens?.rows });
       this.batched.set(exact, { bytes, limit: offer.step.limit, current: sidebarAdmission(wire)?.lens?.current,
-        batchedAt, ...from }, bytes.byteLength + exact.length);
+        batchedAt, ...from }, bytes.byteLength + exact.length + from.walk.length + 32);
       previous = page;
     }
   }
