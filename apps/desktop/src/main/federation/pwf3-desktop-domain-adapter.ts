@@ -4,7 +4,8 @@ import { REMOTE_PROJECT_CLONE_CANCELLED_MESSAGE } from "@pwragent/shared/contrac
 import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { DURABLE_TURN_REQUEST_RETENTION_MS, FACTORY_ADMISSION_CALLER_SCOPE } from "@pwragent/shared/contracts/durable-turn-requests";
-import { authenticateMessageOrigin } from "@pwragent/federation/federation-message-origin";
+import { Pwf3GrantScope } from "@pwragent/shared/contracts/pwf3";
+import { authenticateMessageOrigin, authenticateMessagingOrigin } from "@pwragent/federation/federation-message-origin";
 import { resolveTurnInputSource } from "@pwragent/owner-core/turn-input-source";
 import { revision as wireRevision } from "@pwragent/federation/pwf3/cbor";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
@@ -301,7 +302,8 @@ type Registry = Pick<DesktopBackendRegistry,
   | "readThreadMcpConnections" | "setThreadMcpConnections" | "setThreadLock" | "renameThread" | "startThread" | "forkThread"
   | "setThreadJobMonitorCreation" | "setThreadTokenMiser" | "setThreadModelSettings" | "interruptTurn"
   | "runCodexEnvironmentAction" | "setCodexThreadEnvironment" | "undoThreadRewind"
-  | "onEvent" | "unsnoozeThreadAndAncestorsOnOperatorReply" | "submitTurn" | "submitTurnIfIdle" | "steerTurn">;
+  | "onEvent" | "unsnoozeThreadAndAncestorsOnOperatorReply" | "submitTurn" | "submitTurnIfIdle" | "steerTurn"
+  | "resolveNextTurnExecutionMode">;
 
 type Request = DomainRead | Dispatch | Lookup;
 type Policy = {
@@ -597,9 +599,14 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
     return resolveDurableFederationCallerOrigin({ callerScope: context.callerNamespace }) === "federated_operator"
       ? "federation" : "automation";
   }
-  function attribution(context: OwnerContext, origin: Parameters<typeof authenticateMessageOrigin>[0]["messageOrigin"]) {
-    const messageOrigin = authenticateMessageOrigin({ messageOrigin: origin, sourceInstanceId: context.authenticatedOrigin });
-    return { messageOrigin, turnInputSource: source(context, messageOrigin) };
+  function attribution(context: OwnerContext, origin: Parameters<typeof authenticateMessageOrigin>[0]["messageOrigin"],
+    contact?: Parameters<typeof authenticateMessagingOrigin>[0]) {
+    const messageOrigin = contact ? authenticateMessagingOrigin(contact, context.authenticatedOrigin)
+      : authenticateMessageOrigin({ messageOrigin: origin, sourceInstanceId: context.authenticatedOrigin });
+    const turnInputSource = source(context, messageOrigin);
+    const origins = { federation: "manual", messaging: "messaging" } as const;
+    return { messageOrigin, turnInputSource,
+      origin: turnInputSource === "federation" || turnInputSource === "messaging" ? origins[turnInputSource] : "automation" as const };
   }
   async function input(context: OwnerContext, target: ThreadKey, message: { input: string; resources?: ResourceRef[] }) {
     if (!message.resources?.length) return [{ type: "text" as const, text: message.input }];
@@ -710,7 +717,7 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
             ? { kind: "turn", turnId } : { kind: "queued", queueEntryId: work.workId });
         }
       };
-      const { queuePolicy, input: _text, resources: _refs, messageOrigin: claimed, mountCreatedThreads: _mount,
+      const { queuePolicy, input: _text, resources: _refs, messageOrigin: claimed, messagingOrigin, mountCreatedThreads: _mount,
         acpRuntime, clearDeveloperInstructions, collaborationMode, ...rest } = message;
       const settings = {
         ...rest,
@@ -721,8 +728,11 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
           ...acpRuntime, configValues: acpRuntime.configValues && Object.fromEntries(acpRuntime.configValues.map(({ key, value }) => [key, value])),
         } }),
       };
-      const { turnInputSource, messageOrigin } = attribution(context, claimed);
-      const origin: "manual" | "automation" = turnInputSource === "federation" ? "manual" : "automation";
+      const { turnInputSource, messageOrigin, origin } = attribution(context, claimed, messagingOrigin);
+      // Admission and attachments take time, and access can change meanwhile.
+      // Like an agent's request, this is not checked when a queue releases.
+      if (messagingOrigin && !messagingOrigin.fullAccess
+        && await registry.resolveNextTurnExecutionMode(target) === "full-access") return failed;
       // Bounded work must go through submitTurn's checkout verification,
       // provider isolation and submit-if-idle fence, even with reject policy.
       if (queuePolicy === "reject" && !message.boundedStart) {
@@ -748,15 +758,15 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       const target = local(thread);
       const items = await input(context, target, message);
       const { input: _text, resources: _refs, messageOrigin: claimed, ...settings } = message;
-      const { turnInputSource, messageOrigin } = attribution(context, claimed);
+      const { turnInputSource, messageOrigin, origin } = attribution(context, claimed);
       const { result } = await track(work, target, true, () => registry.submitTurn({
-        ...settings, ...target, messageOrigin, input: items, origin: turnInputSource === "federation" ? "manual" : "automation", queueEntryId: work.workId,
+        ...settings, ...target, messageOrigin, input: items, origin, queueEntryId: work.workId,
       }, turnInputSource));
       return { state: result.status === "queued" ? "accepted" : "dispatched", result: { queueEntryId: result.entry.id } };
     },
     async turnSteer(thread, message, context, work) {
       const target = local(thread);
-      const { turnInputSource, messageOrigin } = attribution(context, message.messageOrigin);
+      const { turnInputSource, messageOrigin, origin } = attribution(context, message.messageOrigin, message.messagingOrigin);
       const request = {
         ...(message.delivery && { delivery: message.delivery }),
         ...target, input: await input(context, target, message), expectedTurnId: message.expectedTurnId, requestId: work.workId,
@@ -788,7 +798,6 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
         return { state: "dispatched", result: { turnId: result.turnId } };
       } catch (error) {
         if (message.fallback === "none" || !isStaleSteerError(error)) throw error;
-        const origin: "manual" | "automation" = turnInputSource === "federation" ? "manual" : "automation";
         if (message.fallback === "start") {
           const { result: started } = await track(work, target, false, () => registry.submitTurnIfIdle({
             ...target, messageOrigin, input: request.input, origin,
@@ -1091,6 +1100,10 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
     && (context.callerNamespace || !caps.includes("thread_detail") || !(context.grants & 2n))) deny();
   if ((request.tag === "factory.items" || request.tag === "factory.prStates") && request.selector.peerQuery
     && (context.callerNamespace || !caps.includes("thread_navigation") || !(context.grants & 1n))) deny();
+  // A contact's input needs the same grant as any other messaging control.
+  if ("typedInput" in request && "messagingOrigin" in request.typedInput && request.typedInput.messagingOrigin
+    && (context.callerNamespace || !caps.includes("messaging_route")
+      || !(context.grants & Pwf3GrantScope.SCOPE_MESSAGING_MANAGE))) deny();
   if (request.tag === "dependency.write") {
     if (!caps.includes("turn_control")) deny();
     if ("typedInput" in request && "dependencyMutation" in request.typedInput) {
@@ -1362,6 +1375,12 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
           provider: backend, callerOrigin: request.tag === "turn.start" && request.typedInput.boundedStart
               ? "factory" : resolveDurableFederationCallerOrigin({ callerScope: context.callerNamespace }),
         });
+      }
+      if (request.tag === "turn.start" && request.typedInput.messagingOrigin && !request.typedInput.messagingOrigin.fullAccess) {
+        // The peer decides whether a contact may use Full Access, from the
+        // access it last read. Refuse a reply that it cleared for less, before
+        // admission so that the contact can learn why. turnStart checks again.
+        if (await options.registry?.resolveNextTurnExecutionMode(local(request.target)) === "full-access") deny(E.ERR_CONFLICT);
       }
       // Admission is asynchronous. Revalidate the stored copy immediately
       // before execution, including all target-specific revision checks.

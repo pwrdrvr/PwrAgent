@@ -12,7 +12,7 @@ import {
   automationSettings, branchDrift, commitPlan, draftedMessage, heldWake, pushResult, resolveWake, retainedBranch,
   handedOff, handoff, lockState, moved, recreated, removal, removed, switchedBranch, updatedBranch, watchCommand, watchResult,
 } from "./pwf3-forge";
-import { activityDetail, approvalEvidence, decimal } from "./pwf3-history-entry";
+import { activityDetail, approvalEvidence, decimal, messageOriginMessaging } from "./pwf3-history-entry";
 import { CELESTIAL_ICON_IDS } from "./celestial";
 import { fleetConfiguration, fleetConfigured, fleetDispatch, fleetDispatched, fleetRequest, fleetStatus } from "./pwf3-factory-fleet";
 import {
@@ -292,6 +292,15 @@ const attribution = row({
   kind: one("agent", "sub-agent", "automation"),
   sourceThread: opt(row({ backend: nativeBackend, threadId: id, messageId: opt(id), turnId: opt(id), rootTurnId: opt(id), title: opt(label) })),
   threadTodo: opt(row({ id, title: opt(label) })),
+});
+// THREADS_CORE v7. A messaging contact's input, sent by the machine that runs
+// the messaging connection. It names no machine: the owner stamps the source
+// with the authenticated peer. `fullAccess` says that the sender cleared the
+// contact for a Full Access thread. It never changes the thread's access.
+const messagingOrigin = row({
+  messaging: opt(messageOriginMessaging),
+  source: opt(row({ ownerId: id, requestId: id, connectionId: opt(id), surfaceSelector: opt(label) })),
+  fullAccess: opt(lit(true)),
 });
 const scheduledReview = {
   target: reviewTarget, delivery: opt(one("inline", "detached")), cwd: opt(text(4096, 1)),
@@ -1306,6 +1315,7 @@ function buildCommands() {
     })),
     // CONNECT v9. Images a phone already sent ahead of this turn, in order.
     connectImages: opt(array(row({ digest, mediaType: imageType }), maxConnectImages, 1)),
+    messagingOrigin: opt(messagingOrigin),
   });
   const pushedFile = row({ path: text(4096, 1), sizeBytes: u32, sha256: text(64, 64) });
   const receiveHandoff = command(2, Pwf3GrantScope.SCOPE_THREAD_MANAGE | Pwf3GrantScope.SCOPE_THREAD_OPERATE
@@ -1440,6 +1450,7 @@ function buildCommands() {
         model: opt(id), collaborationMode: opt(collaborationMode), clearDeveloperInstructions: opt(lit(true)),
         serviceTier: opt(id), reasoningEffort: opt(id), fastMode: opt(bool), reviewFix: opt(bool),
       })),
+      messagingOrigin: opt(messagingOrigin),
     }), row({
       turnId: id, disposition: opt(one("held", "queued", "steered", "scheduled", "started")),
       queueEntryId: opt(id), queueEntryCreatedAt: opt(u53), holdReason: opt(body), fallbackReason: opt(lit("native-review")),
@@ -2325,6 +2336,17 @@ function buildRegistry() {
         || "modelOptions" in v.typedInput) return { profileVersion: 5 };
       if ("queueOptions" in v.typedInput || "reviewOptions" in v.typedInput || "reviewSource" in v.typedInput || "recoveryAction" in v.typedInput
         || "recoverNow" in v.typedInput || "compactDetails" in v.typedInput) return { profileVersion: 5 };
+      if ("messagingOrigin" in v.typedInput) {
+        if (["messageOrigin", "followUp", "executionMode", "approvalPolicy", "sandbox", "boundedStart", "factoryBuilderIsolation",
+          "durableFiles", "connectImages"].some(key => key in v.typedInput)
+          // A steer that starts a turn would skip the access check of turn.start.
+          || ("fallback" in v.typedInput && v.typedInput.fallback !== "none")
+          || "factoryAdmission" in v.target || "durableFiles" in v.target) {
+          throw new SchemaError("constraint", ["typedInput"], "one source and the thread's own access");
+        }
+        return { profileVersion: 7, requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_MESSAGING_MANAGE
+          | (attached(v.typedInput) ? Pwf3GrantScope.SCOPE_BLOB_WRITE : 0n) };
+      }
       const gate = turnGate(v.target);
       if ("connectImages" in v.typedInput) {
         // Only a phone uploads this way. Another caller would name images

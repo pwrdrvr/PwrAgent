@@ -39,7 +39,7 @@ import {
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { Pwf3GrantScope, WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { type Dispatch, type DomainRead, type Lookup, type Receipt, type ReplayCursor, type ResourceRef, type SubscriptionChange, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
-import type { AppServerThreadEntry, AppServerThreadMessage, ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerThreadEntry, AppServerThreadMessage, AppServerThreadMessageOrigin, ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
 import { qualifyThreadUrlsInText } from "@pwragent/shared/contracts/thread-link";
 import { MCP_RESOURCE_IMAGE_MIME_TYPES } from "@pwragent/shared/transcript-image-sources";
 import type { HistorySegment, HistoryWindow } from "../app-server/pwf3-history-projection";
@@ -2046,6 +2046,43 @@ function replyTurn<T extends { executionMode?: unknown; messageOrigin?: unknown 
   return turn.messageOrigin ? turn : { ...turn, executionMode: undefined };
 }
 
+/**
+ * A contact's input travels under its own field, so an owner that cannot read
+ * it refuses it. Never drop the origin to reach an older owner: that owner
+ * would run the message with the operator's authority.
+ */
+function contactOrigin(client: Client, request: { messageOrigin?: AppServerThreadMessageOrigin; executionMode?: unknown }) {
+  const origin = request.messageOrigin;
+  if (origin?.kind !== "messaging") return;
+  if (client.threadsVersion < 7) {
+    throw new CommandError(E.ERR_PROFILE_UNSUPPORTED, "The machine that owns this thread, or one that relays to it, runs a PwrAgent "
+      + "version that cannot accept messages from a messaging app. Update PwrAgent there, then send the message again.");
+  }
+  const { messaging, causalMessagingSource } = origin;
+  const { instanceId, ...source } = causalMessagingSource ?? {};
+  if (instanceId !== undefined && instanceId !== client.localInstanceId) throw new CommandError(E.ERR_SCOPE_DENIED);
+  // Messaging checks the contact's permissions before it asks for Full Access.
+  return omitUndefinedFields({
+    messaging, source: causalMessagingSource && !origin.causalMessagingAmbiguous ? source as Omit<typeof causalMessagingSource, "instanceId"> : undefined,
+    fullAccess: request.executionMode === "full-access" ? true as const : undefined,
+  });
+}
+
+// The contact reads these. An uncertain outcome keeps its own text, because
+// the owner may already have the message.
+function contactRefusal(error: unknown, start: boolean) {
+  if (error instanceof Error && "uncertain" in error) return error;
+  const code = error instanceof Error && "code" in error ? error.code : undefined;
+  if (start && code === E.ERR_CONFLICT) {
+    return new CommandError(code, "This thread has Full Access on the machine that owns it, now or after its current turn. "
+      + "Refresh the thread's status, then send the message again.");
+  }
+  if (code === E.ERR_SCOPE_DENIED) {
+    return new CommandError(code, "The machine that owns this thread does not accept messages from a messaging app on this machine.");
+  }
+  return error;
+}
+
 function composerSettings(request: Input<"startTurn">) {
   const { backend: _backend, threadId: _thread, queueEntryId: _queue, input: _input,
     acpRuntime, collaborationMode, messageOrigin: _origin, boundedStart: _bounded,
@@ -2899,8 +2936,14 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     return { ...request, ...result };
   }
 
-  private async submitInput(client: Client, request: Input<"startTurn"> | Input<"steerTurn">,
+  private async submitInput(client: Client, request: Input<"startTurn"> | Parameters<DesktopRemoteBackend["steerTurn"]>[0],
     requestId: string | undefined, expectedTurnId?: string) {
+    const messagingOrigin = contactOrigin(client, request);
+    if (messagingOrigin) {
+      if ("fallback" in request && request.fallback) throw new CommandError(E.ERR_INVALID_REQUEST);
+      request = { ...request, messageOrigin: undefined };
+    }
+    const contact = messagingOrigin && { messagingOrigin };
     const signal = AbortSignal.timeout(expectedTurnId === undefined ? START_TURN_TIMEOUT_MS : 60000);
     const sender = this.localId?.();
     const staged = await prepareDesktopTurnInput(request.input.map(item =>
@@ -2908,9 +2951,9 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const target = identity(request);
     const base = { ...admission(client, requestId), target };
     const command: Dispatch = expectedTurnId === undefined
-      ? { ...base, tag: "turn.start", typedInput: { ...composerSettings(replyTurn(request as Input<"startTurn">)), input: staged.input, queuePolicy: "queue" } }
+      ? { ...base, tag: "turn.start", typedInput: { ...composerSettings(replyTurn(request as Input<"startTurn">)), input: staged.input, queuePolicy: "queue", ...contact } }
       : { ...base, tag: "turn.steer", typedInput: {
-        input: staged.input, expectedTurnId, ...steerRecovery(request as Input<"steerTurn">),
+        input: staged.input, expectedTurnId, ...steerRecovery(request as Input<"steerTurn">), ...contact,
         ...("delivery" in request && request.delivery && request.delivery !== "new_turn" && { delivery: request.delivery }),
         ...(request.mountCreatedThreads === false && { mountCreatedThreads: false }),
       } };
@@ -3010,17 +3053,25 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   }
 
   private async nativeStart(client: Client, request: Input<"startTurn">): ReturnType<Backend["startTurn"]> {
-    const result = await this.submitInput(client, request, request.queueEntryId);
+    const contact = request.messageOrigin?.kind === "messaging";
+    const result = await this.submitInput(client, request, request.queueEntryId).catch((error: unknown) => {
+      throw contact ? contactRefusal(error, true) : error;
+    });
+    if (contact && result.outcome === "failed") {
+      throw new Error("The machine that owns this thread refused the message. Check the thread's access there, then send the message again.");
+    }
     if (result.tag !== "turn.start" || result.outcome === "failed" || result.outcome === "cancelled"
       || (!result.result && !(result.state === "accepted" && result.queueEntryId))) throw new Error("Turn submission was not confirmed.");
     return { backend: request.backend, threadId: request.threadId, turnId: result.result?.turnId ?? "",
       queueStatus: result.result ? "started" : "queued", queueEntryId: result.queueEntryId };
   }
 
-  override async steerTurn(request: Input<"steerTurn">): ReturnType<Backend["steerTurn"]> {
+  override async steerTurn(request: Input<"steerTurn"> & { messageOrigin?: AppServerThreadMessageOrigin }): ReturnType<Backend["steerTurn"]> {
     const client = this.native();
     if (!client) return super.steerTurn(request);
-    const result = await this.submitInput(client, request, request.requestId, request.expectedTurnId);
+    const result = await this.submitInput(client, request, request.requestId, request.expectedTurnId).catch((error: unknown) => {
+      throw request.messageOrigin?.kind === "messaging" ? contactRefusal(error, false) : error;
+    });
     if (result.tag !== "turn.steer" || !result.result?.turnId) throw new Error("Steer was not confirmed.");
     const { action, ...decision } = result.result;
     const target = { backend: request.backend, threadId: request.threadId };

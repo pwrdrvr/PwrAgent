@@ -66,8 +66,8 @@ function equal(a: Uint8Array, b: Uint8Array) {
 }
 
 export class CommandError extends Error {
-  constructor(readonly code: E) {
-    super("Command receipt unavailable");
+  constructor(readonly code: E, message = "Command receipt unavailable") {
+    super(message);
   }
 }
 
