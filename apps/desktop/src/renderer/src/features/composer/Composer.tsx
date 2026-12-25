@@ -766,7 +766,10 @@ export type ComposerProps = {
   unavailableLabel?: string;
   unavailableReason?: string;
   unavailableTone?: "danger" | "warning";
-  onActiveTurnIdChange?: (turnId?: string) => void;
+  onActiveTurnIdChange?: (
+    turnId?: string,
+    options?: { expectedTurnId?: string; onlyIfUnconfirmed?: boolean; clearPendingStatus?: boolean },
+  ) => void;
   fullAccessRiskWarningDismissed?: boolean;
   skillCatalogTargetKey?: string;
   onEnsureSkillsLoaded?: (options?: { force?: boolean; includeCommands?: boolean }) => void | Promise<void>;
@@ -6198,6 +6201,8 @@ function useComposerController(props: ComposerProps) {
       reportQueuedFailure("Queued turn retry is unavailable.");
       return;
     }
+    const scopeIsVisible = (): boolean =>
+      activeComposerScopeKeyRef.current === scopeKey;
     updateSending(true);
     setSendError(undefined);
     try {
@@ -6211,14 +6216,18 @@ function useComposerController(props: ComposerProps) {
       if (response.disposition === "started") {
         removeQueuedTurnInScope(scopeKey, queued);
         if (response.turnId) {
-          if (updateActiveTurnId(response.turnId)) {
+          if (scopeIsVisible()) {
+            if (updateActiveTurnId(response.turnId, { scopeKey })) {
+              props.onActiveTurnIdChange?.(response.turnId);
+            }
+          } else if (!terminalTurnKeysRef.current.has(`${scopeKey}:${response.turnId}`)) {
             props.onActiveTurnIdChange?.(response.turnId);
           }
         }
         if (props.thread) {
           reportAcceptedReply(props.thread, queued.queueEntryId);
         }
-        if (!response.turnId || !terminalTurnKeysRef.current.has(`${composerScopeKey}:${response.turnId}`)) {
+        if (scopeIsVisible() && (!response.turnId || !terminalTurnKeysRef.current.has(`${scopeKey}:${response.turnId}`))) {
           props.onPendingStatusChange?.("Thinking");
         }
         return;
@@ -6243,7 +6252,9 @@ function useComposerController(props: ComposerProps) {
     } catch (error) {
       reportQueuedFailure(error instanceof Error ? error.message : String(error));
     } finally {
-      updateSending(false);
+      if (scopeIsVisible()) {
+        updateSending(false);
+      }
     }
   };
   const removeLocalQueuedTurn = (queued: QueuedTurnDraft): void => {
@@ -6404,9 +6415,13 @@ function useComposerController(props: ComposerProps) {
   };
   const updateActiveTurnId = (
     nextTurnId?: string,
-    options?: { confirmed?: boolean; review?: boolean },
+    options?: { confirmed?: boolean; review?: boolean; scopeKey?: string },
   ): boolean => {
-    if (nextTurnId && terminalTurnKeysRef.current.has(`${composerScopeKey}:${nextTurnId}`)) {
+    const targetScopeKey = options?.scopeKey ?? composerScopeKey;
+    if (
+      activeComposerScopeKeyRef.current !== targetScopeKey
+      || (nextTurnId && terminalTurnKeysRef.current.has(`${targetScopeKey}:${nextTurnId}`))
+    ) {
       return false;
     }
     if (options?.review) {
@@ -8227,7 +8242,11 @@ function useComposerController(props: ComposerProps) {
         })?.catch(() => undefined);
       }
       props.onReviewStarted?.(threadSummaryIdentityKey(props.thread), submittedReviewRequestId);
-      if (updateActiveTurnId(response.turnId, { review: true })) {
+      if (activeComposerScopeKeyRef.current === submittedScopeKey) {
+        if (updateActiveTurnId(response.turnId, { review: true, scopeKey: submittedScopeKey })) {
+          props.onActiveTurnIdChange?.(response.turnId);
+        }
+      } else if (!terminalTurnKeysRef.current.has(`${submittedScopeKey}:${response.turnId}`)) {
         props.onActiveTurnIdChange?.(response.turnId);
       }
       if (options?.queued) {
@@ -8254,15 +8273,21 @@ function useComposerController(props: ComposerProps) {
           }));
         }
       }
-      props.onPendingStatusChange?.(undefined);
-      updateSending(false);
-      setInterrupting(false);
-      updateActiveTurnId(undefined);
-      props.onActiveTurnIdChange?.(undefined);
+      const message = error instanceof Error ? error.message : String(error);
+      if (activeComposerScopeKeyRef.current === submittedScopeKey) {
+        updateSending(false);
+        setInterrupting(false);
+        if (!confirmedActiveTurnIdRef.current) {
+          props.onPendingStatusChange?.(undefined);
+          updateActiveTurnId(undefined, { scopeKey: submittedScopeKey });
+          props.onActiveTurnIdChange?.(undefined);
+        }
+        setSendError(message);
+      } else {
+        props.onActiveTurnIdChange?.(undefined, { onlyIfUnconfirmed: true, clearPendingStatus: true });
+      }
       restoreQueuedTurnIfClaimed(options?.queued, options?.queueClaimed);
       releaseQueuedTurnScopeLockIfClaimed(options?.queued, options?.queueClaimed);
-      const message = error instanceof Error ? error.message : String(error);
-      setSendError(message);
       showComposerNotice({
         title: "Review failed to start",
         message,
@@ -8334,7 +8359,11 @@ function useComposerController(props: ComposerProps) {
           readRendererFederationTarget(),
         threadId: props.thread.id,
       });
-      if (updateActiveTurnId(response.turnId)) {
+      if (activeComposerScopeKeyRef.current === submittedScopeKey) {
+        if (updateActiveTurnId(response.turnId, { scopeKey: submittedScopeKey })) {
+          props.onActiveTurnIdChange?.(response.turnId);
+        }
+      } else if (!terminalTurnKeysRef.current.has(`${submittedScopeKey}:${response.turnId}`)) {
         props.onActiveTurnIdChange?.(response.turnId);
       }
       recordComposerDraftHistory(
@@ -8343,22 +8372,28 @@ function useComposerController(props: ComposerProps) {
         "sent",
       );
     } catch (error) {
-      latestDraftSnapshotRef.current = {
-        scopeKey: submittedScopeKey,
-        snapshot: submittedSnapshot,
-      };
       saveComposerDraftSnapshot(submittedScopeKey, submittedSnapshot);
-      setDraft(submittedSnapshot.draft);
-      setEditorDocument(submittedSnapshot.editorDocument);
-      setImageAttachments(submittedSnapshot.imageAttachments);
-      setFileAttachments(submittedSnapshot.fileAttachments ?? []);
-      setSkillTokens(submittedSnapshot.skillTokens);
-      props.onPendingStatusChange?.(undefined);
-      updateSending(false);
-      setInterrupting(false);
-      updateActiveTurnId(undefined);
-      props.onActiveTurnIdChange?.(undefined);
-      setSendError(error instanceof Error ? error.message : String(error));
+      if (activeComposerScopeKeyRef.current === submittedScopeKey) {
+        latestDraftSnapshotRef.current = {
+          scopeKey: submittedScopeKey,
+          snapshot: submittedSnapshot,
+        };
+        setDraft(submittedSnapshot.draft);
+        setEditorDocument(submittedSnapshot.editorDocument);
+        setImageAttachments(submittedSnapshot.imageAttachments);
+        setFileAttachments(submittedSnapshot.fileAttachments ?? []);
+        setSkillTokens(submittedSnapshot.skillTokens);
+        updateSending(false);
+        setInterrupting(false);
+        if (!confirmedActiveTurnIdRef.current) {
+          props.onPendingStatusChange?.(undefined);
+          updateActiveTurnId(undefined, { scopeKey: submittedScopeKey });
+          props.onActiveTurnIdChange?.(undefined);
+        }
+        setSendError(error instanceof Error ? error.message : String(error));
+      } else {
+        props.onActiveTurnIdChange?.(undefined, { onlyIfUnconfirmed: true, clearPendingStatus: true });
+      }
     }
   };
 
@@ -8444,15 +8479,24 @@ function useComposerController(props: ComposerProps) {
       setSendError("Locking is not available for this thread.");
       return;
     }
+    const submittedScopeKey = composerScopeKey;
+    const submittedSnapshot = latestDraftSnapshotRef.current.snapshot;
     try {
       await props.onLockThread(note);
     } catch (error) {
-      setSendError(error instanceof Error ? error.message : String(error));
+      if (activeComposerScopeKeyRef.current === submittedScopeKey) {
+        setSendError(error instanceof Error ? error.message : String(error));
+      }
       return;
     }
     // Cleared only after the lock holds: a refused lock keeps the note to
     // retry, and a held one must not reappear as a draft after unlock.
-    consumeLocalCommandDraft();
+    if (activeComposerScopeKeyRef.current === submittedScopeKey) {
+      consumeLocalCommandDraft();
+    } else {
+      clearComposerDraftSnapshot(submittedScopeKey);
+      recordComposerDraftHistory(submittedScopeKey, submittedSnapshot, "sent");
+    }
   };
 
   /** Clears a local command's draft and records it in draft history as sent. */
@@ -9182,9 +9226,11 @@ function useComposerController(props: ComposerProps) {
       if (response.queueStatus === "queued") {
         if (optimisticMessageId) {
           props.removeOptimisticMessage?.(optimisticMessageId);
-          setActiveOptimisticMessageId(undefined);
+          if (submittedScopeIsVisible()) {
+            setActiveOptimisticMessageId(undefined);
+          }
         }
-        if (!backendQueueSubmission && submittedScopeIsVisible()) {
+        if (!backendQueueSubmission) {
           props.onPendingStatusChange?.(undefined);
         }
         const queueEntryId = response.queueEntryId ?? response.turnId;
@@ -9246,10 +9292,15 @@ function useComposerController(props: ComposerProps) {
             response.turnId,
           );
         }
-        if (!backendQueueSubmission || submittedScopeIsVisible()) {
-          if (updateActiveTurnId(response.turnId)) {
+        if (submittedScopeIsVisible()) {
+          if (updateActiveTurnId(response.turnId, { scopeKey: submittedScopeKey })) {
             props.onActiveTurnIdChange?.(response.turnId);
           }
+        } else if (
+          !backendQueueSubmission
+          && !terminalTurnKeysRef.current.has(`${submittedScopeKey}:${response.turnId}`)
+        ) {
+          props.onActiveTurnIdChange?.(response.turnId);
         }
       }
       // Queued turns only carry their serialized text, but that text is
@@ -9295,29 +9346,34 @@ function useComposerController(props: ComposerProps) {
         props.removeOptimisticMessage?.(optimisticMessageId);
       }
       if (!queued) {
-        const recoveredSubmittedDraft = backendQueueSubmission
-          ? restoreSubmittedComposerDraftInScope(
-              submittedScopeKey,
-              submittedSnapshot,
-            )
-          : recoverSubmittedComposerDraft(submittedSnapshot);
+        const recoveredSubmittedDraft =
+          backendQueueSubmission || !submittedScopeIsVisible()
+            ? restoreSubmittedComposerDraftInScope(
+                submittedScopeKey,
+                submittedSnapshot,
+              )
+            : recoverSubmittedComposerDraft(submittedSnapshot);
         if (
           collaborationMode
           && recoveredSubmittedDraft
-          && (!backendQueueSubmission || submittedScopeIsVisible())
+          && submittedScopeIsVisible()
         ) {
           setPlanModeEnabled(true);
         }
       }
-      if (!backendQueueSubmission || submittedScopeIsVisible()) {
-        props.onPendingStatusChange?.(undefined);
+      if (submittedScopeIsVisible()) {
         updateSending(false);
         setInterrupting(false);
         setSteering(false);
-        updateActiveTurnId(undefined);
-        props.onActiveTurnIdChange?.(undefined);
+        if (!confirmedActiveTurnIdRef.current) {
+          props.onPendingStatusChange?.(undefined);
+          updateActiveTurnId(undefined, { scopeKey: submittedScopeKey });
+          props.onActiveTurnIdChange?.(undefined);
+        }
         setActiveOptimisticMessageId(undefined);
         setSendError(error instanceof Error ? error.message : String(error));
+      } else if (!backendQueueSubmission) {
+        props.onActiveTurnIdChange?.(undefined, { onlyIfUnconfirmed: true, clearPendingStatus: true });
       }
       restoreQueuedTurnIfClaimed(queued, options?.queueClaimed);
       if (queued && options?.queueClaimed) {
@@ -10010,6 +10066,8 @@ function useComposerController(props: ComposerProps) {
       return;
     }
 
+    const expectedScopeIsVisible = (): boolean =>
+      activeComposerScopeKeyRef.current === expectedScopeKey;
     steeringRequestIdRef.current = pending.id;
     setSendError(undefined);
     setSteering(true);
@@ -10094,17 +10152,21 @@ function useComposerController(props: ComposerProps) {
         if (steeringRequestIdRef.current === pending.id) {
           steeringRequestIdRef.current = undefined;
           props.onPendingStatusChange?.(response.queueEntryId
-            ? activeTurnIdRef.current ? "Thinking" : undefined
+            ? expectedScopeIsVisible() && activeTurnIdRef.current ? "Thinking" : undefined
             : "Queued");
         }
         // An owner queue receipt is projected by queue events, including a
         // cancellation that may already have arrived. Provider buffering
         // keeps the pending steer until a transcript item acknowledges it.
-        updatePendingSteer((current) => {
-          if (current?.id !== pending.id) return current;
-          return response.queueEntryId ? undefined : { ...current, status: "queued" };
-        });
-        setSendError(undefined);
+        if (expectedScopeIsVisible()) {
+          updatePendingSteer((current) => {
+            if (current?.id !== pending.id) return current;
+            return response.queueEntryId ? undefined : { ...current, status: "queued" };
+          });
+          setSendError(undefined);
+        } else if (response.queueEntryId) {
+          savePendingSteerSnapshot(expectedScopeKey);
+        }
       }
       if (
         (response.disposition === "scheduled" || response.disposition === "started")
@@ -10145,8 +10207,12 @@ function useComposerController(props: ComposerProps) {
           });
         }
         if (steeringRequestIdRef.current === pending.id) steeringRequestIdRef.current = undefined;
-        setPendingSteer(undefined);
-        setSendError(undefined);
+        if (expectedScopeIsVisible()) {
+          setPendingSteer(undefined);
+          setSendError(undefined);
+        } else {
+          savePendingSteerSnapshot(expectedScopeKey);
+        }
         if (action.status !== "started" && response.fallbackReason === "native-review") {
           showComposerNotice({
             title: "Message queued",
@@ -10181,9 +10247,19 @@ function useComposerController(props: ComposerProps) {
         } else {
           upsertBackendQueueProjectionInScope(expectedScopeKey, projection);
         }
-        setPendingSteer(undefined);
-        setSendError(undefined);
-        props.onPendingStatusChange?.("Queued");
+        if (steeringRequestIdRef.current === pending.id) {
+          steeringRequestIdRef.current = undefined;
+        }
+        if (expectedScopeIsVisible()) {
+          setPendingSteer(undefined);
+          setSendError(undefined);
+          props.onPendingStatusChange?.(
+            activeTurnIdRef.current ? "Thinking" : undefined,
+          );
+        } else {
+          savePendingSteerSnapshot(expectedScopeKey);
+          props.onPendingStatusChange?.(undefined);
+        }
       }
     } catch (error) {
       if (steeringRequestIdRef.current === pending.id) {
@@ -10259,20 +10335,26 @@ function useComposerController(props: ComposerProps) {
         }
       })();
       if (!rescued) {
-        updatePendingSteer((current) =>
-          current?.text === pending.text &&
-          current.imageAttachments === pending.imageAttachments
-            ? { ...current, status: "pending" }
-            : current
-        );
-        setSendError(error instanceof Error ? error.message : String(error));
-      } else {
+        if (expectedScopeIsVisible()) {
+          updatePendingSteer((current) =>
+            current?.text === pending.text &&
+            current.imageAttachments === pending.imageAttachments
+              ? { ...current, status: "pending" }
+              : current
+          );
+          setSendError(error instanceof Error ? error.message : String(error));
+        } else {
+          savePendingSteerSnapshot(expectedScopeKey, pending);
+        }
+      } else if (expectedScopeIsVisible()) {
         setSendError(undefined);
       }
       props.onPendingStatusChange?.("Thinking");
     } finally {
       stopObserving?.();
-      setSteering(false);
+      if (expectedScopeIsVisible()) {
+        setSteering(false);
+      }
     }
   };
 
@@ -10481,7 +10563,9 @@ function useComposerController(props: ComposerProps) {
         queued = restoreQueuedMessage(queued, content);
         contentHash = content.contentHash;
       } catch (error) {
-        setSendError(error instanceof Error ? error.message : String(error));
+        if (activeComposerScopeKeyRef.current === expectedScopeKey) {
+          setSendError(error instanceof Error ? error.message : String(error));
+        }
         return;
       }
     }
@@ -10590,8 +10674,9 @@ function useComposerController(props: ComposerProps) {
       });
     }
 
+    const submittedScopeKey = composerScopeKey;
     const prepared = await prepareThreadTurnPayload(payload);
-    if (!prepared) {
+    if (!prepared || activeComposerScopeKeyRef.current !== submittedScopeKey) {
       return false;
     }
     setSendError(undefined);
@@ -11018,6 +11103,9 @@ function useComposerController(props: ComposerProps) {
 
   const stopTurn = async (): Promise<void> => {
     const turnId = activeTurnIdRef.current;
+    const submittedScopeKey = composerScopeKey;
+    const submittedScopeIsVisible = (): boolean =>
+      activeComposerScopeKeyRef.current === submittedScopeKey;
     if (
       !props.thread ||
       !turnId ||
@@ -11040,26 +11128,38 @@ function useComposerController(props: ComposerProps) {
         turnId,
       });
     } catch (error) {
-      setInterrupting(false);
+      if (submittedScopeIsVisible()) {
+        setInterrupting(false);
+      }
       if (parseStaleInterruptError(error)) {
-        globalQueuedTurnReleaseScopeKeys.delete(composerScopeKey);
-        queuedAutoReleaseAttemptIdRef.current = undefined;
-        updateSending(false);
-        setSteering(false);
-        updateActiveTurnId(undefined);
-        props.onActiveTurnIdChange?.(undefined);
-        props.onPendingStatusChange?.(undefined);
-        setSendError(undefined);
+        globalQueuedTurnReleaseScopeKeys.delete(submittedScopeKey);
+        if (submittedScopeIsVisible()) {
+          queuedAutoReleaseAttemptIdRef.current = undefined;
+          updateSending(false);
+          setSteering(false);
+          if (activeTurnIdRef.current === turnId) {
+            updateActiveTurnId(undefined, { scopeKey: submittedScopeKey });
+            props.onActiveTurnIdChange?.(undefined);
+            props.onPendingStatusChange?.(undefined);
+          }
+          setSendError(undefined);
+        } else {
+          props.onActiveTurnIdChange?.(undefined, { expectedTurnId: turnId, clearPendingStatus: true });
+        }
         return;
       }
-      props.onPendingStatusChange?.(
-        props.pendingRequestActive
-          ? "Waiting for approval"
-          : props.pendingUserInputActive
-            ? "Waiting for input"
-            : "Thinking"
-      );
-      setSendError(error instanceof Error ? error.message : String(error));
+      if (!submittedScopeIsVisible() || activeTurnIdRef.current === turnId) {
+        props.onPendingStatusChange?.(
+          props.pendingRequestActive
+            ? "Waiting for approval"
+            : props.pendingUserInputActive
+              ? "Waiting for input"
+              : "Thinking"
+        );
+      }
+      if (submittedScopeIsVisible()) {
+        setSendError(error instanceof Error ? error.message : String(error));
+      }
     }
   };
 
@@ -12232,6 +12332,7 @@ function useComposerController(props: ComposerProps) {
     }
 
     const thread = props.thread;
+    const submittedScopeKey = composerScopeKey;
     const action = chosenAction;
     const startingKey = { actionId: action.id, backend: thread.source, threadId: thread.id };
     const cwd = workspaceOpenPath;
@@ -12259,9 +12360,11 @@ function useComposerController(props: ComposerProps) {
       if (!actionStarted) {
         clearThreadEnvActionStarting(startingKey);
       }
-      setEnvironmentError({
-        message: error instanceof Error ? error.message : String(error),
-      });
+      if (activeComposerScopeKeyRef.current === submittedScopeKey) {
+        setEnvironmentError({
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
     } finally {
       props.onPendingStatusChange?.(undefined);
     }

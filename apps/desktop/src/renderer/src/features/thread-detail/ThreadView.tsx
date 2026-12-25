@@ -979,7 +979,10 @@ export type ThreadViewProps = {
   renderedTranscriptEntryLimit?: number;
   transcriptPagination?: AppServerThreadReplayPagination;
   updatingExecutionMode?: ThreadExecutionMode;
-  onActiveTurnIdChange?: (turnId?: string) => void;
+  onActiveTurnIdChange?: (
+    turnId?: string,
+    options?: { expectedTurnId?: string; onlyIfUnconfirmed?: boolean; clearPendingStatus?: boolean },
+  ) => void;
   skillCatalogTargetKey?: string;
   onEnsureSkillsLoaded?: (options?: { force?: boolean; includeCommands?: boolean }) => void | Promise<void>;
   codexSkillProfiles?: readonly CodexSkillProfile[];

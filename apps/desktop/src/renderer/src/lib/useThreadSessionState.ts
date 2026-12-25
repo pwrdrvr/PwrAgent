@@ -8081,7 +8081,10 @@ export function useThreadSessionState(params: {
   removeOptimisticMessage: (id: string) => void;
   renderedTranscriptEntryLimit?: number;
   response?: AppServerReadThreadResponse;
-  setActiveTurnId: (turnId?: string) => void;
+  setActiveTurnId: (
+    turnId?: string,
+    options?: { expectedTurnId?: string; onlyIfUnconfirmed?: boolean; clearPendingStatus?: boolean },
+  ) => void;
   upsertLiveTranscriptEntry: (entry: AppServerThreadEntry) => void;
   updatePendingUserInput: (
     requestId: string,
@@ -9593,16 +9596,12 @@ export function useThreadSessionState(params: {
         || event.notification.method === "turn/failed"
         || event.notification.method === "turn/cancelled"
       ) {
-        if (isAcpBackendId(event.backend)) {
-          const terminalTurnId = readNotificationTurnId(event.notification);
-          if (terminalTurnId) consumedOptimisticActiveTurnKeysRef.current.add(`${targetThreadKey}:${terminalTurnId}`);
+        const terminalTurnId = readNotificationTurnId(event.notification);
+        if (terminalTurnId) {
+          consumedOptimisticActiveTurnKeysRef.current.add(`${targetThreadKey}:${terminalTurnId}`);
         }
         if (event.relatedReviewTurnId) {
           consumedOptimisticActiveTurnKeysRef.current.add(`${targetThreadKey}:${event.relatedReviewTurnId}`);
-          const terminalTurnId = readNotificationTurnId(event.notification);
-          if (terminalTurnId) {
-            consumedOptimisticActiveTurnKeysRef.current.add(`${targetThreadKey}:${terminalTurnId}`);
-          }
         }
         void desktopApi.logRendererDiagnostic?.({
           level: "info",
@@ -12304,7 +12303,10 @@ export function useThreadSessionState(params: {
   );
 
   const setActiveTurnId = useCallback(
-    (turnId?: string): void => {
+    (
+      turnId?: string,
+      options?: { expectedTurnId?: string; onlyIfUnconfirmed?: boolean; clearPendingStatus?: boolean },
+    ): void => {
       if (!threadKey) {
         return;
       }
@@ -12314,6 +12316,14 @@ export function useThreadSessionState(params: {
         // batch must record its turn before we consider the startup response.
         if (turnId && consumedOptimisticActiveTurnKeysRef.current.has(`${threadKey}:${turnId}`)) {
           return current;
+        }
+        if (turnId === undefined) {
+          if (options?.expectedTurnId !== undefined && current.activeTurnId !== options.expectedTurnId) {
+            return current;
+          }
+          if (options?.onlyIfUnconfirmed && current.confirmedActiveTurnId !== undefined) {
+            return current;
+          }
         }
 
         return {
@@ -12332,6 +12342,7 @@ export function useThreadSessionState(params: {
           expectOwnUpdate: Boolean(turnId) || current.expectOwnUpdate,
           interacted: Boolean(turnId) || current.interacted,
           lastTouchedAt: Date.now(),
+          ...(turnId === undefined && options?.clearPendingStatus ? { pendingStatusText: undefined } : {}),
           recentlyCompletedTurnUsage: undefined,
         };
       });
