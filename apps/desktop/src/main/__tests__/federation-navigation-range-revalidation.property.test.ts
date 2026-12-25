@@ -208,6 +208,59 @@ it("sends one edited row across 65 pages shared by two owners and five window qu
   expect(peers.map(({ viewer }) => [viewer.traffic.rpcs, viewer.traffic.rows])).toEqual([[2, 1], [3, 0]]);
 });
 
+it.each(["head", "continuation"] as const)("keeps the latest completed range after a delayed %s reply", async part => {
+  const o = owner(8);
+  const viewer = o.connect();
+  await walk(viewer.read, 8, 2);
+  const cursor = part === "continuation" ? (await viewer.read(request(2))).nextCursor : undefined;
+  const reply = Promise.withResolvers<FederationNavigationPageResult>();
+  const sent = Promise.withResolvers<FederationNavigationPageRequest>();
+  const delayed = viewer.cache().read(request(2, cursor), query => {
+    sent.resolve(query);
+    return reply.promise;
+  }, true);
+  const earlier = await viewer.raw(await sent.promise);
+  o.rename(3, "new title");
+  await walk(viewer.read, 8, 2);
+  reply.resolve(earlier);
+  await delayed;
+  viewer.clear();
+  expect(contents(await walk(viewer.read, 8, 2))).toEqual(contents(await o.fresh(8, 2)));
+  expect(viewer.traffic.rpcs).toBe(1);
+  expect(viewer.traffic.rows).toBe(0);
+});
+
+it("revalidates 65 two-page walks in one reply each even when every head arrives first", async () => {
+  const cache = new RemoteNavigationPageBaselines();
+  const peers = Array.from({ length: 13 }, (_, i) => {
+    const remote = { ...target, instanceId: `owner-${i}` };
+    const o = owner(10, 0, remote);
+    o.threads.forEach((thread, j) => { thread.title = `group${Math.floor(j / 2)}: ${j}`; });
+    o.publish();
+    return { remote, o, viewer: o.connect() };
+  });
+  const windows = peers.flatMap(({ remote, o, viewer }) => Array.from({ length: 5 }, (_, i) => ({
+    read: (cursor?: string) => cache.read({ ...request(1, cursor), federationTarget: remote,
+      query: { kind: "lens", lens: "inbox", filter: `group${i}:` } }, viewer.raw, true, true),
+    expected: () => o.threads.slice(i * 2, i * 2 + 2).map(t => t.title),
+  })));
+  async function refresh() {
+    const heads: NavigationQueryPage[] = [];
+    for (const w of windows) heads.push(await w.read());
+    for (const [i, w] of windows.entries()) {
+      const head = heads[i]!;
+      const tail = await w.read(head.nextCursor);
+      expect([head.entries[0]!.row.title, tail.entries[0]!.row.title]).toEqual(w.expected());
+    }
+  }
+  await refresh();
+  peers[0]!.o.rename(1, "group0: edited");
+  for (const { viewer } of peers) viewer.clear();
+  await refresh();
+  expect(peers.reduce((sum, p) => sum + p.viewer.traffic.rows, 0)).toBe(1);
+  expect(peers.reduce((sum, p) => sum + p.viewer.traffic.rpcs, 0)).toBe(65);
+});
+
 // A range sends only new or edited rows, regardless of how many page boundaries shift.
 it("budgets reorder, membership and insertion changes across a retained 400-row range", async () => {
   const changes = {
