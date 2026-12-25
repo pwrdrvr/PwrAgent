@@ -11285,6 +11285,7 @@ export class DesktopFederationRuntime {
         && this.remoteTargetSupportsCapability(target, "thread_dependencies_v1")
         && this.remoteTargetSupportsCapability(target, "turn_control");
     };
+    const MAX_CURSOR_EXPIRED_RETRIES = 3;
     for (const topic of topics) {
       const existing = watches.get(topic);
       const want = wantsTopic(topic);
@@ -11292,17 +11293,35 @@ export class DesktopFederationRuntime {
       watches.delete(topic);
       existing?.suspend();
       if (!want) continue;
+      let cursorRetries = 0;
+      let retryPending = false;
       const current = () => this.nativeWatches.get(peer) === watches && watches.get(topic) === handle
         && !client.sessionSignal?.aborted;
-      const failed = () => {
+      const failed = (error?: unknown) => {
         if (watches.get(topic) !== handle) return;
+        const cursorExpired = (error instanceof CommandError && error.code === WireErrorCode.ERR_CURSOR_EXPIRED)
+          || error === WireErrorCode.ERR_CURSOR_EXPIRED;
+        if (cursorExpired && current() && cursorRetries < MAX_CURSOR_EXPIRED_RETRIES) {
+          if (retryPending) return;
+          retryPending = true;
+          cursorRetries += 1;
+          queueMicrotask(() => {
+            retryPending = false;
+            if (current()) void stream.resume().catch(failed);
+          });
+          return;
+        }
         watches.delete(topic);
         if (topic === "shutdown" && this.nativeWatches.get(peer) === watches) this.shutdown.disconnected(peer);
       };
       const stream = client.watchOwner(topic, event => {
-        if (current()) this.receiveNativeOwnerEvent(peer, event);
+        if (!current()) return;
+        cursorRetries = 0;
+        this.receiveNativeOwnerEvent(peer, event);
       }, failed, () => {
-        if (!current() || topic !== "todo_feed") return;
+        if (!current()) return;
+        cursorRetries = 0;
+        if (topic !== "todo_feed") return;
         const watch = this.todoFeedWatches.get(peer);
         if (watch) watch.route = this.nextHopPeerId(peer);
         this.notifyRemoteBackendEventListeners({

@@ -113,15 +113,16 @@ export function useThreadDependencyIndicatorsContext(): ThreadDependencyIndicato
 
 /**
  * Events that can change which Continue After waits are active for this window:
- * local updates, federated invalidations (v2 and PWFv3 `thread_dependencies`),
- * stream resets, and peer reconnects.
+ * local updates, federated invalidations (v2 and PWFv3 `thread_dependencies`,
+ * including PWFv3 initial watch snapshots, reconnects, and `SUB_RESET`), and
+ * peer reconnects. Per-thread `federation/eventStream/changed` notifications
+ * are excluded because PWFv3 emits one on every thread click.
  */
 export function isThreadDependencyRefreshEvent(event: AgentEvent): boolean {
   const { notification } = event;
   if (notification.method === "thread/dependencies/updated") return true;
   if (notification.method === "navigation/invalidated"
     && notification.params.sourceMethod === "thread/dependencies/updated") return true;
-  if (notification.method === "federation/eventStream/changed") return true;
   if (notification.method === "federation/peerStatus/changed"
     && notification.params.status === "connected") return true;
   return false;
@@ -129,10 +130,10 @@ export function isThreadDependencyRefreshEvent(event: AgentEvent): boolean {
 
 /**
  * Lists the active registrations of this instance and its connected peers,
- * and refreshes on every Continue After update, federated invalidation, stream
- * reset, or peer reconnect. In a remote window, main asks that window's
- * instance. A failed refresh keeps the last list: a row losing its chip would
- * read as the wait having ended.
+ * and refreshes on every Continue After update, federated invalidation, or
+ * peer reconnect. In a remote window, main asks that window's instance. A
+ * failed refresh keeps the last list: a row losing its chip would read as the
+ * wait having ended.
  */
 export function useThreadDependencyIndicators(desktopApi?: DesktopApi): ReadonlyMap<string, ThreadDependencyIndicator> {
   const [indicators, setIndicators] = useState(EMPTY);

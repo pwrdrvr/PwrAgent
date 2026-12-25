@@ -4,7 +4,7 @@ import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { isThreadDependencyRefreshEvent } from "../useThreadDependencyIndicators";
 
 describe("isThreadDependencyRefreshEvent", () => {
-  it("matches exactly dependency updates, dependency invalidations, stream resets, and peer reconnects", () => {
+  it("matches exactly dependency updates, dependency invalidations, and peer reconnects (never per-thread stream installs)", () => {
     fc.assert(fc.property(
       fc.constantFrom(
         "thread/dependencies/updated",
@@ -27,7 +27,6 @@ describe("isThreadDependencyRefreshEvent", () => {
         } as unknown as AgentEvent;
         const expected = method === "thread/dependencies/updated"
           || (method === "navigation/invalidated" && sourceMethod === "thread/dependencies/updated")
-          || method === "federation/eventStream/changed"
           || (method === "federation/peerStatus/changed" && status === "connected");
         expect(isThreadDependencyRefreshEvent(event)).toBe(expected);
       },

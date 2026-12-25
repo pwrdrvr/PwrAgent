@@ -306,7 +306,9 @@ describe("useThreadDependencyIndicators", () => {
     expect(manage).toHaveBeenCalledTimes(2);
     expect(screen.getByRole("status")).toHaveTextContent("Waiting");
 
-    // Unrelated navigation invalidations and non-connected peer statuses do not trigger a refresh.
+    // Unrelated navigation invalidations, per-thread PWFv3 transcript stream
+    // installs (federation/eventStream/changed), and non-connected peer
+    // statuses must never trigger a refresh (prevents O(clicks * peers) storms).
     act(() => {
       listener!({
         backend: "codex",
@@ -318,30 +320,27 @@ describe("useThreadDependencyIndicators", () => {
         federationTarget: { scope: "remote", instanceId: "owner_m2" },
         notification: { method: "federation/peerStatus/changed", params: { instanceId: "owner_m2", status: "disconnected" } },
       } as AgentEvent);
+      for (let click = 0; click < 20; click++) {
+        listener!({
+          backend: "codex",
+          federationTarget: { scope: "remote", instanceId: "owner_m2" },
+          notification: { method: "federation/eventStream/changed", params: { instanceId: "owner_m2", epoch: `switch-${click}` } },
+        } as AgentEvent);
+      }
     });
     await act(async () => { await vi.advanceTimersByTimeAsync(200); });
     expect(manage).toHaveBeenCalledTimes(2);
 
-    // Stream reset and peer reconnect both refresh.
+    // Peer reconnect refreshes and updates the chip.
     current = [];
-    act(() => listener!({
-      backend: "codex",
-      federationTarget: { scope: "remote", instanceId: "owner_m2" },
-      notification: { method: "federation/eventStream/changed", params: { instanceId: "owner_m2", epoch: "e2" } },
-    } as AgentEvent));
-    await act(async () => { await vi.advanceTimersByTimeAsync(200); });
-    expect(manage).toHaveBeenCalledTimes(3);
-    expect(screen.getByRole("status")).toHaveTextContent("none");
-
-    current = [cpuWait];
     act(() => listener!({
       backend: "codex",
       federationTarget: { scope: "remote", instanceId: "owner_m2" },
       notification: { method: "federation/peerStatus/changed", params: { instanceId: "owner_m2", status: "connected" } },
     } as AgentEvent));
     await act(async () => { await vi.advanceTimersByTimeAsync(200); });
-    expect(manage).toHaveBeenCalledTimes(4);
-    expect(screen.getByRole("status")).toHaveTextContent("Waiting");
+    expect(manage).toHaveBeenCalledTimes(3);
+    expect(screen.getByRole("status")).toHaveTextContent("none");
   });
 });
 
