@@ -3,8 +3,16 @@ import { describe, expect, it, vi } from "vitest";
 import type { CommandReceiptStore } from "@pwragent/owner-core/pwf3-command-receipts";
 import type { FederationCapability } from "@pwragent/shared/contracts/federation";
 import type { PrSummary } from "@pwragent/shared/contracts/navigation";
-import { Pwf3GrantScope, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3GrantScope, Pwf3ProfileId, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import {
+  desktopEntry,
+  pullRequest,
+  stripV9PullRequestFromDesktopEntry,
+  withPullRequestThreadsVersion,
+} from "@pwragent/shared/contracts/pwf3-navigation-fields";
 import { PeerRole, type Dispatch, type DomainRead } from "@pwragent/shared/contracts/pwf3-registry";
+import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { decodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { canBypassPullRequestProtection } from "@pwragent/shared/pull-request-merge-offer";
 import { prSummariesEqual } from "../app-server/thread-pull-request-summaries";
 import { createDesktopDomainAdapter } from "../federation/pwf3-desktop-domain-adapter";
@@ -167,7 +175,11 @@ describe("PWF3 git-write, PR merge, and viewer desktop peer ops (MBT, DST, scali
         // Universal safety invariants across every schedule:
         for (const call of submitted) {
           expect(call.method).toBe(method);
-          expect(call.prAtSubmit.allowedMergeMethods).toContain(method);
+          const wasQueueEnqueue = !call.bypassChecks
+            && Boolean(call.prAtSubmit.mergeQueue && call.prAtSubmit.mergeQueue.state !== "merged_by_queue");
+          if (!wasQueueEnqueue) {
+            expect(call.prAtSubmit.allowedMergeMethods).toContain(method);
+          }
           if (call.bypassChecks) {
             expect(call.prAtSubmit.viewerCanMergeAsAdmin).toBe(true);
             expect(call.prAtSubmit.githubStack).toBeUndefined();
@@ -213,6 +225,136 @@ describe("PWF3 git-write, PR merge, and viewer desktop peer ops (MBT, DST, scali
     expect(await backend.mergeThreadPullRequestV1({ ...thread, url, method: "squash" }))
       .toEqual({ ok: true, summary: "Added #42 to the merge queue", queued: true });
     expect(submit).toHaveBeenCalledTimes(1);
+  });
+
+  it("named counterexample: remote merge-queue enqueue succeeds even when repository disables squash merges", async () => {
+    const { backend, owner, viewer } = await network(false, false, undefined, undefined, undefined, false, true);
+    for (const node of [owner, viewer]) node.caps.push("thread_git_actions_v1", "thread_pull_request_merge_v1");
+    const thread = { backend: "codex", threadId: "t" } as const;
+    const url = "https://github.com/pwrdrvr/PwrAgnt/pull/42";
+    const mergeOnlyQueuedPr = makePr({
+      allowedMergeMethods: ["merge"],
+      mergeProtectionBlocked: true,
+      viewerCanMergeAsAdmin: true,
+      mergeQueue: { kind: "merge_queue", state: "not_queued" },
+    });
+    const submit = vi.fn(async () => ({ summary: "Added #42 to the merge queue", queued: true as const }));
+    Object.assign(owner.desktop.backend, {
+      readThreadPullRequestMergeV1: async () => ({ fallback: "squash" }),
+      refreshThreadPullRequests: async () => ({
+        ...thread,
+        provider: "github.com",
+        prs: [mergeOnlyQueuedPr],
+        ghAvailable: true,
+      }),
+      mergeThreadPullRequestV1: (input: unknown, options: { expectedHeadSha?: string }) =>
+        mergeThreadPullRequestForPeer(input, (owned) => mergeThreadPullRequest({
+          readThreadPullRequestUrls: () => [url],
+          readPreference: async () => ({}),
+          defaultMethod: () => "squash",
+          resolveCwd: async () => undefined,
+          assertNotHeld: () => {},
+          merge: submit,
+          refresh: async () => undefined,
+        }, owned, options)),
+    });
+
+    // Queue enqueue submits method "squash" even when repo only allows "merge"; preflight must admit it.
+    expect(await backend.mergeThreadPullRequestV1({ ...thread, url, method: "squash" }))
+      .toEqual({ ok: true, summary: "Added #42 to the merge queue", queued: true });
+    expect(submit).toHaveBeenCalledTimes(1);
+
+    // Explicit bypass on the same repo still enforces allowedMergeMethods.
+    expect(await backend.mergeThreadPullRequestV1({ ...thread, url, method: "squash", bypassChecks: true }))
+      .toMatchObject({ ok: false });
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
+
+  it("named counterexample: THREADS_CORE <= v8 omits pullRequest keys 36-37 across wire encoding and live PWF3 responses", async () => {
+    const prWithV9 = {
+      provider: "github.com",
+      number: 42,
+      org: "pwrdrvr",
+      repo: "PwrAgnt",
+      state: "failing" as const,
+      url: "https://github.com/pwrdrvr/PwrAgnt/pull/42",
+      mergeProtectionBlocked: true,
+      viewerCanMergeAsAdmin: true,
+    };
+    const v8Wire = withPullRequestThreadsVersion(8, () => encodeValue(pullRequest, prWithV9)) as Map<number, unknown>;
+    expect(v8Wire.has(36)).toBe(false);
+    expect(v8Wire.has(37)).toBe(false);
+    const v9Wire = withPullRequestThreadsVersion(9, () => encodeValue(pullRequest, prWithV9)) as Map<number, unknown>;
+    expect(v9Wire.get(36)).toBe(true);
+    expect(v9Wire.get(37)).toBe(true);
+
+    // Desktop entry CBOR downgrade strips keys 36-37 and is a no-op when absent.
+    const makeEntry = (pr: typeof prWithV9 | Omit<typeof prWithV9, "mergeProtectionBlocked" | "viewerCanMergeAsAdmin">) => encodeValue(desktopEntry, {
+      fields: {
+        titleSource: "explicit",
+        inbox: { inInbox: false },
+        linkedDirectories: [],
+        rowRevision: "rev-1",
+        ordinaryChildCount: 0,
+        nativeSubAgentGroupPresent: false,
+        queueCount: 0,
+        queueState: "ready",
+        prs: [pr],
+      },
+      orderKey: "a",
+    });
+    const entryV9 = makeEntry(prWithV9);
+    const downgraded = stripV9PullRequestFromDesktopEntry(entryV9);
+    expect(downgraded).not.toBe(entryV9);
+    const decodedDowngraded = decodeValue(desktopEntry, downgraded);
+    expect(decodedDowngraded.fields.prs?.[0]?.mergeProtectionBlocked).toBeUndefined();
+    expect(decodedDowngraded.fields.prs?.[0]?.viewerCanMergeAsAdmin).toBeUndefined();
+    const { mergeProtectionBlocked: _b, viewerCanMergeAsAdmin: _a, ...prWithoutV9 } = prWithV9;
+    const entryV8 = makeEntry(prWithoutV9);
+    expect(stripV9PullRequestFromDesktopEntry(entryV8)).toBe(entryV8);
+
+    // Live PWF3 v8 link strips keys 36-37 on git.pullRequests wire replies while v9 preserves them.
+    const framesV8: Uint8Array[] = [];
+    const graphV8 = await network(false, false, undefined, (_rx, _tx, frame) => {
+      if (frame.lane === 2 && frame.frameType === 2) framesV8.push(frame.payload);
+    }, 8, false, true);
+    const pr = makePr({ mergeProtectionBlocked: true, viewerCanMergeAsAdmin: true });
+    Object.assign(graphV8.owner.desktop.backend, {
+      refreshThreadPullRequests: async () => ({
+        backend: "codex", threadId: "t", provider: "github.com",
+        providerAvailable: true, ghAvailable: true, refreshStarted: true, prs: [pr],
+      }),
+    });
+    expect(graphV8.first.server.profiles?.get(Pwf3ProfileId.THREADS_CORE)).toBe(8);
+    const v8Res = await graphV8.backend.refreshThreadPullRequests({ backend: "codex", threadId: "t", provider: "github.com", trigger: "user" });
+    expect(v8Res.prs[0]?.mergeProtectionBlocked).toBeUndefined();
+    expect(v8Res.prs[0]?.viewerCanMergeAsAdmin).toBeUndefined();
+    // Verify no CBOR map in the wire reply carries integer key 36 or 37.
+    const hasV9PrKey = (value: unknown): boolean => {
+      if (value instanceof Map) {
+        if (value.get(1) === "github.com" && value.get(2) === 42 && (value.has(36) || value.has(37))) return true;
+        for (const child of value.values()) if (hasV9PrKey(child)) return true;
+      } else if (Array.isArray(value)) {
+        for (const child of value) if (hasV9PrKey(child)) return true;
+      }
+      return false;
+    };
+    for (const payload of framesV8) {
+      const decoded = decodeCbor(payload);
+      expect(decoded.ok && hasV9PrKey(decoded.value)).toBe(false);
+    }
+
+    // Live PWF3 v9 link preserves mergeProtectionBlocked and viewerCanMergeAsAdmin.
+    const graphV9 = await network(false, false, undefined, undefined, 9, false, true);
+    Object.assign(graphV9.owner.desktop.backend, {
+      refreshThreadPullRequests: async () => ({
+        backend: "codex", threadId: "t", provider: "github.com",
+        providerAvailable: true, ghAvailable: true, refreshStarted: true, prs: [pr],
+      }),
+    });
+    const v9Res = await graphV9.backend.refreshThreadPullRequests({ backend: "codex", threadId: "t", provider: "github.com", trigger: "user" });
+    expect(v9Res.prs[0]?.mergeProtectionBlocked).toBe(true);
+    expect(v9Res.prs[0]?.viewerCanMergeAsAdmin).toBe(true);
   });
 
   it("named counterexample: explicit bypassChecks skips mergeThroughQueue on a merge-queue repo and runs gh pr merge --admin", async () => {

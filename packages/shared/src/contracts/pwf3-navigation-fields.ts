@@ -1,7 +1,8 @@
 import {
-  array, bool, enumeration as one, literal, optional as opt, refine, struct as row,
-  text, u32, u53, type Schema,
+  array, bool, decodeValue, encodeValue, enumeration as one, literal, optional as opt, refine, struct as row,
+  text, u32, u53, type Infer, type Schema,
 } from "./pwf3-schema";
+import type { DetCbor } from "./pwf3";
 import type { AppServerBackendKind } from "./normalized-app-server";
 
 const id = text(512, 1);
@@ -48,7 +49,23 @@ export const mergeQueue = row({
   removedAt: opt(u53), removedReason: opt(one("checks_failed", "checks_timed_out", "merge_conflict", "other")),
   removedReasonText: opt(label),
 });
-export const pullRequest = row({
+// Keys 36-37 (mergeProtectionBlocked, viewerCanMergeAsAdmin) were added in
+// THREADS_CORE v9. Closed <= v8 decoders reject unknown integer keys, so
+// omit them whenever encoding for a link or viewer below v9.
+const PULL_REQUEST_V9_THREADS_VERSION = 9;
+let encodingThreadsVersion: number | undefined;
+
+export function withPullRequestThreadsVersion<T>(threadsVersion: number | undefined, run: () => T): T {
+  const outer = encodingThreadsVersion;
+  encodingThreadsVersion = threadsVersion;
+  try {
+    return run();
+  } finally {
+    encodingThreadsVersion = outer;
+  }
+}
+
+const pullRequestBase = row({
   provider: id, number: u32, org: id, repo: id, sourceRepository: opt(row({ provider: id, org: id, repo: id })),
   title: opt(path), labels: opt(array(label, 128)), baseRefName: opt(id), baseSha: opt(id), headRefName: opt(id),
   linkedDirectoryPaths: opt(array(path, 64)), explicitlyAttached: opt(literal(true)), autoFixOff: opt(literal(true)),
@@ -63,6 +80,21 @@ export const pullRequest = row({
   commitCount: opt(u32), createdAt: opt(u53), mergedAt: opt(u53), closedAt: opt(u53), url: path,
   mergeProtectionBlocked: opt(bool), viewerCanMergeAsAdmin: opt(bool),
 });
+
+export const pullRequest: Schema<Infer<typeof pullRequestBase>> = {
+  describe: () => pullRequestBase.describe(),
+  parse(input, mode, path) {
+    if (mode === "encode" && encodingThreadsVersion !== undefined
+      && encodingThreadsVersion < PULL_REQUEST_V9_THREADS_VERSION
+      && input && typeof input === "object" && !Array.isArray(input)
+      && ("mergeProtectionBlocked" in input || "viewerCanMergeAsAdmin" in input)) {
+      const { mergeProtectionBlocked: _blocked, viewerCanMergeAsAdmin: _admin, ...compat } =
+        input as Record<string, unknown>;
+      return pullRequestBase.parse(compat, mode, path);
+    }
+    return pullRequestBase.parse(input, mode, path);
+  },
+};
 
 // Closed, ordered fields shared by the sidebar and the detail header. A new
 // local summary property must never become visible to a viewer by accident.
@@ -99,6 +131,15 @@ export const desktopEntry = row({
   fields: row(entryFields), orderKey: path, siblingOrder: opt(u53), attentionRank: opt(u53),
   parent: opt(identity), directoryAncestors: opt(array(identity, 64)),
 });
+
+/** Strip THREADS_CORE v9 pullRequest keys (36-37) from an encoded desktopEntry for <= v8 links. */
+export function stripV9PullRequestFromDesktopEntry(entry: DetCbor): DetCbor {
+  const decoded = decodeValue(desktopEntry, entry);
+  if (!decoded.fields.prs?.some(pr => pr.mergeProtectionBlocked !== undefined || pr.viewerCanMergeAsAdmin !== undefined)) {
+    return entry;
+  }
+  return withPullRequestThreadsVersion(PULL_REQUEST_V9_THREADS_VERSION - 1, () => encodeValue(desktopEntry, decoded));
+}
 export const selectedSummary = row({ title: label, ...summaryFields });
 const facet = row({ emoji: text(128), count: u32 });
 export const lensMetadata = row({

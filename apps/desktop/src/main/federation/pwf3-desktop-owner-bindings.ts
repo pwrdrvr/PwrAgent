@@ -269,12 +269,13 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
       || refreshed.providerAvailable === false) throw new CommandError(E.ERR_CONFLICT);
     const method = options?.method ?? "squash";
     const bypass = options?.bypassChecks === true;
-    const methodAllowed = (ref.kind !== "gitlab" || method !== "rebase")
-      && (!pr.allowedMergeMethods || pr.allowedMergeMethods.includes(method));
+    const queueEnqueue = !bypass && Boolean(pr.mergeQueue && pr.mergeQueue.state !== "merged_by_queue");
+    const methodAllowed = queueEnqueue
+      || ((ref.kind !== "gitlab" || method !== "rebase")
+        && (!pr.allowedMergeMethods || pr.allowedMergeMethods.includes(method)));
     const protectionReady = bypass
       ? ref.kind === "github" && !pr.githubStack && pr.viewerCanMergeAsAdmin === true
-      : pr.mergeProtectionBlocked !== true
-        || Boolean(pr.mergeQueue && pr.mergeQueue.state !== "merged_by_queue");
+      : pr.mergeProtectionBlocked !== true || queueEnqueue;
     return {
       repository: ref.org + "/" + ref.repo, pr: ref.number, head: pr.headSha, base: pr.baseSha,
       ready: refreshed.provider === ref.provider && !refreshed.skippedReason && !refreshed.shortCircuited
