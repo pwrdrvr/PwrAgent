@@ -358,6 +358,104 @@ it.each([
   expect(viewer.traffic.rpcs).toBe(expected);
 });
 
+it.each(["wrong slot", "wrong base", "outside range", "wrong order key", "extra reference", "stale patch"])(
+  "reads the owner for a batched page with a bad cross-page reference (%s)", async (fault) => {
+    const o = owner(12);
+    const viewer = o.connect();
+    await walk(viewer.read, 12, 3);
+    o.threads[10] = { ...o.threads[10]!, updatedAt: 1_000 };
+    o.publish();
+    viewer.clear();
+    const read: Read = query => viewer.cache().read(query, async sent => {
+      const reply = await viewer.raw(sent);
+      if (reply.ownerRangePages) {
+        const patch = reply.ownerRangePages[1]!.ownerPagePatch!;
+        const ref = patch.rangeRows![0]!;
+        expect(ref.slice(0, 2)).toEqual([1, 2]);
+        if (fault === "wrong slot") ref[1] = 1;
+        if (fault === "wrong base") ref[0] = 0;
+        if (fault === "outside range") ref[0] = 4;
+        if (fault === "wrong order key") patch.orderKeys![0] = "forged";
+        if (fault === "extra reference") patch.rangeRows![1] = ref;
+        if (fault === "stale patch") patch.token = patch.base!;
+      }
+      return reply;
+    }, true, true);
+    const pages = await walk(read, 12, 3);
+    expect(contents(pages)).toEqual(contents(await o.fresh(12, 3)));
+    // Keep the valid prefix. Read the bad page and its successor from the owner.
+    expect(viewer.sent.map(sent => sent.cursor)).toEqual([undefined, pages[1]!.nextCursor, pages[2]!.nextCursor]);
+  },
+);
+
+it("repairs a head with a stale forward reference and discards its batch", async () => {
+  const o = owner(12);
+  const viewer = o.connect();
+  await walk(viewer.read, 12, 3);
+  // The owner still recognizes a previous token, but the viewer has replaced
+  // its copy. Echoing that token must never substitute the viewer's newer row.
+  const oldBase = viewer.results[1]!.ownerPagePatch!.token;
+  const original = o.threads[3]!;
+  o.rename(3, "only in the newer base");
+  await walk(viewer.read, 12, 3);
+  o.threads[3] = original;
+  o.threads.splice(1, 1);
+  o.publish();
+  viewer.clear();
+  const read: Read = query => viewer.cache().read(query, async sent => {
+    if (sent.ownerRange) sent.ownerRange[0]!.base = oldBase;
+    const reply = await viewer.raw(sent);
+    if (reply.ownerRangePages) {
+      const ref = reply.ownerPagePatch!.rangeRows![2]!;
+      expect(ref.slice(0, 2)).toEqual([1, 0]);
+    }
+    return reply;
+  }, true, true);
+  const pages = await walk(read, 12, 3);
+  expect(contents(pages)).toEqual(contents(await o.fresh(12, 3)));
+  expect(viewer.sent[1]!.ownerPageBase).toBe("");
+  expect(viewer.sent.slice(1).every(sent => !sent.ownerRange && !sent.reuseRangeRows)).toBe(true);
+  expect(viewer.traffic.rpcs).toBe(5);
+});
+
+it("interleaves changed payloads with references from both sides of a page", async () => {
+  const o = owner(12);
+  const viewer = o.connect();
+  await walk(viewer.read, 12, 4);
+  // Move two rows into the middle page by moving their neighbours out.
+  o.threads[4] = { ...o.threads[4]!, updatedAt: 1_000 };
+  o.threads[7] = { ...o.threads[7]!, updatedAt: 0 };
+  o.rename(5, "edited between references");
+  viewer.clear();
+  const pages = await walk(viewer.read, 12, 4);
+  expect(contents(pages)).toEqual(contents(await o.fresh(12, 4)));
+  const middle = viewer.results[0]!.ownerRangePages![0]!;
+  expect(Object.keys(middle.ownerPagePatch!.rangeRows!)).toEqual(["0", "3"]);
+  expect(middle.entries.map(entry => entry.row.id)).toEqual(["5"]);
+  expect([viewer.traffic.rpcs, viewer.traffic.rows]).toEqual([1, 3]);
+});
+
+it.each(["without opt-in", "with an unknown source base", "with one-row pages"])(
+  "sends only owner-confirmed range references %s", async mode => {
+    const o = owner(4);
+    const viewer = o.connect();
+    await walk(viewer.read, 4, 1);
+    o.threads.push({ ...o.threads[0]!, id: "new", updatedAt: 1_000 });
+    o.publish();
+    viewer.clear();
+    const read: Read = query => viewer.cache().read(query, async sent => {
+      if (mode === "without opt-in") delete sent.reuseRangeRows;
+      if (mode === "with an unknown source base" && sent.ownerRange) sent.ownerRange[0]!.base = "unknown";
+      return viewer.raw(sent);
+    }, true, true);
+    const pages = await walk(read, 4, 1);
+    expect(contents(pages)).toEqual(contents(await o.fresh(4, 1)));
+    // An unknown base forces both that page and its dependent to send their payloads.
+    const expected = mode === "without opt-in" ? 4 : mode === "with an unknown source base" ? 3 : 1;
+    expect([viewer.traffic.rpcs, viewer.traffic.rows]).toEqual([1, expected]);
+  },
+);
+
 it("reads the owner for a full batched page that claims another offset", async () => {
   const o = owner(400);
   const viewer = o.connect();
@@ -621,7 +719,13 @@ it("serves each completed walk from one owner generation through interleaved edi
         })];
         if (action === "overlap") walks.push(walk(read, 200));
         const edit = scheduler.schedule(Promise.resolve(), "owner edit").then(() => {
-          o.rename((step * 37) % 200, `edit ${step}`);
+          // Alternate promotions and title edits. Keep the oracle in descending time order.
+          if (step % 2 === 0) {
+            o.threads.unshift({ ...o.threads.pop()!, updatedAt: 1_000 + step });
+            o.publish();
+          } else {
+            o.rename((step * 37) % 200, `edit ${step}`);
+          }
           versions.push(snapshot());
         });
         let done = false;
@@ -689,6 +793,23 @@ it.each([false, true])("revalidates a 304-row pinned group after one edit (range
   expect((await read()).threads).toEqual(next.threads);
   expect(viewer.traffic.rpcs).toBe(1);
   expect(viewer.results[0]!.unchanged).toBe(true);
+});
+
+it("restores a pinned group after a removal from its held continuation", async () => {
+  const o = pinnedGroup(104);
+  const viewer = o.connect();
+  const state: PinnedNavigationReadState = new Map();
+  const read = () => readFederationPinnedSnapshot({ getNavigationQueryPage: viewer.raw }, ["codex:0"], {}, state, true, true);
+  const first = await read();
+  const removed = first.threads[10]!.id;
+  o.threads.splice(o.threads.findIndex(row => row.id === removed), 1);
+  o.publish();
+  viewer.clear();
+  const next = await read();
+  const fresh = await readFederationPinnedSnapshot({ getNavigationQueryPage: o.connect("oracle").raw }, ["codex:0"]);
+  expect(next.threads).toEqual(fresh.threads);
+  // The parent's child count changed. The child crossing the boundary did not.
+  expect([viewer.traffic.rpcs, viewer.traffic.rows]).toEqual([1, 1]);
 });
 
 it("discards a pinned range batch when its head page needs a repair", async () => {
