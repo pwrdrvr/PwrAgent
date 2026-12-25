@@ -414,6 +414,10 @@ export function installThreadTodoRuntime(params: {
     event: ThreadTodosChangedEvent,
     options?: { skipNativeInvalidation?: boolean; nativeOnly?: boolean },
   ): void => {
+    if (!liveFeed.isLive && !options?.skipNativeInvalidation && !options?.nativeOnly) {
+      params.broadcast(event);
+      return;
+    }
     params.broadcast(event, {
       ...options,
       feedEpoch: liveFeed.epoch,
