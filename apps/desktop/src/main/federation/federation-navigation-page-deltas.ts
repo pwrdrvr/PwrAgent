@@ -22,7 +22,11 @@ export class NavigationBaselineCache<T> {
   private readonly entries = new Map<string, { value: T; bytes: number }>();
   private bytes = 0;
 
-  constructor(private readonly maxBytes: number, private readonly maxEntries: number) {}
+  constructor(
+    private readonly maxBytes: number,
+    private readonly maxEntries: number,
+    private readonly onDelete?: (key: string) => void,
+  ) {}
 
   get retainedBytes(): number {
     return this.bytes;
@@ -37,6 +41,7 @@ export class NavigationBaselineCache<T> {
     if (old) {
       this.bytes -= old.bytes;
       this.entries.delete(key);
+      this.onDelete?.(key);
     }
   }
 
@@ -45,7 +50,11 @@ export class NavigationBaselineCache<T> {
     if (bytes > this.maxBytes) return;
     this.entries.set(key, { value, bytes });
     this.bytes += bytes;
-    while (this.bytes > this.maxBytes || this.entries.size > this.maxEntries) {
+    this.trimTo(this.maxBytes);
+  }
+
+  trimTo(bytes: number): void {
+    while (this.entries.size && (this.bytes > bytes || this.entries.size > this.maxEntries)) {
       this.delete(this.entries.keys().next().value!);
     }
   }
@@ -69,11 +78,40 @@ function matchesPage(prior: OwnerBaseline, current: PageFingerprints, metadataHa
     && prior.order.every((key, i) => key === current.order[i]);
 }
 
+const requesterBytes = 256 * 1024;
+
+class RequesterBaselines {
+  // RemoteNavigationPageBaselines and readFederationPinnedSnapshot retain
+  // independent sets of tokens. Share the byte budget, not the page slots.
+  private readonly history = new NavigationBaselineCache<OwnerBaseline[]>(requesterBytes, 128);
+  private readonly clearHistory = (key: string) => this.history.delete(key);
+  private readonly sidebar = new NavigationBaselineCache<OwnerBaseline>(requesterBytes, 64, this.clearHistory);
+  private readonly pins = new NavigationBaselineCache<OwnerBaseline>(requesterBytes, 64, this.clearHistory);
+
+  get(key: string, pins: boolean): OwnerBaseline[] {
+    const latest = (pins ? this.pins : this.sidebar).get(key);
+    return latest ? [latest, ...(this.history.get(key) ?? [])] : [];
+  }
+
+  set(key: string, pins: boolean, offered: OwnerBaseline, older: OwnerBaseline[]): number {
+    const pages = pins ? this.pins : this.sidebar;
+    const other = pins ? this.sidebar : this.pins;
+    pages.set(key, offered, key.length + Buffer.byteLength(JSON.stringify(offered)));
+    other.trimTo(requesterBytes - pages.retainedBytes);
+    // A head edit must not evict the very continuation the range is about
+    // to read. Retain older versions only in space left by current offers.
+    const current = pages.retainedBytes + other.retainedBytes;
+    if (older.length && pages.get(key)) {
+      this.history.set(key, older, key.length + Buffer.byteLength(JSON.stringify(older)));
+    }
+    this.history.trimTo(requesterBytes - current);
+    return current + this.history.retainedBytes;
+  }
+}
+
 /** Fingerprints only. Every read still runs the authorized owner projection, including cursor validation. */
 export class FederationNavigationPageDeltas {
-  // Evict pages within a requester first. One viewer can retain 64 pages,
-  // but its offers (including overlaps) can spend at most 1/32 of the owner budget.
-  private readonly requesters = new NavigationBaselineCache<NavigationBaselineCache<OwnerBaseline[]>>(8 * 1024 * 1024, 128);
+  private readonly requesters = new NavigationBaselineCache<RequesterBaselines>(8 * 1024 * 1024, 128);
 
   encode(
     requester: string, connection: object, request: FederationNavigationPageRequest, page: NavigationQueryPage,
@@ -93,7 +131,8 @@ export class FederationNavigationPageDeltas {
     const key = ownerPageKey(requester, request, request.cursor ? page.rangeStart : undefined);
     const kind = collection(page);
     const scope = JSON.stringify([page.ownerEpoch, page.queryKey, page.rangeStart ?? 0, kind]);
-    const held = this.requesters.get(requester)?.get(key)?.filter(prior =>
+    const pins = request.readReason === "pins" && request.query.kind === "group-members";
+    const held = this.requesters.get(requester)?.get(key, pins).filter(prior =>
       prior.scope === scope && prior.connection.deref() === connection) ?? [];
     const confirmed = held.find(prior => prior.token === request.ownerPageBase);
     const current = navigationPageFingerprints(page);
@@ -128,15 +167,15 @@ export class FederationNavigationPageDeltas {
     }
     // Keep the latest distinct overlapping offer until the viewer confirms the
     // newest one. Never infer acceptance from the order of concurrent replies.
-    const baseline = [offered];
+    const older: OwnerBaseline[] = [];
     const overlapping = held[0] !== confirmed && held.find(prior => prior !== offered && prior !== confirmed);
-    if (overlapping) baseline.push(overlapping);
-    if (confirmed && confirmed !== offered) baseline.push(confirmed);
+    if (overlapping) older.push(overlapping);
+    if (confirmed && confirmed !== offered) older.push(confirmed);
     return { result, bytes, commit: () => {
-      const pages = this.requesters.get(requester) ?? new NavigationBaselineCache<OwnerBaseline[]>(256 * 1024, 64);
-      pages.set(key, baseline, Buffer.byteLength(JSON.stringify(baseline)) + key.length);
+      const pages = this.requesters.get(requester) ?? new RequesterBaselines();
+      const retained = pages.set(key, pins, offered, older);
       // Refresh recency and replace the previous charge only for committed replies.
-      this.requesters.set(requester, pages, Buffer.byteLength(requester) + pages.retainedBytes);
+      this.requesters.set(requester, pages, Buffer.byteLength(requester) + retained);
     } };
   }
 }

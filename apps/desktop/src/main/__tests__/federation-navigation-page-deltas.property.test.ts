@@ -355,6 +355,24 @@ it("keeps the accepted base when three overlapping reads see the same edit", asy
   expect(viewer.results.at(-1)!.entries).toHaveLength(1);
 });
 
+it("drops old offers before a head edit can evict the next live continuation", async () => {
+  const query = request(2);
+  const viewer = fixture(4).connect("source");
+  const page = await viewer.read(query);
+  const continuation = { ...query, cursor: page.nextCursor };
+  const tail = await viewer.read(continuation);
+  // Two pages fit together. Retaining a second copy of the head would displace the tail.
+  page.entries[0]!.orderKey = "x".repeat(100 * 1024);
+  tail.entries[0]!.orderKey = "y".repeat(100 * 1024);
+  const encoder = new FederationNavigationPageDeltas();
+  const connection = {};
+  const headBase = encoder.encode("viewer", connection, query, page).ownerPagePatch!.token;
+  const tailBase = encoder.encode("viewer", connection, continuation, tail).ownerPagePatch!.token;
+  page.entries[1]!.row.title = "edited";
+  expect(encoder.encode("viewer", connection, { ...query, ownerPageBase: headBase }, page).entries).toHaveLength(1);
+  expect(encoder.encode("viewer", connection, { ...continuation, ownerPageBase: tailBase }, tail).entries).toHaveLength(0);
+});
+
 it("evicts a busy requester's own pages first under key and byte pressure", async () => {
   const query = request(1);
   const page = await fixture(1).fresh(query);

@@ -643,6 +643,25 @@ function pinnedGroup(size: number) {
   return o;
 }
 
+it("retains all 64 sidebar pages alongside the independent pin snapshot", async () => {
+  const o = owner(32);
+  const viewer = o.connect();
+  const state: PinnedNavigationReadState = new Map();
+  const views = Array.from({ length: 4 }, (_, i): Read => query =>
+    viewer.read({ ...query, attentionView: { id: `window-${i}`, promoteOnTurnEnd: true } }));
+  for (const title of ["original", "edited", "edited again"]) {
+    o.rename(0, title);
+    viewer.clear();
+    for (const read of views) {
+      const pages = await walk(read, 32, 2);
+      expect(pages.flatMap(page => page.entries.map(entry => entry.row.title))).toEqual(o.threads.map(row => row.title));
+    }
+    if (title !== "original") expect([viewer.traffic.rpcs, viewer.traffic.rows]).toEqual([4, 4]);
+    const pins = await readFederationPinnedSnapshot({ getNavigationQueryPage: viewer.raw }, ["codex:0"], {}, state, true, true);
+    expect(pins.threads[0]!.title).toBe(title);
+  }
+});
+
 it.each([false, true])("revalidates a 304-row pinned group after one edit (range %s)", async (range) => {
   const o = pinnedGroup(304);
   const viewer = o.connect();
