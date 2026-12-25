@@ -1462,9 +1462,11 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
     // path, so it leaves on the route that is authorized now.
     dispatch: (request, budget, signal) => (domains() ?? link).dispatch(request, budget, signal),
     read: <Q extends DomainRead>(query: Q, budget: number, signal: AbortSignal) => {
-      const deadlineAt = Date.now() + budget;
-      return acrossRoutes(link, domains, signal, via =>
-        via.read(query, Math.max(0, deadlineAt - Date.now()), signal));
+      const startedAt = performance.now();
+      return acrossRoutes(link, domains, signal, via => {
+        const elapsed = Math.max(0, Math.floor(performance.now() - startedAt));
+        return via.read(query, Math.max(0, Math.min(budget, budget - elapsed)), signal);
+      });
     },
     receipt: (lookup, budget, signal) =>
       acrossRoutes(link, domains, signal, via => via.receipt(lookup, budget, signal)),
@@ -2230,7 +2232,9 @@ async function readAction(client: Client, actionId: string) {
 }
 
 function fleetBudget(options: Parameters<Backend["readFactoryPeerStatus"]>[1], budget: number) {
-  return Math.max(0, Math.min(budget, Math.ceil((options?.deadlineAt ?? Infinity) - Date.now())));
+  if (options?.deadlineAt === undefined) return budget;
+  if (!Number.isFinite(options.deadlineAt)) return 0;
+  return Math.max(0, Math.min(budget, Math.ceil(options.deadlineAt - Date.now())));
 }
 
 function fleetSignal(options: Parameters<Backend["readFactoryPeerStatus"]>[1], budget: number) {

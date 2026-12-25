@@ -124,6 +124,7 @@ const BASE_BRANCHES: ReadonlySet<string> = new Set(["main", "master", "develop",
  * Any other absent instance leaves ownership unverified.
  */
 export function holdAbsentMemberBranches(rows: readonly FactoryRepoThread[], members: readonly string[]) {
+  const memberSet = new Set(members);
   const branches = new Set<string>();
   const pullRequests = new Set<number>();
   const byHost = new Map<string, Set<string>>();
@@ -131,7 +132,7 @@ export function holdAbsentMemberBranches(rows: readonly FactoryRepoThread[], mem
   for (const row of rows) {
     if (row.status !== "offline") continue;
     const instanceId = parseThreadUrl(row.threadRef)?.instanceId;
-    if (!instanceId || !members.includes(instanceId)) {
+    if (!instanceId || !memberSet.has(instanceId)) {
       unverified = true;
       continue;
     }

@@ -83,6 +83,7 @@ import {
   trackedFactoryPath,
 } from "../factory/factory-local-authority";
 import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
+import { classifyFactoryPeerFailure } from "../factory/factory-federation-placement";
 import { checkedPeerInventory, describeFactoryPeerInventoryError, holdAbsentMemberBranches } from "../factory/factory-setup-inventory";
 import { factorySpentTodayUsd } from "../factory/factory-launch-spend";
 import { factoryFleetMembers } from "@pwragent/owner-core/factory-fleet";
@@ -8606,18 +8607,20 @@ class DesktopAppServerService {
                 isAlwaysOn: Boolean(response.isAlwaysOn),
                 assignments,
               });
+              const policiesByRepo = new Map(response.policies.map((entry) => [entry.repositoryKey, entry]));
               return {
                 instanceId: peer.target.instanceId,
                 instanceLabel: peer.shortLabel ?? peer.label,
                 canTogglePolicy: peer.capabilities.includes("turn_control"),
                 response,
+                policiesByRepo,
               };
             } catch (error) {
               return {
                 instanceId: peer.target.instanceId,
                 instanceLabel: peer.shortLabel ?? peer.label,
                 canTogglePolicy: peer.capabilities.includes("turn_control"),
-                error: error instanceof Error ? error.message : String(error),
+                error: classifyFactoryPeerFailure(error).detail,
               };
             }
           }),
@@ -8679,8 +8682,8 @@ class DesktopAppServerService {
         const connected = connectedById.get(peer.instanceId);
         const supportsV2 = peer.capabilities.includes(FACTORY_FEDERATION_V2_CAPABILITY);
         const fetched = peerResponseById.get(peer.instanceId);
-        const fetchedPolicy = fetched && "response" in fetched && fetched.response
-          ? fetched.response.policies.find((entry) => entry.repositoryKey === repoKey)
+        const fetchedPolicy = fetched && "policiesByRepo" in fetched && fetched.policiesByRepo
+          ? fetched.policiesByRepo.get(repoKey)
           : undefined;
         const cached = this.factoryPeerObservations.get(peer.instanceId);
         const peerAssignment = fetchedPolicy?.refinery?.assignment ?? cached?.assignmentsByRepo.get(repoKey);

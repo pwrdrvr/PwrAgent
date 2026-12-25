@@ -3,15 +3,17 @@ import { describe, expect, it, vi } from "vitest";
 import { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
 import { Pwf3GrantScope, WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { defaultFactoryAvailabilityPlan } from "@pwragent/shared/factory-availability";
-import { FACTORY_PEER_LOCAL_ITEMS_LIMIT } from "@pwragent/shared/factory-workflow";
+import { FACTORY_PEER_LOCAL_ITEMS_LIMIT, type FactoryPeerLocalItemsResponse } from "@pwragent/shared/factory-workflow";
 import { classifyFactoryPeerFailure, factoryDispatchNeverRan } from "../factory/factory-federation-placement";
 import {
   checkedPeerInventory,
   describeFactoryPeerInventoryError,
+  holdAbsentMemberBranches,
   IncompleteFactoryPeerInventory,
 } from "../factory/factory-setup-inventory";
 import { desktopGatewayGrants, DesktopRemoteBackend } from "../federation/pwf3-desktop-engine";
 import { gatewayOffer } from "../federation/pwf3-production-policy";
+import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 import { network } from "./helpers/pwf3-desktop-network";
 
 const REPO = "github.com/pwrdrvr/pwragnt";
@@ -57,7 +59,7 @@ describe("PWF3 Factory gateway grants and two-peer ownership reads", () => {
         const expectedPin = gatewayOffer | manage | (migrated & (OPERATIONS_MASK | Pwf3GrantScope.SCOPE_FACTORY_OPERATE));
         expect(pinScopes).toBe(expectedPin);
       }),
-      { numRuns: 200 },
+      { numRuns: dstRunCount(50) },
     );
   });
 
@@ -337,7 +339,171 @@ describe("PWF3 Factory gateway grants and two-peer ownership reads", () => {
           );
         },
       ),
-      { numRuns: 100 },
+      { numRuns: dstRunCount(50) },
     );
+  });
+
+  it("rejects factory.policies without thread_navigation and handles NaN deadlineAt fail-closed with ERR_DEADLINE_EXCEEDED", async () => {
+    const graph = await network(false, false, true);
+    const { viewer, owner } = graph;
+    const policiesHandler = vi.fn(async () => ({
+      instanceId: "viewer",
+      instanceLabel: "M2 Max",
+      refineryEligible: true,
+      policies: [],
+    }));
+    Object.assign(viewer.desktop.backend, { readFactoryPeerPolicies: policiesHandler });
+
+    const gatewayToPeer = reverseBackend(graph);
+    // NaN deadlineAt must fail closed with ERR_DEADLINE_EXCEEDED, never ERR_PROTOCOL_VIOLATION.
+    await expect(gatewayToPeer.readFactoryPeerPolicies(
+      { repositoryKeys: [REPO] },
+      { deadlineAt: Number.NaN },
+    )).rejects.toMatchObject({ code: WireErrorCode.ERR_DEADLINE_EXCEEDED });
+    expect(policiesHandler).not.toHaveBeenCalled();
+
+    // Removing thread_navigation denies factory.policies (repositories) fail-closed.
+    viewer.caps.splice(viewer.caps.indexOf("thread_navigation"), 1);
+    owner.caps.splice(owner.caps.indexOf("thread_navigation"), 1);
+    await expect(gatewayToPeer.readFactoryPeerPolicies(
+      { repositoryKeys: [REPO] },
+      { deadlineAt: Date.now() + 5_000 },
+    )).rejects.toMatchObject({ code: WireErrorCode.ERR_SCOPE_DENIED });
+    expect(policiesHandler).not.toHaveBeenCalled();
+  });
+
+  it("DST: backward clock jump never expands remaining deadline budget on route moves or fleetBudget", async () => {
+    const clock = createSimulatedClock(1_700_000_100_000);
+    try {
+      const graph = await network(false, false, true);
+      const { viewer } = graph;
+      let observedBudget = 0;
+      const itemsHandler = vi.fn(async (_request: unknown, options?: { deadlineAt?: number }) => {
+        observedBudget = (options?.deadlineAt ?? 0) - clock.now();
+        return { items: [], deliveryOwnership: { [REPO]: [] } };
+      });
+      Object.assign(viewer.desktop.backend, { readFactoryPeerLocalItems: itemsHandler });
+      const gatewayToPeer = reverseBackend(graph);
+
+      // Jump wall clock backward by 60s before a read with an 8s deadline:
+      // fleetBudget must clamp to the 15s cap instead of ballooning to 68s.
+      const callerDeadline = clock.now() + 8_000;
+      clock.jump(-60_000);
+      const result = await gatewayToPeer.readFactoryPeerLocalItems(
+        { repositoryKeys: [REPO], deliveryOwnership: true },
+        { deadlineAt: callerDeadline },
+      );
+      expect(checkedPeerInventory(result, REPO, "M2 Max")).toEqual([]);
+      expect(observedBudget).toBeLessThanOrEqual(15_000);
+    } finally {
+      clock.restore();
+    }
+  });
+
+  it("DST: multi-peer ownership aggregation is order-independent and fail-closed under scheduled interleavings", async () => {
+    type PeerOutcome = "complete" | "truncated" | "missing_repo" | "scope_denied" | "timeout" | "internal";
+    const peerSpec = fc.array(
+      fc.record({
+        label: fc.constantFrom("M2 Max", "M5 Max", "Outpost-1", "Outpost-2"),
+        outcome: fc.constantFrom<PeerOutcome>(
+          "complete", "truncated", "missing_repo", "scope_denied", "timeout", "internal",
+        ),
+        threadCount: fc.integer({ min: 0, max: 3 }),
+      }),
+      { minLength: 1, maxLength: 4 },
+    );
+
+    await fc.assert(
+      fc.asyncProperty(fc.scheduler(), peerSpec, async (scheduler, peers) => {
+        const warnings: string[] = [];
+        const collectedRefs: string[] = [];
+        let settled = false;
+
+        const run = Promise.all(
+          peers.map(async (peer, index) => {
+            try {
+              await scheduler.schedule(Promise.resolve(), `peer-${index}:${peer.outcome}`);
+              if (peer.outcome === "scope_denied") {
+                throw Object.assign(new Error("REMOTE_SECRET_SCOPE"), { code: WireErrorCode.ERR_SCOPE_DENIED });
+              }
+              if (peer.outcome === "timeout") {
+                throw Object.assign(new Error("REMOTE_SECRET_TIMEOUT"), { code: WireErrorCode.ERR_DEADLINE_EXCEEDED });
+              }
+              if (peer.outcome === "internal") {
+                throw Object.assign(new Error("REMOTE_SECRET_INTERNAL"), { code: WireErrorCode.ERR_INTERNAL });
+              }
+              const response: FactoryPeerLocalItemsResponse = peer.outcome === "truncated"
+                ? { items: [], truncated: true, deliveryOwnership: { [REPO]: [] } }
+                : peer.outcome === "missing_repo"
+                  ? { items: [], deliveryOwnership: {} }
+                  : {
+                    items: [],
+                    deliveryOwnership: {
+                      [REPO]: Array.from({ length: peer.threadCount }, (_, i) => ({
+                        threadRef: `pwragent://thread/p${index}-t${i}?backend=codex`,
+                        title: `Thread ${i}`,
+                        hostLabel: peer.label,
+                        status: "idle" as const,
+                        branches: [`feat/p${index}-${i}`],
+                        issueReferences: [],
+                        pullRequests: [],
+                      })),
+                    },
+                  };
+              const rows = checkedPeerInventory(response, REPO, peer.label);
+              for (const row of rows) collectedRefs.push(row.threadRef);
+            } catch (error) {
+              warnings.push(describeFactoryPeerInventoryError(peer.label, error));
+            }
+          }),
+        ).finally(() => {
+          settled = true;
+        });
+
+        await drainSchedulerUntil(scheduler, () => settled);
+        await run;
+
+        const expectedComplete = peers.every((peer) => peer.outcome === "complete");
+        const expectedFailures = peers.filter((peer) => peer.outcome !== "complete").length;
+        const expectedThreads = peers
+          .filter((peer) => peer.outcome === "complete")
+          .reduce((sum, peer) => sum + peer.threadCount, 0);
+
+        expect(warnings.length === 0).toBe(expectedComplete);
+        expect(warnings).toHaveLength(expectedFailures);
+        expect(collectedRefs).toHaveLength(expectedThreads);
+        for (const warning of warnings) {
+          expect(warning).not.toContain("REMOTE_SECRET_");
+        }
+      }),
+      { numRuns: dstRunCount(20) },
+    );
+  });
+
+  it("scaling: holdAbsentMemberBranches stays O(R + M) instead of scanning members per offline row", () => {
+    for (const memberCount of [16, 32, 64]) {
+      const rawMembers = Array.from({ length: memberCount }, (_, i) => `member-${i}`);
+      let memberReads = 0;
+      const members = new Proxy(rawMembers, {
+        get(target, prop, receiver) {
+          if (typeof prop === "string" && /^\d+$/.test(prop)) memberReads += 1;
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      const rows = Array.from({ length: memberCount * 4 }, (_, i) => ({
+        threadRef: `pwragent://thread/t-${i}?backend=codex&instanceId=member-${i % memberCount}`,
+        title: `Offline ${i}`,
+        hostLabel: `Host ${i % memberCount}`,
+        status: "offline" as const,
+        branches: [`feat/b-${i}`],
+        issueReferences: [],
+        pullRequests: [],
+      }));
+      const held = holdAbsentMemberBranches(rows, members);
+      expect(held.unverified).toBe(false);
+      // Pre-fix `members.includes(...)` scanned ~memberCount/2 per row (~2 * memberCount^2 reads).
+      // Set construction visits each member element once.
+      expect(memberReads).toBe(memberCount);
+    }
   });
 });
