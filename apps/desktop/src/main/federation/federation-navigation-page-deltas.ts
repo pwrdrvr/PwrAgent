@@ -26,7 +26,7 @@ export class NavigationBaselineCache<T> {
   constructor(
     private readonly maxBytes: number,
     private readonly maxEntries = maxBytes,
-    private readonly onDelete?: (key: string) => void,
+    private readonly onDelete?: (key: string, value: T) => void,
   ) {}
 
   get retainedBytes(): number {
@@ -42,7 +42,7 @@ export class NavigationBaselineCache<T> {
     if (old) {
       this.bytes -= old.bytes;
       this.entries.delete(key);
-      this.onDelete?.(key);
+      this.onDelete?.(key, old.value);
     }
   }
 

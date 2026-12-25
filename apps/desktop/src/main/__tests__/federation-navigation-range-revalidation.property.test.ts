@@ -242,6 +242,17 @@ it("retains a live walk across 128 unrelated heads on another owner", async () =
   expect([viewer.traffic.rpcs, viewer.traffic.rows]).toEqual([1, 1]);
 });
 
+it("releases a walk when its last cursor hint is evicted", async () => {
+  const viewer = owner(2).connect();
+  const cache = viewer.cache();
+  const first = await viewer.raw({ ...request(1), ownerPageBase: "" });
+  // Replay a two-page inventory under distinct owner scopes to fill the hint cache.
+  for (let i = 0; i < 129; i++) {
+    await cache.read({ ...request(1), federationTarget: { scope: "remote", instanceId: String(i) } }, async () => first, true);
+  }
+  expect(cache["walks"].size).toBe(128);
+});
+
 it.each(["head", "continuation"] as const)("keeps the latest completed range after a delayed %s reply", async part => {
   const o = owner(8);
   const viewer = o.connect();
