@@ -192,6 +192,8 @@ export const NAVIGATION_SEARCH_PR_POLICY = {
   mergeQueue: "strip",
   allowedMergeMethods: "strip",
   viewerCanMerge: "strip",
+  mergeProtectionBlocked: "strip",
+  viewerCanMergeAsAdmin: "strip",
   githubStack: "strip",
   headSha: "strip",
   failedCheckUrl: "strip",

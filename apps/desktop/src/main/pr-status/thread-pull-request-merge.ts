@@ -51,6 +51,8 @@ export type ThreadPullRequestMergeDeps = {
     assertCanMerge: (url: string) => void;
     deadlineAt?: number;
     expectedHeadSha?: string;
+    /** Operator explicitly chose to bypass branch protection / required checks (`--admin`). */
+    bypassChecks?: boolean;
     /** The open lower layers of the PR's GitHub stack the operator chose to merge with it. */
     mergeOpenLayersBelow?: number[];
   }, thread: ThreadPullRequestMergeTarget) => Promise<ThreadPullRequestMergeResult>;
@@ -127,8 +129,9 @@ export async function mergeThreadPullRequest(
   options?: { deadlineAt?: number; expectedHeadSha?: string },
 ): Promise<MergeThreadPullRequestResponse> {
   const thread = readTarget(request);
-  const { url, method, rememberMethod, mergeOpenLayersBelow } = (request ?? {}) as Partial<MergeThreadPullRequestRequest>;
+  const { url, method, rememberMethod, bypassChecks, mergeOpenLayersBelow } = (request ?? {}) as Partial<MergeThreadPullRequestRequest>;
   if (!isThreadTodoMergeMethod(method)) throw new Error("Choose squash, rebase or merge.");
+  const bypass = bypassChecks === true;
   const layersBelow = readMergeOpenLayersBelow(mergeOpenLayersBelow);
   const reference = typeof url === "string" ? parsePullRequestReferenceUrl(url) : undefined;
   const identity = typeof url === "string" ? pullRequestIdentity(url) : undefined;
@@ -141,6 +144,12 @@ export async function mergeThreadPullRequest(
   }
   if (reference.kind === "gitlab" && layersBelow?.length) {
     throw new Error("GitHub stack layer merges are only supported on GitHub.");
+  }
+  if (reference.kind === "gitlab" && bypass) {
+    throw new Error("Bypassing branch protection checks is supported for GitHub pull requests only.");
+  }
+  if (bypass && layersBelow?.length) {
+    throw new Error("Bypassing branch protection checks is not supported for GitHub stack merges.");
   }
   const attached = deps.readThreadPullRequestUrls(thread)
     .find((candidate) => pullRequestIdentity(candidate) === identity);
@@ -169,6 +178,7 @@ export async function mergeThreadPullRequest(
     assertCanMerge: (target) => deps.assertNotHeld(thread, target),
     ...(options?.expectedHeadSha ? { expectedHeadSha: options.expectedHeadSha } : {}),
     ...(options?.deadlineAt !== undefined ? { deadlineAt: options.deadlineAt } : {}),
+    ...(bypass ? { bypassChecks: true } : {}),
     ...(layersBelow ? { mergeOpenLayersBelow: layersBelow } : {}),
   }, thread);
   if (merged.queued) void deps.refresh(thread).catch((error: unknown) => deps.onRefreshFailed?.(error));

@@ -106,6 +106,8 @@ function samePullRequestChip(
     && left.mergeState === right.mergeState
     && left.baseRefName === right.baseRefName
     && left.viewerCanMerge === right.viewerCanMerge
+    && left.mergeProtectionBlocked === right.mergeProtectionBlocked
+    && left.viewerCanMergeAsAdmin === right.viewerCanMergeAsAdmin
     && sameMergeQueue(left.mergeQueue, right.mergeQueue)
     && sameAllowedMergeMethods(left.allowedMergeMethods, right.allowedMergeMethods)
     && left.url === right.url,

@@ -7,6 +7,7 @@ import { failure } from "../pwf3/cbor";
 import { decodeWireError, encodeWireError, type Pwf3Frame } from "../pwf3/codec";
 import { fields, type Session } from "../pwf3-transport/session";
 import { PeerRole, route as routeSchema, collections } from "@pwragent/shared/contracts/pwf3-registry";
+import { stripV11PullRequestFromDesktopEntry } from "@pwragent/shared/contracts/pwf3-navigation-fields";
 import { decodeValue, SchemaError } from "@pwragent/shared/contracts/pwf3-schema";
 import { collectionRule, denied } from "./policy";
 import { body, readRequest, record, requestMap, responseMap, tuple, uint } from "./wire";
@@ -244,7 +245,35 @@ export class CollectionRpc {
         && Object.hasOwn(wireRetryable, error.code) ? error.code as E : undefined;
       result = failure(code ?? (error instanceof SchemaError ? E.ERR_SCOPE_DENIED : request ? E.ERR_INTERNAL : E.ERR_INVALID_REQUEST));
     }
-    if (result.ok) page ??= admittedCollectionPage(result.value);
+    if (result.ok) {
+      const fullThreadList = request?.collection_id === Id.THREAD_LIST
+        && request.scope_params instanceof Map && request.scope_params.get(2) === "full";
+      if (fullThreadList && (session.profiles?.get(Pwf3ProfileId.THREADS_CORE) ?? 0) < 11) {
+        let changed = false;
+        const downgradeRow = (item: DetCbor): DetCbor => {
+          if (!(item instanceof Map) || !item.has(18)) return item;
+          const entry = item.get(18);
+          if (!(entry instanceof Map)) return item;
+          const next = stripV11PullRequestFromDesktopEntry(entry);
+          if (next === entry) return item;
+          changed = true;
+          const copy = new Map(item);
+          copy.set(18, next);
+          return copy;
+        };
+        if (result.value.kind === "Page") {
+          const items = result.value.items.map(downgradeRow);
+          if (changed) {
+            result = { ok: true, value: { ...result.value, items } };
+            page = undefined;
+          }
+        } else if (result.value.kind === "Delta") {
+          const ops = result.value.ops.map(op => op.kind === "Insert" ? { ...op, item: downgradeRow(op.item) } : op);
+          if (changed) result = { ok: true, value: { ...result.value, ops } };
+        }
+      }
+      if (!page) page = admittedCollectionPage(result.value);
+    }
     if (!signal.aborted) {
       session.send({ lane: 2, streamId, flags: 0, frameType: result.ok ? 2 : 3,
         payload: !result.ok ? encodeWireError(result.error)

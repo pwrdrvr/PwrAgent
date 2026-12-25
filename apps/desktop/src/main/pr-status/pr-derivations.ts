@@ -92,6 +92,10 @@ export function parseGhPrPayload(row: GhPrPayload): PrSummary {
   const headSha = normalizeCommitShas([
     row.commits?.[row.commits.length - 1]?.oid,
   ])[0];
+  const lifecycleState = deriveLifecycleState(row);
+  const mergeProtectionBlocked = lifecycleState === "open"
+    && (row.mergeStateStatus === "BLOCKED" || row.mergeStateStatus === "BEHIND")
+    ? true : undefined;
   return {
     ...resolvePullRequestIdentity({
       provider: parsePullRequestProvider(row.url),
@@ -107,9 +111,10 @@ export function parseGhPrPayload(row: GhPrPayload): PrSummary {
     checkState,
     ...(checksStillRunning ? { checksStillRunning: true } : {}),
     ...(failedCheckUrl ? { failedCheckUrl } : {}),
-    lifecycleState: deriveLifecycleState(row),
+    lifecycleState,
     reviewState: deriveReviewState(row),
     mergeState: deriveMergeState(row),
+    ...(mergeProtectionBlocked ? { mergeProtectionBlocked } : {}),
     ...(headSha ? { headSha } : {}),
     ...parseCommitShas(row.commits),
     url: row.url,

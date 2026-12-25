@@ -770,6 +770,18 @@ export type PrSummary = {
    */
   viewerCanMerge?: boolean;
   /**
+   * True when the forge reports the open PR is blocked by branch protection
+   * or required status checks (GitHub `mergeStateStatus` in `BLOCKED` or
+   * `BEHIND`). Absent when clean, non-blocking, terminal, or unread.
+   */
+  mergeProtectionBlocked?: boolean;
+  /**
+   * Whether the authenticated forge account is permitted to bypass branch
+   * protection / required checks when merging (GitHub `viewerCanMergeAsAdmin`).
+   * Absent from older builds, peers, GitLab, or when the forge omits it.
+   */
+  viewerCanMergeAsAdmin?: boolean;
+  /**
    * The PR's layer in one of GitHub's own stacks, read with the status poll.
    * GitHub keeps a layer in its stack after the layers below it merge and it
    * retargets to trunk, and merges it only through its asynchronous merge.
@@ -4421,6 +4433,11 @@ export type MergeThreadPullRequestRequest = ThreadPullRequestMergeTarget & {
   /** The pick came from the method list, so it becomes the project's. */
   rememberMethod?: boolean;
   /**
+   * Operator explicitly chose to bypass branch protection / required checks
+   * (GitHub `--admin`) when permitted by the forge.
+   */
+  bypassChecks?: boolean;
+  /**
    * The PR is in a GitHub stack whose layers below it are still open, and the
    * operator chose to merge those layers with it: their numbers, as the card
    * listed them. GitHub's asynchronous merge lands every open layer below the
@@ -4453,6 +4470,7 @@ export type FederationMergeThreadPullRequestRequestV1 = {
   url: string;
   method: PrMergeMethod;
   rememberMethod?: boolean;
+  bypassChecks?: boolean;
 };
 
 /**

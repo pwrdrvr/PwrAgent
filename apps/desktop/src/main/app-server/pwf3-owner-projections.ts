@@ -1,6 +1,7 @@
 import { dependency, dependencyMetadata, type dependencySelection } from "@pwragent/shared/contracts/pwf3-dependencies";
 import {
   desktopEntry, entryFields, lensMetadata, queueMetadata, queueOptions, selectedSummary, summaryFields,
+  withPullRequestThreadsVersion,
 } from "@pwragent/shared/contracts/pwf3-navigation-fields";
 import { configurationFields, runtime as wireCodexEnvironmentRuntime, selection } from "@pwragent/shared/contracts/pwf3-selected-detail";
 import { archivedThread, archiveMetadata, pickerProject, pickerMetadata, collections, detail, scheduleMetadata, type scheduleSelection, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
@@ -60,6 +61,7 @@ export interface AuthorizedInventory {
   authorizeDetail?(): void;
   authorizeSelection?(): void;
   gitAllowed?(): boolean;
+  threadsVersion?(): number | undefined;
   queueGeneration?(ref: { backend: NavigationThreadSummary["source"]; threadId: string }): symbol | undefined;
   queueMode?(thread: NavigationThreadSummary): ReturnType<ReturnType<typeof getDesktopBackendRegistry>["getQueuedExecutionModeForThread"]>;
   readQueuedTurn?: ReturnType<typeof getDesktopBackendRegistry>["readQueuedTurn"];
@@ -631,7 +633,9 @@ async function selectList(owner: AuthorizedInventory, index: NavigationQueryInde
   const { lookups } = observation;
   const cache = observation.lenses ??= new Map();
   const lens = selector?.kind === "lens" ? selector : undefined;
-  const key = JSON.stringify([git, lens ?? null]);
+  const threadsVersion = owner.threadsVersion?.();
+  const v11Pr = threadsVersion === undefined || threadsVersion >= 11;
+  const key = JSON.stringify([git, v11Pr, lens ?? null]);
   const exact = selector?.kind === "exact" ? authorizedPosition(index, lookups, selector.selector) : undefined;
   const live = lens && owner.scopeKey && (lens.attentionView !== undefined
     || (observation.hasAttachments ??= index.threads.some(thread => !!thread.prs?.length)));
@@ -706,11 +710,11 @@ async function selectList(owner: AuthorizedInventory, index: NavigationQueryInde
     if (row.prCount !== undefined) item.set(13, row.prCount);
     else if (live) item.delete(13);
     anchors.set(threadListAnchor(row.source, row.id), i);
-    item.set(18, projectReply("navigation.entry", desktopEntry, defined({
+    item.set(18, withPullRequestThreadsVersion(threadsVersion, () => projectReply("navigation.entry", desktopEntry, defined({
       fields: navigationFields(row, entryFields, git), orderKey, siblingOrder,
       attentionRank: attention ? Number(item.get(7)) : undefined,
       ...(placement.kind === "child" ? { parent: placement.parent } : { directoryAncestors: placement.directoryAncestors }),
-    })).wire);
+    })).wire));
     item.set(16, revision(encodeCbor(item)).subarray(0, 16));
     return item;
   });

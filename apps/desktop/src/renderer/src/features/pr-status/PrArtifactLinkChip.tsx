@@ -270,6 +270,8 @@ export const PrArtifactLinkChip = memo(function PrArtifactLinkChip(props: {
     pr.mergeQueue?.kind,
     pr.allowedMergeMethods?.join(","),
     pr.viewerCanMerge,
+    pr.mergeProtectionBlocked,
+    pr.viewerCanMergeAsAdmin,
     pr.labels?.join(","),
     branchDrift?.baseBranch,
     branchDrift?.behind,

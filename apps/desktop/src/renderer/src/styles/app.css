@@ -11327,6 +11327,12 @@ button.stack-display__thread,
   font-size: 11px;
 }
 
+.pr-status-card__confirm-bypass {
+  margin-top: 2px;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
 .pr-status-card__action:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: -2px;

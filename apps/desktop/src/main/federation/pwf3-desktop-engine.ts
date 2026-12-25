@@ -112,15 +112,43 @@ export function authorizeAdminRequest(
   owner: string,
   allowPeerAdmin?: (viewer: string, target: string) => boolean,
 ): boolean {
-  if ((request.tag === "admin.capture" || request.tag === "admin.load")
-    && "selector" in request
-    && request.selector.observation === true
-    && request.selector.viewer === true) {
-    if (context.callerNamespace) return false;
-    if (request.tag === "admin.capture") {
-      return (context.grants & 3n) === 3n && caps.includes("pwrsnap_connection");
+  if ("selector" in request) {
+    if ((request.tag === "admin.capture" || request.tag === "admin.load" || request.tag === "admin.applications")
+      && request.selector.observation === true
+      && request.selector.viewer === true) {
+      if (context.callerNamespace) return false;
+      if (request.tag === "admin.capture") {
+        return (context.grants & 3n) === 3n && caps.includes("pwrsnap_connection");
+      }
+      if (request.tag === "admin.applications") {
+        return (context.grants & 3n) === 3n && caps.includes("remote_window");
+      }
+      return (context.grants & 1n) === 1n && caps.includes("thread_navigation");
     }
-    return (context.grants & 1n) === 1n && caps.includes("thread_navigation");
+    if (request.tag === "admin.workspace" && request.selector.viewer === true) {
+      if (context.callerNamespace) return false;
+      return (context.grants & 3n) === 3n && caps.includes("remote_window");
+    }
+  } else if ("viewer" in request.target && request.target.viewer === true) {
+    if (context.callerNamespace) return false;
+    if (request.tag === "admin.launch") {
+      return (!("typedInput" in request) || Boolean(request.typedInput.launch))
+        && (context.grants & 4n) === 4n && caps.includes("remote_window");
+    }
+    if (request.tag === "admin.reloadMcp") {
+      return (!("typedInput" in request) || Boolean(request.typedInput.reloadThread))
+        && (context.grants & 4n) === 4n && caps.includes("turn_control");
+    }
+    if (request.tag === "admin.icon" || request.tag === "admin.name") {
+      return (!("typedInput" in request) || Boolean(request.typedInput.assignment))
+        && (context.grants & 4n) === 4n && caps.includes("thread_navigation");
+    }
+    if (request.tag === "admin.intake") {
+      const needsBlob = "typedInput" in request && Boolean(request.typedInput.resources?.length);
+      const requiredScope = needsBlob ? (4n | 512n) : 4n;
+      return (!("typedInput" in request) || Boolean(request.typedInput.intake))
+        && (context.grants & requiredScope) === requiredScope && caps.includes("environment_actions");
+    }
   }
   return allowPeerAdmin?.(context.authenticatedOrigin, owner) === true
     && (context.grants & Pwf3GrantScope.SCOPE_PEER_ADMIN) === Pwf3GrantScope.SCOPE_PEER_ADMIN;
@@ -152,13 +180,12 @@ const projectWideTags: ReadonlySet<string> = new Set<keyof typeof commands>([
 export function desktopGatewayGrants(migrated: bigint, manage: bigint) {
   const operations = Pwf3GrantScope.SCOPE_THREAD_MANAGE | Pwf3GrantScope.SCOPE_THREAD_OPERATE
     | Pwf3GrantScope.SCOPE_MESSAGING_MANAGE;
-  // Carry migrated Factory authority in both directions on a full-peer link
-  // that advertised it. Keep Git write outbound-only on the gateway pin.
-  const factory = migrated & Pwf3GrantScope.SCOPE_FACTORY_OPERATE;
-  const requested = factory | (migrated & Pwf3GrantScope.SCOPE_GIT_WRITE);
+  // Carry migrated Factory and Git write authority in both directions on a
+  // full-peer link that advertised them.
+  const bidirectional = migrated & (Pwf3GrantScope.SCOPE_FACTORY_OPERATE | Pwf3GrantScope.SCOPE_GIT_WRITE);
   return {
-    pinScopes: gatewayOffer | manage | (migrated & operations) | factory,
-    requestScopes: gatewayOffer | operations | requested,
+    pinScopes: gatewayOffer | manage | (migrated & operations) | bidirectional,
+    requestScopes: gatewayOffer | operations | bidirectional,
   };
 }
 
@@ -609,6 +636,14 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         if (request.tag.startsWith("admin.") || request.tag.startsWith("outpost.")) {
           if (!authorizeAdminRequest(request, context, caps, owner, host.allowPeerAdmin)) {
             return false;
+          }
+          if (request.tag === "admin.reloadMcp" && "target" in request
+            && "viewer" in request.target && request.target.viewer === true
+            && "typedInput" in request && request.typedInput.reloadThread) {
+            const { backend, threadId } = request.typedInput.reloadThread;
+            if (!context.threadAuthority?.allows(() => [app.origins.get(backend, threadId)])) {
+              throw new CommandError(E.ERR_LINK_ORIGIN_FENCED);
+            }
           }
         }
         if (request.tag === "files.recent" && request.selector.references && !caps.includes("remote_window")) return false;
@@ -4180,7 +4215,10 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.reloadCodexMcpConfig(request);
     const { backend, threadId } = request;
-    await confirmed(client, { ...admission(client), tag: "admin.reloadMcp", target: { owner: client.peer },
+    const target = client.threadsVersion >= 11
+      ? { owner: client.peer, viewer: true as const }
+      : { owner: client.peer };
+    await confirmed(client, { ...admission(client), tag: "admin.reloadMcp", target,
       typedInput: { reloadThread: { backend, threadId } } });
     return { backend, threadId, queued: true as const };
   }
@@ -4551,17 +4589,36 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async mergeThreadPullRequestV1(request: Input<"mergeThreadPullRequestV1">) {
     const client = this.native();
     if (!client) return super.mergeThreadPullRequestV1(request);
-    if (request.method !== "squash") return { ok: false as const, message: "PWF3 requires explicit squash merge." };
+    if ((request.method !== "squash" || request.bypassChecks === true) && client.threadsVersion < 11) {
+      return {
+        ok: false as const,
+        message: request.bypassChecks === true
+          ? "Update PwrAgent on the owning instance to bypass branch protection checks."
+          : `Update PwrAgent on the owning instance to merge pull requests with ${request.method}.`,
+      };
+    }
     const gitThread = identity(request);
-    const preflight = await client.read({ tag: "git.preflight", selector: { gitThread, url: request.url } });
+    const preflight = await client.read({
+      tag: "git.preflight",
+      selector: {
+        gitThread,
+        url: request.url,
+        ...(client.threadsVersion >= 11 && { method: request.method }),
+        ...(request.bypassChecks === true && { bypassChecks: true }),
+      },
+    });
     if (!("snapshot" in preflight) || !preflight.snapshot?.ready) {
       return { ok: false as const, message: "Pull request is not ready to merge." };
     }
     const { repository, pr, head, base } = preflight.snapshot;
     const receipt = await confirmed(client, {
       ...admission(client), tag: "git.squashMerge", target: { gitThread, url: request.url, repository, pr },
-      typedInput: { expectedHead: head, expectedBase: base, strategy: request.method,
-        ...(request.rememberMethod !== undefined && { rememberMethod: request.rememberMethod }) },
+      typedInput: {
+        expectedHead: head, expectedBase: base, strategy: "squash",
+        ...(request.rememberMethod !== undefined && { rememberMethod: request.rememberMethod }),
+        ...(request.method !== "squash" && { method: request.method }),
+        ...(request.bypassChecks === true && { bypassChecks: true }),
+      },
     });
     if (receipt.tag !== "git.squashMerge" || !receipt.result || !("gitMerge" in receipt.result)) {
       throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
@@ -4869,13 +4926,19 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async applicationWorkspaceExists(targetPath: string) {
     const client = this.native();
     if (!client) return super.applicationWorkspaceExists(targetPath);
-    return (await client.read({ tag: "admin.workspace", selector: { dirId: targetPath } })).enabled;
+    const selector = client.threadsVersion >= 11
+      ? { dirId: targetPath, viewer: true as const }
+      : { dirId: targetPath };
+    return (await client.read({ tag: "admin.workspace", selector })).enabled;
   }
 
   override async readApplications() {
     const client = this.native();
     if (!client) return super.readApplications();
-    const res = await client.read({ tag: "admin.applications", selector: { observation: true } });
+    const selector = client.threadsVersion >= 11
+      ? { observation: true as const, viewer: true as const }
+      : { observation: true as const };
+    const res = await client.read({ tag: "admin.applications", selector });
     return res.applications ?? unsupported();
   }
 
@@ -4883,7 +4946,10 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.openApplication(request);
     const { applicationId, federationTarget: _, ...launch } = request;
-    await confirmed(client, { ...admission(client), tag: "admin.launch", target: { owner: client.peer },
+    const target = client.threadsVersion >= 11
+      ? { owner: client.peer, viewer: true as const }
+      : { owner: client.peer };
+    await confirmed(client, { ...admission(client), tag: "admin.launch", target,
       typedInput: { applicationId, launch: omitUndefinedFields(launch) } });
     return { opened: true as const };
   }
@@ -4947,7 +5013,10 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async setCelestialIcon(request: Input<"setCelestialIcon">) {
     const client = this.native();
     if (!client) return super.setCelestialIcon(request);
-    const receipt = await confirmed(client, { ...admission(client), tag: "admin.icon", target: { owner: client.peer },
+    const target = client.threadsVersion >= 11
+      ? { owner: client.peer, viewer: true as const }
+      : { owner: client.peer };
+    const receipt = await confirmed(client, { ...admission(client), tag: "admin.icon", target,
       typedInput: { icon: request.icon ?? "auto", assignment: { instanceId: request.instanceId, clear: request.icon === null } } });
     if (receipt.tag !== "admin.icon" || !receipt.result?.assignments) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
     return { assignments: receipt.result.assignments };
@@ -4956,7 +5025,10 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async setFederationShortName(request: Input<"setFederationShortName">) {
     const client = this.native();
     if (!client) return super.setFederationShortName(request);
-    const receipt = await confirmed(client, { ...admission(client), tag: "admin.name", target: { owner: client.peer },
+    const target = client.threadsVersion >= 11
+      ? { owner: client.peer, viewer: true as const }
+      : { owner: client.peer };
+    const receipt = await confirmed(client, { ...admission(client), tag: "admin.name", target,
       typedInput: { shortName: request.shortLabel ?? "auto", assignment: { instanceId: request.instanceId, clear: request.shortLabel === null } } });
     if (receipt.tag !== "admin.name" || !receipt.result?.entries) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
     return { entries: receipt.result.entries };
@@ -4970,7 +5042,10 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const staged = attachments?.length && await prepareDesktopTurnInput(attachments, this.roots(), signal);
     const resources = staged ? await staged.upload(client.resources, client.peer, "intake:" + intake.requestId) : undefined;
     try {
-      const receipt = await confirmed(client, { ...admission(client), tag: "admin.intake", target: { owner: client.peer },
+      const target = client.threadsVersion >= 11
+        ? { owner: client.peer, viewer: true as const }
+        : { owner: client.peer };
+      const receipt = await confirmed(client, { ...admission(client), tag: "admin.intake", target,
         typedInput: { peerId: client.peer, intake: omitUndefinedFields(intake), ...(resources && { resources }) } }, signal);
       if (receipt.tag !== "admin.intake" || receipt.result?.intakeResult?.requestId !== intake.requestId) {
         throw new CommandError(E.ERR_PROTOCOL_VIOLATION);

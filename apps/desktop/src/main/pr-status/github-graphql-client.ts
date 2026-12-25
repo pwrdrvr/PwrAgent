@@ -273,6 +273,8 @@ fragment PrStatus on PullRequest {
   state
   isDraft
   mergeable
+  mergeStateStatus
+  viewerCanMergeAsAdmin
   baseRefName
   baseRefOid
   headRefOid
@@ -378,6 +380,8 @@ export type GraphqlPrNode = {
   state: string;
   isDraft: boolean;
   mergeable?: string | null;
+  mergeStateStatus?: string | null;
+  viewerCanMergeAsAdmin?: boolean | null;
   baseRefName?: string | null;
   baseRefOid?: string | null;
   headRefOid?: string | null;
@@ -743,13 +747,11 @@ export function mapGraphqlPrNode(
   const failedCheckUrl =
     checkResolution?.failedCheckUrl
     ?? findFailedCheckUrl(contexts);
-  // `mergeStateStatus` is deliberately absent: GraphQL gates it behind a preview
-  // Accept header, and `mergeable` alone already answers mergeable/conflicting.
   const shaped = {
     state: node.state,
     isDraft: node.isDraft,
     mergeable: node.mergeable ?? null,
-    mergeStateStatus: null,
+    mergeStateStatus: node.mergeStateStatus ?? null,
   };
   const commitShas = normalizeCommitShas([headCommit?.oid]);
   const headSha = node.headRefOid?.trim() || commitShas[0];
@@ -757,6 +759,11 @@ export function mapGraphqlPrNode(
   const mergeQueue = readGraphqlMergeQueue(node, lifecycleState);
   const allowedMergeMethods = readAllowedMergeMethods(node.baseRepository);
   const viewerCanMerge = readGithubViewerCanMerge(node.baseRepository);
+  const mergeProtectionBlocked = lifecycleState === "open"
+    && (node.mergeStateStatus === "BLOCKED" || node.mergeStateStatus === "BEHIND")
+    ? true : undefined;
+  const viewerCanMergeAsAdmin = typeof node.viewerCanMergeAsAdmin === "boolean"
+    ? node.viewerCanMergeAsAdmin : undefined;
   const githubStack = readGithubStack(node);
   // The poll already carries the queue setting, so a merge in this
   // repository learns about its queue without a request of its own.
@@ -789,6 +796,8 @@ export function mapGraphqlPrNode(
     ...(mergeQueue ? { mergeQueue } : {}),
     ...(allowedMergeMethods ? { allowedMergeMethods } : {}),
     ...(viewerCanMerge !== undefined ? { viewerCanMerge } : {}),
+    ...(mergeProtectionBlocked ? { mergeProtectionBlocked } : {}),
+    ...(viewerCanMergeAsAdmin !== undefined ? { viewerCanMergeAsAdmin } : {}),
     ...(githubStack ? { githubStack } : {}),
     ...(headSha ? { headSha } : {}),
     ...(commitShas.length > 0 ? { commitShas } : {}),
