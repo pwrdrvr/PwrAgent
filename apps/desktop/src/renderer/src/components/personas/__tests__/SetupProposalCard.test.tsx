@@ -33,6 +33,15 @@ const proposal: SetupProposal = {
   },
 };
 
+it("reports a failed decision beside the buttons, outside the scrolling details", () => {
+  render(<SetupProposalCard proposal={{ ...proposal, status: "stale" }} busy={false} decide={vi.fn()}
+    error="The owner refused to deny this proposal." />);
+  const alert = screen.getByRole("alert");
+  expect(alert).toHaveTextContent("The owner refused to deny this proposal.");
+  expect(alert.closest(".persona-actions")).toContainElement(screen.getByRole("button", { name: "Deny" }));
+  expect(alert.closest(".persona-body")).toBeNull();
+});
+
 it("submits precisely the checked independent grants with the displayed version", () => {
   const decide = vi.fn();
   render(<SetupProposalCard proposal={proposal} busy={false} decide={decide} />);
