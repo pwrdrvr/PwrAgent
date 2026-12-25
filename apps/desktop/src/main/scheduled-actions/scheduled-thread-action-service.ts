@@ -547,7 +547,9 @@ export class ScheduledThreadActionService {
     request: UpdateScheduledThreadActionRequest,
   ): Promise<ScheduledThreadActionMutationResponse> {
     const current = this.requireAction(request.id);
-    if (request.turn) request = { ...request, turn: withOwnerTurnFlags(request.turn, current.turn?.steerFallbackInputSource, current.turn?.reviewFix) };
+    // A contact who edits the text of a waiting steer replaces its source.
+    const source = request.turn?.messageOrigin?.kind === "messaging" ? undefined : current.turn?.steerFallbackInputSource;
+    if (request.turn) request = { ...request, turn: withOwnerTurnFlags(request.turn, source, current.turn?.reviewFix) };
     if (request.review) request = { ...request, review: {
       ...request.review,
       todo: current.review?.todo,
@@ -1095,7 +1097,8 @@ export class ScheduledThreadActionService {
         // An unlock starts what the lock held without a new claim. Without
         // this the action stays held after its turn has started.
         ?? this.options.store.markHeldStarted(actionId, params.queueEntryId, turnId, this.now());
-    } else if (params.status === "failed") {
+    } else if (params.status === "failed" || (params.status === "cancelled" && typeof params.errorMessage === "string")) {
+      // The queue gives a reason only when it refused to send the message.
       updated = this.options.store.markFailed(
         actionId,
         typeof params.errorMessage === "string"

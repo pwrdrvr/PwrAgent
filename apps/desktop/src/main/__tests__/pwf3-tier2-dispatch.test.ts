@@ -149,7 +149,8 @@ it.each(offers.flatMap(published => [false, true].map(routed => ({ routed, publi
     const selector = sample(q.selector.describe());
     const response = await domain.read({ tag, selector } as DomainRead, 5000, signal);
     if (published && (tag === "queue.lookup" || tag === "tcp.servers"
-      || tag === "owner.watch" || tag === "todo.cards" || tag === "operator.queue" || tag === "research.records" || tag === "notifications.inbox")) {
+      || tag === "owner.watch" || tag === "todo.cards" || tag === "operator.queue" || tag === "research.records"
+      || tag === "notifications.inbox" || tag === "setup.proposals")) {
       expect(response, tag).toMatchObject({ ok: false, error: { code: E.ERR_PROFILE_UNSUPPORTED } });
       expect(calls).toEqual([]);
       continue;
@@ -175,7 +176,8 @@ it.each(offers.flatMap(published => [false, true].map(routed => ({ routed, publi
       continue;
     }
     if (published && (tag === "tcp.declareLink" || tag === "tcp.stopServer" || tag === "messaging.unbind"
-      || tag === "todo.change" || tag === "operator.respond" || tag === "research.apply" || tag === "notifications.change")) {
+      || tag === "todo.change" || tag === "operator.respond" || tag === "research.apply"
+      || tag === "notifications.change" || tag === "setup.decide")) {
       expect(receipt, tag).toMatchObject({ ok: false, error: { code: E.ERR_PROFILE_UNSUPPORTED } });
       expect(await domain.receipt(key as Dispatch, 5000, signal)).toMatchObject({
         ok: false, error: { code: E.ERR_PROFILE_UNSUPPORTED },

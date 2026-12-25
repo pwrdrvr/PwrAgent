@@ -43,6 +43,7 @@ export interface MessagingInboundHost {
   readonly cycleStreamingResponseMode: (binding: MessagingBindingRecord, event: MessagingInboundEvent) => Promise<void>;
   readonly requirePermission: (event: MessagingInboundEvent, permission: MessagingPermissionId, auditAction: string, opts?: { notify?: boolean; }) => Promise<boolean>;
   readonly requireFullAccessReply: (event: MessagingInboundEvent, remote: boolean) => boolean | Promise<boolean>;
+  readonly clearedForFullAccess: (event: MessagingInboundEvent, remote: boolean) => boolean | Promise<boolean>;
   readonly requireRemoteScopeForBinding: (event: MessagingInboundEvent, binding: MessagingBindingRecord | undefined, auditAction: string, opts?: { notify?: boolean; }) => Promise<boolean>;
   readonly bindingService: Pick<MessagingBindingService, "notifyBindingChanged" | "renderAutomaticBindingStatus" | "refreshBindingFromInbound" | "bindChannelToThread" | "updateBindingPreferences" | "renderBindingStatus">;
   readonly defaultAgentRouteBinding: (event: MessagingInboundEvent, target: { backend: AppServerBackendKind; threadId: ThreadIdentifier; toolUpdateMode?: MessagingToolUpdateMode; }) => MessagingBindingRecord;

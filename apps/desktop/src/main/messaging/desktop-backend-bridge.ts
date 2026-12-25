@@ -1,6 +1,7 @@
 import { navigationDirectoriesWithActiveDemand, navigationSettledThreadResolver } from "@pwragent/owner-core/navigation-query-projection";
 import { createHash, randomUUID } from "node:crypto";
 import { NavigationDetailService } from "../app-server/navigation-detail-service";
+import { readNavigationFilterFacts } from "../app-server/navigation-filter-facts";
 import { awaitStartupProviderCoverage, loadLocalNavigationQueryIndex, navigationPullRequestProjection, isExplicitSettledPrRequest } from "../app-server/navigation-query-source";
 import { reconcileWindowsDirectoryAliases } from "../app-server/navigation-windows-directory-aliases";
 import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-pool";
@@ -666,7 +667,7 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
    */
   async searchFederatedThreads(
     request: FederationThreadSearchRequest,
-    rpcOptions?: { deadlineAt?: number },
+    rpcOptions?: { deadlineAt?: number; signal?: AbortSignal },
   ): Promise<FederationThreadSearchResponse> {
     return await searchFederatedThreadsOnOwner(
       {
@@ -685,6 +686,7 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
       },
       request,
       rpcOptions,
+      async (threads, signal) => await readNavigationFilterFacts(this.registry, threads, signal),
     );
   }
 
@@ -1177,8 +1179,10 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
   ): Promise<MaterializeDirectoryLaunchpadResponse> {
     const remote = this.remoteBackend(request.federationTarget);
     if (remote) {
+      // Without the origin, the owner would take a contact's request for the operator's.
       return await remote.materializeDirectoryLaunchpad(
         stripFederationTarget(request),
+        { messageOrigin: options?.messageOrigin ?? { kind: "messaging" } },
       );
     }
     return await this.registry.materializeDirectoryLaunchpad(request, options);

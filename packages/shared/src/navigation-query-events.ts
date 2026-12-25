@@ -168,6 +168,8 @@ export function navigationPullRequestKeysMayMatch(left: string, right: string): 
 // discovery coverage even when the new child's identity is not subscribed yet.
 // A thread id on one of these also limits the read to that thread's pin batches.
 // A notice other threads' rows depend on belongs in SHARED_ROW_RESOURCE_METHODS too.
+// Never list one that can move a thread to another worktree: a worktree notice
+// reads only the batches whose held rows show its path.
 const THREAD_ROW_ONLY_METHODS = new Set([
   NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD,
   NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD,

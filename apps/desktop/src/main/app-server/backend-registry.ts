@@ -73,6 +73,7 @@ import {
 import type { RegistryHostPorts, RegistryReadThreadRequest } from "./registry-host-ports";
 import type { ThreadWorkspaceService } from "./thread-workspace-service";
 import type { ThreadDirectoryService } from "./thread-directory-service";
+import { readNavigationFilterFacts } from "./navigation-filter-facts";
 import { resolvePendingWindowsDirectoryKey } from "./navigation-windows-directory-aliases";
 import { refuseResolvedWorkMode } from "./required-work-mode";
 import { logUnpricedThreadUsageLine } from "./unpriced-usage-line-log";
@@ -676,7 +677,12 @@ import {
 } from "../agent-tools/pwragent-thread-orchestration-agent-tools";
 import type { PwrAgentFederationHandler } from "../agent-tools/pwragent-federation-agent-tools";
 import type { CreateInstanceThreadToolArgs, PwrAgentFederationContext } from "@pwragent/shared/contracts/federation-tools";
-import { sameCausalMessagingSource } from "@pwragent/shared/messaging-causal-context";
+import {
+  CONTACT_FULL_ACCESS_REFUSAL,
+  refusesContactFullAccess,
+  sameCausalMessagingSource,
+  transcriptMessageOrigin,
+} from "@pwragent/shared/messaging-causal-context";
 import type { PwrAgentStarMapHandler } from "../agent-tools/pwragent-star-map-agent-tools";
 import {
   type PwrAgentThreadTodoHandler,
@@ -853,6 +859,7 @@ import {
   isSteerableAgentTraffic,
   ThreadTurnQueue,
   ThreadTurnQueueDispatchBusy,
+  ThreadTurnQueueDispatchCancelled,
   ThreadTurnQueueDispatchDeferred,
   QUOTA_HOLD_REASON,
   ThreadTurnQueueDispatchRefused,
@@ -1790,7 +1797,7 @@ export class DesktopBackendRegistry {
           const thread = parseThreadIdentityKey(key);
           if (!thread) continue;
           void this.publishLocalEvent({
-            backend: thread.backend, federationLocalOnly: true,
+            backend: thread.backend,
             notification: { method: "navigation/invalidated", params: {
               sourceMethod: "setup/approval", threadId: thread.threadId,
             } },
@@ -1798,7 +1805,13 @@ export class DesktopBackendRegistry {
         }
       }).catch(error => backendRegistryLog.warn("Setup approval projection failed", { error: String(error) }));
     };
-    const unsubscribe = service.subscribe(refresh);
+    const unsubscribe = service.subscribe(() => {
+      refresh();
+      void this.publishLocalEvent({
+        backend: "codex",
+        notification: { method: "setupProposals/updated", params: {} },
+      }).catch(error => backendRegistryLog.warn("Setup proposal update publish failed", { error: String(error) }));
+    });
     this.stopSetupObservation = () => { generation++; clearTimeout(expiration); unsubscribe(); };
     refresh();
   }
@@ -3127,6 +3140,8 @@ export class DesktopBackendRegistry {
       threadHasActiveCodexReviewTurn: (...args: Parameters<typeof this.threadHasActiveCodexReviewTurn>) => this.threadHasActiveCodexReviewTurn(...args),
       threadHasActiveTurn: (...args: Parameters<typeof this.threadHasActiveTurn>) => this.threadHasActiveTurn(...args),
       threadSettleBusy: (params: { backend: AppServerBackendKind; threadId: string }) => registry.threadSettleBusy(params),
+      readNavigationFilterFacts: (threads: readonly AppServerThreadSummary[], signal?: AbortSignal) =>
+        readNavigationFilterFacts(registry, threads, signal),
       threadArchiveBusy: (params: { backend: AppServerBackendKind; threadId: string }): ThreadBusyRefusal | undefined => registry.threadArchiveBusy(params),
       threadHasBlockingWorkspaceMove: (...args: Parameters<ThreadWorkspaceService["threadHasBlockingWorkspaceMove"]>) => this.threadWorkspaceService.threadHasBlockingWorkspaceMove(...args),
       threadCheckoutReserved: (...args: Parameters<ThreadWorkspaceService["threadCheckoutReserved"]>) => this.threadWorkspaceService.threadCheckoutReserved(...args),
@@ -4315,6 +4330,39 @@ export class DesktopBackendRegistry {
     }
   }
 
+  /** The access of the turn that runs now. A change that waits for it to end does not count. */
+  async resolveTurnExecutionMode(ref: { backend: AppServerBackendKind; threadId: string }, turnId: string): Promise<ThreadExecutionMode> {
+    if (this.canDirectorOpenThread(ref) && this.directorWorker) return this.directorWorker.mode;
+    // Claude's process holds the access of its turn, which can differ from the
+    // thread's. A plan turn keeps the thread's access for the work after it.
+    if (ref.backend === "claude" && this.claudeBackend.livePermissionMode(ref.threadId) !== "plan") {
+      const live = this.claudeBackend.liveExecutionMode(ref.threadId);
+      if (live) return live;
+    }
+    return await this.resolveHandoffSourceExecutionMode({ ...ref, turnId, overlay: await this.overlayStore.getThreadOverlayState(ref) });
+  }
+
+  /**
+   * Messaging decides which contacts may use Full Access when they send. The
+   * thread's access can rise before a queued or scheduled message starts, so
+   * check when the turn starts. Cancel the message, rather than hold it: a
+   * held one would stop every message behind it. A turn that names its own
+   * access is checked too: the name is not messaging's decision.
+   *
+   * The operator can still raise the access while the turn is prepared. Check
+   * again with `assertContactWithinAccess` where the access is taken.
+   */
+  private async assertContactWithinThreadAccess(params: {
+    backend: AppServerBackendKind; threadId: string; executionMode?: ThreadExecutionMode; messageOrigin?: AppServerThreadMessageOrigin;
+  }): Promise<void> {
+    if (!refusesContactFullAccess(params.messageOrigin, "full-access")) return;
+    this.assertContactWithinAccess(params.messageOrigin, params.executionMode ?? await this.resolveNextTurnExecutionMode(params));
+  }
+
+  private assertContactWithinAccess(messageOrigin: AppServerThreadMessageOrigin | undefined, mode: ThreadExecutionMode): void {
+    if (refusesContactFullAccess(messageOrigin, mode)) throw new ThreadTurnQueueDispatchCancelled(CONTACT_FULL_ACCESS_REFUSAL);
+  }
+
   /**
    * Throws when an agent's message would run its turn above the target
    * thread's own mode. A per-turn override is neither persisted nor shown,
@@ -5092,6 +5140,8 @@ export class DesktopBackendRegistry {
                           ...baseParams,
                           status: "cancelled",
                           ...(event.recheck ? { recheck: true } : {}),
+                          // The contact did not cancel this message. Say why it was not sent.
+                          ...(event.reason === CONTACT_FULL_ACCESS_REFUSAL ? { errorMessage: event.reason } : {}),
                         }
                       : {
                           ...baseParams,
@@ -8829,6 +8879,12 @@ export class DesktopBackendRegistry {
           ) {
             throw new Error(`${label} cannot apply a lower access mode for one turn. Switch the thread's access mode first.`);
           }
+        }
+        const { messageOrigin } = reservedStart?.report ?? {};
+        if (refusesContactFullAccess(messageOrigin, "full-access")) {
+          // A change of access waits for this lock, or for the turn to end.
+          const overlay = await this.overlayStore.getThreadOverlayState(params);
+          this.assertContactWithinAccess(messageOrigin, await this.resolveHandoffSourceExecutionMode({ ...params, overlay }));
         }
         return await this.startAcpTurnLocked(params, reservedStart?.report);
       },
@@ -16157,6 +16213,7 @@ export class DesktopBackendRegistry {
       );
     }
     this.assertNotBootstrap("startTurn");
+    await this.assertContactWithinThreadAccess(params);
     const factoryPin = params.id ? this.factoryTurnPins.get(params.id) : undefined;
     if (this.closed) {
       throw new Error("Desktop backend registry is closed");
@@ -16169,6 +16226,12 @@ export class DesktopBackendRegistry {
     }
     if (params.backend === "claude") {
       const overlay = await this.overlayStore.getThreadOverlayState(params);
+      let executionMode = params.executionMode ?? overlay?.executionMode;
+      if (refusesContactFullAccess(params.messageOrigin, "full-access")) {
+        // Without a mode, Claude would read the saved one when it launches.
+        executionMode ??= await this.claudeBackend.executionMode(params.threadId);
+        this.assertContactWithinAccess(params.messageOrigin, executionMode);
+      }
       const baseSettings = await this.resolveModelSettings("claude", {
         model: params.model ?? overlay?.model,
         reasoningEffort: factoryPin ? params.reasoningEffort : params.reasoningEffort ?? overlay?.reasoningEffort,
@@ -16224,7 +16287,7 @@ export class DesktopBackendRegistry {
             routedApiKeyId: "routedApiKeyId" in modelSettings && typeof modelSettings.routedApiKeyId === "string" ? modelSettings.routedApiKeyId : undefined,
             ...(claudeCompactTurn ? { isCompactCommand: true } : {}),
             messageOrigin,
-            executionMode: params.executionMode ?? overlay?.executionMode,
+            executionMode,
             instructions: [orientation, instructions].filter(Boolean).join("\n\n") || undefined,
             readAgentMemory: this.readAgentMemoryContext.bind(this, { backend: params.backend, threadId: params.threadId }),
             mcpServers,
@@ -16728,6 +16791,7 @@ export class DesktopBackendRegistry {
             });
           }
           const effectiveMode = params.executionMode ?? mode;
+          this.assertContactWithinAccess(params.messageOrigin, effectiveMode);
           const modeSettings = executionModeSettings(effectiveMode);
           const tokenMiserConfig =
             await this.buildSupportedCodexTokenMiserConfig({
@@ -17029,7 +17093,7 @@ export class DesktopBackendRegistry {
       id,
       ...(imageParts.length > 0 ? { imageParts } : {}),
       ...(retainedInput.length > 0 ? { retainedInput } : {}),
-      ...(params.origin ? { origin: params.origin } : {}),
+      ...(params.origin ? { origin: transcriptMessageOrigin(params.origin) } : {}),
       ...(params.turnStartPrompt ? { turnStartPrompt: true as const } : {}),
       ...(params.text ? { text: params.text } : {}),
       threadId: params.threadId,
@@ -17277,7 +17341,7 @@ export class DesktopBackendRegistry {
         backend: params.backend,
         threadId: params.threadId,
         messageId: params.messageId,
-        origin: params.origin,
+        origin: transcriptMessageOrigin(params.origin),
       });
     } catch (error) {
       backendRegistryLog.warn("failed to persist injected message origin", {
@@ -18890,6 +18954,9 @@ export class DesktopBackendRegistry {
     // Accepted requests replay before reaching this admission boundary.
     if (this.restartGate.phase === "quieting" && messageOrigin !== QUIET_RESTART_STEER_ORIGIN) {
       throw new Error("PwrAgent is restarting. Retry after it relaunches; this message was not accepted.");
+    }
+    if (refusesContactFullAccess(messageOrigin, "full-access")) {
+      this.assertContactWithinAccess(messageOrigin, await this.resolveTurnExecutionMode(params, params.expectedTurnId));
     }
     return await this.threadSteerSubmission.submit(params, messageOrigin);
   }
@@ -29391,6 +29458,7 @@ export class DesktopBackendRegistry {
         createThreadSearchStorage(),
         async (params) => await this.listThreadSearchCandidates(params),
         new ProviderTranscriptThreadSearchAdapter(async (params) => await this.readThreadForContentSearch(params)),
+        async (threads, signal) => await readNavigationFilterFacts(this, threads, signal),
       );
     }
     return await this.ownerThreadSearchService.search(request, signal);

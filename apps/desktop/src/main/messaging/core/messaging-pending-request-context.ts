@@ -6,8 +6,9 @@ import type { MessagingDeliveryGuard, ActiveAgentMessagingOrigin, MessagingContr
 import type {
   AppServerBackendKind,
   ThreadIdentifier,
+  AppServerThreadMessageOrigin,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import type { MessagingRequestSource, MessagingStoreLike } from "./messaging-storage";
+import type { MessagingStoreLike } from "./messaging-storage";
 import type { MessagingBindingRecord, MessagingActiveTurnSummary, MessagingDeliveryResult, MessagingInboundEvent, MessagingPendingIntentRecord, MessagingSurfaceIntent } from "@pwragent/messaging-interface";
 import type { MessagingCapabilityProfile } from "@pwragent/messaging-interface";
 import type { MessagingBackendBridge } from "./messaging-adapter.js";
@@ -29,7 +30,7 @@ export interface MessagingPendingRequestHost {
   readonly requireRemoteScopeForBinding: MessagingAccessControl["requireRemoteScopeForBinding"];
   readonly isTurnOccupied: MessagingInboundTurns["isTurnOccupied"];
   readonly resolveSteerableActiveTurn: (binding: MessagingBindingRecord, reason: string) => Promise<MessagingActiveTurnSummary | undefined>;
-  readonly rememberHumanMessagingSource: (binding: MessagingBindingRecord, event: MessagingInboundEvent) => MessagingRequestSource | undefined;
+  readonly contactMessageOrigin: (binding: MessagingBindingRecord, event: MessagingInboundEvent | undefined) => Promise<AppServerThreadMessageOrigin>;
   readonly startPreparedInput: MessagingInboundTurns["startPreparedInput"];
   readonly isChannelInScope: (channel: MessagingBindingRecord["channel"] | undefined) => boolean;
   readonly agentMessagingOriginForPendingIntent: (pendingIntent: MessagingPendingIntentRecord) => ActiveAgentMessagingOrigin | undefined;

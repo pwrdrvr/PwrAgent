@@ -19,7 +19,7 @@ export function fingerprints(operations: readonly Operation[], portable = false)
       // Strip only the negotiated tail for the historical comparison.
       // The unmodified descriptor is independently pinned in extensions.
       const tail = ["tcp.declareLink", "tcp.stopServer", "todo.change", "operator.respond", "research.apply", "notifications.change",
-        "messaging.unbind"];
+        "messaging.unbind", "setup.decide"];
       if (key === "events.subscribe/command" && value?.kind === "tagged" && value.name === "tag"
         && tail.every((tag, i) => value.cases.at(i - tail.length)?.[0] === tag)) {
         return { ...value, cases: value.cases.slice(0, -tail.length) };
@@ -79,8 +79,10 @@ const optionalSuffixes = new Map([
   ["collection.read/6", ["inspect/4", "inspection/10"]],
   ["collection.read/13", ["desktop/6"]],
   ["directory", ["desktop/6"]],
-  ["command.dispatch/turn.start", ["durableFiles/4", "durableFiles/22", "connectImages/23", "messagingOrigin/24"]],
-  ["command.dispatch/turn.steer", ["messagingOrigin/9"]],
+  ["command.dispatch/turn.start", ["durableFiles/4", "durableFiles/22", "connectImages/23", "messagingOrigin/24", "causalMessagingSource/4", "causalMessagingAmbiguous/5"]],
+  ["command.dispatch/turn.steer", ["messagingOrigin/9", "causalMessagingSource/4", "causalMessagingAmbiguous/5"]],
+  ["command.dispatch/turn.queue", ["causalMessagingSource/4", "causalMessagingAmbiguous/5"]],
+  ["command.dispatch/queue.edit", ["causalMessagingSource/4", "causalMessagingAmbiguous/5"]],
   ["command.receipt/turn.start", ["durableFiles/4"]],
   ["domain.read/git.status", ["directoryRefresh/2"]],
   ["domain.read/git.pullRequests", ["refreshIntent/4", "pullRefresh/3"]],
@@ -101,7 +103,7 @@ const optionalSuffixes = new Map([
   ["domain.read/launchpad.status", ["creationStatus/2"]],
   ["command.dispatch/launchpad.ensure", ["ensure/1", "ensured/2"]],
   ["command.receipt/launchpad.ensure", ["ensured/2"]],
-  ["command.dispatch/launchpad.materialize", ["fullAccess/31"]],
+  ["command.dispatch/launchpad.materialize", ["fullAccess/31", "causalMessagingSource/4", "causalMessagingAmbiguous/5"]],
   ["command.dispatch/handoff.send", ["fullAccess/8"]],
   ["command.dispatch/launchpad.manage", ["creationStatus/2"]],
   ["command.receipt/launchpad.manage", ["creationStatus/2"]],

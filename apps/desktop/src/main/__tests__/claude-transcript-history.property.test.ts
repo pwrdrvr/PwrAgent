@@ -148,7 +148,7 @@ it("matches a cold restart through append, revision, rewind, undo and a torn fin
     await appendFile(file, line.slice(split) + "\n");
     const update = row(0, "revised");
     await writer.append(id, [update], { turnId: "turn-0", status: "completed", startedAt: 1, completedAt: 2 });
-    const expected = [{ ...update, turn: { id: "turn-0", status: "completed", startedAt: 1, completedAt: 2 } }, second, row(2)];
+    const expected = [{ ...update, createdAt: 2, turn: { id: "turn-0", status: "completed", startedAt: 1, completedAt: 2 } }, second, row(2)];
     expect(await reader.entries(id)).toEqual(expected);
     expect(await new ClaudeSessionStore(root).entries(id)).toEqual(expected);
   });
@@ -324,4 +324,236 @@ it("bounds a warm newest-page read independently of stored turns", () => {
     expect(page?.hasOlderEntries).toBe(true);
     expect(visits).toBeLessThanOrEqual(3 * limit + 4);
   }));
+});
+
+it("backfills createdAt from turn.completedAt only for a settled turn's untimed final assistant message", () => {
+  fc.assert(fc.property(
+    fc.array(
+      fc.record({
+        assistantCount: fc.integer({ min: 1, max: 4 }),
+        explicitMask: fc.array(fc.boolean(), { minLength: 4, maxLength: 4 }),
+        completedAt: fc.integer({ min: 10_000, max: 99_999 }),
+        status: fc.constantFrom("completed" as const, "failed" as const, "cancelled" as const),
+      }),
+      { minLength: 1, maxLength: 5 },
+    ),
+    fc.boolean(),
+    (turns, rewindLastTurn) => {
+      const history = new ClaudeTranscriptHistory();
+      const expectedById = new Map<string, number | undefined>();
+      let lastTurnFirstId: string | undefined;
+
+      turns.forEach((turnSpec, turnIndex) => {
+        const turnId = `turn-${turnIndex}`;
+        const lines: AppServerThreadEntry[] = [
+          {
+            type: "message", id: `user:${turnId}`, role: "user", text: "prompt",
+            createdAt: turnIndex * 100 + 1, turn: { id: turnId, status: "in_progress" },
+          },
+        ];
+        if (turnIndex === turns.length - 1) lastTurnFirstId = lines[0]!.id;
+        for (let i = 0; i < turnSpec.assistantCount; i++) {
+          const explicit = turnSpec.explicitMask[i] ? turnIndex * 100 + 10 + i : undefined;
+          const entryId = `assistant:${turnId}:${i}`;
+          lines.push({
+            type: "message", id: entryId, role: "assistant", text: `reply ${i}`,
+            ...(explicit !== undefined ? { createdAt: explicit } : {}),
+            turn: { id: turnId, status: "in_progress" },
+          });
+          const isLast = i === turnSpec.assistantCount - 1;
+          expectedById.set(entryId, explicit ?? (isLast ? turnSpec.completedAt : undefined));
+        }
+        history.apply([
+          ...lines,
+          {
+            type: "pwragent_turn_end", turnId, status: turnSpec.status,
+            startedAt: turnIndex * 100 + 1, completedAt: turnSpec.completedAt, createdAt: turnSpec.completedAt,
+          },
+        ]);
+      });
+
+      if (rewindLastTurn && turns.length > 1 && lastTurnFirstId) {
+        history.apply([{ type: "pwragent_truncation", id: "trunc-1", beforeEntryId: lastTurnFirstId, createdAt: 100_000 }]);
+      }
+
+      const full = history.entries();
+      const paged = history.page({ limit: turns.length }, new Map())?.entries;
+      expect(paged).toEqual(full);
+      for (const entry of full) {
+        if (entry.type !== "message" || entry.role !== "assistant") continue;
+        expect(entry.createdAt).toBe(expectedById.get(entry.id));
+      }
+    },
+  ), { numRuns: 100 });
+});
+
+it("matches an independent replay oracle across appends, revisions, role/turn reassignments, turn ends, and truncations", () => {
+  type Op =
+    | { kind: "append"; idNum: number; role: "user" | "assistant"; turnId: string | undefined; createdAt: number | undefined; text: string }
+    | { kind: "turnEnd"; turnId: string; status: "completed" | "failed" | "cancelled" | "in_progress"; completedAt: number | undefined }
+    | { kind: "truncate"; idNum: number; beforeIdNum: number; undone: boolean };
+
+  const opArb: fc.Arbitrary<Op> = fc.oneof(
+    fc.record({
+      kind: fc.constant("append" as const),
+      idNum: fc.integer({ min: 0, max: 9 }),
+      role: fc.constantFrom("user" as const, "assistant" as const),
+      turnId: fc.constantFrom(undefined, "t0", "t1", "t2"),
+      createdAt: fc.constantFrom(undefined, 100, 200, 300),
+      text: fc.constantFrom("a", "b", "c"),
+    }),
+    fc.record({
+      kind: fc.constant("turnEnd" as const),
+      turnId: fc.constantFrom("t0", "t1", "t2"),
+      status: fc.constantFrom("completed" as const, "failed" as const, "cancelled" as const, "in_progress" as const),
+      completedAt: fc.constantFrom(undefined, 500, 900),
+    }),
+    fc.record({
+      kind: fc.constant("truncate" as const),
+      idNum: fc.integer({ min: 0, max: 5 }),
+      beforeIdNum: fc.integer({ min: 0, max: 9 }),
+      undone: fc.boolean(),
+    }),
+  );
+
+  function oracleReplay(lines: readonly import("../claude/claude-transcript-history").ClaudeHistoryLine[]): AppServerThreadEntry[] {
+    const undone = new Set<string>();
+    for (const line of lines) {
+      if (line.type === "pwragent_truncation_undo") undone.add(line.truncationId);
+    }
+    const rows: AppServerThreadEntry[] = [];
+    const turnEnds = new Map<string, NonNullable<AppServerThreadEntry["turn"]>>();
+    for (const line of lines) {
+      if (line.type === "pwragent_truncation_undo" || line.type === "pwragent_checklist_delta") continue;
+      if (line.type === "pwragent_turn_end") {
+        turnEnds.set(line.turnId, {
+          id: line.turnId,
+          status: line.status,
+          ...(line.completedAt !== undefined ? { completedAt: line.completedAt } : {}),
+        });
+        continue;
+      }
+      if (line.type === "pwragent_truncation") {
+        if (undone.has(line.id)) continue;
+        const cut = rows.findIndex((entry) => entry.id === line.beforeEntryId);
+        if (cut >= 0) rows.splice(cut);
+        continue;
+      }
+      const existing = rows.findIndex((entry) => entry.id === line.id);
+      if (existing >= 0) rows[existing] = line;
+      else rows.push(line);
+    }
+    const lastAssistantIdx = new Map<string, number>();
+    rows.forEach((entry, index) => {
+      if (entry.type === "message" && entry.role === "assistant" && entry.turn?.id) {
+        lastAssistantIdx.set(entry.turn.id, index);
+      }
+    });
+    return rows.map((entry, index) => {
+      const turnId = entry.turn?.id;
+      const turn = turnId ? turnEnds.get(turnId) : undefined;
+      if (!turn) return entry;
+      const backfill =
+        entry.type === "message"
+        && entry.role === "assistant"
+        && entry.createdAt === undefined
+        && typeof turn.completedAt === "number"
+        && lastAssistantIdx.get(turnId!) === index
+          ? turn.completedAt
+          : undefined;
+      return {
+        ...entry,
+        ...(backfill !== undefined ? { createdAt: backfill } : {}),
+        turn: entry.turn?.error ? { ...turn, error: entry.turn.error } : turn,
+      };
+    });
+  }
+
+  fc.assert(
+    fc.property(
+      fc.array(opArb, { minLength: 1, maxLength: 32, size: "max" }),
+      (ops) => {
+        const lines: import("../claude/claude-transcript-history").ClaudeHistoryLine[] = [];
+        ops.forEach((op, step) => {
+          if (op.kind === "append") {
+            lines.push({
+              type: "message",
+              id: `e-${op.idNum}`,
+              role: op.role,
+              text: `${op.text}-${step}`,
+              ...(op.createdAt !== undefined ? { createdAt: op.createdAt } : {}),
+              ...(op.turnId ? { turn: { id: op.turnId, status: "in_progress" as const } } : {}),
+            });
+          } else if (op.kind === "turnEnd") {
+            lines.push({
+              type: "pwragent_turn_end",
+              turnId: op.turnId,
+              status: op.status,
+              ...(op.completedAt !== undefined ? { completedAt: op.completedAt } : {}),
+              createdAt: 1_000 + step,
+            });
+          } else {
+            const truncId = `trunc-${op.idNum}-${step}`;
+            lines.push({
+              type: "pwragent_truncation",
+              id: truncId,
+              beforeEntryId: `e-${op.beforeIdNum}`,
+              createdAt: 1_000 + step,
+            });
+            if (op.undone) {
+              lines.push({
+                type: "pwragent_truncation_undo",
+                truncationId: truncId,
+                createdAt: 1_000 + step + 1,
+              });
+            }
+          }
+        });
+
+        const history = new ClaudeTranscriptHistory();
+        history.apply(lines);
+        const expected = oracleReplay(lines);
+        expect(history.entries()).toEqual(expected);
+        for (const entry of expected) {
+          expect(history.entryById(entry.id)).toEqual(entry);
+        }
+        expect(history.page({ limit: 50 }, new Map())?.entries).toEqual(expected);
+      },
+    ),
+    { numRuns: 100 },
+  );
+});
+
+it("keeps appends, same-turn assistant revisions, and tail pages linear across n, 2n, and 4n turns", () => {
+  const applyVisits: number[] = [];
+  const pageVisits: number[] = [];
+  for (const size of [500, 1_000, 2_000]) {
+    const history = new ClaudeTranscriptHistory();
+    let visits = 0;
+    const track = (entry: AppServerThreadMessageEntry): AppServerThreadMessageEntry =>
+      new Proxy(entry, {
+        get(target, property, receiver) {
+          if (property === "turn") visits += 1;
+          return Reflect.get(target, property, receiver);
+        },
+      });
+    const initial = Array.from({ length: size }, (_, index) => track(row(index, "initial", `turn-${index}`)));
+    history.apply(initial);
+    // Revise the final assistant entry `size` times in the same turn: must not
+    // trigger O(n) reindexTurns on any revision.
+    for (let index = 0; index < size; index += 1) {
+      history.apply([track(row(size - 1, `rev-${index}`, `turn-${size - 1}`))]);
+    }
+    applyVisits.push(visits);
+    expect(visits).toBeLessThanOrEqual(size * 6);
+
+    visits = 0;
+    const page = history.page({ limit: 5 }, new Map());
+    expect(page?.entries).toHaveLength(5);
+    pageVisits.push(visits);
+    expect(visits).toBeLessThanOrEqual(3 * 5 + 4);
+  }
+  expect(applyVisits[1]!).toBeLessThanOrEqual(applyVisits[0]! * 2.1);
+  expect(applyVisits[2]!).toBeLessThanOrEqual(applyVisits[0]! * 4.1);
+  expect(pageVisits[2]!).toBeLessThanOrEqual(3 * 5 + 4);
 });

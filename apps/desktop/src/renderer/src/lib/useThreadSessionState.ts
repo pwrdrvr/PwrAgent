@@ -12,6 +12,7 @@ import {
   isCodexFileReferencePreamble,
 } from "@pwragent/shared/attached-file-references";
 import {
+  evaluateHydrationThinkingSettlement,
   hydrationLifecycleChanged,
   isAutoCompactionActive,
   isCurrentHydration,
@@ -8458,7 +8459,10 @@ export function useThreadSessionState(params: {
         ...current,
         error: undefined,
         failedHydrationVersion: undefined,
-        lastTouchedAt: Date.now(),
+        // Preserve lastTouchedAt while expectOwnUpdate is active so starting a
+        // read does not reset the own-update grace window on stale turns or
+        // after a backward wall-clock jump.
+        ...(current.expectOwnUpdate ? {} : { lastTouchedAt: Date.now() }),
         loading: true,
         // A latest hydration supersedes any older-page read for the same
         // thread. Its request-version bump makes that page response stale, so
@@ -8691,47 +8695,54 @@ export function useThreadSessionState(params: {
             && reportedActiveTurn
             && consumedOptimisticActiveTurnKeysRef.current.has(`${targetThreadKey}:${reportedActiveTurn.id}`);
           const responseThreadStatus = reportedEndedAcpTurn ? undefined : reportedThreadStatus;
-          const responseThreadInactive = isInactiveThreadStatus(responseThreadStatus);
-          const backendReportedActive =
-            responseThreadStatus === "active"
-              ? true
-              : responseThreadInactive
-                ? false
-                : current.backendReportedActive;
-          const now = Date.now();
-          const ownUpdateSettlesAt =
-            current.lastTouchedAt + OWN_UPDATE_IDLE_GRACE_MS;
-          const ownUpdateStillSettling =
-            !recoveringStream
-            && current.expectOwnUpdate
-            && !targetThread.optimisticActiveTurn
-            && responseHasInProgressTurn(current.response ?? response, current.activeTurnId)
-            && !response.replay.entries.some(
+          const {
+            ownUpdateSettlesAt,
+            ownUpdateStillSettling,
+            reviewUpdateStillSettling,
+            backendReportedActive,
+            shouldClearStaleThinking,
+          } = evaluateHydrationThinkingSettlement({
+            lifecycleChangedDuringRead,
+            recoveringStream,
+            isRemoteThread: federationTarget?.scope === "remote",
+            responseThreadStatus,
+            activeTurnId: current.activeTurnId,
+            confirmedActiveTurnId: current.confirmedActiveTurnId,
+            backendReportedActive: current.backendReportedActive,
+            expectOwnUpdate: current.expectOwnUpdate,
+            hasOptimisticActiveTurn: Boolean(targetThread.optimisticActiveTurn),
+            lastTouchedAt: current.lastTouchedAt,
+            now: Date.now(),
+            ownUpdateIdleGraceMs: OWN_UPDATE_IDLE_GRACE_MS,
+            hasThinkingReasons: thinkingReasons.length > 0,
+            pendingReviewSubmissions: Boolean(current.pendingReviewSubmissions),
+            hydratedPendingInteraction,
+            workflowApproval,
+            responseHasActiveTurnCompleted: responseHasCompletedTurn(
+              responseWithRetainedTail,
+              current.activeTurnId,
+            ),
+            responseHasActiveTurnInProgress: responseHasInProgressTurn(
+              responseWithRetainedTail,
+              current.activeTurnId,
+            ),
+            retainedResponseHasActiveTurnInProgress: responseHasInProgressTurn(
+              current.response ?? response,
+              current.activeTurnId,
+            ),
+            hasTrailingInProgressTurn: Boolean(
+              readTrailingInProgressTurn(responseWithRetainedTail),
+            ),
+            hasInProgressReviewTurn: sessionHasInProgressReviewTurn(
+              current,
+              current.activeTurnId,
+            ),
+            rawResponseHasActiveTurnCompleted: response.replay.entries.some(
               (entry) =>
                 entry.turn?.id === current.activeTurnId
-                && isCompletedTurnMetadata(entry.turn)
-            )
-            && now < ownUpdateSettlesAt;
-          const reviewUpdateStillSettling =
-            !recoveringStream
-            && current.expectOwnUpdate
-            && sessionHasInProgressReviewTurn(current, current.activeTurnId)
-            && !responseHasCompletedTurn(
-              responseWithRetainedTail,
-              current.activeTurnId
-            )
-            && now < ownUpdateSettlesAt;
-          const shouldClearStaleThinking =
-            responseThreadInactive
-            && thinkingReasons.length > 0
-            && !current.pendingReviewSubmissions
-            && (!hydratedPendingInteraction || (workflowApproval && Boolean(current.activeTurnId)))
-            && !ownUpdateStillSettling
-            && !reviewUpdateStillSettling
-            && !responseHasInProgressTurn(
-              responseWithRetainedTail,
-              current.activeTurnId
-            );
+                && isCompletedTurnMetadata(entry.turn),
+            ),
+          });
 
           if (shouldClearStaleThinking) {
             if (targetThread.optimisticActiveTurn) {
