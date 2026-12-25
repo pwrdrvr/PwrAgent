@@ -119,8 +119,9 @@ const COMPILED_SCHEMA_LIMIT = 64;
 const COMPILED_SCHEMA_MAX_CHARS = 65_536;
 const compiledSchemas = new Map<string, CompiledSchema>();
 
-async function compileJsonSchema(text: string): Promise<CompiledSchema> {
-  const { Ajv, Ajv2019, Ajv2020 } = await ajv.load();
+function compileJsonSchema(
+  { Ajv, Ajv2019, Ajv2020 }: Awaited<ReturnType<typeof ajv.load>>, text: string,
+): CompiledSchema {
   // Compile a private copy: the validator outlives this call and reads enum
   // and const values from its schema, which the caller may later change.
   const schema = JSON.parse(text) as Record<string, unknown>;
@@ -143,7 +144,13 @@ async function compileJsonSchema(text: string): Promise<CompiledSchema> {
  */
 export async function validateJsonSchemaValue(schema: Record<string, unknown>, value: unknown): Promise<void> {
   const text = JSON.stringify(schema);
-  const check = compiledSchemas.get(text) ?? await compileJsonSchema(text);
+  let check = compiledSchemas.get(text);
+  if (!check) {
+    const builds = await ajv.load();
+    // Look again: a call that waited alongside this one may have compiled it.
+    // Nothing awaits from here to the store, so calls started together share it.
+    check = compiledSchemas.get(text) ?? compileJsonSchema(builds, text);
+  }
   if (text.length <= COMPILED_SCHEMA_MAX_CHARS) {
     compiledSchemas.delete(text);
     compiledSchemas.set(text, check);

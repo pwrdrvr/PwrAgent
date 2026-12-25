@@ -5,6 +5,10 @@ import { validateJsonSchemaValue } from "../mcp-connections/mcp-gateway-catalog"
 
 afterEach(() => { vi.restoreAllMocks(); });
 
+// Compiled schemas outlive a test, so each run counts compiles of its own.
+let run = 0;
+const unique = (name: string) => `${name} ${++run}`;
+
 const accepts = (schema: Record<string, unknown>, value: unknown) =>
   validateJsonSchemaValue(schema, value).then(() => true, () => false);
 
@@ -15,15 +19,25 @@ function freshlyAccepts(schema: Record<string, unknown>, value: unknown): boolea
 
 it("compiles a tool's schema once, however many calls use it", async () => {
   const compile = vi.spyOn(Ajv2020.prototype, "compile");
-  const schema = () => ({ type: "object", properties: { number: { type: "integer" } }, required: ["number"] });
+  const title = unique("reused");
+  const schema = () => ({ title, type: "object", properties: { number: { type: "integer" } }, required: ["number"] });
   for (let number = 0; number < 5; number++) expect(await accepts(schema(), { number })).toBe(true);
   expect(await accepts(schema(), { number: "1" })).toBe(false);
   expect(compile).toHaveBeenCalledOnce();
 });
 
+it("compiles once for calls that start together", async () => {
+  const compile = vi.spyOn(Ajv2020.prototype, "compile");
+  const title = unique("concurrent");
+  const calls = Array.from({ length: 10 }, (_, number) => accepts({ title, type: "integer" }, number % 2 ? number : "text"));
+  expect(await Promise.all(calls)).toEqual(Array.from({ length: 10 }, (_, number) => number % 2 === 1));
+  expect(compile).toHaveBeenCalledOnce();
+});
+
 it("keeps at most 64 compiled schemas and drops the least recently used", async () => {
   const compile = vi.spyOn(Ajv2020.prototype, "compile");
-  const schema = (id: number) => ({ title: "bounded " + id, type: "object" });
+  const title = unique("bounded");
+  const schema = (id: number) => ({ title: `${title}, ${id}`, type: "object" });
   for (let id = 0; id < 64; id++) await accepts(schema(id), {});
   await accepts(schema(0), {});
   await accepts(schema(64), {});
