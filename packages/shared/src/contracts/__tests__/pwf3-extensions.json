@@ -1,7 +1,7 @@
 {
   "domain.read/admin.hostPolicy": "V/CFNDuo0IMSq3WdITodguZrfTJW2sbk1u1zEphbWb4=",
   "domain.read/tools.history": "WorEMHm5EoD+NdUAxwhOqtOnPbdzq2j45f3255cV1YU=",
-  "domain.read/usage.pricing": "IWS2cgFBUAE6y32Xc9ng47xuqzPIBSXrFbXXv9qB9/M=",
+  "domain.read/usage.pricing": "rT6x6tj2bpMpuuVc2M5nFQt2uQiTgMdm6Nme27+CYtI=",
   "domain.read/tcp.services": "0z5VzNdA+tFAPd+QtDD+vCXDX2GAtwkwMzdrQQ8/Uqk=",
   "collection.read/13": "gP9NZIKfBKvCjg7GXtZc7UqIgS/60jnWMllImdrMoYg=",
   "command.dispatch/turn.start": "fNpFW93ltvlTA9TVL30epvqGoPEpUdVSgXbmd6m4Gw8=",
@@ -59,7 +59,7 @@
   "command.receipt/thread.undoArchive": "n47b7IcPB/3ZphLqE8GYOShA6GXg3GvflCFEz47NNlc=",
   "command.receipt/thread.undoPlacement": "7xOYICGgwVQJHrXIN1k3AczrRwIgvfu3sAIaf5zB0rs=",
   "domain.read/output.inspect": "84yUpBBjtDyGrYUKWOd9b5VGS5MQmo9KbnhbH0aKDgE=",
-  "domain.read/usage.activity": "vjCvT+E84mugv3pYUBOmn4Vfx/p3xYgkboeaMk0VnXE=",
+  "domain.read/usage.activity": "c4OfddmfYn8dVsgF92BUfPPvrV4gMQFMCbfQuHNDDvo=",
   "domain.read/usage.analysis": "iU6Y5Casf/IT+cCAmX5At4VRSWgWpUE5T1gd8nLY0F0=",
   "command.dispatch/review.extended": "K0NMmXXKq09A7lFUcMv4HBkM4obVkuNaB4bijU62aug=",
   "command.dispatch/review.messaging": "5Ay7a79u+YqtGYiV6yM68thaRJncWH/Iiyj4m1tr4to=",
