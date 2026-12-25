@@ -202,9 +202,6 @@ export class Session {
   private lastRequestId = 0;
   private allocatedId = 0;
   private observer?: FrameObserver;
-  // Server-side replies can flush after `running.delete(streamId)`; track routed
-  // reply stream IDs until their terminal RPC_OK/RPC_ERR frame is written.
-  private readonly routedReplies = new Set<number>();
   // WINDOW_UPDATE returns encoded bytes, which can span multiple writes.
   // Keep only boundaries and callbacks, never the output buffers.
   private readonly realtimeCredit = new Map<number, Set<{ remaining: number; done?: () => void }>>();
@@ -358,7 +355,7 @@ export class Session {
 
   // A resource.open grant covers chunks and acknowledgements in both
   // directions, including downloads on a read-only link.
-  private readonly bulk = new Map<number, { scope: bigint; reverse: boolean; signal: AbortSignal }>();
+  private readonly bulk = new Map<number, { scope: bigint; reverse: boolean; signal: AbortSignal; routed?: boolean }>();
 
   allocateBulkId() {
     // Keep native bindings clear of the compatibility stream allocator
@@ -368,12 +365,12 @@ export class Session {
     return 0x40000000 + id;
   }
 
-  bindBulk(streamId: number, scope: bigint, incoming: boolean) {
+  bindBulk(streamId: number, scope: bigint, incoming: boolean, routed = false) {
     if (this.closed || this.bulk.has(streamId) || this.bulk.size >= 8
       || (scope & ~(incoming ? this.localGrant : this.remoteGrant))) throw new Error("Bulk binding unavailable");
     const reverse = incoming === this.initiator;
     const signal = this.dataSignal(scope, reverse);
-    this.bulk.set(streamId, { scope, reverse, signal });
+    this.bulk.set(streamId, { scope, reverse, signal, ...(routed ? { routed: true } : {}) });
     return { signal, release: () => this.bulk.delete(streamId) };
   }
 
@@ -527,7 +524,6 @@ export class Session {
     this.lifetime.abort();
     this.realtimeCredit.clear();
     this.heldCredit.clear();
-    this.routedReplies.clear();
     this.subscriptions.close();
     for (const { task } of this.running.values()) task.abort();
     for (const task of this.dataTasks.values()) task.abort();
@@ -621,13 +617,15 @@ export class Session {
       return this.dispatchError(streamId, E.ERR_SCOPE_DENIED);
     }
     const cancel = () => {
-      this.pendingRpc.get(streamId)?.remove();
+      const pending = this.pendingRpc.get(streamId);
+      const isRouted = pending?.routed === true;
+      pending?.remove();
       if (this.mux.cancelQueued(streamId)) {
         // Removing a blocked request can expose a smaller same-ID reply.
         this.scheduleFlush();
         return;
       }
-      this.send({ lane: 2, frameType: 4, streamId, flags: 0, payload: fields(E.ERR_CANCELLED) });
+      this.send({ lane: 2, frameType: 4, streamId, flags: 0, payload: fields(E.ERR_CANCELLED) }, undefined, isRouted);
     };
     const timer = setTimeout(() => {
       cancel();
@@ -710,7 +708,7 @@ export class Session {
     };
   }
 
-  send(frame: Pwf3Frame, eventCollection?: number): void {
+  send(frame: Pwf3Frame, eventCollection?: number, routed?: boolean): void {
     if (frame.lane === 2 && (frame.frameType === 2 || frame.frameType === 3)) {
       const rpc = this.running.get(frame.streamId);
       if (rpc?.onReplySettled) {
@@ -724,18 +722,19 @@ export class Session {
           if (this.signal.aborted) return;
           this.signal.removeEventListener("abort", release);
           release();
-        });
+        }, undefined, routed);
       }
     }
-    this.enqueue(frame, eventCollection);
+    this.enqueue(frame, eventCollection, undefined, undefined, routed);
   }
 
-  private enqueue(frame: Pwf3Frame, eventCollection?: number, complete?: (sent: boolean) => void, consumed?: () => void) {
+  private enqueue(frame: Pwf3Frame, eventCollection?: number, complete?: (sent: boolean) => void, consumed?: () => void, explicitRouted?: boolean) {
     if (this.closed || !this.protected) return complete?.(false);
     try {
       if (!this.remoteRole && frame.lane !== 1) throw protocol;
       let required = dataScope(frame);
       let lifetime: AbortSignal | undefined;
+      let routed = explicitRouted === true;
       if (frame.lane === 4 && frame.frameType === Pwf3FrameType.RealtimeIo.CONNECT) {
         if (!this.profiles?.has(Profile.CONNECT) || frame.streamId !== 1) throw protocol;
       } else if (frame.lane === 4 && (!this.realtimeAllowed(required)
@@ -747,7 +746,7 @@ export class Session {
         if (policy === null || (!policy && complete)) return complete?.(false);
         if (policy?.invalidBatch) {
           complete?.(false);
-          return this.send(subscriptionReset(id, E.ERR_INVALID_REQUEST));
+          return this.send(subscriptionReset(id, E.ERR_INVALID_REQUEST), undefined, policy.routed);
         }
         if (policy?.error) {
           void this.notifyError(subscriptionReset(id, policy.error), this.signal).catch(() => this.close(protocol));
@@ -755,10 +754,11 @@ export class Session {
         }
         if (policy) {
           required = policy.required;
+          if (policy.routed) routed = true;
           if (isPublication(frame)) {
             if (!this.mux.canPublish(frame.payload.length)) {
               complete?.(false);
-              return this.send(subscriptionReset(id, E.ERR_OVERLOADED_BUSY));
+              return this.send(subscriptionReset(id, E.ERR_OVERLOADED_BUSY), undefined, policy.routed);
             }
             lifetime = policy.signal;
           }
@@ -772,26 +772,32 @@ export class Session {
       } else if (required === 1n && !this.navigationAllowed(frame, true)) return;
       if (frame.lane === 2) {
         if (frame.frameType === 1) {
-          required = this.pendingRpc.get(frame.streamId)?.required ?? 0n;
+          const pending = this.pendingRpc.get(frame.streamId);
+          required = pending?.required ?? 0n;
+          if (pending?.routed) routed = true;
         } else if (frame.frameType === 2 || frame.frameType === 5) {
           const rpc = this.running.get(frame.streamId);
           if (rpc?.task.signal.aborted) return complete?.(false);
           if (rpc?.native && !responseValid(rpc.native, frame)) {
             rpc.task.abort();
             complete?.(false);
-            return this.dispatchError(frame.streamId, E.ERR_INVALID_REQUEST, true);
+            return this.dispatchError(frame.streamId, E.ERR_INVALID_REQUEST, true, rpc.routed === true);
           }
           required = rpc?.required ?? 0n;
-          if (rpc?.routed) this.routedReplies.add(frame.streamId);
+          if (rpc?.routed) routed = true;
         } else if (frame.frameType === 3) {
-          if (this.running.get(frame.streamId)?.routed) this.routedReplies.add(frame.streamId);
+          if (this.running.get(frame.streamId)?.routed) routed = true;
+        } else if (frame.frameType === 4) {
+          if (this.pendingRpc.get(frame.streamId)?.routed) routed = true;
         }
       }
       const bulk = frame.lane === 5 && this.bulk.get(frame.streamId);
       if (bulk) {
         if (bulk.signal.aborted) return complete?.(false);
         required = bulk.reverse ? bulk.scope << reverseMaskShift : bulk.scope;
+        if (bulk.routed) routed = true;
       }
+      if (frame.lane === 4 && frame.streamId >= 0x40000000) routed = true;
       if (frame.lane === 4 && this.options.directionalStreams && frame.streamId && !(frame.streamId % 2) && !reverseRelay(frame.streamId)) {
         required <<= reverseMaskShift;
       }
@@ -800,7 +806,7 @@ export class Session {
         // Cancellation can expose a smaller frame that already has credit.
         if (!sent) this.scheduleFlush();
         complete?.(sent);
-      } : complete, lifetime, consumed);
+      } : complete, lifetime, consumed, routed);
       this.flush(now);
     } catch (error) {
       this.close(error === flow ? flow : protocol);
@@ -894,14 +900,7 @@ export class Session {
       }
       method = pending ? pending.method : boundMethodLabel(updated?.method);
     }
-    const routed = frame.lane === 2
-      ? (frame.frameType === 1 || frame.frameType === 4
-        ? this.pendingRpc.get(frame.streamId)?.routed === true
-        : this.routedReplies.has(frame.streamId) || this.running.get(frame.streamId)?.routed === true)
-      : (frame.lane === 4 || frame.lane === 5) && frame.streamId >= 0x40000000;
-    if (frame.lane === 2 && (frame.frameType === 2 || frame.frameType === 3)) {
-      this.routedReplies.delete(frame.streamId);
-    }
+    const routed = item.routed === true;
     let sentMeta: FrameMeta | undefined;
     if (this.observer) {
       let error: E | undefined;
@@ -1022,15 +1021,18 @@ export class Session {
             : frame.lane === 3 && frame.frameType === Pwf3FrameType.EventStream.SUB_RESET
               ? extractSubResetError(frame.payload)
               : undefined;
-          const pending = frame.lane === 2
-            && (frame.frameType === 2 || frame.frameType === 3 || frame.frameType === 5)
+          const terminalRpc = frame.lane === 2 && (frame.frameType === 2 || frame.frameType === 3);
+          const pending = frame.lane === 2 && (terminalRpc || frame.frameType === 5)
             ? this.pendingRpc.get(frame.streamId)
             : undefined;
           const routed = pending?.routed === true
-            || (frame.lane === 2 && frame.frameType === 4 && this.running.get(frame.streamId)?.routed === true)
-            || ((frame.lane === 4 || frame.lane === 5) && frame.streamId >= 0x40000000);
+            || (frame.lane === 2 && frame.frameType === 4
+              && (this.running.get(frame.streamId)?.routed === true || this.mux.hasRoutedReply(frame.streamId)))
+            || (frame.lane === 3 && this.subscriptions.isInboundRouted(frame))
+            || (frame.lane === 4 && frame.streamId >= 0x40000000)
+            || (frame.lane === 5 && this.bulk.get(frame.streamId)?.routed === true);
           const method = pending?.method;
-          const latencyMs = pending ? Math.max(0, this.options.now() - pending.startedAt) : undefined;
+          const latencyMs = terminalRpc && pending ? Math.max(0, this.options.now() - pending.startedAt) : undefined;
           this.observer.received(frame.lane, frame.frameType, data.length, error, {
             uncompressedBytes: uncompressedFrameSize(frame),
             compressed: (frame.flags & Pwf3Flag.COMPRESSED_ZSTD) !== 0,
@@ -1122,10 +1124,10 @@ export class Session {
     }
   }
 
-  private dispatchError(streamId: number, code: E, remote = false) {
+  private dispatchError(streamId: number, code: E, remote = false, routed = false) {
     const error: Pwf3Frame = { lane: 2, streamId, frameType: 3, flags: 0,
       payload: encodeWireError({ code, retryable: wireRetryable[code] }) };
-    if (remote) this.send(error);
+    if (remote) this.send(error, undefined, routed);
     else {
       // A terminal notification must remain deliverable after the session signal aborts.
       const signal = this.closed ? new AbortController().signal : this.lifetime.signal;
@@ -1214,20 +1216,19 @@ export class Session {
   }
 
   private cancelReply(streamId: number, code?: E) {
-    const task = this.running.get(streamId)?.task;
+    const running = this.running.get(streamId);
+    const task = running?.task;
     if (code !== undefined && task?.signal.aborted) return;
+    const routed = running?.routed === true || this.mux.hasRoutedReply(streamId);
     // A relay handler can settle while its last send still waits for credit.
     // Unlink queued data before synchronous abort listeners can trigger a flush.
     const discarded = this.mux.cancelReply(streamId);
     if (!task && !discarded) return;
     task?.abort();
-    if (code === undefined) {
-      this.routedReplies.delete(streamId);
-      return this.scheduleFlush();
-    }
+    if (code === undefined) return this.scheduleFlush();
     // Sending an error flushes the mux. Let all listeners on a shared route
     // unlink their replies before any of those writes can start.
-    queueMicrotask(() => this.dispatchError(streamId, code, true));
+    queueMicrotask(() => this.dispatchError(streamId, code, true, routed));
   }
 
   // A socket connect, write or viewer callback can outlive the binding.
@@ -1268,10 +1269,10 @@ export class Session {
         if (policy === null) return;
         if (policy?.invalidBatch) {
           this.send({ lane, frameType: Pwf3FrameType.EventStream.SUB_CLOSE, streamId, flags: 0,
-            payload: fields(id, E.ERR_INVALID_REQUEST) });
+            payload: fields(id, E.ERR_INVALID_REQUEST) }, undefined, policy.routed);
           return this.notifyError(subscriptionReset(id, E.ERR_INVALID_REQUEST), this.signal);
         }
-        if (policy?.error) return this.send(subscriptionReset(id, policy.error));
+        if (policy?.error) return this.send(subscriptionReset(id, policy.error), undefined, policy.routed);
         if (policy) return this.options.handle(frame, policy.signal, this);
         if (frameType === 2) {
           const code = this.subscriptionError(map);
@@ -1320,27 +1321,27 @@ export class Session {
         ...(routed ? { routed: true } : {}),
       });
     }
-    if (!decoded) return this.dispatchError(streamId, E.ERR_SCOPE_DENIED, true);
-    if (!decoded.ok || !(decoded.value instanceof Map)) return this.dispatchError(streamId, E.ERR_INVALID_REQUEST, true);
+    if (!decoded) return this.dispatchError(streamId, E.ERR_SCOPE_DENIED, true, routed);
+    if (!decoded.ok || !(decoded.value instanceof Map)) return this.dispatchError(streamId, E.ERR_INVALID_REQUEST, true, routed);
     const envelope = decoded.value;
     const method = envelope.get(1);
     const left = envelope.get(2);
     if (typeof method !== "string" || typeof left !== "number" || !Number.isInteger(left) || left < 0 || left > 0xffffffff
       || !envelope.has(3) || [...envelope.keys()].some(key => key < 1 || key > 5)) {
-      return this.dispatchError(streamId, E.ERR_INVALID_REQUEST, true);
+      return this.dispatchError(streamId, E.ERR_INVALID_REQUEST, true, routed);
     }
     const params = envelope.get(3);
     let rule = rpcRule(method, params);
     let native: NativeCall | undefined;
     if (registeredMethod(method)) {
       const checked = decodeNativeRequest(this, "incoming", method, params, envelope.get(5));
-      if (!checked.ok) return this.dispatchError(streamId, checked.error.code, true);
+      if (!checked.ok) return this.dispatchError(streamId, checked.error.code, true, routed);
       native = checked.value;
       if (method === "command.dispatch" && (!(params instanceof Map) || envelope.get(4) !== params.get(3))) {
-        return this.dispatchError(streamId, E.ERR_INVALID_REQUEST, true);
+        return this.dispatchError(streamId, E.ERR_INVALID_REQUEST, true, routed);
       }
       if (this.options.supportsNative && !this.options.supportsNative(method)) {
-        return this.dispatchError(streamId, E.ERR_PROFILE_UNSUPPORTED, true);
+        return this.dispatchError(streamId, E.ERR_PROFILE_UNSUPPORTED, true, routed);
       }
       const op = native.operation;
       rule = [op.requiredGrantScopes, op.profileId, op.profileVersion];
@@ -1348,15 +1349,15 @@ export class Session {
     // A route must never fall through to a reader of this gateway's own inventory.
     if (envelope.has(5) && (method === "navigation.read"
       || ((method === "collection.read" || method === "thread.describe") && !this.options.routedNavigation && !native?.connect))) {
-      return this.dispatchError(streamId, E.ERR_PROFILE_UNSUPPORTED, true);
+      return this.dispatchError(streamId, E.ERR_PROFILE_UNSUPPORTED, true, routed);
     }
     if (!rule || (this.localGrant & rule[0]) !== rule[0] || (this.profiles?.get(rule[1]) ?? 0) < rule[2]) {
-      return this.dispatchError(streamId, E.ERR_SCOPE_DENIED, true);
+      return this.dispatchError(streamId, E.ERR_SCOPE_DENIED, true, routed);
     }
     if (!native && rule[0] & 1n && !this.profiles?.get(1)) {
-      return this.dispatchError(streamId, E.ERR_PROFILE_UNSUPPORTED, true);
+      return this.dispatchError(streamId, E.ERR_PROFILE_UNSUPPORTED, true, routed);
     }
-    if (!left) return this.dispatchError(streamId, E.ERR_DEADLINE_EXCEEDED, true);
+    if (!left) return this.dispatchError(streamId, E.ERR_DEADLINE_EXCEEDED, true, routed);
     if (this.running.has(streamId)) throw protocol;
     const task = new AbortController();
     this.running.set(streamId, { task, required: rule[0], native, ...(routed ? { routed: true } : {}) });

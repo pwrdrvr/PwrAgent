@@ -116,6 +116,7 @@ interface Item {
   queued: number;
   required: bigint;
   retained: number;
+  routed?: boolean;
 }
 
 const order = [2, 4, 3, 5];
@@ -307,7 +308,7 @@ export class Mux {
     return this.lanes[3]!.bytes + payloadBytes + PWF3_HEADER_BYTES <= connectionLimit - streamLimit;
   }
 
-  push(frame: Pwf3Frame, queued: number, required = 0n, complete?: Item["complete"], publication?: AbortSignal, consumed?: () => void) {
+  push(frame: Pwf3Frame, queued: number, required = 0n, complete?: Item["complete"], publication?: AbortSignal, consumed?: () => void, routed?: boolean) {
     if (publication?.aborted) return complete?.(false);
     const bytes = unwrap(Pwf3Codec.encode(frame, this.codec));
     const { lane, streamId } = frame;
@@ -331,7 +332,10 @@ export class Mux {
       ...(frame.route ? { route: Uint8Array.from(frame.route) } : {}),
       payload: request ? Buffer.from(frame.payload) : frame.payload,
     };
-    const item: Item = { consumed, complete, frame: retainedFrame, bytes, queued, required, retained };
+    const item: Item = {
+      consumed, complete, frame: retainedFrame, bytes, queued, required, retained,
+      ...(routed ? { routed: true } : {}),
+    };
     const stream: Stream = queue.streams.get(streamId) ?? { items: new Queue<Item>() };
     if (request && stream.request) throw protocol;
     queue.streams.set(streamId, stream);
@@ -392,6 +396,16 @@ export class Mux {
       this.remove(stream, link).complete?.(false);
       link = next;
     }
+  }
+
+  hasRoutedReply(streamId: number) {
+    const stream = this.lanes[2]!.streams.get(streamId);
+    if (!stream) return false;
+    for (let link = stream.items.first; link; link = link.next) {
+      const type = link.value.frame.frameType;
+      if ((type === 2 || type === 3 || type === 5) && link.value.routed) return true;
+    }
+    return false;
   }
 
   cancelReply(streamId: number) {

@@ -21,7 +21,7 @@ export class BlobBridge {
     this.raw.set(session, streams);
     if (this.incoming.get(session)?.has(id) || this.outgoing.get(session)?.has(id)
       || this.cancelled.get(session)?.has(id) || streams.has(id)) throw new Error("Blob stream busy");
-    const grant = session.bindBulk(id, scope, incoming);
+    const grant = session.bindBulk(id, scope, incoming, options.routed);
     const binding = new RawBinding(session, id, options, grant.signal, () => {
       streams.delete(id);
       grant.release();
@@ -154,6 +154,7 @@ export class BlobBridge {
 interface RawOptions {
   start: bigint;
   length: bigint;
+  routed?: boolean;
   check(): void;
   consume?(frame: Pwf3Frame, next: bigint): Promise<void>;
   progress?(offset: bigint, barrier: boolean): void;
