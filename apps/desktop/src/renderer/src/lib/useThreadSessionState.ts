@@ -8094,7 +8094,14 @@ export function useThreadSessionState(params: {
     requestId: string,
     updater: (state: PendingMcpInteractionState) => PendingMcpInteractionState
   ) => void;
-  setPendingStatusText: (status?: string) => void;
+  setPendingStatusText: (
+    status?: string,
+    options?: {
+      expectedTurnId?: string;
+      preserveActiveTurn?: boolean;
+      restoreActiveTurnStatus?: boolean;
+    },
+  ) => void;
   setExpandedTranscriptActivityIds: (activityIds: string[]) => void;
   setExpandedTranscriptWorkPhaseGroupIds: (groupIds: string[]) => void;
   setRenderedTranscriptEntryLimit: (limit: number) => void;
@@ -12288,16 +12295,42 @@ export function useThreadSessionState(params: {
   );
 
   const setPendingStatusText = useCallback(
-    (status?: string): void => {
+    (
+      status?: string,
+      options?: {
+        expectedTurnId?: string;
+        preserveActiveTurn?: boolean;
+        restoreActiveTurnStatus?: boolean;
+      },
+    ): void => {
       if (!threadKey) {
         return;
       }
 
-      updateSession(threadKey, (current) => ({
-        ...current,
-        lastTouchedAt: Date.now(),
-        pendingStatusText: status,
-      }));
+      updateSession(threadKey, (current) => {
+        if (options?.expectedTurnId !== undefined && current.activeTurnId !== options.expectedTurnId) {
+          return current;
+        }
+        const activeTurnStatus = current.activeTurnId
+          ? current.pendingUserInput
+            ? "Waiting for input"
+            : current.pendingMcpInteraction
+              ? "Waiting for MCP approval"
+              : current.pendingRequest
+                ? "Waiting for approval"
+                : "Thinking"
+          : undefined;
+        const nextStatus = options?.restoreActiveTurnStatus
+          ? activeTurnStatus
+          : options?.preserveActiveTurn && status === undefined && current.activeTurnId
+            ? activeTurnStatus
+            : status;
+        return {
+          ...current,
+          lastTouchedAt: Date.now(),
+          pendingStatusText: nextStatus,
+        };
+      });
     },
     [threadKey, updateSession]
   );

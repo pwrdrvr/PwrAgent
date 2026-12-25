@@ -1127,7 +1127,14 @@ export type ThreadViewProps = {
   onComposerInsertRequestHandled?: ComposerProps["onComposerInsertRequestHandled"];
   onDetachLaunchpadParent?: (directoryKey: string) => void;
   onSelectLaunchpadParent?: (launchpad: NavigationLaunchpadDraft) => void;
-  onPendingStatusChange?: (status?: string) => void;
+  onPendingStatusChange?: (
+    status?: string,
+    options?: {
+      expectedTurnId?: string;
+      preserveActiveTurn?: boolean;
+      restoreActiveTurnStatus?: boolean;
+    },
+  ) => void;
   /**
    * Called when the operator sends or steers a turn on a thread. The
    * Attention lens uses it as its only unread-clearing signal — focusing a

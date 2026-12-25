@@ -1156,4 +1156,431 @@ describe("composer cross-thread active turn isolation", () => {
       { numRuns: 5 },
     );
   });
+
+  it("does not inject Thread A's queued send into Thread B's visible queue or corrupt draftStore when unfocused", async () => {
+    const backends = makeBackends();
+    const threadA = makeThread("claude", "thread-queue-a", "Queue A");
+    const threadB = makeThread("acp:antigravity", "thread-queue-b", "Queue B");
+    const scopeA = buildThreadComposerScopeKey(threadA.source, threadA.id);
+    const scopeB = buildThreadComposerScopeKey(threadB.source, threadB.id);
+    const startDeferred = createDeferred<StartTurnResponse>();
+    const startTurn = vi.fn(() => startDeferred.promise);
+    const { result: storeHook } = renderHook(() => useComposerDraftStore());
+    const store = storeHook.current;
+    store.setQueuedTurns(scopeB, [
+      {
+        id: "existing-b",
+        text: "Existing B queued",
+        imageAttachments: [],
+        fileAttachments: [],
+        queueEntryId: "queue-b-1",
+      },
+    ]);
+
+    let selectThread!: (next: NavigationThreadSummary) => void;
+    function QueueHarness() {
+      const [selected, setSelected] = useState<NavigationThreadSummary>(threadA);
+      selectThread = setSelected;
+      const desktopApi = useMemo<DesktopApi>(() => ({
+        startTurn,
+        onAgentEvent: () => () => undefined,
+      }), []);
+      return (
+        <Composer
+          activeTurnId={selected.id === threadB.id ? "turn-b-active" : undefined}
+          activeTurnConfirmed={selected.id === threadB.id}
+          backends={backends}
+          desktopApi={desktopApi}
+          disabled={false}
+          draftStore={store}
+          skills={[]}
+          thread={selected}
+        />
+      );
+    }
+
+    try {
+      render(<QueueHarness />);
+      fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "Queued on A" } });
+      await act(async () => {
+        fireEvent.keyDown(screen.getByLabelText("Reply"), { key: "Enter", metaKey: true });
+      });
+      expect(startTurn).toHaveBeenCalledOnce();
+
+      await act(async () => {
+        selectThread(threadB);
+      });
+
+      await act(async () => {
+        startDeferred.resolve({
+          backend: "claude",
+          threadId: threadA.id,
+          turnId: "queue-entry-a",
+          queueStatus: "queued",
+          queueEntryId: "queue-entry-a",
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(screen.getAllByLabelText("Queued message")).toHaveLength(1);
+      expect(screen.getByLabelText("Queued message")).toHaveTextContent("Existing B queued");
+      expect(store.getQueuedTurns(scopeB).map((entry) => entry.text)).toEqual(["Existing B queued"]);
+      expect(store.getQueuedTurns(scopeA).map((entry) => entry.text)).toEqual(["Queued on A"]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("does not leave a finished unfocused thread stuck Thinking when stopTurn fails with a non-stale error", async () => {
+    const backends = makeBackends();
+    const threadA = makeThread("claude", "thread-stop-err-a", "Stop Err A");
+    const threadB = makeThread("acp:antigravity", "thread-stop-err-b", "Stop Err B");
+    const listeners = new Set<(event: AgentEvent) => void>();
+    const emit = (event: AgentEvent) => {
+      for (const listener of [...listeners]) listener(event);
+    };
+    const interruptDeferred = createDeferred<InterruptTurnResponse>();
+    const interruptTurn = vi.fn(() => interruptDeferred.promise);
+    const readThread = vi.fn(async (req: { backend?: string; threadId: string }): Promise<AppServerReadThreadResponse> => {
+      if (req.threadId === threadA.id) {
+        return await new Promise<AppServerReadThreadResponse>(() => undefined);
+      }
+      return {
+        backend: (req.backend ?? "acp:antigravity") as AppServerReadThreadResponse["backend"],
+        fetchedAt: Date.now(),
+        threadId: req.threadId,
+        threadStatus: "idle",
+        replay: { entries: [], messages: [], pagination: { supportsPagination: false, hasPreviousPage: false } },
+      };
+    });
+    const { result: storeHook } = renderHook(() => useComposerDraftStore());
+    let selectThread!: (next: NavigationThreadSummary) => void;
+    let latestSession: ReturnType<typeof useThreadSessionState> | undefined;
+
+    function StopNonStaleHarness() {
+      const [selected, setSelected] = useState<NavigationThreadSummary>(threadA);
+      selectThread = setSelected;
+      const desktopApi = useMemo<DesktopApi>(() => ({
+        interruptTurn,
+        readThread,
+        onAgentEvent: (listener) => {
+          listeners.add(listener);
+          return () => { listeners.delete(listener); };
+        },
+      }), []);
+      const session = useThreadSessionState({ desktopApi, thread: selected });
+      latestSession = session;
+      return (
+        <Composer
+          activeTurnId={session.activeTurnId}
+          activeTurnConfirmed={session.activeTurnConfirmed}
+          backends={backends}
+          desktopApi={desktopApi}
+          disabled={false}
+          draftStore={storeHook.current}
+          onActiveTurnIdChange={session.setActiveTurnId}
+          onPendingStatusChange={session.setPendingStatusText}
+          skills={[]}
+          thread={selected}
+        />
+      );
+    }
+
+    try {
+      render(<StopNonStaleHarness />);
+      await act(async () => {
+        emit({
+          backend: "claude",
+          notification: {
+            method: "turn/started",
+            params: { threadId: threadA.id, turnId: "turn-stop-1", turn: { id: "turn-stop-1", status: "in_progress" } },
+          },
+        });
+      });
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+      });
+      expect(interruptTurn).toHaveBeenCalledOnce();
+
+      await act(async () => {
+        selectThread(threadB);
+      });
+
+      await act(async () => {
+        emit({
+          backend: "claude",
+          notification: {
+            method: "turn/completed",
+            params: { threadId: threadA.id, turnId: "turn-stop-1", turn: { id: "turn-stop-1", status: "completed", output: [] } },
+          },
+        });
+      });
+
+      await act(async () => {
+        interruptDeferred.reject(new Error("Temporary transport failure"));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      await act(async () => {
+        selectThread(threadA);
+      });
+      expect(latestSession?.activeTurnId).toBeUndefined();
+      expect(latestSession?.pendingStatusText).toBeUndefined();
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("preserves active-turn pending status when an unfocused held steer settles while the turn is still running", async () => {
+    const backends = makeBackends();
+    const threadA = makeThread("acp:antigravity", "thread-held-unfocused-a", "Held Unfocused A");
+    const threadB = makeThread("claude", "thread-held-unfocused-b", "Held Unfocused B");
+    const listeners = new Set<(event: AgentEvent) => void>();
+    const emit = (event: AgentEvent) => {
+      for (const listener of [...listeners]) listener(event);
+    };
+    const steerDeferred = createDeferred<SteerTurnResponse>();
+    const steerTurn = vi.fn(() => steerDeferred.promise);
+    const readThread = vi.fn(async (): Promise<AppServerReadThreadResponse> =>
+      await new Promise<AppServerReadThreadResponse>(() => undefined),
+    );
+    const { result: storeHook } = renderHook(() => useComposerDraftStore());
+    let selectThread!: (next: NavigationThreadSummary) => void;
+    let latestSession: ReturnType<typeof useThreadSessionState> | undefined;
+
+    function HeldUnfocusedHarness() {
+      const [selected, setSelected] = useState<NavigationThreadSummary>(threadA);
+      selectThread = setSelected;
+      const desktopApi = useMemo<DesktopApi>(() => ({
+        steerTurn,
+        readThread,
+        onAgentEvent: (listener) => {
+          listeners.add(listener);
+          return () => { listeners.delete(listener); };
+        },
+      }), []);
+      const session = useThreadSessionState({ desktopApi, thread: selected });
+      latestSession = session;
+      return (
+        <Composer
+          activeTurnId={session.activeTurnId}
+          activeTurnConfirmed={session.activeTurnConfirmed}
+          backends={backends}
+          desktopApi={desktopApi}
+          disabled={false}
+          draftStore={storeHook.current}
+          onActiveTurnIdChange={session.setActiveTurnId}
+          onPendingStatusChange={session.setPendingStatusText}
+          skills={[]}
+          thread={selected}
+        />
+      );
+    }
+
+    try {
+      render(<HeldUnfocusedHarness />);
+      await act(async () => {
+        emit({
+          backend: "acp:antigravity",
+          notification: {
+            method: "turn/started",
+            params: { threadId: threadA.id, turnId: "turn-held-a", turn: { id: "turn-held-a", status: "in_progress" } },
+          },
+        });
+      });
+
+      fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "Steer while switching" } });
+      await act(async () => {
+        fireEvent.keyDown(screen.getByLabelText("Reply"), { key: "Enter", metaKey: true });
+      });
+      expect(steerTurn).toHaveBeenCalledOnce();
+
+      await act(async () => {
+        selectThread(threadB);
+      });
+
+      await act(async () => {
+        steerDeferred.resolve({
+          backend: "acp:antigravity",
+          threadId: threadA.id,
+          turnId: "turn-held-a",
+          disposition: "held",
+          holdReason: "Held by owner",
+          scheduledAction: {
+            id: "scheduled-action:steer:unfocused-held",
+            backend: "acp:antigravity",
+            threadId: threadA.id,
+            kind: "turn",
+            origin: "desktop",
+            status: "held",
+            scheduledFor: Date.now(),
+            displayText: "Steer while switching",
+            manualReleaseRequired: true,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          },
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      await act(async () => {
+        selectThread(threadA);
+      });
+      expect(latestSession?.activeTurnId).toBe("turn-held-a");
+      expect(latestSession?.pendingStatusText).toBe("Thinking");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("does not leak releaseHeldQueuedTurn retry errors into the visible thread after switching", async () => {
+    const backends = makeBackends();
+    const threadA = makeThread("claude", "thread-retry-err-a", "Retry Err A");
+    const threadB = makeThread("acp:antigravity", "thread-retry-err-b", "Retry Err B");
+    const scopeA = buildThreadComposerScopeKey(threadA.source, threadA.id);
+    const releaseDeferred = createDeferred<ReleaseQueuedTurnResponse>();
+    const releaseQueuedTurn = vi.fn(() => releaseDeferred.promise);
+    const { result: storeHook } = renderHook(() => useComposerDraftStore());
+    storeHook.current.setQueuedTurns(scopeA, [
+      {
+        id: "held-err-a",
+        text: "Retry A",
+        imageAttachments: [],
+        fileAttachments: [],
+        queueEntryId: "queue-err-a",
+        manualReleaseRequired: true,
+        holdReason: "Held",
+      },
+    ]);
+    let selectThread!: (next: NavigationThreadSummary) => void;
+
+    function RetryErrHarness() {
+      const [selected, setSelected] = useState<NavigationThreadSummary>(threadA);
+      selectThread = setSelected;
+      const desktopApi = useMemo<DesktopApi>(() => ({
+        releaseQueuedTurn,
+        onAgentEvent: () => () => undefined,
+      }), []);
+      return (
+        <Composer
+          backends={backends}
+          desktopApi={desktopApi}
+          disabled={false}
+          draftStore={storeHook.current}
+          skills={[]}
+          thread={selected}
+        />
+      );
+    }
+
+    try {
+      render(<RetryErrHarness />);
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      });
+      expect(releaseQueuedTurn).toHaveBeenCalledOnce();
+
+      await act(async () => {
+        selectThread(threadB);
+      });
+
+      await act(async () => {
+        releaseDeferred.resolve({
+          queueEntryId: "queue-err-a",
+          disposition: "blocked",
+          errorMessage: "Provider busy on Thread A",
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(screen.queryByText("Provider busy on Thread A")).not.toBeInTheDocument();
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("uses atomic session guards in visible-scope failure paths when session confirms a turn before Composer syncs", async () => {
+    const backends = makeBackends();
+    const threadA = makeThread("claude", "thread-atomic-visible-a", "Atomic Visible A");
+    const listeners = new Set<(event: AgentEvent) => void>();
+    const emit = (event: AgentEvent) => {
+      for (const listener of [...listeners]) listener(event);
+    };
+    const startDeferred = createDeferred<StartTurnResponse>();
+    const startTurn = vi.fn(() => startDeferred.promise);
+    const readThread = vi.fn(async (): Promise<AppServerReadThreadResponse> =>
+      await new Promise<AppServerReadThreadResponse>(() => undefined),
+    );
+    const { result: storeHook } = renderHook(() => useComposerDraftStore());
+    let latestSession: ReturnType<typeof useThreadSessionState> | undefined;
+
+    function AtomicVisibleHarness() {
+      const desktopApi = useMemo<DesktopApi>(() => ({
+        startTurn,
+        readThread,
+        onAgentEvent: (listener) => {
+          listeners.add(listener);
+          return () => { listeners.delete(listener); };
+        },
+      }), []);
+      const session = useThreadSessionState({ desktopApi, thread: threadA });
+      latestSession = session;
+      return (
+        <Composer
+          activeTurnId={session.activeTurnId}
+          activeTurnConfirmed={session.activeTurnConfirmed}
+          backends={backends}
+          desktopApi={desktopApi}
+          disabled={false}
+          draftStore={storeHook.current}
+          onActiveTurnIdChange={session.setActiveTurnId}
+          onPendingStatusChange={session.setPendingStatusText}
+          skills={[]}
+          thread={threadA}
+        />
+      );
+    }
+
+    try {
+      render(<AtomicVisibleHarness />);
+      fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "Race start" } });
+      await act(async () => {
+        fireEvent.keyDown(screen.getByLabelText("Reply"), { key: "Enter", metaKey: true });
+      });
+      expect(startTurn).toHaveBeenCalledOnce();
+
+      // Emit an approval request (which confirms the turn synchronously in
+      // useThreadSessionState without going through Composer's turn/started
+      // listener) and reject startTurn in the same batch before Composer's
+      // effect syncs props.activeTurnConfirmed.
+      await act(async () => {
+        emit({
+          backend: "claude",
+          notification: {
+            method: "item/commandExecution/requestApproval",
+            params: {
+              threadId: threadA.id,
+              turnId: "confirmed-via-approval",
+              requestId: "req-1",
+              itemId: "item-1",
+              command: "echo hi",
+            },
+          },
+        });
+        startDeferred.reject(new Error("Stale start failed"));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(latestSession?.activeTurnId).toBe("confirmed-via-approval");
+      expect(latestSession?.pendingStatusText).toBe("Waiting for approval");
+    } finally {
+      cleanup();
+    }
+  });
 });
