@@ -432,6 +432,15 @@ it("keeps the Inbox chain when an anchored walk reaches the same native cursor",
   expect(tail.map(page => page.get(1))).toEqual([2, 2, 2]);
 });
 
+it("does not undercharge an unchanged native window after an edit outside it", async () => {
+  const inbox = await retainedInbox(6, 2);
+  const cold = await inbox.read();
+  inbox.rename(5);
+  const edited = await inbox.read();
+  expect(edited.entries).toEqual(cold.entries);
+  expect(navigationQueryPageBudgetBytes(edited)).toBeGreaterThanOrEqual(navigationQueryPageBudgetBytes(cold));
+});
+
 it("charges retained native rows like a fresh read after an edit to a different window", async () => {
   const inbox = await retainedInbox(6, 2);
   const cold = await inbox.walk();

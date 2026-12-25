@@ -239,7 +239,9 @@ export class Pwf3DesktopNavigation {
         kind: "Page", collection_rev: page.collection_rev, resume_epoch: page.resume_epoch, resume_seq: page.resume_seq,
         metadata: page.metadata, range_rev: page.range_rev, next_cursor: page.next_cursor, items: [],
         baseline_token: page.kind === "RangeUnchanged" ? prior!.baseline_token : page.baseline_token,
-        total_hint: page.kind === "RangeUnchanged" ? total : page.total_hint,
+        // An edit outside the retained range can leave every window
+        // unchanged. Reserve the largest u32 when no page supplies a hint.
+        total_hint: page.kind === "RangeUnchanged" ? total ?? 0xffffffff : page.total_hint,
       }));
       recordSidebarAdmission(resultPage, undefined, {
         limit, header: header.length, rows: items.map(item => encodeCbor(item).length), current: deltas,
