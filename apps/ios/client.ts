@@ -4110,9 +4110,14 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         home();
         return;
       }
-      pending = await readPending(host);
+      // A submission around this read owns the receipt. The stored copy can
+      // predate its write or its clearing, and must not replace it.
+      const before = pending, busy = submitting;
+      const stored = await readPending(host);
       if (signal.aborted || !viewer) return;
-      if (pending && (viewer.scopes & 7) === 7) {
+      if (!busy && !submitting && pending === before) pending = stored;
+      // A reply tapped during the read is still sending and shows its own line.
+      if (pending && (busy || !submitting) && (viewer.scopes & 7) === 7) {
         if (same(pending.thread)) showPending();
         else {
           const target = pending.thread;
