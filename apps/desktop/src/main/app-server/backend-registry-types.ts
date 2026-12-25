@@ -791,6 +791,10 @@ export type ArchiveCleanupMetadata = {
   /** The paths of each listed thread that can relate to the listed scopes.
    * Absent for a thread: every one of its paths. */
   ownershipPaths?: WeakMap<AppServerThreadSummary, readonly string[]>;
+  /** Identity keys (`buildThreadIdentityKey`) of active threads whose provider
+   * row reported no workspace of its own; overlay links alone cannot prove them
+   * disjoint from a checkout, and keying by identity survives row enrichment. */
+  unknownWorkspaceThreadKeys?: ReadonlySet<string>;
 };
 
 export type ArchiveCleanupDiscoveryRequest = {
@@ -827,6 +831,8 @@ export type ArchivedWorktreeRepairReport = {
   protectedWorktreeDetails: Array<{
     worktreePath: string;
     externallyManaged: boolean;
+    /** True when the checkout is kept only because active threads have unknown workspaces. */
+    unknownWorkspaceOnly?: boolean;
     activeThreads: Array<{ backend: AppServerBackendKind; threadId: string; projectKey?: string }>;
   }>;
   candidates: Array<{ backend: AppServerBackendKind; threadId: string; worktreePath: string }>;

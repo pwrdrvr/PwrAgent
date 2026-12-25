@@ -1,7 +1,67 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { isPathWithin } from "../../../shared/path-within";
 import type { OwnerHostServices } from "../../owner-host";
+import { PWRAGENT_HOME_ENV, resolvePwragentRoot } from "../../profile";
+
+const MAX_SYMLINK_HOPS = 40;
+
+function resolveCanonicalPath(target: string): string {
+  const missing: string[] = [];
+  let current = path.resolve(target);
+  let hops = 0;
+  for (;;) {
+    try {
+      const real = fs.realpathSync(current);
+      return missing.length ? path.join(real, ...missing.reverse()) : real;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") return path.resolve(target);
+      // Follow dangling symlinks so a link targeting a not-yet-created
+      // ~/.pwragent (or subdir inside it) still resolves to its real target.
+      try {
+        if (fs.lstatSync(current).isSymbolicLink()) {
+          if (++hops > MAX_SYMLINK_HOPS) return path.resolve(target);
+          const linkTarget = path.resolve(path.dirname(current), fs.readlinkSync(current));
+          current = missing.length ? path.join(linkTarget, ...missing.reverse()) : linkTarget;
+          missing.length = 0;
+          continue;
+        }
+      } catch {
+        // Not an existing symlink; walk up to the parent directory.
+      }
+      const parent = path.dirname(current);
+      if (parent === current) return missing.length ? path.join(current, ...missing.reverse()) : current;
+      missing.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+export function assertDisposablePwragentRoot(options?: {
+  operatorHomeDir?: string;
+  tmpDir?: string;
+}): void {
+  const fold = (value: string) => (process.platform === "win32" ? value.toLowerCase() : value);
+  const canonicalTmp = fold(resolveCanonicalPath(options?.tmpDir ?? os.tmpdir()));
+  const operatorHome = options?.operatorHomeDir ?? os.homedir();
+  const operatorRoot = fold(resolveCanonicalPath(path.join(operatorHome, ".pwragent")));
+  const resolvedRoot = fold(resolveCanonicalPath(resolvePwragentRoot({ homeDir: operatorHome })));
+  // E2E drivers isolate state by pointing HOME at a temp directory under os.tmpdir()
+  // without setting PWRAGENT_HOME; a root inside os.tmpdir() is already disposable.
+  if (isPathWithin(canonicalTmp, resolvedRoot)) return;
+  if (resolvedRoot === operatorRoot || isPathWithin(operatorRoot, resolvedRoot)) {
+    throw new Error(
+      `Refusing to install test owner host against operator PwrAgent root (${resolvedRoot}). `
+      + `Run tests via \`pnpm test\` (vitest.workspace.mts) or set ${PWRAGENT_HOME_ENV} to a disposable temp directory.`,
+    );
+  }
+}
 
 /** Standalone owner tests explicitly supply the host their old Electron mocks represented. */
 export async function installTestOwnerHost(): Promise<void> {
+  assertDisposablePwragentRoot();
   const { installOwnerHostServices } = await import("../../owner-host");
   const electron = await import("electron");
   const windowChannels = await import("../window-channels");

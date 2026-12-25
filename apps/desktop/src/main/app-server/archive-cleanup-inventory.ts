@@ -117,23 +117,28 @@ export class ArchiveCleanupInventory {
         overlaysByThreadKey.set(buildThreadIdentityKey(backend, threadId), overlay);
       }
     }));
-    const withWorkspaceOverlay = (thread: AppServerThreadSummary): AppServerThreadSummary => {
+    const unknownWorkspaceThreadKeys = new Set<string>();
+    const withWorkspaceOverlay = (thread: AppServerThreadSummary, trackUnknown = false): AppServerThreadSummary => {
       const overlay = overlaysByThreadKey.get(buildThreadIdentityKey(thread.source, thread.id));
       const directories = overlay?.extraLinkedDirectories ?? [];
       const linkedDirectories = directories.some((directory) => directory.worktreeOwnership === "external")
         ? mergeThreadLinkedDirectories([...thread.linkedDirectories, ...directories])
         : thread.linkedDirectories;
       const withRetained = withRetainedWorktrees(linkedDirectories, overlay);
-      return withRetained === thread.linkedDirectories ? thread : { ...thread, linkedDirectories: withRetained };
+      const result = withRetained === thread.linkedDirectories ? thread : { ...thread, linkedDirectories: withRetained };
+      if (trackUnknown && !thread.projectKey && thread.linkedDirectories.length === 0) {
+        unknownWorkspaceThreadKeys.add(buildThreadIdentityKey(thread.source, thread.id));
+      }
+      return result;
     };
-    activeThreads = activeThreads.map(withWorkspaceOverlay);
-    archivedThreads = archivedThreads.map(withWorkspaceOverlay);
+    activeThreads = activeThreads.map((thread) => withWorkspaceOverlay(thread, true));
+    archivedThreads = archivedThreads.map((thread) => withWorkspaceOverlay(thread, false));
     if (activeThread) {
       this.host().invalidateThreadListCache();
       return {
         activeThreads,
         archivedThreads,
-        thread: withWorkspaceOverlay(activeThread), overlaysByThreadKey,
+        thread: withWorkspaceOverlay(activeThread), overlaysByThreadKey, unknownWorkspaceThreadKeys,
       };
     }
 
@@ -145,7 +150,7 @@ export class ArchiveCleanupInventory {
       return {
         activeThreads,
         archivedThreads,
-        thread: archivedThread, overlaysByThreadKey,
+        thread: archivedThread, overlaysByThreadKey, unknownWorkspaceThreadKeys,
       };
     }
 
@@ -175,6 +180,7 @@ export class ArchiveCleanupInventory {
     const revision = this.readWorkspaceRevision();
     const activeThreads: AppServerThreadSummary[] = [];
     const archivedThreads: AppServerThreadSummary[] = [];
+    const unknownWorkspaceThreadKeys = new Set<string>();
     const activeChildren: AppServerThreadSummary[] = [];
     const legacyParentBackends = new Set<AppServerBackendKind>([params.backend]);
     const worktreeEvidence = {
@@ -241,10 +247,13 @@ export class ArchiveCleanupInventory {
             id: row.id, source: backend, title: row.title, titleSource: row.titleSource, updatedAt: row.updatedAt, linkedDirectories: directories,
             projectKey: row.projectKey, gitBranch: row.gitBranch, observedGitBranch: row.observedGitBranch,
           };
-          params.removalAdmission?.observeThread(buildThreadIdentityKey(backend, row.id), [
+          const unknownProviderWorkspace = !row.projectKey && row.linkedDirectories.length === 0;
+          const identityKey = buildThreadIdentityKey(backend, row.id);
+          params.removalAdmission?.observeThread(identityKey, [
             ...archiveWorkspacePaths(thread),
-            ...(!row.projectKey && row.linkedDirectories.length === 0 ? [""] : []),
+            ...(unknownProviderWorkspace ? [""] : []),
           ]);
+          if (!archived && unknownProviderWorkspace) unknownWorkspaceThreadKeys.add(identityKey);
           (archived ? archivedThreads : activeThreads).push(thread);
           if (!archived && overlay?.parentThreadId === params.threadId) activeChildren.push(thread);
           if (row.id === params.threadId) {
@@ -331,6 +340,7 @@ export class ArchiveCleanupInventory {
     // scanning every checkout user. Actual restore intent cancels this job.
     return { workspaceRevision: revision, activeThreads, archivedThreads: params.targetThread ? [...archivedThreads, params.targetThread] : archivedThreads,
       thread: archivedTarget, activeTarget, targetIsActive, overlaysByThreadKey, activeChildren, legacyParentBackends, worktreeEvidence,
+      unknownWorkspaceThreadKeys,
       codexWatermark: this.host().isCodexBootstrapDeferredFn() ? undefined : codexWatermark };
   }
 
@@ -880,6 +890,7 @@ export class ArchiveCleanupInventory {
     context?.assertCurrent();
     const activeThreads: AppServerThreadSummary[] = [];
     const archivedThreads: AppServerThreadSummary[] = [];
+    const unknownWorkspaceThreadKeys = new Set<string>();
     const byKey = new Map<string, { row: FleetRow; summary: AppServerThreadSummary }>();
     const worktreeEvidence: NonNullable<ArchiveCleanupMetadata["worktreeEvidence"]> = {
       externalPaths: new Set(), activeByPath: new Map(), archivedByPath: new Map(),
@@ -896,6 +907,7 @@ export class ArchiveCleanupInventory {
         pathsByKey.set(row.key, paths);
       }
       byKey.set(row.key, { row, summary });
+      if (!row.archived && row.unknownWorkspace) unknownWorkspaceThreadKeys.add(row.key);
       (row.archived ? archivedThreads : activeThreads).push(summary);
       removalAdmission?.observeThread(row.key, [...paths ?? archiveWorkspacePaths(summary), ...(row.unknownWorkspace ? [""] : [])]);
       const evidencePaths = new Set(summary.projectKey ? [normalizeWorktreePathForComparison(summary.projectKey)] : []);
@@ -916,7 +928,7 @@ export class ArchiveCleanupInventory {
         summaries.push(summary);
       }
     }
-    return { activeThreads, archivedThreads, byKey, worktreeEvidence, ownershipPaths };
+    return { activeThreads, archivedThreads, byKey, worktreeEvidence, ownershipPaths, unknownWorkspaceThreadKeys };
   }
 
   /**
@@ -982,6 +994,7 @@ export class ArchiveCleanupInventory {
     return {
       workspaceRevision: revision, activeThreads: lists.activeThreads, archivedThreads, thread, activeTarget, targetIsActive: Boolean(activeTarget),
       overlaysByThreadKey, activeChildren, worktreeEvidence: lists.worktreeEvidence, ownershipPaths: lists.ownershipPaths,
+      unknownWorkspaceThreadKeys: lists.unknownWorkspaceThreadKeys,
       worktreeOverlayFor: (threadKey) => lists.byKey.get(threadKey)?.row.overlay,
       legacyParentBackends: new Set([params.backend, ...index.withThreadId(params.threadId).map((row) => row.backend)]),
     };

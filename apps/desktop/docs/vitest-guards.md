@@ -80,7 +80,11 @@ no test-awareness and behaves identically either way — the seams are in
 `vitest.workspace.mts`.
 
 **Where.** Every desktop project sets `PWRAGENT_HOME` to
-`<os.tmpdir()>/pwragent-vitest-home-<pid>`. `resolvePwragentRoot` otherwise
+`<os.tmpdir()>/pwragent-vitest-home-<pid>`. A root `vitest.config.mts` re-exports
+`vitest.workspace.mts` so direct `vitest` runs (IDE runners or `pnpm exec vitest`)
+load the same disposable environment and guards instead of falling back to an
+unconfigured run, and `installTestOwnerHost` refuses to install against `~/.pwragent`
+or any path inside it. `resolvePwragentRoot` otherwise
 falls back to `~/.pwragent`, and only about a dozen main tests override it
 themselves, so every other test that touches a root-relative path was reading
 and writing the operator's live application state. A plain `pnpm test` really

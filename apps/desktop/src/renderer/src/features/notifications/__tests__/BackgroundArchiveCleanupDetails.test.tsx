@@ -35,3 +35,22 @@ it("opens the shared blocker chip on its owner and copies every retained outcome
   expect(rows[0]?.textContent).toContain("Snapshot failed 19");
   expect(rows[1]?.textContent).toContain("Snapshot failed 20");
 });
+
+it("labels unknown-workspace blockers as Blocked by rather than Used by", () => {
+  const report = new BackgroundArchiveCleanupReport();
+  report.record("claude", { threadId: "archived-1", archivedAt: 1, cleanup: [{
+    worktreePath: "/contrived/rgit", removedWorktree: false, deletedBranch: false,
+    skippedReason: "Worktree kept because another active thread has an unknown workspace: linked-acp.",
+    blockingThreads: [{ backend: "acp:fixture", threadId: "linked-acp", title: "Saved ACP title" }],
+  }] }, { threadLink: { backend: "claude", threadId: "archived-1", title: "Archived work" } });
+  const notice = report.notice()!;
+  render(<ThreadLinkProvider threads={[]} onShowThread={() => undefined}>
+    <AppNoticeToast notice={notice} onDismiss={() => undefined} />
+  </ThreadLinkProvider>);
+  const row = document.querySelector(".background-cleanup__outcome");
+  expect(row?.textContent).toContain("Worktree kept because an active thread has an unknown workspace.");
+  expect(row?.textContent).toContain("Blocked by");
+  expect(row?.textContent).not.toContain("Used by");
+  expect(row?.textContent).not.toContain("Worktree is still used by");
+  expect(notice.copyText).toContain("Worktree kept because another active thread has an unknown workspace: linked-acp.");
+});
