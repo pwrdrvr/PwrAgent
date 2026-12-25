@@ -245,3 +245,48 @@ it("fences harness-native sub-agent card writes while ignoring Token Miser and P
     expect(store.readChangedNavigationThreadKeys(initial, afterHarness)).toEqual(["claude:claude-thread"]);
   } finally { db.close(); }
 });
+
+it("ignores subthread and remote peer launchpad writes while fencing owner directory launchpads", () => {
+  const db = openInMemoryStateDb();
+  const store = new SqliteOverlayStore(db);
+  try {
+    const initial = store.readOwnerNavigationSourceVersion();
+    for (const key of [
+      "subthread:codex:parent-1:inline",
+      "peer:peer-1:directory:/remote/project",
+    ]) {
+      db.raw.prepare("INSERT INTO directory_launchpads(directory_path, payload, created_at, updated_at) VALUES (?, ?, 1, 1)")
+        .run(key, JSON.stringify({ directoryKey: key, directoryKind: "directory", directoryLabel: "x", prompt: "draft", createdAt: 1, updatedAt: 1 }));
+      db.raw.prepare("UPDATE directory_launchpads SET payload = ?, updated_at = 2 WHERE directory_path = ?")
+        .run(JSON.stringify({ directoryKey: key, directoryKind: "directory", directoryLabel: "x", prompt: "draft 2", createdAt: 1, updatedAt: 2 }), key);
+      db.raw.prepare("DELETE FROM directory_launchpads WHERE directory_path = ?").run(key);
+    }
+    expect(store.readOwnerNavigationSourceVersion()).toBe(initial);
+
+    db.raw.prepare("INSERT INTO directory_launchpads(directory_path, payload, created_at, updated_at) VALUES (?, ?, 1, 1)")
+      .run("directory:/local/project", JSON.stringify({ directoryKey: "directory:/local/project", directoryKind: "directory", directoryLabel: "project", prompt: "hi", createdAt: 1, updatedAt: 1 }));
+    expect(store.readOwnerNavigationSourceVersion()).not.toBe(initial);
+  } finally { db.close(); }
+});
+
+it("reads full directory gitStatus on demand by directory key", async () => {
+  const db = openInMemoryStateDb();
+  const store = new SqliteOverlayStore(db);
+  try {
+    await store.writeDirectoryGitStatusCacheEntry({
+      directoryKey: "directory:/local/repo",
+      directoryPath: "/local/repo",
+      fetchedAt: 123,
+      gitStatus: {
+        currentBranch: "main",
+        originRepository: "github.com/org/repo",
+        branches: ["main", "feat/x"],
+        recentCommits: [{ sha: "1234567890", shortSha: "1234567", committedAt: 100, subject: "init" }],
+      },
+    });
+    const entry = store.readDirectoryGitStatusCacheEntry("directory:/local/repo");
+    expect(entry?.gitStatus?.branches).toEqual(["main", "feat/x"]);
+    expect(entry?.gitStatus?.recentCommits?.[0]?.shortSha).toBe("1234567");
+    expect(store.readDirectoryGitStatusCacheEntry("directory:/missing")).toBeUndefined();
+  } finally { db.close(); }
+});

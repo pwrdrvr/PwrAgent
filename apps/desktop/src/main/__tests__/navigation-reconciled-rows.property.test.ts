@@ -1,16 +1,37 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
-import type { NavigationDirectoryGitStatus, NavigationQueryPage, NavigationQueryRequest, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import type { DirectoryLaunchpadOverlayState, NavigationDirectoryGitStatus, NavigationQueryPage, NavigationQueryRequest, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
 import { buildDirectorySummaries } from "@pwragent/shared/directory-navigation";
 import { expandNavigationRemoteOwner } from "@pwragent/shared/navigation-remote-owner";
-import { NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, readNavigationReconciledRows } from "@pwragent/shared/navigation-query-events";
-import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
+import {
+  NAVIGATION_LIVE_INDEX_RECONCILED_METHOD,
+  readNavigationReconciledDirectories,
+  readNavigationReconciledRows,
+} from "@pwragent/shared/navigation-query-events";
+import { readNavigationReconciliationDiagnostic } from "@pwragent/shared/navigation-reconciliation-diagnostics";
+import {
+  compactNavigationDirectoryGitStatus,
+  navigationDirectoryGitRevisions,
+  navigationDirectoryRepositoryRevision,
+  navigationQuerySnapshotAuxiliaryBytes,
+  projectNavigationQuery,
+  type NavigationQueryIndex,
+} from "@pwragent/owner-core/navigation-query-projection";
 import { NavigationQueryStore } from "@pwragent/owner-core/navigation-query-store";
 import { NavigationWindowQueries } from "../../renderer/src/lib/navigation-window-queries";
 import { LiveNavigationIndex } from "../app-server/live-navigation-index";
+import { NAVIGATION_RETAINED_BYTE_BUDGET } from "../app-server/navigation-index-read-pool";
 import { appendViewerNavigationPins } from "../app-server/navigation-viewer-pins";
+import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import {
+  collectUnretainedLiveIndexesForTests,
+  inspectLiveIndexRetentionForTests,
+  loadSidebarNavigationQueryIndex,
+  setLiveIndexRetentionForTests,
+} from "../app-server/navigation-query-source";
+import { resetDesktopOverlayStoreForTests, setDesktopOverlayStoreForTests, type DesktopOwnerStorage } from "../storage/desktop-overlay-store";
 import { navigationInvalidationForLocalEvent, projectLocalEventForFederation } from "../federation/federation-runtime";
 import { dstRunCount } from "./helpers/dst-kit";
 
@@ -33,7 +54,8 @@ async function serve(store: NavigationQueryStore, scopeKey: string, request: Nav
 
 /** A sidebar with every tray open. The owner learns of each edit only through
  * a gap, so its reconciled notice is the sidebar's one chance to refresh. */
-function sidebar(mode: Mode, traysPerProject: number, pageSize?: number, scheduler?: fc.Scheduler) {
+function sidebar(mode: Mode, traysPerProject: number, pageSize?: number, scheduler?: fc.Scheduler,
+  options?: { includeLenses?: boolean; omitDirectoryIndex?: boolean; legacyViewer?: boolean }) {
   // Each seam yields before and after its observation, so a value can be
   // stale by the time it lands.
   let scheduling = false;
@@ -45,12 +67,17 @@ function sidebar(mode: Mode, traysPerProject: number, pageSize?: number, schedul
   };
   const threads = new Map<string, NavigationThreadSummary>();
   const git = new Map<string, NavigationDirectoryGitStatus>();
+  const launchpads: Record<string, DirectoryLaunchpadOverlayState> = {};
   const demand = new Map<string, NavigationQueryRequest>();
   const target = mode === "peer" ? peer : undefined;
   const base: Omit<NavigationQueryRequest, "query"> = { protocol: 2, consumer: "main-sidebar",
     inventory: mode === "viewer" || mode === "mounted" ? "viewer" : "owner", ...(target ? { federationTarget: target } : {}), ...(pageSize ? { pageSize } : {}) };
   for (const project of [0, 1]) {
     const directoryKey = `directory:/fixture/${project}`;
+    launchpads[directoryKey] = {
+      directoryKey, directoryKind: "directory", directoryLabel: `Project ${project}`, directoryPath: `/fixture/${project}`,
+      backend: "codex", executionMode: "default", workMode: "local", prompt: "", registeredAt: 1, createdAt: 1, updatedAt: 1,
+    };
     for (let tray = 0; tray < traysPerProject; tray++) {
       const parentThreadId = `parent-${project}-${tray}`;
       const row = (id: string, updatedAt: number): NavigationThreadSummary => ({ id, source: "codex", title: id, titleSource: "explicit",
@@ -68,17 +95,24 @@ function sidebar(mode: Mode, traysPerProject: number, pageSize?: number, schedul
   }
   demand.set("selection", { ...base, query: { kind: "exact",
     identities: [{ backend: "codex", threadId: "child-0-0-0", ...(target ? { ownerInstanceId: target.instanceId } : {}) }] } });
-  demand.set("directory-index", { ...base, query: { kind: "directory-index" } });
+  if (!options?.omitDirectoryIndex) {
+    demand.set("directory-index", { ...base, query: { kind: "directory-index" } });
+  }
+  if (options?.includeLenses) {
+    demand.set("attention", { ...base, query: { kind: "lens", lens: "attention" } });
+    demand.set("recents", { ...base, query: { kind: "lens", lens: "recents" } });
+  }
   let reversed = false;
   const inventory = () => {
     const rows = structuredClone([...threads.values()]);
     if (reversed) rows.reverse();
-    return { threads: rows, coverage, directories: buildDirectorySummaries({ threads: rows }).map((directory) =>
+    return { threads: rows, coverage, directories: buildDirectorySummaries({ threads: rows, launchpadsByKey: structuredClone(launchpads) }).map((directory) =>
       git.has(directory.key) ? { ...directory, gitStatus: git.get(directory.key) } : directory) };
   };
   let external = 0;
   const written: string[] = [];
   let notices = 0;
+  const events: AgentEvent[] = [];
   const reads: string[] = [];
   let refreshed: Promise<void> | undefined;
   const store = new NavigationQueryStore();
@@ -92,11 +126,18 @@ function sidebar(mode: Mode, traysPerProject: number, pageSize?: number, schedul
     refreshed = window.refresh(undefined, undefined, true);
   };
   const send = (event: AgentEvent) => {
+    events.push(structuredClone(event));
+    let delivered: AgentEvent = event;
+    if (options?.legacyViewer && event.notification.method === "navigation/invalidated"
+      && typeof event.notification.params.sourceMethod === "string") {
+      const { reconciledDirectories: _dropped, ...rest } = event.notification.params;
+      delivered = { ...event, notification: { method: "navigation/invalidated", params: { ...rest, sourceMethod: event.notification.params.sourceMethod } } };
+    }
     if (target) {
-      const projected = projectLocalEventForFederation(navigationInvalidationForLocalEvent(event) ?? event, target.instanceId);
+      const projected = projectLocalEventForFederation(navigationInvalidationForLocalEvent(delivered) ?? delivered, target.instanceId);
       stream.push({ ...JSON.parse(JSON.stringify(projected)) as AgentEvent, federationTarget: target });
       if (scheduling) return;
-    } else stream.push(event);
+    } else stream.push(delivered);
     deliver();
   };
   const live = new LiveNavigationIndex({
@@ -111,7 +152,7 @@ function sidebar(mode: Mode, traysPerProject: number, pageSize?: number, schedul
       notices++;
       const event: AgentEvent = { backend: "codex", notification: { method: "navigation/invalidated", params: row
         ? { sourceMethod: "navigation/threadSummary/updated", threadId: row.threadId }
-        : { sourceMethod: NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, ...options?.directoryGit, ...options?.rowDelta } } };
+        : { sourceMethod: NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, ...options?.directoryGit, ...options?.rowDelta, ...options?.directoryDelta } } };
       send(event);
     },
     failed: (error) => { throw error; },
@@ -137,7 +178,7 @@ function sidebar(mode: Mode, traysPerProject: number, pageSize?: number, schedul
     }
   };
   return {
-    threads, git, reads, window, settle,
+    threads, git, launchpads, reads, events, window, settle,
     notices: () => notices,
     reverse: () => { reversed = !reversed; },
     open: async () => { window.setDemand(demand); await window.refresh();
@@ -147,6 +188,7 @@ function sidebar(mode: Mode, traysPerProject: number, pageSize?: number, schedul
         if (request.query.kind === "exact") expect(entries, id).toHaveLength(1);
       }
       reads.length = 0;
+      events.length = 0;
       notices = 0;
     },
     interleave: () => { scheduling = true; },
@@ -186,8 +228,8 @@ function sidebar(mode: Mode, traysPerProject: number, pageSize?: number, schedul
         const visible = (page: NavigationQueryPage | undefined) => ({
           rows: page?.entries.map(({ row, placement }) => ({ row, placement })),
           directories: page?.directories,
-          // An open tray draws its project from the directory index.
-          ...(request.query.kind === "children" ? {} : { counts: page?.counts }),
+          // An open tray draws its project from the directory index when mounted.
+          ...(request.query.kind === "children" && !options?.omitDirectoryIndex ? {} : { counts: page?.counts, selectionDirectory: page?.selectionDirectory }),
         });
         expect(visible(resources.get(id)?.state.page), id).toEqual(visible(expected));
       }
@@ -197,7 +239,8 @@ function sidebar(mode: Mode, traysPerProject: number, pageSize?: number, schedul
 }
 
 const edit = fc.record({
-  kind: fc.constantFrom("status", "unread", "title", "activity", "working", "pin", "settle", "parent", "remove", "git", "reorder", "future"),
+  kind: fc.constantFrom("status", "unread", "title", "activity", "working", "pin", "settle", "parent", "remove", "git",
+    "launchpad-activity", "launchpad-backend", "launchpad-internal", "launchpad-toggle", "reorder", "future"),
   project: fc.constantFrom(0, 1), tray: fc.constantFrom(0, 1), child: fc.constantFrom(undefined, 0, 1), value: fc.integer({ min: 0, max: 3 }),
 });
 type Edit = typeof edit extends fc.Arbitrary<infer T> ? T : never;
@@ -205,6 +248,33 @@ type Edit = typeof edit extends fc.Arbitrary<infer T> ? T : never;
 function apply(f: ReturnType<typeof sidebar>, { kind, project, tray, child, value }: Edit) {
   const id = child === undefined ? `parent-${project}-${tray}` : `child-${project}-${tray}-${child}`;
   const row = f.threads.get(id);
+  const directoryKey = `directory:/fixture/${project}`;
+  if (kind === "launchpad-activity") {
+    const lp = f.launchpads[directoryKey];
+    if (lp) lp.updatedAt = 50 + value;
+    return;
+  }
+  if (kind === "launchpad-backend") {
+    const lp = f.launchpads[directoryKey];
+    if (lp) lp.backend = value % 2 ? "claude" : "codex";
+    return;
+  }
+  if (kind === "launchpad-internal") {
+    const lp = f.launchpads[directoryKey];
+    if (lp) {
+      lp.prompt = `draft-${value}`;
+      lp.executionMode = value % 2 ? "full-access" : "default";
+    }
+    return;
+  }
+  if (kind === "launchpad-toggle") {
+    if (value % 2 === 0) delete f.launchpads[directoryKey];
+    else f.launchpads[directoryKey] = {
+      directoryKey, directoryKind: "directory", directoryLabel: `Project ${project}`, directoryPath: `/fixture/${project}`,
+      backend: "codex", executionMode: "default", workMode: "local", prompt: "", registeredAt: 1, createdAt: 1, updatedAt: 1,
+    };
+    return;
+  }
   if (!row) return;
   if (kind === "status") row.threadStatus = value % 2 ? "active" : "idle";
   else if (kind === "unread") row.inbox = { inInbox: value % 2 === 1 };
@@ -215,7 +285,7 @@ function apply(f: ReturnType<typeof sidebar>, { kind, project, tray, child, valu
   else if (kind === "settle") row.settledAt = value % 2 ? 1 : undefined;
   else if (kind === "parent" && child !== undefined) row.parentThreadId = `parent-${project}-${value % 2}`;
   else if (kind === "remove" && child !== undefined) f.threads.delete(id);
-  else if (kind === "git") f.git.set(`directory:/fixture/${project}`, { currentBranch: `branch-${value}` });
+  else if (kind === "git") f.git.set(directoryKey, { currentBranch: `branch-${value}` });
   else if (kind === "reorder") f.reverse();
   // A field this build has never classified must keep the broad refresh.
   else if (kind === "future") Object.assign(row, { linkedDirectories: [{ ...row.linkedDirectories[0]!, label: `Label ${value}` }] });
@@ -233,7 +303,7 @@ it("keeps every mounted page equal to a fresh projection after unannounced edits
           await f.verify();
         }
       } finally { f.close(); }
-    }), { numRuns: 5 });
+    }), { numRuns: dstRunCount(5) });
 });
 
 const ANNOUNCED: Partial<Record<Edit["kind"], (row: NavigationThreadSummary) => AgentEvent["notification"]>> = {
@@ -341,4 +411,579 @@ it("rejects a changed-row list that could be partial", () => {
     { backend: "all", rows, directoryGitChanges: [] }, { backend: "all", rows, directoryGitChanges: [change, change] }]) {
     expect(readNavigationReconciledRows(value), JSON.stringify(value)).toBeUndefined();
   }
+});
+
+it.each(MODES)("scopes a directory launchpad latestUpdatedAt change without re-reading unrelated trays (%s)", async (mode) => {
+  const costs0: number[] = [];
+  const costs1: number[] = [];
+  for (const trays of [2, 8]) {
+    const f = sidebar(mode, trays, undefined, undefined, { includeLenses: true });
+    try {
+      await f.open();
+      f.launchpads["directory:/fixture/0"]!.updatedAt = 999;
+      await f.reconcile();
+      await f.verify();
+      expect(f.notices()).toBe(1);
+      expect([...new Set(f.reads)].sort()).toEqual(["directory-index", "directory:/fixture/0", "selection"]);
+      costs0.push(f.reads.length);
+
+      f.reads.length = 0;
+      f.launchpads["directory:/fixture/1"]!.updatedAt = 1_000;
+      await f.reconcile();
+      await f.verify();
+      expect(f.notices()).toBe(2);
+      expect([...new Set(f.reads)].sort()).toEqual(["directory-index", "directory:/fixture/1"]);
+      costs1.push(f.reads.length);
+    } finally { f.close(); }
+  }
+  expect(costs0[1]).toBe(costs0[0]);
+  expect(costs1[1]).toBe(costs1[0]);
+});
+
+it("emits no notice for internal-only launchpad edits that do not change directory projections", async () => {
+  const f = sidebar("owner", 2, undefined, undefined, { includeLenses: true });
+  try {
+    await f.open();
+    const lp = f.launchpads["directory:/fixture/0"]!;
+    lp.prompt = "typing a draft";
+    lp.executionMode = "full-access";
+    lp.updatedAt = 8; // Still below thread updatedAt (10), so latestUpdatedAt stays 10.
+    await f.reconcile();
+    await f.verify();
+    expect(f.notices()).toBe(0);
+    expect(f.reads).toEqual([]);
+  } finally { f.close(); }
+});
+
+it("keeps broad refresh for older peers that ignore reconciledDirectories", async () => {
+  // Pure launchpad activity AND combined row + launchpad activity must never emit
+  // top-level reconciledRows or directoryGitChanges alongside reconciledDirectories.
+  for (const combineRow of [false, true]) {
+    const legacy = sidebar("peer", 2, undefined, undefined, { includeLenses: true, legacyViewer: true });
+    const modern = sidebar("peer", 2, undefined, undefined, { includeLenses: true });
+    try {
+      await legacy.open();
+      await modern.open();
+      for (const f of [legacy, modern]) {
+        f.launchpads["directory:/fixture/1"]!.updatedAt = 999;
+        if (combineRow) f.threads.get("child-0-1-0")!.threadStatus = "active";
+        await f.reconcile();
+        await f.verify();
+      }
+      const wire = modern.events.at(-1)!;
+      expect(wire.notification.method).toBe("navigation/invalidated");
+      const params = wire.notification.method === "navigation/invalidated" && "sourceMethod" in wire.notification.params
+        ? wire.notification.params : undefined;
+      expect(params?.reconciledDirectories).toEqual({
+        backend: "all",
+        directoryKeys: ["directory:/fixture/1"],
+        ...(combineRow ? { rows: [{ backend: "codex", threadId: "child-0-1-0" }] } : {}),
+      });
+      expect(params?.reconciledRows).toBeUndefined();
+      expect(params?.directoryGitChanges).toBeUndefined();
+      // Older peer ignores reconciledDirectories and refreshes every mounted collection.
+      expect(new Set(legacy.reads).size).toBe(10);
+      // Modern peer skips unrelated trays and lenses.
+      expect([...new Set(modern.reads)].sort()).toEqual(combineRow
+        ? ["attention", "directory-index", "directory:/fixture/0", "directory:/fixture/1", "parent-0-1", "recents", "selection"]
+        : ["directory-index", "directory:/fixture/1"]);
+    } finally {
+      legacy.close();
+      modern.close();
+    }
+  }
+});
+
+it("refreshes matching child trays when directory-index is not mounted and skips non-matching trays", async () => {
+  const f = sidebar("owner", 2, undefined, undefined, { includeLenses: true, omitDirectoryIndex: true });
+  try {
+    await f.open();
+    f.launchpads["directory:/fixture/1"]!.updatedAt = 999;
+    await f.reconcile();
+    await f.verify();
+    expect([...new Set(f.reads)].sort()).toEqual(["directory:/fixture/1", "parent-1-0", "parent-1-1"]);
+  } finally { f.close(); }
+});
+
+it("rejects a changed-directory list that could be partial", () => {
+  const keys = ["directory:/a"];
+  const rows = [{ backend: "codex", threadId: "a" }];
+  const revision = "a".repeat(43);
+  const change = { key: "directory:/a", revisions: { version: 1 as const, repository: revision, descriptor: revision } };
+  expect(readNavigationReconciledDirectories({ backend: "all", directoryKeys: keys })).toEqual({
+    backend: "all", directoryKeys: new Set(keys),
+  });
+  expect(readNavigationReconciledDirectories({ backend: "all", directoryKeys: keys, rows, directoryGitChanges: [change] })).toEqual({
+    backend: "all", directoryKeys: new Set(keys), rows,
+    directoryGit: new Map([[change.key, change.revisions]]),
+  });
+  for (const value of [
+    undefined, null, [], {}, { directoryKeys: keys }, { backend: "future", directoryKeys: keys },
+    { backend: "all" }, { backend: "all", directoryKeys: [] }, { backend: "all", directoryKeys: ["directory:/a", "directory:/a"] },
+    { backend: "all", directoryKeys: [""] },
+    { backend: "all", directoryKeys: Array.from({ length: 101 }, (_, i) => `directory:/${i}`) },
+    { backend: "all", directoryKeys: Array.from({ length: 20 }, (_, i) => `directory:/${i}/${"x".repeat(900)}`) },
+    { backend: "all", directoryKeys: keys, rows: [] },
+    { backend: "all", directoryKeys: keys, rows: Array.from({ length: 33 }, (_, i) => ({ backend: "codex", threadId: String(i) })) },
+    { backend: "all", directoryKeys: keys, rows: [{ backend: "codex", threadId: "a", ownerInstanceId: "peer" }] },
+    { backend: "all", directoryKeys: keys, directoryGitChanges: [] },
+    { backend: "all", directoryKeys: keys, directoryGitChanges: [change, change] },
+  ]) {
+    expect(readNavigationReconciledDirectories(value), JSON.stringify(value)).toBeUndefined();
+  }
+});
+
+it("matches full rejoin latestUpdatedAt after incremental unread toggle on a collapsed workspace without timestamps", async () => {
+  const workspaceRow: NavigationThreadSummary = {
+    id: "ws-1", source: "codex", title: "Scratch", titleSource: "explicit",
+    createdAt: 1, threadStatus: "idle", inbox: { inInbox: false },
+    linkedDirectories: [{ id: "ws", label: "Scratch", kind: "local", path: "/workspaces-a/ws-a" }],
+  };
+  const workspaceRow2: NavigationThreadSummary = {
+    id: "ws-2", source: "codex", title: "Scratch 2", titleSource: "explicit",
+    createdAt: 2, threadStatus: "idle", inbox: { inInbox: false },
+    linkedDirectories: [{ id: "ws2", label: "Scratch 2", kind: "local", path: "/workspaces-b/ws-b" }],
+  };
+  const state = new Map<string, NavigationThreadSummary>([[workspaceRow.id, workspaceRow], [workspaceRow2.id, workspaceRow2]]);
+  let version = 0;
+  const notices: unknown[] = [];
+  const build = () => {
+    const rows = structuredClone([...state.values()]);
+    return { threads: rows, coverage, directories: buildDirectorySummaries({ threads: rows, workspaceRoots: ["/workspaces-a", "/workspaces-b"] }) };
+  };
+  const live = new LiveNavigationIndex({
+    backend: "all",
+    version: () => String(version),
+    changedKeys: () => undefined,
+    list: async () => ({ rows: build().threads, coverage }),
+    sqlite: async (rows) => rows,
+    cached: () => undefined,
+    inputKeys: () => new Set(),
+    join: async () => build(),
+    projectRows: async (rows) => rows.flatMap(({ id }) => structuredClone(state.get(id) ?? [])),
+    directories: async () => ({ directories: build().directories }),
+    notify: (_row, options) => { notices.push(options?.reconciliation); },
+    failed: (error) => { throw error; },
+  });
+  try {
+    const initial = await live.read();
+    expect(initial.directories[0]!.kind).toBe("workspace");
+    expect(initial.directories[0]!.latestUpdatedAt).toBeUndefined();
+
+    state.get("ws-1")!.inbox = { inInbox: true };
+    live.event({ backend: "codex", notification: { method: "navigation/thread/seen", params: { threadId: "ws-1" } } });
+    const afterToggle = await live.read();
+    expect(afterToggle.directories[0]!.latestUpdatedAt).toBeUndefined();
+
+    // A full rejoin immediately afterward must agree with incremental apply (zero directory-delta notice).
+    version += 1;
+    await live.read();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(notices).toEqual([]);
+  } finally { live.close(); }
+});
+
+it("compacts directory gitStatus without changing projected status or revision proofs", () => {
+  const branchDetail = fc.record({
+    name: fc.string({ minLength: 1, maxLength: 24 }),
+    inUse: fc.boolean(),
+    lastCommitAt: fc.option(fc.integer({ min: 0, max: 1_800_000_000 }), { nil: undefined }),
+  });
+  const commitSummary = fc.record({
+    sha: fc.string({ minLength: 7, maxLength: 40 }),
+    shortSha: fc.string({ minLength: 7, maxLength: 12 }),
+    committedAt: fc.integer({ min: 0, max: 1_800_000_000 }),
+    subject: fc.string({ maxLength: 60 }),
+  });
+  const statusArb: fc.Arbitrary<NavigationDirectoryGitStatus> = fc.record({
+    currentBranch: fc.option(fc.string({ maxLength: 24 }), { nil: undefined }),
+    defaultBranch: fc.option(fc.string({ maxLength: 24 }), { nil: undefined }),
+    upstreamBranch: fc.option(fc.string({ maxLength: 24 }), { nil: undefined }),
+    worktreeCreationAvailable: fc.option(fc.boolean(), { nil: undefined }),
+    worktreeCreationUnavailableReason: fc.option(fc.string({ maxLength: 32 }), { nil: undefined }),
+    ahead: fc.option(fc.integer({ min: 0, max: 100 }), { nil: undefined }),
+    behind: fc.option(fc.integer({ min: 0, max: 100 }), { nil: undefined }),
+    syncState: fc.option(fc.constantFrom("in-sync", "ahead", "behind", "diverged", "untracked", "status-unavailable"), { nil: undefined }),
+    directoryMissing: fc.option(fc.boolean(), { nil: undefined }),
+    statusUnavailableReason: fc.option(fc.string({ maxLength: 32 }), { nil: undefined }),
+    originRepository: fc.option(fc.string({ maxLength: 40 }), { nil: undefined }),
+    remoteRepositories: fc.option(fc.array(fc.string({ maxLength: 40 }), { maxLength: 4 }), { nil: undefined }),
+    branches: fc.option(fc.array(fc.string({ minLength: 1, maxLength: 24 }), { maxLength: 10 }), { nil: undefined }),
+    branchDetails: fc.option(fc.array(branchDetail, { maxLength: 6 }), { nil: undefined }),
+    baseBranches: fc.option(fc.array(fc.string({ minLength: 1, maxLength: 24 }), { maxLength: 10 }), { nil: undefined }),
+    baseBranchDetails: fc.option(fc.array(branchDetail, { maxLength: 6 }), { nil: undefined }),
+    recentCommits: fc.option(fc.array(commitSummary, { maxLength: 6 }), { nil: undefined }),
+    handoffBranches: fc.option(fc.array(fc.string({ minLength: 1, maxLength: 24 }), { maxLength: 4 }), { nil: undefined }),
+  });
+  fc.assert(fc.property(fc.option(statusArb, { nil: undefined }), (status) => {
+    const compacted = compactNavigationDirectoryGitStatus(status);
+    expect(navigationDirectoryRepositoryRevision(compacted)).toEqual(navigationDirectoryRepositoryRevision(status));
+    expect(navigationDirectoryGitRevisions(compacted)).toEqual(navigationDirectoryGitRevisions(status));
+    const directory = (gitStatus: NavigationDirectoryGitStatus | undefined) => ({
+      key: "directory:/repo", kind: "directory" as const, label: "repo", path: "/repo",
+      threadKeys: [], needsAttentionCount: 0, ...(gitStatus !== undefined ? { gitStatus } : {}),
+    });
+    const req: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar", query: { kind: "directory-index" } };
+    expect(projectNavigationQuery({ index: { threads: [], directories: [directory(compacted)], coverage }, request: req }).directories)
+      .toEqual(projectNavigationQuery({ index: { threads: [], directories: [directory(status)], coverage }, request: req }).directories);
+  }), { numRuns: 50 });
+});
+
+type RetentionCommand =
+  | { kind: "read"; backend: "all" | "codex" }
+  | { kind: "gc" }
+  | { kind: "advance"; ms: number }
+  | { kind: "setCoverage"; state: "complete" | "checking" | "degraded" }
+  | { kind: "editRow"; value: number };
+
+function createRetentionHarness(options: {
+  threadCount: number;
+  titlePadding?: number;
+  directoryCount?: number;
+  bulkyGitStatus?: boolean;
+  budgetBytes?: number;
+  idleReleaseMs?: number;
+}) {
+  const dirCount = options.directoryCount ?? 2;
+  const pad = "x".repeat(options.titlePadding ?? 512);
+  const rows: NavigationThreadSummary[] = Array.from({ length: options.threadCount }, (_, i) => ({
+    id: `t-${i}`,
+    source: i % 2 === 0 ? "codex" : "claude",
+    title: `Thread ${i} ${pad}`,
+    titleSource: "explicit",
+    createdAt: i + 1,
+    updatedAt: i + 1,
+    threadStatus: "idle",
+    inbox: { inInbox: false },
+    linkedDirectories: [{ id: `d-${i % dirCount}`, label: `Project ${i % dirCount}`, kind: "local", path: `/fixture/${i % dirCount}` }],
+  }));
+  const gitCache: Record<string, { directoryKey: string; fetchedAt: number; gitStatus: NavigationDirectoryGitStatus }> = {};
+  if (options.bulkyGitStatus) {
+    const branches = Array.from({ length: 80 }, (_, b) => `feature/branch-with-long-name-${b}`);
+    const branchDetails = branches.map((name, b) => ({ name, inUse: b === 0, lastCommitAt: 1_700_000_000 + b }));
+    const recentCommits = Array.from({ length: 20 }, (_, c) => ({
+      sha: `${String(c).padStart(40, "a")}`, shortSha: `${String(c).padStart(7, "a")}`,
+      committedAt: 1_700_000_000 + c, subject: `Commit subject ${c} ${"m".repeat(80)}`,
+    }));
+    for (let d = 0; d < dirCount; d++) {
+      const directoryKey = `directory:/fixture/${d}`;
+      gitCache[directoryKey] = {
+        directoryKey,
+        fetchedAt: 1,
+        gitStatus: {
+          currentBranch: "main",
+          defaultBranch: "main",
+          upstreamBranch: "origin/main",
+          ahead: d % 3,
+          behind: 0,
+          syncState: d % 3 ? "ahead" : "in-sync",
+          originRepository: `github.com/org/repo-${d}`,
+          remoteRepositories: [`github.com/org/repo-${d}`],
+          branches,
+          branchDetails,
+          baseBranches: branches,
+          baseBranchDetails: branchDetails,
+          recentCommits,
+          handoffBranches: branches.slice(0, 20),
+        },
+      };
+    }
+  }
+  let now = 1_000;
+  let version = 0;
+  let joins = 0;
+  let listCalls = 0;
+  let startupState: "checking" | "ready" = "ready";
+  let incomplete = false;
+  const listeners = new Set<(event: AgentEvent) => void>();
+  const coverageNotices: AgentEvent[] = [];
+  const allNotices: AgentEvent[] = [];
+
+  const overlay = {
+    readOwnerNavigationSourceVersion: () => `${version}:0`,
+    readNavigationSourceVersion: () => `${version}:0`,
+    readViewerNavigationSourceVersion: () => "0",
+    readChangedNavigationThreadKeys: () => undefined,
+    readDirectoryGitStatusCache: async () => gitCache,
+    listAllActivePrStatusWatches: () => [],
+    readNavigationQueryIndex: ({ threads }: { threads: NavigationThreadSummary[] }) => {
+      joins += 1;
+      const hydrated = threads.map((row) => ({ ...structuredClone(row), inbox: row.inbox ?? { inInbox: false } }));
+      return { threads: hydrated, directories: buildDirectorySummaries({ threads: hydrated }) };
+    },
+    readNavigationQueryThreads: ({ threads }: { threads: NavigationThreadSummary[] }) => ({
+      threads: threads.map((row) => ({ ...structuredClone(row), inbox: row.inbox ?? { inInbox: false } })),
+    }),
+    readNavigationQueryDirectories: (threads: NavigationThreadSummary[]) => ({ directories: buildDirectorySummaries({ threads }) }),
+  } as unknown as DesktopOwnerStorage;
+
+  setDesktopOverlayStoreForTests(overlay);
+  if (options.budgetBytes !== undefined || options.idleReleaseMs !== undefined) {
+    setLiveIndexRetentionForTests({
+      ...(options.budgetBytes !== undefined ? { budgetBytes: options.budgetBytes } : {}),
+      ...(options.idleReleaseMs !== undefined ? { idleReleaseMs: options.idleReleaseMs } : {}),
+      now: () => now,
+    });
+  } else {
+    setLiveIndexRetentionForTests({ now: () => now });
+  }
+
+  const filterRows = (backend?: "codex" | "claude" | "acp") =>
+    structuredClone(backend ? rows.filter((row) => row.source === backend) : rows);
+
+  const registry = {
+    onEvent: (listener: (event: AgentEvent) => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    getStartupProviderRefreshStatus: () => ({ state: startupState }),
+    readSavedNavigationThreads: async (backend?: "codex" | "claude" | "acp") => filterRows(backend),
+    listThreads: async (params?: { backend?: "codex" | "claude" | "acp" }) => {
+      listCalls += 1;
+      return filterRows(params?.backend);
+    },
+    isIncompleteThreadList: () => incomplete,
+    reconcileSqliteNavigationThreads: async (input: NavigationThreadSummary[]) => input,
+    withNavigationSubAgentActivity: (input: NavigationThreadSummary[]) => input,
+    withNavigationPrimaryGitRepositories: (input: NavigationThreadSummary[]) => input,
+    hydrateThreadGitWorkingStates: (input: NavigationThreadSummary[]) => input,
+    getNavigationInputRequestThreadKeys: () => new Set<string>(),
+    getHeldQueuedTurnThreadKeys: () => new Set<string>(),
+    navigationDirectoryScope: {
+      checkpoint: () => 1,
+      summaryCheckpoint: () => 1,
+      remember: () => {},
+      rememberLifecycle: () => false,
+    },
+    publishLocalEvent: async (event: AgentEvent) => {
+      if (event.notification.method === "navigation/invalidated"
+        && "sourceMethod" in event.notification.params
+        && event.notification.params.sourceMethod === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD) {
+        allNotices.push(event);
+        const diag = readNavigationReconciliationDiagnostic(event.notification.params.reconciliationDiagnostic);
+        if (diag?.reason === "coverage") {
+          coverageNotices.push(event);
+        }
+      }
+      for (const listener of listeners) listener(event);
+    },
+  } as unknown as DesktopBackendRegistry;
+
+  const emit = (event: AgentEvent) => {
+    for (const listener of listeners) listener(event);
+  };
+
+  const read = (backend: "all" | "codex" = "all", callerReason = "sidebar", viewerPins?: Parameters<typeof loadSidebarNavigationQueryIndex>[0]["viewerPins"]) =>
+    loadSidebarNavigationQueryIndex({ registry, backend, callerReason, ...(viewerPins ? { viewerPins } : {}) });
+
+  const settleComplete = async (backend: "all" | "codex" = "all") => {
+    let index = await read(backend, "settle");
+    for (let i = 0; i < 20 && index.coverage?.state === "checking"; i++) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      index = await read(backend, "settle");
+    }
+    return index;
+  };
+
+  return {
+    rows, registry, coverageNotices, allNotices,
+    joins: () => joins,
+    listCalls: () => listCalls,
+    now: () => now,
+    advance: (ms: number) => { now += ms; },
+    setCoverage: (state: "complete" | "checking" | "degraded") => {
+      startupState = state === "checking" ? "checking" : "ready";
+      incomplete = state === "degraded";
+      emit({ backend: "codex", notification: { method: "navigation/providerThreads/refreshed", params: { failedProviders: incomplete ? 1 : 0 } } });
+    },
+    editRow: (value: number) => {
+      rows[0]!.title = `Edited ${value} ${pad}`;
+      version += 1;
+      emit({ backend: "codex", notification: { method: "thread/name/updated", params: { threadId: rows[0]!.id, threadName: rows[0]!.title } } });
+    },
+    read, settleComplete,
+    close: () => {
+      setLiveIndexRetentionForTests(undefined);
+      resetDesktopOverlayStoreForTests();
+    },
+  };
+}
+
+it("does not rebuild or emit repeated coverage notices for an unchanged inventory over the retention budget", async () => {
+  const h = createRetentionHarness({ threadCount: 12, budgetBytes: 4 * 1024, idleReleaseMs: 60_000 });
+  try {
+    // Cold start seeds and verifies once.
+    const first = await h.read("all", "cold-start");
+    expect(first.coverage?.state).toBe("checking");
+    const baseline = await h.settleComplete("all");
+    expect(baseline.coverage?.state).toBe("complete");
+    // Optional projection acceleration is shed before giving up live retention.
+    expect(navigationQuerySnapshotAuxiliaryBytes(baseline)).toBe(0);
+
+    const joinsAfterWarm = h.joins();
+    const listCallsAfterWarm = h.listCalls();
+    h.coverageNotices.length = 0;
+
+    // On an unchanged inventory over budget while active, repeated GC passes + sidebar reads
+    // must NOT rebuild the index, regress coverage to checking, or emit coverage notices.
+    for (let cycle = 0; cycle < 4; cycle++) {
+      h.advance(15_000);
+      expect(collectUnretainedLiveIndexesForTests(h.registry)).toBe(0);
+      const next = await h.read("all", `cycle-${cycle}`);
+      expect(next.coverage?.state).toBe("complete");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    expect(h.joins()).toBe(joinsAfterWarm);
+    expect(h.listCalls()).toBe(listCallsAfterWarm);
+    expect(h.coverageNotices).toHaveLength(0);
+  } finally { h.close(); }
+});
+
+it("reclaims an idle over-budget live index and warm-rebuilds directly at complete without coverage notices", async () => {
+  const h = createRetentionHarness({ threadCount: 12, budgetBytes: 4 * 1024, idleReleaseMs: 60_000 });
+  try {
+    const baseline = await h.settleComplete("all");
+    expect(baseline.coverage?.state).toBe("complete");
+    const stateBeforeIdle = inspectLiveIndexRetentionForTests(h.registry);
+    expect(stateBeforeIdle[0]?.retained).toBe(true);
+    expect(stateBeforeIdle[0]?.idleReleaseAt).toBeDefined();
+
+    // Advance past the idle bound without reading -> memory is genuinely reclaimable.
+    h.advance(60_001);
+    expect(collectUnretainedLiveIndexesForTests(h.registry)).toBe(1);
+    expect(inspectLiveIndexRetentionForTests(h.registry)[0]?.alive).toBe(false);
+
+    const joinsBeforeRebuild = h.joins();
+    const listsBeforeRebuild = h.listCalls();
+    h.coverageNotices.length = 0;
+
+    // Next read performs ONE warm rebuild directly at complete — no saved-seed checking flash or coverage notice.
+    const rebuilt = await h.read("all", "after-idle");
+    expect(rebuilt.coverage?.state).toBe("complete");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(h.joins()).toBe(joinsBeforeRebuild + 1);
+    expect(h.listCalls()).toBe(listsBeforeRebuild + 1);
+    expect(h.coverageNotices).toHaveLength(0);
+  } finally { h.close(); }
+});
+
+it("still reports genuine checking and degraded coverage after initial startup completes", async () => {
+  const h = createRetentionHarness({ threadCount: 12, budgetBytes: 4 * 1024, idleReleaseMs: 60_000 });
+  try {
+    expect((await h.settleComplete("all")).coverage?.state).toBe("complete");
+
+    h.setCoverage("degraded");
+    let degraded = await h.read("all", "degraded-check");
+    for (let i = 0; i < 20 && degraded.coverage?.state !== "degraded"; i++) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      degraded = await h.read("all", "degraded-read");
+    }
+    expect(degraded.coverage?.state).toBe("degraded");
+
+    h.setCoverage("checking");
+    let checking = await h.read("all", "checking-check");
+    for (let i = 0; i < 20 && checking.coverage?.state !== "checking"; i++) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      checking = await h.read("all", "checking-read");
+    }
+    expect(checking.coverage?.state).toBe("checking");
+
+    // Even across an idle reclamation while genuinely checking, coverage stays checking.
+    h.advance(65_000);
+    collectUnretainedLiveIndexesForTests(h.registry);
+    expect((await h.read("all", "checking-after-gc")).coverage?.state).toBe("checking");
+
+    h.setCoverage("complete");
+    expect((await h.settleComplete("all")).coverage?.state).toBe("complete");
+  } finally { h.close(); }
+});
+
+it("keeps a realistic multi-repo inventory with bulky gitStatus and viewer pins within the 8 MiB retention budget", async () => {
+  const h = createRetentionHarness({ threadCount: 200, titlePadding: 40, directoryCount: 40, bulkyGitStatus: true });
+  try {
+    const pin: NavigationThreadSummary = {
+      id: "remote-pin", source: "codex", title: "Remote pinned thread", titleSource: "explicit",
+      createdAt: 1, updatedAt: 1, threadStatus: "idle", inbox: { inInbox: false }, pinnedRank: "100",
+      linkedDirectories: [{ id: "d-0", label: "Project 0", kind: "local", path: "/fixture/0" }],
+      federation: { ref: buildFederatedThreadRef({ backend: "codex", threadId: "remote-pin", instanceId: "peer" }), instanceLabel: "Peer" },
+    };
+    const viewerPins = {
+      source: {},
+      appendsPins: true as const,
+      prepare: async () => (index: NavigationQueryIndex) => appendViewerNavigationPins({ ...index, localInstanceId: "local" }, [pin]),
+    };
+    let settled = await h.read("all", "cold-start", viewerPins);
+    for (let i = 0; i < 20 && settled.coverage?.state === "checking"; i++) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      settled = await h.read("all", "settle", viewerPins);
+    }
+    expect(settled.coverage?.state).toBe("complete");
+    // Compacted gitStatus stripped branch/commit lists from the retained index.
+    expect(settled.directories[0]?.gitStatus?.currentBranch).toBe("main");
+    expect(settled.directories[0]?.gitStatus?.branches).toBeUndefined();
+    expect(settled.directories[0]?.gitStatus?.recentCommits).toBeUndefined();
+
+    const [scope] = inspectLiveIndexRetentionForTests(h.registry);
+    expect(scope?.retained).toBe(true);
+    expect(scope?.idleReleaseAt).toBeUndefined();
+    expect(scope?.bytes).toBeLessThan(NAVIGATION_RETAINED_BYTE_BUDGET / 4);
+  } finally { h.close(); }
+});
+
+it("maintains retention bounds and genuine coverage across arbitrary read, GC, idle, and coverage sequences", async () => {
+  const commandArb: fc.Arbitrary<RetentionCommand> = fc.oneof(
+    fc.record({ kind: fc.constant("read" as const), backend: fc.constantFrom("all" as const, "codex" as const) }),
+    fc.constant({ kind: "gc" as const }),
+    fc.record({ kind: fc.constant("advance" as const), ms: fc.constantFrom(10_000, 70_000) }),
+    fc.record({ kind: fc.constant("setCoverage" as const), state: fc.constantFrom("complete" as const, "checking" as const, "degraded" as const) }),
+    fc.record({ kind: fc.constant("editRow" as const), value: fc.integer({ min: 1, max: 20 }) }),
+  );
+  await fc.assert(fc.asyncProperty(fc.array(commandArb, { minLength: 4, maxLength: 16, size: "max" }), async (commands) => {
+    const h = createRetentionHarness({ threadCount: 8, budgetBytes: 3 * 1024, idleReleaseMs: 60_000 });
+    try {
+      // Finish initial cold-start seeding for both scopes we exercise.
+      expect((await h.settleComplete("all")).coverage?.state).toBe("complete");
+      let expectedCoverage: "complete" | "checking" | "degraded" = "complete";
+      let expectedTitle = h.rows[0]!.title;
+      const lastReadAt = new Map<"all" | "codex", number>([["all", h.now()]]);
+      const warmed = new Set<"all" | "codex">(["all"]);
+
+      for (const cmd of commands) {
+        if (cmd.kind === "advance") {
+          h.advance(cmd.ms);
+        } else if (cmd.kind === "gc") {
+          collectUnretainedLiveIndexesForTests(h.registry);
+        } else if (cmd.kind === "setCoverage") {
+          expectedCoverage = cmd.state;
+          h.setCoverage(cmd.state);
+        } else if (cmd.kind === "editRow") {
+          h.editRow(cmd.value);
+          expectedTitle = h.rows[0]!.title;
+        } else {
+          const scopeState = inspectLiveIndexRetentionForTests(h.registry).find((s) => s.backend === cmd.backend);
+          const wasWarmAndActive = warmed.has(cmd.backend) && scopeState?.alive === true
+            && expectedCoverage === "complete";
+          const noticesBefore = h.coverageNotices.length;
+          let index = await h.read(cmd.backend, "model-read");
+          // Let any queued provider refresh, row edit, or first-time cold-start verification finish.
+          const matchesOracle = (candidate: NavigationQueryIndex) =>
+            candidate.coverage?.state === expectedCoverage
+            && (expectedCoverage !== "complete" || candidate.threads.find((row) => row.id === "t-0")?.title === expectedTitle);
+          for (let i = 0; i < 20 && !matchesOracle(index); i++) {
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            index = await h.read(cmd.backend, "model-settle");
+          }
+          expect(index.coverage?.state).toBe(expectedCoverage);
+          if (expectedCoverage === "complete") {
+            expect(index.threads.find((row) => row.id === "t-0")?.title).toBe(expectedTitle);
+            warmed.add(cmd.backend);
+            if (wasWarmAndActive && lastReadAt.get(cmd.backend) !== undefined) {
+              expect(h.coverageNotices.length).toBe(noticesBefore);
+            }
+          }
+          lastReadAt.set(cmd.backend, h.now());
+        }
+      }
+    } finally { h.close(); }
+  }), { numRuns: dstRunCount(5) });
 });

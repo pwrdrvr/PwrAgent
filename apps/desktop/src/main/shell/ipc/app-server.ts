@@ -4,7 +4,7 @@ import { readRetainedTranscriptAudio } from "../../app-server/transcript-audio";
 import type { FactoryAdmission } from "@pwragent/owner-core/factory-admission";
 import { LiveCollections } from "../../app-server/pwf3-live-collections";
 import { localAttentionOrder } from "../../app-server/pwf3-attention-order";
-import { readPwf3Selection, readPwf3DetailPage, readPwf3Queue, readPwf3QueueGeneration, readPwf3QueueMode, readPwf3Scheduled } from "../../app-server/pwf3-owner-projections";
+import { readPwf3Selection, readPwf3DetailPage, readPwf3DirectoryGitStatus, readPwf3Queue, readPwf3QueueGeneration, readPwf3QueueMode, readPwf3Scheduled } from "../../app-server/pwf3-owner-projections";
 import { localThreadTodoOperations } from "../../thread-todos/thread-todo-operations";
 import { describeThreadIpc, readCollectionIpc, readRemoteCollectionIpc } from "../../app-server/pwf3-collection-ipc";
 import { NavigationWindowPageDeltas } from "../../app-server/navigation-window-page-deltas";
@@ -1041,6 +1041,7 @@ export function registerAppServerIpcHandlers(
     scopeKey: "pwf3-local", selected: readPwf3Selection,
     scheduled: readPwf3Scheduled,
     index: (signal, backend) => loadLocalNavigationQueryIndex({ signal, backend, callerReason: "collection.read", reuseSettledLive: true }),
+    directoryGitStatus: readPwf3DirectoryGitStatus,
     todos: async thread => (await localThreadTodoOperations.listTodos({
       backend: thread.source, threadId: thread.id, status: "all",
     })).todos,

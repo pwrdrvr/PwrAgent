@@ -681,7 +681,7 @@ it("visits each membership once when worktree aliases share a project", async ()
 
 it("evicts an older live backend scope when several individually admissible inventories exceed the shared byte budget", async () => {
   const source = createSource();
-  const rows = (["codex", "claude"] as const).map((source) => ({ id: source, source, title: "x".repeat(660_000),
+  const rows = (["codex", "claude"] as const).map((source) => ({ id: source, source, title: "x".repeat(1_200_000),
     titleSource: "explicit" as const, linkedDirectories: [], inbox: { inInbox: false } }));
   source.listThreads.mockImplementation(async (params) =>
     rows.filter((row) => !params || !("backend" in params) || !params.backend || row.source === params.backend));

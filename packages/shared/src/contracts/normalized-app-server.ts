@@ -3395,6 +3395,8 @@ export type AppServerNotification =
         directoryGitChanges?: readonly { key: string; revisions: NavigationDirectoryGitRevisions }[];
         /** Complete delta of one provider's reconciled inventory, when no thread changed groups. */
         reconciledRows?: import("../navigation-query-events").NavigationReconciledRows;
+        /** Complete delta of one provider's reconciled inventory when directory activity or launchpads changed without membership changes. */
+        reconciledDirectories?: import("../navigation-query-events").NavigationReconciledDirectories;
         /** Capture-only reconciliation correlation. Never used as a navigation proof. */
         reconciliationDiagnostic?: import("../navigation-reconciliation-diagnostics").NavigationReconciliationDiagnostic;
         threadId?: string;
