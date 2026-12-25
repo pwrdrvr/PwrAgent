@@ -8711,7 +8711,8 @@ export class DesktopFederationRuntime {
     }
     this.rpcByPeer.get(connection.peerId)?.rejectAll(this.peerUnavailable(connection.peerId));
     this.rpcByPeer.delete(connection.peerId);
-    if (replacingPeer && this.remotePeerDirectoriesBySource.delete(connection.peerId)) {
+    const hadSourceEntry = replacingPeer && this.remotePeerDirectoriesBySource.delete(connection.peerId);
+    if (hadSourceEntry) {
       this.reconcileRemotePeerDirectory({
         disconnectReason: "Federation relay peer reconnected.",
       });
@@ -8740,15 +8741,10 @@ export class DesktopFederationRuntime {
     this.application?.refreshNative();
     this.connectBridge.refresh();
     this.shutdown.connected(connection.peerId);
-    // Incoming registration runs inside carrier.ready, before its native
-    // session has been indexed. Only install for the surviving connection.
-    const registered = this.router?.getConnection(connection.peerId);
-    queueMicrotask(() => {
-      if (registered && this.router?.getConnection(connection.peerId) === registered) {
-        this.syncNativeControl(connection.peerId);
-        if (registered.wireVersion === 3) this.syncDesiredEventSubscriptions(connection.peerId);
-      }
-    });
+    // sessionAttached indexes the native link before host.connected runs, so
+    // native control watches can replace the superseded session synchronously
+    // before old.close() fires abort callbacks.
+    this.syncNativeControl(connection.peerId);
     // A transport blip that healed inside the reap grace keeps the peer's
     // remote PTY sessions alive.
     this.ptyService?.notifyPeerConnected(connection.peerId);
@@ -8762,8 +8758,8 @@ export class DesktopFederationRuntime {
     this.publishPeerStatus(connection.peerId, "connected");
     if (replacingPeer && connection.capabilities.includes(OUTPOST_HOST_POLICY_CAPABILITY)) this.publishHealthChanged();
     this.replayRelayedEventSubscriptions(connection.peerId);
-    if (connection.wireVersion !== 3) this.syncDesiredEventSubscriptions(connection.peerId);
-    this.broadcastPeerDirectory(replacingPeer ? undefined : [connection.peerId]);
+    this.syncDesiredEventSubscriptions(connection.peerId);
+    this.broadcastPeerDirectory(hadSourceEntry ? undefined : [connection.peerId]);
     // Mirrors the broadcastPeerDirectory guard: connections registered
     // before app state exists (unit harnesses) skip icon coordination.
     if (isAppStateInitialized()) {

@@ -913,6 +913,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   }
   const app: Application = bindApplication(policy, carrier, {
     ...host,
+    sessionAttached: (session, upstream) => track(session, upstream),
     navigationService: ownerCapabilities(desktop.registry).navigation,
     async picker(request, signal) {
       if (!desktop.backend.getProjectPage) unsupported();
@@ -1030,7 +1031,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   };
   carrier.adaptClient = (session, callbacks) => {
     const client = adapt(session, callbacks);
-    track(session, true);
+    if (!session.peer || links.get(session.peer)?.session !== session) track(session, true);
     return client;
   };
   const unsubscribe = registry.onEvent(({ backend, notification, federationTarget }) => {
