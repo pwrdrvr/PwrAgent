@@ -517,7 +517,9 @@ type AcpPromptSteerHandoff = {
 
 type AcpCompactPromptUsage = {
   followsOrdinaryPrompt: boolean;
+  baselineUsed?: number;
   pending?: AcpSessionUpdateEvent;
+  pendingFromActiveCompact?: boolean;
 };
 
 type OpenCodeSteerPromptOutcome =
@@ -2379,8 +2381,14 @@ export class AcpAgentClient {
     if (activeTurn.pendingSteerHandoff) {
       throw new Error("Another Antigravity steering request is already in flight");
     }
+    const protocolSessionId = this.protocolSessionIdFor(params.sessionId);
+    const previousFill = this.sessionContextFill.get(params.sessionId);
+    const baselineUsed = previousFill?.protocolSessionId === protocolSessionId ? previousFill.used : undefined;
     const compactUsage: AcpCompactPromptUsage | undefined = isCompactCommand
-      ? { followsOrdinaryPrompt: !activeTurn.isCompactCommand }
+      ? {
+          followsOrdinaryPrompt: !activeTurn.isCompactCommand,
+          ...(baselineUsed !== undefined ? { baselineUsed } : {}),
+        }
       : undefined;
     const nextGeneration = activeTurn.promptGeneration + 1;
     const messageId = `user:${activeTurn.turnId}:steer:${params.interjectionId}`;
@@ -2470,7 +2478,6 @@ export class AcpAgentClient {
     try {
       this.assertPromptAccess(params.sessionId);
       observeQuota = this.options.observePromptQuota?.(params.sessionId);
-      const protocolSessionId = this.protocolSessionIdFor(params.sessionId);
       nextPrompt = this.options.transport.request(
         "session/prompt",
         {
@@ -3382,14 +3389,21 @@ export class AcpAgentClient {
       });
     }
     const turnId = params.turnId ?? `pending:${params.sessionId}:${this.now()}`;
+    const protocolSessionId = this.protocolSessionIdFor(params.sessionId);
+    const previousFill = this.sessionContextFill.get(params.sessionId);
+    const baselineUsed = previousFill?.protocolSessionId === protocolSessionId ? previousFill.used : undefined;
     const activeTurn = this.startTrackedTurn(params.sessionId, turnId);
     activeTurn.isCompactCommand = isCompactCommand;
-    if (isCompactCommand) activeTurn.compactUsage = { followsOrdinaryPrompt: false };
+    if (isCompactCommand) {
+      activeTurn.compactUsage = {
+        followsOrdinaryPrompt: false,
+        ...(baselineUsed !== undefined ? { baselineUsed } : {}),
+      };
+    }
     activeTurn.sentWorkspaceContext = needsWorkspaceContext;
     const acceptance = Promise.withResolvers<{ sessionId: string; turnId: string }>();
     let dispatched = false;
     let observeQuota: AcpPromptQuotaObserver | undefined;
-    const protocolSessionId = this.protocolSessionIdFor(params.sessionId);
     const promptRequest = this.requestPromptWithTerminalGuard({
       protocolSessionId,
       prompt,
@@ -4659,15 +4673,50 @@ export class AcpAgentClient {
       } else if (typeof update.used === "number" && Number.isFinite(update.used)) {
         const compactUsage = activeTurn.compactUsage ?? activeTurn.pendingSteerHandoff?.compactUsage;
         if (compactUsage) {
-          // The ordinary generation can still report its fill around the
-          // handoff. Only the last distinct report belongs to the summary.
+          const compactActive = activeTurn.compactUsage === compactUsage
+            || activeTurn.pendingSteerHandoff?.confirm !== undefined;
           const previous = compactUsage.pending;
-          if (previous && compactUsage.followsOrdinaryPrompt
-            && (previous.update.used !== update.used || previous.update.size !== update.size)) {
-            void this.notifySessionUpdate(previous);
+          const previousUsed = typeof previous?.update.used === "number" && Number.isFinite(previous.update.used)
+            ? previous.update.used
+            : undefined;
+          // Only a pending fill recorded after the compact prompt became active
+          // can be its summarization call; a pre-handoff ordinary fill buffered
+          // before prompt 1 detached must not trigger summary-drop detection.
+          const belowSummary = compactActive
+            && compactUsage.pendingFromActiveCompact === true
+            && previousUsed !== undefined
+            && update.used < previousUsed
+            && (!compactUsage.followsOrdinaryPrompt
+              || compactUsage.baselineUsed === undefined
+              || update.used < compactUsage.baselineUsed);
+          const halvedFromBaseline = compactActive
+            && compactUsage.baselineUsed !== undefined
+            && update.used < compactUsage.baselineUsed / 2;
+          if (belowSummary || halvedFromBaseline) {
+            // Antigravity resumed post-compaction model calls inside the same
+            // prompt turn. Confirm any detached steer handoff first so `/compact`
+            // precedes the post-compaction fill, flush the summary fill as
+            // compaction usage, and clear compacting state immediately.
+            if (activeTurn.compactUsage !== compactUsage) {
+              activeTurn.pendingSteerHandoff?.confirm?.();
+            }
+            if (previous) {
+              void this.notifySessionUpdate({ ...previous, contextUsageSource: "compaction" });
+            }
+            activeTurn.compactUsage = undefined;
+            activeTurn.isCompactCommand = false;
+            activeTurn.compacted = true;
+          } else {
+            // The ordinary generation can still report its fill around the
+            // handoff. Only the last distinct report belongs to the summary.
+            if (previous && compactUsage.followsOrdinaryPrompt
+              && (previous.update.used !== update.used || previous.update.size !== update.size)) {
+              void this.notifySessionUpdate(previous);
+            }
+            compactUsage.pending = event;
+            compactUsage.pendingFromActiveCompact = compactActive;
+            return;
           }
-          compactUsage.pending = event;
-          return;
         }
       }
     }
@@ -6990,7 +7039,8 @@ export class AcpAgentClient {
     this.updateSessionStatus(sessionId, "idle", this.now(), {
       workspaceContextDelivered: options.workspaceContextDelivered,
       clearAgentInstructionsDigest: options.clearAgentInstructionsDigest
-        || (this.options.backendId === "acp:opencode" && activeTurn?.compacted),
+        || ((this.options.backendId === "acp:opencode" || this.options.backendId === "acp:antigravity")
+          && activeTurn?.compacted),
       deliveredAgentInstructions: options.acceptAgentInstructions && !activeTurn?.compacted
         ? activeTurn?.pendingAgentInstructionsReceipt : undefined,
     });

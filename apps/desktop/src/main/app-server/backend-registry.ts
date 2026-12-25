@@ -30664,6 +30664,36 @@ export class DesktopBackendRegistry {
         readRecord(notification.params.item),
       );
     }
+    if (
+      !event.federationTarget
+      && event.backend === "acp:antigravity"
+      && notification.method === "thread/contextWindow/updated"
+    ) {
+      const target = {
+        backend: "acp:antigravity" as const,
+        threadId: notification.params.threadId,
+      };
+      if (
+        notification.params.source !== "session"
+        && !this.acpBackend.isActiveTurnCompacting(event.backend, target.threadId)
+      ) {
+        // An auto-started `/compact` turn that continued with ordinary work
+        // mid-turn cleared compacting in AcpAgentClient; drop the queue's
+        // static compaction marker before checking steer eligibility.
+        this.threadTurnQueue.clearRunningCompaction({
+          ...target,
+          ...(notification.params.turnId ? { turnId: notification.params.turnId } : {}),
+        });
+      }
+      if (
+        this.threadTurnQueue.getQueuedEntries(target).length > 0
+        && !this.isActiveTurnCompacting(target)
+      ) {
+        // A manual or auto Antigravity `/compact` that resumed post-compaction
+        // work mid-turn clears compacting on this update; wake any deferred steer.
+        this.threadTurnQueue.scheduleThreadDrain(target);
+      }
+    }
     const isTerminal = notification.method === "turn/completed"
       || notification.method === "turn/failed" || notification.method === "turn/cancelled";
     const automaticDrainThreadId = !event.federationTarget

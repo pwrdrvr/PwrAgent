@@ -323,6 +323,14 @@ export class ThreadAutoCompactionMonitor {
     switch (notification.method) {
       case "thread/contextWindow/updated": {
         const fill = (notification as Notification<"thread/contextWindow/updated">).params;
+        if (fill.source === "compaction") {
+          const turnId = compactionTurnId(event.backend, threadId, fill.turnId);
+          this.enqueueKnown(event.backend, threadId, (entry) => this.apply(entry, {
+            kind: "compaction-summary-observed",
+            ...(turnId ? { turnId } : {}),
+          }));
+          return;
+        }
         if (fill.source) return;
         this.enqueue(event.backend, threadId, (entry) => this.onFill(entry, {
           usedTokens: fill.usedTokens,
