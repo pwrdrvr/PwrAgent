@@ -12,7 +12,7 @@ import type { Session } from "./session";
 
 const { SUB_OPEN, SUB_ACK, EVENT_BATCH, SUB_CLOSE, SUB_RESET } = Pwf3FrameType.EventStream;
 type Stream = ReturnType<typeof resolvePwf3Stream>;
-type Feed = Stream & { task: AbortController; session: Session };
+type Feed = Stream & { task: AbortController; session: Session; routed: boolean };
 
 export function subscriptionReset(subId: number, reasonCode: E, current = { epoch: 0n, seq: 0n }): Pwf3Frame {
   return { lane: 3, frameType: SUB_RESET, streamId: 0, flags: 0,
@@ -27,6 +27,22 @@ export class NativeSubscriptions {
   // A peer may already have detached when our reset crosses its close.
   // Bound this history by the maximum number of simultaneous feeds.
   private readonly resetIds = new Set<number>();
+  private readonly routedResetIds = new Set<number>();
+
+  private rememberReset(id: number, routed: boolean) {
+    this.resetIds.add(id);
+    if (this.resetIds.size > 4096) {
+      const oldest = this.resetIds.values().next().value!;
+      this.resetIds.delete(oldest);
+      this.routedResetIds.delete(oldest);
+    }
+    if (routed) {
+      this.routedResetIds.add(id);
+      if (this.routedResetIds.size > 4096) this.routedResetIds.delete(this.routedResetIds.values().next().value!);
+    } else {
+      this.routedResetIds.delete(id);
+    }
+  }
 
   revoke(local: boolean, lost: bigint) {
     const feeds = local ? this.published : this.watched;
@@ -35,8 +51,10 @@ export class NativeSubscriptions {
       feeds.delete(id);
       feed.task.abort();
       const frame = subscriptionReset(id, E.ERR_SCOPE_DENIED);
-      if (local) feed.session.send(frame);
-      else handleSubscriptionReply(frame, feed.session);
+      if (local) {
+        this.rememberReset(id, feed.routed);
+        feed.session.send(frame, undefined, feed.routed);
+      } else handleSubscriptionReply(frame, feed.session);
     }
   }
 
@@ -45,6 +63,20 @@ export class NativeSubscriptions {
       for (const feed of feeds.values()) feed.task.abort();
       feeds.clear();
     }
+    this.routedResetIds.clear();
+  }
+
+  isInboundRouted(frame: Pwf3Frame): boolean {
+    const decoded = decodeCbor(frame.payload);
+    if (!decoded.ok || !(decoded.value instanceof Map)) return false;
+    const map = decoded.value;
+    if (frame.frameType === SUB_OPEN) return map.has(5);
+    const id = map.get(1);
+    if (typeof id !== "number" || !Number.isInteger(id)) return false;
+    const local = frame.frameType === SUB_CLOSE;
+    const feed = (local ? this.published : this.watched).get(id);
+    if (feed) return feed.routed;
+    return local && this.routedResetIds.has(id);
   }
 
   // undefined delegates numeric inventory feeds to EventStream. null drops
@@ -56,21 +88,24 @@ export class NativeSubscriptions {
     const topic = map.get(2);
     let feed = feeds.get(id);
     if (local && type === SUB_RESET && topic instanceof Map) {
-      this.resetIds.add(id);
-      if (this.resetIds.size > 4096) this.resetIds.delete(this.resetIds.values().next().value!);
+      this.rememberReset(id, Boolean(feed?.routed || this.routedResetIds.has(id)));
     }
     if (type === SUB_OPEN) {
       // Including reuse by a numeric inventory subscription.
-      if (local) this.resetIds.delete(id);
+      if (local) {
+        this.resetIds.delete(id);
+        this.routedResetIds.delete(id);
+      }
       if (typeof topic !== "string") return;
+      const routed = map.has(5);
       const method = topic === "thread" ? "thread.subscribe" : "events.subscribe";
       const denied = subscriptionError(session, sending, method, map);
-      if (denied) return { error: denied };
-      if (local && supportsNative && !supportsNative(method)) return { error: E.ERR_PROFILE_UNSUPPORTED };
-      if (feed) return { error: E.ERR_INVALID_REQUEST };
-      if (feeds.size >= 4096) return { error: E.ERR_OVERLOADED_BUSY };
+      if (denied) return { error: denied, routed };
+      if (local && supportsNative && !supportsNative(method)) return { error: E.ERR_PROFILE_UNSUPPORTED, routed };
+      if (feed) return { error: E.ERR_INVALID_REQUEST, routed };
+      if (feeds.size >= 4096) return { error: E.ERR_OVERLOADED_BUSY, routed };
       const stream = resolvePwf3Stream(method, map, session.features, session.profiles?.get(1));
-      feed = { ...stream, session, task: new AbortController() };
+      feed = { ...stream, session, task: new AbortController(), routed };
       feeds.set(id, feed);
     } else if (!feed) {
       if (local && type === SUB_CLOSE && this.resetIds.has(id)) return null;
@@ -78,15 +113,16 @@ export class NativeSubscriptions {
       if (topic instanceof Map && (type === SUB_ACK || type === SUB_RESET)) {
         if (!sending || type !== SUB_RESET) return null;
         decodeValue(reset, map);
-        return { required: 0n, signal: session.signal };
+        return { required: 0n, signal: session.signal, routed: this.routedResetIds.has(id) };
       }
       return;
     } else if (type === SUB_CLOSE || type === SUB_RESET) {
       if (type === SUB_CLOSE) decodeValue(close, map);
       else decodeValue(reset, map);
+      const routed = feed.routed;
       feeds.delete(id);
       feed.task.abort();
-      return { required: 0n, signal: session.signal };
+      return { required: 0n, signal: session.signal, routed };
     } else if (type === SUB_ACK) {
       decodeValue(feed.operation.responseSchema, map);
     } else {
@@ -94,10 +130,10 @@ export class NativeSubscriptions {
         feed.validate(map);
       } catch (error) {
         if (!(error instanceof SchemaError)) throw error;
-        return { invalidBatch: true } as const;
+        return { invalidBatch: true, routed: feed.routed } as const;
       }
     }
-    return { required: feed.operation.requiredGrantScopes, signal: feed.task.signal };
+    return { required: feed.operation.requiredGrantScopes, signal: feed.task.signal, routed: feed.routed };
   }
 }
 

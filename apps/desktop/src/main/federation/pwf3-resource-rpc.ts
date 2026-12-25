@@ -336,6 +336,7 @@ export class ResourceRpc {
     };
     const binding = this.blobs.bind(session, id, call.operation.requiredGrantScopes, false, {
       check, start: open.verifiedOffset, length: ref.length, progress,
+      routed: session.peer !== ref.owner,
       consume: direction === "download" ? async frame => {
         if (frame.frameType === 2) bytes.set(frame.payload.subarray(8), Number(Buffer.from(frame.payload).readBigUInt64BE()));
         else if (!hash(bytes).equals(ref.digest)) fail(E.ERR_CONFLICT);
@@ -435,7 +436,7 @@ export class ResourceRpc {
     const open = { ...request, streamId: next.allocateBulkId() };
     const outgoing = value(encodeNativeRequest(next, call.method, open));
     const scope = outgoing.operation.requiredGrantScopes;
-    const common = { start: open.verifiedOffset, length: open.ref.length, check: () => {
+    const common = { start: open.verifiedOffset, length: open.ref.length, routed: true, check: () => {
       check();
       if (open.ref.lifetime <= BigInt(Date.now())
         || !this.host.capabilities(next)?.includes(capability[open.ref.purpose])) fail();
@@ -651,7 +652,7 @@ export class ResourceRpc {
       entry.barrier = barrier;
     };
     const binding = this.blobs.bind(session, open.streamId, call.operation.requiredGrantScopes, true, {
-      start, length: ref.length, progress,
+      start, length: ref.length, progress, routed: caller !== session.peer,
       check: () => {
         try {
           check();
