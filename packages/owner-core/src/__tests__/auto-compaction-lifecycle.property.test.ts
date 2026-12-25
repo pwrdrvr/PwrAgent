@@ -747,6 +747,63 @@ describe("auto-compaction lifecycle examples", () => {
     expect(proactive.state.phase).toBe("armed");
     expect(proactive.state.lastFill).toBe(60_000);
   });
+
+  it("preserves start-continuation when a steered deferred-fill turn ends before a below-trigger idle fill and dispatch-accepted", () => {
+    const agyRunning: AutoCompactionContext = { ...running, reportsFillOnNextTurn: true };
+    const agyIdle: AutoCompactionContext = { ...idle, reportsFillOnNextTurn: true };
+    let step = stepAutoCompaction(INITIAL_AUTO_COMPACTION_STATE, {
+      kind: "fill", usedTokens: 412_000, threshold, context: agyRunning,
+    });
+    expect(step.state.phase).toBe("steering");
+    // Steered turn completes cleanly before dispatch-accepted lands.
+    step = stepAutoCompaction(step.state, {
+      kind: "turn-ended", turnId: "t1", outcome: "completed", context: agyIdle,
+    });
+    // Idle below-trigger fill before dispatch-accepted must NOT mark continuedInTurn.
+    step = stepAutoCompaction(step.state, {
+      kind: "fill", usedTokens: 100_000, threshold, context: agyIdle,
+    });
+    step = stepAutoCompaction(step.state, { kind: "dispatch-accepted", context: agyIdle });
+    expect(step.command).toEqual({ kind: "start-continuation" });
+    expect(step.state.phase).toBe("verifying");
+  });
+
+  it("settles idle-only proactive compaction without a threshold when summary and in-turn fill arrive during starting", () => {
+    const agyIdle: AutoCompactionContext = { ...idle, canSteer: false, reportsFillOnNextTurn: true };
+    const agyRunning: AutoCompactionContext = { ...running, turnId: "c-1", canSteer: false, reportsFillOnNextTurn: true };
+    const policy: IdleCompactionPolicy = { cacheTtlMs: 5 * 60_000, leadMs: 2 * 60_000, minTokens: 150_000 };
+    let step = stepAutoCompaction(INITIAL_AUTO_COMPACTION_STATE, { kind: "turn-started", turnId: "u-1" });
+    step = stepAutoCompaction(step.state, { kind: "fill", usedTokens: 180_000, context: { ...agyRunning, turnId: "u-1" } });
+    step = stepAutoCompaction(step.state, { kind: "turn-ended", turnId: "u-1", outcome: "completed", now: 1_000, context: agyIdle });
+    step = stepAutoCompaction(step.state, { kind: "idle-tick", now: 1_000 + 3 * 60_000, policy, context: agyIdle });
+    expect(step.command?.kind).toBe("start-compact");
+    expect(step.state.phase).toBe("starting");
+    step = stepAutoCompaction(step.state, { kind: "turn-started", turnId: "c-1" });
+    step = stepAutoCompaction(step.state, { kind: "compaction-summary-observed", turnId: "c-1" });
+    step = stepAutoCompaction(step.state, { kind: "fill", usedTokens: 60_000, context: agyRunning });
+    step = stepAutoCompaction(step.state, { kind: "dispatch-accepted", turnId: "c-1", context: agyRunning });
+    expect(step.state.phase).toBe("armed");
+    expect(step.state.lastFill).toBe(60_000);
+  });
+
+  it("does not leak sawCompactionSummary from an unrelated turn into dispatch-accepted for start-compact", () => {
+    const agyIdle: AutoCompactionContext = { ...idle, reportsFillOnNextTurn: true };
+    const agyRunningT3: AutoCompactionContext = { ...running, turnId: "t3", reportsFillOnNextTurn: true };
+    let step = stepAutoCompaction(INITIAL_AUTO_COMPACTION_STATE, {
+      kind: "fill", usedTokens: 412_000, threshold, context: agyIdle,
+    });
+    expect(step.command?.kind).toBe("start-compact");
+    // Unrelated turn t2 starts, emits a summary, and finishes before start-compact resolves with t3.
+    step = stepAutoCompaction(step.state, { kind: "turn-started", turnId: "t2" });
+    step = stepAutoCompaction(step.state, { kind: "compaction-summary-observed", turnId: "t2" });
+    step = stepAutoCompaction(step.state, { kind: "turn-ended", turnId: "t2", outcome: "completed", context: agyIdle });
+    step = stepAutoCompaction(step.state, { kind: "dispatch-accepted", turnId: "t3", context: agyRunningT3 });
+    expect(step.state.phase).toBe("compacting");
+    expect(step.state.sawCompactionSummary).toBeUndefined();
+    // t3's own high fill must stay compacting, not falsely hold as no-shrink.
+    step = stepAutoCompaction(step.state, { kind: "fill", usedTokens: 425_000, threshold, context: agyRunningT3 });
+    expect(step.state.phase).toBe("compacting");
+  });
 });
 
 describe("prompt-cache-aware idle compaction", () => {

@@ -591,6 +591,61 @@ describe("queued-steer and compaction dispatch races", () => {
     expect(steeredPrompts).toEqual(["Composer follow-up"]);
   });
 
+  it("clears ThreadTurnQueue running compaction and drains deferred steers when an auto-started Antigravity /compact continues mid-turn", async () => {
+    const sessions = [sessionFixture(ANTIGRAVITY, { availableCommands: COMPACT_COMMANDS })];
+    const steeredPrompts: string[] = [];
+    let compacting = true;
+    const fixture = createKimiAcpRegistry({
+      acpBackendId: ANTIGRAVITY,
+      installedAgent: steerableAcpAgent(ANTIGRAVITY),
+      sessionId: SESSION_ID,
+      sessions,
+      supportsTurnSteering: true,
+      startPrompt: vi.fn((params: { turnId?: string }) => {
+        sessions[0]!.status = "active";
+        return { sessionId: SESSION_ID, turnId: params.turnId ?? "compact-turn-1" };
+      }),
+      steerSession: vi.fn(async (params: { text: string }) => {
+        steeredPrompts.push(params.text);
+        return { delivery: "currentTurn" as const };
+      }),
+    });
+    (fixture.acpClient as { isSessionCompacting?: (sessionId: string) => boolean }).isSessionCompacting =
+      (sessionId) => sessionId === SESSION_ID && compacting;
+    const { registry } = fixture;
+    registries.push(registry);
+
+    const started = await registry.startAutoCompaction({
+      backend: ANTIGRAVITY,
+      threadId: SESSION_ID,
+      messageOrigin: { kind: "pwragent", systemReason: "auto-compaction" },
+    });
+    expect(started.status).toBe("started");
+    const compactTurnId = started.status === "started" ? started.turnId! : "compact-turn-1";
+    expect(registryTurnQueue(registry).isRunningCompaction({ backend: ANTIGRAVITY, threadId: SESSION_ID })).toBe(true);
+
+    await expectDeferredComposerSteer(registry, ANTIGRAVITY, compactTurnId);
+    expect(steeredPrompts).toEqual([]);
+
+    // Mid-turn continuation clears AcpAgentClient compacting and emits ordinary contextWindow update.
+    compacting = false;
+    await registry.publishLocalEvent({
+      backend: ANTIGRAVITY,
+      notification: {
+        method: "thread/contextWindow/updated",
+        params: {
+          threadId: SESSION_ID,
+          turnId: compactTurnId,
+          usedTokens: 104_858,
+          modelContextWindow: 1_048_576,
+        },
+      },
+    });
+    await waitForCondition(() => steeredPrompts.length === 1);
+    expect(registryTurnQueue(registry).isRunningCompaction({ backend: ANTIGRAVITY, threadId: SESSION_ID })).toBe(false);
+    expect(steeredPrompts).toEqual(["Composer follow-up"]);
+  });
+
   async function expectDeferredComposerSteer(registry: DesktopBackendRegistry, backend: AppServerBackendKind, turnId: string) {
     const target = { backend, threadId: SESSION_ID };
     const input = [{ type: "text" as const, text: "Composer follow-up" }];

@@ -520,8 +520,18 @@ export function stepAutoCompaction(
         // answer is still recorded; idle cache-expiry compactions settle on
         // drop; anything else rests while keeping the idle activity anchor.
         if (state.phase === "steering" || state.phase === "starting") {
-          const keepPriorFill = input.context.reportsFillOnNextTurn === true && state.evidence === true;
-          return { state: keepPriorFill ? state : { ...state, lastFill: input.usedTokens } };
+          if (input.context.reportsFillOnNextTurn) {
+            if (state.evidence) return { state };
+            if (
+              !state.turnEnded
+              && input.context.turnRunning
+              && state.sawCompactionSummary
+              && isProactiveCompactionReason(state.reason)
+            ) {
+              return { state: { ...state, lastFill: input.usedTokens, evidence: true, continuedInTurn: true } };
+            }
+          }
+          return { state: { ...state, lastFill: input.usedTokens } };
         }
         if (state.phase === "compacting") {
           const next = { ...state, lastFill: input.usedTokens };
@@ -592,11 +602,13 @@ export function stepAutoCompaction(
             if (state.evidence) {
               return { state: { ...next, lastFill: state.lastFill } };
             }
-            if (state.phase === "steering" && below) {
-              return { state: { ...next, evidence: true, continuedInTurn: true } };
-            }
-            if (state.sawCompactionSummary && input.context.turnRunning && (isProactiveCompactionReason(state.reason) || below)) {
-              return { state: { ...next, evidence: true, continuedInTurn: true } };
+            if (!state.turnEnded && input.context.turnRunning) {
+              if (state.phase === "steering" && below) {
+                return { state: { ...next, evidence: true, continuedInTurn: true } };
+              }
+              if (state.sawCompactionSummary && (isProactiveCompactionReason(state.reason) || below)) {
+                return { state: { ...next, evidence: true, continuedInTurn: true } };
+              }
             }
             return { state: next };
           }
@@ -925,6 +937,8 @@ export function stepAutoCompaction(
           && (input.turnId === undefined || input.turnId === state.turnId);
       const turnEnded = sameTurn && state.turnEnded === true;
       const turnEndOutcome = turnEnded ? state.turnEndOutcome : undefined;
+      const sawCompactionSummary = sameTurn ? state.sawCompactionSummary : undefined;
+      const continuedInTurn = sameTurn ? state.continuedInTurn : undefined;
       const accepted: AutoCompactionState = {
         ...state,
         phase: "compacting",
@@ -933,12 +947,13 @@ export function stepAutoCompaction(
         ...(input.turnId !== undefined ? { turnId: input.turnId } : {}),
         turnEnded,
         turnEndOutcome,
+        sawCompactionSummary,
         evidence: undefined,
         continuedInTurn: undefined,
       };
       // Evidence that came first settles it now.
       if (state.evidence) {
-        if (state.continuedInTurn) {
+        if (continuedInTurn) {
           return {
             state: armed(accepted, {
               clearActivity: true,
@@ -947,7 +962,9 @@ export function stepAutoCompaction(
             }),
           };
         }
-        return completed(accepted, input.context, { clearFill: input.context.reportsFillOnNextTurn === true });
+        if (!state.continuedInTurn) {
+          return completed(accepted, input.context, { clearFill: input.context.reportsFillOnNextTurn === true });
+        }
       }
       if (accepted.turnEnded) {
         if (accepted.turnEndOutcome !== undefined && accepted.turnEndOutcome !== "completed") {

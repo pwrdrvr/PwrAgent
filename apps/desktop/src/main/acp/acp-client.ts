@@ -4672,39 +4672,49 @@ export class AcpAgentClient {
       } else if (typeof update.used === "number" && Number.isFinite(update.used)) {
         const compactUsage = activeTurn.compactUsage ?? activeTurn.pendingSteerHandoff?.compactUsage;
         if (compactUsage) {
-          const previous = compactUsage.pending;
-          const previousUsed = typeof previous?.update.used === "number" && Number.isFinite(previous.update.used)
-            ? previous.update.used
-            : undefined;
           const compactActive = activeTurn.compactUsage === compactUsage
             || activeTurn.pendingSteerHandoff?.confirm !== undefined;
-          const postCompactionFill = compactActive && (
-            (previousUsed !== undefined && update.used < previousUsed)
-            || (compactUsage.baselineUsed !== undefined && update.used < compactUsage.baselineUsed / 2)
-          );
-          if (postCompactionFill) {
-            // Antigravity resumed post-compaction model calls inside the same
-            // prompt turn. Confirm any detached steer handoff first so `/compact`
-            // precedes the post-compaction fill, flush the summary fill as
-            // compaction usage, and clear compacting state immediately.
-            if (activeTurn.compactUsage !== compactUsage) {
-              activeTurn.pendingSteerHandoff?.confirm?.();
-            }
-            if (previous) {
-              void this.notifySessionUpdate({ ...previous, contextUsageSource: "compaction" });
-            }
-            activeTurn.compactUsage = undefined;
-            activeTurn.isCompactCommand = false;
-            activeTurn.compacted = true;
+          if (!compactActive) {
+            // Prompt 1 has not detached yet, so this fill belongs to the
+            // outgoing ordinary prompt. Keep it ordinary and update the
+            // pre-compaction baseline without polluting compactUsage.pending.
+            compactUsage.baselineUsed = update.used;
           } else {
-            // The ordinary generation can still report its fill around the
-            // handoff. Only the last distinct report belongs to the summary.
-            if (previous && compactUsage.followsOrdinaryPrompt
-              && (previous.update.used !== update.used || previous.update.size !== update.size)) {
-              void this.notifySessionUpdate(previous);
+            const previous = compactUsage.pending;
+            const previousUsed = typeof previous?.update.used === "number" && Number.isFinite(previous.update.used)
+              ? previous.update.used
+              : undefined;
+            const belowSummary = previousUsed !== undefined
+              && update.used < previousUsed
+              && (!compactUsage.followsOrdinaryPrompt
+                || compactUsage.baselineUsed === undefined
+                || update.used < compactUsage.baselineUsed);
+            const halvedFromBaseline = compactUsage.baselineUsed !== undefined
+              && update.used < compactUsage.baselineUsed / 2;
+            if (belowSummary || halvedFromBaseline) {
+              // Antigravity resumed post-compaction model calls inside the same
+              // prompt turn. Confirm any detached steer handoff first so `/compact`
+              // precedes the post-compaction fill, flush the summary fill as
+              // compaction usage, and clear compacting state immediately.
+              if (activeTurn.compactUsage !== compactUsage) {
+                activeTurn.pendingSteerHandoff?.confirm?.();
+              }
+              if (previous) {
+                void this.notifySessionUpdate({ ...previous, contextUsageSource: "compaction" });
+              }
+              activeTurn.compactUsage = undefined;
+              activeTurn.isCompactCommand = false;
+              activeTurn.compacted = true;
+            } else {
+              // The ordinary generation can still report its fill around the
+              // handoff. Only the last distinct report belongs to the summary.
+              if (previous && compactUsage.followsOrdinaryPrompt
+                && (previous.update.used !== update.used || previous.update.size !== update.size)) {
+                void this.notifySessionUpdate(previous);
+              }
+              compactUsage.pending = event;
+              return;
             }
-            compactUsage.pending = event;
-            return;
           }
         }
       }
