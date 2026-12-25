@@ -2642,6 +2642,7 @@ export type FederationEventStreamChangedNotification = {
   params: {
     instanceId: string;
     epoch: string;
+    threadId?: string;
     navigationContinuous?: true;
     /** Local acknowledgement covers all of this owner's navigation markers, including queue changes. */
     fullNavigationContinuous?: true;

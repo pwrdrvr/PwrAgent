@@ -9503,10 +9503,16 @@ export function useThreadSessionState(params: {
       if (event.notification.method === "federation/eventStream/changed"
         || (event.notification.method === "federation/peerStatus/changed"
           && event.notification.params.status === "connected")) {
+        const scopedThreadKey =
+          event.notification.method === "federation/eventStream/changed"
+          && typeof event.notification.params.threadId === "string"
+            ? agentEventThreadIdentityKey(event, event.notification.params.threadId)
+            : undefined;
         const targets = new Map(retainedRemoteThreadsRef.current.map((item) => [threadSummaryIdentityKey(item), item.federation?.ref.target]));
         if (threadKey) targets.set(threadKey, thread?.federation?.ref.target ?? readRendererFederationTarget());
         for (const [key, target] of targets) {
           if (target?.scope !== "remote" || target.instanceId !== event.notification.params.instanceId) continue;
+          if (scopedThreadKey && key !== scopedThreadKey) continue;
           // Mark inactive cached sessions too; recover them lazily on selection.
           streamRecoveryVersionsRef.current.set(key, (streamRecoveryVersionsRef.current.get(key) ?? 0) + 1);
           updateSession(key, (current) => ({ ...current, lastTouchedAt: Date.now() }));

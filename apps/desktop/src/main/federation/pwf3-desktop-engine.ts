@@ -2458,11 +2458,41 @@ async function readAccounting(client: Client, thread: ThreadKey, signal: AbortSi
 
 const historyPrefix = "pwf3:turn:";
 const terminalTurnStatuses = new Set(["completed", "failed", "interrupted", "cancelled"]);
+const NATIVE_LATEST_CACHE_MAX_THREADS = 16;
+
+type DecodedNativeTurn = {
+  turnId: string;
+  entries: AppServerThreadEntry[];
+  messages: AppServerThreadMessage[];
+};
+
+type CachedNativeLatestPage = {
+  limit: number;
+  hasPreviousPage: boolean;
+  turns: DecodedNativeTurn[];
+  trailingActive: boolean;
+  prefixSettled: boolean;
+};
 
 function isTerminalTurnMetadata(turn: NonNullable<AppServerThreadEntry["turn"]>): boolean {
   return (turn.status !== undefined && terminalTurnStatuses.has(turn.status))
     || typeof turn.completedAt === "number"
     || typeof turn.durationMs === "number";
+}
+
+function isSettledNativeTurn(turn: DecodedNativeTurn): boolean {
+  if (turn.entries.length === 0) return false;
+  for (const entry of turn.entries) {
+    if (entry.turn) {
+      if (entry.turn.status === "in_progress" || !isTerminalTurnMetadata(entry.turn)) return false;
+      if (typeof entry.turn.rootTurnId === "string" && entry.turn.rootTurnId !== turn.turnId) return false;
+    }
+    if ((entry.type === "activity" || entry.type === "review" || entry.type === "reasoning")
+      && entry.status === "in_progress") {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function inferNativeThreadStatus(
@@ -2659,6 +2689,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
 
   private readonly localId: Args[3];
   private readonly searches = new Map<string, AbortController | null>();
+  private readonly nativeLatestCache = new WeakMap<Client, Map<string, CachedNativeLatestPage>>();
 
   override async remoteProject(request: Input<"remoteProject">): ReturnType<Backend["remoteProject"]> {
     const client = this.native();
@@ -2897,16 +2928,31 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const backend = request.backend ?? "codex";
     const thread = { threadId: request.threadId, backend };
     const signal = AbortSignal.timeout(30000);
-    const turns: Awaited<ReturnType<typeof transcript>>[] = [];
+    const turns: DecodedNativeTurn[] = [];
     const limit = request.limit ?? 20;
+    const cacheKey = `${backend}:${request.threadId}`;
+    const cache = !request.before ? this.nativeLatestCache.get(client) : undefined;
+    const cached = cache?.get(cacheKey);
+    const canProbeLatestTurn = Boolean(
+      cached
+      && limit > 1
+      && cached.trailingActive
+      && cached.prefixSettled
+      && cached.turns.length >= 2
+      && (cached.turns.length >= limit || !cached.hasPreviousPage),
+    );
     let before = request.before?.slice(historyPrefix.length);
     let snapshot: ReplayCursor | undefined;
     const seen = new Set<string>();
     if (before) seen.add(before);
     let bytes = 0;
+    let firstPage = true;
     do {
+      const probedLatest = firstPage && canProbeLatestTurn;
+      const requestLimit = probedLatest ? 1 : limit - turns.length;
+      firstPage = false;
       const page = unwrap(await client.history.read({
-        thread, limit: limit - turns.length, desktop: true, ...(before && { beforeTurnId: before }),
+        thread, limit: requestLimit, desktop: true, ...(before && { beforeTurnId: before }),
       }, 30000, signal));
       if (snapshot && (snapshot.epoch !== page.snapshot.epoch || snapshot.seq !== page.snapshot.seq)) {
         throw new CommandError(E.ERR_CURSOR_EXPIRED);
@@ -2934,10 +2980,30 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
           }
           if (bytes > 32 * 1024 * 1024) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
         }
-        turns.push(await transcript(client, thread, turn.turnId, items, signal, true));
+        const decoded = await transcript(client, thread, turn.turnId, items, signal, true);
+        turns.push({ turnId: turn.turnId, ...decoded });
       }
       before = page.earlierTurnId;
       if (before && before !== page.turns.at(-1)?.turnId) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+      // On a mid-turn latest-page refresh, reuse immutable settled earlier turns
+      // when the single freshly fetched trailing turn still matches the cached
+      // active turn and still has earlier turns behind it.
+      if (probedLatest && cached) {
+        const cachedLatest = cached.turns[cached.turns.length - 1]!;
+        if (turns.length === 1 && turns[0]!.turnId === cachedLatest.turnId && before === cachedLatest.turnId) {
+          const prefixCount = Math.min(limit - 1, cached.turns.length - 1);
+          const startIndex = cached.turns.length - 1 - prefixCount;
+          const reusablePrefix = cached.turns.slice(startIndex, cached.turns.length - 1);
+          // `turns` is built newest-first before reversing below.
+          for (let i = reusablePrefix.length - 1; i >= 0; i--) {
+            turns.push(reusablePrefix[i]!);
+          }
+          const hasEarlier = startIndex > 0 || cached.hasPreviousPage;
+          before = hasEarlier ? reusablePrefix[0]?.turnId : undefined;
+          break;
+        }
+        cache?.delete(cacheKey);
+      }
     } while (before && turns.length < limit);
     turns.reverse();
     const entries = turns.flatMap(turn => turn.entries);
@@ -2948,6 +3014,33 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       ? (await client.read({ tag: "usage.pricing", selector: { ...thread, ledger: true } }, signal)).pricing ?? unsupported()
       : undefined;
     const threadStatus = !request.before ? inferNativeThreadStatus(entries, !!before) : undefined;
+    if (!request.before) {
+      if (threadStatus === "active" && turns.length >= 2) {
+        let clientCache = this.nativeLatestCache.get(client);
+        if (!clientCache) {
+          clientCache = new Map();
+          this.nativeLatestCache.set(client, clientCache);
+          client.sessionSignal?.addEventListener("abort", () => {
+            this.nativeLatestCache.delete(client);
+          }, { once: true });
+        }
+        clientCache.delete(cacheKey);
+        clientCache.set(cacheKey, {
+          limit,
+          hasPreviousPage: !!before,
+          turns,
+          trailingActive: true,
+          prefixSettled: turns.slice(0, -1).every(isSettledNativeTurn),
+        });
+        while (clientCache.size > NATIVE_LATEST_CACHE_MAX_THREADS) {
+          const oldest = clientCache.keys().next().value;
+          if (oldest === undefined) break;
+          clientCache.delete(oldest);
+        }
+      } else {
+        cache?.delete(cacheKey);
+      }
+    }
     return this.transformReadThreadResponse({
       ...thread, fetchedAt: Date.now(), ...(threadStatus && { threadStatus }),
       ...(toolAccounting && { toolAccounting }), ...(pricing && { pricing }),

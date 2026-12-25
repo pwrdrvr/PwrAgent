@@ -140,6 +140,11 @@ export function useThreadUsageDisplay(params: {
       if (effectTarget?.scope === "remote" && fields.instanceId === effectTarget.instanceId
         && (event.notification.method === "federation/eventStream/changed"
           || (event.notification.method === "federation/peerStatus/changed" && fields.status === "connected"))) {
+        if (event.notification.method === "federation/eventStream/changed"
+          && typeof fields.threadId === "string"
+          && (event.backend !== thread.source || fields.threadId !== thread.id)) {
+          return;
+        }
         schedule();
         return;
       }

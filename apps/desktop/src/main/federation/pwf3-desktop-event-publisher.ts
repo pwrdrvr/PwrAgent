@@ -61,6 +61,8 @@ interface Options {
   // For inbox changes, check target.thread visibility when present without
   // requiring a live transcript. This runs on publication and again on replay.
   authorized: (viewer: string, target: Target) => boolean;
+  /** Coalescing window for non-terminal mid-turn SUB_RESET rotations (default 750ms; 0 disables). */
+  midTurnRotateCoalesceMs?: number;
 }
 
 function key(viewer: string, target: Target) {
@@ -74,7 +76,10 @@ function key(viewer: string, target: Target) {
 
 // Register interest at the producer. There is no traversal of connections,
 // threads or even other projections of the same collection on publication.
-export function createDesktopEventPublisher({ owner, server, authorized, registry, queueEvents, transcripts = registry && new OwnerTranscripts(registry) }: Options) {
+export function createDesktopEventPublisher({
+  owner, server, authorized, registry, queueEvents, transcripts = registry && new OwnerTranscripts(registry),
+  midTurnRotateCoalesceMs = 750,
+}: Options) {
   type Capture = {
     lifetime: AbortSignal;
     stopped: AbortController;
@@ -211,8 +216,53 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     let active = initialTurn;
     let streamed: Hash | undefined;
     let ended: string | undefined;
+    let lastMidTurnRotateAt: number | undefined;
+    let pendingMidTurnRotate = false;
+    let pendingMidTurnTimer: ReturnType<typeof setTimeout> | undefined;
+    let closed = false;
     const admitted = "pending:" + scope.threadId;
+    function clearPendingMidTurnRotate() {
+      if (pendingMidTurnTimer !== undefined) {
+        clearTimeout(pendingMidTurnTimer);
+        pendingMidTurnTimer = undefined;
+      }
+      pendingMidTurnRotate = false;
+    }
+    function rotateImmediate() {
+      clearPendingMidTurnRotate();
+      lastMidTurnRotateAt = undefined;
+      log.rotate();
+    }
+    function rotateMidTurn() {
+      if (!active || midTurnRotateCoalesceMs <= 0) {
+        rotateImmediate();
+        return;
+      }
+      const now = Date.now();
+      const elapsed = lastMidTurnRotateAt === undefined ? Infinity : now - lastMidTurnRotateAt;
+      // Rotate immediately on leading edge, after the window expires, or if
+      // the wall clock jumped backward (elapsed < 0).
+      if (elapsed >= midTurnRotateCoalesceMs || elapsed < 0) {
+        clearPendingMidTurnRotate();
+        lastMidTurnRotateAt = now;
+        log.rotate();
+        return;
+      }
+      pendingMidTurnRotate = true;
+      if (pendingMidTurnTimer === undefined) {
+        const delay = Math.max(1, midTurnRotateCoalesceMs - elapsed);
+        pendingMidTurnTimer = setTimeout(() => {
+          pendingMidTurnTimer = undefined;
+          if (closed || disposed || signal.aborted || !pendingMidTurnRotate) return;
+          pendingMidTurnRotate = false;
+          lastMidTurnRotateAt = Date.now();
+          log.rotate();
+        }, delay);
+      }
+    }
     function start(turnId: string) {
+      clearPendingMidTurnRotate();
+      lastMidTurnRotateAt = undefined;
       active = turnId;
       window.clear(true);
       streamed = createHash("sha256");
@@ -232,6 +282,8 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
       if (turnId !== admitted) ended = turnId;
     }
     function reset() {
+      clearPendingMidTurnRotate();
+      lastMidTurnRotateAt = undefined;
       window.clear();
       active = undefined;
       streamed = undefined;
@@ -240,7 +292,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     const registration = install<Change>(viewer, { topic: "thread", scope }, signal, log, change => {
       // These domains have no transcript payload. Expire only this view and
       // let its owner read refresh the corresponding sensitive snapshots.
-      if (typeof change === "string") return log.rotate();
+      if (typeof change === "string") return rotateImmediate();
       if ("items" in change) {
         const { turnId, gapAfterOffset } = change;
         const items = historySegments(change.items);
@@ -299,7 +351,8 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
             return;
           }
           window.complete(item.id, text);
-          return log.rotate();
+          if (text !== undefined) return rotateImmediate();
+          return rotateMidTurn();
         }
         case "turn/completed": {
           const { turn } = notification.params;
@@ -324,6 +377,11 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
             }
             if (final && (!streamed || !streamed.digest().equals(final.digest()))) return reset();
           } else if (status !== "interrupted" && status !== "failed" && status !== "completed") return reset();
+          // Flush any coalesced mid-turn tool/metadata completions at turn end
+          // so the viewer never misses completed tool rows.
+          if (pendingMidTurnRotate) return reset();
+          clearPendingMidTurnRotate();
+          lastMidTurnRotateAt = undefined;
           window.clear();
           active = undefined;
           streamed = undefined;
@@ -344,11 +402,23 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
         default:
           // Metadata and completed items require a snapshot, but the
           // current turn can continue without another start notification.
-          log.rotate();
+          if (active) rotateMidTurn();
+          else rotateImmediate();
       }
     });
+    const onAbort = () => {
+      closed = true;
+      clearPendingMidTurnRotate();
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
     return {
       ...registration,
+      close() {
+        closed = true;
+        signal.removeEventListener("abort", onAbort);
+        clearPendingMidTurnRotate();
+        registration.close();
+      },
       capture(view: HistorySnapshot, turnId?: string) {
         const dirty = transcripts?.stream.pendingText(scope.backend, scope.threadId);
         active ??= dirty?.turnId ?? turnId;

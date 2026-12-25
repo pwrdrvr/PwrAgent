@@ -254,3 +254,66 @@ it("preserves Claude item/completed startedAtMs through projectCompletedAssistan
     dateNowSpy.mockRestore();
   }
 });
+
+// Thread-scoped PWF3 SUB_RESET notifications must recover only the affected
+// thread instead of forcing unrelated threads on the same peer to rehydrate.
+it("does not rehydrate the selected remote thread when a thread-scoped eventStream/changed targets a different thread", async () => {
+  const readThread = vi.fn(async () => ({
+    backend: "claude" as const,
+    threadId,
+    fetchedAt: Date.now(),
+    threadStatus: "idle" as const,
+    replay: {
+      entries: [],
+      messages: [],
+      pagination: { supportsPagination: true, hasPreviousPage: false },
+    },
+  }));
+  let emit!: (event: AgentEvent) => void;
+  const desktopApi: DesktopApi = { readThread, onAgentEvent: (listener) => { emit = listener; return () => undefined; } };
+  const thread: NavigationThreadSummary = {
+    id: threadId, title: "Thread A", titleSource: "explicit", source: "claude", linkedDirectories: [],
+    inbox: { inInbox: false }, updatedAt: 1_000, threadStatus: "idle",
+    federation: {
+      ref: { backend: "claude", target, threadId }, instanceLabel: "M4 Mini",
+      capabilities: ["thread_detail", "event_subscriptions"],
+    },
+  };
+  renderHook(() => useThreadSessionState({ desktopApi, thread }));
+  await waitFor(() => expect(readThread).toHaveBeenCalledTimes(1));
+
+  // Reset targeting a different thread on the same peer must NOT trigger a read.
+  act(() => emit({
+    backend: "claude",
+    federationTarget: target,
+    notification: {
+      method: "federation/eventStream/changed",
+      params: {
+        instanceId: target.instanceId,
+        epoch: "other-thread-reset",
+        threadId: "other-thread-id",
+        navigationContinuous: true,
+        fullNavigationContinuous: true,
+      },
+    },
+  } as AgentEvent));
+  await act(async () => {});
+  expect(readThread).toHaveBeenCalledTimes(1);
+
+  // Reset targeting this thread MUST trigger a recovery read.
+  act(() => emit({
+    backend: "claude",
+    federationTarget: target,
+    notification: {
+      method: "federation/eventStream/changed",
+      params: {
+        instanceId: target.instanceId,
+        epoch: "this-thread-reset",
+        threadId,
+        navigationContinuous: true,
+        fullNavigationContinuous: true,
+      },
+    },
+  } as AgentEvent));
+  await waitFor(() => expect(readThread).toHaveBeenCalledTimes(2));
+});
