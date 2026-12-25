@@ -102,8 +102,11 @@ describe("started thread titles", () => {
         const index = await live.read();
         expect(failures).toEqual([]);
         if (live.isCurrent(index)) return index;
-        // Revalidating unchanged membership settles without publishing.
+        // Revalidating unchanged membership settles without publishing. Let a
+        // queued pass start, then join it: its reads can take any number of
+        // turns. A failed pass reports through `failures`.
         await new Promise<void>((resolve) => setImmediate(resolve));
+        await live["pending"]?.catch(() => {});
       }
       throw new Error("navigation index did not settle");
     };
