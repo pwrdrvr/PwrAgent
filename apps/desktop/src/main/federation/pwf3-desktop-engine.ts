@@ -634,6 +634,14 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           if (!authorizeAdminRequest(request, context, caps, owner, host.allowPeerAdmin)) {
             return false;
           }
+          if (request.tag === "admin.reloadMcp" && "target" in request
+            && "viewer" in request.target && request.target.viewer === true
+            && "typedInput" in request && request.typedInput.reloadThread) {
+            const { backend, threadId } = request.typedInput.reloadThread;
+            if (!context.threadAuthority?.allows(() => [app.origins.get(backend, threadId)])) {
+              throw new CommandError(E.ERR_LINK_ORIGIN_FENCED);
+            }
+          }
         }
         if (request.tag === "files.recent" && request.selector.references && !caps.includes("remote_window")) return false;
         if (request.tag === "thread.skills" && request.selector.skillRequest && !caps.includes("thread_detail")) return false;

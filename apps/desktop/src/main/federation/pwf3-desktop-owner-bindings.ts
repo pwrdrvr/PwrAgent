@@ -273,7 +273,8 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
       && (!pr.allowedMergeMethods || pr.allowedMergeMethods.includes(method));
     const protectionReady = bypass
       ? ref.kind === "github" && !pr.githubStack && pr.viewerCanMergeAsAdmin === true
-      : pr.mergeProtectionBlocked !== true;
+      : pr.mergeProtectionBlocked !== true
+        || Boolean(pr.mergeQueue && pr.mergeQueue.state !== "merged_by_queue");
     return {
       repository: ref.org + "/" + ref.repo, pr: ref.number, head: pr.headSha, base: pr.baseSha,
       ready: refreshed.provider === ref.provider && !refreshed.skippedReason && !refreshed.shortCircuited

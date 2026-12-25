@@ -465,8 +465,9 @@ export class GithubPrFetcher {
       return await this.mergeAsynchronously(reference, params, run, matchHead, checked.nativeStack);
     }
     // Conditional admission must discover a required queue even before the first poll.
+    // An explicit admin bypass skips queue enqueueing so `gh pr merge --admin` runs directly.
     const queueRepository = isMergeQueueRepository(reference.provider, reference.org, reference.repo);
-    if (queueRepository || params.beforeConditionalMerge) {
+    if (!params.bypassChecks && (queueRepository || params.beforeConditionalMerge)) {
       const queued = await this.mergeThroughQueue(reference, label, run, checkedBase, matchHead, params.beforeConditionalMerge);
       if (queued) return queued;
     }
@@ -506,7 +507,7 @@ export class GithubPrFetcher {
         return await this.mergeAsynchronously(reference, params, run, matchHead ?? pull?.head?.sha, stack);
       }
       // Refused for want of the queue: learn the repository and queue it.
-      if (!queueRepository && mentionsMergeQueue(detail)) {
+      if (!params.bypassChecks && !queueRepository && mentionsMergeQueue(detail)) {
         noteMergeQueueRepository(reference.provider, reference.org, reference.repo);
         const queued = await this.mergeThroughQueue(reference, label, run, checkedBase, matchHead, params.beforeConditionalMerge);
         if (queued) return queued;
