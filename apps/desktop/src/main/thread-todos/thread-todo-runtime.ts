@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { getOptionalOwnerHostServices } from "../owner-host";
 import { localMemberRole } from "../member-containment";
 import { randomUUID } from "node:crypto";
@@ -40,6 +41,7 @@ import {
   threadTodoProjectIsChoosable,
 } from "@pwragent/shared/contracts/thread-todos";
 import { resolveThreadParentKey } from "@pwragent/shared/subthreads";
+import { classifyDirectory } from "@pwragent/shared/directory-navigation";
 import { buildThreadIdentityKey, NAVIGATION_QUERY_MAX_PAGE_ROWS } from "@pwragent/shared/contracts/navigation";
 import { defaultModelOption } from "@pwragent/shared/model-defaults";
 import { normalizePullRequestUrl } from "@pwragent/shared/pull-request-review";
@@ -115,6 +117,12 @@ let feed: ThreadTodoFeed | null = null;
 let unsubscribeArchive: (() => void) | undefined;
 let readDefaultMergeMethod: (() => ThreadTodoMergeMethod) | undefined;
 let listProjectCandidates: ((key?: string) => Promise<ThreadTodoProjectCandidate[]>) | undefined;
+const todoBeforeWrite = new AsyncLocalStorage<() => void>();
+
+/** Runs an owner to-do mutation with a live pre-write guard (e.g. authority recheck) after async lookups. */
+export function runWithTodoBeforeWrite<T>(beforeWrite: () => void, work: () => Promise<T>): Promise<T> {
+  return todoBeforeWrite.run(beforeWrite, work);
+}
 /**
  * Says why a thread may not offer a merge for a pull request yet, or nothing
  * when it may. Set by the PR review-offer coordinator; see
@@ -201,8 +209,8 @@ export function resetThreadTodoServiceForTests(): void {
  * The projects a card's project menu offers. Empty before install. A failed
  * listing rejects, so the menu says so instead of showing no projects.
  */
-export async function listThreadTodoProjects(): Promise<ThreadTodoProject[]> {
-  return threadTodoProjectChoices(await (listProjectCandidates?.() ?? []));
+export async function listThreadTodoProjects(key?: string): Promise<ThreadTodoProject[]> {
+  return threadTodoProjectChoices(await (listProjectCandidates?.(key) ?? []));
 }
 
 /** The local Directories rows a card's project can match. Empty before install. */
@@ -216,7 +224,7 @@ export async function listThreadTodoProjectCandidates(key?: string): Promise<Thr
  * pick on a review or merge card, whose project is fixed.
  */
 export async function setThreadTodoProject(
-  params: { id: string; projectKey: string | null; seenUpdatedAt?: number },
+  params: { id: string; projectKey: string | null; seenUpdatedAt?: number; beforeWrite?: () => void },
   deps: {
     todos?: Pick<ThreadTodoService, "get" | "update">;
     listProjects?: () => Promise<ThreadTodoProject[]>;
@@ -235,13 +243,18 @@ export async function setThreadTodoProject(
       : "A review or merge card runs in its own thread's project.");
   }
   if (params.projectKey === null) {
+    (params.beforeWrite ?? todoBeforeWrite.getStore())?.();
     return todos.update({ id: params.id, targetProject: null, seenUpdatedAt: params.seenUpdatedAt });
   }
-  const project = (await (deps.listProjects ?? listThreadTodoProjects)())
-    .find((candidate) => candidate.key === params.projectKey);
+  const projectKey = params.projectKey;
+  const projects = deps.listProjects
+    ? await deps.listProjects()
+    : await listThreadTodoProjects(projectKey);
+  const project = projects.find((candidate) => candidate.key === projectKey);
   if (!project) {
     throw new ThreadTodoError("not_found", "That project is no longer in the sidebar.");
   }
+  (params.beforeWrite ?? todoBeforeWrite.getStore())?.();
   return todos.update({ id: params.id, targetProject: project, seenUpdatedAt: params.seenUpdatedAt });
 }
 
@@ -254,14 +267,17 @@ export async function readThreadTodoPlacement(
   registry: Pick<DesktopBackendRegistry, "resolveThreadWorkspaceCwd" | "resolveThreadPrimaryDirectory">,
   thread: { backend: AppServerBackendKind; threadId: string },
 ): Promise<{ cwd?: string; sourceProject?: ThreadTodoProject }> {
-  const [cwd, primaryDirectory, projects] = await Promise.all([
+  const [cwd, primaryDirectory] = await Promise.all([
     registry.resolveThreadWorkspaceCwd(thread.backend, thread.threadId)
       .catch(() => undefined),
     registry.resolveThreadPrimaryDirectory(thread.backend, thread.threadId)
       .catch(() => undefined),
-    (listProjectCandidates?.() ?? Promise.resolve([]))
-      .catch((): ThreadTodoProjectCandidate[] => []),
   ]);
+  const key = primaryDirectory ? classifyDirectory(primaryDirectory).key : undefined;
+  const projects = key
+    ? await (listProjectCandidates?.(key) ?? Promise.resolve([]))
+      .catch((): ThreadTodoProjectCandidate[] => [])
+    : [];
   const sourceProject = threadTodoProjectForDirectory(primaryDirectory, projects);
   return {
     ...(cwd ? { cwd } : {}),
@@ -304,8 +320,10 @@ export async function raiseThreadTodoPlan(
   thread: { backend: AppServerBackendKind; threadId: string },
   plan: ThreadTodoPlan,
   todos: Pick<ThreadTodoService, "raisePlan"> = getThreadTodoService(),
+  beforeWrite?: () => void,
 ): Promise<ThreadTodo> {
   const placement = await readThreadTodoPlacement(registry, thread);
+  (beforeWrite ?? todoBeforeWrite.getStore())?.();
   return todos.raisePlan({ ...thread, ...placement, plan });
 }
 

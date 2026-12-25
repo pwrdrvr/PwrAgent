@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { decideThreadAuthority } from "@pwragent/owner-core/thread-origin";
@@ -17,6 +18,7 @@ import * as reviewRuntime from "../thread-reviews/thread-review-runtime";
 import { localThreadTodoOperations } from "../thread-todos/thread-todo-operations";
 import { THREAD_TODO_PLAN_DETAIL, THREAD_TODO_PLAN_KEY } from "../thread-todos/thread-todo-plan";
 import * as todoRuntime from "../thread-todos/thread-todo-runtime";
+import { todoRevision } from "../federation/pwf3-todo-start";
 import { network } from "./helpers/pwf3-desktop-network";
 
 type Graph = Awaited<ReturnType<typeof network>>;
@@ -364,4 +366,108 @@ it.each(routes)("todo.cards listDispatchEnvironments resolves distinct card envi
     tag: "todo.environment",
     selector: own,
   })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+});
+
+it.each(routes)("todo.plan and todo.project refuse with zero SQLite writes when revoked during async lookup (%s)", async (_, routed) => {
+  const { client, cards, owner } = await isolatedTodoOwner(routed);
+  const project = { key: "directory:/src/revoked", label: "Revoked", kind: "directory" as const, path: "/src/revoked" };
+
+  let releasePlacement!: () => void;
+  let placementEntered!: () => void;
+  const entered = new Promise<void>(resolve => { placementEntered = resolve; });
+  const gate = new Promise<void>(resolve => { releasePlacement = resolve; });
+  const registry = backendRegistry.getDesktopBackendRegistry();
+  const resolveCwd = vi.spyOn(registry, "resolveThreadWorkspaceCwd").mockImplementationOnce(async () => {
+    placementEntered();
+    await gate;
+    return "/src/revoked";
+  });
+
+  const planPending = send(client, {
+    tag: "todo.plan",
+    target: { kind: "thread", thread: own },
+    typedInput: { itemId: "plan", revision: Buffer.alloc(16), plan: "Revoked mid-flight\nStep 1" },
+  });
+  await entered;
+  const savedCaps = [...owner.caps];
+  owner.caps.splice(0, owner.caps.length, ...savedCaps.filter(cap => cap !== "thread_todos"));
+  releasePlacement();
+  const planResult = await planPending;
+  resolveCwd.mockRestore();
+  expect(planResult).toMatchObject({ code: undefined, receipt: { state: "completed", outcome: "failed" } });
+  expect(cards.list({ ...own, status: "all" })).toEqual([]);
+
+  owner.caps.splice(0, owner.caps.length, ...savedCaps);
+  const card = cards.add({ ...own, input: { title: "Project revoke" } }).todo;
+  const realSetProject = todoRuntime.setThreadTodoProject;
+  let releaseProjects!: () => void;
+  let projectsEntered!: () => void;
+  const enteredProjects = new Promise<void>(resolve => { projectsEntered = resolve; });
+  const projectsGate = new Promise<void>(resolve => { releaseProjects = resolve; });
+  const spySetProject = vi.spyOn(todoRuntime, "setThreadTodoProject").mockImplementationOnce((params, deps) =>
+    realSetProject(params, {
+      ...deps,
+      todos: cards,
+      listProjects: async () => {
+        projectsEntered();
+        await projectsGate;
+        return [project];
+      },
+    }),
+  );
+
+  const projPending = send(client, {
+    tag: "todo.project",
+    target: { kind: "thread", thread: own },
+    typedInput: { itemId: card.id, revision: todoRevision(card.updatedAt), projectKey: project.key },
+  });
+  await enteredProjects;
+  owner.caps.splice(0, owner.caps.length, ...savedCaps.filter(cap => cap !== "thread_todos"));
+  releaseProjects();
+  const projResult = await projPending;
+  spySetProject.mockRestore();
+  expect(projResult).toMatchObject({ code: undefined, receipt: { state: "completed", outcome: "failed" } });
+  expect(cards.get(card.id)).toEqual(card);
+});
+
+it.each(routes)("todo.batch refuses atomically and reviewed todo.action refuses blank model settings without uncertain receipts (%s)", async (_, routed) => {
+  const { client, cards } = await isolatedTodoOwner(routed);
+  const plain = cards.add({ ...own, input: { title: "Plain" } }).todo;
+  const blocked = cards.add({ ...own, input: { title: "Blocked", items: ["Still open"] } }).todo;
+
+  const batch = await send(client, {
+    tag: "todo.batch",
+    target: { kind: "thread", thread: own },
+    typedInput: {
+      items: [
+        { itemId: plain.id, revision: todoRevision(plain.updatedAt) },
+        { itemId: blocked.id, revision: todoRevision(blocked.updatedAt) },
+      ],
+    },
+  });
+  expect(batch).toMatchObject({ code: undefined, receipt: { state: "completed", outcome: "failed" } });
+  expect(cards.get(plain.id)).toEqual(plain);
+  expect(cards.get(blocked.id)).toEqual(blocked);
+
+  const prompt = "Run reviewed start";
+  const handoff = cards.add({
+    ...own,
+    input: { title: "Handoff", action: { type: "start_thread", prompt } },
+  }).todo;
+  const promptHash = createHash("sha256").update(prompt, "utf8").digest();
+  const reviewed = await send(client, {
+    tag: "todo.action",
+    target: { kind: "thread", thread: own },
+    typedInput: {
+      itemId: handoff.id,
+      revision: todoRevision(handoff.updatedAt),
+      actionId: "start_thread",
+      start: { model: "   ", program: "daybreakBlue", promptHash, executionMode: "inherit" },
+    },
+  });
+  expect(reviewed).toMatchObject({
+    code: undefined,
+    receipt: { state: "completed", outcome: "failed", result: { prelaunchRefusal: true } },
+  });
+  expect(cards.get(handoff.id)).toEqual(handoff);
 });

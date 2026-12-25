@@ -740,23 +740,35 @@ function bindTodoPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
         if (!card) return false;
         seen.set(card.id, card.updatedAt);
       }
-      const { todos, failed } = reviews.resolveTodosBatch({ items: items.map(item => ({ id: item.itemId, status: "done" })) }, seen);
+      const { todos, failed } = reviews.resolveTodosBatch(
+        { items: items.map(item => ({ id: item.itemId, status: "done" })) },
+        seen,
+        { atomic: true },
+      );
       if (!failed) return true;
       // Some cards are settled and some are not, which neither outcome describes.
       if (todos.length) throw new Error("The owner settled only part of the batch.");
       return false;
     }),
     check: ({ scope, itemId, revision: expected, checked }) => refusable(() => {
-      const [id = "", stepId = itemId] = itemId.split(":");
+      const split = itemId.indexOf(":");
+      const id = split >= 0 ? itemId.slice(0, split) : itemId;
+      const stepId = split >= 0 ? itemId.slice(split + 1) : itemId;
       const card = currentCard(scope, id, expected);
       if (!card) return false;
       reviews.setItemChecked({ id, itemId: stepId, checked }, card.updatedAt);
       return true;
     }),
-    project: ({ scope, itemId, revision: expected, projectKey }) => refusable(async () => {
+    project: ({ scope, itemId, revision: expected, projectKey }, caller) => refusable(async () => {
       const card = currentCard(scope, itemId, expected);
       if (!card) return false;
-      await reviews.setProject({ id: itemId, projectKey }, card.updatedAt);
+      await reviews.setProject({ id: itemId, projectKey }, card.updatedAt, () => {
+        try {
+          caller.recheck?.();
+        } catch (error) {
+          throw new ThreadTodoError("conflict", error instanceof Error ? error.message : String(error));
+        }
+      });
       return true;
     }),
     access: ({ scope, itemId, revision: expected, peerId, enabled }, caller) => refusable(() => {
@@ -774,12 +786,18 @@ function bindTodoPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
       return (await reviews.runAction({ id: itemId }, card.updatedAt)).todo.status === "done";
     }),
     reviewedStart: desktop.reviewedStart,
-    plan: ({ scope, plan }) => refusable(async () => {
+    plan: ({ scope, plan }, caller) => refusable(async () => {
       if (scope.kind !== "thread") return false;
       const lines = plan.split("\n").map(l => l.trim()).filter(Boolean);
       const [title, ...items] = lines;
       if (!title) return false;
-      await reviews.raisePlan({ ...local(scope.thread), title, items: items.length ? items : [title] });
+      await reviews.raisePlan({ ...local(scope.thread), title, items: items.length ? items : [title] }, () => {
+        try {
+          caller.recheck?.();
+        } catch (error) {
+          throw new ThreadTodoError("conflict", error instanceof Error ? error.message : String(error));
+        }
+      });
       return true;
     }),
     async disarm({ scope, itemId, revision: expected }) {

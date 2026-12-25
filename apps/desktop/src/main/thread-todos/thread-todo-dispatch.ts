@@ -168,11 +168,12 @@ export async function listThreadTodoDispatchEnvironments(
   }): Promise<ListThreadTodoDispatchEnvironmentsResponse> => {
     const options = params.cwd ? await listOptions(params.cwd) : [];
     const environments = options.map((option) => ({ id: option.id, name: option.name }));
+    const base = { projectFound: true, ...(params.project ? { projectLabel: params.project.label } : {}), environments };
+    if (environments.length === 0) return { ...base, defaultSource: "none" };
     const offered = (id: string | undefined) => id !== undefined && environments.some((entry) => entry.id === id);
     const threadId = await params.threadEnvironmentId?.().catch(() => undefined);
-    const presetId = params.project ? await deps.readProjectPresetId(params.project.key).catch(() => undefined) : undefined;
-    const base = { projectFound: true, ...(params.project ? { projectLabel: params.project.label } : {}), environments };
     if (offered(threadId)) return { ...base, defaultEnvironmentId: threadId, defaultSource: "thread" };
+    const presetId = params.project ? await deps.readProjectPresetId(params.project.key).catch(() => undefined) : undefined;
     if (offered(presetId)) return { ...base, defaultEnvironmentId: presetId, defaultSource: "project" };
     return { ...base, defaultSource: "none" };
   };
@@ -195,8 +196,15 @@ export async function listThreadTodoDispatchEnvironments(
     if (request.repositoryOnly === true) {
       // Only the repository, which lets another machine find its copy under
       // another name. Environments are read there, not here.
+      let candidates: ThreadTodoProjectCandidate[] = [];
+      if (project) {
+        candidates = await deps.listProjects(project.key).catch(() => []);
+        if (!candidates.some((candidate) => candidate.key === project.key)) {
+          candidates = await deps.listProjects().catch(() => []);
+        }
+      }
       const identity = project
-        ? threadTodoProjectIdentity(project, await deps.listProjects().catch(() => []))
+        ? threadTodoProjectIdentity(project, candidates)
         : undefined;
       return {
         projectFound: project !== undefined,

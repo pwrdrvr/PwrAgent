@@ -219,7 +219,7 @@ export const localThreadTodoOperations = {
   resolveTodo: (request: ResolveThreadTodoRequest, seenUpdatedAt?: number): ThreadTodoMutationResponse => {
     // The status is written to the row as given, so it is checked here.
     if (!isThreadTodoStatus(request.status)) {
-      throw new Error(`Unknown to-do status: ${String(request.status)}`);
+      throw new ThreadTodoError("invalid_arguments", `Unknown to-do status: ${String(request.status)}`);
     }
     return {
       todo: request.id.startsWith("review:")
@@ -241,6 +241,7 @@ export const localThreadTodoOperations = {
   resolveTodosBatch: (
     request: ResolveThreadTodoBatchRequest,
     seenUpdatedAt?: ReadonlyMap<string, number>,
+    options?: { atomic?: boolean },
   ): ResolveThreadTodoBatchResponse => {
     const rawItems = Array.isArray(request.items) ? request.items : [];
     const regularItems: Array<{
@@ -281,8 +282,11 @@ export const localThreadTodoOperations = {
       });
     }
 
+    if (options?.atomic && failed.length > 0) {
+      return { todos: [], failed };
+    }
     const batchResult = regularItems.length > 0
-      ? getThreadTodoService().resolveBatch(regularItems)
+      ? getThreadTodoService().resolveBatch(regularItems, options)
       : { todos: [], failed: [] };
     const allFailed = [...failed, ...batchResult.failed];
     return {
@@ -306,10 +310,12 @@ export const localThreadTodoOperations = {
     if (request.cyberAccessProgram !== undefined
       && (request.cyberAccessProgram !== "daybreakBlue" && request.cyberAccessProgram !== "daybreakRed"
         || request.modelSettings?.backend !== "codex" || !request.modelSettings.model)) {
-      throw new Error("Choose an OpenAI model and an available Daybreak program.");
+      throw new ThreadTodoError("invalid_arguments", "Choose an OpenAI model and an available Daybreak program.");
     }
     const messageTarget = request.messageTarget === undefined ? undefined : parseThreadTodoMessageTarget(request.messageTarget);
-    if (request.messageTarget !== undefined && !messageTarget) throw new Error("Choose a valid destination thread.");
+    if (request.messageTarget !== undefined && !messageTarget) {
+      throw new ThreadTodoError("invalid_arguments", "Choose a valid destination thread.");
+    }
     return {
       todo: await getThreadTodoService().runAction(request.id, {
         seenUpdatedAt,
@@ -368,7 +374,7 @@ export const localThreadTodoOperations = {
   }),
   setItemChecked: (request: SetThreadTodoItemCheckedRequest, seenUpdatedAt?: number): ThreadTodoMutationResponse => {
     if (typeof request.itemId !== "string" || typeof request.checked !== "boolean") {
-      throw new Error("A to-do step toggle needs a step id and a checked state.");
+      throw new ThreadTodoError("invalid_arguments", "A to-do step toggle needs a step id and a checked state.");
     }
     if (request.prerequisiteAcknowledgement) {
       const todo = getThreadTodoService().get(request.id);
@@ -377,7 +383,7 @@ export const localThreadTodoOperations = {
         || todo.updatedAt !== request.prerequisiteAcknowledgement.updatedAt
         || !item?.prerequisite || item.checked
         || item.text !== request.prerequisiteAcknowledgement.text) {
-        throw new Error("This prerequisite changed. Refresh and review it again.");
+        throw new ThreadTodoError("conflict", "This prerequisite changed. Refresh and review it again.");
       }
     }
     return {
@@ -391,7 +397,10 @@ export const localThreadTodoOperations = {
     };
   },
   /** A viewer started a thread here from a card with steps. One commit. */
-  raisePlan: async (request: RaiseThreadTodoPlanRequest): Promise<ThreadTodoMutationResponse> => {
+  raisePlan: async (
+    request: RaiseThreadTodoPlanRequest,
+    beforeWrite?: () => void,
+  ): Promise<ThreadTodoMutationResponse> => {
     const { backend, threadId, title } = request;
     if (!isBackendKind(backend) || typeof threadId !== "string" || !threadId.trim()
       || typeof title !== "string" || !title.trim()) {
@@ -400,28 +409,33 @@ export const localThreadTodoOperations = {
     const items = parseThreadTodoItemTexts(request.items);
     if (!items.ok) throw new ThreadTodoError("invalid_arguments", items.message);
     if (items.value.length === 0) throw new ThreadTodoError("invalid_arguments", "A plan needs at least one step.");
+    const plan = {
+      // Clipped, not refused: the viewer has already told the thread its plan card exists.
+      title: title.trim().slice(0, THREAD_TODO_TITLE_MAX_LENGTH),
+      items: items.value,
+    };
     return {
-      todo: await raiseThreadTodoPlan(getDesktopBackendRegistry(), { backend, threadId },
-        // Clipped, not refused: the viewer has already told the thread its plan card exists.
-        { title: title.trim().slice(0, THREAD_TODO_TITLE_MAX_LENGTH), items: items.value }),
+      todo: beforeWrite
+        ? await raiseThreadTodoPlan(getDesktopBackendRegistry(), { backend, threadId }, plan, getThreadTodoService(), beforeWrite)
+        : await raiseThreadTodoPlan(getDesktopBackendRegistry(), { backend, threadId }, plan),
     };
   },
   setAccess: (request: SetThreadTodoAccessRequest, seenUpdatedAt?: number): ThreadTodoMutationResponse => {
     if (!isThreadExecutionMode(request.executionMode)) {
-      throw new Error("A to-do's access must be default, auto or full-access.");
+      throw new ThreadTodoError("invalid_arguments", "A to-do's access must be default, auto or full-access.");
     }
     // Peers cross with plain data: keep only a provider and a mode id.
     const native = request.nativeAccessMode as { backend?: unknown; id?: unknown } | undefined;
     const backend = typeof native?.backend === "string" && isAppServerBackendKind(native.backend) ? native.backend : undefined;
     const modeId = typeof native?.id === "string" ? native.id.trim() : "";
     if (native !== undefined && (!backend || !modeId)) {
-      throw new Error("A to-do's agent mode needs a provider and a mode id.");
+      throw new ThreadTodoError("invalid_arguments", "A to-do's agent mode needs a provider and a mode id.");
     }
     // The Full Access gate judges the stored mode, so a pick must not carry
     // more access than it: Yolo is stored at Full Access.
     const level = modeId ? acpNativeAccessLevel(modeId) : undefined;
     if (level && threadExecutionModeRank(level) > threadExecutionModeRank(request.executionMode)) {
-      throw new Error(`An agent's ${modeId} mode needs the card's access to be ${level} or higher.`);
+      throw new ThreadTodoError("invalid_arguments", `An agent's ${modeId} mode needs the card's access to be ${level} or higher.`);
     }
     return {
       todo: getThreadTodoService().setAccess({
@@ -435,13 +449,19 @@ export const localThreadTodoOperations = {
   setProject: async (
     request: SetThreadTodoProjectRequest,
     seenUpdatedAt?: number,
+    beforeWrite?: () => void,
   ): Promise<ThreadTodoMutationResponse> => {
     const projectKey = request.projectKey;
     if (projectKey !== null && typeof projectKey !== "string") {
-      throw new Error("A to-do's project must be a project key or null.");
+      throw new ThreadTodoError("invalid_arguments", "A to-do's project must be a project key or null.");
     }
     return {
-      todo: await setThreadTodoProject({ id: request.id, projectKey, seenUpdatedAt }),
+      todo: await setThreadTodoProject({
+        id: request.id,
+        projectKey,
+        seenUpdatedAt,
+        ...(beforeWrite ? { beforeWrite } : {}),
+      }),
     };
   },
 };
@@ -457,7 +477,7 @@ function parseCiDeploymentReview(value: unknown): ReviewThreadTodoCiDeploymentRe
     || !Array.isArray(environmentIds) || !environmentIds.every(positive)
     // A card can merge several conditions' gates on one run; 64 bounds the copy, not the card.
     || environments.length === 0 || environments.length !== environmentIds.length || environments.length > 64) {
-    throw new Error("A deployment review needs the run, attempt, commit and environments the card showed.");
+    throw new ThreadTodoError("invalid_arguments", "A deployment review needs the run, attempt, commit and environments the card showed.");
   }
   return {
     id, url, repository, runId, attempt, headSha,
@@ -474,12 +494,12 @@ function isBackendKind(value: unknown): value is AppServerBackendKind {
 }
 
 function parseDispatchSettings(value: unknown): ThreadTodoModelSettings {
-  if (!value || typeof value !== "object") throw new Error("Invalid dispatch model settings.");
+  if (!value || typeof value !== "object") throw new ThreadTodoError("invalid_arguments", "Invalid dispatch model settings.");
   const { backend, model, reasoningEffort } = value as Record<string, unknown>;
   if (!isBackendKind(backend)
     || (model !== undefined && (typeof model !== "string" || !model.trim()))
     || (reasoningEffort !== undefined && (typeof reasoningEffort !== "string" || !reasoningEffort.trim()))) {
-    throw new Error("Invalid dispatch model settings.");
+    throw new ThreadTodoError("invalid_arguments", "Invalid dispatch model settings.");
   }
   return { backend: backend as AppServerBackendKind,
     ...(typeof model === "string" ? { model } : {}),
