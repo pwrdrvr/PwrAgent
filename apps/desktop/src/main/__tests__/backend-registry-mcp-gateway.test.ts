@@ -2273,13 +2273,13 @@ describe("backend MCP gateway dispatch", () => {
     await registry.setThreadMcpConnections({ backend: "codex", threadId: "thread-1", connectionIds: ["one", "two"] });
     expect(closeThreadSessions).not.toHaveBeenCalled();
     await registry.setThreadMcpConnections({ backend: "codex", threadId: "thread-1", connectionIds: ["two"] });
-    expect(closeThreadSessions).toHaveBeenCalledExactlyOnceWith("thread-1", ["one"]);
+    expect(closeThreadSessions).toHaveBeenCalledExactlyOnceWith("thread-1", ["one"], "codex");
 
     // A failed release is logged; the operator's selection still lands.
     closeThreadSessions.mockRejectedValueOnce(new Error("owner went away"));
     await expect(registry.setThreadMcpConnections({ backend: "codex", threadId: "thread-1", connectionIds: [] }))
       .resolves.toBeDefined();
-    expect(closeThreadSessions).toHaveBeenLastCalledWith("thread-1", ["two"]);
+    expect(closeThreadSessions).toHaveBeenLastCalledWith("thread-1", ["two"], "codex");
     expect((await store.getThreadOverlayState({ backend: "codex", threadId: "thread-1" }))?.mcpConnectionIds ?? []).toEqual([]);
   });
 

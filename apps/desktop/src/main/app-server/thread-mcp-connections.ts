@@ -713,7 +713,7 @@ export class ThreadMcpConnections {
     const connections = await service?.listConnections?.({ cachedLocalStatus: true });
     const names = new Map(connections?.map(({ id, displayName }) => [id, displayName]));
     return selection.connectionIds.map((connectionId) => {
-      const bridge = service?.peekThreadBridge?.(connectionId, request.threadId);
+      const bridge = service?.peekThreadBridge?.(connectionId, request.threadId, request.backend);
       const display = names.get(connectionId);
       return {
         connectionId,
@@ -811,7 +811,7 @@ export class ThreadMcpConnections {
     connectionId: string,
     context: { backend: AppServerBackendKind; threadId: string },
   ): string | undefined {
-    const bridge = this.host().mcpConnectionService?.peekThreadBridge?.(connectionId, context.threadId);
+    const bridge = this.host().mcpConnectionService?.peekThreadBridge?.(connectionId, context.threadId, context.backend);
     if (!bridge) return undefined;
     // ACP receives the bridge name verbatim; Codex and Claude receive the
     // hashed configuration alias. Gateway discovery has a separate session.
@@ -888,7 +888,7 @@ export class ThreadMcpConnections {
       const kept = new Set(state.mcpConnectionIds ?? []);
       const released = (previousState?.mcpConnectionIds ?? []).filter((id) => !kept.has(id));
       if (released.length > 0) {
-        void this.host().mcpConnectionService?.closeThreadSessions?.(request.threadId, released)
+        void this.host().mcpConnectionService?.closeThreadSessions?.(request.threadId, released, request.backend)
           .catch((error: unknown) => {
             backendRegistryLog.warn("connection_mcp_session_release_failed", {
               error: error instanceof Error ? error.message : String(error),

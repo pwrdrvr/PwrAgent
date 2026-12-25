@@ -332,6 +332,28 @@ describe("Boat through the MCP gateway", () => {
     expect(boat.sent).toHaveLength(0);
   });
 
+  it("reports, authorizes and closes only the selected backend's native session", async () => {
+    const { boat, registry, service } = harness(fakeBoat(), async ({ backend }) => backend === "codex" ? [BOAT] : []);
+    registry.setEnabled(BOAT, true);
+    await service.connectBoat(KEY);
+    const codex = await service.registerBridge(BOAT, "same-id", undefined, "codex");
+    const rpc = nativeBridge(codex.server.env);
+    await rpc.request("tools/list", {});
+    const claude = await service.registerBridge(BOAT, "same-id", undefined, "claude");
+    const state = async (backend: "codex" | "claude") =>
+      (await service.readThreadSessionStates("same-id", backend))[BOAT]?.native;
+    expect(await state("claude")).toBe("not_started");
+    boat.sent.length = 0;
+    await expect(nativeBridge(claude.server.env).request("tools/call", { name: "account_status" }))
+      .resolves.toMatchObject({ isError: true });
+    expect(boat.sent).toHaveLength(0);
+    await service.closeThreadSessions("same-id", [BOAT], "claude");
+    expect(await state("codex")).toBe("ready");
+    expect(await state("claude")).toBe("not_started");
+    await expect(rpc.request("tools/call", { name: "account_status" }))
+      .resolves.toMatchObject({ structuredContent: { canStart: true } });
+  });
+
   it("checks a resumed native thread even when its bridge is new and Boat defaults on", async () => {
     const { boat, registry, service } = harness(fakeBoat(), async () => []);
     registry.setEnabled(BOAT, true);
@@ -407,6 +429,12 @@ describe("Boat through the MCP gateway", () => {
       granted ? { structuredContent: { canStart: true } } : { isError: true },
     );
     expect(boat.sent.length > 0).toBe(granted);
+    // A run's allowance ends with the run. An ordinary resume may race
+    // cleanup of the old registration and must use the saved selection.
+    const resumed = await service.registerBridge(BOAT, "run", undefined, "codex");
+    const ordinary = nativeBridge(resumed.server.env);
+    await expect(ordinary.request("tools/call", { name: "account_status" })).resolves.toMatchObject({ isError: true });
+    expect(resumed.server.env.PWRAGENT_MCP_CONNECTION_TOKEN).not.toBe(bridge.server.env.PWRAGENT_MCP_CONNECTION_TOKEN);
   });
 
   it("stores a key only after Boat accepts it, and never hands it back", async () => {
