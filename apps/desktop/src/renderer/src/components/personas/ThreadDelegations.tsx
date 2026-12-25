@@ -172,12 +172,19 @@ export function ThreadDelegateSection({
     onDismiss: requestClose,
   });
 
+  const ownerTarget = thread.federation?.ref.target?.scope === "remote"
+    ? thread.federation.ref.target : undefined;
   const history = <ThreadReceiptHistory
-    key={`${thread.source}:${thread.id}`}
+    key={`${ownerTarget?.instanceId ?? "local"}:${thread.source}:${thread.id}`}
     origin={{ backend: thread.source, threadId: thread.id }}
-    tasks={directory?.tasks}
+    ownerTarget={ownerTarget}
+    tasks={ownerTarget ? undefined : directory?.tasks}
     onOpenWorker={desktopApi?.openThreadInMainWindow
-      ? (worker) => void desktopApi.openThreadInMainWindow?.(worker) : undefined}
+      ? (worker) => void desktopApi.openThreadInMainWindow?.({
+          ...worker,
+          ...(ownerTarget ? { federationTarget: ownerTarget } : {}),
+        })
+      : undefined}
   />;
   if (!dispatchable) return history;
 

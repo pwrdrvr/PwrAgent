@@ -20,6 +20,12 @@ const params = new URLSearchParams(location.search);
 const scenario = params.get("scenario") ?? "settled";
 const origin = { backend: "codex", threadId: "orchard" } as const;
 const at = Date.UTC(2026, 11, 22, 22, 5);
+// Observed v1: Dec 22, 2026 4:24:40 PM -> 4:39:40 PM EST; v2: 4:48:09 PM -> 5:03:09 PM EST
+const m4V1Created = Date.UTC(2026, 11, 22, 21, 24, 40);
+const m4V1Expires = Date.UTC(2026, 11, 22, 21, 39, 40);
+const m4V2Created = Date.UTC(2026, 11, 22, 21, 48, 9);
+const m4V2Expires = Date.UTC(2026, 11, 22, 22, 3, 9);
+const m4Target = { scope: "remote", instanceId: "m4-mini" } as const;
 const agent = { backend: "codex", threadId: "01a00000-0000-7000-8000-000000000001" } as const;
 const role = { roleId: "reviewer", roleSlug: "reviewer", roleName: "Release reviewer", agentMode: "isolated" } as const;
 
@@ -40,6 +46,35 @@ const refused: SetupProposal = {
 const waiting: SetupProposal = {
   ...refused, id: "setup-waiting", status: "pending", reason: undefined, createdAt: Date.now(), expiresAt: Date.now() + 900_000,
 };
+const m4Base: SetupProposal = {
+  id: "setup-m4-mini", version: 1, status: "pending", origin, originTitle: "Configure Factory on M4 Mini",
+  createdAt: m4V1Created, expiresAt: m4V1Expires, ownerNow: m4V1Created + 60_000,
+  federationTarget: m4Target, ownerLabel: "M4 Mini", agent: null, approvedGrants: [],
+  plan: {
+    projectKey: "directory:/Users/operator/PwrAgnt", repositoryKey: "github.com/pwrdrvr/PwrAgent",
+    instanceId: "m4-mini", instanceLabel: "M4 Mini", revision: "1", head: "abc",
+    requiredGrants: ["track_project"], info: [], prerequisites: [],
+    changes: [{ grant: "track_project", setting: "tracking", before: false, after: true }],
+    optIns: [{ grant: "daily_spend", setting: "dailySpendUsd", before: 0, after: 5 }],
+    spending: {
+      period: "utc_day", scope: "project", currentDailyUsd: 0, offeredDailyUsd: 5, limits: [],
+      codingTurns: { confirmed: false },
+      requestCeilings: { threadsPerProjectDay: 24, turnsPerThreadDay: 8, decisionsPerThreadDay: 8 },
+      holds: [],
+    },
+  },
+};
+const m4Expired: SetupProposal = { ...m4Base, status: "expired", ownerNow: m4V2Created };
+const m4Refreshed: SetupProposal = {
+  ...m4Base, version: 2, status: "pending", createdAt: m4V2Created, expiresAt: m4V2Expires, ownerNow: m4V2Created,
+};
+const remoteScenario = scenario === "m4-v1-pending" || scenario === "m4-v1-expired" || scenario === "m4-v2-refreshed";
+const scenarioProposals: SetupProposal[] =
+  scenario === "pending" ? [waiting]
+    : scenario === "m4-v1-pending" ? [m4Base]
+      : scenario === "m4-v1-expired" ? [m4Expired]
+        : scenario === "m4-v2-refreshed" ? [m4Refreshed]
+          : [refused];
 
 const setupAgent: PersonaTaskSummary = {
   id: JSON.stringify(["codex", agent.threadId, null]), roleSlug: "setup-agent", roleName: "Setup Agent", agentMode: "isolated",
@@ -61,8 +96,8 @@ const tasks: PersonaTaskSummary[] = scenario === "delegations" ? [
 
 Object.assign(window, {
   pwragent: {
-    listSetupProposals: async () => scenario === "pending" ? [waiting] : [refused],
-    decideSetupProposal: async () => refused,
+    listSetupProposals: async () => scenarioProposals,
+    decideSetupProposal: async () => scenarioProposals[0],
     onSetupProposalsChanged: () => () => undefined,
     readPersonaDirectory: async () => ({
       instanceId: "fixture", machine: "Fixture", defaults: {}, backends: [], queueDepth: {}, presets: [], roles: [],
@@ -97,7 +132,7 @@ createRoot(root).render(<>
     <div className="transcript-panel" style={{ padding: 24, overflow: "auto" }}>
       <p>Four of the five changes are saved. The last one needs a model for each step.</p>
     </div>
-    <ThreadSetup origin={origin} onFocusComposer={focusReply} onOpenAgent={open} />
+    <ThreadSetup origin={origin} ownerTarget={remoteScenario ? m4Target : undefined} onFocusComposer={focusReply} onOpenAgent={open} />
     <ThreadDelegations origin={origin} onOpenWorker={open} onJumpToResult={open} onFocusComposer={focusReply} />
     <textarea aria-label="Reply" placeholder="Reply…" rows={3} style={{ margin: 6, flex: "none" }} />
   </div>

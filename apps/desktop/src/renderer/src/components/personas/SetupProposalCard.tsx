@@ -1,11 +1,12 @@
-import { type FocusEvent, memo, useLayoutEffect, useRef, useState } from "react";
+import { type FocusEvent, memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { TaskThread } from "@pwragent/shared/assigned-agents";
+import type { FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
 import {
   type FactorySetupGrant, missingSetupInputs, replaceableSetupWorker, setupNeedsInput, setupNextStep,
-  type SetupProposal, type SetupProposalDecision,
+  setupProposalOwnerLabel, type SetupProposal, type SetupProposalDecisionInput,
 } from "@pwragent/shared/setup-proposal";
 import { CloseIcon } from "../../icons";
-import { SELF_APPROVAL_WARNING, useSetupProposals } from "../../lib/useSetupProposals";
+import { SELF_APPROVAL_WARNING, setupProposalStoreKey, useSetupProposals } from "../../lib/useSetupProposals";
 import { PendingSpinner } from "../PendingSpinner";
 import { PersonaWarning } from "./PersonaLabels";
 import { type OpenSetupSettings, SetupInputs, useSetupRemedies } from "./SetupRemedies";
@@ -13,6 +14,9 @@ import { DISMISS_TOOLTIP } from "./dismissed-receipts";
 import {
   setupKeptSummary, setupOperatorReason, setupProjectName, setupReceiptKey, setupSettled, threadSetupRows, useDismissedSetupReceipts,
 } from "./setup-receipts";
+import {
+  computeSetupTiming, formatSetupLocalDeadline, formatSetupRemainingTime, setupRefreshCapExplanation,
+} from "./setup-timing";
 import { SetupSpendingSection, useSetupSpending } from "./SetupSpendingSection";
 import "./personas.css";
 
@@ -47,29 +51,38 @@ function valueText(value: unknown) {
 /** Viewer-local presentation. None of it reaches the owner. */
 type Receipt = { expanded: boolean; onToggle: () => void; onDismiss?: () => void };
 
-export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOpenSettings, onOpenThread, onOpenAgent }: {
+export function SetupProposalCard({ proposal, busy, error, decide, receipt, observedAt, onOpenSettings, onOpenThread, onOpenAgent }: {
   proposal: SetupProposal;
   busy: boolean;
   error?: string;
-  decide?: (input: SetupProposalDecision) => void | Promise<void>;
+  decide?: (input: SetupProposalDecisionInput) => void | Promise<void>;
   receipt?: Receipt;
+  observedAt?: number;
   onOpenSettings?: OpenSetupSettings;
   onOpenAgent?: (agent: TaskThread) => void;
 } & Partial<PanelProps>) {
-  const { plan, origin, agent, id, version, expiresAt, outcome } = proposal;
+  const { plan, origin, agent, id, version, outcome, federationTarget } = proposal;
   const [reason, setReason] = useState("");
   const [expanded, setExpanded] = useState(false);
   const [excluded, setExcluded] = useState<FactorySetupGrant[]>([]);
   const [optedIn, setOptedIn] = useState<FactorySetupGrant[]>([]);
   const [checked, setChecked] = useState(false);
-  const expired = expiresAt <= Date.now();
+  const [clockTick, setClockTick] = useState(0);
+  const viewerNow = Date.now();
+  const timing = computeSetupTiming(proposal, viewerNow, observedAt);
+  const expired = timing.expired;
   const status = expired && (proposal.status === "pending" || proposal.status === "blocked")
     ? "expired" : proposal.status;
   const unconfirmedAgent = !agent && proposal.bootstrapUncertain;
   const pending = status === "pending" || status === "blocked";
+  const remote = federationTarget !== undefined;
+  const ownerName = setupProposalOwnerLabel(proposal);
   const projectPath = plan.projectKey.replace(/^directory:/, "");
   const projectName = setupProjectName(proposal);
-  const scope = [projectPath, plan.instanceLabel || plan.instanceId, id].join("\n");
+  const scope = [projectPath, ownerName, id].join("\n");
+  const localDeadline = formatSetupLocalDeadline(timing.localDeadlineMs);
+  const remainingText = formatSetupRemainingTime(timing.remainingMs);
+  const refreshNote = setupRefreshCapExplanation(plan);
   const blocked = new Map<FactorySetupGrant, Set<string>>();
   for (const { grant, reason } of plan.prerequisites) {
     const reasons = blocked.get(grant) ?? new Set<string>();
@@ -77,6 +90,12 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
   }
   const grants = plan.requiredGrants.filter((grant) => !blocked.has(grant) && !excluded.includes(grant));
   const needsInput = pending && setupNeedsInput(plan);
+  useEffect(() => {
+    if (!pending || needsInput || expired) return;
+    const stepMs = timing.remainingMs <= 65_000 ? 5_000 : 15_000;
+    const timer = setTimeout(() => setClockTick((value) => value + 1), Math.min(stepMs, Math.max(1_000, timing.remainingMs)));
+    return () => clearTimeout(timer);
+  }, [clockTick, expired, needsInput, pending, timing.remainingMs]);
   // Spending has its own section, because the operator also enters its amounts.
   const optIns = pending ? (plan.optIns ?? []).filter(({ grant }) => optInLabels[grant]) : [];
   const requested = [...grants, ...optIns.map(({ grant }) => grant).filter((grant) => optedIn.includes(grant))];
@@ -84,20 +103,28 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
   const approvals = [...requested, ...spending.selected];
   const canApprove = pending && !expired && !busy && !spending.error
     && (approvals.length > 0 || !plan.requiredGrants.length && !needsInput);
+  const targetField = federationTarget ? { federationTarget } : {};
   function approve() {
-    if (canApprove && Date.now() < expiresAt) void decide?.({
+    if (canApprove && !computeSetupTiming(proposal, Date.now(), observedAt).expired) void decide?.({
       id, version, action: "approve", grants: approvals,
       ...(spending.approval ? { spending: spending.approval } : {}),
+      ...targetField,
     });
   }
   function deny() {
-    if ((pending || status === "stale" || status === "failed" || status === "partial") && !busy) void decide?.({ id, version, action: "deny", ...(pending && reason.trim() ? { reason: reason.trim() } : {}) });
+    if ((pending || status === "stale" || status === "failed" || status === "partial") && !busy) {
+      void decide?.({
+        id, version, action: "deny",
+        ...(pending && reason.trim() ? { reason: reason.trim() } : {}),
+        ...targetField,
+      });
+    }
   }
   async function refresh() {
     if (busy) return;
     setChecked(false);
     // A changed request arrives as another version, which replaces this card.
-    await decide?.({ id, version, action: "refresh" });
+    await decide?.({ id, version, action: "refresh", ...targetField });
     setChecked(true);
   }
   const readback = outcome?.readback ?? [];
@@ -112,7 +139,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
   const inputs = needsInput || status === "blocked" ? missingSetupInputs(plan)
     : resolving ? remaining : [];
   const { remedies, dialog } = useSetupRemedies({
-    proposal, blockers: decide ? inputs : [], onOpenSettings, onSaved: () => void refresh(),
+    proposal, blockers: decide && !remote ? inputs : [], onOpenSettings: remote ? undefined : onOpenSettings, onSaved: () => void refresh(),
   });
   const kept = proposal.applied;
   const changes = new Map(plan.changes.map((change) => [change.setting, change]));
@@ -152,6 +179,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
   const summary = [
     status === "denied" && operatorReason,
     status === "denied" && !proposal.dismissedFrom && !readback.length && !kept && "No changes made.",
+    status === "expired" && `Expired ${localDeadline}.`,
     status === "expired" && !proposal.approvedGrants.length && !kept && "Nothing was applied.",
     status === "stale" && "Settings changed since this was proposed.",
     (status === "applied" || status === "partial") && "Approved changes are in effect.",
@@ -181,7 +209,11 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
     <article className="transcript-request persona-card" aria-label="Setup proposal"
       data-kind="setup-proposal" data-status={displayStatus} data-collapsed={collapsed || undefined} tabIndex={-1}>
       <header className="persona-row">
-        <strong>{collapsed ? "Setup · " + projectName : "Setup proposal · Configure PwrAgent on this machine"}</strong>
+        <strong>{collapsed
+          ? (remote ? `Setup · ${projectName} · ${ownerName}` : "Setup · " + projectName)
+          : (remote
+              ? `Setup proposal · Configure PwrAgent on ${ownerName}`
+              : "Setup proposal · Configure PwrAgent on this machine")}</strong>
         {version > 1 && !collapsed && <span className="chip">v{version}</span>}
         <span className="persona-row" role="status">{status === "applying" && <PendingSpinner pairing="paired" />}
           {setupStatusLabel(displayStatus, kept)}
@@ -231,7 +263,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
             <button className="button button--secondary" disabled={busy} onClick={deny}>Close</button>}
           {status === "failed" && <>
             <button className="button button--primary" disabled={busy}
-              onClick={() => void decide({ id, version, action: "retry" })}>Retry</button>
+              onClick={() => void decide({ id, version, action: "retry", ...targetField })}>Retry</button>
             <button className="button button--secondary" disabled={busy} onClick={deny}>Deny</button>
           </>}
         </div>}
@@ -248,6 +280,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
         {warnings}
         {pending && replacedAgent && <PersonaWarning>{replacedAgent.message}</PersonaWarning>}
         {inputs.length > 0 && <SetupInputs blockers={inputs} />}
+        {remote && inputs.length > 0 && <div>Update missing settings on {ownerName}, then choose Check again.</div>}
         <div>Who applies it · {agent ? agent.name + " · Existing Agent"
           : unconfirmedAgent ? "New Setup Agent (not confirmed)"
           : status === "failed" && proposal.worker ? "Setup Agent (can’t be used)"
@@ -260,6 +293,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
         </div>}
         <div className="persona-row">
           <span className="tooltip-target" data-tooltip={scope} data-tooltip-format="identifier">{projectName}</span>
+          {ownerName && <span className="chip">Owner · {ownerName}</span>}
           {plan.repositoryKey && <span className="persona-repository">{plan.repositoryKey}</span>}
         </div>
         {!resolving && status === "blocked" && remedies.length > 0 && <div className="persona-row">
@@ -271,9 +305,19 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
           {kept.readback.filter(({ setting }) => !changes.has(setting)).map(({ setting, value }) =>
             <div className="persona-fact" key={setting}><code>{setting}</code> · <code>{valueText(value)}</code></div>)}
         </section>}
-        {pending && !needsInput && <div>Approve to apply these changes once. Expires {new Date(expiresAt).toLocaleString(undefined, {
-          dateStyle: "short", timeStyle: "short",
-        })}</div>}
+        {pending && !needsInput && <div>
+          Approve to apply these changes once. Local deadline: {localDeadline} ({remainingText}).
+          {" "}Next: approve or deny before the deadline.
+          {timing.clockSkewDetected && ` Adjusted for clock difference with ${ownerName}.`}
+        </div>}
+        {pending && !needsInput && version > 1 && <div>
+          Refreshed v{version} for review. {refreshNote}
+        </div>}
+        {status === "expired" && <div>
+          Expired at {localDeadline} ({timing.windowMinutes}-minute review window ended; not dismissed or denied).
+          {" "}{!proposal.approvedGrants.length && !kept ? "Nothing was applied." : "Nothing new was applied."}
+          {" "}Next: choose Refresh proposal to create a fresh version for review. {refreshNote}
+        </div>}
         <section aria-label={actual ? "Actual settings" : "Changes"}>
           <strong>Changes</strong>
           <div className="persona-diff persona-head"><span>Setting</span><span>{actual ? "Was" : "Now"}</span>
@@ -332,10 +376,11 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, onOp
 }
 
 type ThreadProps = {
+  ownerTarget?: FederationRemoteTarget;
   onOpenSettings?: OpenSetupSettings; onFocusComposer?: () => void; onOpenAgent?: (agent: TaskThread) => void;
 };
 
-function SetupList({ origin, onOpenThread, onOpenSettings, onOpenAgent, onFocusComposer }: {
+function SetupList({ origin, ownerTarget, onOpenThread, onOpenSettings, onOpenAgent, onFocusComposer }: {
   origin?: TaskThread;
 } & Partial<PanelProps> & ThreadProps) {
   const { store, state, operator } = useSetupProposals();
@@ -372,7 +417,7 @@ function SetupList({ origin, onOpenThread, onOpenSettings, onOpenAgent, onFocusC
     }
   }
   if (!state || !store) return onOpenThread ? <p>Approvals unavailable</p> : null;
-  const rows = origin && state.proposals ? threadSetupRows(state.proposals, origin, dismissed) : state.proposals;
+  const rows = origin && state.proposals ? threadSetupRows(state.proposals, origin, dismissed, ownerTarget) : state.proposals;
   function receipt(proposal: SetupProposal): Receipt | undefined {
     const { status } = proposal;
     if (!origin || status === "pending" || status === "blocked" || status === "applying") return;
@@ -397,14 +442,17 @@ function SetupList({ origin, onOpenThread, onOpenSettings, onOpenAgent, onFocusC
       {state.error ? <div role="alert">{state.error}
         <button className="button button--secondary" onClick={store.refresh}>Reload</button>
       </div> : !rows ? "Loading approvals…" : !rows.length ? "No proposals" : null}
-      {rows?.map((proposal) => (
-        <div key={proposal.id} data-setup-id={proposal.id} onFocus={(event) => track(proposal.id, event)} onBlur={release}>
-          <SetupProposalCard key={proposal.version} proposal={proposal}
-            onOpenThread={onOpenThread} onOpenSettings={onOpenSettings} onOpenAgent={onOpenAgent} receipt={receipt(proposal)}
-            busy={state.busy.has(proposal.id) || Boolean(state.error)}
-            error={state.errors.get(proposal.id)} decide={operator ? store.decide : undefined} />
-        </div>
-      ))}
+      {rows?.map((proposal) => {
+        const storeKey = setupProposalStoreKey(proposal.id, proposal.federationTarget);
+        return (
+          <div key={storeKey} data-setup-id={storeKey} onFocus={(event) => track(storeKey, event)} onBlur={release}>
+            <SetupProposalCard key={proposal.version} proposal={proposal} observedAt={state.observedAt}
+              onOpenThread={onOpenThread} onOpenSettings={onOpenSettings} onOpenAgent={onOpenAgent} receipt={receipt(proposal)}
+              busy={state.busy.has(storeKey) || Boolean(state.error)}
+              error={state.errors.get(storeKey)} decide={operator ? store.decide : undefined} />
+          </div>
+        );
+      })}
     </section>
   );
 }
@@ -416,6 +464,7 @@ type ThreadSetupProps = { origin: TaskThread } & ThreadProps;
 export const ThreadSetup = memo(function ThreadSetup(props: ThreadSetupProps) {
   return <SetupList {...props} />;
 }, (prev, next) => prev.origin.backend === next.origin.backend && prev.origin.threadId === next.origin.threadId
+  && prev.ownerTarget?.instanceId === next.ownerTarget?.instanceId
   && prev.onOpenSettings === next.onOpenSettings && prev.onOpenAgent === next.onOpenAgent
   && prev.onFocusComposer === next.onFocusComposer);
 

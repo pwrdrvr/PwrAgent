@@ -2,6 +2,12 @@ import { getDesktopApi } from "../../lib/desktop-api";
 import { SELF_APPROVAL_WARNING, useSetupApprovals } from "../../lib/useSetupProposals";
 import { useCallback, useMemo, useState } from "react";
 import type { SubmitServerRequestRequest } from "@pwragent/shared/contracts/agent";
+import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
+import {
+  computeSetupTiming,
+  formatSetupLocalDeadline,
+  formatSetupRemainingTime,
+} from "../../components/personas/setup-timing";
 import { operatorTodoItemKey } from "@pwragent/shared/contracts/operator-requests";
 import {
   threadTodoCiDeploymentReviewRequest,
@@ -394,6 +400,12 @@ export function useApprovalNotices(
     reviewCiDeployment?: (todo: ThreadTodo, approval: ThreadTodoCiApproval) => Promise<ThreadTodo | undefined>;
     /** Cards whose action is running in this window, from any surface. */
     runningTodoIds?: ReadonlySet<string>;
+    /** Opens the originating thread for a Setup Proposal notice in this window. */
+    onReviewThread?: (target: {
+      backend: AppServerBackendKind;
+      threadId: string;
+      instanceId?: string;
+    }) => void;
     /**
      * Sends an answer, then re-reads the owner queue before it resolves.
      * Without it the notices offer Review alone.
@@ -405,7 +417,7 @@ export function useApprovalNotices(
   },
 ): AppNoticeToastNotice[] {
   const {
-    waits, ciApprovalTodos = NO_TODOS, selectedThreadKey, threadTitleForKey, onReview, respond,
+    waits, ciApprovalTodos = NO_TODOS, selectedThreadKey, threadTitleForKey, onReview, onReviewThread, respond,
     reviewCiDeployment, runningTodoIds = NO_IDS,
   } = input;
   const setups = useSetupApprovals();
@@ -494,27 +506,54 @@ export function useApprovalNotices(
         ...(onAnswer ? { onAnswer, answers } : {}),
       }),
       ...setups.filter(({ key, threadKey }) => threadKey !== selectedThreadKey && !hiddenKeys.has(key))
-        .map(({ key, threadKey, project, origin, selfApprovalRefused }): AppNoticeToastNotice => ({
-          id: approvalNoticeId(key),
-          title: "Setup proposal waiting",
-          message: [
-            "Configure PwrAgent on this machine",
-            project.replace(/^directory:/, "").split(/[\\/]/).filter(Boolean).at(-1),
-            selfApprovalRefused && SELF_APPROVAL_WARNING,
-          ].filter(Boolean).join("\n"),
-          tone: "warning",
-          autoDismiss: false,
-          dismissLabel: "Hide notice. The proposal stays open in its thread.",
-          dismissGroup: {
-            key: "operator-approvals", label: "approval notices", actionLabel: "Hide all", onDismissAll: onHideAll,
-          },
-          threadLink: { ...origin, title: threadTitleForKey(threadKey) },
-          actions: [{
-            label: "Review", tone: "primary",
-            onClick: () => { void getDesktopApi()?.openThreadInMainWindow?.(origin); },
-          }],
-          onDismiss: () => hide([key]),
-        })),
+        .map(({
+          key, threadKey, project, origin, originTitle, selfApprovalRefused,
+          federationTarget, ownerLabel, createdAt, expiresAt, ownerNow, observedAt,
+        }): AppNoticeToastNotice => {
+          const timing = computeSetupTiming({ createdAt, expiresAt, ownerNow }, Date.now(), observedAt);
+          const ownerTitle = originTitle?.trim();
+          const projectName = project.replace(/^directory:/, "").split(/[\\/]/).filter(Boolean).at(-1);
+          return {
+            id: approvalNoticeId(key),
+            title: "Setup proposal waiting",
+            message: [
+              federationTarget ? `Configure PwrAgent on ${ownerLabel}` : "Configure PwrAgent on this machine",
+              projectName,
+              `Local deadline: ${formatSetupLocalDeadline(timing.localDeadlineMs)} (${formatSetupRemainingTime(timing.remainingMs)})`,
+              selfApprovalRefused && SELF_APPROVAL_WARNING,
+            ].filter(Boolean).join("\n"),
+            ...(federationTarget ? { facts: [{ label: "Machine", value: ownerLabel }] } : {}),
+            tone: "warning",
+            autoDismiss: false,
+            dismissLabel: "Hide notice on this screen. The proposal stays open in its thread and is not denied or expired.",
+            dismissGroup: {
+              key: "operator-approvals", label: "approval notices", actionLabel: "Hide all", onDismissAll: onHideAll,
+            },
+            threadLink: {
+              ...origin,
+              title: ownerTitle || threadTitleForKey(threadKey),
+              ...(ownerTitle ? { titleOrigin: "owner" as const } : {}),
+              ...(federationTarget ? { instanceId: federationTarget.instanceId } : {}),
+            },
+            actions: [{
+              label: "Review", tone: "primary",
+              onClick: () => {
+                if (onReviewThread) {
+                  onReviewThread({
+                    ...origin,
+                    ...(federationTarget ? { instanceId: federationTarget.instanceId } : {}),
+                  });
+                } else {
+                  void getDesktopApi()?.openThreadInMainWindow?.({
+                    ...origin,
+                    ...(federationTarget ? { federationTarget } : {}),
+                  });
+                }
+              },
+            }],
+            onDismiss: () => hide([key]),
+          };
+        }),
       ...shownCiApprovals.map(({ key, todo, approval, approvable }) => toCiApprovalNotice(key, todo, approval,
         threadTitleForKey, ciTexts, () => hide([key]), onHideAll,
         approvable && reviewCiDeployment
@@ -538,7 +577,7 @@ export function useApprovalNotices(
           : undefined)),
     ];
   }, [
-    waits, selectedThreadKey, hiddenKeys, threadTitleForKey, onReview, onHide, onHideAll,
+    waits, selectedThreadKey, hiddenKeys, threadTitleForKey, onReview, onReviewThread, onHide, onHideAll,
     onAnswer, answers, ciApprovals, setups, hide, reviewCiDeployment, confirmingKey, runningTodoIds, ciErrors, setCiError,
   ]);
 }

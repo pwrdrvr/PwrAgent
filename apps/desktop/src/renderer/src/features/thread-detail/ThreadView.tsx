@@ -1973,7 +1973,10 @@ export function ThreadView(props: ThreadViewProps) {
     visiblePagination: visibleTranscriptPagination,
   } = transcriptWindow;
   const openWorkerThread = useEventCallback((worker: TaskThread & { turnId?: string }) => {
-    void props.desktopApi?.openThreadInMainWindow?.(worker);
+    void props.desktopApi?.openThreadInMainWindow?.({
+      ...worker,
+      ...(threadOwnerTarget?.scope === "remote" ? { federationTarget: threadOwnerTarget } : {}),
+    });
   });
   const delegationJump = useDelegationResultJump(
     props.transcriptEntries,
@@ -4082,11 +4085,12 @@ export function ThreadView(props: ThreadViewProps) {
               {threadLinks.notice}
               {selectedThread ? <ContinueAfterStatus thread={selectedThread} api={props.desktopApi} /> : null}
               {primaryContent}
-              {selectedThread && threadOwnerTarget?.scope !== "remote" ? (
+              {selectedThread ? (
                 <ThreadSetup
-                  key={`${selectedThread.source}:${selectedThread.id}`}
+                  key={`${threadOwnerTarget?.scope === "remote" ? threadOwnerTarget.instanceId : "local"}:${selectedThread.source}:${selectedThread.id}`}
                   origin={{ backend: selectedThread.source, threadId: selectedThread.id }}
-                  onOpenSettings={props.onOpenSetupSettings}
+                  ownerTarget={threadOwnerTarget?.scope === "remote" ? threadOwnerTarget : undefined}
+                  onOpenSettings={threadOwnerTarget?.scope === "remote" ? undefined : props.onOpenSetupSettings}
                   onOpenAgent={openWorkerThread}
                   onFocusComposer={props.onFocusComposer}
                 />
