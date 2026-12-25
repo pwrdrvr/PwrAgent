@@ -140,6 +140,12 @@ export function registerThreadTodoIpcHandlers(events: OwnerQueueEvents): void {
     if (event.notification.method === "thread/todos/changed" || event.notification.method === "thread/todoDetails/changed") {
       broadcastThreadTodosChanged({ ...(event.notification.params as ThreadTodosChangedEvent), federationTarget: event.federationTarget?.scope === "remote"
         ? event.federationTarget : undefined });
+    } else if (event.notification.method === "thread/todos/delta") {
+      const delta = event.notification.params as Partial<ThreadTodoFeedDelta>;
+      const federationTarget = event.federationTarget?.scope === "remote" ? event.federationTarget : undefined;
+      broadcastThreadTodosChanged(delta.backend !== undefined && delta.threadId !== undefined
+        ? { at: Date.now(), backend: delta.backend, threadId: delta.threadId, federationTarget }
+        : { at: Date.now(), federationTarget });
     } else if (event.notification.method === "federation/eventStream/changed") {
       broadcastThreadTodosChanged({ at: Date.now(),
         federationTarget: event.federationTarget?.scope === "remote" ? event.federationTarget : undefined,

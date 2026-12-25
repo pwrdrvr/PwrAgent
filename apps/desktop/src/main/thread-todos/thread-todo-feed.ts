@@ -34,6 +34,8 @@ export type ThreadTodoFeedSource = {
   managedThreadKeys: (keys?: readonly string[]) => ReadonlySet<string>;
   withDispatchDefaults: (todos: ThreadTodo[]) => Promise<ThreadTodo[]>;
   mergeMethods: () => ThreadTodoMergeMethodPreferences;
+  /** Called when `cardsChanged` finds no open-card diff so PWFv3 detail/done viewers still refresh. */
+  onNoOpenCardDiff?: (scope?: ThreadScope) => void;
 };
 
 /**
@@ -82,6 +84,16 @@ export class ThreadTodoFeed {
       todos: [...this.visible.values()].sort(compareThreadTodosNewestFirst),
       mergeMethods: this.source.mergeMethods(),
     };
+  }
+
+  /** Whether this feed has seeded and is emitting live per-card deltas. */
+  get isLive(): boolean {
+    return this.state === "live";
+  }
+
+  /** Latest emitted revision number. */
+  get currentRevision(): number {
+    return this.revision;
   }
 
   /** Resolves once every queued read has applied. */
@@ -187,7 +199,7 @@ export class ThreadTodoFeed {
     // A thread the listing lacked may be newer than its cached copy; the
     // listing is the sidebar's cache, so asking again costs a lookup.
     if (todos.some((todo) => todo.ownerKind !== "project") && !this.owners.has(key)) this.setOwners(await this.source.loadOwners());
-    await this.publish([key]);
+    if (!await this.publish([key])) this.source.onNoOpenCardDiff?.(scope);
   }
 
   private async refreshAll(): Promise<void> {
@@ -195,7 +207,7 @@ export class ThreadTodoFeed {
     this.cards.clear();
     for (const todo of this.source.readOpenCards()) this.addCard(todo);
     for (const key of this.cards.keys()) keys.add(key);
-    await this.publish([...keys], true);
+    if (!await this.publish([...keys], true)) this.source.onNoOpenCardDiff?.();
   }
 
   private async reloadOwners(): Promise<void> {
@@ -236,7 +248,7 @@ export class ThreadTodoFeed {
   }
 
   /** Re-projects the named threads' cards and publishes what changed. */
-  private async publish(keys: string[], fullRefresh = false): Promise<void> {
+  private async publish(keys: string[], fullRefresh = false): Promise<boolean> {
     const scope = new Set(keys);
     const next = new Map((await this.project(keys, fullRefresh)).map((todo) => [todo.id, todo]));
     const removed = [...this.visible.values()]
@@ -246,7 +258,7 @@ export class ThreadTodoFeed {
       const current = this.visible.get(todo.id);
       return !current || JSON.stringify(current) !== JSON.stringify(todo);
     });
-    if (removed.length === 0 && upserts.length === 0) return;
+    if (removed.length === 0 && upserts.length === 0) return false;
     const mergeMethods = this.source.mergeMethods();
     for (const todo of removed) {
       this.visible.delete(todo.id);
@@ -256,6 +268,7 @@ export class ThreadTodoFeed {
       this.visible.set(todo.id, todo);
       this.emit(todo, { upsert: todo }, mergeMethods);
     }
+    return true;
   }
 
   /** The named threads' cards that an available owner holds, as published. */

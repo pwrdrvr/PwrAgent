@@ -52,9 +52,9 @@ export function startOwnerQueues(runtime: QueueOwner, options: TodoRuntimeOption
   installThreadTodoRuntime({
     ...options,
     isLocalInstance: (instanceId) => isLocalTodoInstance(runtime, instanceId),
-    broadcast: (event) => {
-      runtime.publishThreadTodosChanged(event);
-      events.emit("threadTodosChanged", event);
+    broadcast: (event, broadcastOptions) => {
+      runtime.publishThreadTodosChanged(event, broadcastOptions);
+      if (!broadcastOptions?.nativeOnly) events.emit("threadTodosChanged", event);
     },
     feed: {
       loadOwners: listLocalTodoOwnerThreads,
