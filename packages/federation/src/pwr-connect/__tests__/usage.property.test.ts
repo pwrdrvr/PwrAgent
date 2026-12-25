@@ -1,6 +1,6 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { defaultLimits, type Usage } from "../contract";
+import { defaultLimits, sizes, type Usage } from "../contract";
 import { readUsage, relayStopped, servicePage } from "../usage";
 
 const origin = "https://connect.example.com";
@@ -32,6 +32,11 @@ it("reads the later fields, and drops only those that are not what the contract 
     expect(read).toEqual({ ...base(), billing: Object.fromEntries(expected.map(name => [name, billing[name]])) });
   }));
   for (const wrong of [null, "active", [], 1]) expect(readUsage({ ...base(), billing: wrong }, origin)).toEqual(base());
+  for (const enabled of [true, false]) {
+    const answer = { ...base(), relay: { ...base().relay, enabled } };
+    expect(readUsage(answer, origin)).toEqual(answer);
+  }
+  expect(readUsage({ ...base(), relay: { ...base().relay, enabled: "no" } }, origin)).toEqual(base());
 });
 
 it("refuses an answer that lacks what version 1 always had", () => {
@@ -51,12 +56,32 @@ it("opens only pages of the service itself", () => {
 
 it("says that the relay stopped only when it is off or its bytes are used up", () => {
   const { relayBytesPerMonth: limit } = defaultLimits;
-  expect([0, limit - 1, limit, limit + 1].map(bytes => relayStopped(base(bytes))))
+  expect([0, limit - sizes.relayFrame, limit, limit + 1].map(bytes => relayStopped(base(bytes))))
     .toEqual([undefined, undefined, "relay_used_up", "relay_used_up"]);
   // The plan's own limit counts before the service's default.
   expect(relayStopped({ ...base(10), billing: { relayBytesLimit: 10 } })).toBe("relay_used_up");
   expect(relayStopped({ ...base(limit), billing: { relayBytesLimit: limit * 2 } })).toBeUndefined();
   expect(relayStopped({ ...base(), billing: { relayEnabled: false } })).toBe("relay_off");
+  // The service says it beside the bytes, also when billing says nothing about the relay.
+  const relay = (enabled: boolean) => readUsage({ ...base(), relay: { ...base().relay, enabled }, billing: { status: "active" } }, origin);
+  expect([true, false].map(enabled => relayStopped(relay(enabled)))).toEqual([undefined, "relay_off"]);
   // PwrAgent does not need TURN.
   expect(relayStopped({ ...base(), billing: { turnMinutesUsed: 60, turnMinutesLimit: 60 } })).toBeUndefined();
+});
+
+it("says that the relay is used up once the service has refused a frame for it", () => {
+  // The model: the service ends the session at the frame that would pass the limit, and does not count that frame.
+  const frames = fc.array(fc.integer({ min: 1, max: sizes.relayFrame }), { minLength: 1, maxLength: 40 });
+  fc.assert(fc.property(fc.integer({ min: 1, max: 20 * sizes.relayFrame }), frames, (limit, sent) => {
+    let bytes = 0;
+    const refused = sent.some(size => {
+      if (bytes + size > limit) return true;
+      bytes += size;
+      return false;
+    });
+    const stopped = relayStopped({ ...base(bytes), limits: { ...defaultLimits, relayBytesPerMonth: limit } });
+    if (refused) expect(stopped).toBe("relay_used_up");
+    // While any frame still fits, the relay works.
+    else if (limit - bytes >= sizes.relayFrame) expect(stopped).toBeUndefined();
+  }));
 });

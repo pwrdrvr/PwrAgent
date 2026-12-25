@@ -136,7 +136,7 @@ and the default service, `https://connect.pwrapps.dev`, is for testing only.
   `Retry-After` says. `limit_reached` does not hold back other requests, because
   ending a session is what makes room.
 - `GET /v1/usage` is read at most every 5 minutes, while someone looks at the
-  section. Its later fields (`billing`, `turn.minutesUsed`,
+  section. Its later fields (`billing`, `relay.enabled`, `turn.minutesUsed`,
   `turn.minutesLimit`) are optional. A billing link is used only when it is on
   the service's own address.
 - PwrAgent starts every PwrDrvr Connect link over the session relay, also one

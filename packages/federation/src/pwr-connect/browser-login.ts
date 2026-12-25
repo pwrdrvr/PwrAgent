@@ -49,9 +49,12 @@ function answer(response: ServerResponse, status: number, title: string, text: s
 
 /**
  * Signs in through this computer's browser (RFC 8252 with PKCE). `opened`
- * receives the address to open, which stays valid until this settles.
+ * receives the address to open, which stays valid until this settles. The page
+ * says that PwrAgent is connected only after `stored`.
  */
-export async function browserLogin(client: ConnectClient, opened: (url: string) => void, signal: AbortSignal) {
+export async function browserLogin(
+  client: ConnectClient, opened: (url: string) => void, signal: AbortSignal, stored?: () => Promise<void>,
+) {
   signal.throwIfAborted();
   const state = randomBytes(32).toString("base64url");
   const verifier = randomBytes(48).toString("base64url");
@@ -84,7 +87,11 @@ export async function browserLogin(client: ConnectClient, opened: (url: string) 
         if ("error" in found) return failed(found.error);
         client.signIn({
           grant_type: "authorization_code", code: found.code, redirect_uri: redirect, code_verifier: verifier,
-        }, signal).then(login => {
+        }, signal).then(async login => {
+          await stored?.();
+          signal.throwIfAborted();
+          return login;
+        }).then(login => {
           answer(response, 200, "PwrAgent is connected", "You can close this tab.");
           resolve(login);
         }, failed);

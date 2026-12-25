@@ -56,6 +56,14 @@ export interface PwrDrvrConnectDependencies {
 
 const platforms: Partial<Record<NodeJS.Platform, string>> = { darwin: "macos", win32: "windows" };
 const codeOf = (error: unknown) => error instanceof ConnectError ? error.code : "failed";
+/** The service at the address in the settings, unless that is not one. */
+function serviceAt(address: string) {
+  try {
+    return connectOrigin(address);
+  } catch {
+    return undefined;
+  }
+}
 const limitOf = ({ code: kind, upgradeUrl }: PlanRefusal): PwrDrvrConnectLimit =>
   ({ kind, ...(upgradeUrl ? { upgradeUrl } : {}) });
 
@@ -108,6 +116,8 @@ export class PwrDrvrConnect {
   private directoryShown = 0;
   /** The list on hand is older than the directory. The next `status` reads it again. */
   private directoryStale = false;
+  /** In `performance.now()` time. A refused read must not repeat with every `status`. */
+  private directoryRetryAt = 0;
   private notice?: PwrDrvrConnectNotice;
   /** Why the last sign-in was refused, when that was the account's plan. */
   private signInLimit?: PwrDrvrConnectLimit;
@@ -122,6 +132,8 @@ export class PwrDrvrConnect {
       this.deactivate();
       this.client = undefined;
       this.loading = undefined;
+      // They tell of the service that was used before.
+      this.notice = this.signInLimit = undefined;
     }
     this.loading ??= (async () => {
       await this.saving.catch(() => undefined);
@@ -209,6 +221,7 @@ export class PwrDrvrConnect {
       ended: id => rendezvous.ended(id),
       directory: () => {
         if (this.active !== active) return;
+        this.directoryRetryAt = 0;
         // Only Settings shows the list. Reading it for every computer that comes or goes
         // would use up the requests that all computers behind one address share.
         if (this.computers.length) this.directoryStale = true;
@@ -255,7 +268,10 @@ export class PwrDrvrConnect {
       }));
       this.deps.changed?.();
     } catch (error) {
-      if (this.active === active) this.directoryStale = true;
+      if (this.active === active) {
+        this.directoryStale = true;
+        this.directoryRetryAt = performance.now() + (error instanceof ConnectError ? error.retryAfterMs ?? 0 : 0);
+      }
       this.deps.log?.("PwrDrvr Connect directory could not be read", { code: codeOf(error) });
     }
   }
@@ -275,9 +291,11 @@ export class PwrDrvrConnect {
   private limit(): PwrDrvrConnectLimit | undefined {
     const { active, client } = this;
     if (!client?.login) return this.signInLimit;
-    const upgradeUrl = active?.usage?.billing?.upgradeUrl ?? undefined;
+    // A route that is not in use is not held back by anything, and does not try again.
+    if (!active) return undefined;
+    const upgradeUrl = active.usage?.billing?.upgradeUrl ?? undefined;
     if (client.refusal) return limitOf({ upgradeUrl, ...client.refusal });
-    const kind = active?.usage && relayStopped(active.usage);
+    const kind = active.usage && relayStopped(active.usage);
     return kind && { kind, ...(upgradeUrl ? { upgradeUrl } : {}) };
   }
 
@@ -296,11 +314,11 @@ export class PwrDrvrConnect {
       const client = this.createClient({ origin, privateKeyPem });
       await client.discover();
       signing.stopping.signal.throwIfAborted();
-      await browserLogin(client, url => {
-        signing.url = url;
-        void this.deps.openExternal(url).catch(() => undefined);
-      }, signing.stopping.signal);
       try {
+        await browserLogin(client, url => {
+          signing.url = url;
+          void this.deps.openExternal(url).catch(() => undefined);
+        }, signing.stopping.signal, () => this.saving);
         await this.saving;
         signing.stopping.signal.throwIfAborted();
         if (this.origin !== origin) throw new ConnectError("invalid_origin");
@@ -370,18 +388,20 @@ export class PwrDrvrConnect {
   async status(): Promise<PwrDrvrConnectStatus> {
     await this.load().catch(() => undefined);
     const { active, client, host, notice, signingIn } = this;
-    if (active && this.directoryStale) void this.readDirectory(active);
+    if (active && this.directoryStale && performance.now() >= this.directoryRetryAt) void this.readDirectory(active);
     // The service answers this only for a computer that is enrolled.
     if (active?.presence.state === "online") void this.readUsage(active);
     const login = client?.login;
     const team = login && teamName(login.workspace);
-    const limit = this.limit();
+    // An address that is not a URL leaves the last service in use. Nothing may link to that one.
+    const service = serviceAt(this.deps.origin());
+    const limit = service === this.origin ? this.limit() : undefined;
     const paired = this.computers.length ? host?.paired() : undefined;
     return {
       origin: this.deps.origin(),
       account: signingIn ? "signing_in" : login ? "signed_in" : "signed_out",
       ...(team ? { team } : {}),
-      ...(this.origin ? { manageUrl: this.origin + "/dashboard" } : {}),
+      ...(service ? { manageUrl: service + "/dashboard" } : {}),
       presence: active?.presence.state ?? "stopped",
       ...(notice ? { notice } : {}),
       ...(limit ? { limit } : {}),

@@ -1,4 +1,4 @@
-import type { Billing, Usage } from "./contract";
+import { sizes, type Billing, type Usage } from "./contract";
 import { ConnectError } from "./errors";
 
 type Json = Record<string, unknown>;
@@ -42,10 +42,12 @@ export function readUsage(value: unknown, origin: string): Usage {
     throw new ConnectError("protocol");
   }
   const { billing: sentBilling, ...usage } = value;
+  const { enabled, ...relay } = value.relay;
   const { minutesUsed, minutesLimit, ...turn } = value.turn;
   const billing = readBilling(sentBilling, origin);
   return {
     ...usage,
+    relay: { ...relay, ...defined({ enabled: typeof enabled === "boolean" ? enabled : undefined }) },
     turn: { ...turn, ...defined({ minutesUsed: amount(minutesUsed), minutesLimit: amount(minutesLimit) }) },
     ...(billing ? { billing } : {}),
   } as unknown as Usage;
@@ -55,8 +57,12 @@ export function readUsage(value: unknown, origin: string): Usage {
  * Why the relay cannot carry a new session, if it cannot. PwrAgent starts each
  * link over the relay, also one that then moves to a direct path. It never
  * needs TURN, so used-up TURN minutes stop nothing.
+ *
+ * The service ends a session at the frame that would pass the limit, and does
+ * not count that frame. So the bytes stop short of the limit, by less than one.
  */
 export function relayStopped({ billing, limits, relay }: Usage): "relay_used_up" | "relay_off" | undefined {
-  if (billing?.relayEnabled === false) return "relay_off";
-  return relay.bytes >= (billing?.relayBytesLimit ?? limits.relayBytesPerMonth) ? "relay_used_up" : undefined;
+  if (relay.enabled === false || billing?.relayEnabled === false) return "relay_off";
+  const limit = billing?.relayBytesLimit ?? limits.relayBytesPerMonth;
+  return relay.bytes + sizes.relayFrame > limit ? "relay_used_up" : undefined;
 }

@@ -158,11 +158,12 @@ export interface Usage {
   limits: Limits;
   devices: number;
   sessions: number;
-  relay: { month: string; bytes: number; reserved: number };
+  /** `enabled` was added to version 1 later. False: the operator does not relay this product. */
+  relay: { month: string; bytes: number; reserved: number; enabled?: boolean };
   turn: {
     day: string;
     issued: number;
-    bytesMeasured: false;
+    bytesMeasured: boolean;
     minutesUsed?: number;
     minutesLimit?: number;
   };

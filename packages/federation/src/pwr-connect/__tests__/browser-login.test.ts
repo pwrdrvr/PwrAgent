@@ -12,12 +12,12 @@ const tokens = {
   workspace: { id: "0".repeat(32), name: "Home" },
 };
 
-function start(answer: () => Response, signal = new AbortController().signal) {
+function start(answer: () => Response, signal = new AbortController().signal, stored?: () => Promise<void>) {
   const exchange = vi.fn(async (_url: unknown, _init?: RequestInit) => answer());
   const client = new ConnectClient({ origin, key: DeviceKey.generate(), fetch: exchange as unknown as typeof fetch });
   let opened!: (url: URL) => void;
   const url = new Promise<URL>(resolve => { opened = resolve; });
-  const done = browserLogin(client, address => opened(new URL(address)), signal);
+  const done = browserLogin(client, address => opened(new URL(address)), signal, stored);
   done.catch(() => undefined);
   return { client, exchange, url, done };
 }
@@ -99,6 +99,32 @@ describe("Connect browser sign-in", () => {
     expect(text).toContain("PwrAgent is not connected");
     expect(text).not.toContain("device_revoked");
     await expect(done).rejects.toMatchObject({ code: "device_revoked" });
+  });
+
+  it("says that PwrAgent is connected only once the login is stored", async () => {
+    for (const outcome of ["stored", "failed", "cancelled"]) {
+      let finish!: () => void;
+      const stopping = new AbortController();
+      const stored = () => new Promise<void>((resolve, reject) => {
+        finish = () => outcome === "failed" ? reject(new Error("The key store is locked.")) : resolve();
+      });
+      const { url, done } = start(() => new Response(JSON.stringify(tokens)), stopping.signal, stored);
+      const opened = await url;
+      let answered = false;
+      const page = callback(opened, { state: opened.searchParams.get("state")!, iss: origin, code: "good" })
+        .then(response => response.text()).finally(() => { answered = true; });
+      await vi.waitFor(() => expect(finish).toBeDefined());
+      await new Promise(resolve => setTimeout(resolve, 50));
+      expect(answered).toBe(false);
+      if (outcome === "cancelled") stopping.abort();
+      finish();
+      const text = await page;
+      expect([outcome, text.includes("PwrAgent is connected"), text.includes("PwrAgent is not connected")])
+        .toEqual([outcome, outcome === "stored", outcome !== "stored"]);
+      expect(text).not.toContain("key store");
+      if (outcome === "stored") await expect(done).resolves.toMatchObject({ refreshToken: "refresh" });
+      else await expect(done).rejects.toThrow(outcome === "failed" ? "key store" : "cancelled");
+    }
   });
 
   it("leaves no login behind when it is cancelled during the exchange", async () => {
