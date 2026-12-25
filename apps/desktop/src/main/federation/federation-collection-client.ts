@@ -13,7 +13,7 @@ import {
 } from "@pwragent/shared/contracts/navigation";
 import { federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
 import type { FederationBackendOperations } from "./federation-backend-bridge";
-import { expandOwnerPage, inheritRangePage } from "./federation-navigation-page-deltas";
+import { expandOwnerPage, expandRangePage, inheritRangePage } from "./federation-navigation-page-deltas";
 import { FEDERATION_COLLECTION_PAGE_ROWS } from "./federation-collection-reads";
 import { hasFederationErrorCode, type FederationRpcRequestOptions } from "./federation-rpc";
 
@@ -124,24 +124,26 @@ export async function readFederationPinnedSnapshot(
         // Continuations the head reply already carried, in owner order, and the head they inherit from.
         let batched: FederationNavigationRangePage[] = [];
         let head: NavigationQueryPage | undefined;
+        const offer = pageDeltas && state !== undefined;
+        const ranged = offer && rangeRevalidation && baseline?.patchBases
+          ? [...baseline.patchBases].filter(([start]) => start > 0).sort(([a], [b]) => a - b)
+            .slice(0, NAVIGATION_RANGE_REVALIDATION_MAX_PAGES).map(([, held]) => held)
+          : [];
+        let bases = [baseline?.patchBases?.get(0)];
         do {
           // Follow only this generation's cursor. A previous complete read can
           // supply rows for the same offset, never a cursor or a partial group.
-          const offer = pageDeltas && state !== undefined;
           const base = baseline?.patchBases?.get(batchThreads.length);
-          const ranged = offer && rangeRevalidation && !cursor && baseline?.patchBases
-            ? [...baseline.patchBases].filter(([start]) => start > 0).sort(([a], [b]) => a - b)
-              .slice(0, NAVIGATION_RANGE_REVALIDATION_MAX_PAGES)
-              .map(([, held]) => ({ pageSize: NAVIGATION_QUERY_MAX_PAGE_ROWS, base: held.token }))
-            : [];
           const request: FederationNavigationPageRequest = {
             protocol: 2, consumer: "main-sidebar", inventory: "owner", readReason: "pins",
             query: { kind: "group-members", roots: batch },
             pageSize: NAVIGATION_QUERY_MAX_PAGE_ROWS,
             ...(cursor ? { cursor } : baseline ? { completeBaselineRevision: baseline.revision } : {}),
             ...(offer && { ownerPageBase: base?.token ?? "" }),
-            ...(ranged.length && { ownerRange: ranged }),
+            ...(!cursor && ranged.length && { reuseRangeRows: true,
+              ownerRange: ranged.map(held => ({ pageSize: NAVIGATION_QUERY_MAX_PAGE_ROWS, base: held.token })) }),
           };
+          const index = cursor ? bases.length - batched.length : 0;
           const carried = cursor ? batched.shift() : undefined;
           // A batched page must continue exactly where the group stands. Restore
           // the fields it shares with its head. Otherwise read the owner instead.
@@ -150,17 +152,21 @@ export async function readFederationPinnedSnapshot(
           if (carried && !inherited) batched = [];
           if (inherited) rpcOptions.signal?.throwIfAborted();
           let wire: FederationNavigationPageResult = inherited ?? await read(request);
-          if (!cursor) batched = ranged.length ? wire.ownerRangePages ?? [] : [];
+          if (!cursor && Array.isArray(wire.ownerRangePages)) {
+            batched = wire.ownerRangePages.slice(0, ranged.length);
+            bases = [base, ...ranged.slice(0, batched.length)];
+          }
           let page: NavigationQueryPage | undefined = wire;
           if (wire.ownerPagePatch) {
             if (!offer) throw new Error("Pinned navigation returned an unexpected page patch.");
-            page = expandOwnerPage(wire, base);
+            page = inherited || (!cursor && batched.length)
+              ? expandRangePage(wire, index, bases) : expandOwnerPage(wire, base);
             if (!page) {
               // Repair once, without either proof. Charge both replies to the
               // same collection and never install a second dependent delta.
               // A repaired head starts a new generation. Its batch is unusable.
-              const { completeBaselineRevision: _revision, ownerRange: _range, ...fresh } = request;
-              if (!cursor) batched = [];
+              const { completeBaselineRevision: _revision, ownerRange: _range, reuseRangeRows: _rows, ...fresh } = request;
+              batched = [];
               wire = await read({ ...fresh, ownerPageBase: "" });
               page = expandOwnerPage(wire);
               if (!page) throw new Error("Pinned navigation returned an invalid page patch.");

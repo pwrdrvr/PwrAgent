@@ -10,15 +10,15 @@ import {
   type FederationNavigationRangeBase,
   type FederationNavigationRangePage,
 } from "@pwragent/shared/contracts/navigation";
-import { expandOwnerPage, hasNavigationPageRows, inheritRangePage, NavigationBaselineCache, ownerPageKey } from "./federation-navigation-page-deltas";
+import { expandOwnerPage, expandRangePage, hasNavigationPageRows, inheritRangePage, NavigationBaselineCache, ownerPageKey } from "./federation-navigation-page-deltas";
 
 type Baseline = { page: NavigationQueryPage; token?: string; codecBytes?: number; rowBytes?: number[] };
 type Load = (request: FederationNavigationPageRequest) => Promise<FederationNavigationPageResult>;
 /** One continuation of the last walk from a head read, as its own request asked for it. */
 type RangeStep = { offset: number; pageSize?: number; limit: number };
 /** `followed` is cleared by each head read and set again by any continuation of it. */
-type RangeChain = { steps: RangeStep[]; followed: boolean };
-type Continuation = { start: number; head: string; depth: number };
+type RangeChain = { steps: RangeStep[]; followed: boolean; round: number };
+type Continuation = { start: number; head: string; depth: number; round: number };
 type RangeOffer = { step: RangeStep; prior: Baseline };
 /** A page from one head read's range reply, for that read's walk only. */
 type BatchedPage = { bytes: Uint8Array; limit: number; current?: () => boolean; batchedAt: number; walk: string; round: number; failures: number };
@@ -65,7 +65,7 @@ export class RemoteNavigationPageBaselines {
 
   /** `range` is the peer's current navigation_range_revalidation_v1 grant, checked on every read. */
   async read(request: NavigationQueryRequest, load: Load, negotiated = false, range = false): Promise<NavigationQueryPage> {
-    const { ownerPageBase: _peer, reuseOwnerMetadata: _reuse, ownerRange: _range, windowPageBase: _window,
+    const { ownerPageBase: _peer, reuseOwnerMetadata: _reuse, ownerRange: _range, reuseRangeRows: _rows, windowPageBase: _window,
       windowProjectProofView: _projectProof, retainedRange, completeBaselineRevision: _revision,
       ...ownerRequest } = request as FederationNavigationPageRequest;
     const target = request.federationTarget;
@@ -94,9 +94,10 @@ export class RemoteNavigationPageBaselines {
     const round = !request.cursor && head ? ++this.round : 0;
     if (round) this.rounds.set(head!, round, head!.length + 8);
     const failures = this.failures;
-    const walk = continuation?.head ? this.ranges.get(continuation.head) : undefined;
-    const followed = walk?.followed;
-    if (walk) walk.followed = true;
+    if (continuation?.head && this.rounds.get(continuation.head) === continuation.round) {
+      const chain = this.ranges.get(continuation.head);
+      if (chain) chain.followed = true;
+    }
     const bytes = this.entries.get(peer, key);
     // A batched page was already expanded against this base.
     const prior: Baseline | undefined = bytes && !batched ? deserialize(bytes) : undefined;
@@ -123,7 +124,7 @@ export class RemoteNavigationPageBaselines {
         let wire = await load({ ...ownerRequest, completeBaselineRevision: revisionBase?.countsRevision,
           ...(negotiated && prior?.token && prior.page.metadataDependencies ? { reuseOwnerMetadata: true } : {}),
           ...(negotiated ? { ownerPageBase: prior?.token ?? "" } : {}),
-          ...(offers.length ? { ownerRange: offers.map(rangeBase) } : {}) });
+          ...(offers.length ? { ownerRange: offers.map(rangeBase), reuseRangeRows: true } : {}) });
         let admission = sidebarAdmission(wire);
         limit ??= admission?.lens?.limit;
         if (wire?.unchanged || wire?.rangeUnchanged) {
@@ -134,9 +135,13 @@ export class RemoteNavigationPageBaselines {
             throw new Error("Remote navigation returned an invalid owner baseline.");
           }
         } else if (negotiated || !wire?.ownerPagePatch) {
-          page = expandOwnerPage(wire, negotiated ? prior : undefined, offset);
-          if (page && offers.length && wire.ownerRangePages?.length) {
-            this.batch(peer, ownerRequest, page, wire.ownerRangePages, offers, { walk: head!, round, failures });
+          const wires = offers.length && Array.isArray(wire?.ownerRangePages) ? wire.ownerRangePages.slice(0, offers.length) : [];
+          if (wires.length) {
+            const bases = [prior, ...offers.slice(0, wires.length).map(offer => offer.prior)];
+            page = expandRangePage(wire, 0, bases);
+            if (page) this.batch(peer, ownerRequest, page, wires, offers, bases, { walk: head!, round, failures });
+          } else {
+            page = expandOwnerPage(wire, negotiated ? prior : undefined, offset);
           }
         }
         if (!page) {
@@ -151,42 +156,47 @@ export class RemoteNavigationPageBaselines {
         rowBytes = admission?.lens?.rows;
         codecBytes = admission && (unchanged ? prior?.codecBytes : admission.bytes);
       }
-      // Native cursors are opaque. Only a walk from a known head proves
-      // their offset. An anchor or orphan must not overwrite such a proof.
-      if (negotiated && page.nextCursor && !page.complete && (head || !rowBytes)) {
+      // A superseded walk still answers its own caller. Its late replies must
+      // not reset or truncate the chain a newer head just finished walking.
+      const walkRound = continuation?.round ?? round;
+      const currentWalk = !head || this.rounds.get(head) === walkRound;
+      // Only a walk from a known head proves a native cursor's offset.
+      if (currentWalk && negotiated && page.nextCursor && !page.complete && (head || !rowBytes)) {
         const count = pageRows(page);
         const start = (page.rangeStart ?? 0) + count;
         const digest = cursorKey(page.nextCursor);
-        if (count && Number.isSafeInteger(start) && start > 0) {
-          const next = { start, head: head ?? "", depth: depth + 1 };
-          this.continuationOffsets.set(digest, next, digest.length + next.head.length + 16);
+        // A continuation started without a head can finish after a newer
+        // walk recorded the same cursor. Keep that walk's association.
+        if (count && Number.isSafeInteger(start) && start > 0 && (head || !this.continuationOffsets.get(digest)?.head)) {
+          const next = { start, head: head ?? "", depth: depth + 1, round: walkRound };
+          this.continuationOffsets.set(digest, next, digest.length + next.head.length + 24);
         }
       }
-      if (round) {
+      if (currentWalk && round) {
         // Unless a continuation follows this head read, its next one offers nothing.
         const chain = this.ranges.get(head!);
         if (chain) chain.followed = false;
       }
       // Keep the caller's exact cache key, even when the native engine
       // supplied the limit. The owner needs the effective limit on the wire.
-      if (negotiated && request.cursor && continuation?.head && offset !== undefined && limit !== undefined) {
+      if (currentWalk && negotiated && request.cursor && continuation?.head && offset !== undefined && limit !== undefined) {
         // Remember where this walk went, so the next head read can offer it.
-        const held = this.ranges.get(continuation.head)?.steps ?? [];
-        // Replaying an identical step (e.g. from an anchor) does not shorten
-        // this walk. The first continuation after a new head still resets it.
-        const previous = held[depth];
-        const replay = followed && previous?.offset === offset
-          && previous.pageSize === ownerRequest.pageSize && previous.limit === limit;
+        const chain = this.ranges.get(continuation.head);
+        const held = chain?.steps ?? [];
+        // Readers of the same generation can share a cursor. A repeated
+        // step in this round does not shorten the other reader's walk.
+        const repeated = chain?.round === walkRound && held[depth]?.offset === offset
+          && held[depth]?.pageSize === ownerRequest.pageSize && held[depth]?.limit === limit;
         if (held.length < depth) {
           // An earlier step was evicted. A later one would pair its base with another page.
           this.ranges.delete(continuation.head);
-        } else if (!replay && depth < NAVIGATION_RANGE_REVALIDATION_MAX_PAGES) {
+        } else if (!repeated && depth < NAVIGATION_RANGE_REVALIDATION_MAX_PAGES) {
           const steps = [...held.slice(0, depth), { offset, pageSize: ownerRequest.pageSize, limit }];
-          this.ranges.set(continuation.head, { steps, followed: true }, continuation.head.length + steps.length * 32);
+          this.ranges.set(continuation.head, { steps, followed: true, round: walkRound }, continuation.head.length + 8 + steps.length * 32);
         }
       }
       if (codecBytes !== undefined) recordSidebarAdmission(page, codecBytes);
-      if (sequence > pending.accepted) {
+      if (currentWalk && sequence > pending.accepted) {
         const superseded = pending.accepted !== acceptedAtStart;
         pending.accepted = sequence;
         if (token || (eligible && page.complete && (page.rangeStart ?? 0) === 0 && !page.nextCursor && page.coverage.state === "complete")) {
@@ -239,7 +249,8 @@ export class RemoteNavigationPageBaselines {
 
   /** Expand the whole reply now, against the bases it was offered, and keep each page for its own cursor. */
   private batch(peer: string, ownerRequest: NavigationQueryRequest, head: NavigationQueryPage,
-    wires: FederationNavigationRangePage[], offers: RangeOffer[], from: Pick<BatchedPage, "walk" | "round" | "failures">): void {
+    wires: FederationNavigationRangePage[], offers: RangeOffer[], bases: (Baseline | undefined)[],
+    from: Pick<BatchedPage, "walk" | "round" | "failures">): void {
     // A later head read of this walk was issued meanwhile. Its own reply answers the cursors.
     if (this.rounds.get(from.walk) !== from.round) return;
     const batchedAt = Date.now();
@@ -248,7 +259,7 @@ export class RemoteNavigationPageBaselines {
       const offer = offers[i];
       if (!offer || previous.complete || !previous.nextCursor) return;
       const owned = inheritRangePage(wire, head);
-      const page = owned && expandOwnerPage(owned, offer.prior, (previous.rangeStart ?? 0) + pageRows(previous));
+      const page = owned && expandRangePage(owned, i + 1, bases, (previous.rangeStart ?? 0) + pageRows(previous));
       const rows = page ? pageRows(page) : 0;
       // A page that does not continue this exact generation ends the batch. Its cursor reads the owner.
       if (!page || page.generation !== head.generation || page.ownerEpoch !== head.ownerEpoch

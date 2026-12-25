@@ -2,7 +2,6 @@ import type { DetailContext, SidebarContext } from "@pwragent/owner-core/owner-c
 import type { FederationRequestEnvelope } from "@pwragent/shared/contracts/federation";
 import {
   NAVIGATION_QUERY_MAX_PAGE_ROWS,
-  NAVIGATION_QUERY_MAX_RESULT_BYTES,
   NAVIGATION_RANGE_REVALIDATION_MAX_PAGES,
   type NavigationLaunchpadConfigRequest,
   type NavigationLaunchpadConfigResponse,
@@ -11,7 +10,6 @@ import {
   type FederationNavigationPageRequest,
   type FederationNavigationPageResult,
   type FederationNavigationRangeBase,
-  type FederationNavigationRangePage,
   type NavigationQueueProjection,
   type NavigationQueueProjectionRequest,
   type NavigationSelectedDetailRequest,
@@ -20,7 +18,7 @@ import {
 import { FEDERATION_BACKEND_METHODS } from "@pwragent/federation/federation-backend-methods";
 import type { FederationRouter } from "./federation-router";
 import type { FederationRpcRequestOptions } from "./federation-rpc";
-import { compactRangePage, FederationNavigationPageDeltas } from "./federation-navigation-page-deltas";
+import { compactRangePage, FederationNavigationPageDeltas, NavigationRangeReply } from "./federation-navigation-page-deltas";
 
 export type NavigationBackendRequestOptions = FederationRpcRequestOptions & {
   /** Native transport demand. Never read from a request's serialized params. */
@@ -57,7 +55,8 @@ function rangeBases(value: unknown): FederationNavigationRangeBase[] | undefined
 async function revalidateRange(params: {
   request: NavigationQueryRequest;
   page: NavigationQueryPage;
-  head: FederationNavigationPageResult;
+  head: ReturnType<FederationNavigationPageDeltas["offer"]>;
+  reuseRangeRows: boolean;
   bases: FederationNavigationRangeBase[];
   deadlineAt?: number;
   read(request: NavigationQueryRequest): Promise<NavigationQueryPage>;
@@ -68,8 +67,7 @@ async function revalidateRange(params: {
   const startedAt = Date.now();
   // The head page is already owed. Spend at most half of what remains on more pages.
   const stopAt = params.deadlineAt === undefined ? Infinity : startedAt + (params.deadlineAt - startedAt) / 2;
-  const pages: FederationNavigationRangePage[] = [];
-  let bytes = Buffer.byteLength(JSON.stringify(head)) + Buffer.byteLength(",\"ownerRangePages\":[]");
+  const reply = new NavigationRangeReply(head, params.reuseRangeRows);
   let previous = first;
   for (const { pageSize, base, reuseOwnerMetadata } of params.bases) {
     if (previous.complete || !previous.nextCursor || Date.now() >= stopAt) break;
@@ -87,16 +85,13 @@ async function revalidateRange(params: {
       || next.ownerEpoch !== first.ownerEpoch || next.queryKey !== first.queryKey) break;
     const offer = params.offer({ ...continuation, ownerPageBase: base, ...(reuseOwnerMetadata && { reuseOwnerMetadata }) }, next);
     const compact = compactRangePage(offer.result, first);
-    const size = compact === offer.result ? offer.bytes : Buffer.byteLength(JSON.stringify(compact));
-    if (bytes + size + 1 > NAVIGATION_QUERY_MAX_RESULT_BYTES) break;
+    if (!reply.append(offer, compact)) break;
     offer.commit();
-    bytes += size + 1;
-    pages.push(compact);
     previous = next;
   }
   // Pages read before a withdrawal must not leave with the head page.
   if (!params.permitted()) throw new Error("Sidebar permission withdrawn");
-  return pages.length ? { ...head, ownerRangePages: pages } : head;
+  return reply.finish();
 }
 
 export type DetailAuthority = (request: FederationRequestEnvelope, peer: string) =>
@@ -128,7 +123,7 @@ export function registerNavigationBackendHandlers(params: {
   if (params.backend.getNavigationQueryPage) {
     const deltas = new FederationNavigationPageDeltas();
     params.router.registerHandler(FEDERATION_BACKEND_METHODS.getNavigationQueryPage, async (envelope, sourcePeerId) => {
-      const { ownerPageBase, reuseOwnerMetadata, ownerRange, ...request } = envelope.params as FederationNavigationPageRequest;
+      const { ownerPageBase, reuseOwnerMetadata, ownerRange, reuseRangeRows, ...request } = envelope.params as FederationNavigationPageRequest;
       if (request.inventory === "viewer" && !params.localContext?.(envelope)) {
         throw new Error("Viewer navigation inventory is available only on its local machine.");
       }
@@ -165,11 +160,12 @@ export function registerNavigationBackendHandlers(params: {
           completeBaselineRevision: pins || ownerPageBase === "" ? request.completeBaselineRevision : undefined,
           retainedRange: undefined, windowPageBase: undefined });
         if (page.unchanged) return page;
-        const head = deltas.encode(envelope.sourceInstanceId, connection, { ...request, ownerPageBase, reuseOwnerMetadata }, page);
+        const head = deltas.offer(envelope.sourceInstanceId, connection, { ...request, ownerPageBase, reuseOwnerMetadata }, page);
+        head.commit();
         const bases = rangeBases(ownerRange);
         if (!bases || request.cursor || request.anchor || page.complete || !page.nextCursor
-          || !connection.capabilities.includes("navigation_range_revalidation_v1")) return head;
-        return await revalidateRange({ request, page, head, bases, deadlineAt: envelope.deadlineAt, read,
+          || !connection.capabilities.includes("navigation_range_revalidation_v1")) return head.result;
+        return await revalidateRange({ request, page, head, bases, reuseRangeRows: reuseRangeRows === true, deadlineAt: envelope.deadlineAt, read,
           offer: (continuation, next) => deltas.offer(envelope.sourceInstanceId, connection, continuation, next),
           permitted: () => !access.sidebarContext || access.sidebarContext.current().navigation });
       }

@@ -9,9 +9,9 @@ exports[`budgets reorder, membership and insertion changes across a retained 400
     "rpcs": 8,
   },
   "new row at the top (range)": {
-    "bytes": 17092,
-    "requestBytes": 597,
-    "rows": 8,
+    "bytes": 14698,
+    "requestBytes": 619,
+    "rows": 1,
     "rpcs": 1,
   },
   "row 10 is removed (page by page)": {
@@ -21,9 +21,9 @@ exports[`budgets reorder, membership and insertion changes across a retained 400
     "rpcs": 8,
   },
   "row 10 is removed (range)": {
-    "bytes": 16230,
-    "requestBytes": 597,
-    "rows": 7,
+    "bytes": 13840,
+    "requestBytes": 619,
+    "rows": 0,
     "rpcs": 1,
   },
   "row 350 moves to the top (page by page)": {
@@ -33,9 +33,9 @@ exports[`budgets reorder, membership and insertion changes across a retained 400
     "rpcs": 8,
   },
   "row 350 moves to the top (range)": {
-    "bytes": 15626,
-    "requestBytes": 597,
-    "rows": 8,
+    "bytes": 13246,
+    "requestBytes": 619,
+    "rows": 1,
     "rpcs": 1,
   },
   "title edit (page by page)": {
@@ -46,7 +46,7 @@ exports[`budgets reorder, membership and insertion changes across a retained 400
   },
   "title edit (range)": {
     "bytes": 3672,
-    "requestBytes": 597,
+    "requestBytes": 619,
     "rows": 1,
     "rpcs": 1,
   },
@@ -69,7 +69,7 @@ exports[`revalidates an expanded 400-row range after one edit in one owner reply
   },
   "ranged": {
     "bytes": 3687,
-    "requestBytes": 597,
+    "requestBytes": 619,
     "rows": 1,
     "rpcs": 1,
   },

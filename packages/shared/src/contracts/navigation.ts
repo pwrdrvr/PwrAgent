@@ -3557,6 +3557,8 @@ export type FederationNavigationPageRequest = NavigationQueryRequest & {
    * viewer holds, in order. It sends no cursors. The owner follows its own, authorizes each
    * page and may stop early. The viewer reads whatever the reply omits page by page. */
   ownerRange?: FederationNavigationRangeBase[];
+  /** Only with ownerRange. This reader can resolve references across the offered bases. */
+  reuseRangeRows?: true;
 };
 /** No base means a full page. With a base, keep its collection order unless a slot or length
  * changes. A base with no edits acknowledges every retained row. Only metadataUnchanged
@@ -3570,6 +3572,10 @@ export type FederationNavigationPagePatch = {
   slots?: Record<number, number>;
   length?: number;
   orderKeys?: Record<number, string>;
+  /** With reuseRangeRows, a -1 slot can take its payload from another offered base
+   * (head = 0, continuations = 1..N). The check binds the row and fresh order key
+   * to this patch and position. Resolve before applying the ordinary page patch. */
+  rangeRows?: Record<number, [page: number, slot: number, check: string]>;
   /** Range pages only: these NAVIGATION_RANGE_INHERITED_FIELDS bits are absent here and equal the
    * head page's, as the viewer expanded it. Restored before the patch is checked. */
   inherit?: number;

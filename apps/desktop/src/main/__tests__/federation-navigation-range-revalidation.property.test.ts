@@ -181,7 +181,7 @@ it("sends only the edited row to each viewer after 17 eight-page walks cross 128
   expect(viewers.map(viewer => viewer.traffic.rows)).toEqual(viewers.map(() => 1));
 });
 
-// Bases are per offset, so a row crossing page boundaries is resent once per boundary.
+// A range sends only new or edited rows, regardless of how many page boundaries shift.
 it("budgets reorder, membership and insertion changes across a retained 400-row range", async () => {
   const changes = {
     "title edit": (o: ReturnType<typeof owner>) => o.rename(350, "renamed"),
@@ -204,6 +204,14 @@ it("budgets reorder, membership and insertion changes across a retained 400-row 
     }
   }
   expect(measured).toMatchSnapshot();
+  expect(Object.fromEntries(Object.entries(measured)
+    .filter(([name]) => name.endsWith("(range)"))
+    .map(([name, traffic]) => [name, [traffic.rpcs, traffic.rows]]))).toEqual({
+    "title edit (range)": [1, 1],
+    "row 350 moves to the top (range)": [1, 1],
+    "row 10 is removed (range)": [1, 0],
+    "new row at the top (range)": [1, 1],
+  });
 });
 
 it("keeps one RPC per revalidation as the retained range grows to the batch limit", async () => {
@@ -350,6 +358,104 @@ it.each([
   expect(viewer.traffic.rpcs).toBe(expected);
 });
 
+it.each(["wrong slot", "wrong base", "outside range", "wrong order key", "extra reference", "stale patch"])(
+  "reads the owner for a batched page with a bad cross-page reference (%s)", async (fault) => {
+    const o = owner(12);
+    const viewer = o.connect();
+    await walk(viewer.read, 12, 3);
+    o.threads[10] = { ...o.threads[10]!, updatedAt: 1_000 };
+    o.publish();
+    viewer.clear();
+    const read: Read = query => viewer.cache().read(query, async sent => {
+      const reply = await viewer.raw(sent);
+      if (reply.ownerRangePages) {
+        const patch = reply.ownerRangePages[1]!.ownerPagePatch!;
+        const ref = patch.rangeRows![0]!;
+        expect(ref.slice(0, 2)).toEqual([1, 2]);
+        if (fault === "wrong slot") ref[1] = 1;
+        if (fault === "wrong base") ref[0] = 0;
+        if (fault === "outside range") ref[0] = 4;
+        if (fault === "wrong order key") patch.orderKeys![0] = "forged";
+        if (fault === "extra reference") patch.rangeRows![1] = ref;
+        if (fault === "stale patch") patch.token = patch.base!;
+      }
+      return reply;
+    }, true, true);
+    const pages = await walk(read, 12, 3);
+    expect(contents(pages)).toEqual(contents(await o.fresh(12, 3)));
+    // Keep the valid prefix. Read the bad page and its successor from the owner.
+    expect(viewer.sent.map(sent => sent.cursor)).toEqual([undefined, pages[1]!.nextCursor, pages[2]!.nextCursor]);
+  },
+);
+
+it("repairs a head with a stale forward reference and discards its batch", async () => {
+  const o = owner(12);
+  const viewer = o.connect();
+  await walk(viewer.read, 12, 3);
+  // The owner still recognizes a previous token, but the viewer has replaced
+  // its copy. Echoing that token must never substitute the viewer's newer row.
+  const oldBase = viewer.results[1]!.ownerPagePatch!.token;
+  const original = o.threads[3]!;
+  o.rename(3, "only in the newer base");
+  await walk(viewer.read, 12, 3);
+  o.threads[3] = original;
+  o.threads.splice(1, 1);
+  o.publish();
+  viewer.clear();
+  const read: Read = query => viewer.cache().read(query, async sent => {
+    if (sent.ownerRange) sent.ownerRange[0]!.base = oldBase;
+    const reply = await viewer.raw(sent);
+    if (reply.ownerRangePages) {
+      const ref = reply.ownerPagePatch!.rangeRows![2]!;
+      expect(ref.slice(0, 2)).toEqual([1, 0]);
+    }
+    return reply;
+  }, true, true);
+  const pages = await walk(read, 12, 3);
+  expect(contents(pages)).toEqual(contents(await o.fresh(12, 3)));
+  expect(viewer.sent[1]!.ownerPageBase).toBe("");
+  expect(viewer.sent.slice(1).every(sent => !sent.ownerRange && !sent.reuseRangeRows)).toBe(true);
+  expect(viewer.traffic.rpcs).toBe(5);
+});
+
+it("interleaves changed payloads with references from both sides of a page", async () => {
+  const o = owner(12);
+  const viewer = o.connect();
+  await walk(viewer.read, 12, 4);
+  // Move two rows into the middle page by moving their neighbours out.
+  o.threads[4] = { ...o.threads[4]!, updatedAt: 1_000 };
+  o.threads[7] = { ...o.threads[7]!, updatedAt: 0 };
+  o.rename(5, "edited between references");
+  viewer.clear();
+  const pages = await walk(viewer.read, 12, 4);
+  expect(contents(pages)).toEqual(contents(await o.fresh(12, 4)));
+  const middle = viewer.results[0]!.ownerRangePages![0]!;
+  expect(Object.keys(middle.ownerPagePatch!.rangeRows!)).toEqual(["0", "3"]);
+  expect(middle.entries.map(entry => entry.row.id)).toEqual(["5"]);
+  expect([viewer.traffic.rpcs, viewer.traffic.rows]).toEqual([1, 3]);
+});
+
+it.each(["without opt-in", "with an unknown source base", "with one-row pages"])(
+  "sends only owner-confirmed range references %s", async mode => {
+    const o = owner(4);
+    const viewer = o.connect();
+    await walk(viewer.read, 4, 1);
+    o.threads.push({ ...o.threads[0]!, id: "new", updatedAt: 1_000 });
+    o.publish();
+    viewer.clear();
+    const read: Read = query => viewer.cache().read(query, async sent => {
+      if (mode === "without opt-in") delete sent.reuseRangeRows;
+      if (mode === "with an unknown source base" && sent.ownerRange) sent.ownerRange[0]!.base = "unknown";
+      return viewer.raw(sent);
+    }, true, true);
+    const pages = await walk(read, 4, 1);
+    expect(contents(pages)).toEqual(contents(await o.fresh(4, 1)));
+    // An unknown base forces both that page and its dependent to send their payloads.
+    const expected = mode === "without opt-in" ? 4 : mode === "with an unknown source base" ? 3 : 1;
+    expect([viewer.traffic.rpcs, viewer.traffic.rows]).toEqual([1, expected]);
+  },
+);
+
 it("reads the owner for a full batched page that claims another offset", async () => {
   const o = owner(400);
   const viewer = o.connect();
@@ -480,6 +586,120 @@ it("drops a walk's chain when an earlier step was evicted, never pairing a base 
   viewer.clear();
   await walk(viewer.read, 400);
   expect(viewer.traffic.rpcs).toBe(1);
+});
+
+it.each(["prepend", "remove"])("budgets the compact reply when a full page shifts (%s)", async direction => {
+  // Four displaced pages exceed the wire cap before cross-page reuse.
+  const size = 24;
+  const depth = 4 * size;
+  const o = owner(depth + size, 2800);
+  const viewer = o.connect();
+  await walk(viewer.read, depth, size);
+  if (direction === "prepend") {
+    for (let i = 0; i < size; i++) o.threads.push({ ...o.threads[i]!, id: `new-${i}`, updatedAt: 10_000 + i });
+  } else {
+    o.threads.splice(0, size);
+  }
+  o.publish();
+  viewer.clear();
+  const pages = await walk(viewer.read, depth, size);
+  expect(contents(pages)).toEqual(contents(await o.fresh(depth, size)));
+  for (const reply of viewer.results) expect(Buffer.byteLength(JSON.stringify(reply))).toBeLessThanOrEqual(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+  expect([viewer.traffic.rpcs, viewer.traffic.rows]).toEqual([1, size]);
+});
+
+it.each(["head", "continuation"])("keeps the latest walk's range after an older %s arrives late", async kind => {
+  const o = owner(12);
+  const viewer = o.connect();
+  await walk(viewer.read, 12, 3);
+  // Hold one old reply while a new walk visits all four pages.
+  const scheduler = fc.schedulerFor([1]);
+  const old = kind === "head" ? request(3)
+    : request(3, (await viewer.cache().read(request(3), viewer.raw, true, false)).nextCursor);
+  const delayed = viewer.cache().read(old, sent => scheduler.schedule(viewer.raw(sent), "late reply"), true, true);
+  expect(scheduler.count()).toBe(1);
+  o.threads[10] = { ...o.threads[10]!, updatedAt: 1_000 };
+  o.publish();
+  await walk(viewer.read, 12, 3);
+  await scheduler.waitOne();
+  await delayed;
+  viewer.clear();
+  const pages = await walk(viewer.read, 12, 3);
+  expect(contents(pages)).toEqual(contents(await o.fresh(12, 3)));
+  expect([viewer.traffic.rpcs, viewer.traffic.rows]).toEqual([1, 0]);
+});
+
+it("reprices rows displaced by two pages before rejecting a later source", async () => {
+  const size = 24;
+  const depth = 6 * size;
+  const o = owner(depth + 2 * size, 3900);
+  const viewer = o.connect();
+  await walk(viewer.read, depth, size);
+  // Each new source can shrink the page two positions before it. The last
+  // two pages really are new, and both must fit alongside those references.
+  o.threads.splice(0, 2 * size);
+  o.publish();
+  viewer.clear();
+  const pages = await walk(viewer.read, depth, size);
+  expect(contents(pages)).toEqual(contents(await o.fresh(depth, size)));
+  expect([viewer.traffic.rpcs, viewer.traffic.rows]).toEqual([1, 2 * size]);
+  expect(viewer.traffic.bytes).toBeLessThanOrEqual(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+});
+
+it("keeps the newer walk's cursor when an untracked continuation arrives late", async () => {
+  const o = owner(12);
+  const viewer = o.connect();
+  await walk(viewer.read, 12, 3);
+  o.rename(11, "a new generation");
+  const scheduler = fc.schedulerFor([1, 2, 3]);
+  const read: Read = query => viewer.cache().read(query,
+    sent => scheduler.schedule(viewer.raw(sent), sent.cursor ? "continuation" : "head"), true, true);
+  const older = read(request(3));
+  const newer = read(request(3));
+  await scheduler.waitOne();
+  // The superseded head has no cursor mapping. Its continuation starts
+  // before the current head establishes one, but finishes after page two.
+  const untracked = read(request(3, (await older).nextCursor));
+  await scheduler.waitOne();
+  const pages = [await newer];
+  pages.push(await viewer.read(request(3, pages[0]!.nextCursor)));
+  await scheduler.waitOne();
+  expect((await untracked).nextCursor).toBe(pages[1]!.nextCursor);
+  while (pages.at(-1)!.nextCursor) pages.push(await viewer.read(request(3, pages.at(-1)!.nextCursor)));
+  expect(contents(pages)).toEqual(contents(await o.fresh(12, 3)));
+  viewer.clear();
+  expect(contents(await walk(viewer.read, 12, 3))).toEqual(contents(await o.fresh(12, 3)));
+  expect([viewer.traffic.rpcs, viewer.traffic.rows]).toEqual([1, 0]);
+});
+
+it("keeps the rest of a completed walk when another reader repeats its first cursor", async () => {
+  const o = owner(6);
+  const viewer = o.connect();
+  const pages = await walk(viewer.read, 6, 2);
+  await viewer.read(request(2, pages[0]!.nextCursor));
+  o.rename(5, "changed on the last page");
+  viewer.clear();
+  expect(contents(await walk(viewer.read, 6, 2))).toEqual(contents(await o.fresh(6, 2)));
+  expect([viewer.traffic.rpcs, viewer.traffic.rows]).toEqual([1, 1]);
+});
+
+it("drops tentative references when their source page exceeds the reply budget", async () => {
+  const o = owner(73, 3800);
+  const viewer = o.connect();
+  await walk(viewer.read, 72, 24);
+  // One unchanged row crosses from the third page into the second. Even
+  // reusing that row, the third page would push the reply past 252 KiB.
+  o.threads.shift();
+  for (const row of o.threads) {
+    if (row.id !== "48") row.title += " changed";
+  }
+  o.publish();
+  viewer.clear();
+  const pages = await walk(viewer.read, 72, 24);
+  expect(contents(pages)).toEqual(contents(await o.fresh(72, 24)));
+  expect(viewer.results[0]!.ownerRangePages).toHaveLength(1);
+  expect(viewer.results[0]!.ownerRangePages![0]!.ownerPagePatch?.rangeRows).toBeUndefined();
+  expect([viewer.traffic.rpcs, viewer.traffic.rows]).toEqual([2, 72]);
 });
 
 it("spends at most half the remaining deadline on range pages and leaves the rest to the viewer", async () => {
@@ -613,7 +833,13 @@ it("serves each completed walk from one owner generation through interleaved edi
         })];
         if (action === "overlap") walks.push(walk(read, 200));
         const edit = scheduler.schedule(Promise.resolve(), "owner edit").then(() => {
-          o.rename((step * 37) % 200, `edit ${step}`);
+          // Alternate promotions and title edits. Keep the oracle in descending time order.
+          if (step % 2 === 0) {
+            o.threads.unshift({ ...o.threads.pop()!, updatedAt: 1_000 + step });
+            o.publish();
+          } else {
+            o.rename((step * 37) % 200, `edit ${step}`);
+          }
           versions.push(snapshot());
         });
         let done = false;
@@ -681,6 +907,23 @@ it.each([false, true])("revalidates a 304-row pinned group after one edit (range
   expect((await read()).threads).toEqual(next.threads);
   expect(viewer.traffic.rpcs).toBe(1);
   expect(viewer.results[0]!.unchanged).toBe(true);
+});
+
+it("restores a pinned group after a removal from its held continuation", async () => {
+  const o = pinnedGroup(104);
+  const viewer = o.connect();
+  const state: PinnedNavigationReadState = new Map();
+  const read = () => readFederationPinnedSnapshot({ getNavigationQueryPage: viewer.raw }, ["codex:0"], {}, state, true, true);
+  const first = await read();
+  const removed = first.threads[10]!.id;
+  o.threads.splice(o.threads.findIndex(row => row.id === removed), 1);
+  o.publish();
+  viewer.clear();
+  const next = await read();
+  const fresh = await readFederationPinnedSnapshot({ getNavigationQueryPage: o.connect("oracle").raw }, ["codex:0"]);
+  expect(next.threads).toEqual(fresh.threads);
+  // The parent's child count changed. The child crossing the boundary did not.
+  expect([viewer.traffic.rpcs, viewer.traffic.rows]).toEqual([1, 1]);
 });
 
 it("discards a pinned range batch when its head page needs a repair", async () => {
