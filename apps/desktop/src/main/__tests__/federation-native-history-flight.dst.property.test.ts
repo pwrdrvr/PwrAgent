@@ -323,7 +323,7 @@ async function replay(graph: Graph, routed: boolean, steps: Command[]) {
   }
   const oracle = await graph.transcript();
   const checked = reads.map(({ step, floor, group, outcome }) => typeof outcome === "number"
-    ? { step, explained: group.faulted || (outcome === E.ERR_CONFLICT && group.changed) }
+    ? { step, explained: group.faulted || ((outcome === E.ERR_CONFLICT || outcome === E.ERR_CURSOR_EXPIRED) && group.changed) }
     : { step, explained: !!outcome && outcome.length - 1 >= floor && JSON.stringify(outcome) === JSON.stringify(oracle.slice(0, outcome.length)) });
   expect(checked).toEqual(reads.map(({ step }) => ({ step, explained: true })));
   const changedGroups = groups.filter(group => group.changed).length;

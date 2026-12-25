@@ -20,6 +20,9 @@ interface Options {
   cursor(thread: ThreadKey): ReplayCursor;
   visible(viewer: string, thread: ThreadKey, projectKey?: string): boolean;
   projectThreads?(viewer: string, projectKey: string, signal: AbortSignal): AsyncIterable<ThreadKey>;
+  // Allow callers that coordinate their own live feed epoch (such as
+  // bindDesktopEngine) to own the single live re-capture loop.
+  retryLive?: boolean;
 }
 
 function segment(entry: AppServerThreadEntry): HistorySegment {
@@ -141,7 +144,7 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
       const { backend, threadId } = thread;
       const visible = () => options.visible(viewer, thread, projectKey);
       const anchor = selection?.beforeTurnId;
-      const maxLiveRetries = 1;
+      const maxLiveRetries = options.retryLive === false ? 0 : 1;
       for (let attempt = 0; ; attempt++) {
         signal.throwIfAborted();
         if (!isAppServerBackendKind(backend) || !visible()) return;

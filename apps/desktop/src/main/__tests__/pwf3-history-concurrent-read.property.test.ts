@@ -572,7 +572,10 @@ it("handles live streaming deltas and concurrent user messages over the full PWF
     getActiveTurnForThread: () => activeTurn,
   });
 
-  // 1. Streaming deltas and item/started during an active turn succeed on the first RPC with no ERR_CONFLICT.
+  // 1. Streaming deltas and item/started during an active turn succeed on the
+  // first RPC AND first provider read (asserting providerSpy === 1 ensures a
+  // missing filter entry is not masked by owner-side live re-capture).
+  const providerSpy = vi.spyOn(owner.desktop.registry, "readThread");
   const gate1 = Promise.withResolvers<void>();
   owner.reads.set("t", gate1.promise);
   const liveRead = backend.readThread({ ...thread, limit: 20 });
@@ -587,11 +590,31 @@ it("handles live streaming deltas and concurrent user messages over the full PWF
   const liveResult = await liveRead;
   expect(liveResult.replay.entries.map(entry => entry.id)).toEqual(["msg"]);
   expect(methods.filter(method => method === "thread.history")).toHaveLength(1);
+  expect(providerSpy).toHaveBeenCalledTimes(1);
 
-  // 2. Settle the active turn, then verify a brand-new message arriving on the
+  // 2. Mid-turn non-assistant item/completed rotates feed.cursor().epoch while
+  // bumping history seq; owner coordinates the live re-capture so the read
+  // still succeeds in 1 RPC (2 provider reads) without discarding it as ERR_CURSOR_EXPIRED.
+  providerSpy.mockClear();
+  methods.length = 0;
+  const gateTool = Promise.withResolvers<void>();
+  owner.reads.set("t", gateTool.promise);
+  const toolRead = backend.readThread({ ...thread, limit: 20 });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  owner.entries.push(makeMessage("tool-out", "active", "tool completed", "assistant"));
+  emit({ backend: "codex", notification: { method: "item/completed", params: { threadId: "t", turnId: "active", item: { id: "cmd1", type: "commandExecution" } as never } } });
+  owner.reads.delete("t");
+  gateTool.resolve();
+  const toolResult = await toolRead;
+  expect(toolResult.replay.entries.map(entry => entry.id)).toEqual(["msg", "tool-out"]);
+  expect(methods.filter(method => method === "thread.history")).toHaveLength(1);
+  expect(providerSpy).toHaveBeenCalledTimes(2);
+
+  // 3. Settle the active turn, then verify a brand-new message arriving on the
   // idle thread mid-capture retries cleanly in readNativeThread and returns it.
   activeTurn = undefined;
   emit({ backend: "codex", notification: { method: "turn/completed", params: { threadId: "t", turnId: "active", turn: { id: "active", status: "completed", output: [] } } } });
+  methods.length = 0;
   const gate2 = Promise.withResolvers<void>();
   owner.reads.set("t", gate2.promise);
   const concurrentRead = backend.readThread({ ...thread, limit: 20 });
@@ -601,6 +624,16 @@ it("handles live streaming deltas and concurrent user messages over the full PWF
   owner.reads.delete("t");
   gate2.resolve();
   const concurrentResult = await concurrentRead;
-  expect(concurrentResult.replay.entries.map(entry => entry.id)).toEqual(["msg", "user-2"]);
-  expect(methods.filter(method => method === "thread.history")).toHaveLength(3);
+  expect(concurrentResult.replay.entries.map(entry => entry.id)).toEqual(["msg", "tool-out", "user-2"]);
+  expect(methods.filter(method => method === "thread.history")).toHaveLength(2);
+
+  // 4. On an idle thread, thread/subAgents/updated must invalidate the cached
+  // replay snapshot so reconciled review metadata updates are visible immediately.
+  providerSpy.mockClear();
+  owner.entries[owner.entries.length - 1] = makeMessage("user-2", "turn-2", "review metadata updated", "user");
+  emit({ backend: "codex", notification: { method: "thread/subAgents/updated", params: { threadId: "t", subAgents: [] } } as never });
+  const afterReviewUpdate = await backend.readThread({ ...thread, limit: 20 });
+  expect(afterReviewUpdate.replay.entries.at(-1)).toMatchObject({ id: "user-2", text: "review metadata updated" });
+  expect(providerSpy).toHaveBeenCalledTimes(1);
+  providerSpy.mockRestore();
 });
