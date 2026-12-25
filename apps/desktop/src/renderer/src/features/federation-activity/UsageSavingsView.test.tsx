@@ -395,6 +395,8 @@ it("names Turn cost presets, labels savings as modeled and separates Dreaming's 
 it("keeps the partial notice and labels the chart with the daily breakdown", async () => {
   view(api((request) => summary(request, { partial: true })));
   expect(await screen.findByText("Showing the newest 20,000 entries.")).toBeVisible();
+  // The keyDown below can flush Dreaming's mount effect, whose Agent inventory reply would then land outside act.
+  await waitFor(() => expect(screen.getByRole("combobox", { name: "Agent" })).toBeEnabled());
   expect(screen.getByRole("status")).toHaveTextContent("Earlier days in this period may be undercounted.");
   expect(screen.getByText("Prompt cache savings").parentElement).toHaveTextContent("Unavailable");
   const slider = screen.getByRole("slider", { name: "Modeled savings per day" });
