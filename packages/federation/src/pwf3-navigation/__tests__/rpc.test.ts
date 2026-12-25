@@ -31,6 +31,15 @@ it("admits only negotiated bounded lens heads with no continuation positions", (
   ]) expect(authorize(invalid)).toBe(WireErrorCode.ERR_INVALID_REQUEST);
 });
 
+it("rejects range proofs on subscriptions even when the peer negotiated lens ranges", () => {
+  const support = { profiles: new Map([[1, 2], [2, 12]]), coreFeatureBits: features };
+  const subscribe = (scope: ReturnType<typeof requestMap>) => authorizePwf3Operation(
+    PeerRole.client, support, 1n, "events.subscribe", tuple(1, "collection", scope, tuple(1, 1)),
+  );
+  expect(subscribe(requestMap({ ...lens, known_baseline: proof }))).toBeUndefined();
+  expect(subscribe(requestMap(retained))).toBe(WireErrorCode.ERR_INVALID_REQUEST);
+});
+
 it("rejects unsolicited, nested and mismatched lens continuations", () => {
   const head = responseMap({ kind: "RangeUnchanged", collection_rev: Buffer.alloc(32), resume_epoch: 1n, resume_seq: 1n,
     range_rev: proof.range_rev, next_cursor: Buffer.alloc(32),
