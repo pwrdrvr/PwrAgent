@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  artifactContentRevision,
   formatArtifactApprovalReply,
   formatArtifactReviewReply,
   type ArtifactReviewComment,
@@ -20,6 +21,7 @@ import {
 } from "../../../icons";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { ArtifactReviewerBody } from "../ArtifactReviewerBody";
+import type { ArtifactReviewDraftStore } from "../artifact-review-drafts";
 import { useFilePreviewRead } from "../useFilePreviewRead";
 import { formatArtifactTime } from "./ThreadArtifactsSection";
 
@@ -39,6 +41,7 @@ export type ArtifactsContextPanelProps = {
   reviewDisabledReason?: string;
   onRefresh: () => void;
   onSendReply?: (text: string) => Promise<boolean>;
+  drafts?: ArtifactReviewDraftStore;
   onOpenModal?: (artifact?: ThreadArtifactDocument) => void;
   onPopOut?: (artifact: ThreadArtifactDocument) => void;
 };
@@ -65,7 +68,8 @@ export function ArtifactsContextPanel(props: ArtifactsContextPanelProps) {
     selectedArtifact?.path,
     props.thread,
     props.federationTarget,
-    readSequence,
+    undefined,
+    selectedArtifact ? `${readSequence}:${artifactContentRevision(selectedArtifact)}` : undefined,
   );
 
   const handleRefresh = useCallback(() => {
@@ -156,7 +160,7 @@ export function ArtifactsContextPanel(props: ArtifactsContextPanelProps) {
         <p className="artifacts-panel__empty">Loading artifacts…</p>
       ) : props.unavailableReason ? (
         <p className="artifacts-panel__empty">{props.unavailableReason}</p>
-      ) : props.error ? (
+      ) : props.error && artifacts.length === 0 ? (
         <p className="artifacts-panel__empty artifacts-panel__empty--error" role="alert">
           {props.error}
         </p>
@@ -209,6 +213,8 @@ export function ArtifactsContextPanel(props: ArtifactsContextPanelProps) {
               <ArtifactReviewerBody
                 artifact={selectedArtifact}
                 loadState={loadState}
+                listingError={props.error}
+                drafts={props.drafts}
                 applications={props.applications}
                 desktopApi={props.desktopApi}
                 directoryPaths={props.directoryPaths}

@@ -26,6 +26,11 @@ export type ThreadArtifactDocument = {
   updatedAt?: string;
   /** Milliseconds since epoch, used for deterministic newest-first sorting. */
   updatedAtMs: number;
+  /**
+   * File mtime. The sidecar's time can lag behind a rewrite, so readers watch
+   * this one to notice that the file changed.
+   */
+  modifiedAtMs?: number;
   /** Whether the agent marked this artifact as user-facing. */
   userFacing?: boolean;
   /** Whether the agent explicitly requested operator feedback/approval. */
@@ -63,6 +68,12 @@ export type ArtifactReviewComment = {
   sectionExcerpt: string;
   comment: string;
 };
+
+/** Where a comment was made, kept as the artifact read at that time. */
+export type ArtifactReviewAnchor = Pick<
+  ArtifactReviewComment,
+  "sectionIndex" | "sectionHeading" | "sectionExcerpt"
+>;
 
 const ATX_HEADING_RE = /^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$/;
 const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})/;
@@ -255,6 +266,45 @@ export function parseArtifactReviewSections(markdown: string): ArtifactReviewSec
     });
   }
   return sections;
+}
+
+/**
+ * Finds the section an anchor belongs to after the artifact was rewritten:
+ * the nearest one with the same heading and excerpt, then the nearest with
+ * the same heading. When neither survives, it stays at its old position,
+ * within the document, so its comment is still listed. Undefined only when
+ * the artifact has no sections.
+ */
+export function resolveArtifactReviewSection(
+  sections: readonly ArtifactReviewSection[],
+  anchor: ArtifactReviewAnchor,
+): number | undefined {
+  const nearest = (matches: (section: ArtifactReviewSection) => boolean): number | undefined => {
+    let best: number | undefined;
+    for (const section of sections) {
+      if (
+        matches(section)
+        && (best === undefined
+          || Math.abs(section.index - anchor.sectionIndex) < Math.abs(best - anchor.sectionIndex))
+      ) {
+        best = section.index;
+      }
+    }
+    return best;
+  };
+  return nearest((section) =>
+    section.heading === anchor.sectionHeading && section.excerpt === anchor.sectionExcerpt)
+    ?? (anchor.sectionHeading === undefined
+      ? undefined
+      : nearest((section) => section.heading === anchor.sectionHeading))
+    ?? (sections.length > 0 ? Math.min(anchor.sectionIndex, sections.length - 1) : undefined);
+}
+
+/** Changes whenever the artifact's file does, as far as its listing can tell. */
+export function artifactContentRevision(
+  artifact: Pick<ThreadArtifactDocument, "modifiedAtMs" | "sizeBytes" | "updatedAtMs">,
+): string {
+  return `${artifact.modifiedAtMs ?? ""}:${artifact.updatedAtMs}:${artifact.sizeBytes ?? ""}`;
 }
 
 function splitPlainBlocks(lines: readonly string[]): Array<{
