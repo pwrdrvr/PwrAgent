@@ -27,8 +27,8 @@ export type FederatedSetupProposalsDependencies = {
   peers: () => FederatedSetupPeer[];
   /** Subscribe to `setup_proposals` updates for exactly these connected peers. */
   watch: (instanceIds: string[]) => void;
-  /** Notify this machine's operator windows to re-read setup proposals. */
-  changed: () => void;
+  /** Notify operator windows interested in `ownerInstanceId` (undefined = local owner) to re-read. */
+  changed: (ownerInstanceId?: string) => void;
   now?: () => number;
   warn?: (message: string, fields: Record<string, unknown>) => void;
 };
@@ -36,8 +36,10 @@ export type FederatedSetupProposalsDependencies = {
 type PeerState = {
   peer: FederatedSetupPeer;
   proposals: SetupProposal[];
-  /** `ownerNow - localReceivedAt` from the latest applied reply. */
-  clockOffsetMs: number;
+  /** Owner clock reading from the latest applied reply. */
+  ownerNowAtRead: number;
+  /** Local wall-clock instant when the latest applied reply arrived. */
+  receivedAt: number;
   /** Whether at least one snapshot has been read since this peer connected. */
   loaded: boolean;
   reading?: Promise<void>;
@@ -52,24 +54,36 @@ function stripFederationTarget(input: SetupProposalDecisionInput): SetupProposal
   return decision;
 }
 
+const LIFECYCLE_RANK: Record<SetupProposal["status"], number> = {
+  pending: 0,
+  blocked: 0,
+  applying: 1,
+  stale: 2,
+  expired: 2,
+  failed: 2,
+  partial: 3,
+  denied: 3,
+  applied: 4,
+};
+
+function isFresherSetupProposal(candidate: SetupProposal, existing: SetupProposal | undefined): boolean {
+  if (!existing) return true;
+  if (candidate.version !== existing.version) return candidate.version > existing.version;
+  const candidateRank = LIFECYCLE_RANK[candidate.status];
+  const existingRank = LIFECYCLE_RANK[existing.status];
+  if (candidateRank !== existingRank) return candidateRank > existingRank;
+  if ((candidate.readbackAt ?? -1) !== (existing.readbackAt ?? -1)) {
+    return (candidate.readbackAt ?? -1) > (existing.readbackAt ?? -1);
+  }
+  if ((candidate.closedAt ?? -1) !== (existing.closedAt ?? -1)) {
+    return (candidate.closedAt ?? -1) > (existing.closedAt ?? -1);
+  }
+  if (candidate.agent && !existing.agent) return true;
+  return candidate.approvedGrants.length > existing.approvedGrants.length;
+}
+
 function snapshotSignature(items: readonly SetupProposal[]): string {
-  return items
-    .map((item) => [
-      item.id,
-      item.version,
-      item.status,
-      item.expiresAt,
-      item.closedAt ?? "",
-      item.readbackAt ?? "",
-      item.approvedGrants.join(","),
-      item.ownerLabel ?? "",
-      item.selfApprovalRefused ? "1" : "0",
-      item.deliveryFailed ? "1" : "0",
-      item.deliveryUncertain ? "1" : "0",
-      item.bootstrapUncertain ? "1" : "0",
-      item.reason ?? "",
-    ].join(":"))
-    .join("|");
+  return JSON.stringify(items.map(({ ownerNow: _ownerNow, ...stable }) => stable));
 }
 
 function stampRemoteProposal(
@@ -103,14 +117,16 @@ function stampLocalProposal(proposal: SetupProposal, ownerNow: number): SetupPro
  * - A local main/All-Machines/Automations window sees local proposals plus
  *   every connected peer's proposals, and routes decisions to the proposal's
  *   owning instance.
- * - Replies are sequenced per peer so an older in-flight list can never
- *   overwrite a newer decision result.
- * - Per-peer clock offset (`ownerNow - localReceivedAt`) keeps remaining time
- *   and expiry transitions aligned with the owning instance's clock.
+ * - Replies are sequenced per peer (with version/lifecycle freshness guards) so
+ *   an older in-flight list can never overwrite a newer decision result.
+ * - Per-peer owner clock anchoring (`ownerNowAtRead + max(0, now - receivedAt)`)
+ *   keeps remaining time and expiry transitions aligned with the owning
+ *   instance's clock even across multi-day skew or backward viewer NTP jumps.
  */
 export class FederatedSetupProposals {
   private readonly owners = new Map<string, PeerState>();
   private readonly now: () => number;
+  private watchedKey = "";
 
   constructor(private readonly deps: FederatedSetupProposalsDependencies) {
     this.now = deps.now ?? Date.now;
@@ -120,12 +136,11 @@ export class FederatedSetupProposals {
   syncPeers(): void {
     const peers = this.deps.peers();
     const connected = new Set(peers.map((peer) => peer.target.instanceId));
-    let dropped = false;
-    let renamed = false;
+    const changedOwners: string[] = [];
     for (const [instanceId, state] of this.owners) {
       if (connected.has(instanceId)) continue;
       this.owners.delete(instanceId);
-      dropped ||= state.proposals.length > 0;
+      if (state.proposals.length > 0) changedOwners.push(instanceId);
     }
     const added: string[] = [];
     for (const peer of peers) {
@@ -134,15 +149,17 @@ export class FederatedSetupProposals {
         if (existing.peer.label !== peer.label) {
           existing.proposals = existing.proposals.map((item) => ({ ...item, ownerLabel: peer.label }));
           existing.signature = snapshotSignature(existing.proposals);
-          renamed ||= existing.proposals.length > 0;
+          if (existing.proposals.length > 0) changedOwners.push(peer.target.instanceId);
         }
         existing.peer = peer;
         continue;
       }
+      const now = this.now();
       this.owners.set(peer.target.instanceId, {
         peer,
         proposals: [],
-        clockOffsetMs: 0,
+        ownerNowAtRead: now,
+        receivedAt: now,
         loaded: false,
         stale: false,
         signature: "",
@@ -151,8 +168,13 @@ export class FederatedSetupProposals {
       });
       added.push(peer.target.instanceId);
     }
-    this.deps.watch([...connected]);
-    if (dropped || renamed) this.deps.changed();
+    const sortedConnected = [...connected].sort();
+    const nextWatchedKey = sortedConnected.join("\0");
+    if (nextWatchedKey !== this.watchedKey) {
+      this.watchedKey = nextWatchedKey;
+      this.deps.watch(sortedConnected);
+    }
+    for (const instanceId of changedOwners) this.deps.changed(instanceId);
     for (const instanceId of added) void this.refresh(instanceId);
   }
 
@@ -191,9 +213,14 @@ export class FederatedSetupProposals {
   /** List proposals visible to one window (`windowTarget` is set for single-peer viewer windows). */
   async list(windowTarget: FederationRemoteTarget | undefined): Promise<SetupProposal[]> {
     if (windowTarget) {
-      const owner = this.owners.get(windowTarget.instanceId);
+      let owner = this.owners.get(windowTarget.instanceId);
       if (!owner) return [];
-      if (!owner.loaded) await this.refresh(windowTarget.instanceId);
+      if (!owner.loaded) {
+        if (owner.reading) await owner.reading;
+        else await this.refresh(windowTarget.instanceId);
+      }
+      owner = this.owners.get(windowTarget.instanceId);
+      if (!owner) return [];
       return this.projectedPeerProposals(owner);
     }
     const localResponse = await this.deps.localList().catch((error: unknown) => {
@@ -208,6 +235,7 @@ export class FederatedSetupProposals {
       : [];
     const peerItems: SetupProposal[] = [];
     for (const owner of this.owners.values()) {
+      if (!owner.loaded && !owner.reading) void this.refresh(owner.peer.target.instanceId);
       peerItems.push(...this.projectedPeerProposals(owner));
     }
     return [...localItems, ...peerItems].sort((left, right) => right.createdAt - left.createdAt);
@@ -238,22 +266,36 @@ export class FederatedSetupProposals {
       throw new Error(`${owner.peer.label} does not allow this machine to decide its Setup Proposals.`);
     }
     const seq = ++owner.sent;
-    const reply = await this.deps.remoteDecide(owner.peer.target, decision);
+    let reply: SetupProposalDecideResponse;
+    try {
+      reply = await this.deps.remoteDecide(owner.peer.target, decision);
+    } catch (error) {
+      if (this.owners.get(target.instanceId) === owner) {
+        await this.refresh(target.instanceId).catch(() => undefined);
+      }
+      throw error;
+    }
     const receivedAt = this.now();
     const stamped = stampRemoteProposal(reply.proposal, owner.peer, reply.ownerNow);
-    if (seq > owner.applied && this.owners.get(target.instanceId) === owner) {
-      owner.clockOffsetMs = reply.ownerNow - receivedAt;
+    if (this.owners.get(target.instanceId) === owner) {
       const existingIndex = owner.proposals.findIndex((item) => item.id === stamped.id);
-      const next = existingIndex >= 0
-        ? owner.proposals.map((item, idx) => idx === existingIndex ? stamped : item)
-        : [stamped, ...owner.proposals];
-      owner.proposals = next;
-      owner.loaded = true;
-      owner.applied = seq;
-      const signature = snapshotSignature(next);
-      if (signature !== owner.signature) {
-        owner.signature = signature;
-        this.deps.changed();
+      const existing = existingIndex >= 0 ? owner.proposals[existingIndex] : undefined;
+      if (seq > owner.applied || isFresherSetupProposal(stamped, existing)) {
+        if (seq > owner.applied || reply.ownerNow >= owner.ownerNowAtRead) {
+          owner.ownerNowAtRead = reply.ownerNow;
+          owner.receivedAt = receivedAt;
+        }
+        const next = existingIndex >= 0
+          ? owner.proposals.map((item, idx) => idx === existingIndex ? stamped : item)
+          : [stamped, ...owner.proposals];
+        owner.proposals = next;
+        owner.loaded = true;
+        if (seq > owner.applied) owner.applied = seq;
+        const signature = snapshotSignature(next);
+        if (signature !== owner.signature) {
+          owner.signature = signature;
+          this.deps.changed(target.instanceId);
+        }
       }
     }
     // Re-read after a decision to catch any related state changes (e.g., sibling open proposals).
@@ -262,7 +304,7 @@ export class FederatedSetupProposals {
   }
 
   private projectedPeerProposals(owner: PeerState): SetupProposal[] {
-    const projectedOwnerNow = Math.round(this.now() + owner.clockOffsetMs);
+    const projectedOwnerNow = Math.round(owner.ownerNowAtRead + Math.max(0, this.now() - owner.receivedAt));
     return owner.proposals.map((item) => stampRemoteProposal(item, owner.peer, projectedOwnerNow));
   }
 
@@ -282,12 +324,13 @@ export class FederatedSetupProposals {
     if (seq <= owner.applied || this.owners.get(owner.peer.target.instanceId) !== owner) return;
     owner.applied = seq;
     owner.loaded = true;
-    owner.clockOffsetMs = reply.ownerNow - receivedAt;
+    owner.ownerNowAtRead = reply.ownerNow;
+    owner.receivedAt = receivedAt;
     const stamped = reply.proposals.map((item) => stampRemoteProposal(item, owner.peer, reply.ownerNow));
     const signature = snapshotSignature(stamped);
     const changed = signature !== owner.signature;
     owner.signature = signature;
     owner.proposals = stamped;
-    if (changed) this.deps.changed();
+    if (changed) this.deps.changed(owner.peer.target.instanceId);
   }
 }

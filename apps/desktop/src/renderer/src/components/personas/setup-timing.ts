@@ -31,10 +31,15 @@ export function computeSetupTiming(
     ? proposal.ownerNow - referenceLocal
     : 0;
   const clockOffsetMs = Math.abs(rawOffset) <= SETUP_CLOCK_SKEW_TOLERANCE_MS ? 0 : rawOffset;
-  const effectiveOwnerNow = viewerNow + clockOffsetMs;
+  const elapsedMs = observedAt !== undefined ? Math.max(0, viewerNow - observedAt) : 0;
+  const effectiveOwnerNow = proposal.ownerNow !== undefined
+    ? proposal.ownerNow + elapsedMs
+    : viewerNow;
   const remainingMs = proposal.expiresAt - effectiveOwnerNow;
   const expired = remainingMs <= 0 || effectiveOwnerNow < proposal.createdAt;
-  const localDeadlineMs = proposal.expiresAt - clockOffsetMs;
+  const localDeadlineMs = clockOffsetMs === 0
+    ? proposal.expiresAt
+    : proposal.expiresAt - rawOffset;
   const windowMinutes = Math.max(1, Math.round((proposal.expiresAt - proposal.createdAt) / 60_000));
   return {
     remainingMs,

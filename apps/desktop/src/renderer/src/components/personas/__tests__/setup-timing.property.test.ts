@@ -48,11 +48,34 @@ describe("setup proposal deadline formatting and clock-skew timing", () => {
     expect(v2Timing.expired).toBe(false);
   });
 
-  it("computes exact remaining time regardless of multi-day viewer clock skew", () => {
+  it("pinned: never falsely expires a brand-new proposal when owner clock is slightly ahead or viewer NTP jumps backward", () => {
+    // Owner is 50ms ahead of viewer (common LAN NTP skew within 2s tolerance).
+    const slightAhead = computeSetupTiming(
+      { createdAt: V1_CREATED_AT, expiresAt: V1_EXPIRES_AT, ownerNow: V1_CREATED_AT },
+      V1_CREATED_AT - 50,
+      V1_CREATED_AT - 50,
+    );
+    expect(slightAhead.expired).toBe(false);
+    expect(slightAhead.remainingMs).toBe(15 * 60_000);
+
+    // Viewer clock jumps backward by 5 seconds after observing the proposal.
+    const backwardJump = computeSetupTiming(
+      { createdAt: V1_CREATED_AT, expiresAt: V1_EXPIRES_AT, ownerNow: V1_CREATED_AT },
+      V1_CREATED_AT - 5_000,
+      V1_CREATED_AT,
+    );
+    expect(backwardJump.expired).toBe(false);
+    expect(backwardJump.remainingMs).toBe(15 * 60_000);
+  });
+
+  it("computes exact remaining time regardless of viewer clock skew (including sub-2s LAN skew)", () => {
     fc.assert(
       fc.property(
-        // Viewer skew from -7 days to +7 days (including -4 days).
-        fc.integer({ min: -7 * 86_400_000, max: 7 * 86_400_000 }),
+        // Viewer skew from -7 days to +7 days (including -4 days and -500ms..+500ms).
+        fc.oneof(
+          fc.integer({ min: -2_000, max: 2_000 }),
+          fc.integer({ min: -7 * 86_400_000, max: 7 * 86_400_000 }),
+        ),
         // True elapsed time since v1 creation (0..20 minutes).
         fc.integer({ min: 0, max: 20 * 60_000 }),
         (skewMs, elapsedMs) => {
@@ -65,13 +88,12 @@ describe("setup proposal deadline formatting and clock-skew timing", () => {
             observedAt,
           );
           const expectedRemaining = V1_EXPIRES_AT - trueOwnerNow;
-          // Within the 2s jitter tolerance, offset collapses to 0; otherwise remaining is exact.
+          expect(timing.remainingMs).toBe(expectedRemaining);
+          expect(timing.expired).toBe(expectedRemaining <= 0);
           if (Math.abs(skewMs) > 2_000) {
-            expect(timing.remainingMs).toBe(expectedRemaining);
-            expect(timing.expired).toBe(expectedRemaining <= 0);
             expect(timing.localDeadlineMs - viewerNow).toBe(expectedRemaining);
           } else {
-            expect(Math.abs(timing.remainingMs - expectedRemaining)).toBeLessThanOrEqual(2_000);
+            expect(timing.localDeadlineMs).toBe(V1_EXPIRES_AT);
           }
           expect(timing.windowMinutes).toBe(15);
           expect(timing.clockSkewDetected).toBe(Math.abs(skewMs) >= 60_000);

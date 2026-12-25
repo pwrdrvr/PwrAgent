@@ -1,6 +1,6 @@
 import { getDesktopApi } from "../../lib/desktop-api";
 import { SELF_APPROVAL_WARNING, useSetupApprovals } from "../../lib/useSetupProposals";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import type { SubmitServerRequestRequest } from "@pwragent/shared/contracts/agent";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import {
@@ -421,6 +421,23 @@ export function useApprovalNotices(
     reviewCiDeployment, runningTodoIds = NO_IDS,
   } = input;
   const setups = useSetupApprovals();
+  const [setupClockTick, setSetupClockTick] = useState(0);
+  useEffect(() => {
+    if (setups.length === 0) return;
+    const now = Date.now();
+    let shortestRemaining = Infinity;
+    for (const entry of setups) {
+      const timing = computeSetupTiming(entry, now, entry.observedAt);
+      if (!timing.expired) shortestRemaining = Math.min(shortestRemaining, timing.remainingMs);
+    }
+    if (!Number.isFinite(shortestRemaining)) return;
+    const stepMs = shortestRemaining <= 65_000 ? 5_000 : 30_000;
+    const timer = setTimeout(
+      () => setSetupClockTick((value) => value + 1),
+      Math.min(stepMs, Math.max(1_000, shortestRemaining)),
+    );
+    return () => clearTimeout(timer);
+  }, [setupClockTick, setups]);
   const [confirmingKey, setConfirmingKey] = useState<string>();
   const [ciErrors, setCiErrors] = useState<ReadonlyMap<string, string>>(() => new Map());
   const ciApprovals = useMemo(() => ciApprovalTodos.flatMap((todo) => threadTodoCiApprovals(todo)
@@ -578,6 +595,6 @@ export function useApprovalNotices(
     ];
   }, [
     waits, selectedThreadKey, hiddenKeys, threadTitleForKey, onReview, onReviewThread, onHide, onHideAll,
-    onAnswer, answers, ciApprovals, setups, hide, reviewCiDeployment, confirmingKey, runningTodoIds, ciErrors, setCiError,
+    onAnswer, answers, ciApprovals, setups, setupClockTick, hide, reviewCiDeployment, confirmingKey, runningTodoIds, ciErrors, setCiError,
   ]);
 }

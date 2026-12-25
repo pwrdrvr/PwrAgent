@@ -72,18 +72,28 @@ function setupOperatorWindow(event: IpcMainInvokeEvent) {
   return federationTargetForChannelSubscriber(event.sender);
 }
 
-function invalidate(channel: "personas:changed" | typeof SETUP_PROPOSALS_CHANGED_EVENT_CHANNEL) {
+function windowSeesSetupOwner(contents: WebContents, ownerInstanceId?: string): boolean {
+  const windowTarget = federationTargetForChannelSubscriber(contents);
+  if (!windowTarget) return true;
+  return ownerInstanceId !== undefined && windowTarget.instanceId === ownerInstanceId;
+}
+
+function invalidate(
+  channel: "personas:changed" | typeof SETUP_PROPOSALS_CHANGED_EVENT_CHANNEL,
+  ownerInstanceId?: string,
+) {
   if (channel === SETUP_PROPOSALS_CHANGED_EVENT_CHANNEL) {
     const notified = new Set<WebContents>();
     for (const contents of subscribersForChannel(SETUP_PROPOSALS_CHANGED_EVENT_CHANNEL)) {
-      if (!contents.isDestroyed()) {
+      if (!contents.isDestroyed() && windowSeesSetupOwner(contents, ownerInstanceId)) {
         contents.send(SETUP_PROPOSALS_CHANGED_EVENT_CHANNEL);
         notified.add(contents);
       }
     }
     for (const window of BrowserWindow.getAllWindows()) {
       if (!window.isDestroyed() && !notified.has(window.webContents)
-        && (isMainWindowWebContents(window.webContents) || isLocalAutomationsWindowWebContents(window.webContents))) {
+        && (isMainWindowWebContents(window.webContents) || isLocalAutomationsWindowWebContents(window.webContents))
+        && windowSeesSetupOwner(window.webContents, ownerInstanceId)) {
         window.webContents.send(SETUP_PROPOSALS_CHANGED_EVENT_CHANNEL);
       }
     }
@@ -277,7 +287,7 @@ export function registerPersonaIpc() {
         })),
       );
     },
-    changed: () => invalidate(SETUP_PROPOSALS_CHANGED_EVENT_CHANNEL),
+    changed: (ownerInstanceId) => invalidate(SETUP_PROPOSALS_CHANGED_EVENT_CHANNEL, ownerInstanceId),
     warn: (message, fields) => log.warn(message, fields),
   });
   const offEvents = runtime.onRemoteBackendEvent((event) => federatedSetup.onRemoteEvent(event));
