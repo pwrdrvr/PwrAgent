@@ -11,6 +11,7 @@ import { FEDERATION_CAPABILITIES } from "@pwragent/shared/contracts/federation";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import * as factoryBranchEvidence from "../factory/factory-branch-evidence";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import {
   buildRemoteFactoryProjectKey,
   isFactoryProjectKey,
@@ -860,49 +861,193 @@ describe("factory-federation-peer", () => {
       }
     });
 
-    it.each(["member", "outsider"] as const)("keeps local work going while an absent %s holds a branch", async (absent) => {
+    it.each(["member", "non-member", "local-project"] as const)(
+      "keeps owner-local work going while an offline %s holds only its branches",
+      async (mode) => {
+        const repo = "github.com/pwrdrvr/pwragent";
+        const key = "directory:/fixture";
+        ownershipPeer(repo).mockResolvedValue({ items: [], deliveryOwnership: { [repo]: [] } });
+        const m5 = "pwr_00000000-0000-4000-8000-000000000005";
+        const threadId = (n: number) => `019f0000-0000-7000-8000-00000000000${n}`;
+        const thread = (n: number, gitBranch: string, instanceId?: string) => ({
+          id: threadId(n), source: "codex", title: `Thread ${n}`, primaryGitRepository: repo, gitBranch,
+          ...(instanceId ? {
+            linkedDirectories: [{ path: "/their/checkout", repositoryKey: repo, gitBranch }],
+            federation: { instanceLabel: "M5 Max", peerStatus: "disconnected", ref: { target: { scope: "remote", instanceId } } },
+          } : {
+            factoryTurnCwd: `/fixture-${n}`,
+            linkedDirectories: [{ path: "/fixture", worktreePath: `/fixture-${n}`, repositoryKey: repo, gitBranch }],
+          }),
+        }) as unknown as NavigationThreadSummary;
+        const local = appServerService as unknown as {
+          readFactoryOwnershipObservation(): Promise<ReturnType<typeof indexFactoryOwnershipThreads>>;
+          readFactoryCachedPeerOwnershipObservation(): Promise<ReturnType<typeof indexFactoryOwnershipThreads>>;
+        };
+        vi.spyOn(local, "readFactoryOwnershipObservation")
+          .mockResolvedValue(indexFactoryOwnershipThreads([thread(1, "topic/shared"), thread(2, "topic/mine")]));
+        vi.spyOn(local, "readFactoryCachedPeerOwnershipObservation")
+          .mockResolvedValue(indexFactoryOwnershipThreads([thread(3, "topic/shared", m5)]));
+        vi.spyOn(registryModule, "getDesktopBackendRegistry").mockReturnValue({
+          listBackends: async () => ({ backends: [] }), getActiveTurnForThread: () => undefined,
+        } as unknown as ReturnType<typeof registryModule.getDesktopBackendRegistry>);
+        const members = mode === "member" ? ["local", m5] : ["local", "m2"];
+        vi.spyOn(desktopSettingsModule, "getDesktopConfigStore").mockReturnValue({
+          read: (domain: string) => domain === "factory"
+            ? mode === "local-project"
+              ? {}
+              : { fleet: { [repo]: { workflow: {
+                repositoryKey: repo, revision: 1, updatedAt: 1, updatedByInstanceId: "local", members, grants: [], dailyBudgetUsd: 1,
+              } } } }
+            : { instanceLabel: "local" },
+        } as unknown as ReturnType<typeof desktopSettingsModule.getDesktopConfigStore>);
+
+        const env = await appServerService.readFactorySetupEnvironment(key, { host: "github.com", owner: "pwrdrvr", repo: "PwrAgent" });
+        const expectedNotice = mode === "non-member"
+          ? "M5 Max is offline (not in this shared project). Its branches stay with it: topic/shared."
+          : "M5 Max is offline. Its branches stay with it: topic/shared.";
+        expect(env.ownership).toEqual({
+          complete: true,
+          warnings: [expectedNotice],
+          heldThreads: {
+            [`pwragent://thread/${threadId(1)}?backend=codex`]: "Held while M5 Max is offline (topic/shared stays with M5 Max).",
+          },
+        });
+        expect(env.localThreadRefs).toEqual([`pwragent://thread/${threadId(2)}?backend=codex`]);
+
+        const deliveryRows = await appServerService.readFactoryDeliveryRepoThreads(key, "local");
+        expect(deliveryRows.find((row) => row.threadRef.includes(threadId(1)))?.adoptionAllowed).toBe(false);
+        expect(deliveryRows.find((row) => row.threadRef.includes(threadId(2)))?.adoptionAllowed).toBe(true);
+      },
+    );
+
+    it("preserves connected ERR_SCOPE_DENIED with blockingWarningCount, retains failed peer branch holds, and handles disconnect/reconnect races fail-closed", async () => {
       const repo = "github.com/pwrdrvr/pwragent";
       const key = "directory:/fixture";
-      ownershipPeer(repo).mockResolvedValue({ items: [], deliveryOwnership: { [repo]: [] } });
+      const origin = { host: "github.com", owner: "pwrdrvr", repo: "PwrAgent" };
+      const m2 = "pwr_00000000-0000-4000-8000-000000000002";
       const m5 = "pwr_00000000-0000-4000-8000-000000000005";
       const threadId = (n: number) => `019f0000-0000-7000-8000-00000000000${n}`;
-      const thread = (n: number, gitBranch: string, instanceId?: string) => ({
-        id: threadId(n), source: "codex", title: `Thread ${n}`, primaryGitRepository: repo, gitBranch,
-        ...(instanceId ? {
-          linkedDirectories: [{ path: "/their/checkout", repositoryKey: repo, gitBranch }],
-          federation: { instanceLabel: "M5 Max", peerStatus: "disconnected", ref: { target: { scope: "remote", instanceId } } },
-        } : {
-          factoryTurnCwd: `/fixture-${n}`,
-          linkedDirectories: [{ path: "/fixture", worktreePath: `/fixture-${n}`, repositoryKey: repo, gitBranch }],
-        }),
+      const localThread = (n: number, gitBranch: string) => ({
+        id: threadId(n), source: "codex", title: `Local ${n}`, primaryGitRepository: repo, gitBranch,
+        factoryTurnCwd: `/fixture-${n}`,
+        linkedDirectories: [{ path: "/fixture", worktreePath: `/fixture-${n}`, repositoryKey: repo, gitBranch }],
       }) as unknown as NavigationThreadSummary;
+      const remoteThread = (n: number, gitBranch: string, instanceId: string, instanceLabel: string, peerStatus: "connected" | "disconnected") => ({
+        id: threadId(n), source: "codex", title: `Remote ${n}`, primaryGitRepository: repo, gitBranch,
+        linkedDirectories: [{ path: "/their/checkout", repositoryKey: repo, gitBranch }],
+        federation: { instanceLabel, peerStatus, ref: { target: { scope: "remote", instanceId } } },
+      }) as unknown as NavigationThreadSummary;
+
+      resetAppServerServiceForTests();
       const local = appServerService as unknown as {
+        resolveCanonicalRepositoryKeyForProject(k: string): Promise<string>;
         readFactoryOwnershipObservation(): Promise<ReturnType<typeof indexFactoryOwnershipThreads>>;
         readFactoryCachedPeerOwnershipObservation(): Promise<ReturnType<typeof indexFactoryOwnershipThreads>>;
       };
-      vi.spyOn(local, "readFactoryOwnershipObservation")
-        .mockResolvedValue(indexFactoryOwnershipThreads([thread(1, "topic/shared"), thread(2, "topic/mine")]));
-      vi.spyOn(local, "readFactoryCachedPeerOwnershipObservation")
-        .mockResolvedValue(indexFactoryOwnershipThreads([thread(3, "topic/shared", m5)]));
+      vi.spyOn(local, "resolveCanonicalRepositoryKeyForProject").mockResolvedValue(repo);
+      vi.spyOn(local, "readFactoryOwnershipObservation").mockResolvedValue(indexFactoryOwnershipThreads([
+        localThread(1, "topic/m2-branch"),
+        localThread(2, "topic/m5-branch"),
+        localThread(3, "topic/m4-work"),
+      ]));
       vi.spyOn(registryModule, "getDesktopBackendRegistry").mockReturnValue({
         listBackends: async () => ({ backends: [] }), getActiveTurnForThread: () => undefined,
       } as unknown as ReturnType<typeof registryModule.getDesktopBackendRegistry>);
-      const members = ["local", absent === "member" ? m5 : "m2"];
       vi.spyOn(desktopSettingsModule, "getDesktopConfigStore").mockReturnValue({
-        read: (domain: string) => domain === "factory"
-          ? { fleet: { [repo]: { workflow: {
-            repositoryKey: repo, revision: 1, updatedAt: 1, updatedByInstanceId: "local", members, grants: [], dailyBudgetUsd: 1,
-          } } } }
-          : { instanceLabel: "local" },
+        read: () => ({ instanceLabel: "M4" }),
       } as unknown as ReturnType<typeof desktopSettingsModule.getDesktopConfigStore>);
+      vi.spyOn(desktopSettingsModule, "getDesktopSettingsService").mockReturnValue({
+        readFactoryDecisionBindings: async () => ({}),
+      } as unknown as ReturnType<typeof desktopSettingsModule.getDesktopSettingsService>);
+      vi.spyOn(leaseModule, "getExistingRuntimeLeaseManager").mockReturnValue({
+        snapshot: () => ({ leaseHeld: true }),
+      } as unknown as ReturnType<typeof leaseModule.getExistingRuntimeLeaseManager>);
 
-      const env = await appServerService.readFactorySetupEnvironment(key, { host: "github.com", owner: "pwrdrvr", repo: "PwrAgent" });
-      if (absent === "outsider") {
-        expect(env.ownership).toEqual({ complete: false, warnings: ["A peer with project threads is offline."] });
-        return;
-      }
-      expect(env.ownership).toEqual({ complete: true, warnings: ["M5 Max is offline. Its branches stay with it: topic/shared."] });
-      expect(env.localThreadRefs).toEqual([`pwragent://thread/${threadId(2)}?backend=codex`]);
+      // Case 1: M2 connected returns ERR_SCOPE_DENIED while M5 is offline.
+      vi.spyOn(local, "readFactoryCachedPeerOwnershipObservation").mockResolvedValue(indexFactoryOwnershipThreads([
+        remoteThread(4, "topic/m2-branch", m2, "M2 Max", "connected"),
+        remoteThread(5, "topic/m5-branch", m5, "M5 Max", "disconnected"),
+      ]));
+      vi.spyOn(federationRuntimeModule, "getExistingDesktopFederationRuntime").mockReturnValue({
+        factoryLocalIdentity: () => ({ instanceId: "local" }),
+        connectedPeerTargets: () => [{
+          capabilities: [FACTORY_FEDERATION_CAPABILITY, "thread_navigation"], target: { instanceId: m2 }, label: "M2 Max",
+        }],
+        remoteBackend: () => ({
+          readFactoryPeerLocalItems: async () => {
+            throw Object.assign(new Error("scope denied"), { code: WireErrorCode.ERR_SCOPE_DENIED });
+          },
+        }),
+      } as unknown as ReturnType<typeof federationRuntimeModule.getExistingDesktopFederationRuntime>);
+
+      const deniedEnv = await appServerService.readFactorySetupEnvironment(key, origin);
+      expect(deniedEnv.ownership.complete).toBe(false);
+      expect(deniedEnv.ownership.blockingWarningCount).toBe(1);
+      expect(deniedEnv.ownership.warnings[0]).toContain("M2 Max");
+      expect(deniedEnv.ownership.warnings[0]).toContain("ERR_SCOPE_DENIED");
+      expect(deniedEnv.ownership.warnings.some((w) => w.includes("M2 Max is offline"))).toBe(false);
+      expect(deniedEnv.ownership.warnings[1]).toContain("M5 Max is offline");
+      expect(deniedEnv.ownership.heldThreads).toEqual({
+        [`pwragent://thread/${threadId(1)}?backend=codex`]: "Held while M2 Max ownership inventory is unavailable (topic/m2-branch).",
+        [`pwragent://thread/${threadId(2)}?backend=codex`]: "Held while M5 Max is offline (topic/m5-branch stays with M5 Max).",
+      });
+      expect(deniedEnv.localThreadRefs).toEqual([`pwragent://thread/${threadId(3)}?backend=codex`]);
+
+      // Case 2: Disconnect race — M5 was stamped "connected" in cached observation, then disconnected before connectedPeerTargets().
+      vi.spyOn(local, "readFactoryCachedPeerOwnershipObservation").mockResolvedValue(indexFactoryOwnershipThreads([
+        remoteThread(5, "topic/m5-branch", m5, "M5 Max", "connected"),
+      ]));
+      vi.spyOn(federationRuntimeModule, "getExistingDesktopFederationRuntime").mockReturnValue({
+        factoryLocalIdentity: () => ({ instanceId: "local" }),
+        connectedPeerTargets: () => [],
+        remoteBackend: () => ({}),
+      } as unknown as ReturnType<typeof federationRuntimeModule.getExistingDesktopFederationRuntime>);
+
+      const disconnectRaceEnv = await appServerService.readFactorySetupEnvironment(key, origin);
+      expect(disconnectRaceEnv.ownership).toEqual({
+        complete: true,
+        warnings: ["M5 Max is offline. Its branches stay with it: topic/m5-branch."],
+        heldThreads: {
+          [`pwragent://thread/${threadId(2)}?backend=codex`]: "Held while M5 Max is offline (topic/m5-branch stays with M5 Max).",
+        },
+      });
+      expect(disconnectRaceEnv.localThreadRefs).toEqual([
+        `pwragent://thread/${threadId(1)}?backend=codex`,
+        `pwragent://thread/${threadId(3)}?backend=codex`,
+      ]);
+
+      // Case 3: Reconnect race — M5 offline before peer RPCs, reconnects before connectedAfter;
+      // cached branch stays held on that read, then live authoritative empty inventory clears stale hold on next read.
+      let connectedCalls = 0;
+      const liveM5 = vi.fn(async () => ({ items: [], deliveryOwnership: { [repo]: [] } }));
+      vi.spyOn(federationRuntimeModule, "getExistingDesktopFederationRuntime").mockReturnValue({
+        factoryLocalIdentity: () => ({ instanceId: "local" }),
+        connectedPeerTargets: () => {
+          connectedCalls += 1;
+          return connectedCalls === 1
+            ? []
+            : [{ capabilities: [FACTORY_FEDERATION_CAPABILITY, "thread_navigation"], target: { instanceId: m5 }, label: "M5 Max" }];
+        },
+        remoteBackend: () => ({ readFactoryPeerLocalItems: liveM5 }),
+      } as unknown as ReturnType<typeof federationRuntimeModule.getExistingDesktopFederationRuntime>);
+
+      const reconnectRaceEnv = await appServerService.readFactorySetupEnvironment(key, origin);
+      expect(reconnectRaceEnv.ownership.complete).toBe(true);
+      expect(reconnectRaceEnv.localThreadRefs).not.toContain(`pwragent://thread/${threadId(2)}?backend=codex`);
+      expect(liveM5).not.toHaveBeenCalled();
+
+      const afterReconnectEnv = await appServerService.readFactorySetupEnvironment(key, origin);
+      expect(liveM5).toHaveBeenCalledTimes(1);
+      expect(afterReconnectEnv.ownership).toEqual({ complete: true, warnings: [] });
+      expect(afterReconnectEnv.localThreadRefs).toContain(`pwragent://thread/${threadId(2)}?backend=codex`);
+
+      // Case 4: Federation runtime absent — stale cached remote pin stamped "connected" is treated as offline/held.
+      vi.spyOn(federationRuntimeModule, "getExistingDesktopFederationRuntime").mockReturnValue(undefined);
+      const noFederationEnv = await appServerService.readFactorySetupEnvironment(key, origin);
+      expect(noFederationEnv.ownership.complete).toBe(false); // no local factory owner identity without federation runtime
+      expect(noFederationEnv.ownership.blockingWarningCount).toBe(1);
+      expect(noFederationEnv.ownership.warnings[1]).toBe("M5 Max is offline. Its branches stay with it: topic/m5-branch.");
+      expect(noFederationEnv.localThreadRefs).not.toContain(`pwragent://thread/${threadId(2)}?backend=codex`);
     });
 
     async function peerInventory(count: number, checkouts: number, directoryOnly = false) {

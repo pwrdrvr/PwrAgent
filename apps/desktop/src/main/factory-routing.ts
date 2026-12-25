@@ -140,7 +140,12 @@ export async function factoryRuleOperation(
   const thread = typeof threadRef === "string" && factoryDispatchThread([threadRef], backend);
   const held = (reason: string) => ({ source: "held", diagnostics: [reason] });
   if (!thread || typeof threadRef !== "string" || !setup.eligibleThreadRefs.includes(threadRef)
-    || setup.automation.excludedThreadRefs.includes(threadRef)) return held("Thread excluded or unavailable on this owner.");
+    || setup.automation.excludedThreadRefs.includes(threadRef)) {
+    const offlineHold = typeof threadRef === "string" && !setup.automation.excludedThreadRefs.includes(threadRef)
+      ? setup.ownership.heldThreads?.[threadRef]
+      : undefined;
+    return held(offlineHold ?? "Thread excluded or unavailable on this owner.");
+  }
   if (registry.hasActiveTurn(thread.threadId, backend)) return held("Thread already running.");
   // The same activity gate as dispatch. A background task can keep a verified session that still cannot run.
   if (registry.stackThreadActive({ backend, threadId: thread.threadId })) return held(FACTORY_THREAD_ACTIVE);
