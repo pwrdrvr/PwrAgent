@@ -1302,14 +1302,14 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
   async steerTurn(
     request: SteerTurnRequest & { messageOrigin?: AppServerThreadMessageOrigin },
   ): Promise<SteerTurnResponse> {
+    const messageOrigin: AppServerThreadMessageOrigin = request.messageOrigin ?? { kind: "messaging" };
     const remote = this.remoteBackend(request.federationTarget);
     if (remote) {
-      return await remote.steerTurn(stripFederationTarget(request));
+      // Without the origin, the owner would take a contact's text for the operator's.
+      const forwarded: typeof request = { ...stripFederationTarget(request), messageOrigin };
+      return await remote.steerTurn(forwarded);
     }
-    return await this.registry.steerTurn(
-      request,
-      request.messageOrigin ?? { kind: "messaging" },
-    );
+    return await this.registry.steerTurn(request, messageOrigin);
   }
 
   async startThread(request: StartThreadRequest): Promise<StartThreadResponse> {

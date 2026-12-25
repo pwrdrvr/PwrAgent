@@ -447,6 +447,16 @@ Federation requires the `turn_control` grant and denies contained peers, PWF3
 checks the thread originates on the owner, and the owner revokes only a binding
 its own thread shows.
 
+**The owner sees a contact, not the operator.** A reply or steer to a peer's
+thread carries the contact's origin over PWF3 (`messagingOrigin`, THREADS_CORE
+v7). The owner stamps it with the authenticated machine, so tool checks come
+back to the machine whose roles apply. A provider that retains no source (all
+but Slack and Telegram) leaves nothing to check, so the owner denies that turn's
+gated tools. The contact's machine checks `thread.execution.full_access` before
+it sends. The owner refuses the reply if the thread has Full Access now and
+the contact was not cleared for it. An owner older than v7 cannot tell a contact
+from the operator, so the reply is refused with a request to update PwrAgent.
+
 **The picker filters, it doesn't just refuse.** The resume browser lists thread
 titles and projects, so enforcement alone would still leak a peer's work to an
 actor who can't touch it. `renderResumeBrowser` strips remote threads for actors

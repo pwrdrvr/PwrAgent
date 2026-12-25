@@ -142,7 +142,7 @@ const messageOriginMessagingSurface = row({
 const messageOriginMessagingActor = row({
   platformUserId: body, displayName: opt(body), phoneNumber: opt(body), username: opt(body),
 });
-const messageOriginMessaging = row({
+export const messageOriginMessaging = row({
 
   platform: one("telegram", "discord", "slack", "mattermost", "feishu", "googlechat", "msteams", "matrix", "irc", "imessage", "signal", "whatsapp", "line", "zalo", "nextcloud-talk", "synology-chat", "twitch", "nostr", "qqbot", "bluebubbles", "tlon", "voice-call", "custom"),
   sourceUrl: opt(body), surface: messageOriginMessagingSurface, actor: messageOriginMessagingActor,

@@ -167,6 +167,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
         renameThread, submitTurn, onEvent: (fn: Listener) => { listeners.add(fn); return () => listeners.delete(fn); },
         steerTurn: async () => ({ turnId: "active" }),
         getActiveTurnForThread: () => ({ turnId: "active" }),
+        resolveAgentCallerExecutionMode: vi.fn(async () => "default" as const),
         resolveThread: async () => ({ id: "t", source: "codex", linkedDirectories: [{ path: root }] }),
         readThread: async ({ threadId }: { threadId: string }) => {
           if (reads.has(threadId)) await reads.get(threadId);
