@@ -62,17 +62,18 @@ type OwnerBaseline = PageFingerprints & {
   connection: WeakRef<object>;
 };
 
-type PageOffers = {
-  offered: OwnerBaseline;
-  overlapping?: OwnerBaseline;
-  confirmed?: OwnerBaseline;
-};
+function matchesPage(prior: OwnerBaseline, current: PageFingerprints, metadataHash: string | undefined): boolean {
+  return prior.metadataHash === metadataHash
+    && prior.hashes.length === current.hashes.length && prior.order.length === current.order.length
+    && prior.hashes.every((hash, i) => hash === current.hashes[i])
+    && prior.order.every((key, i) => key === current.order[i]);
+}
 
 /** Fingerprints only. Every read still runs the authorized owner projection, including cursor validation. */
 export class FederationNavigationPageDeltas {
   // Evict pages within a requester first. One viewer can retain 64 pages,
   // but its offers (including overlaps) can spend at most 1/32 of the owner budget.
-  private readonly requesters = new NavigationBaselineCache<NavigationBaselineCache<PageOffers>>(8 * 1024 * 1024, 128);
+  private readonly requesters = new NavigationBaselineCache<NavigationBaselineCache<OwnerBaseline[]>>(8 * 1024 * 1024, 128);
 
   encode(
     requester: string, connection: object, request: FederationNavigationPageRequest, page: NavigationQueryPage,
@@ -92,17 +93,16 @@ export class FederationNavigationPageDeltas {
     const key = ownerPageKey(requester, request, request.cursor ? page.rangeStart : undefined);
     const kind = collection(page);
     const scope = JSON.stringify([page.ownerEpoch, page.queryKey, page.rangeStart ?? 0, kind]);
-    // Two reads can echo the same token and finish in either order. Keep
-    // both offers until the viewer echoes one, charging all fingerprints
-    // together to the same cache limit. Never infer acceptance from send order.
-    const held = this.requesters.get(requester)?.get(key);
-    const confirmed = held && [held.offered, held.overlapping, held.confirmed].find(prior =>
-      prior && prior.token === request.ownerPageBase && prior.scope === scope && prior.connection.deref() === connection);
-    const overlapping = held && held.offered !== confirmed && held.offered.scope === scope
-      && held.offered.connection.deref() === connection ? held.offered : undefined;
+    const held = this.requesters.get(requester)?.get(key)?.filter(prior =>
+      prior.scope === scope && prior.connection.deref() === connection) ?? [];
+    const confirmed = held.find(prior => prior.token === request.ownerPageBase);
     const current = navigationPageFingerprints(page);
     const metadataHash = navigationMetadataHash(page);
-    const token = randomUUID();
+    // A token names only reusable rows, order and dependencies. Repeated reads
+    // of the same content must not charge another copy or displace a live token.
+    const offered = held.find(prior => matchesPage(prior, current, metadataHash))
+      ?? { ...current, metadataHash, token: randomUUID(), scope, connection: new WeakRef(connection) };
+    const { token } = offered;
     let result: FederationNavigationRangePage = { ...page, ownerPagePatch: { token } };
     if (confirmed) {
       const { slots, orderKeys } = navigationPageSlots(confirmed, current);
@@ -126,9 +126,14 @@ export class FederationNavigationPageDeltas {
     if (bytes > NAVIGATION_QUERY_MAX_RESULT_BYTES) {
       return { result: page, bytes: Buffer.byteLength(JSON.stringify(page)), commit: () => undefined };
     }
-    const baseline = { offered: { ...current, metadataHash, token, scope, connection: new WeakRef(connection) }, overlapping, confirmed };
+    // Keep the latest distinct overlapping offer until the viewer confirms the
+    // newest one. Never infer acceptance from the order of concurrent replies.
+    const baseline = [offered];
+    const overlapping = held[0] !== confirmed && held.find(prior => prior !== offered && prior !== confirmed);
+    if (overlapping) baseline.push(overlapping);
+    if (confirmed && confirmed !== offered) baseline.push(confirmed);
     return { result, bytes, commit: () => {
-      const pages = this.requesters.get(requester) ?? new NavigationBaselineCache<PageOffers>(256 * 1024, 64);
+      const pages = this.requesters.get(requester) ?? new NavigationBaselineCache<OwnerBaseline[]>(256 * 1024, 64);
       pages.set(key, baseline, Buffer.byteLength(JSON.stringify(baseline)) + key.length);
       // Refresh recency and replace the previous charge only for committed replies.
       this.requesters.set(requester, pages, Buffer.byteLength(requester) + pages.retainedBytes);

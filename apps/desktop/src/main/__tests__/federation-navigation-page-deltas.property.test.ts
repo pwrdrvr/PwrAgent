@@ -311,6 +311,50 @@ it("drops removed directory slots, including the last row, and preserves fresh c
   expect(viewer.results.at(-1)!.ownerPagePatch?.length).toBe(0);
 });
 
+it("charges an unchanged page only once when its viewer confirms it", async () => {
+  const query = request(1);
+  const page = await fixture(1).fresh(query);
+  // One copy fits the requester budget, two do not.
+  page.entries[0]!.orderKey = "x".repeat(129 * 1024);
+  const encoder = new FederationNavigationPageDeltas();
+  const connection = {};
+  let ownerPageBase = encoder.encode("viewer", connection, query, page).ownerPagePatch!.token;
+  for (let i = 0; i < 2; i++) {
+    const result = encoder.encode("viewer", connection, { ...query, ownerPageBase }, page);
+    expect(result.entries).toHaveLength(0);
+    ownerPageBase = result.ownerPagePatch!.token;
+  }
+});
+
+it("keeps the accepted base when three overlapping reads see the same edit", async () => {
+  const f = fixture(8);
+  const query = request(8);
+  const viewer = f.connect("viewer");
+  const cache = new RemoteNavigationPageBaselines();
+  await cache.read(query, viewer.raw, true);
+  f.threads[2] = { ...f.threads[2]!, title: "first edit" };
+  f.publish();
+  // The last-issued read reaches the owner first. Two older requests still echo the original token.
+  const older = [0, 1].map(() => {
+    const gate = Promise.withResolvers<void>();
+    const read = cache.read(query, async sent => {
+      await gate.promise;
+      return viewer.raw(sent);
+    }, true);
+    return { gate, read };
+  });
+  await cache.read(query, viewer.raw, true);
+  for (const { gate, read } of older) {
+    gate.resolve();
+    await read;
+  }
+  f.threads[5] = { ...f.threads[5]!, title: "second edit" };
+  f.publish();
+  const page = await cache.read(query, viewer.raw, true);
+  expect(page.entries).toEqual((await f.fresh(query)).entries);
+  expect(viewer.results.at(-1)!.entries).toHaveLength(1);
+});
+
 it("evicts a busy requester's own pages first under key and byte pressure", async () => {
   const query = request(1);
   const page = await fixture(1).fresh(query);
@@ -664,6 +708,24 @@ it("restores an empty directory's dependencies only from the matching renderer p
   const replacement = ipc.encode("window", next.windowPagePatch!.token, { ...page, metadataDependencies: changed });
   expect(replacement.metadataDependencies).toEqual(changed);
   expect(replacement.windowPagePatch?.metadataUnchanged).toBeUndefined();
+});
+
+it("distinguishes identical rows with different order keys or directory dependencies", async () => {
+  const f = directoryFixture(1, 16);
+  const query = f.demand.get("directory:/project-0")!;
+  const page = await f.fresh(query);
+  const encoder = new FederationNavigationPageDeltas();
+  const connection = {};
+  const cache = new RemoteNavigationPageBaselines();
+  const read = (current: NavigationQueryPage) => cache.read(query, async sent =>
+    encoder.encode("viewer", connection, sent, current), true);
+  const reordered = { ...page, entries: page.entries.map(entry => ({ ...entry, orderKey: "new-" + entry.orderKey })) };
+  const changed = { ...page, metadataDependencies: { ...page.metadataDependencies!,
+    threadKeys: page.metadataDependencies!.threadKeys.slice(0, -1) } };
+  // A stale token for the original would acknowledge the wrong content on the way back.
+  for (const current of [page, reordered, page, changed, page]) {
+    expect(await read(current)).toEqual(current);
+  }
 });
 
 it("resends directory metadata when membership changes, even outside the visible page", async () => {
