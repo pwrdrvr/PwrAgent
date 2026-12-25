@@ -1,4 +1,5 @@
 {
+  "send-message-claude-model-switch": {"commits": 2, "note": "One Claude send_message_to_thread turn with model change: one overlay commit for the new model plus turn origin/correspondence.", "observedWalBytes": 24720, "rowsChanged": 2, "statements": 2},
   "native-messaging-unbind": {"commits": 3, "note": "Durable acceptance, dispatch and terminal receipt for one peer's Unbind, excluding the revoke.", "observedWalBytes": 24752, "rowsChanged": 3, "statements": 4},
   "factory-set-models-save": {"commits": 1, "note": "Save explicit Factory models via MCP and read back the effective owner plan", "observedWalBytes": 4120, "rowsChanged": 1, "statements": 1},
   "factory-set-models-preview": {"commits": 0, "note": "Preview Factory models via MCP without persisting settings", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
