@@ -11274,13 +11274,24 @@ export class DesktopFederationRuntime {
     }>();
     this.nativeWatches.set(peer, watches);
     const topics: OwnerEvent["interest"][] = control
-      ? ["identity", "shutdown"] : ["todo_feed", "agent_notifications", "scheduled_actions"];
+      ? ["identity", "shutdown"]
+      : ["todo_feed", "agent_notifications", "scheduled_actions", "thread_dependencies"];
+    const target = { scope: "remote", instanceId: peer } as const;
+    const wantsTopic = (topic: OwnerEvent["interest"]): boolean => {
+      if (topic !== "thread_dependencies") return wanted.has(topic);
+      return wanted.has("navigation")
+        && this.remoteTargetSupportsCapability(target, "event_subscriptions")
+        && this.remoteTargetSupportsCapability(target, "thread_detail")
+        && this.remoteTargetSupportsCapability(target, "thread_dependencies_v1")
+        && this.remoteTargetSupportsCapability(target, "turn_control");
+    };
     for (const topic of topics) {
       const existing = watches.get(topic);
-      if (existing && wanted.has(topic) && existing.signal === client.sessionSignal) continue;
+      const want = wantsTopic(topic);
+      if (existing && want && existing.signal === client.sessionSignal) continue;
       watches.delete(topic);
       existing?.suspend();
-      if (!wanted.has(topic)) continue;
+      if (!want) continue;
       const current = () => this.nativeWatches.get(peer) === watches && watches.get(topic) === handle
         && !client.sessionSignal?.aborted;
       const failed = () => {
@@ -11333,6 +11344,16 @@ export class DesktopFederationRuntime {
         this.publishReceivedBackendEvent({ backend: "codex", federationTarget: target,
           notification: { method: "agentNotifications/updated", params: {} } });
         return;
+      case "thread_dependencies": {
+        const invalidation: AgentEvent = {
+          backend: "codex",
+          federationTarget: target,
+          notification: { method: "navigation/invalidated", params: { sourceMethod: "thread/dependencies/updated" } },
+        };
+        this.remoteThreadSummaryCache?.invalidate(peer, invalidation);
+        this.publishReceivedBackendEvent(invalidation);
+        return;
+      }
     }
   }
 

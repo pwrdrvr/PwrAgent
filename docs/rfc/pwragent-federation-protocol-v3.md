@@ -919,6 +919,7 @@ Instead of `O(P²)`/`O(P³)` full peer-directory replacement broadcasts on every
 | `terminal` (attached lease) | `domain.read` terminal state and exit, independent of Lane 4 byte sequencing | Snapshot result key 2 |
 | `research` (run) | `domain.read` run snapshot | Snapshot result key 2 |
 | `shutdown` or `update` (host) | `domain.read` corresponding host lifecycle state | Snapshot result key 2 |
+| `owner` (`owner` + `interest`: `scheduled_actions`, `agent_notifications`, `todo_feed`, `shutdown`, `identity`, `thread_dependencies`) | `domain.read` `owner.watch` | Snapshot result key 2 |
 
 For each topic backed by `domain.read`, its registered snapshot result is `{1: typedState, 2: snapshot (ReplayCursor)}` inside RPC_OK result key 1. A missing or failed snapshot yields no usable cursor. No subscriber may infer a cursor from a timestamp, transport ACK or unrelated projection.
 
@@ -1034,7 +1035,7 @@ The [backend registry](../../packages/federation/src/federation-backend-methods.
 | 2 v2 | resource.prepare + open (transcript media or preview) | `readTranscriptAudio`, `readTranscriptImage`, `renderTranscriptPdfCover`, `readTranscriptPdf` |
 | 2 | D seen, reaction, lock, hibernation and placement (8) | `markThreadSeen`, `setThreadReaction`, `setThreadLock`, `setThreadCheckoutHibernation`, `setThreadPin`, `setThreadSettledV1`, `settleDirectoryUnpinnedV1`, `setThreadSnoozeV1`, `undoThreadPlacementV1`, `reorderThreadPins`, `setDirectoryPin`, `reorderDirectoryPins` |
 | 4 | Retire obsolete merge holds, use explicit dependency commands | `manageThreadMergeHolds` |
-| 4 | collection.read THREAD_DEPENDENCIES / D edge mutation | `manageThreadDependencies` |
+| 4 | collection.read THREAD_DEPENDENCIES / D edge mutation / events.subscribe `owner` (`thread_dependencies`) | `manageThreadDependencies` |
 | 2 | D mount, parent, order and collapse (8) | `mountRemoteChild`, `setThreadParent`, `mutateThreadParentV1`, `updateSubthreadOrder`, `setSubthreadsCollapsed` |
 | 5 | Q forge, merge preflight and held wakes | `readForge`, `readThreadPullRequestMergeV1`, `listProjectHeldWakeups` |
 | 5 | D PR attachment, dispatch, watches, automation and wakes | `detachThreadPullRequest`, `setThreadPrAutoDispatch`, `cancelThreadPrAutoDispatch`, `sendThreadPrAutoDispatchNow`, `manageThreadPrWatchesV1`, `setProjectForgeAutomation`, `resolveProjectHeldWakeups` |

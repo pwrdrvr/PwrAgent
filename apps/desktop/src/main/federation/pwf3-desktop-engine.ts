@@ -1080,6 +1080,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           if (!caps.includes("event_subscriptions")) return false;
           if (interest === "todo_feed") return caps.includes("thread_detail") && caps.includes("thread_todos")
             && caps.includes("thread_todo_feed");
+          if (interest === "thread_dependencies") return caps.includes("thread_detail")
+            && caps.includes("thread_dependencies_v1") && caps.includes("turn_control");
           return caps.includes(interest);
         }
         case "thread": return sessions.get(viewer) === ingress(viewer) && caps.includes("thread_detail")

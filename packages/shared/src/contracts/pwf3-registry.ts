@@ -120,7 +120,7 @@ export type ThreadKey = Infer<typeof threadKey>;
 const project = row({ kind: lit("project"), projectKey: text(4106, 1) });
 const ownerTarget = row({ owner: peer });
 const watchScope = row({
-  owner: peer, interest: one("scheduled_actions", "agent_notifications", "todo_feed", "shutdown", "identity"),
+  owner: peer, interest: one("scheduled_actions", "agent_notifications", "todo_feed", "shutdown", "identity", "thread_dependencies"),
 });
 const assignmentFields = { instanceId: peer, source: one("auto", "override"), updatedAt: u53, removed: opt(bool) };
 export const ownerEvent = tagged("interest", 1, [
@@ -135,6 +135,7 @@ export const ownerEvent = tagged("interest", 1, [
     assignments: array(row({ ...assignmentFields, icon: one(...CELESTIAL_ICON_IDS) }), 512),
     entries: array(row({ ...assignmentFields, basis: label, shortLabel: label }), 512),
   })],
+  ["thread_dependencies", row({ interest: lit("thread_dependencies") })],
 ]);
 export type OwnerEvent = Infer<typeof ownerEvent>;
 

@@ -43,6 +43,7 @@ import {
   needsDeliveryReview,
   type DeliveryReviewGroup,
 } from "./dependency-labels";
+import { isThreadDependencyRefreshEvent } from "./useThreadDependencyIndicators";
 import {
   dependencyThreadCandidates,
   dependencyThreadIdentity,
@@ -224,7 +225,7 @@ export function ContinueAfterDialog({ thread, desktopApi, localInstanceId, retur
     void refresh();
     // A wait on another thread can change this thread's list too.
     const unsubscribe = desktopApi?.onAgentEvent?.((event) => {
-      if (event.notification.method === "thread/dependencies/updated") void refresh();
+      if (isThreadDependencyRefreshEvent(event)) void refresh();
     });
     return () => { disposed = true; unsubscribe?.(); };
   }, [available, desktopApi, addressed]);
