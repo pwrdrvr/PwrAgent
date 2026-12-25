@@ -124,6 +124,10 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
       return [current.direct, current.caps].every(caps => caps.includes("turn_control")
         && caps.includes("turn_input_blobs") && caps.includes("durable_turn_requests_v1"));
     }
+    if (command.tag === "turn.start" && command.target.refusalReason) {
+      return [current.direct, current.caps].every(caps => caps.includes("turn_control")
+        && caps.includes("messaging_route"));
+    }
     return true;
   }
 

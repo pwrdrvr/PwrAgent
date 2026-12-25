@@ -1449,7 +1449,15 @@ function buildCommands() {
       row({ revision, collapseResult: opt(row({ backend: nativeBackend, parentThreadId: id, collapsed: bool })) })),
   });
   const turnCommands = () => ({
-    "turn.start": submit(row({ threadId: id, backend: id, factoryAdmission: opt(lit(true)), durableFiles: opt(lit(true)) }), turnInput, row({ turnId: id })),
+    "turn.start": submit(
+      row({
+        threadId: id, backend: id, factoryAdmission: opt(lit(true)), durableFiles: opt(lit(true)),
+        // THREADS_CORE v10. Ask the owner to keep a queued contact refusal's reason on the receipt.
+        refusalReason: opt(lit(true)),
+      }),
+      turnInput,
+      union(row({ turnId: id }), row({ refusalReason: text(1024, 1) }, { refusalReason: 2 })),
+    ),
     "turn.steer": submit(threadKey, row({
       ...message, ...expected, fallback: one("none", "queue", "start"), delivery: opt(one("next", "now")),
       messageOrigin: opt(attribution), mountCreatedThreads: opt(lit(false)),
@@ -1816,10 +1824,15 @@ function commandRecords<K extends string, T extends Schema, I extends Schema, R 
     acceptedAtMs: u64, updatedAtMs: u64, expiresAtMs: u64,
     queueEntryId: opt(id), result: opt(result), outcome: opt(one("completed", "failed", "cancelled")),
     tag: lit(tag), target, snapshot: replayCursor,
-  }), "owner receipt lifecycle", v =>
-    (v.state === "completed") === (v.outcome !== undefined)
-    && v.acceptedAtMs <= v.updatedAtMs && v.updatedAtMs <= v.expiresAtMs
-    && (tag !== "turn.queue" || v.queueEntryId !== undefined));
+  }), "owner receipt lifecycle", v => {
+    const r = v as { result?: unknown; target?: unknown };
+    return (v.state === "completed") === (v.outcome !== undefined)
+      && v.acceptedAtMs <= v.updatedAtMs && v.updatedAtMs <= v.expiresAtMs
+      && (tag !== "turn.queue" || v.queueEntryId !== undefined)
+      && (tag !== "turn.start" || !r.result || typeof r.result !== "object" || !("refusalReason" in r.result)
+        || (v.outcome === "cancelled" && typeof r.target === "object" && r.target !== null
+          && "refusalReason" in r.target && (r.target as { refusalReason?: unknown }).refusalReason === true));
+  });
   return { dispatch, lookup, receipt };
 }
 
@@ -2282,6 +2295,12 @@ function buildRegistry() {
       if (tag === "operator.respond" && "operatorAction" in target && target.operatorAction === "markSeen") {
         return { requiredGrantScopes: 3n };
       }
+      if (tag === "turn.start" && "refusalReason" in target) {
+        if ("factoryAdmission" in target || "durableFiles" in target) {
+          throw new SchemaError("constraint", ["target"], "contact refusal target");
+        }
+        return { profileVersion: 10, requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_MESSAGING_MANAGE };
+      }
       if (tag === "turn.start" && "durableFiles" in target) {
         if ("factoryAdmission" in target) throw new SchemaError("constraint", ["target"], "non-Factory file target");
         return { profileVersion: 3, requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_BLOB_WRITE };
@@ -2372,8 +2391,11 @@ function buildRegistry() {
           || "factoryAdmission" in v.target || "durableFiles" in v.target) {
           throw new SchemaError("constraint", ["typedInput"], "one source and the thread's own access");
         }
-        return { profileVersion: 7, requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_MESSAGING_MANAGE
-          | (attached(v.typedInput) ? Pwf3GrantScope.SCOPE_BLOB_WRITE : 0n) };
+        return {
+          profileVersion: "refusalReason" in v.target ? 10 : 7,
+          requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_MESSAGING_MANAGE
+            | (attached(v.typedInput) ? Pwf3GrantScope.SCOPE_BLOB_WRITE : 0n),
+        };
       }
       const gate = turnGate(v.target);
       if ("connectImages" in v.typedInput) {
@@ -2383,6 +2405,9 @@ function buildRegistry() {
         return { additionalProfiles: [[ProfileId.CONNECT, 9]] as const, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client] };
       }
       if (tag === "turn.start") {
+        if ("refusalReason" in v.target) {
+          throw new SchemaError("constraint", ["target"], "contact refusal requires messagingOrigin");
+        }
         const files = "durableFiles" in v.target;
         if (files !== ("durableFiles" in v.typedInput)) {
           throw new SchemaError("constraint", ["typedInput"], "matching durable file markers");
