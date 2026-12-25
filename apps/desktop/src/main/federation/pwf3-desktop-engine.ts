@@ -2457,6 +2457,48 @@ async function readAccounting(client: Client, thread: ThreadKey, signal: AbortSi
 }
 
 const historyPrefix = "pwf3:turn:";
+const terminalTurnStatuses = new Set(["completed", "failed", "interrupted", "cancelled"]);
+
+function isTerminalTurnMetadata(turn: NonNullable<AppServerThreadEntry["turn"]>): boolean {
+  return (turn.status !== undefined && terminalTurnStatuses.has(turn.status))
+    || typeof turn.completedAt === "number"
+    || typeof turn.durationMs === "number";
+}
+
+export function inferNativeThreadStatus(
+  entries: readonly AppServerThreadEntry[],
+  hasPreviousPage = false,
+): "active" | "idle" | undefined {
+  let trailingTurnId: string | undefined;
+  let trailingRootTurnId: string | undefined;
+  let trailingTerminal = false;
+  let trailingInProgress = false;
+  // Bitmask per non-trailing turn: 0 = seen without status, 1 = in_progress, 2 = terminal.
+  const otherTurnFlags = new Map<string, number>();
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const turn = entries[index]?.turn;
+    if (!turn) continue;
+    if (!trailingTurnId) trailingTurnId = turn.id;
+    if (turn.id === trailingTurnId) {
+      if (typeof turn.rootTurnId === "string" && turn.rootTurnId !== trailingTurnId) {
+        trailingRootTurnId = turn.rootTurnId;
+      }
+      if (isTerminalTurnMetadata(turn)) trailingTerminal = true;
+      else if (turn.status === "in_progress") trailingInProgress = true;
+    } else {
+      const bit = isTerminalTurnMetadata(turn) ? 2 : turn.status === "in_progress" ? 1 : 0;
+      otherTurnFlags.set(turn.id, (otherTurnFlags.get(turn.id) ?? 0) | bit);
+    }
+  }
+  if (!trailingTurnId) return undefined;
+  if (trailingRootTurnId) {
+    const rootFlags = otherTurnFlags.get(trailingRootTurnId);
+    if (rootFlags === 1) return "active";
+    if (trailingTerminal && rootFlags === undefined && hasPreviousPage) return undefined;
+  }
+  if (trailingTerminal) return "idle";
+  return trailingInProgress ? "active" : undefined;
+}
 
 async function transcript(client: Client, thread: ThreadKey, turnId: string, items: HistorySegment[], signal: AbortSignal, desktop = false) {
   const entries: AppServerThreadEntry[] = [];
@@ -2905,10 +2947,13 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const pricing = request.includeAccounting || request.display?.resource === "pricing"
       ? (await client.read({ tag: "usage.pricing", selector: { ...thread, ledger: true } }, signal)).pricing ?? unsupported()
       : undefined;
+    const threadStatus = !request.before ? inferNativeThreadStatus(entries, !!before) : undefined;
     return this.transformReadThreadResponse({
-      ...thread, fetchedAt: Date.now(), ...(toolAccounting && { toolAccounting }), ...(pricing && { pricing }),
+      ...thread, fetchedAt: Date.now(), ...(threadStatus && { threadStatus }),
+      ...(toolAccounting && { toolAccounting }), ...(pricing && { pricing }),
       replay: {
         entries, messages,
+        ...(threadStatus && { threadStatus }),
         lastUserMessage: messages.findLast(m => m.role === "user")?.text,
         lastAssistantMessage: messages.findLast(m => m.role === "assistant")?.text,
         pagination: { supportsPagination: true, hasPreviousPage: !!before, previousCursor: before && historyPrefix + before },

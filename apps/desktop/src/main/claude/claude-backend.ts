@@ -3139,9 +3139,11 @@ export class ClaudeBackend {
           } else if (event.type === "content_block_delta" && event.delta.type === "text_delta" && turn.streamMessageId) {
             const messageId = turn.streamMessageId;
             const previous = turn.entries.get(messageId);
+            const createdAt = previous?.createdAt ?? Date.now();
             const entry: AppServerThreadMessageEntry = {
               type: "message", id: messageId, role: "assistant",
               text: (previous?.type === "message" ? previous.text : "") + event.delta.text,
+              createdAt,
               turn: { id: turn.turnId, status: "in_progress" },
             };
             turn.entries.set(messageId, entry);
@@ -3151,7 +3153,7 @@ export class ClaudeBackend {
             }
             if (!turn.savedEntries.has(messageId)) turn.unsavedStreamedIds.add(messageId);
             await this.emit({ method: "item/agentMessage/delta", params: {
-              threadId, turnId: turn.turnId, itemId: messageId, delta: event.delta.text,
+              threadId, turnId: turn.turnId, itemId: messageId, delta: event.delta.text, startedAtMs: createdAt,
             } });
           } else if (event.type === "content_block_delta" && event.delta.type === "thinking_delta" && turn.streamMessageId) {
             await this.applyReasoningMutation(threadId, turn, turn.reasoning.onThinkingDelta(turn.streamMessageId, event.index, event.delta.thinking));
@@ -4499,13 +4501,14 @@ export class ClaudeBackend {
     const threadId = live.session.thread.id;
     const turnId = turn.turnId;
     if (message.type === "system" && message.subtype === "local_command_output") {
+      const createdAt = Date.now();
       const entry: AppServerThreadMessageEntry = {
-        type: "message", id: message.uuid, role: "assistant", text: message.content, turn: { id: turnId },
+        type: "message", id: message.uuid, role: "assistant", text: message.content, createdAt, turn: { id: turnId, status: "in_progress" },
       };
       turn.entries.set(entry.id, entry);
       await this.appendTurnEntries(threadId, turn, [entry]);
       await this.emit({ method: "item/completed", params: {
-        threadId, turnId, item: { id: entry.id, type: "agentMessage", text: entry.text },
+        threadId, turnId, item: { id: entry.id, type: "agentMessage", text: entry.text, startedAtMs: createdAt },
       } });
     }
     if (message.type === "assistant" && (!message.parent_tool_use_id || turn.codeToolUseIds.has(message.parent_tool_use_id))) {
@@ -4527,10 +4530,13 @@ export class ClaudeBackend {
             const completed = turn.completedMessageText.get(message.message.id);
             const prior = completed ? `${completed}\n` : "";
             turn.completedMessageText.set(message.message.id, prior + text);
-            const entry: AppServerThreadMessageEntry = { type: "message", id: message.message.id, role: "assistant", text: prior + text, turn: { id: turnId } };
+            const createdAt = turn.entries.get(message.message.id)?.createdAt ?? Date.now();
+            const entry: AppServerThreadMessageEntry = {
+              type: "message", id: message.message.id, role: "assistant", text: prior + text, createdAt, turn: { id: turnId, status: "in_progress" },
+            };
             turn.entries.set(entry.id, entry);
             await this.appendTurnEntries(threadId, turn, [entry]);
-            await this.emit({ method: "item/completed", params: { threadId, turnId, item: { id: entry.id, type: "agentMessage", text: entry.text } } });
+            await this.emit({ method: "item/completed", params: { threadId, turnId, item: { id: entry.id, type: "agentMessage", text: entry.text, startedAtMs: createdAt } } });
           }
         }
       }
