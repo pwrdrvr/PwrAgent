@@ -306,6 +306,63 @@ it("keeps legacy baseline repair on its original engine until the next viewer re
   expect(legacy).toHaveBeenCalledTimes(2);
 });
 
+// Count the same boundary as the JSON range snapshot, before compression,
+// framing and encryption. A Keep, or an unchanged page, carries no row.
+it("revalidates an expanded native Inbox in one THREAD_LIST read per edit", async () => {
+  const { desktop, target, runtime } = await desktopWindow(false);
+  Object.assign(runtime, { remoteTargetSupportsCapability: () => true });
+  const requests = vi.spyOn(Session.prototype, "request");
+  const frames = vi.spyOn(Session.prototype, "send");
+  async function walk(threads: NavigationQueryIndex["threads"]) {
+    index.mockResolvedValue({ threads, directories: [] });
+    index.mockClear();
+    requests.mockClear();
+    frames.mockClear();
+    const entries = [];
+    let cursor: string | undefined;
+    do {
+      const page = await desktop.getNavigationQueryPage({
+        ...inboxRequest, federationTarget: target, pageSize: 50, ...(cursor && { cursor, readReason: "continuation" }),
+      }, "native-inbox");
+      entries.push(...page.entries.map(({ row }) => [row.id, row.title]));
+      cursor = page.nextCursor;
+    } while (cursor && entries.length <= threads.length);
+    expect(entries).toEqual(threads.map(row => [row.id, row.title]));
+    const traffic = { rpcs: 0, requestBytes: 0, bytes: 0, rows: 0 };
+    for (const [id, method, , params] of requests.mock.calls) {
+      expect(method).toBe("collection.read");
+      expect(params).toBeInstanceOf(Map);
+      if (!(params instanceof Map) || params.get(1) !== Id.THREAD_LIST) throw new Error("Expected THREAD_LIST");
+      traffic.rpcs++;
+      traffic.requestBytes += encodeCbor(params).length;
+      const reply = frames.mock.calls.find(([f]) => f.streamId === id && f.lane === 2 && f.frameType === 2)![0];
+      const bytes = reply.payload.subarray(2);
+      traffic.bytes += bytes.length;
+      const head = body(bytes);
+      const tail = head.get(11) ?? [];
+      if (!Array.isArray(tail)) throw new Error("Invalid range");
+      for (const page of [head, ...tail]) {
+        if (!(page instanceof Map)) throw new Error("Invalid page");
+        const rows = page.get(6) ?? [];
+        if (!Array.isArray(rows)) throw new Error("Invalid rows");
+        traffic.rows += page.get(1) === 4 ? rows.filter(op => Array.isArray(op) && op[0] === 2).length : rows.length;
+      }
+    }
+    return traffic;
+  }
+  const threads: NavigationQueryIndex["threads"] = Array.from({ length: 400 }, (_, i) => ({
+    id: String(i), source: "codex", title: `Thread ${i}`, titleSource: "explicit",
+    linkedDirectories: [], updatedAt: 400 - i, createdAt: 1, inbox: { inInbox: true },
+  }));
+  const cold = await walk(threads);
+  const edited = await walk(threads.map((row, i) => i === 133 ? { ...row, title: "changed at the owner" } : row));
+  if (process.env.MBT_RUNS) console.info("Native lens evidence", { cold, edited });
+  expect(cold).toMatchObject({ rpcs: 8, rows: 400 });
+  expect(edited).toMatchObject({ rpcs: 1, rows: 1 });
+  expect(edited.bytes).toBeLessThan(4000);
+  expect(index).toHaveBeenCalledTimes(1);
+});
+
 it("keeps a codec-admitted sidebar page across window IPC and viewer expansion without a smaller second read", async () => {
   const { desktop, target } = await desktopWindow(true);
   index.mockClear().mockResolvedValue({ directories: [], threads: Array.from({ length: 100 }, (_, i) => ({
