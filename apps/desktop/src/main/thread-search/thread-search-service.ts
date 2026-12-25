@@ -18,7 +18,6 @@ import type {
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import {
   normalizeNavigationThreadFilter,
-  passesNavigationThreadFilter,
 } from "@pwragent/shared/navigation-thread-filter";
 import {
   parseThreadSearchFilterQuery,
@@ -30,6 +29,11 @@ import {
   normalizeThreadSearchSemanticMode,
 } from "@pwragent/shared/contracts/thread-search";
 import type { ThreadSearchStorage } from "@pwragent/owner-core/thread-search-storage";
+import {
+  navigationFilterResultFields,
+  threadPassesNavigationFilter,
+  type NavigationFilterFactsReader,
+} from "../app-server/navigation-filter-facts";
 import type { RegistryThreadSearchOrigin } from "../app-server/registry-host-ports";
 import { getMainLogger } from "../log";
 import { awaitThreadSearchRead } from "./thread-search-cancellation";
@@ -52,6 +56,7 @@ export class ThreadSearchService {
     private readonly store: ThreadSearchStorage,
     private readonly listThreads: ThreadSearchThreadLister,
     private readonly contentAdapter?: ProviderTranscriptThreadSearchAdapter,
+    private readonly readFilterFacts?: NavigationFilterFactsReader,
   ) {}
 
   async search(
@@ -94,15 +99,20 @@ export class ThreadSearchService {
       signal?.throwIfAborted();
       this.store.upsertThreads(threads.slice(offset, offset + 64));
     }
+    // Scope before the join, so a project search does not read every thread.
+    const scopedThreads = threads.filter((thread) => matchesThreadSearchProjects(thread, projects));
+    const filterFacts = mergedThreadFilter && this.readFilterFacts
+      ? await awaitThreadSearchRead(() => this.readFilterFacts!(scopedThreads, signal), signal)
+      : undefined;
     const threadsByIdentity = new Map<string, AppServerThreadSummary>();
-    for (const thread of threads) {
-      threadsByIdentity.set(buildThreadIdentityKey(thread.source, thread.id), thread);
+    for (const thread of scopedThreads) {
+      const key = buildThreadIdentityKey(thread.source, thread.id);
+      threadsByIdentity.set(key, filterFacts?.get(key)?.row ?? thread);
     }
-    const identityKeys = threads
-      .filter((thread) =>
-        (!projects.length || matchesThreadSearchProjects(thread, projects))
-        && (!mergedThreadFilter || threadMatchesSearchFilter(thread, mergedThreadFilter)),
-      )
+    const identityKeys = scopedThreads
+      .filter((thread) => !mergedThreadFilter || threadPassesNavigationFilter(
+        thread, mergedThreadFilter, filterFacts?.get(buildThreadIdentityKey(thread.source, thread.id)),
+      ))
       .map((thread) => buildThreadIdentityKey(thread.source, thread.id));
     const metadataResults = this.store
       .search({
@@ -214,30 +224,14 @@ function mergeSearchThreadFilters(
   });
 }
 
-function threadMatchesSearchFilter(
-  thread: AppServerThreadSummary,
-  filter: NavigationThreadFilter,
-): boolean {
-  const summary = thread as Partial<NavigationThreadSummary> & AppServerThreadSummary;
-  const candidate = {
-    ...summary,
-    inbox: summary.inbox ?? { inInbox: false },
-  };
-  return passesNavigationThreadFilter(candidate, filter);
-}
-
 function attachThreadSummaryFields(
   result: ThreadSearchResult,
   thread: AppServerThreadSummary | undefined,
 ): ThreadSearchResult {
   if (!thread) return result;
-  const summary = thread as Partial<NavigationThreadSummary> & AppServerThreadSummary;
   return {
     ...result,
-    ...(summary.gitWorkingState ? { gitWorkingState: summary.gitWorkingState } : {}),
-    ...(summary.threadStatus ? { threadStatus: summary.threadStatus } : {}),
-    ...(summary.inbox ? { inbox: summary.inbox } : {}),
-    ...(summary.reactions?.length ? { reactions: summary.reactions } : {}),
+    ...navigationFilterResultFields(thread as Partial<NavigationThreadSummary> & AppServerThreadSummary),
   };
 }
 

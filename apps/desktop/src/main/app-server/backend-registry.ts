@@ -73,6 +73,7 @@ import {
 import type { RegistryHostPorts, RegistryReadThreadRequest } from "./registry-host-ports";
 import type { ThreadWorkspaceService } from "./thread-workspace-service";
 import type { ThreadDirectoryService } from "./thread-directory-service";
+import { readNavigationFilterFacts } from "./navigation-filter-facts";
 import { resolvePendingWindowsDirectoryKey } from "./navigation-windows-directory-aliases";
 import { refuseResolvedWorkMode } from "./required-work-mode";
 import { logUnpricedThreadUsageLine } from "./unpriced-usage-line-log";
@@ -3127,6 +3128,8 @@ export class DesktopBackendRegistry {
       threadHasActiveCodexReviewTurn: (...args: Parameters<typeof this.threadHasActiveCodexReviewTurn>) => this.threadHasActiveCodexReviewTurn(...args),
       threadHasActiveTurn: (...args: Parameters<typeof this.threadHasActiveTurn>) => this.threadHasActiveTurn(...args),
       threadSettleBusy: (params: { backend: AppServerBackendKind; threadId: string }) => registry.threadSettleBusy(params),
+      readNavigationFilterFacts: (threads: readonly AppServerThreadSummary[], signal?: AbortSignal) =>
+        readNavigationFilterFacts(registry, threads, signal),
       threadArchiveBusy: (params: { backend: AppServerBackendKind; threadId: string }): ThreadBusyRefusal | undefined => registry.threadArchiveBusy(params),
       threadHasBlockingWorkspaceMove: (...args: Parameters<ThreadWorkspaceService["threadHasBlockingWorkspaceMove"]>) => this.threadWorkspaceService.threadHasBlockingWorkspaceMove(...args),
       threadCheckoutReserved: (...args: Parameters<ThreadWorkspaceService["threadCheckoutReserved"]>) => this.threadWorkspaceService.threadCheckoutReserved(...args),
@@ -29391,6 +29394,7 @@ export class DesktopBackendRegistry {
         createThreadSearchStorage(),
         async (params) => await this.listThreadSearchCandidates(params),
         new ProviderTranscriptThreadSearchAdapter(async (params) => await this.readThreadForContentSearch(params)),
+        async (threads, signal) => await readNavigationFilterFacts(this, threads, signal),
       );
     }
     return await this.ownerThreadSearchService.search(request, signal);
