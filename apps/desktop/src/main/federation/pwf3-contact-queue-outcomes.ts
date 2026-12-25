@@ -127,7 +127,7 @@ export function createContactQueueTracker(options: {
       drop(id);
       return;
     }
-    if (client.threadsVersion < 9) {
+    if (client.threadsVersion < 10) {
       entry.watch?.suspend();
       entry.watch = undefined;
       entry.sessionSignal = undefined;
@@ -158,7 +158,7 @@ export function createContactQueueTracker(options: {
 
   return {
     watch(peer: string, receipt: TurnStartReceipt, client: ContactQueueWatchClient) {
-      if (!receipt.queueEntryId || !receipt.target.refusalReason || receipt.owner !== peer || client.threadsVersion < 9) return;
+      if (!receipt.queueEntryId || !receipt.target.refusalReason || receipt.owner !== peer || client.threadsVersion < 10) return;
       const id = JSON.stringify([peer, receipt.requestId]);
       drop(id);
       if (entries.size >= MAX_WATCHED_CONTACT_QUEUES) {
@@ -192,7 +192,7 @@ export function createContactQueueTracker(options: {
         }
         const client = options.client(entry.peer);
         if (!client || client.sessionSignal?.aborted) continue;
-        if (client.threadsVersion < 9) {
+        if (client.threadsVersion < 10) {
           entry.watch?.suspend();
           entry.watch = undefined;
           entry.sessionSignal = undefined;

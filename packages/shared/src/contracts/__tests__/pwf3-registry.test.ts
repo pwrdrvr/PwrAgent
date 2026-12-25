@@ -97,7 +97,7 @@ const examples = vectors(codec, sha256);
 const fromHex = (s: string) => Uint8Array.from(Buffer.from(s, "hex"));
 const support = {
   coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map(Object.values(ProfileId).map(k =>
-    [k, k === ProfileId.NAVIGATION ? 4 : k === ProfileId.CONNECT ? 10 : k === ProfileId.THREADS_CORE ? 9 : k === ProfileId.REALTIME_TCP || k === ProfileId.MESSAGING ? 3 : 2])),
+    [k, k === ProfileId.NAVIGATION ? 4 : k === ProfileId.CONNECT ? 10 : k === ProfileId.THREADS_CORE ? 10 : k === ProfileId.REALTIME_TCP || k === ProfileId.MESSAGING ? 3 : 2])),
 };
 const client = PeerRole.client;
 
@@ -721,7 +721,7 @@ it("refuses the Full Access marker below THREADS_CORE v6", () => {
   }
 });
 
-it("gates queued contact refusal reasons on THREADS_CORE v9 and messaging scope", () => {
+it("gates queued contact refusal reasons on THREADS_CORE v10 and messaging scope", () => {
   const base = { owner: "owner", requestId: "r", createdAtMs: 1n, payloadHash: new Uint8Array(32) };
   const target = { backend: "codex", threadId: "t", refusalReason: true as const };
   const dispatchOp = getPwf3Operation("command.dispatch", "turn.start")!;
@@ -740,11 +740,11 @@ it("gates queued contact refusal reasons on THREADS_CORE v9 and messaging scope"
   });
 
   for (const [method, wire] of [["command.dispatch", dispatch], ["command.receipt", lookup], ["events.subscribe", sub]] as const) {
-    expect(authorizePwf3Operation(PeerRole.client, { coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map([[2, 8]]) },
+    expect(authorizePwf3Operation(PeerRole.client, { coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map([[2, 9]]) },
       8191n, method, wire)).toBe(E.ERR_PROFILE_UNSUPPORTED);
-    expect(authorizePwf3Operation(PeerRole.client, { coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map([[2, 9]]) },
+    expect(authorizePwf3Operation(PeerRole.client, { coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map([[2, 10]]) },
       7n, method, wire)).toBe(E.ERR_SCOPE_DENIED);
-    expect(authorizePwf3Operation(PeerRole.client, { coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map([[2, 9]]) },
+    expect(authorizePwf3Operation(PeerRole.client, { coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map([[2, 10]]) },
       2055n, method, wire)).toBeUndefined();
   }
 
@@ -790,4 +790,22 @@ it("gates queued contact refusal reasons on THREADS_CORE v9 and messaging scope"
   const targetMap = (wireWithoutOptIn as Map<number, unknown>).get(12) as Map<number, unknown>;
   targetMap.delete(5);
   expect(() => validatePwf3Response("command.receipt", withoutOptInLookup, wireWithoutOptIn)).toThrow(SchemaError);
+});
+
+it("refuses thread_dependencies owner watch below THREADS_CORE v9 while preserving v5 interests", () => {
+  const watchRead = getPwf3Operation("domain.read", "owner.watch")!;
+  const watchSub = getPwf3Operation("events.subscribe", "owner")!;
+  for (const [version, interest, expected] of [
+    [5, "scheduled_actions", undefined],
+    [8, "thread_dependencies", E.ERR_PROFILE_UNSUPPORTED],
+    [9, "thread_dependencies", undefined],
+  ] as const) {
+    const negotiated = { coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map([[2, version]]) };
+    const readReq = encodeValue(watchRead.requestSchema, { tag: "owner.watch", selector: { owner: "owner", interest } });
+    expect(authorizePwf3Operation(PeerRole.client, negotiated, 8191n, "domain.read", readReq)).toBe(expected);
+    const subReq = encodeValue(watchSub.requestSchema, {
+      subId: 1, topic: "owner", scope: { owner: "owner", interest }, resume: { epoch: 1n, seq: 0n },
+    });
+    expect(authorizePwf3Operation(PeerRole.client, negotiated, 8191n, "events.subscribe", subReq)).toBe(expected);
+  }
 });

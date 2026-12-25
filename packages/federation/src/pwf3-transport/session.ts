@@ -7,7 +7,7 @@ import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema
 import { NativeSubscriptions, subscriptionReset } from "./subscriptions";
 import { decodeNativeRequest, decodeNativeResponse, registeredMethod, type NativeCall, type NativeRoute } from "./native-rpc";
 import * as crypto from "../pwf3-crypto/index";
-import { decodeCbor, encodeCbor } from "../pwf3/cbor";
+import { decodeCbor, DOMAIN_READ_CHUNK_BYTES, encodeCbor, MAX_STREAMED_CBOR_BYTES } from "../pwf3/cbor";
 import { Pwf3Codec, decodeWireError, encodeWireError, type Pwf3Frame } from "../pwf3/codec";
 import { collectionRule } from "../pwf3-navigation/policy";
 import type { FederationIngress } from "../ingress";
@@ -165,7 +165,9 @@ function budget(frame: Pwf3Frame, elapsed: number) {
   return { left, changed: true, method: map.get(1), frame: { ...frame, payload: encodeCbor(map) } };
 }
 
-function responseValid(call: NativeCall, frame: Pwf3Frame) {
+type StreamedReplyState = { chunks: number; bytes: number };
+
+function responseValid(call: NativeCall, frame: Pwf3Frame, state?: { streamed?: StreamedReplyState }) {
   const result = decodeCbor(frame.payload);
   if (!result.ok || !(result.value instanceof Map)) return false;
   const map = result.value;
@@ -176,6 +178,29 @@ function responseValid(call: NativeCall, frame: Pwf3Frame) {
     } catch {
       return false;
     }
+  }
+  if (call.method === "domain.read") {
+    if (frame.frameType === 5) {
+      if (map.size !== 2 || !map.has(1) || !map.has(2)) return false;
+      const seq = map.get(1);
+      const chunk = map.get(2);
+      const expectedSeq = state?.streamed?.chunks ?? 0;
+      if (typeof seq !== "number" || !Number.isInteger(seq) || seq !== expectedSeq) return false;
+      if (!(chunk instanceof Uint8Array) || chunk.length === 0 || chunk.length > DOMAIN_READ_CHUNK_BYTES) return false;
+      const nextBytes = (state?.streamed?.bytes ?? 0) + chunk.length;
+      if (nextBytes > MAX_STREAMED_CBOR_BYTES) return false;
+      if (state) state.streamed = { chunks: expectedSeq + 1, bytes: nextBytes };
+      return true;
+    }
+    if (state?.streamed) {
+      if (map.size !== 3 || !map.has(1) || !map.has(2) || !map.has(3)) return false;
+      const digest = map.get(3);
+      return map.get(1) === state.streamed.chunks
+        && map.get(2) === state.streamed.bytes
+        && digest instanceof Uint8Array && digest.length === 32;
+    }
+    if (map.size !== 1 || !map.has(1)) return false;
+    return decodeNativeResponse(call, map.get(1)!, false).ok;
   }
   const stream = frame.frameType === 5;
   const key = stream ? 2 : 1;
@@ -279,13 +304,15 @@ export class Session {
   get closeCode() { return this.closed; }
   private ping?: number;
   private running = new Map<number, {
-    task: AbortController; required: bigint; native?: NativeCall; routed?: boolean; onReplySettled?: () => void;
+    task: AbortController; required: bigint; native?: NativeCall; routed?: boolean;
+    streamed?: StreamedReplyState; onReplySettled?: () => void;
   }>();
   private readonly dataTasks = new Map<bigint, AbortController>();
   private readonly reverseTasks = new Map<bigint, AbortController>();
   private lifetime = new AbortController();
   private pendingRpc = new Map<number, {
-    remove: () => void; required: bigint; native?: NativeCall; startedAt: number; method: string; routed?: boolean;
+    remove: () => void; required: bigint; native?: NativeCall; startedAt: number; method: string;
+    routed?: boolean; streamed?: StreamedReplyState;
   }>();
   private timer: ReturnType<typeof setInterval>;
   private selected = 0n;
@@ -673,7 +700,10 @@ export class Session {
         || (frame.lane === 2 && frame.frameType === 5))) throw new Error("Invalid stream send");
       if (consumed && frame.lane !== 4) throw new Error("Consumption callback requires a realtime stream");
       const lifetime = frame.lane === 4 && frame.streamId >= 0x40000000
-        ? this.streamSignal(dataScope(frame), frame.streamId) : this.signal;
+        ? this.streamSignal(dataScope(frame), frame.streamId)
+        : frame.lane === 2 && frame.frameType === 5
+          ? (this.running.get(frame.streamId)?.task.signal ?? this.signal)
+          : this.signal;
       const closed = () => complete(false);
       const complete = (sent: boolean) => {
         lifetime.removeEventListener("abort", closed);
@@ -773,7 +803,7 @@ export class Session {
         } else if (frame.frameType === 2 || frame.frameType === 5) {
           const rpc = this.running.get(frame.streamId);
           if (rpc?.task.signal.aborted) return complete?.(false);
-          if (rpc?.native && !responseValid(rpc.native, frame)) {
+          if (rpc?.native && !responseValid(rpc.native, frame, rpc)) {
             rpc.task.abort();
             complete?.(false);
             return this.dispatchError(frame.streamId, E.ERR_INVALID_REQUEST, true, rpc.routed === true);
@@ -1307,8 +1337,9 @@ export class Session {
     if (frameType !== 1) {
       const rpc = this.pendingRpc.get(streamId);
       if (!rpc) return;
-      if (rpc.native && !responseValid(rpc.native, frame)) {
+      if (rpc.native && !responseValid(rpc.native, frame, rpc)) {
         rpc.remove();
+        if (frameType === 5) this.send({ lane: 2, streamId, flags: 0, frameType: 4, payload: fields(E.ERR_INVALID_REQUEST) }, undefined, rpc.routed);
         return this.dispatchError(streamId, E.ERR_INVALID_REQUEST);
       }
       if (frameType !== 5) rpc.remove();

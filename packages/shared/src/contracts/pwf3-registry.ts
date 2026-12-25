@@ -120,7 +120,7 @@ export type ThreadKey = Infer<typeof threadKey>;
 const project = row({ kind: lit("project"), projectKey: text(4106, 1) });
 const ownerTarget = row({ owner: peer });
 const watchScope = row({
-  owner: peer, interest: one("scheduled_actions", "agent_notifications", "todo_feed", "shutdown", "identity", "setup_proposals"),
+  owner: peer, interest: one("scheduled_actions", "agent_notifications", "todo_feed", "shutdown", "identity", "setup_proposals", "thread_dependencies"),
 });
 const assignmentFields = { instanceId: peer, source: one("auto", "override"), updatedAt: u53, removed: opt(bool) };
 export const ownerEvent = tagged("interest", 1, [
@@ -136,6 +136,7 @@ export const ownerEvent = tagged("interest", 1, [
     entries: array(row({ ...assignmentFields, basis: label, shortLabel: label }), 512),
   })],
   ["setup_proposals", row({ interest: lit("setup_proposals") })],
+  ["thread_dependencies", row({ interest: lit("thread_dependencies") })],
 ]);
 export type OwnerEvent = Infer<typeof ownerEvent>;
 
@@ -1451,7 +1452,7 @@ function buildCommands() {
     "turn.start": submit(
       row({
         threadId: id, backend: id, factoryAdmission: opt(lit(true)), durableFiles: opt(lit(true)),
-        // THREADS_CORE v9. Ask the owner to keep a queued contact refusal's reason on the receipt.
+        // THREADS_CORE v10. Ask the owner to keep a queued contact refusal's reason on the receipt.
         refusalReason: opt(lit(true)),
       }),
       turnInput,
@@ -1823,13 +1824,15 @@ function commandRecords<K extends string, T extends Schema, I extends Schema, R 
     acceptedAtMs: u64, updatedAtMs: u64, expiresAtMs: u64,
     queueEntryId: opt(id), result: opt(result), outcome: opt(one("completed", "failed", "cancelled")),
     tag: lit(tag), target, snapshot: replayCursor,
-  }), "owner receipt lifecycle", v =>
-    (v.state === "completed") === (v.outcome !== undefined)
-    && v.acceptedAtMs <= v.updatedAtMs && v.updatedAtMs <= v.expiresAtMs
-    && (tag !== "turn.queue" || v.queueEntryId !== undefined)
-    && (tag !== "turn.start" || !v.result || typeof v.result !== "object" || !("refusalReason" in v.result)
-      || (v.outcome === "cancelled" && typeof v.target === "object" && v.target !== null
-        && "refusalReason" in v.target && v.target.refusalReason === true)));
+  }), "owner receipt lifecycle", v => {
+    const r = v as { result?: unknown; target?: unknown };
+    return (v.state === "completed") === (v.outcome !== undefined)
+      && v.acceptedAtMs <= v.updatedAtMs && v.updatedAtMs <= v.expiresAtMs
+      && (tag !== "turn.queue" || v.queueEntryId !== undefined)
+      && (tag !== "turn.start" || !r.result || typeof r.result !== "object" || !("refusalReason" in r.result)
+        || (v.outcome === "cancelled" && typeof r.target === "object" && r.target !== null
+          && "refusalReason" in r.target && (r.target as { refusalReason?: unknown }).refusalReason === true));
+  });
   return { dispatch, lookup, receipt };
 }
 
@@ -2119,7 +2122,8 @@ function buildRegistry() {
   for (const tag of Object.keys(queries) as QueryTag[]) {
     const q = queries[tag];
     if (tag === "owner.watch") {
-      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag, profileVersion: 5 });
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag, profileVersion: 5 },
+        ({ selector }) => selector.interest === "thread_dependencies" ? { profileVersion: 9 } : {});
       continue;
     }
     if (tag === "todo.cards" || tag === "operator.queue" || tag === "research.records"
@@ -2295,7 +2299,7 @@ function buildRegistry() {
         if ("factoryAdmission" in target || "durableFiles" in target) {
           throw new SchemaError("constraint", ["target"], "contact refusal target");
         }
-        return { profileVersion: 9, requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_MESSAGING_MANAGE };
+        return { profileVersion: 10, requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_MESSAGING_MANAGE };
       }
       if (tag === "turn.start" && "durableFiles" in target) {
         if ("factoryAdmission" in target) throw new SchemaError("constraint", ["target"], "non-Factory file target");
@@ -2388,7 +2392,7 @@ function buildRegistry() {
           throw new SchemaError("constraint", ["typedInput"], "one source and the thread's own access");
         }
         return {
-          profileVersion: "refusalReason" in v.target ? 9 : 7,
+          profileVersion: "refusalReason" in v.target ? 10 : 7,
           requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_MESSAGING_MANAGE
             | (attached(v.typedInput) ? Pwf3GrantScope.SCOPE_BLOB_WRITE : 0n),
         };
@@ -2519,6 +2523,7 @@ function buildRegistry() {
   register("events.subscribe", 2, 1n, subscription("owner", watchScope), ack, {
     variant: "owner", profileVersion: 5, lane: 3, streaming: "server_stream", streamItemSchema: eventBatch(ownerEvent),
   }, request => ({
+    ...(request.scope.interest === "thread_dependencies" ? { profileVersion: 9 } : {}),
     streamItemSchema: eventBatch(refine(ownerEvent, "matching owner interest", event => event.interest === request.scope.interest)),
   }));
   subscribe("thread", 2, 3n, threadKey, threadEvent);

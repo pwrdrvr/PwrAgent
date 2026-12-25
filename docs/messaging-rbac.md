@@ -483,7 +483,7 @@ clearance: a schedule names the access of the one who wrote it. `/scheduled
 edit` therefore drops that access and its source, and keeps the model settings.
 
 An uncleared message is refused with the reason. A queued one is cancelled
-rather than held, so the messages behind it still run. On THREADS_CORE v9 and
+rather than held, so the messages behind it still run. On THREADS_CORE v10 and
 later, the contact's machine watches its queued message's command receipt and
 reports when the message starts, is cancelled, fails to start, or is refused
 with the reason. Older owners still accept the reply and keep the queued notice.

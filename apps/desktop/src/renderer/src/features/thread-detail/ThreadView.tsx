@@ -980,7 +980,10 @@ export type ThreadViewProps = {
   renderedTranscriptEntryLimit?: number;
   transcriptPagination?: AppServerThreadReplayPagination;
   updatingExecutionMode?: ThreadExecutionMode;
-  onActiveTurnIdChange?: (turnId?: string) => void;
+  onActiveTurnIdChange?: (
+    turnId?: string,
+    options?: { expectedTurnId?: string; onlyIfUnconfirmed?: boolean; clearPendingStatus?: boolean },
+  ) => void;
   skillCatalogTargetKey?: string;
   onEnsureSkillsLoaded?: (options?: { force?: boolean; includeCommands?: boolean }) => void | Promise<void>;
   codexSkillProfiles?: readonly CodexSkillProfile[];
@@ -1125,7 +1128,14 @@ export type ThreadViewProps = {
   onComposerInsertRequestHandled?: ComposerProps["onComposerInsertRequestHandled"];
   onDetachLaunchpadParent?: (directoryKey: string) => void;
   onSelectLaunchpadParent?: (launchpad: NavigationLaunchpadDraft) => void;
-  onPendingStatusChange?: (status?: string) => void;
+  onPendingStatusChange?: (
+    status?: string,
+    options?: {
+      expectedTurnId?: string;
+      preserveActiveTurn?: boolean;
+      restoreActiveTurnStatus?: boolean;
+    },
+  ) => void;
   /**
    * Called when the operator sends or steers a turn on a thread. The
    * Attention lens uses it as its only unread-clearing signal — focusing a

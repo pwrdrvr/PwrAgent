@@ -186,16 +186,16 @@ it.each([false, true])("preserves research pages, work versions and run receipts
 const flush = () => new Promise<void>(resolve => setImmediate(resolve));
 it.each([false, true])("delivers scoped owner changes only while authorized and watching, routed=%s", async routed => {
   const { client, owner, legacy } = await network(routed);
-  owner.caps.push("thread_todo_feed", "thread_todos", "agent_notifications", "scheduled_actions", "event_subscriptions");
+  owner.caps.push("thread_todo_feed", "thread_todos", "agent_notifications", "scheduled_actions", "thread_dependencies_v1", "event_subscriptions");
   const received = vi.fn();
   const failed = vi.fn();
   const ready = vi.fn();
-  const topics = ["agent_notifications", "scheduled_actions", "todo_feed"] as const;
+  const topics = ["agent_notifications", "scheduled_actions", "todo_feed", "thread_dependencies"] as const;
   const watches = topics.map(topic => client.watchOwner(topic, received, failed, ready));
   await Promise.all(watches.map(watch => watch.resume()));
   await flush();
   expect(failed.mock.calls).toEqual([]);
-  expect(ready).toHaveBeenCalledTimes(3);
+  expect(ready).toHaveBeenCalledTimes(4);
   received.mockClear();
   const { publisher } = owner.engine;
   const delta = { epoch: "epoch", revision: 9, removedIds: ["a"] };
@@ -204,17 +204,25 @@ it.each([false, true])("delivers scoped owner changes only while authorized and 
   publisher.agent("viewer", { backend: "codex", notification: {
     method: "navigation/invalidated", params: { sourceMethod: "thread/scheduledAction/updated" },
   } });
+  publisher.agent("viewer", { backend: "codex", notification: {
+    method: "thread/dependencies/updated", params: { threadId: "T", dependencyId: "cpu-wait-1" },
+  } });
   await flush();
   expect(received).toHaveBeenCalledWith({ interest: "todo_feed", delta });
   expect(received).toHaveBeenCalledWith({ interest: "scheduled_actions" });
   expect(received).toHaveBeenCalledWith({ interest: "agent_notifications" });
+  expect(received).toHaveBeenCalledWith({ interest: "thread_dependencies" });
   owner.caps.splice(owner.caps.indexOf("thread_todo_feed"), 1);
+  owner.caps.splice(owner.caps.indexOf("thread_dependencies_v1"), 1);
   publisher.ownerChanged({ interest: "todo_feed", delta });
+  publisher.agent("viewer", { backend: "codex", notification: {
+    method: "thread/dependencies/updated", params: { threadId: "T", dependencyId: "cpu-wait-2" },
+  } });
   watches.forEach(watch => watch.suspend());
   await flush();
   publisher.notificationsChanged(undefined);
   await flush();
-  expect(received).toHaveBeenCalledTimes(3);
+  expect(received).toHaveBeenCalledTimes(4);
   expect(legacy).not.toHaveBeenCalled();
 });
 
@@ -243,16 +251,17 @@ it("invalidates history before readiness and fences snapshot callbacks from repl
   }
   const old = link();
   old.install!();
-  expect(order).toEqual(["cleared", "federation/eventStream/changed"]);
+  expect(order).toEqual(["federation/eventStream/changed"]);
   old.ack!();
   const current = link();
   expect(old.suspend).toHaveBeenCalledOnce();
+  expect(order.at(-1)).toBe("cleared");
   order.length = 0;
   old.install!();
   old.ack!();
   current.install!();
   current.ack!();
-  expect(order).toEqual(["cleared", "federation/eventStream/changed", "ready"]);
+  expect(order).toEqual(["federation/eventStream/changed", "ready"]);
   manager.clearAll();
   expect(current.suspend).toHaveBeenCalledOnce();
 });

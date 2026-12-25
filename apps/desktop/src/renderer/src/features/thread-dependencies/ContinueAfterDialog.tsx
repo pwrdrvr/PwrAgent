@@ -43,6 +43,7 @@ import {
   needsDeliveryReview,
   type DeliveryReviewGroup,
 } from "./dependency-labels";
+import { isThreadDependencyRefreshEvent } from "./useThreadDependencyIndicators";
 import {
   dependencyThreadCandidates,
   dependencyThreadIdentity,
@@ -199,9 +200,14 @@ export function ContinueAfterDialog({ thread, desktopApi, localInstanceId, retur
     setRows([]); setMode("all"); setOnFailure("wait"); setError(undefined); setBusy(false); setContinuation("");
     setDeliver("agent"); setHandoff(false); setRepeat(false); setHoldMergeChoice(undefined); setMarking(undefined); setNote("");
     setReviewNotice(undefined);
-    // Updates arrive in bursts; apply only the newest list response.
+    // Updates arrive in bursts; coalesce event-driven refreshes and apply only
+    // the newest list response.
+    const REFRESH_DEBOUNCE_MS = 150;
     let latestRefresh = 0;
+    let refreshTimer: ReturnType<typeof setTimeout> | undefined;
     const refresh = async () => {
+      clearTimeout(refreshTimer);
+      refreshTimer = undefined;
       if (!available) return;
       const sequence = ++latestRefresh;
       try {
@@ -224,9 +230,14 @@ export function ContinueAfterDialog({ thread, desktopApi, localInstanceId, retur
     void refresh();
     // A wait on another thread can change this thread's list too.
     const unsubscribe = desktopApi?.onAgentEvent?.((event) => {
-      if (event.notification.method === "thread/dependencies/updated") void refresh();
+      if (!isThreadDependencyRefreshEvent(event)) return;
+      clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => {
+        refreshTimer = undefined;
+        if (!disposed) void refresh();
+      }, REFRESH_DEBOUNCE_MS);
     });
-    return () => { disposed = true; unsubscribe?.(); };
+    return () => { disposed = true; clearTimeout(refreshTimer); unsubscribe?.(); };
   }, [available, desktopApi, addressed]);
 
   const adding = view === "add";

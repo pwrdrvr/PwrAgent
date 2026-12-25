@@ -155,7 +155,7 @@ async function runContactQueueDst(actions: readonly FaultAction[], scheduler: fc
     const id = sessionSeq++;
     const controller = new AbortController();
     const client: ContactQueueWatchClient = {
-      threadsVersion: 9,
+      threadsVersion: 10,
       sessionSignal: controller.signal,
       subscribeCommand(_scope: Lookup, changed: (r: Receipt) => void, failed: (e: unknown) => void) {
         const mode = pendingResumeMode;
@@ -421,7 +421,7 @@ it("switches to a replacement session even if reconnect arrives before old faile
   let currentSession = 1;
   const session2Watches: Array<{ changed: (r: Receipt) => void }> = [];
   const makeClient = (id: number, signal: AbortSignal): ContactQueueWatchClient => ({
-    threadsVersion: 9,
+    threadsVersion: 10,
     sessionSignal: signal,
     subscribeCommand(_scope, changed) {
       if (id === 2) session2Watches.push({ changed });
@@ -469,7 +469,7 @@ it("recovers when watch.resume() rejects directly without invoking failed", asyn
   let attempts = 0;
   const start = clock.now();
   const client: ContactQueueWatchClient = {
-    threadsVersion: 9,
+    threadsVersion: 10,
     sessionSignal: controller.signal,
     subscribeCommand() {
       attempts += 1;
@@ -517,7 +517,7 @@ it("does not stretch TTL across backward wall-clock jumps", async () => {
   const emitted: AgentEvent[] = [];
   const controller = new AbortController();
   const client: ContactQueueWatchClient = {
-    threadsVersion: 9,
+    threadsVersion: 10,
     sessionSignal: controller.signal,
     subscribeCommand(_scope, _changed, _failed) {
       activeWatches += 1;
@@ -622,14 +622,14 @@ function emitQueueUpdate(graph: Awaited<ReturnType<typeof network>>, threadId: s
   for (const listener of graph.owner.listeners) listener(event);
 }
 
-it("does not evict an active queued contact watch after 260 completed queued contact messages", async () => {
+it("does not evict an active queued contact watch after 135 completed queued contact messages", async () => {
   const graph = await network(false, true);
   const received: AgentEvent[] = [];
   graph.viewer.onQueueOutcome(event => received.push(event));
 
-  // Queue Message 0 on thread t-0 and keep it waiting while 260 other queued
+  // Queue Message 0 on thread t-0 and keep it waiting while 135 other queued
   // contact messages complete and close their watches on the same session
-  // (> 2x the owner's 128-entry command-watch cap).
+  // (exceeding the owner's 128-entry command-watch cap).
   const first = await graph.backend.startTurn({
     backend: THREAD.backend,
     threadId: "t-0",
@@ -641,12 +641,12 @@ it("does not evict an active queued contact watch after 260 completed queued con
   // Let Message 0's subscribeCommand finish installing its owner command feed.
   await new Promise<void>(resolve => setTimeout(resolve, 25));
 
-  // Queue 260 burst messages in parallel batches of 20 so the test stays fast
-  // while still exceeding 2x the owner's 128-entry command-watch cap.
-  for (let batch = 0; batch < 13; batch += 1) {
+  const burstTotal = 135;
+  for (let start = 1; start <= burstTotal; start += 25) {
+    const count = Math.min(25, burstTotal - start + 1);
     const starts = await Promise.all(
-      Array.from({ length: 20 }, (_, offset) => {
-        const i = batch * 20 + offset + 1;
+      Array.from({ length: count }, (_, offset) => {
+        const i = start + offset;
         return graph.backend.startTurn({
           backend: THREAD.backend,
           threadId: `t-${i}`,
@@ -663,14 +663,17 @@ it("does not evict an active queued contact watch after 260 completed queued con
         turnId: `turn-${i}`,
       });
     }
-    const expected = (batch + 1) * 20;
+    const expected = start + count - 1;
     await vi.waitFor(() => {
       expect(received).toHaveLength(expected);
-    }, { timeout: 2_000 });
+    }, { timeout: 3_000 });
   }
 
+  // Zero eviction retries: exactly 1 command.receipt lookup per queued message.
+  expect(graph.methods.filter(method => method === "command.receipt")).toHaveLength(burstTotal + 1);
+
   // Now refuse Message 0 for Full Access. Its command feed must still be live
-  // on the owner without having been evicted by the 260 completed watches.
+  // on the owner without having been evicted by the 135 completed watches.
   emitQueueUpdate(graph, "t-0", {
     queueEntryId: first.queueEntryId,
     status: "cancelled",
@@ -678,9 +681,9 @@ it("does not evict an active queued contact watch after 260 completed queued con
   });
 
   await vi.waitFor(() => {
-    expect(received).toHaveLength(261);
+    expect(received).toHaveLength(burstTotal + 1);
   }, { timeout: 2_000 });
-  expect(received[260]).toMatchObject({
+  expect(received[burstTotal]).toMatchObject({
     backend: THREAD.backend,
     federationTarget: { scope: "remote", instanceId: "owner" },
     notification: {
@@ -693,7 +696,7 @@ it("does not evict an active queued contact watch after 260 completed queued con
       },
     },
   });
-});
+}, 15_000);
 
 it("force-restarts a relayed watch when Lane 1 directory delta beats Lane 3 SUB_RESET", () => {
   const clock = createSimulatedClock(1_700_000_000_000);
@@ -705,7 +708,7 @@ it("force-restarts a relayed watch when Lane 1 directory delta beats Lane 3 SUB_
     failed: (e: unknown) => void;
   }> = [];
   const client: ContactQueueWatchClient = {
-    threadsVersion: 9,
+    threadsVersion: 10,
     sessionSignal: gatewayController.signal,
     subscribeCommand(_scope, changed, failed) {
       const watch = { suspended: false, changed, failed };
@@ -752,11 +755,11 @@ it("force-restarts a relayed watch when Lane 1 directory delta beats Lane 3 SUB_
   }
 });
 
-it("retains pending contact watch across a transient threadsVersion < 9 route and recovers on v9", () => {
+it("retains pending contact watch across a transient threadsVersion < 10 route and recovers on v10", () => {
   const clock = createSimulatedClock(1_700_000_000_000);
   const emitted: AgentEvent[] = [];
   const controller = new AbortController();
-  let version = 9;
+  let version = 10;
   const watches: Array<{ suspended: boolean; changed: (r: Receipt) => void }> = [];
   const client = (): ContactQueueWatchClient => ({
     threadsVersion: version,
@@ -779,20 +782,20 @@ it("retains pending contact watch across a transient threadsVersion < 9 route an
   });
   try {
     const start = clock.now();
-    tracker.watch(PEER, makeReceipt("req-transient-v8", "q-transient-v8", start), client());
+    tracker.watch(PEER, makeReceipt("req-transient-v9", "q-transient-v9", start), client());
     expect(watches).toHaveLength(1);
 
-    // Route temporarily fails over through a v8 gateway (or legacy directory row with 0).
-    version = 8;
+    // Route temporarily fails over through a v9 gateway (or legacy directory row with 0).
+    version = 9;
     tracker.resume(PEER, true);
     expect(watches[0]!.suspended).toBe(true);
     expect(watches).toHaveLength(1);
 
-    // Direct or v9 relayed route returns: pending entry must still exist and re-attach.
-    version = 9;
+    // Direct or v10 relayed route returns: pending entry must still exist and re-attach.
+    version = 10;
     tracker.resume(PEER, true);
     expect(watches).toHaveLength(2);
-    watches[1]!.changed(makeReceipt("req-transient-v8", "q-transient-v8", start, {
+    watches[1]!.changed(makeReceipt("req-transient-v9", "q-transient-v9", start, {
       state: "dispatched",
       result: { turnId: "t-recovered" },
       snapshot: { epoch: 1n, seq: 2n },

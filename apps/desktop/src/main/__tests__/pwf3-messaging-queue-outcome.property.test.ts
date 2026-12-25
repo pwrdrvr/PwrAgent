@@ -1,3 +1,5 @@
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import {
@@ -220,7 +222,7 @@ it.each([false, true])("retires a queued contact notice once under duplicate and
   expect(harness.boundTurns).toEqual([{ key, entry: queueEntryId, turnId: "turn-early" }]);
 });
 
-it.each([[false, 7], [true, 7], [false, 8], [true, 8]])("keeps older owners working and preserves the queued notice (routed %s, v%i)", async (routed, version) => {
+it.each([[false, 7], [true, 7], [false, 8], [true, 8], [false, 9], [true, 9]])("keeps older owners working and preserves the queued notice (routed %s, v%i)", async (routed, version) => {
   const graph = await network(routed, true, undefined, undefined, version);
   const harness = createNoticeHarness();
   graph.viewer.onQueueOutcome(event => { void harness.router.handleBackendEvent(event); });
@@ -419,13 +421,15 @@ it("retires once across any permutation and duplication of router outcomes and n
 
 it("recovers the stored receipt when retrying a contact turn with an attachment and explicit queueEntryId", async () => {
   const graph = await network(false, true);
-  const dataBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/aV0AAAAASUVORK5CYII=";
+  const bytes = Buffer.from("release checklist");
+  const file = join(graph.root, "checklist.txt");
+  writeFileSync(file, bytes);
   const request = {
     ...thread,
     queueEntryId: "contact-attach-retry-1",
     input: [
-      { type: "text" as const, text: "Check this screenshot" },
-      { type: "image" as const, url: "data:image/png;base64," + dataBase64 },
+      { type: "text" as const, text: "Check this attachment" },
+      { type: "localFile" as const, name: "checklist.txt", path: file, mimeType: "text/plain", sizeBytes: bytes.length },
     ],
     messageOrigin: received,
   };

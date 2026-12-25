@@ -412,7 +412,7 @@ const rowValues = (page: any) => {
  * A thread's life through the owner methods both hosts implement: created,
  * named by its first prompt, listed, read, renamed and marked seen.
  */
-const FIRST_PROMPT_SCENARIO: Step[] = [
+const firstPromptScenario = (finishFirstTurn: (host: OwnerHost, threadId: string) => Promise<void>): Step[] => [
   { name: "list providers", method: "backend.listBackends", run: (host) => host.client.listBackends({}),
     values: (response) => ({ backends: response.backends?.map((backend: any) => backend.kind) }) },
   { name: "start a thread", method: "backend.startThread",
@@ -427,6 +427,7 @@ const FIRST_PROMPT_SCENARIO: Step[] = [
   { name: "start its first turn", method: "backend.startTurn",
     run: async (host, context) => {
       const turn = await host.client.startTurn({ ...ref(context), input: [{ type: "text", text: FIRST_PROMPT }] });
+      await finishFirstTurn(host, context.threadId!);
       await waitForTerminalTurn(host, { ...ref(context), turnId: turn.turnId }, "completed");
       expect((await host.client.readThread(ref(context))).replay.lastAssistantMessage).toBe("Fixture result");
       return turn;
@@ -3541,16 +3542,29 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
   }
 
   async function recordLifecycle(hostKind: "desktop" | "headless") {
-    return await withUnreadStartupOwner(hostKind, async (host, order) => {
+    // Starting a turn leaves work running in the owner. It reads the transcript
+    // once, and announces the turn's end itself if the turn is already over. It
+    // also runs a helper to name the thread. End the turn after both, or a busy
+    // machine orders them differently on each owner.
+    const completion = await openCodexGate();
+    const scenario = firstPromptScenario(async (host, threadId) => {
+      await completion.held;
+      let helperUpdates = 0;
+      await host.waitForEvent("thread/subAgents/updated", ({ notification }) =>
+        notification.method === "thread/subAgents/updated" && notification.params.threadId === threadId
+        && ++helperUpdates === 2, AbortSignal.timeout(5_000));
+      await completion.release();
+    });
+    try { return await withUnreadStartupOwner(hostKind, async (host, order) => {
       await order.publishInventory();
       await order.initializeBaseline();
       expect((await inbox(host)).entries, `${host.name} starts with an empty Inbox`).toEqual([]);
-      const missing = [...new Set(FIRST_PROMPT_SCENARIO.map(step => step.method))].filter(method => !host.methods.has(method));
+      const missing = [...new Set(scenario.map(step => step.method))].filter(method => !host.methods.has(method));
       expect(missing, `${host.name} does not implement methods the scenario uses`).toEqual([]);
       await host.drainEvents();
-      const records = await runScenario(host, FIRST_PROMPT_SCENARIO);
+      const records = await runScenario(host, scenario);
       return { methods: host.methods, records };
-    });
+    }, undefined, { PWRAGENT_TEST_TURN_COMPLETION_PORT: completion.port }); } finally { await completion.close(); }
   }
 
   it("fresh desktop and headless owner roots conform strictly across the whole thread lifecycle", ownTestBody(async () => {
