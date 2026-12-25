@@ -39,6 +39,7 @@ import { ThreadStartupSteps } from "./ThreadStartupSteps";
 import { LaunchpadFirstTurnError, LaunchpadStartupCancelledError } from "../../lib/launchpad-creation-client";
 import { ThreadServices } from "../federation/ThreadServices";
 import { OpenThreadLinkProvider, useThreadLinks } from "../federation/thread-links";
+import { useThreadLinks as useAppThreadLinks } from "../../lib/thread-links";
 import type { BackgroundTerminalsViewProps } from "./BackgroundTerminalsView";
 import type { AgentCommandsStatus } from "../../lib/useThreadSessionState";
 import { useEventCallback } from "../../lib/useEventCallback";
@@ -1972,11 +1973,18 @@ export function ThreadView(props: ThreadViewProps) {
     visibleEntries: visibleTranscriptEntries,
     visiblePagination: visibleTranscriptPagination,
   } = transcriptWindow;
+  const appThreadLinks = useAppThreadLinks();
   const openWorkerThread = useEventCallback((worker: TaskThread & { turnId?: string }) => {
-    void props.desktopApi?.openThreadInMainWindow?.({
-      ...worker,
-      ...(threadOwnerTarget?.scope === "remote" ? { federationTarget: threadOwnerTarget } : {}),
-    });
+    if (threadOwnerTarget?.scope === "remote") {
+      appThreadLinks?.show({
+        backend: worker.backend,
+        threadId: worker.threadId,
+        instanceId: threadOwnerTarget.instanceId,
+        title: "",
+      });
+      return;
+    }
+    void props.desktopApi?.openThreadInMainWindow?.(worker);
   });
   const delegationJump = useDelegationResultJump(
     props.transcriptEntries,

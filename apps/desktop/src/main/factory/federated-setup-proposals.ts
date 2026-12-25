@@ -214,12 +214,16 @@ export class FederatedSetupProposals {
   async list(windowTarget: FederationRemoteTarget | undefined): Promise<SetupProposal[]> {
     if (windowTarget) {
       let owner = this.owners.get(windowTarget.instanceId);
-      if (!owner) return [];
-      if (!owner.loaded) {
+      while (owner && !owner.loaded) {
         if (owner.reading) await owner.reading;
         else await this.refresh(windowTarget.instanceId);
+        const next = this.owners.get(windowTarget.instanceId);
+        if (!next || next === owner) {
+          owner = next;
+          break;
+        }
+        owner = next;
       }
-      owner = this.owners.get(windowTarget.instanceId);
       if (!owner) return [];
       return this.projectedPeerProposals(owner);
     }
@@ -290,7 +294,9 @@ export class FederatedSetupProposals {
           : [stamped, ...owner.proposals];
         owner.proposals = next;
         owner.loaded = true;
-        if (seq > owner.applied) owner.applied = seq;
+        // Advance applied past any read that started before this decision committed so an
+        // in-flight pre-decide remoteList cannot regress owner.proposals when it finishes.
+        owner.applied = ++owner.sent;
         const signature = snapshotSignature(next);
         if (signature !== owner.signature) {
           owner.signature = signature;

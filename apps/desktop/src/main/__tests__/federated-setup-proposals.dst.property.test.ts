@@ -514,6 +514,14 @@ describe("FederatedSetupProposals DST & scaling invariants", () => {
     const firstReadPromise = new Promise<SetupProposalListResponse>((resolve) => {
       finishFirstRead = resolve;
     });
+    let releaseSecondRead!: () => void;
+    const secondReadStarted = new Promise<void>((resolve) => {
+      releaseSecondRead = resolve;
+    });
+    let finishSecondRead!: (reply: SetupProposalListResponse) => void;
+    const secondReadPromise = new Promise<SetupProposalListResponse>((resolve) => {
+      finishSecondRead = resolve;
+    });
 
     const coordinator = new FederatedSetupProposals({
       now: () => clock.now(),
@@ -527,18 +535,8 @@ describe("FederatedSetupProposals DST & scaling invariants", () => {
           releaseFirstRead();
           return await firstReadPromise;
         }
-        return {
-          proposals: [makeProposal({
-            id: "p-reconnected",
-            ownerId: "m4-mini",
-            ownerLabel: "M4 Mini",
-            version: 2,
-            status: "pending",
-            createdAt: baseTime,
-            expiresAt: baseTime + 15 * 60_000,
-          })],
-          ownerNow: clock.now(),
-        };
+        releaseSecondRead();
+        return await secondReadPromise;
       },
       remoteDecide: async () => {
         throw new Error("unused");
@@ -559,12 +557,108 @@ describe("FederatedSetupProposals DST & scaling invariants", () => {
       coordinator.syncPeers();
       connected = true;
       coordinator.syncPeers();
-      await Promise.resolve();
-      await Promise.resolve();
-      // Now finish the stale read from the old connection.
+      await secondReadStarted;
+      // Settle the old connection's read BEFORE the reconnected read completes.
       finishFirstRead({ proposals: [], ownerNow: clock.now() });
+      await Promise.resolve();
+      finishSecondRead({
+        proposals: [makeProposal({
+          id: "p-reconnected",
+          ownerId: "m4-mini",
+          ownerLabel: "M4 Mini",
+          version: 2,
+          status: "pending",
+          createdAt: baseTime,
+          expiresAt: baseTime + 15 * 60_000,
+        })],
+        ownerNow: clock.now(),
+      });
       const items = await pendingList;
       expect(items.map((item) => item.id)).toEqual(["p-reconnected"]);
+    } finally {
+      clock.restore();
+    }
+  });
+
+  it("pinned: ignores in-flight remoteList started before decide finishes so stale pre-decide state never overwrites applied", async () => {
+    const baseTime = Date.UTC(2026, 11, 22, 21, 24, 40);
+    const clock = createSimulatedClock(baseTime);
+    const pendingProposal = makeProposal({
+      id: "p-inflight-read",
+      ownerId: "m4-mini",
+      ownerLabel: "M4 Mini",
+      version: 1,
+      status: "pending",
+      createdAt: baseTime,
+      expiresAt: baseTime + 15 * 60_000,
+    });
+    const appliedProposal: SetupProposal = {
+      ...pendingProposal,
+      status: "applied",
+      approvedGrants: ["pr_late"],
+      readbackAt: baseTime + 1_000,
+      outcome: {
+        status: "applied",
+        readback: [{ setting: "factory.pr.late", value: true }],
+        remaining: [],
+      },
+    };
+    let listCall = 0;
+    let releaseStaleRead!: () => void;
+    const staleReadStarted = new Promise<void>((resolve) => {
+      releaseStaleRead = resolve;
+    });
+    let finishStaleRead!: (reply: SetupProposalListResponse) => void;
+    const staleReadPromise = new Promise<SetupProposalListResponse>((resolve) => {
+      finishStaleRead = resolve;
+    });
+    let finishDecide!: (reply: SetupProposalDecideResponse) => void;
+    const decidePromise = new Promise<SetupProposalDecideResponse>((resolve) => {
+      finishDecide = resolve;
+    });
+
+    const coordinator = new FederatedSetupProposals({
+      now: () => clock.now(),
+      localList: async () => ({ proposals: [], ownerNow: clock.now() }),
+      localDecide: async () => {
+        throw new Error("unused");
+      },
+      remoteList: async () => {
+        listCall += 1;
+        if (listCall === 1) return { proposals: [pendingProposal], ownerNow: baseTime };
+        if (listCall === 2) {
+          releaseStaleRead();
+          return await staleReadPromise;
+        }
+        throw new Error("transient failure on trailing refresh");
+      },
+      remoteDecide: async () => await decidePromise,
+      peers: () => [{ target: { scope: "remote", instanceId: "m4-mini" }, label: "M4 Mini", canDecide: true }],
+      watch: () => undefined,
+      changed: () => undefined,
+    });
+
+    try {
+      coordinator.syncPeers();
+      await coordinator.list({ scope: "remote", instanceId: "m4-mini" });
+      expect(listCall).toBe(1);
+
+      const deciding = coordinator.decide(
+        { id: "p-inflight-read", version: 1, action: "approve", grants: ["pr_late"], federationTarget: { scope: "remote", instanceId: "m4-mini" } },
+        { scope: "remote", instanceId: "m4-mini" },
+      );
+      // A refresh starts while decide is in flight (higher viewer seq than decide's start seq).
+      const staleRefresh = coordinator.refresh("m4-mini");
+      await staleReadStarted;
+      // Decide finishes FIRST with applied state.
+      finishDecide({ proposal: appliedProposal, ownerNow: baseTime + 1_000 });
+      await deciding;
+      // Now the pre-decide remoteList finishes with stale pending state.
+      finishStaleRead({ proposals: [pendingProposal], ownerNow: baseTime + 200 });
+      await staleRefresh;
+
+      const visible = await coordinator.list({ scope: "remote", instanceId: "m4-mini" });
+      expect(visible[0]?.status).toBe("applied");
     } finally {
       clock.restore();
     }

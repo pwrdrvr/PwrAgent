@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
 import type { SetupProposal } from "@pwragent/shared/setup-proposal";
@@ -95,10 +95,46 @@ describe("federated setup proposal visibility and expiry UX", () => {
     render(<ThreadSetup origin={ORIGIN} ownerTarget={M4_MINI} />);
     const card = await screen.findByRole("article", { name: "Setup proposal" });
     expect(card).toHaveTextContent("M4 Mini");
-    expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
+    const approveButton = screen.getByRole("button", { name: "Approve" });
+    expect(approveButton).toBeEnabled();
+    fireEvent.click(approveButton);
+    await waitFor(() => expect(decide).toHaveBeenCalledWith({
+      id: "setup-m4-1",
+      version: 1,
+      action: "approve",
+      grants: ["track_project"],
+      federationTarget: M4_MINI,
+    }));
   });
 
-  it("shows an unambiguous 4-digit year local deadline, remaining time, next action, and $0 cap refresh explanation", () => {
+  it("does not schedule setup countdown timers in useApprovalNotices when the proposal thread is already open", async () => {
+    const item = remoteProposal({ createdAt: Date.now() - 30_000, expiresAt: Date.now() + 870_000, ownerNow: Date.now() });
+    vi.stubGlobal("pwragent", {
+      listSetupProposals: async () => [item],
+      decideSetupProposal: vi.fn(async () => item),
+      onSetupProposalsChanged: () => () => undefined,
+      openThreadInMainWindow: vi.fn(),
+    });
+    const remoteKey = federatedThreadIdentityKey({ backend: ORIGIN.backend, threadId: ORIGIN.threadId, target: M4_MINI });
+    let renders = 0;
+    const { result } = renderHook(() => {
+      renders += 1;
+      return useApprovalNotices({
+        waits: [],
+        selectedThreadKey: remoteKey,
+        onReview: vi.fn(),
+        threadTitleForKey: () => "Fallback",
+      });
+    });
+    await waitFor(() => expect(renders).toBeGreaterThanOrEqual(2));
+    expect(result.current).toEqual([]);
+    const timeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    // Re-rendering while selectedThreadKey hides the notice must not schedule a 5-30s countdown tick.
+    expect(timeoutSpy).not.toHaveBeenCalled();
+    timeoutSpy.mockRestore();
+  });
+
+  it("shows an unambiguous 4-digit year local deadline, remaining time, next action, and $0 cap refresh explanation", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(V1_CREATED_AT + 60_000);
     const pendingV1 = remoteProposal({
@@ -112,6 +148,7 @@ describe("federated setup proposal visibility and expiry UX", () => {
     expect(card).not.toHaveTextContent(/\b12\/22\/26\b/);
     expect(card).toHaveTextContent(/14m left/);
 
+    const expiredDecide = vi.fn();
     vi.setSystemTime(V1_EXPIRES_AT + 60_000);
     const expiredV1 = remoteProposal({
       status: "expired",
@@ -119,11 +156,20 @@ describe("federated setup proposal visibility and expiry UX", () => {
       expiresAt: V1_EXPIRES_AT,
       ownerNow: V1_EXPIRES_AT + 60_000,
     });
-    view.rerender(<SetupProposalCard proposal={expiredV1} busy={false} decide={vi.fn()} />);
+    view.rerender(<SetupProposalCard proposal={expiredV1} busy={false} decide={expiredDecide} />);
     expect(card).toHaveTextContent(/15-minute/i);
     expect(card).toHaveTextContent(/not dismissed or denied/i);
     expect(card).toHaveTextContent(/\$0/);
-    expect(card).toHaveTextContent(/Refresh proposal/i);
+    const refreshButton = screen.getByRole("button", { name: "Refresh proposal" });
+    await act(async () => {
+      fireEvent.click(refreshButton);
+    });
+    expect(expiredDecide).toHaveBeenCalledWith({
+      id: "setup-m4-1",
+      version: 1,
+      action: "refresh",
+      federationTarget: M4_MINI,
+    });
 
     vi.setSystemTime(V2_CREATED_AT);
     const pendingV2 = remoteProposal({

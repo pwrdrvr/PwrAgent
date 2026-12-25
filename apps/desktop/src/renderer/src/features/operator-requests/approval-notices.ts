@@ -1,4 +1,5 @@
 import { getDesktopApi } from "../../lib/desktop-api";
+import { useThreadLinks } from "../../lib/thread-links";
 import { SELF_APPROVAL_WARNING, useSetupApprovals } from "../../lib/useSetupProposals";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { SubmitServerRequestRequest } from "@pwragent/shared/contracts/agent";
@@ -421,23 +422,7 @@ export function useApprovalNotices(
     reviewCiDeployment, runningTodoIds = NO_IDS,
   } = input;
   const setups = useSetupApprovals();
-  const [setupClockTick, setSetupClockTick] = useState(0);
-  useEffect(() => {
-    if (setups.length === 0) return;
-    const now = Date.now();
-    let shortestRemaining = Infinity;
-    for (const entry of setups) {
-      const timing = computeSetupTiming(entry, now, entry.observedAt);
-      if (!timing.expired) shortestRemaining = Math.min(shortestRemaining, timing.remainingMs);
-    }
-    if (!Number.isFinite(shortestRemaining)) return;
-    const stepMs = shortestRemaining <= 65_000 ? 5_000 : 30_000;
-    const timer = setTimeout(
-      () => setSetupClockTick((value) => value + 1),
-      Math.min(stepMs, Math.max(1_000, shortestRemaining)),
-    );
-    return () => clearTimeout(timer);
-  }, [setupClockTick, setups]);
+  const threadLinks = useThreadLinks();
   const [confirmingKey, setConfirmingKey] = useState<string>();
   const [ciErrors, setCiErrors] = useState<ReadonlyMap<string, string>>(() => new Map());
   const ciApprovals = useMemo(() => ciApprovalTodos.flatMap((todo) => threadTodoCiApprovals(todo)
@@ -454,6 +439,27 @@ export function useApprovalNotices(
     });
   }, [ciKeys]);
   const [hiddenKeys, setHiddenKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const visibleSetups = useMemo(
+    () => setups.filter(({ key, threadKey }) => threadKey !== selectedThreadKey && !hiddenKeys.has(key)),
+    [setups, selectedThreadKey, hiddenKeys],
+  );
+  const [setupClockTick, setSetupClockTick] = useState(0);
+  useEffect(() => {
+    if (visibleSetups.length === 0) return;
+    const now = Date.now();
+    let shortestRemaining = Infinity;
+    for (const entry of visibleSetups) {
+      const timing = computeSetupTiming(entry, now, entry.observedAt);
+      if (!timing.expired) shortestRemaining = Math.min(shortestRemaining, timing.remainingMs);
+    }
+    if (!Number.isFinite(shortestRemaining)) return;
+    const stepMs = shortestRemaining <= 65_000 ? 5_000 : 30_000;
+    const timer = setTimeout(
+      () => setSetupClockTick((value) => value + 1),
+      Math.min(stepMs, Math.max(1_000, shortestRemaining)),
+    );
+    return () => clearTimeout(timer);
+  }, [setupClockTick, visibleSetups]);
   const [answers, setAnswers] = useState<ReadonlyMap<string, ApprovalNoticeAnswer>>(
     () => new Map(),
   );
@@ -522,7 +528,7 @@ export function useApprovalNotices(
         waits, selectedThreadKey, hiddenKeys, threadTitleForKey, onReview, onHide, onHideAll,
         ...(onAnswer ? { onAnswer, answers } : {}),
       }),
-      ...setups.filter(({ key, threadKey }) => threadKey !== selectedThreadKey && !hiddenKeys.has(key))
+      ...visibleSetups
         .map(({
           key, threadKey, project, origin, originTitle, selfApprovalRefused,
           federationTarget, ownerLabel, createdAt, expiresAt, ownerNow, observedAt,
@@ -560,11 +566,14 @@ export function useApprovalNotices(
                     ...origin,
                     ...(federationTarget ? { instanceId: federationTarget.instanceId } : {}),
                   });
-                } else {
-                  void getDesktopApi()?.openThreadInMainWindow?.({
+                } else if (federationTarget) {
+                  threadLinks?.show({
                     ...origin,
-                    ...(federationTarget ? { federationTarget } : {}),
+                    instanceId: federationTarget.instanceId,
+                    title: ownerTitle || threadTitleForKey(threadKey),
                   });
+                } else {
+                  void getDesktopApi()?.openThreadInMainWindow?.(origin);
                 }
               },
             }],
@@ -594,7 +603,7 @@ export function useApprovalNotices(
           : undefined)),
     ];
   }, [
-    waits, selectedThreadKey, hiddenKeys, threadTitleForKey, onReview, onReviewThread, onHide, onHideAll,
-    onAnswer, answers, ciApprovals, setups, setupClockTick, hide, reviewCiDeployment, confirmingKey, runningTodoIds, ciErrors, setCiError,
+    waits, selectedThreadKey, hiddenKeys, threadTitleForKey, onReview, onReviewThread, threadLinks, onHide, onHideAll,
+    onAnswer, answers, ciApprovals, visibleSetups, setupClockTick, hide, reviewCiDeployment, confirmingKey, runningTodoIds, ciErrors, setCiError,
   ]);
 }
