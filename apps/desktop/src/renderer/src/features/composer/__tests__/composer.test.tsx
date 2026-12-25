@@ -15514,7 +15514,7 @@ describe("Composer", () => {
     // The owning FIFO is the oracle: a queued response has no user item in
     // the provider transcript and cannot establish a new thinking state.
     await waitFor(() => expect(removeOptimisticMessage).toHaveBeenCalledWith("optimistic-queued-reply"));
-    expect(onPendingStatusChange).toHaveBeenLastCalledWith(undefined);
+    expect(onPendingStatusChange).toHaveBeenLastCalledWith(undefined, { preserveActiveTurn: true });
     expect(screen.getByLabelText("Queued message")).toHaveTextContent("did this finish?");
   });
 
@@ -32581,8 +32581,8 @@ describe("Composer", () => {
       });
       expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument();
     });
-    expect(onActiveTurnIdChange).toHaveBeenCalledWith(undefined);
-    expect(onPendingStatusChange).toHaveBeenCalledWith(undefined);
+    expect(onActiveTurnIdChange).toHaveBeenCalledWith(undefined, { expectedTurnId: "turn-stale", clearPendingStatus: true });
+    expect(onPendingStatusChange).toHaveBeenCalledWith(undefined, { expectedTurnId: "turn-stale" });
     expect(
       screen.queryByText(/no active turn to interrupt/i)
     ).not.toBeInTheDocument();
