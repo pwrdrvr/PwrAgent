@@ -1117,7 +1117,7 @@ describe("Antigravity ACP overlapping-prompt steering model", () => {
         used: 420_000,
         size: 1_048_576,
       });
-      expect(usageEvents).toEqual([{ used: 420_000, source: undefined }]);
+      expect(usageEvents).toEqual([]);
       expect(client.isSessionCompacting(session.sessionId)).toBe(true);
 
       // Prompt 1 detaches; /compact summarization reports slightly lower 415k.
@@ -1128,7 +1128,7 @@ describe("Antigravity ACP overlapping-prompt steering model", () => {
         used: 415_000,
         size: 1_048_576,
       });
-      // Must stay compacting and keep 415k buffered (not flush 420k as compaction or emit 415k as ordinary).
+      // Outgoing 420k flushes as ordinary while 415k stays buffered as summary; compacting remains active.
       expect(client.isSessionCompacting(session.sessionId)).toBe(true);
       expect(usageEvents).toEqual([{ used: 420_000, source: undefined }]);
 
