@@ -183,14 +183,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   const changedThreads = ({ kind, value }: Extract<Dispatch, { tag: "todo.change" }>["typedInput"]): (ThreadKey | undefined)[] => {
     if ("threadId" in value) return [value];
     const ids = "items" in value ? value.items.map(item => item.id) : [value.id];
-    // A batch can name thousands of reviews, so list them once.
-    let reviews: Map<string, ThreadKey> | undefined;
     return ids.map(id => {
       const reviewId = kind === "updateReview" ? id : id.startsWith("review:") ? id.slice("review:".length) : undefined;
-      if (reviewId !== undefined) {
-        reviews ??= new Map(desktop.reviews.listReviews({ status: "all" }).reviews.map(review => [review.id, review]));
-        return reviews.get(reviewId);
-      }
+      if (reviewId !== undefined) return desktop.readReview(reviewId);
       try {
         return desktop.reviewedStart.get(id);
       } catch {

@@ -143,6 +143,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
       notices: async () => ({ ok: true, snapshot: { unread: [{ ...thread, id: "n", title: "Ready", deliveredAt: 11 }],
         scheduled: [], earlier: [] } }),
       reviews: { listReviews: () => ({ reviews: [{ ...thread, id: "r", updatedAt: 1, status: "open" }] }) },
+      readReview: () => undefined,
       research: { listMathosSwarms: async () => ({ ok: true, swarms: [{ session: "s", swarm: "alpha" }] }) },
       factoryProjects: async () => ({ projects: [{ ownerProjectKey: "pr", label: "Example", repositoryKey: "github.com/a/b" }] }),
       messagingPlatforms: async () => [{ platform: "slack", health: "connected", changedAt: 12 }],

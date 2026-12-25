@@ -216,7 +216,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
         if (current.status !== "open" || current.updatedAt !== revision) {
           throw new ThreadTodoError("conflict", "This to-do changed. Refresh and try again.");
         }
-        const updated = todos.resolve({ id: current.id, status });
+        const updated = todos.resolve({ id: current.id, status, seenUpdatedAt: revision });
         return { updatedAt: updated.updatedAt };
       },
       check: async ({ id, stepId, backend, threadId, revision, checked }) => {
@@ -229,6 +229,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
         if (!step) throw new ThreadTodoError("not_found", "Checklist item not found.");
         const updated = todos.setItemsChecked({
           id: current.id,
+          seenUpdatedAt: revision,
           check: checked ? [stepId] : [],
           uncheck: checked ? [] : [stepId],
           ...(checked && step.prerequisite && current.action?.type === "start_thread"
@@ -260,7 +261,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
           throw new ThreadTodoError("conflict", "This to-do changed. Refresh and try again.");
         }
         if (actionId === "done") {
-          const updated = todos.resolve({ id: current.id, status: "done" });
+          const updated = todos.resolve({ id: current.id, status: "done", seenUpdatedAt: revision });
           return { updatedAt: updated.updatedAt, result: updated.result };
         }
         if (actionId === "start_review") {
@@ -290,6 +291,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
           const mergeMethod = methodPart === "squash" || methodPart === "merge" || methodPart === "rebase"
             ? methodPart as ThreadTodoMergeMethod : undefined;
           const updated = await todos.runAction(current.id, {
+            seenUpdatedAt: revision,
             ...(mergeMethod ? { mergeMethod, rememberMergeMethod: true } : {}),
           });
           if (updated.error) throw new ThreadTodoError("invalid_arguments", updated.error);
@@ -310,6 +312,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
             throw new ThreadTodoError("conflict", "The proposal changed. Refresh and review it before starting.");
           }
           const updated = await todos.runAction(current.id, {
+            seenUpdatedAt: revision,
             seenPrompt: current.action.prompt,
             seenExecutionMode: start.executionMode,
             seenNativeAccessMode: start.nativeAccessMode ?? "none",
@@ -325,7 +328,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
           if (current.action?.type !== actionId) {
             throw new ThreadTodoError("invalid_arguments", "This action does not match the to-do card.");
           }
-          const updated = await todos.runAction(current.id);
+          const updated = await todos.runAction(current.id, { seenUpdatedAt: revision });
           if (updated.error) throw new ThreadTodoError("invalid_arguments", updated.error);
           return { updatedAt: updated.updatedAt, result: updated.result };
         }

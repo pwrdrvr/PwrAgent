@@ -87,7 +87,10 @@ async function sweep({ client, owner }: Awaited<ReturnType<typeof narrowed>>) {
     } catch {
       continue;
     }
-    outcomes[tag] = (await send(client, { tag, target: foreign, typedInput: sample(schema.input.describe()) })).code;
+    // The owner refuses an unknown access level before it looks at the origin.
+    const level = (tag === "execution.set" || tag === "execution.queue") && { mode: "default" };
+    const typedInput = { ...sample(schema.input.describe()) as object, ...level };
+    outcomes[tag] = (await send(client, { tag, target: foreign, typedInput })).code;
   }
   expect(unbind).not.toHaveBeenCalled();
   return outcomes;
@@ -193,23 +196,31 @@ it("todo.change by ID reaches only cards and reviews on a thread the viewer's or
   expect(reviews.get(myReview.id)!.status).toBe(status);
 });
 
-it("todo.change reads the review list once, however many reviews it names", async () => {
-  const { client, owner, reviews } = await narrowed();
+// A list stops at 500 reviews, newest first, so it can neither prove nor deny
+// who owns an older one. Reading it for each ID also made a batch quadratic.
+it("finds the thread of a review by its ID, beyond what a list shows", async () => {
+  const { client, db, owner, reviews } = await narrowed();
   owner.engine.origins.created(decideThreadAuthority({
     actor: "viewer", directAdmin: false, fullThreadAccess: false, canOperate: true,
   }), own.backend, "mine");
+  const record = (threadId: string, sourceKey: string) =>
+    reviews.record({ ...own, threadId }, { sourceKey, title: "Review", items: [], createdAt: 1 });
+  const [first, second, third] = ["first", "second", "third"].map(key => record("mine", key));
+  db.raw.transaction(() => {
+    for (let index = 0; index < 500; index++) {
+      reviews.record({ ...own, threadId: "other" }, { sourceKey: String(index), title: "Newer", items: [] });
+    }
+  })();
+  const listed = new Set(reviews.list({ status: "all" }).map(({ id }) => id));
+  expect([first, second, third].map(review => listed.has(review!.id))).toEqual([false, false, false]);
   const lists = vi.spyOn(owner.desktop.reviews, "listReviews");
-  const reads = async (count: number) => {
-    const items = Array.from({ length: count }, (_, index) => ({ status: "dismissed", id: "review:"
-      + reviews.record({ ...own, threadId: "mine" }, { sourceKey: count + "-" + index, title: "Review", items: [] }).id }));
-    lists.mockClear();
-    const { receipt } = await send(client, { tag: "todo.change", target: { owner: "owner" }, typedInput: { kind: "resolveTodosBatch", value: { items } } });
-    expect(receipt).toMatchObject({ state: "completed" });
-    return lists.mock.calls.length;
-  };
-  const one = await reads(1);
-  expect(one).toBeGreaterThan(0);
-  expect(await reads(12)).toBe(one);
+  const change = async (kind: string, value: object) =>
+    (await send(client, { tag: "todo.change", target: { owner: "owner" }, typedInput: { kind, value } })).receipt;
+  expect(await change("updateReview", { id: first!.id, status: "dismissed" })).toMatchObject({ outcome: "completed" });
+  const items = [second, third].map(review => ({ id: "review:" + review!.id, status: "dismissed" }));
+  expect(await change("resolveTodosBatch", { items })).toMatchObject({ outcome: "completed" });
+  expect([first, second, third].map(review => reviews.get(review!.id)!.status)).toEqual(["dismissed", "dismissed", "dismissed"]);
+  expect(lists).not.toHaveBeenCalled();
 });
 
 // RFC 8.6: a to-do write carries its target, item ID and revision. The owner
@@ -287,6 +298,52 @@ it("refuses the revision before an edit made in the same millisecond", async () 
   expect(await change("todo.resolve", { itemId: seen.id, revision: at(seen.updatedAt) })).toMatchObject({ outcome: "failed" });
   expect(cards.get(seen.id)).toMatchObject({ title: "Edited", status: "open" });
   expect(reviews.get(review.id)).toEqual(review);
+});
+
+// Another instance can share this profile, so a card can change after the
+// owner checks its revision and before it writes.
+for (const [tag, { input }] of Object.entries(compact)) {
+  it(tag + " refuses a card that another instance edits after the check", async () => {
+    const { owner, cards, add, change } = await todoGraph();
+    const card = add(tag);
+    vi.spyOn(owner.desktop.reviewedStart, "get").mockImplementationOnce(id => {
+      const checked = cards.get(id);
+      cards.update({ id, title: "Edited" });
+      return checked;
+    });
+    const receipt = await change(tag, { itemId: card.id, ...input(card), revision: at(card.updatedAt) });
+    expect(receipt).toMatchObject({ state: "completed", outcome: "failed" });
+    expect(cards.get(card.id)).toEqual({ ...card, title: "Edited", updatedAt: expect.any(Number) });
+  });
+}
+
+it("todo.batch settles nothing when another instance edits one card after the check", async () => {
+  const { owner, cards, card, change } = await todoGraph();
+  const all = [card("t", "One"), card("t", "Two")];
+  const get = vi.spyOn(owner.desktop.reviewedStart, "get");
+  get.mockImplementation(id => {
+    const checked = cards.get(id);
+    if (id === all[1]!.id) cards.update({ id, title: "Edited" });
+    return checked;
+  });
+  const items = all.map(({ id, updatedAt }) => ({ itemId: id, revision: at(updatedAt) }));
+  expect(await change("todo.batch", { items })).toMatchObject({ state: "completed", outcome: "failed" });
+  expect(all.map(({ id }) => cards.get(id))).toMatchObject([{ title: "One", status: "open" }, { title: "Edited", status: "open" }]);
+});
+
+it("todo.review refuses a review that another instance changes after the check", async () => {
+  const { client, owner, reviews, review, change } = await todoGraph();
+  // The owner copies its ports on the first request, so replace this one first.
+  vi.spyOn(owner.desktop, "readReview").mockImplementationOnce(id => {
+    const checked = reviews.get(id);
+    reviews.update({ id, itemId: review.items[0]!.id, status: "addressed", note: "Fixed." }, "agent");
+    return checked;
+  });
+  const { items } = await client.read({ tag: "todo.review", selector: { kind: "thread", thread: own } });
+  const { revision } = items.find(item => item.reviewId === review.id)!;
+  expect(await change("todo.review", { reviewId: review.id, thread: own, revision, status: "dismissed" }))
+    .toMatchObject({ state: "completed", outcome: "failed" });
+  expect(reviews.get(review.id)).toMatchObject({ status: "handled", items: [{ status: "addressed" }] });
 });
 
 it("todo.write applies the status it names, and refuses a title or status the owner cannot apply", async () => {

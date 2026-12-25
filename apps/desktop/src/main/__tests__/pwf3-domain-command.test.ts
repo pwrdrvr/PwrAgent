@@ -327,7 +327,7 @@ it("carries the reviewed Daybreak choice over native dispatch and replays the sa
   expect(await dispatchReviewedTodoStart("owner", client, request)).toEqual(result);
   expect(run).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
     modelSettings: request.modelSettings, cyberAccessProgram: "daybreakRed", startOnInstanceId: "destination",
-  }));
+  }), card.updatedAt);
   expect(methods).toEqual(["command.dispatch", "command.receipt", "command.dispatch"]);
   const command = dispatch.mock.calls[0]![0];
   const revision = Buffer.alloc(16);

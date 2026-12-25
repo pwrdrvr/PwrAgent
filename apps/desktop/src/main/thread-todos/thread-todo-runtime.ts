@@ -235,17 +235,14 @@ export async function setThreadTodoProject(
       : "A review or merge card runs in its own thread's project.");
   }
   if (params.projectKey === null) {
-    return todos.update({ id: params.id, targetProject: null });
+    return todos.update({ id: params.id, targetProject: null, seenUpdatedAt: params.seenUpdatedAt });
   }
   const project = (await (deps.listProjects ?? listThreadTodoProjects)())
     .find((candidate) => candidate.key === params.projectKey);
   if (!project) {
     throw new ThreadTodoError("not_found", "That project is no longer in the sidebar.");
   }
-  if (params.seenUpdatedAt !== undefined && todos.get(params.id).updatedAt !== params.seenUpdatedAt) {
-    throw new ThreadTodoError("conflict", "This to-do changed. Review it and choose the project again.");
-  }
-  return todos.update({ id: params.id, targetProject: project });
+  return todos.update({ id: params.id, targetProject: project, seenUpdatedAt: params.seenUpdatedAt });
 }
 
 /**

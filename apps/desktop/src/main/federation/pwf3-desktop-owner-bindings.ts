@@ -103,6 +103,8 @@ export interface DesktopEngineServices extends Pick<DesktopServices,
   checkoutAction?(viewer: string, request: unknown): unknown;
   handoff(): Handoff | undefined;
   reviewedStart: ReviewedTodoWorkflow;
+  /** A review by ID. A list stops at its display limit, so it cannot say who owns one. */
+  readReview(id: string): import("@pwragent/shared/contracts/thread-reviews").ThreadReview | undefined;
   backend: Partial<FederationBackendOperations> & Pick<import("./federation-backend-bridge").FederationBackendOperations,
     "readFactoryPeerLocalItems" | "readFactoryPeerPolicies" | "replaceQueuedMessage" | "materializeDirectoryLaunchpad" | "steerTurn" | "setThreadPin" | "setThreadReaction" | "listSkills" | "listMcpConnections" | "listRecentFileReferences" | "applicationWorkspaceExists">;
   durableTurns?: import("@pwragent/owner-core/durable-turn-request-service").DurableTurnRequestService;
@@ -661,7 +663,9 @@ async function refusable(effect: () => boolean | Promise<boolean>) {
 
 function bindTodoPorts(desktop: DesktopEngineServices): DesktopPlatformServices["todos"] {
   const { reviews } = desktop;
-  // The services find a card by ID alone, so check the thread and revision the caller named.
+  // The services find a card by ID alone, so check the thread and revision the
+  // caller named. Each write then passes on the revision, which the service
+  // compares again under its write lock.
   const currentCard = (scope: TodoScope, id: string, expected: Uint8Array) => {
     if (scope.kind !== "thread") return undefined;
     const card = desktop.reviewedStart.get(id);
@@ -687,25 +691,31 @@ function bindTodoPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
       const card = currentCard(scope, itemId, expected);
       // The owner cannot rename a card, so refuse a new title instead of dropping it.
       if (title !== card?.title || !isThreadTodoStatus(status)) return false;
-      return reviews.resolveTodo({ id: itemId, status }).todo.status === status;
+      return reviews.resolveTodo({ id: itemId, status }, card.updatedAt).todo.status === status;
     }),
     review: ({ scope, reviewId, revision: expected, status }) => refusable(() => {
       if (scope.kind !== "thread" || (status !== "open" && status !== "handled" && status !== "dismissed")) return false;
       const { backend, threadId } = local(scope.thread);
-      const review = reviews.listReviews({ backend, threadId, status: "all" }).reviews.find(r => r.id === reviewId);
+      const review = desktop.readReview(reviewId);
       if (review?.backend !== backend || review.threadId !== threadId
         || !revision([review.id, review.updatedAt]).equals(expected)) return false;
-      reviews.updateReview({ id: reviewId, status });
+      reviews.updateReview({ id: reviewId, status }, review.updatedAt);
       return true;
     }),
     resolve: ({ scope, itemId, revision: expected }) => refusable(() => {
-      if (!currentCard(scope, itemId, expected)) return false;
-      reviews.resolveTodo({ id: itemId, status: "done" });
+      const card = currentCard(scope, itemId, expected);
+      if (!card) return false;
+      reviews.resolveTodo({ id: itemId, status: "done" }, card.updatedAt);
       return true;
     }),
     batch: ({ scope, items }) => refusable(() => {
-      if (!items.every(item => currentCard(scope, item.itemId, item.revision))) return false;
-      const { todos, failed } = reviews.resolveTodosBatch({ items: items.map(item => ({ id: item.itemId, status: "done" })) });
+      const seen = new Map<string, number>();
+      for (const item of items) {
+        const card = currentCard(scope, item.itemId, item.revision);
+        if (!card) return false;
+        seen.set(card.id, card.updatedAt);
+      }
+      const { todos, failed } = reviews.resolveTodosBatch({ items: items.map(item => ({ id: item.itemId, status: "done" })) }, seen);
       if (!failed) return true;
       // Some cards are settled and some are not, which neither outcome describes.
       if (todos.length) throw new Error("The owner settled only part of the batch.");
@@ -713,8 +723,9 @@ function bindTodoPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
     }),
     check: ({ scope, itemId, revision: expected, checked }) => refusable(() => {
       const [id = "", stepId = itemId] = itemId.split(":");
-      if (!currentCard(scope, id, expected)) return false;
-      reviews.setItemChecked({ id, itemId: stepId, checked });
+      const card = currentCard(scope, id, expected);
+      if (!card) return false;
+      reviews.setItemChecked({ id, itemId: stepId, checked }, card.updatedAt);
       return true;
     }),
     project: ({ scope, itemId, revision: expected, projectKey }) => refusable(async () => {
@@ -725,15 +736,17 @@ function bindTodoPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
     }),
     access: ({ scope, itemId, revision: expected, peerId, enabled }, caller) => refusable(() => {
       // A card has one access setting. The owner cannot hold it for another peer.
-      if (peerId !== caller.authenticatedOrigin || !currentCard(scope, itemId, expected)) return false;
-      reviews.setAccess({ id: itemId, executionMode: enabled ? "auto" : "default" });
+      const card = currentCard(scope, itemId, expected);
+      if (peerId !== caller.authenticatedOrigin || !card) return false;
+      reviews.setAccess({ id: itemId, executionMode: enabled ? "auto" : "default" }, card.updatedAt);
       return true;
     }),
     action: ({ scope, itemId, revision: expected, actionId }) => refusable(async () => {
-      const action = currentCard(scope, itemId, expected)?.action;
+      const card = currentCard(scope, itemId, expected);
+      const action = card?.action;
       // Starting a thread needs the reviewed form, which names the prompt and access seen.
       if (!action || action.type !== actionId || action.type === "start_thread") return false;
-      return (await reviews.runAction({ id: itemId })).todo.status === "done";
+      return (await reviews.runAction({ id: itemId }, card.updatedAt)).todo.status === "done";
     }),
     reviewedStart: desktop.reviewedStart,
     async plan({ scope, plan }) {

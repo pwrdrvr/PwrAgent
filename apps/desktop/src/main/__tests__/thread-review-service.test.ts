@@ -1,6 +1,6 @@
 import { partialReviewText } from "../../shared/__tests__/fixtures/partial-review";
 import { SqliteThreadReviewStorage } from "../storage/thread-review-storage-sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { AppServerThreadReviewEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadTodosChangedEvent } from "@pwragent/shared/contracts/thread-todos";
@@ -65,6 +65,24 @@ describe("persistent thread reviews", () => {
     const documented = service.update({ id: review.id, status: "handled", note: "Review addressed; the ownership finding was dismissed.", url: "https://github.com/example/repo/pull/1#discussion_r123" }, "agent", THREAD);
     expect(documented.resolution?.note).toContain("ownership");
     expect(events).toHaveLength(4);
+  });
+
+  it("compares the revision the caller saw under the write lock", () => {
+    const storage = new SqliteThreadReviewStorage(db);
+    const reviews = new ThreadReviewService(storage, () => {}, () => clock);
+    const review = reviews.record(THREAD, INPUT);
+    // Another instance commits after this one's first read, before it holds the lock.
+    const runExclusive = storage.runExclusive.bind(storage);
+    vi.spyOn(storage, "runExclusive").mockImplementationOnce((run) => {
+      service.update({ id: review.id, itemId: review.items[0]!.id, status: "addressed", note: "Fixed." }, "agent");
+      return runExclusive(run);
+    });
+    const dismiss = (seenUpdatedAt: number) =>
+      reviews.update({ id: review.id, status: "dismissed", note: "Superseded." }, "user", undefined, undefined, seenUpdatedAt);
+    expect(() => dismiss(review.updatedAt)).toThrow("This review changed");
+    const changed = reviews.get(review.id)!;
+    expect(changed).toMatchObject({ status: "open", items: [{ status: "addressed" }, { status: "open" }] });
+    expect(dismiss(changed.updatedAt).status).toBe("dismissed");
   });
 
   it("moves a review's updatedAt forward on every change, whatever the clock says", () => {

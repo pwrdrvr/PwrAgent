@@ -31,7 +31,8 @@ function operatorText(value: string) {
 
 export interface ReviewedTodoWorkflow {
   get(id: string): ThreadTodo;
-  run(request: RunThreadTodoActionRequest): Promise<{ todo: ThreadTodo }>;
+  /** Refuses a card that is no longer at the revision this caller saw. */
+  run(request: RunThreadTodoActionRequest, seenUpdatedAt: number): Promise<{ todo: ThreadTodo }>;
 }
 
 // Both owner entry points already hold a command receipt. Execute the
@@ -61,7 +62,7 @@ export async function runReviewedTodoStart(
       cyberAccessProgram: start.program, modelSettings: { backend: "codex", model: start.model, reasoningEffort: start.reasoningEffort },
       workMode: start.workMode, speed: start.speed, environment: start.environment, placement: start.placement,
       startNewThread: start.startNewThread, allowOpenItems: start.allowOpenItems,
-    });
+    }, card.updatedAt);
     const message = todo.status === "done" ? todo.result : todo.error ?? todo.result;
     return {
       state: "completed", outcome: todo.status === "done" ? "completed" : "failed",

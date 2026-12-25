@@ -71,7 +71,7 @@ Four temporary changes to the owner confirmed that these tests fail when the rul
 
 | Gap | Rule now |
 |---|---|
-| The origin fence listed 13 command names that do not exist, so nine commands ran on another origin's thread with the manage grant alone. | The list is typed by the registry, so an unknown name does not compile. The test sends every thread command and allows only the two exceptions below. |
+| The origin fence listed 13 command names that do not exist, so nine commands ran on another origin's thread with the manage grant alone. #5810 corrected those names separately. The list still left out `thread.pin`, `thread.reaction`, `thread.settle`, `thread.snooze`, `thread.seen` and `thread.jobMonitor`. | The list is typed by the registry, so an unknown name does not compile. The test sends every thread command and allows only the two exceptions below. |
 | `todo.change` and the compact to-do commands had no fence. `todo.change` names a card by ID. | A card or review counts as the thread it is on. |
 | Compact to-do commands changed a card on any thread, at any revision. | The thread and the revision must match, or the receipt says failed and nothing changes. `todo.batch` checks every item first. If the owner then settles only some, the receipt says uncertain. |
 | `todo.write` completed a card it was asked to keep open, and dropped its title. | It applies open, done and dismissed. It refuses another status or a changed title, because the owner cannot rename a card. |
@@ -80,11 +80,11 @@ Four temporary changes to the owner confirmed that these tests fail when the rul
 | `notifications.dismiss` ignored its thread, and `notifications.manage` reported an enable that did nothing. | Both need a notice on that thread. An enable fails. |
 | A delegated caller keeps every grant, so nothing else refused it. It could rewind another origin's thread, answer its questions and change its notices. | The fence covers `thread.rewind`, `thread.undoRewind`, `operator.reply` and the three compact notification commands. The test runs the same sweep for both kinds of fenced caller. |
 | A fenced caller could archive, settle, reorder or mark seen every thread in a project, each of which it was refused for one thread. | `directory.archive`, `directory.settle`, `directory.seen` and `thread.reorderPins` need an unfenced caller. |
-| `todo.project` changed a card that was edited while the owner read its projects. | The owner checks the revision again after that read. |
+| `todo.project` changed a card that was edited while the owner read its projects. Any compact write could change a card or review that another instance sharing the profile edited just after the check. | The service compares the revision again under its write lock. One changed card refuses all of `todo.batch`. A reviewed start and a phone's to-do actions pass their revision on too. |
 | Two edits in one millisecond, or a clock that stepped back, gave a card or review the same revision twice. A stale command then completed. | Each change moves the revision forward, whatever the clock says. |
 | `notifications.manage` ended as uncertain for a notice that had already failed. | Only a scheduled or held notice can be cancelled. Any other fails. |
 | The compact `research.withdraw` and `research.harnessReconcile` always ended as uncertain, because nothing on the desktop finds the thread of a run. | They are refused as unsupported before a receipt exists. `research.apply` is unchanged. |
-| `todo.change` listed every review again for each ID in a batch. | It lists them once for the fence. |
+| `todo.change` read the review list for each ID in a batch. The list stops at 500, so a fenced caller could not change its own older review. | The fence and `todo.review` look a review up by its ID. |
 | `operator.reply` ignored its request ID. `notifications.seen` saved a mark that no window reads. | Both need an item open on that thread. The mark uses the key the owner's windows read. |
 
 The fence applies to a peer without both full thread access and the operate grant, and to a delegated caller. Any other peer is unfenced by design and sees no change from it.

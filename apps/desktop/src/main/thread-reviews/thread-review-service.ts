@@ -266,8 +266,9 @@ export class ThreadReviewService {
     actor: ThreadReviewResolution["actor"],
     identity?: ThreadReviewIdentity,
     todo?: { id: string; title: string },
+    seenUpdatedAt?: number,
   ): ThreadReview {
-    return this.updateWithOutcome(input, actor, identity, todo).review;
+    return this.updateWithOutcome(input, actor, identity, todo, undefined, seenUpdatedAt).review;
   }
 
   updateWithOutcome(
@@ -276,6 +277,7 @@ export class ThreadReviewService {
     identity?: ThreadReviewIdentity,
     todo?: { id: string; title: string },
     beforeAddressingFinding?: () => void,
+    seenUpdatedAt?: number,
   ): { review: ThreadReview; addressedFinding: boolean } {
     // A finding takes its older names too; a review keeps its own statuses.
     const request = input.itemId
@@ -286,10 +288,16 @@ export class ThreadReviewService {
       && (request.note === undefined || request.note === target.resolution?.note)
       && (request.url === undefined || request.url === target.resolution?.url)
       && (request.todoId === undefined || request.todoId === target.resolution?.todo?.id);
+    const assertSeen = (review: ThreadReview) => {
+      if (seenUpdatedAt !== undefined && review.updatedAt !== seenUpdatedAt) {
+        throw new ThreadReviewError("conflict", "This review changed. Refresh and try again.");
+      }
+    };
     const snapshot = this.get(request.id);
     if (!snapshot || (identity && (snapshot.backend !== identity.backend || snapshot.threadId !== identity.threadId))) {
       throw new ThreadReviewError("not_found", "Review not found on this thread.");
     }
+    assertSeen(snapshot);
     if (unchanged(request.itemId ? snapshot.items.find((item) => item.id === request.itemId) : snapshot)) {
       return { review: snapshot, addressedFinding: false };
     }
@@ -300,6 +308,7 @@ export class ThreadReviewService {
       if (!review || (identity && (review.backend !== identity.backend || review.threadId !== identity.threadId))) {
         throw new ThreadReviewError("not_found", "Review not found on this thread.");
       }
+      assertSeen(review);
       const item = request.itemId ? review.items.find((entry) => entry.id === request.itemId) : undefined;
       if (request.itemId && !item) throw new ThreadReviewError("not_found", "Review finding not found.");
       const statuses: readonly string[] = item ? THREAD_REVIEW_ITEM_STATUSES : ["open", "handled", "dismissed"];

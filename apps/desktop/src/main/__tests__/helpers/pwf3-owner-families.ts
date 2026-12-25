@@ -67,6 +67,7 @@ export async function ownerFamilies({ db, owner, viewer, gateway, root }: Graph)
   Object.assign(desktop.reviews, localThreadTodoOperations);
   Object.assign(desktop, {
     reviewedStart: { get: (id: string) => cards.get(id), run: localThreadTodoOperations.runAction } satisfies typeof desktop.reviewedStart,
+    readReview: (id: string) => reviews.get(id),
   });
   const card = (threadId: string, title: string) => cards.add({ ...thread, threadId, input: { title } }).todo;
   const review = reviews.record(thread, { sourceKey: "family", title: "Review", items: [{ title: "Finding" }] });
