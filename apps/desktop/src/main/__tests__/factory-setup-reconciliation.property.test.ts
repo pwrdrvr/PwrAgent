@@ -109,6 +109,38 @@ it("never uses machine scope, caller-edited settings, expired approvals or parti
   expect(state.commits).toEqual([]);
 });
 
+it("keeps the same actionable ownership evidence across setup and spend regardless of peer reply order", async () => {
+  const { engine, env, state } = fixture();
+  const denied = "Factory ownership inventory from M2 was denied (ERR_SCOPE_DENIED).";
+  const offline = "A peer with project threads is offline.";
+  const notice = "Laptop is offline. Its branches stay with it.";
+  env.ownership = { complete: false, warnings: [denied, offline, notice], blockingWarningCount: 2 };
+  const blocked = await engine.plan(projectKey);
+  const reason = blocked.prerequisites.find(entry => entry.grant === "pr_late")?.reason;
+  expect(reason).toContain(denied);
+  expect(reason).toContain(offline);
+  expect(reason).not.toContain(notice);
+  for (const grant of ["daily_spend", "decision_calls"]) {
+    expect(blocked.spending?.holds).toContainEqual({ grant, reason });
+  }
+  env.ownership.warnings = [offline, denied, notice];
+  expect((await engine.plan(projectKey)).revision).toBe(blocked.revision);
+  env.ownership = { complete: true, warnings: [notice] };
+  expect((await engine.apply(blocked, blocked.requiredGrants)).status).toBe("stale");
+  expect((await engine.plan(projectKey)).prerequisites).toEqual([]);
+  expect(state.commits).toEqual([]);
+});
+
+it("bounds repeated peer diagnostics without dropping the ownership hold", async () => {
+  const { env, engine } = fixture();
+  const warnings = Array.from({ length: 128 }, (_, i) => `Peer ${i} unavailable\n${"x".repeat(300)}`);
+  env.ownership = { complete: false, warnings: [...warnings, ...warnings] };
+  const reason = (await engine.plan(projectKey)).prerequisites.find(entry => entry.grant === "pr_late")?.reason;
+  expect(reason).toContain("125 more");
+  expect(reason).not.toContain("\n");
+  expect(reason!.length).toBeLessThan(840);
+});
+
 it("a moved HEAD during operator revalidation cannot authorize a write", async () => {
   const { state, engine } = fixture();
   const plan = await engine.plan(projectKey);

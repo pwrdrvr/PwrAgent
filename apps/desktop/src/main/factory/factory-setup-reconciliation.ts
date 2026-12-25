@@ -19,6 +19,7 @@ import {
 } from "../settings/factory-project-automation";
 import { readFactoryProjectHead } from "./factory-branch-evidence";
 import { hasExplicitFactoryPolicy } from "./factory-local-authority";
+import { factoryOwnershipHold } from "./factory-ownership-hold";
 import { projectSetupSnapshot, selectFactoryModels, type FactorySetupEnvironment, type FactorySetupOrigin } from "./factory-project-setup";
 
 type Project = ParsedFactoryPolicy & { directory: string; origin?: FactorySetupOrigin };
@@ -87,7 +88,7 @@ function isLive({ automationMode, autopilotMode }: ReturnType<typeof settings>) 
 const OFFERED_DAILY_USD = 5;
 
 function describeSpending(
-  snapshot: Snapshot, { policy }: Project, env: FactorySetupEnvironment, policyReadable: boolean,
+  snapshot: Snapshot, { policy }: Project, env: FactorySetupEnvironment, policyReadable: boolean, ownershipHold: string | undefined,
 ) {
   const { assignment, automation, localPolicy, decisionCalls } = snapshot;
   const currentDailyUsd = assignment.automation?.spendUsd ?? 0;
@@ -115,7 +116,7 @@ function describeSpending(
   }, snapshot.owner.instanceId);
   if (fleet !== undefined) limits.push({ source: "fleet", usd: fleet });
   for (const grant of ["daily_spend", "decision_calls"] as const) {
-    if (!env.ownership.complete || !snapshot.owner.instanceId) hold(grant, "Verify the local owner lease and complete thread inventory.");
+    if (ownershipHold) hold(grant, ownershipHold);
     if (!policyReadable) hold(grant, "Refresh the default branch policy.");
     if (limits.some(({ usd }) => !(usd > 0))) hold(grant, "A repository, machine or fleet policy sets the daily limit to $0.");
   }
@@ -215,9 +216,10 @@ function describe(
     change("route_jev", "jevMaxUsd", null);
     if (!grouped) hold("semi_auto", "Confirm the new Jev and coding model costs in Factory after changing the route.", "authority", "project_setup");
   }
-  if (!env.ownership.complete || !owner.instanceId) {
+  const ownershipHold = factoryOwnershipHold(snapshot);
+  if (ownershipHold) {
     // Spending reports its own holds, so a missing amount never blocks the rest.
-    for (const grant of factorySetupGrants) if (grant !== "daily_spend" && grant !== "decision_calls") hold(grant, "Verify the local owner lease and complete thread inventory.", "evidence");
+    for (const grant of factorySetupGrants) if (grant !== "daily_spend" && grant !== "decision_calls") hold(grant, ownershipHold, "evidence");
   }
   // Factory saves the models and costs this setup asks for together with the
   // workflow steps. Only another workflow's steps would be lost by switching.
@@ -238,7 +240,7 @@ function describe(
     hold("open_ready_pr", "The default branch requires operator approval for publication.", "policy");
   }
   const policyReadable = !!source.commitOid && !/^0+$/.test(source.commitOid) && (!source.found || source.rawMarkdown !== undefined);
-  const { spending, optIns: spendingOptIns, ...calls } = describeSpending(snapshot, project, env, policyReadable);
+  const { spending, optIns: spendingOptIns, ...calls } = describeSpending(snapshot, project, env, policyReadable, ownershipHold);
   if (preferences?.dailyUsd !== undefined) {
     spending.offeredDailyUsd = preferences.dailyUsd;
     const daily = spendingOptIns.find((entry) => entry.grant === "daily_spend");

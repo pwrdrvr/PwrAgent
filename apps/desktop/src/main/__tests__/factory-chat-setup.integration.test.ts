@@ -89,8 +89,9 @@ decision_model = "jev-latest"
   // Claude is installed, but its last turn completed and closed the session that verified its account.
   const closedClaude = { kind: "claude" as const, available: true, launchpadOptions: { models: [{ id: "opus" }] } };
   const threadRef = "pwragent://thread/implementer?backend=claude";
+  let ownership: FactorySetupEnvironment["ownership"] = { complete: true, warnings: [] };
   const environment = async (): Promise<FactorySetupEnvironment> => ({
-    owner: { instanceId: "fixture", label: "Fixture" }, ownership: { complete: true, warnings: [] },
+    owner: { instanceId: "fixture", label: "Fixture" }, ownership,
     localOnly: false, localThreadRefs: [threadRef], repositoryKey: "github.com/example/fixture",
     githubEnabled: true, recoveryEnabled: true, config: settings.read("factory"),
     jevModel: binding()?.model, decisionRevision: () => binding()?.accountRevision,
@@ -198,6 +199,12 @@ decision_model = "jev-latest"
     expect((await call(configure, update)).isError).toBe(true);
     const preferences = { dailyUsd: 5, decisionMaxUsd: 0.03, turnMaxUsd: 0.4, semiAuto: true, autoMergeLow: true };
     const request = { projectKey, preferences };
+    const denied = "Factory ownership inventory from laptop was denied (ERR_SCOPE_DENIED).";
+    ownership = { complete: false, warnings: [denied] };
+    expect((await plain.call("setup_discover", request)).structuredContent).toMatchObject({
+      plan: { prerequisites: expect.arrayContaining([expect.objectContaining({ grant: "semi_auto", reason: denied })]) },
+    });
+    ownership = { complete: true, warnings: [] };
     expect((await plain.call("setup_discover", request)).structuredContent).toMatchObject({ plan: { preferences, prerequisites: [] } });
     const proposed = await plain.call("setup_request", request);
     const [pending] = await service.operator.list();
