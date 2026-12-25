@@ -323,12 +323,14 @@ describe("archive cleanup pipeline", () => {
     expect(result.cleanup[0]?.error).toContain("workspace state changed");
   });
 
-  it("keeps an initially unknown owner protected", async () => {
+  it("keeps an initially unknown owner protected and reports unknown workspace instead of active usage", async () => {
     vi.useFakeTimers();
     const target = codexThread({ id: "target", linkedDirectories: [{ id: "worktree", kind: "worktree", label: "repo", path: "/contrived/repo", worktreePath: "/contrived/worktree" }] });
     const fixture = build([codexThread({ id: "unknown", linkedDirectories: [] })], target);
     const result = await drivePacer(fixture.registry, fixture.registry.archiveThread({ backend: "codex", threadId: "target" }));
     expect(result.cleanup[0]?.removedWorktree).toBe(false);
+    expect(result.cleanup[0]?.skippedReason).toBe("Worktree kept because another active thread has an unknown workspace: unknown.");
+    expect(result.cleanup[0]?.blockingThreads).toEqual([{ backend: "codex", threadId: "unknown", title: "unknown" }]);
     expect(fixture.archiveWorktree).not.toHaveBeenCalled();
   });
 

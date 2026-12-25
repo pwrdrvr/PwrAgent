@@ -37,6 +37,29 @@ export function archiveNotificationWorkspacePaths(thread: Record<string, unknown
   })].map(readNonEmptyString).filter((value): value is string => Boolean(value));
 }
 
+export function formatActiveWorktreeBlockerReason(
+  confirmedThreadIds: readonly string[],
+  unknownThreadIds: readonly string[],
+): string {
+  const confirmed = confirmedThreadIds.length === 1
+    ? `Worktree is still used by another active thread: ${confirmedThreadIds[0]}`
+    : confirmedThreadIds.length > 1
+      ? `Worktree is still used by other active threads: ${confirmedThreadIds.join(", ")}`
+      : undefined;
+  if (!unknownThreadIds.length) {
+    return `${confirmed ?? "Worktree is still used by another active thread"}.`;
+  }
+  if (!confirmed) {
+    return unknownThreadIds.length === 1
+      ? `Worktree kept because another active thread has an unknown workspace: ${unknownThreadIds[0]}.`
+      : `Worktree kept because other active threads have unknown workspaces: ${unknownThreadIds.join(", ")}.`;
+  }
+  const unknown = unknownThreadIds.length === 1
+    ? `another active thread has an unknown workspace: ${unknownThreadIds[0]}`
+    : `other active threads have unknown workspaces: ${unknownThreadIds.join(", ")}`;
+  return `${confirmed}; ${unknown}.`;
+}
+
 /** Checkouts left in place by a repair pass, counted by a short reason. A
  * checkout that was already gone is not counted: nothing was kept. */
 export function archivedWorktreeKeptReasons(report: ArchivedWorktreeRepairReport): Record<string, number> {
@@ -50,6 +73,7 @@ export function archivedWorktreeKeptReasons(report: ArchivedWorktreeRepairReport
     if (item.worktreeState === "absent" || item.skippedReason === MISSING_WORKTREE_SKIP_REASON) continue;
     if (item.skippedReason === MISSING_REPOSITORY_SKIP_REASON) add("Repository no longer exists");
     else if (item.skippedReason.includes("still used by")) add("Used by an active thread");
+    else if (item.skippedReason.includes("unknown workspace")) add("Active thread has unknown workspace");
     else if (item.skippedReason.startsWith("Externally managed")) add("Externally managed");
     else add(item.skippedReason.split(":")[0]!.replace(/\.$/, ""));
   }

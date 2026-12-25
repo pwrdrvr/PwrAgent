@@ -165,6 +165,7 @@ import {
   archiveNotificationWorkspacePaths,
   archiveWorkspacePaths,
   archivedWorktreeKeptReasons,
+  formatActiveWorktreeBlockerReason,
 } from "./thread-archive-helpers";
 
 const backendRegistryLog = getMainLogger("pwragent:backend-registry");
@@ -2904,9 +2905,12 @@ export class ThreadArchiveCoordinator {
       const inventory = this.context.providers.codex.listArchiveCleanupThreadsPage
         ? await this.cleanupInventory.readPacedArchiveCleanupInventory(discovery)
         : await this.cleanupInventory.findThreadForArchiveCleanup(discovery);
-      const { users, external } = await this.readCanonicalArchiveOwnership(inventory, worktreePath);
+      const { users, confirmedUsers, external } = await this.readCanonicalArchiveOwnership(inventory, worktreePath);
       if (users.some((thread) => thread.id !== identity.threadId || thread.source !== identity.backend)) {
-        throw new HandoffSourceKeptError("shared", "The worktree is still used by another active thread.");
+        const hasConfirmed = confirmedUsers.some((thread) => thread.id !== identity.threadId || thread.source !== identity.backend);
+        throw hasConfirmed
+          ? new HandoffSourceKeptError("shared", "The worktree is still used by another active thread.")
+          : new Error("Could not verify whether another active thread uses this worktree.");
       }
       if (external) throw new HandoffSourceKeptError("external", "The worktree is externally managed.");
       await scope.prepare(this.archiveWorkspaceMutationsFor(scope));
@@ -4263,11 +4267,14 @@ export class ThreadArchiveCoordinator {
           const unchanged = priorBlockers.size > 0 && priorBlockers.size === new Set(blockers).size
             && blockers.every((blocker) => priorBlockers.has(blocker));
           await this.retainDeferredArchiveWorktree(params, candidate, blockers);
+          const confirmedThreadIds = ownership.confirmedUsers
+            .filter((thread) => thread.id !== params.thread.id || thread.source !== params.backend)
+            .map((thread) => thread.id);
+          const unknownThreadIds = ownership.unknownUsers
+            .filter((thread) => thread.id !== params.thread.id || thread.source !== params.backend)
+            .map((thread) => thread.id);
           const activeThreadIds = activeUsers.map((thread) => thread.id);
-          const skippedReason =
-            activeThreadIds.length === 1
-              ? `Worktree is still used by another active thread: ${activeThreadIds[0]}.`
-              : `Worktree is still used by other active threads: ${activeThreadIds.join(", ")}.`;
+          const skippedReason = formatActiveWorktreeBlockerReason(confirmedThreadIds, unknownThreadIds);
           backendRegistryLog.debug("archive thread worktree cleanup skipped: shared worktree", {
             backend: params.backend,
             threadId: params.thread.id,
@@ -4339,7 +4346,12 @@ export class ThreadArchiveCoordinator {
             if (!managedCheckout && hasExternalMarker()) throw new Error("Externally managed worktree; thread archive leaves this checkout in place.");
             if (ownership.external) throw new Error("Externally managed worktree; the checkout was kept.");
             const users = ownership.users.filter((thread) => thread.id !== params.thread.id || thread.source !== params.backend);
-            if (users.length) throw new Error("Worktree is still used by another active thread; the checkout was kept.");
+            if (users.length) {
+              const hasConfirmed = ownership.confirmedUsers.some((thread) => thread.id !== params.thread.id || thread.source !== params.backend);
+              throw new Error(hasConfirmed
+                ? "Worktree is still used by another active thread; the checkout was kept."
+                : "Could not verify another active thread's workspace; the checkout was kept.");
+            }
           };
           checkOwnership();
           const acpOwners = this.archivedAcpWorktreeOwners(key, current);
@@ -4790,13 +4802,24 @@ export class ThreadArchiveCoordinator {
   private async readCanonicalArchiveOwnership(
     params: Pick<ArchiveCleanupMetadata, "activeThreads" | "archivedThreads" | "ownershipPaths">,
     worktreePath: string,
-  ): Promise<{ users: AppServerThreadSummary[]; external: boolean }> {
+  ): Promise<{
+    users: AppServerThreadSummary[];
+    confirmedUsers: AppServerThreadSummary[];
+    unknownUsers: AppServerThreadSummary[];
+    external: boolean;
+  }> {
     const { active, unknown, external } = await this.canonicalArchiveOwnershipIndex(params);
     const key = await canonicalWorktreePaths()(worktreePath);
-    const users = new Set([...active.get(key) ?? [], ...unknown]);
-    for (const [value, owners] of active) if (value.startsWith(key + path.sep)) for (const owner of owners) users.add(owner);
-    return { users: [...users], external: (external.has(key) || external.has("*"))
-      && !await this.isManagedArchiveCheckout(params, worktreePath) };
+    const confirmed = new Set(active.get(key) ?? []);
+    for (const [value, owners] of active) if (value.startsWith(key + path.sep)) for (const owner of owners) confirmed.add(owner);
+    const unknownOnly = unknown.filter((owner) => !confirmed.has(owner));
+    return {
+      users: [...confirmed, ...unknownOnly],
+      confirmedUsers: [...confirmed],
+      unknownUsers: unknownOnly,
+      external: (external.has(key) || external.has("*"))
+        && !await this.isManagedArchiveCheckout(params, worktreePath),
+    };
   }
 
   /** Archived threads other than the owner that use this checkout. Resolve

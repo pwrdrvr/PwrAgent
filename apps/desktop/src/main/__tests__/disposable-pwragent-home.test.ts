@@ -23,13 +23,16 @@
 // Node first, then the repository's own pnpm bin directories, and no other
 // entry inside the operator's home, where version-manager shims and personal
 // bin directories live.
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import fc from "fast-check";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import workspaceConfig from "../../../../../vitest.workspace.mts";
 import { isPathWithin } from "../../shared/path-within";
 import { PWRAGENT_HOME_ENV, resolvePwragentRoot } from "../profile";
+import { installTestOwnerHost } from "../shell/testing/owner-host-fixture";
 
 const GUARDED_PROJECTS = [
   "desktop-main",
@@ -93,6 +96,50 @@ describe("disposable PWRAGENT_HOME", () => {
       expect(isDisposable(process.env[variable] ?? "")).toBe(true);
     },
   );
+
+  it("exposes a default root vitest.config.mts pointing at the workspace config", async () => {
+    const defaultConfigPath = path.join(REPOSITORY_ROOT, "vitest.config.mts");
+    expect(fs.existsSync(defaultConfigPath)).toBe(true);
+    const loaded = await import("../../../../../vitest.config.mts");
+    expect(loaded.default).toBe(workspaceConfig);
+  });
+});
+
+describe("installTestOwnerHost operator-home guard", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("refuses any PWRAGENT_HOME that resolves to or inside ~/.pwragent, and allows disposable temp roots", async () => {
+    const operatorRoot = path.join(os.homedir(), ".pwragent");
+    const segment = fc.stringMatching(/^[a-zA-Z0-9_-]{1,12}$/);
+    await fc.assert(
+      fc.asyncProperty(
+        fc.oneof(
+          fc.constant({ value: "", shouldRefuse: true }),
+          fc.constant({ value: "   ", shouldRefuse: true }),
+          fc.constant({ value: operatorRoot, shouldRefuse: true }),
+          fc.array(segment, { minLength: 1, maxLength: 3 }).map((parts) => ({
+            value: path.join(operatorRoot, ...parts),
+            shouldRefuse: true,
+          })),
+          fc.array(segment, { minLength: 1, maxLength: 3 }).map((parts) => ({
+            value: path.join(os.tmpdir(), "pwragent-guard-prop", ...parts),
+            shouldRefuse: false,
+          })),
+        ),
+        async ({ value, shouldRefuse }) => {
+          vi.stubEnv(PWRAGENT_HOME_ENV, value);
+          if (shouldRefuse) {
+            await expect(installTestOwnerHost()).rejects.toThrow(/PWRAGENT_HOME|operator/i);
+          } else {
+            await expect(installTestOwnerHost()).resolves.toBeUndefined();
+          }
+        },
+      ),
+      { numRuns: 30 },
+    );
+  });
 });
 
 describe("sandboxed PATH", () => {

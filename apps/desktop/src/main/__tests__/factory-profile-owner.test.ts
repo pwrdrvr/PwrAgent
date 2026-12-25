@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterAll, expect, it, vi } from "vitest";
 import * as admission from "../factory/factory-admission-runtime";
 import * as autopilot from "../factory/factory-autopilot-runtime";
@@ -12,9 +15,17 @@ import { localFactoryOwner } from "../factory/factory-local-authority";
 import { getOwnerHostServices } from "../owner-host";
 import { disposeOwnerServices, startOwnerServices } from "../owner-services";
 
-afterAll(() => disposeOwnerServices("test"));
+let pwragentHome: string | undefined;
+
+afterAll(async () => {
+  await disposeOwnerServices("test");
+  vi.unstubAllEnvs();
+  if (pwragentHome) rmSync(pwragentHome, { recursive: true, force: true });
+});
 
 it("accepts tracking and resolves Factory identity on a profile with Federation off", async () => {
+  pwragentHome = mkdtempSync(path.join(os.tmpdir(), "factory-profile-owner-home-"));
+  vi.stubEnv("PWRAGENT_HOME", pwragentHome);
   const captureAdmission = vi.spyOn(admission, "createOwnerFactoryAdmission");
   const captureAutopilot = vi.spyOn(autopilot, "createOwnerFactoryAutopilot");
   const captureBranchReview = vi.spyOn(branchReview, "createOwnerFactoryBranchReview");

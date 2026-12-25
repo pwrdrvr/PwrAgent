@@ -14,6 +14,7 @@ import { AcpSessionStore } from "../storage/acp-session-store";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
 
 const repository = "Northwind/Aster";
+let pwragentHome: string;
 let projectPath: string;
 let projectKey: string;
 const target = "https://github.com/northwind/aster/pull/1";
@@ -27,6 +28,8 @@ function pr(url: string, number: number, lifecycleState: "open" | "closed" = "op
 }
 
 beforeAll(async () => {
+  pwragentHome = await mkdtemp(path.join(os.tmpdir(), "factory-linked-thread-home-"));
+  vi.stubEnv("PWRAGENT_HOME", pwragentHome);
   await installTestOwnerHost();
   owner = await startOwnerServices(getOwnerHostServices(), { bootMode: "active-profile", startedAt: Date.now() });
   projectPath = await mkdtemp(path.join(os.tmpdir(), "factory-linked-thread-"));
@@ -51,7 +54,9 @@ beforeAll(async () => {
 afterAll(async () => {
   vi.restoreAllMocks();
   await disposeOwnerServicesForBootstrapGraduation();
+  vi.unstubAllEnvs();
   if (projectPath) await rm(projectPath, { recursive: true, force: true });
+  if (pwragentHome) await rm(pwragentHome, { recursive: true, force: true });
 });
 
 async function snapshot(key = projectKey, repo = repository) {
