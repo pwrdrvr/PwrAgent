@@ -700,7 +700,7 @@ it("preserves reviewed to-do start results and prelaunch refusals across receipt
   expect(result).toMatchObject({ startedThread, result: "Started", updatedAt: 3 });
   owner = open({}, services);
   expect(await dispatchReviewedTodoStart("owner", client, request)).toEqual(result);
-  expect(run).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: card.id, seenPrompt: "Start" }));
+  expect(run).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: card.id, seenPrompt: "Start" }), card.updatedAt);
   expect(action).not.toHaveBeenCalled();
 });
 

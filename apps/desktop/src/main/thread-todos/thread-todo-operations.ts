@@ -146,15 +146,20 @@ function reviewAutoFixThread(request: { backend?: unknown; threadId?: unknown })
   return { backend: request.backend, threadId: request.threadId };
 }
 
+/**
+ * `seenUpdatedAt` is the revision an owner-side caller already checked. The
+ * service compares it again under its write lock, because another instance can
+ * share this profile. It never comes from a request.
+ */
 export const localThreadTodoOperations = {
   listReviews: (request: ListThreadReviewsRequest = {}) => ({ reviews: getThreadReviewService().list(request) }),
-  updateReview: (request: UpdateThreadReviewRequest) => {
+  updateReview: (request: UpdateThreadReviewRequest, seenUpdatedAt?: number) => {
     const todo = request.status === "deferred" && request.todoId ? getThreadTodoService().get(request.todoId) : undefined;
     // The review service validates the identity again in its write transaction.
     const identity = todo && { backend: todo.backend, threadId: todo.threadId };
     return { review: getThreadReviewService().update({
       ...request, note: request.note ?? operatorReviewNote(request),
-    }, "user", identity, todo) };
+    }, "user", identity, todo, seenUpdatedAt) };
   },
   /** The thread's armed reviews and each landed review's Auto-fix run. */
   readReviewAutoFix: (request: ReadReviewAutoFixRequest) => ({
@@ -211,7 +216,7 @@ export const localThreadTodoOperations = {
   /** Open cards at the live feed's revision; `thread/todos/delta` follows it. */
   snapshotFeed: async (_request: Record<string, never> = {}): Promise<ThreadTodoFeedSnapshot> =>
     await getThreadTodoFeed().snapshot(),
-  resolveTodo: (request: ResolveThreadTodoRequest): ThreadTodoMutationResponse => {
+  resolveTodo: (request: ResolveThreadTodoRequest, seenUpdatedAt?: number): ThreadTodoMutationResponse => {
     // The status is written to the row as given, so it is checked here.
     if (!isThreadTodoStatus(request.status)) {
       throw new Error(`Unknown to-do status: ${String(request.status)}`);
@@ -224,6 +229,7 @@ export const localThreadTodoOperations = {
           ), "user"))
         : getThreadTodoService().resolve({
             id: request.id,
+            seenUpdatedAt,
             status: request.status,
             ...(isThreadTodoResolution(request.resolution)
               ? { resolution: request.resolution }
@@ -232,13 +238,17 @@ export const localThreadTodoOperations = {
           }),
     };
   },
-  resolveTodosBatch: (request: ResolveThreadTodoBatchRequest): ResolveThreadTodoBatchResponse => {
+  resolveTodosBatch: (
+    request: ResolveThreadTodoBatchRequest,
+    seenUpdatedAt?: ReadonlyMap<string, number>,
+  ): ResolveThreadTodoBatchResponse => {
     const rawItems = Array.isArray(request.items) ? request.items : [];
     const regularItems: Array<{
       id: string;
       status: "done" | "dismissed";
       resolution?: "handled_elsewhere" | "sent_here";
       allowOpenItems?: boolean;
+      seenUpdatedAt?: number;
     }> = [];
     const resolvedReviews: ThreadTodoMutationResponse["todo"][] = [];
     const failed: Array<{ id: string; error: string }> = [];
@@ -265,6 +275,7 @@ export const localThreadTodoOperations = {
       regularItems.push({
         id: item.id,
         status: item.status,
+        seenUpdatedAt: seenUpdatedAt?.get(item.id),
         ...(isThreadTodoResolution(item.resolution) ? { resolution: item.resolution } : {}),
         ...(item.allowOpenItems === true ? { allowOpenItems: true } : {}),
       });
@@ -290,6 +301,7 @@ export const localThreadTodoOperations = {
   },
   runAction: async (
     request: RunThreadTodoActionRequest,
+    seenUpdatedAt?: number,
   ): Promise<ThreadTodoMutationResponse> => {
     if (request.cyberAccessProgram !== undefined
       && (request.cyberAccessProgram !== "daybreakBlue" && request.cyberAccessProgram !== "daybreakRed"
@@ -300,6 +312,7 @@ export const localThreadTodoOperations = {
     if (request.messageTarget !== undefined && !messageTarget) throw new Error("Choose a valid destination thread.");
     return {
       todo: await getThreadTodoService().runAction(request.id, {
+        seenUpdatedAt,
         ...(typeof request.seenPrompt === "string" ? { seenPrompt: request.seenPrompt } : {}),
         ...(request.startNewThread === true ? { startNewThread: true } : {}),
         ...(messageTarget ? { messageTarget } : {}),
@@ -353,7 +366,7 @@ export const localThreadTodoOperations = {
   listProjects: async (_request: ListThreadTodoProjectsRequest = {}): Promise<ListThreadTodoProjectsResponse> => ({
     projects: await listThreadTodoProjects(),
   }),
-  setItemChecked: (request: SetThreadTodoItemCheckedRequest): ThreadTodoMutationResponse => {
+  setItemChecked: (request: SetThreadTodoItemCheckedRequest, seenUpdatedAt?: number): ThreadTodoMutationResponse => {
     if (typeof request.itemId !== "string" || typeof request.checked !== "boolean") {
       throw new Error("A to-do step toggle needs a step id and a checked state.");
     }
@@ -373,6 +386,7 @@ export const localThreadTodoOperations = {
         prerequisiteAcknowledgement: request.prerequisiteAcknowledgement,
         check: request.checked ? [request.itemId] : [],
         uncheck: request.checked ? [] : [request.itemId],
+        seenUpdatedAt,
       }),
     };
   },
@@ -392,7 +406,7 @@ export const localThreadTodoOperations = {
         { title: title.trim().slice(0, THREAD_TODO_TITLE_MAX_LENGTH), items: items.value }),
     };
   },
-  setAccess: (request: SetThreadTodoAccessRequest): ThreadTodoMutationResponse => {
+  setAccess: (request: SetThreadTodoAccessRequest, seenUpdatedAt?: number): ThreadTodoMutationResponse => {
     if (!isThreadExecutionMode(request.executionMode)) {
       throw new Error("A to-do's access must be default, auto or full-access.");
     }
@@ -413,19 +427,21 @@ export const localThreadTodoOperations = {
       todo: getThreadTodoService().setAccess({
         id: request.id,
         executionMode: request.executionMode,
+        seenUpdatedAt,
         ...(native && backend ? { nativeAccessMode: { backend, id: modeId } } : {}),
       }),
     };
   },
   setProject: async (
     request: SetThreadTodoProjectRequest,
+    seenUpdatedAt?: number,
   ): Promise<ThreadTodoMutationResponse> => {
     const projectKey = request.projectKey;
     if (projectKey !== null && typeof projectKey !== "string") {
       throw new Error("A to-do's project must be a project key or null.");
     }
     return {
-      todo: await setThreadTodoProject({ id: request.id, projectKey }),
+      todo: await setThreadTodoProject({ id: request.id, projectKey, seenUpdatedAt }),
     };
   },
 };

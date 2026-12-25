@@ -93,6 +93,10 @@ export class ThreadTodoStore implements ThreadTodoStorage {
     return this.require(record.id);
   }
 
+  // `updated_at` is the card's revision: a caller sends back the one it saw.
+  // Every change moves it forward, even within a millisecond of the last one
+  // or after the clock steps back, so an older revision never matches again.
+
   /**
    * A re-raised key: new content, same card, previous error cleared. The
    * target is replaced, since the thread may have retargeted the card; the
@@ -106,7 +110,7 @@ export class ThreadTodoStore implements ThreadTodoStorage {
                 cwd = COALESCE(?, cwd),
                 source_project_json = COALESCE(?, source_project_json),
                 target_project_json = ?,
-                error = NULL, updated_at = ?
+                error = NULL, updated_at = MAX(?, updated_at + 1)
           WHERE todo_id = ?`,
       )
       .run(
@@ -134,7 +138,7 @@ export class ThreadTodoStore implements ThreadTodoStorage {
     this.stateDb.raw
       .prepare(
         `UPDATE thread_todos
-            SET status = ?, resolved_at = ?, updated_at = ?,
+            SET status = ?, resolved_at = ?, updated_at = MAX(?, updated_at + 1),
                 result_json = CASE WHEN ? = 'open' THEN NULL
                                    ELSE COALESCE(?, result_json) END,
                 error = CASE WHEN ? = 'open' THEN error ELSE NULL END
@@ -156,7 +160,7 @@ export class ThreadTodoStore implements ThreadTodoStorage {
   setItems(params: { id: string; items: ThreadTodoItem[]; now: number }): ThreadTodo {
     this.stateDb.raw
       .prepare(
-        `UPDATE thread_todos SET items_json = ?, updated_at = ? WHERE todo_id = ?`,
+        `UPDATE thread_todos SET items_json = ?, updated_at = MAX(?, updated_at + 1) WHERE todo_id = ?`,
       )
       .run(itemsJson(params.items), params.now, params.id);
     return this.require(params.id);
@@ -165,7 +169,7 @@ export class ThreadTodoStore implements ThreadTodoStorage {
   setError(params: { id: string; error: string; now: number }): ThreadTodo {
     this.stateDb.raw
       .prepare(
-        `UPDATE thread_todos SET error = ?, updated_at = ? WHERE todo_id = ?`,
+        `UPDATE thread_todos SET error = ?, updated_at = MAX(?, updated_at + 1) WHERE todo_id = ?`,
       )
       .run(params.error, params.now, params.id);
     return this.require(params.id);
@@ -308,7 +312,7 @@ export class ThreadTodoStore implements ThreadTodoStorage {
     return this.stateDb.raw
       .prepare(
         `UPDATE thread_todos
-            SET status = 'dismissed', resolved_at = ?, updated_at = ?
+            SET status = 'dismissed', resolved_at = ?, updated_at = MAX(?, updated_at + 1)
           WHERE status = 'open' AND backend = ? AND thread_id = ?`,
       )
       .run(params.now, params.now, params.backend, params.threadId).changes;

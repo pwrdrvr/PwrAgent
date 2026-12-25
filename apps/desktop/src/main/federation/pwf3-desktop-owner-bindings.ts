@@ -34,10 +34,15 @@ import type { FederationFilePullReader } from "./federation-file-pull";
 import type { FederationServices } from "./federation-services";
 import { local, omitUndefinedFields, revision, type DesktopServices } from "./pwf3-desktop-domain-adapter";
 import {
-  boundedBody, operatorText, policy as policyState, type DesktopPlatformServices,
+  boundedBody, operatorText, policy as policyState, type DesktopPlatformServices, type TodoScope,
 } from "./pwf3-desktop-platform-handlers";
 import type { desktopFilePush } from "./pwf3-desktop-resource-adapter";
-import type { ReviewedTodoWorkflow } from "./pwf3-todo-start";
+import { todoRevision, type ReviewedTodoWorkflow } from "./pwf3-todo-start";
+import { ThreadTodoError } from "../thread-todos/thread-todo-service";
+import { ThreadReviewError } from "../thread-reviews/thread-review-service";
+import { isThreadTodoStatus } from "@pwragent/shared/contracts/thread-todos";
+import type { AgentNotificationItem, AgentNotificationsSnapshot } from "@pwragent/shared/contracts/scheduled-thread-actions";
+import { operatorQuestionItemKey, operatorServerRequestItemKey } from "@pwragent/shared/contracts/operator-requests";
 import type { TurnInputViewers } from "./turn-input-viewers";
 import { projectCreatedThread } from "../app-server/pwf3-owner-projections";
 import { projectReply } from "../app-server/pwf3-reply-drift";
@@ -98,6 +103,8 @@ export interface DesktopEngineServices extends Pick<DesktopServices,
   checkoutAction?(viewer: string, request: unknown): unknown;
   handoff(): Handoff | undefined;
   reviewedStart: ReviewedTodoWorkflow;
+  /** A review by ID. A list stops at its display limit, so it cannot say who owns one. */
+  readReview(id: string): import("@pwragent/shared/contracts/thread-reviews").ThreadReview | undefined;
   backend: Partial<FederationBackendOperations> & Pick<import("./federation-backend-bridge").FederationBackendOperations,
     "readFactoryPeerLocalItems" | "readFactoryPeerPolicies" | "replaceQueuedMessage" | "materializeDirectoryLaunchpad" | "steerTurn" | "setThreadPin" | "setThreadReaction" | "listSkills" | "listMcpConnections" | "listRecentFileReferences" | "applicationWorkspaceExists">;
   durableTurns?: import("@pwragent/owner-core/durable-turn-request-service").DurableTurnRequestService;
@@ -633,8 +640,42 @@ function bindTurnPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
   };
 }
 
+/** Whether this owner lists the notice on that thread, in the sections `pick` names. */
+async function listsNotice(
+  desktop: DesktopEngineServices, thread: ReturnType<typeof local>, id: string,
+  pick: (snapshot: AgentNotificationsSnapshot) => readonly AgentNotificationItem[],
+) {
+  const result = await desktop.notices({ action: "snapshot" });
+  return result.ok && pick(result.snapshot).some(notice => notice.id === id && !notice.federationTarget
+    && notice.backend === thread.backend && notice.threadId === thread.threadId);
+}
+
+// Both services check a request before they write. Their own errors are
+// refusals. Any other error leaves the outcome uncertain.
+async function refusable(effect: () => boolean | Promise<boolean>) {
+  try {
+    return await effect();
+  } catch (error) {
+    if (error instanceof ThreadTodoError || error instanceof ThreadReviewError) return false;
+    throw error;
+  }
+}
+
 function bindTodoPorts(desktop: DesktopEngineServices): DesktopPlatformServices["todos"] {
   const { reviews } = desktop;
+  // The services find a card by ID alone, so check the thread and revision the
+  // caller named. Each write then passes on the revision, which the service
+  // compares again under its write lock.
+  const currentCard = (scope: TodoScope, id: string, expected: Uint8Array) => {
+    if (scope.kind !== "thread") return undefined;
+    const card = desktop.reviewedStart.get(id);
+    return card.backend === scope.thread.backend && card.threadId === scope.thread.threadId
+      && todoRevision(card.updatedAt).equals(expected) ? card : undefined;
+  };
+  const autoFix = (thread: Parameters<typeof reviews.readReviewAutoFix>[0]) => {
+    const { status } = reviews.readReviewAutoFix(thread);
+    return { enabled: status.armedTurnIds.length > 0, version: JSON.stringify(status) };
+  };
   return {
     async reviews(scope) {
       if (scope.kind === "thread") return reviews.listReviews({ ...local(scope.thread), status: "all" }).reviews;
@@ -645,46 +686,68 @@ function bindTodoPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
       const environments = (response as { environments?: Array<{ id: string }> }).environments ?? [];
       return { id: thread.threadId, status: environments.length ? "available" : "none", version: JSON.stringify(environments.map(e => e.id)) };
     },
-    async autoFix(thread) {
-      const { status } = reviews.readReviewAutoFix(thread);
-      return { enabled: status.armedTurnIds.length > 0, version: JSON.stringify(status) };
-    },
-    async write({ itemId, status }) {
-      reviews.resolveTodo({ id: itemId, status: status === "dismissed" ? "dismissed" : "done" });
+    autoFix: async thread => autoFix(thread),
+    write: ({ scope, itemId, revision: expected, title, status }) => refusable(() => {
+      const card = currentCard(scope, itemId, expected);
+      // The owner cannot rename a card, so refuse a new title instead of dropping it.
+      if (title !== card?.title || !isThreadTodoStatus(status)) return false;
+      return reviews.resolveTodo({ id: itemId, status }, card.updatedAt).todo.status === status;
+    }),
+    review: ({ scope, reviewId, revision: expected, status }) => refusable(() => {
+      if (scope.kind !== "thread" || (status !== "open" && status !== "handled" && status !== "dismissed")) return false;
+      const { backend, threadId } = local(scope.thread);
+      const review = desktop.readReview(reviewId);
+      if (review?.backend !== backend || review.threadId !== threadId
+        || !revision([review.id, review.updatedAt]).equals(expected)) return false;
+      reviews.updateReview({ id: reviewId, status }, review.updatedAt);
       return true;
-    },
-    async review({ reviewId, status }) {
-      reviews.updateReview({
-        id: reviewId,
-        status: status === "dismissed" ? "dismissed" : status === "open" ? "open" : "handled",
-      } as Parameters<typeof reviews.updateReview>[0]);
+    }),
+    resolve: ({ scope, itemId, revision: expected }) => refusable(() => {
+      const card = currentCard(scope, itemId, expected);
+      if (!card) return false;
+      reviews.resolveTodo({ id: itemId, status: "done" }, card.updatedAt);
       return true;
-    },
-    async resolve({ itemId }) {
-      reviews.resolveTodo({ id: itemId, status: "done" });
+    }),
+    batch: ({ scope, items }) => refusable(() => {
+      const seen = new Map<string, number>();
+      for (const item of items) {
+        const card = currentCard(scope, item.itemId, item.revision);
+        if (!card) return false;
+        seen.set(card.id, card.updatedAt);
+      }
+      const { todos, failed } = reviews.resolveTodosBatch({ items: items.map(item => ({ id: item.itemId, status: "done" })) }, seen);
+      if (!failed) return true;
+      // Some cards are settled and some are not, which neither outcome describes.
+      if (todos.length) throw new Error("The owner settled only part of the batch.");
+      return false;
+    }),
+    check: ({ scope, itemId, revision: expected, checked }) => refusable(() => {
+      const [id = "", stepId = itemId] = itemId.split(":");
+      const card = currentCard(scope, id, expected);
+      if (!card) return false;
+      reviews.setItemChecked({ id, itemId: stepId, checked }, card.updatedAt);
       return true;
-    },
-    async batch({ items }) {
-      reviews.resolveTodosBatch({ items: items.map(i => ({ id: i.itemId, status: "done" })) });
+    }),
+    project: ({ scope, itemId, revision: expected, projectKey }) => refusable(async () => {
+      const card = currentCard(scope, itemId, expected);
+      if (!card) return false;
+      await reviews.setProject({ id: itemId, projectKey }, card.updatedAt);
       return true;
-    },
-    async check({ itemId, checked }) {
-      const [id, stepId = itemId] = itemId.split(":");
-      reviews.setItemChecked({ id, itemId: stepId, checked });
+    }),
+    access: ({ scope, itemId, revision: expected, peerId, enabled }, caller) => refusable(() => {
+      // A card has one access setting. The owner cannot hold it for another peer.
+      const card = currentCard(scope, itemId, expected);
+      if (peerId !== caller.authenticatedOrigin || !card) return false;
+      reviews.setAccess({ id: itemId, executionMode: enabled ? "auto" : "default" }, card.updatedAt);
       return true;
-    },
-    async project({ itemId, projectKey }) {
-      await reviews.setProject({ id: itemId, projectKey });
-      return true;
-    },
-    async access({ itemId, enabled }) {
-      reviews.setAccess({ id: itemId, executionMode: enabled ? "auto" : "default" });
-      return true;
-    },
-    async action({ itemId }) {
-      await reviews.runAction({ id: itemId });
-      return true;
-    },
+    }),
+    action: ({ scope, itemId, revision: expected, actionId }) => refusable(async () => {
+      const card = currentCard(scope, itemId, expected);
+      const action = card?.action;
+      // Starting a thread needs the reviewed form, which names the prompt and access seen.
+      if (!action || action.type !== actionId || action.type === "start_thread") return false;
+      return (await reviews.runAction({ id: itemId }, card.updatedAt)).todo.status === "done";
+    }),
     reviewedStart: desktop.reviewedStart,
     async plan({ scope, plan }) {
       if (scope.kind !== "thread") return false;
@@ -693,10 +756,11 @@ function bindTodoPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
       await reviews.raisePlan({ ...local(scope.thread), title, items: items.length ? items : [title] });
       return true;
     },
-    async disarm({ scope, itemId }) {
+    async disarm({ scope, itemId, revision: expected }) {
       if (scope.kind !== "thread") return false;
-      reviews.disarmReviewAutoFix({ ...local(scope.thread), turnId: itemId });
-      return true;
+      const thread = local(scope.thread);
+      if (!policyState(autoFix(thread)).revision.equals(expected)) return false;
+      return reviews.disarmReviewAutoFix({ ...thread, turnId: itemId }).disarmed;
     },
     deploy: unsupported,
     acknowledge: unsupported,
@@ -869,7 +933,7 @@ export async function readCheckoutViews(
   throw new CommandError(E.ERR_ITEM_TOO_LARGE);
 }
 
-function bindCheckoutPorts(desktop: DesktopEngineServices, owner: string): DesktopPlatformServices["checkout"] {
+function bindCheckoutPorts(desktop: DesktopEngineServices): DesktopPlatformServices["checkout"] {
   const act = (viewer: string, payload: unknown) => {
     if (!desktop.checkoutAction) unsupported();
     return desktop.checkoutAction(viewer, payload);
@@ -886,52 +950,6 @@ function bindCheckoutPorts(desktop: DesktopEngineServices, owner: string): Deskt
         if (match) return { id: match.allocationId, status: "active", version: match.generation };
       }
       return { id: allocation.allocationId, status: "ended", version: String(allocation.generation) };
-    },
-    async request(input, caller) {
-      const res = await act(caller.authenticatedOrigin, {
-        kind: "request", resourceId: input.resourceId, units: input.units,
-        expectedDurationMs: Number(input.durationMs), idempotencyKey: caller.workId,
-      }) as { allocation?: { allocationId: string; generation: number; deadlineAt: number }; status?: string } | undefined;
-      const alloc = res?.allocation;
-      if (!alloc) return undefined;
-      return {
-        allocationId: alloc.allocationId, authority: owner, holder: input.holder,
-        generation: BigInt(alloc.generation), expiry: BigInt(alloc.deadlineAt),
-      };
-    },
-    async extend(allocation, expiry, caller) {
-      const res = await act(caller.authenticatedOrigin, {
-        kind: "extend", allocationId: allocation.allocationId,
-        generation: Number(allocation.generation), deadlineAt: Number(expiry), idempotencyKey: caller.workId,
-      }) as { allocation?: { allocationId: string; generation: number; deadlineAt: number } } | undefined;
-      const alloc = res?.allocation;
-      if (!alloc) return undefined;
-      return {
-        allocationId: alloc.allocationId, authority: owner, holder: allocation.holder,
-        generation: BigInt(alloc.generation), expiry: BigInt(alloc.deadlineAt),
-      };
-    },
-    async release(allocation, caller) {
-      const res = await act(caller.authenticatedOrigin, {
-        kind: "release", allocationId: allocation.allocationId,
-        generation: Number(allocation.generation), idempotencyKey: caller.workId,
-      }) as { status?: string } | undefined;
-      return res?.status === "ended" || res?.status === "released" || res !== undefined;
-    },
-    async cancel(requestId, caller) {
-      await act(caller.authenticatedOrigin, { kind: "cancel_request", queueEntryId: requestId, idempotencyKey: caller.workId });
-      return true;
-    },
-    async delegate(allocation, delegate, caller) {
-      const res = await act(caller.authenticatedOrigin, {
-        kind: "delegate", allocationId: allocation.allocationId,
-        generation: Number(allocation.generation), delegate, idempotencyKey: caller.workId,
-      }) as { allocation?: { allocationId: string; generation: number; deadlineAt: number } } | undefined;
-      const alloc = res?.allocation;
-      return alloc ? {
-        allocationId: alloc.allocationId, authority: owner, holder: delegate,
-        generation: BigInt(alloc.generation), expiry: BigInt(alloc.deadlineAt),
-      } : undefined;
     },
   };
 }
@@ -1238,7 +1256,9 @@ export function buildDesktopPlatformServices(params: {
           serverRequests: desktop.questions.listPending(thread),
         };
       },
-      async reply({ backend: b, threadId, text }) {
+      async reply({ backend: b, threadId, requestId, text }) {
+        const { questions } = desktop.questions.list({ backend: b, threadId });
+        if (!questions.some(question => question.messageId === requestId)) return false;
         await desktop.questions.reply({ backend: b, threadId, input: [{ type: "text", text }] });
         return true;
       },
@@ -1249,17 +1269,26 @@ export function buildDesktopPlatformServices(params: {
         if (!result.ok) throw new CommandError(E.ERR_INTERNAL);
         return result.snapshot;
       },
-      async seen({ requestId }) {
-        desktop.questions.markSeen({ keys: [requestId] });
+      async seen({ backend: b, threadId, requestId }) {
+        // The owner stores a mark under the item's own key, not the ID the viewer lists.
+        const thread = { backend: b, threadId };
+        const key = desktop.questions.list(thread).questions.some(question => question.messageId === requestId)
+          ? operatorQuestionItemKey(b, threadId, requestId)
+          : desktop.questions.listPending(thread).some(({ notification }) => notification.params.requestId === requestId)
+            ? operatorServerRequestItemKey(b, threadId, requestId) : undefined;
+        if (!key) return false;
+        desktop.questions.markSeen({ keys: [key] });
         return true;
       },
-      async dismiss({ requestId }) {
-        const result = await desktop.notices({ action: "dismiss", id: requestId });
-        return result.ok;
+      async dismiss({ requestId, ...thread }) {
+        if (!await listsNotice(desktop, thread, requestId, ({ unread, earlier }) => [...unread, ...earlier])) return false;
+        return (await desktop.notices({ action: "dismiss", id: requestId })).ok;
       },
-      async manage({ requestId, enabled }) {
-        const result = await desktop.notices(enabled ? { action: "snapshot" } : { action: "cancel", id: requestId });
-        return result.ok;
+      async manage({ requestId, enabled, ...thread }) {
+        // A cancelled notice cannot be scheduled again from here.
+        if (enabled || !await listsNotice(desktop, thread, requestId,
+          ({ scheduled }) => scheduled.filter(({ status }) => status === "scheduled" || status === "held"))) return false;
+        return (await desktop.notices({ action: "cancel", id: requestId })).ok;
       },
     },
     handoff: {
@@ -1308,7 +1337,7 @@ export function buildDesktopPlatformServices(params: {
     },
     factory: bindFactoryPorts(desktop, git),
     research: bindResearchPorts(desktop),
-    checkout: bindCheckoutPorts(desktop, owner),
+    checkout: bindCheckoutPorts(desktop),
     host: bindHostPorts(desktop, owner),
     ...(desktop.outpostHost && {
       outpost: {

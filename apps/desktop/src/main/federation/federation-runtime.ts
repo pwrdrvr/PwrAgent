@@ -13,6 +13,7 @@ import { admittedDetails, admittedQueues, detailReadKey, queueReadKey } from "..
 import { NAVIGATION_REMOTE_OWNER_MAX_BYTES } from "@pwragent/shared/navigation-remote-owner";
 import { localDetailContext, localEngine, localSidebarContext, ownerCapabilities } from "../app-server/owner-capabilities";
 import { dispatchReviewedTodoStart } from "./pwf3-todo-start";
+import { getThreadReviewService } from "../thread-reviews/thread-review-runtime";
 import { getThreadTodoService } from "../thread-todos/thread-todo-runtime";
 import type { RunThreadTodoActionRequest } from "@pwragent/shared/contracts/thread-todos";
 import { THREAD_FILE_MIME } from "../app-server/thread-file-delivery";
@@ -7422,7 +7423,8 @@ export class DesktopFederationRuntime {
                 if (!this.remoteProjectService) throw new Error("Remote projects unavailable");
                 return await this.remoteProjectService.handle(...args);
               } },
-              reviewedStart: { get: id => getThreadTodoService().get(id), run: request => localThreadTodoOperations.runAction(request) },
+              reviewedStart: { get: id => getThreadTodoService().get(id), run: localThreadTodoOperations.runAction },
+              readReview: id => getThreadReviewService().get(id),
               receiveAttachment: (...args) => this.messagingAttachmentExports.receiveAttachment(...args),
             },
             originRoot: resolveActiveProfilePath("state/pwf3/thread-origins"),

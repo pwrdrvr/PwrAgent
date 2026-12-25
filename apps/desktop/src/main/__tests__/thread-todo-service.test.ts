@@ -48,6 +48,56 @@ describe("ThreadTodoService", () => {
     spy.mockRestore();
   });
 
+  it.each<[string, (service: ThreadTodoService, id: string, step: string, seenUpdatedAt: number) => unknown]>([
+    ["resolve", (service, id, _, seenUpdatedAt) => service.resolve({ id, status: "dismissed", seenUpdatedAt })],
+    ["resolveBatch", (service, id, _, seenUpdatedAt) => service.resolveBatch([{ id, status: "dismissed", seenUpdatedAt }])],
+    ["update", (service, id, _, seenUpdatedAt) => service.update({ id, targetProject: SNAP, seenUpdatedAt })],
+    ["setAccess", (service, id, _, seenUpdatedAt) => service.setAccess({ id, executionMode: "auto", seenUpdatedAt })],
+    ["setItemsChecked", (service, id, step, seenUpdatedAt) =>
+      service.setItemsChecked({ id, check: [step], uncheck: [], seenUpdatedAt })],
+  ])("%s compares the revision the caller saw under the write lock", (_, change) => {
+    const store = new ThreadTodoStore(db);
+    const service = new ThreadTodoService({ store, now: () => clock, newId: () => `todo-${++ids}` });
+    const otherInstance = createService();
+    const { todo } = service.add({ ...THREAD, input: { title: "Seen", items: ["Step"], action: { type: "start_thread", prompt: "Go" } } });
+    // The other instance commits after this one's first read, before it holds the lock.
+    const transaction = store.transaction.bind(store);
+    vi.spyOn(store, "transaction").mockImplementationOnce((run) => {
+      otherInstance.update({ id: todo.id, title: "Edited" });
+      return transaction(run);
+    });
+    expect(() => change(service, todo.id, todo.items![0]!.id, todo.updatedAt)).toThrow("This to-do changed");
+    const edited = service.get(todo.id);
+    expect(edited).toEqual({ ...todo, title: "Edited", updatedAt: todo.updatedAt + 1 });
+    change(service, todo.id, todo.items![0]!.id, edited.updatedAt);
+    expect(service.get(todo.id)).not.toEqual(edited);
+  });
+
+  // A viewer names the card it saw by `updatedAt`. Two edits that share one
+  // would let a command for the first change the second.
+  it("moves a card's updatedAt forward on every change, whatever the clock says", async () => {
+    const store = new ThreadTodoStore(db);
+    const service = new ThreadTodoService({ store, now: () => clock, newId: () => `todo-${++ids}` });
+    const { todo } = service.add({ ...THREAD, input: { title: "Seen", items: ["Step"], action: { type: "start_thread", prompt: "Go" } } });
+    const { id } = todo;
+    const seen = [todo.updatedAt];
+    const changes = [
+      () => service.update({ id, title: "Edited" }),
+      () => service.setItemsChecked({ id, check: [todo.items![0]!.id], uncheck: [] }),
+      () => service.setAccess({ id, executionMode: "full-access" }),
+      () => store.setError({ id, error: "Start failed.", now: clock }),
+      () => service.resolve({ id, status: "dismissed" }),
+      () => service.resolve({ id, status: "open" }),
+    ];
+    for (const [index, change] of changes.entries()) {
+      // The same millisecond, then a clock that stepped back.
+      if (index % 2) clock -= 100;
+      change();
+      seen.push(service.get(id).updatedAt);
+    }
+    expect(seen).toEqual(seen.map((_, index) => todo.updatedAt + index));
+  });
+
   it("only a viewer holding the reviewed revision can complete a cross-instance start", async () => {
     const service = createService();
     const input = { key: "proposal", title: "Proposal", action: { type: "start_thread" as const, prompt: "Inspect" } };

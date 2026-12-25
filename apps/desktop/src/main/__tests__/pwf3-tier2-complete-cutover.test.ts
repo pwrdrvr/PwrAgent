@@ -45,6 +45,7 @@ it("checks registry size and production Outpost and to-do bindings", () => {
       projects: { handle: vi.fn(async () => ({ action: "listRoots" as const, roots: [] })) },
       checkoutCatalog: vi.fn(),
       reviewedStart: { get: vi.fn(), run: vi.fn() },
+      readReview: vi.fn(),
       turnViewers: {} as never,
       preview: {} as never,
       receiveAttachment: vi.fn(async () => true),
