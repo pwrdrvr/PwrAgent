@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.6.41 - 2026-12-25
+- Federation - Restore live updates for to-dos and thread dependencies on paired computers, recover subscriptions after reconnecting, and load large thread histories more reliably.
+- Remote Git and Pull Requests - Restore Git writes in both directions and support the available PR merge methods on paired computers.
+- Factory and Setup - Review setup proposals on paired computers, see deadlines with their time zones, and find eligible alternatives when a Factory model is unavailable.
+- Threads and Search - Save and sync explicit model overrides when a turn starts. Apply search filters using the thread's actual unread, turn, and approval state.
+- Messaging and iPhone - Report whether a remote reply was queued or refused and why. Keep an in-flight reply's receipt when the iPhone reconnects.
+- Windows Projects - Recognize equivalent paths to the same project and reduce Git subprocesses in StackGit.
+
 ## v1.6.40 - 2026-12-24
 - iPhone - Choose the model, reasoning, speed, access and project environment when starting a thread. Add photos from the system picker when starting a thread or replying.
 - Factory - Configure models for Factory work and send grouped change proposals from chat for operator approval.
