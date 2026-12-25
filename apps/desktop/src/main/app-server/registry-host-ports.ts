@@ -34,6 +34,7 @@ import type {
 } from "@pwragent/shared/contracts/backend";
 import type { MessagingDynamicToolCategory } from "@pwragent/shared/contracts/rbac";
 import type {
+  CodexEnvironmentOption,
   NavigationLaunchpadDraft,
   ProjectPathRedirect,
   ThreadOverlayState,
@@ -282,6 +283,8 @@ export interface RegistryHostPorts {
      * new worktree. A named environment has never run there.
      */
     rerunCodexEnvironmentSetup?: boolean;
+    /** The environment as the caller read it. A new worktree has no uncommitted environment file. */
+    codexEnvironment?: CodexEnvironmentOption;
     linkedDirectories?: LinkedDirectorySummary[];
     /**
      * Initial prompt-derived placeholder title for a newly created ACP thread

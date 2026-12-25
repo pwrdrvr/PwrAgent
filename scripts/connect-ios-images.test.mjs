@@ -1,5 +1,8 @@
 import { createHash, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { JSDOM } from "jsdom";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { phoneOptions } from "../packages/federation/src/pwf3-transport/connect-host";
@@ -7,6 +10,7 @@ import { WireErrorCode } from "../packages/shared/src/contracts/pwf3";
 import { tuple } from "../packages/federation/src/pwf3-navigation/wire";
 import { Session } from "../packages/federation/src/pwf3-transport/session";
 import { ConnectImages, ImageRefusal } from "../apps/desktop/src/main/federation/connect-images";
+import { connectOwnerPort } from "../apps/desktop/src/main/federation/connect-owner";
 import { phoneIdentity } from "../apps/desktop/src/main/__tests__/helpers/connect-phone";
 import { gatewayId, link, topology } from "../apps/desktop/src/main/__tests__/helpers/connect-topology";
 
@@ -53,7 +57,7 @@ const jpeg = (seed, width = 300, height = 200, bytes) => file("image.jpeg", "ima
 
 /** One computer: its threads, and what its provider was given. */
 function desk(id) {
-  const desk = { id, threads: ["same"], turns: [], created: [], stored: [], asked: [], models: new Map(), blind: new Set(), messages: new Map(), receipts: new Map(), changed() {},
+  const desk = { id, threads: ["same"], turns: [], git: { worktreeCreationAvailable: true }, created: [], remembered: [], stored: [], asked: [], models: new Map(), blind: new Set(), messages: new Map(), receipts: new Map(), changed() {},
     backends: [{ id: "codex", label: "Codex", defaultModel: "sees" }, { id: "claude", label: "Claude", defaultModel: "blind" }],
     async create(request) {
       const threadId = "new-" + (desk.created.push(request));
@@ -61,12 +65,24 @@ function desk(id) {
       desk.models.set(threadId, request.model);
       return { backend: request.backend, threadId, executionMode: "default" };
     } };
+  // The shipped owner port, over what this computer's providers offer now.
+  const owner = connectOwnerPort({
+    listBackends: async () => ({ backends: desk.backends.map(({ id, label, defaultModel, models }) => ({
+      kind: id, label, available: true, capabilities: { createThread: true }, modelDefaults: { model: defaultModel, reasoningEffortsByModel: {} },
+      executionModes: ["default", "auto", "full-access"].map(mode => ({ mode, label: mode, available: true })),
+      launchpadOptions: { models: models ?? [{ id: defaultModel }] },
+    })) }),
+    readLaunchpadEnvironments: async () => new Map(desk.environment ? [["/work", desk.environment]] : []),
+    readLaunchpadDefaults: async () => ({ backend: "codex", executionMode: "default", ...desk.defaults }),
+    rememberPhoneLaunchSettings: async (backend, settings, project) => { desk.remembered.push({ backend, ...settings, ...project && { environment: project.environmentId } }); },
+    startThread: request => desk.create(request),
+    renameThread: async () => {},
+  }, {});
   desk.port = {
-    index: async () => ({ directories: [{ key: "/work", label: "App", path: "/work", kind: "directory" }],
+    index: async () => ({ directories: desk.directories ?? [{ key: "/work", label: "App", path: "/work", kind: "directory", gitStatus: desk.git }],
       threads: desk.threads.map(thread => ({ id: thread, source: "codex", title: thread + " on " + id, model: desk.models.get(thread) ?? "sees", updatedAt: 1,
         linkedDirectories: [], inbox: { inInbox: false } })) }),
-    backends: () => desk.backends,
-    createThread: request => desk.create(request),
+    backends: owner.backends, launch: owner.launch, environments: owner.environments, createThread: owner.createThread,
     read: async ({ threadId }) => ({ replay: { messages: desk.messages.get(threadId) ?? [], pagination: { hasPreviousPage: false } } }),
     images: {
       async refusal({ backend, model }) {
@@ -103,7 +119,7 @@ function desk(id) {
   return desk;
 }
 
-async function network({ box = 9 } = {}) {
+async function network({ box = 10 } = {}) {
   const desks = { [gatewayId]: desk(gatewayId), [boxId]: desk(boxId) };
   const t = await topology(gatewayId, [boxId], id => desks[id].port);
   desks[gatewayId].changed = () => t.reads.invalidate();
@@ -135,8 +151,10 @@ async function launch(net, { frame, version } = {}) {
   vi.stubGlobal("document", window.document);
   window.HTMLDialogElement.prototype.showModal ??= function() { this.open = true; };
   window.HTMLDialogElement.prototype.close ??= function() {
+    if (!this.open) return;
     this.open = false;
-    this.dispatchEvent(new window.Event("close"));
+    // As in a browser, after whatever closed it has run on.
+    setImmediate(() => this.dispatchEvent(new window.Event("close")));
   };
   const urls = new Set();
   vi.spyOn(URL, "createObjectURL").mockImplementation(() => {
@@ -166,6 +184,7 @@ async function launch(net, { frame, version } = {}) {
   async function native(message) {
     const { action, slot, id, data } = message;
     if (id && action === "open") {
+      if (net.unreachable) throw new Error("Disconnected");
       const inbox = [], waiting = [];
       const pin = { id: user.id, key: user.key, scopes: net.scopes };
       const options = phoneOptions({
@@ -223,6 +242,7 @@ async function launch(net, { frame, version } = {}) {
       await net.converting?.promise;
       return JSON.stringify(net.clipboard.length > Number(message.given) ? net.clipboard : []);
     }
+    if (action === "pickPhotos") return JSON.stringify(await net.photos(Number(message.limit)));
     if (action === "readImage") {
       if (net.locked) throw new Error("protected-data-unavailable");
       return files.get(message.image) ?? "";
@@ -254,6 +274,17 @@ async function launch(net, { frame, version } = {}) {
       target.value = text;
       target.dispatchEvent(new window.Event("input", { bubbles: true }));
     },
+    menu: name => $(`#new-thread-sheet select[aria-label="${name}"]`),
+    /** The words on the sheet, or nothing for a choice it does not show. */
+    shown: name => page.menu(name).parentElement.hidden ? undefined : page.menu(name).parentElement.querySelector("span").textContent,
+    async pick(name, value) {
+      const select = await vi.waitFor(() => {
+        expect([...page.menu(name).options].map(option => option.value)).toContain(value);
+        return page.menu(name);
+      }, 3000);
+      select.value = value;
+      select.dispatchEvent(new window.Event("change"));
+    },
     shots: box => $$(box + " .shot"),
     ready: (box, count) => vi.waitFor(() => {
       expect($$(box + " .shot").length).toBe(count);
@@ -275,21 +306,26 @@ async function launch(net, { frame, version } = {}) {
         if (computer) expect($("#main").textContent).toContain(computer);
       }, 5000);
       $("#new-thread").click();
-      const selects = () => $$("#new-thread-form select");
-      if (computer) {
-        await vi.waitFor(() => expect(selects().length).toBe(3));
-        selects()[0].value = computer;
-        selects()[0].dispatchEvent(new window.Event("change"));
-      }
-      await vi.waitFor(() => expect([...selects().at(-1).options].map(option => option.value)).toEqual(["codex", "claude"]), 3000);
+      if (computer) await page.pick("Computer", computer);
+      await vi.waitFor(() => expect([...page.menu("Model").options].flatMap(({ value, disabled }) => value && !disabled ? JSON.parse(value)[0] : []))
+        .toEqual(expect.arrayContaining(["codex", "claude"])), 3000);
       return $("#new-thread-form textarea");
     },
   };
   return page;
 }
 
+const modelValue = (backend, model) => JSON.stringify([backend, model]);
 const form = "#new-thread-form", composer = "#composer";
-const start = page => page.$(form + " .primary");
+/** Let up to `ms` go by on this iPhone and its computers, far faster than on a clock. */
+async function soon(check, ms = 60_000) {
+  for (let passed = 0; ; passed += 100) {
+    try { return check(); } catch (error) { if (passed >= ms) throw error; }
+    await vi.advanceTimersByTimeAsync(100);
+    await new Promise(resolve => setImmediate(resolve));
+  }
+}
+const start = page => page.$(form + " .start");
 
 it("starts a new thread with the pasted images and the text, once and in order", async () => {
   const net = await network();
@@ -417,7 +453,7 @@ it("keeps a closed new-thread draft, and clears it only when asked", async () =>
   message = await page.newThread();
   await page.ready(form, 2);
   expect(message.value).toBe("Compare");
-  const clear = page.$$(form + " button").find(button => button.textContent === "Clear draft");
+  const clear = page.$$(form + " button").find(button => button.getAttribute("aria-label") === "Clear draft");
   clear.click();
   expect(message.value).toBe("");
   expect(page.shots(form)).toEqual([]);
@@ -433,13 +469,11 @@ it("refuses a provider that cannot see images before any thread exists", async (
   const message = await page.newThread();
   page.paste(message, { files: [png(1)] });
   await page.ready(form, 1);
-  const provider = page.$$(form + " select").at(-1);
-  const pick = id => { provider.value = id; provider.dispatchEvent(new page.window.Event("change")); };
-  pick("claude");
-  await vi.waitFor(() => expect(note(page, form)).toBe("This model can’t read images. Remove them or pick another provider."));
+  await page.pick("Model", modelValue("claude", "blind"));
+  await vi.waitFor(() => expect(note(page, form)).toBe("This model can’t read images. Remove them or pick another model."));
   expect(start(page).disabled).toBe(true);
   start(page).click();
-  pick("codex");
+  await page.pick("Model", modelValue("codex", "sees"));
   await vi.waitFor(() => expect(start(page).disabled).toBe(false));
   expect(note(page, form)).toBe("1 image");
   expect(net.studio.created).toEqual([]);
@@ -450,11 +484,14 @@ it("refuses a provider that cannot see images before any thread exists", async (
   expect(net.studio.created).toEqual([]);
   expect(page.shots(form)).toHaveLength(1);
   expect(puts()).toBe(0);
-  // The computer moves to a model that can. The next Start asks for that one.
+  // The computer drops the chosen model. Nothing takes its place by itself.
   net.studio.backends = net.studio.backends.map(backend => ({ ...backend, defaultModel: "newer" }));
   page.$("#close-new-thread").click();
   await page.newThread();
   // The sheet opens with the list it had, and then reads the current one.
+  await vi.waitFor(() => expect(page.shown("Model")).toBe("Choose a model"), 5000);
+  expect(start(page).disabled).toBe(true);
+  await page.pick("Model", modelValue("codex", "newer"));
   await vi.waitFor(() => {
     expect(net.studio.asked).toContain("newer");
     expect(start(page).disabled).toBe(false);
@@ -703,11 +740,11 @@ it("starts one thread and sends once when the sheet is closed and opened during 
   await page.ready(form, 2);
   page.type(message, "Once");
   start(page).click();
-  await vi.waitFor(() => expect(start(page).textContent).toBe("Starting…"));
+  await vi.waitFor(() => expect(start(page).getAttribute("aria-label")).toBe("Starting…"));
   page.$("#close-new-thread").click();
   message = await page.newThread();
   // The same Start is still going. Nothing here can change what it sends.
-  expect(start(page).textContent).toBe("Starting…");
+  expect(start(page).getAttribute("aria-label")).toBe("Starting…");
   expect(start(page).disabled).toBe(true);
   expect(message.readOnly).toBe(true);
   expect(page.$(form + " .shot button")).toBeNull();
@@ -731,12 +768,12 @@ it("says in the open sheet why a Start from the closed one failed", async () => 
   page.paste(message, { files: [png(1)] });
   await page.ready(form, 1);
   start(page).click();
-  await vi.waitFor(() => expect(start(page).textContent).toBe("Starting…"));
+  await vi.waitFor(() => expect(start(page).getAttribute("aria-label")).toBe("Starting…"));
   page.$("#close-new-thread").click();
   await page.newThread();
   held.resolve();
   await vi.waitFor(() => expect(page.$(form + " .new-thread-error").hidden).toBe(false), 3000);
-  expect(start(page).textContent).toBe("Start thread");
+  expect(start(page).getAttribute("aria-label")).toBe("Start thread");
   expect(start(page).disabled).toBe(false);
   net.studio.create = create;
   start(page).click();
@@ -751,7 +788,7 @@ it.each(["the default model", "nothing"])("finds the thread of an unanswered Sta
   const page = await launch(net);
   net.studio.create = async request => {
     const created = await create(request);
-    if (cut) { cut = false; page.drop(); }
+    if (cut) { cut = false; net.unreachable = true; page.drop(); }
     return created;
   };
   const message = await page.newThread();
@@ -760,10 +797,12 @@ it.each(["the default model", "nothing"])("finds the thread of an unanswered Sta
   page.type(message, "Again");
   start(page).click();
   await vi.waitFor(() => expect(net.studio.created).toHaveLength(1), 3000);
-  await vi.waitFor(() => expect(start(page).textContent).toBe("Start thread"), 3000);
+  await soon(() => expect(start(page).getAttribute("aria-label")).toBe("Start thread"));
+  net.unreachable = false;
   if (changed !== "nothing") net.studio.backends = net.studio.backends.map(backend => ({ ...backend, defaultModel: "newer" }));
   page.$("#close-new-thread").click();
-  await vi.advanceTimersByTimeAsync(5000);
+  // The longer it was away, the longer it waits before it connects again.
+  await soon(() => expect(page.$("#new-thread").hidden).toBe(false));
   await page.newThread();
   await page.ready(form, 1);
   await vi.waitFor(() => expect(start(page).disabled).toBe(false), 3000);
@@ -914,4 +953,496 @@ it("takes the next message’s image while the last one is still going out", asy
   expect(page.shots(composer)).toHaveLength(1);
   page.$("#send").click();
   await vi.waitFor(() => expect(net.studio.turns.map(({ images }) => images)).toEqual([[1], [2]]), 8000);
+});
+
+// What a new thread runs with. Every choice crosses the shipped wire client,
+// the gateway where there is one, and the shipped owner port.
+const catalog = [
+  { id: "codex", label: "Codex", defaultModel: "fast", models: [
+    { id: "fast", label: "Fast one", supportsReasoning: true, reasoningEfforts: ["low", "medium", "high"], defaultReasoningEffort: "medium", supportsFast: true },
+    { id: "plain", label: "Plain one", supportsReasoning: true, reasoningEfforts: ["low", "high"], defaultReasoningEffort: "low" }] },
+  { id: "claude", label: "Claude", defaultModel: "calm", models: [{ id: "calm", label: "Calm one" }] },
+];
+const sheetShows = page => Object.fromEntries(["Model", "Reasoning", "Speed", "Access", "Workspace"].map(name => [name, page.shown(name)]));
+async function launchSheet(net, { computer, version } = {}) {
+  for (const desk of [net.studio, net.box]) desk.backends = catalog;
+  const page = await launch(net, { version });
+  await page.newThread(computer);
+  await page.pick("Project", [...page.menu("Project").options].find(option => option.text === "App").value);
+  return { page, desk: computer ? net.box : net.studio };
+}
+const ran = ({ model, reasoningEffort, serviceTier, fastMode, executionMode, workMode, requiredWorkMode, rejectExecutionModePromotion }) =>
+  ({ model, reasoningEffort, serviceTier, fastMode, executionMode, workMode, requiredWorkMode, rejectExecutionModePromotion });
+
+it.each([["this computer", undefined], ["a computer behind the gateway", boxId]])(
+  "starts a thread on %s with exactly what the sheet shows, and remembers it there", async (_name, computer) => {
+    const net = await network();
+    const { page, desk } = await launchSheet(net, { computer });
+    expect(sheetShows(page)).toEqual({ Model: "Fast one", Reasoning: "Medium", Speed: "", Access: "Default Access", Workspace: "Local" });
+    await page.pick("Reasoning", "high");
+    await page.pick("Speed", "fast");
+    await page.pick("Access", "auto");
+    await page.pick("Workspace", "worktree");
+    expect(sheetShows(page)).toEqual({ Model: "Fast one", Reasoning: "High", Speed: "Fast", Access: "Auto", Workspace: "Worktree" });
+    start(page).click();
+    await vi.waitFor(() => expect(page.$("#new-thread-sheet").open).toBe(false), 5000);
+    expect(desk.created.map(ran)).toEqual([{ model: "fast", reasoningEffort: "high", serviceTier: undefined, fastMode: true,
+      executionMode: "auto", workMode: "worktree", requiredWorkMode: "worktree", rejectExecutionModePromotion: true }]);
+    expect(desk.remembered).toEqual([{ backend: "codex", executionMode: "auto", model: "fast", reasoningEffort: "high", serviceTier: undefined, fastMode: true, workMode: "worktree" }]);
+  });
+
+it("starts with what it opened on when nothing is touched", async () => {
+  const net = await network();
+  net.studio.defaults = { workMode: "worktree", model: "plain", reasoningEffort: "high", executionMode: "full-access" };
+  const { page } = await launchSheet(net);
+  // The computer last started a thread with Full Access. The phone opens on it too.
+  expect(sheetShows(page)).toEqual({ Model: "Plain one", Reasoning: "High", Speed: undefined, Access: "Full Access", Workspace: "Worktree" });
+  start(page).click();
+  await vi.waitFor(() => expect(net.studio.created).toHaveLength(1), 5000);
+  expect(net.studio.created.map(ran)).toMatchObject([{ model: "plain", reasoningEffort: "high", executionMode: "full-access", workMode: "worktree" }]);
+});
+
+it("keeps each provider’s choices to itself, and opens another model on its own level", async () => {
+  const net = await network();
+  const { page } = await launchSheet(net);
+  await page.pick("Reasoning", "high");
+  await page.pick("Speed", "fast");
+  await page.pick("Access", "auto");
+  await page.pick("Model", modelValue("claude", "calm"));
+  expect(sheetShows(page)).toMatchObject({ Model: "Calm one", Reasoning: undefined, Speed: undefined, Access: "Default Access" });
+  await page.pick("Model", modelValue("codex", "plain"));
+  // Speed goes, as this model has only one. Access belongs to the provider.
+  expect(sheetShows(page)).toMatchObject({ Model: "Plain one", Reasoning: "Low", Speed: undefined, Access: "Auto" });
+  start(page).click();
+  await vi.waitFor(() => expect(net.studio.created).toHaveLength(1), 5000);
+  expect(net.studio.created.map(ran)).toMatchObject([{ model: "plain", reasoningEffort: "low", fastMode: undefined, executionMode: "auto" }]);
+});
+
+it("takes no choice from one computer to another", async () => {
+  const net = await network();
+  const { page } = await launchSheet(net);
+  await page.pick("Model", modelValue("codex", "plain"));
+  await page.pick("Computer", boxId);
+  await vi.waitFor(() => expect(sheetShows(page)).toMatchObject({ Model: "Fast one", Reasoning: "Medium" }), 5000);
+  start(page).click();
+  await vi.waitFor(() => expect(net.box.created).toHaveLength(1), 5000);
+  expect(net.box.created).toMatchObject([{ model: "fast" }]);
+  expect(net.studio.created).toEqual([]);
+});
+
+it.each([
+  ["model", b => ({ ...b, models: b.models.slice(1) }), "Model", "Choose a model", modelValue("codex", "plain"), "fast is no longer available"],
+  ["reasoning level", b => ({ ...b, models: b.models.map(m => ({ ...m, reasoningEfforts: ["low"] })) }), "Reasoning", "Choose reasoning", "low", "doesn’t offer high reasoning"],
+])("refuses a %s that went away after the sheet opened, and puts nothing in its place", async (_name, change, field, asks, next, says) => {
+  const net = await network();
+  const { page } = await launchSheet(net);
+  await page.pick("Reasoning", "high");
+  net.studio.backends = catalog.map((b, i) => i ? b : change(b));
+  start(page).click();
+  const error = page.$(form + " .new-thread-error");
+  await vi.waitFor(() => expect(error.textContent).toContain(says), 5000);
+  await vi.waitFor(() => expect(page.shown(field)).toBe(asks), 5000);
+  // The reason stays while the list is read again.
+  expect(error.hidden).toBe(false);
+  expect(start(page).disabled).toBe(true);
+  expect(net.studio.created).toEqual([]);
+  await page.pick(field, next);
+  start(page).click();
+  await vi.waitFor(() => expect(net.studio.created).toHaveLength(1), 5000);
+});
+
+it("asks for a project and a provider again when they are gone, however often the list is read", async () => {
+  const net = await network();
+  const { page } = await launchSheet(net);
+  await page.pick("Model", modelValue("codex", "plain"));
+  net.studio.directories = [];
+  net.studio.backends = [catalog[1]];
+  for (let i = 0; i < 2; i++) {
+    page.type(page.$(form + " textarea"), "Keep me");
+    page.$("#close-new-thread").click();
+    page.$("#new-thread").click();
+    await vi.waitFor(() => expect([page.shown("Project"), page.shown("Model")]).toEqual(["Choose a project", "Choose a model"]), 5000);
+    expect(start(page).disabled).toBe(true);
+  }
+  await page.pick("Project", "scratch");
+  await page.pick("Model", modelValue("claude", "calm"));
+  start(page).click();
+  await vi.waitFor(() => expect(net.studio.created).toMatchObject([{ backend: "claude", model: "calm", directoryKey: undefined }]), 5000);
+});
+
+it("refuses a worktree the project can no longer have, and does not start in the checkout", async () => {
+  const net = await network();
+  const { page } = await launchSheet(net);
+  await page.pick("Workspace", "worktree");
+  net.studio.git = { worktreeCreationAvailable: false };
+  start(page).click();
+  await vi.waitFor(() => expect(page.shown("Workspace")).toBe("Choose where"), 5000);
+  expect(page.$(form + " .new-thread-error").textContent).toContain("can’t start a worktree");
+  expect(start(page).disabled).toBe(true);
+  expect(net.studio.created).toEqual([]);
+  await page.pick("Workspace", "local");
+  start(page).click();
+  await vi.waitFor(() => expect(net.studio.created).toHaveLength(1), 5000);
+  expect(net.studio.created.map(ran)).toMatchObject([{ workMode: undefined }]);
+});
+
+it.each([["this computer", undefined], ["a computer behind the gateway", boxId]])("starts Full Access on %s when a person picks it", async (_name, computer) => {
+  const net = await network();
+  const { page, desk } = await launchSheet(net, { computer });
+  await page.pick("Access", "full-access");
+  expect(page.shown("Access")).toBe("Full Access");
+  start(page).click();
+  await vi.waitFor(() => expect(desk.created).toHaveLength(1), 5000);
+  expect(desk.created.map(ran)).toMatchObject([{ executionMode: "full-access", rejectExecutionModePromotion: true }]);
+});
+
+// Metadata had 4 KiB of a page, so a few dozen models refused the whole sheet.
+it.each([["this computer", undefined], ["a computer behind the gateway", boxId]])("opens the sheet for %s with a long list of models", async (_name, computer) => {
+  const net = await network();
+  const models = Array.from({ length: 300 }, (_, i) => ({ id: "vendor/some-long-model-name-" + i, label: "Some long model name " + i,
+    supportsReasoning: true, reasoningEfforts: ["low", "medium", "high"] }));
+  for (const desk of [net.studio, net.box]) desk.backends = [{ id: "codex", label: "Codex", defaultModel: models[250].id, models }, { ...catalog[1], models }];
+  const page = await launch(net);
+  await page.newThread(computer);
+  await vi.waitFor(() => expect(page.shown("Model")).toBe("Some long model name 250"), 5000);
+  // The rest are on the computer, and the sheet says so.
+  expect([...page.menu("Model").options].filter(option => option.disabled).map(({ text }) => text)).toEqual(["200 more on the computer", "200 more on the computer"]);
+});
+
+/** A project whose `.codex/environments` holds real files. */
+async function withEnvironments(net, { remembered, setup = "pnpm install" } = {}) {
+  const path = await mkdtemp(join(tmpdir(), "phone-environments-"));
+  onTestFinished(() => rm(path, { recursive: true, force: true }));
+  const folder = join(path, ".codex", "environments");
+  await mkdir(folder, { recursive: true });
+  const write = (id, name) => writeFile(join(folder, id + ".toml"), `version = 1\nname = "${name}"\n\n[setup]\nscript = "${setup}"\n`);
+  await write("web", "Web app");
+  await write("ios", "iPhone app");
+  net.studio.environment = net.box.environment = remembered;
+  for (const desk of [net.studio, net.box]) desk.directories = [{ key: "/work", label: "App", path, kind: "directory", gitStatus: desk.git }];
+  return { drop: id => rm(join(folder, id + ".toml")) };
+}
+const setUp = ({ workMode, codexEnvironment, codexEnvironmentRuntime, rerunCodexEnvironmentSetup }) =>
+  ({ workMode, script: codexEnvironment?.setupScript, runtime: codexEnvironmentRuntime, rerun: rerunCodexEnvironmentSetup });
+const ready = (id, name) => ({ script: "pnpm install", runtime: { environmentId: id, environmentName: name, executionTarget: "local" }, rerun: true });
+
+it.each([["this computer", undefined], ["a computer behind the gateway", boxId]])("sets up a worktree on %s as New Chat there would", async (_name, computer) => {
+  const net = await network();
+  await withEnvironments(net, { remembered: "web" });
+  const { page, desk } = await launchSheet(net, { computer });
+  expect(page.shown("Environment")).toBe("Web app");
+  expect([...page.menu("Environment").options].map(({ text }) => text)).toEqual(["No environment", "iPhone app", "Web app"]);
+  await page.pick("Workspace", "worktree");
+  start(page).click();
+  await vi.waitFor(() => expect(desk.created).toHaveLength(1), 5000);
+  expect(desk.created.map(setUp)).toEqual([{ workMode: "worktree", ...ready("web", "Web app") }]);
+  await vi.waitFor(() => expect(desk.remembered).toMatchObject([{ environment: "web" }]), 5000);
+});
+
+it("runs the environment a person picks, or none, whatever the computer remembers", async () => {
+  const net = await network();
+  await withEnvironments(net, { remembered: "web" });
+  const { page } = await launchSheet(net);
+  await page.pick("Environment", "=ios");
+  start(page).click();
+  await vi.waitFor(() => expect(net.studio.created).toHaveLength(1), 5000);
+  expect(net.studio.created.map(setUp)).toEqual([{ workMode: "local", ...ready("ios", "iPhone app") }]);
+  await vi.waitFor(() => expect(page.$("#new-thread-sheet").open).toBe(false), 5000);
+  const other = await launchSheet(net);
+  await other.page.pick("Environment", "=");
+  start(other.page).click();
+  await vi.waitFor(() => expect(net.studio.created).toHaveLength(2), 5000);
+  expect(setUp(net.studio.created[1])).toEqual({ workMode: undefined, script: undefined, runtime: undefined, rerun: undefined });
+  expect(net.studio.remembered.map(({ environment }) => environment)).toEqual(["ios", undefined]);
+});
+
+it("refuses an environment that went away, and runs no other in its place", async () => {
+  const net = await network();
+  const { drop } = await withEnvironments(net, { remembered: "web" });
+  const { page } = await launchSheet(net);
+  await page.pick("Environment", "=ios");
+  await drop("ios");
+  start(page).click();
+  await vi.waitFor(() => expect(page.$(form + " .new-thread-error").textContent).toContain("ios is no longer in this project"), 5000);
+  await vi.waitFor(() => expect(page.shown("Environment")).toBe("Choose an environment"), 5000);
+  expect(start(page).disabled).toBe(true);
+  expect(net.studio.created).toEqual([]);
+});
+
+/** Hold every start on `desk` until it is told how that went. */
+function slowly(desk) {
+  const { create } = desk;
+  let settle;
+  const done = new Promise((resolve, reject) => { settle = { finish: extra => resolve(extra), fail: message => reject(new Error(message)) }; });
+  desk.create = async request => {
+    const created = await create(request);
+    return { ...created, ...await done };
+  };
+  return settle;
+}
+const progress = page => page.$(form + " .new-thread-progress")?.textContent;
+
+it.each([["this computer", undefined, "Studio"], ["a computer behind the gateway", boxId, "Other computer"]])(
+  "follows a setup on %s that takes minutes, then sends the first message once", async (_name, computer, name) => {
+    const net = await network();
+    await withEnvironments(net, { remembered: "web" });
+    const { page, desk } = await launchSheet(net, { computer });
+    const setup = slowly(desk);
+    page.type(page.$("#first-message"), "Fix the build");
+    start(page).click();
+    await soon(() => expect(progress(page)).toContain("Setting up on " + name));
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(page.$("#new-thread-sheet").open).toBe(true);
+    expect(page.$(form + " .new-thread-error").hidden).toBe(true);
+    setup.finish();
+    await soon(() => expect(desk.turns).toEqual([{ thread: "new-1", text: "Fix the build", images: [] }]));
+    expect(page.$("#new-thread-sheet").open).toBe(false);
+    expect(desk.created).toHaveLength(1);
+  });
+
+it("waits for the list before it opens a slow thread over what a person is reading", async () => {
+  const net = await network();
+  await withEnvironments(net, { remembered: "web" });
+  const { page, desk } = await launchSheet(net);
+  const setup = slowly(desk);
+  page.type(page.$("#first-message"), "Fix the build");
+  start(page).click();
+  await soon(() => expect(progress(page)).toContain("Setting up on"));
+  page.$("#close-new-thread").click();
+  await page.thread("same on " + gatewayId);
+  const reading = page.$("#detail-title").textContent;
+  setup.finish();
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(page.$("#detail-title").textContent).toBe(reading);
+  expect(desk.turns).toEqual([]);
+  page.$("#back").click();
+  await soon(() => expect(desk.turns).toEqual([{ thread: "new-1", text: "Fix the build", images: [] }]));
+});
+
+it("shows images pasted into the first reply of a thread that began with images", async () => {
+  const net = await network();
+  const page = await launch(net);
+  const message = await page.newThread();
+  page.paste(message, { files: [png(1)] });
+  await page.ready(form, 1);
+  start(page).click();
+  await vi.waitFor(() => expect(net.studio.turns).toHaveLength(1), 5000);
+  await said(page, "Sent");
+  page.paste(page.$("#composer textarea"), { files: [png(2)] });
+  // Before any time passes. A new message in the thread would draw them as well.
+  for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve));
+  expect(page.shots(composer)).toHaveLength(1);
+});
+
+it("finds a thread whose answer was lost, and sends its message once", async () => {
+  const net = await network();
+  const { create } = net.studio;
+  const { page } = await launchSheet(net);
+  net.studio.create = async request => {
+    page.drop();
+    return create(request);
+  };
+  page.type(page.$("#first-message"), "Fix the build");
+  start(page).click();
+  await soon(() => expect(net.studio.turns).toEqual([{ thread: "new-1", text: "Fix the build", images: [] }]));
+  expect(net.studio.created).toHaveLength(1);
+});
+
+it("lets a person start another thread while one is being set up, and gives back both messages", async () => {
+  const net = await network();
+  await withEnvironments(net, { remembered: "web" });
+  const { page, desk } = await launchSheet(net);
+  const { create } = desk, setup = slowly(desk);
+  page.type(page.$("#first-message"), "Fix the build");
+  start(page).click();
+  await soon(() => expect(progress(page)).toContain("Setting up on"));
+  page.$("#close-new-thread").click();
+  desk.create = create;
+  await page.newThread();
+  expect(page.$("#first-message").value).toBe("");
+  expect(start(page).disabled).toBe(false);
+  page.type(page.$("#first-message"), "Write the notes");
+  setup.fail("The disk is full.");
+  await vi.advanceTimersByTimeAsync(20_000);
+  // What is being written stays on the screen.
+  expect(page.$("#first-message").value).toBe("Write the notes");
+  page.$("#close-new-thread").click();
+  await soon(() => expect(page.$(form + " .new-thread-error")?.textContent).toContain("The disk is full."));
+  expect(page.$("#first-message").value).toBe("Fix the build");
+  page.$(form + " [aria-label='Clear draft']").click();
+  page.$("#close-new-thread").click();
+  await page.newThread();
+  expect(page.$("#first-message").value).toBe("Write the notes");
+});
+
+it("opens the thread but sends nothing when its setup failed", async () => {
+  const net = await network();
+  await withEnvironments(net, { remembered: "web" });
+  const { page, desk } = await launchSheet(net);
+  const setup = slowly(desk);
+  page.type(page.$("#first-message"), "Fix the build");
+  start(page).click();
+  await soon(() => expect(progress(page)).toContain("Setting up on"));
+  setup.finish({ codexEnvironmentStartupFailure: { message: "pnpm install exited with 1", phase: "setup", worktreeCleanupAvailable: true } });
+  await soon(() => expect(page.$("#receipt").textContent).toContain("Setup failed on Studio. Your message wasn’t sent. pnpm install exited with 1"));
+  expect(page.$("#composer textarea").value).toBe("Fix the build");
+  expect(desk.turns).toEqual([]);
+});
+
+it("brings back the message and the reason when a slow start fails after its sheet was closed", async () => {
+  const net = await network();
+  await withEnvironments(net, { remembered: "web" });
+  const { page, desk } = await launchSheet(net);
+  const setup = slowly(desk);
+  page.type(page.$("#first-message"), "Fix the build");
+  start(page).click();
+  await soon(() => expect(progress(page)).toContain("Setting up on"));
+  page.$("#close-new-thread").click();
+  expect(page.$("#new-thread-sheet").open).toBe(false);
+  setup.fail("The disk is full.");
+  await soon(() => expect(page.$("#new-thread-sheet").open).toBe(true));
+  expect(page.$(form + " .new-thread-error").textContent).toContain("The disk is full.");
+  expect(page.$("#first-message").value).toBe("Fix the build");
+  expect(desk.turns).toEqual([]);
+});
+
+it.each([["an older computer behind the gateway", { box: 9 }, {}, boxId, "Other computer"], ["an older paired computer", {}, { version: 9 }, undefined, "Studio"]])(
+  "starts on the defaults of %s, and says why there is no choice", async (_name, wire, phone, computer, name) => {
+    const net = await network(wire);
+    const { page, desk } = await launchSheet(net, { computer, ...phone });
+    expect(page.$(form + " .launch-old").textContent).toBe("Update PwrAgent on " + name + " to choose a model and settings here.");
+    expect(sheetShows(page)).toEqual({ Model: "Codex", Reasoning: undefined, Speed: undefined, Access: undefined, Workspace: undefined });
+    start(page).click();
+    await vi.waitFor(() => expect(desk.created).toHaveLength(1), 5000);
+    expect(desk.created.map(ran)).toEqual([{ model: "fast", reasoningEffort: undefined, serviceTier: undefined, fastMode: undefined,
+      executionMode: "default", workMode: undefined, requiredWorkMode: undefined, rejectExecutionModePromotion: true }]);
+    expect(desk.remembered).toEqual([]);
+  });
+
+it("repeats an unanswered Start exactly, though the computer has dropped its model and settings", async () => {
+  const net = await network();
+  const { create } = net.studio;
+  const { page } = await launchSheet(net);
+  let cut = true;
+  net.studio.create = async request => {
+    const created = await create(request);
+    if (cut) { cut = false; net.unreachable = true; page.drop(); }
+    return created;
+  };
+  await page.pick("Reasoning", "high");
+  await page.pick("Workspace", "worktree");
+  page.type(page.$(form + " textarea"), "Again");
+  start(page).click();
+  await vi.waitFor(() => expect(net.studio.created).toHaveLength(1), 3000);
+  await soon(() => expect(start(page).getAttribute("aria-label")).toBe("Start thread"));
+  net.unreachable = false;
+  net.studio.backends = [{ ...catalog[0], defaultModel: "plain", models: [{ id: "other" }] }, catalog[1]];
+  net.studio.git = { worktreeCreationAvailable: false };
+  page.$("#close-new-thread").click();
+  // The longer it was away, the longer it waits before it connects again.
+  await soon(() => expect(page.$("#new-thread").hidden).toBe(false));
+  await page.newThread();
+  await vi.waitFor(() => expect([...page.menu("Model").options].map(({ value }) => value)).toContain(modelValue("codex", "other")), 5000);
+  expect(start(page).disabled).toBe(false);
+  start(page).click();
+  await said(page, "Sent");
+  expect(net.studio.created).toHaveLength(1);
+  expect(net.studio.turns).toEqual([{ thread: "new-1", text: "Again", images: [] }]);
+});
+
+// The iPhone's own photo picker. Swift hands over what was chosen, in order.
+const photo = (seed, type = "image/jpeg") => ({ type, data: picture(type, 300, 200, seed).toString("base64") });
+const composers = [["a reply", false], ["a new thread", true]];
+async function open(page, sheet) {
+  const field = sheet ? await page.newThread() : await page.thread("same on " + gatewayId);
+  const box = sheet ? form : composer;
+  return { field, box, photos: page.$(box + " .add-photos"), go: () => (sheet ? start(page) : page.$("#send")).click() };
+}
+
+it.each(composers)("adds chosen photos to %s in order, up to the limit, and sends them once", async (_name, sheet) => {
+  const net = await network();
+  const page = await launch(net);
+  const { field, box, photos, go } = await open(page, sheet);
+  page.paste(field, { files: [png(1), png(2)] });
+  await page.ready(box, 2);
+  net.photos = vi.fn(async limit => [6, 5, 4, 3, 7, 8].slice(0, limit).map(seed => photo(seed, seed === 5 ? "image/png" : undefined)));
+  photos.click();
+  await page.ready(box, 8);
+  expect(net.photos).toHaveBeenCalledExactlyOnceWith(6);
+  // A ninth has no place, so there is nothing to choose.
+  photos.click();
+  await vi.waitFor(() => expect(note(page, box)).toBe("8 images · 8 is the most."));
+  expect(net.photos).toHaveBeenCalledTimes(1);
+  expect(puts()).toBe(0);
+  page.type(field, "Look");
+  go();
+  await said(page, "Sent");
+  expect(net.studio.turns).toMatchObject([{ text: "Look", images: [1, 2, 6, 5, 4, 3, 7, 8] }]);
+});
+
+it.each(composers)("holds %s until the photos are there, and says nothing when the picker is cancelled", async (_name, sheet) => {
+  const net = await network();
+  const page = await launch(net);
+  const { field, box, photos, go } = await open(page, sheet);
+  page.type(field, "Look");
+  let chosen = Promise.withResolvers();
+  net.photos = vi.fn(() => chosen.promise);
+  photos.click();
+  await vi.waitFor(() => expect(note(page, box)).toBe("Adding photos…"));
+  photos.click();
+  go();
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(net.photos).toHaveBeenCalledTimes(1);
+  expect(net.studio.created).toEqual([]);
+  expect(net.studio.turns).toEqual([]);
+  chosen.resolve([]);
+  await vi.waitFor(() => expect(note(page, box)).toBe(""));
+  expect(photos.disabled).toBe(false);
+  // One photo that could not be read does not take the others with it.
+  net.photos = async () => [photo(4), { type: "image/jpeg", data: "" }, photo(5)];
+  photos.click();
+  await vi.waitFor(() => expect(note(page, box)).toBe("2 images · An image couldn’t be read and was left out"), 3000);
+  net.photos = async () => { throw new Error("No picker"); };
+  photos.click();
+  await vi.waitFor(() => expect(note(page, box)).toBe("2 images · Photos couldn’t be opened. Try again."), 3000);
+  go();
+  await said(page, "Sent");
+  expect(net.studio.turns).toMatchObject([{ text: "Look", images: [4, 5] }]);
+});
+
+it("gives chosen photos to the thread they were chosen for, and to none once its draft is cleared", async () => {
+  const net = await network();
+  net.studio.threads.push("other");
+  const page = await launch(net);
+  await page.thread("same on " + gatewayId);
+  let chosen = Promise.withResolvers();
+  net.photos = () => chosen.promise;
+  page.$("#photos").click();
+  page.$("#back").click();
+  await page.thread("other on " + gatewayId);
+  chosen.resolve([photo(7)]);
+  await vi.waitFor(() => expect(net.files.size).toBe(1));
+  expect(page.shots(composer)).toEqual([]);
+  page.$("#back").click();
+  await page.thread("same on " + gatewayId);
+  await page.ready(composer, 1);
+  page.$("#back").click();
+  const message = await page.newThread();
+  page.type(message, "Never mind");
+  chosen = Promise.withResolvers();
+  page.$(form + " .add-photos").click();
+  page.$(form + ' [aria-label="Clear draft"]').click();
+  chosen.resolve([photo(8)]);
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(page.shots(form)).toEqual([]);
+});
+
+it.each(composers)("does not open the picker for %s on a computer that takes no images", async (_name, sheet) => {
+  const net = await network();
+  const page = await launch(net, { version: 8 });
+  const { box, photos } = await open(page, sheet);
+  net.photos = vi.fn(async () => [photo(1)]);
+  photos.click();
+  await vi.waitFor(() => expect(note(page, box)).toBe("Update PwrAgent on Studio to send images."));
+  expect(net.photos).not.toHaveBeenCalled();
 });

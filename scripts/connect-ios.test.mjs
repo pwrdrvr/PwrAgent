@@ -1341,12 +1341,12 @@ it("starts a thread on another computer and opens it there", async () => {
   expect([...sheet.querySelector('select[aria-label="Project"]').options].map(option => option.text)).toContain("On remote-a");
   sheet.querySelector("textarea").value = "First message";
   error = new ReadError(WireErrorCode.ERR_PEER_DISCONNECTED, undefined, true);
-  sheet.querySelector("button.primary").click();
+  sheet.querySelector("button.start").click();
   await tick(60000);
   expect(sheet.open).toBe(true);
   expect(commands(routed)).toEqual([["thread.create", "remote-a", "remote-a"]]);
   error = undefined;
-  sheet.querySelector("button.primary").click();
+  sheet.querySelector("button.start").click();
   await tick();
   expect(sheet.open).toBe(false);
   expect(document.getElementById("detail-status").textContent).toContain("Laptop");
@@ -1389,7 +1389,7 @@ const newThread = async ({ tick }) => {
   computer.value = "remote-a";
   computer.onchange();
   await tick();
-  return () => sheet.querySelector("button.primary").click();
+  return () => sheet.querySelector("button.start").click();
 };
 const runTodo = async ({ tick, main }) => {
   tab("Attention");
@@ -3494,7 +3494,7 @@ it("creates a new thread from the dock and Projects drawer and renders actionabl
   expect(sheet.open).toBe(true);
   const projectSelect = sheet.querySelector('select[aria-label="Project"]');
   expect(projectSelect.value).toBe("dir:pwragnt");
-  sheet.querySelector("button.primary").click();
+  sheet.querySelector("button.start").click();
   await tick();
   expect(dispatches.some(d => d.tag === "thread.create")).toBe(true);
   expect(sheet.open).toBe(false);
@@ -3776,17 +3776,17 @@ it("rebinds Attention to-do cards to the new live Viewer after reconnect and pre
   await tick();
   await vi.waitFor(() => expect(gateSecondTargets).toBeTypeOf("function"));
   const projSelect = sheet.querySelector('select[aria-label="Project"]');
-  const backendSelect = sheet.querySelector('select[aria-label="Provider"]');
-  const submit = sheet.querySelector("button.primary");
+  const backendSelect = sheet.querySelector('select[aria-label="Model"]');
+  const submit = sheet.querySelector("button.start");
   projSelect.value = "proj:abc";
   projSelect.dispatchEvent(new window.Event("change"));
-  backendSelect.value = "claude";
+  backendSelect.value = '["claude"]';
   backendSelect.dispatchEvent(new window.Event("change"));
   gateSecondTargets();
   await tick();
   // User selections must survive the refresh resolution.
   expect(projSelect.value).toBe("proj:abc");
-  expect(backendSelect.value).toBe("claude");
+  expect(backendSelect.value).toBe('["claude"]');
   expect(submit.disabled).toBe(false);
   submit.click();
   await tick();

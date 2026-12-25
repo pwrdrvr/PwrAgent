@@ -118,6 +118,7 @@ const paths = [
   { path: "scripts/connect-ios-draft-images.dst.property.test.mjs", product: false, ios: true },
   { path: "scripts/connect-ios.test.mjs", product: false, ios: true },
   { path: "scripts/connect-ios.property.test.mjs", product: false, ios: true },
+  { path: "scripts/connect-ios-launch.property.test.mjs", product: false, ios: true },
   { path: "apps/ios/README.md", product: false },
   { path: "apps/ios/package.json", product: true, ios: true },
   { path: "apps/ios-other/AppIcon.png", product: true },

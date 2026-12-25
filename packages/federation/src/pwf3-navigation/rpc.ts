@@ -89,7 +89,7 @@ function nativeScope({ collection_id: id, scope_params: scope }: CollectionRead)
 function inventoryRequest(request: CollectionRead) {
   const { collection_id: id, scope_params: scope } = request;
   if (!(scope instanceof Map)) return request;
-  if ((id === Id.PEER_DIRECTORY && scope.get(1) === "visible") || (id === Id.PROJECT_DIRS && scope.get(1) === "roots")
+  if ((id === Id.PEER_DIRECTORY && scope.get(1) === "visible") || (id === Id.PROJECT_DIRS && scope.get(1) === "roots" && !scope.has(2))
     || (id === Id.THREAD_LIST && scope.get(1) === "lens" && scope.get(2) === "full"
       && scope.get(3) instanceof Map && record(scope.get(3)).size === 1 && record(scope.get(3)).get(1) === "inventory")) {
     return { ...request, scope_params: null };
@@ -210,6 +210,10 @@ export class CollectionRpc {
       const capture = (bytes: Uint8Array) => { page = bytes; };
       const params = record(envelope.get(3));
       const scopedList = request.collection_id === Id.THREAD_LIST && request.scope_params !== null;
+      // CONNECT v10 asks for launch settings with the projects. A computer
+      // that is not serving a phone refuses it with the scope it does not know.
+      const launch = request.collection_id === Id.PROJECT_DIRS && request.scope_params instanceof Map
+        && request.scope_params.get(1) === "roots";
       const delegated = connectOwnerRead(request);
       const target = delegated ? record(request.scope_params).get(3) : undefined;
       if (code) result = failure(code);
@@ -219,8 +223,9 @@ export class CollectionRpc {
       else if (delegated && request.known_rev && (session.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) < 3) {
         result = failure(E.ERR_PROFILE_UNSUPPORTED);
       } else if (delegated && request.known_rev && request.cursor) result = failure(E.ERR_INVALID_REQUEST);
-      else if (!scopedList && unsupportedInventoryScope(request)) result = failure(E.ERR_SCOPE_DENIED);
+      else if (!scopedList && !launch && unsupportedInventoryScope(request)) result = failure(E.ERR_SCOPE_DENIED);
       else {
+        if (launch) decodeValue(collections[Id.PROJECT_DIRS].scope, request.scope_params);
         if (scopedList) decodeValue(collections[Id.THREAD_LIST].scope, request.scope_params);
         if (native) nativeReads.add(request);
         const route = incomingRoute(session, envelope.get(5), inspection(request) ? 3n : collectionRule(request.collection_id)![0]);

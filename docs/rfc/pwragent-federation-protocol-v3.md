@@ -1313,7 +1313,7 @@ The projection reads summaries only. Search spans all authorized targets indepen
 | Operation | Params |
 | --- | --- |
 | `collection.read` THREAD_TODOS | scope {kind: "feed", "connect"} or one thread's to-dos |
-| `collection.read` PROJECT_DIRS | scope {kind: "roots"}: launch projects and ready providers |
+| `collection.read` PROJECT_DIRS | scope {kind: "roots"}: launch projects and ready providers. CONNECT ≥10 adds their settings |
 | `collection.read` THREAD_LIST | scope {kind: "exact", projection: "summary"} with `verify`: one live review check |
 | `command.dispatch`, `command.receipt` | tags `thread.create`, `todo.action`, `todo.resolve`, `todo.check`, `todo.deploy` |
 
@@ -1371,6 +1371,18 @@ Offsets are multiples of 60 KiB, and only the last piece is shorter. `turn.start
 * *Storage.* Pieces stay in the owner's memory: 40 MiB and 32 images per phone, 120 MiB in all, dropped after ten idle minutes. An accepted turn does not drop its images, because the phone may have been told that one is `complete` for another message. An owner that is full drops used images first, then the same phone's oldest, or answers busy. An authorized turn checks each digest, file signature and pixel count, then decodes the image and stores it like any other attachment.
 * *Refusals.* A refusal of a turn for its images has a message and proves that the turn was not accepted. Any other failure is ambiguous, and the phone looks up the receipt.
 * *Versions.* Links between computers offer v9. A caller never sends these fields on a lower version. The phone says which computer needs an update and still sends text there.
+
+**What a new thread runs with (CONNECT ≥10, verified phone ingress).** A phone can choose the model, reasoning effort, speed, access, workspace and environment of a thread it starts. It adds no operation.
+
+* *Offer.* The PROJECT_DIRS scope takes `{1: roots, 2: true}`. The answer then adds field 5 to a project row, `local` or `worktree`: where a thread opens, absent where the project has no choice. Field 6 lists up to 16 of the project’s environments as `{id, name?}`, and field 7 names the one New Chat opens on there. Both are absent where the project has none, or where its folder did not answer within 1.5 seconds. Field 4 of a backend row lists up to 100 models with their efforts and speeds, how many more there are, the model and speed New Chat would open on, the access the provider has here, and the one New Chat would open on. One answer spends at most 96 KiB on models and 32 KiB on environments. Metadata counts toward the 256 KiB page, and an owner sets its bytes aside before it admits rows. Without field 2 the answer is the v5 one, byte for byte.
+* *Request.* `thread.create` may name input fields 5 (`executionMode`), 6 (`serviceTier`), 7 (`reasoningEffort`), 8 (`fastMode`), 14 (`workMode`) and 22 (`codexEnvironmentRuntime`), which the operation already had. Field 22 holds only an environment ID and the execution target `local`. No ID means no environment, and no field means the one New Chat opens on. The commands always come from the owner’s own files. Any other field past 4 is refused. The command hash covers them all.
+* *Admission.* The owner checks every value against its own catalog when the request arrives, and never against what it offered. It replaces nothing: a model, effort, speed, access level, environment or worktree that is gone refuses the start with a sentence for the person.
+* *Access.* A phone that may start threads may start one with any access the provider has here, `full-access` included. A start that names none runs on `default`. The owner never raises it.
+* *Setup.* The owner runs the environment’s setup in the thread’s workspace, as New Chat does. When it fails the thread still exists, and result field 7 says why. The phone then opens the thread and keeps the first message unsent.
+* *Slow starts.* A start that names any of these settings is answered within 5 seconds. If the owner is still working, the receipt has the state `dispatching` and no result. The caller then asks `command.receipt` until the state is `completed` or the start is refused, and never dispatches again by itself. The owner keeps the outcome for a caller that has left, and runs at most eight such starts at a time. `ERR_RESOURCE_NOT_FOUND` means that it restarted, so the outcome is unknown.
+* *Retry.* A receipt answers a repeated request before admission, so an uncertain start that already ran returns its thread even if its model has gone since.
+* *Memory.* The owner keeps the model, effort, speed, access and workspace of a start as New Chat’s last used for that provider, and the environment as the project’s.
+* *Versions.* Links between computers offer v10. A caller never sends these fields on a lower version. The phone then starts threads on the computer’s defaults and says which computer needs an update.
 
 ### 11.4 Graph acceptance gate
 

@@ -114,7 +114,7 @@ try {
   })()`);
   const empty = await measure();
   expect(empty.send.width <= 44, "Send is " + empty.send.width + "px wide");
-  expect(empty.padding.top >= 8 && empty.padding.left >= 12, "textarea padding " + JSON.stringify(empty.padding));
+  expect(empty.padding.top >= 8 && empty.editor.x + empty.padding.left - empty.bubble.x >= 12, "textarea padding " + JSON.stringify(empty.padding));
   expect(empty.label === "Send", "Send's accessible name is " + JSON.stringify(empty.label));
   expect(empty.bubble.width >= empty.viewport - 18, "composer bubble is " + empty.bubble.width + "px of " + empty.viewport);
   expect(empty.editor.height <= 46, "an empty field is " + empty.editor.height + "px tall");
