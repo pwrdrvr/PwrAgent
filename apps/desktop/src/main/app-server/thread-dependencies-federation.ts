@@ -17,7 +17,10 @@ import type {
 import type { DependencyPrerequisiteNoticeWait } from "@pwragent/shared/contracts/thread-system-messages";
 import {
   THREAD_DEPENDENCIES_FEDERATION_CAPABILITY,
+  THREAD_DEPENDENCY_HOLD_BLOCKERS,
+  THREAD_DEPENDENCY_HOLD_NOTE_MAX_LENGTH,
   THREAD_DEPENDENCY_HOLDS_FEDERATION_CAPABILITY,
+  THREAD_DEPENDENCY_MARK_DONE_NOTE_MAX_LENGTH,
   THREAD_DEPENDENCY_NOTICES_FEDERATION_CAPABILITY,
   THREAD_DEPENDENCY_PROVENANCE_FEDERATION_CAPABILITY,
   parseThreadDependencyMarkDoneCaller,
@@ -134,22 +137,37 @@ export async function manageRemoteThreadDependencies(
     && typeof owned.dependencyId === "string" && owned.dependencyId.trim().length > 0
     && owned.backend !== undefined
     && typeof owned.threadId === "string" && owned.threadId.trim().length > 0) {
+    const note = typeof owned.note === "string" ? owned.note.trim() : "";
+    if (owned.action === "hold") {
+      if (!note) throw new Error("note is required: say what this prerequisite is waiting for.");
+      if (note.length > THREAD_DEPENDENCY_HOLD_NOTE_MAX_LENGTH) {
+        throw new Error(`note is at most ${THREAD_DEPENDENCY_HOLD_NOTE_MAX_LENGTH} characters.`);
+      }
+      if (owned.blockedOn !== undefined && !THREAD_DEPENDENCY_HOLD_BLOCKERS.includes(owned.blockedOn)) {
+        throw new Error(`blockedOn must be ${THREAD_DEPENDENCY_HOLD_BLOCKERS.map((value) => `"${value}"`).join(" or ")}.`);
+      }
+    } else if (note.length > THREAD_DEPENDENCY_MARK_DONE_NOTE_MAX_LENGTH) {
+      throw new Error(`note is at most ${THREAD_DEPENDENCY_MARK_DONE_NOTE_MAX_LENGTH} characters.`);
+    }
     const caller = viewerInstanceId
       ? parseThreadDependencyMarkDoneCaller(actor, viewerInstanceId)
       : { kind: "peer" as const };
     const listed = await remote.manageThreadDependencies({
       action: "list",
       backend: owned.backend,
-      threadId: owned.threadId,
+      threadId: owned.threadId.trim(),
       includeHistory: false,
       brief: true,
     });
     const targetWait = listed.dependencies.find((item) => item.id === owned!.dependencyId);
-    if (targetWait && (targetWait.status === "waiting" || targetWait.status === "ready")) {
-      const selected = resolveThreadDependencyMarkDoneIndex(targetWait, undefined, { action: owned.action, caller });
-      if (!selected.ok) throw new Error(selected.message);
-      owned = { ...owned, conditionIndex: selected.index };
+    if (!targetWait || (targetWait.status !== "waiting" && targetWait.status !== "ready")) {
+      throw new Error(owned.action === "hold"
+        ? "This wait is no longer active. The hold was not recorded."
+        : "This wait is no longer active. The report was not recorded.");
     }
+    const selected = resolveThreadDependencyMarkDoneIndex(targetWait, undefined, { action: owned.action, caller });
+    if (!selected.ok) throw new Error(selected.message);
+    owned = { ...owned, conditionIndex: selected.index };
   }
   return qualifyPeerDependentOwners(
     await remote.manageThreadDependencies(causal ? { ...owned, provenance } : owned), target, viewerInstanceId);

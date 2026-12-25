@@ -651,12 +651,13 @@ export function parseThreadDependencyMarkDoneCaller(
   if (actor === "operator") return { kind: "operator" };
   if (actor.startsWith("agent:")) {
     const parsed = parseThreadIdentityKey(actor.slice("agent:".length));
-    if (parsed && parsed.threadId.length > 0) {
+    if (parsed && parsed.threadId.trim().length > 0) {
+      const remoteInstanceId = instanceId?.trim();
       return {
         kind: "thread",
         backend: parsed.backend,
         threadId: parsed.threadId,
-        ...(instanceId ? { instanceId } : {}),
+        ...(remoteInstanceId ? { instanceId: remoteInstanceId } : {}),
       };
     }
     return { kind: "agent" };
@@ -753,6 +754,7 @@ export function resolveThreadDependencyMarkDoneIndex(
     if (isOpen(index)) openIndexes.push(index);
   }
   if (openIndexes.length === 0) return noneOpen;
+  const openSet = new Set(openIndexes);
 
   const caller = options.caller ?? parseThreadDependencyMarkDoneCaller(options.actor ?? "operator");
   if (caller.kind === "operator") {
@@ -794,7 +796,7 @@ export function resolveThreadDependencyMarkDoneIndex(
     };
   }
   if (matchingAll.length > 1) {
-    const matchingOpen = matchingAll.filter(isOpen);
+    const matchingOpen = matchingAll.filter((index) => openSet.has(index));
     return {
       ok: false,
       reason: "ambiguous",
@@ -803,7 +805,7 @@ export function resolveThreadDependencyMarkDoneIndex(
   }
 
   const matchedIndex = matchingAll[0]!;
-  if (!isOpen(matchedIndex)) {
+  if (!openSet.has(matchedIndex)) {
     return {
       ok: false,
       reason: "already_satisfied",
