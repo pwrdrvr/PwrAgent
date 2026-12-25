@@ -1,7 +1,8 @@
+import type { AppServerThreadMessageOrigin } from "@pwragent/shared/contracts/normalized-app-server";
 import type { MessagingDeliveryGuard } from "./messaging-backend-event-helpers";
 import type { MessagingPermissionId } from "@pwragent/shared/contracts/rbac";
 import type { MessagingReviewSubmission } from "./messaging-review-context";
-import type { MessagingRequestSource, MessagingStoreLike } from "./messaging-storage";
+import type { MessagingStoreLike } from "./messaging-storage";
 import type { MessagingBindingRecord, MessagingBrowseSessionRecord, MessagingDeliveryResult, MessagingInboundCallbackEvent, MessagingInboundCommandEvent, MessagingInboundEvent, MessagingInboundMediaEvent, MessagingInboundTextEvent, MessagingManagedTopicRecord, MessagingMonitorSubscriptionRecord, MessagingSurfaceRef, MessagingSurfaceIntent } from "@pwragent/messaging-interface";
 import type { MessagingDefaultAgentScopeKind } from "./messaging-default-agent.js";
 import type { MessagingCapabilityProfile } from "@pwragent/messaging-interface";
@@ -18,7 +19,7 @@ export interface MessagingCommandHost {
   readonly detachBinding: (event: MessagingInboundEvent) => Promise<void>;
   readonly presentResumeBrowser: (event: MessagingInboundCommandEvent, options?: { cancelDestination?: MessagingBrowseSessionRecord["cancelDestination"]; targetSurface?: MessagingSurfaceRef; }) => Promise<void>;
   readonly presentAgentBrowser: (event: MessagingInboundCommandEvent, options?: { cancelDestination?: MessagingBrowseSessionRecord["cancelDestination"]; targetSurface?: MessagingSurfaceRef; }) => Promise<void>;
-  readonly rememberHumanMessagingSource: (binding: MessagingBindingRecord, event: MessagingInboundEvent) => MessagingRequestSource | undefined;
+  readonly contactMessageOrigin: (binding: MessagingBindingRecord, event: MessagingInboundEvent | undefined) => Promise<AppServerThreadMessageOrigin>;
   readonly deliver: (intent: MessagingSurfaceIntent, binding?: MessagingBindingRecord, event?: MessagingInboundEvent, guard?: MessagingDeliveryGuard) => Promise<MessagingDeliveryResult>;
   readonly newIntentId: (prefix: string) => string;
   readonly shouldHandleAmbientSharedMessage: (event: MessagingInboundTextEvent | MessagingInboundMediaEvent, binding?: MessagingBindingRecord) => Promise<boolean>;

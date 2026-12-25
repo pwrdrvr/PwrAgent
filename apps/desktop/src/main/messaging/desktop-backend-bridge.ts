@@ -1177,8 +1177,10 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
   ): Promise<MaterializeDirectoryLaunchpadResponse> {
     const remote = this.remoteBackend(request.federationTarget);
     if (remote) {
+      // Without the origin, the owner would take a contact's request for the operator's.
       return await remote.materializeDirectoryLaunchpad(
         stripFederationTarget(request),
+        { messageOrigin: options?.messageOrigin ?? { kind: "messaging" } },
       );
     }
     return await this.registry.materializeDirectoryLaunchpad(request, options);

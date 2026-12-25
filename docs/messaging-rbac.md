@@ -452,11 +452,33 @@ thread carries the contact's origin over PWF3 (`messagingOrigin`, THREADS_CORE
 v7). The owner stamps it with the authenticated machine, so tool checks come
 back to the machine whose roles apply. A provider that retains no source (all
 but Slack and Telegram) leaves nothing to check, so the owner denies that turn's
-gated tools. The contact's machine checks `thread.execution.full_access` before
-it sends. The owner refuses the reply if its turn would start with Full Access
-and the contact was not cleared for it. A change that waits for the current turn
-counts. Raising access while a reply waits in the queue does not stop it. An owner older than v7 cannot tell a contact
-from the operator, so the reply is refused with a request to update PwrAgent.
+gated tools. An owner older than v7 cannot tell a contact from the operator, so
+the reply is refused with a request to update PwrAgent.
+
+A new thread on a peer is created empty and bound first. Its first message then
+goes as a reply, with the contact. `/schedule` and `/scheduled edit` carry the
+contact too (THREADS_CORE v8); an edit runs with the editor's permissions,
+because the editor wrote the text. An agent's message to a peer carries the
+contact whose message caused it (v8). A source may name a third machine, which
+is the one that is asked. In each case an older owner gets nothing, and the
+sender is asked to update it.
+
+**The owner checks Full Access when the message runs.** Messaging decides
+whether a contact may reply to a Full Access thread: resuming those threads must
+be on, and the contact needs `message.reply`, `thread.execution.full_access`
+and, for a peer, `federation.remote_control`. That answer travels with the
+message (`fullAccessCleared`), for local threads as well. The thread's owner
+then compares it with the thread's access, because messaging may have read an
+older value:
+
+| Message | Access that counts |
+| --- | --- |
+| Reply | The access its turn starts with, counting a change that waits for the current turn |
+| Queued or scheduled message | The access when it starts, not when it was sent |
+| Steer, or an answer that joins a running turn | The running turn's access |
+
+An uncleared message is refused with the reason. A queued one is cancelled
+rather than held, so the messages behind it still run.
 
 **The picker filters, it doesn't just refuse.** The resume browser lists thread
 titles and projects, so enforcement alone would still leak a peer's work to an

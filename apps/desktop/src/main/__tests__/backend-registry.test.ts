@@ -13799,7 +13799,7 @@ command = "pnpm dev"
       const request = { backend: "codex" as const, threadId: "thread-1", expectedTurnId: "turn-1",
         requestId: "completion", input: [{ type: "text" as const, text: `Steer ${text}` }] };
       let completed = 0;
-      const responses = Array.from({ length: copies }, () => registry.steerTurn(request, { kind: "messaging" })
+      const responses = Array.from({ length: copies }, () => registry.steerTurn(request, { kind: "messaging", fullAccessCleared: true })
         .then((result) => { completed += 1; return result; }));
       try {
         await waitForCondition(() => originRead.mock.calls.length === 1);
@@ -13830,9 +13830,9 @@ command = "pnpm dev"
         requestId: "recovery", input: [{ type: "text" as const, text: "Course correct once" }] };
       try {
         for (let index = 0; index < failures; index += 1) {
-          await expect(registry.steerTurn(request, { kind: "messaging" })).rejects.toThrow("Origin read failed");
+          await expect(registry.steerTurn(request, { kind: "messaging", fullAccessCleared: true })).rejects.toThrow("Origin read failed");
         }
-        await expect(registry.steerTurn(request, { kind: "messaging" })).resolves.toMatchObject({ disposition: "steered" });
+        await expect(registry.steerTurn(request, { kind: "messaging", fullAccessCleared: true })).resolves.toMatchObject({ disposition: "steered" });
         expect(codexClient.steerTurnCallCount).toBe(1);
         expect(originRead).toHaveBeenCalledTimes(failures + 1);
       } finally {
@@ -13917,7 +13917,7 @@ command = "pnpm dev"
         input: [{ type: "text", text: "Course correct from messaging" }],
         requestId: "messaging-steer-1",
       },
-      { kind: "messaging" },
+      { kind: "messaging", fullAccessCleared: true },
     );
     await codexClient.emit({
       method: "item/completed",
@@ -16292,6 +16292,8 @@ command = "pnpm dev"
       },
       causalMessagingSource,
     };
+    // These threads have Full Access. The clearance never reaches a transcript.
+    const cleared = (origin: AppServerThreadMessageOrigin) => ({ ...origin, fullAccessCleared: true as const });
     const codexReplay = (): AppServerThreadReplay => {
       const entries: AppServerThreadReplay["entries"] = [
         {
@@ -16339,7 +16341,7 @@ command = "pnpm dev"
         expectedTurnId: "turn-1",
         input: [{ type: "text", text: "Course correct from Telegram" }],
         requestId: "telegram-steer-1",
-      }, steererOrigin)).resolves.toMatchObject({ disposition: "steered", turnId: "turn-1" });
+      }, cleared(steererOrigin))).resolves.toMatchObject({ disposition: "steered", turnId: "turn-1" });
       return { overlayStore, registry };
     };
 
@@ -16387,7 +16389,7 @@ command = "pnpm dev"
         expectedTurnId: "turn-1",
         input: [{ type: "text", text: "Another sender" }],
         requestId: "telegram-steer-2",
-      }, { ...steererOrigin, causalMessagingSource: otherSource });
+      }, cleared({ ...steererOrigin, causalMessagingSource: otherSource }));
       // A third steer from the first source must not win the turn back.
       await registry.steerTurn({
         backend: "codex",
@@ -16395,7 +16397,7 @@ command = "pnpm dev"
         expectedTurnId: "turn-1",
         input: [{ type: "text", text: "First sender again" }],
         requestId: "telegram-steer-3",
-      }, steererOrigin);
+      }, cleared(steererOrigin));
       await expect(registry.readCausalMessagingContext({ backend: "codex", threadId: "thread-1", turnId: "turn-1" }))
         .resolves.toEqual({ causalMessagingAmbiguous: true });
     });
@@ -16407,9 +16409,9 @@ command = "pnpm dev"
       await Promise.all([
         registry.steerTurn({ backend: "codex", threadId: "thread-1", expectedTurnId: "turn-1",
           input: [{ type: "text", text: "Other sender" }], requestId: "overlap-1" },
-        { ...steererOrigin, causalMessagingSource: otherSource }),
+        cleared({ ...steererOrigin, causalMessagingSource: otherSource })),
         registry.steerTurn({ backend: "codex", threadId: "thread-1", expectedTurnId: "turn-1",
-          input: [{ type: "text", text: "First sender" }], requestId: "overlap-2" }, steererOrigin),
+          input: [{ type: "text", text: "First sender" }], requestId: "overlap-2" }, cleared(steererOrigin)),
       ]);
       await expect(registry.readCausalMessagingContext({ backend: "codex", threadId: "thread-1", turnId: "turn-1" }))
         .resolves.toEqual({ causalMessagingAmbiguous: true });
@@ -16477,7 +16479,7 @@ command = "pnpm dev"
         await firstPromptRead.promise;
         expect(prompts).toHaveLength(1);
         await expect(registry.steerTurn({ ...identity, expectedTurnId: started.turnId, requestId: "telegram-steer-1",
-          input: [{ type: "text", text: "Course correct from Telegram" }] }, steererOrigin))
+          input: [{ type: "text", text: "Course correct from Telegram" }] }, cleared(steererOrigin)))
           .resolves.toMatchObject({ disposition: "steered", turnId: started.turnId });
         branchProbe.mockClear();
         finish.resolve();

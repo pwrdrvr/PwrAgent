@@ -1095,7 +1095,8 @@ export class ScheduledThreadActionService {
         // An unlock starts what the lock held without a new claim. Without
         // this the action stays held after its turn has started.
         ?? this.options.store.markHeldStarted(actionId, params.queueEntryId, turnId, this.now());
-    } else if (params.status === "failed") {
+    } else if (params.status === "failed" || (params.status === "cancelled" && typeof params.errorMessage === "string")) {
+      // The queue gives a reason only when it refused to send the message.
       updated = this.options.store.markFailed(
         actionId,
         typeof params.errorMessage === "string"

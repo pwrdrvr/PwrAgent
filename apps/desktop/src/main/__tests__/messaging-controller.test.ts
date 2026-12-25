@@ -34,6 +34,7 @@ import type {
   AppServerListSkillsResponse,
   AppServerPendingRequestNotification,
   AppServerThreadEntry,
+  AppServerThreadMessageOrigin,
   AppServerTurnInputItem,
   HandoffThreadWorkspaceRequest,
 } from "@pwragent/shared/contracts/normalized-app-server";
@@ -856,6 +857,7 @@ describe("MessagingController", () => {
         input: [{ type: "text", text: "Follow up" }],
         messageOrigin: {
           kind: "messaging",
+          fullAccessCleared: true,
           messaging: {
             platform: "telegram",
             sourceUrl: "https://t.me/c/123/456",
@@ -883,16 +885,14 @@ describe("MessagingController", () => {
         scheduledFor: 86_401_000,
         displayText: "Updated follow up",
         turn: expect.objectContaining({
+          // The edit replaces the text, so the editor replaces the sender.
           messageOrigin: {
             kind: "messaging",
+            fullAccessCleared: true,
             messaging: {
               platform: "telegram",
-              sourceUrl: "https://t.me/c/123/456",
               surface: { id: "chat-1", kind: "dm" },
-              actor: {
-                platformUserId: "user-1",
-                username: "operator",
-              },
+              actor: { platformUserId: "user-1" },
             },
           },
         }),
@@ -5772,6 +5772,41 @@ describe("MessagingController", () => {
         launchpad: expect.objectContaining({ mcpConnectionIds: ["ready"] }),
       }), expect.anything());
     }
+  });
+
+  // The thread's owner needs the contact on the turn, with a source to verify
+  // it. A peer's launch cannot carry either, so the turn must follow the bind.
+  it.each([[false, false], [false, true], [true, false], [true, true]] as const)("sends a new thread's first message as the contact (peer %s, may use Full Access %s)", async (peer, fullAccess) => {
+    const permissions: MessagingPermissionId[] = ["thread.resume", "message.reply", "thread.new", "federation.remote_control",
+      ...(fullAccess ? ["thread.execution.full_access" as const] : [])];
+    const target = { scope: "remote" as const, instanceId: "peer" };
+    const materializeDirectoryLaunchpad = vi.fn(async (request: MaterializeDirectoryLaunchpadRequest) => ({
+      backend: request.launchpad?.backend ?? "codex", threadId: "new-thread-1", executionMode: "default" as const, workMode: "local" as const,
+      ...(request.input?.length ? { turnId: "turn-1" } : {}),
+    }));
+    const harness = await createHarness({ rbacPolicy: rbacProviderGranting(permissions), materializeDirectoryLaunchpad });
+    await harness.controller.handleInboundEvent(buildCommandEvent("/resume --new"));
+    await harness.controller.handleInboundEvent(buildCallbackEvent({ actionId: "browse:select-project", value: {
+      directoryKey: "directory:pwragent", label: "PwrAgent", path: "/repo/pwragent",
+    } }));
+    if (peer) {
+      const { browseSessionId } = harness.delivered.at(-1) as { browseSessionId: string };
+      const session = await harness.store.getBrowseSession(browseSessionId, { now: 1000 });
+      await harness.store.upsertBrowseSession({ ...session!, selectedProject: { ...session!.selectedProject!, federationTarget: target } });
+    }
+    await harness.controller.handleInboundEvent(buildTextEvent("Check the queue"));
+    const sender = expect.objectContaining({ kind: "messaging",
+      messaging: expect.objectContaining({ actor: expect.objectContaining({ platformUserId: "user-1" }) }) });
+    const [[request, options]] = materializeDirectoryLaunchpad.mock.calls as unknown as
+      [[MaterializeDirectoryLaunchpadRequest, { messageOrigin: AppServerThreadMessageOrigin }]];
+    expect(options.messageOrigin).toEqual(sender);
+    expect(request.input).toEqual(peer ? undefined : [{ type: "text", text: "Check the queue" }]);
+    expect(harness.startTurn).toHaveBeenCalledTimes(peer ? 1 : 0);
+    if (peer) expect(harness.startTurn).toHaveBeenCalledWith(expect.objectContaining({
+      threadId: "new-thread-1", federationTarget: target, input: [{ type: "text", text: "Check the queue" }], messageOrigin: sender,
+    }));
+    const { messageOrigin } = peer ? harness.startTurn.mock.calls[0]![0] as { messageOrigin: AppServerThreadMessageOrigin } : options;
+    expect(messageOrigin.fullAccessCleared).toBe(fullAccess || undefined);
   });
 
   it("admits an Agent's first prompt only while thread creation permission is current", async () => {
@@ -18692,6 +18727,7 @@ describe("MessagingController", () => {
       ],
       messageOrigin: {
         kind: "messaging",
+        fullAccessCleared: true,
         messaging: {
           platform: "telegram",
           surface: {
@@ -18835,6 +18871,42 @@ describe("MessagingController", () => {
     );
   });
 
+  it("tells the contact why the owner did not send a queued message", async () => {
+    const harness = await createHarness({
+      backendOverrides: { ownsTurnQueue: true },
+      startTurn: async () => ({ backend: "codex", threadId: "thread-1", turnId: "owner-entry", queueEntryId: "owner-entry", queueStatus: "queued" }),
+    });
+    await bindThread(harness);
+    await harness.controller.handleInboundEvent(buildTextEvent("follow-up"));
+    await harness.controller.handleBackendEvent({ backend: "codex", notification: { method: "thread/turnQueue/updated", params: {
+      threadId: "thread-1", queueEntryId: "owner-entry", origin: "messaging", status: "cancelled",
+      errorMessage: "This thread has Full Access.",
+    } } });
+    expect(harness.delivered).toContainEqual(expect.objectContaining({ body: "This thread has Full Access." }));
+  });
+
+  // The owner reads this when the message joins the running turn.
+  it.each([
+    [[], true, false], [["thread.execution.full_access"], true, true], [["thread.execution.full_access"], false, false],
+  ] as const)("tells the owner whether the sender of a steer may use Full Access (%j, resume %s)", async (extra, allowThreadResume, cleared) => {
+    const harness = await createHarness({
+      canonicalQueue: true, rbacPolicy: rbacProviderGranting(["message.reply", "thread.resume", ...extra]),
+      fullAccessControls: { allowEscalation: true, allowThreadResume, warningPolicy: "dismissable" },
+      readActiveTurn: async () => ({ backend: "codex", threadId: "thread-1", turnId: "turn-live" }),
+    });
+    await bindThread(harness);
+    harness.queue!.markActive("codex", "thread-1");
+    await harness.controller.handleInboundEvent(buildTextEvent("second turn"));
+    const notice = harness.delivered.findLast(intent => intent.kind === "confirmation" && intent.title === "Message queued");
+    const steer = (notice as { actions: { id: string }[] }).actions.find(({ id }) => id.startsWith("queued-turn:steer:"))!;
+    await harness.controller.handleInboundEvent(buildCallbackEvent({ actionId: steer.id }));
+    await harness.controller.whenQueuedTurnActionsSettled();
+    expect(harness.steerTurn).toHaveBeenCalledTimes(1);
+    const { messageOrigin } = harness.steerTurn.mock.calls[0]![0] as { messageOrigin: AppServerThreadMessageOrigin };
+    expect(messageOrigin).toMatchObject({ kind: "messaging", messaging: { actor: { platformUserId: "user-1" } } });
+    expect(messageOrigin.fullAccessCleared).toBe(cleared || undefined);
+  });
+
   it("steers queued follow-ups into the active turn and removes queued actions", async () => {
     const harness = await createHarness({ canonicalQueue: true });
     await bindThread(harness);
@@ -18875,6 +18947,7 @@ describe("MessagingController", () => {
       ],
       messageOrigin: {
         kind: "messaging",
+        fullAccessCleared: true,
         messaging: {
           platform: "telegram",
           surface: {

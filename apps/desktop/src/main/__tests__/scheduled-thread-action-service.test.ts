@@ -387,6 +387,32 @@ describe("ScheduledThreadActionService", () => {
     harness.service.dispose();
   });
 
+  // The owner's queue refuses a contact when the thread has Full Access by then.
+  it.each([
+    [undefined, { status: "cancelled" }],
+    ["This contact is not allowed", { status: "failed", errorMessage: "This contact is not allowed" }],
+  ])("tells a refused queue entry from a cancelled one (%s)", async (errorMessage, expected) => {
+    const harness = createHarness(20_000);
+    store.create({
+      id: "scheduled-1", backend: "codex", threadId: "thread-1", kind: "turn", origin: "messaging", scheduledFor: 10_000,
+      displayText: "Follow up", turn: { input: [{ type: "text", text: "Follow up" }] }, now: 1_000,
+    });
+    harness.submitTurn.mockResolvedValueOnce({ status: "queued", entry: {
+      id: "scheduled-turn:scheduled-1", backend: "codex", threadId: "thread-1", origin: "scheduled", createdAt: 1,
+      input: [{ type: "text", text: "Follow up" }],
+    } } as never);
+    await harness.service.evaluateDueActions();
+    harness.service.start();
+    for (const listener of harness.listeners) {
+      await listener({ backend: "codex", notification: { method: "thread/turnQueue/updated", params: {
+        threadId: "thread-1", queueEntryId: "scheduled-turn:scheduled-1", origin: "scheduled", status: "cancelled",
+        ...(errorMessage && { errorMessage }),
+      } } });
+    }
+    expect(store.get("scheduled-1")).toMatchObject(expected);
+    harness.service.dispose();
+  });
+
   it("does not claim a later action until the current admission settles", async () => {
     const harness = createHarness(20_000);
     let releaseFirst!: () => void;

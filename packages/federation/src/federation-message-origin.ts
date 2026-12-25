@@ -18,16 +18,34 @@ export function authenticateMessagingOrigin(
   claimed: {
     messaging?: AppServerThreadMessageOrigin["messaging"];
     source?: Omit<MessagingCausalSourceRef, "instanceId">;
+    fullAccess?: true;
   },
   sourceInstanceId: string,
 ): AppServerThreadMessageOrigin {
-  const { messaging, source } = claimed;
+  const { messaging, source, fullAccess } = claimed;
   return {
     kind: "messaging",
     ...(source ? { causalMessagingSource: { ...source, instanceId: sourceInstanceId } }
       : { causalMessagingAmbiguous: true }),
     ...(messaging && { messaging }),
+    ...(fullAccess && { fullAccessCleared: true as const }),
   };
+}
+
+/**
+ * The contact behind a peer agent's message. The peer names the machine that
+ * can verify the contact, which may be a third one or this owner. A false name
+ * gains nothing: that machine must know the request, and the same message
+ * without a contact would run with fewer limits. No name means the peer.
+ */
+function authenticateCausalSource(
+  origin: AppServerThreadMessageOrigin | undefined,
+  sourceInstanceId: string,
+): AppServerThreadMessageOrigin | undefined {
+  if (!origin?.causalMessagingSource) return origin;
+  const { causalMessagingSource: source, ...rest } = origin;
+  if (origin.causalMessagingAmbiguous) return rest;
+  return { ...rest, causalMessagingSource: { ...source, instanceId: source.instanceId ?? sourceInstanceId } };
 }
 
 export function authenticateMessageOrigin(params: {
@@ -37,11 +55,12 @@ export function authenticateMessageOrigin(params: {
   ) => ResolvedSourceInstance | undefined;
   sourceInstanceId: string;
 }): AppServerThreadMessageOrigin | undefined {
-  const sourceThread = params.messageOrigin?.sourceThread;
-  if (!params.messageOrigin || !sourceThread) {
-    if (params.messageOrigin?.threadTodo === undefined) return params.messageOrigin;
+  const claimed = authenticateCausalSource(params.messageOrigin, params.sourceInstanceId);
+  const sourceThread = claimed?.sourceThread;
+  if (!claimed || !sourceThread) {
+    if (claimed?.threadTodo === undefined) return claimed;
     // A to-do marker names the thread that raised the card; without one it is noise.
-    const { threadTodo: _threadTodo, ...messageOrigin } = params.messageOrigin;
+    const { threadTodo: _threadTodo, ...messageOrigin } = claimed;
     return messageOrigin;
   }
 
@@ -53,7 +72,7 @@ export function authenticateMessageOrigin(params: {
     // temporarily unavailable. Never fall back to caller-provided identity.
   }
 
-  const { threadTodo: rawThreadTodo, ...messageOrigin } = params.messageOrigin;
+  const { threadTodo: rawThreadTodo, ...messageOrigin } = claimed;
   const threadTodo = messageOrigin.kind === "agent"
     ? threadTodoMessageOriginFromUnknown(rawThreadTodo)
     : undefined;

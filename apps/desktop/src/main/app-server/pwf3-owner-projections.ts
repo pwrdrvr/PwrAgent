@@ -17,7 +17,7 @@ import { inlineWorkspaceLimit, threadListAnchor, type PeerDirectoryEntry } from 
 import { type NavigationDirectorySummary, type NavigationRow,
   buildThreadIdentityKey, isAppServerBackendKind, isNavigationThreadRunning, type NavigationSelectedDetailResponse,
   type NavigationThreadSummary, type ThreadQueuedTurnSummary } from "@pwragent/shared/contracts/navigation";
-import type { CodexThreadEnvironmentRuntime } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerThreadMessageOrigin, CodexThreadEnvironmentRuntime } from "@pwragent/shared/contracts/normalized-app-server";
 import type { commands } from "@pwragent/shared/contracts/pwf3-registry";
 import type { ScheduledThreadAction } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import type { ThreadDependency } from "@pwragent/shared/contracts/thread-dependencies";
@@ -495,11 +495,21 @@ export async function describeThread(owner: AuthorizedInventory, request: Descri
   return result;
 }
 
-export function scheduledRow(action: ScheduledThreadAction) {
-  const { id, kind, status, scheduledFor, displayText, review } = action;
+// Name the contact who scheduled a message only to a viewer that can read it.
+// A contact's source is for the machine that can verify it, never a viewer.
+function scheduledOrigin(origin: AppServerThreadMessageOrigin, contacts: boolean) {
+  const { causalMessagingSource: _source, causalMessagingAmbiguous: _ambiguous, fullAccessCleared, ...messageOrigin } = origin;
+  if (origin.kind !== "messaging") return { messageOrigin };
+  return contacts ? { messagingOrigin: defined({ messaging: origin.messaging, fullAccess: fullAccessCleared }) } : {};
+}
+
+export function scheduledRow(action: ScheduledThreadAction, contacts = false) {
+  const { id, kind, status, scheduledFor, displayText, review, turn } = action;
   const target = review?.target;
+  const { messageOrigin, ...settings } = turn ?? {};
   const projected = target?.type === "commit" && target.title === null
-    ? { ...action, review: { ...review, target: { ...target, title: undefined } } } : action;
+    ? { ...action, review: { ...review, target: { ...target, title: undefined } } }
+    : messageOrigin ? { ...action, turn: { ...settings, ...scheduledOrigin(messageOrigin, contacts) } } : action;
   return projectReply("schedule.row", collections[Id.SCHEDULED_ACTIONS].item, defined({
     id, kind, status, scheduledTime: BigInt(scheduledFor), displayText: displayText.slice(0, 512), action: projected,
   })).wire;
@@ -797,11 +807,12 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
       return unavailable();
     }
     owner.authorizeDetail?.();
-    const { actions, ...metadata } = await owner.schedules(query.scheduleSelection, signal);
+    const { contacts, ...selection } = query.scheduleSelection;
+    const { actions, ...metadata } = await owner.schedules(selection, signal);
     signal.throwIfAborted();
     owner.authorizeDetail?.();
     function* rows() {
-      for (const action of actions) yield scheduledRow(action);
+      for (const action of actions) yield scheduledRow(action, contacts);
     }
     return projectCollection(rows(), seq, undefined, { scope, metadata: projectReply("schedule.metadata", scheduleMetadata, defined(metadata)).wire });
   }

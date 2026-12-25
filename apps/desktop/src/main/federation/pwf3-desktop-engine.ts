@@ -2051,10 +2051,10 @@ function replyTurn<T extends { executionMode?: unknown; messageOrigin?: unknown 
  * it refuses it. Never drop the origin to reach an older owner: that owner
  * would run the message with the operator's authority.
  */
-function contactOrigin(client: Client, request: { messageOrigin?: AppServerThreadMessageOrigin; executionMode?: unknown }) {
+function contactOrigin(client: Client, request: { messageOrigin?: AppServerThreadMessageOrigin; executionMode?: unknown }, version = 7) {
   const origin = request.messageOrigin;
   if (origin?.kind !== "messaging") return;
-  if (client.threadsVersion < 7) {
+  if (client.threadsVersion < version) {
     throw new CommandError(E.ERR_PROFILE_UNSUPPORTED, "The machine that owns this thread, or one that relays to it, runs a PwrAgent "
       + "version that cannot accept messages from a messaging app. Update PwrAgent there, then send the message again.");
   }
@@ -2064,8 +2064,42 @@ function contactOrigin(client: Client, request: { messageOrigin?: AppServerThrea
   // Messaging checks the contact's permissions before it asks for Full Access.
   return omitUndefinedFields({
     messaging, source: causalMessagingSource && !origin.causalMessagingAmbiguous ? source as Omit<typeof causalMessagingSource, "instanceId"> : undefined,
-    fullAccess: request.executionMode === "full-access" ? true as const : undefined,
+    fullAccess: origin.fullAccessCleared || request.executionMode === "full-access" ? true as const : undefined,
   });
+}
+
+/**
+ * An agent's or automation's request. A contact whose message caused it goes
+ * along, so the owner keeps the contact's limits. An owner that cannot read
+ * the contact gets no request: without it, the turn would have no limits.
+ */
+function agentOrigin(client: Client, origin: AppServerThreadMessageOrigin) {
+  const { kind, sourceThread, threadTodo, causalMessagingSource, causalMessagingAmbiguous } = origin;
+  if (kind === "messaging" || kind === "pwragent") throw new CommandError(E.ERR_SCOPE_DENIED);
+  const contact = causalMessagingAmbiguous ? { causalMessagingAmbiguous: true as const }
+    : causalMessagingSource && { causalMessagingSource: omitUndefinedFields({
+      ...causalMessagingSource, instanceId: causalMessagingSource.instanceId ?? client.localInstanceId,
+    }) };
+  if (contact && client.threadsVersion < 8) {
+    throw new CommandError(E.ERR_PROFILE_UNSUPPORTED, "A messaging contact caused this request, and the machine that owns the target thread, "
+      + "or one that relays to it, runs a PwrAgent version that cannot apply the contact's permissions. Update PwrAgent there, then try again.");
+  }
+  if (contact && "causalMessagingSource" in contact && !client.hasScope(Pwf3GrantScope.SCOPE_MESSAGING_MANAGE)) {
+    throw new CommandError(E.ERR_SCOPE_DENIED, "A messaging contact caused this request, and the machine that owns the target thread "
+      + "does not accept messaging requests from this machine.");
+  }
+  if (!sourceThread) return { kind, ...contact };
+  const { instanceId: _owner, instanceLabel: _label, celestialIcon: _icon, ...source } = sourceThread;
+  return { kind, sourceThread: source, ...(threadTodo && { threadTodo }), ...contact };
+}
+
+// The owner schedules a turn at the thread's own access, like any reply.
+function scheduledTurn(client: Client, turn: Input<"createScheduledThreadAction">["turn"]) {
+  if (!turn) return undefined;
+  const messagingOrigin = contactOrigin(client, turn, 8);
+  const { messageOrigin, ...settings } = turn;
+  if (messagingOrigin) return { ...settings, executionMode: undefined, messagingOrigin };
+  return { ...replyTurn(turn), messageOrigin: messageOrigin && agentOrigin(client, messageOrigin) };
 }
 
 // The contact reads these. An uncertain outcome keeps its own text, because
@@ -2077,30 +2111,28 @@ function contactRefusal(error: unknown, start: boolean) {
     return new CommandError(code, "This thread has Full Access on the machine that owns it, now or after its current turn. "
       + "Refresh the thread's status, then send the message again.");
   }
+  if (!start && code === E.ERR_CONFLICT) {
+    return new CommandError(code, "The current turn has Full Access on the machine that owns it, or is not running anymore. "
+      + "This message was not added to it.");
+  }
   if (code === E.ERR_SCOPE_DENIED) {
     return new CommandError(code, "The machine that owns this thread does not accept messages from a messaging app on this machine.");
   }
   return error;
 }
 
-function composerSettings(request: Input<"startTurn">) {
+function composerSettings(client: Client, request: Input<"startTurn">) {
   const { backend: _backend, threadId: _thread, queueEntryId: _queue, input: _input,
     acpRuntime, collaborationMode, messageOrigin: _origin, boundedStart: _bounded,
     factoryBuilderIsolation: _isolation, federationTarget: _target, ...settings } = pickFederatedStartTurnIngress(request, [], undefined);
   const origin = request.messageOrigin;
-  function attribution({ kind, sourceThread, threadTodo }: NonNullable<typeof origin>) {
-    if (kind === "messaging" || kind === "pwragent") throw new CommandError(E.ERR_SCOPE_DENIED);
-    if (!sourceThread) return { kind };
-    const { instanceId: _owner, instanceLabel: _label, celestialIcon: _icon, ...source } = sourceThread;
-    return { kind, sourceThread: source, ...(threadTodo && { threadTodo }) };
-  }
   const mode = collaborationMode?.settings;
   const { developerInstructions, ...modeSettings } = mode ?? {};
   const { configValues, ...runtime } = acpRuntime ?? {};
   return {
     ...settings,
     ...(request.mountCreatedThreads === false && { mountCreatedThreads: false as const }),
-    ...(origin && { messageOrigin: attribution(origin) }),
+    ...(origin && { messageOrigin: agentOrigin(client, origin) }),
     ...(collaborationMode && { collaborationMode: {
       mode: collaborationMode.mode,
       ...(mode && { settings: {
@@ -2114,7 +2146,7 @@ function composerSettings(request: Input<"startTurn">) {
   };
 }
 
-function steerRecovery(request: Input<"steerTurn">) {
+function steerRecovery(client: Client, request: Input<"steerTurn">) {
   if (!request.fallback) return { fallback: "none" as const };
   const { displayText, turn } = request.fallback;
   const { input, approvalPolicy, sandbox, steerFallbackInputSource, messageOrigin, collaborationMode, ...settings } = turn;
@@ -2123,7 +2155,7 @@ function steerRecovery(request: Input<"steerTurn">) {
   }
   const text = input.every(item => item.type === "text") ? input.map(item => item.text) : undefined;
   if (!text && digest(input) !== digest(request.input)) throw new CommandError(E.ERR_INVALID_REQUEST);
-  const mode = composerSettings({ backend: request.backend, threadId: request.threadId, input, collaborationMode });
+  const mode = composerSettings(client, { backend: request.backend, threadId: request.threadId, input, collaborationMode });
   return { fallback: "queue" as const, followUp: omitUndefinedFields({
     // Like any reply, a steer runs at the thread's own access.
     ...settings, ...mode, executionMode: undefined, displayText, text,
@@ -2149,7 +2181,9 @@ function scheduledReviewInput(review: Input<"createScheduledThreadAction">["revi
 
 async function schedulePage(client: Client, selection: Infer<typeof scheduleSelection>, signal: AbortSignal) {
   const schema = collections[Id.SCHEDULED_ACTIONS];
-  const scope_params = encodeValue(schema.scope, { kind: "project", projectKey: "scheduler", scheduleSelection: selection });
+  const scope_params = encodeValue(schema.scope, { kind: "project", projectKey: "scheduler", scheduleSelection: {
+    ...selection, ...(client.threadsVersion >= 8 && { contacts: true as const }),
+  } });
   const actions: import("@pwragent/shared/contracts/scheduled-thread-actions").ScheduledThreadAction[] = [];
   let metadata: Infer<typeof scheduleMetadata>;
   let cursor: Uint8Array | undefined;
@@ -2163,7 +2197,11 @@ async function schedulePage(client: Client, selection: Infer<typeof scheduleSele
       const { id, action } = decodeValue(schema.item, raw);
       if (!action || action.id !== id || seen.has(id)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
       seen.add(id);
-      const { review, ...fields } = action;
+      const { review, turn, ...rest } = action;
+      const { messagingOrigin, ...payload } = turn ?? {};
+      const fields = { ...rest, ...(turn && { turn: { ...payload, input: turn.input, ...(messagingOrigin && { messageOrigin: omitUndefinedFields({
+        kind: "messaging" as const, messaging: messagingOrigin.messaging, fullAccessCleared: messagingOrigin.fullAccess,
+      }) }) } }) };
       if (!review) actions.push(fields);
       else actions.push({ ...fields, review: { ...review, target: review.target.type === "commit"
         ? { ...review.target, title: review.target.title ?? null } : review.target } });
@@ -2363,7 +2401,7 @@ async function submitFiles(client: Client, submission: Input<"submitTurnRequest"
       const command: Dispatch = {
         owner: client.peer, requestId: id, payloadHash: Buffer.from(payloadHash, "hex"),
         createdAtMs: BigInt(createdAt), target: { ...identity(request), durableFiles: true },
-        tag: "turn.start", typedInput: { ...composerSettings(request), input: text, queuePolicy: "queue", resources, durableFiles },
+        tag: "turn.start", typedInput: { ...composerSettings(client, request), input: text, queuePolicy: "queue", resources, durableFiles },
       };
       if (!saved) await client.digests.save(record, payloadHash, command);
       client.fileSession?.();
@@ -2425,7 +2463,7 @@ async function submitDurable(client: Client, submission: Durable) {
   const command: Dispatch = "expectedTurnId" in request
     ? { ...key, tag: "turn.steer", typedInput: { input: item.text, expectedTurnId: request.expectedTurnId, fallback: "none" } }
     : { ...key, tag: "turn.start", typedInput: {
-      ...composerSettings(request), input: item.text, queuePolicy: request.boundedStart ? "reject" : "queue",
+      ...composerSettings(client, request), input: item.text, queuePolicy: request.boundedStart ? "reject" : "queue",
       ...(request.boundedStart && { boundedStart: request.boundedStart }),
       ...(request.factoryBuilderIsolation && { factoryBuilderIsolation: request.factoryBuilderIsolation }),
     } };
@@ -2702,6 +2740,14 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const [{ directoryKey, launchpad, input, federationTarget: _target, collaborationMode, ...settings }, options] = args;
     // Refuse before uploading the draft's images.
     client.assertAccessSupported(launchpad?.executionMode);
+    // An owner accepts a contact's text only on a turn, which can carry the
+    // contact. Create the thread empty, and only if that owner takes the turn.
+    const contact = options?.messageOrigin?.kind === "messaging";
+    if (contact) {
+      contactOrigin(client, options);
+      if (input?.length || settings.reviewTarget) throw new CommandError(E.ERR_INVALID_REQUEST);
+      if (!client.hasScope(Pwf3GrantScope.SCOPE_MESSAGING_MANAGE)) throw contactRefusal(new CommandError(E.ERR_SCOPE_DENIED), true);
+    }
     const signal = AbortSignal.timeout(600000);
     const sender = this.localId?.();
     const staged = input && await prepareDesktopTurnInput(input.map(item => sender && item.type === "text"
@@ -2722,8 +2768,9 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         prAutoDispatchEnabled, parentThreadId, parentThreadBackend, parentThreadInstanceId,
       };
     }
-    const { messageOrigin, collaborationMode: mode, clearDeveloperInstructions } = composerSettings({
-      backend: launchpad?.backend ?? "codex", threadId: directoryKey, input: [], collaborationMode, messageOrigin: options?.messageOrigin,
+    const { messageOrigin, collaborationMode: mode, clearDeveloperInstructions } = composerSettings(client, {
+      backend: launchpad?.backend ?? "codex", threadId: directoryKey, input: [], collaborationMode,
+      messageOrigin: contact ? undefined : options?.messageOrigin,
     });
     const typedInput = omitUndefinedFields({
       ...settings, messageOrigin, collaborationMode: mode, clearDeveloperInstructions, input: staged?.input,
@@ -2951,9 +2998,9 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const target = identity(request);
     const base = { ...admission(client, requestId), target };
     const command: Dispatch = expectedTurnId === undefined
-      ? { ...base, tag: "turn.start", typedInput: { ...composerSettings(replyTurn(request as Input<"startTurn">)), input: staged.input, queuePolicy: "queue", ...contact } }
+      ? { ...base, tag: "turn.start", typedInput: { ...composerSettings(client, replyTurn(request as Input<"startTurn">)), input: staged.input, queuePolicy: "queue", ...contact } }
       : { ...base, tag: "turn.steer", typedInput: {
-        input: staged.input, expectedTurnId, ...steerRecovery(request as Input<"steerTurn">), ...contact,
+        input: staged.input, expectedTurnId, ...steerRecovery(client, request as Input<"steerTurn">), ...contact,
         ...("delivery" in request && request.delivery && request.delivery !== "new_turn" && { delivery: request.delivery }),
         ...(request.mountCreatedThreads === false && { mountCreatedThreads: false }),
       } };
@@ -3028,7 +3075,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async replaceQueuedMessage(request: Input<"replaceQueuedMessage">): ReturnType<Backend["replaceQueuedMessage"]> {
     const client = this.native();
     if (!client) return super.replaceQueuedMessage(request);
-    const replacement = composerSettings(request).messageOrigin;
+    const replacement = composerSettings(client, request).messageOrigin;
     if (replacement?.kind !== "agent" || !("sourceThread" in replacement)) throw new CommandError(E.ERR_SCOPE_DENIED);
     const signal = AbortSignal.timeout(60000);
     const sender = this.localId?.();
@@ -3606,7 +3653,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const { backend, threadId, federationTarget: _, scheduledFor, ...fields } = request;
     const typedInput = commands["schedule.upsert"].input.parse(omitUndefinedFields({
       scheduledAt: BigInt(scheduledFor), target: { kind: "thread", input: "" },
-      scheduleWrite: { operation: "create", ...fields, turn: fields.turn && replyTurn(fields.turn), review: scheduledReviewInput(fields.review) },
+      scheduleWrite: { operation: "create", ...fields, turn: scheduledTurn(client, fields.turn), review: scheduledReviewInput(fields.review) },
     }), "encode", []).value;
     const receipt = await confirmed(client, { ...admission(client), tag: "schedule.upsert", target: { backend, threadId }, typedInput });
     if (receipt.tag !== "schedule.upsert" || !receipt.result) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
@@ -3622,7 +3669,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const { target, existing, action } = await readAction(client, id);
     const typedInput = commands["schedule.upsert"].input.parse(omitUndefinedFields({
       existing, scheduledAt: BigInt(scheduledFor ?? action.scheduledFor), target: { kind: "thread", input: "" },
-      scheduleWrite: { operation: "update", reschedule: scheduledFor !== undefined, ...fields, turn: fields.turn && replyTurn(fields.turn), review: scheduledReviewInput(fields.review) },
+      scheduleWrite: { operation: "update", reschedule: scheduledFor !== undefined, ...fields, turn: scheduledTurn(client, fields.turn), review: scheduledReviewInput(fields.review) },
     }), "encode", []).value;
     const receipt = await confirmed(client, { ...admission(client), tag: "schedule.upsert", target, typedInput });
     if (receipt.tag !== "schedule.upsert" || receipt.result?.actionId !== id) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
@@ -3902,6 +3949,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     if (!client) return super.controlActiveTurn(request);
     const target = identity(request);
     const { requestId, operation, expectedTurnId, input, messageOrigin } = structuredClone(request);
+    const attributed = messageOrigin && agentOrigin(client, messageOrigin);
     const sender = this.localId?.();
     const qualified = input?.map(item => sender && item.type === "text"
       ? { ...item, text: qualifyThreadUrlsInText(item.text, sender) } : item);
@@ -3912,7 +3960,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const resources = await staged?.upload(client.resources, client.peer, target);
     try {
       const typedInput = commands["turn.control"].input.parse(omitUndefinedFields({
-        operation, requestId, expectedTurnId, texts, messageOrigin, resources,
+        operation, requestId, expectedTurnId, texts, messageOrigin: attributed, resources,
       }), "encode", []).value;
       const receipt = await confirmed(client, { ...admission(client), tag: "turn.control", target, typedInput }, signal);
       if (receipt.tag !== "turn.control" || receipt.result?.controlResult?.requestId !== requestId) {
