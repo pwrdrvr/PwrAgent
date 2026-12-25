@@ -354,6 +354,131 @@ it("continues the same item after a mid-turn snapshot refresh", async () => {
   publisher.dispose();
 });
 
+it.each([0, 1, 2, 3])("sends all the text of a turn whose start is reported after %s pieces", async before => {
+  const { publisher, watch, signal } = fixture();
+  const feed = publisher.thread("a", thread, signal);
+  const { backend, threadId } = thread, from = feed.cursor();
+  const started = (id: string) => publisher.agent("a", { backend, notification: { method: "turn/started", params: { threadId, turnId: id, turn: { id } } } });
+  const text = (turnId: string, delta: string) => publisher.agent("a", { backend, notification: {
+    method: "item/agentMessage/delta", params: { threadId, itemId: "i-" + turnId, turnId, delta },
+  } });
+  // The turn before this one has ended. Its late text never takes the new turn's place.
+  started("old");
+  publisher.agent("a", { backend, notification: { method: "turn/completed", params: { threadId, turnId: "old", turn: { id: "old", status: "completed", output: [] } } } });
+  started("pending:" + threadId);
+  text("old", "late");
+  for (const [i, piece] of ["λ", "two", "three"].entries()) {
+    if (i === before) started("t");
+    text("t", piece);
+  }
+  if (before === 3) started("t");
+  const live = await watch("a", "thread", thread, from);
+  const { seq } = feed.cursor();
+  await vi.waitFor(() => expect((live.batches().at(-1) as { newSeq: bigint } | undefined)?.newSeq).toBe(seq));
+  const events = live.batches().flatMap(batch => (batch as { events: { turnId: string; status?: string; items: { offset: number; content?: string }[] }[] }).events);
+  expect(events.flatMap(({ turnId, items }) => items.map(item => [turnId, item.offset, item.content])))
+    .toEqual([["t", 0, "λ"], ["t", 2, "two"], ["t", 5, "three"]]);
+  expect(events.filter(({ turnId, status }) => turnId === "t" && status)).toMatchObject([{ status: "inProgress" }]);
+  expect(live.reasons()).toEqual([]);
+  publisher.dispose();
+});
+
+type Late = "text" | "start" | "end";
+type AdmittedTurn = { end: "turn/completed" | "turn/failed" | "turn/cancelled"; pieces: number; started: number; late: Late[]; refused?: boolean };
+
+// Each turn is admitted under one shared placeholder. The provider's own
+// start can be reported between any two pieces of text, or after the end.
+// Whatever the previous turn still sends, a follower sees this turn's text
+// once, in order, and nothing of the turn that is over. An admission before it
+// can also be refused, which ends the placeholder itself.
+async function replayAdmissions(turns: AdmittedTurn[]) {
+  const { publisher, watch, signal } = fixture();
+  const feed = publisher.thread("a", thread, signal);
+  const { backend, threadId } = thread;
+  const send = (method: "turn/started" | AdmittedTurn["end"], id: string) => publisher.agent("a", { backend, notification: {
+    method, params: { threadId, turnId: id, turn: { id, status: method.slice(5), output: [] } },
+  } } as AgentEvent);
+  const text = (turnId: string, delta: string) => publisher.agent("a", { backend, notification: {
+    method: "item/agentMessage/delta", params: { threadId, itemId: "i-" + turnId, turnId, delta },
+  } });
+  let previous: { id: string; end: AdmittedTurn["end"] } | undefined;
+  try {
+    for (const [index, { end, pieces, started, late, refused }] of turns.entries()) {
+      if (refused) for (const method of ["turn/started", "turn/failed"] as const) send(method, "pending:" + threadId);
+      const id = "t" + index, from = feed.cursor();
+      const live = await watch("a", "thread", thread, from);
+      send("turn/started", "pending:" + threadId);
+      for (const event of previous ? late : []) {
+        if (event === "text") text(previous!.id, "late");
+        else send(event === "start" ? "turn/started" : previous!.end, previous!.id);
+      }
+      for (let piece = 0; piece < pieces; piece++) {
+        if (piece === started) send("turn/started", id);
+        text(id, "λ" + piece);
+      }
+      if (started === pieces) send("turn/started", id);
+      expect({ index, epoch: feed.cursor().epoch }).toEqual({ index, epoch: from.epoch });
+      const { seq } = feed.cursor();
+      await vi.waitFor(() => expect((live.batches().at(-1) as { newSeq: bigint } | undefined)?.newSeq).toBe(seq), { interval: 1 });
+      const events = live.batches().flatMap(batch => (batch as { events: { turnId: string; items: { offset: number; content?: string }[] }[] }).events);
+      expect({ index, text: events.flatMap(event => event.items.map(item => [event.turnId, item.offset, item.content])) })
+        .toEqual({ index, text: Array.from({ length: pieces }, (_, piece) => [id, piece * 3, "λ" + piece]) });
+      expect(events.filter(event => event.turnId !== id && event.turnId !== "pending:" + threadId)).toEqual([]);
+      send(end, id);
+      // A failure or cancellation asks for a fresh read. A completion is sent.
+      const after = feed.cursor();
+      expect({ index, reread: after.epoch !== from.epoch }).toEqual({ index, reread: end !== "turn/completed" });
+      if (started > pieces) send("turn/started", id);
+      expect(feed.cursor()).toEqual(after);
+      previous = { id, end };
+    }
+  } finally {
+    publisher.dispose();
+  }
+}
+
+const ended = (end: AdmittedTurn["end"], late: Late[]): AdmittedTurn[] => [
+  { end, pieces: 1, started: 0, late: [] }, { end: "turn/completed", pieces: 2, started: 1, late },
+];
+it.each<[string, AdmittedTurn[]]>([
+  ["late text of a failed turn", ended("turn/failed", ["text"])],
+  ["late text of a cancelled turn", ended("turn/cancelled", ["text"])],
+  ["a repeated completion", ended("turn/completed", ["end"])],
+  ["a failure before the start", [{ end: "turn/failed", pieces: 0, started: 1, late: [] }]],
+  ["a refused admission", [{ end: "turn/completed", pieces: 2, started: 1, late: [], refused: true }]],
+  ["a start after the end", [{ end: "turn/completed", pieces: 1, started: 2, late: [] }]],
+])("follows the admitted turn through %s", (_, turns) => replayAdmissions(turns));
+
+it("follows admitted turns whose events arrive late, twice or out of order", async () => {
+  const turn: fc.Arbitrary<AdmittedTurn> = fc.integer({ min: 0, max: 3 }).chain(pieces => fc.record({
+    end: fc.constantFrom("turn/completed" as const, "turn/failed" as const, "turn/cancelled" as const),
+    pieces: fc.constant(pieces),
+    started: fc.integer({ min: 0, max: pieces + 1 }),
+    late: fc.array(fc.constantFrom<Late>("text", "start", "end"), { maxLength: 3 }),
+    refused: fc.boolean(),
+  }));
+  await fc.assert(fc.asyncProperty(fc.array(turn, { minLength: 2, maxLength: 4, size: "max" }), replayAdmissions), {
+    numRuns: Number(process.env.MBT_RUNS ?? 5),
+  });
+});
+
+it("starts the admitted turn from a message that arrives whole", async () => {
+  const { publisher, watch, signal } = fixture();
+  const feed = publisher.thread("a", thread, signal);
+  const { backend, threadId } = thread;
+  publisher.agent("a", { backend, notification: { method: "turn/started", params: { threadId, turn: { id: "pending:" + threadId } } } });
+  const live = await watch("a", "thread", thread, feed.cursor());
+  publisher.agent("a", { backend, notification: { method: "item/completed", params: {
+    threadId, turnId: "t", item: { id: "i", type: "agentMessage", text: "whole" },
+  } } });
+  expect(live.types()).toContain(SUB_RESET);
+  // The message made the turn active, so its next text needs no other read.
+  const from = feed.cursor(), next = await watch("a", "thread", thread, from);
+  publisher.agent("a", { backend, notification: { method: "item/agentMessage/delta", params: { threadId, turnId: "t", itemId: "j", delta: "next" } } });
+  expect(next.batches()).toMatchObject([{ events: [{ turnId: "t", items: [{ offset: 0, content: "next" }] }] }]);
+  publisher.dispose();
+});
+
 it.each([false, true])("requires a fresh snapshot for recovered terminal output without deltas, pending=%s", async pending => {
   const start = "pending:" + thread.threadId;
   const { publisher, watch, signal } = fixture();

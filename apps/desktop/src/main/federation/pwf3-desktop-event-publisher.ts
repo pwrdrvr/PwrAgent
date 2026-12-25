@@ -210,6 +210,27 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     const window = new TranscriptWindow();
     let active = initialTurn;
     let streamed: Hash | undefined;
+    let ended: string | undefined;
+    const admitted = "pending:" + scope.threadId;
+    function start(turnId: string) {
+      active = turnId;
+      window.clear(true);
+      streamed = createHash("sha256");
+      log.append({ turnId, items: [], ...(lifecycle && { status: "inProgress" as const }) });
+    }
+    // The owner records a provider's start before it reports it. The turn's
+    // first text does not wait for that, and proves the start as well.
+    function replaces(turnId: string | undefined): turnId is string {
+      return active === admitted && !!turnId && turnId !== active && turnId !== ended;
+    }
+    function arrived(turnId: string | undefined) {
+      if (replaces(turnId)) start(turnId);
+    }
+    // Every admission reuses the placeholder, so its end says nothing about
+    // the next one.
+    function end(turnId: string) {
+      if (turnId !== admitted) ended = turnId;
+    }
     function reset() {
       window.clear();
       active = undefined;
@@ -235,14 +256,13 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
         case "turn/started": {
           const { turn } = notification.params;
           if (!turn || typeof turn !== "object" || !("id" in turn) || typeof turn.id !== "string") return reset();
-          if (active === turn.id && streamed) return;
-          active = turn.id;
-          window.clear(true);
-          streamed = createHash("sha256");
-          log.append({ turnId: active, items: [], ...(lifecycle && { status: "inProgress" as const }) });
+          // A short turn can end before its start is reported.
+          if (turn.id === ended || (active === turn.id && streamed)) return;
+          start(turn.id);
           return;
         }
         case "item/agentMessage/delta": {
+          arrived(notification.params.turnId ?? undefined);
           const { itemId, delta, turnId = active } = notification.params;
           if (active && turnId && turnId !== active) return;
           if (typeof itemId !== "string" || typeof delta !== "string" || !turnId || turnId !== active) return reset();
@@ -258,6 +278,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
         }
         case "item/completed": {
           const { item, turnId } = notification.params;
+          arrived(turnId ?? undefined);
           if (active && turnId && turnId !== active) return;
           // A full item can establish a missing prefix even while the
           // provider is behind. Never substitute a tool's output for text.
@@ -285,10 +306,13 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
           if (!turn || typeof turn !== "object") return reset();
           const turnId = notification.params.turnId ?? ("id" in turn && typeof turn.id === "string" ? turn.id : undefined);
           if (!turnId) return reset();
+          // A repeated end never settles the turn admitted after it.
+          if (turnId === ended) return;
           // A queued admission can complete before a provider start arrives.
           // Never let another completion replace a concrete active turn.
-          const pending = active === "pending:" + scope.threadId;
+          const pending = active === admitted;
           if (active && turnId !== active && !pending) return;
+          end(turnId);
           const status = "status" in turn ? turn.status : undefined;
           if ("output" in turn && Array.isArray(turn.output)) {
             // A recovered answer has no canonical item ID. Recover any
@@ -309,9 +333,12 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
           return;
         }
         case "turn/failed":
-        case "turn/cancelled":
-          if (active && notification.params.turnId && notification.params.turnId !== active) return;
+        case "turn/cancelled": {
+          const { turnId } = notification.params;
+          if (turnId && (turnId === ended || (active && turnId !== active && active !== admitted))) return;
+          if (turnId) end(turnId);
           return reset();
+        }
         case "thread/rewound":
           return reset();
         default:
@@ -325,7 +352,9 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
       capture(view: HistorySnapshot, turnId?: string) {
         const dirty = transcripts?.stream.pendingText(scope.backend, scope.threadId);
         active ??= dirty?.turnId ?? turnId;
-        return window.capture(view, log.current, active, dirty?.turnId && dirty.turnId !== active ? undefined : dirty);
+        // Text that waits to replace the placeholder is not committed yet.
+        const current = replaces(dirty?.turnId) ? dirty?.turnId : active;
+        return window.capture(view, log.current, current, dirty?.turnId && dirty.turnId !== current ? undefined : dirty);
       },
     };
   }
