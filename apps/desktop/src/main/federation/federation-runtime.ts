@@ -3070,9 +3070,15 @@ export class DesktopFederationRuntime {
     if (direct) return direct.capabilities.includes(capability);
     // Match visiblePeers' precedence using only the requested peer's records.
     if (id === this.localInstanceId || !isFederationInstanceId(id)) return false;
+    let stored: FederationPeerSummary | undefined;
+    try {
+      stored = this.store().getPeer(id);
+    } catch {
+      stored = undefined;
+    }
     const peer = this.resolveEffectivePeer(
       id,
-      this.store().getPeer(id),
+      stored,
       this.remotePeerDirectory.get(id),
       undefined,
     );
@@ -7363,6 +7369,9 @@ export class DesktopFederationRuntime {
             allowPeerAdmin: (peer, target) => target !== peer && this.nativeAdmins().has(peer)
               && this.peerRole(peer) === "full",
             executionModes: () => getOwnerHostServices().runtimePolicy?.executionModes,
+            queueOutcome: event => {
+              this.publishReceivedBackendEvent(event, false);
+            },
             desktop: {
               durableTurns: this.durableTurnRequestService(),
               registry: getDesktopBackendRegistry(),
@@ -8724,7 +8733,8 @@ export class DesktopFederationRuntime {
     }
     this.rpcByPeer.get(connection.peerId)?.rejectAll(this.peerUnavailable(connection.peerId));
     this.rpcByPeer.delete(connection.peerId);
-    if (replacingPeer && this.remotePeerDirectoriesBySource.delete(connection.peerId)) {
+    const hadSourceEntry = replacingPeer && this.remotePeerDirectoriesBySource.delete(connection.peerId);
+    if (hadSourceEntry) {
       this.reconcileRemotePeerDirectory({
         disconnectReason: "Federation relay peer reconnected.",
       });
@@ -8753,15 +8763,10 @@ export class DesktopFederationRuntime {
     this.application?.refreshNative();
     this.connectBridge.refresh();
     this.shutdown.connected(connection.peerId);
-    // Incoming registration runs inside carrier.ready, before its native
-    // session has been indexed. Only install for the surviving connection.
-    const registered = this.router?.getConnection(connection.peerId);
-    queueMicrotask(() => {
-      if (registered && this.router?.getConnection(connection.peerId) === registered) {
-        this.syncNativeControl(connection.peerId);
-        if (registered.wireVersion === 3) this.syncDesiredEventSubscriptions(connection.peerId);
-      }
-    });
+    // sessionAttached indexes the native link before host.connected runs, so
+    // native control watches can replace the superseded session synchronously
+    // before old.close() fires abort callbacks.
+    this.syncNativeControl(connection.peerId);
     // A transport blip that healed inside the reap grace keeps the peer's
     // remote PTY sessions alive.
     this.ptyService?.notifyPeerConnected(connection.peerId);
@@ -8775,8 +8780,8 @@ export class DesktopFederationRuntime {
     this.publishPeerStatus(connection.peerId, "connected");
     if (replacingPeer && connection.capabilities.includes(OUTPOST_HOST_POLICY_CAPABILITY)) this.publishHealthChanged();
     this.replayRelayedEventSubscriptions(connection.peerId);
-    if (connection.wireVersion !== 3) this.syncDesiredEventSubscriptions(connection.peerId);
-    this.broadcastPeerDirectory(replacingPeer ? undefined : [connection.peerId]);
+    this.syncDesiredEventSubscriptions(connection.peerId);
+    this.broadcastPeerDirectory(hadSourceEntry ? undefined : [connection.peerId]);
     // Mirrors the broadcastPeerDirectory guard: connections registered
     // before app state exists (unit harnesses) skip icon coordination.
     if (isAppStateInitialized()) {
@@ -10156,6 +10161,7 @@ export class DesktopFederationRuntime {
 
     const changedProxyPeerIds = new Set<string>();
     const newlyRoutedPeers: FederationInstanceId[] = [];
+    const reconnectedRelayedPeers: FederationInstanceId[] = [];
     const retiredRelayedRoutes: FederationInstanceId[] = [];
     const disconnectedRelayedPeers: Array<{ peerId: FederationInstanceId; reason?: string }> = [];
     let policyReadInvalidated = false;
@@ -10275,6 +10281,14 @@ export class DesktopFederationRuntime {
             newlyRoutedPeers.push(peerId);
           }
           if (
+            !direct
+            && previous?.status === "connected"
+            && peer.lastConnectedAt !== undefined
+            && peer.lastConnectedAt !== previous.lastConnectedAt
+          ) {
+            reconnectedRelayedPeers.push(peerId);
+          }
+          if (
             previous?.status === "connected"
             && peer.capabilities.includes(OUTPOST_HOST_POLICY_CAPABILITY)
             && (
@@ -10370,6 +10384,9 @@ export class DesktopFederationRuntime {
     // Re-send any desired and relayed subscriptions for peers whose relayed
     // route just came up or changed.
     if (directoryChanged || newlyRoutedPeers.length) this.restoreSubscriptions(newlyRoutedPeers);
+    for (const peerId of reconnectedRelayedPeers) {
+      this.application?.resumeContactQueues?.(peerId, true);
+    }
     // A dual hub's clients reach the root gateway's view this way. Same
     // guard as the connect path: unit harnesses install directories
     // without app state.
@@ -11388,21 +11405,31 @@ export class DesktopFederationRuntime {
     }>();
     this.nativeWatches.set(peer, watches);
     const topics: OwnerEvent["interest"][] = control
-      ? ["identity", "shutdown"] : ["todo_feed", "agent_notifications", "scheduled_actions", "setup_proposals"];
-    const isPermanentWatchFailure = (error: unknown): boolean => {
-      const code = typeof error === "number" ? error
+      ? ["identity", "shutdown"]
+      : ["todo_feed", "agent_notifications", "scheduled_actions", "setup_proposals", "thread_dependencies"];
+    const target = { scope: "remote", instanceId: peer } as const;
+    const wantsTopic = (topic: OwnerEvent["interest"]): boolean => {
+      if (topic !== "thread_dependencies") return wanted.has(topic);
+      return wanted.has("navigation")
+        && client.threadsVersion >= 9
+        && this.remoteTargetSupportsCapability(target, "event_subscriptions")
+        && this.remoteTargetSupportsCapability(target, "thread_navigation")
+        && this.remoteTargetSupportsCapability(target, "thread_detail")
+        && this.remoteTargetSupportsCapability(target, "thread_dependencies_v1")
+        && this.remoteTargetSupportsCapability(target, "turn_control");
+    };
+    const errorCodeOf = (error: unknown): number | undefined => (
+      typeof error === "number" ? error
         : error instanceof CommandError ? error.code
           : error && typeof error === "object" && "code" in error && typeof error.code === "number"
             ? error.code
-            : undefined;
-      if (code === undefined) return false;
-      return wireRetryable[code as WireErrorCode] === false
-        || code === WireErrorCode.ERR_PEER_DISCONNECTED
-        || code === WireErrorCode.ERR_PEER_OFFLINE;
-    };
+            : undefined
+    );
+    const MAX_CURSOR_EXPIRED_RETRIES = 3;
     for (const topic of topics) {
       const existing = watches.get(topic);
-      if (existing && wanted.has(topic) && existing.signal === client.sessionSignal) {
+      const want = wantsTopic(topic);
+      if (existing && want && existing.signal === client.sessionSignal) {
         if (topic === "todo_feed" && existing.acknowledged) {
           const watch = this.todoFeedWatches.get(peer);
           const route = this.nextHopPeerId(peer);
@@ -11419,9 +11446,11 @@ export class DesktopFederationRuntime {
       }
       watches.delete(topic);
       existing?.suspend();
-      if (!wanted.has(topic)) continue;
+      if (!want) continue;
       let suspended = false;
       let retryAttempt = 0;
+      let cursorRetries = 0;
+      let retryPending = false;
       let retryTimer: ReturnType<typeof setTimeout> | undefined;
       let stream: ReturnType<DesktopNativeClient["watchOwner"]> | undefined;
       const clearRetry = () => {
@@ -11455,10 +11484,39 @@ export class DesktopFederationRuntime {
         let activeStream: ReturnType<DesktopNativeClient["watchOwner"]> | undefined;
         const failed = (error?: unknown) => {
           if (stream !== activeStream || !current()) return;
-          stream = undefined;
           handle.acknowledged = false;
+          const code = errorCodeOf(error);
+          if (topic === "thread_dependencies") {
+            if (code === WireErrorCode.ERR_CURSOR_EXPIRED && cursorRetries < MAX_CURSOR_EXPIRED_RETRIES) {
+              if (retryPending) return;
+              retryPending = true;
+              cursorRetries += 1;
+              queueMicrotask(() => {
+                retryPending = false;
+                if (stream === activeStream && current()) void activeStream?.resume().catch(failed);
+              });
+              return;
+            }
+            stream = undefined;
+            client.sessionSignal?.removeEventListener("abort", onAbort);
+            if (code !== undefined && wireRetryable[code as WireErrorCode] === false) {
+              activeStream?.suspend();
+              watches.set(topic, { signal: client.sessionSignal, acknowledged: false, suspend() {} });
+              return;
+            }
+            watches.delete(topic);
+            if (!watches.size && this.nativeWatches.get(peer) === watches) this.nativeWatches.delete(peer);
+            return;
+          }
+          stream = undefined;
           if (topic === "shutdown") this.shutdown.disconnected(peer);
-          if (isPermanentWatchFailure(error)) {
+          if (code !== undefined && wireRetryable[code as WireErrorCode] === false) {
+            activeStream?.suspend();
+            client.sessionSignal?.removeEventListener("abort", onAbort);
+            watches.set(topic, { signal: client.sessionSignal, acknowledged: false, suspend() {} });
+            return;
+          }
+          if (code === WireErrorCode.ERR_PEER_DISCONNECTED || code === WireErrorCode.ERR_PEER_OFFLINE) {
             client.sessionSignal?.removeEventListener("abort", onAbort);
             watches.delete(topic);
             if (!watches.size && this.nativeWatches.get(peer) === watches) this.nativeWatches.delete(peer);
@@ -11474,10 +11532,14 @@ export class DesktopFederationRuntime {
           retryTimer.unref?.();
         };
         activeStream = client.watchOwner(topic, event => {
-          if (stream === activeStream && current()) this.receiveNativeOwnerEvent(peer, event);
+          if (stream !== activeStream || !current()) return;
+          cursorRetries = 0;
+          retryAttempt = 0;
+          this.receiveNativeOwnerEvent(peer, event);
         }, failed, () => {
           if (stream !== activeStream || !current()) return;
           handle.acknowledged = true;
+          cursorRetries = 0;
           const recovered = retryAttempt > 0;
           retryAttempt = 0;
           if (topic !== "todo_feed") return;
@@ -11535,6 +11597,16 @@ export class DesktopFederationRuntime {
         this.publishReceivedBackendEvent({ backend: "codex", federationTarget: target,
           notification: { method: "setupProposals/updated", params: {} } });
         return;
+      case "thread_dependencies": {
+        const invalidation: AgentEvent = {
+          backend: "codex",
+          federationTarget: target,
+          notification: { method: "navigation/invalidated", params: { sourceMethod: "thread/dependencies/updated" } },
+        };
+        this.remoteThreadSummaryCache?.invalidate(peer, invalidation);
+        this.publishReceivedBackendEvent(invalidation);
+        return;
+      }
     }
   }
 
@@ -11645,6 +11717,7 @@ export class DesktopFederationRuntime {
     const replay = this.subscriptionsForReplay(changed);
     for (const peerId of changed) {
       this.application?.recoverPeerTerminals?.(peerId);
+      this.application?.resumeContactQueues?.(peerId, true);
       const subscription = replay.get(peerId);
       if (subscription) this.sendDesiredEventSubscription(peerId, subscription);
     }

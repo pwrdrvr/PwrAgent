@@ -46,18 +46,19 @@ describe("PWF3 Factory gateway grants and two-peer ownership reads", () => {
         const migratedFactory = (migrated & Pwf3GrantScope.SCOPE_FACTORY_OPERATE) !== 0n;
         const migratedGitWrite = (migrated & Pwf3GrantScope.SCOPE_GIT_WRITE) !== 0n;
 
-        // Bidirectional Factory symmetry for migrated full peers; fail-closed when absent.
+        // Bidirectional Factory and Git write symmetry for migrated full peers; fail-closed when absent.
         expect((pinScopes & Pwf3GrantScope.SCOPE_FACTORY_OPERATE) !== 0n).toBe(migratedFactory);
         expect((requestScopes & Pwf3GrantScope.SCOPE_FACTORY_OPERATE) !== 0n).toBe(migratedFactory);
-
-        // Git write remains outbound-only on the gateway pin; peer admin is never added here.
-        expect(pinScopes & Pwf3GrantScope.SCOPE_GIT_WRITE).toBe(0n);
+        expect((pinScopes & Pwf3GrantScope.SCOPE_GIT_WRITE) !== 0n).toBe(migratedGitWrite);
         expect((requestScopes & Pwf3GrantScope.SCOPE_GIT_WRITE) !== 0n).toBe(migratedGitWrite);
+
+        // Peer admin is never added by desktopGatewayGrants.
         expect(pinScopes & Pwf3GrantScope.SCOPE_PEER_ADMIN).toBe(0n);
         expect(requestScopes & Pwf3GrantScope.SCOPE_PEER_ADMIN).toBe(0n);
 
         // Exact expected pin ceiling.
-        const expectedPin = gatewayOffer | manage | (migrated & (OPERATIONS_MASK | Pwf3GrantScope.SCOPE_FACTORY_OPERATE));
+        const expectedPin = gatewayOffer | manage
+          | (migrated & (OPERATIONS_MASK | Pwf3GrantScope.SCOPE_FACTORY_OPERATE | Pwf3GrantScope.SCOPE_GIT_WRITE));
         expect(pinScopes).toBe(expectedPin);
       }),
       { numRuns: dstRunCount(50) },

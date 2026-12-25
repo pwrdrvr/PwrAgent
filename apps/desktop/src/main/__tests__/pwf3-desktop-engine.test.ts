@@ -1903,3 +1903,81 @@ it("reports threadStatus on native PWF3 latest reads from the trailing turn life
     },
   ), { numRuns: 24 });
 });
+
+it.each([false, true])("carries migrated SCOPE_GIT_WRITE bidirectionally on full-peer gateway pins via desktopGatewayGrants (routed %s)", async routed => {
+  const { backend, owner, viewer, gateway, legacy } = await network(routed, false, true, undefined, undefined, false, true);
+  for (const node of [owner, viewer, gateway]) node?.caps.push("thread_pull_request_merge_v1");
+
+  // Reverse backend: owner (or gateway->viewer) targeting the dialing client peer.
+  const reverse = new DesktopRemoteBackend(
+    () => owner.engine.client("viewer"),
+    () => [],
+    new FederationRpcEndpoint({ localInstanceId: "owner", remoteInstanceId: "viewer", sendEnvelope: legacy }),
+    async (response) => response,
+  );
+  const switched = { ok: true as const, branch: "feat/bidirectional", switched: true };
+  const ownerSwitch = vi.fn(async () => switched);
+  const viewerSwitch = vi.fn(async () => switched);
+  const ownerMerge = vi.fn(async () => ({ ok: true as const, summary: "Rebased and merged #9" }));
+  const viewerMerge = vi.fn(async () => ({ ok: true as const, summary: "Merged #10" }));
+  const pr = {
+    provider: "github.com", org: "p", repo: "r", number: 9, headSha: "a", baseSha: "b",
+    viewerCanMerge: true, checkState: "passing", mergeState: "mergeable", lifecycleState: "open",
+    allowedMergeMethods: ["squash", "merge", "rebase"],
+  };
+  Object.assign(owner.desktop.backend, {
+    switchThreadBranch: ownerSwitch,
+    readThreadPullRequestMergeV1: async () => ({ fallback: "squash" }),
+    refreshThreadPullRequests: async () => ({ ...thread, provider: "github.com", prs: [pr], ghAvailable: true }),
+    mergeThreadPullRequestV1: ownerMerge,
+  });
+  Object.assign(viewer.desktop.backend, {
+    switchThreadBranch: viewerSwitch,
+    readThreadPullRequestMergeV1: async () => ({ fallback: "merge" }),
+    refreshThreadPullRequests: async () => ({ ...thread, provider: "github.com", prs: [{ ...pr, number: 10 }], ghAvailable: true }),
+    mergeThreadPullRequestV1: viewerMerge,
+  });
+
+  // Both directions have SCOPE_GIT_WRITE on their negotiated PWF3 session.
+  expect(viewer.engine.client("owner")?.hasScope(Pwf3GrantScope.SCOPE_GIT_WRITE)).toBe(true);
+  expect(owner.engine.client("viewer")?.hasScope(Pwf3GrantScope.SCOPE_GIT_WRITE)).toBe(true);
+
+  // Outbound (client -> gateway/owner) and reverse (owner/gateway -> client) git writes succeed.
+  expect(await backend.switchThreadBranch({ ...thread, branch: "feat/bidirectional" })).toEqual(switched);
+  expect(await reverse.switchThreadBranch({ ...thread, branch: "feat/bidirectional" })).toEqual(switched);
+  expect(await backend.mergeThreadPullRequestV1({
+    ...thread, url: "https://github.com/p/r/pull/9", method: "rebase",
+  })).toEqual({ ok: true, summary: "Rebased and merged #9" });
+  expect(await reverse.mergeThreadPullRequestV1({
+    ...thread, url: "https://github.com/p/r/pull/10", method: "merge",
+  })).toEqual({ ok: true, summary: "Merged #10" });
+
+  expect(ownerSwitch).toHaveBeenCalledOnce();
+  expect(viewerSwitch).toHaveBeenCalledOnce();
+  expect(ownerMerge).toHaveBeenCalledWith(expect.objectContaining({ method: "rebase" }), expect.objectContaining({ expectedHeadSha: "a" }));
+  expect(viewerMerge).toHaveBeenCalledWith(expect.objectContaining({ method: "merge" }), expect.objectContaining({ expectedHeadSha: "a" }));
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("keeps SCOPE_GIT_WRITE fail-closed in both directions via desktopGatewayGrants when thread_git_actions_v1 is absent (routed %s)", async routed => {
+  const { backend, owner, viewer, legacy } = await network(routed, false, true, undefined, undefined, false, false);
+  const reverse = new DesktopRemoteBackend(
+    () => owner.engine.client("viewer"),
+    () => [],
+    new FederationRpcEndpoint({ localInstanceId: "owner", remoteInstanceId: "viewer", sendEnvelope: legacy }),
+    async (response) => response,
+  );
+  const ownerSwitch = vi.fn(async () => ({ ...thread, branch: "feat/denied", previousBranch: "main" }));
+  const viewerSwitch = vi.fn(async () => ({ ...thread, branch: "feat/denied", previousBranch: "main" }));
+  Object.assign(owner.desktop.backend, { switchThreadBranch: ownerSwitch });
+  Object.assign(viewer.desktop.backend, { switchThreadBranch: viewerSwitch });
+
+  expect(viewer.engine.client("owner")?.hasScope(Pwf3GrantScope.SCOPE_GIT_WRITE)).toBe(false);
+  expect(owner.engine.client("viewer")?.hasScope(Pwf3GrantScope.SCOPE_GIT_WRITE)).toBe(false);
+
+  await expect(backend.switchThreadBranch({ ...thread, branch: "feat/denied" })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  await expect(reverse.switchThreadBranch({ ...thread, branch: "feat/denied" })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(ownerSwitch).not.toHaveBeenCalled();
+  expect(viewerSwitch).not.toHaveBeenCalled();
+  expect(legacy).not.toHaveBeenCalled();
+});

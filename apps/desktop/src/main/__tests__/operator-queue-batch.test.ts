@@ -1,7 +1,9 @@
 import { expect, it, onTestFinished, vi } from "vitest";
+import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
 import type { FederationCapability, FederationProtocolEnvelope } from "@pwragent/shared/contracts/federation";
 import { operatorQuestionItemKey, operatorServerRequestItemKey, projectOperatorItemKey,
   type OperatorRequestThread } from "@pwragent/shared/contracts/operator-requests";
+import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { FEDERATION_OPERATOR_QUESTION_CAPABILITIES, registerFederationOperatorQuestionHandlers } from "../federation/federation-operator-questions";
 import { FederatedOperatorRequestService } from "../federation/federation-operator-requests";
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
@@ -207,8 +209,8 @@ it("preserves both scopes and records batch mode for preview viewers that still 
   }
 });
 
-it.each([false, true])("splits only oversized native pending replies and reuses the session (routed %s)", async routed => {
-  // Two UTF-8 commands exceed the 256 KiB RPC lane, but each fits alone.
+it.each([false, true])("streams oversized native pending replies in one call and reuses the session (routed %s)", async routed => {
+  // Two UTF-8 commands exceed the 256 KiB single-frame RPC lane, so DomainCommandRpc streams them in Lane 2 chunks.
   const command = "λ".repeat(70_000);
   const { queue, runtime, sent } = fixture(threads, routed, command);
   const graph = await network(routed);
@@ -221,6 +223,29 @@ it.each([false, true])("splits only oversized native pending replies and reuses 
   const result = await queue.list();
   checkCoverage(result, threads);
   expect(result.serverRequests.map(row => row.notification.params)).toMatchObject([{ command }, { command }]);
+  expect(list).toHaveBeenCalledTimes(1);
+  expect(listPending).toHaveBeenCalledTimes(1);
+  checkCoverage(await queue.list(), threads);
+  expect(sent).toHaveLength(0);
+  expect(graph.legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("splits only native pending replies that return ERR_ITEM_TOO_LARGE and reuses the session (routed %s)", async routed => {
+  const { queue, runtime, sent } = fixture(threads, routed);
+  const graph = await network(routed);
+  graph.owner.caps.push(...grants);
+  const list = vi.fn(localOperatorQuestionOperations.list);
+  const listPending = vi.fn((request: Parameters<typeof localOperatorQuestionOperations.listPending>[0]) => {
+    if ("additionalThreads" in request && Array.isArray(request.additionalThreads) && request.additionalThreads.length > 0) {
+      throw new CommandError(WireErrorCode.ERR_ITEM_TOO_LARGE);
+    }
+    return localOperatorQuestionOperations.listPending(request);
+  });
+  Object.assign(graph.owner.desktop.questions, { list, listPending });
+  Object.assign(runtime, { application: graph.viewer.engine });
+
+  const result = await queue.list();
+  checkCoverage(result, threads);
   expect(list).toHaveBeenCalledTimes(1);
   expect(listPending).toHaveBeenCalledTimes(3);
   checkCoverage(await queue.list(), threads);

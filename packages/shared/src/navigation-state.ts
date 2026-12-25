@@ -799,6 +799,8 @@ export function serializeNavigationSnapshotForHash(params: {
         mergeQueue: pr.mergeQueue ?? null,
         allowedMergeMethods: pr.allowedMergeMethods ?? null,
         viewerCanMerge: pr.viewerCanMerge ?? null,
+        mergeProtectionBlocked: pr.mergeProtectionBlocked ?? null,
+        viewerCanMergeAsAdmin: pr.viewerCanMergeAsAdmin ?? null,
         githubStack: pr.githubStack ?? null,
         url: pr.url,
       })),

@@ -324,6 +324,8 @@ const PR_SUMMARY_ARBITRARY: SchemaArbitrary<PrSummary> = {
   mergeQueue: fc.constant({ kind: "merge_queue" as const, state: "queued" as const }),
   allowedMergeMethods: fc.constant(["squash" as const]),
   viewerCanMerge: fc.boolean(),
+  mergeProtectionBlocked: fc.boolean(),
+  viewerCanMergeAsAdmin: fc.boolean(),
   githubStack: fc.constant({ number: 1, position: 1, size: 1 }),
   headSha: fc.constant("bbbb2222"),
   failedCheckUrl: fc.constant("https://github.com/pwrdrvr/PwrAgent/runs/1"),

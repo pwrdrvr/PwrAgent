@@ -69,6 +69,8 @@ type Runtime = {
   revokePeer: DesktopFederationRuntime["revokePeer"];
   readFederationTelemetry: DesktopFederationRuntime["readFederationTelemetry"];
   health: DesktopFederationRuntime["health"];
+  onPeerStatusChanged: DesktopFederationRuntime["onPeerStatusChanged"];
+  application?: { client(peer: string): unknown };
   liveSessions: { active: ReadonlyMap<string, { carrier: string }> };
   remoteBackend: DesktopFederationRuntime["remoteBackend"];
   remotePty: DesktopFederationRuntime["remotePty"];
@@ -134,6 +136,7 @@ async function pair(
   quic: { gateway?: string; client?: string },
   service?: Service,
   vpnPreference?: { gateway?: "avoid" | "prefer"; client?: "avoid" | "prefer" },
+  beforeClientStart?: (gateway: Runtime) => void | (() => void),
 ) {
   const db = openInMemoryStateDb();
   const viewer = openInMemoryStateDb();
@@ -175,6 +178,8 @@ async function pair(
   };
   cleanup.push(() => { db.close(); viewer.close(); }, () => gateway.stop(), () => client.stop());
   await gateway.startAfterLeaseAcquired("gateway", configure(true));
+  const stopObserving = beforeClientStart?.(gateway);
+  if (stopObserving) cleanup.push(stopObserving);
   await client.startAfterLeaseAcquired("client", configure(false));
   await vi.waitFor(() => expect(client.pwf3Session?.peer, client.lastConnectionError).toBe("gateway_one"), waiting);
   mocks.read.mockResolvedValue({ backend: "codex", threadId: thread.threadId, fetchedAt: 1,
@@ -225,6 +230,34 @@ describe.skipIf(process.platform === "win32")("QUIC between two desktop runtimes
     await client.stop();
     await gateway.stop();
     await vi.waitFor(() => expect([...a.alive(), ...b.alive()]).toEqual([]), waiting);
+  }, testMs);
+
+  it("upgrades a gateway session to QUIC without publishing a disconnected transition or throwing from application.client", async () => {
+    const [a, b] = [linkCommand("gateway-link"), linkCommand("client-link")];
+    let sawPwf3Websocket = false;
+    const postWebsocketStatuses: string[] = [];
+    const clientErrors: unknown[] = [];
+    const { read, onCarrier } = await pair({ gateway: a.command, client: b.command }, undefined, undefined, gateway =>
+      gateway.onPeerStatusChanged((instanceId, status) => {
+        if (instanceId !== "client_one") return;
+        const carrier = gateway.liveSessions.active.get(instanceId)?.carrier;
+        if (sawPwf3Websocket) {
+          postWebsocketStatuses.push(status);
+        } else if (status === "connected" && carrier === "websocket") {
+          sawPwf3Websocket = true;
+        }
+        try {
+          gateway.application?.client(instanceId);
+        } catch (error) {
+          clientErrors.push(error);
+        }
+      }),
+    );
+    await onCarrier("quic");
+    await expect(read()).resolves.toMatchObject({ threadId: thread.threadId });
+    expect(sawPwf3Websocket).toBe(true);
+    expect(postWebsocketStatuses).not.toContain("disconnected");
+    expect(clientErrors).toEqual([]);
   }, testMs);
 
   it("waits for an admitted native mutation awaiting its receipt", async () => {

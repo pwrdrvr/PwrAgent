@@ -695,26 +695,37 @@ describe("PWFv3 to-do schema and live update parity", () => {
       });
       expect(received.some((event) => event.notification.method === "thread/todos/delta")).toBe(true);
 
-      // A permanent denial stops retrying cleanly.
+      // A permanent denial stops retrying cleanly and caches the rejection for the session.
       activeHandlers[1]!.failed(new CommandError(E.ERR_SCOPE_DENIED));
       await vi.advanceTimersByTimeAsync(30_000);
       expect(attempts).toBe(2);
-
-      // Non-retryable wire errors from wireRetryable (such as ERR_UPGRADE_REQUIRED
-      // or ERR_AUTH_FAILED) also stop retrying instead of polling every 15s.
       viewerRuntime.syncNativeWatches("owner", new Set(["todo_feed"]), false, fakeClient);
       await vi.advanceTimersByTimeAsync(0);
-      expect(attempts).toBe(3);
-      activeHandlers[2]!.failed(new CommandError(E.ERR_UPGRADE_REQUIRED));
-      await vi.advanceTimersByTimeAsync(30_000);
-      expect(attempts).toBe(3);
+      expect(attempts).toBe(2);
 
-      viewerRuntime.syncNativeWatches("owner", new Set(["todo_feed"]), false, fakeClient);
+      // Reconnecting with a fresh sessionSignal allows retrying; non-retryable wire errors
+      // from wireRetryable (such as ERR_UPGRADE_REQUIRED or ERR_AUTH_FAILED) also stop retrying.
+      const nextSession = (code: E, expectedAttempts: number) => {
+        const nextAbort = new AbortController();
+        const nextClient = { ...fakeClient, sessionSignal: nextAbort.signal };
+        viewerRuntime.syncNativeWatches("owner", new Set(["todo_feed"]), false, nextClient);
+        return { nextAbort, code, expectedAttempts };
+      };
+      const s3 = nextSession(E.ERR_UPGRADE_REQUIRED, 3);
       await vi.advanceTimersByTimeAsync(0);
-      expect(attempts).toBe(4);
-      activeHandlers[3]!.failed(new CommandError(E.ERR_AUTH_FAILED));
+      expect(attempts).toBe(s3.expectedAttempts);
+      activeHandlers[2]!.failed(new CommandError(s3.code));
       await vi.advanceTimersByTimeAsync(30_000);
-      expect(attempts).toBe(4);
+      expect(attempts).toBe(s3.expectedAttempts);
+      s3.nextAbort.abort();
+
+      const s4 = nextSession(E.ERR_AUTH_FAILED, 4);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(attempts).toBe(s4.expectedAttempts);
+      activeHandlers[3]!.failed(new CommandError(s4.code));
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(attempts).toBe(s4.expectedAttempts);
+      s4.nextAbort.abort();
     } finally {
       off();
       sessionAbort.abort();

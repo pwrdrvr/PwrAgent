@@ -6,6 +6,7 @@ import { decodeWireError, encodeWireError, type Pwf3Frame } from "@pwragent/fede
 import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
 import { WireErrorCode as E, wireRetryable, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { describe, descriptionFor, detail, ProfileId } from "@pwragent/shared/contracts/pwf3-registry";
+import { withPullRequestThreadsVersion } from "@pwragent/shared/contracts/pwf3-navigation-fields";
 import { decodeValue, encodeValue, SchemaError } from "@pwragent/shared/contracts/pwf3-schema";
 import type { DescribeRequest, DescribeResult } from "../../shared/pwf3-navigation";
 
@@ -107,10 +108,12 @@ export class DescribeRpc {
         : failure(errCode);
     }
     if (!signal.aborted) {
-      const bytes = result.ok && admittedDescriptions.get(result.value);
+      const threadsVersion = this.session.profiles?.get(ProfileId.THREADS_CORE) ?? 0;
+      const bytes = result.ok && threadsVersion >= 11 && admittedDescriptions.get(result.value);
       this.session.send({ lane: 2, streamId: frame.streamId, flags: 0, frameType: result.ok ? 2 : 3,
         payload: !result.ok ? encodeWireError(result.error)
-          : bytes ? Buffer.concat([Buffer.from([0xa1, 1]), bytes]) : fields(encodeValue(detail, result.value)) });
+          : bytes ? Buffer.concat([Buffer.from([0xa1, 1]), bytes])
+          : withPullRequestThreadsVersion(threadsVersion, () => fields(encodeValue(detail, result.value))) });
     }
     return true;
   }

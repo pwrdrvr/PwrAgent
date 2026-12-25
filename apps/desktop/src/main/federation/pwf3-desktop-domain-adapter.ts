@@ -493,6 +493,19 @@ function registryReads(registry: Registry, { admissionState: admission, listProv
   };
 }
 
+function truncateUtf8(value: string, maxBytes: number): string {
+  if (Buffer.byteLength(value, "utf8") <= maxBytes) return value;
+  let bytes = 0;
+  let end = 0;
+  for (const ch of value) {
+    const size = Buffer.byteLength(ch, "utf8");
+    if (bytes + size > maxBytes) break;
+    bytes += size;
+    end += ch.length;
+  }
+  return value.slice(0, end);
+}
+
 // One owner-local subscription while work is outstanding. Install before
 // submission because even a terminal event can precede the admission ACK.
 function queueProgress(registry: Registry, update: DomainDispatcher["receipts"]["update"]) {
@@ -500,6 +513,7 @@ function queueProgress(registry: Registry, update: DomainDispatcher["receipts"][
     work: CommandWork;
     thread: ThreadKey;
     queuedCommand: boolean;
+    includeRefusalReason: boolean;
     observed: boolean;
     startedTurnId: string | undefined;
     timer: NodeJS.Timeout;
@@ -514,15 +528,20 @@ function queueProgress(registry: Registry, update: DomainDispatcher["receipts"][
     }
   }
   return async <T extends { status: string }>(work: CommandWork, thread: ThreadKey, queuedCommand: boolean,
-    submit: () => Promise<T>) => {
+    submit: () => Promise<T>, includeRefusalReason = false) => {
     unsubscribe ??= registry.onEvent(({ backend, federationTarget, notification }) => {
       if (federationTarget || notification.method !== "thread/turnQueue/updated") return;
-      const { queueEntryId, threadId, status, turnId, terminalStatus } = notification.params;
+      const { queueEntryId, threadId, status, turnId, terminalStatus, errorMessage } = notification.params;
       if (typeof queueEntryId !== "string") return;
       const item = pending.get(queueEntryId);
       if (!item || backend !== item.thread.backend || threadId !== item.thread.threadId) return;
       item.observed = true;
-      const result = item.queuedCommand ? { queueEntryId } : turnId ? { turnId } : undefined;
+      const trimmedError = typeof errorMessage === "string" ? errorMessage.trim() : "";
+      const refusalReason = status === "cancelled" && item.includeRefusalReason && trimmedError.length > 0
+        ? truncateUtf8(trimmedError, 1024) : undefined;
+      const result = item.queuedCommand ? { queueEntryId }
+        : turnId ? { turnId }
+        : refusalReason ? { refusalReason } : undefined;
       try {
         if (status === "started" && turnId) {
           item.startedTurnId = turnId;
@@ -548,7 +567,7 @@ function queueProgress(registry: Registry, update: DomainDispatcher["receipts"][
       }
     });
     const timer = setTimeout(() => forget(work.workId), DURABLE_TURN_REQUEST_RETENTION_MS).unref();
-    const item = { work, thread, queuedCommand, observed: false, startedTurnId: undefined, timer };
+    const item = { work, thread, queuedCommand, includeRefusalReason, observed: false, startedTurnId: undefined, timer };
     pending.set(work.workId, item);
     try {
       const result = await submit();
@@ -755,7 +774,7 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       }
       const { result, progress } = await track(work, target, false, () => run(() => registry.submitTurn({
         ...settings, ...target, messageOrigin, input: items, origin: message.boundedStart ? "manual" : origin, queueEntryId: work.workId,
-      }, turnInputSource)));
+      }, turnInputSource)), thread.refusalReason === true);
       accepted(result.status === "queued" ? progress.startedTurnId : result.turnId);
       return result.status === "queued" ? { state: "accepted" }
         : { state: "dispatched", result: { turnId: result.turnId } };
@@ -1074,24 +1093,45 @@ function bindPty(pty: NonNullable<DesktopDomainOptions["pty"]>, writes: Partial<
   };
 }
 
-function isViewerAdminObservation(request: Request): request is Extract<DomainRead, { tag: "admin.capture" | "admin.load" }> {
-  return (request.tag === "admin.capture" || request.tag === "admin.load")
-    && request.selector.observation === true
-    && request.selector.viewer === true;
+function viewerDesktopAdminPolicy(request: Request): { mask: bigint; capability: FederationCapability } | undefined {
+  if ("selector" in request) {
+    if ((request.tag === "admin.capture" || request.tag === "admin.load" || request.tag === "admin.applications")
+      && request.selector.observation === true
+      && request.selector.viewer === true) {
+      if (request.tag === "admin.capture") return { mask: 3n, capability: "pwrsnap_connection" };
+      if (request.tag === "admin.applications") return { mask: 3n, capability: "remote_window" };
+      return { mask: 1n, capability: "thread_navigation" };
+    }
+    if (request.tag === "admin.workspace" && request.selector.viewer === true) {
+      return { mask: 3n, capability: "remote_window" };
+    }
+    return undefined;
+  }
+  if ("viewer" in request.target && request.target.viewer === true) {
+    if (request.tag === "admin.launch") return { mask: 4n, capability: "remote_window" };
+    if (request.tag === "admin.reloadMcp") return { mask: 4n, capability: "turn_control" };
+    if (request.tag === "admin.icon" || request.tag === "admin.name") return { mask: 4n, capability: "thread_navigation" };
+    if (request.tag === "admin.intake") {
+      const hasResources = "typedInput" in request && Boolean(request.typedInput.resources?.length);
+      return { mask: hasResources ? (4n | 512n) : 4n, capability: "environment_actions" };
+    }
+  }
+  return undefined;
 }
 
 function check(options: DesktopDomainOptions, context: OwnerContext, request: Request, executing = false) {
   const viewer = context.authenticatedOrigin;
   const read = "selector" in request;
   const target = read ? request.selector : request.target;
+  const viewerAdmin = viewerDesktopAdminPolicy(request);
   const mask = request.tag === "operator.respond" && request.target.operatorAction === "markSeen" ? 3n
-    : isViewerAdminObservation(request) ? (request.tag === "admin.capture" ? 3n : 1n)
+    : viewerAdmin ? viewerAdmin.mask
     : read ? queries[request.tag].mask : commands[request.tag].mask;
   const capability = request.tag === "operator.queue" && request.selector.kind === "listDismissed" ? "operator_questions"
     : request.tag === "operator.respond" && request.target.operatorAction === "dismiss" ? "operator_questions"
     : request.tag === "thread.admission" && request.selector.ownerAdmission ? "messaging_route"
     : request.tag === "search.metadata" && request.selector.jump ? "thread_navigation"
-    : isViewerAdminObservation(request) ? (request.tag === "admin.capture" ? "pwrsnap_connection" : "thread_navigation")
+    : viewerAdmin ? viewerAdmin.capability
       : read ? queryBindings[request.tag][1] : commandBindings[request.tag][1];
   const live = context.currentAccess?.();
   if (context.currentAccess && !live) deny();
@@ -1109,6 +1149,9 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
     && (context.callerNamespace || !caps.includes("thread_navigation") || !(context.grants & 1n))) deny();
   // A contact's input needs the same grant as any other messaging control.
   if ("typedInput" in request && "messagingOrigin" in request.typedInput && request.typedInput.messagingOrigin
+    && (context.callerNamespace || !caps.includes("messaging_route")
+      || !(context.grants & Pwf3GrantScope.SCOPE_MESSAGING_MANAGE))) deny();
+  if (request.tag === "turn.start" && request.target.refusalReason
     && (context.callerNamespace || !caps.includes("messaging_route")
       || !(context.grants & Pwf3GrantScope.SCOPE_MESSAGING_MANAGE))) deny();
   if ("typedInput" in request && attributedOrigin(request.typedInput)?.causalMessagingSource

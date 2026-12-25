@@ -110,13 +110,23 @@ export async function validateGatewayArguments(tool: Tool, args: Record<string, 
   }
 }
 
-/**
- * Validate a value against a server-supplied JSON Schema, or throw.
- * Shared by tool arguments and upstream form answers.
- */
-export async function validateJsonSchemaValue(schema: Record<string, unknown>, value: unknown): Promise<void> {
-  const { Ajv, Ajv2019, Ajv2020 } = await ajv.load();
-  // Never share an AJV $id cache across servers or schema revisions.
+type CompiledSchema = (value: unknown) => string | undefined;
+
+// Compiling costs milliseconds of owner main-thread time, and scripts and
+// agents call the same few tools repeatedly. The key is the whole schema text,
+// so a changed schema never matches. Oldest use leaves first.
+const COMPILED_SCHEMA_LIMIT = 64;
+const COMPILED_SCHEMA_MAX_CHARS = 65_536;
+const compiledSchemas = new Map<string, CompiledSchema>();
+
+function compileJsonSchema(
+  { Ajv, Ajv2019, Ajv2020 }: Awaited<ReturnType<typeof ajv.load>>, text: string,
+): CompiledSchema {
+  // Compile a private copy: the validator outlives this call and reads enum
+  // and const values from its schema, which the caller may later change.
+  const schema = JSON.parse(text) as Record<string, unknown>;
+  // Never share an AJV $id cache across servers or schema revisions: each
+  // schema text gets its own instance.
   // Compilation is local only; unresolved remote references fail closed.
   const draft = schema.$schema;
   const Validator = typeof draft === "string" && draft.includes("draft-07") ? Ajv
@@ -125,5 +135,29 @@ export async function validateJsonSchemaValue(schema: Record<string, unknown>, v
   const validator = new Validator({ strict: false, validateFormats: false, allErrors: false });
   const validate = validator.compile(schema);
   if ("$async" in validate && validate.$async) throw new Error("Asynchronous schemas are not supported.");
-  if (!validate(value)) throw new Error(validator.errorsText(validate.errors));
+  return (value) => validate(value) ? undefined : validator.errorsText(validate.errors);
+}
+
+/**
+ * Validate a value against a server-supplied JSON Schema, or throw.
+ * Shared by tool arguments and upstream form answers.
+ */
+export async function validateJsonSchemaValue(schema: Record<string, unknown>, value: unknown): Promise<void> {
+  const text = JSON.stringify(schema);
+  let check = compiledSchemas.get(text);
+  if (!check) {
+    const builds = await ajv.load();
+    // Look again: a call that waited alongside this one may have compiled it.
+    // Nothing awaits from here to the store, so calls started together share it.
+    check = compiledSchemas.get(text) ?? compileJsonSchema(builds, text);
+  }
+  if (text.length <= COMPILED_SCHEMA_MAX_CHARS) {
+    compiledSchemas.delete(text);
+    compiledSchemas.set(text, check);
+    if (compiledSchemas.size > COMPILED_SCHEMA_LIMIT) {
+      compiledSchemas.delete(compiledSchemas.keys().next().value!);
+    }
+  }
+  const problem = check(value);
+  if (problem !== undefined) throw new Error(problem);
 }

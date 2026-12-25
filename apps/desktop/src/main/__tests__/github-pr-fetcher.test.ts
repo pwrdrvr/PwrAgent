@@ -1306,6 +1306,35 @@ it("does not dispatch the SHA-guarded write after conditional authority is revok
   expect(recorded).toEqual([["pr", "merge", url, "--squash", "--match-head-commit", sha]]);
 });
 
+it("passes --admin when bypassChecks is requested for an operator merge and refuses it for automated merges", async () => {
+  const url = "https://github.com/fixture/merge/pull/43";
+  const sha = "b".repeat(40);
+  const recorded: string[][] = [];
+  const client = new GithubPrFetcher({
+    discoverGhCommands: async () => ({ selectedCommand: "/fixture/gh" }) as never,
+    runGhCommand: async (_command, args) => {
+      recorded.push(args);
+      return { stdout: "" };
+    },
+  });
+
+  await client.mergePullRequest({ pullRequest: url, method: "merge", expectedHeadSha: sha, bypassChecks: true });
+  await client.mergePullRequest({ pullRequest: url, method: "rebase", expectedHeadSha: sha, bypassChecks: true });
+  expect(recorded).toEqual([
+    ["pr", "merge", url, "--merge", "--admin", "--match-head-commit", sha],
+    ["pr", "merge", url, "--rebase", "--admin", "--match-head-commit", sha],
+  ]);
+
+  await expect(client.mergePullRequest({
+    pullRequest: url,
+    method: "squash",
+    expectedHeadSha: sha,
+    bypassChecks: true,
+    beforeConditionalMerge: async () => {},
+  })).rejects.toThrow("Automated merges cannot bypass branch protection.");
+  expect(recorded).toHaveLength(2);
+});
+
 it.each(["pending", "pending-direct", "missing", "enabled"])("checks the cold queue before a conditional merge (%s)", async (mode) => {
   const sha = "a".repeat(40);
   const calls: string[] = [];

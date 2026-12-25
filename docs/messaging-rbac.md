@@ -483,9 +483,10 @@ clearance: a schedule names the access of the one who wrote it. `/scheduled
 edit` therefore drops that access and its source, and keeps the model settings.
 
 An uncleared message is refused with the reason. A queued one is cancelled
-rather than held, so the messages behind it still run. A peer does not report
-queue outcomes to the contact's machine yet, so the contact does not see the
-reason for a queued message there.
+rather than held, so the messages behind it still run. On THREADS_CORE v10 and
+later, the contact's machine watches its queued message's command receipt and
+reports when the message starts, is cancelled, fails to start, or is refused
+with the reason. Older owners still accept the reply and keep the queued notice.
 
 **The picker filters, it doesn't just refuse.** The resume browser lists thread
 titles and projects, so enforcement alone would still leak a peer's work to an

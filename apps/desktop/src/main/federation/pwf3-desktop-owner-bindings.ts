@@ -253,7 +253,11 @@ export function bindDesktopFiles(desktop: DesktopEngineServices): DesktopPlatfor
 
 function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["git"] {
   const { registry, backend } = desktop;
-  async function snapshot(thread: ReturnType<typeof local>, url: string) {
+  async function snapshot(
+    thread: ReturnType<typeof local>,
+    url: string,
+    options?: { method?: "squash" | "merge" | "rebase"; bypassChecks?: boolean },
+  ) {
     const ref = parsePullRequestReferenceUrl(url);
     if (!ref) throw new CommandError(E.ERR_CONFLICT);
     const refreshed = await requireFn(backend.refreshThreadPullRequests)({
@@ -263,13 +267,21 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
       && p.repo === ref.repo && p.number === ref.number);
     if (!pr?.headSha || !pr.baseSha || refreshed.backend !== thread.backend || refreshed.threadId !== thread.threadId
       || refreshed.providerAvailable === false) throw new CommandError(E.ERR_CONFLICT);
+    const method = options?.method ?? "squash";
+    const bypass = options?.bypassChecks === true;
+    const queueEnqueue = !bypass && Boolean(pr.mergeQueue && pr.mergeQueue.state !== "merged_by_queue");
+    const methodAllowed = queueEnqueue
+      || ((ref.kind !== "gitlab" || method !== "rebase")
+        && (!pr.allowedMergeMethods || pr.allowedMergeMethods.includes(method)));
+    const protectionReady = bypass
+      ? ref.kind === "github" && !pr.githubStack && pr.viewerCanMergeAsAdmin === true
+      : pr.mergeProtectionBlocked !== true || queueEnqueue;
     return {
       repository: ref.org + "/" + ref.repo, pr: ref.number, head: pr.headSha, base: pr.baseSha,
       ready: refreshed.provider === ref.provider && !refreshed.skippedReason && !refreshed.shortCircuited
         && refreshed.refreshStarted !== false && (ref.kind !== "github" || refreshed.ghAvailable !== false)
         && pr.lifecycleState === "open" && pr.reviewState !== "draft" && pr.mergeState === "mergeable"
-        && pr.checkState === "passing" && !pr.checksStillRunning && pr.viewerCanMerge === true
-        && (!pr.allowedMergeMethods || pr.allowedMergeMethods.includes("squash")),
+        && pr.viewerCanMerge === true && methodAllowed && protectionReady,
     };
   }
   return {
@@ -311,7 +323,15 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
       if (!("gitThread" in request)) unsupported();
       const thread = local(request.gitThread);
       const gitPolicy = omitUndefinedFields(await requireFn(backend.readThreadPullRequestMergeV1)(thread));
-      return { gitPolicy, ...(request.url && { snapshot: await snapshot(thread, request.url) }) };
+      return {
+        gitPolicy,
+        ...(request.url && {
+          snapshot: await snapshot(thread, request.url, {
+            ...(request.method && { method: request.method }),
+            ...(request.bypassChecks && { bypassChecks: true }),
+          }),
+        }),
+      };
     },
     heldWakes: request => requireFn(backend.listProjectHeldWakeups)(request),
     drift: request => requireFn(backend.checkThreadBranchDrift)(request),
@@ -341,16 +361,19 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
     automation: request => requireFn(backend.setProjectForgeAutomation)(request),
     resolveWake: request => requireFn(backend.resolveProjectHeldWakeups)(request),
     async squashMerge(request, caller) {
-      if (!("gitThread" in request) || request.strategy !== "squash") return undefined;
+      if (!("gitThread" in request)) return undefined;
+      const method = request.method ?? request.strategy;
+      const bypassChecks = request.bypassChecks === true;
       const thread = local(request.gitThread);
-      const current = await snapshot(thread, request.url);
+      const current = await snapshot(thread, request.url, { method, bypassChecks });
       if (!current.ready || current.repository !== request.repository || current.pr !== request.pr
         || current.head !== request.expectedHead || current.base !== request.expectedBase) {
         return { gitMerge: { ok: false, message: "Pull request changed or is no longer ready to merge." } };
       }
       const gitMerge = await requireFn(backend.mergeThreadPullRequestV1)({
-        ...thread, url: request.url, method: request.strategy,
+        ...thread, url: request.url, method,
         ...(request.rememberMethod !== undefined && { rememberMethod: request.rememberMethod }),
+        ...(bypassChecks && { bypassChecks: true }),
       }, { deadlineAt: caller.deadlineAt, expectedHeadSha: current.head });
       return { gitMerge: omitUndefinedFields(gitMerge) };
     },

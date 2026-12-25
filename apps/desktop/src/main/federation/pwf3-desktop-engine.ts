@@ -1,3 +1,4 @@
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { OwnerEvent } from "@pwragent/shared/contracts/pwf3-registry";
 import { ForgeReadError, validateForgeReadArgs } from "../pr-status/forge-tool-contract";
 import { dependency, dependencyMetadata, dependencyMutation, dependencySelection } from "@pwragent/shared/contracts/pwf3-dependencies";
@@ -69,6 +70,7 @@ import {
   createDesktopResourceAdapter, desktopFilePush, desktopHistoryMedia, desktopMessagingAttachment, desktopThreadFileInput,
   desktopTransfers, desktopTurnInput,
 } from "./pwf3-desktop-resource-adapter";
+import { createContactQueueTracker, type ContactQueueWatchClient } from "./pwf3-contact-queue-outcomes";
 import { gatewayOffer, nativeScopes } from "./pwf3-production-policy";
 import { START_TURN_TIMEOUT_MS } from "./start-turn-timeout";
 
@@ -85,6 +87,7 @@ type DesktopHost = Omit<Host, "domain" | "nativeScopes" | "historySearch" | "res
   routing: NonNullable<Host["routing"]>;
   permissions(): FederationReceiverPermissions & ReturnType<Host["permissions"]>;
   exited?(peer: string, event: FederationPtyExitParams): void;
+  queueOutcome?(event: AgentEvent): void;
   routedThreadsVersion?(peer: string): number | undefined;
   draining?(): boolean;
   allowPeerAdmin?: (viewer: string, target: string) => boolean;
@@ -109,15 +112,43 @@ export function authorizeAdminRequest(
   owner: string,
   allowPeerAdmin?: (viewer: string, target: string) => boolean,
 ): boolean {
-  if ((request.tag === "admin.capture" || request.tag === "admin.load")
-    && "selector" in request
-    && request.selector.observation === true
-    && request.selector.viewer === true) {
-    if (context.callerNamespace) return false;
-    if (request.tag === "admin.capture") {
-      return (context.grants & 3n) === 3n && caps.includes("pwrsnap_connection");
+  if ("selector" in request) {
+    if ((request.tag === "admin.capture" || request.tag === "admin.load" || request.tag === "admin.applications")
+      && request.selector.observation === true
+      && request.selector.viewer === true) {
+      if (context.callerNamespace) return false;
+      if (request.tag === "admin.capture") {
+        return (context.grants & 3n) === 3n && caps.includes("pwrsnap_connection");
+      }
+      if (request.tag === "admin.applications") {
+        return (context.grants & 3n) === 3n && caps.includes("remote_window");
+      }
+      return (context.grants & 1n) === 1n && caps.includes("thread_navigation");
     }
-    return (context.grants & 1n) === 1n && caps.includes("thread_navigation");
+    if (request.tag === "admin.workspace" && request.selector.viewer === true) {
+      if (context.callerNamespace) return false;
+      return (context.grants & 3n) === 3n && caps.includes("remote_window");
+    }
+  } else if ("viewer" in request.target && request.target.viewer === true) {
+    if (context.callerNamespace) return false;
+    if (request.tag === "admin.launch") {
+      return (!("typedInput" in request) || Boolean(request.typedInput.launch))
+        && (context.grants & 4n) === 4n && caps.includes("remote_window");
+    }
+    if (request.tag === "admin.reloadMcp") {
+      return (!("typedInput" in request) || Boolean(request.typedInput.reloadThread))
+        && (context.grants & 4n) === 4n && caps.includes("turn_control");
+    }
+    if (request.tag === "admin.icon" || request.tag === "admin.name") {
+      return (!("typedInput" in request) || Boolean(request.typedInput.assignment))
+        && (context.grants & 4n) === 4n && caps.includes("thread_navigation");
+    }
+    if (request.tag === "admin.intake") {
+      const needsBlob = "typedInput" in request && Boolean(request.typedInput.resources?.length);
+      const requiredScope = needsBlob ? (4n | 512n) : 4n;
+      return (!("typedInput" in request) || Boolean(request.typedInput.intake))
+        && (context.grants & requiredScope) === requiredScope && caps.includes("environment_actions");
+    }
   }
   return allowPeerAdmin?.(context.authenticatedOrigin, owner) === true
     && (context.grants & Pwf3GrantScope.SCOPE_PEER_ADMIN) === Pwf3GrantScope.SCOPE_PEER_ADMIN;
@@ -149,13 +180,12 @@ const projectWideTags: ReadonlySet<string> = new Set<keyof typeof commands>([
 export function desktopGatewayGrants(migrated: bigint, manage: bigint) {
   const operations = Pwf3GrantScope.SCOPE_THREAD_MANAGE | Pwf3GrantScope.SCOPE_THREAD_OPERATE
     | Pwf3GrantScope.SCOPE_MESSAGING_MANAGE;
-  // Carry migrated Factory authority in both directions on a full-peer link
-  // that advertised it. Keep Git write outbound-only on the gateway pin.
-  const factory = migrated & Pwf3GrantScope.SCOPE_FACTORY_OPERATE;
-  const requested = factory | (migrated & Pwf3GrantScope.SCOPE_GIT_WRITE);
+  // Carry migrated Factory and Git write authority in both directions on a
+  // full-peer link that advertised them.
+  const bidirectional = migrated & (Pwf3GrantScope.SCOPE_FACTORY_OPERATE | Pwf3GrantScope.SCOPE_GIT_WRITE);
   return {
-    pinScopes: gatewayOffer | manage | (migrated & operations) | factory,
-    requestScopes: gatewayOffer | operations | requested,
+    pinScopes: gatewayOffer | manage | (migrated & operations) | bidirectional,
+    requestScopes: gatewayOffer | operations | bidirectional,
   };
 }
 
@@ -343,7 +373,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   const attachment = desktopMessagingAttachment({ redeemUpload: (...args) => app.resources.redeemUpload(...args) }, ingress);
   // Only a successful owner lookup can establish a command feed. Index
   // it by the receipt store's caller-specific key, never requestId alone.
-  const commands = new Map<string, { session: Session; feed: Feed; changed(): void }>();
+  const commands = new Map<string, { session: Session; feed: Feed; changed(): void; followers: number }>();
   function observe(store: CommandReceiptStore): CommandReceiptStore {
     // Drain each commit before the next queue event can advance the
     // durable cursor. Publishing from write() exposes uncommitted data,
@@ -606,6 +636,14 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         if (request.tag.startsWith("admin.") || request.tag.startsWith("outpost.")) {
           if (!authorizeAdminRequest(request, context, caps, owner, host.allowPeerAdmin)) {
             return false;
+          }
+          if (request.tag === "admin.reloadMcp" && "target" in request
+            && "viewer" in request.target && request.target.viewer === true
+            && "typedInput" in request && request.typedInput.reloadThread) {
+            const { backend, threadId } = request.typedInput.reloadThread;
+            if (!context.threadAuthority?.allows(() => [app.origins.get(backend, threadId)])) {
+              throw new CommandError(E.ERR_LINK_ORIGIN_FENCED);
+            }
           }
         }
         if (request.tag === "files.recent" && request.selector.references && !caps.includes("remote_window")) return false;
@@ -873,7 +911,16 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     const prior = commands.get(id);
     if (prior?.session === session) return;
     prior?.feed.close();
-    if (commands.size >= 128) commands.values().next().value!.feed.close();
+    if (commands.size >= 128) {
+      let victim: { feed: Feed } | undefined;
+      for (const entry of commands.values()) {
+        if (entry.followers === 0) {
+          victim = entry;
+          break;
+        }
+      }
+      (victim ?? commands.values().next().value)!.feed.close();
+    }
     const scope = structuredClone(request);
     const source = publisher.command(viewer, scope, session.signal, () => {
       if (session !== ingress(viewer)) throw new CommandError(E.ERR_SCOPE_DENIED);
@@ -887,7 +934,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       source.close();
     }
     session.signal.addEventListener("abort", close, { once: true });
-    commands.set(id, { session, feed: { ...source, close }, changed: () => publisher.commandChanged(viewer, scope) });
+    commands.set(id, { session, feed: { ...source, close }, changed: () => publisher.commandChanged(viewer, scope), followers: 0 });
   }
   function durableFiles(request: Extract<Dispatch | Lookup, { tag: "turn.start" }>,
     context: import("../app-server/pwf3-domain-dispatch").OwnerContext) {
@@ -901,6 +948,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   }
   const app: Application = bindApplication(policy, carrier, {
     ...host,
+    sessionAttached: (session, upstream) => track(session, upstream),
     navigationService: ownerCapabilities(desktop.registry).navigation,
     async picker(request, signal) {
       if (!desktop.backend.getProjectPage) unsupported();
@@ -1008,6 +1056,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     session.signal.addEventListener("abort", () => {
       if (links.get(peer)?.session === session) links.delete(peer);
     }, { once: true });
+    queueMicrotask(() => contactQueues.resume(peer));
   }
   const ready = carrier.ready!.bind(carrier);
   const adapt = carrier.adaptClient!.bind(carrier);
@@ -1017,7 +1066,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   };
   carrier.adaptClient = (session, callbacks) => {
     const client = adapt(session, callbacks);
-    track(session, true);
+    if (!session.peer || links.get(session.peer)?.session !== session) track(session, true);
     return client;
   };
   const unsubscribe = registry.onEvent(({ backend, notification, federationTarget }) => {
@@ -1052,6 +1101,19 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
               const id = key(scope.backend, scope.threadId);
               const feed = group.all.get(id);
               if (feed) abort.addEventListener("abort", retain(group, id, feed), { once: true });
+            }
+            if (target.topic === "command" && scope && typeof scope === "object"
+              && "requestId" in scope && typeof scope.requestId === "string" && !abort.aborted) {
+              const namespace = "callerScope" in scope && typeof scope.callerScope === "string" ? scope.callerScope : undefined;
+              const id = JSON.stringify([owner, durableFederationCallerScope(viewer, namespace), scope.requestId]);
+              const entry = commands.get(id);
+              if (entry) {
+                entry.followers += 1;
+                abort.addEventListener("abort", () => {
+                  if (entry.followers > 0) entry.followers -= 1;
+                  if (entry.followers === 0 && commands.get(id) === entry) entry.feed.close();
+                }, { once: true });
+              }
             }
             source.follow(after, abort, ack, deliver, expired);
           },
@@ -1094,6 +1156,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
             && caps.includes("thread_todo_feed");
           if (interest === "setup_proposals") return caps.includes("setup_proposals")
             && caps.includes("thread_detail") && caps.includes("pending_request_control");
+          if (interest === "thread_dependencies") return caps.includes("thread_detail")
+            && caps.includes("thread_dependencies_v1") && caps.includes("turn_control");
           return caps.includes(interest);
         }
         case "thread": return sessions.get(viewer) === ingress(viewer) && caps.includes("thread_detail")
@@ -1102,7 +1166,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         case "research": return caps.includes("thread_research");
         case "command": return target.scope.owner === owner && caps.length > 0
           && (target.scope.tag !== "turn.start" || !target.scope.target.durableFiles
-            || (caps.includes("durable_turn_requests_v1") && caps.includes("turn_control") && caps.includes("turn_input_blobs")));
+            || (caps.includes("durable_turn_requests_v1") && caps.includes("turn_control") && caps.includes("turn_input_blobs")))
+          && (target.scope.tag !== "turn.start" || !target.scope.target.refusalReason
+            || (caps.includes("messaging_route") && caps.includes("turn_control")));
         case "operator":
         case "notifications":
           return caps.includes(target.topic === "operator" ? "operator_requests" : "agent_notifications")
@@ -1162,8 +1228,16 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   };
 
   const pending = new Map<string, { peer: string; link: Session; read: ReturnType<Backend["readThread"]> }>();
-  return {
+  const contactQueues = createContactQueueTracker({
+    client: peer => engine.client(peer),
+    nextHop: peer => routing.next(peer),
+    emit: event => host.queueOutcome?.(event),
+  });
+  const engine = {
     ...app, publisher,
+    resumeContactQueues(peer?: string, force = false) {
+      contactQueues.resume(peer, force);
+    },
     // Only a direct peer can speak for its own containment or the role
     // it assigns this host. Neither claim can set our receive grants.
     peerRoles(peer: string) {
@@ -1414,9 +1488,10 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         finally {
           if (pending.get(id) === entry) pending.delete(id);
         }
-      }, refusesUnchanged);
+      }, refusesUnchanged, (receipt, client) => contactQueues.watch(peer, receipt, client));
     },
     dispose() {
+      contactQueues.dispose();
       for (const watch of exitWatches.values()) watch.suspend();
       exitWatches.clear();
       viewerTerminals.clear();
@@ -1433,6 +1508,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       app.dispose();
     },
   };
+  return engine;
 }
 
 type ThreadRead = ReturnType<Backend["readThread"]>;
@@ -1459,7 +1535,7 @@ async function acrossRoutes<R, T>(first: R, route: () => R | undefined, signal: 
   return result;
 }
 
-function desktopClient(app: Application, peer: string, localInstanceId: string, digests: SubmissionDigests, threadsVersion: number, hasScope: (scope: bigint) => boolean, sessionSignal: AbortSignal | undefined, fileSession: ((phase?: "staging" | "delivery") => Session) | undefined, shareRead: ShareRead, refusesUnchanged: Map<string, string>) {
+function desktopClient(app: Application, peer: string, localInstanceId: string, digests: SubmissionDigests, threadsVersion: number, hasScope: (scope: bigint) => boolean, sessionSignal: AbortSignal | undefined, fileSession: ((phase?: "staging" | "delivery") => Session) | undefined, shareRead: ShareRead, refusesUnchanged: Map<string, string>, watchContactQueue?: (receipt: Extract<Receipt, { tag: "turn.start" }>, client: ContactQueueWatchClient) => void) {
   const domains = () => app.domain(peer);
   const histories = () => app.history(peer);
   const readers = () => app.navigation(peer) ?? app.reader(peer);
@@ -1496,7 +1572,8 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
   const read = async <Q extends DomainRead>(query: Q, signal?: AbortSignal, budgetMs?: number) => {
     const budget = budgetMs ?? (query.tag === "research.records"
       && (query.selector.kind === "harnessCheck" || query.selector.kind === "listMathosSwarms") ? 600000
-      : query.tag === "usage.analysis" ? 120000 : query.tag === "git.forge" ? 60000 : 30000);
+      : query.tag === "usage.analysis" ? 120000
+      : query.tag === "usage.activity" || query.tag === "git.forge" ? 60000 : 30000);
     return unwrap(await domain.read(query, budget, signal ?? neverAborted));
   };
   function assertAccessSupported(mode: string | undefined) {
@@ -1506,6 +1583,9 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
   }
   return {
     assertAccessSupported, peer, localInstanceId, sessionSignal, domain, history, desktopHistory: threadsVersion >= 4, threadsVersion, hasScope, navigation, transfers, shareRead, digests, fileSession, resources: app.resources, subscriptions: app.subscriptions,
+    watchContactQueue(receipt: Extract<Receipt, { tag: "turn.start" }>) {
+      watchContactQueue?.(receipt, this);
+    },
     read,
     async dispatch(command: DesktopCommand, signal?: AbortSignal) {
       return this.command({ ...command, owner: peer, payloadHash: new Uint8Array(32) }, signal);
@@ -2338,14 +2418,16 @@ class SubmissionDigests {
   }
 }
 
-function durableLookup(client: Client, key: RequestKey, tag: TurnReceipt["tag"]): Lookup {
+function durableLookup(client: Client, key: RequestKey & { refusalReason?: true }, tag: TurnReceipt["tag"]): Lookup {
   return { tag, requestId: key.id, target: {
-    ...identity(key), ...(tag === "turn.start" && key.callerScope === FACTORY_ADMISSION_CALLER_SCOPE && { factoryAdmission: true as const }),
+    ...identity(key),
+    ...(tag === "turn.start" && key.callerScope === FACTORY_ADMISSION_CALLER_SCOPE && { factoryAdmission: true as const }),
+    ...(tag === "turn.start" && key.refusalReason && { refusalReason: true as const }),
   }, owner: client.peer,
     ...(key.callerScope !== undefined && { callerScope: key.callerScope }) };
 }
 
-async function readReceipt(client: Client, key: RequestKey, tag: TurnReceipt["tag"]) {
+async function readReceipt(client: Client, key: RequestKey & { refusalReason?: true }, tag: TurnReceipt["tag"]) {
   const result = await client.domain.receipt(durableLookup(client, key, tag), 5000, AbortSignal.timeout(5000));
   if (!result.ok && result.error.code === E.ERR_RESOURCE_NOT_FOUND) return null;
   const receipt = unwrap(result);
@@ -2457,7 +2539,7 @@ function durableReceipt(receipt: TurnReceipt, hash: string): DurableTurnReceipt 
     acceptedAt: Number(receipt.acceptedAtMs), updatedAt: Number(receipt.updatedAtMs),
     expiresAt: Number(receipt.expiresAtMs), state: receipt.state, outcome: receipt.outcome,
   };
-  const turnId = receipt.result?.turnId;
+  const turnId = receipt.result && "turnId" in receipt.result ? receipt.result.turnId : undefined;
   if (receipt.tag === "turn.steer") {
     return { ...base, operation: "steerTurn", result: turnId ? {
       ok: true, disposition: "steered", requestId: base.id, backend, threadId, turnId,
@@ -3176,7 +3258,11 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const sender = this.localId?.();
     const staged = await prepareDesktopTurnInput(request.input.map(item =>
       sender && item.type === "text" ? { ...item, text: qualifyThreadUrlsInText(item.text, sender) } : item), this.roots(), signal);
-    const target = identity(request);
+    const threadTarget = identity(request);
+    const target = {
+      ...threadTarget,
+      ...(expectedTurnId === undefined && messagingOrigin && client.threadsVersion >= 10 && { refusalReason: true as const }),
+    };
     const base = { ...admission(client, requestId), target };
     const command: Dispatch = expectedTurnId === undefined
       ? { ...base, tag: "turn.start", typedInput: { ...composerSettings(client, replyTurn(request as Input<"startTurn">)), input: staged.input, queuePolicy: "queue", ...contact } }
@@ -3187,7 +3273,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       } };
     if (!staged.fingerprints.length) return client.command(command, signal);
     const upload = async () => {
-      command.typedInput.resources = await staged.upload(client.resources, client.peer, target);
+      command.typedInput.resources = await staged.upload(client.resources, client.peer, threadTarget);
     };
     if (!requestId) {
       await upload();
@@ -3285,13 +3371,22 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const result = await this.submitInput(client, request, request.queueEntryId).catch((error: unknown) => {
       throw contact ? contactRefusal(error, true) : error;
     });
+    if (contact && result.tag === "turn.start" && result.outcome === "cancelled"
+      && result.result && "refusalReason" in result.result) {
+      throw new Error(result.result.refusalReason);
+    }
     if (contact && result.outcome === "failed") {
       throw new Error("The machine that owns this thread refused the message. Check the thread's access there, then send the message again.");
     }
+    const turnId = result.tag === "turn.start" && result.result && "turnId" in result.result
+      ? result.result.turnId : undefined;
     if (result.tag !== "turn.start" || result.outcome === "failed" || result.outcome === "cancelled"
-      || (!result.result && !(result.state === "accepted" && result.queueEntryId))) throw new Error("Turn submission was not confirmed.");
-    return { backend: request.backend, threadId: request.threadId, turnId: result.result?.turnId ?? "",
-      queueStatus: result.result ? "started" : "queued", queueEntryId: result.queueEntryId };
+      || (!turnId && !(result.state === "accepted" && result.queueEntryId))) throw new Error("Turn submission was not confirmed.");
+    if (contact && !turnId && result.state === "accepted" && result.queueEntryId && result.target.refusalReason) {
+      client.watchContactQueue(result);
+    }
+    return { backend: request.backend, threadId: request.threadId, turnId: turnId ?? "",
+      queueStatus: turnId ? "started" : "queued", queueEntryId: result.queueEntryId };
   }
 
   override async steerTurn(request: Input<"steerTurn"> & { messageOrigin?: AppServerThreadMessageOrigin }): ReturnType<Backend["steerTurn"]> {
@@ -4120,7 +4215,10 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.reloadCodexMcpConfig(request);
     const { backend, threadId } = request;
-    await confirmed(client, { ...admission(client), tag: "admin.reloadMcp", target: { owner: client.peer },
+    const target = client.threadsVersion >= 11
+      ? { owner: client.peer, viewer: true as const }
+      : { owner: client.peer };
+    await confirmed(client, { ...admission(client), tag: "admin.reloadMcp", target,
       typedInput: { reloadThread: { backend, threadId } } });
     return { backend, threadId, queued: true as const };
   }
@@ -4491,17 +4589,36 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async mergeThreadPullRequestV1(request: Input<"mergeThreadPullRequestV1">) {
     const client = this.native();
     if (!client) return super.mergeThreadPullRequestV1(request);
-    if (request.method !== "squash") return { ok: false as const, message: "PWF3 requires explicit squash merge." };
+    if ((request.method !== "squash" || request.bypassChecks === true) && client.threadsVersion < 11) {
+      return {
+        ok: false as const,
+        message: request.bypassChecks === true
+          ? "Update PwrAgent on the owning instance to bypass branch protection checks."
+          : `Update PwrAgent on the owning instance to merge pull requests with ${request.method}.`,
+      };
+    }
     const gitThread = identity(request);
-    const preflight = await client.read({ tag: "git.preflight", selector: { gitThread, url: request.url } });
+    const preflight = await client.read({
+      tag: "git.preflight",
+      selector: {
+        gitThread,
+        url: request.url,
+        ...(client.threadsVersion >= 11 && { method: request.method }),
+        ...(request.bypassChecks === true && { bypassChecks: true }),
+      },
+    });
     if (!("snapshot" in preflight) || !preflight.snapshot?.ready) {
       return { ok: false as const, message: "Pull request is not ready to merge." };
     }
     const { repository, pr, head, base } = preflight.snapshot;
     const receipt = await confirmed(client, {
       ...admission(client), tag: "git.squashMerge", target: { gitThread, url: request.url, repository, pr },
-      typedInput: { expectedHead: head, expectedBase: base, strategy: request.method,
-        ...(request.rememberMethod !== undefined && { rememberMethod: request.rememberMethod }) },
+      typedInput: {
+        expectedHead: head, expectedBase: base, strategy: "squash",
+        ...(request.rememberMethod !== undefined && { rememberMethod: request.rememberMethod }),
+        ...(request.method !== "squash" && { method: request.method }),
+        ...(request.bypassChecks === true && { bypassChecks: true }),
+      },
     });
     if (receipt.tag !== "git.squashMerge" || !receipt.result || !("gitMerge" in receipt.result)) {
       throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
@@ -4809,13 +4926,19 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async applicationWorkspaceExists(targetPath: string) {
     const client = this.native();
     if (!client) return super.applicationWorkspaceExists(targetPath);
-    return (await client.read({ tag: "admin.workspace", selector: { dirId: targetPath } })).enabled;
+    const selector = client.threadsVersion >= 11
+      ? { dirId: targetPath, viewer: true as const }
+      : { dirId: targetPath };
+    return (await client.read({ tag: "admin.workspace", selector })).enabled;
   }
 
   override async readApplications() {
     const client = this.native();
     if (!client) return super.readApplications();
-    const res = await client.read({ tag: "admin.applications", selector: { observation: true } });
+    const selector = client.threadsVersion >= 11
+      ? { observation: true as const, viewer: true as const }
+      : { observation: true as const };
+    const res = await client.read({ tag: "admin.applications", selector });
     return res.applications ?? unsupported();
   }
 
@@ -4823,7 +4946,10 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.openApplication(request);
     const { applicationId, federationTarget: _, ...launch } = request;
-    await confirmed(client, { ...admission(client), tag: "admin.launch", target: { owner: client.peer },
+    const target = client.threadsVersion >= 11
+      ? { owner: client.peer, viewer: true as const }
+      : { owner: client.peer };
+    await confirmed(client, { ...admission(client), tag: "admin.launch", target,
       typedInput: { applicationId, launch: omitUndefinedFields(launch) } });
     return { opened: true as const };
   }
@@ -4887,7 +5013,10 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async setCelestialIcon(request: Input<"setCelestialIcon">) {
     const client = this.native();
     if (!client) return super.setCelestialIcon(request);
-    const receipt = await confirmed(client, { ...admission(client), tag: "admin.icon", target: { owner: client.peer },
+    const target = client.threadsVersion >= 11
+      ? { owner: client.peer, viewer: true as const }
+      : { owner: client.peer };
+    const receipt = await confirmed(client, { ...admission(client), tag: "admin.icon", target,
       typedInput: { icon: request.icon ?? "auto", assignment: { instanceId: request.instanceId, clear: request.icon === null } } });
     if (receipt.tag !== "admin.icon" || !receipt.result?.assignments) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
     return { assignments: receipt.result.assignments };
@@ -4896,7 +5025,10 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async setFederationShortName(request: Input<"setFederationShortName">) {
     const client = this.native();
     if (!client) return super.setFederationShortName(request);
-    const receipt = await confirmed(client, { ...admission(client), tag: "admin.name", target: { owner: client.peer },
+    const target = client.threadsVersion >= 11
+      ? { owner: client.peer, viewer: true as const }
+      : { owner: client.peer };
+    const receipt = await confirmed(client, { ...admission(client), tag: "admin.name", target,
       typedInput: { shortName: request.shortLabel ?? "auto", assignment: { instanceId: request.instanceId, clear: request.shortLabel === null } } });
     if (receipt.tag !== "admin.name" || !receipt.result?.entries) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
     return { entries: receipt.result.entries };
@@ -4910,7 +5042,10 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const staged = attachments?.length && await prepareDesktopTurnInput(attachments, this.roots(), signal);
     const resources = staged ? await staged.upload(client.resources, client.peer, "intake:" + intake.requestId) : undefined;
     try {
-      const receipt = await confirmed(client, { ...admission(client), tag: "admin.intake", target: { owner: client.peer },
+      const target = client.threadsVersion >= 11
+        ? { owner: client.peer, viewer: true as const }
+        : { owner: client.peer };
+      const receipt = await confirmed(client, { ...admission(client), tag: "admin.intake", target,
         typedInput: { peerId: client.peer, intake: omitUndefinedFields(intake), ...(resources && { resources }) } }, signal);
       if (receipt.tag !== "admin.intake" || receipt.result?.intakeResult?.requestId !== intake.requestId) {
         throw new CommandError(E.ERR_PROTOCOL_VIOLATION);

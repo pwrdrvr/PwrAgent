@@ -14,6 +14,7 @@ import { onTestFinished, vi } from "vitest";
 import { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
 import { body } from "@pwragent/federation/pwf3-navigation/wire";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { FederationCapability, FederationProtocolEnvelope } from "@pwragent/shared/contracts/federation";
 import { SqliteCommandReceiptStore } from "@pwragent/sqlite-storage/pwf3-command-receipt-store";
 import { StateDb } from "@pwragent/sqlite-storage/state-db";
@@ -57,7 +58,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     const key = createPublicKey(privateKey).export({ type: "spki", format: "der" }).subarray(-32);
     const identity = { id: local, scopes: peerAdmin ? 8191n : 4095n, key, sign: (data: Uint8Array) => sign(null, data, privateKey) };
     const caps: FederationCapability[] = [
-      "durable_turn_requests_v1", "gateway_relay", "thread_navigation", "thread_detail", "turn_control", "remote_project_management_v1",
+      "durable_turn_requests_v1", "gateway_relay", "remote_window", "thread_navigation", "thread_detail", "turn_control", "environment_actions", "remote_project_management_v1",
       "federated_search", "turn_input_blobs", "messaging_route", "messaging_files", "file_pull", "file_push", "pwrsnap_connection",
       ...(peerAdmin ? [
         "peer_roles_v1" as const,
@@ -193,6 +194,8 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     const inheritedOrigin = vi.fn((_actor: string, _via: string): string | undefined => undefined);
     const untrusted = new Set<string>();
     const hostPolicy: { executionModes?: ReturnType<NonNullable<Host["executionModes"]>> } = {};
+    const queueOutcomes: AgentEvent[] = [];
+    const queueOutcomeListeners = new Set<(event: AgentEvent) => void>();
     const engine = bindDesktopEngine(policy, carrier, {
       routedThreadsVersion: () => ownerThreadsVersion ?? carrier.profiles.get(2),
       desktop, inheritedOrigin, originRoot: join(root, local), directory: () => [], resourceCheckoutProtocol: () => undefined,
@@ -204,9 +207,22 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
       callbacks: () => ({ onEnvelope: receiveEnvelope }), connected(connection) { connections.set(connection.peerId, connection); }, disconnected() {},
       todos: async () => [], dependencies: async () => [],
       services: () => services, pty: () => pty, output: vi.fn(),
+      queueOutcome(event) {
+        queueOutcomes.push(event);
+        for (const fn of queueOutcomeListeners) fn(event);
+      },
     });
     close.push(() => engine.dispose());
-    return { hostPolicy, identity, pem, engine, inheritedOrigin, connections, receiveEnvelope, pty: pty!, writers, ack, services, threadExists, screen, desktop, carrier, routes, sourceCapabilities, permissions, listeners, caps, entries, turnViewers, turnStore, reads, untrust: (peer: string) => { untrusted.add(peer); } };
+    return {
+      hostPolicy, identity, pem, engine, inheritedOrigin, connections, receiveEnvelope, pty: pty!, writers, ack, services, threadExists,
+      screen, desktop, carrier, routes, sourceCapabilities, permissions, listeners, caps, entries, turnViewers, turnStore, reads,
+      queueOutcomes,
+      onQueueOutcome: (fn: (event: AgentEvent) => void) => {
+        queueOutcomeListeners.add(fn);
+        return () => { queueOutcomeListeners.delete(fn); };
+      },
+      untrust: (peer: string) => { untrusted.add(peer); },
+    };
   }
 
   type Node = ReturnType<typeof node>;
