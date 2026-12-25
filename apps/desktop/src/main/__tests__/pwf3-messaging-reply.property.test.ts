@@ -123,6 +123,28 @@ it.each([false, true])("gives a peer that writes its own wire no way to forge a 
   }), "messaging"]]);
 });
 
+// A fallback starts a turn, which needs the Full Access check of turn.start.
+it.each([[false, "queue"], [true, "queue"], [false, "start"], [true, "start"]] as const)("never lets a contact's steer start a turn (routed %s, fallback %s)", async (routed, fallback) => {
+  const graph = await network(routed);
+  ownerAccess(graph, "full-access");
+  const submitTurnIfIdle = vi.fn(async () => ({ status: "started" as const, turnId: "next" }));
+  Object.assign(graph.owner.desktop.registry, {
+    steerTurn: vi.fn(async () => { throw new Error("no active turn to steer"); }), submitTurnIfIdle,
+  });
+  const send = (mode: "none" | "queue" | "start") => graph.client.command({
+    tag: "turn.steer", owner: "owner", requestId: crypto.randomUUID(), payloadHash: new Uint8Array(32),
+    createdAtMs: BigInt(Date.now()), target: thread,
+    typedInput: { input: "Continue", expectedTurnId: "ended", fallback: mode, messagingOrigin: { source } },
+  });
+  await send(fallback).catch(() => undefined);
+  expect(graph.submitTurn).not.toHaveBeenCalled();
+  expect(submitTurnIfIdle).not.toHaveBeenCalled();
+  expect(graph.methods).not.toContain("command.dispatch");
+  await send("none").catch(() => undefined);
+  expect(graph.methods).toContain("command.dispatch");
+  expect(graph.submitTurn).not.toHaveBeenCalled();
+});
+
 it.each([false, true])("needs the messaging route that the owner grants (routed %s)", async routed => {
   const graph = await network(routed);
   const steerTurn = ownerSteer(graph);

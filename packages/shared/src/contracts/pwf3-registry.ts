@@ -2339,6 +2339,8 @@ function buildRegistry() {
       if ("messagingOrigin" in v.typedInput) {
         if (["messageOrigin", "followUp", "executionMode", "approvalPolicy", "sandbox", "boundedStart", "factoryBuilderIsolation",
           "durableFiles", "connectImages"].some(key => key in v.typedInput)
+          // A steer that starts a turn would skip the access check of turn.start.
+          || ("fallback" in v.typedInput && v.typedInput.fallback !== "none")
           || "factoryAdmission" in v.target || "durableFiles" in v.target) {
           throw new SchemaError("constraint", ["typedInput"], "one source and the thread's own access");
         }
