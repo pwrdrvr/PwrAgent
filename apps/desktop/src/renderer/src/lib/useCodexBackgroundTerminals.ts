@@ -126,6 +126,11 @@ export function useCodexBackgroundTerminals(params: {
         || (notification.method === "federation/peerStatus/changed" && notification.params.status === "connected")) {
         const target = request?.federationTarget;
         if (target?.scope === "remote" && target.instanceId === notification.params.instanceId) {
+          if (notification.method === "federation/eventStream/changed"
+            && typeof notification.params.threadId === "string"
+            && (event.backend !== request?.backend || notification.params.threadId !== request?.threadId)) {
+            return;
+          }
           // Recovery can be the first chance to discover a session. Do not
           // depend on an existing cache entry or a thread-scoped event.
           revision += 1;

@@ -207,7 +207,7 @@ export class NativeSubscriptionServer {
     try {
       if (leg) {
         watchSubscription(leg.next, leg.outgoing, task.signal, (type, fields) => {
-          if (type === EVENT_BATCH && op.variant === "collection" && threadsVersion < 9 && op.streamItemSchema) {
+          if (type === EVENT_BATCH && op.variant === "collection" && threadsVersion < 11 && op.streamItemSchema) {
             const decoded = decodeValue(op.streamItemSchema, fields) as Record<string, unknown>;
             return send(type, withPullRequestThreadsVersion(threadsVersion, () =>
               encodeValue(op.streamItemSchema!, { ...decoded, subId })));

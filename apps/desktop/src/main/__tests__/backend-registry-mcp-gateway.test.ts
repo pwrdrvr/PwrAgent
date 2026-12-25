@@ -23,7 +23,10 @@ import type {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { DesktopBackendRegistry } from "../app-server/backend-registry";
-import { buildCodexConnectionMcpServerName } from "../app-server/codex-thread-config";
+import {
+  buildClaudeConnectionMcpServerName,
+  buildCodexConnectionMcpServerName,
+} from "../app-server/codex-thread-config";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
 import { createTempStateDb } from "./sqlite-test-utils";
@@ -140,7 +143,13 @@ describe("backend MCP gateway dispatch", () => {
     vi.spyOn(registryModules(registry).threadMcpConnections, "readThreadMcpConnections").mockResolvedValue({ connectionIds: ["one"], providerServersEnabled: true });
     vi.spyOn(registryModules(registry).threadMcpConnections, "listThreadMcpServers").mockResolvedValue({ backend, threadId: "thread-1", detail: "toolsAndAuthOnly", servers: [] });
     const report = await registry.describeThreadMcpConnections({ backend, threadId: "thread-1" });
-    expect(report.connections[0].serverNameInAgent).toBe(backend === "acp:fixture" ? bridge.name : buildCodexConnectionMcpServerName(bridge));
+    expect(report.connections[0].serverNameInAgent).toBe(
+      backend === "acp:fixture"
+        ? bridge.name
+        : backend === "claude"
+          ? buildClaudeConnectionMcpServerName(bridge)
+          : buildCodexConnectionMcpServerName(bridge),
+    );
   });
 
   it("bounds bridge registration, retains selected order and starts cwd inventory while bridges wait", async () => {

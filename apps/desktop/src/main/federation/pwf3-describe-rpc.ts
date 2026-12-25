@@ -109,7 +109,7 @@ export class DescribeRpc {
     }
     if (!signal.aborted) {
       const threadsVersion = this.session.profiles?.get(ProfileId.THREADS_CORE) ?? 0;
-      const bytes = result.ok && threadsVersion >= 9 && admittedDescriptions.get(result.value);
+      const bytes = result.ok && threadsVersion >= 11 && admittedDescriptions.get(result.value);
       this.session.send({ lane: 2, streamId: frame.streamId, flags: 0, frameType: result.ok ? 2 : 3,
         payload: !result.ok ? encodeWireError(result.error)
           : bytes ? Buffer.concat([Buffer.from([0xa1, 1]), bytes])

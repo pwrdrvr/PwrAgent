@@ -38,7 +38,7 @@ describe("PWF3 viewer observation gate (MBT, DST, and scaling)", () => {
     fc.assert(fc.property(
       fc.boolean(),
       fc.boolean(),
-      fc.integer({ min: 0, max: 10 }),
+      fc.integer({ min: 0, max: 12 }),
       fc.bigInt({ min: 0n, max: 8191n }),
       fc.subarray([...ALL_CAPS]),
       (isNativeRoute, nativePresent, threadsVersion, scopes, caps) => {
@@ -61,7 +61,7 @@ describe("PWF3 viewer observation gate (MBT, DST, and scaling)", () => {
           && caps.includes("peer_roles_v1")
           && hasScope(Pwf3GrantScope.SCOPE_PEER_ADMIN);
         const expectedApps = nativePresent
-          ? (threadsVersion >= 9
+          ? (threadsVersion >= 11
               ? caps.includes("remote_window") && hasScope(Pwf3GrantScope.SCOPE_NAV_READ | Pwf3GrantScope.SCOPE_TRANSCRIPT_READ)
               : canUseV5AdminObservation)
           : !isNativeRoute && caps.includes("remote_window");

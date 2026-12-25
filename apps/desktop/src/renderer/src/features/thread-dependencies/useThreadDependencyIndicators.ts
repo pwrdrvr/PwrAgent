@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
@@ -111,10 +112,28 @@ export function useThreadDependencyIndicatorsContext(): ThreadDependencyIndicato
 }
 
 /**
+ * Events that can change which Continue After waits are active for this window:
+ * local updates, federated invalidations (v2 and PWFv3 `thread_dependencies`,
+ * including PWFv3 initial watch snapshots, reconnects, and `SUB_RESET`), and
+ * peer reconnects. Per-thread `federation/eventStream/changed` notifications
+ * are excluded because PWFv3 emits one on every thread click.
+ */
+export function isThreadDependencyRefreshEvent(event: AgentEvent): boolean {
+  const { notification } = event;
+  if (notification.method === "thread/dependencies/updated") return true;
+  if (notification.method === "navigation/invalidated"
+    && notification.params.sourceMethod === "thread/dependencies/updated") return true;
+  if (notification.method === "federation/peerStatus/changed"
+    && notification.params.status === "connected") return true;
+  return false;
+}
+
+/**
  * Lists the active registrations of this instance and its connected peers,
- * and refreshes on every `thread/dependencies/updated` event. In a remote
- * window, main asks that window's instance. A failed refresh keeps the last
- * list: a row losing its chip would read as the wait having ended.
+ * and refreshes on every Continue After update, federated invalidation, or
+ * peer reconnect. In a remote window, main asks that window's instance. A
+ * failed refresh keeps the last list: a row losing its chip would read as the
+ * wait having ended.
  */
 export function useThreadDependencyIndicators(desktopApi?: DesktopApi): ReadonlyMap<string, ThreadDependencyIndicator> {
   const [indicators, setIndicators] = useState(EMPTY);
@@ -149,7 +168,7 @@ export function useThreadDependencyIndicators(desktopApi?: DesktopApi): Readonly
     };
     void refresh();
     const unsubscribe = desktopApi.onAgentEvent?.((event) => {
-      if (event.notification.method !== "thread/dependencies/updated") return;
+      if (!isThreadDependencyRefreshEvent(event)) return;
       clearTimeout(timer);
       timer = setTimeout(() => void refresh(), REFRESH_DEBOUNCE_MS);
     });

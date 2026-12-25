@@ -634,8 +634,8 @@ async function selectList(owner: AuthorizedInventory, index: NavigationQueryInde
   const cache = observation.lenses ??= new Map();
   const lens = selector?.kind === "lens" ? selector : undefined;
   const threadsVersion = owner.threadsVersion?.();
-  const v9Pr = threadsVersion === undefined || threadsVersion >= 9;
-  const key = JSON.stringify([git, v9Pr, lens ?? null]);
+  const v11Pr = threadsVersion === undefined || threadsVersion >= 11;
+  const key = JSON.stringify([git, v11Pr, lens ?? null]);
   const exact = selector?.kind === "exact" ? authorizedPosition(index, lookups, selector.selector) : undefined;
   const live = lens && owner.scopeKey && (lens.attentionView !== undefined
     || (observation.hasAttachments ??= index.threads.some(thread => !!thread.prs?.length)));

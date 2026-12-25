@@ -7,7 +7,7 @@ import { Pwf3GrantScope, Pwf3ProfileId, WireErrorCode as E } from "@pwragent/sha
 import {
   desktopEntry,
   pullRequest,
-  stripV9PullRequestFromDesktopEntry,
+  stripV11PullRequestFromDesktopEntry,
   withPullRequestThreadsVersion,
 } from "@pwragent/shared/contracts/pwf3-navigation-fields";
 import { PeerRole, type Dispatch, type DomainRead } from "@pwragent/shared/contracts/pwf3-registry";
@@ -270,8 +270,8 @@ describe("PWF3 git-write, PR merge, and viewer desktop peer ops (MBT, DST, scali
     expect(submit).toHaveBeenCalledTimes(1);
   });
 
-  it("named counterexample: THREADS_CORE <= v8 omits pullRequest keys 36-37 across wire encoding and live PWF3 responses", async () => {
-    const prWithV9 = {
+  it("named counterexample: THREADS_CORE <= v10 omits pullRequest keys 36-37 across wire encoding and live PWF3 responses", async () => {
+    const prWithV11 = {
       provider: "github.com",
       number: 42,
       org: "pwrdrvr",
@@ -281,15 +281,15 @@ describe("PWF3 git-write, PR merge, and viewer desktop peer ops (MBT, DST, scali
       mergeProtectionBlocked: true,
       viewerCanMergeAsAdmin: true,
     };
-    const v8Wire = withPullRequestThreadsVersion(8, () => encodeValue(pullRequest, prWithV9)) as Map<number, unknown>;
-    expect(v8Wire.has(36)).toBe(false);
-    expect(v8Wire.has(37)).toBe(false);
-    const v9Wire = withPullRequestThreadsVersion(9, () => encodeValue(pullRequest, prWithV9)) as Map<number, unknown>;
-    expect(v9Wire.get(36)).toBe(true);
-    expect(v9Wire.get(37)).toBe(true);
+    const v10Wire = withPullRequestThreadsVersion(10, () => encodeValue(pullRequest, prWithV11)) as Map<number, unknown>;
+    expect(v10Wire.has(36)).toBe(false);
+    expect(v10Wire.has(37)).toBe(false);
+    const v11Wire = withPullRequestThreadsVersion(11, () => encodeValue(pullRequest, prWithV11)) as Map<number, unknown>;
+    expect(v11Wire.get(36)).toBe(true);
+    expect(v11Wire.get(37)).toBe(true);
 
     // Desktop entry CBOR downgrade strips keys 36-37 and is a no-op when absent.
-    const makeEntry = (pr: typeof prWithV9 | Omit<typeof prWithV9, "mergeProtectionBlocked" | "viewerCanMergeAsAdmin">) => encodeValue(desktopEntry, {
+    const makeEntry = (pr: typeof prWithV11 | Omit<typeof prWithV11, "mergeProtectionBlocked" | "viewerCanMergeAsAdmin">) => encodeValue(desktopEntry, {
       fields: {
         titleSource: "explicit",
         inbox: { inInbox: false },
@@ -303,58 +303,58 @@ describe("PWF3 git-write, PR merge, and viewer desktop peer ops (MBT, DST, scali
       },
       orderKey: "a",
     });
-    const entryV9 = makeEntry(prWithV9);
-    const downgraded = stripV9PullRequestFromDesktopEntry(entryV9);
-    expect(downgraded).not.toBe(entryV9);
+    const entryV11 = makeEntry(prWithV11);
+    const downgraded = stripV11PullRequestFromDesktopEntry(entryV11);
+    expect(downgraded).not.toBe(entryV11);
     const decodedDowngraded = decodeValue(desktopEntry, downgraded);
     expect(decodedDowngraded.fields.prs?.[0]?.mergeProtectionBlocked).toBeUndefined();
     expect(decodedDowngraded.fields.prs?.[0]?.viewerCanMergeAsAdmin).toBeUndefined();
-    const { mergeProtectionBlocked: _b, viewerCanMergeAsAdmin: _a, ...prWithoutV9 } = prWithV9;
-    const entryV8 = makeEntry(prWithoutV9);
-    expect(stripV9PullRequestFromDesktopEntry(entryV8)).toBe(entryV8);
+    const { mergeProtectionBlocked: _b, viewerCanMergeAsAdmin: _a, ...prWithoutV11 } = prWithV11;
+    const entryV10 = makeEntry(prWithoutV11);
+    expect(stripV11PullRequestFromDesktopEntry(entryV10)).toBe(entryV10);
 
-    // Live PWF3 v8 link strips keys 36-37 on git.pullRequests wire replies while v9 preserves them.
-    const framesV8: Uint8Array[] = [];
-    const graphV8 = await network(false, false, undefined, (_rx, _tx, frame) => {
-      if (frame.lane === 2 && frame.frameType === 2) framesV8.push(frame.payload);
-    }, 8, false, true);
+    // Live PWF3 v10 link strips keys 36-37 on git.pullRequests wire replies while v11 preserves them.
+    const framesV10: Uint8Array[] = [];
+    const graphV10 = await network(false, false, undefined, (_rx, _tx, frame) => {
+      if (frame.lane === 2 && frame.frameType === 2) framesV10.push(frame.payload);
+    }, 10, false, true);
     const pr = makePr({ mergeProtectionBlocked: true, viewerCanMergeAsAdmin: true });
-    Object.assign(graphV8.owner.desktop.backend, {
+    Object.assign(graphV10.owner.desktop.backend, {
       refreshThreadPullRequests: async () => ({
         backend: "codex", threadId: "t", provider: "github.com",
         providerAvailable: true, ghAvailable: true, refreshStarted: true, prs: [pr],
       }),
     });
-    expect(graphV8.first.server.profiles?.get(Pwf3ProfileId.THREADS_CORE)).toBe(8);
-    const v8Res = await graphV8.backend.refreshThreadPullRequests({ backend: "codex", threadId: "t", provider: "github.com", trigger: "user" });
-    expect(v8Res.prs[0]?.mergeProtectionBlocked).toBeUndefined();
-    expect(v8Res.prs[0]?.viewerCanMergeAsAdmin).toBeUndefined();
+    expect(graphV10.first.server.profiles?.get(Pwf3ProfileId.THREADS_CORE)).toBe(10);
+    const v10Res = await graphV10.backend.refreshThreadPullRequests({ backend: "codex", threadId: "t", provider: "github.com", trigger: "user" });
+    expect(v10Res.prs[0]?.mergeProtectionBlocked).toBeUndefined();
+    expect(v10Res.prs[0]?.viewerCanMergeAsAdmin).toBeUndefined();
     // Verify no CBOR map in the wire reply carries integer key 36 or 37.
-    const hasV9PrKey = (value: unknown): boolean => {
+    const hasV11PrKey = (value: unknown): boolean => {
       if (value instanceof Map) {
         if (value.get(1) === "github.com" && value.get(2) === 42 && (value.has(36) || value.has(37))) return true;
-        for (const child of value.values()) if (hasV9PrKey(child)) return true;
+        for (const child of value.values()) if (hasV11PrKey(child)) return true;
       } else if (Array.isArray(value)) {
-        for (const child of value) if (hasV9PrKey(child)) return true;
+        for (const child of value) if (hasV11PrKey(child)) return true;
       }
       return false;
     };
-    for (const payload of framesV8) {
+    for (const payload of framesV10) {
       const decoded = decodeCbor(payload);
-      expect(decoded.ok && hasV9PrKey(decoded.value)).toBe(false);
+      expect(decoded.ok && hasV11PrKey(decoded.value)).toBe(false);
     }
 
-    // Live PWF3 v9 link preserves mergeProtectionBlocked and viewerCanMergeAsAdmin.
-    const graphV9 = await network(false, false, undefined, undefined, 9, false, true);
-    Object.assign(graphV9.owner.desktop.backend, {
+    // Live PWF3 v11 link preserves mergeProtectionBlocked and viewerCanMergeAsAdmin.
+    const graphV11 = await network(false, false, undefined, undefined, 11, false, true);
+    Object.assign(graphV11.owner.desktop.backend, {
       refreshThreadPullRequests: async () => ({
         backend: "codex", threadId: "t", provider: "github.com",
         providerAvailable: true, ghAvailable: true, refreshStarted: true, prs: [pr],
       }),
     });
-    const v9Res = await graphV9.backend.refreshThreadPullRequests({ backend: "codex", threadId: "t", provider: "github.com", trigger: "user" });
-    expect(v9Res.prs[0]?.mergeProtectionBlocked).toBe(true);
-    expect(v9Res.prs[0]?.viewerCanMergeAsAdmin).toBe(true);
+    const v11Res = await graphV11.backend.refreshThreadPullRequests({ backend: "codex", threadId: "t", provider: "github.com", trigger: "user" });
+    expect(v11Res.prs[0]?.mergeProtectionBlocked).toBe(true);
+    expect(v11Res.prs[0]?.viewerCanMergeAsAdmin).toBe(true);
   });
 
   it("named counterexample: explicit bypassChecks skips mergeThroughQueue on a merge-queue repo and runs gh pr merge --admin", async () => {

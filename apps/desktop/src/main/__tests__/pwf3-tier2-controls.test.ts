@@ -633,7 +633,7 @@ it.each([false, true])("returns only owner-observed application, capture, load a
   expect(legacy).not.toHaveBeenCalled();
 });
 
-it.each([false, true])("allows normal full peers to run desktop UI ops on THREADS_CORE v9 while keeping privileged admin operations fenced (routed %s)", async routed => {
+it.each([false, true])("allows normal full peers to run desktop UI ops on THREADS_CORE v11 while keeping privileged admin operations fenced (routed %s)", async routed => {
   const { owner, viewer, gateway, backend, legacy } = await network(routed, false, undefined, undefined, undefined, false);
   for (const node of [owner, viewer, gateway]) node?.caps.push("remote_window", "environment_actions");
   const load = { cpuCount: 8, loadAvg1: 0.5, loadAvg5: 1.25, loadAvg15: 0.75, availableMemoryBytes: 4096, sampledAt: 456 };
@@ -822,7 +822,7 @@ it.each([false, true])("rechecks forge freshness and owner merge holds before su
   expect(legacy).not.toHaveBeenCalled();
 });
 
-it.each([false, true])("supports squash, merge, rebase, and permitted bypassChecks over PWF3 v9 (routed %s)", async routed => {
+it.each([false, true])("supports squash, merge, rebase, and permitted bypassChecks over PWF3 v11 (routed %s)", async routed => {
   const { backend, owner, viewer, gateway, legacy } = await network(routed);
   for (const node of [owner, viewer, gateway]) node?.caps.push("thread_git_actions_v1", "thread_pull_request_merge_v1");
   const thread = { backend: "codex", threadId: "t" } as const;
@@ -873,8 +873,8 @@ it.each([false, true])("supports squash, merge, rebase, and permitted bypassChec
   expect(legacy).not.toHaveBeenCalled();
 });
 
-it("refuses merge/rebase/bypassChecks cleanly against THREADS_CORE v8 owners while keeping squash working", async () => {
-  const { backend, owner, viewer, legacy } = await network(false, false, undefined, undefined, 8, false, true);
+it("refuses merge/rebase/bypassChecks cleanly against THREADS_CORE v10 owners while keeping squash working", async () => {
+  const { backend, owner, viewer, legacy } = await network(false, false, undefined, undefined, 10, false, true);
   for (const node of [owner, viewer]) node.caps.push("thread_pull_request_merge_v1");
   const thread = { backend: "codex", threadId: "t" } as const;
   const url = "https://github.com/p/r/pull/15";

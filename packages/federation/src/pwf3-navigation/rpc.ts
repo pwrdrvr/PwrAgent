@@ -7,7 +7,7 @@ import { failure } from "../pwf3/cbor";
 import { decodeWireError, encodeWireError, type Pwf3Frame } from "../pwf3/codec";
 import { fields, type Session } from "../pwf3-transport/session";
 import { PeerRole, route as routeSchema, collections } from "@pwragent/shared/contracts/pwf3-registry";
-import { stripV9PullRequestFromDesktopEntry } from "@pwragent/shared/contracts/pwf3-navigation-fields";
+import { stripV11PullRequestFromDesktopEntry } from "@pwragent/shared/contracts/pwf3-navigation-fields";
 import { decodeValue, SchemaError } from "@pwragent/shared/contracts/pwf3-schema";
 import { collectionRule, denied } from "./policy";
 import { body, readRequest, record, requestMap, responseMap, tuple, uint } from "./wire";
@@ -248,13 +248,13 @@ export class CollectionRpc {
     if (result.ok) {
       const fullThreadList = request?.collection_id === Id.THREAD_LIST
         && request.scope_params instanceof Map && request.scope_params.get(2) === "full";
-      if (fullThreadList && (session.profiles?.get(Pwf3ProfileId.THREADS_CORE) ?? 0) < 9) {
+      if (fullThreadList && (session.profiles?.get(Pwf3ProfileId.THREADS_CORE) ?? 0) < 11) {
         let changed = false;
         const downgradeRow = (item: DetCbor): DetCbor => {
           if (!(item instanceof Map) || !item.has(18)) return item;
           const entry = item.get(18);
           if (!(entry instanceof Map)) return item;
-          const next = stripV9PullRequestFromDesktopEntry(entry);
+          const next = stripV11PullRequestFromDesktopEntry(entry);
           if (next === entry) return item;
           changed = true;
           const copy = new Map(item);

@@ -50,9 +50,9 @@ export const mergeQueue = row({
   removedReasonText: opt(label),
 });
 // Keys 36-37 (mergeProtectionBlocked, viewerCanMergeAsAdmin) were added in
-// THREADS_CORE v9. Closed <= v8 decoders reject unknown integer keys, so
-// omit them whenever encoding for a link or viewer below v9.
-const PULL_REQUEST_V9_THREADS_VERSION = 9;
+// THREADS_CORE v11. Closed <= v10 decoders reject unknown integer keys, so
+// omit them whenever encoding for a link or viewer below v11.
+const PULL_REQUEST_V11_THREADS_VERSION = 11;
 let encodingThreadsVersion: number | undefined;
 
 export function withPullRequestThreadsVersion<T>(threadsVersion: number | undefined, run: () => T): T {
@@ -85,7 +85,7 @@ export const pullRequest: Schema<Infer<typeof pullRequestBase>> = {
   describe: () => pullRequestBase.describe(),
   parse(input, mode, path) {
     if (mode === "encode" && encodingThreadsVersion !== undefined
-      && encodingThreadsVersion < PULL_REQUEST_V9_THREADS_VERSION
+      && encodingThreadsVersion < PULL_REQUEST_V11_THREADS_VERSION
       && input && typeof input === "object" && !Array.isArray(input)
       && ("mergeProtectionBlocked" in input || "viewerCanMergeAsAdmin" in input)) {
       const { mergeProtectionBlocked: _blocked, viewerCanMergeAsAdmin: _admin, ...compat } =
@@ -132,13 +132,13 @@ export const desktopEntry = row({
   parent: opt(identity), directoryAncestors: opt(array(identity, 64)),
 });
 
-/** Strip THREADS_CORE v9 pullRequest keys (36-37) from an encoded desktopEntry for <= v8 links. */
-export function stripV9PullRequestFromDesktopEntry(entry: DetCbor): DetCbor {
+/** Strip THREADS_CORE v11 pullRequest keys (36-37) from an encoded desktopEntry for <= v10 links. */
+export function stripV11PullRequestFromDesktopEntry(entry: DetCbor): DetCbor {
   const decoded = decodeValue(desktopEntry, entry);
   if (!decoded.fields.prs?.some(pr => pr.mergeProtectionBlocked !== undefined || pr.viewerCanMergeAsAdmin !== undefined)) {
     return entry;
   }
-  return withPullRequestThreadsVersion(PULL_REQUEST_V9_THREADS_VERSION - 1, () => encodeValue(desktopEntry, decoded));
+  return withPullRequestThreadsVersion(PULL_REQUEST_V11_THREADS_VERSION - 1, () => encodeValue(desktopEntry, decoded));
 }
 export const selectedSummary = row({ title: label, ...summaryFields });
 const facet = row({ emoji: text(128), count: u32 });

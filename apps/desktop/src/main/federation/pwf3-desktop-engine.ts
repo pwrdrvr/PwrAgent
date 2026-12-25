@@ -1,3 +1,4 @@
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { OwnerEvent } from "@pwragent/shared/contracts/pwf3-registry";
 import { ForgeReadError, validateForgeReadArgs } from "../pr-status/forge-tool-contract";
 import { dependency, dependencyMetadata, dependencyMutation, dependencySelection } from "@pwragent/shared/contracts/pwf3-dependencies";
@@ -69,6 +70,7 @@ import {
   createDesktopResourceAdapter, desktopFilePush, desktopHistoryMedia, desktopMessagingAttachment, desktopThreadFileInput,
   desktopTransfers, desktopTurnInput,
 } from "./pwf3-desktop-resource-adapter";
+import { createContactQueueTracker, type ContactQueueWatchClient } from "./pwf3-contact-queue-outcomes";
 import { gatewayOffer, nativeScopes } from "./pwf3-production-policy";
 import { START_TURN_TIMEOUT_MS } from "./start-turn-timeout";
 
@@ -85,6 +87,7 @@ type DesktopHost = Omit<Host, "domain" | "nativeScopes" | "historySearch" | "res
   routing: NonNullable<Host["routing"]>;
   permissions(): FederationReceiverPermissions & ReturnType<Host["permissions"]>;
   exited?(peer: string, event: FederationPtyExitParams): void;
+  queueOutcome?(event: AgentEvent): void;
   routedThreadsVersion?(peer: string): number | undefined;
   draining?(): boolean;
   allowPeerAdmin?: (viewer: string, target: string) => boolean;
@@ -370,7 +373,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   const attachment = desktopMessagingAttachment({ redeemUpload: (...args) => app.resources.redeemUpload(...args) }, ingress);
   // Only a successful owner lookup can establish a command feed. Index
   // it by the receipt store's caller-specific key, never requestId alone.
-  const commands = new Map<string, { session: Session; feed: Feed; changed(): void }>();
+  const commands = new Map<string, { session: Session; feed: Feed; changed(): void; followers: number }>();
   function observe(store: CommandReceiptStore): CommandReceiptStore {
     // Drain each commit before the next queue event can advance the
     // durable cursor. Publishing from write() exposes uncommitted data,
@@ -908,7 +911,16 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     const prior = commands.get(id);
     if (prior?.session === session) return;
     prior?.feed.close();
-    if (commands.size >= 128) commands.values().next().value!.feed.close();
+    if (commands.size >= 128) {
+      let victim: { feed: Feed } | undefined;
+      for (const entry of commands.values()) {
+        if (entry.followers === 0) {
+          victim = entry;
+          break;
+        }
+      }
+      (victim ?? commands.values().next().value)!.feed.close();
+    }
     const scope = structuredClone(request);
     const source = publisher.command(viewer, scope, session.signal, () => {
       if (session !== ingress(viewer)) throw new CommandError(E.ERR_SCOPE_DENIED);
@@ -922,7 +934,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       source.close();
     }
     session.signal.addEventListener("abort", close, { once: true });
-    commands.set(id, { session, feed: { ...source, close }, changed: () => publisher.commandChanged(viewer, scope) });
+    commands.set(id, { session, feed: { ...source, close }, changed: () => publisher.commandChanged(viewer, scope), followers: 0 });
   }
   function durableFiles(request: Extract<Dispatch | Lookup, { tag: "turn.start" }>,
     context: import("../app-server/pwf3-domain-dispatch").OwnerContext) {
@@ -1043,6 +1055,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     session.signal.addEventListener("abort", () => {
       if (links.get(peer)?.session === session) links.delete(peer);
     }, { once: true });
+    queueMicrotask(() => contactQueues.resume(peer));
   }
   const ready = carrier.ready!.bind(carrier);
   const adapt = carrier.adaptClient!.bind(carrier);
@@ -1088,6 +1101,19 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
               const feed = group.all.get(id);
               if (feed) abort.addEventListener("abort", retain(group, id, feed), { once: true });
             }
+            if (target.topic === "command" && scope && typeof scope === "object"
+              && "requestId" in scope && typeof scope.requestId === "string" && !abort.aborted) {
+              const namespace = "callerScope" in scope && typeof scope.callerScope === "string" ? scope.callerScope : undefined;
+              const id = JSON.stringify([owner, durableFederationCallerScope(viewer, namespace), scope.requestId]);
+              const entry = commands.get(id);
+              if (entry) {
+                entry.followers += 1;
+                abort.addEventListener("abort", () => {
+                  if (entry.followers > 0) entry.followers -= 1;
+                  if (entry.followers === 0 && commands.get(id) === entry) entry.feed.close();
+                }, { once: true });
+              }
+            }
             source.follow(after, abort, ack, deliver, expired);
           },
         });
@@ -1129,6 +1155,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
             && caps.includes("thread_todo_feed");
           if (interest === "setup_proposals") return caps.includes("setup_proposals")
             && caps.includes("thread_detail") && caps.includes("pending_request_control");
+          if (interest === "thread_dependencies") return caps.includes("thread_detail")
+            && caps.includes("thread_dependencies_v1") && caps.includes("turn_control");
           return caps.includes(interest);
         }
         case "thread": return sessions.get(viewer) === ingress(viewer) && caps.includes("thread_detail")
@@ -1137,7 +1165,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         case "research": return caps.includes("thread_research");
         case "command": return target.scope.owner === owner && caps.length > 0
           && (target.scope.tag !== "turn.start" || !target.scope.target.durableFiles
-            || (caps.includes("durable_turn_requests_v1") && caps.includes("turn_control") && caps.includes("turn_input_blobs")));
+            || (caps.includes("durable_turn_requests_v1") && caps.includes("turn_control") && caps.includes("turn_input_blobs")))
+          && (target.scope.tag !== "turn.start" || !target.scope.target.refusalReason
+            || (caps.includes("messaging_route") && caps.includes("turn_control")));
         case "operator":
         case "notifications":
           return caps.includes(target.topic === "operator" ? "operator_requests" : "agent_notifications")
@@ -1197,8 +1227,16 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   };
 
   const pending = new Map<string, { peer: string; link: Session; read: ReturnType<Backend["readThread"]> }>();
-  return {
+  const contactQueues = createContactQueueTracker({
+    client: peer => engine.client(peer),
+    nextHop: peer => routing.next(peer),
+    emit: event => host.queueOutcome?.(event),
+  });
+  const engine = {
     ...app, publisher,
+    resumeContactQueues(peer?: string, force = false) {
+      contactQueues.resume(peer, force);
+    },
     // Only a direct peer can speak for its own containment or the role
     // it assigns this host. Neither claim can set our receive grants.
     peerRoles(peer: string) {
@@ -1449,9 +1487,10 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         finally {
           if (pending.get(id) === entry) pending.delete(id);
         }
-      }, refusesUnchanged);
+      }, refusesUnchanged, (receipt, client) => contactQueues.watch(peer, receipt, client));
     },
     dispose() {
+      contactQueues.dispose();
       for (const watch of exitWatches.values()) watch.suspend();
       exitWatches.clear();
       viewerTerminals.clear();
@@ -1468,6 +1507,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       app.dispose();
     },
   };
+  return engine;
 }
 
 type ThreadRead = ReturnType<Backend["readThread"]>;
@@ -1494,7 +1534,7 @@ async function acrossRoutes<R, T>(first: R, route: () => R | undefined, signal: 
   return result;
 }
 
-function desktopClient(app: Application, peer: string, localInstanceId: string, digests: SubmissionDigests, threadsVersion: number, hasScope: (scope: bigint) => boolean, sessionSignal: AbortSignal | undefined, fileSession: ((phase?: "staging" | "delivery") => Session) | undefined, shareRead: ShareRead, refusesUnchanged: Map<string, string>) {
+function desktopClient(app: Application, peer: string, localInstanceId: string, digests: SubmissionDigests, threadsVersion: number, hasScope: (scope: bigint) => boolean, sessionSignal: AbortSignal | undefined, fileSession: ((phase?: "staging" | "delivery") => Session) | undefined, shareRead: ShareRead, refusesUnchanged: Map<string, string>, watchContactQueue?: (receipt: Extract<Receipt, { tag: "turn.start" }>, client: ContactQueueWatchClient) => void) {
   const domains = () => app.domain(peer);
   const histories = () => app.history(peer);
   const readers = () => app.navigation(peer) ?? app.reader(peer);
@@ -1531,7 +1571,8 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
   const read = async <Q extends DomainRead>(query: Q, signal?: AbortSignal, budgetMs?: number) => {
     const budget = budgetMs ?? (query.tag === "research.records"
       && (query.selector.kind === "harnessCheck" || query.selector.kind === "listMathosSwarms") ? 600000
-      : query.tag === "usage.analysis" ? 120000 : query.tag === "git.forge" ? 60000 : 30000);
+      : query.tag === "usage.analysis" ? 120000
+      : query.tag === "usage.activity" || query.tag === "git.forge" ? 60000 : 30000);
     return unwrap(await domain.read(query, budget, signal ?? neverAborted));
   };
   function assertAccessSupported(mode: string | undefined) {
@@ -1541,6 +1582,9 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
   }
   return {
     assertAccessSupported, peer, localInstanceId, sessionSignal, domain, history, desktopHistory: threadsVersion >= 4, threadsVersion, hasScope, navigation, transfers, shareRead, digests, fileSession, resources: app.resources, subscriptions: app.subscriptions,
+    watchContactQueue(receipt: Extract<Receipt, { tag: "turn.start" }>) {
+      watchContactQueue?.(receipt, this);
+    },
     read,
     async dispatch(command: DesktopCommand, signal?: AbortSignal) {
       return this.command({ ...command, owner: peer, payloadHash: new Uint8Array(32) }, signal);
@@ -2373,14 +2417,16 @@ class SubmissionDigests {
   }
 }
 
-function durableLookup(client: Client, key: RequestKey, tag: TurnReceipt["tag"]): Lookup {
+function durableLookup(client: Client, key: RequestKey & { refusalReason?: true }, tag: TurnReceipt["tag"]): Lookup {
   return { tag, requestId: key.id, target: {
-    ...identity(key), ...(tag === "turn.start" && key.callerScope === FACTORY_ADMISSION_CALLER_SCOPE && { factoryAdmission: true as const }),
+    ...identity(key),
+    ...(tag === "turn.start" && key.callerScope === FACTORY_ADMISSION_CALLER_SCOPE && { factoryAdmission: true as const }),
+    ...(tag === "turn.start" && key.refusalReason && { refusalReason: true as const }),
   }, owner: client.peer,
     ...(key.callerScope !== undefined && { callerScope: key.callerScope }) };
 }
 
-async function readReceipt(client: Client, key: RequestKey, tag: TurnReceipt["tag"]) {
+async function readReceipt(client: Client, key: RequestKey & { refusalReason?: true }, tag: TurnReceipt["tag"]) {
   const result = await client.domain.receipt(durableLookup(client, key, tag), 5000, AbortSignal.timeout(5000));
   if (!result.ok && result.error.code === E.ERR_RESOURCE_NOT_FOUND) return null;
   const receipt = unwrap(result);
@@ -2492,7 +2538,7 @@ function durableReceipt(receipt: TurnReceipt, hash: string): DurableTurnReceipt 
     acceptedAt: Number(receipt.acceptedAtMs), updatedAt: Number(receipt.updatedAtMs),
     expiresAt: Number(receipt.expiresAtMs), state: receipt.state, outcome: receipt.outcome,
   };
-  const turnId = receipt.result?.turnId;
+  const turnId = receipt.result && "turnId" in receipt.result ? receipt.result.turnId : undefined;
   if (receipt.tag === "turn.steer") {
     return { ...base, operation: "steerTurn", result: turnId ? {
       ok: true, disposition: "steered", requestId: base.id, backend, threadId, turnId,
@@ -2558,11 +2604,43 @@ async function readAccounting(client: Client, thread: ThreadKey, signal: AbortSi
 
 const historyPrefix = "pwf3:turn:";
 const terminalTurnStatuses = new Set(["completed", "failed", "interrupted", "cancelled"]);
+const NATIVE_LATEST_CACHE_MAX_THREADS = 16;
+
+type DecodedNativeTurn = {
+  turnId: string;
+  entries: AppServerThreadEntry[];
+  messages: AppServerThreadMessage[];
+};
+
+type CachedNativeLatestPage = {
+  limit: number;
+  hasPreviousPage: boolean;
+  turns: DecodedNativeTurn[];
+  trailingActive: boolean;
+  prefixSettled: boolean;
+};
 
 function isTerminalTurnMetadata(turn: NonNullable<AppServerThreadEntry["turn"]>): boolean {
   return (turn.status !== undefined && terminalTurnStatuses.has(turn.status))
     || typeof turn.completedAt === "number"
     || typeof turn.durationMs === "number";
+}
+
+function isSettledNativeTurn(turn: DecodedNativeTurn): boolean {
+  if (turn.entries.length === 0) return false;
+  let sawTerminalTurn = false;
+  for (const entry of turn.entries) {
+    if (entry.turn) {
+      if (entry.turn.status === "in_progress" || !isTerminalTurnMetadata(entry.turn)) return false;
+      if (typeof entry.turn.rootTurnId === "string" && entry.turn.rootTurnId !== turn.turnId) return false;
+      sawTerminalTurn = true;
+    }
+    if ((entry.type === "activity" || entry.type === "review" || entry.type === "reasoning")
+      && entry.status === "in_progress") {
+      return false;
+    }
+  }
+  return sawTerminalTurn;
 }
 
 export function inferNativeThreadStatus(
@@ -2759,6 +2837,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
 
   private readonly localId: Args[3];
   private readonly searches = new Map<string, AbortController | null>();
+  private readonly nativeLatestCache = new WeakMap<Client, Map<string, CachedNativeLatestPage>>();
 
   override async remoteProject(request: Input<"remoteProject">): ReturnType<Backend["remoteProject"]> {
     const client = this.native();
@@ -3006,16 +3085,33 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const backend = request.backend ?? "codex";
     const thread = { threadId: request.threadId, backend };
     const signal = AbortSignal.timeout(30000);
-    const turns: Awaited<ReturnType<typeof transcript>>[] = [];
+    const turns: DecodedNativeTurn[] = [];
     const limit = request.limit ?? 20;
+    const cacheKey = `${backend}:${request.threadId}`;
+    const cache = !request.before ? this.nativeLatestCache.get(client) : undefined;
+    const cached = cache?.get(cacheKey);
+    const canProbeLatestTurn = Boolean(
+      cached
+      && limit > 1
+      && cached.trailingActive
+      && cached.prefixSettled
+      && cached.turns.length >= 2
+      && (cached.turns.length >= limit || !cached.hasPreviousPage),
+    );
     let before = request.before?.slice(historyPrefix.length);
     let snapshot: ReplayCursor | undefined;
     const seen = new Set<string>();
     if (before) seen.add(before);
     let bytes = 0;
+    let firstPage = true;
+    let restartFullRead = false;
     do {
+      restartFullRead = false;
+      const probedLatest = firstPage && canProbeLatestTurn;
+      const requestLimit = probedLatest ? 1 : limit - turns.length;
+      firstPage = false;
       const page = unwrap(await client.history.read({
-        thread, limit: limit - turns.length, desktop: true, ...(before && { beforeTurnId: before }),
+        thread, limit: requestLimit, desktop: true, ...(before && { beforeTurnId: before }),
       }, 30000, signal));
       if (snapshot && (snapshot.epoch !== page.snapshot.epoch || snapshot.seq !== page.snapshot.seq)) {
         throw new CommandError(E.ERR_CURSOR_EXPIRED);
@@ -3043,11 +3139,43 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
           }
           if (bytes > 32 * 1024 * 1024) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
         }
-        turns.push(await transcript(client, thread, turn.turnId, items, signal, true));
+        const decoded = await transcript(client, thread, turn.turnId, items, signal, true);
+        turns.push({ turnId: turn.turnId, ...decoded });
       }
       before = page.earlierTurnId;
       if (before && before !== page.turns.at(-1)?.turnId) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
-    } while (before && turns.length < limit);
+      // On a mid-turn latest-page refresh, reuse immutable settled earlier turns
+      // when the single freshly fetched trailing turn still matches the cached
+      // active turn and still has earlier turns behind it.
+      if (probedLatest && cached) {
+        const cachedLatest = cached.turns[cached.turns.length - 1]!;
+        if (turns.length === 1 && turns[0]!.turnId === cachedLatest.turnId && before === cachedLatest.turnId) {
+          const prefixCount = Math.min(limit - 1, cached.turns.length - 1);
+          const startIndex = cached.turns.length - 1 - prefixCount;
+          const reusablePrefix = cached.turns.slice(startIndex, cached.turns.length - 1);
+          // `turns` is built newest-first before reversing below.
+          for (let i = reusablePrefix.length - 1; i >= 0; i--) {
+            turns.push(reusablePrefix[i]!);
+          }
+          const hasEarlier = startIndex > 0 || cached.hasPreviousPage;
+          before = hasEarlier ? reusablePrefix[0]?.turnId : undefined;
+          break;
+        }
+        cache?.delete(cacheKey);
+        // On a probe miss where earlier turns still exist, restart cleanly
+        // from scratch so the full `limit` page is fetched under a single
+        // snapshot instead of failing with ERR_CURSOR_EXPIRED across RTTs.
+        if (before && turns.length < limit) {
+          turns.length = 0;
+          seen.clear();
+          bytes = 0;
+          snapshot = undefined;
+          before = undefined;
+          restartFullRead = true;
+          continue;
+        }
+      }
+    } while (restartFullRead || (before && turns.length < limit));
     turns.reverse();
     const entries = turns.flatMap(turn => turn.entries);
     const messages = turns.flatMap(turn => turn.messages);
@@ -3057,6 +3185,33 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       ? (await client.read({ tag: "usage.pricing", selector: { ...thread, ledger: true } }, signal)).pricing ?? unsupported()
       : undefined;
     const threadStatus = !request.before ? inferNativeThreadStatus(entries, !!before) : undefined;
+    if (!request.before) {
+      if (threadStatus === "active" && turns.length >= 2) {
+        let clientCache = this.nativeLatestCache.get(client);
+        if (!clientCache) {
+          clientCache = new Map();
+          this.nativeLatestCache.set(client, clientCache);
+          client.sessionSignal?.addEventListener("abort", () => {
+            this.nativeLatestCache.delete(client);
+          }, { once: true });
+        }
+        clientCache.delete(cacheKey);
+        clientCache.set(cacheKey, {
+          limit,
+          hasPreviousPage: !!before,
+          turns,
+          trailingActive: true,
+          prefixSettled: turns.slice(0, -1).every(isSettledNativeTurn),
+        });
+        while (clientCache.size > NATIVE_LATEST_CACHE_MAX_THREADS) {
+          const oldest = clientCache.keys().next().value;
+          if (oldest === undefined) break;
+          clientCache.delete(oldest);
+        }
+      } else {
+        cache?.delete(cacheKey);
+      }
+    }
     return this.transformReadThreadResponse({
       ...thread, fetchedAt: Date.now(), ...(threadStatus && { threadStatus }),
       ...(toolAccounting && { toolAccounting }), ...(pricing && { pricing }),
@@ -3102,7 +3257,11 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const sender = this.localId?.();
     const staged = await prepareDesktopTurnInput(request.input.map(item =>
       sender && item.type === "text" ? { ...item, text: qualifyThreadUrlsInText(item.text, sender) } : item), this.roots(), signal);
-    const target = identity(request);
+    const threadTarget = identity(request);
+    const target = {
+      ...threadTarget,
+      ...(expectedTurnId === undefined && messagingOrigin && client.threadsVersion >= 10 && { refusalReason: true as const }),
+    };
     const base = { ...admission(client, requestId), target };
     const command: Dispatch = expectedTurnId === undefined
       ? { ...base, tag: "turn.start", typedInput: { ...composerSettings(client, replyTurn(request as Input<"startTurn">)), input: staged.input, queuePolicy: "queue", ...contact } }
@@ -3113,7 +3272,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       } };
     if (!staged.fingerprints.length) return client.command(command, signal);
     const upload = async () => {
-      command.typedInput.resources = await staged.upload(client.resources, client.peer, target);
+      command.typedInput.resources = await staged.upload(client.resources, client.peer, threadTarget);
     };
     if (!requestId) {
       await upload();
@@ -3211,13 +3370,22 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const result = await this.submitInput(client, request, request.queueEntryId).catch((error: unknown) => {
       throw contact ? contactRefusal(error, true) : error;
     });
+    if (contact && result.tag === "turn.start" && result.outcome === "cancelled"
+      && result.result && "refusalReason" in result.result) {
+      throw new Error(result.result.refusalReason);
+    }
     if (contact && result.outcome === "failed") {
       throw new Error("The machine that owns this thread refused the message. Check the thread's access there, then send the message again.");
     }
+    const turnId = result.tag === "turn.start" && result.result && "turnId" in result.result
+      ? result.result.turnId : undefined;
     if (result.tag !== "turn.start" || result.outcome === "failed" || result.outcome === "cancelled"
-      || (!result.result && !(result.state === "accepted" && result.queueEntryId))) throw new Error("Turn submission was not confirmed.");
-    return { backend: request.backend, threadId: request.threadId, turnId: result.result?.turnId ?? "",
-      queueStatus: result.result ? "started" : "queued", queueEntryId: result.queueEntryId };
+      || (!turnId && !(result.state === "accepted" && result.queueEntryId))) throw new Error("Turn submission was not confirmed.");
+    if (contact && !turnId && result.state === "accepted" && result.queueEntryId && result.target.refusalReason) {
+      client.watchContactQueue(result);
+    }
+    return { backend: request.backend, threadId: request.threadId, turnId: turnId ?? "",
+      queueStatus: turnId ? "started" : "queued", queueEntryId: result.queueEntryId };
   }
 
   override async steerTurn(request: Input<"steerTurn"> & { messageOrigin?: AppServerThreadMessageOrigin }): ReturnType<Backend["steerTurn"]> {
@@ -4046,7 +4214,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.reloadCodexMcpConfig(request);
     const { backend, threadId } = request;
-    const target = client.threadsVersion >= 9
+    const target = client.threadsVersion >= 11
       ? { owner: client.peer, viewer: true as const }
       : { owner: client.peer };
     await confirmed(client, { ...admission(client), tag: "admin.reloadMcp", target,
@@ -4420,7 +4588,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async mergeThreadPullRequestV1(request: Input<"mergeThreadPullRequestV1">) {
     const client = this.native();
     if (!client) return super.mergeThreadPullRequestV1(request);
-    if ((request.method !== "squash" || request.bypassChecks === true) && client.threadsVersion < 9) {
+    if ((request.method !== "squash" || request.bypassChecks === true) && client.threadsVersion < 11) {
       return {
         ok: false as const,
         message: request.bypassChecks === true
@@ -4434,7 +4602,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       selector: {
         gitThread,
         url: request.url,
-        ...(client.threadsVersion >= 9 && { method: request.method }),
+        ...(client.threadsVersion >= 11 && { method: request.method }),
         ...(request.bypassChecks === true && { bypassChecks: true }),
       },
     });
@@ -4757,7 +4925,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async applicationWorkspaceExists(targetPath: string) {
     const client = this.native();
     if (!client) return super.applicationWorkspaceExists(targetPath);
-    const selector = client.threadsVersion >= 9
+    const selector = client.threadsVersion >= 11
       ? { dirId: targetPath, viewer: true as const }
       : { dirId: targetPath };
     return (await client.read({ tag: "admin.workspace", selector })).enabled;
@@ -4766,7 +4934,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async readApplications() {
     const client = this.native();
     if (!client) return super.readApplications();
-    const selector = client.threadsVersion >= 9
+    const selector = client.threadsVersion >= 11
       ? { observation: true as const, viewer: true as const }
       : { observation: true as const };
     const res = await client.read({ tag: "admin.applications", selector });
@@ -4777,7 +4945,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.openApplication(request);
     const { applicationId, federationTarget: _, ...launch } = request;
-    const target = client.threadsVersion >= 9
+    const target = client.threadsVersion >= 11
       ? { owner: client.peer, viewer: true as const }
       : { owner: client.peer };
     await confirmed(client, { ...admission(client), tag: "admin.launch", target,
@@ -4844,7 +5012,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async setCelestialIcon(request: Input<"setCelestialIcon">) {
     const client = this.native();
     if (!client) return super.setCelestialIcon(request);
-    const target = client.threadsVersion >= 9
+    const target = client.threadsVersion >= 11
       ? { owner: client.peer, viewer: true as const }
       : { owner: client.peer };
     const receipt = await confirmed(client, { ...admission(client), tag: "admin.icon", target,
@@ -4856,7 +5024,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async setFederationShortName(request: Input<"setFederationShortName">) {
     const client = this.native();
     if (!client) return super.setFederationShortName(request);
-    const target = client.threadsVersion >= 9
+    const target = client.threadsVersion >= 11
       ? { owner: client.peer, viewer: true as const }
       : { owner: client.peer };
     const receipt = await confirmed(client, { ...admission(client), tag: "admin.name", target,
@@ -4873,7 +5041,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const staged = attachments?.length && await prepareDesktopTurnInput(attachments, this.roots(), signal);
     const resources = staged ? await staged.upload(client.resources, client.peer, "intake:" + intake.requestId) : undefined;
     try {
-      const target = client.threadsVersion >= 9
+      const target = client.threadsVersion >= 11
         ? { owner: client.peer, viewer: true as const }
         : { owner: client.peer };
       const receipt = await confirmed(client, { ...admission(client), tag: "admin.intake", target,

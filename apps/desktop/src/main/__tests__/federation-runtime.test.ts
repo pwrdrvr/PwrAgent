@@ -2152,6 +2152,82 @@ describe("DesktopFederationRuntime", () => {
     },
   );
 
+  it("watches PWFv3 thread_dependencies for remote navigation windows and delivers invalidations", async () => {
+    const runtime = new DesktopFederationRuntime();
+    const target = { scope: "remote", instanceId: "owner_one" } as const;
+    const caps = new Set([
+      "event_subscriptions", "thread_navigation", "thread_detail", "thread_dependencies_v1", "turn_control",
+    ]);
+    vi.spyOn(runtime, "connectedPeerTargets").mockReturnValue([
+      { target, label: "Owner", capabilities: [...caps] as never },
+    ]);
+    vi.spyOn(runtime, "remoteTargetSupportsCapability").mockImplementation(
+      (_target, cap) => caps.has(cap),
+    );
+    const manage = vi.fn(async () => ({ dependencies: [] }));
+    vi.spyOn(runtime, "remoteBackend").mockReturnValue({ manageThreadDependencies: manage } as never);
+    const invalidateCache = vi.fn();
+    Object.assign(runtime, { remoteThreadSummaryCache: { invalidate: invalidateCache } });
+
+    const watches = new Map<string, {
+      receive: (event: { interest: string }) => void;
+      suspend: ReturnType<typeof vi.fn>;
+    }>();
+    const sessionSignal = new AbortController().signal;
+    const client = {
+      threadsVersion: 9,
+      sessionSignal,
+      watchOwner: vi.fn((interest: string, receive: (event: { interest: string }) => void) => {
+        const suspend = vi.fn();
+        watches.set(interest, { receive, suspend });
+        return { suspend, resume: vi.fn(async () => {}) };
+      }),
+    };
+    const published: AgentEvent[] = [];
+    runtime.setAgentEventPublisher((event) => published.push(event));
+    Object.assign(runtime, {
+      application: { client: (peer: string) => (peer === "owner_one" ? client : undefined) },
+      ensureLocalInstanceId: () => "viewer_local",
+    });
+
+    // Missing thread_dependencies_v1 must not open the watch.
+    caps.delete("thread_dependencies_v1");
+    runtime.setRemoteWindowEventSubscription(42, "owner_one", [
+      "event_subscriptions", "thread_navigation", "thread_detail", "turn_control",
+    ]);
+    expect(watches.has("thread_dependencies")).toBe(false);
+
+    // Granting thread_dependencies_v1 opens the watch when navigation is subscribed.
+    caps.add("thread_dependencies_v1");
+    runtime.clearRendererEventSubscriptions(42, "remote-window");
+    runtime.setRemoteWindowEventSubscription(42, "owner_one", [
+      "event_subscriptions", "thread_navigation", "thread_detail", "thread_dependencies_v1", "turn_control",
+    ]);
+    const depWatch = watches.get("thread_dependencies");
+    expect(depWatch).toBeDefined();
+
+    await collectPeerActiveDependencies(runtime);
+    expect(manage).toHaveBeenCalledTimes(1);
+
+    depWatch!.receive({ interest: "thread_dependencies" });
+    expect(published).toHaveLength(1);
+    const event = published[0]!;
+    expect(event).toEqual({
+      backend: "codex",
+      federationTarget: target,
+      notification: { method: "navigation/invalidated", params: { sourceMethod: "thread/dependencies/updated" } },
+    });
+    expect(invalidateCache).toHaveBeenCalledWith("owner_one", event);
+    expect(runtime.rendererWantsRemoteEvent(42, "owner_one", "navigation", event)).toBe(true);
+    expect(runtime.rendererWantsRemoteEvent(99, "owner_one", "navigation", event)).toBe(false);
+    await collectPeerActiveDependencies(runtime);
+    expect(manage).toHaveBeenCalledTimes(2);
+
+    // Closing the remote window suspends the watch.
+    runtime.clearRendererEventSubscriptions(42, "remote-window");
+    expect(depWatch!.suspend).toHaveBeenCalledOnce();
+  });
+
   it("reports why each connected computer is missing from a paired phone", () => {
     const runtime = new DesktopFederationRuntime();
     const reasons = [
