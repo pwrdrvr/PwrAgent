@@ -91,9 +91,8 @@ function createLink({ flat = false, deltas = false, serviceMs = 0, noticeLagMs =
   let store = new NavigationQueryStore();
   let failures = 0;
   let subscribed = true;
-  /** First pages read, by batch, and every page. */
+  /** First pages read, by batch. */
   const heads = [0, 0];
-  let pages = 0;
   const delay = (ms = LINK_MS) => new Promise<void>((resolve) => { clock.setTimeout(resolve, ms); });
   const router = new FederationRouter({ localInstanceId: "owner", methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES });
   registerNavigationBackendHandlers({ router, backend: {
@@ -111,7 +110,6 @@ function createLink({ flat = false, deltas = false, serviceMs = 0, noticeLagMs =
     : JSON.parse(JSON.stringify(await store.readPage({ request, scopeKey: "viewer", loadIndex: async () => index() })));
   const getNavigationQueryPage = async (request: FederationNavigationPageRequest): Promise<FederationNavigationPageResult> => {
     const { roots } = request.query as { roots: { threadId: string }[] };
-    pages++;
     if (!request.cursor) heads[roots[0]!.threadId === "r000" ? 0 : 1]!++;
     await delay();
     const failed = failures > 0;
@@ -138,7 +136,9 @@ function createLink({ flat = false, deltas = false, serviceMs = 0, noticeLagMs =
   let mounted = [...ROOTS];
   let watched: string[] = [];
   const ref = (threadId: string) => buildFederatedThreadRef({ backend: "codex", instanceId: "owner", threadId });
-  const view = () => cache.readPinnedThreads(mounted.map((threadId) => ({ ref: ref(threadId), addedAt: 1, instanceLabel: "Owner" })));
+  const view = () => cache.readPinnedThreads(mounted.map((threadId) => ({
+    ref: ref(threadId), addedAt: 1, instanceLabel: "Owner", mountToken: `mount-${threadId}`,
+  })));
   const notify = (sourceMethod: string, params: Record<string, unknown> = {}) => {
     const event = { backend: "codex", notification: { method: "navigation/invalidated", params: { sourceMethod, ...params } } } as unknown as AgentEvent;
     const send = () => {
@@ -149,7 +149,6 @@ function createLink({ flat = false, deltas = false, serviceMs = 0, noticeLagMs =
   };
   return {
     clock, cache, heads, edit, rows, row, notify,
-    pages: () => pages,
     /** A viewer read of its pins, which retries after a failure. */
     view,
     has: (id: string) => rows.some((candidate) => candidate.id === id),
@@ -158,6 +157,14 @@ function createLink({ flat = false, deltas = false, serviceMs = 0, noticeLagMs =
       view();
     },
     mountedRoots: () => mounted,
+    /** Retires settled mounts as the pin store does: acknowledge the proof, then remove the pin. */
+    retireSettled: () => {
+      const { settled = [], acknowledgeArchiveDeletions } = view();
+      acknowledgeArchiveDeletions?.(settled.map((settledRef) => ({ ref: settledRef, mountToken: `mount-${settledRef.threadId}` })));
+      mounted = mounted.filter((id) => !settled.some(({ threadId }) => threadId === id));
+      view();
+      return settled.map(({ threadId }) => threadId);
+    },
     watch: (threadIds: string[]) => {
       watched = threadIds;
       if (threadIds.length) cache.resolveWatchedThreads(threadIds.map(ref));
@@ -174,7 +181,6 @@ function createLink({ flat = false, deltas = false, serviceMs = 0, noticeLagMs =
       view();
       await clock.advance(5_000);
       heads.fill(0);
-      pages = 0;
     },
     async expectOwnerRows() {
       const oracle = new NavigationQueryStore();
@@ -306,6 +312,21 @@ it("keeps the owner's rows through mounts, membership changes, failed reads and 
 
 // Unpinning a root pruned its row even though its pinned parent still lists it.
 it("keeps an unpinned child under its pinned parent", () => replay({ flat: true }, [[{ kind: "unpin", threadId: "r102" }, 0]]));
+
+it("keeps a settled child under its pinned parent once its own pin retires", async () => {
+  const link = createLink({ flat: true });
+  try {
+    await link.mount();
+    link.edit("r102", { settledAt: 5 });
+    link.notify("thread/settled/updated", { threadId: "r102", settled: true });
+    await link.clock.advance(3_000);
+    expect(link.retireSettled()).toEqual(["r102"]);
+    await link.clock.advance(5_000);
+    await link.expectOwnerRows();
+  } finally {
+    link.cache.dispose();
+  }
+});
 
 /** Runs one settled scenario and returns the first pages it read, by batch. */
 async function measure(run: (link: Link) => void | Promise<void>): Promise<number[]> {

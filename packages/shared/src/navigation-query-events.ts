@@ -137,6 +137,8 @@ export function navigationPullRequestKeysMayMatch(left: string, right: string): 
 // Only these events are known to leave group membership unchanged. Creation,
 // archive, reparenting, provider refreshes and unknown future events retain
 // discovery coverage even when the new child's identity is not subscribed yet.
+// A thread id on one of these also limits the read to that thread's pin batches.
+// A notice other threads' rows depend on belongs in SHARED_ROW_RESOURCE_METHODS too.
 const THREAD_ROW_ONLY_METHODS = new Set([
   NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD,
   NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD,

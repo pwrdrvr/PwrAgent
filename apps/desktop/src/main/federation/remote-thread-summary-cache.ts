@@ -1476,8 +1476,10 @@ export class RemoteThreadSummaryCache {
         const cached = this.cache.get(instanceId);
         if (cached) {
           this.noticeMembership.delete(cached);
-          cached.threads = cached.threads.filter((thread) =>
-            !(isThreadOwnedByPeer(thread, instanceId) && buildThreadIdentityKey(thread.source, thread.id) === key));
+          // A settled child can still belong to another root's group. Keep its
+          // row, so removing its pin asks the owner instead of pruning it.
+          cached.threads = cached.threads.filter((thread) => thread.parentThreadId
+            || !(isThreadOwnedByPeer(thread, instanceId) && buildThreadIdentityKey(thread.source, thread.id) === key));
         }
       }
       removedRefs.push(ref);
