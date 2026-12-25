@@ -60,3 +60,62 @@ it("leaves Thinking when a reconnect read shows a turn failure the viewer never 
     summary: "Turn failed", details: [{ label: reason }],
   });
 });
+
+// If a remote PWF3 stream resets around turn completion and the hydrated read
+// omits threadStatus (e.g. an older peer), the completed active turn in the
+// returned entries must still clear Thinking so the remote viewer does not
+// stay stuck busy while displaying the finished answer.
+it("clears Thinking when a recovery read returns the active turn completed even without threadStatus", async () => {
+  const running = { id: "turn-2", status: "in_progress" as const, startedAt: 1_000 };
+  const completed = { ...running, status: "completed" as const, completedAt: 3_000 };
+  let finished = false;
+  const readThread = vi.fn(async () => {
+    const entries: AppServerThreadEntry[] = finished
+      ? [
+          { type: "message", id: "user:turn-2", role: "user", text: "Check CI", createdAt: 1_000, turn: completed },
+          { type: "message", id: "msg:turn-2", role: "assistant", text: "All done.", createdAt: 3_000, turn: completed },
+        ]
+      : [
+          { type: "message", id: "user:turn-2", role: "user", text: "Check CI", createdAt: 1_000, turn: running },
+        ];
+    return {
+      backend: "claude" as const, threadId, fetchedAt: Date.now(),
+      replay: { entries, messages: [], pagination: { supportsPagination: true, hasPreviousPage: false } },
+    };
+  });
+  let emit!: (event: AgentEvent) => void;
+  const desktopApi: DesktopApi = { readThread, onAgentEvent: (listener) => { emit = listener; return () => undefined; } };
+  const thread: NavigationThreadSummary = {
+    id: threadId, title: "PWF3 verification", titleSource: "explicit", source: "claude", linkedDirectories: [],
+    inbox: { inInbox: false }, updatedAt: 1_000, threadStatus: "active",
+    federation: {
+      ref: { backend: "claude", target, threadId }, instanceLabel: "M4 Mini",
+      capabilities: ["thread_detail", "event_subscriptions"],
+    },
+  };
+  const { result } = renderHook(() => useThreadSessionState({ desktopApi, thread }));
+  await waitFor(() => expect(readThread).toHaveBeenCalledTimes(1));
+
+  act(() => {
+    emit({
+      backend: "claude", federationTarget: target,
+      notification: { method: "turn/started", params: { threadId, turn: { id: "turn-2", status: "inProgress" } } },
+    } as AgentEvent);
+    emit({
+      backend: "claude", federationTarget: target,
+      notification: { method: "item/agentMessage/delta", params: { threadId, turnId: "turn-2", itemId: "msg:turn-2", delta: "All done." } },
+    } as AgentEvent);
+  });
+  expect(result.current.activeTurnId).toBe("turn-2");
+  expect(result.current.threadBusy).toBe(true);
+
+  finished = true;
+  act(() => emit({ backend: "claude", federationTarget: target, notification: {
+    method: "federation/eventStream/changed", params: { instanceId: target.instanceId, epoch: "rotated" },
+  } } as AgentEvent));
+
+  await waitFor(() => expect(readThread).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(result.current.activeTurnId).toBeUndefined());
+  expect(result.current.threadBusy).toBe(false);
+  expect(result.current.thinkingThreadKeys[`remote:${target.instanceId}:claude:${threadId}`]).toBeUndefined();
+});

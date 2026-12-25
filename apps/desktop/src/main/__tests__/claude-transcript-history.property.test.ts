@@ -148,7 +148,7 @@ it("matches a cold restart through append, revision, rewind, undo and a torn fin
     await appendFile(file, line.slice(split) + "\n");
     const update = row(0, "revised");
     await writer.append(id, [update], { turnId: "turn-0", status: "completed", startedAt: 1, completedAt: 2 });
-    const expected = [{ ...update, turn: { id: "turn-0", status: "completed", startedAt: 1, completedAt: 2 } }, second, row(2)];
+    const expected = [{ ...update, createdAt: 2, turn: { id: "turn-0", status: "completed", startedAt: 1, completedAt: 2 } }, second, row(2)];
     expect(await reader.entries(id)).toEqual(expected);
     expect(await new ClaudeSessionStore(root).entries(id)).toEqual(expected);
   });
@@ -324,4 +324,65 @@ it("bounds a warm newest-page read independently of stored turns", () => {
     expect(page?.hasOlderEntries).toBe(true);
     expect(visits).toBeLessThanOrEqual(3 * limit + 4);
   }));
+});
+
+it("backfills createdAt from turn.completedAt only for a settled turn's untimed final assistant message", () => {
+  fc.assert(fc.property(
+    fc.array(
+      fc.record({
+        assistantCount: fc.integer({ min: 1, max: 4 }),
+        explicitMask: fc.array(fc.boolean(), { minLength: 4, maxLength: 4 }),
+        completedAt: fc.integer({ min: 10_000, max: 99_999 }),
+        status: fc.constantFrom("completed" as const, "failed" as const, "cancelled" as const),
+      }),
+      { minLength: 1, maxLength: 5 },
+    ),
+    fc.boolean(),
+    (turns, rewindLastTurn) => {
+      const history = new ClaudeTranscriptHistory();
+      const expectedById = new Map<string, number | undefined>();
+      let lastTurnFirstId: string | undefined;
+
+      turns.forEach((turnSpec, turnIndex) => {
+        const turnId = `turn-${turnIndex}`;
+        const lines: AppServerThreadEntry[] = [
+          {
+            type: "message", id: `user:${turnId}`, role: "user", text: "prompt",
+            createdAt: turnIndex * 100 + 1, turn: { id: turnId, status: "in_progress" },
+          },
+        ];
+        if (turnIndex === turns.length - 1) lastTurnFirstId = lines[0]!.id;
+        for (let i = 0; i < turnSpec.assistantCount; i++) {
+          const explicit = turnSpec.explicitMask[i] ? turnIndex * 100 + 10 + i : undefined;
+          const entryId = `assistant:${turnId}:${i}`;
+          lines.push({
+            type: "message", id: entryId, role: "assistant", text: `reply ${i}`,
+            ...(explicit !== undefined ? { createdAt: explicit } : {}),
+            turn: { id: turnId, status: "in_progress" },
+          });
+          const isLast = i === turnSpec.assistantCount - 1;
+          expectedById.set(entryId, explicit ?? (isLast ? turnSpec.completedAt : undefined));
+        }
+        history.apply([
+          ...lines,
+          {
+            type: "pwragent_turn_end", turnId, status: turnSpec.status,
+            startedAt: turnIndex * 100 + 1, completedAt: turnSpec.completedAt, createdAt: turnSpec.completedAt,
+          },
+        ]);
+      });
+
+      if (rewindLastTurn && turns.length > 1 && lastTurnFirstId) {
+        history.apply([{ type: "pwragent_truncation", id: "trunc-1", beforeEntryId: lastTurnFirstId, createdAt: 100_000 }]);
+      }
+
+      const full = history.entries();
+      const paged = history.page({ limit: turns.length }, new Map())?.entries;
+      expect(paged).toEqual(full);
+      for (const entry of full) {
+        if (entry.type !== "message" || entry.role !== "assistant") continue;
+        expect(entry.createdAt).toBe(expectedById.get(entry.id));
+      }
+    },
+  ), { numRuns: 100 });
 });

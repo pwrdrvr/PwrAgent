@@ -2363,6 +2363,27 @@ async function readAccounting(client: Client, thread: ThreadKey, signal: AbortSi
 }
 
 const historyPrefix = "pwf3:turn:";
+const terminalTurnStatuses = new Set(["completed", "failed", "interrupted", "cancelled"]);
+
+function inferNativeThreadStatus(entries: readonly AppServerThreadEntry[]): "active" | "idle" | undefined {
+  let trailingTurnId: string | undefined;
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const turn = entries[index]?.turn;
+    if (turn) {
+      trailingTurnId = turn.id;
+      break;
+    }
+  }
+  if (!trailingTurnId) return undefined;
+  let inProgress = false;
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const turn = entries[index]?.turn;
+    if (turn?.id !== trailingTurnId) continue;
+    if (turn.status && terminalTurnStatuses.has(turn.status)) return "idle";
+    if (turn.status === "in_progress") inProgress = true;
+  }
+  return inProgress ? "active" : undefined;
+}
 
 async function transcript(client: Client, thread: ThreadKey, turnId: string, items: HistorySegment[], signal: AbortSignal, desktop = false) {
   const entries: AppServerThreadEntry[] = [];
@@ -2809,10 +2830,13 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const pricing = request.includeAccounting || request.display?.resource === "pricing"
       ? (await client.read({ tag: "usage.pricing", selector: { ...thread, ledger: true } }, signal)).pricing ?? unsupported()
       : undefined;
+    const threadStatus = !request.before ? inferNativeThreadStatus(entries) : undefined;
     return this.transformReadThreadResponse({
-      ...thread, fetchedAt: Date.now(), ...(toolAccounting && { toolAccounting }), ...(pricing && { pricing }),
+      ...thread, fetchedAt: Date.now(), ...(threadStatus && { threadStatus }),
+      ...(toolAccounting && { toolAccounting }), ...(pricing && { pricing }),
       replay: {
         entries, messages,
+        ...(threadStatus && { threadStatus }),
         lastUserMessage: messages.findLast(m => m.role === "user")?.text,
         lastAssistantMessage: messages.findLast(m => m.role === "assistant")?.text,
         pagination: { supportsPagination: true, hasPreviousPage: !!before, previousCursor: before && historyPrefix + before },

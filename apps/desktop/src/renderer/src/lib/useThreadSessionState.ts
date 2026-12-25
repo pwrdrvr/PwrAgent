@@ -8692,10 +8692,16 @@ export function useThreadSessionState(params: {
             && consumedOptimisticActiveTurnKeysRef.current.has(`${targetThreadKey}:${reportedActiveTurn.id}`);
           const responseThreadStatus = reportedEndedAcpTurn ? undefined : reportedThreadStatus;
           const responseThreadInactive = isInactiveThreadStatus(responseThreadStatus);
+          const activeTurnCompletedInResponse =
+            !lifecycleChangedDuringRead
+            && responseThreadStatus !== "active"
+            && Boolean(current.activeTurnId)
+            && responseHasCompletedTurn(responseWithRetainedTail, current.activeTurnId)
+            && !readTrailingInProgressTurn(responseWithRetainedTail);
           const backendReportedActive =
             responseThreadStatus === "active"
               ? true
-              : responseThreadInactive
+              : responseThreadInactive || activeTurnCompletedInResponse
                 ? false
                 : current.backendReportedActive;
           const now = Date.now();
@@ -8722,7 +8728,7 @@ export function useThreadSessionState(params: {
             )
             && now < ownUpdateSettlesAt;
           const shouldClearStaleThinking =
-            responseThreadInactive
+            (responseThreadInactive || activeTurnCompletedInResponse)
             && thinkingReasons.length > 0
             && !current.pendingReviewSubmissions
             && (!hydratedPendingInteraction || (workflowApproval && Boolean(current.activeTurnId)))

@@ -7680,4 +7680,46 @@ describe("Claude history turn ends", () => {
       turn: { id: turn.turnId, status: "completed" },
     });
   });
+
+  it("stamps and persists createdAt on streamed, completed, and local-command assistant messages", async () => {
+    const f = await fixture(async function* () {
+      yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+      yield {
+        type: "system", subtype: "local_command_output", uuid: "11111111-2222-4333-8444-555555555555",
+        session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd", content: "Cleared context.",
+      } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "message_start", message: { id: "msg_timed" },
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Hello " },
+      } } as SDKMessage;
+      yield { type: "assistant", parent_tool_use_id: null, message: {
+        id: "msg_timed", content: [{ type: "text", text: "Hello world" }],
+      } } as SDKMessage;
+      yield { type: "result", subtype: "success", is_error: false, result: "Hello world" } as SDKMessage;
+    });
+
+    const before = Date.now();
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Say hello" }] });
+    await f.waitForTurn();
+    const after = Date.now();
+
+    const coldEntries = await new ClaudeSessionStore(f.root).entries(threadId);
+    const localOut = coldEntries.find((entry) => entry.type === "message" && entry.id === "11111111-2222-4333-8444-555555555555");
+    const answer = coldEntries.find((entry) => entry.type === "message" && entry.id === "msg_timed");
+    expect(localOut?.type === "message" && typeof localOut.createdAt === "number").toBe(true);
+    expect(answer?.type === "message" && typeof answer.createdAt === "number").toBe(true);
+    if (localOut?.type === "message" && answer?.type === "message") {
+      expect(localOut.createdAt).toBeGreaterThanOrEqual(before);
+      expect(localOut.createdAt).toBeLessThanOrEqual(after);
+      expect(answer.createdAt).toBeGreaterThanOrEqual(before);
+      expect(answer.createdAt).toBeLessThanOrEqual(after);
+    }
+
+    const deltaEvent = f.events.find((event) => event.notification.method === "item/agentMessage/delta");
+    expect(deltaEvent?.notification.method === "item/agentMessage/delta"
+      && deltaEvent.notification.params.startedAtMs).toBe(answer?.type === "message" ? answer.createdAt : undefined);
+  });
 });
