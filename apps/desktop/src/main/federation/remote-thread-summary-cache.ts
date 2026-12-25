@@ -209,6 +209,12 @@ function retainMissingMountRows(
   });
 }
 
+/** The mounted rows a notice can change: one thread's, or every one showing a worktree. */
+type PinBatchScope = { kind: "threads" | "worktrees"; key: string };
+
+/** Notice generations for one owner: every batch's, then each scoped one's by key. */
+type PinBatchNotices = { everyBatch: number } & Record<PinBatchScope["kind"], Map<string, number>>;
+
 type CachedSummaryRows = {
   fetchedAt: number;
   allMountedRowsObserved?: boolean;
@@ -276,11 +282,11 @@ export class RemoteThreadSummaryCache {
   private readonly peerGenerations = new Map<string, number>();
   /**
    * The newest generation at which an owner notice could change every pin
-   * batch, and the later ones that named one mounted thread. A retained batch
-   * records the generation it was read at, so a failed, fenced or dropped read
-   * never consumes a notice.
+   * batch, and the later ones that named one mounted thread or worktree. A
+   * retained batch records the generation it was read at, so a failed, fenced
+   * or dropped read never consumes a notice.
    */
-  private readonly batchNotices = new Map<string, { everyBatch: number; threads: Map<string, number> }>();
+  private readonly batchNotices = new Map<string, PinBatchNotices>();
   /** Peers whose most recent background refresh failed while connected. */
   private readonly refreshFailures = new Set<string>();
   private readonly pendingProviderChecks = new Map<string, number>();
@@ -406,7 +412,7 @@ export class RemoteThreadSummaryCache {
 
   invalidate(instanceId?: string, event?: AgentEvent): void {
     if (this.disposed) return;
-    let onlyThreadKey: string | undefined;
+    let scope: PinBatchScope | undefined;
     if (instanceId && event) {
       const params = event.notification.params as {
         sourceMethod?: unknown; threadId?: unknown; threadIds?: unknown; worktreePath?: unknown; directoryKey?: unknown; directoryGitRevisions?: unknown;
@@ -434,8 +440,12 @@ export class RemoteThreadSummaryCache {
         if (!directoryKey || !this.cache.get(instanceId)?.threads.some((thread) =>
           thread.homeProject?.directoryKey === directoryKey)) return;
       }
-      if (sourceMethod === "navigation/threadGitWorkingState/updated" && typeof params?.worktreePath === "string"
-        && this.excludesWorkingStatePath(instanceId, params.worktreePath)) return;
+      if (sourceMethod === "navigation/threadGitWorkingState/updated" && typeof params?.worktreePath === "string") {
+        if (this.excludesWorkingStatePath(instanceId, params.worktreePath)) return;
+        // Any number of threads can share the worktree. The same proof that
+        // drops an unused path limits a used one to the batches showing it.
+        if (this.noticeMemberKeys(instanceId)) scope = { kind: "worktrees", key: params.worktreePath };
+      }
       if (sourceMethod === NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD) {
         const rows = readNavigationSidebarEnrichmentRows(params?.sidebarEnrichmentRows);
         if (rows) {
@@ -466,7 +476,7 @@ export class RemoteThreadSummaryCache {
         // Scope the read to this thread's batches only while every mounted
         // root is observed and no membership notice is outstanding.
         if (navigationInvalidationOnlyThreadId(sourceMethod, params.threadId)
-          && this.noticeMemberKeys(instanceId)?.has(key)) onlyThreadKey = key;
+          && this.noticeMemberKeys(instanceId)?.has(key)) scope = { kind: "threads", key };
       }
     }
     const invalidationMethod = event
@@ -489,7 +499,7 @@ export class RemoteThreadSummaryCache {
       this.refreshMountedPins();
       return;
     }
-    this.expireOwner(instanceId, onlyThreadKey);
+    this.expireOwner(instanceId, scope);
     // Fence stale reads immediately, including a response already on the
     // wire. Mount changes, reconnects and subscription repairs are explicit
     // invalidations and must never wait behind background row traffic.
@@ -545,8 +555,8 @@ export class RemoteThreadSummaryCache {
     }
   }
 
-  private expireOwner(instanceId: string, onlyThreadKey?: string): void {
-    this.fenceOwner(instanceId, onlyThreadKey);
+  private expireOwner(instanceId: string, scope?: PinBatchScope): void {
+    this.fenceOwner(instanceId, scope);
     this.expirePeerSnapshot(instanceId);
     this.provenArchived.delete(instanceId);
     this.provenSettled.delete(instanceId);
@@ -557,15 +567,15 @@ export class RemoteThreadSummaryCache {
     }
   }
 
-  /** Without `onlyThreadKey`, the fence makes every retained pin batch stale. */
-  private fenceOwner(instanceId: string, onlyThreadKey?: string): void {
+  /** Without a scope, the fence makes every retained pin batch stale. */
+  private fenceOwner(instanceId: string, scope?: PinBatchScope): void {
     this.pendingProviderChecks.delete(instanceId);
     const generation = (this.peerGenerations.get(instanceId) ?? 0) + 1;
     this.peerGenerations.set(instanceId, generation);
     // No record means no notice yet, so a batch read at any generation is current.
-    const notices = onlyThreadKey ? this.batchNotices.get(instanceId) ?? { everyBatch: 0, threads: new Map() }
-      : { everyBatch: generation, threads: new Map() };
-    if (onlyThreadKey) notices.threads.set(onlyThreadKey, generation);
+    const notices = (scope && this.batchNotices.get(instanceId))
+      ?? { everyBatch: scope ? 0 : generation, threads: new Map(), worktrees: new Map() };
+    if (scope) notices[scope.kind].set(scope.key, generation);
     this.batchNotices.set(instanceId, notices);
   }
 
@@ -574,12 +584,16 @@ export class RemoteThreadSummaryCache {
    * The proof needs every notice, so it holds only while subscribed.
    */
   private markCurrentBatches(instanceId: string, state: PinnedNavigationReadState): void {
-    const { everyBatch, threads } = this.batchNotices.get(instanceId) ?? { everyBatch: 0, threads: new Map<string, number>() };
+    const notices = this.batchNotices.get(instanceId);
+    const noticedAt = (thread: NavigationThreadSummary) => Math.max(
+      notices?.threads.get(buildThreadIdentityKey(thread.source, thread.id)) ?? 0,
+      notices?.worktrees.get(navigationWorkingStatePath(thread) ?? "") ?? 0,
+    );
     const subscribed = Boolean(this.options.hasNavigationSubscription?.(instanceId));
     for (const [batchKey, held] of state) {
       const seen = held.noticesSeen;
-      const current = subscribed && seen !== undefined && seen >= everyBatch
-        && !held.threads.some((thread) => (threads.get(buildThreadIdentityKey(thread.source, thread.id)) ?? 0) > seen);
+      const current = subscribed && seen !== undefined && seen >= (notices?.everyBatch ?? 0)
+        && !held.threads.some((thread) => noticedAt(thread) > seen);
       state.set(batchKey, { ...held, current });
     }
   }

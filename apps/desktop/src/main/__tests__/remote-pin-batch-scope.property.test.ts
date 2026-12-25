@@ -20,8 +20,9 @@ import { RemoteThreadSummaryCache } from "../federation/remote-thread-summary-ca
 import { NavigationQueryStore } from "../app-server/navigation-query-store";
 import { dstRunCount } from "./helpers/dst-kit";
 
-// The rule: a row notice that names one thread re-reads only the root batches
-// holding that thread, and the mounted rows still converge on the owner's.
+// The rule: a row notice that names one thread or one worktree re-reads only the
+// root batches holding a row it names, and the mounted rows still converge on the
+// owner's.
 // Every other notice re-reads all of them. The owner's own NavigationQueryStore
 // is the oracle for the rows.
 
@@ -30,10 +31,13 @@ const ROOTS = Array.from({ length: 103 }, (_, i) => `r${String(i).padStart(3, "0
 // Roots sort into batches of 100: r000-r099, then r100-r102. r102 is nested
 // under r001, so both batches hold it.
 const BATCHES_OF: Record<string, readonly number[]> = {
-  r000: [0], r001: [0], "child-a": [0], r100: [1], "child-b": [1], r102: [0, 1],
+  r000: [0], r001: [0], "child-a": [0], r100: [1], "child-b": [1], r101: [1], r102: [0, 1],
 };
 const THREADS = Object.keys(BATCHES_OF);
+// One worktree has a thread in each batch, the other only in the last.
 const SHARED_PATH = "/fixture/shared";
+const SOLO_PATH = "/fixture/solo";
+const WORKTREE_OF: Record<string, string> = { r000: SHARED_PATH, r100: SHARED_PATH, r101: SOLO_PATH };
 
 type Row = NavigationThreadSummary & Record<string, unknown>;
 
@@ -84,8 +88,7 @@ function createLink({ flat = false, deltas = false, serviceMs = 0, noticeLagMs =
     const index = rows.findIndex((candidate) => candidate.id === id);
     rows[index] = { ...rows[index]!, ...patch };
   };
-  // One worktree shared by a thread in each batch.
-  for (const id of ["r000", "r100"]) edit(id, { projectKey: SHARED_PATH });
+  for (const [id, projectKey] of Object.entries(WORKTREE_OF)) edit(id, { projectKey });
   const index = () => ({ backend: "all", fetchedAt: 1, unchanged: false, threads: [...rows], inboxThreadKeys: [], directories: [],
     launchpadDefaults: { backend: "codex", executionMode: "default" } }) as NavigationSnapshot;
   let store = new NavigationQueryStore();
@@ -208,9 +211,16 @@ const rename = (link: Link, threadId: string) => {
   link.edit(threadId, { title: `${threadId}-${++revision}` });
   link.notify("thread/name/updated", { threadId });
 };
-const editWorktree = (link: Link, named: boolean) => {
-  for (const id of ["r000", "r100"]) link.edit(id, { gitWorkingState: { dirtyFiles: ++revision, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0 } });
-  link.notify("navigation/threadGitWorkingState/updated", { worktreePath: SHARED_PATH, ...(named ? { threadId: "r000" } : {}) });
+const editWorktree = (link: Link, worktreePath: string, named = false) => {
+  const users = link.rows.filter(({ projectKey }) => projectKey === worktreePath).map(({ id }) => id);
+  for (const id of users) link.edit(id, { gitWorkingState: { dirtyFiles: ++revision, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0 } });
+  link.notify("navigation/threadGitWorkingState/updated", { worktreePath, ...(named && users.length ? { threadId: users[0] } : {}) });
+};
+/** Moves r101 between the two worktrees, so the shared one gains or loses a row. */
+const switchWorktree = (link: Link) => {
+  const held = link.rows.find(({ id }) => id === "r101")!.projectKey;
+  link.edit("r101", { projectKey: held === SOLO_PATH ? SHARED_PATH : SOLO_PATH });
+  link.notify("navigation/threadDirectories/updated", { threadId: "r101" });
 };
 const editPullRequest = (link: Link) => {
   for (const id of ["r001", "r100"]) link.edit(id, { title: `${id}-pr-${++revision}` });
@@ -221,10 +231,10 @@ const editPullRequest = (link: Link) => {
 const gap = fc.constantFrom(0, 10, 25, 50, 90, 400, 1_100);
 const rowOperation = fc.oneof(
   { weight: 5, arbitrary: fc.record({ kind: fc.constant("rename" as const), threadId: fc.constantFrom(...THREADS) }) },
-  { weight: 1, arbitrary: fc.record({ kind: fc.constant("worktree" as const), named: fc.boolean() }) },
+  { weight: 2, arbitrary: fc.record({ kind: fc.constant("worktree" as const), path: fc.constantFrom(SHARED_PATH, SOLO_PATH), named: fc.boolean() }) },
   { weight: 1, arbitrary: fc.record({ kind: fc.constant("pullRequest" as const) }) },
 );
-const structuralOperation = fc.record({ kind: fc.constantFrom("child" as const, "move" as const, "fail" as const, "restart" as const, "view" as const) });
+const structuralOperation = fc.record({ kind: fc.constantFrom("child" as const, "move" as const, "switchWorktree" as const, "fail" as const, "restart" as const, "view" as const) });
 // Unpin from either batch, or a root nested under another; put them all back; watch a thread.
 const mountOperation = fc.oneof(
   fc.record({ kind: fc.constant("unpin" as const), threadId: fc.constantFrom("r050", "r101", "r102") }),
@@ -237,7 +247,7 @@ function apply(link: Link, operation: Operation): void {
   switch (operation.kind) {
     // The flat fixture has no such child to rename.
     case "rename": return link.has(operation.threadId) ? rename(link, operation.threadId) : undefined;
-    case "worktree": return editWorktree(link, operation.named);
+    case "worktree": return editWorktree(link, operation.path, operation.named);
     case "pullRequest": return editPullRequest(link);
     case "child": {
       const id = `new-${++revision}`;
@@ -249,6 +259,7 @@ function apply(link: Link, operation: Operation): void {
       link.edit(threadId, { parentThreadId: ++revision % 2 ? "r100" : "r000" });
       return link.notify("thread/parent/set", { threadId });
     }
+    case "switchWorktree": return switchWorktree(link);
     case "fail": return link.failNextRead();
     case "restart":
       link.restartOwner();
@@ -268,10 +279,10 @@ it("re-reads a batch at most once per notice that can change it, and keeps the o
       await link.mount();
       const relevant = [0, 0];
       for (const [operation, wait] of script) {
-        if (operation.kind === "rename") rename(link, operation.threadId);
-        else if (operation.kind === "worktree") editWorktree(link, operation.named);
-        else editPullRequest(link);
-        for (const batch of operation.kind === "rename" ? BATCHES_OF[operation.threadId]! : [0, 1]) relevant[batch]!++;
+        apply(link, operation);
+        const batches = operation.kind === "rename" ? BATCHES_OF[operation.threadId]!
+          : operation.kind === "worktree" && operation.path === SOLO_PATH ? BATCHES_OF.r101! : [0, 1];
+        for (const batch of batches) relevant[batch]!++;
         await link.clock.advance(wait);
       }
       await link.clock.advance(5_000);
@@ -346,8 +357,26 @@ it.each([
   ["a row notice in the first batch", (link: Link) => rename(link, "child-a"), [1, 0]],
   ["a row notice in the last batch", (link: Link) => rename(link, "child-b"), [0, 1]],
   ["a thread both batches hold", (link: Link) => rename(link, "r102"), [1, 1]],
-  ["a shared worktree, without a thread id", (link: Link) => editWorktree(link, false), [1, 1]],
-  ["a shared worktree that also names a thread", (link: Link) => editWorktree(link, true), [1, 1]],
+  ["a worktree both batches use", (link: Link) => editWorktree(link, SHARED_PATH), [1, 1]],
+  ["a worktree both batches use, beside a thread id", (link: Link) => editWorktree(link, SHARED_PATH, true), [1, 1]],
+  ["a worktree only the last batch uses", (link: Link) => editWorktree(link, SOLO_PATH), [0, 1]],
+  ["a worktree no mounted row uses", (link: Link) => editWorktree(link, "/fixture/elsewhere"), [0, 0]],
+  ["a worktree notice that fences another batch's read", async (link: Link) => {
+    rename(link, "child-a");
+    await link.clock.advance(30);
+    editWorktree(link, SOLO_PATH);
+  }, [1, 1]],
+  ["a worktree notice while membership is uncertain", async (link: Link) => {
+    switchWorktree(link);
+    await link.clock.advance(30);
+    editWorktree(link, SOLO_PATH);
+  }, [2, 2]],
+  ["a worktree notice while a mounted root is missing", async (link: Link) => {
+    link.rows.splice(link.rows.findIndex(({ id }) => id === "r050"), 1);
+    link.notify("thread/archived", { threadId: "r050" });
+    await link.clock.advance(5_000);
+    editWorktree(link, SOLO_PATH);
+  }, [2, 2]],
   ["a pull request, without a thread id", (link: Link) => editPullRequest(link), [1, 1]],
   ["a membership change", (link: Link) => {
     link.edit("child-a", { parentThreadId: "r100" });
@@ -377,10 +406,15 @@ it.each([
   expect(await measure(run)).toEqual(expected);
 });
 
-it("proves no batch current without a subscription", async () => {
+const SCOPED_NOTICES = [
+  ["row", (link: Link) => rename(link, "child-a")],
+  ["worktree", (link: Link) => editWorktree(link, SOLO_PATH)],
+] as const;
+
+it.each(SCOPED_NOTICES)("proves no batch current without a subscription, on a %s notice", async (_name, edit) => {
   expect(await measure((link) => {
     link.setSubscribed(false);
-    rename(link, "child-a");
+    edit(link);
   })).toEqual([1, 1]);
 });
 
