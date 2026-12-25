@@ -3633,8 +3633,25 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async listBackends(request?: Input<"listBackends">) {
     const client = this.native();
     if (!client) return super.listBackends(request);
-    const { federationTarget: _, ...query } = request ?? {};
-    const res = await client.read({ tag: "thread.backends", selector: { providerQuery: omitUndefinedFields(query) } });
+    const {
+      refreshRateLimits,
+      refreshAntigravityQuota,
+      includeUnavailable,
+      refreshModels,
+      discoveryIntent,
+    } = request ?? {};
+    const res = await client.read({
+      tag: "thread.backends",
+      selector: {
+        providerQuery: omitUndefinedFields({
+          refreshRateLimits,
+          ...(refreshAntigravityQuota === true ? { refreshAntigravityQuota: true as const } : {}),
+          includeUnavailable,
+          refreshModels,
+          discoveryIntent,
+        }),
+      },
+    });
     return res.providers ?? unsupported();
   }
 

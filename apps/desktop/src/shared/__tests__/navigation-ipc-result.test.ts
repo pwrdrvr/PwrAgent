@@ -1,4 +1,5 @@
 import { expect, it } from "vitest";
+import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { expectedNavigationReadFailure, isNavigationBusy, unwrapNavigationRead } from "../navigation-ipc-result";
 
 it("transports an offline peer without a stack and restores the renderer rejection", () => {
@@ -54,4 +55,26 @@ it("recognizes only the restored busy rejection as owner contention", () => {
   expect(isNavigationBusy(Object.assign(new Error("Offline"), { code: "FEDERATION_PEER_UNAVAILABLE" }))).toBe(false);
   expect(isNavigationBusy(new Error("[navigation_busy] Busy"))).toBe(false);
   expect(isNavigationBusy({ code: "navigation_busy" })).toBe(false);
+});
+
+it("maps only expected PWF3 offline, disconnect, and busy wire codes to navigation read failures", () => {
+  for (const code of Object.values(WireErrorCode)) {
+    const error = Object.assign(new Error(`PWF3 request failed (${code})`), { code });
+    const result = expectedNavigationReadFailure(error);
+    if (code === WireErrorCode.ERR_PEER_OFFLINE || code === WireErrorCode.ERR_PEER_DISCONNECTED) {
+      expect(result).toEqual({
+        navigationReadFailure: true,
+        code: "FEDERATION_PEER_UNAVAILABLE",
+        message: error.message,
+      });
+    } else if (code === WireErrorCode.ERR_OVERLOADED_BUSY) {
+      expect(result).toEqual({
+        navigationReadFailure: true,
+        code: "navigation_busy",
+        message: error.message,
+      });
+    } else {
+      expect(result, `WireErrorCode ${code}`).toBeUndefined();
+    }
+  }
 });

@@ -9356,6 +9356,24 @@ export class DesktopFederationRuntime {
     return createFederationStorage();
   }
 
+  private hasLiveNativeReader(targetInstanceId: FederationInstanceId): boolean {
+    try {
+      return Boolean(this.nativeReader({ scope: "remote", instanceId: targetInstanceId }));
+    } catch {
+      return false;
+    }
+  }
+
+  /** A missing native reader on a PWF3 transport is unavailability, never a legacy peer. */
+  private isUnavailableOnNativeTransport(
+    targetInstanceId: FederationInstanceId,
+    direct = this.router?.getConnection(targetInstanceId),
+    nextHop = direct ? undefined : this.nextHopPeerId(targetInstanceId),
+  ): boolean {
+    const connection = direct ?? (nextHop ? this.router?.getConnection(nextHop) : undefined);
+    return connection?.wireVersion === 3 && !this.hasLiveNativeReader(targetInstanceId);
+  }
+
   private sendEnvelopeToTarget(
     targetInstanceId: FederationInstanceId,
     envelope: FederationProtocolEnvelope,
@@ -9369,6 +9387,9 @@ export class DesktopFederationRuntime {
       throw new FederationPeerUnavailableError(
         targetInstanceId, "Federation is preparing to shut down. Try again after it reconnects.",
       );
+    }
+    if (this.isUnavailableOnNativeTransport(targetInstanceId, direct, nextHop)) {
+      throw this.peerUnavailable(targetInstanceId);
     }
     if (this.router?.sendToPeer(targetInstanceId, envelope, callbacks)) {
       return;
@@ -9417,6 +9438,11 @@ export class DesktopFederationRuntime {
     targetInstanceId: FederationInstanceId,
     envelope: FederationProtocolEnvelope,
   ): Promise<void> {
+    const direct = this.router?.getConnection(targetInstanceId);
+    const nextHop = direct ? undefined : this.nextHopPeerId(targetInstanceId);
+    if (this.isUnavailableOnNativeTransport(targetInstanceId, direct, nextHop)) {
+      throw this.peerUnavailable(targetInstanceId);
+    }
     if (
       await this.router?.sendToPeerWithBackpressure(
         targetInstanceId,
@@ -9426,7 +9452,6 @@ export class DesktopFederationRuntime {
       return;
     }
 
-    const nextHop = this.nextHopPeerId(targetInstanceId);
     if (
       nextHop
       && nextHop !== targetInstanceId
