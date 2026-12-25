@@ -33,6 +33,7 @@ import { Pwf3ObservabilityHub, pwf3WireErrorName } from "./pwf3-observability";
 import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
 import { bindDesktopEngine, desktopGatewayGrants, DesktopRemoteBackend, DesktopThreadServices, type DesktopNativeClient } from "./pwf3-desktop-engine";
+import { omitUndefinedFields } from "./pwf3-desktop-domain-adapter";
 import { Pwf3ViewerObservationGate } from "./pwf3-viewer-observation-gate";
 import {
   createNativeServiceRpc, declareNativeThreadService, listNativeThreadServices, NativeEventSubscriptionManager,
@@ -2547,6 +2548,7 @@ export class DesktopFederationRuntime {
    * still leave through that peer.
    */
   private readonly todoFeedWatches = new Map<FederationInstanceId, { route?: FederationInstanceId }>();
+  private lastPublishedTodoFeed?: { epoch: string; revision: number };
   private readonly sentNavigationSubscriptions = new Set<FederationInstanceId>();
   private readonly desiredEventStreams = new Map<FederationInstanceId, { id: string; fullNavigation: boolean }>();
   private readonly receivedEventStreams = new Map<FederationInstanceId, {
@@ -4793,7 +4795,8 @@ export class DesktopFederationRuntime {
 
   /** One card change from this owner's live To-do feed. */
   publishThreadTodoDelta(delta: ThreadTodoFeedDelta): void {
-    this.application?.publisher.ownerChanged({ interest: "todo_feed", delta });
+    this.lastPublishedTodoFeed = { epoch: delta.epoch, revision: delta.revision };
+    this.application?.publisher.ownerChanged({ interest: "todo_feed", delta: omitUndefinedFields(delta) });
     this.forwardLocalBackendEvent({ backend: delta.backend ?? "codex",
       notification: { method: "thread/todos/delta", params: delta } });
   }
@@ -4855,7 +4858,26 @@ export class DesktopFederationRuntime {
     return this.router?.getConnection(instanceId)?.capabilities.includes(capability) ?? false;
   }
 
-  publishThreadTodosChanged(event: ThreadTodosChangedEvent): void {
+  publishThreadTodosChanged(
+    event: ThreadTodosChangedEvent,
+    options?: {
+      skipNativeInvalidation?: boolean;
+      nativeOnly?: boolean;
+      feedEpoch?: string;
+      feedRevision?: number;
+    },
+  ): void {
+    if (!options?.skipNativeInvalidation) {
+      const delta: ThreadTodoFeedDelta = {
+        epoch: options?.feedEpoch ?? this.lastPublishedTodoFeed?.epoch ?? "",
+        revision: options?.feedRevision ?? this.lastPublishedTodoFeed?.revision ?? 0,
+        ...(event.backend !== undefined && event.threadId !== undefined
+          ? { backend: event.backend, threadId: event.threadId }
+          : {}),
+      };
+      this.application?.publisher.ownerChanged({ interest: "todo_feed", delta });
+    }
+    if (options?.nativeOnly) return;
     this.forwardLocalBackendEvent({ backend: event.backend ?? "codex",
       notification: { method: "thread/todos/changed", params: event } });
     // Detail-only viewers have no navigation subscription. Keep the sparse
@@ -11350,7 +11372,9 @@ export class DesktopFederationRuntime {
   }
 
   private readonly nativeWatches = new Map<string, Map<OwnerEvent["interest"], {
-    signal?: AbortSignal; suspend(): void;
+    signal?: AbortSignal;
+    acknowledged?: boolean;
+    suspend(): void;
   }>>();
 
   private clearNativeWatches(peer: string) {
@@ -11367,6 +11391,17 @@ export class DesktopFederationRuntime {
     const wanted = new Set(["identity"]);
     if (connection.capabilities.includes("shutdown_notice")) wanted.add("shutdown");
     this.syncNativeWatches(peer, wanted, true);
+  }
+
+  private remotePeerAllowsNativeTodoWatch(instanceId: FederationInstanceId): boolean {
+    const target: FederationRemoteTarget = { scope: "remote", instanceId };
+    return (
+      this.todoQueueUnavailableInstance(target, "thread_navigation") === undefined
+      && this.todoQueueUnavailableInstance(target, "thread_detail") === undefined
+      && this.todoQueueUnavailableInstance(target, "event_subscriptions") === undefined
+      && this.todoQueueUnavailableInstance(target, "thread_todos") === undefined
+      && this.todoQueueUnavailableInstance(target, "thread_todo_feed") === undefined
+    );
   }
 
   private syncNativeWatches(
@@ -11389,7 +11424,9 @@ export class DesktopFederationRuntime {
     }
     if (!client || client.threadsVersion < 5 || client.sessionSignal?.aborted) return;
     const watches = this.nativeWatches.get(peer) ?? new Map<OwnerEvent["interest"], {
-      signal?: AbortSignal; suspend(): void;
+      signal?: AbortSignal;
+      acknowledged?: boolean;
+      suspend(): void;
     }>();
     this.nativeWatches.set(peer, watches);
     const topics: OwnerEvent["interest"][] = control
@@ -11406,62 +11443,150 @@ export class DesktopFederationRuntime {
         && this.remoteTargetSupportsCapability(target, "thread_dependencies_v1")
         && this.remoteTargetSupportsCapability(target, "turn_control");
     };
+    const errorCodeOf = (error: unknown): number | undefined => (
+      typeof error === "number" ? error
+        : error instanceof CommandError ? error.code
+          : error && typeof error === "object" && "code" in error && typeof error.code === "number"
+            ? error.code
+            : undefined
+    );
     const MAX_CURSOR_EXPIRED_RETRIES = 3;
     for (const topic of topics) {
       const existing = watches.get(topic);
       const want = wantsTopic(topic);
-      if (existing && want && existing.signal === client.sessionSignal) continue;
+      if (existing && want && existing.signal === client.sessionSignal) {
+        if (topic === "todo_feed" && existing.acknowledged) {
+          const watch = this.todoFeedWatches.get(peer);
+          const route = this.nextHopPeerId(peer);
+          if (watch && route !== undefined && watch.route !== route) {
+            watch.route = route;
+            this.notifyRemoteBackendEventListeners({
+              backend: "codex",
+              federationTarget: { scope: "remote", instanceId: peer },
+              notification: { method: THREAD_TODO_FEED_ACKNOWLEDGED_METHOD, params: { reason: "subscribed" } },
+            });
+          }
+        }
+        continue;
+      }
       watches.delete(topic);
       existing?.suspend();
       if (!want) continue;
+      let suspended = false;
+      let retryAttempt = 0;
       let cursorRetries = 0;
       let retryPending = false;
-      const current = () => this.nativeWatches.get(peer) === watches && watches.get(topic) === handle
-        && !client.sessionSignal?.aborted;
-      const failed = (error?: unknown) => {
-        if (watches.get(topic) !== handle) return;
-        const code = error instanceof CommandError ? error.code : typeof error === "number" ? error : undefined;
-        if (code === WireErrorCode.ERR_CURSOR_EXPIRED && current() && cursorRetries < MAX_CURSOR_EXPIRED_RETRIES) {
-          if (retryPending) return;
-          retryPending = true;
-          cursorRetries += 1;
-          queueMicrotask(() => {
-            retryPending = false;
-            if (current()) void stream.resume().catch(failed);
-          });
-          return;
+      let retryTimer: ReturnType<typeof setTimeout> | undefined;
+      let stream: ReturnType<DesktopNativeClient["watchOwner"]> | undefined;
+      const clearRetry = () => {
+        if (retryTimer !== undefined) {
+          clearTimeout(retryTimer);
+          retryTimer = undefined;
         }
-        if (code === WireErrorCode.ERR_INVALID_REQUEST
-          || code === WireErrorCode.ERR_SCOPE_DENIED
-          || code === WireErrorCode.ERR_PROFILE_UNSUPPORTED) {
-          stream.suspend();
-          if (current()) {
-            watches.set(topic, { signal: client.sessionSignal, suspend() {} });
-          }
-          if (topic === "shutdown" && this.nativeWatches.get(peer) === watches) this.shutdown.disconnected(peer);
-          return;
-        }
-        watches.delete(topic);
-        if (topic === "shutdown" && this.nativeWatches.get(peer) === watches) this.shutdown.disconnected(peer);
       };
-      const stream = client.watchOwner(topic, event => {
+      const onAbort = () => {
+        if (watches.get(topic) === handle) {
+          watches.delete(topic);
+          if (!watches.size && this.nativeWatches.get(peer) === watches) this.nativeWatches.delete(peer);
+        }
+        handle.suspend();
+      };
+      const handle = {
+        signal: client.sessionSignal,
+        acknowledged: false,
+        suspend: () => {
+          suspended = true;
+          clearRetry();
+          client.sessionSignal?.removeEventListener("abort", onAbort);
+          stream?.suspend();
+          stream = undefined;
+        },
+      };
+      const current = () => !suspended && this.nativeWatches.get(peer) === watches && watches.get(topic) === handle
+        && !client.sessionSignal?.aborted;
+      const start = () => {
         if (!current()) return;
-        cursorRetries = 0;
-        this.receiveNativeOwnerEvent(peer, event);
-      }, failed, () => {
-        if (!current()) return;
-        cursorRetries = 0;
-        if (topic !== "todo_feed") return;
-        const watch = this.todoFeedWatches.get(peer);
-        if (watch) watch.route = this.nextHopPeerId(peer);
-        this.notifyRemoteBackendEventListeners({
-          backend: "codex", federationTarget: { scope: "remote", instanceId: peer },
-          notification: { method: THREAD_TODO_FEED_ACKNOWLEDGED_METHOD, params: { reason: "subscribed" } },
+        let activeStream: ReturnType<DesktopNativeClient["watchOwner"]> | undefined;
+        const failed = (error?: unknown) => {
+          if (stream !== activeStream || !current()) return;
+          handle.acknowledged = false;
+          const code = errorCodeOf(error);
+          if (topic === "thread_dependencies") {
+            if (code === WireErrorCode.ERR_CURSOR_EXPIRED && cursorRetries < MAX_CURSOR_EXPIRED_RETRIES) {
+              if (retryPending) return;
+              retryPending = true;
+              cursorRetries += 1;
+              queueMicrotask(() => {
+                retryPending = false;
+                if (stream === activeStream && current()) void activeStream?.resume().catch(failed);
+              });
+              return;
+            }
+            stream = undefined;
+            client.sessionSignal?.removeEventListener("abort", onAbort);
+            if (code !== undefined && wireRetryable[code as WireErrorCode] === false) {
+              activeStream?.suspend();
+              watches.set(topic, { signal: client.sessionSignal, acknowledged: false, suspend() {} });
+              return;
+            }
+            watches.delete(topic);
+            if (!watches.size && this.nativeWatches.get(peer) === watches) this.nativeWatches.delete(peer);
+            return;
+          }
+          stream = undefined;
+          if (topic === "shutdown") this.shutdown.disconnected(peer);
+          if (code !== undefined && wireRetryable[code as WireErrorCode] === false) {
+            activeStream?.suspend();
+            client.sessionSignal?.removeEventListener("abort", onAbort);
+            watches.set(topic, { signal: client.sessionSignal, acknowledged: false, suspend() {} });
+            return;
+          }
+          if (code === WireErrorCode.ERR_PEER_DISCONNECTED || code === WireErrorCode.ERR_PEER_OFFLINE) {
+            client.sessionSignal?.removeEventListener("abort", onAbort);
+            watches.delete(topic);
+            if (!watches.size && this.nativeWatches.get(peer) === watches) this.nativeWatches.delete(peer);
+            return;
+          }
+          const delayMs = Math.min(15_000, 500 * (2 ** Math.min(retryAttempt, 5)));
+          retryAttempt += 1;
+          clearRetry();
+          retryTimer = setTimeout(() => {
+            retryTimer = undefined;
+            start();
+          }, delayMs);
+          retryTimer.unref?.();
+        };
+        activeStream = client.watchOwner(topic, event => {
+          if (stream !== activeStream || !current()) return;
+          cursorRetries = 0;
+          retryAttempt = 0;
+          this.receiveNativeOwnerEvent(peer, event);
+        }, failed, () => {
+          if (stream !== activeStream || !current()) return;
+          handle.acknowledged = true;
+          cursorRetries = 0;
+          const recovered = retryAttempt > 0;
+          retryAttempt = 0;
+          if (topic !== "todo_feed") return;
+          const watch = this.todoFeedWatches.get(peer);
+          if (watch) watch.route = this.nextHopPeerId(peer);
+          this.notifyRemoteBackendEventListeners({
+            backend: "codex", federationTarget: { scope: "remote", instanceId: peer },
+            notification: { method: THREAD_TODO_FEED_ACKNOWLEDGED_METHOD, params: { reason: "subscribed" } },
+          });
+          if (recovered) {
+            this.notifyRemoteBackendEventListeners({
+              backend: "codex", federationTarget: { scope: "remote", instanceId: peer },
+              notification: { method: "federation/eventStream/changed", params: { instanceId: peer, epoch: randomUUID() } },
+            });
+          }
         });
-      });
-      const handle = { signal: client.sessionSignal, suspend: () => stream.suspend() };
+        stream = activeStream;
+        void activeStream.resume().catch(failed);
+      };
       watches.set(topic, handle);
-      void stream.resume().catch(failed);
+      client.sessionSignal?.addEventListener("abort", onAbort, { once: true });
+      start();
     }
     if (!watches.size) this.nativeWatches.delete(peer);
   }
@@ -11548,7 +11673,15 @@ export class DesktopFederationRuntime {
         return;
       }
       if (subscription.eventClasses.has("navigation")) this.sentNavigationSubscriptions.add(sourceInstanceId);
-      this.syncNativeWatches(sourceInstanceId, subscription.eventClasses, false, native);
+      const nativeInterests = new Set<string>(subscription.eventClasses);
+      if (
+        !nativeInterests.has("todo_feed")
+        && subscription.eventClasses.has("transcript")
+        && this.remotePeerAllowsNativeTodoWatch(sourceInstanceId)
+      ) {
+        nativeInterests.add("todo_feed");
+      }
+      this.syncNativeWatches(sourceInstanceId, nativeInterests, false, native);
       this.nativeEventSubscriptions.sync(sourceInstanceId, native, {
         eventClasses: subscription.eventClasses,
         threadSelection: selectionForEventClass(subscription, "transcript"),

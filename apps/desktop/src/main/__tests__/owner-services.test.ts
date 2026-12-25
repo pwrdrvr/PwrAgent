@@ -246,7 +246,10 @@ it("publishes queue changes and feed revisions to federation without an IPC subs
     expect(publishQuestions).toHaveBeenCalledExactlyOnceWith(thread);
 
     getThreadTodoService().add({ ...thread, input: { title: "Review deployment" } });
-    expect(publishTodos).toHaveBeenCalledWith(expect.objectContaining(thread));
+    expect(publishTodos).toHaveBeenCalledWith(
+      expect.objectContaining(thread),
+      expect.objectContaining({ skipNativeInvalidation: true, feedEpoch: expect.any(String), feedRevision: expect.any(Number) }),
+    );
     const feed = getThreadTodoFeed();
     await feed.idle();
     const before = await feed.snapshot();

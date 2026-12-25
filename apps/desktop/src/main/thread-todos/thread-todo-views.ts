@@ -269,12 +269,12 @@ export class ThreadTodoViewHub {
   close(): void {
     this.closed = true;
     this.localFollower.close();
+    const hadWatches = this.mounts.size > 0 || this.remoteViews.size > 0;
     for (const entry of this.mounts.values()) entry.busyRetry.cancel();
     this.mounts.clear();
-    if (this.remoteViews.size === 0) return;
     for (const remote of this.remoteViews.values()) this.closeRemote(remote);
     this.remoteViews.clear();
-    this.watchFeeds();
+    if (hadWatches) this.watchFeeds();
   }
 
   /** The window's view at its current revision. */
@@ -322,7 +322,7 @@ export class ThreadTodoViewHub {
     if (remote) {
       if (isReconnect) void this.resyncRemote(remote);
       // The owner now sends deltas; a view that was listing reads its feed.
-      else if (isFeedAcknowledged && remote.mode !== "feed") void this.resyncRemote(remote);
+      else if (isFeedAcknowledged && remote.mode === "list") void this.resyncRemote(remote);
       else if (isDelta && remote.mode === "feed") {
         remote.follower.receive(params as ThreadTodoFeedDelta);
         // A failed read stops the feed; the owner's next change reads it again.
@@ -338,11 +338,13 @@ export class ThreadTodoViewHub {
       for (const entry of mounts) void this.relistMount(entry);
       return;
     }
-    // A pinned thread follows its markers, never deltas: a list does not
-    // seed the owner's feed, which sends deltas only once a snapshot has.
-    if (!isMarker) return;
+    // PWFv2 delivers `thread/todos/changed` markers while PWFv3 delivers
+    // `thread/todos/delta` over `owner:todo_feed`. Refresh matching mounts on
+    // either, while still ignoring the companion detail marker.
+    if (!isMarker && !isDelta) return;
     for (const entry of mounts) {
       if (params.backend === undefined
+        || params.threadId === undefined
         || (entry.mount.backend === params.backend && entry.mount.threadId === params.threadId)) {
         void this.relistMount(entry);
       }
@@ -456,7 +458,10 @@ export class ThreadTodoViewHub {
   }
 
   private watchFeeds(): void {
-    this.options.remote.watchFeeds([...this.remoteViews.values()].map((remote) => remote.target));
+    const targets = new Map<string, FederationRemoteTarget>();
+    for (const remote of this.remoteViews.values()) targets.set(remote.target.instanceId, remote.target);
+    for (const entry of this.mounts.values()) targets.set(entry.mount.target.instanceId, entry.mount.target);
+    this.options.remote.watchFeeds([...targets.values()]);
   }
 
   private async syncMounts(): Promise<void> {
@@ -466,6 +471,7 @@ export class ThreadTodoViewHub {
     for (const mount of mounts) {
       next.set(JSON.stringify([mount.target.instanceId, mount.backend, mount.threadId]), mount);
     }
+    const previousOwners = new Set([...this.mounts.values()].map((entry) => entry.mount.target.instanceId));
     const view = this.local();
     for (const [key, entry] of this.mounts) {
       if (next.has(key)) continue;
@@ -484,6 +490,10 @@ export class ThreadTodoViewHub {
         }) };
       this.mounts.set(key, entry);
       added.push(entry);
+    }
+    const nextOwners = new Set([...this.mounts.values()].map((entry) => entry.mount.target.instanceId));
+    if (previousOwners.size !== nextOwners.size || [...nextOwners].some((owner) => !previousOwners.has(owner))) {
+      this.watchFeeds();
     }
     await Promise.all(added.map((entry) => this.relistMount(entry)));
   }

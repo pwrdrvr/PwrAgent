@@ -125,29 +125,42 @@ describe("ThreadTodoViewHub", () => {
     expect(snapshot.errors).toBeUndefined();
   });
 
-  it("lists a mounted remote thread on its own markers, since a list never seeds the owner's feed", async () => {
+  it("watches and refreshes a mounted remote thread on matching markers and PWFv3 deltas", async () => {
     let todos = [card("a", "t", 1)];
-    const { hub, remote, sent } = harness({ capable: () => true, mounts: [{ target: peer, backend: "codex", threadId: "t" }],
+    const mounts = [{ target: peer, backend: "codex" as const, threadId: "t" }];
+    const { hub, remote, sent } = harness({ capable: () => true, mounts,
       list: () => ({ todos, mergeMethods: prefs }) });
     const snapshot = await hub.snapshot(undefined);
     expect(snapshot.todos.map((todo) => todo.id)).toEqual([remoteId("a")]);
+    expect(remote.watchFeeds).toHaveBeenLastCalledWith([peer]);
     expect(remote.list).toHaveBeenCalledWith(peer, { status: "open", backend: "codex", threadId: "t" });
-    // Deltas, another thread's marker and the detail companion read nothing.
+    // Another thread's delta/marker and the detail companion read nothing.
     hub.handleRemoteEvent(ownerEvent("thread/todos/delta", { epoch: "owner", revision: 40, backend: "codex",
-      threadId: "t", removedIds: ["a"], mergeMethods: prefs }));
+      threadId: "unmounted", removedIds: ["x"], mergeMethods: prefs }));
     hub.handleRemoteEvent(ownerEvent("thread/todos/changed", { backend: "codex", threadId: "unmounted", at: 1 }));
     hub.handleRemoteEvent(ownerEvent("thread/todoDetails/changed", { backend: "codex", threadId: "t", at: 1 }));
     await Promise.resolve();
     expect(remote.list).toHaveBeenCalledTimes(1);
     expect(sent).toEqual([]);
+    // A matching PWFv3 delta refreshes the mounted thread.
     todos = [];
-    hub.handleRemoteEvent(ownerEvent("thread/todos/changed", { backend: "codex", threadId: "t", at: 2 }));
+    hub.handleRemoteEvent(ownerEvent("thread/todos/delta", { epoch: "owner", revision: 41, backend: "codex",
+      threadId: "t", removedIds: ["a"], mergeMethods: prefs }));
     await vi.waitFor(() => expect(sent.map((entry) => entry.delta.removedIds)).toEqual([[remoteId("a")]]));
     expect(remote.list).toHaveBeenCalledTimes(2);
     expect(remote.snapshot).not.toHaveBeenCalled();
+    // A matching PWFv2 marker refreshes the mounted thread.
+    todos = [card("b", "t", 2)];
+    hub.handleRemoteEvent(ownerEvent("thread/todos/changed", { backend: "codex", threadId: "t", at: 2 }));
+    await vi.waitFor(() => expect(sent.at(-1)?.delta.upserts?.map((todo) => todo.id)).toEqual([remoteId("b")]));
+    expect(remote.list).toHaveBeenCalledTimes(3);
     // A reconnect re-reads the mounted thread.
     hub.handleRemoteEvent(ownerEvent("federation/eventStream/changed", { instanceId: "peer", epoch: "s2" }));
-    await vi.waitFor(() => expect(remote.list).toHaveBeenCalledTimes(3));
+    await vi.waitFor(() => expect(remote.list).toHaveBeenCalledTimes(4));
+    // Unpinning stops watching that owner's feed when no remote window shows it.
+    mounts.length = 0;
+    await hub.snapshot(undefined);
+    expect(remote.watchFeeds).toHaveBeenLastCalledWith([]);
   });
 
   it("reads a capable owner once for windows that open together", async () => {

@@ -362,10 +362,13 @@ export class ThreadTodoService {
       const key = JSON.stringify([todo.backend, todo.threadId]);
       let pending = defaults.get(key);
       if (!pending) {
-        pending = this.readDispatchSettings(todo).then((defaults) => ({
-          ...defaults,
-          lastDispatch: this.store.getThreadModelSettings(todo.backend, todo.threadId),
-        }));
+        pending = this.readDispatchSettings(todo).then((defaults) => {
+          const lastDispatch = this.store.getThreadModelSettings(todo.backend, todo.threadId);
+          return {
+            ...defaults,
+            ...(lastDispatch ? { lastDispatch } : {}),
+          };
+        });
         defaults.set(key, pending);
       }
       return { ...todo, dispatchDefaults: await pending };

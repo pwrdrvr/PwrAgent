@@ -356,7 +356,15 @@ export async function resolveDirectorTodoProject(
  */
 export function installThreadTodoRuntime(params: {
   registry: DesktopBackendRegistry;
-  broadcast: (event: ThreadTodosChangedEvent) => void;
+  broadcast: (
+    event: ThreadTodosChangedEvent,
+    options?: {
+      skipNativeInvalidation?: boolean;
+      nativeOnly?: boolean;
+      feedEpoch?: string;
+      feedRevision?: number;
+    },
+  ) => void;
   /** The local Directories lens rows, for naming and filing projects. */
   listProjects: (key?: string) => Promise<ThreadTodoProjectCandidate[]>;
   readReviewStackHold?: ReviewAutoFixDispatcherDeps["readStackHold"];
@@ -397,11 +405,28 @@ export function installThreadTodoRuntime(params: {
       return hydrateThreadTodosProjectIdentity(withDefaults, await listProjects().catch(() => []));
     },
     mergeMethods: () => todos.mergeMethodPreferences(),
+    onNoOpenCardDiff: (scope) => {
+      broadcastWithFeed(scope ? { ...scope, at: Date.now() } : { at: Date.now() }, { nativeOnly: true });
+    },
   }, params.feed.onDelta);
   const liveFeed = feed;
+  const broadcastWithFeed = (
+    event: ThreadTodosChangedEvent,
+    options?: { skipNativeInvalidation?: boolean; nativeOnly?: boolean },
+  ): void => {
+    if (!liveFeed.isLive && !options?.skipNativeInvalidation && !options?.nativeOnly) {
+      params.broadcast(event);
+      return;
+    }
+    params.broadcast(event, {
+      ...options,
+      feedEpoch: liveFeed.epoch,
+      feedRevision: liveFeed.currentRevision,
+    });
+  };
   // Markers stay for viewers that predate the feed and for review details.
   const changed = (event: ThreadTodosChangedEvent): void => {
-    params.broadcast(event);
+    broadcastWithFeed(event, { skipNativeInvalidation: liveFeed.isLive });
     liveFeed.cardsChanged(event.backend === undefined ? undefined
       : { backend: event.backend, threadId: event.threadId });
   };
@@ -431,7 +456,7 @@ export function installThreadTodoRuntime(params: {
   const reviewAutoFixRuns = getReviewAutoFixRuns();
   // Viewers read the armed reviews and each run from the owner; a change
   // reaches them on the to-do change event they already reload on.
-  setReviewAutoFixListener((thread) => params.broadcast({ ...thread, at: Date.now() }));
+  setReviewAutoFixListener((thread) => broadcastWithFeed({ ...thread, at: Date.now() }));
   // Someone settling a finding has taken the review on, so a failed send no
   // longer needs saying.
   reviews.setOnUpdated((review) => {
@@ -482,12 +507,16 @@ export function installThreadTodoRuntime(params: {
       ...optional("fastMode", settings.fastMode),
     };
     return {
-      thread: { backend: thread.backend, model: settings.model, reasoningEffort: settings.reasoningEffort },
+      thread: {
+        backend: thread.backend,
+        ...(settings.model !== undefined ? { model: settings.model } : {}),
+        ...(settings.reasoningEffort !== undefined ? { reasoningEffort: settings.reasoningEffort } : {}),
+      },
       ...(getOptionalOwnerHostServices()?.runtimePolicy && localMemberRole() === "contained"
         ? { startThroughViewer: true as const } : {}),
       ...(Object.keys(threadSpeed).length > 0 ? { threadSpeed } : {}),
       ...(settings.parentThread ? { threadParent: settings.parentThread } : {}),
-      threadExecutionMode: settings.executionMode,
+      ...(settings.executionMode !== undefined ? { threadExecutionMode: settings.executionMode } : {}),
     };
   });
   // An archived thread's cards have nothing left to act on.
@@ -500,7 +529,7 @@ export function installThreadTodoRuntime(params: {
       // Discovery and authentication recovery can make persisted owners
       // available without changing a card. The inventory spans backends.
       reviewAutoFixDispatcher.wake();
-      params.broadcast({ at: Date.now() });
+      broadcastWithFeed({ at: Date.now() });
       return;
     }
     let handledTerminalTurn = false;
@@ -575,7 +604,7 @@ export function installThreadTodoRuntime(params: {
       || event.notification.method === "thread/unarchived"
       || event.notification.method === "thread/name/updated"
       || event.notification.method === "thread/modelSettings/updated") {
-      params.broadcast({ backend: event.backend, threadId: event.notification.params.threadId, at: Date.now() });
+      broadcastWithFeed({ backend: event.backend, threadId: event.notification.params.threadId, at: Date.now() });
     }
     if (event.notification.method !== "thread/archived") return;
     const archivedThread = { backend: event.backend, threadId: event.notification.params.threadId };
@@ -597,7 +626,7 @@ export function installThreadTodoRuntime(params: {
     } finally {
       // Ownership and titles are read-time projections too. Refresh even when
       // no tracked row changed (for example, an already archived legacy card).
-      params.broadcast({ backend: event.backend, threadId: event.notification.params.threadId, at: Date.now() });
+      broadcastWithFeed({ backend: event.backend, threadId: event.notification.params.threadId, at: Date.now() });
     }
   });
   unsubscribeArchive = () => {
