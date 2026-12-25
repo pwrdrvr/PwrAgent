@@ -33,6 +33,15 @@ const proposal: SetupProposal = {
   },
 };
 
+it("reports a failed decision beside the buttons, outside the scrolling details", () => {
+  render(<SetupProposalCard proposal={{ ...proposal, status: "stale" }} busy={false} decide={vi.fn()}
+    error="The owner refused to deny this proposal." />);
+  const alert = screen.getByRole("alert");
+  expect(alert).toHaveTextContent("The owner refused to deny this proposal.");
+  expect(alert.closest(".persona-actions")).toContainElement(screen.getByRole("button", { name: "Deny" }));
+  expect(alert.closest(".persona-body")).toBeNull();
+});
+
 it("submits precisely the checked independent grants with the displayed version", () => {
   const decide = vi.fn();
   render(<SetupProposalCard proposal={proposal} busy={false} decide={decide} />);
@@ -84,6 +93,20 @@ it("ignores stale snapshots and serializes duplicate mirror clicks", async () =>
   const input = { id: "setup", version: 3, action: "deny" } as const;
   await Promise.all([store.decide(input), store.decide(input)]);
   expect(decide).toHaveBeenCalledTimes(1);
+  unsubscribe();
+});
+
+it("keeps the owner's own words when a decision fails", async () => {
+  const store = setupStore({
+    listSetupProposals: async () => [proposal],
+    decideSetupProposal: async () => {
+      throw new Error("Error invoking remote method 'setup-proposals:decide': Error: The owner refused to deny this proposal.");
+    },
+  } as unknown as DesktopApi);
+  const unsubscribe = store.subscribe(() => {});
+  await waitFor(() => expect(store.snapshot().proposals).toEqual([proposal]));
+  await store.decide({ id: "setup", version: 3, action: "deny" });
+  expect([...store.snapshot().errors.values()]).toEqual(["The owner refused to deny this proposal."]);
   unsubscribe();
 });
 

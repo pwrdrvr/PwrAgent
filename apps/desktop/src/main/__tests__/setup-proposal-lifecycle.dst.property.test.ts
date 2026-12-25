@@ -28,6 +28,7 @@ type Command =
   | { kind: "restart" }
   | { kind: "clock"; delta: number }
   | { kind: "blocked"; value: boolean }
+  | { kind: "wakes"; fail: boolean }
   | { kind: "head"; value: string };
 
 const command: fc.Arbitrary<Command> = fc.oneof(
@@ -38,6 +39,7 @@ const command: fc.Arbitrary<Command> = fc.oneof(
   fc.constant({ kind: "restart" as const }),
   fc.record({ kind: fc.constant("clock" as const), delta: fc.constantFrom(-1_000, 1, 899_999, 900_000) }),
   fc.record({ kind: fc.constant("blocked" as const), value: fc.boolean() }),
+  fc.record({ kind: fc.constant("wakes" as const), fail: fc.boolean() }),
   fc.record({ kind: fc.constant("head" as const), value: fc.constantFrom("abc", "def") }),
 );
 
@@ -67,7 +69,14 @@ async function replay(s: fc.Scheduler, batches: Command[][]) {
     ports.owner = () => ({ machineId: "machine", instanceId: "local", leaseId: lease });
     ports.origin = (ref, key) => ref.threadId.startsWith("thread-") && key === project ? { title: ref.threadId } : undefined;
     const wakes: string[] = [];
-    ports.resume = async p => { wakes.push(p.id + ":" + p.version); };
+    let wakesFail = false;
+    ports.resume = async p => {
+      wakes.push(p.id + ":" + p.version);
+      const fails = wakesFail;
+      // Reject after the scheduled step; scheduleFunction would leave the rejection unhandled.
+      await s.schedule(Promise.resolve(), "resume");
+      if (fails) throw new Error("No wake.");
+    };
     const saves: string[] = [];
     ports.apply = async (_plan, _grants, authorize) => {
       await authorize();
@@ -81,10 +90,10 @@ async function replay(s: fc.Scheduler, batches: Command[][]) {
     ports.create = s.scheduleFunction(ports.create);
     ports.inspect = s.scheduleFunction(ports.inspect);
     ports.plan = s.scheduleFunction(ports.plan);
-    ports.resume = s.scheduleFunction(ports.resume);
     let service = createSetupProposalService(ports);
     const ends = new Map<string, SetupProposal>();
     const approved = new Set<string>();
+    const answered = new Set<string>();
     const cards = () => store.list().map(row => row.proposal);
     function observe() {
       const rows = cards();
@@ -109,6 +118,7 @@ async function replay(s: fc.Scheduler, batches: Command[][]) {
         try {
           await service.operator.decide(c.action === "approve"
             ? { id: p.id, version, action: c.action, grants: ["pr_late"] } : { id: p.id, version, action: c.action });
+          if (c.action === "approve") answered.add(p.id + ":" + version);
         } catch (error) {
           const { message } = error as Error;
           expect(explained, `${c.action} ${before}`).toContain(message);
@@ -122,6 +132,7 @@ async function replay(s: fc.Scheduler, batches: Command[][]) {
         lease = "lease-" + (Number(lease.slice(6)) + 1);
         service = createSetupProposalService(ports);
       } else if (c.kind === "clock") clock.jump(c.delta);
+      else if (c.kind === "wakes") wakesFail = c.fail;
       else if (c.kind === "blocked") plan.prerequisites = c.value ? [
         { grant: "pr_late", reason: "Missing.", kind: "configuration" }, { grant: "route_jev", reason: "Missing.", kind: "configuration" }] : [];
       else plan.head = c.value;
@@ -144,6 +155,8 @@ async function replay(s: fc.Scheduler, batches: Command[][]) {
       expect(cards().filter(p => p.status === "applying"), "abandoned application").toEqual([]);
       expect(new Set(saves).size, "one save per approval").toBe(saves.length);
       for (const saved of saves) expect(approved.has(saved), "saved without approval").toBe(true);
+      // A lost owner cannot answer. Otherwise a save is never reported as a refusal.
+      if (lease === "lease-0") for (const saved of saves) expect(answered.has(saved), "saved but refused").toBe(true);
       expect(new Set(wakes).size, "one wake per result").toBe(wakes.length);
       for (const [name, p] of ends) {
         expect(wakes, "result without wake").toContain(name);
@@ -177,6 +190,12 @@ it("closes an overdue request instead of sending the operator to it", () => repl
   [{ kind: "clock", delta: 900_000 }], [decide(1, "refresh")],
 ]));
 
+// The operator closes the partial result while its failing wake is in flight (the last two tasks).
+it("answers a saved approval whose result is closed before its wake fails", () => replay(
+  fc.schedulerFor([1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 6, 13]), [
+    [{ kind: "wakes", fail: true }], [{ kind: "request", thread: 0, turn: 0 }], [decide(0, "approve"), decide(0, "deny")],
+  ],
+));
 it("keeps one open request, one save per approval, one wake per result and readable history", async () => {
   await fc.assert(fc.asyncProperty(fc.scheduler(),
     fc.array(fc.array(command, { minLength: 1, maxLength: 5, size: "max" }), { minLength: 1, maxLength: 10, size: "max" }), replay),

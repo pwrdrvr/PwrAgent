@@ -1091,6 +1091,7 @@ The four retired names stay in the baseline table and count toward the 183. [pwf
 | Thread todos and reviews | 3 collection for thread, project and feed. Q for review, dispatch environment and auto-fix state. D for review update, resolve/batch, check, project, access, action, plan, disarm and CI deployment. Feed acknowledgement is scoped. |
 | Operator requests and agent notifications | 2 Q (3) list, pending, dismissed and snapshot. D (4) reply, mark seen, dismiss and manage. Thread handoff prepare, send and import use D (8) with verified resources. |
 | Messaging | 7 Q destination and binding lookup. D for authorized delivery and contained upload. Originals and attachments additionally require resource grants and applicable navigation access. Preserve contained-operation limits. |
+| Setup proposals (`setupProposals.list` and `setupProposals.decide`, added in #5824) | 2 Q (3) `setup.proposals` list. D (4) `setup.decide` approve, deny, refresh or retry, naming the proposal ID and version. Both need THREADS_CORE v5, `setup_proposals` and `pending_request_control`. Reading also needs `thread_detail`, and deciding needs `turn_control`. Both refuse a caller with a device namespace. A decision must target the owner that receives it, and that owner does not apply it to a different proposal version. Subscribe to `owner` (`setup_proposals`) for changes. |
 | Research | 9 Q snapshot, changes, events, search, readItem, harnessStatus, harnessCheck and listMathosSwarms. D work, prepare, withdraw, update, harnessStart and harnessReconcile. Subscribe to run changes. |
 | `resourceCheckouts.authority.v2` | 12 Q discovery/status and D request, extend, release, cancel and authorized delegation. Preserve holder, authority, generation, expiry and idempotency. Definition and ownership resolution stay local. |
 | Peer roles, membership and probe | Session role and route checks plus 1 admin Q/D for authorized policy reads and changes. A member declaration cannot set grants. |
@@ -1441,16 +1442,28 @@ Connect a phone client C to G1 with owners A and B. Add G2, a G1–G2 link and p
 
 ### 11.5 Release gates
 
-**Evidence so far.** The [Tier 2 verification record](../pwf3-tier2-verification.md) holds the commits, commands, results and limits. It does not close a gate, freeze the wire or change a default. The gates below are unchanged.
+**Evidence so far.** Two dated documents hold it. Neither closes a gate, freezes the wire or changes a default. The gates below are unchanged.
 
-| Area | Demonstrated in the record | Still pending |
+- The [Tier 2 verification record](../pwf3-tier2-verification.md) (2026-12-23) holds the commits, commands, results and limits. It stops at CONNECT v8.
+- The [owner evidence map](../pwf3-tier2-owner-evidence.md) (2026-12-24, at `f130a3c729`) sorts 86 queries and 165 commands by whether a production owner or only a bound port was behind the test. In seven families (to-do, review, schedule, dependency, notification, queue and checkout) it runs one command each through the failure cases below and reads the result from the owner's own state.
+
+**Changes since the map.** At `d80840ba56` (2026-12-25) the registry has 87 queries and 167 commands. It added `setup.proposals`, `setup.decide` (#5824) and `messaging.unbind` (#5735), and removed none. The current desktop offer (§6.1) rose from THREADS_CORE v5, MESSAGING v2 and CONNECT v9 to v11, v3 and v10. The dispatch tests read the live registry, so they include the three additions. The map does not. Later work, such as chunked `domain.read` replies (#5825) and pull request merge methods (#5831), has its own tests. The map records no real effect for any Git or forge write. The #5831 tests run the owner's merge rules against a stubbed forge, so they add none.
+
+**Separate local results.** Two signed commits from 2026-12-25 are not merged. Each sits on its own local branch from `d80840ba56`, and their tests ran separately, never together. The map, the counts above and the table below do not include them.
+
+- **Git writes (`5c4d66085a`, 3 tests).** `git.switch` and `git.commitPush` ran against a real checkout and a local bare repository, direct and routed. Duplicate requests acted once. A push whose reply was lost was recovered from its receipt and not sent again. Changed input under a used request ID was refused, and access revoked before the effect left the repository unchanged. In a routed test, a push that the bare repository refused kept the local commit and recorded the refusal. The provider thread is a fake. The tests cover no other Git write, live forge, network remote or credentials, and no owner process that dies.
+- **To-dos (`5846173d0b`, 15 tests).** `todo.plan` wrote real cards to isolated storage, direct and routed, with duplicates, conflicting reuse, revocation, the origin fence and refused input. The commit also changes owner code so that refused plans end as `failed`, not `uncertain`. A `todo.cards` read found the right environments for two cards on one thread. For the compact `todo.environment` read, the tests cover only refusals, not an answer.
+
+Two compact to-do contracts remain unsettled in the code, and this section does not settle them. `todo.plan` requires `itemId` and `revision`, but the owner ignores both, even when the plan updates an existing card. `todo.environment` takes a thread, but the owner looks up that thread ID as a card ID.
+
+| Area | Demonstrated | Still pending |
 |---|---|---|
-| Operations | Every registered query and command, direct and routed, with duplicate IDs, revocation, reconnect and receipt recovery. Owners are recording ports. Selected operations also run against isolated owner services. | Owner-visible effects of every operation and optional field |
+| Operations | Every registered query and command, direct and routed, with duplicate IDs, revocation, reconnect and receipt recovery. Owners are recording ports. Selected operations also run against real owner services, seven of them through the failure cases. | Owner-visible effects of every operation and optional field. The map has none for Git or forge writes. The failure cases outside the map's coverage. An owner process that dies between an effect and its receipt. |
 | Mixed versions | v1.6.32 and v1.6.33 source codecs in both directions with generated values. Historical session offers are synthetic. | Historical executables and hosts |
 | Legacy removal | Source, registry and decoded-frame checks that run in CI | Standalone listener removal in 1.7.0 |
 | Graph gate (§11.4) | Four-node runs with isolated owner processes, including gateway loss and concurrent PTY and file load | Matched timings on the merged code. PTY and file latency parity is not established. |
 | Clients | Swift and Python application vectors. The phone's TypeScript client over serialized sessions. | An installed app, a physical phone and a live Cloudflare route |
-| CONNECT v9 and v10 | Not covered. The record stops at v8. | A record for message images and new-thread settings (§11.3.2), which landed later with their own tests |
+| CONNECT v9 (message images) and v10 (new-thread settings, §11.3.2) | Neither document covers them. Their own tests run the phone page over encrypted sessions, to the gateway and to one owner behind it. Images are refused with a v7 owner or a v8 gateway, and text still sends. With v9 on either, a thread starts on the owner's defaults. The provider, turn receipts and thread list are fakes. | A dated record. A real provider, a published build on either end, a physical phone and a live Cloudflare route. A Simulator test covers both versions over a local socket, but CI only bundles it. |
 
 **Tier 1 — before wire freeze and before default auto**
 

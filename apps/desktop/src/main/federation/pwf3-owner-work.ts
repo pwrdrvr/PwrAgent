@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
+import { SetupDecisionRefused } from "@pwragent/owner-core/setup-proposal-service";
 import type { OwnerCommands, OwnerQueries, QueryResult } from "../app-server/pwf3-domain-dispatch";
 import {
   decideLocalSetupProposalForFederation,
@@ -198,8 +199,13 @@ export function ownerWork(desktop: Pick<DesktopEngineServices, "registry" | "rev
     async setupDecide(_, input, caller) {
       caller.recheck?.();
       if (input.kind !== input.value.action) throw new CommandError(E.ERR_INVALID_REQUEST);
-      const value = await decideLocalSetupProposalForFederation(() => desktop.registry.setupProposalOperator, input.value);
-      return { ...completed, result: { kind: input.kind, value: clean(value) } };
+      try {
+        const value = await decideLocalSetupProposalForFederation(() => desktop.registry.setupProposalOperator, input.value);
+        return { ...completed, result: { kind: input.kind, value: clean(value) } };
+      } catch (error) {
+        if (error instanceof SetupDecisionRefused) return { state: "completed", outcome: "failed" };
+        throw error;
+      }
     },
   };
   return { reads, writes };

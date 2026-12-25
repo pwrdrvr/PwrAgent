@@ -231,6 +231,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, obse
       </div> : <>
       <footer className="persona-actions">
         {failure}
+        {error && <div role="alert">{error}</div>}
         {proposal.selfApprovalRefused && pending && <PersonaWarning>{SELF_APPROVAL_WARNING}</PersonaWarning>}
         {pending && spending.error && <div role="status">{spending.error}</div>}
         {decide && <div className="persona-row">
@@ -365,7 +366,6 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, obse
         <div>Unlinked branches aren’t picked up. Only branches a thread worked on.</div>
         {Array.from(omissions, (message) => <div key={message}>{message}</div>)}
         {status !== "denied" && status !== "stale" && status !== "failed" && proposal.reason && <div>{proposal.reason}</div>}
-        {error && <div role="alert">{error}</div>}
         {onOpenThread && <button className="button button--secondary"
           onClick={() => onOpenThread(origin.backend, origin.threadId)}>Open thread</button>}
       </div>

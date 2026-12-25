@@ -305,7 +305,11 @@ export async function requestNativeSetupProposalDecide(
     typedInput,
   });
   if (receipt.tag !== "setup.decide" || receipt.outcome !== "completed" || receipt.result?.kind !== decision.action) {
-    throw new Error(`Owner did not complete ${decision.action} (${receipt.outcome ?? receipt.state}).`);
+    // Only a receipt of failed or cancelled proves that the owner changed nothing.
+    const uncertain = receipt.outcome !== "failed" && receipt.outcome !== "cancelled";
+    throw Object.assign(new Error(uncertain
+      ? "The owner may have applied this decision. Check the proposal before you decide again."
+      : `The owner refused to ${decision.action} this proposal. It may have changed since you opened it.`), { uncertain });
   }
   return {
     proposal: decodeNativeSetupProposal(receipt.result.value.proposal),
