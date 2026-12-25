@@ -82,6 +82,13 @@ tracked = true
       localPolicy: { autopilotMode: "semi_auto", standingMergeAuthority: false }, automation: { spendUsd: 3, turnMaxUsd: 0.75 },
     });
     expect(saved.revision).not.toBe(initial.revision);
+    // Explaining dispatch is advice about an already committed save. It cannot turn that save into a failure.
+    const environment = ports.environment;
+    const unexplained: FactorySetupOwnerPorts = { ...ports, explainDispatch: true, environment: async (...args) => ({
+      ...await environment(...args), dispatchHolds: () => { throw new Error("Owner is shutting down."); },
+    }) };
+    await expect(operatorProjectSetup(unexplained, { projectKey })).rejects.toThrow(/shutting down/);
+    expect(await operatorProjectSetup(unexplained, { ...save, expectedRevision: saved.revision })).toEqual(saved);
     await expect(operatorProjectSetup(ports, save)).rejects.toThrow(/refresh/i);
     settings.dispose();
     settings = open();

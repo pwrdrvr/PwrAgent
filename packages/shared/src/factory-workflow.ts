@@ -149,11 +149,37 @@ export const FACTORY_LAUNCH_REQUEST_CEILINGS = {
   threadsPerProjectDay: 24, turnsPerThreadDay: 8, decisionsPerThreadDay: 8,
 } as const;
 
+/** Why a selected coding model cannot dispatch now, and which advertised models could.
+ * Explanation only. It never grants authority or changes an approved model. */
+export interface FactoryDispatchHold {
+  model: string;
+  reason: string;
+  alternatives: FactoryDispatchAlternative[];
+  /** Every eligible alternative, including those left out of the bounded list. */
+  alternativeCount: number;
+}
+
+export interface FactoryDispatchAlternative {
+  backend: string;
+  model: string;
+  /** Only the saved fallback under a confirmed plan is approved. Anything else needs the operator. */
+  approval: "approved_fallback" | "operator";
+}
+
+/** Threads that share the same cause are counted together. */
+export interface FactoryProjectDispatchHold extends FactoryDispatchHold {
+  roles: ("investigation" | "review" | "repair")[];
+  threadBackend: string;
+  threads: number;
+}
+
 export interface FactoryProjectSetupSnapshot {
   requestCeilings?: typeof FACTORY_LAUNCH_REQUEST_CEILINGS;
   localPolicy?: import("./factory-autopilot").FactoryLocalProjectPolicy;
   effectiveMode: FactoryAutopilotMode;
   plan: { digest: string; summaries: string[]; holds: string[] };
+  /** Present on operator and Agent readback only. Schedulers decide from the authority itself. */
+  dispatchHolds?: FactoryProjectDispatchHold[];
   /** Present only while the saved approval matches the current model and account. */
   decisionCalls?: FactoryDecisionCallApproval;
   projectKey: string;

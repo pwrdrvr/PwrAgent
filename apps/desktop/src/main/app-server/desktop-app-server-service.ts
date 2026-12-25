@@ -86,6 +86,7 @@ import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
 import { checkedPeerInventory, holdAbsentMemberBranches, IncompleteFactoryPeerInventory } from "../factory/factory-setup-inventory";
 import { factorySpentTodayUsd } from "../factory/factory-launch-spend";
 import { factoryFleetMembers } from "@pwragent/owner-core/factory-fleet";
+import { factoryProjectDispatchHolds } from "../factory/factory-dispatch-readiness";
 import { factorySetupModelCatalog, operatorProjectSetup, type FactorySetupEnvironment, type FactorySetupOrigin } from "../factory/factory-project-setup";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import { defaultInstanceLabel } from "../federation/federation-instance-label";
@@ -5086,7 +5087,7 @@ class DesktopAppServerService {
         warnings.push("Local ownership inventory unavailable.");
         return [];
       }),
-      getDesktopBackendRegistry().listBackends().catch(() => undefined),
+      getDesktopBackendRegistry().listBackends({ includeUnavailable: true }).catch(() => undefined),
       getDesktopSettingsService().readFactoryDecisionBindings().catch(() => undefined),
     ]);
     if (!identity?.instanceId || !getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld) {
@@ -5101,7 +5102,12 @@ class DesktopAppServerService {
       config: store.read("factory"), localOnly: !origin, repositoryKey,
       jevModel: bindings?.jev?.model,
       decisionRevision: (model) => model && decision(model)?.model === model ? decision(model)?.accountRevision : undefined,
-      ...factorySetupModelCatalog(summaries?.backends ?? [], [bindings?.jev, bindings?.openai]),
+      ...factorySetupModelCatalog((summaries?.backends ?? []).filter((entry) => entry.available), [bindings?.jev, bindings?.openai]),
+      ...(summaries ? {
+        // Dispatch also reads unavailable providers. One of them can make a model ID ambiguous.
+        dispatchHolds: (setup: FactoryProjectSetupSnapshot) =>
+          factoryProjectDispatchHolds(setup, getDesktopBackendRegistry(), summaries.backends, Date.now()),
+      } : {}),
     };
   }
 
@@ -5130,8 +5136,11 @@ class DesktopAppServerService {
     );
   }
 
-  async factoryProjectSetup(request: FactoryProjectSetupRequest): Promise<FactoryProjectSetupSnapshot> {
+  async factoryProjectSetup(
+    request: FactoryProjectSetupRequest, { explainDispatch = true } = {},
+  ): Promise<FactoryProjectSetupSnapshot> {
     return operatorProjectSetup({
+      explainDispatch,
       readRegisteredPolicy: (key) => this.readFactorySetupProject(key),
       environment: (key, origin) => this.readFactorySetupEnvironment(key, origin),
       saveAssignment: (...args) => this.saveFactorySetupAssignment(...args),

@@ -41,6 +41,28 @@ it("names an absent machine's branches without saying that dispatch is held", as
   expect(screen.queryByText("Dispatch held until ownership is confirmed")).toBeNull();
 });
 
+it("explains why a model cannot run and names alternatives without offering to switch", async () => {
+  const setup = vi.fn(async (request: FactoryProjectSetupRequest): Promise<FactoryProjectSetupSnapshot> => ({
+    ...snapshot({ ...request, action: "preview", expectedRevision: "r1", tracked: true, assignment: { workflowId: "pr-late" } }),
+    dispatchHolds: [
+      { model: "opus", reason: "The session closed.", roles: ["investigation", "repair"], threadBackend: "claude", threads: 2,
+        alternatives: [], alternativeCount: 0 },
+      { model: "opus", reason: "No managed review.", roles: ["review"], threadBackend: "claude", threads: 1, alternativeCount: 3,
+        alternatives: [{ backend: "codex", model: "backup", approval: "approved_fallback" }, { backend: "acp:grok", model: "grok-4", approval: "operator" }] },
+    ],
+  }));
+  mount(setup);
+  expect(await screen.findByText("Cannot run now · Investigation, Repair · opus · 2 Claude threads")).toBeVisible();
+  expect(screen.getByText("The session closed.")).toBeVisible();
+  expect(screen.getByText("No other model can run these steps now.")).toBeVisible();
+  expect(screen.getByText("Cannot run now · Independent review · opus · 1 Claude thread")).toBeVisible();
+  expect(screen.getByText("Could run instead · Codex / backup · Approved fallback")).toBeVisible();
+  const other = screen.getByText("Could run instead · Grok / grok-4 · Needs your approval");
+  expect(other.closest("ul")).toHaveTextContent("1 more");
+  expect(other.closest("div")!.querySelector("button")).toBeNull();
+  expect(setup).toHaveBeenCalledOnce();
+});
+
 it("reads through partial peers, binds the preview and reopens with the owner's saved exclusions and prompt order", async () => {
   let current = snapshot({ projectKey });
   const setup = vi.fn(async (request: FactoryProjectSetupRequest) => {

@@ -4863,15 +4863,30 @@ export class DesktopBackendRegistry {
   }
 
   stackThreadActive(thread: StackThreadRef): boolean {
-    return this.threadHasActiveTurn(thread.threadId, thread.backend)
-      || this.threadTurnQueue.hasDispatchInFlight(thread)
-      || this.threadHasBackgroundWork(thread);
+    return this.stackThreadActivity()(thread);
   }
 
-  private threadHasBackgroundWork(thread: StackThreadRef): boolean {
+  /** Answers for many threads from one index of background work. Use it at once, never across an await. */
+  stackThreadActivity(): (thread: StackThreadRef) => boolean {
+    const work = this.backgroundWorkIndex();
+    return (thread) => this.threadHasActiveTurn(thread.threadId, thread.backend)
+      || this.threadTurnQueue.hasDispatchInFlight(thread)
+      || this.threadHasBackgroundWork(thread, work);
+  }
+
+  private backgroundWorkIndex() {
+    let subAgents: Set<string> | undefined;
+    let claudeTasks: Set<string> | undefined;
+    return {
+      subAgents: () => subAgents ??= new Set(this.getInProgressThreadSnapshot().subAgentThreadKeys),
+      claudeTasks: () => claudeTasks ??= new Set(this.claudeBackend.backgroundTaskThreadIds()),
+    };
+  }
+
+  private threadHasBackgroundWork(thread: StackThreadRef, work = this.backgroundWorkIndex()): boolean {
     const key = buildThreadIdentityKey(thread.backend, thread.threadId);
-    return (this.getInProgressThreadSnapshot().subAgentThreadKeys?.includes(key) ?? false)
-      || (thread.backend === "claude" && this.claudeBackend.backgroundTaskThreadIds().includes(thread.threadId))
+    return work.subAgents().has(key)
+      || (thread.backend === "claude" && work.claudeTasks().has(thread.threadId))
       || this.getPendingRequestForThread(thread) !== undefined
       || this.threadWorkspaceService.threadHasBlockingWorkspaceMove(thread)
       || this.threadArchiveCoordinator.checkoutRestoreRecords.has(key);
@@ -15936,9 +15951,9 @@ export class DesktopBackendRegistry {
     }
   }
 
-  factoryClaudeAccount(threadId: string, model: string) {
+  factoryClaudeAccount(threadId: string, model?: string) {
     const backend: typeof this.claudeBackend & {
-      factorySessionAccountId?(threadId: string, model: string): string | undefined;
+      factorySessionAccountId?(threadId: string, model?: string): string | undefined;
     } = this.claudeBackend;
     return backend.factorySessionAccountId?.(threadId, model);
   }

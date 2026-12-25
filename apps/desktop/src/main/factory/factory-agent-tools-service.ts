@@ -65,7 +65,9 @@ import {
 } from "@pwragent/shared/factory-workflow";
 import { defaultFactoryDeliveryLoopConfig, type FactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
 import { resolveEnabledTrackers } from "@pwragent/owner-core/factory-tracker";
-import { projectSetupSnapshot, selectFactoryModels, setupRevision, type FactorySetupEnvironment, type FactorySetupOrigin } from "./factory-project-setup";
+import {
+  explainProjectDispatch, projectSetupSnapshot, selectFactoryModels, setupRevision, type FactorySetupEnvironment, type FactorySetupOrigin,
+} from "./factory-project-setup";
 import { factorySettingsRevision, raisesProjectAutomation } from "../settings/factory-project-automation";
 import { isFactoryProjectTracked } from "./factory-local-authority";
 import type { ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
@@ -231,9 +233,9 @@ export async function handleFactoryProjectSetup(
             : (enabledTrackers[0] ?? "none");
 
     const { ref, commitOid, path, found } = policy.source;
-    const snapshot = projectSetupSnapshot(projectKey, {
+    const snapshot = explainProjectDispatch(env, projectSetupSnapshot(projectKey, {
       ...env, localOnly: environment?.localOnly ?? githubStatus?.hasGithubOrigin === false,
-    }, project);
+    }, project));
     return { ok: true, data: {
       ...snapshot,
       modelChoices: env.modelChoices?.(),
@@ -387,7 +389,7 @@ export async function handleFactoryProjectSetup(
     const proposed = projectSetupSnapshot(projectKey, environment, project, {
       assignment: { ...current.assignment, automation }, tracked: true,
     });
-    if (args.preview) return { ok: true, data: { ...proposed } };
+    if (args.preview) return { ok: true, data: { ...explainProjectDispatch(environment, proposed) } };
     if (args.expectedPlanDigest !== proposed.plan.digest || raisesProjectAutomation(current.assignment, proposed.assignment)) {
       return { ok: false, error: { code: "policy_blocked", message: "Preview the current model plan and supply expectedPlanDigest." } };
     }
@@ -437,7 +439,7 @@ export async function handleFactoryProjectSetup(
   const proposed = projectSetupSnapshot(projectKey, environment, project, {
     assignment, tracked: true, preserveAutomation: !args.automation,
   });
-  if (args.preview) return { ok: true, data: { ...proposed } };
+  if (args.preview) return { ok: true, data: { ...explainProjectDispatch(environment, proposed) } };
   if (raisesProjectAutomation(previous, proposed.assignment)) {
     return { ok: false, error: { code: "policy_blocked", message: route } };
   }

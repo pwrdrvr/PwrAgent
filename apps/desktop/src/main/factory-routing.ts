@@ -4,7 +4,9 @@ import {
 } from "@pwragent/shared/turn-routing";
 import { BUILTIN_PR_LATE_WORKFLOW_ID } from "@pwragent/shared/factory-workflow";
 import { factoryDispatchThread } from "./factory/factory-dispatch-backend";
-import { factoryUsage, type CodingOwner } from "./factory/factory-selection-policy";
+import { FACTORY_THREAD_ACTIVE, factoryThreadDispatchHold } from "./factory/factory-dispatch-readiness";
+import type { CodingOwner } from "./factory/factory-selection-policy";
+import { factoryUsage } from "./factory/factory-selection-policy";
 import { selectFactoryCoding } from "./factory-selection";
 import type { FactoryLaunchOwner } from "./factory-automatic-scheduler";
 import type { TurnRoutingService } from "./turn-routing";
@@ -59,7 +61,7 @@ export async function factoryRouting(service: TurnRoutingService, request: unkno
 }
 
 export type FactoryRoutingOwner = {
-  registry: CodingOwner & Pick<import("./app-server/backend-registry").DesktopBackendRegistry, "hasActiveTurn">;
+  registry: CodingOwner & Pick<import("./app-server/backend-registry").DesktopBackendRegistry, "hasActiveTurn" | "stackThreadActive">;
   readSetup: FactoryLaunchOwner["readSetup"];
   now?: () => number;
 };
@@ -134,9 +136,16 @@ export async function factoryRuleOperation(
   if (!thread || typeof threadRef !== "string" || !setup.eligibleThreadRefs.includes(threadRef)
     || setup.automation.excludedThreadRefs.includes(threadRef)) return held("Thread excluded or unavailable on this owner.");
   if (registry.hasActiveTurn(thread.threadId, backend)) return held("Thread already running.");
+  // The same activity gate as dispatch. A background task can keep a verified session that still cannot run.
+  if (registry.stackThreadActive({ backend, threadId: thread.threadId })) return held(FACTORY_THREAD_ACTIVE);
+  const explain = async () => {
+    const { backends } = await registry.listBackends({ includeUnavailable: true });
+    const dispatchHold = factoryThreadDispatchHold(setup, registry, backends, now(), { backend, threadId: thread.threadId }, role);
+    return dispatchHold && { dispatchHold };
+  };
   if (setup.plan.holds.length || setup.plan.digest !== setup.assignment.attestedPlanDigest
     || setup.localPolicy?.autopilotMode !== "semi_auto" || !["semi_auto", "enforce"].includes(setup.effectiveMode)) {
-    return held(setup.plan.holds[0] ?? "Confirm Factory project policy and model plan.");
+    return { ...held(setup.plan.holds[0] ?? "Confirm Factory project policy and model plan."), ...await explain() };
   }
   if (stepKind !== "recovery" && (setup.workflow.workflowId !== BUILTIN_PR_LATE_WORKFLOW_ID || setup.workflow.prMode !== "late"
     || !setup.workflow.steps.some(step => step.kind === stepKind))) return held("Step unavailable in this workflow.");
@@ -145,5 +154,5 @@ export async function factoryRuleOperation(
     automation: setup.automation, planDigest: setup.plan.digest,
   }, registry, () => rule ? [...list().filter(item => item.id !== id), { ...rule, version: 0 }] : list(), now);
   if (decision.effective) delete decision.effective.factoryAccountId;
-  return decision;
+  return decision.effective ? decision : { ...decision, ...await explain() };
 }

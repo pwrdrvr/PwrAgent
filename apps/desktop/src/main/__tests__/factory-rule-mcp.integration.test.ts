@@ -71,12 +71,74 @@ it("uses a live full-access Factory Agent over MCP without granting profile or c
     now += 3_600_000;
     expect(await test()).toMatchObject({ structuredContent: { effective: { model: "primary" } } });
     expect(await call("delete", { projectKey, id: rule.id })).toMatchObject({ structuredContent: { deleted: true } });
+
+    // A Claude thread: its session closes after an ordinary turn, or Claude's own work keeps it open.
+    const accountId = "c".repeat(64);
+    const claudeThread = "pwragent://thread/implementer?backend=claude";
+    setup.eligibleThreadRefs.push(claudeThread);
+    setup.automation.models = { investigation: "opus", review: "opus", fallback: "backup" };
+    const { backends } = await registry.listBackends();
+    const claude = { kind: "claude", available: true, capabilities: { startTurn: true }, account: { accountId, planType: "max" },
+      launchpadOptions: { models: [{ id: "opus" }] } };
+    vi.mocked(registry.listBackends).mockResolvedValue({ ...providers, backends: [
+      { ...backends[0]!, capabilities: { ...backends[0]!.capabilities, reviewRunner: true } }, claude as never,
+    ] });
+    const session = vi.spyOn(registry, "factoryClaudeAccount").mockReturnValue(accountId);
+    const active = vi.spyOn(registry, "stackThreadActive").mockReturnValue(false);
+    const startTurn = vi.spyOn(registry, "startTurn");
+    const testClaude = (role: string, stepKind: string) => call("test", {
+      projectKey, threadRef: claudeThread, context: { backend: "claude", role, stepKind },
+    });
+    expect(await testClaude("investigation", "prompt")).toMatchObject({ structuredContent: { effective: { backend: "claude", model: "opus" } } });
+    const review = await testClaude("review", "review");
+    expect(review).toMatchObject({ structuredContent: { dispatchHold: {
+      model: "opus", reason: expect.stringMatching(/independent managed review/),
+      alternatives: [{ backend: "codex", model: "backup", approval: "approved_fallback" },
+        { backend: "codex", model: "primary", approval: "operator" }],
+    } } });
+    expect(review).not.toHaveProperty("structuredContent.effective.model");
+    active.mockReturnValue(true);
+    expect(await testClaude("investigation", "prompt")).toMatchObject({ structuredContent: { diagnostics: [expect.stringMatching(/background work/)] } });
+    active.mockReturnValue(false);
+    session.mockReturnValue(undefined);
+    setup.plan.holds.push("No live Claude session verifies the account.");
+    const closed = await testClaude("investigation", "prompt");
+    expect(closed).toMatchObject({ structuredContent: { dispatchHold: {
+      model: "opus", reason: expect.stringMatching(/ordinary completed turn/), alternatives: [], alternativeCount: 0,
+    } } });
+    expect(closed).not.toHaveProperty("structuredContent.effective.model");
+    expect(JSON.stringify([review, closed])).not.toContain(accountId);
+    expect(startTurn).not.toHaveBeenCalled();
+    expect(setup.automation.models).toEqual({ investigation: "opus", review: "opus", fallback: "backup" });
     registryModules(registry).turnState.unregisterTurn("codex:manager:live");
     expect(await test()).toMatchObject({ isError: true });
   } finally {
     await client.close();
     vi.restoreAllMocks();
     registry.assignedAgents = undefined;
+    await registry.close();
+    db.close();
+  }
+});
+
+it("answers for many threads from one snapshot of running work, as each thread alone would be answered", async () => {
+  const db = openInMemoryStateDb();
+  const registry = createDesktopBackendRegistry({
+    codexClient: new MockBackendClient({}), overlayStore: new SqliteOverlayStore(db), isBootstrapMode: () => false,
+  });
+  try {
+    const { claudeBackend } = registry as unknown as { claudeBackend: { backgroundTaskThreadIds(): string[] } };
+    vi.spyOn(claudeBackend, "backgroundTaskThreadIds").mockReturnValue(["t-1"]);
+    registryModules(registry).turnState.reserveStart("t-2", "turn");
+    const threads = Array.from({ length: 200 }, (_, i) => ({ backend: i % 2 ? "claude" as const : "codex" as const, threadId: `t-${i}` }));
+    const alone = threads.map((thread) => registry.stackThreadActive(thread));
+    expect(threads.filter((_, i) => alone[i]).map((thread) => thread.threadId)).toEqual(["t-1", "t-2"]);
+    const snapshot = vi.spyOn(registry as unknown as { getInProgressThreadSnapshot(): object }, "getInProgressThreadSnapshot");
+    const active = registry.stackThreadActivity();
+    expect(threads.map(active)).toEqual(alone);
+    expect(snapshot).toHaveBeenCalledOnce();
+  } finally {
+    vi.restoreAllMocks();
     await registry.close();
     db.close();
   }

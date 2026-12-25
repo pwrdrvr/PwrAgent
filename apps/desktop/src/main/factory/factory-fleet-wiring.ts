@@ -52,7 +52,7 @@ export function createDesktopFactoryFleet(deps: DesktopFactoryFleetDeps): Factor
   const settings = createFactoryFleetSettings({
     limitUsd: (projectKey) => factoryFleetSpendLimit(config.read("factory"), { projectKey }, localInstanceId() ?? ""),
     reconciler: createDesktopFactorySetupReconciler(service),
-    setup: async (request) => await service.factoryProjectSetup(request),
+    setup: async (request) => await service.factoryProjectSetup(request, { explainDispatch: false }),
     async lowerAssignment(projectKey, change) {
       const factory = config.read("factory");
       const current = factory.workflowLibrary?.assignments[projectKey] ?? { workflowId: BUILTIN_PR_EARLY_WORKFLOW_ID };

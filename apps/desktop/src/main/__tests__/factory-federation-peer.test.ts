@@ -6,6 +6,7 @@ import {
   FEDERATION_BACKEND_METHOD_CAPABILITIES,
   FEDERATION_BACKEND_METHODS,
 } from "@pwragent/federation/federation-backend-methods";
+import type { BackendSummary, ListBackendsRequest } from "@pwragent/shared/contracts/backend";
 import { FEDERATION_CAPABILITIES } from "@pwragent/shared/contracts/federation";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import * as factoryBranchEvidence from "../factory/factory-branch-evidence";
@@ -37,10 +38,13 @@ import {
   FACTORY_FEDERATION_CAPABILITY,
   type FactoryLocalItem,
   type FactoryPeerLocalItemsResponse,
+  type FactoryProjectAutomation,
+  type FactoryProjectSetupSnapshot,
 } from "@pwragent/shared/factory-workflow";
 import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { appServerService, resetAppServerServiceForTests } from "../app-server/desktop-app-server-service";
 import * as threadGitActions from "../app-server/thread-git-actions";
+import { selectFactoryCoding } from "../factory-selection";
 import * as leaseModule from "../runtime-lease-manager";
 import { indexFactoryOwnershipThreads } from "../factory/factory-local-threads";
 import * as registryModule from "../app-server/backend-registry";
@@ -723,6 +727,55 @@ describe("factory-federation-peer", () => {
       } as unknown as ReturnType<typeof desktopSettingsModule.getDesktopSettingsService>);
       const env = await appServerService.readFactorySetupEnvironment(key);
       expect(env.modelPlan({ decision }).holds.some((message) => message.includes("decision model"))).toBe(!named);
+    });
+
+    // Setup once read only available providers, so it named the wrong cause and called a refused model ready.
+    it.each([
+      { opus: "unavailable", shared: "unavailable" }, { opus: "unavailable", shared: "absent" },
+      { opus: "available", shared: "unavailable" }, { opus: "available", shared: "available" }, { opus: "available", shared: "absent" },
+    ] as const)("explains the same catalog dispatch reads when Claude is $opus and a second provider of the model is $shared", async (state) => {
+      resetAppServerServiceForTests();
+      const local = appServerService as unknown as { factoryOwnershipInventory(): Promise<never[]> };
+      vi.spyOn(local, "factoryOwnershipInventory").mockResolvedValue([]);
+      const provider = (kind: string, available: boolean, model: string) => ({
+        kind, available, account: { accountId: "a".repeat(64), planType: "pro" }, capabilities: { startTurn: true, reviewRunner: true },
+        launchpadOptions: { models: [{ id: model }] },
+      }) as unknown as BackendSummary;
+      const backends = [
+        provider("codex", true, "gpt-main"), provider("claude", state.opus === "available", "opus"),
+        ...state.shared === "absent" ? [] : [provider("acp:gemini", state.shared === "available", "gpt-main")],
+      ];
+      const registry = {
+        listBackends: async (request?: ListBackendsRequest) => ({
+          fetchedAt: 0, backends: request?.includeUnavailable ? backends : backends.filter((entry) => entry.available),
+        }),
+        stackThreadActive: () => false, stackThreadActivity: () => () => false, factoryUsageWindows: () => [],
+        factoryClaudeAccount: () => "a".repeat(64), factoryReviewerSupported: () => true, codexThreadProvider: () => undefined,
+      } as unknown as ReturnType<typeof registryModule.getDesktopBackendRegistry>;
+      vi.spyOn(registryModule, "getDesktopBackendRegistry").mockReturnValue(registry);
+      vi.spyOn(desktopSettingsModule, "getDesktopConfigStore").mockReturnValue({
+        read: () => ({ instanceLabel: "local" }),
+      } as unknown as ReturnType<typeof desktopSettingsModule.getDesktopConfigStore>);
+      vi.spyOn(desktopSettingsModule, "getDesktopSettingsService").mockReturnValue({
+        readFactoryDecisionBindings: async () => ({}),
+      } as unknown as ReturnType<typeof desktopSettingsModule.getDesktopSettingsService>);
+      const env = await appServerService.readFactorySetupEnvironment("directory:/fixture");
+      // The approval catalog still lists available providers only.
+      expect(env.modelChoices?.().coding.map((choice) => choice.backend)).not.toContain(state.opus === "unavailable" ? "claude" : "none");
+      for (const [backend, model] of [["claude", "opus"], ["codex", "gpt-main"]] as const) {
+        const automation = {
+          models: { investigation: model }, modelOptions: {}, mode: "live", paused: false, excludedThreadRefs: [], spendUsd: 4, turnMaxUsd: 2,
+        } as unknown as FactoryProjectAutomation;
+        const dispatched = await selectFactoryCoding({
+          projectKey: "directory:/fixture", role: "investigation", stepKind: "prompt", backend, threadId: "t", threadRef: "t",
+          automation, planDigest: "plan",
+        }, registry, () => []);
+        const holds = env.dispatchHolds!({
+          automation, plan: { digest: "plan", summaries: [], holds: [] }, assignment: { workflowId: "pr-late", attestedPlanDigest: "plan" },
+          eligibleThreadRefs: [`pwragent://thread/t?backend=${backend}`],
+        } as unknown as FactoryProjectSetupSnapshot);
+        expect(holds.map((hold) => hold.reason)).toEqual(dispatched.effective ? [] : [dispatched.diagnostics.at(-1)]);
+      }
     });
 
     function ownershipPeer(repositoryKey: string) {

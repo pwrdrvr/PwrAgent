@@ -13,6 +13,7 @@ import { DurableConfigSnapshotStore } from "../storage/durable-config-snapshot-s
 import { SetupProposalStore } from "@pwragent/sqlite-storage/setup-proposal-store";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import { factorySetupModelCatalog, type factoryModelChoices, type FactorySetupEnvironment } from "../factory/factory-project-setup";
+import { factoryProjectDispatchHolds } from "../factory/factory-dispatch-readiness";
 import { createFactorySetupReconciler } from "../factory/factory-setup-reconciliation";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
@@ -84,12 +85,18 @@ decision_model = "jev-latest"
       id, supportsReasoning: true, reasoningEfforts: ["high", "low"], contextWindow: 200000,
     })) },
   }];
+  // Claude is installed, but its last turn completed and closed the session that verified its account.
+  const closedClaude = { kind: "claude" as const, available: true, launchpadOptions: { models: [{ id: "opus" }] } };
+  const threadRef = "pwragent://thread/implementer?backend=claude";
   const environment = async (): Promise<FactorySetupEnvironment> => ({
     owner: { instanceId: "fixture", label: "Fixture" }, ownership: { complete: true, warnings: [] },
-    localOnly: false, localThreadRefs: [], repositoryKey: "github.com/example/fixture",
+    localOnly: false, localThreadRefs: [threadRef], repositoryKey: "github.com/example/fixture",
     githubEnabled: true, recoveryEnabled: true, config: settings.read("factory"),
     jevModel: binding()?.model, decisionRevision: () => binding()?.accountRevision,
-    ...factorySetupModelCatalog(catalog, [binding()]),
+    ...factorySetupModelCatalog([...catalog, closedClaude], [binding()]),
+    dispatchHolds: setup => factoryProjectDispatchHolds(setup, registry, [...catalog, closedClaude].map(entry => ({
+      ...entry, capabilities: { startTurn: true, reviewRunner: entry.kind === "codex" },
+    })) as never, 1),
   });
   const readRegisteredPolicy = async () => ({
     directory: nonRepositoryCwd, origin: { host: "github.com", owner: "example", repo: "fixture" },
@@ -172,6 +179,12 @@ decision_model = "jev-latest"
     expectSqliteWriteBudget({ scenario: "factory-set-models-preview", writes: dryRun.writes,
       note: "Preview Factory models via MCP without persisting settings" });
     const preview = dryRun.result.structuredContent as { plan: { digest: string } };
+    expect(before.modelChoices.awaitingSession).toEqual(["opus"]);
+    expect(preview).toMatchObject({ dispatchHolds: expect.arrayContaining([expect.objectContaining({
+      model: "inspect", roles: ["investigation"], threadBackend: "claude", threads: 1, alternatives: [],
+      reason: "Implementing session is pinned to its provider.",
+    })]) });
+    expect((await call(configure, { ...args, models: { investigation: "opus" }, modelOptions: {} })).isError).toBe(true);
     expect(preview).toMatchObject({ automation: { models: args.models, modelOptions: args.modelOptions } });
     expect(save).not.toHaveBeenCalled();
     const update = { ...args, preview: false, expectedPlanDigest: preview.plan.digest };

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
+import { formatFactoryBackendName, type FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import {
   BUILTIN_PR_LATE_WORKFLOW_ID,
   FACTORY_LAUNCH_REQUEST_CEILINGS,
@@ -250,6 +250,7 @@ function LaunchSummary({ snapshot }: { snapshot: Snapshot }) {
           ))}</ul>
           {plan.summaries.map((summary, i) => <p key={i}>{summary}</p>)}
           {plan.holds.map((reason, i) => <p key={i}>Held · {reason}</p>)}
+          {snapshot.dispatchHolds?.map((hold, i) => <DispatchHold key={i} hold={hold} />)}
           <ol>{workflow.steps.map((step) => {
             const row = rows.get(step.id);
             return <li key={step.id}>
@@ -262,6 +263,23 @@ function LaunchSummary({ snapshot }: { snapshot: Snapshot }) {
         </>
       )}
     </section>
+  );
+}
+
+function DispatchHold({ hold }: { hold: NonNullable<Snapshot["dispatchHolds"]>[number] }) {
+  const { roles, model, threadBackend, threads, reason, alternatives, alternativeCount } = hold;
+  const more = alternativeCount - alternatives.length;
+  return (
+    <div>
+      <p>Cannot run now · {roles.map((role) => launchRoles[role]).join(", ")} · {model} · {threads} {formatFactoryBackendName(threadBackend)} {threads === 1 ? "thread" : "threads"}</p>
+      <p>{reason}</p>
+      {alternatives.length > 0
+        ? <ul>{alternatives.map((item) => (
+          <li key={item.backend + item.model}>Could run instead · {formatFactoryBackendName(item.backend)} / {item.model} · {
+            item.approval === "approved_fallback" ? "Approved fallback" : "Needs your approval"}</li>
+        ))}{more > 0 && <li>{more} more</li>}</ul>
+        : <p>No other model can run {roles.length === 1 ? "this step" : "these steps"} now.</p>}
+    </div>
   );
 }
 

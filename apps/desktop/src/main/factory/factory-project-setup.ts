@@ -3,13 +3,15 @@ import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
 import { reasoningEffortsForModel } from "@pwragent/shared/model-defaults";
 import { capableCodingModel, factoryCodingAccountRef } from "./factory-selection-policy";
 import { factoryFleetSpendLimit } from "@pwragent/owner-core/factory-fleet";
+import { getMainLogger } from "../log";
 import type { ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import {
   allFactoryWorkflows, BUILTIN_PR_EARLY_WORKFLOW_ID, FACTORY_LAUNCH_REQUEST_CEILINGS,
   factoryOpenPrAuthority, normalizeWorkflowSteps,
   resolveEffectiveProjectWorkflow, resolveFactoryProjectAutomation, resolvePromptSnippet,
-  type FactoryModelSelection, type FactoryProjectAutomation, type FactoryProjectSetupRequest, type FactoryProjectSetupSnapshot,
+  type FactoryModelSelection, type FactoryProjectAutomation, type FactoryProjectDispatchHold, type FactoryProjectSetupRequest,
+  type FactoryProjectSetupSnapshot,
   type FactoryProjectWorkflowAssignment, type FactoryWorkflowLibrarySnapshot,
 } from "@pwragent/shared/factory-workflow";
 import { OPENAI_FACTORY_DECISION_MAX_USD } from "@pwragent/shared/factory-landing-risk";
@@ -21,7 +23,7 @@ import { isFactoryProjectTracked } from "./factory-local-authority";
 
 type Setup = FactoryProjectSetupSnapshot;
 type Assignment = FactoryProjectWorkflowAssignment;
-type Plan = Setup["plan"] & { invalidChoices?: string[] };
+type Plan = Setup["plan"] & { invalidChoices?: string[]; awaitingSession?: boolean };
 
 export interface FactorySetupOrigin {
   host: string;
@@ -42,10 +44,14 @@ export interface FactorySetupEnvironment {
   config: FactorySetupConfig;
   localOnly: boolean;
   modelChoices?(): ReturnType<typeof factoryModelChoices>;
+  /** Costs a pass over the eligible threads, so only readback asks for it. */
+  dispatchHolds?(setup: Setup): FactoryProjectDispatchHold[];
   modelPlan(models: FactoryModelSelection["models"], options?: FactoryModelSelection["modelOptions"]): Plan;
 }
 
 export interface FactorySetupOwnerPorts {
+  /** Set for a person or Agent reading setup, not for scheduler reads. */
+  explainDispatch?: boolean;
   readRegisteredPolicy(projectKey: string): Promise<ParsedFactoryPolicy & { origin?: FactorySetupOrigin }>;
   environment(projectKey: string, origin?: FactorySetupOrigin): Promise<FactorySetupEnvironment>;
   saveAssignment(
@@ -62,6 +68,7 @@ const claudeSessionRequirement = "Claude requires an existing idle first-party s
 /** Only return unambiguous owner-advertised routes. No provider call, raw account ID or credentials. */
 export function factoryModelChoices(backends: Catalog, decisions: readonly (Decision | undefined)[]) {
   const coding = [];
+  const awaitingSession: string[] = [];
   const counts = new Map<string, number>();
   for (const backend of backends) {
     for (const { id } of backend.launchpadOptions?.models ?? []) counts.set(id, (counts.get(id) ?? 0) + 1);
@@ -69,10 +76,16 @@ export function factoryModelChoices(backends: Catalog, decisions: readonly (Deci
   for (const backend of backends) {
     const { kind, available, discoveryPending, launchpadOptions, account, capabilities } = backend;
     const accountRef = factoryCodingAccountRef(backend);
-    if (!available || discoveryPending || backend.codexOpenAiProviderEnabled === false || !accountRef || !account?.planType) continue;
+    if (!available || discoveryPending || backend.codexOpenAiProviderEnabled === false) continue;
+    const verified = accountRef && account?.planType;
+    if (!verified && kind !== "claude") continue;
     for (const model of launchpadOptions?.models ?? []) {
       const { id } = model;
       if (model.providerId || counts.get(id) !== 1 || !capableCodingModel(id) || id.length > 128 || codexProviderIdOfModel(id)) continue;
+      if (!verified) {
+        awaitingSession.push(id);
+        continue;
+      }
       coding.push({
         model: id, backend: kind, plan: account.planType, accountRef,
         ...(kind === "claude" ? { sessionRequirement: claudeSessionRequirement } : {}),
@@ -85,6 +98,8 @@ export function factoryModelChoices(backends: Catalog, decisions: readonly (Deci
   }
   return {
     coding,
+    // Advertised by Claude, but no live session currently verifies whose account would run them.
+    ...(awaitingSession.length ? { awaitingSession } : {}),
     holds: backends.some((backend) => backend.kind === "claude" && (!backend.account?.accountId || !backend.account.planType))
       ? [claudeSessionRequirement] : [],
     decision: decisions.flatMap((item) => item?.accountRevision ? [{
@@ -104,10 +119,11 @@ export function factoryModelPlan(
 export function factorySetupModelCatalog(backends: Catalog, decisions: readonly (Decision | undefined)[]) {
   const choices = factoryModelChoices(backends, decisions);
   const coding = new Map(choices.coding.map((choice) => [choice.model, choice]));
+  const awaiting = new Set(choices.awaitingSession);
   return {
     modelChoices: () => choices,
     modelPlan: (models: FactoryModelSelection["models"], options?: FactoryModelSelection["modelOptions"]) =>
-      evaluateModelPlan(models, choices.decision, coding, options),
+      evaluateModelPlan(models, choices.decision, coding, awaiting, options),
   };
 }
 
@@ -115,11 +131,12 @@ type Choices = ReturnType<typeof factoryModelChoices>;
 
 function evaluateModelPlan(
   models: FactoryModelSelection["models"], decisions: Choices["decision"],
-  coding: ReadonlyMap<string, Choices["coding"][number]>, modelOptions?: FactoryModelSelection["modelOptions"],
+  coding: ReadonlyMap<string, Choices["coding"][number]>, awaiting: ReadonlySet<string>, modelOptions?: FactoryModelSelection["modelOptions"],
 ): Plan {
   const summaries: string[] = [];
   const holds: string[] = [];
   const invalidChoices: string[] = [];
+  let awaitingSession = false;
   function invalid(reason: string) {
     holds.push(reason);
     invalidChoices.push(reason);
@@ -141,6 +158,12 @@ function evaluateModelPlan(
       return [role, route.provider, id, route.accountRef, ...ref ? [ref] : []];
     }
     const route = coding.get(id);
+    if (awaiting.has(id)) {
+      awaitingSession = true;
+      const reason = `No live Claude session verifies the account and plan for ${id}. Claude closes its session after an ordinary completed turn.`;
+      if (!holds.includes(reason)) invalid(reason);
+      return [role, id];
+    }
     if (!route || (ref && ref !== route.accountRef)) {
       invalid(`Cannot verify a unique provider, account and plan for ${role} (${id}).`);
       return [role, id];
@@ -154,7 +177,8 @@ function evaluateModelPlan(
     summaries.push(`${role} · ${route.backend} / ${id} · ${route.plan} (${route.accountRef.slice(0, 8)})${details ? " · " + details : ""}`);
     return [role, id, route.accountRef, ...ref ? [ref] : [], ...reasoningEffort || contextWindow ? [reasoningEffort, contextWindow] : []];
   });
-  return { digest: setupDigest(bindings), summaries, holds, ...invalidChoices.length ? { invalidChoices } : {} };
+  return { digest: setupDigest(bindings), summaries, holds, ...invalidChoices.length ? { invalidChoices } : {},
+    ...awaitingSession ? { awaitingSession } : {} };
 }
 
 /** A role patch never resets another model or silently moves its account binding. */
@@ -260,7 +284,9 @@ export function projectSetupSnapshot(
   if (plan.holds.length || assignment.attestedPlanDigest !== plan.digest) {
     delete automation.jevMaxUsd;
     delete automation.turnMaxUsd;
-    if (assignment.attestedPlanDigest !== plan.digest) plan.holds.push("Preview and confirm the current model costs in Factory setup.");
+    // Confirming costs again cannot help while the account behind them is unverified.
+    const awaiting = plan.awaitingSession && assignment.attestedPlanDigest;
+    if (!awaiting && assignment.attestedPlanDigest !== plan.digest) plan.holds.push("Preview and confirm the current model costs in Factory setup.");
   }
   // A missing policy file defaults to off without anyone choosing it. An explicit
   // off, or a policy that could not be read, still withholds approved calls.
@@ -299,13 +325,20 @@ export function projectSetupSnapshot(
     automation, workflow, profileWorkflow, preview, plan, openPrAuthority, revision: setupRevision(projectKey, env, parsed) };
 }
 
+/** Readback alone explains dispatch. The authority never reads this field. */
+export function explainProjectDispatch(env: FactorySetupEnvironment, setup: Setup): Setup {
+  const dispatchHolds = env.dispatchHolds?.(setup);
+  return dispatchHolds?.length ? { ...setup, dispatchHolds } : setup;
+}
+
 export async function operatorProjectSetup(ports: FactorySetupOwnerPorts, input: FactoryProjectSetupRequest): Promise<Setup> {
   const { operatorSetup } = await import("../agent-tools/factory-project-setup-validation");
   const request = operatorSetup.parse(input);
   const { projectKey } = request;
   const parsed = await ports.readRegisteredPolicy(projectKey);
   const env = await ports.environment(projectKey, parsed.origin);
-  if (!("action" in request)) return projectSetupSnapshot(projectKey, env, parsed);
+  const explain = (setup: Setup) => ports.explainDispatch ? explainProjectDispatch(env, setup) : setup;
+  if (!("action" in request)) return explain(projectSetupSnapshot(projectKey, env, parsed));
   if (request.expectedRevision !== setupRevision(projectKey, env, parsed)) throw new Error("Refresh Factory setup. The policy changed.");
   const library = env.config.workflowLibrary;
   const assignment: Assignment = { ...request.assignment };
@@ -317,7 +350,7 @@ export async function operatorProjectSetup(ports: FactorySetupOwnerPorts, input:
     assignment.override = { ...assignment.override, steps: normalizeWorkflowSteps(assignment.override.steps) };
   }
   const preview = projectSetupSnapshot(projectKey, env, parsed, { ...request, assignment });
-  if (request.action === "preview") return preview;
+  if (request.action === "preview") return explain(preview);
   if (!env.ownership.complete) throw new Error("Cannot verify Factory ownership. Refresh before saving.");
   if (request.reattestCosts && (request.expectedPlanDigest !== preview.plan.digest || preview.plan.holds.length)) {
     throw new Error("Preview the verified model plan again before confirming costs.");
@@ -329,9 +362,17 @@ export async function operatorProjectSetup(ports: FactorySetupOwnerPorts, input:
     projectKey, preview.assignment, factorySettingsRevision(env.config, projectKey), request.tracked, decisionRevision,
   );
   // An untrack can revoke access to the directory. Acknowledge the write from its committed result.
-  return projectSetupSnapshot(projectKey, {
+  const committed = projectSetupSnapshot(projectKey, {
     ...env, config: {
       ...env.config, workflowLibrary: saved, tracking: { ...env.config.tracking, [projectKey]: request.tracked },
     },
   }, parsed);
+  try {
+    return explain(committed);
+  } catch (error) {
+    getMainLogger("pwragent:factory-setup").warn("could not explain dispatch after a Factory setup save", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return committed;
+  }
 }
