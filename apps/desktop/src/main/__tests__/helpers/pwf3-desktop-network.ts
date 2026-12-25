@@ -189,11 +189,13 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     const receiveEnvelope = vi.fn((_envelope: FederationProtocolEnvelope): void => legacy());
     const inheritedOrigin = vi.fn((_actor: string, _via: string): string | undefined => undefined);
     const untrusted = new Set<string>();
+    const hostPolicy: { executionModes?: ReturnType<NonNullable<Host["executionModes"]>> } = {};
     const engine = bindDesktopEngine(policy, carrier, {
       routedThreadsVersion: () => ownerThreadsVersion ?? carrier.profiles.get(2),
       desktop, inheritedOrigin, originRoot: join(root, local), directory: () => [], resourceCheckoutProtocol: () => undefined,
       full: () => true, capabilities: () => caps, permissions: () => permissions,
       ...(peerAdmin && { allowPeerAdmin: () => true }),
+      executionModes: () => hostPolicy.executionModes,
       routing: { local, next: peer => routes.get(peer), revoked: peer => untrusted.has(peer),
         source: (peer, via) => routes.get(peer) === via ? sourceCapabilities.get(peer) ?? caps : undefined },
       callbacks: () => ({ onEnvelope: receiveEnvelope }), connected(connection) { connections.set(connection.peerId, connection); }, disconnected() {},
@@ -201,7 +203,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
       services: () => services, pty: () => pty, output: vi.fn(),
     });
     close.push(() => engine.dispose());
-    return { identity, pem, engine, inheritedOrigin, connections, receiveEnvelope, pty: pty!, writers, ack, services, threadExists, screen, desktop, carrier, routes, sourceCapabilities, permissions, listeners, caps, entries, turnViewers, turnStore, reads, untrust: (peer: string) => { untrusted.add(peer); } };
+    return { hostPolicy, identity, pem, engine, inheritedOrigin, connections, receiveEnvelope, pty: pty!, writers, ack, services, threadExists, screen, desktop, carrier, routes, sourceCapabilities, permissions, listeners, caps, entries, turnViewers, turnStore, reads, untrust: (peer: string) => { untrusted.add(peer); } };
   }
 
   type Node = ReturnType<typeof node>;

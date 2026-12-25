@@ -46,14 +46,17 @@ export function requestedAccess(request: Dispatch | DomainRead | Lookup): string
   }
 }
 
-function requestOrigin(request: Dispatch | DomainRead | Lookup) {
+function requestOrigin(request: Dispatch | DomainRead | Lookup): { kind: string; threadTodo?: object } | undefined {
   if (!("typedInput" in request)) return undefined;
   switch (request.tag) {
     case "turn.start":
     case "launchpad.materialize":
       return request.typedInput.messageOrigin;
-    case "schedule.upsert":
-      return request.typedInput.scheduleWrite?.turn?.messageOrigin;
+    case "schedule.upsert": {
+      const write = request.typedInput.scheduleWrite;
+      if (write?.turn?.messageOrigin) return write.turn.messageOrigin;
+      return write?.operation === "create" && write.origin && write.origin !== "desktop" ? { kind: write.origin } : undefined;
+    }
     default:
       return undefined;
   }
@@ -61,13 +64,19 @@ function requestOrigin(request: Dispatch | DomainRead | Lookup) {
 
 /**
  * Only the peer's own operator can ask for Full Access. A delegated caller,
- * such as a phone or an agent's durable send, never can. Neither can an agent
- * or automation, unless the operator started its to-do card. Refuse before the
- * command is admitted: a refusal inside it is recorded as an unknown outcome.
+ * such as a phone or an agent's durable send, never can. Neither can a request
+ * attributed to an agent or automation, unless the operator started its to-do
+ * card. Some commands carry no attribution: there, the access ceiling on the
+ * agent's own instance applies. An owner can also limit its modes. Refuse
+ * before the command is admitted: a refusal inside it is recorded as an
+ * unknown outcome.
  */
-export function allowsRequestedAccess(request: Dispatch | DomainRead | Lookup, callerNamespace: string | undefined): boolean {
+export function allowsRequestedAccess(request: Dispatch | DomainRead | Lookup, callerNamespace: string | undefined,
+  ownerModes?: readonly ThreadExecutionMode[]): boolean {
   const mode = requestedAccess(request);
-  if (mode !== "full-access") return mode === undefined || isThreadExecutionMode(mode);
+  if (mode === undefined) return true;
+  if (!isThreadExecutionMode(mode) || (ownerModes && !ownerModes.includes(mode))) return false;
+  if (mode !== "full-access") return true;
   const origin = requestOrigin(request);
   return !callerNamespace && (!origin || !!origin.threadTodo);
 }

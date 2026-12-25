@@ -39,7 +39,7 @@ import {
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { Pwf3GrantScope, WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { type Dispatch, type DomainRead, type Lookup, type Receipt, type ReplayCursor, type ResourceRef, type SubscriptionChange, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
-import type { AppServerThreadEntry, AppServerThreadMessage } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerThreadEntry, AppServerThreadMessage, ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
 import { qualifyThreadUrlsInText } from "@pwragent/shared/contracts/thread-link";
 import { MCP_RESOURCE_IMAGE_MIME_TYPES } from "@pwragent/shared/transcript-image-sources";
 import type { HistorySegment, HistoryWindow } from "../app-server/pwf3-history-projection";
@@ -88,6 +88,8 @@ type DesktopHost = Omit<Host, "domain" | "nativeScopes" | "historySearch" | "res
   routedThreadsVersion?(peer: string): number | undefined;
   draining?(): boolean;
   allowPeerAdmin?: (viewer: string, target: string) => boolean;
+  /** The access levels this owner's configuration allows. Undefined allows all. */
+  executionModes?(): readonly ThreadExecutionMode[] | undefined;
   desktop: Services;
 };
 
@@ -546,7 +548,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           || request.tag === "todo.ack" || request.tag === "todo.deploy" || request.tag === "research.work"
           || request.tag === "research.prepare" || request.tag === "research.update"
           || request.tag === "research.harnessStart")) unsupported();
-        if (!allowsRequestedAccess(request, context.callerNamespace)) return false;
+        if (!allowsRequestedAccess(request, context.callerNamespace, host.executionModes?.())) return false;
         if (request.tag === "owner.watch") {
           return !context.callerNamespace && publisher.visible(context.authenticatedOrigin, { topic: "owner", scope: request.selector });
         }
@@ -589,6 +591,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         if (request.tag.startsWith("schedule.") && context.callerNamespace) return false;
         if (request.tag === "schedule.upsert" && "typedInput" in request) {
           const write = request.typedInput.scheduleWrite;
+          const turn = write?.turn;
+          if (turn && (turn.sandbox !== undefined || turn.approvalPolicy !== undefined || turn.steerFallbackInputSource)) return false;
           if (write?.operation === "create" && write.origin === "messaging" && write.review?.todo
             && !caps.includes("messaging_route")) return false;
         }
@@ -1433,8 +1437,13 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
       : query.tag === "usage.analysis" ? 120000 : query.tag === "git.forge" ? 60000 : 30000;
     return unwrap(await domain.read(query, budget, signal ?? AbortSignal.timeout(budget)));
   };
+  function assertAccessSupported(mode: string | undefined) {
+    if (mode === "full-access" && threadsVersion < FULL_ACCESS_THREADS_VERSION) {
+      throw new Error("Update PwrAgent on this instance, and on any gateway used to reach it, to use Full Access from here.");
+    }
+  }
   return {
-    peer, localInstanceId, sessionSignal, domain, history, desktopHistory: threadsVersion >= 4, threadsVersion, hasScope, navigation, transfers, shareRead, digests, fileSession, resources: app.resources, subscriptions: app.subscriptions,
+    assertAccessSupported, peer, localInstanceId, sessionSignal, domain, history, desktopHistory: threadsVersion >= 4, threadsVersion, hasScope, navigation, transfers, shareRead, digests, fileSession, resources: app.resources, subscriptions: app.subscriptions,
     read,
     async dispatch(command: DesktopCommand, signal?: AbortSignal) {
       return this.command({ ...command, owner: peer, payloadHash: new Uint8Array(32) }, signal);
@@ -1676,9 +1685,8 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
       // its nested command fields while the digest is pending.
       const request = structuredClone(input);
       if (request.owner !== peer) throw new CommandError(E.ERR_SCOPE_DENIED);
-      if (threadsVersion < FULL_ACCESS_THREADS_VERSION && requestedAccess(request) === "full-access") {
-        throw new Error("Update PwrAgent on this instance, and on any gateway used to reach it, to use Full Access from here.");
-      }
+      const access = requestedAccess(request);
+      assertAccessSupported(access);
       // THREADS_CORE v3 uses the V1 inbox hash, verified over reconstructed
       // bytes at the owner. Transient resource handles never enter identity.
       const payloadHash = request.tag === "turn.start" && request.target.durableFiles && request.typedInput.durableFiles
@@ -1733,7 +1741,8 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
           code, requestId: request.requestId, uncertain: true, retryable: false,
         });
       }
-      throw Object.assign(new Error("PWF3 command failed (" + code + ")"), error, { requestId: request.requestId });
+      throw Object.assign(new Error(access === "full-access" && code === E.ERR_SCOPE_DENIED
+        ? "The other instance does not allow Full Access from here." : "PWF3 command failed (" + code + ")"), error, { requestId: request.requestId });
     },
   };
 }
@@ -2612,6 +2621,8 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.materializeDirectoryLaunchpad(...args);
     const [{ directoryKey, launchpad, input, federationTarget: _target, collaborationMode, ...settings }, options] = args;
+    // Refuse before uploading the draft's images.
+    client.assertAccessSupported(launchpad?.executionMode);
     const signal = AbortSignal.timeout(600000);
     const sender = this.localId?.();
     const staged = input && await prepareDesktopTurnInput(input.map(item => sender && item.type === "text"

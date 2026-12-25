@@ -492,9 +492,6 @@ function scheduledPayload(thread: ThreadKey, write: NonNullable<Infer<typeof com
   viewer: string) {
   const { turn, review } = write;
   if (turn) {
-    if (turn.sandbox === "danger-full-access" || turn.steerFallbackInputSource) {
-      throw new CommandError(E.ERR_SCOPE_DENIED);
-    }
     return { turn: { ...turn, ...(turn.messageOrigin && { messageOrigin: authenticateMessageOrigin({
       messageOrigin: turn.messageOrigin, sourceInstanceId: viewer,
     }) }) } };

@@ -158,6 +158,46 @@ it("refuses an unknown access level before admitting the command", async () => {
   expect(set).not.toHaveBeenCalled();
 });
 
+it.each([false, true])("refuses a level the owner's configuration does not allow, before admitting it (gateway %s)", async routed => {
+  const graph = await network(routed);
+  const { run, seen } = operations(graph);
+  // An Outpost can limit its execution modes.
+  graph.owner.hostPolicy.executionModes = ["default"];
+  for (const [name, send] of Object.entries(run)) {
+    if (replies.has(name)) continue;
+    const refused = await send("full-access").catch((error: unknown) => error);
+    expect(refused).toMatchObject({ code: E.ERR_SCOPE_DENIED, message: "The other instance does not allow Full Access from here." });
+    expect(refused).not.toHaveProperty("uncertain");
+    await expect(send("auto")).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  }
+  expect(seen).not.toHaveBeenCalled();
+  await run.set("default");
+  expect(seen).toHaveBeenCalledExactlyOnceWith("set", "default");
+});
+
+it.each([
+  { approvalPolicy: "never" }, { sandbox: "workspace-write" }, { sandbox: "danger-full-access" },
+])("refuses a raw override on a scheduled turn before admitting it: %o", async override => {
+  const graph = await network(false);
+  const { seen } = operations(graph);
+  await expect(graph.backend.createScheduledThreadAction({
+    ...thread, kind: "turn", scheduledFor: 400, displayText: "go", turn: { input, ...override },
+  })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(seen).not.toHaveBeenCalled();
+});
+
+it("refuses a Full Access launch on an older owner before uploading its images", async () => {
+  const graph = await network(false, false, undefined, undefined, 5);
+  operations(graph);
+  const prepare = vi.spyOn(Object.getPrototypeOf(graph.client.resources) as { prepare: () => unknown }, "prepare");
+  await expect(graph.backend.materializeDirectoryLaunchpad({
+    directoryKey: "dir", operationId: "launch", input: [{ type: "image", url: "data:image/png;base64,iVBORw0KGgo=" }],
+    launchpad: { backend: "codex", directoryKey: "dir", directoryKind: "directory", directoryLabel: "repo", prompt: "",
+      createdAt: 1, updatedAt: 1, workMode: "local", executionMode: "full-access" },
+  })).rejects.toThrow("Update PwrAgent");
+  expect(prepare).not.toHaveBeenCalled();
+});
+
 it.each(modes)("never gives a delegated caller Full Access: %s", mode => {
   const identity = { owner: "owner", requestId: "r", createdAtMs: 1n, payloadHash: new Uint8Array(32) };
   const commands = [
@@ -178,16 +218,26 @@ it.each(modes)("gives an attributed request Full Access only for the operator's 
     for (const messageOrigin of [{ kind }, { kind, threadTodo }]) {
       const commands = [
         { ...identity, tag: "turn.start", target: thread, typedInput: { input: "go", queuePolicy: "queue", executionMode: mode, messageOrigin } },
-        { ...identity, tag: "launchpad.materialize", target: { directoryKey: "dir" }, typedInput: { messageOrigin, launchpad: {
+        { ...identity, tag: "launchpad.materialize", target: { dirId: "dir" }, typedInput: { messageOrigin, launchpad: {
           backend: "codex", workMode: "local", directoryKind: "directory", directoryLabel: "repo", createdAt: 1, updatedAt: 1, ...wireAccess(mode),
         } } },
         { ...identity, tag: "schedule.upsert", target: thread, typedInput: { scheduledAt: 1n, target: { kind: "thread", input: "" },
-          scheduleWrite: { operation: "create", turn: { input, executionMode: mode, messageOrigin } } } },
-      ] as unknown as Dispatch[];
+          scheduleWrite: { operation: "create", kind: "turn", displayText: "go", turn: { input, executionMode: mode, messageOrigin } } } },
+      ] satisfies Dispatch[];
       for (const command of commands) {
         expect(allowsRequestedAccess(command, undefined)).toBe(mode !== "full-access" || "threadTodo" in messageOrigin);
       }
     }
+  }
+});
+
+it("treats a schedule's own origin as its attribution", () => {
+  for (const origin of [undefined, "desktop", "agent", "messaging"] as const) {
+    const command = { owner: "owner", requestId: "r", createdAtMs: 1n, payloadHash: new Uint8Array(32), tag: "schedule.upsert", target: thread,
+      typedInput: { scheduledAt: 1n, target: { kind: "thread", input: "" }, scheduleWrite: {
+        operation: "create", kind: "turn", displayText: "go", origin, turn: { input, executionMode: "full-access" },
+      } } } satisfies Dispatch;
+    expect(allowsRequestedAccess(command, undefined)).toBe(origin === undefined || origin === "desktop");
   }
 });
 
