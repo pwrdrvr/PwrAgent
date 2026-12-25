@@ -5,7 +5,7 @@ import type { AppServerThreadEntry, AppServerThreadTurnMetadata } from "@pwragen
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { threadTurnError, turnFailureEntry } from "@pwragent/shared/turn-error";
 import type { DesktopApi } from "../desktop-api";
-import { useThreadSessionState } from "../useThreadSessionState";
+import { projectCompletedAssistantMessageEntry, useThreadSessionState } from "../useThreadSessionState";
 
 const target = { scope: "remote" as const, instanceId: "owner-m4" };
 const threadId = "588c8c10-0000-4000-8000-000000000001";
@@ -218,6 +218,38 @@ it("does not extend the own-update grace window indefinitely after a backward cl
 
     expect(result.current.activeTurnId).toBeUndefined();
     expect(result.current.threadBusy).toBe(false);
+  } finally {
+    dateNowSpy.mockRestore();
+  }
+});
+
+// Claude emits startedAtMs on item/completed agentMessage items so the renderer
+// preserves the backend's original creation timestamp instead of replacing it
+// with Date.now() when the final frame lands.
+it("preserves Claude item/completed startedAtMs through projectCompletedAssistantMessageEntry", () => {
+  const dateNowSpy = vi.spyOn(Date, "now").mockReturnValue(900_000);
+  try {
+    const projected = projectCompletedAssistantMessageEntry({
+      itemParams: {
+        threadId,
+        turnId: "turn-1",
+        item: {
+          id: "msg_timed",
+          type: "agentMessage",
+          text: "Hello world",
+          startedAtMs: 123_456,
+        },
+      },
+      turn: { id: "turn-1", status: "in_progress" },
+    });
+    expect(projected).toMatchObject({
+      id: "msg_timed",
+      type: "message",
+      role: "assistant",
+      text: "Hello world",
+      startedAtMs: 123_456,
+      createdAt: 123_456,
+    });
   } finally {
     dateNowSpy.mockRestore();
   }

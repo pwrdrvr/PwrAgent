@@ -2371,12 +2371,15 @@ function isTerminalTurnMetadata(turn: NonNullable<AppServerThreadEntry["turn"]>)
     || typeof turn.durationMs === "number";
 }
 
-export function inferNativeThreadStatus(entries: readonly AppServerThreadEntry[]): "active" | "idle" | undefined {
+export function inferNativeThreadStatus(
+  entries: readonly AppServerThreadEntry[],
+  hasPreviousPage = false,
+): "active" | "idle" | undefined {
   let trailingTurnId: string | undefined;
   let trailingRootTurnId: string | undefined;
   let trailingTerminal = false;
   let trailingInProgress = false;
-  // Bitmask per non-trailing turn: 1 = in_progress, 2 = terminal.
+  // Bitmask per non-trailing turn: 0 = seen without status, 1 = in_progress, 2 = terminal.
   const otherTurnFlags = new Map<string, number>();
   for (let index = entries.length - 1; index >= 0; index--) {
     const turn = entries[index]?.turn;
@@ -2390,14 +2393,16 @@ export function inferNativeThreadStatus(entries: readonly AppServerThreadEntry[]
       else if (turn.status === "in_progress") trailingInProgress = true;
     } else {
       const bit = isTerminalTurnMetadata(turn) ? 2 : turn.status === "in_progress" ? 1 : 0;
-      if (bit) otherTurnFlags.set(turn.id, (otherTurnFlags.get(turn.id) ?? 0) | bit);
+      otherTurnFlags.set(turn.id, (otherTurnFlags.get(turn.id) ?? 0) | bit);
     }
   }
   if (!trailingTurnId) return undefined;
-  if (trailingTerminal) {
-    if (trailingRootTurnId && otherTurnFlags.get(trailingRootTurnId) === 1) return "active";
-    return "idle";
+  if (trailingRootTurnId) {
+    const rootFlags = otherTurnFlags.get(trailingRootTurnId);
+    if (rootFlags === 1) return "active";
+    if (trailingTerminal && rootFlags === undefined && hasPreviousPage) return undefined;
   }
+  if (trailingTerminal) return "idle";
   return trailingInProgress ? "active" : undefined;
 }
 
@@ -2846,7 +2851,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const pricing = request.includeAccounting || request.display?.resource === "pricing"
       ? (await client.read({ tag: "usage.pricing", selector: { ...thread, ledger: true } }, signal)).pricing ?? unsupported()
       : undefined;
-    const threadStatus = !request.before ? inferNativeThreadStatus(entries) : undefined;
+    const threadStatus = !request.before ? inferNativeThreadStatus(entries, !!before) : undefined;
     return this.transformReadThreadResponse({
       ...thread, fetchedAt: Date.now(), ...(threadStatus && { threadStatus }),
       ...(toolAccounting && { toolAccounting }), ...(pricing && { pricing }),

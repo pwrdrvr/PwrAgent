@@ -7721,6 +7721,14 @@ describe("Claude history turn ends", () => {
     const deltaEvent = f.events.find((event) => event.notification.method === "item/agentMessage/delta");
     expect(deltaEvent?.notification.method === "item/agentMessage/delta"
       && deltaEvent.notification.params.startedAtMs).toBe(answer?.type === "message" ? answer.createdAt : undefined);
+
+    const completedItems = f.events
+      .filter((event) => event.notification.method === "item/completed")
+      .map((event) => (event.notification.params as { item?: Record<string, unknown> }).item);
+    expect(completedItems.find((item) => item?.id === "11111111-2222-4333-8444-555555555555")?.startedAtMs)
+      .toBe(localOut?.type === "message" ? localOut.createdAt : undefined);
+    expect(completedItems.find((item) => item?.id === "msg_timed")?.startedAtMs)
+      .toBe(answer?.type === "message" ? answer.createdAt : undefined);
   });
 
   it("keeps in_progress turn metadata on interim assistant messages so mid-turn reads and crash recovery stay accurate", async () => {

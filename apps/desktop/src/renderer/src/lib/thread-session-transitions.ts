@@ -2,6 +2,7 @@ import { matchesMcpElicitationCompletion } from "@pwragent/shared/mcp-elicitatio
 import type {
   AppServerNotification,
   AppServerPendingRequestNotification,
+  AppServerReadThreadResponse,
   AppServerThreadTurnMetadata,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { PendingQuestionnaireState } from "../features/thread-detail/questionnaire";
@@ -145,5 +146,99 @@ export function transitionHydratedInteractions(
       ?? (event.clearThinking ? undefined
         : event.clearInteraction ? event.backendReportedActive ? "Thinking" : undefined
           : current.pendingStatusText),
+  };
+}
+
+export type HydrationThinkingSettlementInput = {
+  lifecycleChangedDuringRead: boolean;
+  recoveringStream: boolean;
+  responseThreadStatus: AppServerReadThreadResponse["threadStatus"];
+  activeTurnId: string | undefined;
+  confirmedActiveTurnId: string | undefined;
+  backendReportedActive: boolean | undefined;
+  expectOwnUpdate: boolean;
+  hasOptimisticActiveTurn: boolean;
+  lastTouchedAt: number;
+  now: number;
+  ownUpdateIdleGraceMs: number;
+  hasThinkingReasons: boolean;
+  pendingReviewSubmissions: boolean;
+  hydratedPendingInteraction: boolean;
+  workflowApproval: boolean;
+  responseHasActiveTurnCompleted: boolean;
+  responseHasActiveTurnInProgress: boolean;
+  retainedResponseHasActiveTurnInProgress: boolean;
+  hasTrailingInProgressTurn: boolean;
+  hasInProgressReviewTurn: boolean;
+  rawResponseHasActiveTurnCompleted: boolean;
+};
+
+export type HydrationThinkingSettlementResult = {
+  activeTurnCompletedInResponse: boolean;
+  ownUpdateSettlesAt: number;
+  ownUpdateStillSettling: boolean;
+  reviewUpdateStillSettling: boolean;
+  backendReportedActive: boolean | undefined;
+  shouldClearStaleThinking: boolean;
+};
+
+/**
+ * Pure hydration settlement decision shared between `useThreadSessionState`
+ * and PWF3 lifecycle DST tests so grace-window and stale-thinking rules stay
+ * identical across production and simulation.
+ */
+export function evaluateHydrationThinkingSettlement(
+  input: HydrationThinkingSettlementInput,
+): HydrationThinkingSettlementResult {
+  const responseThreadInactive =
+    input.responseThreadStatus === "idle" || input.responseThreadStatus === "notLoaded";
+  const activeTurnCompletedInResponse =
+    !input.lifecycleChangedDuringRead
+    && input.responseThreadStatus !== "active"
+    && Boolean(input.activeTurnId)
+    && input.responseHasActiveTurnCompleted
+    && !input.hasTrailingInProgressTurn;
+  const ownUpdateSettlesAt = input.lastTouchedAt + input.ownUpdateIdleGraceMs;
+  const withinOwnUpdateGrace =
+    input.now >= input.lastTouchedAt && input.now < ownUpdateSettlesAt;
+  const ownUpdateStillSettling =
+    !input.recoveringStream
+    && input.expectOwnUpdate
+    && !input.hasOptimisticActiveTurn
+    && (
+      input.retainedResponseHasActiveTurnInProgress
+      || Boolean(input.activeTurnId && input.confirmedActiveTurnId === input.activeTurnId)
+    )
+    && !input.rawResponseHasActiveTurnCompleted
+    && withinOwnUpdateGrace;
+  const reviewUpdateStillSettling =
+    !input.recoveringStream
+    && input.expectOwnUpdate
+    && input.hasInProgressReviewTurn
+    && !input.responseHasActiveTurnCompleted
+    && withinOwnUpdateGrace;
+  const backendReportedActive =
+    input.responseThreadStatus === "active"
+      ? true
+      : (responseThreadInactive || activeTurnCompletedInResponse)
+        && !ownUpdateStillSettling
+        && !reviewUpdateStillSettling
+        ? false
+        : input.backendReportedActive;
+  const shouldClearStaleThinking =
+    (responseThreadInactive || activeTurnCompletedInResponse)
+    && input.hasThinkingReasons
+    && !input.pendingReviewSubmissions
+    && (!input.hydratedPendingInteraction || (input.workflowApproval && Boolean(input.activeTurnId)))
+    && !ownUpdateStillSettling
+    && !reviewUpdateStillSettling
+    && !input.responseHasActiveTurnInProgress;
+  return {
+    activeTurnCompletedInResponse,
+    ownUpdateSettlesAt,
+    ownUpdateStillSettling,
+    reviewUpdateStillSettling,
+    backendReportedActive,
+    shouldClearStaleThinking,
   };
 }

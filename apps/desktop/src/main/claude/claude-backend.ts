@@ -4508,7 +4508,7 @@ export class ClaudeBackend {
       turn.entries.set(entry.id, entry);
       await this.appendTurnEntries(threadId, turn, [entry]);
       await this.emit({ method: "item/completed", params: {
-        threadId, turnId, item: { id: entry.id, type: "agentMessage", text: entry.text, createdAt },
+        threadId, turnId, item: { id: entry.id, type: "agentMessage", text: entry.text, startedAtMs: createdAt },
       } });
     }
     if (message.type === "assistant" && (!message.parent_tool_use_id || turn.codeToolUseIds.has(message.parent_tool_use_id))) {
@@ -4536,7 +4536,7 @@ export class ClaudeBackend {
             };
             turn.entries.set(entry.id, entry);
             await this.appendTurnEntries(threadId, turn, [entry]);
-            await this.emit({ method: "item/completed", params: { threadId, turnId, item: { id: entry.id, type: "agentMessage", text: entry.text, createdAt } } });
+            await this.emit({ method: "item/completed", params: { threadId, turnId, item: { id: entry.id, type: "agentMessage", text: entry.text, startedAtMs: createdAt } } });
           }
         }
       }

@@ -12,6 +12,7 @@ import type {
   ThreadLiveLifecycleVersion,
 } from "../../renderer/src/lib/thread-session-transitions";
 import {
+  evaluateHydrationThinkingSettlement,
   hydrationLifecycleChanged,
   isCurrentHydration,
   transitionHydratedActiveTurn,
@@ -55,24 +56,39 @@ function oracleIsCompletedTurn(turn: AppServerThreadTurnMetadata | undefined): b
  */
 function oracleInferNativeThreadStatus(
   entries: readonly AppServerThreadEntry[],
+  hasPreviousPage = false,
 ): "active" | "idle" | undefined {
   const trailingEntry = [...entries].reverse().find((entry) => entry.turn !== undefined);
   if (!trailingEntry?.turn) return undefined;
   const trailingTurnId = trailingEntry.turn.id;
   const trailingEntries = entries.filter((entry) => entry.turn?.id === trailingTurnId);
   const trailingCompleted = trailingEntries.some((entry) => oracleIsCompletedTurn(entry.turn));
-  if (trailingCompleted) {
-    const rootTurnId = trailingEntries.find((entry) => typeof entry.turn?.rootTurnId === "string")?.turn?.rootTurnId;
-    if (rootTurnId && rootTurnId !== trailingTurnId) {
-      const rootEntries = entries.filter((entry) => entry.turn?.id === rootTurnId);
-      const rootCompleted = rootEntries.some((entry) => oracleIsCompletedTurn(entry.turn));
-      const rootInProgress = rootEntries.some((entry) => entry.turn?.status === "in_progress");
-      if (rootInProgress && !rootCompleted) return "active";
-    }
-    return "idle";
+  const rootTurnId = trailingEntries.find((entry) => typeof entry.turn?.rootTurnId === "string")?.turn?.rootTurnId;
+  if (rootTurnId && rootTurnId !== trailingTurnId) {
+    const rootEntries = entries.filter((entry) => entry.turn?.id === rootTurnId);
+    const rootCompleted = rootEntries.some((entry) => oracleIsCompletedTurn(entry.turn));
+    const rootInProgress = rootEntries.some((entry) => entry.turn?.status === "in_progress");
+    if (rootInProgress && !rootCompleted) return "active";
+    if (trailingCompleted && rootEntries.length === 0 && hasPreviousPage) return undefined;
   }
+  if (trailingCompleted) return "idle";
   const trailingInProgress = trailingEntries.some((entry) => entry.turn?.status === "in_progress");
   return trailingInProgress ? "active" : undefined;
+}
+
+function entriesHaveTurnInProgress(
+  entries: readonly AppServerThreadEntry[],
+  turnId: string | undefined,
+): boolean {
+  if (!turnId) return false;
+  const turnEntries = entries.filter((entry) => entry.turn?.id === turnId);
+  if (turnEntries.some((entry) => oracleIsCompletedTurn(entry.turn))) return false;
+  return turnEntries.some((entry) => entry.turn?.status === "in_progress");
+}
+
+function entriesHaveTrailingInProgressTurn(entries: readonly AppServerThreadEntry[]): boolean {
+  const trailingEntry = [...entries].reverse().find((entry) => entry.turn !== undefined);
+  return entriesHaveTurnInProgress(entries, trailingEntry?.turn?.id);
 }
 
 describe("inferNativeThreadStatus oracle MBT and scaling", () => {
@@ -119,7 +135,41 @@ describe("inferNativeThreadStatus oracle MBT and scaling", () => {
     expect(inferNativeThreadStatus(entries)).toBe("active");
   });
 
-  it("matches the reference oracle across arbitrary turn, rootTurnId, metadata, and overlay combinations", () => {
+  it("returns undefined instead of false idle when a completed child turn's rootTurnId is paged off", () => {
+    const entries: AppServerThreadEntry[] = [
+      {
+        type: "message",
+        id: "a-child",
+        role: "assistant",
+        text: "Sub-step done",
+        turn: { id: "turn-child", rootTurnId: "turn-outer", status: "completed", completedAt: 2_000 },
+      },
+    ];
+    expect(inferNativeThreadStatus(entries, true)).toBeUndefined();
+    expect(inferNativeThreadStatus(entries, false)).toBe("idle");
+  });
+
+  it("stays active when a statusless trailing child turn references an in_progress rootTurnId on the page", () => {
+    const entries: AppServerThreadEntry[] = [
+      {
+        type: "message",
+        id: "u-outer",
+        role: "user",
+        text: "Run review",
+        turn: { id: "turn-outer", status: "in_progress", startedAt: 1_000 },
+      },
+      {
+        type: "message",
+        id: "a-child",
+        role: "assistant",
+        text: "Sub-step note",
+        turn: { id: "turn-child", rootTurnId: "turn-outer" },
+      },
+    ];
+    expect(inferNativeThreadStatus(entries, true)).toBe("active");
+  });
+
+  it("matches the reference oracle across arbitrary turn, rootTurnId, pagination, metadata, and overlay combinations", () => {
     const statusArb = fc.constantFrom(
       undefined,
       "in_progress" as const,
@@ -138,7 +188,8 @@ describe("inferNativeThreadStatus oracle MBT and scaling", () => {
     fc.assert(
       fc.property(
         fc.array(entrySpecArb, { minLength: 0, maxLength: 16, size: "max" }),
-        (specs) => {
+        fc.boolean(),
+        (specs, hasPreviousPage) => {
           const entries: AppServerThreadEntry[] = specs.map((spec, index) => ({
             type: "message",
             id: `entry-${index}`,
@@ -156,7 +207,9 @@ describe("inferNativeThreadStatus oracle MBT and scaling", () => {
                 }
               : {}),
           }));
-          expect(inferNativeThreadStatus(entries)).toBe(oracleInferNativeThreadStatus(entries));
+          expect(inferNativeThreadStatus(entries, hasPreviousPage)).toBe(
+            oracleInferNativeThreadStatus(entries, hasPreviousPage),
+          );
         },
       ),
       { numRuns: dstRunCount(80) },
@@ -319,45 +372,45 @@ describe("PWF3 publisher -> NativeEventSubscriptionManager -> hydration DST", ()
         );
         const recoveringStream = hydratedStreamRecoveryVersion !== capturedRecoveryVersion;
         const effectiveStatus = lifecycleChangedDuringRead ? undefined : threadStatus;
-        const inactive = effectiveStatus === "idle";
-        const activeTurnCompleted =
-          !lifecycleChangedDuringRead
-          && effectiveStatus !== "active"
-          && Boolean(activeTurnId)
-          && snapshot.some((entry) => entry.turn?.id === activeTurnId && oracleIsCompletedTurn(entry.turn))
-          && inferNativeThreadStatus(snapshot) !== "active";
-        const now = clock.now();
-        const ownUpdateStillSettling =
-          !recoveringStream
-          && expectOwnUpdate
-          && Boolean(activeTurnId)
-          && (
-            snapshot.some((entry) => entry.turn?.id === activeTurnId && entry.turn?.status === "in_progress")
-            || confirmedActiveTurnId === activeTurnId
-          )
-          && !snapshot.some((entry) => entry.turn?.id === activeTurnId && oracleIsCompletedTurn(entry.turn))
-          && now >= lastTouchedAt
-          && now < lastTouchedAt + 1_500;
-        const shouldClear =
-          (inactive || activeTurnCompleted)
-          && Boolean(activeTurnId || backendReportedActive)
-          && !ownUpdateStillSettling
-          && !snapshot.some((entry) => entry.turn?.id === activeTurnId && entry.turn?.status === "in_progress" && !oracleIsCompletedTurn(entry.turn));
-        const nextBackendActive =
-          effectiveStatus === "active"
-            ? true
-            : inactive || activeTurnCompleted
-              ? false
-              : backendReportedActive;
-        const adoptTurn = !shouldClear && effectiveStatus === "active"
+        const responseHasActiveTurnCompleted = Boolean(
+          activeTurnId
+          && snapshot.some((entry) => entry.turn?.id === activeTurnId && oracleIsCompletedTurn(entry.turn)),
+        );
+        const settlement = evaluateHydrationThinkingSettlement({
+          lifecycleChangedDuringRead,
+          recoveringStream,
+          responseThreadStatus: effectiveStatus,
+          activeTurnId,
+          confirmedActiveTurnId,
+          backendReportedActive,
+          expectOwnUpdate,
+          hasOptimisticActiveTurn: false,
+          lastTouchedAt,
+          now: clock.now(),
+          ownUpdateIdleGraceMs: 1_500,
+          hasThinkingReasons: Boolean(activeTurnId || backendReportedActive),
+          pendingReviewSubmissions: false,
+          hydratedPendingInteraction: false,
+          workflowApproval: false,
+          responseHasActiveTurnCompleted,
+          responseHasActiveTurnInProgress: entriesHaveTurnInProgress(snapshot, activeTurnId),
+          retainedResponseHasActiveTurnInProgress: entriesHaveTurnInProgress(
+            viewerEntries.length > 0 ? viewerEntries : snapshot,
+            activeTurnId,
+          ),
+          hasTrailingInProgressTurn: entriesHaveTrailingInProgressTurn(snapshot),
+          hasInProgressReviewTurn: false,
+          rawResponseHasActiveTurnCompleted: responseHasActiveTurnCompleted,
+        });
+        const adoptTurn = !settlement.shouldClearStaleThinking && effectiveStatus === "active"
           ? [...snapshot].reverse().find((entry) => entry.turn?.status === "in_progress")?.turn
           : undefined;
         const nextState = transitionHydratedActiveTurn(
           { activeTurnId, activeTurnStartedAt, backendReportedActive, confirmedActiveTurnId },
           {
-            clear: shouldClear,
-            adoptTurn: adoptTurn && (!activeTurnId || activeTurnId === adoptTurn.id) ? adoptTurn : undefined,
-            backendReportedActive: nextBackendActive,
+            clear: settlement.shouldClearStaleThinking,
+            adoptTurn,
+            backendReportedActive: settlement.backendReportedActive,
           },
         );
         activeTurnId = nextState.activeTurnId;
@@ -620,9 +673,11 @@ describe("PWF3 publisher -> NativeEventSubscriptionManager -> hydration DST", ()
         expect(backendReportedActive).not.toBe(true);
       }
       // Universal invariant 2: When the owner has a running turn and history
-      // caught up + read settled, viewer entries match owner truth status.
+      // caught up + read settled, viewer entries and live active state agree.
       if (ownerActiveTurnId && viewerEntries.length > 0 && viewerEntries.length === ownerPersistedEntries.length) {
         expect(inferNativeThreadStatus(viewerEntries)).toBe("active");
+        expect(activeTurnId).toBe(ownerActiveTurnId);
+        expect(backendReportedActive).toBe(true);
       }
     } finally {
       unsubPublisher?.();
@@ -633,6 +688,35 @@ describe("PWF3 publisher -> NativeEventSubscriptionManager -> hydration DST", ()
       clock.restore();
     }
   }
+
+  it("preserves backendReportedActive and activeTurnId in shared settlement during a lagging idle read within grace", () => {
+    const settlement = evaluateHydrationThinkingSettlement({
+      lifecycleChangedDuringRead: false,
+      recoveringStream: false,
+      responseThreadStatus: "idle",
+      activeTurnId: "turn-2",
+      confirmedActiveTurnId: "turn-2",
+      backendReportedActive: true,
+      expectOwnUpdate: true,
+      hasOptimisticActiveTurn: false,
+      lastTouchedAt: 10_000,
+      now: 10_200,
+      ownUpdateIdleGraceMs: 1_500,
+      hasThinkingReasons: true,
+      pendingReviewSubmissions: false,
+      hydratedPendingInteraction: false,
+      workflowApproval: false,
+      responseHasActiveTurnCompleted: false,
+      responseHasActiveTurnInProgress: false,
+      retainedResponseHasActiveTurnInProgress: false,
+      hasTrailingInProgressTurn: false,
+      hasInProgressReviewTurn: false,
+      rawResponseHasActiveTurnCompleted: false,
+    });
+    expect(settlement.ownUpdateStillSettling).toBe(true);
+    expect(settlement.shouldClearStaleThinking).toBe(false);
+    expect(settlement.backendReportedActive).toBe(true);
+  });
 
   it("never leaves a finished turn stuck active across reordered, dropped, duplicated, and SUB_RESET PWF3 streams", async () => {
     await fc.assert(
