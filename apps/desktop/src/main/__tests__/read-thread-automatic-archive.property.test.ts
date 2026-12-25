@@ -58,7 +58,7 @@ async function read(registry: DesktopBackendRegistry, reader: Reader, threadId: 
 
 function emptyResponse(threadId: string): AppServerReadThreadResponse {
   return {
-    backend: "codex", threadId, fetchedAt: 0, replay: { messages: [], entries: [] },
+    backend: "codex", threadId, fetchedAt: 0, replay: { messages: [], entries: [], pagination: { supportsPagination: false, hasPreviousPage: false } },
   } as unknown as AppServerReadThreadResponse;
 }
 

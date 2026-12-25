@@ -39,6 +39,8 @@ export type ThreadContentSearchResponse = {
   unavailableScopes: ThreadSearchUnavailableScope[];
   candidateCount: number;
   readsByBackend: Partial<Record<AppServerBackendKind, number>>;
+  /** Threads without a match on the newest page, whose older pages were not read. */
+  unreadHistoryKeys: string[];
 };
 
 export type ThreadTranscriptReader = (request: {
@@ -71,11 +73,12 @@ export class ProviderTranscriptThreadSearchAdapter {
   ): Promise<ThreadContentSearchResponse> {
     const alternatives = parseTranscriptAlternatives(request.query);
     if (alternatives.length === 0) {
-      return { results: [], unavailableScopes: [], candidateCount: 0, readsByBackend: {} };
+      return { results: [], unavailableScopes: [], candidateCount: 0, readsByBackend: {}, unreadHistoryKeys: [] };
     }
 
     const matched: ThreadSearchResult[] = [];
     const unavailableScopes: ThreadSearchUnavailableScope[] = [];
+    const unreadHistoryKeys: string[] = [];
     const candidates = (typeof request.candidates === "function" ? request.candidates() : request.candidates)
       .slice(0, MAX_TRANSCRIPT_CANDIDATES);
     const suffixBestBounds = buildSuffixBestBounds(candidates);
@@ -100,6 +103,7 @@ export class ProviderTranscriptThreadSearchAdapter {
         request.signal?.throwIfAborted();
         const match = findBestTranscriptMatch(response, alternatives);
         if (!match) {
+          if (response.replay.pagination.hasPreviousPage) unreadHistoryKeys.push(candidate.identityKey);
           continue;
         }
         const combinedScore = combineMetadataAndContentScore(candidate.score, match.score);
@@ -151,7 +155,7 @@ export class ProviderTranscriptThreadSearchAdapter {
       .sort(compareSearchResults)
       .slice(0, request.limit);
 
-    return { results, unavailableScopes, candidateCount: candidates.length, readsByBackend };
+    return { results, unavailableScopes, candidateCount: candidates.length, readsByBackend, unreadHistoryKeys };
   }
 }
 
@@ -411,6 +415,15 @@ function parseTranscriptAlternatives(query: string): TranscriptAlternative[] {
       }
     }
 
+    if (!terms.length) {
+      // `C++` or `猫` leaves no token above. Search for it as typed, because
+      // skipping it would read no messages and still report them as searched.
+      for (const { text } of rawTerms) {
+        if (!/[\p{L}\p{N}]/u.test(text) || seen.has(text) || terms.length >= remaining) continue;
+        seen.add(text);
+        terms.push({ kind: "word", bare: text });
+      }
+    }
     if (!terms.length) continue;
     // Derive the exact literal phrase from the original raw terms so dropped
     // single-letter words or punctuation (e.g. `fix a bug`, `foo & bar`) keep

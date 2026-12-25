@@ -116,31 +116,37 @@ export class ThreadSearchService {
       .filter((result) => matchesFilters(result, filters))
       .map((result) => attachThreadSummaryFields(result, threadsByIdentity.get(result.identityKey)));
     const contentStartedAt = performance.now();
+    let candidatesOmitted = false;
     const contentResults =
       contentMode === "metadata" || !this.contentAdapter
         ? emptyContentSearchResponse()
         : await this.contentAdapter.searchContent({
-            candidates: () => buildContentCandidates({
-              backend,
-              filters,
-              identityKeys,
-              metadataResults,
-              store: this.store,
-            }),
+            candidates: () => {
+              const window = buildContentCandidates({
+                backend,
+                filters,
+                identityKeys,
+                metadataResults,
+                store: this.store,
+              });
+              candidatesOmitted = window.omitted;
+              return window.candidates;
+            },
             limit,
             query,
             signal,
             searchOrigin,
           });
-    const results = mergeSearchResults(
+    const matches = mergeSearchResults(
       metadataResults,
       contentResults.results.map((result) =>
         attachThreadSummaryFields(result, threadsByIdentity.get(result.identityKey)),
       ),
-    ).slice(
-      0,
-      limit,
     );
+    const results = matches.slice(0, limit);
+    // Unread history hides nothing when another field already matched the thread.
+    const matchedKeys = new Set(matches.map((result) => result.identityKey));
+    const historyUnread = contentResults.unreadHistoryKeys.some((key) => !matchedKeys.has(key));
     if (searchOrigin) {
       threadSearchLog.info("local thread search completed", {
         callerReason: searchOrigin.caller,
@@ -176,6 +182,7 @@ export class ThreadSearchService {
           contentSearchAttempted: Boolean(this.contentAdapter),
           semanticMode,
         }),
+        ...buildPartialContentScopes({ backend, candidatesOmitted, historyUnread }),
         ...contentResults.unavailableScopes,
       ],
       truncated: results.length >= limit,
@@ -288,22 +295,52 @@ function buildUnavailableScopes(params: {
   ];
 }
 
+/**
+ * `truncated` means the limit cut the results, so a larger limit helps. This
+ * means a matching message may never have been read, which a larger limit
+ * cannot fix. One entry covers both causes, so a search shows one notice per
+ * owner. The reason must stay one that shipped viewers can decode: PWF3
+ * rejects an unknown reason, and every viewer shows the message as written.
+ */
+function buildPartialContentScopes(params: {
+  backend: AppServerBackendScope;
+  candidatesOmitted: boolean;
+  historyUnread: boolean;
+}): ThreadSearchUnavailableScope[] {
+  if (!params.candidatesOmitted && !params.historyUnread) return [];
+  const window = `Checked messages in at most ${CONTENT_SEARCH_CANDIDATE_LIMIT} threads`;
+  const message = !params.candidatesOmitted
+    ? "Checked only recent messages in long threads, so older matches may be missing."
+    : params.historyUnread
+      ? `${window}, and only recent messages in long threads, so older matches may be missing. Narrow by project or filter to reach more threads.`
+      : `${window}, so older matches may be missing. Narrow by project or filter to reach them.`;
+  return [{
+    scope: "provider_content",
+    backend: params.backend === "all" ? undefined : params.backend,
+    reason: "not_indexed",
+    message,
+  }];
+}
+
 function buildContentCandidates(params: {
   backend: AppServerBackendScope;
   filters: ThreadSearchFilters;
   identityKeys?: string[];
   metadataResults: ThreadSearchResponse["results"];
   store: ThreadSearchStorage;
-}): ThreadSearchResponse["results"] {
-  const recentResults = params.store
+}): { candidates: ThreadSearchResponse["results"]; omitted: boolean } {
+  // Reach past the window and every listed thread, so any eligible thread that
+  // is neither searched nor listed shows up in these rows.
+  const recentWindow = params.store
     .search({
       backend: params.backend === "all" ? undefined : params.backend,
       filters: params.filters,
       identityKeys: params.identityKeys,
       includeArchived: params.filters.includeArchived,
-      limit: CONTENT_SEARCH_CANDIDATE_LIMIT,
+      limit: CONTENT_SEARCH_CANDIDATE_LIMIT + params.metadataResults.length + 1,
     })
     .filter((result) => matchesFilters(result, params.filters));
+  const recentResults = recentWindow.slice(0, CONTENT_SEARCH_CANDIDATE_LIMIT);
   // Preserve the original exact-then-recent window. Relaxed projections can
   // use spare slots, but cannot displace a transcript-only candidate.
   const exact = params.metadataResults.filter((result) => result.score >= 0);
@@ -313,7 +350,11 @@ function buildContentCandidates(params: {
     if (!candidates.has(result.identityKey)) candidates.set(result.identityKey, result);
     if (candidates.size === CONTENT_SEARCH_CANDIDATE_LIMIT) break;
   }
-  return [...candidates.values()];
+  const listedKeys = new Set(params.metadataResults.map((result) => result.identityKey));
+  return {
+    candidates: [...candidates.values()],
+    omitted: recentWindow.some(({ identityKey }) => !candidates.has(identityKey) && !listedKeys.has(identityKey)),
+  };
 }
 
 function mergeSearchResults(
@@ -383,7 +424,7 @@ function dedupeSnippets(
 }
 
 function emptyContentSearchResponse(): ThreadContentSearchResponse {
-  return { results: [], unavailableScopes: [], candidateCount: 0, readsByBackend: {} };
+  return { results: [], unavailableScopes: [], candidateCount: 0, readsByBackend: {}, unreadHistoryKeys: [] };
 }
 
 function matchesFilters(

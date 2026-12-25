@@ -45,7 +45,10 @@ lane-2 RPC requests and stream items summed over every hop.
 The walk was sequential. It answered only after the last per-thread call, so the time
 to first result was `(1 + min(n, 200)) × hops × RTT`. Its wider transcript coverage
 came from a different algorithm, not from parity. The owner's 50-candidate window and
-its `truncated: false` answer are tracked separately.
+its `truncated: false` answer are tracked separately. The owner now reports threads
+outside that window, and unread older pages of long threads, as one `provider_content`
+entry with reason `not_indexed` in `unavailableScopes`. `truncated` still means only
+that the limit cut the results.
 
 Cancellation was swept at six cut points in a 200-thread walk, direct and routed. Each
 stopped with zero further requests and owner reads. Revocation behaved the same on
