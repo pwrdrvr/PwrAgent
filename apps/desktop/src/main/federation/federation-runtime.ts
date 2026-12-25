@@ -11330,7 +11330,9 @@ export class DesktopFederationRuntime {
   }
 
   private readonly nativeWatches = new Map<string, Map<OwnerEvent["interest"], {
-    signal?: AbortSignal; suspend(): void;
+    signal?: AbortSignal;
+    acknowledged?: boolean;
+    suspend(): void;
   }>>();
 
   private clearNativeWatches(peer: string) {
@@ -11380,7 +11382,9 @@ export class DesktopFederationRuntime {
     }
     if (!client || client.threadsVersion < 5 || client.sessionSignal?.aborted) return;
     const watches = this.nativeWatches.get(peer) ?? new Map<OwnerEvent["interest"], {
-      signal?: AbortSignal; suspend(): void;
+      signal?: AbortSignal;
+      acknowledged?: boolean;
+      suspend(): void;
     }>();
     this.nativeWatches.set(peer, watches);
     const topics: OwnerEvent["interest"][] = control
@@ -11391,16 +11395,28 @@ export class DesktopFederationRuntime {
           : error && typeof error === "object" && "code" in error && typeof error.code === "number"
             ? error.code
             : undefined;
-      return code === WireErrorCode.ERR_SCOPE_DENIED
-        || code === WireErrorCode.ERR_PROFILE_UNSUPPORTED
-        || code === WireErrorCode.ERR_PEER_REVOKED
-        || code === WireErrorCode.ERR_UNSUPPORTED_VERSION
+      if (code === undefined) return false;
+      return wireRetryable[code as WireErrorCode] === false
         || code === WireErrorCode.ERR_PEER_DISCONNECTED
         || code === WireErrorCode.ERR_PEER_OFFLINE;
     };
     for (const topic of topics) {
       const existing = watches.get(topic);
-      if (existing && wanted.has(topic) && existing.signal === client.sessionSignal) continue;
+      if (existing && wanted.has(topic) && existing.signal === client.sessionSignal) {
+        if (topic === "todo_feed" && existing.acknowledged) {
+          const watch = this.todoFeedWatches.get(peer);
+          const route = this.nextHopPeerId(peer);
+          if (watch && route !== undefined && watch.route !== route) {
+            watch.route = route;
+            this.notifyRemoteBackendEventListeners({
+              backend: "codex",
+              federationTarget: { scope: "remote", instanceId: peer },
+              notification: { method: THREAD_TODO_FEED_ACKNOWLEDGED_METHOD, params: { reason: "subscribed" } },
+            });
+          }
+        }
+        continue;
+      }
       watches.delete(topic);
       existing?.suspend();
       if (!wanted.has(topic)) continue;
@@ -11423,6 +11439,7 @@ export class DesktopFederationRuntime {
       };
       const handle = {
         signal: client.sessionSignal,
+        acknowledged: false,
         suspend: () => {
           suspended = true;
           clearRetry();
@@ -11439,6 +11456,7 @@ export class DesktopFederationRuntime {
         const failed = (error?: unknown) => {
           if (stream !== activeStream || !current()) return;
           stream = undefined;
+          handle.acknowledged = false;
           if (topic === "shutdown") this.shutdown.disconnected(peer);
           if (isPermanentWatchFailure(error)) {
             client.sessionSignal?.removeEventListener("abort", onAbort);
@@ -11459,6 +11477,7 @@ export class DesktopFederationRuntime {
           if (stream === activeStream && current()) this.receiveNativeOwnerEvent(peer, event);
         }, failed, () => {
           if (stream !== activeStream || !current()) return;
+          handle.acknowledged = true;
           const recovered = retryAttempt > 0;
           retryAttempt = 0;
           if (topic !== "todo_feed") return;

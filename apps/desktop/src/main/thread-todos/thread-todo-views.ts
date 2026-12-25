@@ -322,7 +322,7 @@ export class ThreadTodoViewHub {
     if (remote) {
       if (isReconnect) void this.resyncRemote(remote);
       // The owner now sends deltas; a view that was listing reads its feed.
-      else if (isFeedAcknowledged && remote.mode !== "feed") void this.resyncRemote(remote);
+      else if (isFeedAcknowledged && remote.mode === "list") void this.resyncRemote(remote);
       else if (isDelta && remote.mode === "feed") {
         remote.follower.receive(params as ThreadTodoFeedDelta);
         // A failed read stops the feed; the owner's next change reads it again.

@@ -33,6 +33,7 @@ import type {
   ThreadTodoMergeMethodPreferences,
   ThreadTodoMessageTarget,
   ThreadTodoModelSettings,
+  ThreadTodosChangedEvent,
   ThreadTodoParentThread,
   ThreadTodoProject,
   ThreadTodoStartedThread,
@@ -271,6 +272,8 @@ type RuntimePublic = Pick<
 type RuntimeInternals = RuntimePublic & {
   localInstanceId: string;
   router: FederationRouter;
+  gatewayInstanceId?: string;
+  visiblePeers: () => unknown[];
   application?: {
     client: (peer: string) => unknown;
     publisher: { ownerChanged: (value: OwnerEvent) => void };
@@ -696,9 +699,271 @@ describe("PWFv3 to-do schema and live update parity", () => {
       activeHandlers[1]!.failed(new CommandError(E.ERR_SCOPE_DENIED));
       await vi.advanceTimersByTimeAsync(30_000);
       expect(attempts).toBe(2);
+
+      // Non-retryable wire errors from wireRetryable (such as ERR_UPGRADE_REQUIRED
+      // or ERR_AUTH_FAILED) also stop retrying instead of polling every 15s.
+      viewerRuntime.syncNativeWatches("owner", new Set(["todo_feed"]), false, fakeClient);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(attempts).toBe(3);
+      activeHandlers[2]!.failed(new CommandError(E.ERR_UPGRADE_REQUIRED));
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(attempts).toBe(3);
+
+      viewerRuntime.syncNativeWatches("owner", new Set(["todo_feed"]), false, fakeClient);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(attempts).toBe(4);
+      activeHandlers[3]!.failed(new CommandError(E.ERR_AUTH_FAILED));
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(attempts).toBe(4);
     } finally {
       off();
       sessionAbort.abort();
     }
+  });
+
+  it("upgrades a gateway-relayed PWFv3 remote window to feed mode even when transcript selection opened todo_feed first", async () => {
+    const { db, owner, client } = await network(true);
+    owner.caps.push("thread_todo_feed", "thread_todos", "event_subscriptions");
+
+    const ownerStore = new ThreadTodoStore(db);
+    const ownerService = new ThreadTodoService({ store: ownerStore });
+    const ownerRuntime = makeRuntime("owner");
+    ownerRuntime.application = { client: () => undefined, publisher: owner.engine.publisher };
+
+    const ownerFeed = new ThreadTodoFeed(
+      {
+        readOpenCards: (scope) => ownerService.list({ ...scope, status: "open" }),
+        loadOwners: async () => [{ id: "relayed-t", source: "codex", title: "Relayed Thread" }],
+        managedThreadKeys: () => new Set(),
+        withDispatchDefaults: (todos) => ownerService.withDispatchDefaults(todos),
+        mergeMethods: () => ownerService.mergeMethodPreferences(),
+      },
+      (delta) => ownerRuntime.publishThreadTodoDelta(delta),
+      "relayed-epoch",
+    );
+    ownerService.setOnChanged((event) => {
+      ownerRuntime.publishThreadTodosChanged(event, { skipNativeInvalidation: ownerFeed.isLive });
+      ownerFeed.cardsChanged(event.backend ? { backend: event.backend, threadId: event.threadId } : undefined);
+    });
+    await ownerFeed.snapshot();
+
+    // Viewer reaches `owner` ONLY via `gateway` (no direct router connection to `owner`).
+    const viewerRuntime = makeRuntime("viewer");
+    viewerRuntime.gatewayInstanceId = "gateway";
+    viewerRuntime.visiblePeers = () => [
+      { id: "owner", label: "Owner", role: "client", status: "connected", capabilities: FULL_CAPS },
+    ];
+    viewerRuntime.application = {
+      client: (peer) => peer === "owner" ? client : undefined,
+      publisher: { ownerChanged: () => undefined },
+    };
+    viewerRuntime.router.registerConnection({
+      peerId: "gateway",
+      wireVersion: 3,
+      capabilities: FULL_CAPS,
+      sendEnvelope: () => undefined,
+    });
+
+    const ownerTarget: FederationRemoteTarget = { scope: "remote", instanceId: "owner" };
+    let remoteWindowOpen = false;
+    const pushedToRemoteWindow: ThreadTodoFeedDelta[] = [];
+    const snapshots = vi.fn(async () => ownerFeed.snapshot());
+    const lists = vi.fn(async (_target: FederationRemoteTarget, request: ListThreadTodosRequest): Promise<ListThreadTodosResponse> => ({
+      todos: await ownerService.withDispatchDefaults(ownerService.list(request)),
+      mergeMethods: ownerService.mergeMethodPreferences(),
+    }));
+    const viewerHub = new ThreadTodoViewHub({
+      local: { snapshot: async () => ({ epoch: "viewer-local", revision: 0, todos: [] }) },
+      remote: {
+        supportsFeed: (target) => viewerRuntime.remotePeerSupportsTodoFeed(target),
+        watchFeeds: (targets) => viewerRuntime.setTodoFeedWatches(targets.map((t) => t.instanceId)),
+        snapshot: snapshots,
+        list: lists,
+      },
+      mountedThreads: async () => [],
+      hasViewers: (target) => target === undefined || (remoteWindowOpen && target.instanceId === "owner"),
+      send: (target, delta) => {
+        if (target?.instanceId === "owner") pushedToRemoteWindow.push(delta);
+      },
+    });
+    const off = viewerRuntime.onRemoteBackendEvent((event) => viewerHub.handleRemoteEvent(event));
+
+    try {
+      // 1. User selects an unpinned remote thread first -> opens and acks `todo_feed` before `todoFeedWatches` exists.
+      viewerRuntime.setRendererEventSubscriptions(1, "thread-view", [{
+        sourceInstanceId: "owner",
+        eventClasses: ["navigation", "transcript"],
+        threadSelection: { kind: "threads", threads: [{ backend: "codex", threadId: "relayed-t" }] },
+      }]);
+      await flush();
+
+      // 2. User opens a full remote-instance window for `owner`.
+      remoteWindowOpen = true;
+      await viewerHub.snapshot(ownerTarget);
+      await vi.waitFor(() => {
+        expect(viewerRuntime.remotePeerSupportsTodoFeed(ownerTarget)).toBe(true);
+        expect(snapshots).toHaveBeenCalledTimes(1);
+      });
+      expect(lists).not.toHaveBeenCalled();
+
+      // 3. Live mutation on owner must arrive in the remote window via live delta push (feed mode, no resync).
+      pushedToRemoteWindow.length = 0;
+      ownerService.add({
+        backend: "codex",
+        threadId: "relayed-t",
+        input: { title: "After remote window opened" },
+      });
+      await ownerFeed.idle();
+      await vi.waitFor(() => {
+        expect(pushedToRemoteWindow.flatMap((d) => (d.upserts ?? []).map((t) => t.title)))
+          .toEqual(["After remote window opened"]);
+      });
+      expect(snapshots).toHaveBeenCalledTimes(1);
+      expect(lists).not.toHaveBeenCalled();
+
+      // 4. Close and reopen the remote window while transcript selection remains active.
+      remoteWindowOpen = false;
+      viewerHub.peerStatusChanged();
+      await flush();
+
+      remoteWindowOpen = true;
+      await viewerHub.snapshot(ownerTarget);
+      await vi.waitFor(() => {
+        expect(viewerRuntime.remotePeerSupportsTodoFeed(ownerTarget)).toBe(true);
+        expect(snapshots).toHaveBeenCalledTimes(2);
+      });
+      expect(lists).not.toHaveBeenCalled();
+
+      pushedToRemoteWindow.length = 0;
+      ownerService.add({
+        backend: "codex",
+        threadId: "relayed-t",
+        input: { title: "After remote window reopened" },
+      });
+      await ownerFeed.idle();
+      await vi.waitFor(() => {
+        expect(pushedToRemoteWindow.flatMap((d) => (d.upserts ?? []).map((t) => t.title)))
+          .toEqual(["After remote window reopened"]);
+      });
+      expect(snapshots).toHaveBeenCalledTimes(2);
+      expect(lists).not.toHaveBeenCalled();
+    } finally {
+      off();
+      viewerHub.close();
+      viewerRuntime.clearRendererEventSubscriptions(1);
+    }
+  });
+
+  it("emits a native-only PWFv3 invalidation with live feed epoch/revision on no-open-card-diff mutations without duplicating local or PWFv2 events", async () => {
+    const { db, owner, client } = await network(false);
+    owner.caps.push("thread_todo_feed", "thread_todos", "event_subscriptions");
+
+    const ownerStore = new ThreadTodoStore(db);
+    const ownerService = new ThreadTodoService({ store: ownerStore });
+    const ownerRuntime = makeRuntime("owner");
+    ownerRuntime.application = { client: () => undefined, publisher: owner.engine.publisher };
+
+    // Wire legacy PWFv2 peer and local event counter alongside the PWFv3 viewer,
+    // matching `startOwnerQueues` + `installThreadTodoRuntime` wiring.
+    const v2Events: FederationProtocolEnvelope[] = [];
+    ownerRuntime.router.registerConnection({
+      peerId: "v2_viewer",
+      wireVersion: 1,
+      capabilities: FULL_CAPS,
+      sendEnvelope: (envelope) => { v2Events.push(envelope); },
+    });
+    ownerRuntime.applyEventSubscription({
+      protocolVersion: 1,
+      sourceInstanceId: "v2_viewer",
+      targetInstanceId: "owner",
+      createdAt: 1,
+      id: "sub-1",
+      kind: "notification",
+      method: "federation.eventSubscription",
+      params: {
+        eventClasses: ["navigation"],
+        threadSelection: { kind: "all" },
+      },
+    }, "v2_viewer");
+
+    const localBroadcasts: Array<{ backend?: string; threadId?: string }> = [];
+    let ownerFeed!: ThreadTodoFeed;
+    const broadcastWithFeed = (
+      event: ThreadTodosChangedEvent,
+      options?: { skipNativeInvalidation?: boolean; nativeOnly?: boolean },
+    ) => {
+      ownerRuntime.publishThreadTodosChanged(event, {
+        ...options,
+        feedEpoch: ownerFeed.epoch,
+        feedRevision: ownerFeed.currentRevision,
+      });
+      if (!options?.nativeOnly) localBroadcasts.push({ backend: event.backend, threadId: event.threadId });
+    };
+    ownerFeed = new ThreadTodoFeed(
+      {
+        readOpenCards: (scope) => ownerService.list({ ...scope, status: "open" }),
+        loadOwners: async () => [{ id: "done-t", source: "codex", title: "Done Card Thread" }],
+        managedThreadKeys: () => new Set(),
+        withDispatchDefaults: (todos) => ownerService.withDispatchDefaults(todos),
+        mergeMethods: () => ownerService.mergeMethodPreferences(),
+        onNoOpenCardDiff: (scope) => {
+          broadcastWithFeed(scope ? { ...scope, at: Date.now() } : { at: Date.now() }, {
+            nativeOnly: true,
+          });
+        },
+      },
+      (delta) => ownerRuntime.publishThreadTodoDelta(delta),
+      "live-no-diff-epoch",
+    );
+    ownerService.setOnChanged((event) => {
+      broadcastWithFeed(event, {
+        skipNativeInvalidation: ownerFeed.isLive,
+      });
+      ownerFeed.cardsChanged(event.backend ? { backend: event.backend, threadId: event.threadId } : undefined);
+    });
+
+    // Seed an open card and resolve it so the live feed starts with 0 open cards and 1 done card.
+    const created = ownerService.add({
+      backend: "codex",
+      threadId: "done-t",
+      input: { title: "Completed task" },
+    }).todo;
+    ownerService.resolve({ id: created.id, status: "done" });
+    await ownerFeed.snapshot();
+    expect(ownerFeed.isLive).toBe(true);
+    const revBefore = ownerFeed.currentRevision;
+
+    // Subscribe over PWFv3.
+    const pwf3Events: OwnerEvent[] = [];
+    const watch = client.watchOwner("todo_feed", (event) => { pwf3Events.push(event); }, () => undefined);
+    await watch.resume();
+
+    // Reset counters before the no-open-card-diff mutation (transitioning the done card to dismissed).
+    pwf3Events.length = 0;
+    v2Events.length = 0;
+    localBroadcasts.length = 0;
+
+    ownerService.resolve({ id: created.id, status: "dismissed" });
+    await ownerFeed.idle();
+
+    // Local and legacy PWFv2 should each receive exactly ONE change event (not duplicated by nativeOnly).
+    expect(localBroadcasts).toHaveLength(1);
+    expect(v2Events.filter((env) => env.kind === "notification" && env.method === "backend.event")).toHaveLength(1);
+
+    // PWFv3 should receive a lightweight invalidation carrying the live feed's exact epoch & revision (no revision bump),
+    // which triggers mounted/selected refreshes without causing a live ThreadTodoFeedFollower to resync.
+    await vi.waitFor(() => {
+      expect(pwf3Events).toEqual([{
+        interest: "todo_feed",
+        delta: {
+          epoch: "live-no-diff-epoch",
+          revision: revBefore,
+          backend: "codex",
+          threadId: "done-t",
+        },
+      }]);
+    });
+    expect(ownerFeed.currentRevision).toBe(revBefore);
+    watch.suspend();
   });
 });
