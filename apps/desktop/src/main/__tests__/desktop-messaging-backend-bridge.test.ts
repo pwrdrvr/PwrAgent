@@ -1801,6 +1801,19 @@ describe("DesktopMessagingBackendBridge", () => {
     expect(localSteer).not.toHaveBeenCalled();
   });
 
+  it.each([
+    undefined, { kind: "messaging" as const, fullAccessCleared: true as const },
+  ])("tells a remote owner that a contact asked for a new thread (%j)", async (messageOrigin) => {
+    const materializeDirectoryLaunchpad = vi.fn(async () => ({ backend: "codex" as const, threadId: "new", executionMode: "default" as const, workMode: "local" as const }));
+    const target = { scope: "remote" as const, instanceId: "peer" };
+    const bridge = new DesktopMessagingBackendBridge(
+      {} as DesktopBackendRegistry,
+      { connectedPeerTargets: () => [{ target, capabilities: ["messaging_route"] }], remoteBackend: () => ({ materializeDirectoryLaunchpad }) } as unknown as DesktopMessagingFederationBridge,
+    );
+    await bridge.materializeDirectoryLaunchpad({ directoryKey: "dir", federationTarget: target }, { messageOrigin });
+    expect(materializeDirectoryLaunchpad).toHaveBeenCalledWith({ directoryKey: "dir" }, { messageOrigin: messageOrigin ?? { kind: "messaging" } });
+  });
+
   it("routes targeted messaging turns and navigation to the remote backend", async () => {
     const startTurn = vi.fn(async () => ({
       backend: "codex" as const,

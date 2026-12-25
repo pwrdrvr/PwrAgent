@@ -72,15 +72,15 @@ it("marks a contact without a retained source ambiguous, so no tool runs as the 
 // the sender cleared it for Full Access, whatever the sender last read.
 it.each([false, true])("runs a contact at Full Access only when the sender cleared it (routed %s)", async routed => {
   const graph = await network(routed);
-  await fc.assert(fc.asyncProperty(fc.constantFrom(...modes), fc.constantFrom(undefined, ...modes), async (access, seen) => {
+  await fc.assert(fc.asyncProperty(fc.constantFrom(...modes), fc.constantFrom(undefined, ...modes), fc.boolean(), async (access, seen, cleared) => {
     graph.submitTurn.mockClear();
     ownerAccess(graph, access);
-    const outcome = await start(graph.backend, received, seen).then(() => "ran", (error: Error) => error.message);
-    const allowed = access !== "full-access" || seen === "full-access";
+    const outcome = await start(graph.backend, { ...received, ...(cleared && { fullAccessCleared: true as const }) }, seen).then(() => "ran", (error: Error) => error.message);
+    const allowed = access !== "full-access" || cleared;
     expect(outcome).toEqual(allowed ? "ran" : expect.stringContaining("has Full Access"));
     expect(graph.submitTurn).toHaveBeenCalledTimes(allowed ? 1 : 0);
     if (allowed) expect(graph.submitTurn.mock.calls[0]![0]).not.toHaveProperty("executionMode");
-  }), { numRuns: 5, examples: [["full-access", "default"], ["full-access", undefined], ["full-access", "full-access"]] });
+  }), { numRuns: 5, examples: [["full-access", "default", false], ["full-access", "full-access", false], ["full-access", "default", true]] });
 });
 
 it("tells the contact when access changes while the owner admits the reply", async () => {

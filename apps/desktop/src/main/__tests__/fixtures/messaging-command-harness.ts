@@ -31,7 +31,7 @@ export function commandHarness(
     detachBinding: async () => { trace.push("detach"); },
     presentResumeBrowser: async event => { trace.push(event.args[0] === "--new" ? "new" : "resume"); },
     presentAgentBrowser: async () => { trace.push("agent"); },
-    rememberHumanMessagingSource: () => undefined,
+    contactMessageOrigin: async () => ({ kind: "messaging" }),
     deliver: async intent => {
       trace.push("deliver"); delivered.push(intent);
       return { outcome: "presented", channel: "telegram", deliveredAt: 1_000 };

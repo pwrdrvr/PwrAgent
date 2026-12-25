@@ -203,6 +203,7 @@ export function readStringValue(
 export function messageOriginForInboundEvent(
   event: MessagingInboundEvent | undefined,
   causalMessagingSource?: AppServerThreadMessageOrigin["causalMessagingSource"],
+  fullAccessCleared = false,
 ): AppServerThreadMessageOrigin {
   if (!event) {
     return { kind: "messaging" };
@@ -212,6 +213,7 @@ export function messageOriginForInboundEvent(
   return {
     kind: "messaging",
     ...(causalMessagingSource ? { causalMessagingSource } : {}),
+    ...(fullAccessCleared ? { fullAccessCleared: true as const } : {}),
     messaging: {
       platform: event.channel.channel,
       ...(event.sourceUrl ? { sourceUrl: event.sourceUrl } : {}),

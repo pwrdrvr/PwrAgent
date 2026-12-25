@@ -915,6 +915,12 @@ export type AppServerThreadMessageOrigin = {
   causalMessagingSource?: MessagingCausalSourceRef;
   /** Messaging caused the turn, but no single transferable source is established. */
   causalMessagingAmbiguous?: boolean;
+  /**
+   * Messaging cleared this contact to reply to a Full Access thread. Without
+   * it, the thread's owner refuses to run a contact's message with Full
+   * Access. Used at admission only, never kept in a transcript.
+   */
+  fullAccessCleared?: true;
   /** Durable cross-thread prerequisite admission. */
   dependencyId?: string;
   stackNotice?: import("./thread-system-messages").StackNotice;

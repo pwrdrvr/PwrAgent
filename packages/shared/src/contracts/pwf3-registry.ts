@@ -292,6 +292,8 @@ const attribution = row({
   kind: one("agent", "sub-agent", "automation"),
   sourceThread: opt(row({ backend: nativeBackend, threadId: id, messageId: opt(id), turnId: opt(id), rootTurnId: opt(id), title: opt(label) })),
   threadTodo: opt(row({ id, title: opt(label) })),
+  // THREADS_CORE v8. The contact whose message caused this agent's request.
+  causalMessagingSource: opt(reviewSource), causalMessagingAmbiguous: opt(lit(true)),
 });
 // THREADS_CORE v7. A messaging contact's input, sent by the machine that runs
 // the messaging connection. It names no machine: the owner stamps the source
@@ -331,6 +333,7 @@ const scheduleContent = {
     model: opt(id), collaborationMode: opt(collaborationMode), serviceTier: opt(id), reasoningEffort: opt(id),
     fastMode: opt(bool), messageOrigin: opt(attribution), reviewFix: opt(bool),
     steerFallbackInputSource: opt(one("desktop", "federation")),
+    messagingOrigin: opt(messagingOrigin),
   })),
   review: opt(row(scheduledReview)),
   fileAttachments: opt(array(row({ id, label, path: text(4096),
@@ -358,9 +361,11 @@ const scheduleAction = row({
   holdCause: opt(lit("thread_lock")), createdAt: u53, updatedAt: u53,
 });
 export const scheduleSelection = union(
-  row({ actionId: id }),
+  // Only a viewer that speaks THREADS_CORE v8 can read who sent a contact's message.
+  row({ actionId: id, contacts: opt(lit(true)) }),
   row({ projectionProtocol: opt(lit(2)), cursor: opt(label), backend: opt(nativeBackend), threadId: opt(id),
-    kind: opt(scheduleKind), includeTerminal: opt(bool), includeFailed: opt(bool), terminalUpdatedAfter: opt(u53) }),
+    kind: opt(scheduleKind), includeTerminal: opt(bool), includeFailed: opt(bool), terminalUpdatedAfter: opt(u53),
+    contacts: opt(lit(true)) }),
 );
 export const scheduleMetadata = row({ projectionProtocol: opt(lit(2)), revision: opt(label), complete: opt(bool),
   nextCursor: opt(label), observedAt: opt(u53) });
@@ -1880,6 +1885,14 @@ export function replayDecision(applied: ReplayCursor | undefined, batch: { epoch
 }
 
 type Streaming = "unary" | "server_stream" | "duplex_lane4" | "bulk_lane5";
+/** The origin of an agent's request, wherever its command carries it. */
+export function attributedOrigin(input: object): Infer<typeof attribution> | undefined {
+  const { scheduleWrite: write, replacement, messageOrigin } = input as {
+    scheduleWrite?: Infer<typeof scheduleWrite>; replacement?: Infer<typeof attribution>; messageOrigin?: Infer<typeof attribution>;
+  };
+  return write?.turn?.messageOrigin ?? replacement ?? messageOrigin;
+}
+
 interface Gate {
   requiresConnectIngress?: boolean;
   requiresConnectOwner?: boolean;
@@ -2271,7 +2284,7 @@ function buildRegistry() {
         additionalProfiles: [[8, 1]] as const,
       } : undefined;
     }
-    register("command.dispatch", profileId, mask, dispatch, receipt, shared, v => {
+    const dispatchGate = (v: Infer<typeof dispatch>): Partial<Gate & Pick<Operation, "allowedCallerRoles">> => {
       if (tag === "operator.respond" && "operatorAction" in v.target
         && (!("kind" in v.typedInput) || v.target.operatorAction !== v.typedInput.kind)) {
         throw new SchemaError("constraint", ["target"], "matching operator action");
@@ -2315,6 +2328,14 @@ function buildRegistry() {
       if (tag === "schedule.upsert" && "scheduleWrite" in v.typedInput && v.typedInput.scheduleWrite) {
         const write = v.typedInput.scheduleWrite;
         const messaging = write.operation === "create" && write.origin === "messaging" && write.review?.todo;
+        if (write.turn?.messagingOrigin) {
+          const { messageOrigin, executionMode, approvalPolicy, sandbox, reviewFix, steerFallbackInputSource } = write.turn;
+          if (messageOrigin || executionMode || approvalPolicy || sandbox || reviewFix || steerFallbackInputSource
+            || (write.operation === "create" && write.origin !== "messaging")) {
+            throw new SchemaError("constraint", ["typedInput"], "one source and the thread's own access");
+          }
+          return { additionalProfiles: [[2, 8]] as const, requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_MESSAGING_MANAGE };
+        }
         return { additionalProfiles: [[2, 5]] as const, requiredGrantScopes: messaging ? mask | 2048n : mask };
       }
       if ("authorityAction" in v.typedInput || "placementInput" in v.typedInput) return { additionalProfiles: [[2, 5]] as const };
@@ -2370,6 +2391,20 @@ function buildRegistry() {
         ...access,
         requiredGrantScopes: (gate?.requiredGrantScopes ?? mask) | 512n | (profileId === 7 ? 1n : 0n),
         additionalProfiles: [...(gate?.additionalProfiles ?? additionalProfiles), [2, 2]],
+      };
+    };
+    register("command.dispatch", profileId, mask, dispatch, receipt, shared, v => {
+      const gate = dispatchGate(v);
+      const origin = attributedOrigin(v.typedInput);
+      if (!origin?.causalMessagingSource && !origin?.causalMessagingAmbiguous) return gate;
+      if (origin.causalMessagingSource && origin.causalMessagingAmbiguous) {
+        throw new SchemaError("constraint", ["typedInput"], "one contact or an ambiguous one");
+      }
+      // An older owner would run the message without the contact's limits.
+      return {
+        ...gate, additionalProfiles: [...(gate.additionalProfiles ?? additionalProfiles), [2, 8]],
+        requiredGrantScopes: (gate.requiredGrantScopes ?? mask)
+          | (origin.causalMessagingSource ? Pwf3GrantScope.SCOPE_MESSAGING_MANAGE : 0n),
       };
     });
     register("command.receipt", profileId, mask, lookup, receipt, shared, v =>

@@ -1,7 +1,25 @@
-import type { AppServerThreadMessageOrigin, MessagingCausalSourceRef } from "./contracts/normalized-app-server";
+import type { AppServerThreadMessageOrigin, MessagingCausalSourceRef, ThreadExecutionMode } from "./contracts/normalized-app-server";
 
 /** The messaging contact behind a turn, or the mark that none can be verified downstream. */
 export type CausalMessagingContext = Pick<AppServerThreadMessageOrigin, "causalMessagingSource" | "causalMessagingAmbiguous">;
+
+/** A contact's message, without the clearance that only admission reads. */
+export function transcriptMessageOrigin<T extends AppServerThreadMessageOrigin | undefined>(origin: T): T {
+  if (!origin?.fullAccessCleared) return origin;
+  const { fullAccessCleared: _cleared, ...kept } = origin;
+  return kept as T;
+}
+
+/** The turn would give a contact Full Access that messaging did not clear. */
+export function refusesContactFullAccess(
+  origin: Pick<AppServerThreadMessageOrigin, "kind" | "fullAccessCleared"> | undefined,
+  mode: ThreadExecutionMode,
+): boolean {
+  return origin?.kind === "messaging" && !origin.fullAccessCleared && mode === "full-access";
+}
+
+export const CONTACT_FULL_ACCESS_REFUSAL =
+  "This thread has Full Access, and this contact is not allowed to use it from messaging. The message was not sent.";
 
 export function sameCausalMessagingSource(
   source: MessagingCausalSourceRef,

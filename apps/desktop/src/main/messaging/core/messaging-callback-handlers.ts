@@ -1,4 +1,4 @@
-import { messageOriginForInboundEvent, readStringValue } from "./messaging-command-helpers";
+import { readStringValue } from "./messaging-command-helpers";
 import { federationTargetForBinding } from "./messaging-backend-event-helpers";
 import type { SteerTurnResponse } from "@pwragent/shared/contracts/agent";
 import { codexSpeedOptions, codexSpeedSettings, nextCodexSpeed } from "@pwragent/shared/codex-speed";
@@ -116,7 +116,7 @@ export class MessagingCallbackHandlers {
       try {
         const result = await this.context.backend.steerTurn({ backend: entry.binding.backend, federationTarget: federationTargetForBinding(entry.binding),
           threadId: entry.binding.threadId, expectedTurnId: active.turnId, input: entry.input, requestId: entry.id,
-          messageOrigin: messageOriginForInboundEvent(entry.event, entry.event ? this.context.host().rememberHumanMessagingSource(entry.binding, entry.event)?.ref : undefined),
+          messageOrigin: await this.context.host().contactMessageOrigin(entry.binding, entry.event),
         });
         notice = acceptedSteerNotice(result);
       } catch (error) {
@@ -162,8 +162,10 @@ export class MessagingCallbackHandlers {
         // machine queued the message, so it knows who sent it.
         const { messageOrigin: queued } = content;
         const known = queued && (queued.kind !== "messaging" || queued.causalMessagingSource || queued.causalMessagingAmbiguous);
-        const messageOrigin = known ? queued : messageOriginForInboundEvent(entry.event,
-          entry.event ? this.context.host().rememberHumanMessagingSource(entry.binding, entry.event)?.ref : undefined);
+        const sender = await this.context.host().contactMessageOrigin(entry.binding, entry.event);
+        // The sender's permissions can change while the message waits.
+        const messageOrigin = !known ? sender : queued.kind === "messaging"
+          ? { ...queued, fullAccessCleared: sender.fullAccessCleared } : queued;
         try {
           const result = await backend.steerTurn({ backend: entry.binding.backend, federationTarget: target,
             threadId: entry.binding.threadId, expectedTurnId: active.turnId, requestId: entry.id,

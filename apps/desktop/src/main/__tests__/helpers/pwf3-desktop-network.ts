@@ -169,6 +169,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
         steerTurn: async () => ({ turnId: "active" }),
         getActiveTurnForThread: () => ({ turnId: "active" }),
         resolveNextTurnExecutionMode: vi.fn(async () => "default" as const),
+        resolveTurnExecutionMode: vi.fn(async () => "default" as const),
         resolveThread: async () => ({ id: "t", source: "codex", linkedDirectories: [{ path: root }] }),
         readThread: async ({ threadId }: { threadId: string }) => {
           if (reads.has(threadId)) await reads.get(threadId);

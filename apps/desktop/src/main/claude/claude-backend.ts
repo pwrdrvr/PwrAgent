@@ -1,4 +1,5 @@
 import { CompactTurnSteerDeferred } from "@pwragent/owner-core/thread-steer-submission-lifecycle";
+import { transcriptMessageOrigin } from "@pwragent/shared/messaging-causal-context";
 import { threadTurnError, turnFailureEntry } from "@pwragent/shared/turn-error";
 import { redactUrlCredentials } from "@pwragent/shared/network-proxy";
 import { markPlanSteps } from "@pwragent/shared/plan-step-stream";
@@ -2763,7 +2764,7 @@ export class ClaudeBackend {
     } });
     await this.emit({ method: "item/completed", params: {
       threadId, turnId: turn.turnId,
-      item: { id: user.id, type: "userMessage", text: user.text, content: parts, ...(origin ? { origin } : {}) },
+      item: { id: user.id, type: "userMessage", text: user.text, content: parts, ...(origin ? { origin: transcriptMessageOrigin(origin) } : {}) },
     } });
   }
 
@@ -5611,7 +5612,7 @@ export class ClaudeBackend {
         threadId: params.threadId, turnId: turn.turnId,
         item: {
           id: messageId, type: "userMessage", text: entry.text, content: parts,
-          ...(params.messageOrigin ? { origin: params.messageOrigin } : {}),
+          ...(params.messageOrigin ? { origin: transcriptMessageOrigin(params.messageOrigin) } : {}),
         },
       } });
     });
