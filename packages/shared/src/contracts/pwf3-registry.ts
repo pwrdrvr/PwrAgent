@@ -1756,11 +1756,11 @@ function buildCommands() {
       ownerWork.operatorRespondRequest, ownerWork.operatorRespondReply),
     "research.apply": investigate(ownerTarget, ownerWork.researchApplyRequest, ownerWork.researchApplyReply),
     "notifications.change": operate(ownerTarget, ownerWork.notificationsChangeRequest, ownerWork.notificationsChangeReply),
-    "setup.decide": operate(ownerTarget, ownerWork.setupDecideRequest, ownerWork.setupDecideReply),
     // A binding ID joins its conversation key and its thread, so it can
     // outgrow the 512 bytes either part may have.
     "messaging.unbind": unbind(threadKey, row({ bindingId: text(1024, 1), connectionId: opt(text(1024, 1)) }),
       row({ outcome: one("revoked", "not_found"), notifiedPlatform: bool })),
+    "setup.decide": operate(ownerTarget, ownerWork.setupDecideRequest, ownerWork.setupDecideReply),
   });
   return { ...placementCommands(), ...turnCommands(), ...workspaceCommands(), ...administration() };
 }
