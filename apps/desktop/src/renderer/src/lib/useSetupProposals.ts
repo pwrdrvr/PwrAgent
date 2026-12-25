@@ -10,6 +10,7 @@ import {
 } from "@pwragent/shared/setup-proposal";
 import { computeSetupTiming } from "../components/personas/setup-timing";
 import { type DesktopApi, getDesktopApi } from "./desktop-api";
+import { ipcErrorMessage } from "./open-path-failure";
 
 type Snapshot = {
   proposals?: SetupProposal[];
@@ -104,7 +105,7 @@ export function setupStore(api: DesktopApi) {
       try {
         await api.decideSetupProposal(input);
       } catch (error) {
-        publish({ errors: new Map(state.errors).set(key, String(error)) });
+        publish({ errors: new Map(state.errors).set(key, ipcErrorMessage(error)) });
       } finally {
         void refresh();
         // A newer read replaces this one. Wait for the one that is shown, or

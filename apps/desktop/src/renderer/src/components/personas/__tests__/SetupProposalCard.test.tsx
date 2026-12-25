@@ -96,6 +96,20 @@ it("ignores stale snapshots and serializes duplicate mirror clicks", async () =>
   unsubscribe();
 });
 
+it("keeps the owner's own words when a decision fails", async () => {
+  const store = setupStore({
+    listSetupProposals: async () => [proposal],
+    decideSetupProposal: async () => {
+      throw new Error("Error invoking remote method 'setup-proposals:decide': Error: The owner refused to deny this proposal.");
+    },
+  } as unknown as DesktopApi);
+  const unsubscribe = store.subscribe(() => {});
+  await waitFor(() => expect(store.snapshot().proposals).toEqual([proposal]));
+  await store.decide({ id: "setup", version: 3, action: "deny" });
+  expect([...store.snapshot().errors.values()]).toEqual(["The owner refused to deny this proposal."]);
+  unsubscribe();
+});
+
 it("expires both the approval and its notice without waiting for another IPC event", async () => {
   vi.useFakeTimers();
   const store = setupStore({
