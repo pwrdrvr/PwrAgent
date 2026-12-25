@@ -148,7 +148,11 @@ it("admits project-scoped assigned agent workers across separator spellings and 
       },
     ],
     startThreadResult: { threadId: "worker-1" },
-    startTurnResults: [{ threadId: "worker-1", turnId: "worker-turn-1" }],
+    startTurnResults: [
+      { threadId: "worker-1", turnId: "worker-turn-1" },
+      { threadId: "worker-2", turnId: "worker-turn-2" },
+      { threadId: "worker-3", turnId: "worker-turn-3" },
+    ],
   });
   let nextWorker = 0;
   vi.spyOn(client, "startThread").mockImplementation(async () => ({ threadId: `worker-${++nextWorker}` }));
@@ -205,6 +209,51 @@ it("admits project-scoped assigned agent workers across separator spellings and 
     );
     const completed = await assigned.waitForDispatch("req-equivalent");
     expect(completed?.status).toBe("completed");
+
+    // Non-canonical request.projectKey spelling must match canonical role.projectKey and registeredProjects
+    cwdSpy.mockResolvedValue(slashVariant);
+    await assigned.dispatchOperator(
+      {
+        requestId: "req-request-key-variant",
+        roleId: role.id,
+        updatedAt: role.updatedAt,
+        projectKey: "directory:/work\\project-alpha\\",
+        origin: { backend: "codex", threadId: "origin-1" },
+        task: "Run variant check",
+        title: "Run variant check",
+      },
+      { registeredProjects: [projectKey], pwragentRoot: tempDir },
+    );
+    const variantCompleted = await assigned.waitForDispatch("req-request-key-variant");
+    expect(variantCompleted?.status).toBe("completed");
+    expect(store.getDispatch("req-request-key-variant")?.projectKey).toBe(projectKey);
+
+    // Profile-scoped role single-project inference deduplicates mixed separator spellings and retains the canonical registered key
+    const profileRole = store.upsert({
+      slug: "profile-helper",
+      name: "Profile Helper",
+      description: "Profile helper",
+      scope: "profile",
+      mode: "isolated",
+      defaultBackend: "codex",
+      defaultModel: "gpt-5.4",
+      defaultReasoningEffort: "medium",
+      toolAllowlist: [],
+    });
+    await assigned.dispatchOperator(
+      {
+        requestId: "req-profile-dedup",
+        roleId: profileRole.id,
+        updatedAt: profileRole.updatedAt,
+        origin: { backend: "codex", threadId: "origin-1" },
+        task: "Run profile check",
+        title: "Run profile check",
+      },
+      { registeredProjects: [projectKey], pwragentRoot: tempDir },
+    );
+    const profileCompleted = await assigned.waitForDispatch("req-profile-dedup");
+    expect(profileCompleted?.status).toBe("completed");
+    expect(store.getDispatch("req-profile-dedup")?.projectKey).toBe(projectKey);
 
     // Genuine out-of-scope worker must still be rejected
     cwdSpy.mockResolvedValue(outsidePath);

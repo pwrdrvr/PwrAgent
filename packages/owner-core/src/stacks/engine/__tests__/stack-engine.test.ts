@@ -248,11 +248,9 @@ test("StackGit.checkRefFormat matches git check-ref-format and skips subprocesse
   expect(calls.filter(args => args[0] === "check-ref-format")).toEqual([["check-ref-format", "refs/heads/café"]]);
 }));
 
-test("StackGit.tips matches StackGit.tip across existing, missing, and prefix-overlapping branches", () => withRepo(async (cwd, base) => {
-  await git(cwd, "switch", "-qc", "feature/a");
-  const branchA = await commit(cwd, "a.txt", "a\n");
-  await git(cwd, "switch", "-qc", "feature/a-2", "main");
-  const branchA2 = await commit(cwd, "a2.txt", "a2\n");
+test("StackGit.tips filters for-each-ref prefix matches, verifies missing refs, and throws on broken refs", () => withRepo(async (cwd, base) => {
+  await git(cwd, "switch", "-qc", "feature/a/sub");
+  const sub = await commit(cwd, "sub.txt", "sub\n");
   await git(cwd, "switch", "-q", "main");
   const calls: string[][] = [];
   const stackGit = new StackGit({
@@ -261,8 +259,32 @@ test("StackGit.tips matches StackGit.tip across existing, missing, and prefix-ov
       return runner.run(dir, args, opts);
     },
   }, cwd);
-  const tips = await stackGit.tips(["main", "feature/a", "feature/a-2", "missing", "main"]);
-  expect(tips).toEqual({ main: base, "feature/a": branchA, "feature/a-2": branchA2, missing: null });
+
+  // All-present fast path uses a single for-each-ref subprocess.
+  const present = await stackGit.tips(["main", "feature/a/sub", "main"]);
+  expect(present).toEqual({ main: base, "feature/a/sub": sub });
   expect(calls).toHaveLength(1);
   expect(calls[0]?.[0]).toBe("for-each-ref");
+
+  // Querying the parent prefix "feature/a" causes for-each-ref to emit refs/heads/feature/a/sub;
+  // tips() must ignore the nested ref and return null for the absent parent prefix.
+  const withPrefix = await stackGit.tips(["main", "feature/a", "missing"]);
+  expect(withPrefix).toEqual({ main: base, "feature/a": null, missing: null });
+
+  // Corrupt and dangling symbolic refs must throw just like StackGit.tip().
+  await writeFile(join(cwd, ".git", "refs", "heads", "corrupt"), "not-a-valid-oid\n");
+  await expect(stackGit.tip("corrupt")).rejects.toThrow();
+  await expect(stackGit.tips(["main", "corrupt"])).rejects.toThrow();
+  await writeFile(join(cwd, ".git", "refs", "heads", "dangling"), "ref: refs/heads/does-not-exist\n");
+  await expect(stackGit.tip("dangling")).rejects.toThrow();
+  await expect(stackGit.tips(["main", "dangling"])).rejects.toThrow("Cannot read refs/heads/dangling");
+}));
+
+test("StackGit.dirtyOverlap reports worktree-changed error when HEAD switches to an unborn branch", () => withRepo(async (cwd, base) => {
+  await git(cwd, "switch", "-qc", "layer");
+  const tip = await commit(cwd, "layer.txt", "layer\n");
+  await git(cwd, "switch", "--orphan", "unborn");
+  const stackGit = new StackGit(runner, cwd);
+  await expect(stackGit.dirtyOverlap([{ branch: "layer", path: cwd, old: base, next: tip }]))
+    .rejects.toThrow(`Stack worktree is missing or changed: ${cwd}`);
 }));

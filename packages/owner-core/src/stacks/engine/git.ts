@@ -69,6 +69,18 @@ export class StackGit {
       if (!isOid(oid)) throw new Error(`Cannot read ${ref}`);
       result[branch] = oid;
     }
+    // Git's for-each-ref skips corrupt or dangling refs and still exits 0.
+    // Confirm each missing entry does not exist so broken refs throw like tip().
+    const missing = unique.filter(branch => result[branch] === null);
+    if (missing.length) {
+      await Promise.all(missing.map(async branch => {
+        const ref = branchRef(branch);
+        const exists = await this.run(["show-ref", "--exists", ref]);
+        if (exists.exitCode !== 2) {
+          throw new Error(exists.stderr.trim() || `Cannot read ${ref}`);
+        }
+      }));
+    }
     return result;
   }
 
@@ -170,15 +182,15 @@ export class StackGit {
   private async requireCheckout(path: string, branch: string): Promise<void> {
     const common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
     const [info, expectedRaw] = await Promise.all([
-      this.output([...common, "--show-prefix", "--symbolic-full-name", "HEAD"], undefined, path),
+      this.run([...common, "--show-prefix", "--symbolic-full-name", "HEAD"], undefined, path),
       path === this.cwd ? Promise.resolve(undefined) : this.output(common),
     ]);
-    const lines = info.split(/\r?\n/);
+    const lines = info.stdout.split(/\r?\n/);
     const directory = lines[0];
     const prefix = lines[1];
     const head = lines[2]?.trim();
     const expected = expectedRaw === undefined ? directory : expectedRaw.trimEnd();
-    if (!directory || directory !== expected || prefix !== "" || head !== branchRef(branch)) {
+    if (info.exitCode !== 0 || !directory || directory !== expected || prefix !== "" || head !== branchRef(branch)) {
       throw new Error(`Stack worktree is missing or changed: ${path}`);
     }
   }
