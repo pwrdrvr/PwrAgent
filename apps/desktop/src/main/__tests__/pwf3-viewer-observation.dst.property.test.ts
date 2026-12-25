@@ -38,7 +38,7 @@ describe("PWF3 viewer observation gate (MBT, DST, and scaling)", () => {
     fc.assert(fc.property(
       fc.boolean(),
       fc.boolean(),
-      fc.integer({ min: 0, max: 7 }),
+      fc.integer({ min: 0, max: 10 }),
       fc.bigInt({ min: 0n, max: 8191n }),
       fc.subarray([...ALL_CAPS]),
       (isNativeRoute, nativePresent, threadsVersion, scopes, caps) => {
@@ -61,7 +61,9 @@ describe("PWF3 viewer observation gate (MBT, DST, and scaling)", () => {
           && caps.includes("peer_roles_v1")
           && hasScope(Pwf3GrantScope.SCOPE_PEER_ADMIN);
         const expectedApps = nativePresent
-          ? canUseV5AdminObservation
+          ? (threadsVersion >= 9
+              ? caps.includes("remote_window") && hasScope(Pwf3GrantScope.SCOPE_NAV_READ | Pwf3GrantScope.SCOPE_TRANSCRIPT_READ)
+              : canUseV5AdminObservation)
           : !isNativeRoute && caps.includes("remote_window");
         const expectedPwrSnap = caps.includes("pwrsnap_connection") && (
           nativePresent
@@ -148,16 +150,14 @@ describe("PWF3 viewer observation gate (MBT, DST, and scaling)", () => {
       fc.boolean(),
       (tag, observation, viewer, callerNamespace, grants, caps, allowPeerAdmin) => {
         const request: DomainRead = tag === "admin.workspace"
-          ? { tag, selector: { dirId: "/repo" } }
-          : tag === "admin.applications"
-            ? { tag, selector: observation ? { observation: true } : {} }
-            : {
-                tag,
-                selector: {
-                  ...(observation && { observation: true as const }),
-                  ...(viewer && { viewer: true as const }),
-                },
-              };
+          ? { tag, selector: { dirId: "/repo", ...(viewer && { viewer: true as const }) } }
+          : {
+              tag,
+              selector: {
+                ...(observation && { observation: true as const }),
+                ...(viewer && { viewer: true as const }),
+              },
+            };
         const allowed = authorizeAdminRequest(
           request,
           { authenticatedOrigin: "viewer", callerNamespace, grants },
@@ -165,12 +165,16 @@ describe("PWF3 viewer observation gate (MBT, DST, and scaling)", () => {
           "owner",
           () => allowPeerAdmin,
         );
-        const isViewerObs = (tag === "admin.capture" || tag === "admin.load") && observation && viewer;
+        const isViewerObs = tag === "admin.workspace"
+          ? viewer
+          : observation && viewer;
         const expected = isViewerObs
           ? callerNamespace === undefined
             && (tag === "admin.capture"
               ? (grants & 3n) === 3n && caps.includes("pwrsnap_connection")
-              : (grants & 1n) === 1n && caps.includes("thread_navigation"))
+              : tag === "admin.applications" || tag === "admin.workspace"
+                ? (grants & 3n) === 3n && caps.includes("remote_window")
+                : (grants & 1n) === 1n && caps.includes("thread_navigation"))
           : allowPeerAdmin && (grants & Pwf3GrantScope.SCOPE_PEER_ADMIN) === Pwf3GrantScope.SCOPE_PEER_ADMIN;
         expect(allowed).toBe(expected);
       },

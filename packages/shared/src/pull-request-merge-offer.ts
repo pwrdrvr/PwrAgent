@@ -94,6 +94,21 @@ export function resolvePullRequestMergeOffer(input: {
 }
 
 /**
+ * True when the forge reports branch protection or required checks block
+ * merging this GitHub PR and the authenticated viewer is permitted to bypass
+ * them (`--admin`). GitLab and GitHub native stack async merges do not
+ * support admin bypass.
+ */
+export function canBypassPullRequestProtection(
+  pr: Pick<PrSummary, "mergeProtectionBlocked" | "viewerCanMergeAsAdmin" | "githubStack" | "url">,
+): boolean {
+  return pullRequestUrlForge(pr.url) === "github"
+    && !pr.githubStack
+    && pr.mergeProtectionBlocked === true
+    && pr.viewerCanMergeAsAdmin === true;
+}
+
+/**
  * Where a thread's PR card merges. `local` is this instance's own thread in
  * its own window. `owner` is a peer's thread, merged by the instance that
  * owns it. `none` offers no merge.

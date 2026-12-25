@@ -633,27 +633,53 @@ it.each([false, true])("returns only owner-observed application, capture, load a
   expect(legacy).not.toHaveBeenCalled();
 });
 
-it.each([false, true])("allows normal full peers to observe PwrSnap and load on THREADS_CORE v6 while keeping admin operations fenced (routed %s)", async routed => {
-  const { owner, viewer, backend, legacy } = await network(routed, false, undefined, undefined, undefined, false);
+it.each([false, true])("allows normal full peers to run desktop UI ops on THREADS_CORE v9 while keeping privileged admin operations fenced (routed %s)", async routed => {
+  const { owner, viewer, gateway, backend, legacy } = await network(routed, false, undefined, undefined, undefined, false);
+  for (const node of [owner, viewer, gateway]) node?.caps.push("remote_window", "environment_actions");
   const load = { cpuCount: 8, loadAvg1: 0.5, loadAvg5: 1.25, loadAvg15: 0.75, availableMemoryBytes: 4096, sampledAt: 456 };
   const capture = { connectionId: "pwrsnap", displayName: "PwrSnap", availability: "running", configured: true };
-  Object.assign(owner.desktop.admin!, { getLoadStatus: async () => load });
-  Object.assign(owner.desktop.backend, { readPwrSnapConnectionStatus: async () => capture });
+  const applications = {
+    editors: [{ id: "vscode", name: "VS Code", kind: "editor", source: "path", canOpenWorkspace: true }],
+    terminals: [],
+    preferredEditorId: { value: "vscode", source: "default" },
+    preferredTerminalId: { value: "", source: "default" },
+    gh: { enabled: { value: true, source: "default" }, path: { value: "gh", source: "default" }, discovery: { candidates: [] } },
+    git: { path: { value: "git", source: "default" }, discovery: { candidates: [] } },
+  };
+  const assignments = [{ instanceId: "owner", source: "override" as const, icon: "ringed-planet" as const, updatedAt: 100 }];
+  const entries = [{ instanceId: "owner", source: "override" as const, basis: "mac", shortLabel: "M2", updatedAt: 100 }];
+  const intakeResult = { status: "created" as const, requestId: "intake-1", backend: "codex", threadId: "t-intake" };
+  Object.assign(owner.desktop.admin!, { getLoadStatus: async () => load, readApplications: async () => applications });
+  Object.assign(owner.desktop.backend, {
+    readPwrSnapConnectionStatus: async () => capture,
+    applicationWorkspaceExists: async (dir: string) => dir === "/repo",
+    openApplication: async () => ({ opened: true }),
+    reloadCodexMcpConfig: async () => ({ backend: "codex", threadId: "t", queued: true }),
+    setCelestialIcon: async () => ({ assignments }),
+    setFederationShortName: async () => ({ entries }),
+    starMapIntake: async () => intakeResult,
+    trustCodexProject: async () => ({ projectPath: "/repo", trusted: true }),
+  });
 
   expect(viewer.engine.client("owner")?.hasScope(Pwf3GrantScope.SCOPE_PEER_ADMIN)).toBe(false);
   expect(await backend.getLoadStatus()).toEqual(load);
   expect(await backend.readPwrSnapConnectionStatus()).toEqual(capture);
+  expect(await backend.readApplications()).toEqual(applications);
+  expect(await backend.applicationWorkspaceExists("/repo")).toBe(true);
+  expect(await backend.openApplication({ applicationId: "vscode", kind: "editor", targetPath: "/repo" })).toEqual({ opened: true });
+  expect(await backend.reloadCodexMcpConfig({ backend: "codex", threadId: "t" })).toEqual({ backend: "codex", threadId: "t", queued: true });
+  expect(await backend.setCelestialIcon({ instanceId: "owner", icon: "ringed-planet" })).toEqual({ assignments });
+  expect(await backend.setFederationShortName({ instanceId: "owner", shortLabel: "M2" })).toEqual({ entries });
+  expect(await backend.starMapIntake({ requestId: "intake-1", request: "plan work" })).toEqual(intakeResult);
 
-  // Non-viewer observation and legacy admin selectors still require SCOPE_PEER_ADMIN.
+  // Non-viewer observation, legacy admin selectors, and privileged admin.trust still require SCOPE_PEER_ADMIN.
   await expect(backend.readDesktop({ tag: "admin.capture", selector: {} })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
   await expect(backend.readDesktop({ tag: "admin.capture", selector: { observation: true } })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
   await expect(backend.readDesktop({ tag: "admin.load", selector: {} })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
   await expect(backend.readDesktop({ tag: "admin.load", selector: { observation: true } })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
-
-  // Application launcher discovery, arbitrary workspace stat, and app launch remain admin-only.
-  await expect(backend.readApplications()).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
-  await expect(backend.applicationWorkspaceExists("/repo")).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
-  await expect(backend.openApplication({ applicationId: "vscode", kind: "editor", targetPath: "/repo" })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  await expect(backend.readDesktop({ tag: "admin.applications", selector: { observation: true } })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  await expect(backend.readDesktop({ tag: "admin.workspace", selector: { dirId: "/repo" } })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  await expect(backend.trustCodexProject({ projectPath: "/repo" })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
 
   // Revoking pwrsnap_connection denies viewer capture observation without affecting load observation.
   const index = owner.caps.indexOf("pwrsnap_connection");
@@ -793,6 +819,82 @@ it.each([false, true])("rechecks forge freshness and owner merge holds before su
   held = false;
   expect(await backend.mergeThreadPullRequestV1(request)).toMatchObject({ ok: true, summary: "Merged #8" });
   expect(submit).toHaveBeenCalledWith(expect.objectContaining({ expectedHeadSha: "a", method: "squash" }), thread);
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("supports squash, merge, rebase, and permitted bypassChecks over PWF3 v9 (routed %s)", async routed => {
+  const { backend, owner, viewer, gateway, legacy } = await network(routed);
+  for (const node of [owner, viewer, gateway]) node?.caps.push("thread_git_actions_v1", "thread_pull_request_merge_v1");
+  const thread = { backend: "codex", threadId: "t" } as const;
+  const url = "https://github.com/p/r/pull/12";
+  const basePr = {
+    provider: "github.com", org: "p", repo: "r", number: 12, headSha: "a", baseSha: "b",
+    viewerCanMerge: true, checkState: "passing", mergeState: "mergeable", lifecycleState: "open",
+    allowedMergeMethods: ["squash", "merge", "rebase"],
+  };
+  let livePr: Record<string, unknown> = basePr;
+  const submit = vi.fn(async (params: { method: string; bypassChecks?: boolean }) => ({
+    summary: `Merged #12 (${params.method}${params.bypassChecks ? " bypass" : ""})`,
+    mergedUrl: url,
+  }));
+  Object.assign(owner.desktop.backend, {
+    readThreadPullRequestMergeV1: async () => ({ fallback: "squash" }),
+    refreshThreadPullRequests: async () => ({ ...thread, provider: "github.com", prs: [livePr], ghAvailable: true }),
+    mergeThreadPullRequestV1: (input: unknown, options: { expectedHeadSha?: string }) =>
+      mergeThreadPullRequestForPeer(input, owned => mergeThreadPullRequest({
+        readThreadPullRequestUrls: () => [url], readPreference: async () => ({}), defaultMethod: () => "squash",
+        resolveCwd: async () => undefined, assertNotHeld: () => {},
+        merge: submit, refresh: async () => undefined,
+      }, owned, options)),
+  });
+
+  // All three merge methods round-trip natively when allowed by the repository.
+  for (const method of ["squash", "merge", "rebase"] as const) {
+    expect(await backend.mergeThreadPullRequestV1({ ...thread, url, method }))
+      .toEqual({ ok: true, summary: `Merged #12 (${method})` });
+  }
+
+  // Disallowed merge method is rejected by preflight.
+  livePr = { ...basePr, allowedMergeMethods: ["merge"] };
+  expect(await backend.mergeThreadPullRequestV1({ ...thread, url, method: "rebase" })).toMatchObject({ ok: false });
+
+  // Branch protection block rejects normal merge and non-admin bypass, but allows permitted bypass.
+  livePr = { ...basePr, checkState: "failing", mergeProtectionBlocked: true, viewerCanMergeAsAdmin: false };
+  expect(await backend.mergeThreadPullRequestV1({ ...thread, url, method: "merge" })).toMatchObject({ ok: false });
+  expect(await backend.mergeThreadPullRequestV1({ ...thread, url, method: "merge", bypassChecks: true })).toMatchObject({ ok: false });
+
+  livePr = { ...basePr, checkState: "failing", mergeProtectionBlocked: true, viewerCanMergeAsAdmin: true };
+  expect(await backend.mergeThreadPullRequestV1({ ...thread, url, method: "merge", bypassChecks: true }))
+    .toEqual({ ok: true, summary: "Merged #12 (merge bypass)" });
+  expect(submit).toHaveBeenLastCalledWith(
+    expect.objectContaining({ method: "merge", bypassChecks: true, expectedHeadSha: "a" }),
+    thread,
+  );
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it("refuses merge/rebase/bypassChecks cleanly against THREADS_CORE v8 owners while keeping squash working", async () => {
+  const { backend, owner, viewer, legacy } = await network(false, false, undefined, undefined, 8, false, true);
+  for (const node of [owner, viewer]) node.caps.push("thread_pull_request_merge_v1");
+  const thread = { backend: "codex", threadId: "t" } as const;
+  const url = "https://github.com/p/r/pull/15";
+  const pr = {
+    provider: "github.com", org: "p", repo: "r", number: 15, headSha: "a", baseSha: "b",
+    viewerCanMerge: true, checkState: "passing", mergeState: "mergeable", lifecycleState: "open",
+  };
+  Object.assign(owner.desktop.backend, {
+    readThreadPullRequestMergeV1: async () => ({ fallback: "squash" }),
+    refreshThreadPullRequests: async () => ({ ...thread, provider: "github.com", prs: [pr], ghAvailable: true }),
+    mergeThreadPullRequestV1: async () => ({ ok: true, summary: "Squashed #15" }),
+  });
+  expect(await backend.mergeThreadPullRequestV1({ ...thread, url, method: "merge" }))
+    .toEqual({ ok: false, message: "Update PwrAgent on the owning instance to merge pull requests with merge." });
+  expect(await backend.mergeThreadPullRequestV1({ ...thread, url, method: "rebase" }))
+    .toEqual({ ok: false, message: "Update PwrAgent on the owning instance to merge pull requests with rebase." });
+  expect(await backend.mergeThreadPullRequestV1({ ...thread, url, method: "squash", bypassChecks: true }))
+    .toEqual({ ok: false, message: "Update PwrAgent on the owning instance to bypass branch protection checks." });
+  expect(await backend.mergeThreadPullRequestV1({ ...thread, url, method: "squash" }))
+    .toEqual({ ok: true, summary: "Squashed #15" });
   expect(legacy).not.toHaveBeenCalled();
 });
 

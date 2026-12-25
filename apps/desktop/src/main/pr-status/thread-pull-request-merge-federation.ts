@@ -128,5 +128,6 @@ export function readFederationMergeThreadPullRequestRequest(
     url,
     method,
     ...(request.rememberMethod === true ? { rememberMethod: true } : {}),
+    ...(request.bypassChecks === true ? { bypassChecks: true } : {}),
   };
 }

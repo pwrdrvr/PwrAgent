@@ -61,6 +61,7 @@ export const pullRequest = row({
   githubStack: opt(row({ number: u32, position: u32, size: u32 })), headSha: opt(id), failedCheckUrl: opt(path),
   commitShas: opt(array(id, 256)), additions: opt(u32), deletions: opt(u32), changedFiles: opt(u32),
   commitCount: opt(u32), createdAt: opt(u53), mergedAt: opt(u53), closedAt: opt(u53), url: path,
+  mergeProtectionBlocked: opt(bool), viewerCanMergeAsAdmin: opt(bool),
 });
 
 // Closed, ordered fields shared by the sidebar and the detail header. A new

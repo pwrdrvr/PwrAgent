@@ -45,6 +45,10 @@ export class Pwf3ViewerObservationGate {
   canAccessRemoteApplications(instanceId: string, route: RemoteObservationRoute): boolean {
     if (route.native) {
       if (this.isDenied("applications", instanceId, route.native.sessionSignal)) return false;
+      if (route.native.threadsVersion >= 9) {
+        return route.capabilities?.includes("remote_window") === true
+          && route.native.hasScope(Pwf3GrantScope.SCOPE_NAV_READ | Pwf3GrantScope.SCOPE_TRANSCRIPT_READ);
+      }
       return route.native.threadsVersion >= 5
         && route.capabilities?.includes("peer_roles_v1") === true
         && route.native.hasScope(Pwf3GrantScope.SCOPE_PEER_ADMIN);

@@ -1074,24 +1074,45 @@ function bindPty(pty: NonNullable<DesktopDomainOptions["pty"]>, writes: Partial<
   };
 }
 
-function isViewerAdminObservation(request: Request): request is Extract<DomainRead, { tag: "admin.capture" | "admin.load" }> {
-  return (request.tag === "admin.capture" || request.tag === "admin.load")
-    && request.selector.observation === true
-    && request.selector.viewer === true;
+function viewerDesktopAdminPolicy(request: Request): { mask: bigint; capability: FederationCapability } | undefined {
+  if ("selector" in request) {
+    if ((request.tag === "admin.capture" || request.tag === "admin.load" || request.tag === "admin.applications")
+      && request.selector.observation === true
+      && request.selector.viewer === true) {
+      if (request.tag === "admin.capture") return { mask: 3n, capability: "pwrsnap_connection" };
+      if (request.tag === "admin.applications") return { mask: 3n, capability: "remote_window" };
+      return { mask: 1n, capability: "thread_navigation" };
+    }
+    if (request.tag === "admin.workspace" && request.selector.viewer === true) {
+      return { mask: 3n, capability: "remote_window" };
+    }
+    return undefined;
+  }
+  if ("viewer" in request.target && request.target.viewer === true) {
+    if (request.tag === "admin.launch") return { mask: 4n, capability: "remote_window" };
+    if (request.tag === "admin.reloadMcp") return { mask: 4n, capability: "turn_control" };
+    if (request.tag === "admin.icon" || request.tag === "admin.name") return { mask: 4n, capability: "thread_navigation" };
+    if (request.tag === "admin.intake") {
+      const hasResources = "typedInput" in request && Boolean(request.typedInput.resources?.length);
+      return { mask: hasResources ? (4n | 512n) : 4n, capability: "environment_actions" };
+    }
+  }
+  return undefined;
 }
 
 function check(options: DesktopDomainOptions, context: OwnerContext, request: Request, executing = false) {
   const viewer = context.authenticatedOrigin;
   const read = "selector" in request;
   const target = read ? request.selector : request.target;
+  const viewerAdmin = viewerDesktopAdminPolicy(request);
   const mask = request.tag === "operator.respond" && request.target.operatorAction === "markSeen" ? 3n
-    : isViewerAdminObservation(request) ? (request.tag === "admin.capture" ? 3n : 1n)
+    : viewerAdmin ? viewerAdmin.mask
     : read ? queries[request.tag].mask : commands[request.tag].mask;
   const capability = request.tag === "operator.queue" && request.selector.kind === "listDismissed" ? "operator_questions"
     : request.tag === "operator.respond" && request.target.operatorAction === "dismiss" ? "operator_questions"
     : request.tag === "thread.admission" && request.selector.ownerAdmission ? "messaging_route"
     : request.tag === "search.metadata" && request.selector.jump ? "thread_navigation"
-    : isViewerAdminObservation(request) ? (request.tag === "admin.capture" ? "pwrsnap_connection" : "thread_navigation")
+    : viewerAdmin ? viewerAdmin.capability
       : read ? queryBindings[request.tag][1] : commandBindings[request.tag][1];
   const live = context.currentAccess?.();
   if (context.currentAccess && !live) deny();
