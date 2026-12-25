@@ -38,7 +38,7 @@ function fixture(inventory: number, beforeIndex?: () => Promise<void>) {
   registerNavigationBackendHandlers({ router, backend: {
     getNavigationQueryPage: (request, options) => project(request, options!.requesterInstanceId!),
   } });
-  function connect(viewer: string, negotiated = true, maxEntries = 64, navigation = true) {
+  function connect(viewer: string, negotiated = true, maxEntries?: number, navigation = true) {
     const results: FederationNavigationPageResult[] = [];
     const ipc: NavigationQueryPage[] = [];
     let requests = 0;
@@ -165,7 +165,7 @@ it("scopes tokens to the authenticated requester, page size, view and anchor and
   const query = request(8);
   const first = await viewer.raw({ ...query, ownerPageBase: "" });
   const base = first.ownerPagePatch!.token;
-  const denied = f.connect("denied", true, 64, false);
+  const denied = f.connect("denied", true, undefined, false);
   await expect(denied.raw({ ...query, ownerPageBase: base })).rejects.toThrow(/capability|permission/i);
   for (const wire of [
     await other.raw({ ...query, ownerPageBase: base }),

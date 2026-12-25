@@ -55,12 +55,13 @@ export class RemoteNavigationPageBaselines {
   private round = 0;
   /** Counts failed reads. A failure, perhaps a withdrawn grant, retires every page batched before it. */
   private failures = 0;
-  private readonly recency = new Map<string, string>();
   /** Shared only while reads for this key overlap. Evicting a page cannot erase their acceptance order. */
   private readonly pending = new Map<string, { active: number; issued: number; accepted: number }>();
 
-  constructor(maxBytes = baselineByteLimit, private readonly maxEntries = 64) {
-    this.entries = new NavigationBaselineLruCache(maxBytes, 2 * 1024 * 1024);
+  constructor(maxBytes = baselineByteLimit, maxEntries?: number) {
+    // Owners share the viewer's byte budget. A global page count can evict
+    // each walk's next base even when every owner's pages fit.
+    this.entries = new NavigationBaselineLruCache(maxBytes, 2 * 1024 * 1024, maxEntries);
   }
 
   /** `range` is the peer's current navigation_range_revalidation_v1 grant, checked on every read. */
@@ -101,8 +102,6 @@ export class RemoteNavigationPageBaselines {
     const bytes = this.entries.get(peer, key);
     // A batched page was already expanded against this base.
     const prior: Baseline | undefined = bytes && !batched ? deserialize(bytes) : undefined;
-    this.recency.delete(key);
-    if (bytes) this.recency.set(key, peer);
     const eligible = !request.cursor && !request.anchor && !retainedRange;
     const revisionBase = eligible && !prior?.token ? prior?.page : undefined;
     const offers = negotiated && range && !request.cursor && head ? this.rangeOffers(peer, ownerRequest, head) : [];
@@ -203,20 +202,12 @@ export class RemoteNavigationPageBaselines {
           // A compact revision acknowledgment can keep the already charged rows.
           if (!unchanged || superseded || !this.entries.get(peer, key, 0)) {
             const baseline = { page, token, codecBytes, rowBytes };
-            this.recency.delete(key);
+            // Retire the old token even if its replacement is too large.
             this.entries.delete(peer, key);
-            if (this.maxEntries > 0 && this.entries.set(peer, key, serialize(baseline))) {
-              this.recency.set(key, peer);
-              if (this.recency.size > this.maxEntries) {
-                const [oldest, scope] = this.recency.entries().next().value!;
-                this.entries.delete(scope, oldest);
-                this.recency.delete(oldest);
-              }
-            }
+            this.entries.set(peer, key, serialize(baseline));
           }
         } else if (negotiated) {
           this.entries.delete(peer, key);
-          this.recency.delete(key);
         }
       }
       return page;
