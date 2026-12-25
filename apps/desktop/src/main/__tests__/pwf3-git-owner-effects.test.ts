@@ -1,0 +1,194 @@
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { serveThreadGitActionsForPeer } from "../app-server/thread-git-actions-federation";
+import { SqliteOverlayStore } from "../storage/overlay-store-sqlite";
+import { createTestDesktopBackendRegistry, MockBackendClient } from "./helpers/backend-registry-fixture";
+import { runIsolatedGit } from "./helpers/isolated-git";
+import { network } from "./helpers/pwf3-desktop-network";
+
+const thread = { backend: "codex", threadId: "t" } as const;
+const target = { gitThread: thread };
+const switchKey = { tag: "git.switch", target, requestId: "switch" } as const;
+const pushKey = { tag: "git.commitPush", target, requestId: "push" } as const;
+const message = "Publish the feature\n\nInclude the new file.";
+
+afterEach(() => { vi.unstubAllEnvs(); });
+
+function pushRequest() {
+  return { ...pushKey, createdAtMs: BigInt(Date.now()), typedInput: { gitAction: { message, remote: "fork" } } };
+}
+
+async function gitOwner(routed: boolean) {
+  const graph = await network(routed, false, true, undefined, undefined, false, true);
+  const root = realpathSync(graph.root);
+  const checkout = join(root, "checkout");
+  const remote = join(root, "fork.git");
+  // The registry fixture clears inherited Git locations. Isolate both the
+  // production runner and fixture commands from user hooks, signing and URLs.
+  vi.stubEnv("GIT_CONFIG_GLOBAL", join(root, "empty-config"));
+  vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
+  vi.stubEnv("GIT_ALLOW_PROTOCOL", "file");
+  const git = async (cwd: string, ...args: string[]) => (await runIsolatedGit(cwd, args)).stdout.trimEnd();
+  const local = (...args: string[]) => git(checkout, ...args);
+  const bare = (...args: string[]) => git(remote, ...args);
+  await git(root, "init", "--template=", "--bare", "-b", "main", remote);
+  await git(root, "init", "--template=", "-b", "main", checkout);
+  await local("config", "user.name", "Git owner test");
+  await local("config", "user.email", "owner@example.invalid");
+  await local("remote", "add", "fork", remote);
+  const file = join(checkout, "tracked.txt");
+  writeFileSync(file, "base\n");
+  await local("add", "tracked.txt");
+  await local("commit", "-m", "base");
+  await local("branch", "feature");
+  const base = await local("rev-parse", "HEAD");
+  writeFileSync(file, "main\n");
+  await local("commit", "-am", "main only");
+  await local("push", "fork", "main");
+  const main = await bare("rev-parse", "refs/heads/main");
+
+  // Supply a provider thread, then let the production peer adapter and
+  // registry resolve and reserve its checkout and run Git.
+  const overlayStore = new SqliteOverlayStore(graph.db);
+  const registry = createTestDesktopBackendRegistry({
+    overlayStore,
+    codexClient: new MockBackendClient({ threads: [{
+      id: thread.threadId, source: thread.backend, title: "Git", titleSource: "explicit", updatedAt: 1,
+      projectKey: checkout, linkedDirectories: [{ id: checkout, path: checkout, label: "repo", kind: "local" }],
+    }] }),
+  });
+  onTestFinished(() => registry.close());
+  Object.assign(graph.owner.desktop.backend, serveThreadGitActionsForPeer(() => registry));
+  return { graph, local, bare, main, base, checkout, file, overlayStore };
+}
+
+it.each(["direct", "routed"])("switches once and recovers the actual pushed commit after losing its reply (%s)", async route => {
+  const { graph, local, bare, main, base, checkout, file, overlayStore } = await gitOwner(route === "routed");
+  const { client, backend, first, last, methods } = graph;
+  const change = { ...switchKey, createdAtMs: BigInt(Date.now()), typedInput: { gitAction: { branch: "feature" } } };
+  const [switched, concurrent] = await Promise.all([client.dispatch(change), client.dispatch(change)]);
+  expect(switched).toMatchObject({
+    state: "completed", outcome: "completed", result: { gitResult: { ok: true, switched: true, branch: "feature" } },
+  });
+  expect(concurrent).toEqual(switched);
+  expect(await local("symbolic-ref", "HEAD")).toBe("refs/heads/feature");
+  expect(await local("rev-parse", "HEAD")).toBe(base);
+  expect(readFileSync(file, "utf8")).toBe("base\n");
+  expect(await overlayStore.getThreadOverlayState(thread)).toMatchObject({ gitBranch: "feature" });
+
+  writeFileSync(file, "edited\n");
+  writeFileSync(join(checkout, "new.txt"), "added\n");
+  expect(await backend.switchThreadBranch({ ...thread, branch: "main" })).toMatchObject({ ok: false, reason: "dirty" });
+  expect(await backend.commitAndPushThread({ ...thread, remote: "missing", message }))
+    .toMatchObject({ ok: false, reason: "unknown_remote" });
+  expect(await local("status", "--porcelain")).toBe(" M tracked.txt\n?? new.txt");
+  expect(await local("rev-parse", "HEAD")).toBe(base);
+  expect(await backend.readThreadCommitPushPlan(thread)).toMatchObject({
+    ok: true, branch: "feature", changedFiles: 2, remotes: [{ name: "fork" }],
+  });
+
+  const push = pushRequest();
+  const start = methods.length;
+  const held = first.holdReply();
+  const pending = client.dispatch(push);
+  const deliver = await Promise.race([held, pending.then(() => { throw new Error("Expected a held push reply"); })]);
+  expect(methods.slice(start).filter(method => method === "command.dispatch")).toHaveLength(route === "direct" ? 1 : 2);
+  const commit = await bare("rev-parse", "refs/heads/feature");
+  expect(await local("rev-parse", "HEAD")).toBe(commit);
+  expect(await bare("rev-parse", "feature^")).toBe(base);
+  expect(await bare("log", "-1", "--format=%B", "feature")).toBe(message);
+  expect(await bare("show", "feature:tracked.txt")).toBe("edited");
+  expect(await bare("show", "feature:new.txt")).toBe("added");
+  expect(await local("status", "--porcelain")).toBe("");
+  expect(await local("rev-parse", "--abbrev-ref", "@{upstream}")).toBe("fork/feature");
+
+  // Lose the reply after the effect. Recovery must read the original
+  // receipt on the new path, never send another dispatch.
+  const sent = methods.length;
+  if (graph.gateway) (await graph.alternate("replacement")).select();
+  else await graph.reconnect();
+  first.disconnect();
+  if (last !== first) last.disconnect();
+  const receipt = await pending;
+  expect(methods.slice(sent)).toContain("command.receipt");
+  expect(methods.slice(sent)).not.toContain("command.dispatch");
+  expect(receipt).toMatchObject({
+    ...pushKey, state: "completed", outcome: "completed",
+    result: { gitResult: { ok: true, remote: "fork", branch: "feature", commit: await local("rev-parse", "--short", "HEAD") } },
+  });
+  deliver();
+  const next = graph.viewer.engine.client("owner")!;
+  expect(await next.receipt({ ...pushKey, owner: "owner" })).toEqual(receipt);
+  expect(await next.receipt({ ...switchKey, owner: "owner" })).toEqual(switched);
+
+  // Both commands would have observable effects again on a different branch
+  // with a new edit. Reuse must return the old answers and leave it alone.
+  expect(await backend.switchThreadBranch({ ...thread, branch: "main" })).toMatchObject({ ok: true, switched: true });
+  expect(await next.dispatch(change)).toEqual(switched);
+  expect(await local("symbolic-ref", "HEAD")).toBe("refs/heads/main");
+  expect(await overlayStore.getThreadOverlayState(thread)).toMatchObject({ gitBranch: "main" });
+  writeFileSync(file, "later edit\n");
+  expect(await next.dispatch(push)).toEqual(receipt);
+  await expect(next.dispatch({ ...push, typedInput: { gitAction: { message: "different", remote: "fork" } } }))
+    .rejects.toMatchObject({ code: E.ERR_CONFLICT });
+
+  // Revoke Git access at the durable dispatch claim, before staging.
+  const { caps, desktop } = graph.owner;
+  const store = desktop.store!;
+  const write = store.write.bind(store);
+  const revoke = vi.spyOn(store, "write").mockImplementation((key, record) => {
+    write(key, record);
+    if (record.receipt.state !== "dispatching") return;
+    revoke.mockRestore();
+    caps.splice(caps.indexOf("thread_git_actions_v1"), 1);
+  });
+  const revoked = { ...push, requestId: "revoked" };
+  await next.dispatch(revoked).then(
+    answer => expect(answer).toMatchObject({ state: "completed", outcome: "failed" }),
+    error => expect(error).toMatchObject({ code: E.ERR_INTERNAL }),
+  );
+  expect(caps).not.toContain("thread_git_actions_v1");
+  await expect(next.dispatch({ ...push, requestId: "denied" })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  caps.push("thread_git_actions_v1");
+  expect(await next.receipt({ ...pushKey, requestId: revoked.requestId, owner: "owner" }))
+    .toMatchObject({ state: "completed", outcome: "failed" });
+  expect(await local("status", "--porcelain")).toBe(" M tracked.txt");
+  expect(await local("rev-parse", "HEAD")).toBe(main);
+  expect(await bare("rev-parse", "refs/heads/main", "refs/heads/feature")).toBe(`${main}\n${commit}`);
+  expect(graph.legacy).not.toHaveBeenCalled();
+});
+
+it("keeps the local commit and its refusal receipt when the bare branch advances after planning", async () => {
+  const { graph, local, bare, base, main, file } = await gitOwner(true);
+  const { client, backend } = graph;
+  await local("switch", "feature");
+  await local("push", "-u", "fork", "feature");
+  writeFileSync(file, "local change\n");
+  expect(await backend.readThreadCommitPushPlan(thread)).toMatchObject({
+    ok: true, branch: "feature", upstream: { remote: "fork", branch: "feature" }, changedFiles: 1,
+  });
+  // Another writer fast-forwards the bare ref while the owner still sees
+  // the old tracking ref. A normal push of the sibling commit must fail.
+  await bare("update-ref", "refs/heads/feature", main, base);
+  const request = pushRequest();
+  const [receipt, concurrent] = await Promise.all([client.dispatch(request), client.dispatch(request)]);
+  const commit = await local("rev-parse", "HEAD");
+  expect(await local("rev-parse", "HEAD^")).toBe(base);
+  expect(await local("show", "HEAD:tracked.txt")).toBe("local change");
+  expect(await bare("rev-parse", "refs/heads/feature")).toBe(main);
+  // The command produced a definite answer, even though Git refused the push.
+  expect(receipt).toMatchObject({
+    ...pushKey, state: "completed", outcome: "completed",
+    result: { gitResult: { ok: false, reason: "failed", commit: await local("rev-parse", "--short", "HEAD") } },
+  });
+  expect(concurrent).toEqual(receipt);
+  writeFileSync(file, "later edit\n");
+  expect(await client.receipt({ ...pushKey, owner: "owner" })).toEqual(receipt);
+  expect(await client.dispatch(request)).toEqual(receipt);
+  expect(await local("rev-parse", "HEAD")).toBe(commit);
+  expect(await local("status", "--porcelain")).toBe(" M tracked.txt");
+  expect(await bare("rev-parse", "refs/heads/feature")).toBe(main);
+  expect(graph.legacy).not.toHaveBeenCalled();
+});
