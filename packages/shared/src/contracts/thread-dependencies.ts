@@ -650,6 +650,7 @@ export function parseThreadDependencyMarkDoneCaller(
 ): ThreadDependencyMarkDoneCaller {
   if (actor === "operator") return { kind: "operator" };
   if (actor.startsWith("agent:")) {
+    if (instanceId !== undefined && !instanceId.trim()) return { kind: "peer" };
     const parsed = parseThreadIdentityKey(actor.slice("agent:".length));
     if (parsed && parsed.threadId.trim().length > 0) {
       const remoteInstanceId = instanceId?.trim();

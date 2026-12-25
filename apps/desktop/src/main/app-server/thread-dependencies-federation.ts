@@ -127,13 +127,13 @@ export async function manageRemoteThreadDependencies(
   if (owned.action === "hold" && !runtime.remoteTargetSupportsCapability(target, THREAD_DEPENDENCY_HOLDS_FEDERATION_CAPABILITY)) {
     throw new Error(THREAD_DEPENDENCY_HOLDS_UNSUPPORTED_MESSAGE);
   }
-  // A remote prerequisite thread omitting conditionIndex resolves against the
-  // owner's active wait using full remote thread identity (viewer instanceId +
-  // backend + threadId) before any mutation crosses the wire.
+  // A remote caller omitting conditionIndex resolves against the owner's
+  // active wait using full remote thread identity (viewer instanceId +
+  // backend + threadId) — or operator default for explicit remote operator
+  // calls — before any mutation crosses the wire.
   if ((owned.action === "mark_done" || owned.action === "hold")
     && owned.conditionIndex === undefined
     && actor !== undefined
-    && actor !== "operator"
     && typeof owned.dependencyId === "string" && owned.dependencyId.trim().length > 0
     && owned.backend !== undefined
     && typeof owned.threadId === "string" && owned.threadId.trim().length > 0) {
@@ -149,9 +149,12 @@ export async function manageRemoteThreadDependencies(
     } else if (note.length > THREAD_DEPENDENCY_MARK_DONE_NOTE_MAX_LENGTH) {
       throw new Error(`note is at most ${THREAD_DEPENDENCY_MARK_DONE_NOTE_MAX_LENGTH} characters.`);
     }
-    const caller = viewerInstanceId
-      ? parseThreadDependencyMarkDoneCaller(actor, viewerInstanceId)
-      : { kind: "peer" as const };
+    const remoteViewerInstanceId = viewerInstanceId?.trim();
+    const caller = actor === "operator"
+      ? { kind: "operator" as const }
+      : remoteViewerInstanceId
+        ? parseThreadDependencyMarkDoneCaller(actor, remoteViewerInstanceId)
+        : { kind: "peer" as const };
     const listed = await remote.manageThreadDependencies({
       action: "list",
       backend: owned.backend,

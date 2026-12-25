@@ -5,6 +5,7 @@ import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized
 import {
   THREAD_DEPENDENCIES_FEDERATION_CAPABILITY,
   THREAD_DEPENDENCY_HOLDS_FEDERATION_CAPABILITY,
+  parseThreadDependencyMarkDoneCaller,
   threadDependencyOperatorHeldIndexes,
   type ThreadDependency,
   type ThreadDependencyCondition,
@@ -648,10 +649,14 @@ describe("manage_thread_dependencies mark_done and hold selection", () => {
       expect(macB.mutationCalls.length).toBe(callsBeforeReject);
       expect(JSON.stringify(store.get(CONSUMER.backend, CONSUMER.threadId, wait!.id))).toBe(beforeReject);
 
-      // Missing viewerInstanceId fails closed without sending a mutation RPC.
-      await expect(manageRemoteThreadDependencies({
-        action: "mark_done", ...CONSUMER, dependencyId: wait!.id, note: "no instanceId",
-      }, OWNER_TARGET, undefined, macB.runtime, {}, "agent:claude:shared-child")).rejects.toThrow(/conditionIndex/i);
+      // Missing or blank viewerInstanceId fails closed without downgrading to local scope or sending a mutation RPC.
+      for (const blankId of [undefined, "", "   "] as const) {
+        await expect(manageRemoteThreadDependencies({
+          action: "mark_done", ...CONSUMER, dependencyId: wait!.id, note: "blank instanceId",
+        }, OWNER_TARGET, blankId, macB.runtime, {}, "agent:codex:shared-child")).rejects.toThrow(/conditionIndex/i);
+      }
+      expect(parseThreadDependencyMarkDoneCaller("agent:codex:shared-child", "")).toEqual({ kind: "peer" });
+      expect(parseThreadDependencyMarkDoneCaller("agent:codex:shared-child", "   ")).toEqual({ kind: "peer" });
       expect(macB.mutationCalls.length).toBe(callsBeforeReject);
       expect(JSON.stringify(store.get(CONSUMER.backend, CONSUMER.threadId, wait!.id))).toBe(beforeReject);
 
@@ -697,6 +702,47 @@ describe("manage_thread_dependencies mark_done and hold selection", () => {
       expect(finalWait.status).toBe("delivered");
       expect(submit).toHaveBeenCalledTimes(1);
       expect(evidenceAt(finalWait, 0)).toMatchObject({ state: "satisfied", reason: "local Codex done", markedDoneBy: "agent:codex:shared-child" });
+    });
+
+    it("preserves remote operator mark_done and hold defaults when conditionIndex is omitted on multi-condition waits", async () => {
+      const { store, coordinator, submit } = createFixture();
+      const { dependencies: [wait] } = await coordinator.manage({
+        action: "create",
+        ...CONSUMER,
+        mode: "all",
+        continuation: "Both children done.",
+        conditions: [
+          { backend: "codex", threadId: "child-0", when: "marked_done" },
+          { backend: "claude", threadId: "child-1", when: "marked_done" },
+        ],
+      }, undefined, "operator");
+
+      const macB = makePeerRuntime(coordinator, "mac-b");
+
+      // Remote operator omitting conditionIndex holds index 0 (first open), matching local operator behavior.
+      await manageRemoteThreadDependencies({
+        action: "hold", ...CONSUMER, dependencyId: wait!.id, note: "Operator remote hold", blockedOn: "operator",
+      }, OWNER_TARGET, undefined, macB.runtime, {}, "operator");
+      expect(evidenceAt(store.get(CONSUMER.backend, CONSUMER.threadId, wait!.id)!, 0)?.hold).toMatchObject({
+        note: "Operator remote hold", blockedOn: "operator", heldBy: "peer:mac-b",
+      });
+      expect(evidenceAt(store.get(CONSUMER.backend, CONSUMER.threadId, wait!.id)!, 1)?.hold).toBeUndefined();
+
+      // Remote operator omitting conditionIndex marks index 0 done, then marks the remaining open index 1 done.
+      await manageRemoteThreadDependencies({
+        action: "mark_done", ...CONSUMER, dependencyId: wait!.id, note: "Operator remote mark 0",
+      }, OWNER_TARGET, "mac-b", macB.runtime, {}, "operator");
+      expect(evidenceAt(store.get(CONSUMER.backend, CONSUMER.threadId, wait!.id)!, 0)).toMatchObject({
+        state: "satisfied", reason: "Operator remote mark 0", markedDoneBy: "peer:mac-b",
+      });
+      expect(evidenceAt(store.get(CONSUMER.backend, CONSUMER.threadId, wait!.id)!, 1)?.state ?? "waiting").toBe("waiting");
+      expect(submit).not.toHaveBeenCalled();
+
+      await manageRemoteThreadDependencies({
+        action: "mark_done", ...CONSUMER, dependencyId: wait!.id, note: "Operator remote mark 1",
+      }, OWNER_TARGET, "mac-b", macB.runtime, {}, "operator");
+      expect(store.get(CONSUMER.backend, CONSUMER.threadId, wait!.id)!.status).toBe("delivered");
+      expect(submit).toHaveBeenCalledTimes(1);
     });
 
     it("enforces identical selection, attribution, and zero-mutation refusal across mixed local and remote callers", async () => {
