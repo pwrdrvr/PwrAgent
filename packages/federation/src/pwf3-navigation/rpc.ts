@@ -1,5 +1,5 @@
 import {
-  Pwf3CollectionId as Id, Pwf3CoreFeature, Pwf3ProfileId, PWF3_LENS_RANGE_VERSION, unsupportedInventoryScope, WireErrorCode as E, wireRetryable,
+  Pwf3CollectionId as Id, Pwf3CoreFeature, Pwf3GrantScope, Pwf3ProfileId, PWF3_LENS_RANGE_VERSION, unsupportedInventoryScope, WireErrorCode as E, wireRetryable,
   type CollectionRead, type CollectionResponse, type DetCbor, type Pwf3IpcResult,
 } from "@pwragent/shared/contracts/pwf3";
 import { decodeCollectionResponse, validTotalHint } from "../pwf3/budget-encoder";
@@ -41,12 +41,18 @@ function negotiated(session: Session, request: CollectionRead): CollectionRead {
 
 // Only a successful, bounded codec decode supplies this evidence. Never
 // accept admission metadata from a peer or serialize it into a request.
-const deltaPages = new WeakMap<CollectionResponse, WeakRef<Session>>();
+const deltaPages = new WeakMap<CollectionResponse, {
+  link: WeakRef<Session>;
+  git: bigint;
+  current?: CollectionRoute["current"];
+}>();
 export function collectionDeltaGrant(result: CollectionResponse) {
-  const link = deltaPages.get(result);
-  return link && (() => {
-    const session = link.deref();
-    return !!session && !session.signal.aborted && !denied(session, Id.THREAD_LIST, session.peerReceiveScopes);
+  const grant = deltaPages.get(result);
+  return grant && (() => {
+    const session = grant.link.deref();
+    return !!session && !session.signal.aborted && !denied(session, Id.THREAD_LIST, session.peerReceiveScopes)
+      && (session.peerReceiveScopes & grant.git) === grant.git
+      && (!grant.current || grant.current(session));
   });
 }
 
@@ -64,6 +70,8 @@ export interface CollectionRoute {
   effectiveScopeMask?: bigint;
   // Only a gateway that authenticated path[0] itself may attest this.
   delegatedCaller?: string;
+  // Local selection guard for retained replies. Never sent on the wire.
+  current?: (session: Session) => boolean;
 }
 
 export function outgoingRoute(session: Session, route?: CollectionRoute) {
@@ -166,7 +174,10 @@ export class CollectionRpc {
     if (this.closed !== undefined) return Promise.resolve(failure(this.closed));
     if (signal.aborted) return Promise.resolve(failure(E.ERR_CANCELLED));
     if (budget <= 0) return Promise.resolve(failure(E.ERR_DEADLINE_EXCEEDED));
-    const error = inspectionError(session, request, session.peerReceiveScopes);
+    // Capture visibility at dispatch. Git access can narrow while a
+    // navigation read remains permitted, including before the reply arrives.
+    const scopes = session.peerReceiveScopes;
+    const error = inspectionError(session, request, scopes);
     if (error) return Promise.resolve(failure(error));
     const id = this.nextId();
     return new Promise(resolve => {
@@ -174,6 +185,11 @@ export class CollectionRpc {
       const finish = (result: Result) => {
         this.pending.delete(id);
         signal.removeEventListener("abort", cancel);
+        if (result.ok && (session.features & Pwf3CoreFeature.CORE_COLLECTION_DELTA)) {
+          deltaPages.set(result.value, {
+            link: new WeakRef(session), git: scopes & Pwf3GrantScope.SCOPE_GIT_READ, current: route?.current,
+          });
+        }
         resolve(result);
       };
       this.pending.set(id, finish);
@@ -208,7 +224,6 @@ export class CollectionRpc {
           finish(failure());
           return true;
         }
-        if (result.ok && (session.features & Pwf3CoreFeature.CORE_COLLECTION_DELTA)) deltaPages.set(result.value, new WeakRef(session));
         if (result.ok && result.value.kind === "Page") admittedPages.set(result.value, bytes);
         finish(result);
       }

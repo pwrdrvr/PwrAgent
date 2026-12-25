@@ -517,6 +517,52 @@ it("stops before a range overflows the frame and follows the remaining owner cur
   expect(await walk("b")).toBe(1);
 });
 
+it.each(["Git grant narrows", "direct route takes over"])("retires a native range when the %s", async change => {
+  const routed = change === "direct route takes over";
+  const { viewer, owner, client, server } = await topology(routed, 19n);
+  const link = { id: "directory", label: "Repo", kind: "local", path: "/repo" };
+  index.mockResolvedValue({
+    directories: [],
+    threads: ["first", "second"].map((id, i) => ({
+      source: "codex", id, title: id, titleSource: "explicit", createdAt: 1, updatedAt: 2 - i, inbox: { inInbox: true },
+      linkedDirectories: [link],
+    })),
+  });
+  const cache = new RemoteNavigationPageBaselines();
+  const read = (cursor?: string, pages = cache) => pages.read({
+    ...inboxRequest, federationTarget: { scope: "remote", instanceId: "owner" }, pageSize: 1, cursor,
+  }, request => {
+    const selected = viewer.app.navigation("owner") ?? viewer.app.reader("owner")!;
+    return new Pwf3DesktopNavigation(selected, "owner").page(request);
+  }, true, true);
+  const head = await read();
+  expect((await read(head.nextCursor)).entries[0].row.linkedDirectories).toEqual([link]);
+  const requests = vi.spyOn(Session.prototype, "request");
+  const refreshed = await read();
+  expect(refreshed.nextCursor).toBeDefined();
+  const params = requests.mock.calls[0][3];
+  expect(params instanceof Map && params.has(9)).toBe(true);
+
+  if (routed) {
+    await connect(viewer, owner, 3n);
+    expect(viewer.app.navigation("owner")).toBeDefined();
+  } else {
+    owner.policy.changeGrant("client", 3n);
+    server.refresh();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(client.peerReceiveScopes).toBe(3n);
+  }
+  expect(client.signal.aborted).toBe(false);
+  // A fresh read rejects the previous projection's cursor. A retained
+  // continuation must do the same, then a new walk must reflect redaction.
+  const fresh = new RemoteNavigationPageBaselines();
+  await expect(read(refreshed.nextCursor, fresh)).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  await expect(read(refreshed.nextCursor)).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  const expected = await read((await read(undefined, fresh)).nextCursor, fresh);
+  expect(expected.entries[0].row.linkedDirectories).toEqual([]);
+  expect((await read((await read()).nextCursor)).entries).toEqual(expected.entries);
+});
+
 it("retires a batched native continuation when its authenticated link closes", async () => {
   const { reader, client } = await topology(false);
   const cache = new RemoteNavigationPageBaselines();
