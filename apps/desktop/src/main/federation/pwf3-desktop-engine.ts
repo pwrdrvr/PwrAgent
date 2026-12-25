@@ -346,7 +346,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   const attachment = desktopMessagingAttachment({ redeemUpload: (...args) => app.resources.redeemUpload(...args) }, ingress);
   // Only a successful owner lookup can establish a command feed. Index
   // it by the receipt store's caller-specific key, never requestId alone.
-  const commands = new Map<string, { session: Session; feed: Feed; changed(): void }>();
+  const commands = new Map<string, { session: Session; feed: Feed; changed(): void; followers: number }>();
   function observe(store: CommandReceiptStore): CommandReceiptStore {
     // Drain each commit before the next queue event can advance the
     // durable cursor. Publishing from write() exposes uncommitted data,
@@ -876,7 +876,16 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     const prior = commands.get(id);
     if (prior?.session === session) return;
     prior?.feed.close();
-    if (commands.size >= 128) commands.values().next().value!.feed.close();
+    if (commands.size >= 128) {
+      let victim: { feed: Feed } | undefined;
+      for (const entry of commands.values()) {
+        if (entry.followers === 0) {
+          victim = entry;
+          break;
+        }
+      }
+      (victim ?? commands.values().next().value)!.feed.close();
+    }
     const scope = structuredClone(request);
     const source = publisher.command(viewer, scope, session.signal, () => {
       if (session !== ingress(viewer)) throw new CommandError(E.ERR_SCOPE_DENIED);
@@ -890,7 +899,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       source.close();
     }
     session.signal.addEventListener("abort", close, { once: true });
-    commands.set(id, { session, feed: { ...source, close }, changed: () => publisher.commandChanged(viewer, scope) });
+    commands.set(id, { session, feed: { ...source, close }, changed: () => publisher.commandChanged(viewer, scope), followers: 0 });
   }
   function durableFiles(request: Extract<Dispatch | Lookup, { tag: "turn.start" }>,
     context: import("../app-server/pwf3-domain-dispatch").OwnerContext) {
@@ -1056,6 +1065,19 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
               const id = key(scope.backend, scope.threadId);
               const feed = group.all.get(id);
               if (feed) abort.addEventListener("abort", retain(group, id, feed), { once: true });
+            }
+            if (target.topic === "command" && scope && typeof scope === "object"
+              && "requestId" in scope && typeof scope.requestId === "string" && !abort.aborted) {
+              const namespace = "callerScope" in scope && typeof scope.callerScope === "string" ? scope.callerScope : undefined;
+              const id = JSON.stringify([owner, durableFederationCallerScope(viewer, namespace), scope.requestId]);
+              const entry = commands.get(id);
+              if (entry) {
+                entry.followers += 1;
+                abort.addEventListener("abort", () => {
+                  if (entry.followers > 0) entry.followers -= 1;
+                  if (entry.followers === 0 && commands.get(id) === entry) entry.feed.close();
+                }, { once: true });
+              }
             }
             source.follow(after, abort, ack, deliver, expired);
           },

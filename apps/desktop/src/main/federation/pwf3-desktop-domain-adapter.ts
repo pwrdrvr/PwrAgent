@@ -536,9 +536,9 @@ function queueProgress(registry: Registry, update: DomainDispatcher["receipts"][
       const item = pending.get(queueEntryId);
       if (!item || backend !== item.thread.backend || threadId !== item.thread.threadId) return;
       item.observed = true;
-      const refusalReason = status === "cancelled" && item.includeRefusalReason
-        && typeof errorMessage === "string" && errorMessage.trim().length > 0
-        ? truncateUtf8(errorMessage, 1024) : undefined;
+      const trimmedError = typeof errorMessage === "string" ? errorMessage.trim() : "";
+      const refusalReason = status === "cancelled" && item.includeRefusalReason && trimmedError.length > 0
+        ? truncateUtf8(trimmedError, 1024) : undefined;
       const result = item.queuedCommand ? { queueEntryId }
         : turnId ? { turnId }
         : refusalReason ? { refusalReason } : undefined;

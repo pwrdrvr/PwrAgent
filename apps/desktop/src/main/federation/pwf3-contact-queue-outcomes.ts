@@ -58,13 +58,22 @@ export function createContactQueueTracker(options: {
   emit(event: AgentEvent): void;
   now?: () => number;
 }) {
-  const now = options.now ?? Date.now;
+  const rawNow = options.now ?? (() => performance.now());
+  let lastRaw = rawNow();
+  let monotonicMs = 0;
+  function now(): number {
+    const current = rawNow();
+    if (current > lastRaw) monotonicMs += current - lastRaw;
+    lastRaw = current;
+    return monotonicMs;
+  }
   type Entry = {
     peer: string;
     lookup: TurnStartLookup;
     queueEntryId: string;
     expiresAtMs: number;
     watch?: ContactQueueSubscription;
+    sessionSignal?: AbortSignal;
   };
   const entries = new Map<string, Entry>();
 
@@ -72,6 +81,7 @@ export function createContactQueueTracker(options: {
     const entry = entries.get(id);
     if (!entry) return;
     entries.delete(id);
+    entry.sessionSignal = undefined;
     entry.watch?.suspend();
   }
 
@@ -100,6 +110,16 @@ export function createContactQueueTracker(options: {
     });
   }
 
+  function handleFailure(id: string, entry: Entry, watch: ContactQueueSubscription, error: unknown) {
+    if (entries.get(id) !== entry || entry.watch !== watch) return;
+    entry.watch = undefined;
+    entry.sessionSignal = undefined;
+    watch.suspend();
+    if (isPermanentQueueWatchError(error) || now() >= entry.expiresAtMs) {
+      entries.delete(id);
+    }
+  }
+
   function start(id: string, entry: Entry, client: ContactQueueWatchClient) {
     if (entries.get(id) !== entry) return;
     if (now() >= entry.expiresAtMs || client.threadsVersion < 9) {
@@ -110,20 +130,23 @@ export function createContactQueueTracker(options: {
     const watch = client.subscribeCommand(
       entry.lookup,
       receipt => deliver(id, receipt),
-      error => {
-        if (entries.get(id) !== entry || entry.watch !== watch) return;
-        entry.watch = undefined;
-        if (isPermanentQueueWatchError(error) || now() >= entry.expiresAtMs) {
-          entries.delete(id);
-        }
-      },
+      error => handleFailure(id, entry, watch, error),
     );
     entry.watch = watch;
+    entry.sessionSignal = client.sessionSignal;
     void watch.resume().then(() => {
-      if (entries.get(id) === entry && entry.watch === watch) {
-        deliver(id, watch.current?.state);
+      if (entries.get(id) !== entry || entry.watch !== watch) return;
+      deliver(id, watch.current?.state);
+      if (entries.get(id) === entry && entry.watch === watch && client.sessionSignal?.aborted) {
+        entry.watch = undefined;
+        entry.sessionSignal = undefined;
+        watch.suspend();
+        const next = options.client(entry.peer);
+        if (next && !next.sessionSignal?.aborted) start(id, entry, next);
       }
-    }).catch(() => undefined);
+    }, error => {
+      handleFailure(id, entry, watch, error);
+    });
   }
 
   return {
@@ -160,9 +183,9 @@ export function createContactQueueTracker(options: {
           drop(id);
           continue;
         }
-        if (entry.watch) continue;
         const client = options.client(entry.peer);
         if (!client || client.sessionSignal?.aborted) continue;
+        if (entry.watch && !entry.sessionSignal?.aborted && entry.sessionSignal === client.sessionSignal) continue;
         start(id, entry, client);
       }
     },

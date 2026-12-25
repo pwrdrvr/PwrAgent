@@ -10137,6 +10137,7 @@ export class DesktopFederationRuntime {
 
     const changedProxyPeerIds = new Set<string>();
     const newlyRoutedPeers: FederationInstanceId[] = [];
+    const reconnectedRelayedPeers: FederationInstanceId[] = [];
     const retiredRelayedRoutes: FederationInstanceId[] = [];
     const disconnectedRelayedPeers: Array<{ peerId: FederationInstanceId; reason?: string }> = [];
     let policyReadInvalidated = false;
@@ -10256,6 +10257,14 @@ export class DesktopFederationRuntime {
             newlyRoutedPeers.push(peerId);
           }
           if (
+            !direct
+            && previous?.status === "connected"
+            && peer.lastConnectedAt !== undefined
+            && peer.lastConnectedAt !== previous.lastConnectedAt
+          ) {
+            reconnectedRelayedPeers.push(peerId);
+          }
+          if (
             previous?.status === "connected"
             && peer.capabilities.includes(OUTPOST_HOST_POLICY_CAPABILITY)
             && (
@@ -10351,6 +10360,9 @@ export class DesktopFederationRuntime {
     // Re-send any desired and relayed subscriptions for peers whose relayed
     // route just came up or changed.
     if (directoryChanged || newlyRoutedPeers.length) this.restoreSubscriptions(newlyRoutedPeers);
+    for (const peerId of reconnectedRelayedPeers) {
+      this.application?.resumeContactQueues?.(peerId);
+    }
     // A dual hub's clients reach the root gateway's view this way. Same
     // guard as the connect path: unit harnesses install directories
     // without app state.
