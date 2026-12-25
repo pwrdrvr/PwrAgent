@@ -144,6 +144,8 @@ describe("probeWorktreeWorkingState", () => {
   it("starts up to four distinct PR comparisons before waiting for any to finish", async () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
+    let comparing!: () => void;
+    const firstComparison = new Promise<void>((resolve) => { comparing = resolve; });
     let active = 0;
     let peak = 0;
     let started = 0;
@@ -152,6 +154,7 @@ describe("probeWorktreeWorkingState", () => {
         started++;
         active++;
         peak = Math.max(peak, active);
+        comparing();
         await gate;
         active--;
         return "22\t8\n";
@@ -164,15 +167,18 @@ describe("probeWorktreeWorkingState", () => {
     }));
     const probe = probeWorktreeWorkingState("/repo/wt", { runGit, openPrBaseHints });
     try {
-      for (let attempt = 0; attempt < 20 && started < 4; attempt++) {
-        await new Promise<void>((resolve) => setImmediate(resolve));
-      }
+      // The probe stats untracked files before it compares, and disk reads
+      // take any number of event-loop turns. The comparisons start together,
+      // so one more turn after the first shows them all.
+      await Promise.race([firstComparison, probe]);
+      await new Promise<void>((resolve) => setImmediate(resolve));
       expect(started).toBe(4);
       expect(peak).toBe(4);
     } finally {
       release();
       await probe;
     }
+    expect(peak).toBe(4);
     expect(started).toBe(8);
   });
 

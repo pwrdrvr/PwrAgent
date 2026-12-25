@@ -119,7 +119,10 @@ async function startConformanceDaemon(options: Parameters<typeof startOutpostDae
   const fixture = fixturePackages[options.hostKind ?? "headless"];
   const lifetime = currentTestSignal();
   const signal = lifetime && options.signal ? AbortSignal.any([lifetime, options.signal]) : options.signal ?? lifetime;
-  return await startOutpostDaemon({ ...options, signal, packageRoot: fixture.directory, fixturePreload: fixture.preload });
+  // Every owner and CLI process loads the same large fixture bundle. Compiling it
+  // once per run takes about a third off each later owner's startup.
+  const env = { NODE_COMPILE_CACHE: path.join(fixture.directory, "compile-cache"), ...options.env };
+  return await startOutpostDaemon({ ...options, env, signal, packageRoot: fixture.directory, fixturePreload: fixture.preload });
 }
 
 /** One owner, reached the way a remote viewer reaches it. */
@@ -3156,7 +3159,11 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
     } finally { await outpost?.close(); await desktop.close(); }
   }), 120_000);
 
-  async function openCodexGate(signal = AbortSignal.timeout(15_000)) {
+  async function openCodexGate(demand = AbortSignal.timeout(15_000)) {
+    // Test cleanup stops the daemon before it joins the test body. A wait that
+    // outlived the test would then hold cleanup for a connection that cannot come.
+    const lifetime = currentTestSignal();
+    const signal = lifetime ? AbortSignal.any([lifetime, demand]) : demand;
     const sockets = new Set<Socket>();
     const server = createServer(socket => {
       sockets.add(socket);
@@ -3167,7 +3174,9 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       server.once("error", reject);
       server.listen(0, "127.0.0.1", () => resolve());
     });
-    const held = once(server, "connection", { signal });
+    const held = once(server, "connection", { signal }).catch((error: unknown) => {
+      throw signal.aborted ? signal.reason : error;
+    });
     // The daemon may fail before the test can reach this boundary.
     void held.catch(() => {});
     let closing: Promise<void> | undefined;
@@ -3181,6 +3190,22 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
       }),
     };
   }
+
+  it("stops waiting at a fixture gate as soon as its test is aborted", async () => {
+    const test = new AbortController();
+    const failure = new Error("Test timed out");
+    await runOwnedTest({ signal: test.signal, onTestFinished: () => {} }, async () => {
+      const gate = await openCodexGate();
+      try {
+        const waits = Promise.allSettled([gate.held, gate.release()]);
+        test.abort(failure);
+        const stillWaiting = new Promise<string>(resolve => setImmediate(resolve, "still waiting"));
+        expect(await Promise.race([waits, stillWaiting])).toEqual([
+          { status: "rejected", reason: failure }, { status: "rejected", reason: failure },
+        ]);
+      } finally { await gate.close(); }
+    });
+  });
 
   // The daemon reports if shutdown reaches it while startup still owns a
   // socket. That report also lets the test rescue the pre-fix shutdown.
@@ -3392,26 +3417,43 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
     }),
   );
 
-  it("keeps an accepted startup creation unread after shutdown before the baseline commit", ownTestBody(async () => {
-    const root = await mkdtemp("/tmp/pa-unread-restart-");
-    try {
-      const profileRoot = await realpath(root);
-      const threadId = await withUnreadStartupOwner("headless", async (host, order) => {
-        const created = await host.client.startThread({ backend: "codex", cwd: host.workspace, executionMode: "auto" });
-        await waitForStartedThread(host, created.threadId);
-        await order.publishInventory();
-        return created.threadId;
-      }, profileRoot);
-      const db = StateDb.open(path.join(profileRoot, "profiles/t/state/state.db"), { profileName: "t" });
-      try { expect(db.getMeta("navigation-unread-baseline-v2")).toBeUndefined(); }
-      finally { db.close(); }
-      await withUnreadStartupOwner("headless", async (host, order) => {
-        await order.publishInventory();
-        await order.initializeBaseline();
-        const row = (await inbox(host)).entries.find(entry => entry.row.id === threadId)?.row;
-        expect(row?.inbox).toEqual({ inInbox: true, reason: "new-thread" });
-      }, profileRoot);
-    } finally { await rm(root, { recursive: true, force: true }); }
+  /** Runs a profile's first owner, and stops it, in the setup hook. Each case is
+   * about the owner that restarts on that profile, so its deadline covers only
+   * that owner. A cold owner can take half of it on a busy CI runner. */
+  function ownerRestartTest<First>(prefix: string, runFirstOwner: (profileRoot: string) => Promise<First>) {
+    const restartTest = it.extend("stopped", async ({ signal, onTestFinished }) => {
+      const profileRoot = await realpath(await mkdtemp(prefix));
+      // Cleanups run last first, so both owners have exited before this one.
+      onTestFinished(() => rm(profileRoot, { recursive: true, force: true }));
+      const first = Promise.withResolvers<First>();
+      void runOwnedTest({ signal, onTestFinished }, async () => { first.resolve(await runFirstOwner(profileRoot)); })
+        .catch(first.reject);
+      void first.promise.catch(() => {});
+      return { profileRoot, first: first.promise };
+    });
+    restartTest.beforeEach(async ({ stopped }) => { await stopped?.first; });
+    return restartTest;
+  }
+
+  ownerRestartTest("/tmp/pa-unread-restart-", async (profileRoot) => {
+    return await withUnreadStartupOwner("headless", async (host, order) => {
+      const created = await host.client.startThread({ backend: "codex", cwd: host.workspace, executionMode: "auto" });
+      await waitForStartedThread(host, created.threadId);
+      await order.publishInventory();
+      return created.threadId;
+    }, profileRoot);
+  })("keeps an accepted startup creation unread after shutdown before the baseline commit", ({ stopped, signal, onTestFinished }) => runOwnedTest({ signal, onTestFinished }, async () => {
+    const { profileRoot } = stopped;
+    const threadId = await stopped.first;
+    const db = StateDb.open(path.join(profileRoot, "profiles/t/state/state.db"), { profileName: "t" });
+    try { expect(db.getMeta("navigation-unread-baseline-v2")).toBeUndefined(); }
+    finally { db.close(); }
+    await withUnreadStartupOwner("headless", async (host, order) => {
+      await order.publishInventory();
+      await order.initializeBaseline();
+      const row = (await inbox(host)).entries.find(entry => entry.row.id === threadId)?.row;
+      expect(row?.inbox).toEqual({ inInbox: true, reason: "new-thread" });
+    }, profileRoot);
   }));
 
   it("excludes a provider-accepted fork while its metadata update is still pending", ownTestBody(async () => {
@@ -3462,47 +3504,41 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
     } finally { await rm(root, { recursive: true, force: true }); }
   }));
 
-  it.for(["desktop", "headless"] as const)("%s seeds existing inventory on a cold start and keeps that baseline on restart",
-    ownTestCase(async (hostKind) => {
-      const root = await mkdtemp("/tmp/pa-unread-startup-");
-      try {
-        const profileRoot = await realpath(root);
-        const data = path.join(profileRoot, "f");
-        await mkdir(data);
-        const existing = { id: "existing", cwd: path.join(profileRoot, "w"), name: "Existing thread",
-          preview: "", createdAt: 100, updatedAt: 100, turns: [] };
-        const inventory = path.join(data, "fixture-threads.json");
-        await writeFile(inventory, JSON.stringify({ existing }));
-        const readExisting = async (host: OwnerHost) => {
-          const row = (await inbox(host)).entries.find(entry => entry.row.id === existing.id)?.row;
-          expect(row).toBeDefined();
-          const detail = await host.client.getNavigationSelectedDetail({
-            protocol: 2, ref: { backend: "codex", threadId: existing.id },
-          });
-          expect(detail.thread?.inbox).toEqual(row!.inbox);
-          return row!.inbox;
-        };
-        await withUnreadStartupOwner(hostKind, async (host, order) => {
-          await order.publishInventory();
-          await order.initializeBaseline();
-          expect(await readExisting(host)).toMatchObject({ inInbox: false, lastSeenUpdatedAt: 100_000 });
-        }, profileRoot);
-
-        // Activity happened while this profile was offline. The first index
-        // after restart must compare it with the original provider revision.
-        await writeFile(inventory, JSON.stringify({ existing: { ...existing, updatedAt: 101 } }));
-        await withUnreadStartupOwner(hostKind, async (host, order) => {
-          await order.publishInventory();
-          await order.initializeBaseline();
-          expect(await readExisting(host)).toMatchObject({
-            inInbox: true, reason: "updated-since-seen", lastSeenUpdatedAt: 100_000,
-          });
-        }, profileRoot);
-      } finally {
-        await rm(root, { recursive: true, force: true });
-      }
-    }),
-  );
+  for (const hostKind of ["desktop", "headless"] as const) {
+    const existing = (profileRoot: string, updatedAt: number) => JSON.stringify({ existing: { id: "existing",
+      cwd: path.join(profileRoot, "w"), name: "Existing thread", preview: "", createdAt: 100, updatedAt, turns: [] } });
+    const inventory = (profileRoot: string) => path.join(profileRoot, "f", "fixture-threads.json");
+    const readExisting = async (host: OwnerHost) => {
+      const row = (await inbox(host)).entries.find(entry => entry.row.id === "existing")?.row;
+      expect(row).toBeDefined();
+      const detail = await host.client.getNavigationSelectedDetail({
+        protocol: 2, ref: { backend: "codex", threadId: "existing" },
+      });
+      expect(detail.thread?.inbox).toEqual(row!.inbox);
+      return row!.inbox;
+    };
+    ownerRestartTest("/tmp/pa-unread-startup-", async (profileRoot) => {
+      await mkdir(path.dirname(inventory(profileRoot)));
+      await writeFile(inventory(profileRoot), existing(profileRoot, 100));
+      await withUnreadStartupOwner(hostKind, async (host, order) => {
+        await order.publishInventory();
+        await order.initializeBaseline();
+        expect(await readExisting(host)).toMatchObject({ inInbox: false, lastSeenUpdatedAt: 100_000 });
+      }, profileRoot);
+    })(`${hostKind} seeds existing inventory on a cold start and keeps that baseline on restart`, ({ stopped, signal, onTestFinished }) => runOwnedTest({ signal, onTestFinished }, async () => {
+      const { profileRoot } = stopped;
+      // Activity happened while this profile was offline. The first index
+      // after restart must compare it with the original provider revision.
+      await writeFile(inventory(profileRoot), existing(profileRoot, 101));
+      await withUnreadStartupOwner(hostKind, async (host, order) => {
+        await order.publishInventory();
+        await order.initializeBaseline();
+        expect(await readExisting(host)).toMatchObject({
+          inInbox: true, reason: "updated-since-seen", lastSeenUpdatedAt: 100_000,
+        });
+      }, profileRoot);
+    }));
+  }
 
   async function recordLifecycle(hostKind: "desktop" | "headless") {
     return await withUnreadStartupOwner(hostKind, async (host, order) => {
