@@ -3068,9 +3068,15 @@ export class DesktopFederationRuntime {
     if (direct) return direct.capabilities.includes(capability);
     // Match visiblePeers' precedence using only the requested peer's records.
     if (id === this.localInstanceId || !isFederationInstanceId(id)) return false;
+    let stored: FederationPeerSummary | undefined;
+    try {
+      stored = this.store().getPeer(id);
+    } catch {
+      stored = undefined;
+    }
     const peer = this.resolveEffectivePeer(
       id,
-      this.store().getPeer(id),
+      stored,
       this.remotePeerDirectory.get(id),
       undefined,
     );
@@ -11351,24 +11357,65 @@ export class DesktopFederationRuntime {
     }>();
     this.nativeWatches.set(peer, watches);
     const topics: OwnerEvent["interest"][] = control
-      ? ["identity", "shutdown"] : ["todo_feed", "agent_notifications", "scheduled_actions", "setup_proposals"];
+      ? ["identity", "shutdown"]
+      : ["todo_feed", "agent_notifications", "scheduled_actions", "setup_proposals", "thread_dependencies"];
+    const target = { scope: "remote", instanceId: peer } as const;
+    const wantsTopic = (topic: OwnerEvent["interest"]): boolean => {
+      if (topic !== "thread_dependencies") return wanted.has(topic);
+      return wanted.has("navigation")
+        && client.threadsVersion >= 9
+        && this.remoteTargetSupportsCapability(target, "event_subscriptions")
+        && this.remoteTargetSupportsCapability(target, "thread_navigation")
+        && this.remoteTargetSupportsCapability(target, "thread_detail")
+        && this.remoteTargetSupportsCapability(target, "thread_dependencies_v1")
+        && this.remoteTargetSupportsCapability(target, "turn_control");
+    };
+    const MAX_CURSOR_EXPIRED_RETRIES = 3;
     for (const topic of topics) {
       const existing = watches.get(topic);
-      if (existing && wanted.has(topic) && existing.signal === client.sessionSignal) continue;
+      const want = wantsTopic(topic);
+      if (existing && want && existing.signal === client.sessionSignal) continue;
       watches.delete(topic);
       existing?.suspend();
-      if (!wanted.has(topic)) continue;
+      if (!want) continue;
+      let cursorRetries = 0;
+      let retryPending = false;
       const current = () => this.nativeWatches.get(peer) === watches && watches.get(topic) === handle
         && !client.sessionSignal?.aborted;
-      const failed = () => {
+      const failed = (error?: unknown) => {
         if (watches.get(topic) !== handle) return;
+        const code = error instanceof CommandError ? error.code : typeof error === "number" ? error : undefined;
+        if (code === WireErrorCode.ERR_CURSOR_EXPIRED && current() && cursorRetries < MAX_CURSOR_EXPIRED_RETRIES) {
+          if (retryPending) return;
+          retryPending = true;
+          cursorRetries += 1;
+          queueMicrotask(() => {
+            retryPending = false;
+            if (current()) void stream.resume().catch(failed);
+          });
+          return;
+        }
+        if (code === WireErrorCode.ERR_INVALID_REQUEST
+          || code === WireErrorCode.ERR_SCOPE_DENIED
+          || code === WireErrorCode.ERR_PROFILE_UNSUPPORTED) {
+          stream.suspend();
+          if (current()) {
+            watches.set(topic, { signal: client.sessionSignal, suspend() {} });
+          }
+          if (topic === "shutdown" && this.nativeWatches.get(peer) === watches) this.shutdown.disconnected(peer);
+          return;
+        }
         watches.delete(topic);
         if (topic === "shutdown" && this.nativeWatches.get(peer) === watches) this.shutdown.disconnected(peer);
       };
       const stream = client.watchOwner(topic, event => {
-        if (current()) this.receiveNativeOwnerEvent(peer, event);
+        if (!current()) return;
+        cursorRetries = 0;
+        this.receiveNativeOwnerEvent(peer, event);
       }, failed, () => {
-        if (!current() || topic !== "todo_feed") return;
+        if (!current()) return;
+        cursorRetries = 0;
+        if (topic !== "todo_feed") return;
         const watch = this.todoFeedWatches.get(peer);
         if (watch) watch.route = this.nextHopPeerId(peer);
         this.notifyRemoteBackendEventListeners({
@@ -11414,6 +11461,16 @@ export class DesktopFederationRuntime {
         this.publishReceivedBackendEvent({ backend: "codex", federationTarget: target,
           notification: { method: "setupProposals/updated", params: {} } });
         return;
+      case "thread_dependencies": {
+        const invalidation: AgentEvent = {
+          backend: "codex",
+          federationTarget: target,
+          notification: { method: "navigation/invalidated", params: { sourceMethod: "thread/dependencies/updated" } },
+        };
+        this.remoteThreadSummaryCache?.invalidate(peer, invalidation);
+        this.publishReceivedBackendEvent(invalidation);
+        return;
+      }
     }
   }
 

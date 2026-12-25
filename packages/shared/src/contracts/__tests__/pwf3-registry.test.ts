@@ -97,7 +97,7 @@ const examples = vectors(codec, sha256);
 const fromHex = (s: string) => Uint8Array.from(Buffer.from(s, "hex"));
 const support = {
   coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map(Object.values(ProfileId).map(k =>
-    [k, k === ProfileId.NAVIGATION ? 4 : k === ProfileId.CONNECT ? 10 : k === ProfileId.THREADS_CORE ? 8 : k === ProfileId.REALTIME_TCP || k === ProfileId.MESSAGING ? 3 : 2])),
+    [k, k === ProfileId.NAVIGATION ? 4 : k === ProfileId.CONNECT ? 10 : k === ProfileId.THREADS_CORE ? 9 : k === ProfileId.REALTIME_TCP || k === ProfileId.MESSAGING ? 3 : 2])),
 };
 const client = PeerRole.client;
 
@@ -718,5 +718,23 @@ it("refuses the Full Access marker below THREADS_CORE v6", () => {
     } });
     expect(authorizePwf3Operation(PeerRole.client, { coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map([[2, version]]) },
       8191n, "command.dispatch", request)).toBe(expected);
+  }
+});
+
+it("refuses thread_dependencies owner watch below THREADS_CORE v9 while preserving v5 interests", () => {
+  const watchRead = getPwf3Operation("domain.read", "owner.watch")!;
+  const watchSub = getPwf3Operation("events.subscribe", "owner")!;
+  for (const [version, interest, expected] of [
+    [5, "scheduled_actions", undefined],
+    [8, "thread_dependencies", E.ERR_PROFILE_UNSUPPORTED],
+    [9, "thread_dependencies", undefined],
+  ] as const) {
+    const negotiated = { coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map([[2, version]]) };
+    const readReq = encodeValue(watchRead.requestSchema, { tag: "owner.watch", selector: { owner: "owner", interest } });
+    expect(authorizePwf3Operation(PeerRole.client, negotiated, 8191n, "domain.read", readReq)).toBe(expected);
+    const subReq = encodeValue(watchSub.requestSchema, {
+      subId: 1, topic: "owner", scope: { owner: "owner", interest }, resume: { epoch: 1n, seq: 0n },
+    });
+    expect(authorizePwf3Operation(PeerRole.client, negotiated, 8191n, "events.subscribe", subReq)).toBe(expected);
   }
 });

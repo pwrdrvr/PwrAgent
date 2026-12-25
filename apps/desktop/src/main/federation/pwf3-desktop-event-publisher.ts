@@ -560,6 +560,10 @@ export function createDesktopEventPublisher({
       || method === "navigation/invalidated" && params.sourceMethod === "thread/scheduledAction/updated") {
       publish(viewer, "owner:scheduled_actions", { interest: "scheduled_actions" });
     }
+    if (method === "thread/dependencies/updated"
+      || method === "navigation/invalidated" && params.sourceMethod === "thread/dependencies/updated") {
+      publish(viewer, "owner:thread_dependencies", { interest: "thread_dependencies" });
+    }
     const notify = (topic: string) => publish(viewer, topic, event);
     if (("federationTarget" in params && params.federationTarget)
       || ("backend" in params && params.backend && params.backend !== event.backend)) return;
@@ -596,6 +600,7 @@ export function createDesktopEventPublisher({
       case "thread/todos/changed":
       case "thread/todoDetails/changed":
         return notify(threadKey("todo", t));
+      case "thread/dependencies/updated":
       case "navigation/thread/seen":
       case "thread/parent/set":
       case "thread/parent/cleared":
