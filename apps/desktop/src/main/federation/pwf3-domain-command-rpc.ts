@@ -1,6 +1,9 @@
+import { createHash } from "node:crypto";
 import { outgoingRoute, type CollectionRoute } from "@pwragent/federation/pwf3-navigation/rpc";
 import { body, uint } from "@pwragent/federation/pwf3-navigation/wire";
-import { CborSizeError, failure } from "@pwragent/federation/pwf3/cbor";
+import {
+  CborSizeError, decodeStreamedCbor, DOMAIN_READ_CHUNK_BYTES, encodeStreamedCbor, failure, MAX_STREAMED_CBOR_BYTES,
+} from "@pwragent/federation/pwf3/cbor";
 import { decodeWireError, encodeWireError, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import {
   authorizeNative, decodeNativeRequest, decodeNativeResponse, encodeNativeRequest, encodeNativeResponse,
@@ -48,7 +51,10 @@ function errorResult(error: unknown) {
 }
 
 export class DomainCommandRpc {
-  private readonly pending = new Map<number, { call: NativeCall; grants: bigint; finish: (result: Result) => void }>();
+  private readonly pending = new Map<number, {
+    call: NativeCall; grants: bigint; chunks: Uint8Array[]; bytes: number;
+    stop: (code: E) => void; finish: (result: Result) => void;
+  }>();
 
   constructor(private readonly session: Session, private readonly nextId: () => number) {}
 
@@ -83,19 +89,27 @@ export class DomainCommandRpc {
     if (budget <= 0) return failure(E.ERR_DEADLINE_EXCEEDED);
     const hop = call.route;
     const id = this.nextId();
+    const controller = new AbortController();
     return new Promise(resolve => {
-      const cancel = () => finish(failure(E.ERR_CANCELLED));
       const finish = (result: Result) => {
-        this.pending.delete(id);
+        if (!this.pending.delete(id)) return;
         signal.removeEventListener("abort", cancel);
         resolve(result);
       };
-      this.pending.set(id, { call, grants: hop?.effectiveScopeMask ?? this.session.peerReceiveScopes, finish });
+      const stop = (code: E) => {
+        finish(failure(code));
+        controller.abort();
+      };
+      const cancel = () => stop(E.ERR_CANCELLED);
+      this.pending.set(id, {
+        call, grants: hop?.effectiveScopeMask ?? this.session.peerReceiveScopes,
+        chunks: [], bytes: 0, stop, finish,
+      });
       signal.addEventListener("abort", cancel, { once: true });
       try {
-        this.session.request(id, call.method, budget, call.params, signal, hop);
+        this.session.request(id, call.method, budget, call.params, controller.signal, hop);
       } catch {
-        finish(failure(E.ERR_PEER_DISCONNECTED));
+        stop(E.ERR_PEER_DISCONNECTED);
       }
     });
   }
@@ -103,23 +117,64 @@ export class DomainCommandRpc {
   private reply(frame: Pwf3Frame) {
     const pending = this.pending.get(frame.streamId);
     if (!pending) return false;
-    const { call, finish } = pending;
+    const { call, finish, stop } = pending;
     try {
       const code = authorizeNative(this.session, "outgoing", call.method, call.params, call.route);
-      if (code) finish(call.method === "command.dispatch" ? lost : failure(code));
-      else if (call.method === "command.receipt" && (pending.grants & ~this.session.peerReceiveScopes)) {
+      if (code) {
+        if (frame.frameType === 5) stop(code);
+        else finish(call.method === "command.dispatch" ? lost : failure(code));
+      } else if (call.method === "command.receipt" && (pending.grants & ~this.session.peerReceiveScopes)) {
         finish(failure(E.ERR_SCOPE_DENIED));
       } else if (frame.frameType === 3) {
         const error = decodeWireError(frame.payload);
         finish(error.ok ? { ok: false, error: error.value } : error);
-      } else {
+      } else if (frame.frameType === 5) {
+        if (call.method !== "domain.read") {
+          stop(E.ERR_INVALID_REQUEST);
+          return true;
+        }
         const payload = body(frame.payload);
-        const wire = payload.get(1);
-        finish(frame.frameType === 2 && payload.size === 1 && wire !== undefined
-          ? decodeNativeResponse(call, wire) : failure());
+        const seq = payload.get(1);
+        const chunk = payload.get(2);
+        if (payload.size !== 2 || seq !== pending.chunks.length
+          || !(chunk instanceof Uint8Array) || chunk.length === 0 || chunk.length > DOMAIN_READ_CHUNK_BYTES
+          || pending.bytes + chunk.length > MAX_STREAMED_CBOR_BYTES) {
+          stop(E.ERR_INVALID_REQUEST);
+          return true;
+        }
+        pending.chunks.push(chunk);
+        pending.bytes += chunk.length;
+      } else if (frame.frameType === 2) {
+        const payload = body(frame.payload);
+        if (pending.chunks.length > 0) {
+          const chunkCount = payload.get(1);
+          const totalBytes = payload.get(2);
+          const digest = payload.get(3);
+          if (call.method !== "domain.read" || payload.size !== 3
+            || chunkCount !== pending.chunks.length || totalBytes !== pending.bytes
+            || !(digest instanceof Uint8Array) || digest.length !== 32) {
+            finish(failure(E.ERR_INVALID_REQUEST));
+            return true;
+          }
+          const assembled = Buffer.concat(pending.chunks, pending.bytes);
+          const actualDigest = createHash("sha256").update(assembled).digest();
+          if (!actualDigest.equals(digest)) {
+            finish(failure(E.ERR_INVALID_REQUEST));
+            return true;
+          }
+          const decoded = decodeStreamedCbor(assembled, MAX_STREAMED_CBOR_BYTES);
+          finish(decoded.ok ? decodeNativeResponse(call, decoded.value) : decoded);
+        } else {
+          const wire = payload.get(1);
+          finish(payload.size === 1 && wire !== undefined
+            ? decodeNativeResponse(call, wire) : failure());
+        }
+      } else {
+        finish(failure());
       }
     } catch {
-      finish(failure());
+      if (frame.frameType === 5) stop(E.ERR_PROTOCOL_VIOLATION);
+      else finish(failure());
     }
     return true;
   }
@@ -180,6 +235,9 @@ export class DomainCommandRpc {
     if (method !== "domain.read" && method !== "command.dispatch" && method !== "command.receipt") return false;
     let result: Pwf3IpcResult<DetCbor>;
     let ran = false;
+    let admittedCall: Call | undefined;
+    let admittedRoute: DomainRoute | undefined;
+    let admittedContext: OwnerContext | undefined;
     try {
       const params = envelope.get(3);
       if (params === undefined) throw new RangeError();
@@ -196,6 +254,9 @@ export class DomainCommandRpc {
           effectiveScopeMask: call.route.effectiveScopeMask & this.session.receiveScopes,
         };
         const context = this.admit(server, call, route);
+        admittedCall = call;
+        admittedRoute = route;
+        admittedContext = context;
         const remaining = uint(envelope.get(2)) - Math.ceil(performance.now() - start);
         const response = await this.serve(server, call, route, context, remaining, signal);
         ran = call.method === "command.dispatch";
@@ -213,19 +274,73 @@ export class DomainCommandRpc {
       result = ran ? failure(E.ERR_INTERNAL) : errorResult(error);
     }
     if (!signal.aborted && !this.session.signal.aborted) {
-      // A valid result can exceed the RPC byte limit once framed. Reply on
-      // this stream so a batched reader can split without losing the session.
-      let payload: Buffer;
+      // Keep single-frame replies on one RPC_OK. When a domain.read reply
+      // exceeds the 256 KiB Lane 2 frame ceiling, stream its canonical CBOR
+      // bytes in bounded RPC_STREAM_ITEM chunks followed by a manifest RPC_OK.
+      let payload: Buffer | undefined;
       try {
         payload = result.ok ? fields(result.value) : encodeWireError(result.error);
       } catch (error) {
         if (!(error instanceof CborSizeError) || !result.ok) throw error;
-        result = failure(E.ERR_ITEM_TOO_LARGE);
-        payload = encodeWireError(result.error);
+        if (admittedCall?.method !== "domain.read") {
+          result = failure(E.ERR_ITEM_TOO_LARGE);
+          payload = encodeWireError(result.error);
+        }
       }
-      this.session.send({ lane: 2, streamId: frame.streamId, flags: 0, frameType: result.ok ? 2 : 3,
-        payload });
+      if (payload !== undefined) {
+        this.session.send({ lane: 2, streamId: frame.streamId, flags: 0, frameType: result.ok ? 2 : 3,
+          payload });
+      } else if (result.ok && admittedCall && admittedContext) {
+        await this.sendChunkedRead(frame.streamId, result.value, server, admittedCall, admittedRoute, admittedContext, signal);
+      }
     }
     return true;
+  }
+
+  private async sendChunkedRead(
+    streamId: number,
+    wireValue: DetCbor,
+    server: DomainServer,
+    call: Call,
+    route: DomainRoute | undefined,
+    context: OwnerContext,
+    signal: AbortSignal,
+  ) {
+    let encoded: Buffer;
+    try {
+      encoded = encodeStreamedCbor(wireValue, MAX_STREAMED_CBOR_BYTES);
+    } catch (error) {
+      if (!(error instanceof CborSizeError)) throw error;
+      if (!signal.aborted && !this.session.signal.aborted) {
+        this.session.send({ lane: 2, streamId, flags: 0, frameType: 3, payload: encodeWireError(failure(E.ERR_ITEM_TOO_LARGE).error) });
+      }
+      return;
+    }
+    const digest = createHash("sha256").update(encoded).digest();
+    const chunkCount = Math.ceil(encoded.length / DOMAIN_READ_CHUNK_BYTES);
+    const recheck = () => {
+      const current = this.admit(server, call, route);
+      if (current.callerNamespace !== context.callerNamespace || current.role !== context.role) denied();
+    };
+    try {
+      for (let seq = 0, offset = 0; offset < encoded.length; seq++, offset += DOMAIN_READ_CHUNK_BYTES) {
+        if (signal.aborted || this.session.signal.aborted) return;
+        recheck();
+        const chunk = encoded.subarray(offset, Math.min(offset + DOMAIN_READ_CHUNK_BYTES, encoded.length));
+        await this.session.sendStream({ lane: 2, streamId, flags: 0, frameType: 5, payload: fields(seq, chunk) });
+      }
+      if (signal.aborted || this.session.signal.aborted) return;
+      recheck();
+      this.session.send({
+        lane: 2, streamId, flags: 0, frameType: 2,
+        payload: fields(chunkCount, encoded.length, digest),
+      });
+    } catch (error) {
+      if (signal.aborted || this.session.signal.aborted) return;
+      this.session.send({
+        lane: 2, streamId, flags: 0, frameType: 3,
+        payload: encodeWireError(errorResult(error).error),
+      });
+    }
   }
 }

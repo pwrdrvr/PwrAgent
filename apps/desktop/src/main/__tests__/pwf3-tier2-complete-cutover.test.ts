@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { commands, queries, PeerRole, type ResourceRef } from "@pwragent/shared/contracts/pwf3-registry";
+import type { ReadUsageActivityResponse } from "@pwragent/shared/contracts/usage-activity";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { createDesktopPlatformHandlers } from "../federation/pwf3-desktop-platform-handlers";
 import type { FederationMessagingDestinationOperation as DestinationOperation } from "../federation/federation-messaging-tools";
@@ -331,7 +332,7 @@ it.each([false, true])("retains owner usage windows, analysis and output ranges 
   const { owner, backend, legacy } = await network(routed);
   const thread = { backend: "codex" as const, threadId: "t" };
   const accountTokenUsage = [{ provider: "openai", observedAt: 40, status: "unavailable" as const }];
-  const report = {
+  const report: ReadUsageActivityResponse = {
     rows: [], truncated: false, readAt: 40, rateLimits: [{ name: "window", usedPercent: 13.75, remaining: 3.5 }],
     limitObservation: { observedAt: 30, limits: [{ name: "week", usedPercent: 6.25, unlimited: false }] },
   };
@@ -347,6 +348,25 @@ it.each([false, true])("retains owner usage windows, analysis and output ranges 
   expect(await backend.readUsageActivity({ from: 1, to: 41 })).toEqual(report);
   expect(await backend.readUsageActivity({ from: 2, to: 30, includeAccountTokenUsage: true })).toEqual({ ...report, accountTokenUsage });
   expect(readUsageActivity).toHaveBeenLastCalledWith({ from: 2, to: 30, includeAccountTokenUsage: true });
+
+  // Oversized usage activity (> 256 KiB CBOR) streams over Lane 2 without ERR_ITEM_TOO_LARGE.
+  const largeReport = {
+    ...report,
+    rows: Array.from({ length: 500 }, (_, i) => ({
+      line: {
+        usageLineId: `line-${i}-${"x".repeat(24)}`, backend: "codex", threadId: `thread-${i % 20}-${"y".repeat(20)}`,
+        provider: "openai", currency: "USD", source: "live" as const, scope: "turn" as const, status: "finalized" as const,
+        priceStatus: "priced" as const, createdAt: 10 + i, inputTokens: 1000, cachedInputTokens: 900,
+        uncachedInputTokens: 100, outputTokens: 50, reasoningOutputTokens: 10, totalTokens: 1050,
+        cachedInputCostMicros: 100, uncachedInputCostMicros: 50, outputCostMicros: 25, totalCostMicros: 175,
+        model: "gpt-6.3-astra", pricingCatalogId: "pwragent-reference", pricingRateId: "openai/gpt-6.3-astra/standard",
+      },
+      title: `Large federated usage thread ${i % 20}`,
+      updatedAt: 10 + i,
+    })),
+  };
+  readUsageActivity.mockResolvedValueOnce({ ...largeReport, accountTokenUsage });
+  expect(await backend.readUsageActivity({ from: 1, to: 41 })).toEqual(largeReport);
   const request = { ...thread, model: "test", turnId: "turn", entryLimit: 12, characterLimit: 35, modelBackend: "acp:grok" as const };
   expect(await backend.analyzeUsageActivity(request)).toEqual(analysis);
   expect(analyzeUsageActivity).toHaveBeenCalledWith(request);

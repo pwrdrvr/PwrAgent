@@ -1,8 +1,11 @@
 import { createHash } from "node:crypto";
 import type { DetCbor, Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
-import { check, encodeBytes, failure } from "./cbor-values";
+import { check, encodeBytes, failure, MAX_STREAMED_CBOR_BYTES } from "./cbor-values";
 
-export { CborSizeError, check, decodeCbor, failure, isCanonicalCbor } from "./cbor-values";
+export {
+  CborSizeError, DOMAIN_READ_CHUNK_BYTES, MAX_STREAMED_CBOR_BYTES,
+  check, decodeCbor, decodeStreamedCbor, failure, isCanonicalCbor,
+} from "./cbor-values";
 
 export function revision(bytes: Uint8Array) {
   return createHash("sha256").update(bytes).digest();
@@ -11,6 +14,11 @@ export function revision(bytes: Uint8Array) {
 // Integer-only profile. Large integers retain all 64 bits through bigint.
 export function encodeCbor(value: DetCbor): Buffer {
   return encodeBuffer(value, 0);
+}
+
+export function encodeStreamedCbor(value: DetCbor, budget = MAX_STREAMED_CBOR_BYTES): Buffer {
+  const data = encodeBytes(value, 0, budget, MAX_STREAMED_CBOR_BYTES);
+  return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
 }
 
 export function encodePageRow(value: DetCbor): Buffer {

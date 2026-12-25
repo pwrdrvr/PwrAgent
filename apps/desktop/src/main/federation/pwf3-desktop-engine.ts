@@ -1476,7 +1476,8 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
   const read = async <Q extends DomainRead>(query: Q, signal?: AbortSignal) => {
     const budget = query.tag === "research.records"
       && (query.selector.kind === "harnessCheck" || query.selector.kind === "listMathosSwarms") ? 600000
-      : query.tag === "usage.analysis" ? 120000 : query.tag === "git.forge" ? 60000 : 30000;
+      : query.tag === "usage.analysis" ? 120000
+      : query.tag === "usage.activity" || query.tag === "git.forge" ? 60000 : 30000;
     return unwrap(await domain.read(query, budget, signal ?? AbortSignal.timeout(budget)));
   };
   function assertAccessSupported(mode: string | undefined) {
