@@ -1129,7 +1129,7 @@ describe("DesktopBackendRegistry", () => {
       bindThread: vi.fn(), revoke };
     const registry = createDesktopBackendRegistry({ codexClient: new MockBackendClient({}),
       overlayStore: createOverlayStoreMock({ overlays: { [`claude:${threadId}`]: {
-        backend: "claude", threadId, extraLinkedDirectories: [], mcpConnectionIds: ["fixture"],
+        backend: "claude", threadId, executionMode: "default", extraLinkedDirectories: [], mcpConnectionIds: ["fixture"],
       } } }), mcpConnectionService: { registerBridge: vi.fn(async () => registration) },
       pdfToolMcpServer: null, agentToolMcpServer: null,
     });

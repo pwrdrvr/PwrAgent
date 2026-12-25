@@ -547,7 +547,9 @@ export class ScheduledThreadActionService {
     request: UpdateScheduledThreadActionRequest,
   ): Promise<ScheduledThreadActionMutationResponse> {
     const current = this.requireAction(request.id);
-    if (request.turn) request = { ...request, turn: withOwnerTurnFlags(request.turn, current.turn?.steerFallbackInputSource, current.turn?.reviewFix) };
+    // A contact who edits the text of a waiting steer replaces its source.
+    const source = request.turn?.messageOrigin?.kind === "messaging" ? undefined : current.turn?.steerFallbackInputSource;
+    if (request.turn) request = { ...request, turn: withOwnerTurnFlags(request.turn, source, current.turn?.reviewFix) };
     if (request.review) request = { ...request, review: {
       ...request.review,
       todo: current.review?.todo,

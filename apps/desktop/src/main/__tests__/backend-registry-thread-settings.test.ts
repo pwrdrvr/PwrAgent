@@ -4641,6 +4641,26 @@ describe("DesktopBackendRegistry", () => {
       }), { numRuns: 12, examples: [["full-access", undefined, false], ["full-access", "default", false], ["default", "full-access", false]] });
     });
 
+    // One Claude turn can run with more access than its thread keeps, and a
+    // plan turn keeps the thread's access for the work after the plan.
+    it.each([
+      ["bypassPermissions", "default", "full-access"], ["default", "full-access", "default"], ["auto", "full-access", "auto"],
+      ["plan", "full-access", "full-access"], ["plan", "default", "default"],
+      [undefined, "full-access", "full-access"], [undefined, "default", "default"],
+    ] as const)("reads a Claude turn's access from its process (%s, thread %s)", async (live, stored, expected) => {
+      const ref = { backend: "claude", threadId: "thread-1" } as const;
+      const registry = createDesktopBackendRegistry({
+        codexClient: new MockBackendClient({}),
+        overlayStore: createOverlayStoreMock({ overlays: { "claude:thread-1": { ...ref, executionMode: stored, extraLinkedDirectories: [] } } }),
+      });
+      try {
+        vi.spyOn(registry["claudeBackend"], "livePermissionMode").mockReturnValue(live);
+        await expect(registry.resolveTurnExecutionMode(ref, "turn-1")).resolves.toBe(expected);
+      } finally {
+        await registry.close();
+      }
+    });
+
     it("startReview waits for an in-flight permission queue flush before review/start", async () => {
       const permissionFlush = createDeferred<void>();
       const codexClient = new MockBackendClient({

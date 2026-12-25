@@ -387,6 +387,21 @@ describe("ScheduledThreadActionService", () => {
     harness.service.dispose();
   });
 
+  // Its source says whose input it is, and decides the rules for tools.
+  it.each([true, false])("keeps the operator as the source of a message only while the text is the operator's (contact %s)", async (contact) => {
+    const harness = createHarness(5_000);
+    store.create({
+      id: "scheduled-1", backend: "codex", threadId: "thread-1", kind: "turn", origin: "desktop", scheduledFor: 10_000,
+      displayText: "Follow up", now: 1_000,
+      turn: { input: [{ type: "text", text: "Follow up" }], steerFallbackInputSource: "desktop", reviewFix: true },
+    });
+    const input = [{ type: "text" as const, text: "Edited" }];
+    const messageOrigin = contact ? { kind: "messaging" as const } : undefined;
+    const { action } = await harness.service.update({ id: "scheduled-1", turn: { input, ...(messageOrigin && { messageOrigin }) } });
+    expect(action.turn).toEqual({ input, reviewFix: true, ...(contact ? { messageOrigin } : { steerFallbackInputSource: "desktop" }) });
+    harness.service.dispose();
+  });
+
   // The owner's queue refuses a contact when the thread has Full Access by then.
   it.each([
     [undefined, { status: "cancelled" }],

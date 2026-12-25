@@ -93,6 +93,16 @@ it.each(routes)("schedules and edits as the contact, and reads the contact back 
   expect(legacy).not.toHaveBeenCalled();
 });
 
+// The access on a message is its author's. Only messaging clears a contact.
+it.each(routes)("does not read a named access as clearance for the contact (routed %s)", async routed => {
+  const { backend, schedule, update, submitTurn } = await scheduling(routed);
+  const { action } = await schedule();
+  await backend.updateScheduledThreadAction({ id: action.id, turn: { input, executionMode: "full-access", messageOrigin: contact } });
+  expect(update.mock.calls[0]![0].turn).toEqual({ input, messageOrigin: contact });
+  await backend.startTurn({ ...thread, input, executionMode: "full-access", messageOrigin: contact }).catch(() => undefined);
+  for (const [request] of submitTurn.mock.calls) expect(request).not.toHaveProperty("messageOrigin.fullAccessCleared");
+});
+
 // The list would fail as a whole if a row had a field that the viewer lacks.
 it("still lists a contact's schedule for an older viewer, without the contact", async () => {
   const graph = await scheduling(false, 7);

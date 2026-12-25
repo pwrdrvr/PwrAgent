@@ -336,15 +336,20 @@ export class MessagingCommandHandlers {
         }
         const parsed = parseMessagingSchedule(remaining, this.context.now());
         if (!parsed.ok) throw new Error(parsed.error);
+        // The editor wrote this text, so it runs with the editor's permissions.
+        // The access and the source of the previous author go with their text.
+        const {
+          executionMode: _executionMode, approvalPolicy: _approvalPolicy, sandbox: _sandbox, reviewFix: _reviewFix,
+          steerFallbackInputSource: _source, ...settings
+        } = resolved.action.turn ?? {};
         const mutation = await this.context.backend.updateScheduledThreadAction({
           federationTarget: federationTargetForBinding(binding),
           id: resolved.action.id,
           scheduledFor: parsed.scheduledFor,
           displayText: parsed.text,
           turn: {
-            ...resolved.action.turn,
+            ...settings,
             input: [{ type: "text", text: parsed.text }],
-            // The editor wrote this text, so it runs with the editor's permissions.
             messageOrigin: await this.context.host().contactMessageOrigin(binding, event),
           },
         });

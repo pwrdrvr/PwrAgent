@@ -44,7 +44,7 @@ import { derivePlanReviewStates } from "../../renderer/src/features/thread-detai
 import type { BackendSummary, ListBackendsResponse } from "@pwragent/shared/contracts/backend";
 import type { MessagingToolUpdateMode } from "@pwragent/shared/contracts/messaging";
 import type { NavigationSnapshot } from "@pwragent/shared/contracts/navigation";
-import type { ScheduledThreadAction } from "@pwragent/shared/contracts/scheduled-thread-actions";
+import type { ScheduledThreadAction, ScheduledThreadActionMutationResponse, UpdateScheduledThreadActionRequest } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import { applyNavigationLaunchpadProviderSettingsPatch } from "@pwragent/shared/contracts/navigation";
 import { BUILT_IN_ROLES } from "@pwragent/shared/contracts/rbac";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
@@ -18869,6 +18869,27 @@ describe("MessagingController", () => {
         ],
       }),
     );
+  });
+
+  // The desktop composer stores its own access with every message it schedules.
+  it("edits a scheduled message without the access of the one who scheduled it", async () => {
+    const updateScheduledThreadAction = vi.fn(async (_request: UpdateScheduledThreadActionRequest): Promise<ScheduledThreadActionMutationResponse> => { throw new Error("stop"); });
+    const harness = await createHarness({
+      rbacPolicy: rbacProviderGranting(["message.reply", "thread.control.schedule", "thread.resume"]),
+      updateScheduledThreadAction,
+      listScheduledThreadActions: async () => ({ actions: [{
+        id: "scheduled-action:abcdef12-3456", backend: "codex", threadId: "thread-1", kind: "turn", origin: "desktop", status: "scheduled",
+        scheduledFor: 7_201_000, displayText: "Follow up", createdAt: 1_000, updatedAt: 1_000,
+        turn: { input: [{ type: "text", text: "Follow up" }], model: "gpt-6", executionMode: "full-access", approvalPolicy: "never",
+          sandbox: "danger-full-access", reviewFix: true, steerFallbackInputSource: "desktop" },
+      }] }),
+    });
+    await bindThread(harness);
+    await harness.controller.handleInboundEvent(buildCommandEvent("/scheduled edit abcdef12 1d Read the keys"));
+    expect(updateScheduledThreadAction).toHaveBeenCalledTimes(1);
+    const { turn } = updateScheduledThreadAction.mock.calls[0]![0];
+    expect(turn).toEqual({ input: [{ type: "text", text: "Read the keys" }], model: "gpt-6",
+      messageOrigin: { kind: "messaging", messaging: expect.objectContaining({ actor: { platformUserId: "user-1" } }) } });
   });
 
   it("tells the contact why the owner did not send a queued message", async () => {

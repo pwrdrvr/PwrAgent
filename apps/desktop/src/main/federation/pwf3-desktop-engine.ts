@@ -2051,7 +2051,7 @@ function replyTurn<T extends { executionMode?: unknown; messageOrigin?: unknown 
  * it refuses it. Never drop the origin to reach an older owner: that owner
  * would run the message with the operator's authority.
  */
-function contactOrigin(client: Client, request: { messageOrigin?: AppServerThreadMessageOrigin; executionMode?: unknown }, version = 7) {
+function contactOrigin(client: Client, request: { messageOrigin?: AppServerThreadMessageOrigin }, version = 7) {
   const origin = request.messageOrigin;
   if (origin?.kind !== "messaging") return;
   if (client.threadsVersion < version) {
@@ -2061,10 +2061,11 @@ function contactOrigin(client: Client, request: { messageOrigin?: AppServerThrea
   const { messaging, causalMessagingSource } = origin;
   const { instanceId, ...source } = causalMessagingSource ?? {};
   if (instanceId !== undefined && instanceId !== client.localInstanceId) throw new CommandError(E.ERR_SCOPE_DENIED);
-  // Messaging checks the contact's permissions before it asks for Full Access.
+  // Only messaging clears a contact. An access that the turn names does not:
+  // an edited schedule can still name the access of the one who wrote it.
   return omitUndefinedFields({
     messaging, source: causalMessagingSource && !origin.causalMessagingAmbiguous ? source as Omit<typeof causalMessagingSource, "instanceId"> : undefined,
-    fullAccess: origin.fullAccessCleared || request.executionMode === "full-access" ? true as const : undefined,
+    fullAccess: origin.fullAccessCleared,
   });
 }
 

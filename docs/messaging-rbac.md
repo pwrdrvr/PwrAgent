@@ -477,8 +477,15 @@ older value:
 | Queued or scheduled message | The access when it starts, not when it was sent |
 | Steer, or an answer that joins a running turn | The running turn's access |
 
+The owner checks again where the turn takes its access, because the operator can
+raise it while the turn is prepared. An access that the message names is not
+clearance: a schedule names the access of the one who wrote it. `/scheduled
+edit` therefore drops that access and its source, and keeps the model settings.
+
 An uncleared message is refused with the reason. A queued one is cancelled
-rather than held, so the messages behind it still run.
+rather than held, so the messages behind it still run. A peer does not report
+queue outcomes to the contact's machine yet, so the contact does not see the
+reason for a queued message there.
 
 **The picker filters, it doesn't just refuse.** The resume browser lists thread
 titles and projects, so enforcement alone would still leak a peer's work to an

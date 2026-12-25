@@ -4324,6 +4324,12 @@ export class DesktopBackendRegistry {
   /** The access of the turn that runs now. A change that waits for it to end does not count. */
   async resolveTurnExecutionMode(ref: { backend: AppServerBackendKind; threadId: string }, turnId: string): Promise<ThreadExecutionMode> {
     if (this.canDirectorOpenThread(ref) && this.directorWorker) return this.directorWorker.mode;
+    // Claude's process holds the access of its turn, which can differ from the
+    // thread's. A plan turn keeps the thread's access for the work after it.
+    if (ref.backend === "claude" && this.claudeBackend.livePermissionMode(ref.threadId) !== "plan") {
+      const live = this.claudeBackend.liveExecutionMode(ref.threadId);
+      if (live) return live;
+    }
     return await this.resolveHandoffSourceExecutionMode({ ...ref, turnId, overlay: await this.overlayStore.getThreadOverlayState(ref) });
   }
 
@@ -4331,16 +4337,21 @@ export class DesktopBackendRegistry {
    * Messaging decides which contacts may use Full Access when they send. The
    * thread's access can rise before a queued or scheduled message starts, so
    * check when the turn starts. Cancel the message, rather than hold it: a
-   * held one would stop every message behind it.
+   * held one would stop every message behind it. A turn that names its own
+   * access is checked too: the name is not messaging's decision.
+   *
+   * The operator can still raise the access while the turn is prepared. Check
+   * again with `assertContactWithinAccess` where the access is taken.
    */
   private async assertContactWithinThreadAccess(params: {
     backend: AppServerBackendKind; threadId: string; executionMode?: ThreadExecutionMode; messageOrigin?: AppServerThreadMessageOrigin;
   }): Promise<void> {
-    // Messaging asks for Full Access by name only after it cleared the contact.
-    if (params.executionMode || !refusesContactFullAccess(params.messageOrigin, "full-access")) return;
-    if (refusesContactFullAccess(params.messageOrigin, await this.resolveNextTurnExecutionMode(params))) {
-      throw new ThreadTurnQueueDispatchCancelled(CONTACT_FULL_ACCESS_REFUSAL);
-    }
+    if (!refusesContactFullAccess(params.messageOrigin, "full-access")) return;
+    this.assertContactWithinAccess(params.messageOrigin, params.executionMode ?? await this.resolveNextTurnExecutionMode(params));
+  }
+
+  private assertContactWithinAccess(messageOrigin: AppServerThreadMessageOrigin | undefined, mode: ThreadExecutionMode): void {
+    if (refusesContactFullAccess(messageOrigin, mode)) throw new ThreadTurnQueueDispatchCancelled(CONTACT_FULL_ACCESS_REFUSAL);
   }
 
   /**
@@ -8859,6 +8870,12 @@ export class DesktopBackendRegistry {
           ) {
             throw new Error(`${label} cannot apply a lower access mode for one turn. Switch the thread's access mode first.`);
           }
+        }
+        const { messageOrigin } = reservedStart?.report ?? {};
+        if (refusesContactFullAccess(messageOrigin, "full-access")) {
+          // A change of access waits for this lock, or for the turn to end.
+          const overlay = await this.overlayStore.getThreadOverlayState(params);
+          this.assertContactWithinAccess(messageOrigin, await this.resolveHandoffSourceExecutionMode({ ...params, overlay }));
         }
         return await this.startAcpTurnLocked(params, reservedStart?.report);
       },
@@ -16200,6 +16217,12 @@ export class DesktopBackendRegistry {
     }
     if (params.backend === "claude") {
       const overlay = await this.overlayStore.getThreadOverlayState(params);
+      let executionMode = params.executionMode ?? overlay?.executionMode;
+      if (refusesContactFullAccess(params.messageOrigin, "full-access")) {
+        // Without a mode, Claude would read the saved one when it launches.
+        executionMode ??= await this.claudeBackend.executionMode(params.threadId);
+        this.assertContactWithinAccess(params.messageOrigin, executionMode);
+      }
       const baseSettings = await this.resolveModelSettings("claude", {
         model: params.model ?? overlay?.model,
         reasoningEffort: factoryPin ? params.reasoningEffort : params.reasoningEffort ?? overlay?.reasoningEffort,
@@ -16255,7 +16278,7 @@ export class DesktopBackendRegistry {
             routedApiKeyId: "routedApiKeyId" in modelSettings && typeof modelSettings.routedApiKeyId === "string" ? modelSettings.routedApiKeyId : undefined,
             ...(claudeCompactTurn ? { isCompactCommand: true } : {}),
             messageOrigin,
-            executionMode: params.executionMode ?? overlay?.executionMode,
+            executionMode,
             instructions: [orientation, instructions].filter(Boolean).join("\n\n") || undefined,
             readAgentMemory: this.readAgentMemoryContext.bind(this, { backend: params.backend, threadId: params.threadId }),
             mcpServers,
@@ -16759,6 +16782,7 @@ export class DesktopBackendRegistry {
             });
           }
           const effectiveMode = params.executionMode ?? mode;
+          this.assertContactWithinAccess(params.messageOrigin, effectiveMode);
           const modeSettings = executionModeSettings(effectiveMode);
           const tokenMiserConfig =
             await this.buildSupportedCodexTokenMiserConfig({
@@ -18922,9 +18946,8 @@ export class DesktopBackendRegistry {
     if (this.restartGate.phase === "quieting" && messageOrigin !== QUIET_RESTART_STEER_ORIGIN) {
       throw new Error("PwrAgent is restarting. Retry after it relaunches; this message was not accepted.");
     }
-    if (refusesContactFullAccess(messageOrigin, "full-access")
-      && await this.resolveTurnExecutionMode(params, params.expectedTurnId) === "full-access") {
-      throw new ThreadTurnQueueDispatchCancelled(CONTACT_FULL_ACCESS_REFUSAL);
+    if (refusesContactFullAccess(messageOrigin, "full-access")) {
+      this.assertContactWithinAccess(messageOrigin, await this.resolveTurnExecutionMode(params, params.expectedTurnId));
     }
     return await this.threadSteerSubmission.submit(params, messageOrigin);
   }
