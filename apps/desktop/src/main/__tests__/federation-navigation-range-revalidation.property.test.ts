@@ -588,6 +588,45 @@ it("drops a walk's chain when an earlier step was evicted, never pairing a base 
   expect(viewer.traffic.rpcs).toBe(1);
 });
 
+it.each(["prepend", "remove"])("budgets the compact reply when a full page shifts (%s)", async direction => {
+  // Four displaced pages exceed the wire cap before cross-page reuse.
+  const size = 24;
+  const depth = 4 * size;
+  const o = owner(depth + size, 2800);
+  const viewer = o.connect();
+  await walk(viewer.read, depth, size);
+  if (direction === "prepend") {
+    for (let i = 0; i < size; i++) o.threads.push({ ...o.threads[i]!, id: `new-${i}`, updatedAt: 10_000 + i });
+  } else {
+    o.threads.splice(0, size);
+  }
+  o.publish();
+  viewer.clear();
+  const pages = await walk(viewer.read, depth, size);
+  expect(contents(pages)).toEqual(contents(await o.fresh(depth, size)));
+  for (const reply of viewer.results) expect(Buffer.byteLength(JSON.stringify(reply))).toBeLessThanOrEqual(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+  expect([viewer.traffic.rpcs, viewer.traffic.rows]).toEqual([1, size]);
+});
+
+it("drops tentative references when their source page exceeds the reply budget", async () => {
+  const o = owner(73, 3800);
+  const viewer = o.connect();
+  await walk(viewer.read, 72, 24);
+  // One unchanged row crosses from the third page into the second. Even
+  // reusing that row, the third page would push the reply past 252 KiB.
+  o.threads.shift();
+  for (const row of o.threads) {
+    if (row.id !== "48") row.title += " changed";
+  }
+  o.publish();
+  viewer.clear();
+  const pages = await walk(viewer.read, 72, 24);
+  expect(contents(pages)).toEqual(contents(await o.fresh(72, 24)));
+  expect(viewer.results[0]!.ownerRangePages).toHaveLength(1);
+  expect(viewer.results[0]!.ownerRangePages![0]!.ownerPagePatch?.rangeRows).toBeUndefined();
+  expect([viewer.traffic.rpcs, viewer.traffic.rows]).toEqual([2, 72]);
+});
+
 it("spends at most half the remaining deadline on range pages and leaves the rest to the viewer", async () => {
   const clock = createSimulatedClock();
   try {

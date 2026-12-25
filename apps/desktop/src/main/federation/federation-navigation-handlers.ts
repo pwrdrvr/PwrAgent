@@ -2,7 +2,6 @@ import type { DetailContext, SidebarContext } from "@pwragent/owner-core/owner-c
 import type { FederationRequestEnvelope } from "@pwragent/shared/contracts/federation";
 import {
   NAVIGATION_QUERY_MAX_PAGE_ROWS,
-  NAVIGATION_QUERY_MAX_RESULT_BYTES,
   NAVIGATION_RANGE_REVALIDATION_MAX_PAGES,
   type NavigationLaunchpadConfigRequest,
   type NavigationLaunchpadConfigResponse,
@@ -11,7 +10,6 @@ import {
   type FederationNavigationPageRequest,
   type FederationNavigationPageResult,
   type FederationNavigationRangeBase,
-  type FederationNavigationRangePage,
   type NavigationQueueProjection,
   type NavigationQueueProjectionRequest,
   type NavigationSelectedDetailRequest,
@@ -20,7 +18,7 @@ import {
 import { FEDERATION_BACKEND_METHODS } from "@pwragent/federation/federation-backend-methods";
 import type { FederationRouter } from "./federation-router";
 import type { FederationRpcRequestOptions } from "./federation-rpc";
-import { compactRangePage, compactRangeRows, FederationNavigationPageDeltas } from "./federation-navigation-page-deltas";
+import { compactRangePage, FederationNavigationPageDeltas, NavigationRangeReply } from "./federation-navigation-page-deltas";
 
 export type NavigationBackendRequestOptions = FederationRpcRequestOptions & {
   /** Native transport demand. Never read from a request's serialized params. */
@@ -69,9 +67,7 @@ async function revalidateRange(params: {
   const startedAt = Date.now();
   // The head page is already owed. Spend at most half of what remains on more pages.
   const stopAt = params.deadlineAt === undefined ? Infinity : startedAt + (params.deadlineAt - startedAt) / 2;
-  const pages: FederationNavigationRangePage[] = [head.result];
-  const offers = [head];
-  let bytes = head.bytes + Buffer.byteLength(",\"ownerRangePages\":[]");
+  const reply = new NavigationRangeReply(head, params.reuseRangeRows);
   let previous = first;
   for (const { pageSize, base, reuseOwnerMetadata } of params.bases) {
     if (previous.complete || !previous.nextCursor || Date.now() >= stopAt) break;
@@ -89,19 +85,13 @@ async function revalidateRange(params: {
       || next.ownerEpoch !== first.ownerEpoch || next.queryKey !== first.queryKey) break;
     const offer = params.offer({ ...continuation, ownerPageBase: base, ...(reuseOwnerMetadata && { reuseOwnerMetadata }) }, next);
     const compact = compactRangePage(offer.result, first);
-    const size = compact === offer.result ? offer.bytes : Buffer.byteLength(JSON.stringify(compact));
-    if (bytes + size + 1 > NAVIGATION_QUERY_MAX_RESULT_BYTES) break;
+    if (!reply.append(offer, compact)) break;
     offer.commit();
-    bytes += size + 1;
-    pages.push(compact);
-    offers.push(offer);
     previous = next;
   }
   // Pages read before a withdrawal must not leave with the head page.
   if (!params.permitted()) throw new Error("Sidebar permission withdrawn");
-  if (pages.length === 1) return head.result;
-  if (params.reuseRangeRows) compactRangeRows(pages, offers);
-  return { ...pages[0]!, ownerRangePages: pages.slice(1) };
+  return reply.finish();
 }
 
 export type DetailAuthority = (request: FederationRequestEnvelope, peer: string) =>

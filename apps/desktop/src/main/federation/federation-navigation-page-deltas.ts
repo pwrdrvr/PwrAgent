@@ -205,19 +205,19 @@ function rangeRowCheck(
   return createHash("sha256").update(JSON.stringify(binding)).digest("base64url");
 }
 
-/** Only admitted, authorized pages contribute confirmed bases. Index them once so
- * shifts in either direction cost one lookup per changed payload. */
-export function compactRangeRows(pages: FederationNavigationRangePage[], offers: PageOffer[]): void {
-  if (!offers.some(({ range }) => range?.patch.slots && Object.values(range.patch.slots).includes(-1))) return;
-  const sources = new Map<string, { page: number; slot: number; token: string }>();
-  for (const [page, { range }] of offers.entries()) {
+type RangeSource = { page: number; slot: number; token: string };
+type RangePage = { offer: PageOffer; wire: FederationNavigationRangePage; bytes: number };
+
+function compactRangeRows(pages: RangePage[], start: number, sources: Map<string, RangeSource>): RangePage[] {
+  for (const [i, { offer: { range } }] of pages.entries()) {
     if (!range) continue;
     const { kind, confirmed } = range;
-    confirmed.hashes.forEach((hash, slot) => sources.set(kind + hash, { page, slot, token: confirmed.token }));
+    confirmed.hashes.forEach((hash, slot) => sources.set(kind + hash, { page: start + i, slot, token: confirmed.token }));
   }
-  for (const [index, page] of pages.entries()) {
-    const { range, result } = offers[index]!;
-    if (!range?.patch.slots) continue;
+  return pages.map((page, offset) => {
+    const { offer: { range, result }, wire } = page;
+    const index = start + offset;
+    if (!range?.patch.slots) return page;
     const { kind, current, patch } = range;
     const rangeRows: NonNullable<FederationNavigationPagePatch["rangeRows"]> = {};
     const orderKeys = { ...patch.orderKeys };
@@ -225,7 +225,7 @@ export function compactRangeRows(pages: FederationNavigationRangePage[], offers:
     let next = 0;
     for (const [i, hash] of current.hashes.entries()) {
       if (patch.slots![i] !== -1) continue;
-      const row = page[kind]![next++]!;
+      const row = result[kind]![next++]!;
       const source = sources.get(kind + hash);
       if (!source || source.page === index) {
         retained.push(row);
@@ -235,12 +235,60 @@ export function compactRangeRows(pages: FederationNavigationRangePage[], offers:
       rangeRows[i] = [source.page, source.slot, check];
       if (kind === "entries") orderKeys[i] = current.order[i]!;
     }
-    if (!Object.keys(rangeRows).length) continue;
-    const compact = { ...page, [kind]: retained, ownerPagePatch: {
-      ...patch, ...page.ownerPagePatch, rangeRows, ...(Object.keys(orderKeys).length && { orderKeys }),
+    if (!Object.keys(rangeRows).length) return page;
+    const compact = { ...wire, [kind]: retained, ownerPagePatch: {
+      ...patch, ...wire.ownerPagePatch, rangeRows, ...(Object.keys(orderKeys).length && { orderKeys }),
     } };
-    // Keep the original page if references and order keys would grow the admitted reply.
-    if (Buffer.byteLength(JSON.stringify(compact)) < Buffer.byteLength(JSON.stringify(page))) pages[index] = compact;
+    const bytes = Buffer.byteLength(JSON.stringify(compact));
+    return bytes < page.bytes ? { ...page, wire: compact, bytes } : page;
+  });
+}
+
+/** A candidate can push the raw reply over budget even though most of its rows
+ * are already held. Index each offered base once and reprice only the suffix
+ * since the last budget check. Revisit its last page for shifts to the left. */
+export class NavigationRangeReply {
+  private readonly pages: RangePage[] = [];
+  private readonly sources = new Map<string, RangeSource>();
+  private bytes = Buffer.byteLength(",\"ownerRangePages\":[]");
+  private pending = 0;
+
+  constructor(head: PageOffer, private readonly reuseRows: boolean) {
+    this.pages.push({ offer: head, wire: head.result, bytes: head.bytes });
+    this.bytes += head.bytes;
+  }
+
+  append(offer: PageOffer, wire: FederationNavigationRangePage): boolean {
+    const bytes = wire === offer.result ? offer.bytes : Buffer.byteLength(JSON.stringify(wire));
+    const page = { offer, wire, bytes };
+    const total = this.bytes + bytes + 1;
+    if (total <= NAVIGATION_QUERY_MAX_RESULT_BYTES) {
+      this.pages.push(page);
+      this.bytes = total;
+      return true;
+    }
+    if (!this.reuseRows) return false;
+    // This tentative page might supply a forward reference. Never publish
+    // that reference if the page itself cannot join the reply.
+    const suffix = this.pages.slice(this.pending);
+    suffix.push(page);
+    const compact = compactRangeRows(suffix, this.pending, this.sources);
+    const saved = compact.reduce((sum, item, i) => sum + suffix[i]!.bytes - item.bytes, 0);
+    if (total - saved > NAVIGATION_QUERY_MAX_RESULT_BYTES) return false;
+    this.bytes = total - saved;
+    this.pages.splice(this.pending, suffix.length, ...compact);
+    this.pending = this.pages.length - 1;
+    return true;
+  }
+
+  finish(): FederationNavigationPageResult {
+    if (this.pages.length === 1) return this.pages[0]!.wire;
+    // Only admitted bases may appear in the result. A final linear pass
+    // can find additional references into later pages.
+    const hasPayloads = this.reuseRows && this.pages.some(({ offer: { range } }) =>
+      range?.patch.slots && Object.values(range.patch.slots).includes(-1));
+    const pages = hasPayloads ? compactRangeRows(this.pages, 0, new Map()) : this.pages;
+    return { ...pages[0]!.wire, ownerRangePages: pages.slice(1).map(page => page.wire) };
   }
 }
 
