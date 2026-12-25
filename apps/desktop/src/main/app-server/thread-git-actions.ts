@@ -79,8 +79,14 @@ function failed(prefix: string, error: unknown): ThreadGitActionRefusal {
   return { ok: false, reason: "failed", message: `${prefix} ${gitFailureText(error)}`.trim() };
 }
 
+// Short refs are display names. A tag named "feature" makes Git shorten
+// refs/heads/feature to heads/feature, which would push a different branch.
+function withinRef(ref: string | undefined, prefix: string): string | undefined {
+  return ref?.startsWith(prefix) ? ref.slice(prefix.length) : undefined;
+}
+
 async function readCurrentBranch(git: ThreadGitRunner, cwd: string): Promise<string | undefined> {
-  return await readOptional(git, cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+  return withinRef(await readOptional(git, cwd, ["symbolic-ref", "--quiet", "HEAD"]), "refs/heads/");
 }
 
 /**
@@ -201,8 +207,9 @@ async function readDefaultBranch(
   remotes: readonly ThreadGitRemote[],
 ): Promise<string | undefined> {
   for (const remote of remotes) {
-    const head = await readOptional(git, cwd, ["symbolic-ref", "--quiet", "--short", `refs/remotes/${remote.name}/HEAD`]);
-    const branch = head?.startsWith(`${remote.name}/`) ? head.slice(remote.name.length + 1) : undefined;
+    const prefix = `refs/remotes/${remote.name}/`;
+    const head = await readOptional(git, cwd, ["symbolic-ref", "--quiet", `${prefix}HEAD`]);
+    const branch = withinRef(head, prefix);
     if (branch) return branch;
   }
   for (const candidate of ["main", "master"]) {
@@ -223,7 +230,7 @@ export async function readCommitPushPlan(
   const branch = await readCurrentBranch(git, cwd);
   const remotes = await readRemotes(git, cwd, options.acceptedPushedCommitShas);
   const upstreamName = branch
-    ? await readOptional(git, cwd, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"])
+    ? withinRef(await readOptional(git, cwd, ["rev-parse", "--symbolic-full-name", "@{upstream}"]), "refs/remotes/")
     : undefined;
   const upstream = upstreamName
     ? splitUpstream(upstreamName, remotes.map((remote) => remote.name))

@@ -89,12 +89,15 @@ it.each(["direct", "routed"])("switches once and recovers the actual pushed comm
     ok: true, branch: "feature", changedFiles: 2, remotes: [{ name: "fork" }],
   });
 
+  // A tag arriving between plan and execution cannot rename the destination.
+  await local("tag", "feature", main);
   const push = pushRequest();
   const start = methods.length;
   const held = first.holdReply();
   const pending = client.dispatch(push);
   const deliver = await Promise.race([held, pending.then(() => { throw new Error("Expected a held push reply"); })]);
   expect(methods.slice(start).filter(method => method === "command.dispatch")).toHaveLength(route === "direct" ? 1 : 2);
+  expect(await bare("for-each-ref", "--format=%(refname)", "refs/heads")).toBe("refs/heads/feature\nrefs/heads/main");
   const commit = await bare("rev-parse", "refs/heads/feature");
   expect(await local("rev-parse", "HEAD")).toBe(commit);
   expect(await bare("rev-parse", "feature^")).toBe(base);
@@ -122,6 +125,7 @@ it.each(["direct", "routed"])("switches once and recovers the actual pushed comm
   const next = graph.viewer.engine.client("owner")!;
   expect(await next.receipt({ ...pushKey, owner: "owner" })).toEqual(receipt);
   expect(await next.receipt({ ...switchKey, owner: "owner" })).toEqual(switched);
+  expect(await backend.switchThreadBranch({ ...thread, branch: "feature" })).toMatchObject({ ok: true, switched: false });
 
   // Both commands would have observable effects again on a different branch
   // with a new edit. Reuse must return the old answers and leave it alone.
@@ -165,9 +169,11 @@ it("keeps the local commit and its refusal receipt when the bare branch advances
   const { client, backend } = graph;
   await local("switch", "feature");
   await local("push", "-u", "fork", "feature");
+  await local("symbolic-ref", "refs/remotes/fork/HEAD", "refs/remotes/fork/feature");
+  await local("tag", "fork/feature", main);
   writeFileSync(file, "local change\n");
   expect(await backend.readThreadCommitPushPlan(thread)).toMatchObject({
-    ok: true, branch: "feature", upstream: { remote: "fork", branch: "feature" }, changedFiles: 1,
+    ok: true, branch: "feature", defaultBranch: "feature", upstream: { remote: "fork", branch: "feature" }, changedFiles: 1,
   });
   // Another writer fast-forwards the bare ref while the owner still sees
   // the old tracking ref. A normal push of the sibling commit must fail.

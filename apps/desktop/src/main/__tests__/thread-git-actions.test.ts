@@ -169,7 +169,7 @@ describe("commitAndPushCheckout", () => {
     const fake: ThreadGitRunner = async (_cwd, args) => {
       calls.push(args);
       const joined = args.join(" ");
-      if (joined === "symbolic-ref --quiet --short HEAD") return "feature\n";
+      if (joined === "symbolic-ref --quiet HEAD") return "refs/heads/feature\n";
       if (joined === "remote") return "origin\n";
       if (joined.startsWith("rev-parse --verify --quiet HEAD")) return "abc\n";
       if (joined.startsWith("rev-list --count")) return "0\n";
