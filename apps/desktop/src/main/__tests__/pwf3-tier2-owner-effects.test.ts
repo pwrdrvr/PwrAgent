@@ -125,16 +125,27 @@ it.each(routes)("never repeats an effect whose completion receipt could not comm
     const { client, owner } = graph;
     const store = owner.desktop.store!;
     for (const [name, family] of Object.entries(families)) {
-      const write = store.write.bind(store);
-      const spy = vi.spyOn(store, "write").mockImplementation((key, record) => {
-        if (record.receipt.state === "completed") throw new Error("database or disk is full");
-        write(key, record);
-      });
+      const [write, read] = [store.write.bind(store), store.read.bind(store)];
+      const waiting = new AbortController();
+      let failed = false;
+      const spies = [
+        vi.spyOn(store, "write").mockImplementation((key, record) => {
+          failed ||= record.receipt.state === "completed";
+          if (failed) throw new Error("database or disk is full");
+          write(key, record);
+        }),
+        // The caller now follows the running receipt for a minute. Stop it
+        // there, once the owner has answered the first lookup.
+        vi.spyOn(store, "read").mockImplementation(key => {
+          if (failed) setImmediate(() => waiting.abort());
+          return read(key);
+        }),
+      ];
       const request = command(family, name);
-      const outcome = await client.dispatch(request).catch((error: unknown) => error);
-      spy.mockRestore();
+      const outcome = await client.dispatch(request, waiting.signal).catch((error: unknown) => error);
+      for (const spy of spies) spy.mockRestore();
       // The effect committed and its receipt did not. No answer may claim completion.
-      expect(outcome, name).not.toMatchObject({ state: "completed" });
+      expect(outcome, name).toMatchObject({ uncertain: true, retryable: false });
       expect(family.state(), name).toEqual(family.applied);
       expect(await client.receipt(lookup(family, name)), name).toMatchObject({ state: "dispatching" });
       expect(await client.dispatch(request), name).toMatchObject({ state: "dispatching" });
