@@ -6909,7 +6909,9 @@ export class DesktopBackendRegistry {
     archivedMetadataObservation?: ThreadListCacheState["archivedMetadataObservation"],
   ): Promise<{ threads: AppServerThreadSummary[]; enriched: boolean }> {
     if (backend === "claude") {
-      const threads = await this.claudeBackend.listThreads(params);
+      const threads = await this.enrichClaudeThreadList(
+        await this.claudeBackend.listThreads(params),
+      );
       return {
         threads: params.archived ? threads : await this.subAgentMonitorService.withClaudeNativeSubAgents(threads),
         enriched: true,
@@ -8371,6 +8373,10 @@ export class DesktopBackendRegistry {
         return {
           ...thread,
           executionMode,
+          model: overlay?.model ?? thread.model,
+          reasoningEffort: overlay?.reasoningEffort ?? thread.reasoningEffort,
+          serviceTier: overlay?.serviceTier ?? thread.serviceTier,
+          fastMode: overlay?.fastMode ?? thread.fastMode,
           linkedDirectories: dedupeLinkedDirectoriesByNormalizedIdentity(linkedDirectories),
         };
       }),
@@ -8384,6 +8390,36 @@ export class DesktopBackendRegistry {
     return archived
       ? filtered
       : await this.subAgentMonitorService.withAcpNativeSubAgents(backendId, filtered);
+  }
+
+  private async enrichClaudeThreadList(
+    threads: AppServerThreadSummary[],
+  ): Promise<AppServerThreadSummary[]> {
+    if (threads.length === 0) return threads;
+    const overlaysByThreadId = typeof this.overlayStore.getThreadOverlayStates === "function"
+      ? await this.overlayStore.getThreadOverlayStates({
+          backend: "claude",
+          threadIds: threads.map((thread) => thread.id),
+        })
+      : undefined;
+    return await Promise.all(
+      threads.map(async (thread) => {
+        const overlay = overlaysByThreadId
+          ? overlaysByThreadId[thread.id]
+          : await this.overlayStore.getThreadOverlayState({
+              backend: "claude",
+              threadId: thread.id,
+            });
+        if (!overlay) return thread;
+        return {
+          ...thread,
+          model: overlay.model ?? thread.model,
+          reasoningEffort: overlay.reasoningEffort ?? thread.reasoningEffort,
+          serviceTier: overlay.serviceTier ?? thread.serviceTier,
+          fastMode: overlay.fastMode ?? thread.fastMode,
+        };
+      }),
+    );
   }
 
   /**
@@ -16232,9 +16268,25 @@ export class DesktopBackendRegistry {
         executionMode ??= await this.claudeBackend.executionMode(params.threadId);
         this.assertContactWithinAccess(params.messageOrigin, executionMode);
       }
+      const hasExplicitModelSettings =
+        params.model !== undefined
+        || params.reasoningEffort !== undefined
+        || params.serviceTier !== undefined
+        || params.fastMode !== undefined;
+      const modelChanged = params.model !== undefined && params.model !== overlay?.model;
       const baseSettings = await this.resolveModelSettings("claude", {
         model: params.model ?? overlay?.model,
-        reasoningEffort: factoryPin ? params.reasoningEffort : params.reasoningEffort ?? overlay?.reasoningEffort,
+        reasoningEffort: factoryPin
+          ? params.reasoningEffort
+          : params.reasoningEffort !== undefined
+            ? params.reasoningEffort
+            : modelChanged
+              ? undefined
+              : overlay?.reasoningEffort,
+        reasoningEffortsByModel: factoryPin ? undefined : overlay?.reasoningEffortsByModel,
+        ...(modelChanged && params.reasoningEffort === undefined && !factoryPin
+          ? { fallbackReasoningEfforts: [overlay?.reasoningEffort] }
+          : {}),
       });
       const modelSettings = factoryPin ? baseSettings
         : await this.routingTools?.service.route(params, baseSettings, this.routingProjectKey(params)) ?? baseSettings;
@@ -16367,6 +16419,16 @@ export class DesktopBackendRegistry {
         },
         bindOrigin: (origin, result) => this.bindStartingTurnOrigin(origin, result),
         persistOrigin: (origin) => this.persistStartingTurnOrigin(origin),
+        ...(!factoryPin && hasExplicitModelSettings
+          ? {
+              persistModel: (result) => this.persistAcceptedTurnModelSettings({
+                backend: "claude",
+                threadId: result.threadId,
+                overlay,
+                preferenceSettings: baseSettings,
+              }),
+            }
+          : {}),
         disposeOrigin: (origin) => this.dropStartingTurnOrigin(origin),
         revokeConnections: () => { for (const registration of registrations) registration.revoke(); },
         failed: (stage, error, turn) => backendRegistryLog.warn("claude_turn_start_finalization_failed", {
@@ -16431,12 +16493,27 @@ export class DesktopBackendRegistry {
           availableModels: availableModels.map((model) => model.id),
         }));
       }
+      const hasExplicitModelSettings =
+        params.model !== undefined
+        || params.reasoningEffort !== undefined
+        || params.serviceTier !== undefined
+        || params.fastMode !== undefined;
+      const modelChanged = !migrationApplied && params.model !== undefined && params.model !== (overlay?.model ?? sessionModel);
       const baseSettings = resolveModelSettingsFromOptions(params.backend, launchpadOptions, {
         model: requestedModel,
         reasoningEffort: migrationApplied
           ? overlay?.reasoningEffort
-          : factoryPin ? params.reasoningEffort : params.reasoningEffort ?? overlay?.reasoningEffort,
+          : factoryPin
+            ? params.reasoningEffort
+            : params.reasoningEffort !== undefined
+              ? params.reasoningEffort
+              : modelChanged
+                ? undefined
+                : overlay?.reasoningEffort,
         reasoningEffortsByModel: factoryPin ? undefined : overlay?.reasoningEffortsByModel,
+        ...(modelChanged && params.reasoningEffort === undefined && !factoryPin
+          ? { fallbackReasoningEfforts: [overlay?.reasoningEffort] }
+          : {}),
       });
       const modelSettings = factoryPin ? baseSettings
         : await this.routingTools?.service.route(params, baseSettings, this.routingProjectKey(params)) ?? baseSettings;
@@ -16518,6 +16595,16 @@ export class DesktopBackendRegistry {
           promptContext = context;
         },
         persistOrigin: (origin) => this.persistStartingTurnOrigin(origin),
+        ...(!factoryPin && hasExplicitModelSettings
+          ? {
+              persistModel: (result) => this.persistAcceptedTurnModelSettings({
+                backend: params.backend,
+                threadId: result.threadId,
+                overlay,
+                preferenceSettings: baseSettings,
+              }),
+            }
+          : {}),
         retainAttachments: (result) => this.rememberTurnInputAttachments({
           backend: params.backend,
           threadId: result.threadId,
@@ -16985,22 +17072,11 @@ export class DesktopBackendRegistry {
           this.codexRuntimeSupervisor.maybeDrainCodexInvalidIdRecoveries();
         },
       },
-      persistModel: () => this.overlayStore.setThreadModelSettings({
+      persistModel: () => this.persistAcceptedTurnModelSettings({
         backend: params.backend,
         threadId: result.threadId,
-        // Compare at the write, including edits made while waiting for Codex.
-        expectedPreferences: {
-          modelSettingsManuallyUpdatedAt: overlay?.modelSettingsManuallyUpdatedAt,
-          model: overlay?.model,
-          reasoningEffort: overlay?.reasoningEffort,
-          serviceTier: overlay?.serviceTier,
-          fastMode: overlay?.fastMode,
-          cyberAccessProgram: overlay?.cyberAccessProgram,
-        },
-        model: preferenceSettings.model,
-        reasoningEffort: preferenceSettings.reasoningEffort,
-        serviceTier: preferenceSettings.serviceTier,
-        fastMode: preferenceSettings.fastMode,
+        overlay,
+        preferenceSettings,
       }),
       persistExecutionMode: () => this.overlayStore.setThreadExecutionMode({
         backend: params.backend,
@@ -17035,6 +17111,58 @@ export class DesktopBackendRegistry {
       });
     }
     return accepted;
+  }
+
+  private async persistAcceptedTurnModelSettings(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    overlay: ThreadOverlayState | undefined;
+    preferenceSettings: Pick<ModelSettings, "model" | "reasoningEffort" | "serviceTier" | "fastMode">;
+  }): Promise<void> {
+    const { backend, threadId, overlay, preferenceSettings } = params;
+    const saved = await this.overlayStore.setThreadModelSettings({
+      backend,
+      threadId,
+      // Compare at the write, including edits made while waiting for the provider.
+      expectedPreferences: {
+        modelSettingsManuallyUpdatedAt: overlay?.modelSettingsManuallyUpdatedAt,
+        model: overlay?.model,
+        reasoningEffort: overlay?.reasoningEffort,
+        serviceTier: overlay?.serviceTier,
+        fastMode: overlay?.fastMode,
+        cyberAccessProgram: overlay?.cyberAccessProgram,
+      },
+      model: preferenceSettings.model,
+      reasoningEffort: preferenceSettings.reasoningEffort,
+      serviceTier: preferenceSettings.serviceTier,
+      fastMode: preferenceSettings.fastMode,
+    });
+    const applied =
+      saved.modelSettingsManuallyUpdatedAt === overlay?.modelSettingsManuallyUpdatedAt
+      && saved.model === preferenceSettings.model
+      && saved.reasoningEffort === preferenceSettings.reasoningEffort
+      && saved.serviceTier === preferenceSettings.serviceTier
+      && saved.fastMode === preferenceSettings.fastMode;
+    const changed =
+      overlay?.model !== saved.model
+      || overlay?.reasoningEffort !== saved.reasoningEffort
+      || overlay?.serviceTier !== saved.serviceTier
+      || overlay?.fastMode !== saved.fastMode;
+    if (applied && changed) {
+      await this.emit({
+        backend,
+        notification: {
+          method: "thread/modelSettings/updated",
+          params: {
+            threadId,
+            model: saved.model,
+            reasoningEffort: saved.reasoningEffort,
+            serviceTier: saved.serviceTier,
+            fastMode: saved.fastMode,
+          },
+        },
+      });
+    }
   }
 
   private retireCodexTurnStart(params: { backend: AppServerBackendKind; threadId: string }, pendingTurnId: string, reserved: object | undefined,
@@ -24304,6 +24432,7 @@ export class DesktopBackendRegistry {
       method === "thread/executionMode/queueCleared" ||
       method === "thread/executionMode/queued" ||
       method === "thread/executionMode/updated" ||
+      method === "thread/modelSettings/updated" ||
       method === "thread/name/updated" ||
       method === "thread/parent/cleared" ||
       method === "thread/parent/set" ||
