@@ -174,24 +174,32 @@ export class Pwf3DesktopNavigation {
       ...lensPaging(request),
     }, true);
     const deltas = request.ownerPageBase !== undefined ? collectionDeltaGrant(result) : undefined;
-    const head = this.lensPage(request, result, deltas);
+    // RangeUnchanged omits total_hint. A Page or Delta in this same
+    // snapshot supplies the current hint for every reconstructed header.
+    let total = "total_hint" in result ? result.total_hint : undefined;
+    for (const page of result.range_pages ?? []) {
+      if ("total_hint" in page) total ??= page.total_hint;
+    }
+    const head = this.lensPage(request, result, total, deltas);
     if (result.range_pages) {
       const offers = request.ownerRange;
       if (!deltas || !offers || result.range_pages.length > offers.length) return reject(E.ERR_PROTOCOL_VIOLATION);
       head.ownerRangePages = result.range_pages.map((page, i) => this.lensPage({
         ...request, pageSize: offers[i].pageSize, ownerPageBase: offers[i].base,
-      }, { ...page, metadata: result.metadata }, deltas));
+      }, { ...page, metadata: result.metadata }, total, deltas));
     }
     return head;
   }
 
-  private lensPage(request: FederationNavigationPageRequest, result: CollectionResponse, deltas?: () => boolean): FederationNavigationPageResult {
+  private lensPage(request: FederationNavigationPageRequest, result: CollectionResponse,
+    total: number | undefined, deltas?: () => boolean): FederationNavigationPageResult {
     const generation = token(result.collection_rev);
     const page = result.kind === "Unchanged" ? undefined : result;
     const meta = decodeValue(lensMetadata, result.metadata);
     const items = page?.kind === "Page" ? page.items
       : page?.kind === "Delta" ? page.ops.flatMap(op => op.kind === "Insert" ? [op.item] : []) : [];
-    if ((page?.kind === "Delta" ? page.ops.length : items.length) > (request.pageSize ?? 50)) return reject(E.ERR_PROTOCOL_VIOLATION);
+    const limit = request.pageSize ?? 50;
+    if ((page?.kind === "Delta" ? page.ops.length : items.length) > limit) return reject(E.ERR_PROTOCOL_VIOLATION);
     let patch: FederationNavigationPagePatch | undefined;
     const prior = lensBase(request.ownerPageBase);
     if (page && page.kind !== "Page" && (!deltas || !prior)) return reject(E.ERR_PROTOCOL_VIOLATION);
@@ -231,9 +239,11 @@ export class Pwf3DesktopNavigation {
         kind: "Page", collection_rev: page.collection_rev, resume_epoch: page.resume_epoch, resume_seq: page.resume_seq,
         metadata: page.metadata, range_rev: page.range_rev, next_cursor: page.next_cursor, items: [],
         baseline_token: page.kind === "RangeUnchanged" ? prior!.baseline_token : page.baseline_token,
-        total_hint: page.kind === "RangeUnchanged" ? meta.collectionSize : page.total_hint,
+        total_hint: page.kind === "RangeUnchanged" ? total : page.total_hint,
       }));
-      recordSidebarAdmission(resultPage, undefined, { header: header.length, rows: items.map(item => encodeCbor(item).length), current: deltas });
+      recordSidebarAdmission(resultPage, undefined, {
+        limit, header: header.length, rows: items.map(item => encodeCbor(item).length), current: deltas,
+      });
     } else {
       recordSidebarAdmission(resultPage, page && admittedCollectionPage(page)?.byteLength);
     }

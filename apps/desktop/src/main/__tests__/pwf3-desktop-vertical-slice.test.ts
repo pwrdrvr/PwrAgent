@@ -371,6 +371,76 @@ it("revalidates an expanded native Inbox in one THREAD_LIST read per edit", asyn
   expect(await walk([])).toMatchObject({ rpcs: 1, rows: 0 });
 });
 
+async function retainedInbox(count: number, pageSize?: number) {
+  const { desktop, target, runtime } = await desktopWindow(false);
+  Object.assign(runtime, { remoteTargetSupportsCapability: () => true });
+  const threads = Array.from({ length: count }, (_, i) => ({
+    id: String(i), source: "codex", title: `Thread ${i}`, titleSource: "explicit",
+    linkedDirectories: [], updatedAt: count - i, createdAt: 1, inbox: { inInbox: true },
+  }));
+  const publish = () => index.mockResolvedValue({ threads: [...threads], directories: [] });
+  publish();
+  const requests = vi.spyOn(Session.prototype, "request");
+  const read = (cursor?: string, anchor?: string) => desktop.getNavigationQueryPage({
+    ...inboxRequest, federationTarget: target, pageSize, cursor,
+    ...(anchor && { anchor: { kind: "thread" as const, ref: { backend: "codex" as const, threadId: anchor } } }),
+  }, "audit-inbox");
+  async function walk() {
+    requests.mockClear();
+    const pages = [];
+    let cursor: string | undefined;
+    do {
+      const page = await read(cursor);
+      pages.push(page);
+      cursor = page.nextCursor;
+    } while (cursor && pages.length <= count);
+    expect(pages.flatMap(page => page.entries.map(({ row }) => [row.id, row.title])))
+      .toEqual(threads.map(row => [row.id, row.title]));
+    return { calls: requests.mock.calls.length, charges: pages.map(navigationQueryPageBudgetBytes) };
+  }
+  return {
+    read, walk,
+    rename(i: number) {
+      threads[i] = { ...threads[i], title: "edited" };
+      publish();
+    },
+  };
+}
+
+it("batches retained native pages when the viewer uses the default limit", async () => {
+  const inbox = await retainedInbox(150);
+  expect((await inbox.walk()).calls).toBe(3);
+  inbox.rename(51);
+  expect((await inbox.walk()).calls).toBe(1);
+  expect((await inbox.walk()).calls).toBe(1);
+});
+
+it("keeps the Inbox chain when an anchored walk reaches the same native cursor", async () => {
+  const inbox = await retainedInbox(8, 2);
+  await inbox.walk();
+  const anchor = await inbox.read(undefined, "2");
+  expect(anchor.entries[0].row.id).toBe("2");
+  const continuation = await inbox.read(anchor.nextCursor);
+  expect(continuation.rangeStart).toBe(4);
+  inbox.rename(1);
+  const frames = vi.spyOn(Session.prototype, "send");
+  expect((await inbox.walk()).calls).toBe(1);
+  const reply = frames.mock.calls.find(([frame]) => frame.lane === 2 && frame.frameType === 2)![0];
+  const tail = body(reply.payload.subarray(2)).get(11);
+  if (!Array.isArray(tail)) throw new Error("Missing retained continuations");
+  // The anchor must not evict any of the three unchanged windows.
+  expect(tail.map(page => page.get(1))).toEqual([2, 2, 2]);
+});
+
+it("charges retained native rows like a fresh read after an edit to a different window", async () => {
+  const inbox = await retainedInbox(6, 2);
+  const cold = await inbox.walk();
+  inbox.rename(2);
+  const edited = await inbox.walk();
+  expect(edited.charges[0]).toBe(cold.charges[0]);
+  expect(edited.charges[2]).toBe(cold.charges[2]);
+});
+
 it.each([false, true])("walks only authorized native cursors, even with stale range proofs (gateway %s)", async routed => {
   const { owner, reader, client } = await topology(routed);
   const request = { ...list, scope_params: tuple("lens", "full", tuple("inbox")) };
