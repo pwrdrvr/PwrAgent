@@ -774,13 +774,14 @@ function bindTodoPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
       return (await reviews.runAction({ id: itemId }, card.updatedAt)).todo.status === "done";
     }),
     reviewedStart: desktop.reviewedStart,
-    async plan({ scope, plan }) {
+    plan: ({ scope, plan }) => refusable(async () => {
       if (scope.kind !== "thread") return false;
       const lines = plan.split("\n").map(l => l.trim()).filter(Boolean);
-      const [title = "Plan", ...items] = lines;
+      const [title, ...items] = lines;
+      if (!title) return false;
       await reviews.raisePlan({ ...local(scope.thread), title, items: items.length ? items : [title] });
       return true;
-    },
+    }),
     async disarm({ scope, itemId, revision: expected }) {
       if (scope.kind !== "thread") return false;
       const thread = local(scope.thread);

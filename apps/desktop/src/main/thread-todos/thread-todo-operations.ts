@@ -1,4 +1,4 @@
-import type { ViewerStartRequest } from "./thread-todo-service";
+import { ThreadTodoError, type ViewerStartRequest } from "./thread-todo-service";
 import { localMemberRole } from "../member-containment";
 import { getOwnerHostServices } from "../owner-host";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
@@ -395,11 +395,11 @@ export const localThreadTodoOperations = {
     const { backend, threadId, title } = request;
     if (!isBackendKind(backend) || typeof threadId !== "string" || !threadId.trim()
       || typeof title !== "string" || !title.trim()) {
-      throw new Error("A plan needs the started thread and its card's title.");
+      throw new ThreadTodoError("invalid_arguments", "A plan needs the started thread and its card's title.");
     }
     const items = parseThreadTodoItemTexts(request.items);
-    if (!items.ok) throw new Error(items.message);
-    if (items.value.length === 0) throw new Error("A plan needs at least one step.");
+    if (!items.ok) throw new ThreadTodoError("invalid_arguments", items.message);
+    if (items.value.length === 0) throw new ThreadTodoError("invalid_arguments", "A plan needs at least one step.");
     return {
       todo: await raiseThreadTodoPlan(getDesktopBackendRegistry(), { backend, threadId },
         // Clipped, not refused: the viewer has already told the thread its plan card exists.
