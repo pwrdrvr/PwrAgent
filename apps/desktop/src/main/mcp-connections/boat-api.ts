@@ -29,7 +29,8 @@ const REQUEST_TIMEOUT_MS = 60_000;
 const ERROR_TEXT_LIMIT = 400;
 /** A retry never waits longer than this; a longer Retry-After is reported. */
 const MAX_RETRY_WAIT_MS = 10_000;
-const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const TRANSPORT_TIMEOUT_CODES = new Set([
   "UND_ERR_HEADERS_TIMEOUT",
   "UND_ERR_BODY_TIMEOUT",
@@ -37,6 +38,11 @@ const TRANSPORT_TIMEOUT_CODES = new Set([
   "ETIMEDOUT",
   "ESOCKETTIMEDOUT",
 ]);
+
+export type BoatHttpFetchOptions = {
+  httpRequest?: typeof httpRequest;
+  httpsRequest?: typeof httpsRequest;
+};
 
 /**
  * HTTP/HTTPS `FetchLike` built on Node's `node:http` / `node:https` client.
@@ -48,7 +54,9 @@ const TRANSPORT_TIMEOUT_CODES = new Set([
  * response-headers deadline when `timeout: 0`, so `init.signal` is the sole
  * deadline.
  */
-export function createBoatHttpFetch(): FetchLike {
+export function createBoatHttpFetch(options: BoatHttpFetchOptions = {}): FetchLike {
+  const sendHttp = options.httpRequest ?? httpRequest;
+  const sendHttps = options.httpsRequest ?? httpsRequest;
   return async (input, init) => {
     const url = new URL(input);
     if (url.protocol !== "https:" && url.protocol !== "http:") {
@@ -62,7 +70,7 @@ export function createBoatHttpFetch(): FetchLike {
     if (payload !== undefined && !headers.has("content-length")) {
       headers.set("content-length", String(payload.byteLength));
     }
-    const requestFn = url.protocol === "https:" ? httpsRequest : httpRequest;
+    const requestFn = url.protocol === "https:" ? sendHttps : sendHttp;
     return await new Promise<Response>((resolveResponse, reject) => {
       let settled = false;
       const fail = (error: unknown): void => {
@@ -81,30 +89,43 @@ export function createBoatHttpFetch(): FetchLike {
           return;
         }
         const status = res.statusCode ?? 0;
-        if (status >= 300 && status < 400 && init?.redirect === "error") {
+        if (status < 200 || status > 599) {
+          res.resume();
+          fail(new RangeError(`Unsupported Boat HTTP response status: ${status}`));
+          return;
+        }
+        if (REDIRECT_STATUSES.has(status) && init?.redirect === "error") {
           res.resume();
           fail(new TypeError("Redirect is not allowed."));
           return;
         }
-        const responseHeaders = new Headers();
-        for (let i = 0; i < res.rawHeaders.length; i += 2) {
-          responseHeaders.append(res.rawHeaders[i]!, res.rawHeaders[i + 1]!);
-        }
-        settled = true;
-        if (method === "HEAD" || NULL_BODY_STATUSES.has(status)) {
+        let response: Response;
+        try {
+          const responseHeaders = new Headers();
+          for (let i = 0; i < res.rawHeaders.length; i += 2) {
+            responseHeaders.append(res.rawHeaders[i]!, res.rawHeaders[i + 1]!);
+          }
+          if (method === "HEAD" || NULL_BODY_STATUSES.has(status)) {
+            res.resume();
+            response = new Response(null, {
+              status,
+              statusText: res.statusMessage ?? "",
+              headers: responseHeaders,
+            });
+          } else {
+            response = new Response(Readable.toWeb(res) as ReadableStream<Uint8Array>, {
+              status,
+              statusText: res.statusMessage ?? "",
+              headers: responseHeaders,
+            });
+          }
+        } catch (error) {
           res.resume();
-          resolveResponse(new Response(null, {
-            status,
-            statusText: res.statusMessage ?? "",
-            headers: responseHeaders,
-          }));
+          fail(error);
           return;
         }
-        resolveResponse(new Response(Readable.toWeb(res) as ReadableStream<Uint8Array>, {
-          status,
-          statusText: res.statusMessage ?? "",
-          headers: responseHeaders,
-        }));
+        settled = true;
+        resolveResponse(response);
       });
       req.once("error", fail);
       if (payload !== undefined) req.end(payload);
