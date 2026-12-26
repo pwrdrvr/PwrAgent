@@ -155,12 +155,14 @@ export function factoryHoldReason(run?: Pick<FactoryWorkflowRun, "log">): string
   return note?.stepLabel === "Autopilot" ? undefined : note?.detail;
 }
 
-/** Nothing was charged or sent. The same request can be admitted on the next UTC day. */
+/** Nothing was charged or sent. The same request can be admitted once `until` starts a new UTC day. */
 export class FactoryDailyLimitReached extends Error {
-  /** The operator's daily dollar limit ran out, so a higher one admits the request today. */
-  readonly dollars: boolean;
-  constructor(message: string, dollars = false) {
+  readonly until: number;
+  /** A higher daily limit admits the request today. `turn` alone exceeds the whole limit, so waiting never helps. */
+  readonly dollars?: "spent" | "turn";
+  constructor(message: string, until: number, dollars?: "spent" | "turn") {
     super(message);
+    this.until = until;
     this.dollars = dollars;
   }
 }

@@ -6310,7 +6310,7 @@ class DesktopAppServerService {
 
   private async confirmFactoryLaunch(
     item: FactoryLocalItem,
-    selected: { step: FactoryWorkflowStep; resume: boolean; reconcileOnly: boolean },
+    selected: { step: FactoryWorkflowStep; resume: boolean; reconcileOnly: boolean; approved?: boolean },
     reservation?: FactoryLaunchReservation,
   ) {
     const registry = getDesktopBackendRegistry();
@@ -6327,10 +6327,14 @@ class DesktopAppServerService {
     const replay = selected.resume && selected.step.kind === "open_pr";
     // A failed implementing turn can close its own claim, never a different
     // turn's claim or a verification/publication attempt on the same branch.
-    const failedTurn = selected.resume && !selected.reconcileOnly
-      && (selected.step.kind === "prompt" || selected.step.kind === "review")
-      && activity?.latestTurnId && activity.latestTurnId === item.run?.running?.turnId
-      && (activity.latestStatus === "failed" || activity.latestStatus === "cancelled" || activity.latestStatus === "interrupted")
+    // An earlier Factory turn still stops new work after the branch, base or settings change.
+    const stopped = activity?.latestStatus === "failed" || activity?.latestStatus === "cancelled" || activity?.latestStatus === "interrupted";
+    const claimedTurn = item.run?.running?.turnId;
+    const ownTurn = selected.resume && claimedTurn ? activity?.latestTurnId === claimedTurn
+      : !selected.approved && (selected.resume
+        || item.run?.log?.some((entry) => entry.attempt?.role !== "review" && entry.attempt?.turnId === activity?.latestTurnId));
+    const failedTurn = stopped && activity?.latestTurnId && ownTurn && !selected.reconcileOnly
+      && (!selected.resume || selected.step.kind === "prompt" || selected.step.kind === "review")
       ? { status: "blocked" as const, reason: `Factory turn ${activity.latestTurnId} ${activity.latestStatus}.` }
       : undefined;
     const otherPublisher = threads.some((thread) => thread.threadRef !== item.threadRef
@@ -6349,7 +6353,9 @@ class DesktopAppServerService {
       || normalizeWorktreePathForComparison(owner.worktreePath) !== normalizeWorktreePathForComparison(cwd)
       || !owner.branches.includes(item.branch) || otherPublisher || (!replay && owner.pullRequests.length)
       || locked || (reservation ? !reservation.ownsReservation()
-        : !activity || activity.working || (!selected.reconcileOnly && !failedTurn && activity.latestStatus !== "completed"))) {
+        : !activity || activity.working || (!selected.reconcileOnly && !failedTurn && activity.latestStatus !== "completed"
+          // The operator saw the failed turn and asked for another.
+          && !(selected.approved && stopped)))) {
       throw new Error("Factory could not confirm a single idle owner on the intended branch.");
     }
     const { host, owner: org, repo, remoteName } = project.origin;

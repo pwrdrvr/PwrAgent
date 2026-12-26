@@ -56,7 +56,8 @@ export type FactoryLaunchResult =
   /** Nothing was sent. `until` holds the thread, so a daily limit isn't retried on every observation. */
   | { status: "deferred"; reason: string; until?: number }
   | { status: "running"; turnId?: string; detail?: string; attempt?: FactoryWorkflowLogEntry["attempt"] }
-  | { status: "blocked"; reason: string }
+  /** `askPerson` keeps a previous range from restarting on its own. */
+  | { status: "blocked"; reason: string; askPerson?: boolean }
   | {
     status: "completed";
     evidence: FactoryWorkflowCompletedStep;
@@ -80,8 +81,9 @@ export interface FactoryAutomaticSchedulerPorts {
   ready(item: FactoryLocalItem, setup?: FactoryProjectSetupSnapshot, reservation?: FactoryLaunchReservation): boolean;
   /** A dispatched turn may already occupy the thread when its ID comes back. */
   ownsClaim?(): boolean;
-  /** Confirm the checkout and activity. A matching failed turn is settlement-only. */
-  confirm(item: FactoryLocalItem, selected: { step: FactoryWorkflowStep; resume: boolean; reconcileOnly: boolean },
+  /** Confirm the checkout and activity. A matching failed turn is settlement-only. Only an
+   * operator's `approved` retry may follow a turn that didn't complete. */
+  confirm(item: FactoryLocalItem, selected: { step: FactoryWorkflowStep; resume: boolean; reconcileOnly: boolean; approved: boolean },
     reservation?: FactoryLaunchReservation): Promise<void | Extract<FactoryLaunchResult, { status: "blocked" }>>;
   store: {
     get(backend: AppServerBackendKind, threadId: string): FactoryWorkflowRun | undefined;
@@ -95,6 +97,12 @@ export interface FactoryAutomaticSchedulerPorts {
 // even if the durable run is identical to the original observation.
 function held(item: FactoryLocalItem, now: number) {
   return (item.snoozedUntil ?? 0) > now || (item.run?.heldUntil ?? 0) > now;
+}
+
+/** Pausing and resuming change only the hold, its note and the time. */
+function sameWork(left: FactoryWorkflowRun | undefined, right: FactoryWorkflowRun) {
+  const work = (run: FactoryWorkflowRun) => ({ ...run, heldUntil: undefined, log: undefined, updatedAt: 0 });
+  return Boolean(left) && isDeepStrictEqual(work(left!), work(right));
 }
 
 function launchStep(item: FactoryLocalItem, now: number, approval?: FactoryAdvanceLocalStepRequestPayload) {
@@ -159,7 +167,7 @@ function launchStep(item: FactoryLocalItem, now: number, approval?: FactoryAdvan
       || (!approval && !disposition.auto)) return;
     if (approval) {
       if (approval.stepId !== step.id || (!retry && (step.kind !== "open_pr" || factoryOpenPrAuthority(step) !== "ask"))) return;
-      approved = step.kind === "open_pr" && factoryOpenPrAuthority(step) === "ask";
+      approved = step.kind !== "open_pr" || factoryOpenPrAuthority(step) === "ask";
     }
     if (step.kind === "open_pr" && run?.done.some((done) => done.stepId === step.id && done.headOid === item.headOid
       && done.baseOid === git.baseTipCommit && done.policyKey === item.policyKey)) return;
@@ -268,7 +276,16 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
         || setup.automation.paused || !setup.eligibleThreadRefs.includes(item.threadRef)
         || setup.automation.excludedThreadRefs.includes(item.threadRef))) return;
       const failure = await ports.confirm(item, selection);
-      if (failure && !previous) return;
+      if (failure && !previous) {
+        if (selection.gate) return;
+        // Offer Retry at this range too. The failure recorded at an earlier one no longer applies.
+        const { backend, threadId, workflowId } = item;
+        const base = item.run ?? { backend, threadId, workflowId, done: [], resumedGates: [], updatedAt: now() };
+        store.compareAndSet(item.run, append({ ...base,
+          failed: { stepId: step.id, headOid, baseOid, policyKey, reason: failure.reason, at: now() } },
+        step, "failed", headOid, now(), failure.reason));
+        return failure;
+      }
       if (disposed || held(item, now()) || !ports.ready(item, setup) || !isDeepStrictEqual(read(item), item.run)) return;
       const claim = previous ?? {
         claimId: randomUUID(), projectKey, worktreePath, branch, baseBranch, headOid, baseOid, policyKey, planDigest, approved,
@@ -300,7 +317,16 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
       }
       if (!run || !isDeepStrictEqual(run, read(item))) return;
       const claimed = run;
+      let waiting: FactoryLaunchHeld | undefined;
       const authorize = async (reservation?: FactoryLaunchReservation) => {
+        try {
+          await authorizeStep(reservation);
+        } catch (error) {
+          if (error instanceof FactoryLaunchHeld) waiting = error;
+          throw error;
+        }
+      };
+      const authorizeStep = async (reservation?: FactoryLaunchReservation) => {
         if (selection.reconcileOnly) throw new Error("Only receipt reconciliation is permitted for a previous range.");
         const checkReservation = () => {
           if (!reservation) return;
@@ -315,15 +341,18 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
         checkReservation();
         const live = await owner.readSetup(projectKey);
         checkReservation();
-        if (!authorized(live, item, step, approved) || live.revision !== setup.revision
+        if (!authorized(live, item, step, approved)
           || live.plan.digest !== planDigest || live.owner.instanceId !== setup.owner.instanceId) {
           throw new Error("Factory ownership, plan or grant changed. Refresh the project.");
         }
+        // Still allowed, but planned from older settings, such as a daily limit that was just raised.
+        if (live.revision !== setup.revision) throw new FactoryLaunchHeld("Project settings changed during this step.");
         const blocked = await ports.confirm(item, selection, reservation);
         if (blocked) throw new Error(blocked.reason);
         checkReservation();
-        if (held(item, now())) throw new FactoryLaunchHeld("Factory is on hold. Waiting to start this step.");
-        if (disposed || !ports.ready(item, live, reservation) || !isDeepStrictEqual(read(item), claimed)) {
+        const latest = read(item);
+        if (held({ ...item, run: latest }, now())) throw new FactoryLaunchHeld("Factory was paused during this step.");
+        if (disposed || !ports.ready(item, live, reservation) || !sameWork(latest, claimed)) {
           throw new Error("The thread or its Factory claim changed. Refresh the workflow.");
         }
       };
@@ -339,11 +368,17 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
         : await owner.advance(input));
       // A lost acknowledgement is uncertain. Leave the claim intact for the adapter to reconcile.
       if (disposed || !(ports.ownsClaim?.() ?? ports.ready(item))) return;
+      if (result.status === "blocked" && waiting && step.kind === "verify") {
+        // Verification only reads. Run it again once the pause ends or with the new settings.
+        store.compareAndSet(run, append({ ...run, running: undefined }, step, "note", headOid, now(), waiting.message));
+        return { status: "deferred" as const, reason: waiting.message };
+      }
       if (result.status === "deferred") {
         // Only a fresh, positively unsubmitted provider step can relinquish
         // its claim. Never discard a previous turn or retry an uncertain effect.
         // A held review keeps the claim that owns its earlier turns.
         const fresh = !previous && (step.kind === "prompt" || step.kind === "review");
+        // Losing this write to a pause or resume is safe. A claim that never started is offered again.
         if (fresh || result.until !== undefined) {
           store.compareAndSet(run, append({
             ...run, ...(fresh ? { running: undefined } : {}), ...(result.until !== undefined ? { heldUntil: result.until } : {}),
@@ -353,6 +388,14 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
       }
       if (selection.reconcileOnly) {
         if (result.status === "running") return result;
+        if (result.status === "blocked" && result.askPerson) {
+          // Earlier receipts don't cover this range, so the failure belongs to its first unfinished step.
+          const next = item.plan.find((entry) => entry.step.kind !== "commit" && entry.step.enabled !== false && entry.status !== "done")?.step ?? step;
+          store.compareAndSet(run, append({ ...run, running: undefined,
+            failed: { stepId: next.id, headOid, baseOid, policyKey, reason: result.reason, at: now() } },
+          next, "failed", headOid, now(), result.reason));
+          return result;
+        }
         const done = step.kind === "open_pr" && result.status === "completed" && result.evidence.stepId === step.id
           && result.evidence.policyKey === claim.policyKey && result.evidence.headOid === claim.headOid
           && result.evidence.baseOid === claim.baseOid ? [...run.done, publicationReceipt(result)] : run.done;

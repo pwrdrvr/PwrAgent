@@ -1,5 +1,6 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
+import type { FactoryWorkflowRun } from "@pwragent/shared/factory-workflow";
 import { createFactoryAutomaticScheduler, type FactoryLaunchInput } from "../factory-automatic-scheduler";
 import { factoryLaunchStages } from "../factory-launch-owner";
 import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
@@ -591,4 +592,38 @@ it("preserves the prefix of required evidence through restart and duplicate wake
     fc.tuple(fc.constant(step), fc.constantFrom(...sequence.slice(0, sequence.indexOf(step)))));
   await fc.assert(fc.asyncProperty(pair, fc.integer({ min: 1, max: 32 }),
     ([step, missing], duplicates) => replayInterruptedStep(step, missing, duplicates)), { numRuns: dstRunCount(5) });
+});
+
+it.each([10, 20, 40])("spends nothing on %i branches that wait for the daily limit until it resets", async (count) => {
+  const { ports, item, setup } = automaticFixture();
+  const DAY = 86_400_000;
+  let now = 100;
+  ports.now = () => now;
+  const rows = new Map<string, FactoryWorkflowRun>();
+  const work = { setups: 0, checks: 0, offers: 0, writes: 0 };
+  const threads = Array.from({ length: count }, (_, index) => ({ threadId: "t" + index, threadRef: "ref" + index, key: `thread:codex:t${index}` as const }));
+  setup.eligibleThreadRefs = threads.map((thread) => thread.threadRef);
+  ports.discover = async () => threads.map((thread) => {
+    const run = rows.get(thread.threadId);
+    return { ...item(), ...thread, run: structuredClone(run) };
+  });
+  ports.store = {
+    get: (_backend, threadId) => structuredClone(rows.get(threadId)),
+    compareAndSet: (_expected, next) => { work.writes++; rows.set(next.threadId, structuredClone(next)); return true; },
+  };
+  const readSetup = ports.owner.readSetup;
+  ports.owner.readSetup = async (project) => { work.setups++; return readSetup(project); };
+  ports.confirm = async () => { work.checks++; };
+  ports.owner.advance = async () => { work.offers++; return { status: "deferred", reason: "Daily limit", until: DAY }; };
+  const owner = createFactoryAutomaticScheduler(ports);
+  const sweep = async () => { owner.request(); await owner.drain(); };
+  await sweep();
+  // One refused offer each: claim it, then record why it waits.
+  const once = { setups: count, checks: count, offers: count, writes: 2 * count };
+  expect(work).toEqual(once);
+  for (let minute = 0; minute < 60; minute++) await sweep();
+  expect(work).toEqual(once);
+  now = DAY;
+  await sweep();
+  expect(work.offers).toBe(2 * count);
 });

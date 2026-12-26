@@ -56,9 +56,19 @@ export function launchJournal(evidenceDir: string) {
       }
       return id;
     },
-    /** Only for the caller that just reserved, after a refusal that proves nothing was sent. */
-    release(input: FactoryLaunchInput, round: number) {
-      rmSync(file(key(input, round)));
+    /** The ledger never admits one charge twice, so each refunded offer of a round moves on to a new one. */
+    charge(input: FactoryLaunchInput, round: number) {
+      const id = key(input, round);
+      let refunds = 0;
+      while (existsSync(file(`${id}.unsent-${refunds}`))) refunds++;
+      return refunds ? `${id}/${refunds}` : id;
+    },
+    /** Only for the caller that just reserved, with proof that nothing was sent. */
+    release(input: FactoryLaunchInput, round: number, refunded = false) {
+      const id = key(input, round);
+      let refunds = 0;
+      while (refunded && !record(`${id}.unsent-${refunds}`, true)) refunds++;
+      rmSync(file(id));
     },
     accept(input: FactoryLaunchInput, attempt: LaunchAttempt) {
       if (!attempt.turnId || isPendingTurnId(input.threadId, attempt.turnId)
