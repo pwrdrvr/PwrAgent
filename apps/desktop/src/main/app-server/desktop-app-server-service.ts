@@ -7,6 +7,7 @@ import { observeWorkflowCondition } from "../workflows/workflow-evidence";
 import type { WorkflowForgeEvent } from "@pwragent/shared/workflow-setup";
 import type { ForgeDelivery } from "../workflows/forge-delivery";
 import { WorkflowService } from "../workflows/workflow-service";
+import { createFactoryStoppedTurns, type FactoryLaunchSelection } from "../factory/factory-stopped-turns";
 import { createFactoryLaunchRecovery, type FactoryRecoveryOwnerPorts } from "../factory-launch-recovery";
 import { createRecoveryCi } from "../factory-recovery-ci";
 import { recoveryWorktree } from "../factory-recovery-owner";
@@ -226,7 +227,6 @@ import {
   type FactoryPeerProjectSummary,
 } from "@pwragent/shared/factory-projection";
 import {
-  isStoppedTurnStatus,
   FACTORY_FEDERATION_CAPABILITY,
   FACTORY_PEER_LOCAL_ITEMS_LIMIT,
   BUILTIN_PR_LATE_WORKFLOW_ID,
@@ -237,7 +237,6 @@ import {
   type FactoryAdvanceLocalStepResultPayload,
   type FactoryProjectSetupRequest,
   type FactoryProjectSetupSnapshot,
-  type FactoryWorkflowStep,
   type FactoryListProjectSkillsRequestPayload,
   type FactoryLocalItem,
   type FactoryOpenLocalPrRequestPayload,
@@ -247,7 +246,6 @@ import {
   type FactoryProjectSkillsResponse,
   type FactoryReadLocalItemsRequest,
   type FactoryWorkflowLibrarySnapshot,
-  type FactoryStoppedTurn,
 } from "@pwragent/shared/factory-workflow";
 import { createInventoryRemoteConfigReader } from "../pr-status/git-remote-inventory";
 import { prGitSubprocessCaller, type StackCheckoutSource } from "../diagnostics/git-subprocess-diagnostics";
@@ -5483,10 +5481,7 @@ class DesktopAppServerService {
           return this.canonicalizePrs(this.attachedPrsByThreadKey.get(key)?.prs ?? thread.prs ?? []);
         },
         hasActiveTurn: (identity) => registry?.getActiveTurnForThread(identity) !== undefined,
-        stoppedTurn: (identity) => {
-          const turn = this.factoryStoppedTurns.get(buildThreadIdentityKey(identity.backend, identity.threadId));
-          return turn?.accepted ? undefined : turn;
-        },
+        stoppedTurn: (identity) => this.factoryStoppedTurns.waiting(buildThreadIdentityKey(identity.backend, identity.threadId)),
         isLiveReviewRunning: (identity) => {
           if (!registry) return false;
           for (const live of registry.reviewsInProgress()) {
@@ -6289,10 +6284,8 @@ class DesktopAppServerService {
       },
       ready: (item, setup, reservation) => this.factoryLaunchReady(item, setup, reservation),
       ownsClaim: () => this.factoryLaunchLeaseHeld(),
-      acceptStoppedTurn: ({ backend, threadId }, turnId) => {
-        const turn = this.factoryStoppedTurns.get(buildThreadIdentityKey(backend, threadId));
-        if (turn?.turnId === turnId) turn.accepted = true;
-      },
+      acceptStoppedTurn: ({ backend, threadId }, turnId) =>
+        this.factoryStoppedTurns.accept(buildThreadIdentityKey(backend, threadId), turnId),
       confirm: (item, selected, reservation) => this.confirmFactoryLaunch(item, selected, reservation),
       failed: (error) => logDebug("Factory launch observation failed", { error: String(error) }),
     });
@@ -6330,24 +6323,11 @@ class DesktopAppServerService {
       && (reservation ? reservation.ownsReservation() : !registry.stackThreadActive(item) && !registry.threadSettleBusy(item));
   }
 
-  /** Threads whose latest turn didn't complete. Rebuilt from turn events and each launch check, never saved.
-   * After a restart the operator decides again. */
-  private readonly factoryStoppedTurns = new Map<string, FactoryStoppedTurn & { accepted?: boolean }>();
-
-  private observeFactoryTurn(
-    identity: { backend: AppServerBackendKind; threadId: string }, turnId: string | undefined, status: string | undefined,
-  ) {
-    const key = buildThreadIdentityKey(identity.backend, identity.threadId);
-    if (this.factoryStoppedTurns.get(key)?.turnId === turnId && isStoppedTurnStatus(status)) return;
-    this.factoryStoppedTurns.delete(key);
-    if (!turnId || !isStoppedTurnStatus(status)) return;
-    this.factoryStoppedTurns.set(key, { turnId, status });
-    if (this.factoryStoppedTurns.size > 512) this.factoryStoppedTurns.delete(this.factoryStoppedTurns.keys().next().value!);
-  }
+  private readonly factoryStoppedTurns = createFactoryStoppedTurns();
 
   private async confirmFactoryLaunch(
     item: FactoryLocalItem,
-    selected: { step: FactoryWorkflowStep; resume: boolean; reconcileOnly: boolean; gate: boolean; operator: boolean },
+    selected: FactoryLaunchSelection,
     reservation?: FactoryLaunchReservation,
   ) {
     const registry = getDesktopBackendRegistry();
@@ -6362,24 +6342,9 @@ class DesktopAppServerService {
     const own = threads.filter((thread) => thread.threadRef === item.threadRef);
     const owner = own[0];
     const replay = selected.resume && selected.step.kind === "open_pr";
-    // A failed implementing turn can close its own claim, never a different
-    // turn's claim or a verification/publication attempt on the same branch.
-    // An earlier Factory turn still stops new work after the branch, base or settings change.
-    const latestStatus = activity?.latestStatus;
-    const stopped = isStoppedTurnStatus(latestStatus);
-    // History without a status can't overrule the turn's own event.
-    if (latestStatus && !activity.working) this.observeFactoryTurn({ backend, threadId }, activity.latestTurnId, latestStatus);
-    const observed = stopped ? this.factoryStoppedTurns.get(buildThreadIdentityKey(backend, threadId)) : undefined;
-    if (observed && selected.operator && !selected.resume && !selected.gate) observed.accepted = true;
-    const accepted = stopped && (selected.operator || observed?.accepted);
-    const claimedTurn = item.run?.running?.turnId;
-    const ownTurn = selected.resume && claimedTurn ? activity?.latestTurnId === claimedTurn
-      : !accepted && (selected.resume
-        || item.run?.log?.some((entry) => entry.attempt?.role !== "review" && entry.attempt?.turnId === activity?.latestTurnId));
-    const failedTurn = stopped && activity?.latestTurnId && ownTurn && !selected.reconcileOnly
-      && (!selected.resume || selected.step.kind === "prompt" || selected.step.kind === "review")
-      ? { status: "blocked" as const, reason: `Factory turn ${activity.latestTurnId} ${activity.latestStatus}.` }
-      : undefined;
+    // A reservation proves that its owner holds the thread, so it needs no turn history.
+    const turn = reservation ? undefined
+      : this.factoryStoppedTurns.decide(buildThreadIdentityKey(backend, threadId), item.run, selected, activity);
     const otherPublisher = threads.some((thread) => thread.threadRef !== item.threadRef
       && (thread.pullRequests.some((pr) => pr.headBranch === item.branch
           || owner?.pullRequests.some((mine) => mine.number === pr.number))
@@ -6395,8 +6360,7 @@ class DesktopAppServerService {
       || normalizeWorktreePathForComparison(cwd) !== normalizeWorktreePathForComparison(item.worktreePath)
       || normalizeWorktreePathForComparison(owner.worktreePath) !== normalizeWorktreePathForComparison(cwd)
       || !owner.branches.includes(item.branch) || otherPublisher || (!replay && owner.pullRequests.length)
-      || locked || (reservation ? !reservation.ownsReservation()
-        : !activity || activity.working || (!selected.reconcileOnly && !failedTurn && latestStatus !== "completed" && !accepted))) {
+      || locked || !(reservation ? reservation.ownsReservation() : turn?.ready)) {
       throw new Error("Factory could not confirm a single idle owner on the intended branch.");
     }
     const { host, owner: org, repo, remoteName } = project.origin;
@@ -6405,7 +6369,7 @@ class DesktopAppServerService {
     if ((overlay?.snoozedUntil ?? 0) > Date.now()) throw new Error("The Factory thread is snoozed.");
     const attached = this.attachedPrsByThreadKey.get(buildThreadIdentityKey(backend, threadId))?.prs ?? overlay?.prs ?? [];
     assertFactoryLaunchUnpublished(item, `${host}/${org}/${repo}`, this.canonicalizePrs(attached), replay);
-    if (failedTurn) return failedTurn;
+    if (turn?.failed) return turn.failed;
     if (!selected.reconcileOnly && (selected.step.kind === "verify" || selected.step.kind === "open_pr")) {
       const live = registry.reviewsInProgress();
       for (const review of live) {
@@ -16425,6 +16389,8 @@ class DesktopAppServerService {
       store: createFactoryRecoveryStorage(),
       ci: createRecoveryCi(this.getForgeCiClient()),
       now: Date.now,
+      costs: (projectKey) => resolveFactoryProjectAutomation(
+        getExistingDesktopConfigStore()?.read("factory")?.workflowLibrary?.assignments[projectKey]),
       readAutomation: async (projectKey, threadRef) => {
         const current = await ports.readAutomation(projectKey, threadRef);
         if (this.launchRecovery !== engine || !this.ownsLaunchRecovery(projectKey)) return;
@@ -18091,7 +18057,7 @@ class DesktopAppServerService {
         if (!this.dependencyTerminals.has(key) || this.latestDependencyTerminal.get(thread)?.id === turnId) {
           this.latestDependencyTerminal.set(thread, terminal);
           if (this.factoryLaunchOwner) {
-            this.observeFactoryTurn({ backend: event.backend, threadId: notification.params.threadId }, turnId ?? undefined, status);
+            this.factoryStoppedTurns.observe(thread, turnId ?? undefined, status);
           }
         }
         this.dependencyTerminals.set(key, { thread, turn: terminal });

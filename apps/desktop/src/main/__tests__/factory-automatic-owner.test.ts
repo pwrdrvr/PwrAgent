@@ -9,6 +9,7 @@ import * as launchCheckout from "../factory/factory-launch-checkout";
 import * as admission from "../storage/factory-admission-storage";
 import { launchApproval } from "../../renderer/src/features/factory/factory-launch-policy";
 import { automaticFixture } from "./helpers/factory-automatic-fixture";
+import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { resolveEffectiveProjectWorkflow } from "@pwragent/shared/factory-workflow";
 import { afterEach, expect, it, vi } from "vitest";
 import type { FactoryLocalItem, FactoryWorkflowRun } from "@pwragent/shared/factory-workflow";
@@ -351,8 +352,7 @@ it("says why it waits after the operator stops a turn, and starts nothing until 
     gitLaunchCircuitBreaker.reset();
     ports.store.compareAndSet(read(), { ...idle, log: [{ stepId: "investigate", stepLabel: "Investigate", event: "note", at: 1,
       attempt: { role: "investigation", model: "gpt-6", reservedUsd: 1, turnId: "factory-1" } }] });
-    (appServerService as unknown as { observeFactoryTurn(thread: typeof identity, turnId: string, status: string): void })
-      .observeFactoryTurn(identity, "factory-1", "interrupted");
+    appServerService["factoryStoppedTurns"].observe(buildThreadIdentityKey(identity.backend, identity.threadId), "factory-1", "interrupted");
     const own = launchApproval((await rows())[0]!)!;
     await expect(appServerService.approveFactoryLaunch({ projectKey: key, ...identity, ...own.request })).resolves.toMatchObject({ ok: true });
     expect(events[0]!.step.id).toBe("investigate");

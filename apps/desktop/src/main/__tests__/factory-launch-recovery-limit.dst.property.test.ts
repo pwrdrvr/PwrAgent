@@ -8,7 +8,7 @@ import { openInMemoryStateDb } from "./sqlite-test-utils";
 
 const DAY = 86_400_000;
 type LimitOp = { kind: "check" } | { kind: "restart" } | { kind: "advance"; hours: number }
-  | { kind: "limit"; usd: number } | { kind: "turn"; usd: number } | { kind: "other"; usd: number };
+  | { kind: "limit" | "save"; usd: number } | { kind: "turn"; usd: number } | { kind: "other"; usd: number };
 interface LimitScenario { cause: "transient" | "regression" | "conflict"; limit: number; turn: number; steps: LimitOp[] }
 
 /** Real recovery engine and ledger. Only CI, the provider and Git are simulated. */
@@ -38,6 +38,14 @@ async function recoverUnderLimit({ cause, limit, turn, steps }: LimitScenario) {
     };
     f.deps.reserveSpend = reserve;
     const asked: string[] = [];
+    /** Saved while the next attempt is running, after it read the settings. */
+    let saving: number | undefined;
+    const attached = f.deps.check;
+    f.deps.check = async (...input) => {
+      if (saving !== undefined) f.automation.spendUsd = saving;
+      saving = undefined;
+      return attached(...input);
+    };
     f.deps.classify = async ({ event, automation, claimId, definition, reserved, authorize: ready }) => {
       await ready();
       await reserve({ projectKey: event.projectKey, threadRef: event.threadRef, claimId, planDigest: automation.planDigest, maxUsd: 0.1, kind: "decision" });
@@ -65,6 +73,7 @@ async function recoverUnderLimit({ cause, limit, turn, steps }: LimitScenario) {
       const again = await engine.resumable(f.event, operator);
       if (receipt && !again) return;
       const denied = refused;
+      const saved = saving !== undefined && saving !== f.automation.spendUsd;
       const row = await engine.handle(f.event);
       expect(work().length).toBeLessThanOrEqual(1);
       expect(sent().length).toBeLessThanOrEqual(1);
@@ -76,6 +85,10 @@ async function recoverUnderLimit({ cause, limit, turn, steps }: LimitScenario) {
         expect(sent()).toEqual([]);
         // A new day can't fit one charge above the whole limit. Only a change to the costs can.
         if (row!.wait) expect(row!.wait.until).toBe(row!.detail.startsWith("One turn") ? undefined : (Math.floor(now / DAY) + 1) * DAY);
+      } else if (saved) {
+        // Saving a cost can't end a repair that hasn't started. The next check uses the new costs.
+        expect(row).toMatchObject({ phase: "held", wait: {} });
+        expect(work()).toEqual([]);
       } else if (row?.wait) {
         expect(f.effects).toHaveLength(before);
       } else expect(sent()).toHaveLength(1);
@@ -86,6 +99,7 @@ async function recoverUnderLimit({ cause, limit, turn, steps }: LimitScenario) {
       else if (step.kind === "restart") engine = createFactoryLaunchRecovery(f.deps);
       else if (step.kind === "advance") now += step.hours * 3_600_000;
       else if (step.kind === "limit") f.automation.spendUsd = step.usd;
+      else if (step.kind === "save") saving = step.usd;
       else if (step.kind === "turn") f.automation.turnMaxUsd = step.usd;
       else if (step.kind === "other") {
         await ledger.reserveSpend({ projectKey: f.event.projectKey, threadRef: "other-" + index, claimId: "other-" + index,
@@ -94,6 +108,7 @@ async function recoverUnderLimit({ cause, limit, turn, steps }: LimitScenario) {
     }
     // Raising the limit finishes the repair, unless a paid turn already ran.
     const stuck = engine.receipt(f.event.pr);
+    saving = undefined;
     f.automation.spendUsd = 1_000;
     await check(true);
     expect(sent()).toHaveLength(stuck && !stuck.wait && !stuck.counters.pushes && !stuck.counters.failedJobRetries ? 0 : 1);
@@ -109,7 +124,7 @@ const limitScenario: fc.Arbitrary<LimitScenario> = fc.record({
     { weight: 4, arbitrary: fc.constant<LimitOp>({ kind: "check" }) },
     { weight: 1, arbitrary: fc.constant<LimitOp>({ kind: "restart" }) },
     { weight: 3, arbitrary: fc.constantFrom(0.05, 1, 12, 24).map((hours): LimitOp => ({ kind: "advance", hours })) },
-    { weight: 3, arbitrary: fc.tuple(fc.constantFrom("limit" as const, "turn" as const, "other" as const), usd)
+    { weight: 3, arbitrary: fc.tuple(fc.constantFrom("limit" as const, "save" as const, "turn" as const, "other" as const), usd)
       .map(([kind, amount]): LimitOp => ({ kind, usd: amount })) },
   ), { maxLength: 12 }),
 });
@@ -119,6 +134,8 @@ it.each<[string, LimitScenario]>([
   ["the decision doesn't fit today", { cause: "regression", limit: 0.05, turn: 1, steps: [{ kind: "check" }] }],
   ["the turn doesn't fit today", { cause: "regression", limit: 1, turn: 1, steps: [{ kind: "advance", hours: 24 }, { kind: "check" }] }],
   ["one turn costs more than the whole limit", { cause: "regression", limit: 1, turn: 2, steps: [{ kind: "advance", hours: 24 }, { kind: "check" }] }],
+  ["the limit is saved again while the repair is offered again", { cause: "regression", limit: 0.05, turn: 1,
+    steps: [{ kind: "limit", usd: 2 }, { kind: "save", usd: 3 }, { kind: "advance", hours: 1 }, { kind: "check" }] }],
   ["a conflict can't be judged after its resolver ran", { cause: "conflict", limit: 1.1, turn: 1, steps: [] }],
 ])("names the daily limit and resumes safely when %s", (_name, scenario) => recoverUnderLimit(scenario));
 

@@ -7,6 +7,7 @@ import { createRecoveryClassifier } from "../factory-recovery-classifier";
 import { OpenAIDecisionsService } from "../openai-decisions/openai-decisions-service";
 import { ForgeCiClient } from "../pr-status/forge-ci-client";
 import { fixture, forge } from "./helpers/factory-recovery";
+import { FactoryDailyLimitReached } from "@pwragent/shared/factory-workflow";
 import { createFactoryLaunchRecovery } from "../factory-launch-recovery";
 import { createFactoryRecoveryStorage } from "../storage/factory-recovery-storage";
 import { createRecoveryCi } from "../factory-recovery-ci";
@@ -327,4 +328,45 @@ it.each([false, true])("revalidates the approved recovery fallback after reserva
   expect(reserved).toBe(true);
   expect(result?.phase).toBe(changed ? "held" : "published");
   expect(f.effects.some(effect => effect.endsWith("/alternative"))).toBe(!changed);
+});
+
+it("a repair that waits for the daily limit reads no project setup until its costs change", async () => {
+  const f = fixture();
+  f.set("regression");
+  let now = 1_000;
+  f.deps.now = () => now;
+  f.deps.reserveSpend = async () => { throw new FactoryDailyLimitReached("Factory daily budget exceeded", 86_400_000, "spent"); };
+  const readAutomation = vi.fn(f.deps.readAutomation);
+  f.deps.readAutomation = readAutomation;
+  const engine = createFactoryLaunchRecovery(f.deps);
+  expect((await engine.handle(f.event))?.wait).toBeDefined();
+  readAutomation.mockClear();
+  for (let minute = 0; minute < 60; minute++) {
+    now += 60_000;
+    expect(await engine.resumable(f.event)).toBe(false);
+  }
+  expect(readAutomation).not.toHaveBeenCalled();
+  // The raise is noticed at the next check. A project that still refuses isn't read again on every one.
+  f.automation.spendUsd = 20;
+  readAutomation.mockResolvedValue(undefined);
+  for (let minute = 0; minute < 10; minute++) {
+    now += 60_000;
+    expect(await engine.resumable(f.event)).toBe(false);
+  }
+  expect(readAutomation).toHaveBeenCalledTimes(2);
+  readAutomation.mockResolvedValue(f.automation);
+  expect(await engine.resumable(f.event, true)).toBe(true);
+});
+
+it("a limit raised while the ledger refuses the old one is noticed at the next check", async () => {
+  const f = fixture();
+  f.set("regression");
+  f.deps.now = () => 1_000;
+  f.deps.reserveSpend = async () => {
+    f.automation.spendUsd = 20;
+    throw new FactoryDailyLimitReached("Factory daily budget exceeded", 86_400_000, "spent");
+  };
+  const engine = createFactoryLaunchRecovery(f.deps);
+  expect((await engine.handle(f.event))?.wait).toBeDefined();
+  expect(await engine.resumable(f.event)).toBe(true);
 });

@@ -11,6 +11,7 @@ import { launchApproval } from "../../renderer/src/features/factory/factory-laun
 import { createFactoryAutomaticScheduler, type FactoryLaunchInput } from "../factory-automatic-scheduler";
 import { reserveFactoryLaunchControl } from "../factory/factory-launch-controls";
 import { createFactoryLaunchReview } from "../factory/factory-launch-review";
+import { createFactoryStoppedTurns } from "../factory/factory-stopped-turns";
 import type { LaunchReviewPorts } from "../factory/factory-launch-review-ports";
 import { factoryLaunchSpend } from "../factory/factory-launch-spend";
 import { createSimulatedClock } from "./helpers/dst-kit";
@@ -37,7 +38,8 @@ afterAll(() => {
 type Outcome = "completed" | "interrupted";
 type Op =
   | { kind: "wake" | "resume" | "hold" | "retry" | "restart" | "base" | "models" | "commit" | "chat" }
-  | { kind: "finish"; outcome: Outcome; callback: boolean }
+  /** Without `callback` the event is lost. With `lag`, the thread's history lacks the status until time passes. */
+  | { kind: "finish"; outcome: Outcome; callback: boolean; lag?: boolean }
   | { kind: "advance"; hours: number }
   | { kind: "limit"; usd: number };
 /** `settle` is how many pending awaits finish before the next operation arrives. */
@@ -50,7 +52,7 @@ interface Scenario { turns: number; findings: boolean; lostReply: number; limit:
 const op: fc.Arbitrary<Op> = fc.oneof(
   { weight: 5, arbitrary: fc.constant<Op>({ kind: "wake" }) },
   { weight: 4, arbitrary: fc.record({ kind: fc.constant("finish" as const),
-    outcome: fc.constantFrom<Outcome>("completed", "completed", "completed", "interrupted"), callback: fc.boolean() }) },
+    outcome: fc.constantFrom<Outcome>("completed", "completed", "completed", "interrupted"), callback: fc.boolean(), lag: fc.boolean() }) },
   { weight: 2, arbitrary: fc.record({ kind: fc.constant("advance" as const), hours: fc.constantFrom(1, 12, 24) }) },
   { weight: 1, arbitrary: fc.record({ kind: fc.constant("limit" as const), usd: fc.constantFrom(1, 2, 4, 20) }) },
   { weight: 2, arbitrary: fc.constant<Op>({ kind: "chat" }) },
@@ -64,40 +66,39 @@ const scenario: fc.Arbitrary<Scenario> = fc.record({
     { minLength: 1, maxLength: 24, size: "max" }),
 });
 
-/** Real scheduler, launch adapter, journal files, ledger and operator controls. Only the provider and Git are simulated. */
+/** Real scheduler, stopped-turn rules, launch adapter, journal files, ledger and operator controls. Only the provider and Git are simulated. */
 async function replay({ turns: warm, findings, lostReply, limit, steps, click }: Scenario) {
   const id = ++trial;
   const clock = createSimulatedClock(1_700_000_000_000);
   const fixture = automaticFixture("auto_ready", "directory:/test/progress-" + id);
   const { ports, setup, item, checkout, review, activity, projectKey, identity, errors } = fixture;
   ports.now = clock.now;
-  ports.confirm = async (observed, { resume, reconcileOnly, gate, operator }) => {
+  ports.confirm = async (observed, selected) => {
     await pause();
-    // Without an operator, nothing follows a turn in this thread that didn't complete.
-    const [turnId, latest] = [...turns].findLast(([, turn]) => turn.role !== "review") ?? [];
-    const stopped = !reconcileOnly && latest?.status === "interrupted";
-    if (stopped && operator && !resume && !gate) accepted = turnId;
-    const consented = operator || accepted === turnId;
-    const claimed = resume ? observed.run?.running?.turnId : undefined;
+    const [latestTurnId, latest] = [...turns].findLast(([, turn]) => turn.role !== "review") ?? [];
+    const { failed, ready } = stoppedTurns.decide("owner", observed.run, selected, {
+      working: latest?.status === "in_progress",
+      ...(latest?.lag ? {} : { latestTurnId, latestStatus: latest?.status ?? "completed" }),
+    });
     // A claim without a recorded turn can't tell whose turn stopped.
-    if (stopped && (claimed ? claimed === turnId : !consented && (resume || latest.role !== "operator"))) {
+    if (failed) {
       excused = true;
-      return { status: "blocked", reason: "The turn was interrupted." };
+      return failed;
     }
-    if (turnId && stopped && !consented) {
-      activity.stoppedTurn = { turnId, status: "interrupted" };
-      throw new Error("The operator's turn was stopped.");
-    }
+    if (!ready) throw new Error("The thread isn't ready.");
+    const { resume } = selected;
     // The owner reads Git and the thread again before it sends anything.
     if (observed.headOid !== checkout.headOid || observed.git.baseTipCommit !== fixture.git.baseTipCommit) {
       if (resume) return { status: "blocked", reason: "The checkout changed." };
       throw new Error("The checkout changed.");
     }
   };
-  ports.failed = (error) => { if (!/The checkout changed|operator's turn was stopped/.test(String(error))) errors.push(error); };
+  ports.failed = (error) => { if (!/The checkout changed|thread isn't ready/.test(String(error))) errors.push(error); };
   ports.ready = () => !live().some((turn) => turn.role === "operator");
   ports.ownsClaim = () => true;
-  ports.acceptStoppedTurn = (_item, turnId) => { accepted = turnId; activity.stoppedTurn = undefined; };
+  ports.acceptStoppedTurn = (_item, turnId) => stoppedTurns.accept("owner", turnId);
+  Object.defineProperty(activity, "stoppedTurn", { enumerable: true, get: () => stoppedTurns.waiting("owner") });
+  ports.discover = async () => [{ ...item(), lastActivityAt: turnEvents }];
   setup.automation.turnMaxUsd = TURN_USD;
   setup.automation.models = { investigation: "gpt-6", review: "gpt-6", repair: "gpt-6" };
   setup.automation.spendUsd = limit;
@@ -116,10 +117,11 @@ async function replay({ turns: warm, findings, lostReply, limit, steps, click }:
   let head = 0;
   let bases = 0;
   const turns = new Map<string, { role: "investigation" | "review" | "repair" | "operator"; headOid: string; baseOid: string;
-    status: string; text: string; review?: ThreadReview }>();
+    status: string; text: string; review?: ThreadReview; lag?: boolean }>();
   /** The latest turn when the operator last pressed a button. */
   let seen: string | undefined;
-  let accepted: string | undefined;
+  let stoppedTurns = createFactoryStoppedTurns();
+  let turnEvents = 0;
   const started: string[] = [];
   const violations: unknown[] = [];
   let paid = 0;
@@ -191,11 +193,15 @@ async function replay({ turns: warm, findings, lostReply, limit, steps, click }:
     async readTurn(_input, attempt) { await pause(); return turns.get(attempt.turnId); },
     async readReview(_input, attempt) { await pause(); return reviews.get(attempt.turnId); },
   };
-  function finish(outcome: Outcome, callback: boolean) {
+  function finish(outcome: Outcome, callback: boolean, lag = false) {
     const [turnId, turn] = [...turns].find(([, value]) => value.status === "in_progress") ?? [];
     if (!turnId || !turn) return;
     turn.status = outcome;
-    if (turn.role !== "review") activity.stoppedTurn = outcome === "interrupted" ? { turnId, status: outcome } : undefined;
+    if (turn.role !== "review") {
+      turnEvents++;
+      turn.lag = lag;
+      if (callback) stoppedTurns.observe("owner", turnId, outcome);
+    }
     if (turn.role === "operator") {
       // Stopping their own turn fails nothing of Factory's.
       activity.agentRunning = false;
@@ -283,6 +289,7 @@ async function replay({ turns: warm, findings, lostReply, limit, steps, click }:
     });
     change.finish();
   };
+  const catchUp = () => { for (const turn of turns.values()) turn.lag = false; };
   const chat = () => {
     if (item().agentRunning) return;
     // Taking over the thread mid-step stops the step for a person. A review runs in its own thread.
@@ -318,8 +325,8 @@ async function replay({ turns: warm, findings, lostReply, limit, steps, click }:
       // A restart can't tell whether a claimed dispatch went out. The ledger refuses a claim made for other models.
       if (pending && step.kind === "restart" || step.kind === "models" && item().run?.running) excused = true;
       if (step.kind === "wake") scheduler.request();
-      else if (step.kind === "finish") finish(step.outcome, step.callback);
-      else if (step.kind === "advance") clock.advance(step.hours * 3_600_000);
+      else if (step.kind === "finish") finish(step.outcome, step.callback, step.lag);
+      else if (step.kind === "advance") { clock.advance(step.hours * 3_600_000); catchUp(); }
       else if (step.kind === "limit") { setup.automation.spendUsd = step.usd; setup.revision += "+"; }
       else if (step.kind === "hold") control("hold");
       else if (step.kind === "resume") control("release_hold");
@@ -340,7 +347,7 @@ async function replay({ turns: warm, findings, lostReply, limit, steps, click }:
         parked.length = 0;
         actions.length = 0;
         pending = false;
-        activity.stoppedTurn = accepted = undefined;
+        stoppedTurns = createFactoryStoppedTurns();
         adapter = createFactoryLaunchReview(launchPorts);
         scheduler = createFactoryAutomaticScheduler(ports);
       }
@@ -350,6 +357,7 @@ async function replay({ turns: warm, findings, lostReply, limit, steps, click }:
     }
     await drain();
     // Whatever happened, the buttons on offer now finish the branch.
+    catchUp();
     setup.automation.spendUsd = 100;
     setup.revision += "+";
     const done = () => item().run?.done.some((row) => row.stepId === "open_pr");

@@ -653,3 +653,32 @@ it("Start after a stopped turn isn't stale while an earlier check is still runni
   expect(events[0]?.step.id).toBe("investigate");
   scheduler.dispose();
 });
+
+it.each([5, 10, 20])("checks %i threads behind a stopped turn once, not on every refresh", async (count) => {
+  const { ports, activity, setup, item } = automaticFixture();
+  activity.stoppedTurn = { turnId: "mine", status: "interrupted" };
+  let now = 0;
+  let lastActivityAt = 1;
+  ports.now = () => now;
+  const threads = Array.from({ length: count }, (_, index) => ({ threadId: "t" + index, threadRef: "ref" + index, key: `thread:codex:t${index}` as const }));
+  setup.eligibleThreadRefs = threads.map((thread) => thread.threadRef);
+  ports.discover = async () => threads.map((thread) => ({ ...item(), ...thread, run: undefined, lastActivityAt }));
+  const work = { setups: 0, checks: 0 };
+  const readSetup = ports.owner.readSetup;
+  ports.owner.readSetup = async (project) => { work.setups++; return readSetup(project); };
+  ports.confirm = async () => { work.checks++; throw new Error("The operator's turn was stopped."); };
+  ports.failed = () => {};
+  const owner = createFactoryAutomaticScheduler(ports);
+  const minutes = async (total: number) => {
+    for (let minute = 0; minute < total; minute++) { now += 60_000; owner.request(); await owner.drain(); }
+  };
+  await minutes(9);
+  expect(work).toEqual({ setups: count, checks: count });
+  // Another process can run a turn whose event this one never sees.
+  lastActivityAt++;
+  await minutes(1);
+  expect(work).toEqual({ setups: 2 * count, checks: 2 * count });
+  await minutes(60);
+  expect(work).toEqual({ setups: 8 * count, checks: 8 * count });
+  owner.dispose();
+});

@@ -14,6 +14,7 @@ import type {
   FactoryWorkflowLogEntry,
   FactoryWorkflowStep,
 } from "@pwragent/shared/factory-workflow";
+import type { FactoryLaunchSelection } from "./factory/factory-stopped-turns";
 
 export interface FactoryLaunchReservation {
   kind: "turn" | "review";
@@ -86,7 +87,7 @@ export interface FactoryAutomaticSchedulerPorts {
   /** Confirm the checkout and activity. A matching failed turn is settlement-only. Work follows a turn that
    * didn't complete only if the `operator` asks for this step now or accepted that turn. Asking for a new step
    * accepts the turn, so the step can finish. Continuing past a gate doesn't. */
-  confirm(item: FactoryLocalItem, selected: { step: FactoryWorkflowStep; resume: boolean; reconcileOnly: boolean; gate: boolean; operator: boolean },
+  confirm(item: FactoryLocalItem, selected: FactoryLaunchSelection,
     reservation?: FactoryLaunchReservation): Promise<void | Extract<FactoryLaunchResult, { status: "blocked" }>>;
   store: {
     get(backend: AppServerBackendKind, threadId: string): FactoryWorkflowRun | undefined;
@@ -101,6 +102,8 @@ export interface FactoryAutomaticSchedulerPorts {
 function held(item: FactoryLocalItem, now: number) {
   return (item.snoozedUntil ?? 0) > now || (item.run?.heldUntil ?? 0) > now;
 }
+
+const STOPPED_RECHECK_MS = 10 * 60_000;
 
 /** Pausing and resuming change only the hold, its note and the time. */
 function sameWork(left: FactoryWorkflowRun | undefined, right: FactoryWorkflowRun) {
@@ -264,12 +267,20 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
   let requested = false;
   let pending: Promise<void> | undefined;
   const busy = new Set<string>();
+  /** Rows already checked behind their current stopped turn. A check lists every thread and asks peers and Git. */
+  const refusals = new Map<string, { row: string; at: number }>();
   const read = (item: FactoryLocalItem) => store.get(item.backend, item.threadId);
 
   async function advance(item: FactoryLocalItem, approval?: FactoryAdvanceLocalStepRequestPayload) {
     const selection = launchStep(item, now(), approval);
     if (!selection || disposed || busy.has(item.key) || !ports.ready(item) || !isDeepStrictEqual(read(item), item.run)) return;
     const { step, approved, branch, worktreePath, headOid, baseOid, policyKey } = selection;
+    const stopped = !approval && !selection.reconcileOnly ? item.disposition.stoppedTurn : undefined;
+    const row = stopped && JSON.stringify([stopped.turnId, headOid, baseOid, policyKey, item.lastActivityAt, item.run?.updatedAt]);
+    const last = row ? refusals.get(item.key) : undefined;
+    // The turn's own event ends the wait. A slower recheck finds a turn that another process ran, or a refusal that passed.
+    if (last && last.row === row && now() >= last.at && now() - last.at < STOPPED_RECHECK_MS) return;
+    refusals.delete(item.key);
     const { projectKey, backend, threadId, baseBranch } = item;
     busy.add(item.key);
     try {
@@ -280,7 +291,13 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
       if (selection.reconcileOnly && (!setup.tracked || !setup.ownership.complete || setup.automation.mode !== "live"
         || setup.automation.paused || !setup.eligibleThreadRefs.includes(item.threadRef)
         || setup.automation.excludedThreadRefs.includes(item.threadRef))) return;
-      const failure = await ports.confirm(item, selection);
+      const failure = await ports.confirm(item, selection).catch((error: unknown) => {
+        if (row) {
+          if (refusals.size >= 512) refusals.clear();
+          refusals.set(item.key, { row, at: now() });
+        }
+        throw error;
+      });
       if (failure && !previous) {
         if (selection.gate) return;
         // Offer Retry at this range too. The failure recorded at an earlier one no longer applies.
