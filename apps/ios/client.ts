@@ -3041,6 +3041,16 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   // reply is unknown or needs the operator, so nothing more is sent.
   const queued = new Set<string>(), ended = new Map<string, "failed" | "cancelled">();
   const unsettled = () => held().find(item => !queued.has(item.id));
+  // A lost link, an owner that went away and an access change each end what was
+  // confirmed. So does an answer to a question asked before one of them.
+  let era = 0;
+  const forget = () => {
+    era++;
+    queued.clear();
+    askedAt = 0;
+    clearTimeout(nextCheck);
+    nextCheck = undefined;
+  };
   // A reply carries no transcript position. Only stick follows the reader:
   // it says whether new items should scroll into view or raise the pill.
   let resolving = false, denied = false, stick = true;
@@ -3423,7 +3433,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     }, 4000);
   }
 
-  type Answer = "queued" | "sent" | "failed" | "cancelled" | "unknown";
+  type Answer = "queued" | "sent" | "failed" | "cancelled" | "unknown" | "unsent";
   /** Send one reply, or look up its receipt. Undefined: this view stopped asking. */
   async function ask(session: Viewer, item: Pending, submit: boolean): Promise<Answer | undefined> {
     const stale = () => signal.aborted || viewer !== session || (session.scopes & 7) !== 7;
@@ -3433,14 +3443,20 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       const params = submit ? await turnDispatch(owner, target, item.id, item.created, item.text,
         item.images?.map(({ digest, type }) => ({ digest: imageBytes(digest), type })), item.steer)
         : tuple("turn.start", owner, item.id, target);
+      // Saving the receipt takes time. What let this reply go can have ended.
+      if (submit && (stale() || !replyable() || held().some(({ id }) => id !== item.id && !queued.has(id)))) return "unsent";
       if (stale()) return;
+      const asked = era;
       const result = await session.read(submit ? "command.dispatch" : "command.receipt", params, item.thread.remote);
       if (stale()) return;
       check(result.get(1) === item.id && result.get(2) === owner);
       const state = result.get(4), outcome = result.get(10);
       if (state === "completed" && (outcome === "failed" || outcome === "cancelled")) return outcome;
       if (state === "dispatched" || state === "completed") return "sent";
-      return state === "accepted" && result.has(8) ? "queued" : "unknown";
+      if (state !== "accepted" || !result.has(8)) return "unknown";
+      if (asked === era) return "queued";
+      askAgain = true;
+      return "unknown";
     } catch (error) {
       // The other owner no longer accepts replies. Keep the receipt: a
       // refusal can also arrive after that owner accepted the turn.
@@ -3460,6 +3476,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     queued.delete(item.id);
     if (answer === "sent") return await finish(item) ? sent : undefined;
     if (answer === "unknown") return;
+    if (answer === "unsent") {
+      if (await returned(item)) return () => line("fail", "alert", "The connection changed. Nothing was sent. Your draft is still here.");
+      return;
+    }
     ended.set(item.id, answer);
     if (await returned(item)) return () => line("fail", "alert",
       "Turn " + answer + ". Draft restored. Check the thread before resending.", button("Dismiss", clearNotice));
@@ -3495,6 +3515,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (tell) line(undefined, "clock", "Checking delivery…");
     updateSend();
     asking = session;
+    askedAt = Date.now();
+    clearTimeout(nextCheck);
+    nextCheck = undefined;
     const answers = await Promise.all(items.map(item => ask(session, item, false)));
     if (asking === session) asking = undefined;
     if (signal.aborted || viewer !== session) return;
@@ -3505,6 +3528,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     }
     if (tell || answers.some((answer, i) => answer !== "queued" || !queued.has(items[i]!.id))) {
       submitting = true;
+      updateSend();
       let notice: (() => void) | undefined;
       for (const [i, item] of items.entries()) {
         const answer = answers[i];
@@ -3518,6 +3542,20 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     }
     recheck();
   }
+
+  // A busy thread refreshes with each change, and each check asks about every
+  // held reply. Space the checks by that number, so the lookups follow the
+  // refreshes. The last refresh still gets its check.
+  let askedAt = 0, nextCheck: ReturnType<typeof setTimeout> | undefined;
+  function checkRefreshed() {
+    const wait = askedAt + 400 * (held().length - 1) - Date.now();
+    if (wait <= 0) void checkDelivery();
+    else nextCheck ??= setTimeout(() => {
+      nextCheck = undefined;
+      void checkDelivery();
+    }, wait);
+  }
+  signal.addEventListener("abort", () => clearTimeout(nextCheck), { once: true });
 
   /** Send a new reply once its receipt is durable. */
   async function dispatch(item: Pending) {
@@ -3552,8 +3590,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       // The pending receipt is already durable. Commit the draft transition
       // before dispatch so even a lost reply cannot revive a sent draft.
       await saveLocal(host);
-      if (signal.aborted || !viewer || (viewer.scopes & 7) !== 7) return;
-      const answer = await ask(viewer, item, true);
+      if (signal.aborted) return;
+      const answer = viewer ? await ask(viewer, item, true) : "unsent";
       if (answer) conclude(await applyAnswer(item, answer) ?? showHeld);
     } catch (error) {
       
@@ -4153,7 +4191,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         updatePill();
       }
       updateSend();
-      if (replyable() && held().length) void checkDelivery();
+      if (replyable() && held().length) checkRefreshed();
       else if (replyable() && !dirty && !submitting && pendingInitialPrompt !== undefined) {
         const text = pendingInitialPrompt;
         pendingInitialPrompt = undefined;
@@ -4204,7 +4242,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     opening = undefined;
     // A grant downgrade shows the read-only bar at once, before any reread.
     if (viewer && !replyable()) {
-      queued.clear();
+      forget();
       if (!remote || !held().length) clearLine();
       else if (!submitting) showHeld();
     }
@@ -4243,7 +4281,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     detailTitle.textContent = threadOnly ? named() : displayName(host);
     detailStatus.textContent = threadOnly ? "No access to this thread" : displayName(host) + " removed access";
     // A thread refusal still permits local recovery. No network actions remain.
-    queued.clear();
+    forget();
     if (threadOnly && held().length && viewer && (viewer.scopes & 7) === 7) showHeld();
     viewer?.close();
     viewer = undefined;
@@ -4253,6 +4291,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   function ownerAway(offline: boolean) {
     if (offline) {
       away = true;
+      forget();
       revision++;
       latest.hidden = true;
       clearPage();
@@ -4290,7 +4329,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (replyable() === before) return;
       if (viewer) void refreshDetailTodos(viewer);
       // An answer from before the change says nothing about the queue now.
-      queued.clear();
+      forget();
       if (held().length && !submitting) showHeld();
       if (!away) void checkDelivery();
       if (!viewer || denied || away) return updateSend();
@@ -4310,7 +4349,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     revision++;
     viewer = undefined;
     // The queue can move while this iPhone is away. Ask again before sending more.
-    queued.clear();
+    forget();
     refresh.hidden = latest.hidden = true;
     // Keep the composer and its draft. The line says the reply waits.
     clearLine();

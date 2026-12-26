@@ -5565,6 +5565,219 @@ it("models several queued replies on two computers against their owners' answers
     { numRuns: Number(process.env.MBT_RUNS ?? 5) });
 });
 
+// DST with faults: the Keychain write, each dispatch and each receipt lookup
+// settle in any order, a Keychain write can fail, and the owner can drop the
+// link, go away behind a live gateway, or withdraw and restore access while
+// they are out. Promises: nothing is sent past a reply unless its owner said
+// "queued" to a question asked since the last break; a reply leaves at most
+// once and only with its receipt stored; no tapped text is lost; and once quiet
+// every held reply was asked about again and Send says exactly that.
+const faultStep = fc.oneof(
+  { weight: 5, arbitrary: fc.record({ op: fc.constant("send"), choice: fc.constantFrom("steer", "queue"),
+    answer: fc.constantFrom("queued", "queued", "queued", "dispatched", "failed", "lost", "refused") }) },
+  { weight: 2, arbitrary: fc.constant({ op: "type" }) },
+  { weight: 3, arbitrary: fc.record({ op: fc.constant("owner"), nth: fc.nat(2), state: fc.constantFrom("dispatched", "failed", "missing") }) },
+  { weight: 6, arbitrary: fc.constant({ op: "step" }) },
+  { weight: 2, arbitrary: fc.constant({ op: "settle" }) },
+  { weight: 2, arbitrary: fc.constant({ op: "refresh" }) },
+  { weight: 1, arbitrary: fc.constant({ op: "check" }) },
+  { weight: 1, arbitrary: fc.constant({ op: "resolve" }) },
+  { weight: 1, arbitrary: fc.constant({ op: "keychain" }) },
+  { weight: 2, arbitrary: fc.constant({ op: "link" }) },
+  // Long enough to reconnect while an await is still out.
+  { weight: 1, arbitrary: fc.constant({ op: "wait" }) },
+  { weight: 3, arbitrary: fc.record({ op: fc.constant("away"), away: fc.boolean() }) },
+  { weight: 3, arbitrary: fc.record({ op: fc.constant("access"), access: fc.constantFrom(3, 7) }) },
+);
+async function replayFaults(steps, scheduler) {
+  dom?.window.close();
+  vi.resetModules();
+  const owner = new Map(), sent = new Map(), heard = new Map(), tapped = new Set(), wrong = [];
+  let next = "queued", epoch = 0, away = false, access = 7, broken = false, words = 0, taps = 0, receipts = () => [];
+  const known = id => heard.get(id)?.epoch === epoch && heard.get(id).state === "queued";
+  // An answer to a dead connection never replaces what a newer one heard.
+  const hear = (id, asked, state) => { if (asked >= (heard.get(id)?.epoch ?? 0)) heard.set(id, { epoch: asked, state }); };
+  const fixture = await remotePhone({ versions: [11, 11], durableVault: true,
+    async write(action) {
+      await scheduler.schedule(Promise.resolve(), action);
+      if (action === "write" && broken) {
+        broken = false;
+        throw new Error("storage-error");
+      }
+    },
+    async answer(method, to, params) {
+      if (away) throw new ReadError(WireErrorCode.ERR_PEER_OFFLINE);
+      if (method === "thread.history") return historyPage(to, params.has(7) ? true : undefined);
+      if (!method.startsWith("command.")) return;
+      const id = params.get(3), asked = epoch;
+      let state;
+      if (method === "command.dispatch") {
+        const held = receipts();
+        // Collected, because the page catches what a read throws.
+        if (sent.has(id)) wrong.push("sent twice");
+        if (!held.some(item => item.id === id)) wrong.push("sent without a receipt");
+        for (const item of held) if (item.id !== id && !known(item.id)) wrong.push("sent past " + item.text);
+        state = next;
+        sent.set(id, params.get(7).get(1));
+        owner.set(id, state === "lost" ? "queued" : state === "refused" ? "missing" : state);
+      }
+      await scheduler.schedule(Promise.resolve(), method);
+      // A request that never arrived is unknown to its owner.
+      state ??= owner.get(id) ?? "missing";
+      if (state === "missing" || state === "lost" || state === "refused") {
+        hear(id, asked, "unknown");
+        throw new ReadError(WireErrorCode.ERR_PEER_DISCONNECTED);
+      }
+      hear(id, asked, state);
+      return ownerAnswer(id, to, state);
+    } });
+  receipts = () => [fixture.receipt()].flat().filter(Boolean);
+  const { thread, tick, setAccess, invalidate, disconnect } = fixture;
+  const line = document.getElementById("receipt"), editor = document.querySelector("footer textarea");
+  let dropped = false;
+  const grant = async next => {
+    // The gateway tells a dashboard that is connected. This fixture cannot
+    // keep a change for one that is still on its way back.
+    if (dropped) {
+      await drain();
+      await tick(32000);
+      await drain();
+    }
+    dropped = false;
+    epoch++;
+    await setAccess([access = next, 7]);
+  };
+  const drain = async () => {
+    for (let round = 0; round < 60; round++) {
+      while (scheduler.count()) {
+        await scheduler.waitOne();
+        await tick();
+      }
+      await tick(1100);
+      if (!scheduler.count()) return;
+    }
+  };
+  const write = text => {
+    // The operator replaces what the composer shows on purpose.
+    tapped.delete(editor.value);
+    type(text);
+  };
+  const check = step => {
+    expect({ step, wrong }).toEqual({ step, wrong: [] });
+    if (!sendBlocked()) expect({ step, open: receipts().filter(({ id }) => !known(id)) }).toEqual({ step, open: [] });
+    expect(sent.size).toBeLessThanOrEqual(taps);
+    for (const text of tapped) {
+      const kept = editor.value === text || receipts().some(item => item.text === text)
+        || [...sent].some(([id, value]) => value === text && ["queued", "dispatched"].includes(owner.get(id)));
+      expect({ step, text, kept }).toEqual({ step, text, kept: true });
+    }
+  };
+  thread("Task A").click();
+  await drain();
+  for (const step of steps) {
+    if (step.op === "type") write("Draft " + ++words);
+    else if (step.op === "send") {
+      const text = "Reply " + ++words;
+      write(text);
+      document.querySelector(`#delivery input[value=${step.choice}]`).click();
+      next = step.answer;
+      const blocked = sendBlocked();
+      document.getElementById("send").click();
+      if (!blocked) {
+        taps++;
+        tapped.add(text);
+      }
+    } else if (step.op === "owner") {
+      const id = receipts()[step.nth]?.id;
+      if (owner.get(id) === "queued") owner.set(id, step.state);
+    } else if (step.op === "step") {
+      if (scheduler.count()) await scheduler.waitOne();
+    } else if (step.op === "settle") await drain();
+    else if (step.op === "refresh") {
+      invalidate();
+      await tick(400);
+    } else if (step.op === "check" || step.op === "resolve") {
+      const click = name => [...line.querySelectorAll("button")].find(node => node.textContent === name)?.click();
+      if (step.op === "check") click("Check delivery");
+      else {
+        click("Resolve");
+        click("Restore draft");
+        click("Back");
+      }
+    } else if (step.op === "keychain") broken = true;
+    else if (step.op === "wait") await tick(3100);
+    else if (step.op === "link") {
+      epoch++;
+      dropped = true;
+      disconnect(ownerId);
+    } else if (step.op === "away" && step.away !== away) {
+      away = step.away;
+      epoch++;
+      if (away) invalidate();
+      await tick(away ? 400 : 32000);
+    } else if (step.op === "access" && step.access !== access) await grant(step.access);
+    await tick();
+    check(step);
+  }
+  broken = false;
+  if (away) epoch++;
+  away = false;
+  if (access !== 7) await grant(7);
+  await tick(32000);
+  await drain();
+  check("quiet");
+  const held = receipts();
+  expect({ asked: held.map(({ id }) => heard.get(id)?.epoch) }).toEqual({ asked: held.map(() => epoch) });
+  expect({ readOnly: readOnly(), blocked: sendBlocked(), line: line.textContent }).toEqual({
+    readOnly: false,
+    blocked: !editor.value || !held.every(({ id }) => known(id)), line: held.length ? expect.stringMatching(/[^…]$/) : expect.not.stringMatching(/…$/) });
+}
+it("sends nothing on a stale confirmation while links, access, owners and the Keychain fail", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(faultStep, { minLength: 6, maxLength: 24, size: "max" }), fc.scheduler(), replayFaults),
+    { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+});
+
+// Pinned walks, awaits released in the order they started. Each one failed
+// before its fix: a reply sent past a confirmation that ended while its own
+// receipt was being saved; an answer to a question from before an access change
+// that opened Send after it; and an owner that came back from being away.
+const queuedReply = { op: "send", choice: "queue", answer: "queued" };
+it.each([
+  ["access changes while the next receipt is being saved", [
+    queuedReply, { op: "settle" }, queuedReply, { op: "access", access: 3 }, { op: "access", access: 7 }, { op: "settle" }]],
+  ["the link drops while the next receipt is being saved", [
+    queuedReply, { op: "settle" }, queuedReply, { op: "link" }, { op: "wait" }, { op: "settle" }]],
+  ["a lookup from before an access change answers after it", [
+    queuedReply, { op: "settle" }, { op: "refresh" }, { op: "access", access: 3 }, { op: "access", access: 7 }, { op: "type" }, { op: "step" }]],
+  ["the owner was away behind a live gateway", [
+    queuedReply, { op: "settle" }, { op: "type" }, { op: "away", away: true }, { op: "away", away: false }]],
+])("asks again before it sends more when %s", async (_, steps) => {
+  await replayFaults(steps, inOrder());
+});
+
+// Cost: a refresh follows each change of a busy thread. The lookups of a whole
+// turn must follow its refreshes, not refreshes times queued replies.
+it.each([1, 4, 8].flatMap(replies => [20, 40].map(refreshes => [replies, refreshes])))(
+  "bounds receipt lookups for %i queued replies over %i refreshes", async (replies, refreshes) => {
+    const { thread, tick, send, routed, invalidateThread, held, set } = await queueingPhone();
+    thread("Task A").click();
+    await tick();
+    for (let i = 0; i < replies; i++) await send("Reply " + i, "queue");
+    routed.length = 0;
+    for (let i = 0; i < refreshes; i++) {
+      invalidateThread();
+      await tick(400);
+    }
+    const count = method => routed.filter(([name]) => name === method).length;
+    expect(count("thread.history")).toBe(refreshes);
+    expect(count("command.receipt")).toBeLessThanOrEqual(2 * refreshes + replies);
+    // The last change is still noticed when nothing else follows it.
+    for (const item of held()) set(item, "dispatched");
+    invalidateThread();
+    await tick(400 * (replies + 1));
+    expect(held()).toEqual([]);
+  });
+
 // The iOS keyboard shrinks the visual viewport, not the window. Both the
 // composer's cap and the reader's bottom pin must follow it.
 function keyboardViewport() {
