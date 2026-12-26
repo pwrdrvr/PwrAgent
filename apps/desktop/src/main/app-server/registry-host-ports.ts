@@ -342,7 +342,7 @@ export interface RegistryHostPorts {
     reviewFix?: boolean;
     automationRunId?: string;
     messageOrigin?: AppServerThreadMessageOrigin;
-    delivery?: "new_turn";
+    delivery?: "new_turn" | "steer";
     boundedStart?: BoundedDurableTurnStart;
     factoryBuilderIsolation?: typeof FACTORY_BUILDER_ISOLATION;
   }, turnInputSource?: TurnInputSource): Promise<ThreadTurnQueueSubmissionResult>;

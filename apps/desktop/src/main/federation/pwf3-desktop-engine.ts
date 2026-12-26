@@ -2286,13 +2286,16 @@ function contactRefusal(error: unknown, start: boolean) {
 function composerSettings(client: Client, request: Input<"startTurn">) {
   const { backend: _backend, threadId: _thread, queueEntryId: _queue, input: _input,
     acpRuntime, collaborationMode, messageOrigin: _origin, boundedStart: _bounded,
-    factoryBuilderIsolation: _isolation, federationTarget: _target, ...settings } = pickFederatedStartTurnIngress(request, [], undefined);
+    factoryBuilderIsolation: _isolation, federationTarget: _target, delivery, ...settings } = pickFederatedStartTurnIngress(request, [], undefined);
+  // Computers steer with turn.steer. Never turn a steer into a queued turn.
+  if (delivery === "steer") unsupported();
   const origin = request.messageOrigin;
   const mode = collaborationMode?.settings;
   const { developerInstructions, ...modeSettings } = mode ?? {};
   const { configValues, ...runtime } = acpRuntime ?? {};
   return {
     ...settings,
+    ...(delivery && { delivery }),
     ...(request.mountCreatedThreads === false && { mountCreatedThreads: false as const }),
     ...(origin && { messageOrigin: agentOrigin(client, origin) }),
     ...(collaborationMode && { collaborationMode: {
@@ -3432,7 +3435,8 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       ? { ...base, tag: "turn.start", typedInput: { ...composerSettings(client, replyTurn(request as Input<"startTurn">)), input: staged.input, queuePolicy: "queue", ...contact } }
       : { ...base, tag: "turn.steer", typedInput: {
         input: staged.input, expectedTurnId, ...steerRecovery(client, request as Input<"steerTurn">), ...contact,
-        ...("delivery" in request && request.delivery && request.delivery !== "new_turn" && { delivery: request.delivery }),
+        ...("delivery" in request && request.delivery && request.delivery !== "new_turn" && request.delivery !== "steer"
+          && { delivery: request.delivery }),
         ...(request.mountCreatedThreads === false && { mountCreatedThreads: false }),
       } };
     if (!staged.fingerprints.length) return client.command(command, signal);

@@ -47,12 +47,16 @@ export async function startOwnerTurn(registry: DesktopBackendRegistry, request: 
       };
 }
 
+/** How long a steer's answer waits for the running turn to take it. */
+const steerJoinMs = 2_000;
+
 // One registry listener and inbox per owner, shared by both hosts and all carriers.
 export function bindOwnerTurnInbox(owner: string, registry: DesktopBackendRegistry,
   backend: Pick<FederationBackendOperations, "controlActiveTurn">, viewers: TurnInputViewers,
   storage: DurableTurnRequestStorage, resolveSourceInstance: (id: string) => ResolvedSourceInstance | undefined) {
   // Only scopes constructed by durableFederationCallerScope reach these ports.
   const caller = (scope: string) => JSON.parse(scope) as ["federation", string, string];
+  const joining = new Map<string, () => void>();
   const service = new DurableTurnRequestService({
     storage,
     ownerInstanceId: owner,
@@ -95,11 +99,29 @@ export function bindOwnerTurnInbox(owner: string, registry: DesktopBackendRegist
         sourceInstanceId,
         resolveSourceInstance,
       });
-      return startOwnerTurn(registry, {
+      const submit = () => startOwnerTurn(registry, {
         ...request,
         messageOrigin,
       }, sourceInstanceId === owner ? "unknown"
         : federationTurnInputSource(sourceInstanceId, messageOrigin, true));
+      if (request.delivery !== "steer") return submit();
+      // The queue admits a steer first and hands it to the turn right after.
+      // Answer with what became of it, so the sender does not take a
+      // delivered message for a waiting one. The event below settles the receipt.
+      const { queueEntryId } = request, { promise, resolve } = Promise.withResolvers<void>();
+      joining.set(queueEntryId, resolve);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const response = await submit();
+        if (response.queueStatus === "queued" && response.position === 1) {
+          timer = setTimeout(resolve, steerJoinMs);
+          await promise;
+        }
+        return response;
+      } finally {
+        clearTimeout(timer);
+        joining.delete(queueEntryId);
+      }
     },
     onTurnAccepted: (scope, response) => {
       const [, sourceInstanceId] = caller(scope);
@@ -125,6 +147,7 @@ export function bindOwnerTurnInbox(owner: string, registry: DesktopBackendRegist
       };
       service.observeQueueEvent({ backend: event.backend, ...params });
       viewers.queueEntryChanged({ backend: event.backend, ...params });
+      if (params.status !== "queued") joining.get(params.queueEntryId)?.();
     }
   });
   return { service, unsubscribe };

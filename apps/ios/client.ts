@@ -15,7 +15,9 @@ import {
 } from "../../packages/federation/relay/viewer";
 import { maxConnectImages } from "../../packages/shared/src/contracts/pwf3-registry";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
-import { connectImageVersion, connectInboxVersion, connectLaunchVersion, createdSetupFailureField } from "../../packages/federation/src/pwf3-transport/connect-route";
+import {
+  connectImageVersion, connectInboxVersion, connectLaunchVersion, connectSteerVersion, createdSetupFailureField, workingField,
+} from "../../packages/federation/src/pwf3-transport/connect-route";
 import type { OpenReview, ReviewLink } from "./forge-links";
 import { LinkPage, loopbackLink, type LoopbackLink } from "./links";
 import { messageArticle } from "./transcript";
@@ -171,6 +173,8 @@ const fitComposer = () => {
 window.visualViewport?.addEventListener("resize", fitComposer);
 fitComposer();
 const receipt = byId("receipt");
+const delivery = byId("delivery");
+const deliveryNote = byId("delivery-note");
 const computersSheet = byId("computers-sheet") as HTMLDialogElement;
 const computersList = byId("computers-list");
 const newThreadSheet = byId("new-thread-sheet") as HTMLDialogElement;
@@ -3093,6 +3097,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   // Composer facts beyond the receipt itself. A view shows its composer once
   // it has connected; offline keeps the draft and the last known scope.
   let connected = false, replyScope = false, derived = false;
+  // Whether the owner's last page said a turn is running, and what the
+  // operator chose for a reply sent meanwhile.
+  let working = false, choice: "steer" | "queue" = "steer";
   // New message rows and streamed growth that arrived while scrolled away.
   let arrived = 0, grew = false;
   let sentClear: ReturnType<typeof setTimeout> | undefined;
@@ -3125,6 +3132,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   const shots = selected && imagesOf(host, draftKey(selected));
   let refusedImages: string | undefined, asked = 0;
   const behind = () => remote ? activeDashboard?.remote(host, remote) : undefined;
+  const takesSteer = (session = viewer) => !!session?.steer && (!remote || (behind()?.version ?? 0) >= connectSteerVersion);
+  const steerable = () => working && !away && takesSteer();
   const blockedImages = () => !shots?.count ? undefined : imagesNeedUpdate(host, viewer, remote, behind(), named())
     ?? (refusedImages && refusedImages + " Remove them to send.");
   // Ask when an image arrives, not after a message is written around it.
@@ -3251,6 +3260,21 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     receipt.className = previous.tone;
     receipt.replaceChildren(...previous.nodes);
   }
+  // Offer the choice only while there is a turn to join.
+  function drawDelivery() {
+    const hidden = !steerable();
+    if (delivery.hidden !== hidden) {
+      const pinned = nearBottom();
+      delivery.hidden = hidden;
+      if (pinned) detailContent.scrollTop = detailContent.scrollHeight;
+    }
+    for (const input of delivery.querySelectorAll("input")) input.checked = input.value === choice;
+    deliveryNote.textContent = choice === "steer" ? "Joins the running turn" : "Waits for this turn to end";
+  }
+  delivery.onchange = event => {
+    choice = (event.target as HTMLInputElement).value === "queue" ? "queue" : "steer";
+    drawDelivery();
+  };
   // Send availability depends only on real blockers, never on transcript
   // freshness. aria-disabled is presentation; send.onclick re-checks.
   function updateSend() {
@@ -3261,6 +3285,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     footer.classList.toggle("read-only", !replyScope);
     readOnlyLabel.textContent = "Read only · " + named();
     drawImages(replyImages, shots, submitting, blockedImages());
+    drawDelivery();
     editor.readOnly = submitting && !!shots?.count;
     const reason = blocker();
     send.setAttribute("aria-disabled", String(reason !== undefined));
@@ -3465,7 +3490,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       const session = viewer;
       const owner = item.thread.remote ?? host.id;
       const params = submit ? await turnDispatch(owner, target, item.id, item.created, item.text,
-        item.images?.map(({ digest, type }) => ({ digest: imageBytes(digest), type })))
+        item.images?.map(({ digest, type }) => ({ digest: imageBytes(digest), type })), item.steer)
         : tuple("turn.start", owner, item.id, target);
       if (signal.aborted || session !== viewer || (session.scopes & 7) !== 7) return;
       const result = await session.read(submit ? "command.dispatch" : "command.receipt", params, item.thread.remote);
@@ -3507,6 +3532,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     pendingInitialPrompt = undefined;
     const { id, backend, title, machine } = selected;
     const thread: Thread = { id, backend, title, ...(remote && { remote, machine }) };
+    // The choice on screen at the tap. The turn may end while images upload.
+    // The owner then starts a turn with the reply.
+    const steer = steerable() && choice === "steer";
     let images: StoredImage[] | undefined;
     if (shots?.count) {
       const stop = new AbortController();
@@ -3551,7 +3579,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         updateSend();
       }
     }
-    pending = { id: crypto.randomUUID(), created: Date.now(), text, ...(images && { images }),
+    pending = { id: crypto.randomUUID(), created: Date.now(), text, ...(images && { images }), ...(steer && { steer }),
       thread, device: host.device, host: host.id };
     void checkDelivery(true);
   }
@@ -3845,6 +3873,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       settle();
       if (submitting && pending) boundaryDuringCheck = true;
       else if (queued && pending === queued) void checkDelivery();
+      working = change.fresh;
+      drawDelivery();
       return true;
     }
     const { id, role, origin, text } = change;
@@ -3968,8 +3998,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       // Render and bind the page as soon as it arrives. Its feed batches can
       // follow the reply before a slower title read finishes.
       const counts = session.images && (!remote || (behind()?.version ?? 0) >= connectImageVersion);
-      const page = await readHistory(session, thread, cursor, counts).catch(handleRefusal);
+      const page = await readHistory(session, thread, cursor, counts, takesSteer(session)).catch(handleRefusal);
       if (signal.aborted || revision !== version) return;
+      if (!cursor) working = page.get(workingField) === true;
       away = false;
       awayAttempts = 0;
       const rows = transcriptItems(page.get(1));

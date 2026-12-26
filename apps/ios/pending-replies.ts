@@ -3,6 +3,8 @@ import type { StoredImage } from "./images";
 
 export type Pending = {
   id: string; created: number; text: string; images?: StoredImage[]; thread: Thread; device: string; host: string;
+  /** Join the running turn instead of waiting for one of its own. */
+  steer?: true;
 };
 
 // Vault.write bounds each Keychain item by its encoded byte count.
