@@ -16,15 +16,19 @@ import type {
   ISerializer,
 } from "@opentelemetry/otlp-transformer";
 import { resourceFromAttributes, type Resource } from "@opentelemetry/resources";
-import { randomUUID } from "node:crypto";
+import { randomBytes } from "node:crypto";
+import os from "node:os";
 import {
   sanitizeFederationBuildInfo,
   type FederationBuildInfo,
 } from "@pwragent/shared/contracts/federation";
 import type { FederationOtlpErrorKind } from "@pwragent/shared/contracts/federation-tools";
+import { resolveActiveProfileName } from "../profile";
 
 const MAX_ATTRIBUTE_LENGTH = 128;
+const MAX_IDENTITY_SEGMENT_LENGTH = 32;
 const MAX_RESPONSE_BODY_CHARS = 65_536;
+const IPV4_PATTERN = /^\d{1,3}(?:\.\d{1,3}){3}$/;
 
 const textDecoder = new TextDecoder();
 const textEncoder = new TextEncoder();
@@ -35,7 +39,67 @@ const PARTIAL_REJECTED_FIELD: Record<OtlpSignalKind, string> = {
   logs: "rejectedLogRecords",
 };
 
-let processInstanceId: string | undefined;
+let processRunId: string | undefined;
+
+function getProcessRunId(): string {
+  return (processRunId ??= randomBytes(4).toString("hex"));
+}
+
+function safeActiveProfileName(): string {
+  try {
+    return sanitizeProfileSegment(resolveActiveProfileName());
+  } catch {
+    return "default";
+  }
+}
+
+function sanitizeOptionalHostName(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  const cleaned = value.replace(/[^\x20-\x7E]/g, "").trim();
+  return cleaned.length > 0 ? cleaned.slice(0, MAX_ATTRIBUTE_LENGTH) : undefined;
+}
+
+function sanitizeSlugSegment(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, MAX_IDENTITY_SEGMENT_LENGTH);
+}
+
+export function shortHostSegment(hostName: string | undefined): string {
+  const cleaned = sanitizeOptionalHostName(hostName);
+  if (!cleaned) return "host";
+  const base = IPV4_PATTERN.test(cleaned)
+    ? cleaned.replaceAll(".", "-")
+    : cleaned.split(".")[0] ?? cleaned;
+  return sanitizeSlugSegment(base) || "host";
+}
+
+export function sanitizeProfileSegment(profileName: string | undefined): string {
+  const cleaned = sanitizeOptionalHostName(profileName);
+  if (!cleaned) return "default";
+  return sanitizeSlugSegment(cleaned) || "default";
+}
+
+export function formatOtlpServiceInstanceId(params: {
+  hostName?: string;
+  profileName?: string;
+  runId?: string;
+}): string {
+  const host = shortHostSegment(params.hostName);
+  const profile = sanitizeProfileSegment(params.profileName);
+  const rawRunId = params.runId?.trim().toLowerCase();
+  const runId = rawRunId && /^[a-f0-9]{8}$/.test(rawRunId) ? rawRunId : getProcessRunId();
+  return `${host}:${profile}:${runId}`;
+}
+
+export type OtlpResourceIdentity = {
+  appVersion?: string;
+  build?: FederationBuildInfo;
+  hostName?: string;
+  profileName?: string;
+};
 
 export type OtlpSignalKind = "metrics" | "logs" | "traces";
 
@@ -93,22 +157,28 @@ export function classifyOtlpExportError(
 }
 
 /**
- * Process-scoped OTLP Resource whose optional version/build fields can be
- * populated after startup without recreating SDK providers or resetting
+ * Process-scoped OTLP Resource whose optional version/build/host/profile fields
+ * can be populated after startup without recreating SDK providers or resetting
  * cumulative counters. Never reads OTEL_RESOURCE_ATTRIBUTES or emits SDK tags.
  */
 export class DynamicOtlpResource implements Resource {
   private appVersion?: string;
   private build?: FederationBuildInfo;
+  private hostName?: string;
+  private profileName: string;
   private current: Resource;
 
-  constructor(identity?: { appVersion?: string; build?: FederationBuildInfo }) {
+  constructor(identity?: OtlpResourceIdentity) {
     this.appVersion = identity?.appVersion;
     this.build = sanitizeFederationBuildInfo(identity?.build);
+    this.hostName = sanitizeOptionalHostName(identity?.hostName) ?? sanitizeOptionalHostName(os.hostname());
+    this.profileName = identity?.profileName !== undefined
+      ? sanitizeProfileSegment(identity.profileName)
+      : safeActiveProfileName();
     this.current = this.buildResource();
   }
 
-  setIdentity(identity: { appVersion?: string; build?: FederationBuildInfo }): void {
+  setIdentity(identity: OtlpResourceIdentity): void {
     let changed = false;
     if (identity.appVersion && identity.appVersion !== this.appVersion) {
       this.appVersion = identity.appVersion;
@@ -118,6 +188,20 @@ export class DynamicOtlpResource implements Resource {
       const nextBuild = sanitizeFederationBuildInfo(identity.build);
       if (!sameBuildInfo(this.build, nextBuild)) {
         this.build = nextBuild;
+        changed = true;
+      }
+    }
+    if (identity.hostName !== undefined) {
+      const nextHost = sanitizeOptionalHostName(identity.hostName);
+      if (nextHost && nextHost !== this.hostName) {
+        this.hostName = nextHost;
+        changed = true;
+      }
+    }
+    if (identity.profileName !== undefined) {
+      const nextProfile = sanitizeProfileSegment(identity.profileName);
+      if (nextProfile !== this.profileName) {
+        this.profileName = nextProfile;
         changed = true;
       }
     }
@@ -133,12 +217,24 @@ export class DynamicOtlpResource implements Resource {
 
   private buildResource(): Resource {
     const attrs: Record<string, string | boolean> = {
-      "service.instance.id": processInstanceId ??= randomUUID(),
+      "service.instance.id": formatOtlpServiceInstanceId({
+        hostName: this.hostName,
+        profileName: this.profileName,
+      }),
       "service.name": process.versions.electron ? "pwragent.desktop" : "pwragent.headless",
+      "pwragent.profile": this.profileName,
+      "process.runtime.name": "nodejs",
+      "process.runtime.version": process.versions.node,
+      "process.runtime.description": process.versions.electron
+        ? `Electron ${process.versions.electron}`
+        : "Node.js",
     };
+    if (this.hostName) attrs["host.name"] = this.hostName;
     if (this.appVersion) attrs["service.version"] = sanitizeOtlpAttrValue(this.appVersion);
     if (this.build) {
       attrs["pwragent.build.kind"] = sanitizeOtlpAttrValue(this.build.kind);
+      attrs["deployment.environment.name"] =
+        this.build.kind === "development" ? "development" : "production";
       if (this.build.kind === "development") {
         if (this.build.commitSha) {
           attrs["pwragent.build.commit"] = sanitizeOtlpAttrValue(this.build.commitSha);

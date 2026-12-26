@@ -13,7 +13,9 @@ it("shares an opaque resource identity across exporters without labeling metrics
     return payload.resource.attributes.find(attr => attr.key === "service.instance.id")?.value;
   };
   const first = await resource("private-peer");
-  expect(first).toMatchObject({ stringValue: expect.stringMatching(/^[a-f0-9-]{36}$/) });
+  expect(first).toMatchObject({
+    stringValue: expect.stringMatching(/^[a-z0-9_-]{1,32}:[a-z0-9_-]{1,32}:[a-f0-9]{8}$/),
+  });
   expect(await resource("another-private-peer")).toEqual(first);
 });
 

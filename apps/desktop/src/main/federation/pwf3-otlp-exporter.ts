@@ -153,6 +153,8 @@ export interface Pwf3OtlpExporterOptions {
   instanceId?: string;
   appVersion?: string;
   build?: FederationBuildInfo;
+  hostName?: string;
+  profileName?: string;
   now?: () => number;
   monotonicNow?: () => number;
   beforeFlush?: () => void;
@@ -247,6 +249,8 @@ export class Pwf3OtlpExporter {
     this.resource = new DynamicOtlpResource({
       appVersion: options.appVersion,
       build: options.build,
+      hostName: options.hostName,
+      profileName: options.profileName,
     });
     const pipelineOptions: OtlpPipelineOptions = {
       endpoint: this.endpoint,
@@ -278,6 +282,8 @@ export class Pwf3OtlpExporter {
     instanceId?: string;
     appVersion?: string;
     build?: FederationBuildInfo;
+    hostName?: string;
+    profileName?: string;
   }): void {
     this.resource.setIdentity(identity);
   }

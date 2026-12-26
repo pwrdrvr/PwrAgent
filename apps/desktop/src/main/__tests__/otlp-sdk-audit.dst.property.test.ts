@@ -5,7 +5,12 @@ import {
   type OtlpLogsPayload,
   type OtlpMetricsPayload,
 } from "../federation/pwf3-otlp-exporter";
-import { DynamicOtlpResource } from "../federation/otlp-sdk-transport";
+import {
+  DynamicOtlpResource,
+  formatOtlpServiceInstanceId,
+  sanitizeProfileSegment,
+  shortHostSegment,
+} from "../federation/otlp-sdk-transport";
 import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 
 const endpoint = "http://127.0.0.1:4318";
@@ -97,13 +102,40 @@ describe("Scaling Audit: multi-flush cardinality and resource allocation", () =>
     const resource = new DynamicOtlpResource({
       appVersion: "1.6.36",
       build: { kind: "development", commitSha: "abc1234", detachedHead: true },
+      hostName: "Harold-MBP-M5-Max.local",
+      profileName: "dev",
     });
     const firstAttrs = resource.attributes;
     resource.setIdentity({
       appVersion: "1.6.36",
       build: { kind: "development", commitSha: "abc1234", detachedHead: true },
+      hostName: "Harold-MBP-M5-Max.local",
+      profileName: "dev",
     });
     expect(resource.attributes).toBe(firstAttrs);
+  });
+
+  it("always produces Aspire/Prometheus-safe, collision-free service.instance.id keys for hostile host/profile inputs", () => {
+    fc.assert(
+      fc.property(
+        fc.string({ maxLength: 160 }),
+        fc.string({ maxLength: 160 }),
+        fc.string({ maxLength: 160 }),
+        fc.string({ maxLength: 160 }),
+        (hostA, profileA, hostB, profileB) => {
+          const idA = formatOtlpServiceInstanceId({ hostName: hostA, profileName: profileA, runId: "a1b2c3d4" });
+          const idB = formatOtlpServiceInstanceId({ hostName: hostB, profileName: profileB, runId: "a1b2c3d4" });
+          expect(idA).toMatch(/^[a-z0-9_-]{1,32}:[a-z0-9_-]{1,32}:[a-f0-9]{8}$/);
+          expect(idB).toMatch(/^[a-z0-9_-]{1,32}:[a-z0-9_-]{1,32}:[a-f0-9]{8}$/);
+          // Distinct normalized (host, profile) pairs never collide under the same runId.
+          const sameKey =
+            shortHostSegment(hostA) === shortHostSegment(hostB)
+            && sanitizeProfileSegment(profileA) === sanitizeProfileSegment(profileB);
+          expect(idA === idB).toBe(sameKey);
+        },
+      ),
+      { numRuns: dstRunCount(50) },
+    );
   });
 });
 

@@ -237,7 +237,13 @@ export class Pwf3ObservabilityHub {
   private readonly warnedInvalid = new Set<string>();
   /** Between stop() and the next start(): keep the choice, run no timers. */
   private suspended = false;
-  private lastIdentity?: { instanceId?: string; appVersion?: string; build?: FederationBuildInfo };
+  private lastIdentity?: {
+    instanceId?: string;
+    appVersion?: string;
+    build?: FederationBuildInfo;
+    hostName?: string;
+    profileName?: string;
+  };
 
   constructor(private readonly hooks: Pwf3ObservabilityHooks = {}) {
     this.sessions = hooks.sessions ?? new Pwf3LiveSessions();
@@ -252,7 +258,13 @@ export class Pwf3ObservabilityHub {
     }
   }
 
-  start(identity?: { instanceId?: string; appVersion?: string; build?: FederationBuildInfo }): void {
+  start(identity?: {
+    instanceId?: string;
+    appVersion?: string;
+    build?: FederationBuildInfo;
+    hostName?: string;
+    profileName?: string;
+  }): void {
     if (identity) {
       this.lastIdentity = { ...this.lastIdentity, ...identity };
     }
@@ -372,6 +384,8 @@ export class Pwf3ObservabilityHub {
             instanceId: this.lastIdentity?.instanceId,
             appVersion: this.lastIdentity?.appVersion,
             build: this.lastIdentity?.build,
+            hostName: this.lastIdentity?.hostName,
+            profileName: this.lastIdentity?.profileName,
             now: this.now,
             fetchImpl: this.hooks.otlpFetch,
           });
@@ -412,7 +426,13 @@ export class Pwf3ObservabilityHub {
 
   async configureOtlp(
     args: ConfigureFederationObservabilityToolArgs,
-    identity?: { instanceId?: string; appVersion?: string; build?: FederationBuildInfo },
+    identity?: {
+      instanceId?: string;
+      appVersion?: string;
+      build?: FederationBuildInfo;
+      hostName?: string;
+      profileName?: string;
+    },
   ): Promise<
     | { ok: true; data: ConfigureFederationObservabilityResult }
     | { ok: false; message: string }

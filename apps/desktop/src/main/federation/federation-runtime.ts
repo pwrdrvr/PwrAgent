@@ -47,7 +47,7 @@ import {
 } from "./pwf3-desktop-remote-services";
 import { migrationMethod, migrationProof, restoreGatewayMigration, verifyMigration, type GatewayMigration } from "./pwf3-migration";
 import { gatewayPin, pairingAuthorities, ProductionPolicy, trustedPeerPin } from "./pwf3-production-policy";
-import { resolveActiveProfilePath } from "../profile";
+import { resolveActiveProfileName, resolveActiveProfilePath } from "../profile";
 import { prepareCarrier, type CarrierConfig } from "./pwf3-carrier-host";
 import { observeQuicUpgrade, Pwf3QuicUpgrader } from "./pwf3-quic-upgrade";
 import { openRelay, type RelayLink } from "@pwragent/federation/pwf3-transport/shared-relay";
@@ -3647,17 +3647,26 @@ export class DesktopFederationRuntime {
     });
   }
 
+  private observabilityIdentity(instanceId?: string) {
+    return {
+      ...(instanceId ? { instanceId } : {}),
+      appVersion: this.localHostInfo?.appVersion,
+      build: this.localHostInfo?.build,
+      hostName: this.localHostInfo?.hostname,
+      profileName: resolveActiveProfileName(),
+    };
+  }
+
   async configureFederationObservability(
     args: ConfigureFederationObservabilityToolArgs,
   ): Promise<
     | { ok: true; data: ConfigureFederationObservabilityResult }
     | { ok: false; message: string }
   > {
-    return this.pwf3Observability.configureOtlp(args, {
-      instanceId: this.ensureLocalInstanceId(),
-      appVersion: this.localHostInfo?.appVersion,
-      build: this.localHostInfo?.build,
-    });
+    return this.pwf3Observability.configureOtlp(
+      args,
+      this.observabilityIdentity(this.ensureLocalInstanceId()),
+    );
   }
 
   /** Apply a changed Telemetry export setting to the live exporter. */
@@ -3675,14 +3684,9 @@ export class DesktopFederationRuntime {
     if (request.endAgentSession) this.pwf3Observability.clearOtlpSessionChoice();
     // A status view must not create a Federation identity on a profile that
     // never turned Federation on.
-    const instanceId = this.knownLocalInstanceId();
     const result = await this.pwf3Observability.configureOtlp(
       { flushNow: request.flushNow === true },
-      {
-        ...(instanceId ? { instanceId } : {}),
-        appVersion: this.localHostInfo?.appVersion,
-        build: this.localHostInfo?.build,
-      },
+      this.observabilityIdentity(this.knownLocalInstanceId()),
     );
     return result.ok ? result.data : undefined;
   }
@@ -6771,10 +6775,7 @@ export class DesktopFederationRuntime {
       const mode = config.mode;
       // Host telemetry belongs to this process even when another instance
       // holds the Federation lease or Federation networking is disabled.
-      this.pwf3Observability.start({
-        appVersion: this.localHostInfo?.appVersion,
-        build: this.localHostInfo?.build,
-      });
+      this.pwf3Observability.start(this.observabilityIdentity());
       // The profile-scoped lease decides which app instance may run federation
       // for this profile: instances sharing a profile present the same
       // federation instance identity, so without the lease two of them evict
