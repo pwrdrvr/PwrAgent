@@ -129,6 +129,33 @@ it("filters by repository across computers and keeps same-named projects of othe
   expect(titles()).toEqual(["Acme there", "Acme here"]);
 });
 
+it("keeps a chosen project chosen when only another computer still has it", async () => {
+  const project = { app: { label: "app", repositories: ["github.com/acme/app"] } };
+  const item = key => waiting(key, "approval", "From " + key, minutes(1), { project: "app", ...command() });
+  const none = key => waiting(key, "approval", "From " + key, minutes(2), { project: "none", ...command() });
+  const fleet = inboxFleet([{ id: studio, name: "Studio", projects: project, items: [item("s1")] }, { id: mini, name: "Mini", projects: project }]);
+  const { show, pick, titles, main, tick } = await phone(fleet);
+  const [here, there] = fleet.machines, picked = () => main.querySelector(".inbox-bar select").selectedOptions[0].textContent;
+  const move = async (from, to) => {
+    here.items = from;
+    there.items = to;
+    fleet.change(here);
+    fleet.change(there);
+    for (let i = 0; i < 6; i++) await tick(1000);
+  };
+  await show();
+  await pick("app");
+  await move([], [item("m1")]);
+  expect(titles()).toEqual(["From m1"]);
+  expect(picked()).toBe("app (1)");
+  // Items without a project are one choice too, whichever computer has them.
+  await move([none("s2")], []);
+  await pick("none");
+  await move([], [none("m2")]);
+  expect(titles()).toEqual(["From m2"]);
+  expect(picked()).toBe("none (1)");
+});
+
 it.each([
   ["offline", { state: "not-responding" }, "Mini is offline. Anything waiting there isn’t shown."],
   ["not letting this phone in", { access: undefined }, "This iPhone can’t read the inbox on Mini."],
@@ -190,6 +217,40 @@ it("shows the whole request before it takes an answer, and sends the one that wa
   expect(call.get(5)).toBe("accept");
   expect(document.getElementById("detail").hidden).toBe(true);
   expect(titles()).toEqual(["Publish the package"]);
+});
+
+it("marks every changed line of a diff, also one that looks like a file header", async () => {
+  const text = ["--- a/query.sql", "+++ b/query.sql", "@@ -1,3 +1,3 @@", " select 1;", "--- guard: never drop this table", "+++ counter;"].join("\n");
+  const fleet = inboxFleet([{ id: studio, name: "Studio", items: [waiting("s1", "approval", "Edit a file", minutes(1),
+    command("Codex wants to edit a file", { sections: [{ kind: "diff", label: "query.sql", text }] }))] }]);
+  const { show, open, detail } = await phone(fleet);
+  await show();
+  await open("Edit a file");
+  expect([...detail.querySelectorAll(".inbox-diff span[class]")].map(node => [node.className, node.textContent.trim()]))
+    .toEqual([["removed", "--- guard: never drop this table"], ["added", "+++ counter;"]]);
+  expect(detail.querySelector(".inbox-diff summary small").textContent).toBe("+1 −1");
+});
+
+it("says why an open item does not load when its computer goes away first", async () => {
+  const fleet = pair();
+  const { show, open, detail, tick } = await phone(fleet);
+  await show();
+  await open("Delete the branch");
+  const away = async hidden => {
+    Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+    document.dispatchEvent(new window.Event("visibilitychange"));
+    await tick(1000);
+  };
+  await away(true);
+  fleet.down = true;
+  await away(false);
+  expect(detail.textContent).not.toContain("Loading…");
+  expect(detail.textContent).toContain("Mini is offline. Try again when it reconnects.");
+  // It loads as soon as its computer is back.
+  fleet.down = false;
+  await tick(120_000);
+  expect(detail.textContent).toContain("pnpm publish --tag next");
+  expect(detail.querySelector(".todo-error").hidden).toBe(true);
 });
 
 it("repeats a lost answer under the same ID, and sends one answer for two taps", async () => {

@@ -181,6 +181,9 @@ function mcpDetail(wait: OperatorWait): Body {
   const sections: InboxSection[] = [{ kind: "text", text: mcp.message }];
   const subtitle = readMcpMetaText(mcp._meta, "subtitle");
   if (subtitle) sections.push({ kind: "text", text: subtitle });
+  if (readMcpMetaText(mcp._meta, "riskLevel") === "high") {
+    sections.unshift({ kind: "warning", text: "This action is marked high risk. Check it before you allow it." });
+  }
   if (mcp.computerUse?.warning) sections.unshift({ kind: "warning", text: mcp.computerUse.warning });
   sections.push({ kind: "fact", label: "Server", text: readMcpMetaText(mcp._meta, "connector_name") ?? mcp.serverName });
   if (mcp.computerUse?.appName) sections.push({ kind: "fact", label: "App", text: mcp.computerUse.appName });

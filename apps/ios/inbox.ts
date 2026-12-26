@@ -1,4 +1,4 @@
-import { INBOX_NO_PROJECT, type InboxAnswers, type InboxChoice, type InboxField, type InboxSection } from "../../packages/shared/src/action-inbox";
+import { findInboxProjectGroup, INBOX_NO_PROJECT, type InboxAnswers, type InboxChoice, type InboxField, type InboxSection } from "../../packages/shared/src/action-inbox";
 import { sanitizeProjectDisplayName } from "../../packages/shared/src/connect-display-labels";
 import { decodeInboxReply, encodeInboxCall, type InboxReply } from "../../packages/shared/src/contracts/pwf3-registry";
 import { WireErrorCode, type DetCbor } from "../../packages/shared/src/contracts/pwf3";
@@ -120,8 +120,7 @@ export class InboxScreen {
     }
     const { node, project, order } = this.bar;
     const groups = reads.groups(), { project: selected } = reads;
-    const current = selected && groups.find(({ members }) => members.some(member =>
-      selected.members.some(({ owner, key }) => owner === member.owner && key === member.key)));
+    const current = selected && findInboxProjectGroup(groups, selected);
     const options = [["", "All projects"], ...groups.map(({ id, label, detail, count }) =>
       [id, (sanitizeProjectDisplayName(label) ?? "Project") + (detail ? " · " + detail : "") + " (" + count + ")"])];
     // A chosen project with nothing left in it stays chosen.
@@ -256,14 +255,20 @@ class InboxDetail {
     // A to-do's card holds the link it was made with.
     if (this.shown?.reply.todo && (writable !== this.writable || (route?.session && route.session !== this.session))) this.paint();
     else if (writable !== this.writable) this.paintActions();
-    if (route?.state === "live" && route.revision !== this.revision) void this.read();
+    if (route?.state === "live") {
+      if (route.revision !== this.revision) void this.read();
+    } else if (!this.shown && !this.reading) void this.read();
   }
 
   private async read() {
     const { route } = this;
     if (this.reading) { this.again = true; return; }
-    if (!route || route.state === "connecting") return;
-    if (!route.read || route.state !== "live") return this.say(route.name + " is offline. Try again when it reconnects.");
+    if (route?.state === "connecting") return;
+    if (!route?.read || route.state !== "live") {
+      return this.say(!route ? "That computer is no longer connected."
+        : route.state === "denied" || route.state === "update" ? inboxGap({ route, state: route.state, hidden: 0, withheld: false })!
+          : route.name + " is offline. Try again when it reconnects.");
+    }
     this.reading = true;
     this.revision = route.revision;
     try {
@@ -305,8 +310,11 @@ class InboxDetail {
 
   private say(text: string) {
     this.feedback.hidden = !text;
-    this.feedback.textContent = text;
-    if (!this.feedback.isConnected) this.port.detail.append(this.feedback);
+    // Setting the same text again would make VoiceOver repeat it.
+    if (this.feedback.textContent !== text) this.feedback.textContent = text;
+    // Until the item is read there is only "Loading…" to replace.
+    if (!this.shown && text) this.port.detail.replaceChildren(this.feedback);
+    else if (!this.feedback.isConnected) this.port.detail.append(this.feedback);
   }
 
   /** Nothing more can be done here. Leave what was read on screen. */
@@ -530,9 +538,12 @@ function section({ kind, label, text }: InboxSection): HTMLElement {
     return node;
   }
   const lines = text.split("\n");
-  let added = 0, removed = 0;
+  let added = 0, removed = 0, hunk = false;
   for (const line of lines) {
-    const sign = line.startsWith("+++") || line.startsWith("---") ? "" : line[0];
+    // Inside a hunk these are changed lines, such as a deleted SQL comment.
+    if (line.startsWith("@@")) hunk = true;
+    else if (line.startsWith("diff --git ")) hunk = false;
+    const sign = !hunk && /^(\+\+\+|---)/.test(line) ? "" : line[0];
     if (sign === "+") added++;
     if (sign === "-") removed++;
     code.append(el("span", line + "\n", sign === "+" ? "added" : sign === "-" ? "removed" : ""));

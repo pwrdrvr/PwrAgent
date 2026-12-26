@@ -53,6 +53,7 @@ class Fleet {
       read: call => new Promise((resolve, reject) => {
         expect(this.active).toBe(true);
         this.asked++;
+        machine.asked = (machine.asked ?? 0) + 1;
         this.pending.push({ machine, resolve, reject, reply: this.reply(machine, call) });
         this.peak = Math.max(this.peak, this.pending.length);
       }),
@@ -202,6 +203,26 @@ it("drops the items of a computer that refuses the next read", () =>
 
 it("drops an item that opened and closed between two announcements", () =>
   converges([{ type: "sync", id: "a" }, opened(1), { type: "order", order: "oldest" }, { type: "close", id: "a", index: 0 }]));
+
+it("keeps a refresh that waits for its turn when the next page is read first", async () => {
+  const fleet = new Fleet();
+  for (const time of [1, 2, 3]) fleet.open("a", time, "one");
+  await fleet.run({ type: "sync", id: "a" });
+  await fleet.run(rest);
+  // Four other computers take every place, and then this one is asked again.
+  for (const id of ["b", "c", "d", "e"]) { fleet.open(id, 1, "one"); fleet.announce(fleet.machines.get(id)); }
+  fleet.follow();
+  expect(fleet.pending.map(({ machine }) => machine.id)).toEqual(["b", "c", "d", "e"]);
+  const machine = fleet.machines.get("a"), before = machine.asked;
+  fleet.reads.refresh("a");
+  void fleet.reads.more();
+  expect(machine.asked).toBe(before + 1);
+  await fleet.run(rest);
+  await fleet.run(rest);
+  // Both of its pages, again from the top.
+  expect(machine.asked).toBe(before + 3);
+  fleet.stop.abort();
+});
 
 it.each([16, 32, 64])("reads each of %i computers once, then only the one that changed", async count => {
   const ids = Array.from({ length: count }, (_, i) => "m" + String(i).padStart(2, "0")), asked = [];

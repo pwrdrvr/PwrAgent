@@ -243,7 +243,8 @@ export class InboxReads {
     const current = () => !this.signal.aborted && this.entries.get(route.id) === entry;
     const projects = this.filters()?.(route.id), filter = String(projects);
     entry.reading = true;
-    entry.dirty = false;
+    // The next page alone does not answer a refresh that waits for its turn.
+    if (!extend) entry.dirty = false;
     const depth = extend ? 0 : entry.items.length, asked = route.revision, { session } = route;
     this.running++;
     let revision: string | undefined;

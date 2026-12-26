@@ -32,7 +32,10 @@ export interface ConnectInboxPort {
   /** The thread's latest entries, for an edit that does not list its files. */
   entries(thread: { backend: AppServerBackendKind; threadId: string }): Promise<AppServerThreadEntry[]>;
   respond(request: SubmitServerRequestRequest): Promise<unknown>;
-  reply(request: { backend: AppServerBackendKind; threadId: string; text: string }): Promise<unknown>;
+  /** Resolves to the queue entry that carries the reply. */
+  reply(request: { backend: AppServerBackendKind; threadId: string; text: string }): Promise<string>;
+  /** Whether that entry still waits or was taken. Neither holds once it is cancelled or fails. */
+  replying(queueEntryId: string): boolean;
   dismiss(request: { backend: AppServerBackendKind; threadId: string; messageId: string }): void;
 }
 
@@ -86,12 +89,19 @@ function wellFormed<T>(value: T): T {
  */
 export class ConnectInbox {
   private readonly receipts = new Map<string, Map<string, Receipt>>();
-  // Questions whose reply was accepted. One stays open until the thread takes
-  // the reply from its queue, and must not be answered twice meanwhile.
-  private readonly replied = new Set<string>();
+  // Questions whose reply was accepted, with its queue entry once that is
+  // known. One stays open until the thread takes the reply from its queue, and
+  // must not be answered twice meanwhile.
+  private readonly replied = new Map<string, string | undefined>();
 
   constructor(private readonly port: ConnectInboxPort, private readonly todos: ConnectTodoPort,
     private readonly index: (signal: AbortSignal) => Promise<Inventory>) {}
+
+  /** A reply that never reached its thread leaves the question to be answered. */
+  private hasReply(key: string) {
+    const entry = this.replied.get(key);
+    return this.replied.has(key) && (entry === undefined || this.port.replying(entry));
+  }
 
   private read(index: Inventory, decides: boolean) {
     const threads = inventoryThreads(index);
@@ -99,7 +109,7 @@ export class ConnectInbox {
     const waits = [...buildOperatorWaits({ serverRequests: decides ? serverRequests : [], questions, seenKeys: [] }),
       ...dependencyRequestWaits(this.port.dependencies(), new Set())];
     const open = new Set(waits.map(({ key }) => key));
-    for (const key of this.replied) if (!open.has(key)) this.replied.delete(key);
+    for (const key of this.replied.keys()) if (!open.has(key)) this.replied.delete(key);
     const entries: Entry[] = [];
     let hidden = 0;
     const add = (key: string, backend: AppServerBackendKind, threadId: string,
@@ -114,7 +124,7 @@ export class ConnectInbox {
         key: wait.key, kind: wait.kind, label: boundedText(operatorWaitLabel(wait), 80), title: boundedText(wait.title, 200),
         detail: wait.detail && boundedText(wait.detail, 200), openedAtMs: wait.createdAt,
         ...place(thread), project: undefined,
-        blocking: isBlockingWait(wait) || undefined, answered: this.replied.has(wait.key) || undefined,
+        blocking: isBlockingWait(wait) || undefined, answered: this.hasReply(wait.key) || undefined,
       } };
     });
     for (const todo of this.port.todos()) if (todo.status === "open") add(operatorTodoItemKey(todo.id), todo.backend, todo.threadId, thread => {
@@ -199,7 +209,7 @@ export class ConnectInbox {
         todo: todoDetail(card, connectTodoRow(card, thread, this.todos)) };
     }
     const { digest, detail } = this.present(wait!, await this.options(wait!, thread));
-    const answered = this.replied.has(key);
+    const answered = this.hasReply(key);
     return { item, digest, todo: undefined, request: {
       title: detail.title, sections: detail.sections,
       fields: answered ? [] : detail.fields.map(field => ({
@@ -262,7 +272,7 @@ export class ConnectInbox {
     if (wait.kind !== "question" && !caller.decides()) {
       throw new InboxRefusal(E.ERR_SCOPE_DENIED, "This gateway can’t answer requests on that computer.");
     }
-    if (this.replied.has(key) && choice !== INBOX_DISMISS_CHOICE) {
+    if (this.hasReply(key) && choice !== INBOX_DISMISS_CHOICE) {
       throw new InboxRefusal(E.ERR_CONFLICT, "An answer to this question was already sent.");
     }
     let decision;
@@ -279,9 +289,9 @@ export class ConnectInbox {
     }
     if (decision.type === "reply") {
       // Claim the question before the first await, so a second phone cannot send too.
-      this.replied.add(key);
+      this.replied.set(key, undefined);
       try {
-        await this.port.reply({ backend, threadId, text: decision.text });
+        this.replied.set(key, await this.port.reply({ backend, threadId, text: decision.text }));
       } catch (error) {
         this.replied.delete(key);
         throw new InboxRefusal(E.ERR_INVALID_REQUEST, reason(error, "The answer was not sent."));

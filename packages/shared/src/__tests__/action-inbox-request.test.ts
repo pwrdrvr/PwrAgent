@@ -87,6 +87,13 @@ describe("action inbox requests", () => {
     expect(sections.some(({ kind }) => kind === "warning")).toBe(false);
   });
 
+  it("says when a tool call is marked high risk", () => {
+    const warnings = (riskLevel?: string) => buildInboxRequestDetail(pending("mcpServer/elicitation/request", { serverName: "forge", message: "Merge it?", mode: "form",
+      requestedSchema: { type: "object", properties: {} }, _meta: { pwragent_approval_kind: "mcp_tool_call", ...(riskLevel ? { riskLevel } : {}) } }))
+      .sections.filter(({ kind }) => kind === "warning").length;
+    expect([warnings("high"), warnings("low"), warnings()]).toEqual([1, 0, 0]);
+  });
+
   it("hides a credential in a tool's arguments", () => {
     const detail = buildInboxRequestDetail(form({}, [], { _meta: { tool_params_display: [{ name: "api_key", value: "sk-live-123" }] } }));
     expect(JSON.stringify(detail)).not.toContain("sk-live-123");

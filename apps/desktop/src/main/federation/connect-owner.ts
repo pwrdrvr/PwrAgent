@@ -216,7 +216,9 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
         includeAccounting: false, preserveAutomaticArchive: true,
       })).replay.entries ?? [],
       respond: request => registry.submitServerRequest(request),
-      reply: ({ backend, threadId, text }) => localOperatorQuestionOperations.reply({ backend, threadId, input: [{ type: "text", text }] }),
+      reply: async ({ backend, threadId, text }) =>
+        (await localOperatorQuestionOperations.reply({ backend, threadId, input: [{ type: "text", text }] })).queueEntryId,
+      replying: queueEntryId => registry.locateQueuedEntry(queueEntryId) !== undefined,
       dismiss: request => localOperatorQuestionOperations.dismiss(request),
     },
     todos: {
