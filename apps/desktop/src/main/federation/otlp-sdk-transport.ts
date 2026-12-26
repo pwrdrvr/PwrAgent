@@ -53,7 +53,7 @@ function safeActiveProfileName(): string {
   }
 }
 
-function sanitizeOptionalHostName(value: string | undefined): string | undefined {
+export function sanitizeOptionalAttrValue(value: string | undefined): string | undefined {
   if (!value) return undefined;
   const cleaned = value.replace(/[^\x20-\x7E]/g, "").trim();
   return cleaned.length > 0 ? cleaned.slice(0, MAX_ATTRIBUTE_LENGTH) : undefined;
@@ -69,14 +69,14 @@ function sanitizeSlugSegment(value: string): string {
     .replace(/-+$/g, "");
 }
 
-function sanitizeOptionalProfileSegment(profileName: string | undefined): string | undefined {
-  const cleaned = sanitizeOptionalHostName(profileName);
+export function sanitizeOptionalProfileSegment(profileName: string | undefined): string | undefined {
+  const cleaned = sanitizeOptionalAttrValue(profileName);
   if (!cleaned) return undefined;
   return sanitizeSlugSegment(cleaned) || undefined;
 }
 
 export function shortHostSegment(hostName: string | undefined): string {
-  const cleaned = sanitizeOptionalHostName(hostName);
+  const cleaned = sanitizeOptionalAttrValue(hostName);
   if (!cleaned) return "host";
   if (IPV4_PATTERN.test(cleaned)) {
     return sanitizeSlugSegment(cleaned.replaceAll(".", "-")) || "host";
@@ -179,18 +179,21 @@ export class DynamicOtlpResource implements Resource {
   private current: Resource;
 
   constructor(identity?: OtlpResourceIdentity) {
-    this.appVersion = identity?.appVersion;
+    this.appVersion = sanitizeOptionalAttrValue(identity?.appVersion);
     this.build = sanitizeFederationBuildInfo(identity?.build);
-    this.hostName = sanitizeOptionalHostName(identity?.hostName) ?? sanitizeOptionalHostName(os.hostname());
+    this.hostName = sanitizeOptionalAttrValue(identity?.hostName) ?? sanitizeOptionalAttrValue(os.hostname());
     this.profileName = sanitizeOptionalProfileSegment(identity?.profileName) ?? safeActiveProfileName();
     this.current = this.buildResource();
   }
 
   setIdentity(identity: OtlpResourceIdentity): void {
     let changed = false;
-    if (identity.appVersion && identity.appVersion !== this.appVersion) {
-      this.appVersion = identity.appVersion;
-      changed = true;
+    if (identity.appVersion !== undefined) {
+      const nextVersion = sanitizeOptionalAttrValue(identity.appVersion);
+      if (nextVersion && nextVersion !== this.appVersion) {
+        this.appVersion = nextVersion;
+        changed = true;
+      }
     }
     if (identity.build !== undefined) {
       const nextBuild = sanitizeFederationBuildInfo(identity.build);
@@ -200,7 +203,7 @@ export class DynamicOtlpResource implements Resource {
       }
     }
     if (identity.hostName !== undefined) {
-      const nextHost = sanitizeOptionalHostName(identity.hostName);
+      const nextHost = sanitizeOptionalAttrValue(identity.hostName);
       if (nextHost && nextHost !== this.hostName) {
         this.hostName = nextHost;
         changed = true;
@@ -238,7 +241,7 @@ export class DynamicOtlpResource implements Resource {
         : "Node.js",
     };
     if (this.hostName) attrs["host.name"] = this.hostName;
-    if (this.appVersion) attrs["service.version"] = sanitizeOtlpAttrValue(this.appVersion);
+    if (this.appVersion) attrs["service.version"] = this.appVersion;
     if (this.build) {
       attrs["pwragent.build.kind"] = sanitizeOtlpAttrValue(this.build.kind);
       attrs["deployment.environment.name"] =

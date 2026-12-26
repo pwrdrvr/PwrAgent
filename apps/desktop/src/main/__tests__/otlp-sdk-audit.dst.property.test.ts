@@ -154,6 +154,8 @@ describe("Scaling Audit: multi-flush cardinality and resource allocation", () =>
   });
 
   it("never wipes known host, profile, version, or build on undefined or blank setIdentity calls", () => {
+    expect(new DynamicOtlpResource({ appVersion: "   " }).attributes["service.version"]).toBeUndefined();
+
     const resource = new DynamicOtlpResource({
       appVersion: "1.6.42",
       build: { kind: "development", commitSha: "abc1234", detachedHead: true },
@@ -162,12 +164,19 @@ describe("Scaling Audit: multi-flush cardinality and resource allocation", () =>
     });
     const before = resource.attributes;
     resource.setIdentity({
-      appVersion: undefined,
+      appVersion: "   ",
       build: undefined,
       hostName: "   ",
       profileName: "   ",
     });
     expect(resource.attributes).toBe(before);
+    resource.setIdentity({
+      appVersion: " 1.6.42 ",
+      hostName: " Harold-Mac-Mini-M4.local ",
+      profileName: " dev ",
+    });
+    expect(resource.attributes).toBe(before);
+    expect(resource.attributes["service.version"]).toBe("1.6.42");
     expect(resource.attributes["pwragent.profile"]).toBe("dev");
     expect(resource.attributes["host.name"]).toBe("Harold-Mac-Mini-M4.local");
     expect(resource.attributes["pwragent.build.kind"]).toBe("development");
@@ -636,6 +645,7 @@ describe("DST State-Machine Audit: multi-signal SDK exporter", () => {
 type IdentityHubOp =
   | { kind: "startFull" }
   | { kind: "startTransientUndefined" }
+  | { kind: "startBlankInvalid" }
   | { kind: "sendNowWithIdentity" }
   | { kind: "sendNowPartialUndefined" }
   | { kind: "toggleOff" }
@@ -645,6 +655,7 @@ type IdentityHubOp =
 const identityHubOpArb: fc.Arbitrary<IdentityHubOp> = fc.oneof(
   fc.constant({ kind: "startFull" as const }),
   fc.constant({ kind: "startTransientUndefined" as const }),
+  fc.constant({ kind: "startBlankInvalid" as const }),
   fc.constant({ kind: "sendNowWithIdentity" as const }),
   fc.constant({ kind: "sendNowPartialUndefined" as const }),
   fc.constant({ kind: "toggleOff" as const }),
@@ -694,6 +705,14 @@ async function replayIdentityHubDst(scheduler: fc.Scheduler, ops: IdentityHubOp[
           hostName: undefined,
           profileName: "dev",
         });
+      } else if (op.kind === "startBlankInvalid") {
+        hub.start({
+          instanceId: "   ",
+          appVersion: "   ",
+          build: { kind: "bogus" } as unknown as { kind: "packaged" },
+          hostName: "   ",
+          profileName: "   ",
+        });
       } else if (op.kind === "sendNowWithIdentity") {
         seenFullIdentity = true;
         let done = false;
@@ -734,11 +753,12 @@ async function replayIdentityHubDst(scheduler: fc.Scheduler, ops: IdentityHubOp[
       flushDone = true;
     });
     await drainSchedulerUntil(scheduler, () => flushDone);
-    await finalFlush;
+    const finalStatus = await finalFlush;
 
     expect(lastMetricsAttrs).toBeDefined();
     expect(lastMetricsAttrs!.get("pwragent.profile")).toEqual({ stringValue: "dev" });
     if (seenFullIdentity) {
+      expect(finalStatus.ok && finalStatus.data.localInstanceId).toBe(fullIdentity.instanceId);
       expect(lastMetricsAttrs!.get("service.version")).toEqual({ stringValue: "1.6.42" });
       expect(lastMetricsAttrs!.get("host.name")).toEqual({ stringValue: "Harold-Mac-Mini-M4.local" });
       expect(lastMetricsAttrs!.get("pwragent.build.kind")).toEqual({ stringValue: "development" });
@@ -754,12 +774,13 @@ async function replayIdentityHubDst(scheduler: fc.Scheduler, ops: IdentityHubOp[
 }
 
 describe("DST State-Machine Audit: Pwf3ObservabilityHub resource identity propagation", () => {
-  it("propagates identity learned during read-only Send now and survives transient undefined restarts", () =>
+  it("propagates identity learned during read-only Send now and survives transient undefined or blank restarts", () =>
     fc.assert(
       fc.asyncProperty(fc.scheduler(), (scheduler) =>
         replayIdentityHubDst(scheduler, [
           { kind: "sendNowWithIdentity" },
           { kind: "startTransientUndefined" },
+          { kind: "startBlankInvalid" },
           { kind: "toggleOff" },
           { kind: "toggleOn" },
         ]),

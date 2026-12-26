@@ -29,6 +29,10 @@ import {
 import { snapshotPwf3Telemetry } from "./pwf3-telemetry";
 import { clampOtlpExportIntervalMs, normalizeOtlpEndpoint } from "@pwragent/shared/otlp-export";
 import {
+  sanitizeOptionalAttrValue,
+  sanitizeOptionalProfileSegment,
+} from "./otlp-sdk-transport";
+import {
   FEDERATION_BYTE_ACCOUNTING,
   federationPeerAlias,
   knownFederationPeerAlias,
@@ -266,13 +270,18 @@ export class Pwf3ObservabilityHub {
     profileName?: string;
   }): void {
     if (!identity) return;
+    const instanceId = identity.instanceId?.trim() || undefined;
+    const appVersion = sanitizeOptionalAttrValue(identity.appVersion);
+    const build = sanitizeFederationBuildInfo(identity.build);
+    const hostName = sanitizeOptionalAttrValue(identity.hostName);
+    const profileName = sanitizeOptionalProfileSegment(identity.profileName);
     this.lastIdentity = {
       ...this.lastIdentity,
-      ...(identity.instanceId !== undefined ? { instanceId: identity.instanceId } : {}),
-      ...(identity.appVersion !== undefined ? { appVersion: identity.appVersion } : {}),
-      ...(identity.build !== undefined ? { build: identity.build } : {}),
-      ...(identity.hostName !== undefined ? { hostName: identity.hostName } : {}),
-      ...(identity.profileName !== undefined ? { profileName: identity.profileName } : {}),
+      ...(instanceId !== undefined ? { instanceId } : {}),
+      ...(appVersion !== undefined ? { appVersion } : {}),
+      ...(build !== undefined ? { build } : {}),
+      ...(hostName !== undefined ? { hostName } : {}),
+      ...(profileName !== undefined ? { profileName } : {}),
     };
   }
 
