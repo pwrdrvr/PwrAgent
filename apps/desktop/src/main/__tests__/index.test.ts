@@ -1107,8 +1107,10 @@ describe("bootstrapApp", async () => {
     };
     const originalStarts = legacyOwnerBoot.events.flatMap((name) => starts[name.replace(/\s+/g, "")] ?? []);
     expect(events.filter((name) => name.endsWith(".start"))).toEqual(originalStarts);
+    const { managedEmbeddingAvailable } = await import("../embeddings/managed-embedding-manifest");
     expect(events.filter((name) => name.startsWith("config."))).toEqual([
-      ...(hostName === "desktop" && process.platform === "darwin" && process.arch === "arm64" ? ["config.subscribe"] : []),
+      // Both active-profile hosts reconcile the model selection on supported targets.
+      ...(managedEmbeddingAvailable() ? ["config.subscribe"] : []),
       "config.subscribe",
       "config.subscribe",
       // [observability]: a saved Telemetry export change reaches the hub.

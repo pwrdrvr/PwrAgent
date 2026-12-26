@@ -522,7 +522,7 @@ export function EmbeddingsScreen(props: {
           <SettingsField
             layout="trailing"
             label="Embedding model"
-            searchKeywords={["provider", "BGE Small", "local model", "on this device", "download", "OpenAI", "OpenRouter", "own server"]}
+            searchKeywords={["provider", "BGE Small", "local model", "on this device", "on this Mac", "download", "OpenAI", "OpenRouter", "own server"]}
             sub={(
               <span className="settings-embeddings__status" id={statusId} data-testid="embeddings-status">
                 <span aria-hidden="true" className={`status-dot status-dot--${status.tone}`} />
