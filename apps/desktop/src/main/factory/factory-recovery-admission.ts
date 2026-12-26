@@ -9,7 +9,7 @@ type Ports = {
   read(projectKey: string): Promise<FactoryThreadHold | undefined>;
   /** Whether this process may recover the project now. A reading says nothing about another owner. */
   owns(projectKey: string): boolean;
-  /** A new object whenever the saved Factory settings change. */
+  /** The same object until the saved Factory settings change. */
   settings(): unknown;
   /** Windows show something else for these threads. */
   changed(threadRefs: string[]): void;
@@ -93,9 +93,9 @@ export function createFactoryRecoveryAdmission(ports: Ports) {
     const asked = project.started;
     while (project.running) await project.running;
     if (current(project) && ports.owns(projectKey) && (!refused || project.started > asked)) return;
-    await run(projectKey, project);
-    // A save during the read already made it out of date.
-    if (project.reading && project.reading.settings !== ports.settings()) await run(projectKey, project);
+    do await run(projectKey, project);
+    // A save during a read already made it out of date.
+    while (project.reading && project.reading.settings !== ports.settings());
   }
 
   /** `holds` for one window's list. It never waits: the window hears if a newer reading differs. */

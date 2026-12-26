@@ -1,8 +1,12 @@
 import { createHash } from "node:crypto";
-import { expect, it, vi } from "vitest";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { buildPullRequestStatusKey, buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import type { ForgeRoutingSummary } from "@pwragent/shared/forge-routing";
 import * as navigationIndex from "../app-server/navigation-directory-index";
+import { factoryRecoveryAssignment, factoryRecoveryHold } from "../factory/factory-local-authority";
 import { createFactoryRecoveryStorage } from "../storage/factory-recovery-storage";
 import { WorkflowService } from "../workflows/workflow-service";
 import {
@@ -28,7 +32,25 @@ function expectedRoute({ tracked, workflow, automation, semiAuto }: Row): "ordin
   return automation === "live" && enrolled && semiAuto ? "recovery" : "held";
 }
 
-it("repairs, routes or visibly holds every saved Factory policy", async () => {
+it("sends every saved Factory policy to one route, with a reason whenever it is held", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-factory-policy-"));
+  onTestFinished(async () => {
+    vi.restoreAllMocks();
+    await rm(root, { recursive: true, force: true });
+  });
+  const rows = [true, false, undefined].flatMap((tracked) => (["pr-late", "pr-early"] as const).flatMap((workflow) =>
+    (["none", "observe", "live", "paused", "excluded"] as const).flatMap((automation) =>
+      [true, false].map((semiAuto): Row => ({ tracked, workflow, automation, semiAuto })))));
+  const key = (index: number) => `${project}-${index}`;
+  const factory = useConfig(root, rows.map((row, index) => toml(row, key(index))).join("\n")).config.read("factory");
+  expect(rows.map((row, index) => {
+    const held = factoryRecoveryHold(key(index), factory, threadRef);
+    return { row, route: held ? "held" : factoryRecoveryAssignment(key(index), factory) ? "recovery" : "ordinary" };
+  })).toEqual(rows.map((row) => ({ row, route: expectedRoute(row) })));
+  expect(rows).toHaveLength(60);
+});
+
+it("repairs, routes or visibly holds a saved Factory policy everywhere it is shown", async () => {
   const fixture = await autoFixFixture();
   const { service, coordinator, store, identity, pr, root } = fixture;
   const { wake, activity, poll } = observeOwner(fixture, pr);
@@ -36,36 +58,42 @@ it("repairs, routes or visibly holds every saved Factory policy", async () => {
   await store.setThreadPullRequests({ ...identity, prs: [pr] });
   service["launchRecovery"] = { receipt: () => undefined, observe: vi.fn(), handle } as unknown as typeof service["launchRecovery"];
 
-  for (const tracked of [true, false, undefined]) for (const workflow of ["pr-late", "pr-early"] as const)
-    for (const automation of ["none", "observe", "live", "paused", "excluded"] as const) for (const semiAuto of [true, false]) {
-      const row: Row = { tracked, workflow, automation, semiAuto };
-      const label = JSON.stringify(row);
-      const route = expectedRoute(row);
-      useConfig(root, toml(row));
-      await coordinator.resetForOperator(identity);
-      for (const mock of [wake, activity, handle]) mock.mockClear();
+  // Every policy is checked above. These are one for each way the owner can treat a failure.
+  const rows: Row[] = [
+    { tracked: true, workflow: "pr-late", automation: "none", semiAuto: true },
+    { tracked: false, workflow: "pr-late", automation: "none", semiAuto: true },
+    { tracked: true, workflow: "pr-late", automation: "live", semiAuto: true },
+    { tracked: true, workflow: "pr-late", automation: "live", semiAuto: false },
+    { tracked: false, workflow: "pr-early", automation: "excluded", semiAuto: true },
+  ];
+  for (const row of rows) {
+    const label = JSON.stringify(row);
+    const route = expectedRoute(row);
+    useConfig(root, toml(row));
+    await coordinator.resetForOperator(identity);
+    for (const mock of [wake, activity, handle]) mock.mockClear();
 
-      await poll();
-      const pending = await store.getThreadPrAutoDispatchPending(identity);
-      expect.soft(Boolean(pending), `scheduled ${label}`).toBe(route !== "held");
-      const [state] = await service["listThreadPrAutoFixStates"](identity);
-      const status = await service.getThreadPullRequestAutomationStatus(identity, identity);
-      if (pending) await coordinator.sendPendingNow({ ...identity, fingerprint: pending.pending.fingerprint });
-      expect.soft({ wakes: wake.mock.calls.length, recoveries: handle.mock.calls.length }, `dispatched ${label}`)
-        .toEqual({ wakes: route === "ordinary" ? 1 : 0, recoveries: route === "recovery" ? 1 : 0 });
+    await poll();
+    const pending = await store.getThreadPrAutoDispatchPending(identity);
+    expect.soft(Boolean(pending), `scheduled ${label}`).toBe(route !== "held");
+    const [state] = await service["listThreadPrAutoFixStates"](identity);
+    const status = await service.getThreadPullRequestAutomationStatus(identity, identity);
+    if (pending) await coordinator.sendPendingNow({ ...identity, fingerprint: pending.pending.fingerprint });
+    expect.soft({ wakes: wake.mock.calls.length, recoveries: handle.mock.calls.length }, `dispatched ${label}`)
+      .toEqual({ wakes: route === "ordinary" ? 1 : 0, recoveries: route === "recovery" ? 1 : 0 });
 
-      // Owning the monitoring never depends on the policy. What starts a repair does.
-      expect.soft(status.autoFixActive, `owns monitoring ${label}`).toBe(true);
-      expect.soft(promise.test(status.guidance), `guidance promises ${label}`).toBe(route !== "held");
-      expect.soft(Boolean(status.autoFixHold), `status hold ${label}`).toBe(route === "held");
-      expect.soft(state, `listed ${label}`).toMatchObject({ state: "active" });
-      expect.soft(state?.hold, `listed hold ${label}`).toBe(status.autoFixHold);
-      if (route === "held") {
-        expect.soft(status.guidance, `guidance reason ${label}`).toContain(status.autoFixHold);
-        expect.soft(activity.mock.calls.map(([event]) => event.message), `activity reason ${label}`)
-          .toContainEqual(expect.stringContaining(status.autoFixHold ?? "a hold reason"));
-      }
+    // Owning the monitoring never depends on the policy. What starts a repair does.
+    expect.soft(status.autoFixActive, `owns monitoring ${label}`).toBe(true);
+    expect.soft(promise.test(status.guidance), `guidance promises ${label}`).toBe(route !== "held");
+    expect.soft(Boolean(status.autoFixHold), `status hold ${label}`).toBe(route === "held");
+    expect.soft(state, `listed ${label}`).toMatchObject({ state: "active" });
+    expect.soft(state?.hold, `listed hold ${label}`).toBe(status.autoFixHold);
+    if (route === "held") {
+      expect.soft(status.guidance, `guidance reason ${label}`).toContain(status.autoFixHold);
+      expect.soft(activity.mock.calls.map(([event]) => event.message), `activity reason ${label}`)
+        .toContainEqual(expect.stringContaining(status.autoFixHold ?? "a hold reason"));
     }
+  }
 });
 
 it("keeps the stack blocker beside the Factory hold in activity and guidance", async () => {

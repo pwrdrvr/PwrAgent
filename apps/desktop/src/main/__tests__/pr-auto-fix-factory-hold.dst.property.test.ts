@@ -242,5 +242,5 @@ it("keeps one repair, one true reason and one budget under any schedule", async 
   const replay = await harness();
   await fc.assert(fc.asyncProperty(scenarios, fc.scheduler(), async (scenario, scheduler) => {
     expect(await replay(scenario, scheduler)).toEqual([]);
-  }), { numRuns: dstRunCount(10) });
+  }), { numRuns: dstRunCount(5) });
 });

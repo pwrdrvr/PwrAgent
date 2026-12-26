@@ -163,16 +163,17 @@ it("shares one read among concurrent callers and one more among those refused wh
   expect(held("one")).toBe("a");
 });
 
-it("reads again when settings change while a read is running, even for the caller that started it", async () => {
+it("reads until its answer matches the settings, however many saves land while it reads", async () => {
   const world: World = { hold: "new", owned: true, fails: false, settings: {} };
   const { admission, read, held } = harness(world);
-  let finish!: () => void;
-  read.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve(() => "old"); }));
-  const running = admission.refresh(project);
-  world.settings = {};
-  finish();
-  await running;
-  expect(read).toHaveBeenCalledTimes(2);
+  for (const answer of ["old", "older"]) {
+    read.mockImplementationOnce(async () => {
+      world.settings = {};
+      return () => answer;
+    });
+  }
+  await admission.refresh(project);
+  expect(read).toHaveBeenCalledTimes(3);
   expect(held("one")).toBe("new");
 });
 

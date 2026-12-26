@@ -20,10 +20,10 @@ type Automation = "none" | "observe" | "live" | "paused" | "excluded";
 export type Row = { tracked?: boolean; workflow: "pr-late" | "pr-early"; automation: Automation; semiAuto: boolean; costs?: string };
 export type RecoveryPorts = Parameters<Fixture["service"]["installFactoryLaunchRecovery"]>[0];
 
-export function toml(row: Row): string {
+export function toml(row: Row, projectKey = project): string {
   return [
     "[[factory.projects]]",
-    `project_key = "${project}"`,
+    `project_key = "${projectKey}"`,
     ...row.tracked === undefined ? [] : [`tracked = ${row.tracked}`],
     `workflow = "${row.workflow}"`,
     ...row.semiAuto ? ['autopilot_mode = "semi_auto"'] : [],
@@ -46,7 +46,7 @@ export function useConfig(root: string, text?: string) {
   vi.spyOn(settings, "getDesktopSettingsService").mockReturnValue(new DesktopSettingsService({
     configPath, configStore: config, env: {}, secretStore: new MemoryDesktopSecretStore(),
   }));
-  return { read: () => readFileSync(configPath, "utf8") };
+  return { config, read: () => readFileSync(configPath, "utf8") };
 }
 
 export const plan = "d".repeat(64);
