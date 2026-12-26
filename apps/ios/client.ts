@@ -28,6 +28,7 @@ import { connectKey, hostId } from "../../packages/federation/src/connect";
 import { bindBack, bindSheetDismiss, listControls, openModalDialog, reducedMotion } from "./list-controls";
 import { DashboardSupervisor, RetrySchedule } from "./connection-supervisor";
 import { DashboardState, type Tab } from "./dashboard-state";
+import { turnState } from "./turn-state";
 import { gatewaySession, type GatewayWindow, type RemoteOwner } from "./gateway";
 import { age, groups, route, work, type Computer, type Review, type Thread, type Work } from "./dashboard";
 import { belongs, combine, linked, pairedWith, serves, through } from "./combined";
@@ -173,6 +174,7 @@ const fitComposer = () => {
 window.visualViewport?.addEventListener("resize", fitComposer);
 fitComposer();
 const receipt = byId("receipt");
+const turnLine = byId("turn-state");
 const computersSheet = byId("computers-sheet") as HTMLDialogElement;
 const computersList = byId("computers-list");
 const newThreadSheet = byId("new-thread-sheet") as HTMLDialogElement;
@@ -212,12 +214,16 @@ type ActiveDashboard = {
   machineName(host: Computer, id: string): string;
   /** The listed row for an open thread, with its attached reviews. */
   row(host: Computer, threadKey: string): Work | undefined;
+  /** That row, only while its owner keeps it current. */
+  currentRow(host: Computer, threadKey: string): Work | undefined;
   /** Where a link in a thread of host, or of remote behind it, leads. */
   linked(host: Computer, remote: string | undefined, ref: ThreadLinkRef): ReturnType<typeof linked>;
 };
 let activeDashboard: ActiveDashboard | undefined;
 // The open thread follows access changes that the list learns first.
 let remoteAccessChanged: ((host: Computer) => void) | undefined;
+// The list also learns first that the open thread started or finished a turn.
+let listChanged: (() => void) | undefined;
 const drafts = new Map<string, string>();
 // Images belong to a draft as its text does, under the same key. Their bytes
 // are files on this iPhone until the message is answered for.
@@ -525,6 +531,7 @@ function clearDetailControls() {
   send.setAttribute("aria-disabled", "true");
   receipt.replaceChildren();
   receipt.className = "";
+  turnLine.hidden = true;
   detailTodos.hidden = true;
   detailTodos.replaceChildren();
   editor.value = "";
@@ -1759,6 +1766,12 @@ function openDashboard(returnTo?: ReviewReturn) {
       return resolveRemoteLabels(owners, through(owners)).get(id) ?? nameOf(host, id);
     },
     row: (host, threadKey) => byHost.get(host)?.items.get(threadKey),
+    currentRow: (host, threadKey) => {
+      const owner = byHost.get(host);
+      if (owner?.state !== "Live" || owner.issue) return undefined;
+      const item = owner.items.get(threadKey);
+      return !item?.remote || owner.window?.owners.get(item.remote)?.state === "included" ? item : undefined;
+    },
     linked: (host, remote, ref) => linked(owners, { host, remote }, ref),
   };
 
@@ -1838,6 +1851,7 @@ function openDashboard(returnTo?: ReviewReturn) {
 
   function render(force = false) {
     if (signal.aborted) return;
+    listChanged?.();
     if (force) {
       clearPressState(false);
     } else if (pressedRowKey !== undefined || releaseClearTimer !== undefined) {
@@ -3166,6 +3180,30 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (reason === "offline") deriveLine("mute", "offline", "Offline · reconnecting. Your draft stays on this iPhone.");
     else if (reason === "too-long") deriveLine("fail", "alert", "Too long to send · 16 KiB max");
     else if (derived) uncover();
+    paintTurn();
+  }
+  // Say whether the thread is working. A connection that is down cannot know.
+  function paintTurn() {
+    if (signal.aborted) return;
+    const state = selected && viewer && !denied && !away && !pairing
+      ? turnState(activeDashboard?.currentRow(host, draftKey(selected))) : undefined;
+    const label = turnLine.querySelector("strong")!, when = turnLine.querySelector("span")!;
+    const was = turnLine.hidden, pinned = was === !!state && nearBottom();
+    turnLine.hidden = !state;
+    turnLine.className = state?.tone ?? "";
+    // Only a new label is announced, never the passing minutes.
+    if (label.textContent !== (state?.label ?? "")) label.textContent = state?.label ?? "";
+    if (when.textContent !== (state?.when ?? "")) when.textContent = state?.when ?? "";
+    // The line takes its height from the transcript.
+    if (pinned) detailContent.scrollTop = detailContent.scrollHeight;
+  }
+  if (selected) {
+    const minutes = setInterval(paintTurn, 30000);
+    listChanged = paintTurn;
+    signal.addEventListener("abort", () => {
+      clearInterval(minutes);
+      if (listChanged === paintTurn) listChanged = undefined;
+    }, { once: true });
   }
   function pulse() {
     receipt.classList.remove("pulse");

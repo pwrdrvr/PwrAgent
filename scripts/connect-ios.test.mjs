@@ -5512,3 +5512,105 @@ it("opens a link at the message it names, and comes back to the message that hel
   expect(document.getElementById("detail-title").textContent).toBe("Thread 0");
   expect(detail.scrollTop).toBe(130);
 });
+
+/** One thread on a computer behind the gateway, whose row and owner a test changes. */
+async function listedThread(reads = []) {
+  const owner = "remote-a";
+  const now = { state: "review", owner: "included", updated: 0 };
+  let revision = 0;
+  const follow = vi.fn((_cursor, listener) => listener.ready());
+  const view = await phone({
+    page: () => tuple(3, new Uint8Array(32).fill(revision % 256), tuple(9, revision), undefined, undefined,
+      [tuple(owner, tuple("same", undefined, undefined, "Task A", undefined, 1, undefined, now.updated)
+        .set(17, "codex").set(18, now.state).set(19, false))])
+      .set(10, tuple([tuple("local", "included"), tuple(owner, now.owner, 7, "Laptop", 7)], 90, "local", "Studio")),
+    followDashboard: follow,
+    configureViewer(viewer) {
+      viewer.routing = true;
+      const read = viewer.read;
+      viewer.read = async (method, params, target) => {
+        if (!target) return read(method, params);
+        if (method === "thread.history") reads.push(params);
+        return tuple([tuple("m", [tuple("m", "assistant", "Hello", "message", 0)])], undefined, undefined, tuple(1, 0));
+      };
+    },
+  });
+  now.updated = Date.now();
+  const line = document.getElementById("turn-state");
+  return { ...view, now, line,
+    shown: () => line.hidden ? undefined : [line.className, line.querySelector("strong").textContent, line.querySelector("span").textContent],
+    async list() {
+      revision++;
+      follow.mock.calls.at(-1)[1].reset(new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED));
+      await view.tick(1000);
+    },
+    async open() {
+      view.main.querySelector(".thread").click();
+      await view.tick();
+    } };
+}
+
+it("says when the open thread starts and finishes a turn, without rereading its messages", async () => {
+  const reads = [];
+  const { now, shown, list, open, line, tick } = await listedThread(reads);
+  await list();
+  expect(line.hidden).toBe(true);
+  await open();
+  const opened = reads.length;
+  expect(shown()).toEqual(["idle", "Idle", "Updated just now"]);
+  now.state = "running";
+  await list();
+  expect(shown()).toEqual(["working", "Working", ""]);
+  now.state = "approval";
+  await list();
+  expect(shown().slice(0, 2)).toEqual(["waiting", "Approval needed"]);
+  now.state = "review";
+  now.updated = Date.now();
+  await list();
+  // The age is redrawn every 30 seconds.
+  await tick(3.5 * 60_000);
+  expect(shown()).toEqual(["idle", "Idle", "Updated 3m ago"]);
+  expect(opened).toBeGreaterThan(0);
+  expect(reads).toHaveLength(opened);
+  // Only the label is announced. The minutes change in silence.
+  expect(line.querySelector("strong").getAttribute("role")).toBe("status");
+  expect(line.querySelector("span").closest("[role=status]")).toBeNull();
+  back();
+  expect(line.hidden).toBe(true);
+});
+
+const listedStates = ["running", "review", "recent", "approval", "input", "question", "failed", "held", "blocked", "a-later-state"];
+it("never says a thread works, or rests, unless its owner says so now", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(fc.oneof(
+    fc.record({ state: fc.constantFrom(...listedStates) }),
+    fc.record({ owner: fc.constantFrom("included", "not-responding", "needs-update") }),
+    fc.constant({ drop: true }),
+  ), { minLength: 1, maxLength: 8 }), async steps => {
+    vi.resetModules();
+    resetPage();
+    const view = await listedThread();
+    await view.list();
+    await view.open();
+    for (const step of steps) {
+      if (step.drop) {
+        view.disconnect(ownerId);
+        await view.tick();
+        expect(view.shown()).toBeUndefined();
+        await view.tick(60_000);
+      } else {
+        Object.assign(view.now, step);
+        await view.list();
+      }
+      const shown = view.shown();
+      const known = view.now.owner === "included";
+      expect(shown?.[1] === "Working").toBe(known && view.now.state === "running");
+      // "recent" can hide a snoozed thread that still runs.
+      expect(shown?.[1] === "Idle").toBe(known && view.now.state === "review");
+      if (!known) expect(shown).toBeUndefined();
+    }
+  }), { numRuns: 15, examples: [
+    [[{ state: "running" }, { owner: "not-responding" }]],
+    [[{ state: "running" }, { drop: true }]],
+    [[{ state: "recent" }]],
+  ] });
+}, 60_000);
