@@ -3,7 +3,7 @@
 // capture screenshots. jsdom has no layout, so padding, button width,
 // auto-grow and caret visibility are checked here.
 //
-//   node scripts/ios-composer-geometry.mjs [--source <dir with client.ts and Web/>] [--out <dir>] [--no-assert]
+//   node scripts/ios-composer-geometry.mjs [--source <dir with client.ts and Web/>] [--out <dir>] [--no-assert] [--webkit]
 //
 // The page is the real bundle (esbuild, as Xcode builds it). Only the owner
 // is fake: openViewer serves two threads and a short transcript.
@@ -15,7 +15,7 @@ import { build } from "esbuild";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 // Playwright is a desktop development dependency.
-const { chromium } = createRequire(join(root, "apps/desktop/package.json"))("@playwright/test");
+const { chromium, webkit } = createRequire(join(root, "apps/desktop/package.json"))("@playwright/test");
 const args = process.argv.slice(2);
 const option = name => {
   const index = args.indexOf(name);
@@ -44,6 +44,9 @@ export async function openViewer(host, identity, signal, changed, offline) {
     navigation: 3, todos: 0, scopes: globalThis.__scopes ?? 7, dashboard: false,
     steer: true, checkLiveness: noop, close: () => identity.socket.close(), followThread: noop, followText: noop,
     async read(method, params) {
+      if (method === "command.receipt" || (method === "command.dispatch" && globalThis.__queue === true)) {
+        return tuple(params.get(3), host.id, undefined, "accepted", undefined, undefined, undefined, "entry");
+      }
       if (method === "command.dispatch") return tuple(params.get(3), host.id, params.get(5), "dispatched");
       if (method === "thread.history") {
         return tuple(texts.map(([role, text], i) => tuple("t" + i, [tuple("m" + i, role, text, "message", 0)])), undefined, undefined, tuple(1, 0))
@@ -90,7 +93,8 @@ const bridge = `(() => {
 
 const failures = [];
 const expect = (ok, message) => { if (!ok) failures.push(message); };
-const browser = await chromium.launch();
+// The app is a WebKit page. --webkit needs `playwright install webkit`.
+const browser = await (args.includes("--webkit") ? webkit : chromium).launch();
 try {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true });
   await page.addInitScript(bridge);
@@ -172,6 +176,25 @@ try {
       expect(Math.max(row.note.bottom, row.labels[1].bottom) <= row.field.y, "the choice covers the field at " + width + "px");
       await busy.screenshot({ path: join(out, choice.toLowerCase() + "-" + width + ".png") });
     }
+    // A queued reply keeps its line, and the next draft can still go.
+    await busy.evaluate("globalThis.__queue = true;");
+    for (const [i, text] of ["Then update the release notes", "Use the shorter title", "Check the links too"].entries()) {
+      await busy.locator("footer textarea").fill(text);
+      expect(await busy.locator("#send").getAttribute("aria-disabled") === "false", "Send is blocked behind " + i + " queued replies");
+      if (i === 2) break;
+      await busy.locator("#send").tap({ force: true });
+      await busy.waitForTimeout(100);
+    }
+    const waiting = await busy.evaluate(`(() => {
+      const box = node => { const r = node.getBoundingClientRect(); return { x: r.x, y: r.y, right: r.right, bottom: r.bottom }; };
+      return { line: box(document.getElementById("receipt")), text: document.getElementById("receipt").textContent,
+        note: box(document.getElementById("delivery-note")), last: box([...document.querySelectorAll("#delivery label")].at(-1)),
+        field: box(document.getElementById("composer")), wide: document.documentElement.scrollWidth };
+    })()`);
+    expect(waiting.text.startsWith("2 replies queued on M4 Mini"), "the queued line reads " + waiting.text);
+    expect(Math.max(waiting.line.right, waiting.note.right, waiting.wide) <= width, "a queued reply overflows " + width + "px");
+    expect(waiting.last.right <= waiting.note.x && waiting.note.bottom <= waiting.field.y, "the note overlaps at " + width + "px");
+    await busy.screenshot({ path: join(out, "queued-" + width + ".png") });
     await busy.close();
   }
   writeFileSync(join(out, "heights.json"), JSON.stringify({ empty, heights }, null, 2));

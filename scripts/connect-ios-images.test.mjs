@@ -596,6 +596,60 @@ it("does not repeat a turn whose answer was lost, and then deletes its files", a
   await vi.waitFor(() => expect(net.files.size).toBe(0));
 });
 
+/** Make Studio queue every reply. Returns what became of each, by its text. */
+function queueing(net) {
+  const { replies } = net.studio.port, { submit, get } = replies;
+  const states = new Map(), texts = new Map();
+  const shape = receipt => {
+    const state = states.get(texts.get(receipt.id)) ?? "queued";
+    if (state === "queued") return { ...receipt, state: "accepted", queueEntryId: "entry-" + receipt.id, result: { queueStatus: "queued" } };
+    return state === "failed" ? { ...receipt, state: "completed", outcome: "failed" } : receipt;
+  };
+  replies.submit = async (caller, request, ...rest) => {
+    const receipt = await submit(caller, request, ...rest);
+    texts.set(receipt.id, request.request.input.find(part => part.type === "text").text);
+    return shape(receipt);
+  };
+  replies.get = async (...args) => {
+    const receipt = await get(...args);
+    return receipt && shape(receipt);
+  };
+  return states;
+}
+
+it("keeps the images of two queued replies apart through a restart, a failure and a delivery", async () => {
+  const net = await network();
+  const states = queueing(net);
+  let page = await launch(net), editor = await page.thread("same on " + gatewayId);
+  for (const [n, text] of [[1, "First"], [2, "Second"]]) {
+    page.paste(editor, { files: [png(n)] });
+    await page.ready(composer, 1);
+    page.type(editor, text);
+    page.$("#send").click();
+    await said(page, n === 1 ? "Queued on Studio · First" : "2 replies queued on Studio · First");
+  }
+  const held = () => [JSON.parse(net.keychain.get(gatewayId) || "[]")].flat();
+  const [first, second] = held().map(item => item.images[0].id);
+  expect(held().map(({ text }) => text)).toEqual(["First", "Second"]);
+  expect([...net.files.keys()].sort()).toEqual([first, second].sort());
+  states.set("First", "failed");
+  page = await launch(net);
+  editor = await page.thread("same on " + gatewayId);
+  await said(page, "Turn failed. Draft restored.");
+  await page.ready(composer, 1);
+  expect(editor.value).toBe("First");
+  expect(held().map(({ text }) => text)).toEqual(["Second"]);
+  expect([...net.files.keys()].sort()).toEqual([first, second].sort());
+  states.set("Second", "sent");
+  page = await launch(net);
+  editor = await page.thread("same on " + gatewayId);
+  await said(page, "Sent");
+  await soon(() => expect([...net.files.keys()]).toEqual([first]));
+  await page.ready(composer, 1);
+  expect(held()).toEqual([]);
+  expect(net.studio.turns.map(({ text, images }) => ({ text, images }))).toEqual([{ text: "First", images: [1] }, { text: "Second", images: [2] }]);
+});
+
 it.each(["put", "stage"])("never shows an instance ID from a refusal by %s", async step => {
   const net = await network();
   const page = await launch(net);
@@ -677,6 +731,31 @@ it.each([
   page.$("#send").click();
   await said(page, "Sent");
   expect((owner === boxId ? net.box : net.studio).turns).toEqual([{ thread: "same", text: "Words", images: [] }]);
+});
+
+it("notices what became of a queued reply while a stopped upload held the composer", async () => {
+  const net = await network(), states = queueing(net);
+  let held;
+  const page = await launch(net, { frame: () => puts() ? held?.promise : undefined });
+  const editor = await page.thread("same on " + gatewayId);
+  page.type(editor, "First");
+  page.$("#send").click();
+  await said(page, "Queued on Studio · First");
+  page.paste(editor, { files: [png(1, 300, 200, 400_000)] });
+  await page.ready(composer, 1);
+  held = Promise.withResolvers();
+  page.$("#send").click();
+  await vi.waitFor(() => expect(page.$(composer + " .shot progress")).toBeTruthy());
+  // The owner's last change of the turn lands while the upload is out.
+  states.set("First", "sent");
+  net.studio.changed();
+  await pass(1000);
+  page.$$("#receipt button").find(button => button.textContent === "Stop").click();
+  held.resolve();
+  await soon(() => expect(net.keychain.get(gatewayId)).toBe(""));
+  // "Sent" would read as this message's own.
+  expect(page.$("#receipt").textContent).toContain("Stopped. Nothing was sent.");
+  await page.ready(composer, 1);
 });
 
 it("stops an upload without sending", async () => {

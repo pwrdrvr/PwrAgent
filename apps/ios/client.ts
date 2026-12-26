@@ -1985,10 +1985,17 @@ function openDashboard(returnTo?: ReviewReturn) {
     const included = owners.filter(shows);
     const panel = recoveryPanel(included);
     if (panel) nodes.push(panel);
-    for (const owner of pending) for (const item of owner.pending!.values()) {
-      const machine = item.thread.remote ? nameOf(owner.host, item.thread.remote) : displayName(owner.host);
-      nodes.push(button("Check delivery · " + machine + " · " + item.thread.title,
-        () => connect(owner.host, item.thread), "notice"));
+    for (const owner of pending) {
+      const threads = new Map<string, { thread: Thread; count: number }>();
+      for (const { thread } of owner.pending!.values()) {
+        const key = route(owner.host, thread);
+        threads.set(key, { thread, count: (threads.get(key)?.count ?? 0) + 1 });
+      }
+      for (const { thread, count } of threads.values()) {
+        const machine = thread.remote ? nameOf(owner.host, thread.remote) : displayName(owner.host);
+        nodes.push(button("Check delivery · " + machine + " · " + thread.title + (count > 1 ? " · " + count + " replies" : ""),
+          () => connect(owner.host, thread), "notice"));
+      }
     }
     for (const owner of problems) {
       if (owner.state === "Sign in") nodes.push(button("Sign in · " + displayName(owner.host), () => connect(owner.host), "notice"));
@@ -3027,7 +3034,23 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   let revision = 0, attempts = 0, loading = false, dirty = false, submitting = false;
   let retry: ReturnType<typeof setTimeout> | undefined;
   let update: ReturnType<typeof setTimeout> | undefined;
-  let pending: Pending | undefined;
+  // Every reply this iPhone still answers for in this thread, oldest first.
+  const held = () => selected ? replies(host).held(selected) : [];
+  // What their owner said of them on this connection. A reply is in queued only
+  // while its owner's last answer was a queue entry. Delivery of any other held
+  // reply is unknown or needs the operator, so nothing more is sent.
+  const queued = new Set<string>(), ended = new Map<string, "failed" | "cancelled" | "unsent">();
+  const unsettled = () => held().find(item => !queued.has(item.id));
+  // A lost link, an owner that went away and an access change each end what was
+  // confirmed. So does an answer to a question asked before one of them.
+  let era = 0;
+  const forget = () => {
+    era++;
+    queued.clear();
+    askedAt = 0;
+    clearTimeout(nextCheck);
+    nextCheck = undefined;
+  };
   // A reply carries no transcript position. Only stick follows the reader:
   // it says whether new items should scroll into view or raise the pill.
   let resolving = false, denied = false, stick = true;
@@ -3166,7 +3189,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   const blocker = () => sendBlocker({
     open: !signal.aborted && !denied && !!selected && !pairing && connected,
     online: !!viewer && !away, replyable: viewer ? replyable() : replyScope,
-    submitting, pending: !!pending, text: editor.value,
+    submitting, pending: !!unsettled(), text: editor.value,
     images: shots?.count ?? 0, reading: !!shots?.waiting, imagesRefused: !!blockedImages(),
   });
   // Receipt flows own the line while they run. A blocker line is derived
@@ -3191,7 +3214,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   }
   function uncover() {
     const previous = covered;
-    if (!previous) return clearLine();
+    if (!previous) return submitting ? clearLine() : clearNotice();
     covered = undefined;
     derived = false;
     receipt.className = previous.tone;
@@ -3206,7 +3229,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (pinned) detailContent.scrollTop = detailContent.scrollHeight;
     }
     for (const input of delivery.querySelectorAll("input")) input.checked = input.value === choice;
-    deliveryNote.textContent = choice === "steer" ? "Joins the running turn" : "Waits for this turn to end";
+    // The owner keeps the order of what it queued, whatever comes next.
+    deliveryNote.textContent = queued.size ? "Waits behind your queued reply"
+      : choice === "steer" ? "Joins the running turn" : "Waits for this turn to end";
   }
   delivery.onchange = event => {
     choice = (event.target as HTMLInputElement).value === "queue" ? "queue" : "steer";
@@ -3291,18 +3316,44 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     }
   }
 
-  function showPending(outcome?: "failed" | "cancelled") {
-    if (!pending) return;
+  function showPending(item: Pending) {
     resolving = false;
-    const actions = denied || !replyable() ? [] : [button("Check delivery", () => void checkDelivery())];
-    line(outcome ? "fail" : "warn", "alert", outcome ? "Turn " + outcome + " · Resolve before resending" : "Reply not confirmed",
-      ...actions, button("Resolve", () => resolvePending(outcome)));
+    const outcome = ended.get(item.id);
+    const actions = denied || !replyable() ? [] : [checkButton()];
+    line(outcome ? "fail" : "warn", "alert", outcome === "unsent" ? "Not sent · Resolve before sending more"
+      : outcome ? "Turn " + outcome + " · Resolve before resending" : "Reply not confirmed",
+      ...actions, button("Resolve", () => resolvePending(item)));
+    updateSend();
+  }
+  const checkButton = () => button("Check delivery", () => void checkDelivery(true));
+  // The line that says what is queued. Any other line has news of its own.
+  let queuedLine: Node | null = null;
+  /** Say where the held replies stand. One that blocks Send comes first. */
+  function showHeld() {
+    const blocking = unsettled(), items = held(), first = items[0];
+    if (blocking) return showPending(blocking);
+    if (!first) return clearLine();
+    const text = first.text.trim().replace(/\s+/g, " ");
+    const preview = text.length > 48 ? text.slice(0, 47) + "…" : text;
+    line(undefined, "clock", [(items.length > 1 ? items.length + " replies queued on " : "Queued on ") + named(), preview,
+      first.images && counted(first.images.length)].filter(Boolean).join(" · "), checkButton());
+    queuedLine = receipt.firstChild;
+  }
+  /** Drop a passing notice. A held reply keeps its own line. */
+  function clearNotice() {
+    clearLine();
+    if (viewer && replyable() && held().length) showHeld();
+  }
+  /** Show a notice, unless a held reply still needs the operator. */
+  function conclude(show: () => void) {
+    if (unsettled()) showHeld();
+    else show();
     updateSend();
   }
 
-  function resolvePending(outcome?: "failed" | "cancelled") {
-    const item = pending;
-    if (submitting || !item) return;
+  function resolvePending(item: Pending) {
+    if (submitting || !replies(host).has(item)) return;
+    const outcome = ended.get(item.id);
     resolving = true;
     const original = element("textarea", "");
     original.readOnly = true;
@@ -3311,10 +3362,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     const key = draftKey(item.thread);
     const hasDraft = () => drafts.get(key) || draftImages.get(key)?.used || (same(item.thread) && editor.value);
     const resolve = async (restore: boolean) => {
-      if (signal.aborted || submitting || pending !== item) return;
+      if (signal.aborted || submitting || !replies(host).has(item)) return;
       if (restore) {
         // A newer draft belongs to the operator. Keep both texts available.
-        if (hasDraft()) return resolvePending(outcome);
+        if (hasDraft()) return resolvePending(item);
         setDraft(key, item.text);
         if (item.images) imagesOf(host, key).restore(item.images);
         if (same(item.thread)) {
@@ -3328,16 +3379,22 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         // An earlier restore can have failed while the receipt survived.
         // Flush the visible draft even when the operator now chooses Clear.
         await saveLocal(host);
-        await finish(item, () => line(undefined, restore ? "alert" : "check",
+        if (await finish(item)) conclude(() => line(undefined, restore ? "alert" : "check",
           restore ? "Draft restored. Check the thread before sending again." : "Receipt cleared"));
       } catch { storageFailure(); }
       finally {
         submitting = false;
         updateSend();
+        recheck();
       }
     };
-    const warning = outcome ? "Turn " + outcome + "." : "This reply may have arrived.";
-    line("warn", "alert", warning + " Check the thread before resending.", button("Back", () => showPending(outcome)));
+    const warning = outcome === "unsent" ? "This reply was not sent."
+      : outcome ? "Turn " + outcome + "." : "This reply may have arrived.";
+    line("warn", "alert", warning + " Check the thread before resending.", button("Back", () => {
+      resolving = false;
+      showHeld();
+      recheck();
+    }));
     if (item.text) receipt.append(original);
     if (item.images) receipt.append(imageCount(item.images.length));
     if (!hasDraft()) {
@@ -3347,19 +3404,20 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     receipt.append(button("Clear local receipt", () => void resolve(false)));
   }
 
-  async function finish(item: Pending, show: () => void) {
-    if (signal.aborted || pending !== item) return;
+  /** Release this reply's receipt and no other. */
+  async function finish(item: Pending) {
+    if (signal.aborted || !replies(host).has(item)) return false;
     await replies(host).change(item, "release");
     activeDashboard?.receiptsChanged(host);
     if (item.images) void sweepImages(host).catch(() => {});
-    if (signal.aborted) return;
-    pending = undefined;
+    queued.delete(item.id);
+    ended.delete(item.id);
+    if (signal.aborted) return false;
     resolving = false;
-    show();
-    updateSend();
+    return true;
   }
   // Put an unsent message back in its composer. A newer draft is never lost.
-  async function returned(item: Pending, show: () => void) {
+  async function returned(item: Pending) {
     const key = draftKey(item.thread);
     if (drafts.get(key) || draftImages.get(key)?.used) return false;
     setDraft(key, item.text);
@@ -3369,96 +3427,193 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       fit();
     }
     await saveLocal(host);
-    await finish(item, show);
-    return true;
+    return finish(item);
   }
   function sent() {
     line(undefined, "check", "Sent");
     const shown = receipt.firstChild;
     sentClear = setTimeout(() => {
-      if (receipt.firstChild === shown) clearLine();
+      if (receipt.firstChild === shown) clearNotice();
       // A reason covering it must not bring a stale "Sent" back.
       else if (covered?.nodes[0] === shown) covered = undefined;
     }, 4000);
   }
 
-  // Live transcript pushes bypass load(). A turn boundary is a reason to
-  // ask about the exact queued request, never proof that it was accepted.
-  let queued: Pending | undefined, boundaryDuringCheck = false;
-  async function checkDelivery(submit = false) {
-    const item = pending;
-    if (!item || !same(item.thread) || submitting || resolving || !viewer || !replyable() || signal.aborted) return;
-    submitting = true;
-    queued = undefined;
-    boundaryDuringCheck = false;
-    line(undefined, "clock", submit ? "Sending…" : "Checking delivery…");
-    updateSend();
+  type Answer = "queued" | "sent" | "failed" | "cancelled" | "unknown" | "unsent";
+  /** Send one reply, or look up its receipt. Undefined: this view stopped asking. */
+  async function ask(session: Viewer, item: Pending, submit: boolean): Promise<Answer | undefined> {
+    const stale = () => signal.aborted || viewer !== session || (session.scopes & 7) !== 7;
+    const target = tuple(item.thread.id, item.thread.backend);
+    const owner = item.thread.remote ?? host.id;
     try {
-      check(item.device === host.device && item.host === host.id);
-      if (submit) {
-        try {
-          await replies(host).change(item, "hold");
-        } catch (error) {
-          if (!signal.aborted) {
-            pending = replies(host).items.get(draftKey(item.thread));
-            if (pending) showPending();
-            else if (error instanceof PendingRepliesFull) line("fail", "alert",
-              "Pending replies reached 128 KiB. Nothing was sent. Go back and use Check delivery to resolve earlier replies, then try again.");
-            else line("fail", "alert", "Couldn’t save the reply on this iPhone. Nothing was sent. Your draft is still here.");
-          }
-          return;
-        }
-        activeDashboard?.receiptsChanged(host);
-        if (signal.aborted) return;
-        const key = draftKey(item.thread);
-        if (item.images) draftImages.get(key)?.clear();
-        if (drafts.get(key) === item.text) setDraft(key, "");
-        if (same(item.thread) && editor.value === item.text) {
-          editor.value = "";
-          fit();
-        }
-        updateSend();
-        // The pending receipt is already durable. Commit the draft transition
-        // before dispatch so even a lost reply cannot revive a sent draft.
-        await saveLocal(host);
-        if (signal.aborted || !viewer || (viewer.scopes & 7) !== 7) return;
-      }
-      const target = tuple(item.thread.id, item.thread.backend);
-      const session = viewer;
-      const owner = item.thread.remote ?? host.id;
       const params = submit ? await turnDispatch(owner, target, item.id, item.created, item.text,
         item.images?.map(({ digest, type }) => ({ digest: imageBytes(digest), type })), item.steer)
         : tuple("turn.start", owner, item.id, target);
-      if (signal.aborted || session !== viewer || (session.scopes & 7) !== 7) return;
+      if (signal.aborted) return;
+      // Saving the receipt takes time. What let this reply go can have ended.
+      if (submit && (stale() || !replyable() || held().some(({ id }) => id !== item.id && !queued.has(id)))) return "unsent";
+      if (stale()) return;
+      const asked = era;
       const result = await session.read(submit ? "command.dispatch" : "command.receipt", params, item.thread.remote);
-      if (signal.aborted || viewer !== session || (session.scopes & 7) !== 7) return;
+      if (stale()) return;
       check(result.get(1) === item.id && result.get(2) === owner);
       const state = result.get(4), outcome = result.get(10);
-      if (state === "completed" && (outcome === "failed" || outcome === "cancelled")) {
-        if (!await returned(item, () => line("fail", "alert", "Turn " + outcome + ". Draft restored. Check the thread before resending.",
-          button("Dismiss", clearLine)))) return showPending(outcome);
-      } else if (state === "dispatched" || state === "completed") {
-        await finish(item, sent);
-      } else if (state === "accepted" && result.has(8)) {
-        queued = item;
-        const text = item.text.trim().replace(/\s+/g, " ");
-        const preview = text.length > 48 ? text.slice(0, 47) + "…" : text;
-        const label = ["Queued on " + named(), preview, item.images && counted(item.images.length)].filter(Boolean).join(" · ");
-        line(undefined, "clock", label, button("Check delivery", () => void checkDelivery()));
-      } else showPending();
+      if (state === "completed" && (outcome === "failed" || outcome === "cancelled")) return outcome;
+      if (state === "dispatched" || state === "completed") return "sent";
+      if (state !== "accepted" || !result.has(8)) return "unknown";
+      if (asked === era) return "queued";
+      askAgain = true;
+      return "unknown";
     } catch (error) {
       // The other owner no longer accepts replies. Keep the receipt: a
       // refusal can also arrive after that owner accepted the turn.
       if (remote && accessDenied(error)) refused = true;
+      if (submit) throw error;
+      return stale() ? undefined : "unknown";
+    }
+  }
+
+  /** Apply an owner's answer to the one reply it names. Returns what to say. */
+  async function applyAnswer(item: Pending, answer: Answer) {
+    // An owner without a record does not change what this iPhone knows.
+    if (answer !== "unknown" || ended.get(item.id) !== "unsent") ended.delete(item.id);
+    if (answer === "queued") {
+      queued.add(item.id);
+      return;
+    }
+    queued.delete(item.id);
+    if (answer === "sent") return await finish(item) ? sent : undefined;
+    if (answer === "unknown") return;
+    ended.set(item.id, answer);
+    if (await returned(item)) return () => line("fail", "alert", answer === "unsent"
+      ? "The connection changed. Nothing was sent. Your draft is still here."
+      : "Turn " + answer + ". Draft restored. Check the thread before resending.", ...(answer === "unsent" ? [] : [button("Dismiss", clearNotice)]));
+  }
+
+  // The session whose receipts are being looked up. A change that lands
+  // meanwhile asks once more: its answer can predate that change.
+  let asking: Viewer | undefined, askAgain = false, tell = false;
+  function recheck() {
+    if (!askAgain || submitting || resolving) return;
+    askAgain = false;
+    void checkDelivery();
+  }
+  /**
+   * Ask the owner about each held reply by its own ID. Never submits. A reply
+   * known to be queued is looked up quietly, and the composer stays open.
+   */
+  async function checkDelivery(tapped = false) {
+    const session = viewer;
+    if (signal.aborted || !session || !replyable()) return;
+    if (submitting || resolving || asking === session) {
+      askAgain = true;
+      if (tapped && !submitting && !resolving) {
+        tell = true;
+        line(undefined, "clock", "Checking delivery…");
+      }
+      return;
+    }
+    const items = held();
+    if (!items.length) return;
+    askAgain = false;
+    tell = tapped || !!unsettled();
+    if (tell) line(undefined, "clock", "Checking delivery…");
+    updateSend();
+    asking = session;
+    askedAt = Date.now();
+    clearTimeout(nextCheck);
+    nextCheck = undefined;
+    const answers = await Promise.all(items.map(item => ask(session, item, false)));
+    if (asking === session) asking = undefined;
+    if (signal.aborted || viewer !== session) return;
+    // A reply being sent or resolved owns the line and the receipts.
+    if (submitting || resolving) {
+      askAgain = true;
+      return;
+    }
+    if (tell || answers.some((answer, i) => answer !== "queued" || !queued.has(items[i]!.id))) {
+      submitting = true;
+      updateSend();
+      let notice: (() => void) | undefined;
+      for (const [i, item] of items.entries()) {
+        const answer = answers[i];
+        // A receipt that could not be saved or cleared stays, and blocks Send.
+        if (answer && replies(host).has(item)) notice = await applyAnswer(item, answer).catch(() => undefined) ?? notice;
+        if (signal.aborted) return;
+      }
+      submitting = false;
+      // "Sent" for an earlier reply must not replace what a later one was told.
+      const shown = derived ? covered?.nodes[0] : receipt.firstChild;
+      const other = !tell && notice === sent && !!shown && shown !== queuedLine && !unsettled();
+      if (!other && viewer === session && (session.scopes & 7) === 7) conclude(notice ?? showHeld);
+      updateSend();
+    }
+    recheck();
+  }
+
+  // A busy thread refreshes with each change, and each check asks about every
+  // held reply. Space the checks by that number, so the lookups follow the
+  // refreshes. The last refresh still gets its check.
+  let askedAt = 0, nextCheck: ReturnType<typeof setTimeout> | undefined;
+  function checkRefreshed() {
+    const spacing = 400 * (held().length - 1);
+    // A clock set back must not push the next check out with it.
+    const wait = Math.min(spacing, askedAt + spacing - Date.now());
+    if (wait <= 0) void checkDelivery();
+    else nextCheck ??= setTimeout(() => {
+      nextCheck = undefined;
+      void checkDelivery();
+    }, wait);
+  }
+  signal.addEventListener("abort", () => clearTimeout(nextCheck), { once: true });
+
+  /** Send a new reply once its receipt is durable. */
+  async function dispatch(item: Pending) {
+    if (!same(item.thread) || submitting || resolving || !viewer || !replyable() || signal.aborted) return;
+    submitting = true;
+    line(undefined, "clock", "Sending…");
+    updateSend();
+    try {
+      check(item.device === host.device && item.host === host.id);
+      try {
+        await replies(host).change(item, "hold", queued);
+      } catch (error) {
+        if (!signal.aborted) {
+          if (unsettled()) showHeld();
+          else if (error instanceof PendingRepliesFull) line("fail", "alert",
+            "Pending replies reached 128 KiB. Nothing was sent. Go back and use Check delivery to resolve earlier replies, then try again.");
+          else line("fail", "alert", "Couldn’t save the reply on this iPhone. Nothing was sent. Your draft is still here.");
+        }
+        return;
+      }
+      activeDashboard?.receiptsChanged(host);
+      if (signal.aborted) return;
+      const key = draftKey(item.thread);
+      if (item.images) draftImages.get(key)?.clear();
+      if (drafts.get(key) === item.text) setDraft(key, "");
+      if (same(item.thread) && editor.value === item.text) {
+        editor.value = "";
+        fit();
+      }
+      updateSend();
+      // The pending receipt is already durable. Commit the draft transition
+      // before dispatch so even a lost reply cannot revive a sent draft.
+      await saveLocal(host);
+      if (signal.aborted) return;
+      const answer = viewer ? await ask(viewer, item, true) : "unsent";
+      if (answer) conclude(await applyAnswer(item, answer) ?? showHeld);
+    } catch (error) {
       // A reason for the images means the computer never took the turn.
       const reason = reasonIn(error);
-      if (submit && item.images && reason && !signal.aborted
-        && await returned(item, () => line("fail", "alert", reason + " Nothing was sent.")).catch(() => { storageFailure(); return false; })) return;
-      if (!signal.aborted && viewer && (viewer.scopes & 7) === 7) showPending();
+      if (item.images && reason && !signal.aborted
+        && await returned(item).catch(() => { storageFailure(); return false; })) {
+        return conclude(() => line("fail", "alert", reason + " Nothing was sent."));
+      }
+      if (!signal.aborted && viewer && (viewer.scopes & 7) === 7) showHeld();
     } finally {
       submitting = false;
       updateSend();
-      if (boundaryDuringCheck && queued === item && pending === item) void checkDelivery();
+      recheck();
     }
   }
 
@@ -3486,7 +3641,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         // The model can change on the computer after the image was pasted.
         refusedImages = await imageRefusal(session, { thread }, remote);
         stop.signal.throwIfAborted();
-        if (refusedImages) return clearLine();
+        if (refusedImages) return clearNotice();
         // A new thread's images can still be on their way to this iPhone's
         // storage. A refused message comes back from there.
         await shots.saved().catch(error => {
@@ -3514,11 +3669,11 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         submitting = false;
         shots.progress();
         updateSend();
+        if (!images) recheck();
       }
     }
-    pending = { id: crypto.randomUUID(), created: Date.now(), text, ...(images && { images }), ...(steer && { steer }),
-      thread, device: host.device, host: host.id };
-    void checkDelivery(true);
+    void dispatch({ id: crypto.randomUUID(), created: Date.now(), text, ...(images && { images }), ...(steer && { steer }),
+      thread, device: host.device, host: host.id });
   }
 
   function clearUpdate() {
@@ -3808,8 +3963,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (change.kind === "turn") {
       // Turn boundaries complete every streamed message: render Markdown.
       settle();
-      if (submitting && pending) boundaryDuringCheck = true;
-      else if (queued && pending === queued) void checkDelivery();
+      // A turn boundary is a reason to ask about the exact queued requests,
+      // never proof that the owner took them.
+      if (queued.size || submitting) void checkDelivery();
       working = change.fresh;
       drawDelivery();
       return true;
@@ -4044,8 +4200,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         updatePill();
       }
       updateSend();
-      if (replyable() && pending && same(pending.thread)) void checkDelivery();
-      else if (replyable() && !pending && !dirty && !submitting && pendingInitialPrompt !== undefined) {
+      if (replyable() && held().length) checkRefreshed();
+      else if (replyable() && !dirty && !submitting && pendingInitialPrompt !== undefined) {
         const text = pendingInitialPrompt;
         pendingInitialPrompt = undefined;
         // A draft whose images cannot go stays in the composer, with the reason.
@@ -4094,7 +4250,11 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     // immediately, even when transcript refresh is deferred or coalesced.
     opening = undefined;
     // A grant downgrade shows the read-only bar at once, before any reread.
-    if (viewer && !replyable() && !(remote && pending)) clearLine();
+    if (viewer && !replyable()) {
+      forget();
+      if (!remote || !held().length) clearLine();
+      else if (!submitting) showHeld();
+    }
     updateSend();
     if (loading) { dirty = true; return; }
     // Coalesce from the first event. A busy owner may never be quiet for 400 ms.
@@ -4130,7 +4290,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     detailTitle.textContent = threadOnly ? named() : displayName(host);
     detailStatus.textContent = threadOnly ? "No access to this thread" : displayName(host) + " removed access";
     // A thread refusal still permits local recovery. No network actions remain.
-    if (threadOnly && pending && same(pending.thread) && viewer && (viewer.scopes & 7) === 7) showPending();
+    forget();
+    if (threadOnly && held().length && viewer && (viewer.scopes & 7) === 7) showHeld();
     viewer?.close();
     viewer = undefined;
   }
@@ -4139,6 +4300,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   function ownerAway(offline: boolean) {
     if (offline) {
       away = true;
+      forget();
       revision++;
       latest.hidden = true;
       clearPage();
@@ -4175,7 +4337,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       refused = false;
       if (replyable() === before) return;
       if (viewer) void refreshDetailTodos(viewer);
-      if (pending && same(pending.thread) && !submitting) showPending();
+      // An answer from before the change says nothing about the queue now.
+      forget();
+      if (held().length && !submitting) showHeld();
+      if (!away) void checkDelivery();
       if (!viewer || denied || away) return updateSend();
       if (replyable()) online();
       else detailStatus.textContent = "Read only · " + named();
@@ -4192,6 +4357,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     away = working = false;
     revision++;
     viewer = undefined;
+    // The queue can move while this iPhone is away. Ask again before sending more.
+    forget();
     refresh.hidden = latest.hidden = true;
     // Keep the composer and its draft. The line says the reply waits.
     clearLine();
@@ -4284,15 +4451,14 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         home();
         return;
       }
-      // A submission around this read owns the receipt. The stored copy can
-      // predate its write or its clearing, and must not replace it.
-      const before = pending, busy = submitting;
-      const stored = await readPending(host);
+      // The store keeps the receipt of a submission around this read. The stored
+      // copy can predate its write or its clearing, and never replaces it.
+      const busy = submitting;
+      await readPending(host);
       if (signal.aborted || !viewer) return;
-      if (!busy && !submitting && pending === before) pending = stored.get(draftKey(selected));
+      if (held().length) pendingInitialPrompt = undefined;
       // A reply tapped during the read is still sending and shows its own line.
-      if (pending) pendingInitialPrompt = undefined;
-      if (pending && (busy || !submitting) && (viewer.scopes & 7) === 7) showPending();
+      if (held().length && (busy || !submitting) && (viewer.scopes & 7) === 7) showHeld();
       attempts = 0;
       refresh.hidden = false;
       online();
