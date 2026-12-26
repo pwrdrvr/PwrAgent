@@ -5047,6 +5047,13 @@ describe("agent tool access ceiling", () => {
         messageOrigin: peerOrigin,
         executionMode: "full-access",
       })).rejects.toThrow(/more access than the target thread has \(Default Access\)/);
+      await expect(registry.submitTurnIfIdle({
+        backend: "codex",
+        threadId: "target-thread",
+        input: [{ type: "text", text: "Run this as Full Access." }],
+        messageOrigin: peerOrigin,
+        executionMode: "full-access",
+      })).rejects.toThrow(/more access than the target thread has \(Default Access\)/);
       await expect(registry.submitHeldTurn({
         queueEntryId: "held-1",
         backend: "codex",

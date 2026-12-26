@@ -3,6 +3,7 @@ import path from "node:path";
 import { PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE } from "@pwragent/shared/provider-automation-policy";
 import { isProviderAutomationRestrictedError } from "../settings/provider-automation-policy-service";
 import { hasFederationErrorCode } from "./federation-rpc";
+import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { isOutcomeUnknown } from "./pwf3-command-outcome";
 import { threadTodoStartUnconfirmedMessage } from "@pwragent/shared/contracts/thread-todos";
 import type {
@@ -232,6 +233,7 @@ export function createFederationAgentToolsHandler(
     options.collectLoadStatus ?? collectFederationLoadStatus;
   const cursors = new Map<string, InstanceListCursorEntry>();
   const publications = new Map<string, LaunchPublication>();
+  const pendingLaunches = new Map<string, Promise<PwrAgentFederationResponse>>();
   return async (request) => {
     try {
       const normalized = normalizePwrAgentFederationRequest(request);
@@ -294,10 +296,22 @@ export function createFederationAgentToolsHandler(
               "Report the refusal in the requesting thread. Ask the operator to start the thread on the named machine and project at the requested access, or authorize a lower mode for the task.");
         const explicitRefusal = args.executionMode && await checkAccess(args.executionMode);
         if (explicitRefusal) return failure(explicitRefusal.code, explicitRefusal.message);
-        return await createInstanceThread(
+        // The owner deduplicates by operation id. Share concurrent deliveries
+        // here too, before project reads and file staging. A changed request
+        // or attribution must still pass through admission independently.
+        const operationId = caller.turnId && caller.callId
+          ? `create-instance-thread:${createHash("sha256").update(JSON.stringify([
+              caller.backend, caller.threadId, caller.turnId, caller.callId,
+            ])).digest("hex")}`
+          : undefined;
+        const key = operationId && createHash("sha256").update(JSON.stringify([operationId, args, messageOrigin])).digest("hex");
+        const pending = key && pendingLaunches.get(key);
+        if (pending) return await pending;
+        const launch = createInstanceThread(
           runtime(),
           { ...args, cyberAccessProgram: options.cyberAccessProgram },
           caller,
+          operationId,
           collectHostInfo,
           options.targetStore,
           options.onRemoteChildMounted,
@@ -316,6 +330,13 @@ export function createFederationAgentToolsHandler(
             return accessRefusal ? failure(accessRefusal.code, accessRefusal.message) : undefined;
           },
         );
+        if (!key) return await launch;
+        pendingLaunches.set(key, launch);
+        try {
+          return await launch;
+        } finally {
+          pendingLaunches.delete(key);
+        }
       }
       return await searchFederationThreads(
         runtime(),
@@ -725,6 +746,7 @@ async function createInstanceThread(
   runtime: ThreadToolsOwner,
   args: CreateInstanceThreadToolArgs & { cyberAccessProgram?: CyberAccessProgram },
   context: PwrAgentFederationContext,
+  operationId: string | undefined,
   collectHostInfo: () => Promise<FederationHostInfo>,
   targetStore: FederationAgentThreadStore | undefined,
   onRemoteChildMounted: ((params: {
@@ -897,7 +919,8 @@ async function createInstanceThread(
   const attachmentInput = resolveSourceTurnAttachments
     ? await resolveSourceTurnAttachments(context)
     : [];
-  const denied = await validatePlacement({ ...args, executionMode: draft.executionMode }, messageOrigin);
+  const effectiveArgs = { ...args, executionMode: draft.executionMode };
+  const denied = await validatePlacement(effectiveArgs, messageOrigin);
   if (denied) return denied;
   const input: AppServerTurnInputItem[] = [];
   if (args.attachments) {
@@ -909,17 +932,15 @@ async function createInstanceThread(
       if (!prepareRemoteAgentFiles) return failure("forbidden", "Remote file transfer is unavailable.");
       input.push({ type: "text", text: args.input }, ...await prepareRemoteAgentFiles(context, args.attachments));
     }
+    // File preparation may outlive the turn or a change in permission.
+    const revoked = await validatePlacement(effectiveArgs, messageOrigin);
+    if (revoked) return revoked;
   } else if (args.input) {
     input.push({ type: "text", text: args.input });
   }
   input.push(...attachmentInput);
   // The owner can return the same creation if the provider redelivers the
   // tool call or the connection drops after the owner accepted it.
-  const operationId = context.turnId && context.callId
-    ? `create-instance-thread:${createHash("sha256").update(JSON.stringify([
-        context.backend, context.threadId, context.turnId, context.callId,
-      ])).digest("hex")}`
-    : undefined;
   let response: Awaited<ReturnType<typeof backend.materializeDirectoryLaunchpad>>;
   try {
     response = await backend.materializeDirectoryLaunchpad(
@@ -943,7 +964,17 @@ async function createInstanceThread(
         ...(args.worktreeBase ? { worktreeBase: args.worktreeBase } : {}),
         ...(args.requiredWorkMode ? { requiredWorkMode: args.requiredWorkMode } : {}),
       },
-      { messageOrigin },
+      {
+        messageOrigin,
+        ...(!instance.isLocal && {
+          beforeDispatch: async () => {
+            const refusal = await validatePlacement(effectiveArgs, messageOrigin);
+            if (refusal && !refusal.ok) {
+              throw Object.assign(new Error(refusal.error.message), { code: E.ERR_SCOPE_DENIED });
+            }
+          },
+        }),
+      },
     );
   } catch (error) {
     if (!isOutcomeUnknown(error)) throw error;
@@ -1587,6 +1618,7 @@ function failure(
 }
 
 function classifyFederationToolError(error: unknown): PwrAgentFederationErrorCode {
+  if (error && typeof error === "object" && "code" in error && error.code === E.ERR_SCOPE_DENIED) return "forbidden";
   const message =
     error instanceof Error ? error.message.toLowerCase() : String(error);
   if (message.includes("capability_denied") || message.includes("forbidden") || message.includes("does not allow")) {

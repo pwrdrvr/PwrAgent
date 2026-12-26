@@ -309,7 +309,7 @@ type Registry = Pick<DesktopBackendRegistry,
   | "setThreadJobMonitorCreation" | "setThreadTokenMiser" | "setThreadModelSettings" | "interruptTurn"
   | "runCodexEnvironmentAction" | "setCodexThreadEnvironment" | "undoThreadRewind"
   | "onEvent" | "unsnoozeThreadAndAncestorsOnOperatorReply" | "submitTurn" | "submitTurnIfIdle" | "steerTurn"
-  | "resolveNextTurnExecutionMode" | "resolveTurnExecutionMode">;
+  | "resolveNextTurnExecutionMode" | "resolveTurnExecutionMode" | "assertAgentMessageWithinThreadAccess">;
 
 type Request = DomainRead | Dispatch | Lookup;
 type Policy = {
@@ -1434,6 +1434,19 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
           provider: backend, callerOrigin: request.tag === "turn.start" && request.typedInput.boundedStart
               ? "factory" : resolveDurableFederationCallerOrigin({ callerScope: context.callerNamespace }),
         });
+      }
+      if (request.tag === "turn.start" && request.typedInput.messageOrigin?.kind === "agent") {
+        const { executionMode, sandbox, approvalPolicy, messageOrigin } = request.typedInput;
+        if (executionMode !== undefined || sandbox !== undefined || approvalPolicy !== undefined) {
+          if (!options.registry) unsupported();
+          try {
+            await options.registry.assertAgentMessageWithinThreadAccess({
+              ...local(request.target), messageOrigin, executionMode, sandbox, approvalPolicy,
+            });
+          } catch {
+            deny();
+          }
+        }
       }
       if (request.tag === "turn.start" && request.typedInput.messagingOrigin && !request.typedInput.messagingOrigin.fullAccess) {
         // The peer decides whether a contact may use Full Access, from the

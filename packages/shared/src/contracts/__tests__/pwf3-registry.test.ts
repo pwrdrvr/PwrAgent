@@ -764,6 +764,22 @@ it("refuses the Full Access marker below THREADS_CORE v6", () => {
   }
 });
 
+it("requires THREADS_CORE v15 for a PwrAgent launch and rejects competing origins", () => {
+  const operation = getPwf3Operation("command.dispatch", "launchpad.materialize")!;
+  function authorize(version: number, typedInput: object) {
+    const request = encodeValue(operation.requestSchema, {
+      owner: "owner", requestId: "r", createdAtMs: 1n, payloadHash: new Uint8Array(32),
+      tag: "launchpad.materialize", target: { dirId: "dir" }, typedInput,
+    });
+    return authorizePwf3Operation(PeerRole.client, { coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map([[2, version]]) },
+      8191n, "command.dispatch", request);
+  }
+  expect(authorize(14, {})).toBeUndefined();
+  expect(authorize(14, { pwragentOrigin: true })).toBe(E.ERR_PROFILE_UNSUPPORTED);
+  expect(authorize(15, { pwragentOrigin: true })).toBeUndefined();
+  expect(authorize(15, { pwragentOrigin: true, messageOrigin: { kind: "agent" } })).toBe(E.ERR_INVALID_REQUEST);
+});
+
 it("gates queued contact refusal reasons on THREADS_CORE v10 and messaging scope", () => {
   const base = { owner: "owner", requestId: "r", createdAtMs: 1n, payloadHash: new Uint8Array(32) };
   const target = { backend: "codex", threadId: "t", refusalReason: true as const };

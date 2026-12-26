@@ -1,0 +1,144 @@
+import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import type { MaterializeDirectoryLaunchpadOptions, MaterializeDirectoryLaunchpadRequest } from "@pwragent/shared/contracts/agent";
+import fc from "fast-check";
+import path from "node:path";
+import { expect, it } from "vitest";
+import { createFederationAgentToolsHandler } from "../federation/federation-agent-tools-service";
+import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
+
+function placement(peerCount: number, step: (label: string) => Promise<void> = async () => {}) {
+  const work = { peers: 0, projects: 0, configs: 0, uploads: 0, launches: 0 };
+  const state = { fullAccess: true, active: true };
+  const admissions: { allowed: boolean; request: MaterializeDirectoryLaunchpadRequest }[] = [];
+  const peers = Array.from({ length: peerCount }, (_, index) => ({
+    get id() {
+      work.peers++;
+      return index === peerCount - 1 ? "pwr_owner" : "pwr_" + index;
+    },
+    status: "connected", label: "Owner", capabilities: ["thread_navigation"],
+  }));
+  const directory = { key: "dir:/repo", kind: "directory", label: "Repo", threadKeys: [], needsAttentionCount: 0 };
+  const runtime = {
+    health: async () => {
+      await step("health");
+      return { instanceId: "pwr_viewer", peers };
+    },
+    requireThreadFileRoute: () => {},
+    remoteNavigationQueryPage: async () => {
+      work.projects++;
+      await step("projects");
+      return { protocol: 2, complete: true, directories: [directory] };
+    },
+    remoteNavigationLaunchpadConfig: async () => {
+      work.configs++;
+      await step("config");
+      return { protocol: 2, directoryKey: directory.key, defaults: {
+        backend: "codex", executionMode: "full-access", workMode: "worktree",
+      } };
+    },
+    remoteBackend: () => ({
+      materializeDirectoryLaunchpad: async (request: MaterializeDirectoryLaunchpadRequest, options?: MaterializeDirectoryLaunchpadOptions) => {
+        await step("upload");
+        await options?.beforeDispatch?.();
+        work.launches++;
+        admissions.push({ allowed: state.active && state.fullAccess, request });
+        await step("receipt");
+        return { backend: "codex", threadId: "child-" + request.operationId, executionMode: "full-access", workMode: "worktree" };
+      },
+    }),
+    mountCreatedThreadOnTurnViewers: async () => [],
+  };
+  const handler = createFederationAgentToolsHandler({
+    runtime: () => runtime as never,
+    resolveCallerExecutionMode: async () => {
+      await step("access");
+      return state.fullAccess ? "full-access" : "default";
+    },
+    placementDenial: async () => {
+      await step("placement");
+      return state.active ? null : "Turn ended";
+    },
+    prepareRemoteAgentFiles: async () => {
+      work.uploads++;
+      await step("files");
+      return [];
+    },
+  });
+  const launch = (callId = "call", input = "go") => handler({
+    context: { backend: "codex", threadId: "parent", turnId: "turn", callId },
+    operation: "create_instance_thread",
+    args: { instanceId: "pwr_owner", projectKey: directory.key, input,
+      attachments: [{ sourcePath: path.resolve("example.txt") }] },
+  });
+  return { state, work, admissions, launch };
+}
+
+it.each(["fullAccess", "active"] as const)("rechecks %s after file staging and upload", async field => {
+  for (const boundary of ["files", "upload"]) {
+    let revoke = true;
+    const model = placement(1, async label => {
+      if (revoke && label === boundary) model.state[field] = false;
+    });
+    expect(await model.launch()).toMatchObject({ ok: false, error: { code: "forbidden" } });
+    expect(model.admissions).toHaveLength(0);
+    revoke = false;
+    model.state[field] = true;
+    expect(await model.launch()).toMatchObject({ ok: true });
+  }
+});
+
+it("shares the work of concurrent redeliveries, without combining different calls or prompts", async () => {
+  const model = placement(16);
+  const results = await Promise.all([model.launch(), model.launch(), model.launch("other"), model.launch("call", "different")]);
+  expect(results.every(result => result.ok)).toBe(true);
+  expect(model.work).toMatchObject({ projects: 3, configs: 3, uploads: 3, launches: 3 });
+  expect(model.work.peers).toBeLessThanOrEqual(3 * (16 + 2));
+});
+
+it("rechecks access and retains call identity after 512 intervening launches", async () => {
+  let lost = true;
+  const model = placement(1, async label => {
+    if (label === "receipt" && lost) {
+      lost = false;
+      throw Object.assign(new Error("Lost reply"), { uncertain: true });
+    }
+  });
+  expect(await model.launch()).toMatchObject({ ok: false, error: { code: "outcome_unknown" } });
+  for (let i = 0; i < 512; i++) expect((await model.launch("other-" + i)).ok).toBe(true);
+  model.state.active = false;
+  expect(await model.launch()).toMatchObject({ ok: false, error: { code: "forbidden" } });
+  model.state.active = true;
+  expect(await model.launch()).toMatchObject({ ok: true });
+  const original = model.admissions[0].request.operationId;
+  expect(original).toBeTruthy();
+  expect(model.admissions.at(-1)?.request.operationId).toBe(original);
+});
+
+it("reports an owner scope denial as forbidden regardless of the refusal text", async () => {
+  const model = placement(1, async label => {
+    if (label === "receipt") throw Object.assign(new Error("Owner refused"), { code: E.ERR_SCOPE_DENIED });
+  });
+  expect(await model.launch()).toMatchObject({ ok: false, error: { code: "forbidden" } });
+});
+
+it("admits at most one authorized launch per burst under reordered placement, file and access checks", async () => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.integer({ min: 1, max: 8 }), fc.integer({ min: 0, max: 9 }),
+    async (scheduler, copies, revokeAfter) => {
+      const step = (label: string) => scheduler.schedule(Promise.resolve(), label);
+      const model = placement(4, step);
+      const revoke = async () => {
+        for (let i = 0; i < revokeAfter; i++) await step("advance");
+        model.state.fullAccess = false;
+      };
+      let done = false;
+      const pending = Promise.all([revoke(), ...Array.from({ length: copies }, () => model.launch())])
+        .finally(() => { done = true; });
+      await drainSchedulerUntil(scheduler, () => done);
+      const [, ...results] = await pending;
+      expect(model.work.projects).toBe(1);
+      expect(model.work.uploads).toBeLessThanOrEqual(1);
+      expect(model.admissions.length).toBeLessThanOrEqual(1);
+      expect(model.admissions.every(row => row.allowed)).toBe(true);
+      for (const result of results) expect(result.ok).toBe(model.admissions.length === 1);
+    }), { numRuns: dstRunCount(24) });
+});

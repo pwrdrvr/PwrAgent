@@ -1642,6 +1642,7 @@ describe("federation agent tools service", () => {
         input: [{ type: "text", text: "Deploy the recoverable runner" }],
       }),
       {
+        beforeDispatch: expect.any(Function),
         messageOrigin: {
           kind: "agent",
           sourceThread: {
