@@ -83,7 +83,10 @@ function desk(id) {
       threads: desk.threads.map(thread => ({ id: thread, source: "codex", title: thread + " on " + id, model: desk.models.get(thread) ?? "sees", updatedAt: 1,
         linkedDirectories: [], inbox: { inInbox: false } })) }),
     backends: owner.backends, launch: owner.launch, environments: owner.environments, createThread: owner.createThread,
-    read: async ({ threadId }) => ({ replay: { messages: desk.messages.get(threadId) ?? [], pagination: { hasPreviousPage: false } } }),
+    read: async ({ threadId }) => {
+      if (desk.history) await desk.history;
+      return { replay: { messages: desk.messages.get(threadId) ?? [], pagination: { hasPreviousPage: false } } };
+    },
     images: {
       async refusal({ backend, model }) {
         desk.asked.push(model);
@@ -1056,16 +1059,175 @@ it("keeps each provider’s choices to itself, and opens another model on its ow
   expect(net.studio.created.map(ran)).toMatchObject([{ model: "plain", reasoningEffort: "low", fastMode: undefined, executionMode: "auto" }]);
 });
 
-it("takes no choice from one computer to another", async () => {
+it("names the actual computer and project after each switch", async () => {
+  const net = await network();
+  const { page } = await launchSheet(net);
+  await page.pick("Computer", boxId);
+  await soon(() => expect(page.menu("Project").options.length).toBeGreaterThan(1));
+  expect(page.shown("Computer")).toBe(page.menu("Computer").selectedOptions[0].text);
+  const app = [...page.menu("Project").options].find(option => option.text === "App");
+  await page.pick("Project", app.value);
+  expect(page.shown("Project")).toBe("App");
+});
+
+it.each([
+  ["codex", "fast", "Fast one"],
+  ["claude", "calm", "Calm one"],
+])("leaves implicit Full Access behind after a failed Start when the destination opens on %s", async (backend, model, label) => {
+  const net = await network();
+  net.studio.defaults = { model: "plain", executionMode: "full-access" };
+  net.box.defaults = { backend, model, executionMode: "auto" };
+  const { page } = await launchSheet(net);
+  if (backend === "claude") net.box.backends = [...catalog].reverse();
+  expect(sheetShows(page)).toMatchObject({ Model: "Plain one", Access: "Full Access" });
+  net.studio.create = async () => { throw new Error("Setup refused"); };
+  page.type(page.$(form + " textarea"), "Run here");
+  start(page).click();
+  await soon(() => expect(page.$(form + " .new-thread-error").hidden).toBe(false));
+  await page.pick("Computer", boxId);
+  await soon(() => expect(start(page).disabled).toBe(false));
+  expect(sheetShows(page)).toMatchObject({ Model: label, Access: "Auto" });
+  start(page).click();
+  await soon(() => expect(net.box.created).toHaveLength(1));
+  expect(net.box.created[0]).toMatchObject({ backend, model, executionMode: "auto" });
+});
+
+it("requires a new choice when the original computer refuses its implicit model", async () => {
+  const net = await network();
+  const { page } = await launchSheet(net);
+  net.studio.backends = [{ ...catalog[0], defaultModel: "plain", models: catalog[0].models.slice(1) }];
+  start(page).click();
+  await soon(() => expect(page.$(form + " .new-thread-error").hidden).toBe(false));
+  await soon(() => expect(page.shown("Model")).toBe("Choose a model"));
+  await page.pick("Access", "auto");
+  expect(page.shown("Model")).toBe("Choose a model");
+  expect(start(page).disabled).toBe(true);
+  expect(net.studio.created).toEqual([]);
+  await page.pick("Model", modelValue("codex", "plain"));
+  start(page).click();
+  await soon(() => expect(net.studio.created.map(ran)).toMatchObject([{ model: "plain" }]));
+});
+
+it("offers a reset when the destination model has no reasoning or speed controls", async () => {
+  const net = await network();
+  const { page } = await launchSheet(net);
+  net.box.backends = [{ ...catalog[0], models: [{ id: "fast", label: "Same model" }] }];
+  await page.pick("Reasoning", "high");
+  await page.pick("Speed", "fast");
+  await page.pick("Access", "auto");
+  await page.pick("Computer", boxId);
+  await soon(() => expect(page.shown("Model")).toBe("Same model"));
+  expect(start(page).disabled).toBe(true);
+  const reset = page.$$(form + " button").find(node => node.textContent === "Reset unavailable settings");
+  expect(reset?.hidden).toBe(false);
+  reset.click();
+  expect(reset.hidden).toBe(true);
+  expect(start(page).disabled).toBe(false);
+  start(page).click();
+  await soon(() => expect(net.box.created).toHaveLength(1));
+  expect(net.box.created.map(ran)).toMatchObject([{ model: "fast", executionMode: "auto",
+    reasoningEffort: undefined, fastMode: undefined }]);
+});
+
+it("cancels the automatic first turn while a photo picker is still open", async () => {
+  const net = await network();
+  const history = Promise.withResolvers(), chosen = Promise.withResolvers();
+  net.studio.history = history.promise;
+  net.photos = vi.fn(() => chosen.promise);
+  const page = await launch(net);
+  page.type(await page.newThread(), "Include this photo");
+  start(page).click();
+  await soon(() => expect(page.$("footer").hidden).toBe(false));
+  expect(page.$(".empty-transcript")).toBeNull();
+  expect(net.studio.turns).toEqual([]);
+  page.$("#photos").click();
+  await soon(() => expect(net.photos).toHaveBeenCalledOnce());
+  history.resolve();
+  await soon(() => expect(page.$(".empty-transcript")).toBeTruthy());
+  await settled();
+  chosen.resolve([photo(8)]);
+  await page.ready(composer, 1);
+  expect(net.studio.turns).toEqual([]);
+  expect(page.$("#composer textarea").value).toBe("Include this photo");
+  page.$("#send").click();
+  await soon(() => expect(net.studio.turns).toEqual([{ thread: "new-1", text: "Include this photo", images: [8] }]));
+});
+
+it("keeps compatible model choices across computers but leaves the workspace on its computer", async () => {
   const net = await network();
   const { page } = await launchSheet(net);
   await page.pick("Model", modelValue("codex", "plain"));
+  await page.pick("Reasoning", "high");
+  await page.pick("Access", "auto");
+  await page.pick("Workspace", "worktree");
   await page.pick("Computer", boxId);
-  await vi.waitFor(() => expect(sheetShows(page)).toMatchObject({ Model: "Fast one", Reasoning: "Medium" }), 5000);
+  await vi.waitFor(() => expect([...page.menu("Project").options].some(option => option.text === "App")).toBe(true));
+  await page.pick("Project", [...page.menu("Project").options].find(option => option.text === "App").value);
+  await vi.waitFor(() => expect(sheetShows(page)).toMatchObject({
+    Model: "Plain one", Reasoning: "High", Access: "Auto", Workspace: "Local",
+  }), 5000);
   start(page).click();
   await vi.waitFor(() => expect(net.box.created).toHaveLength(1), 5000);
-  expect(net.box.created).toMatchObject([{ model: "fast" }]);
+  expect(net.box.created.map(ran)).toMatchObject([{ model: "plain", reasoningEffort: "high", executionMode: "auto", workMode: undefined }]);
   expect(net.studio.created).toEqual([]);
+});
+
+it("keeps the chosen provider when switching away and back before launch targets arrive", async () => {
+  const net = await network();
+  const { page } = await launchSheet(net);
+  await page.pick("Model", modelValue("claude", "calm"));
+  for (const id of [boxId, gatewayId, boxId]) await page.pick("Computer", id);
+  await soon(() => expect(page.shown("Model")).toBe("Calm one"));
+  start(page).click();
+  await soon(() => expect(net.box.created).toHaveLength(1));
+  expect(net.box.created).toMatchObject([{ backend: "claude", model: "calm" }]);
+  expect(net.studio.created).toEqual([]);
+});
+
+it("requires a new model choice instead of silently using another machine’s default", async () => {
+  const net = await network();
+  const { page } = await launchSheet(net);
+  net.box.backends = [catalog[0], { ...catalog[1], defaultModel: "other", models: [{ id: "other" }] }];
+  await page.pick("Model", modelValue("claude", "calm"));
+  await page.pick("Computer", boxId);
+  await soon(() => expect(page.shown("Model")).toBe("Choose a model"));
+  expect(start(page).disabled).toBe(true);
+  expect(net.box.created).toEqual([]);
+});
+
+it("admits a first turn with its image once despite an unresolved reply behind the same gateway", async () => {
+  const net = await network();
+  const page = await launch(net);
+  const { submit } = net.box.port.replies;
+  net.box.port.replies.submit = async (...args) => {
+    const receipt = await submit(...args);
+    return { ...receipt, state: "accepted", result: undefined };
+  };
+  const editor = await page.thread("same on " + boxId);
+  page.paste(editor, { files: [png(7)] });
+  await page.ready(composer, 1);
+  page.type(editor, "Older reply");
+  page.$("#send").click();
+  await said(page, "Reply not confirmed");
+  const original = JSON.parse(net.keychain.get(gatewayId));
+  page.$("#back").click();
+  const message = await page.newThread();
+  page.paste(message, { files: [png(9)] });
+  await page.ready(form, 1);
+  page.type(message, "Picker\nFull prompt");
+  start(page).click();
+  start(page).click();
+  await soon(() => expect(page.$("#receipt").textContent).toBe("Sent"));
+  expect(net.studio.created).toHaveLength(1);
+  expect(net.studio.turns).toEqual([{ thread: "new-1", text: "Picker\nFull prompt", images: [9] }]);
+  expect(JSON.parse(net.keychain.get(gatewayId))).toEqual(original);
+  expect([...net.files.keys()]).toEqual([original.images[0].id]);
+  const again = await launch(net);
+  await again.thread("same on " + boxId);
+  await said(again, "Sent");
+  expect(net.files.size).toBe(0);
+  expect(net.box.turns).toEqual([{ thread: "same", text: "Older reply", images: [7] }]);
+  expect(net.studio.turns).toHaveLength(1);
 });
 
 it.each([

@@ -219,6 +219,9 @@ export function createDesktopEventPublisher({
     let ended: string | undefined;
     let lastMidTurnRotateAt: number | undefined;
     let pendingMidTurnRotate = false;
+    // A row of an earlier turn changed. Viewers keep earlier turns while a
+    // turn runs, so only a reset at its end makes them reread that row.
+    let earlierTurnChanged = false;
     let pendingMidTurnTimer: ReturnType<typeof setTimeout> | undefined;
     let closed = false;
     const admitted = "pending:" + scope.threadId;
@@ -262,13 +265,14 @@ export function createDesktopEventPublisher({
       }
     }
     function start(turnId: string) {
-      const hadPendingMidTurnRotate = pendingMidTurnRotate;
+      const rotate = pendingMidTurnRotate || earlierTurnChanged;
       clearPendingMidTurnRotate();
+      earlierTurnChanged = false;
       lastMidTurnRotateAt = undefined;
       active = turnId;
       window.clear(true);
       streamed = createHash("sha256");
-      if (hadPendingMidTurnRotate) log.rotate();
+      if (rotate) log.rotate();
       log.append({ turnId, items: [], ...(lifecycle && { status: "inProgress" as const }) });
     }
     // The owner records a provider's start before it reports it. The turn's
@@ -286,6 +290,7 @@ export function createDesktopEventPublisher({
     }
     function reset() {
       clearPendingMidTurnRotate();
+      earlierTurnChanged = false;
       lastMidTurnRotateAt = undefined;
       window.clear();
       active = undefined;
@@ -334,7 +339,10 @@ export function createDesktopEventPublisher({
         case "item/completed": {
           const { item, turnId } = notification.params;
           arrived(turnId ?? undefined);
-          if (active && turnId && turnId !== active) return;
+          if (active && turnId && turnId !== active) {
+            if (!item || typeof item !== "object" || !("type" in item) || item.type !== "agentMessage") earlierTurnChanged = true;
+            return;
+          }
           // A full item can establish a missing prefix even while the
           // provider is behind. Never substitute a tool's output for text.
           if (!item || typeof item !== "object" || !("id" in item) || typeof item.id !== "string") return reset();
@@ -382,7 +390,7 @@ export function createDesktopEventPublisher({
           } else if (status !== "interrupted" && status !== "failed" && status !== "completed") return reset();
           // Flush any coalesced mid-turn tool/metadata completions at turn end
           // so the viewer never misses completed tool rows.
-          if (pendingMidTurnRotate) return reset();
+          if (pendingMidTurnRotate || earlierTurnChanged) return reset();
           clearPendingMidTurnRotate();
           lastMidTurnRotateAt = undefined;
           window.clear();

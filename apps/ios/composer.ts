@@ -9,7 +9,7 @@ export interface ComposerFacts {
   // (scopes & 7) === 7 on the current or last connected session.
   replyable: boolean;
   submitting: boolean;
-  // An unresolved local receipt on this owner, for any thread.
+  // An unresolved local receipt on this exact owner, backend and thread.
   pending: boolean;
   text: string;
   /** Images in the draft, and whether one is still being read. */

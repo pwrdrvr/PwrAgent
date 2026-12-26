@@ -239,7 +239,7 @@ export async function setThreadTodoProject(
     throw new ThreadTodoError("invalid_arguments", todo.action?.type === "add_forge_hands_off_rule"
       ? "A hands-off rule card adds the rule to its own thread's project."
       : todo.action?.type === "mark_dependency_done"
-      ? "A Waiting on you card marks its own thread's wait done."
+      ? "A Waiting on you card releases its own thread's wait."
       : "A review or merge card runs in its own thread's project.");
   }
   if (params.projectKey === null) {

@@ -31,6 +31,7 @@ export function createSettingsSnapshot(
         value: true,
         source: "default",
       },
+      operatorRequestNotices: { value: true, source: "default" },
       pinnedThreadsOnTop: {
         value: true,
         source: "default",

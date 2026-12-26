@@ -1,13 +1,15 @@
 import { HistoryProjection } from "../app-server/pwf3-history-projection";
 import { expect, it, vi } from "vitest";
-import type { AppServerReadThreadResponse } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerReadThreadResponse, AppServerThreadActivityEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { decodeCbor, encodeCbor, revision } from "@pwragent/federation/pwf3/cbor";
 import { vectors } from "@pwragent/shared/contracts/pwf3-vectors";
+import { desktopEntry } from "@pwragent/shared/contracts/pwf3-history-entry";
 import { historyWindow } from "@pwragent/shared/contracts/pwf3-registry";
 import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { searchProjection } from "../app-server/pwf3-search-projection";
 import { createDesktopHistoryAdapter } from "../federation/pwf3-desktop-history-adapter";
+import { decodeEntry, entrySegments } from "../federation/pwf3-history-entry";
 
 const thread = { backend: "codex", threadId: "allowed" } as const;
 const project = { kind: "project", projectKey: "project" } as const;
@@ -399,6 +401,20 @@ it("keeps a small latest window readable across an oversized boundary", async ()
   });
   expect(await projection.read({ ...request, beforeTurnId: "latest" }, signal))
     .toMatchObject({ ok: false, error: { code: E.ERR_ITEM_TOO_LARGE } });
+});
+
+it("keeps ordinary labels inline and round-trips 300 short labels that overflow a single header", () => {
+  const activity: AppServerThreadActivityEntry = {
+    type: "activity", id: "tool", turn: { id: "prior" }, summary: "tool",
+    details: Array.from({ length: 300 }, (_, i) => ({ id: String(i), kind: "command", label: "x".repeat(1000) })),
+  };
+  const small = { ...activity, details: activity.details.slice(0, 1) };
+  const inline = encodeCbor(encodeValue(desktopEntry, small));
+  expect(Buffer.from(entrySegments(small)[0]!.entry!).subarray(4)).toEqual(inline);
+  const pieces = entrySegments(activity);
+  expect(Buffer.from(pieces[0]!.entry!).readUInt32BE()).toBeLessThanOrEqual(256 * 1024);
+  expect(pieces.every(piece => piece.entry!.length <= 32768)).toBe(true);
+  expect(decodeEntry("prior", pieces)).toEqual(activity);
 });
 
 it("emits the cross-language desktop window, keeping message text outside its entry header", async () => {

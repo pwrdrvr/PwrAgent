@@ -576,7 +576,7 @@ function bindDrawer(open: () => void, fill: () => void, choose: (name: string) =
   let snapped = false;
   let preview = false;
   let scroll = 0;
-  let holdTimer: ReturnType<typeof setTimeout> | undefined;
+  let holdTimer: number | undefined;
   let settling: Animation | undefined;
 
   function clearHold() {

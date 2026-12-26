@@ -1320,6 +1320,12 @@ export type DesktopGeneralSettingsSnapshot = {
    */
   attentionPromoteOnTurnEnd: DesktopSettingsValue<boolean>;
   /**
+   * Show a notice, until it is closed or its thread is opened, when a thread
+   * that others wait on asks the operator for something. The request itself
+   * always stays on its thread and in Attention.
+   */
+  operatorRequestNotices: DesktopSettingsValue<boolean>;
+  /**
    * Gather every pinned thread into one Pinned group, in the operator's own
    * pin order, above the Updated and Created lists. Off keeps both lenses
    * pure time sorts with each pin in its own slot. Directories is unaffected.
@@ -2452,6 +2458,7 @@ export type DesktopSettingsConfigPatch = {
   general?: {
     confirmQuitWithInProgressThreads?: boolean;
     attentionPromoteOnTurnEnd?: boolean;
+    operatorRequestNotices?: boolean;
     pinnedThreadsOnTop?: boolean;
     autoFixReviews?: boolean;
     passSetupVariablesToAgents?: boolean;

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { hostId, connectOrigin } from "@pwragent/federation/connect";
+import { hostId } from "@pwragent/federation/connect";
 import { CborSizeError, encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { record, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { findLocalNavigationThread, type NavigationQueryIndex as Inventory } from "@pwragent/owner-core/navigation-query-projection";
@@ -11,7 +11,7 @@ import { historyImagesField, historyPicturesField, turnImagesField } from "@pwra
 import type { ConnectImageType } from "@pwragent/shared/contracts/pwf3-registry";
 import type { ConnectFeed } from "./connect-feed";
 import { ImageRefusal, type ConnectImageDestination, type ConnectImages, type ConnectImagesPort, type TurnImage } from "./connect-images";
-import { boundedText } from "./connect-inventory";
+import { historyPage } from "./connect-history";
 import type { ConnectPictures, ConnectPicturesPort, PictureThread } from "./connect-pictures";
 
 export interface ConnectThreadOwner {
@@ -101,41 +101,26 @@ export async function readConnectHistory(owner: ConnectThreadOwner, args: Fields
   const id = string(target.get(1)), source = string(target.get(2));
   if (!caller.allows(3n) || args.has(4) || args.has(5)) throw refusal(E.ERR_SCOPE_DENIED);
   const key = JSON.stringify([source, id]);
-  const before = args.has(3) ? feed.resolve(key, string(args.get(3))) : undefined;
-  if (args.has(3) && !before) throw refusal(E.ERR_CURSOR_EXPIRED);
+  const position = args.has(3) ? feed.resolve(key, string(args.get(3))) : undefined;
+  if (args.has(3) && !position) throw refusal(E.ERR_CURSOR_EXPIRED);
   const thread = findLocalNavigationThread(await inventory(owner, signal), source, id);
   if (!thread) throw refusal(E.ERR_SCOPE_DENIED);
-  const { epoch, seq } = feed.select({ threadId: id, backend: source });
+  const capture = feed.select({ threadId: id, backend: source });
+  const limit = Math.min(10, Number(args.get(2)));
+  const cached = position?.cache;
   const read = { backend: thread.source, threadId: thread.id };
-  const { replay } = await owner.read(page(read, Math.min(10, Number(args.get(2))), before));
-  if (!replay) throw refusal(E.ERR_RESOURCE_NOT_FOUND);
-  const shown = args.has(historyPicturesField) ? await pictures?.list(read, replay.messages) : undefined;
+  const { replay } = cached ? {} : await owner.read(page(read, position?.within?.limit ?? limit, position?.before));
+  if (!cached && !replay) throw refusal(E.ERR_RESOURCE_NOT_FOUND);
+  const names = args.has(historyPicturesField) ? pictures : undefined;
+  const named = names && replay ? await names.list(read, replay.messages) : undefined;
   signal.throwIfAborted();
   const latest = await inventory(owner, signal);
   if (!caller.allows(3n) || !findLocalNavigationThread(latest, source, id) || signal.aborted) throw refusal(E.ERR_SCOPE_DENIED);
-  const counted = args.has(historyImagesField);
-  const turns = replay.messages.map(message => {
-    if (Buffer.byteLength(message.text) > 262144) throw new CborSizeError();
-    const items = [];
-    // Offsets on the wire count UTF-8 bytes. The phone joins a segment only
-    // where the previous one ended, and drops the rest of a message otherwise.
-    for (let at = 0, offset = 0; at < message.text.length || !at;) {
-      const text = boundedText(message.text.slice(at), 10000);
-      const item = tuple(message.id, message.role, text, connectOrigin(message.origin?.kind) ?? "local", offset);
-      const images = counted && !at ? message.parts?.filter(part => part.type === "image").length : 0;
-      if (images) item.set(6, Math.min(255, images));
-      const named = at ? undefined : shown?.get(message.id);
-      if (named) item.set(6, named);
-      items.push(item);
-      if (!text) break;
-      at += text.length;
-      offset += Buffer.byteLength(text);
-    }
-    return tuple(message.id, items);
-  });
-  feed.sendPage(key, replay.messages[0]?.id,
-    replay.pagination.hasPreviousPage ? replay.pagination.previousCursor : undefined,
-    anchor => send(tuple(turns, anchor, undefined, tuple(epoch, seq))));
+  const shown = historyPage(replay, position, limit, args.has(historyImagesField), capture,
+    names && { named, rows: names.rows.bind(names) });
+  if (!shown) throw refusal(E.ERR_CURSOR_EXPIRED);
+  feed.sendPage(key, !!position, shown.anchor, shown.next,
+    anchor => send(tuple(shown.turns, anchor, undefined, tuple(shown.cursor.epoch, shown.cursor.seq))));
 }
 
 /** Submit or look up one turn: its text, and images this phone already sent. */

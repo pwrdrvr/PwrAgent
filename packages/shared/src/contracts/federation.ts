@@ -214,6 +214,12 @@ export const FEDERATION_CAPABILITIES = [
    */
   "thread_dependency_holds_v1",
   /**
+   * The owner shows a hold on the operator on the prerequisite thread it
+   * keeps, and takes `check_notices` when a peer's hold on one changes. For
+   * an owner without it the waiting thread keeps the request.
+   */
+  "thread_dependency_requests_v1",
+  /**
    * Owner-local Research runs, Harness reads/imports/execution, and live
    * `thread/research/changed` notifications. The owner stays the only writer
    * and keeps all Harness secrets local.

@@ -424,6 +424,35 @@ it.each(["threads", "transcript"])("mounts each distinct row once while paging %
   observer.disconnect();
 });
 
+it("preserves paged history across a moving live window and retries the failed page", async () => {
+  let advanced = false, fail = true;
+  const { main, detail, tick, invalidate, reads } = await phone({ history(cursor, _limit, rows) {
+    if (!cursor && advanced) {
+      rows.shift();
+      rows.push(tuple("3", "assistant", "new", "message", 0));
+    }
+    if (cursor === 2 && fail) {
+      fail = false;
+      throw new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED);
+    }
+  } });
+  main.querySelector(".thread").click();
+  await tick();
+  const keys = () => [...detail.querySelectorAll("[data-key]")].map(row => row.dataset.key);
+  detail.firstElementChild.click();
+  await tick();
+  advanced = true;
+  invalidate();
+  await tick(401);
+  expect(keys()).toEqual(["-2", "-1", "0", "1", "2", "3"]);
+  detail.firstElementChild.click();
+  await tick();
+  document.getElementById("refresh").click();
+  await tick();
+  expect(reads.slice(-2)).toEqual([["thread.history", 2], ["thread.history", 2]]);
+  expect(keys()).toEqual(["-4", "-3", "-2", "-1", "0", "1", "2", "3"]);
+});
+
 it.each(["fits", "oversized", "denied"])("shrinks an oversized history page at most once (%s)", async outcome => {
   const attempts = [];
   const { main, detail, tick } = await phone({ history(cursor, limit) {
@@ -1128,6 +1157,111 @@ it("keeps the draft while another computer is away, and never sends a reply twic
   expect(document.getElementById("receipt").textContent).toContain("Sent");
 });
 
+it("keeps a legacy single receipt through another machine's queued reply and clears only the confirmed one", async () => {
+  const old = { id: "original", created: 1, text: "Older", device: phoneKey, host: ownerId,
+    thread: { id: "same", backend: "codex", title: "Task A", remote: "remote-a", state: "running", group: "Running" } };
+  const { thread, tick, receipt, routed } = await remotePhone({ pending: old, durableVault: true,
+    answer(method, owner, params) {
+      if (owner === "remote-b" && method.startsWith("command.")) return tuple(params.get(3), owner, undefined, "accepted",
+        undefined, undefined, undefined, "queue");
+    } });
+  thread("Task B").click();
+  await tick();
+  expect(type("Newer")).toBe(false);
+  document.getElementById("send").click();
+  await tick();
+  expect(receipt()).toEqual([old, expect.objectContaining({ text: "Newer" })]);
+  back();
+  await tick();
+  thread("Task A").click();
+  await tick();
+  expect(receipt().text).toBe("Newer");
+  expect(commands(routed)).toEqual([["turn.start", "remote-b", "remote-b"]]);
+  expect(routed.filter(([method]) => method === "command.receipt").map(([, , p]) => p.get(3))).toEqual([old.id]);
+});
+
+it("isolates unresolved replies with identical thread ids on two machines, including manual recovery", async () => {
+  const { thread, tick, routed, receipt } = await remotePhone({ durableVault: true,
+    answer(method) {
+      if (method.startsWith("command.")) throw new ReadError(WireErrorCode.ERR_PEER_DISCONNECTED);
+    } });
+  const line = document.getElementById("receipt");
+  const click = name => [...line.querySelectorAll("button")].find(node => node.textContent === name).click();
+  for (const label of ["Task A", "Task B"]) {
+    thread(label).click();
+    await tick();
+    expect(line.textContent).toBe("");
+    expect(type(label)).toBe(false);
+    document.getElementById("send").click();
+    await tick();
+    expect(line.textContent).toContain("Reply not confirmed");
+    document.getElementById("back").click();
+    await tick();
+  }
+  expect(commands(routed)).toEqual([["turn.start", "remote-a", "remote-a"], ["turn.start", "remote-b", "remote-b"]]);
+  for (const label of ["Task B", "Task A"]) {
+    thread(label).click();
+    await tick();
+    expect(type("Newer")).toBe(true);
+    click("Resolve");
+    expect(line.querySelector("textarea").value).toBe(label);
+    click("Clear local receipt");
+    await tick();
+    expect(sendBlocked()).toBe(false);
+    document.getElementById("back").click();
+    await tick();
+  }
+  expect(receipt()).toBeUndefined();
+  expect(commands(routed)).toHaveLength(2);
+});
+
+it.each([16, 32, 64])("rechecks only the queued command at turn boundaries across %i deltas", async deltas => {
+  const queued = id => tuple(id, "remote-a", undefined, "accepted", undefined, undefined, undefined, "waiting");
+  let started = false;
+  const { thread, tick, push, receipt, routed } = await remotePhone({ durableVault: true,
+    answer(method, owner, params) {
+      if (method === "command.dispatch" || (method === "command.receipt" && !started)) return queued(params.get(3));
+    } });
+  thread("Task A").click();
+  await tick();
+  type("Later request");
+  document.getElementById("send").click();
+  await tick();
+  const original = receipt().id;
+  const line = document.getElementById("receipt");
+  const checks = () => routed.filter(([method]) => method === "command.receipt")
+    .map(([, owner, params]) => [owner, params.get(2), params.get(3), params.get(4)]);
+  const expected = ["remote-a", "remote-a", original, tuple("same", "codex")];
+  push(answer("older", "Reply to an earlier request", true));
+  for (let i = 0; i < deltas; i++) push(answer("older", " more", false));
+  push({ kind: "turn", turnId: "older", fresh: false });
+  await tick();
+  expect(checks()).toEqual([expected]);
+  expect(receipt()?.id).toBe(original);
+  expect(line.textContent).toContain("Later request");
+  started = true;
+  push({ kind: "turn", turnId: "next", fresh: true });
+  await tick();
+  expect(checks()).toEqual([expected, expected]);
+  expect(receipt()).toBeUndefined();
+  expect(line.textContent).toBe("Sent");
+  expect(commands(routed)).toHaveLength(1);
+});
+
+it("never settles a reply with another owner's receipt for the same request id", async () => {
+  const { thread, tick, receipt } = await remotePhone({ durableVault: true,
+    answer(method, owner, params) {
+      if (method === "command.dispatch") return tuple(params.get(3), "remote-b", params.get(5), "dispatched");
+    } });
+  thread("Task A").click();
+  await tick();
+  type("Keep this");
+  document.getElementById("send").click();
+  await tick();
+  expect(receipt()?.text).toBe("Keep this");
+  expect(document.getElementById("receipt").textContent).toContain("Reply not confirmed");
+});
+
 it("follows a downgrade and its restoration while the thread is open", async () => {
   const { thread, tick, setAccess, detail, detailStatus } = await remotePhone();
   thread("Task A").click();
@@ -1191,6 +1325,64 @@ it.each([
   if (!retries) document.getElementById("refresh").click();
   await tick(32000);
   expect(detail.textContent).toContain("From remote-a");
+});
+
+it("keeps an unpaged live window bounded and makes progress on the first Earlier tap", async () => {
+  let newest = 10;
+  const range = end => Array.from({ length: 10 }, (_, index) => String(end - 9 + index));
+  const { thread, tick, detail, invalidateThread } = await remotePhone({ answer(_method, _owner, params) {
+    const end = params.has(3) ? Number(params.get(3)) - 1 : newest;
+    const ids = range(end);
+    return tuple(ids.map(id => tuple(id, [tuple(id, "user", id, "message", 0)])), ids[0], undefined, tuple(1, 0));
+  } });
+  thread("Task A").click();
+  await tick();
+  const visible = () => [...detail.querySelectorAll("article")].map(node => node.dataset.key);
+  for (let step = 0; step < 10; step++) {
+    newest++;
+    invalidateThread();
+    await tick(401);
+    expect(visible()).toEqual(range(newest));
+  }
+  detail.firstElementChild.click();
+  await tick();
+  expect(visible()).toEqual([...range(10), ...range(20)]);
+});
+
+it.each([true, false])("only shows an empty transcript after the final page (older text %s)", async hasText => {
+  const { thread, tick, detail } = await remotePhone({ answer(_method, _owner, params) {
+    const earlier = params.has(3);
+    const turns = earlier && hasText ? [tuple("m", [tuple("m", "user", "Earlier text", "message", 0)])] : [];
+    return tuple(turns, earlier ? undefined : "tool-only", undefined, tuple(1, 0));
+  } });
+  thread("Task A").click();
+  await tick();
+  expect(detail.querySelector(".empty-transcript")).toBeNull();
+  detail.firstElementChild.click();
+  await tick();
+  expect(detail.querySelectorAll(".empty-transcript")).toHaveLength(hasText ? 0 : 1);
+  expect(detail.querySelectorAll("article")).toHaveLength(hasText ? 1 : 0);
+});
+
+it("demotes a retained latest answer when a new head supplies another one", async () => {
+  let advanced = false;
+  const { thread, tick, detail, invalidateThread } = await remotePhone({ answer(_method, _owner, params) {
+    const earlier = params.has(3);
+    const ids = earlier ? ["older"] : advanced ? ["user", "B"] : ["A", "user"];
+    const turns = ids.map(id => tuple(id, [tuple(id, id === "user" ? "user" : "assistant", id, "message", 0)]));
+    return tuple(turns, earlier ? undefined : ids[0], undefined, tuple(1, 0));
+  } });
+  thread("Task A").click();
+  await tick();
+  detail.firstElementChild.click();
+  await tick();
+  const latest = () => [...detail.querySelectorAll(".latest-answer")].map(node => node.dataset.key);
+  expect(latest()).toEqual(["A"]);
+  advanced = true;
+  invalidateThread();
+  await tick(401);
+  expect([...detail.querySelectorAll("article")].map(node => node.dataset.key)).toEqual(["older", "A", "user", "B"]);
+  expect(latest()).toEqual(["B"]);
 });
 
 it("keeps loaded pages when an earlier page of another computer's thread fails", async () => {
@@ -1325,6 +1517,47 @@ it("reads a computer's to-dos when something changed there, one at a time and wi
   expect(most).toBe(1);
 });
 
+async function startOnLaptop(answer) {
+  const fixture = await remotePhone({ scopes: 15, versions: [7, 5], navigation: 5, durableVault: true, answer });
+  document.getElementById("new-thread").click();
+  await fixture.tick();
+  const sheet = document.getElementById("new-thread-sheet");
+  const computer = sheet.querySelector('select[aria-label="Computer"]');
+  computer.value = "remote-a";
+  computer.onchange();
+  await fixture.tick();
+  sheet.querySelector("textarea").value = "First message";
+  sheet.querySelector("button.start").click();
+  await fixture.tick();
+  return fixture;
+}
+
+it("does not open or send to a thread from a mismatched create receipt", async () => {
+  const answer = actionsAnswer({});
+  const { routed } = await startOnLaptop(async (method, owner, params) => {
+    const result = await answer(method, owner, params);
+    if (params.get(1) === "thread.create") result.set(2, "remote-b");
+    return result;
+  });
+  expect(commands(routed)).toEqual([["thread.create", "remote-a", "remote-a"]]);
+  expect(document.getElementById("new-thread-sheet").open).toBe(true);
+});
+
+it("never repeats the first message when manually sent before history arrives", async () => {
+  const history = Promise.withResolvers();
+  const answer = actionsAnswer({});
+  const { routed, tick } = await startOnLaptop(async (method, ...args) => {
+    if (method === "thread.history") await history.promise;
+    return answer(method, ...args);
+  });
+  document.getElementById("send").click();
+  await tick();
+  expect(commands(routed)).toHaveLength(2);
+  history.resolve();
+  await tick();
+  expect(commands(routed)).toEqual([["thread.create", "remote-a", "remote-a"], ["turn.start", "remote-a", "remote-a"]]);
+});
+
 it("starts a thread on another computer and opens it there", async () => {
   let error;
   const { routed, tick } = await remotePhone({ scopes: 15, versions: [7, 5], navigation: 5,
@@ -1391,6 +1624,217 @@ const newThread = async ({ tick }) => {
   await tick();
   return () => sheet.querySelector("button.start").click();
 };
+it.each(["", "Edited"])("cancels the automatic first turn on edit to %j before history arrives", async text => {
+  const history = Promise.withResolvers();
+  const answer = actionsAnswer({});
+  const { routed, tick } = await startOnLaptop(async (method, ...args) => {
+    if (method === "thread.history") await history.promise;
+    return answer(method, ...args);
+  });
+  type(text);
+  history.resolve();
+  await tick();
+  expect(commands(routed)).toEqual([["thread.create", "remote-a", "remote-a"]]);
+  expect(document.querySelector("footer textarea").value).toBe(text);
+});
+
+it("keeps Start blocked after a late refusal refreshes a reopened draft with no computer", async () => {
+  const held = Promise.withResolvers();
+  const fixture = await remotePhone({ scopes: 15, versions: [7, 7], navigation: 5,
+    answer: actionsAnswer({ fail: method => method === "command.dispatch" ? held.promise : undefined }) });
+  const start = await newThread(fixture);
+  const sheet = document.getElementById("new-thread-sheet");
+  sheet.querySelector("textarea").value = "Only on Laptop";
+  start();
+  await fixture.tick();
+  sheet.close();
+  await fixture.setAccess([3, 3]);
+  document.getElementById("new-thread").click();
+  await fixture.tick();
+  const reads = fixture.routed.length;
+  held.resolve(new ReadError(WireErrorCode.ERR_INVALID_REQUEST));
+  await fixture.tick();
+  expect(sheet.querySelector('select[aria-label="Computer"]').value).toBe("");
+  expect(sheet.querySelector("button.start").disabled).toBe(true);
+  expect(fixture.routed).toHaveLength(reads);
+  expect(commands(fixture.routed)).toEqual([["thread.create", "remote-a", "remote-a"]]);
+});
+
+it("coalesces live boundaries while a queued receipt check is outstanding", async () => {
+  const held = Promise.withResolvers();
+  const queued = id => tuple(id, "remote-a", undefined, "accepted", undefined, undefined, undefined, "waiting");
+  let first = true;
+  const { thread, tick, push, receipt, routed } = await remotePhone({ durableVault: true,
+    answer(method, owner, params) {
+      if (method === "command.dispatch") return queued(params.get(3));
+      if (method === "command.receipt" && first) {
+        first = false;
+        return held.promise;
+      }
+    } });
+  thread("Task A").click();
+  await tick();
+  type("Follow this one");
+  document.getElementById("send").click();
+  await tick();
+  const id = receipt().id;
+  const checks = () => routed.filter(([method]) => method === "command.receipt")
+    .map(([, owner, params]) => [owner, params.get(3), params.get(4)]);
+  const expected = ["remote-a", id, tuple("same", "codex")];
+  push({ kind: "turn", turnId: "old", fresh: false });
+  await tick();
+  push({ kind: "turn", turnId: "next", fresh: true }, { kind: "turn", turnId: "next", fresh: false });
+  await tick();
+  expect(checks()).toEqual([expected]);
+  held.resolve(queued(id));
+  await tick();
+  expect(checks()).toEqual([expected, expected]);
+  expect(receipt()).toBeUndefined();
+  expect(commands(routed)).toHaveLength(1);
+});
+
+it.each([false, true])("updates dashboard delivery notices without an owner event (late write %s)", async late => {
+  const hold = Promise.withResolvers(), release = Promise.withResolvers();
+  const { main, tick, calls } = await phone({ durableVault: true,
+    write: (action, data) => action === "write" ? (data ? hold : release).promise : undefined,
+    reply: async () => { throw new Error("Lost response"); },
+    configureViewer(viewer) {
+      const read = viewer.read;
+      viewer.read = async (method, args) => {
+        if (method === "command.receipt") throw new Error("Unconfirmed");
+        return read(method, args);
+      };
+    } });
+  main.querySelector(".thread").click();
+  await tick();
+  type("Hold");
+  document.getElementById("send").click();
+  await tick();
+  if (late) back();
+  hold.resolve();
+  await tick();
+  if (!late) back();
+  await tick();
+  const notice = () => [...main.querySelectorAll("button")].find(node => node.textContent.startsWith("Check delivery"));
+  expect(notice()?.textContent).toContain("Thread 0");
+  notice().click();
+  await tick();
+  const click = name => [...document.querySelectorAll("#receipt button")].find(b => b.textContent === name).click();
+  click("Resolve");
+  click("Clear local receipt");
+  await tick();
+  if (late) back();
+  release.resolve();
+  await tick();
+  if (!late) back();
+  await tick();
+  expect(notice()).toBeUndefined();
+  expect(dispatches(calls)).toBe(late ? 0 : 1);
+});
+
+it("explains a full pending reply store and keeps the next 16 KiB draft unsent", async () => {
+  const text = "λ".repeat(8192);
+  const pending = Array.from({ length: 7 }, (_, i) => ({ id: String(i), text, host: ownerId, device: phoneKey,
+    thread: { backend: "codex", id: String(i + 1), title: "Held" } }));
+  const writes = [];
+  const { main, tick, calls, receipt } = await phone({ pending, durableVault: true, write(action, data) {
+    if (action !== "write") return;
+    writes.push(data.length);
+    if (new TextEncoder().encode(data).length > 131072) throw new Error("Storage full");
+  } });
+  main.querySelector(".thread").click();
+  await tick();
+  type(text);
+  document.getElementById("send").click();
+  await tick();
+  expect(document.getElementById("receipt").textContent).toContain("Check delivery");
+  expect(writes).toEqual([]);
+  expect(receipt()).toEqual(pending);
+  expect(document.querySelector("footer textarea").value).toBe(text);
+  expect(dispatches(calls)).toBe(0);
+});
+
+it("requires an explicit computer when a reopened draft loses its selected owner", async () => {
+  const fixture = await remotePhone({ scopes: 15, versions: [7, 7], navigation: 5, answer: actionsAnswer() });
+  await newThread(fixture);
+  const sheet = document.getElementById("new-thread-sheet"), input = sheet.querySelector("textarea");
+  input.value = "Only on Laptop";
+  input.dispatchEvent(new window.Event("input"));
+  sheet.close();
+  await fixture.setAccess([3, 3]);
+  document.getElementById("new-thread").click();
+  await fixture.tick();
+  expect(sheet.querySelector("textarea").value).toBe("Only on Laptop");
+  expect(sheet.querySelector("button.start").disabled).toBe(true);
+  const select = sheet.querySelector('select[aria-label="Computer"]');
+  expect(select.value).toBe("");
+  select.value = ownerId;
+  select.onchange();
+  await fixture.tick();
+  expect(sheet.querySelector("button.start").disabled).toBe(false);
+  expect(commands(fixture.routed)).toEqual([]);
+});
+
+it("keeps the final machine and one initial turn through switching, retry, navigation and resolution", async () => {
+  const walk = fc.record({
+    switches: fc.array(fc.constantFrom("remote-a", "remote-b"), { minLength: 1, maxLength: 5 }),
+    lost: fc.boolean(), resolveFirst: fc.boolean(), checks: fc.integer({ min: 0, max: 3 }),
+  });
+  await fc.assert(fc.asyncProperty(walk, async ({ switches, lost, resolveFirst, checks }) => {
+    dom?.window.close();
+    vi.resetModules();
+    const destination = switches.at(-1);
+    let loseCreate = lost;
+    const answer = actionsAnswer({ fail(method, owner, params) {
+      if (method === "command.dispatch" && params.get(1) === "thread.create" && loseCreate) {
+        loseCreate = false;
+        return new ReadError(WireErrorCode.ERR_PEER_DISCONNECTED);
+      }
+      if (method.startsWith("command.") && params.get(1) === "turn.start" && params.get(method === "command.dispatch" ? 6 : 4).get(1) === "same") {
+        return new ReadError(WireErrorCode.ERR_PEER_DISCONNECTED);
+      }
+    } });
+    const fixture = await remotePhone({ scopes: 15, versions: [7, 7], navigation: 5, durableVault: true, answer });
+    const { routed, tick, thread, receipt } = fixture;
+    const openOld = async () => { thread(destination === "remote-a" ? "Task B" : "Task A").click(); await tick(); };
+    const click = name => [...document.querySelectorAll("#receipt button")].find(b => b.textContent === name).click();
+    const resolve = async () => {
+      click("Resolve");
+      click("Clear local receipt");
+      await tick();
+      expect(receipt()).toBeUndefined();
+    };
+    await openOld();
+    type("Older");
+    document.getElementById("send").click();
+    await tick();
+    const older = receipt().id;
+    for (let i = 0; i < checks; i++) { click("Check delivery"); await tick(); }
+    if (resolveFirst) await resolve();
+    back();
+    await tick();
+    const start = await newThread(fixture);
+    const sheet = document.getElementById("new-thread-sheet"), select = sheet.querySelector('select[aria-label="Computer"]');
+    for (const target of switches) { select.value = target; select.onchange(); }
+    await tick();
+    sheet.querySelector("textarea").value = "First";
+    start();
+    await tick();
+    if (lost) { start(); await tick(); }
+    const dispatches = routed.filter(([method]) => method === "command.dispatch").slice(1);
+    expect(dispatches.map(([, owner, params]) => [owner, params.get(2)])).toEqual(Array(lost ? 3 : 2).fill([destination, destination]));
+    expect(new Set(dispatches.filter(([, , p]) => p.get(1) === "thread.create").map(([, , p]) => p.get(3))).size).toBe(1);
+    expect(dispatches.filter(([, , p]) => p.get(1) === "turn.start").map(([, , p]) => p.get(6))).toEqual([tuple("created", "codex")]);
+    if (!resolveFirst) {
+      expect(receipt().id).toBe(older);
+      back();
+      await tick();
+      await openOld();
+      await resolve();
+    }
+  }), { numRuns: 5 });
+});
+
 const runTodo = async ({ tick, main }) => {
   tab("Attention");
   await tick();
@@ -4464,15 +4908,10 @@ it("keeps the receipt of a reply tapped while a reconnect's Keychain read is out
   expect(document.getElementById("receipt").textContent).toContain("Reply not confirmed");
 });
 
-// DST across views: the operator taps Back, opens another thread or follows
-// "Resolve reply in" while the Keychain, dispatch and receipt awaits are
-// still out. The Keychain applies calls in order, like the native handler;
-// dispatch and receipt replies land whenever the sequence releases them.
-// Promises: one receipt slot is shared by the owner's threads, so a reply
-// is dispatched once per receipt and never two at a time; tapped text stays
-// in a composer, a saved draft, the Keychain or with an owner that accepted
-// it; and a quiet view's Send equals its blockers, including another
-// thread's unconfirmed reply.
+// DST across views: the operator taps Back, resolves a reply or opens
+// another thread while the Keychain, dispatch and receipt awaits are
+// still out. Each route can keep one unconfirmed receipt. Other routes
+// remain usable, and a late response must never evict another reply.
 const viewCommand = fc.oneof(
   { weight: 2, arbitrary: fc.record({ op: fc.constant("type"), text: fc.constantFrom("", "Reply", "λ😀 two") }) },
   { weight: 2, arbitrary: fc.record({ op: fc.constant("send"), now: fc.constantFrom("dispatched", "queued", "failed", "lost"), later: fc.constantFrom("dispatched", "queued", "failed") }) },
@@ -4482,7 +4921,7 @@ const viewCommand = fc.oneof(
   { weight: 1, arbitrary: fc.constant({ op: "check" }) },
   { weight: 1, arbitrary: fc.constant({ op: "back" }) },
   { weight: 2, arbitrary: fc.record({ op: fc.constant("open"), index: fc.constantFrom(0, 1) }) },
-  { weight: 2, arbitrary: fc.constant({ op: "follow" }) },
+  { weight: 2, arbitrary: fc.constant({ op: "resolve" }) },
   { weight: 3, arbitrary: fc.constant({ op: "step" }) },
   // Everything out settles, including what it starts.
   { weight: 3, arbitrary: fc.constant({ op: "settle" }) },
@@ -4493,7 +4932,7 @@ const viewCommand = fc.oneof(
 
 async function replayViews(commands, scheduler) {
   const owner = new Map(), sent = new Map(), delivered = new Set();
-  let outcome = { now: "dispatched", later: "dispatched" }, inFlight = 0;
+  let outcome = { now: "dispatched", later: "dispatched" };
   const shape = (id, state) => state === "queued"
     ? tuple(id, ownerId, undefined, "accepted", undefined, undefined, undefined, 1)
     : state === "failed"
@@ -4501,22 +4940,19 @@ async function replayViews(commands, scheduler) {
       : tuple(id, ownerId, undefined, state === "lost" ? "accepted" : state);
   dom?.window.close();
   vi.resetModules();
-  let receipt = () => undefined;
+  const attempts = [];
+  let receipts = () => [];
+  const receipt = index => receipts().find(item => item.thread.id === String(index));
   let keychain = Promise.resolve();
   const local = new Map();
   const fixture = await phone({ durableVault: true, local,
     vaultReply: action => keychain = keychain.then(() => scheduler.schedule(Promise.resolve(), action)),
     async reply(id) {
-      expect(receipt()?.id).toBe(id);
-      expect(owner.has(id)).toBe(false);
-      expect(inFlight).toBe(0);
-      inFlight++;
+      const held = receipts().find(item => item.id === id);
       const { now, later } = outcome;
       owner.set(id, now === "lost" ? later : now);
-      sent.set(id, receipt().text);
-      try {
-        await scheduler.schedule(Promise.resolve(), "dispatch");
-      } finally { inFlight--; }
+      sent.set(id, held?.text);
+      await scheduler.schedule(Promise.resolve(), "dispatch");
       if (now === "lost") throw new Error("Lost reply");
       if (now === "dispatched") delivered.add(id);
       return shape(id, now);
@@ -4524,6 +4960,11 @@ async function replayViews(commands, scheduler) {
     configureViewer(viewer) {
       const read = viewer.read;
       viewer.read = async (method, args) => {
+        if (method === "command.dispatch") {
+          const id = args.get(3);
+          attempts.push(structuredClone({ id, owner: args.get(2), target: args.get(6), text: args.get(7).get(1),
+            held: receipts().find(item => item.id === id) }));
+        }
         if (method !== "command.receipt") return read(method, args);
         await scheduler.schedule(Promise.resolve(), "receipt");
         const state = owner.get(args.get(3));
@@ -4532,7 +4973,7 @@ async function replayViews(commands, scheduler) {
         return shape(args.get(3), state);
       };
     } });
-  receipt = fixture.receipt;
+  receipts = () => [fixture.receipt()].flat().filter(Boolean);
   const { main, tick, calls, downgrade, opens } = fixture;
   const drain = async () => {
     for (let round = 0; round < 50; round++) {
@@ -4562,12 +5003,21 @@ async function replayViews(commands, scheduler) {
   const tapped = new Map();
   // Tapped text a failed turn put back in this view's composer.
   const restored = new Set();
-  const kept = text => (view !== undefined && editor.value === text) || receipt()?.text === text
+  const kept = text => (view !== undefined && editor.value === text) || receipts().some(item => item.text === text)
     || saved().some(([, value]) => value === text)
     || [...sent].some(([id, value]) => value === text && (delivered.has(id) || ["dispatched", "queued"].includes(owner.get(id))));
   const failed = text => [...sent].some(([id, value]) => value === text && owner.get(id) === "failed");
   const check = command => {
+    // checkDelivery catches transport failures. Assert on the captured wire
+    // request here so even a rejected call must match its durable route.
     expect(dispatches(calls)).toBeLessThanOrEqual(taps);
+    expect(new Set(attempts.map(attempt => attempt.id)).size).toBe(attempts.length);
+    for (const { id, owner, target, text, held } of attempts) {
+      expect(held).toMatchObject({ id, device: phoneKey, host: ownerId, text });
+      expect(owner).toBe(held.thread.remote ?? held.host);
+      expect(target).toEqual(tuple(held.thread.id, held.thread.backend));
+    }
+    expect(new Set(receipts().map(item => item.thread.id)).size).toBe(receipts().length);
     for (const text of tapped.keys()) expect({ command, text, kept: kept(text) }).toEqual({ command, text, kept: true });
   };
   for (const command of commands) {
@@ -4580,18 +5030,17 @@ async function replayViews(commands, scheduler) {
         // The operator replaces this thread's draft on purpose, even while a
         // restored draft's receipt is still being cleared.
         for (const [text, index] of tapped) {
-          if (index === view && (receipt()?.text !== text || shown === text && restored.has(text))) tapped.delete(text);
+          if (index === view && (receipt(view)?.text !== text || shown === text && restored.has(text))) tapped.delete(text);
         }
         restored.clear();
         type(command.text);
       }
       if (sending) {
         outcome = command;
-        const blocked = sendBlocked(), text = editor.value, held = receipt()?.id;
+        const blocked = sendBlocked(), text = editor.value, held = receipt(view)?.id;
         document.getElementById("send").click();
-        // The Keychain applies the write at once. An unconfirmed reply's
-        // receipt is never replaced, from any of the owner's threads.
-        if (held) expect({ command, view, receipt: receipt()?.id }).toEqual({ command, view, receipt: held });
+        // A second tap cannot replace this route’s existing receipt.
+        if (held) expect({ command, view, receipt: receipt(view)?.id }).toEqual({ command, view, receipt: held });
         if (!blocked) {
           taps++;
           restored.clear();
@@ -4599,7 +5048,7 @@ async function replayViews(commands, scheduler) {
         }
       }
     } else if (command.op === "owner") {
-      const held = receipt()?.id;
+      const held = receipt(view)?.id;
       if (held && owner.has(held)) owner.set(held, command.state);
     } else if (command.op === "check") {
       [...line.querySelectorAll("button")].find(node => node.textContent === "Check delivery")?.click();
@@ -4614,12 +5063,12 @@ async function replayViews(commands, scheduler) {
         await tick();
       }
       open(command.index);
-    } else if (command.op === "follow") {
-      const link = [...line.querySelectorAll("button")].find(node => node.textContent.startsWith("Resolve reply in "));
-      if (link) {
-        view = Number(link.textContent.slice("Resolve reply in Thread ".length));
-        link.click();
-      }
+    } else if (command.op === "resolve" && view !== undefined) {
+      const click = name => [...line.querySelectorAll("button")].find(node => node.textContent === name)?.click();
+      click("Resolve");
+      // Restoring never authorizes an automatic resend.
+      click("Restore draft");
+      click("Back");
     } else if (command.op === "grant") {
       if (opens() > granted) grant = 7;
       if (view !== undefined && !footer.hidden && command.scopes !== grant) {
@@ -4650,7 +5099,7 @@ async function replayViews(commands, scheduler) {
   if (view === undefined) return;
   if (opens() > granted) grant = 7;
   const text = editor.value;
-  const blocked = !text.trim() || !!receipt() || grant !== 7;
+  const blocked = !text.trim() || !!receipt(view) || grant !== 7;
   expect({ quiet: true, view, blocked: sendBlocked() }).toEqual({ quiet: true, view, blocked });
   if (blocked && text.trim() && grant === 7) expect(line.textContent).not.toBe("");
   // Nothing is in flight once quiet, so no line may still claim progress.

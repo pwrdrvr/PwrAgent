@@ -562,6 +562,7 @@ article.streaming > .message-body::after {
 /* What a thread may do always shows in full. An environment's name gives way. */
 .new-how .pick:not(.environment) { flex: none; }
 .new-thread-progress { margin: 0; padding: 7px 14px 0; font-size: .85rem; line-height: 1.35; color: var(--secondary); }
+.reset-settings { min-height: 44px; padding-inline: 14px; }
 .launch-old { margin: 0; padding-block: 3px; line-height: 1.35; }
 @media (max-width: 359px) {
   .new-with .pick:not(.model) > svg:not(.bolt), .new-how .pick > svg, #new-thread-title small { display: none; }

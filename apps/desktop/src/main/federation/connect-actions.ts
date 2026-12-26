@@ -287,7 +287,7 @@ function formatTodoAction(todo: ThreadTodo, todos: ConnectTodoPort) {
       action.target.title ? boundedText(action.target.title, 160) : undefined);
   }
   if (action.type === "mark_dependency_done") {
-    return tuple("mark_dependency_done", "Mark done");
+    return tuple("mark_dependency_done", "Release wait");
   }
   if (action.type === "add_forge_hands_off_rule") {
     return tuple("add_forge_hands_off_rule", "Add rule", boundedText(action.repository, 240));
