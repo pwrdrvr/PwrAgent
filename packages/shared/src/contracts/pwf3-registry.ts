@@ -1362,7 +1362,7 @@ function buildCommands() {
     connectImages: opt(array(row({ digest, mediaType: imageType }), maxConnectImages, 1)),
     messagingOrigin: opt(messagingOrigin),
   });
-  const pushedFile = row({ path: text(4096, 1), sizeBytes: u53, sha256: text(64, 64) });
+  const pushedFile = (sizeBytes: Schema<number>) => row({ path: text(4096, 1), sizeBytes, sha256: text(64, 64) });
   const receiveHandoff = command(2, Pwf3GrantScope.SCOPE_THREAD_MANAGE | Pwf3GrantScope.SCOPE_THREAD_OPERATE
     | Pwf3GrantScope.SCOPE_BLOB_WRITE);
   const handoffResult = row({
@@ -1736,12 +1736,13 @@ function buildCommands() {
       })),
     }), handoffResult),
     "handoff.import": receiveHandoff(ownerTarget, row({
-      handoffId: id, file: pushedFile, targetRepositoryPath: opt(text(4096, 1)), automatedInitiator: opt(bool),
+      handoffId: id, file: pushedFile(u32), targetRepositoryPath: opt(text(4096, 1)), automatedInitiator: opt(bool),
     }), handoffResult),
     "messaging.deliver": deliver(destination, row({ ...message, delivery: opt(row({ context: originalContext, action: deliveryAction })) }),
       row({ revision, reply: opt(destinationReply) })),
     "file.push": command(2, 512n)(ownerTarget, row({ ref: row({ ...resourceIdentity, purpose: lit("filePush") }) }),
-      pushedFile),
+      // resource.prepare requires CORE_BULK_WINDOW for the second size range.
+      pushedFile(union(u32, integer(2 ** 32, Number.MAX_SAFE_INTEGER)))),
     "messaging.exportOriginal": deliver(originalContext, row({ attachmentId: id, receiptId: id }), original),
     "pty.rename": shell(terminal, row({ lease: id, name: label })),
     "messaging.upload": deliver(destination, ref),

@@ -143,11 +143,14 @@ function wire(name: string): Map<number, DetCbor> {
   return result;
 }
 
-it("round-trips file.push results across the 32-bit byte boundary", () => {
+it("round-trips large file.push results while handoff.import retains its u32 limit", () => {
   const schema = commands["file.push"].result;
   for (const sizeBytes of [0xffffffff, 2 ** 32, 2 ** 32 + 12345]) {
     const result = { path: "/Downloads/item.bin", sizeBytes, sha256: "0".repeat(64) };
     expect(decodeValue(schema, encodeValue(schema, result))).toEqual(result);
+    const handoff = () => encodeValue(commands["handoff.import"].input, { handoffId: "transfer", file: result });
+    if (sizeBytes <= 0xffffffff) expect(handoff).not.toThrow();
+    else expect(handoff).toThrow();
   }
 });
 
