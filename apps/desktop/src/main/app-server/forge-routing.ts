@@ -30,6 +30,8 @@ type Options = {
   automation: (project: string) => ProjectForgeAutomation | undefined;
   current: (prKey: string, owner: string) => PrSummary | undefined;
   active: (thread: Thread) => boolean;
+  /** Why the winning thread's Factory policy starts no repair. */
+  hold: (thread: Thread) => string | undefined;
   registry: Pick<DesktopBackendRegistry, "getCachedThreadSummary">;
   store: Pick<DesktopOwnerStorage, "readForgeThreads">;
   workflows: Pick<WorkflowService, "forgeRouting">;
@@ -174,7 +176,7 @@ export async function readForgeRouting(args: WorkflowValues, options: Options): 
     if (!winner) return { ...row, reason: "No eligible Auto-fix thread. Enable Auto-fix on an active, unlocked primary PR thread." };
     if (projectFor(winner) !== project) return { ...row, reason: "An older eligible thread in another project owns this PR." };
     const owner = parseThreadIdentityKey(winner)!;
-    const blocked = forgeProviderBlock(owner.backend);
+    const blocked = forgeProviderBlock(owner.backend) ?? options.hold(owner);
     if (blocked) return { ...row, reason: blocked };
     const summary = registry.getCachedThreadSummary(owner);
     row.thread = { backend: owner.backend, threadId: owner.threadId, title: summary?.title };

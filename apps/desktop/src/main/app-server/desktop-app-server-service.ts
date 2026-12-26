@@ -77,6 +77,8 @@ import { ForgeReadError, repositoryKey as forgeRepositoryKey, type ForgeReadArgs
 import { createScopedSshResolver, readForgeRepositoryRemotes, type GitHubRepoRef } from "../pr-status/git-remote";
 import { isGitLaunchCircuitOpenError } from "../git-info/git-launch-circuit-breaker";
 import {
+  factoryRecoveryAssignment,
+  factoryRecoveryHold,
   hasFactoryAutomaticWorkflowGrant,
   hasFactoryLaunchGrant,
   isFactoryProjectTracked,
@@ -231,7 +233,6 @@ import {
   BUILTIN_PR_LATE_WORKFLOW_ID,
   type FactoryAdvanceLocalStepRequestPayload,
   factoryOpenPrAuthority,
-  resolveFactoryProjectAutomation,
   resolveEffectiveProjectWorkflow,
   type FactoryAdvanceLocalStepResultPayload,
   type FactoryProjectSetupRequest,
@@ -801,7 +802,7 @@ import {
 import {
   PrActivityJournal,
   describePrCheck,
-  describePrRepairDecision,
+  describePrRepairOutcome,
   prCheckTone,
   prRepairDecisionTone,
 } from "../pr-status/pr-activity";
@@ -4526,6 +4527,7 @@ class DesktopAppServerService {
         projectOf: thread => this.workflowProject(thread),
         automation: project => getProjectForgeAutomationIndex().get("directory:" + project),
         active: this.canUseAutomaticPrAttachment,
+        hold: thread => this.recoveryHold(thread),
         current: (key, owner) => {
           const current = this.prStatusRegistry.get(key);
           if (current) return current.pr;
@@ -10485,7 +10487,9 @@ class DesktopAppServerService {
       backend: args.backend,
       threadId,
     }, undefined, "pr-watch");
+    // A held failure starts no repair turn, so the watch has to wake for it.
     const failureCoveredByAutoFix = prAutomation.autoFixActive
+      && !prAutomation.autoFixHold
       && ciEvents.includes("failure");
     if (isTerminalPullRequest(pr)) {
       // A merged or closed PR has nothing left to watch. Report it now, with
@@ -11101,7 +11105,8 @@ class DesktopAppServerService {
       if (this.prAutoDispatchBudgetPaused) return { ...base, state: "paused" };
       const winner = winners.get(candidate.prKey)!;
       if (winner.backend === candidate.backend && winner.threadId === candidate.threadId) {
-        return { ...base, state: "active" };
+        const hold = this.recoveryHold(candidate);
+        return { ...base, state: "active", ...(hold ? { hold } : {}) };
       }
       const title = getDesktopBackendRegistry().getCachedThreadSummary({
         backend: winner.backend,
@@ -11199,6 +11204,16 @@ class DesktopAppServerService {
     const watches = await this.getOverlayStore().listActiveThreadPrStatusWatches(
       params,
     );
+    // Owning the monitoring is not enough: the scheduler refuses every repair
+    // under a Factory hold, so the status must not promise one.
+    const autoFixHold = autoFixActive ? this.recoveryHold(params) : undefined;
+    const factoryHoldGuidance = autoFixHold
+      ? `Auto-fix PR monitoring is ${waitingForPr ? "armed" : "active"} ${isInvokingThread ? "for this thread" : "for the inspected thread"}, but PwrAgent will not start a repair turn for a CI failure or merge conflict here. ${autoFixHold} This is the project's Factory policy${forgeProject ? ` in ${forgeProject.label}` : ""}, not another agent's repair. Do not poll CI or create a monitor in its place. Use watch_thread_pull_request to be woken by the next CI result. Tell the operator, who can change it in the project's Factory setup.`
+      : undefined;
+    const factoryRecovery = autoFixActive && !autoFixHold ? this.recoveryAssignment(params) : undefined;
+    const factoryRecoveryGuidance = factoryRecovery
+      ? ` Factory's PR Late recovery takes new failures in this project under its saved limits.${factoryRecovery.assignment.automation?.repairAuthority === "auto_push" ? "" : " Its repair authority is Ask, so recovery stops for the operator instead of pushing a fix."}`
+      : "";
     const baseGuidance = autoFixActive && waitingForPr
       ? "Auto-fix PR monitoring is armed. This is monitoring state, not a repair-turn event. This primary workspace has no linked PR yet; PwrAgent will begin monitoring when one is linked. Do not poll CI or create a monitor thread after a PR is linked."
       : autoFixActive
@@ -11271,9 +11286,10 @@ class DesktopAppServerService {
       });
     const automationGuidance = autoFixEnabled && forgeProject && projectBlocksAutoFix
       ? `Auto-fix PR is saved for this thread, but it is in ${forgeProject.label}, where ${forgeProject.automation.paused ? "forge activity is paused" : "Auto-fix is turned off in Forge Automation"}. PwrAgent will not start a repair turn. Do not poll CI or create a monitor in its place. Tell the operator, who can change it from the project menu: Forge Automation.`
+      : factoryHoldGuidance ? factoryHoldGuidance
       : autoFixActive && forgeProject && (projectSkipsMergeConflicts || projectSkipsCiFailures)
         ? `${baseGuidance} ${forgeProject.label} skips ${projectSkippedKind} in Forge Automation, so PwrAgent will not start a repair turn for ${projectSkippedKind}.`
-        : baseGuidance;
+        : `${baseGuidance}${factoryRecoveryGuidance}`;
     // Readiness lines name the project only for PRs this thread owns offers
     // for; any other thread in a never-merge project still hears it, unless
     // every PR it shows targets a branch the project still merges into.
@@ -11285,7 +11301,8 @@ class DesktopAppServerService {
     const stackGuidance = await this.threadStackGuidance(primaryPrs, stackCheckoutSource);
     const stackLines = stackGuidance.map(({ text }) => text);
     const guidance = (stackGuidance.some(({ held }) => held)
-      ? [...stackLines, ...handsOffGuidance, ...switchedOffGuidance, ...neverMergeGuidance]
+      // Settling the stack would not lift a Factory hold, so name both.
+      ? [...stackLines, ...(factoryHoldGuidance ? [factoryHoldGuidance] : []), ...handsOffGuidance, ...switchedOffGuidance, ...neverMergeGuidance]
       : [
         ...stackLines,
         ...handsOffGuidance,
@@ -11299,6 +11316,7 @@ class DesktopAppServerService {
       autoFixAllowed: this.prAutoDispatchAllowed,
       autoFixEnabled,
       autoFixActive,
+      ...(autoFixHold ? { autoFixHold } : {}),
       ...(overlay?.prAutoDispatchPending
         ? { autoFixPending: overlay.prAutoDispatchPending }
         : {}),
@@ -12680,12 +12698,17 @@ class DesktopAppServerService {
     }
     if (pauseStateChanged) {
       // Auto-fix rows read "paused" from the PR watch list.
-      void this.publishPrAutoFixStatesChanged().catch((error: unknown) => {
-        appServerLog.warn("failed to publish Auto-fix state change", {
-          error: error instanceof Error ? error.message : String(error),
-        });
-      });
+      this.refreshPrAutoFixStates();
     }
+  }
+
+  /** The repair budget or a project's Factory policy changed what Auto-fix does. */
+  refreshPrAutoFixStates(): void {
+    void this.publishPrAutoFixStatesChanged().catch((error: unknown) => {
+      appServerLog.warn("failed to publish Auto-fix state change", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
   }
 
   private broadcastPrAutoDispatchBudgetStatus(
@@ -13342,7 +13365,9 @@ class DesktopAppServerService {
         && !isTerminalPullRequest(pr) && this.ownsLaunchRecovery(recoveryProject);
       if (receipt && recovery && this.backgroundPrPollingEnabled) {
         const owner = parseThreadUrl(receipt.threadRef);
-        if (owner?.backend && owner.threadId && this.recoveryProject({ backend: owner.backend, threadId: owner.threadId }) === receipt.projectKey) {
+        // A claim outlives the setting that admitted it, so follow the thread's
+        // project rather than its current recovery assignment.
+        if (owner?.backend && owner.threadId && this.threadForgeDirectoryKey({ backend: owner.backend, threadId: owner.threadId }) === receipt.projectKey) {
           void recovery.observe({
             backend: owner.backend, threadId: owner.threadId, pr, projectKey: receipt.projectKey,
             threadRef: receipt.threadRef, canAdmit: async () => false,
@@ -13373,7 +13398,7 @@ class DesktopAppServerService {
         const reason = outcome.status === "gate-off"
           ? budgetBlocked ? "Repair blocked: budget paused"
             : !this.backgroundPrPollingEnabled ? "Background polling is off" : "Auto-fix is disabled globally"
-          : outcome.stackHold ?? describePrRepairDecision(outcome.status);
+          : describePrRepairOutcome(outcome);
         this.prActivity.record({
           category: budgetBlocked ? "budget" : "repair",
           source: "Auto-fix",
@@ -16415,10 +16440,8 @@ class DesktopAppServerService {
   private recoveryAssignment(owner: ForgeDelivery["context"]["owner"]) {
     const project = this.threadForgeDirectoryKey(owner);
     if (!project) return;
-    const assignment = getExistingDesktopConfigStore()?.read("factory")?.workflowLibrary?.assignments[project];
-    if (assignment && (assignment.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID || "automation" in assignment)) {
-      return { project, assignment };
-    }
+    const assignment = factoryRecoveryAssignment(project, getExistingDesktopConfigStore()?.read("factory"));
+    return assignment && { project, assignment };
   }
 
   private recoveryProject(owner: ForgeDelivery["context"]["owner"]) {
@@ -16426,12 +16449,8 @@ class DesktopAppServerService {
   }
 
   private recoveryHold(owner: ForgeDelivery["context"]["owner"]) {
-    const selected = this.recoveryAssignment(owner);
-    if (!selected) return;
-    const policy = resolveFactoryProjectAutomation(selected.assignment);
-    if (policy.mode !== "live") return "PR Late recovery held in observe mode.";
-    if (policy.paused) return "PR Late recovery held while automation is paused.";
-    if (policy.excludedThreadRefs.includes(buildThreadUrl(owner))) return "PR Late recovery held for an excluded thread.";
+    const project = this.threadForgeDirectoryKey(owner);
+    return project && factoryRecoveryHold(project, getExistingDesktopConfigStore()?.read("factory"), buildThreadUrl(owner));
   }
 
   private recoveryRoute(owner: ForgeDelivery["context"]["owner"], pr: PrSummary) {

@@ -3291,7 +3291,11 @@ export function wireAppServerOwnerServices(): void {
   ownerSubscriptions.add(observeFactoryRevisions(
     onFactoryWorkflowRevision,
     listener => getDesktopConfigStore().subscribe(["factory"], listener),
-    kind => federationRuntime.factoryRevision(kind),
+    kind => {
+      federationRuntime.factoryRevision(kind);
+      // Tracking and setup decide whether Auto-fix is held, so open windows re-list it.
+      if (kind === "policies") appServerService.refreshPrAutoFixStates();
+    },
   ));
   const heldWork = factoryHeldWork(appServerService, () => federationRuntime.knownLocalInstanceId());
   let factoryDispatchHost: ReturnType<typeof createFactoryDispatchHost> | undefined;

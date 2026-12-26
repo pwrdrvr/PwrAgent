@@ -651,6 +651,7 @@ function describeWake(
       }
       const plainTitle = wake.state === "paused" ? "Auto-fix paused"
         : wake.state === "handled_by_other_thread" ? `Auto-fix handled by ${wake.handledBy?.title ?? "another thread"}`
+        : wake.hold ? "Auto-fix held"
         : "Auto-fix";
       return {
         icon: <PullRequestIcon size={12} />,
@@ -658,6 +659,7 @@ function describeWake(
         plainTitle,
         sub: wake.state === "paused" ? "The repair budget is empty. Resume it from the safety notice."
           : wake.state === "handled_by_other_thread" ? "That thread gets the repair turn when this PR fails CI."
+          : wake.hold ? wake.hold
           : "Starts a repair turn when a new push fails CI.",
       };
     }

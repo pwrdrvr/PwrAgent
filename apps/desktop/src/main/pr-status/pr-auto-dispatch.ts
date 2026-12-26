@@ -81,6 +81,8 @@ export type PrAutoDispatchOutcome = {
     | "failed";
   fingerprint?: string;
   error?: string;
+  /** With `hands-off`: why the project keeps this PR from being repaired. */
+  handsOff?: string;
   stackHold?: string;
 };
 
@@ -189,10 +191,10 @@ export class PrAutoDispatchCoordinator {
         kind: ThreadPrAutoDispatchEventKind,
       ) => boolean;
       /**
-       * Why the thread's project leaves this PR to its maintainers (a Forge
-       * Automation hands-off rule), or undefined. Read at scheduling, at
-       * dispatch and at admission, so a label added after a repair was
-       * scheduled cancels it.
+       * Why the thread's project keeps this PR from being repaired (a Forge
+       * Automation hands-off rule or a Factory hold), or undefined. Read at
+       * scheduling, at dispatch and at admission, so a label added after a
+       * repair was scheduled cancels it.
        */
       handsOff?: (
         identity: { backend: AppServerBackendKind; threadId: string },
@@ -322,7 +324,13 @@ export class PrAutoDispatchCoordinator {
         if (record?.pending.prKey === prKey) {
           await this.cancelForProject(identity, record.pending, params.observedAt, `Cancelled: ${handsOff}`);
         }
-        outcomes.push({ threadKey, status: "hands-off" });
+        if (eventKinds.length === 0) {
+          outcomes.push({ threadKey, status: "not-actionable" });
+          continue;
+        }
+        // Lifting this hold would not release a layer its stack also holds.
+        const stackHold = await this.options.stackHold?.(params.pr);
+        outcomes.push({ threadKey, status: "hands-off", handsOff, ...(stackHold ? { stackHold } : {}) });
         continue;
       }
 
@@ -952,6 +960,7 @@ export class PrAutoDispatchCoordinator {
       if (await this.restoreAfterBusy(identity, fingerprint, this.now(), conflictFailure)) {
         if (admissionHold || admissionWinnerChanged) this.clearTimer(this.threadKey(identity));
         activity(admissionHold ?? (admissionWinnerChanged ? "Auto-fix owner changed: repair refunded"
+          : recovery ? "PR Late recovery did not admit this repair: refunded, retrying in 30 seconds"
           : "Thread busy: repair refunded, retrying in 30 seconds"), "warning", { delta: 1 });
       }
       return;
@@ -1135,7 +1144,7 @@ export class PrAutoDispatchCoordinator {
         prKeys: [pending.prKey],
         budget: "repair",
         delta: 1,
-        message: "Repair refunded after a hands-off rule blocked admission",
+        message: "Repair refunded after the project's policy blocked admission",
       });
     }
     const cancelled = claimStatus === "dispatching"

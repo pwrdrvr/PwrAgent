@@ -146,6 +146,32 @@ labeling a PR `takeover:*`, and propose the rule rather than relying on prose
 instructions: an Auto-fix turn has already started by the time an agent reads
 them.
 
+### Monitoring ownership and repair holds
+
+`prAutomation.autoFixActive` says which thread owns Auto-fix monitoring for a
+PR. It does not say that a failure will be repaired. When the project's Factory
+policy starts no repair, `prAutomation.autoFixHold` gives the reason, and
+`guidance`, PR activity, the PR chip, the Pull requests panel, Waiting for and
+Forge Automation's routing summary repeat it. All of them and the scheduler read `factoryRecoveryHold`, so change
+the rule there:
+
+| Saved Factory policy | A new CI failure or merge conflict |
+|---|---|
+| Untracked, no saved automation, whatever the workflow | Ordinary Auto-fix |
+| Tracked, workflow other than PR Late, no saved automation | Ordinary Auto-fix |
+| Tracked, PR Late, no saved automation | Held. Automation defaults to observe |
+| Saved automation: observe, paused or excluding the thread | Held, tracked or not |
+| Saved automation: live, but untracked or without Semi-auto | Held |
+| Saved automation: live, tracked, Semi-auto on | PR Late recovery |
+
+Turning tracking off leaves `workflow = "pr-late"` in `config.toml`. That
+preference alone never takes a project away from ordinary Auto-fix. A head PR
+Late already claimed stays claimed, so Auto-fix does not repair it again.
+
+A stack or hands-off blocker is per PR, so it stays in `guidance` and PR
+activity, beside the Factory reason when both apply. A CI watch reports a
+failure as covered by Auto-fix only when nothing holds the repair.
+
 ## Pull request, merge request and issue tools
 
 One contract for GitHub, GitHub Enterprise and GitLab. Tool names say "pull

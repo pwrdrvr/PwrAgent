@@ -447,6 +447,17 @@ describe("PullRequestsPanel", () => {
       cleanup();
 
       renderPanel({
+        autoFix: [{ ...state, state: "active", hold: "PR Late recovery held in observe mode." }],
+        context: { autoFixAvailable: true },
+      });
+      card = screen.getByRole("listitem");
+      expect(within(card).getByText("Auto-fix held")).toBeInTheDocument();
+      expect(within(card).getByText("PR Late recovery held in observe mode.")).toBeInTheDocument();
+      expect(within(card).queryByText("Starts a repair turn when a new push fails CI.")).toBeNull();
+      expect(within(card).getByRole("button", { name: "Turn off Auto-fix for this thread" })).toBeInTheDocument();
+      cleanup();
+
+      renderPanel({
         autoFix: [{
           ...state, state: "handled_by_other_thread",
           handledBy: { backend: "codex", threadId: "thread-2", title: "Owns the repairs" },
