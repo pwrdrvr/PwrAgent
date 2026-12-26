@@ -60,7 +60,7 @@ export class CheckoutDirectoryOwners {
 async function checkoutRoot(cwd: string): Promise<string | undefined> {
   try {
     if (!(await stat(cwd)).isDirectory()) return undefined;
-    const { stdout } = await runGitCommand(cwd, ["rev-parse", "--path-format=absolute", "--show-toplevel"], { timeout: 10_000 });
+    const { stdout } = await runGitCommand(cwd, ["rev-parse", "--path-format=absolute", "--show-toplevel"], { timeout: 10_000, metadataRead: {} });
     const root = stdout.trim();
     return path.isAbsolute(root) ? await realpath(root) : undefined;
   } catch {

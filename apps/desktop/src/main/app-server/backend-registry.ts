@@ -9440,10 +9440,6 @@ export class DesktopBackendRegistry {
     return this.threadArchiveCoordinator.listAutoArchiveCandidates(onProgress);
   }
 
-  resolveAutoArchiveProject({ thread, overlay }: ThreadArchiveCandidate): Promise<string | undefined> {
-    return this.threadArchiveCoordinator.resolveAutoArchiveProject({ thread, overlay });
-  }
-
   withThreadLifecycleMutation<T>(
     identity: { backend?: AppServerBackendKind; threadId: string; sourcePath?: string; targetPath?: string; repositoryPath?: string; worktreePath?: string },
     work: (finishMutation: () => void) => Promise<T>,

@@ -51,7 +51,7 @@ import {
   subthreadsFirst,
   type ThreadArchiveCandidate,
 } from "./thread-archive-sweeper";
-import { inspectMaintenanceWorkspace, type MaintenanceWorkspaceInspection } from "./thread-maintenance-workspace";
+import { createMaintenanceProjectResolver, inspectMaintenanceWorkspace, type MaintenanceWorkspaceInspection } from "./thread-maintenance-workspace";
 import { HIBERNATION_WORKSPACE_KEEP_REASONS, inspectHibernationWorkspace, type HibernationWorkspaceInspection } from "./checkout-hibernation-workspace";
 import { HIBERNATION_KEEP_REASONS, hibernatedSnapshotFor, checkoutHibernationLastActivity } from "./checkout-hibernation";
 import { CheckoutPathOwners, eventLoopPacer } from "./checkout-path-owners";
@@ -115,7 +115,7 @@ export type ThreadMaintenanceDeps = {
   listCandidates: (onProgress?: (progress: MaintenanceDiscoveryProgress) => void) => Promise<ThreadArchiveCandidate[]>;
   /** This machine's threads' sub-threads on peers, by parent identity key. */
   listPeerSubthreads?: () => Promise<ReadonlyMap<string, readonly string[]>>;
-  resolveProject: (candidate: ThreadArchiveCandidate) => Promise<string | undefined>;
+  resolveProject?: ReturnType<typeof createMaintenanceProjectResolver>;
   refreshCandidate: (candidate: ThreadArchiveCandidate, options?: { deferOwnership?: boolean }) => Promise<ThreadArchiveCandidate>;
   isBusy: (candidate: ThreadArchiveCandidate) => boolean;
   /** Read-only discovery of archived threads' checkouts still on disk. */
@@ -457,6 +457,8 @@ export class ThreadMaintenanceService {
     const roots = candidates.filter((candidate) => !candidate.thread.codexNativeSubAgent);
     type Evaluated = { root: ThreadArchiveCandidate; family: ThreadArchiveCandidate[]; project?: string;
       settledAt?: number; reason?: string; workspace?: ThreadMaintenanceWorkspace; worktreePath?: string };
+    const resolveProject = this.deps.resolveProject ?? createMaintenanceProjectResolver(this.abort.signal);
+    const inspections = new Map<string, Promise<MaintenanceWorkspaceInspection>>();
     progress.check("threads", roots.length);
     const evaluated = await mapLimit(roots, INSPECT_CONCURRENCY, progress.track((root) => root.thread.title, async (root, lane): Promise<Evaluated | undefined> => {
       if (this.abort.signal.aborted) return undefined;
@@ -464,7 +466,7 @@ export class ThreadMaintenanceService {
       let project: string | undefined;
       try {
         lane({ detail: "Finding its project" });
-        project = await this.deps.resolveProject(root) ?? undefined;
+        project = await resolveProject(root);
         retained.projects.set(buildThreadIdentityKey(root.thread.source, root.thread.id), project);
       } catch (error) {
         fail("threads", error, { threadId: root.thread.id });
@@ -475,7 +477,7 @@ export class ThreadMaintenanceService {
       if (listed) return { root, family, project, reason: listed };
       try {
         lane({ detail: "Reading Git status" });
-        const inspection = await this.inspectFamily(family, rules);
+        const inspection = await this.inspectFamily(family, rules, inspections);
         if (inspection.keep !== undefined) return { root, family, project, reason: inspection.keep };
         const settledAt = effectiveCandidateSettledAt(root, candidateByKey);
         return { root, family, project, ...(settledAt !== undefined ? { settledAt } : {}), workspace: inspection.workspace, worktreePath: inspection.worktreePath };
@@ -610,6 +612,7 @@ export class ThreadMaintenanceService {
     progress.list("hibernate");
     let found = 0;
     type OnDisk = { candidate: ThreadArchiveCandidate; target: string; reason?: string };
+    const resolveProject = this.deps.resolveProject ?? createMaintenanceProjectResolver(this.abort.signal);
     const listedRoots = await mapLimit(roots, INSPECT_CONCURRENCY, async (candidate): Promise<OnDisk | undefined> => {
       if (this.abort.signal.aborted) return undefined;
       await pace();
@@ -622,7 +625,7 @@ export class ThreadMaintenanceService {
         // The project read can reach Git, so only an eligible thread pays for it.
         if (projectFilter) {
           const key = buildThreadIdentityKey(candidate.thread.source, candidate.thread.id);
-          const project = retained.projects.has(key) ? retained.projects.get(key) : await this.deps.resolveProject(candidate);
+          const project = retained.projects.has(key) ? retained.projects.get(key) : await resolveProject(candidate);
           if (!project || path.resolve(project) !== path.resolve(projectFilter)) return undefined;
         }
         progress.discovery({ detail: "Finding idle checkouts on disk", found: ++found });
@@ -693,6 +696,7 @@ export class ThreadMaintenanceService {
   private async inspectFamily(
     family: ThreadArchiveCandidate[],
     rules: ThreadMaintenanceRules,
+    inspections?: Map<string, Promise<MaintenanceWorkspaceInspection>>,
   ): Promise<{ keep: string } | { keep?: undefined; workspace: ThreadMaintenanceWorkspace; worktreePath?: string }> {
     const paths = [...new Set(family.flatMap(({ thread, overlay }) =>
       [...thread.linkedDirectories, ...overlay?.extraLinkedDirectories ?? []]
@@ -702,10 +706,16 @@ export class ThreadMaintenanceService {
     const inspect = this.deps.inspectWorkspace ?? inspectMaintenanceWorkspace;
     let worst: { workspace: ThreadMaintenanceWorkspace; worktreePath: string } | undefined;
     for (const cwd of paths) {
-      const inspection: MaintenanceWorkspaceInspection = await inspect(cwd, {
-        signal: this.abort.signal, limitBytes: this.deps.snapshotLimitBytes,
-        rebuildableOutputIsClean: rules.rebuildableOutputIsClean,
-      });
+      // Only discovery shares reads. Apply rechecks each family immediately before archive.
+      let pending = inspections?.get(cwd);
+      if (!pending) {
+        pending = inspect(cwd, {
+          signal: this.abort.signal, limitBytes: this.deps.snapshotLimitBytes,
+          rebuildableOutputIsClean: rules.rebuildableOutputIsClean,
+        });
+        inspections?.set(cwd, pending);
+      }
+      const inspection = await pending;
       if (inspection.keep !== undefined) return { keep: inspection.keep };
       if (!worst || workspaceRank(inspection.workspace) > workspaceRank(worst.workspace)) {
         worst = { workspace: inspection.workspace, worktreePath: cwd };

@@ -1,12 +1,68 @@
 import { lstat, stat } from "node:fs/promises";
 import path from "node:path";
+import { classifyDirectory } from "@pwragent/shared/directory-navigation";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
 import {
   REBUILDABLE_OUTPUT_NAMES,
   type ThreadMaintenanceWorkspace,
 } from "@pwragent/shared/thread-maintenance";
 import { runGitCommand } from "./git-executable";
-import { isOutsideAnyGitRepository, WORKSPACE_KEEP_REASONS } from "./thread-archive-sweeper";
+import { snapshotForPath } from "./checkout-hibernation";
+import { resolveThreadWorkspaceCwd } from "./linked-directory-identity";
+import { isOutsideAnyGitRepository, type ThreadArchiveCandidate, WORKSPACE_KEEP_REASONS } from "./thread-archive-sweeper";
+
+/** Only a missing directory permits a historical snapshot to supply the project.
+ * A checkout recreated at the same path can belong to a different repository. */
+async function observeProject(cwd: string, signal: AbortSignal): Promise<{ missing: true } | { missing: false; repository?: string }> {
+  try {
+    await stat(cwd);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return { missing: true };
+    throw error;
+  }
+  try {
+    const { stdout } = await runGitCommand(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
+      timeout: 10_000, signal, metadataRead: { signal },
+    });
+    const common = stdout.trim();
+    const repository = path.basename(common) === ".git" ? path.dirname(common) : common;
+    return { missing: false, repository: repository || undefined };
+  } catch (error) {
+    if (isOutsideAnyGitRepository(error)) return { missing: false };
+    throw error;
+  }
+}
+
+/** Share filesystem and Git reads within a review. Each thread supplies its
+ * own fallback evidence, even when several threads name the same missing cwd. */
+export function createMaintenanceProjectResolver(signal: AbortSignal) {
+  const observations = new Map<string, ReturnType<typeof observeProject>>();
+  return async ({ thread, overlay }: ThreadArchiveCandidate): Promise<string | undefined> => {
+    const extra = overlay?.extraLinkedDirectories ?? [];
+    const cwd = resolveThreadWorkspaceCwd(thread, extra);
+    if (!cwd) return thread.projectKey;
+    const directory = [...extra, ...thread.linkedDirectories].find((item) => (item.worktreePath ?? item.path) === cwd);
+    const descriptor = directory && classifyDirectory(directory);
+    if (descriptor?.kind === "workspace") return descriptor.key;
+    if (!path.isAbsolute(cwd)) return directory?.path ?? thread.projectKey;
+
+    let pending = observations.get(cwd);
+    if (!pending) {
+      pending = observeProject(cwd, signal);
+      observations.set(cwd, pending);
+    }
+    const project = await pending;
+    if (project.missing) {
+      const snapshot = snapshotForPath(overlay?.worktreeSnapshots ?? thread.worktreeSnapshots, cwd);
+      if (snapshot?.state === "hibernated" && snapshot.threadId === thread.id && snapshot.backend === thread.source
+        && path.isAbsolute(snapshot.repositoryPath)) return snapshot.repositoryPath;
+    } else if (project.repository) {
+      return project.repository;
+    }
+    return directory?.path ?? thread.projectKey;
+  };
+}
 
 /** Snapshot accounting stops here, matching the archive service's file limit. */
 const MAX_MEASURED_FILES = 10_000;
@@ -53,7 +109,9 @@ export async function inspectMaintenanceWorkspaceWithGit(
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { workspace: { kind: "missing" } };
     throw error;
   }
-  const git = async (args: string[]) => (await runGitCommand(cwd, args, { signal: options.signal, timeout: 15_000 })).stdout;
+  const git = async (args: string[]) => (await runGitCommand(cwd, args, {
+    signal: options.signal, timeout: 15_000, metadataRead: { signal: options.signal },
+  })).stdout;
   let gitDirectory: string;
   let commonDirectory: string;
   let head: string | undefined;

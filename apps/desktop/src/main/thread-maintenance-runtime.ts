@@ -24,7 +24,6 @@ export function getThreadMaintenanceService(): ThreadMaintenanceService {
     snapshotLimitBytes: MAX_WORKTREE_SNAPSHOT_BYTES,
     listCandidates: async (onProgress) => await getDesktopBackendRegistry().listAutoArchiveCandidates(onProgress),
     listPeerSubthreads: async () => await getMaintenanceOwner().peerSubthreadsOfLocalThreads(),
-    resolveProject: async (candidate) => await getDesktopBackendRegistry().resolveAutoArchiveProject(candidate),
     refreshCandidate: async (candidate, options) => await getDesktopBackendRegistry().refreshArchiveCandidate(candidate, options),
     isBusy: (candidate) => getDesktopBackendRegistry().isArchiveCandidateBusy(candidate),
     auditArchivedCheckouts: async (onProgress) => await getDesktopBackendRegistry().auditArchivedCheckouts(onProgress),

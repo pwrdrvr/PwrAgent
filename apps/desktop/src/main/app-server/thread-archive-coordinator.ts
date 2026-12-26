@@ -16,7 +16,6 @@ import type { FleetChange } from "./archive-cleanup-fleet-index";
 import { ArchiveCleanupInventory, type ArchiveCleanupInventoryHost } from "./archive-cleanup-inventory";
 import { HandoffSourceKeptError, type HandoffSourceWorktreeAccess } from "./git-workspace-handoff-service";
 import { ArchiveRemovalNeedsFreshInventoryError, ArchiveWorkspaceAdmission, ArchiveWorkspaceOwnership, type ArchiveWorkspaceMutation, type ArchiveWorkspaceObservation } from "./archive-cleanup-workspace-scope";
-import { classifyDirectory } from "@pwragent/shared/directory-navigation";
 import { type DesktopCheckoutHibernationPolicy } from "@pwragent/shared/checkout-hibernation-policy";
 import {
   type DesktopThreadArchivePolicy,
@@ -894,32 +893,6 @@ export class ThreadArchiveCoordinator {
     return new Set(createThreadDependencyStorage().active()
       .filter((dependency) => dependency.holdMerge && (dependency.status === "waiting" || dependency.status === "ready"))
       .map((dependency) => buildThreadIdentityKey(dependency.backend, dependency.threadId)));
-  }
-
-  /** The project a candidate counts toward: its main checkout. */
-  async resolveAutoArchiveProject({ thread, overlay }: ThreadArchiveCandidate): Promise<string | undefined> {
-    const directory = [...thread.linkedDirectories, ...overlay?.extraLinkedDirectories ?? []][0];
-    // Scratch projects share one quota per projects root, matching their
-    // single Workspaces row. Each would otherwise be its own project and
-    // never reach the per-project limit.
-    const descriptor = directory ? classifyDirectory(directory) : undefined;
-    if (descriptor?.kind === "workspace") return descriptor.key;
-    const cwd = directory?.worktreePath ?? directory?.path;
-    if (!cwd) return thread.projectKey;
-    try {
-      // Constant output per checkout. Listing every worktree made one scan
-      // quadratic in a repository's worktree count. Git's primary checkout is
-      // the common directory without its trailing /.git, or the common
-      // directory itself for a bare or separate Git dir.
-      const { stdout } = await runGitCommand(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"], { timeout: 10_000 });
-      const commonDirectory = stdout.trim();
-      if (!commonDirectory) return directory?.path ?? thread.projectKey;
-      return path.basename(commonDirectory) === ".git" ? path.dirname(commonDirectory) : commonDirectory;
-    } catch {
-      // The managed checkout may already be gone; its linked repository
-      // still identifies the project without making each old worktree a quota.
-      return directory?.path ?? thread.projectKey;
-    }
   }
 
   private getThreadArchiveSweeper(): ThreadArchiveSweeper {

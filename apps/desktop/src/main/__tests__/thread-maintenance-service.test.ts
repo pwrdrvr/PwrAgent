@@ -92,6 +92,65 @@ function harness(candidates: ThreadArchiveCandidate[], overrides: Partial<Thread
 }
 
 describe("ThreadMaintenanceService.scan", () => {
+  it("gives missing checkouts one quota per repository across handoffs and provider order", async () => {
+    const root = await tempRoot();
+    const repository = path.join(root, "app");
+    const other = path.join(root, "other");
+    const rows = ["old", "recent", "separate"].map((id, index) => {
+      const cwd = path.join(root, id);
+      const row = candidate(id, { cwd, daysIdle: 30 - index });
+      row.thread.projectKey = cwd;
+      row.thread.linkedDirectories = [];
+      const snapshot = { id, backend: "codex" as const, threadId: id, worktreePath: cwd,
+        repositoryPath: index === 2 ? other : repository, snapshotRef: "refs/codex/snapshots/" + id,
+        snapshotCommit: "c", createdAt: 1, state: "hibernated" as const, ignoredFilesExcluded: true };
+      row.overlay = { worktreeSnapshots: [
+        { ...snapshot, worktreePath: path.join(root, "previous"), repositoryPath: other, createdAt: 2 },
+        snapshot,
+      ] } as ThreadArchiveCandidate["overlay"];
+      return row;
+    });
+    // Keeping the newest thread per repository should offer only the older of the two siblings.
+    for (const order of [rows, [...rows].reverse()]) {
+      const { service } = harness(order, { resolveProject: undefined });
+      for (const projectKey of [undefined, repository]) {
+        const review = await service.scan({ steps: ["threads"], projectKey });
+        expect(review.threads.projects.flatMap((project) => project.idle.map((row) => [project.key, row.threadId])))
+          .toEqual([[repository, "old"]]);
+      }
+    }
+  });
+
+  it("uses live Git evidence if another repository occupies the hibernated path", async () => {
+    const root = await tempRoot();
+    const { repo } = await gitRepo(root);
+    const cwd = path.join(root, "reused");
+    const row = candidate("moved", { cwd });
+    row.thread.worktreeSnapshots = [{ id: "snapshot", backend: "codex", threadId: "moved",
+      worktreePath: cwd, repositoryPath: path.join(root, "original"), snapshotRef: "refs/codex/snapshots/s",
+      snapshotCommit: "c", createdAt: 1, state: "hibernated", ignoredFilesExcluded: true }];
+    const { service } = harness([row], { resolveProject: undefined });
+    const project = async () => (await service.scan({ steps: ["threads"] })).threads.projects[0]?.key;
+    expect(await project()).toBe(path.join(root, "original"));
+    await execFileAsync("git", ["-C", repo, "worktree", "add", "--detach", cwd]);
+    const { stdout } = await execFileAsync("git", ["-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    expect(await project()).toBe(path.dirname(stdout.trim()));
+  });
+
+  it("shares a checkout inspection across archive rows but rechecks it before applying", async () => {
+    const cwd = "/w/shared";
+    const { service, deps, workspaces } = harness([candidate("a", { cwd }), candidate("b", { cwd })]);
+    const scan = await service.scan({ steps: ["threads"], rules: { mode: "count", keepPerProject: 0 } });
+    expect(scan.threads.projects[0]?.idle).toHaveLength(2);
+    expect(deps.inspectWorkspace).toHaveBeenCalledTimes(1);
+    workspaces.set(cwd, { keep: "Commits on no branch" });
+    const run = await service.apply({ scanId: scan.scanId, archive: [{ backend: "codex", threadId: "a" }],
+      removeCheckouts: [], trashCheckouts: [], removeEmptyFolders: false });
+    expect(deps.inspectWorkspace).toHaveBeenCalledTimes(2);
+    expect(deps.archiveFamily).not.toHaveBeenCalled();
+    expect(run.problems).toContainEqual(expect.objectContaining({ threadId: "a", reason: "Commits on no branch" }));
+  });
+
   it("normalizes the retired ignored-file rule so older requests cannot restore the blocker", async () => {
     const { service } = harness([]);
     const scan = await service.scan({ rules: { rebuildableOutputIsClean: false } });
