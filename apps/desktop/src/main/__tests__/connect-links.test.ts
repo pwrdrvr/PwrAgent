@@ -307,21 +307,29 @@ describe("a page behind an iPhone's localhost link", () => {
     type Change = { stream: number; data?: Uint8Array; end?: boolean; reset?: boolean; hold?: boolean };
     /** Raw calls, so nothing on the phone's side hides what the gateway does. */
     async function raw(serve: (socket: Socket, count: number) => void) {
+      const owner = await setup();
+      const server = createServer({ allowHalfOpen: true });
+      // The link can open before the server accepts its probe. Drain that socket
+      // separately so only page streams reach serve or count as connections.
+      const probeClosed = new Promise<void>((resolve) => {
+        server.once("connection", (socket) => {
+          socket.on("error", () => {});
+          socket.once("close", () => resolve());
+          socket.resume().end();
+        });
+      });
+      const link = await owner.open(await listen(server));
+      await probeClosed;
+
       let count = 0;
       const open = new Set<Socket>();
-      const server = createServer({ allowHalfOpen: true }, (socket) => {
+      server.on("connection", (socket) => {
         open.add(socket);
         socket.on("error", () => {});
         socket.on("close", () => open.delete(socket));
         socket.on("end", () => socket.end());
         serve(socket, ++count);
       });
-      const owner = await setup();
-      const link = await owner.open(await listen(server));
-      // Opening a link first probes that something answers on the port.
-      for (const socket of open) socket.resume();
-      await vi.waitFor(() => expect(open.size).toBe(0));
-      count = 0;
       const push = (...items: Change[]) => owner.call(tuple("push", link,
         items.map(({ stream, data, end, reset, hold }) => tuple(stream, data, end || undefined, reset || undefined, hold))));
       const pull = async (): Promise<Change[]> => ((await owner.call(tuple("pull", link))).get(1) as Map<number, unknown>[]).map((item) => ({
