@@ -1320,31 +1320,7 @@ export class DesktopSettingsService {
           config.general?.confirmQuitWithInProgressThreads,
           true,
         ),
-        // Default on: with the Attention lens ranked by turn start, leaving
-        // this off would park a long-running turn below a short one that
-        // started later, which reads oddly for a review queue.
-        attentionPromoteOnTurnEnd: this.resolveConfigBoolean(
-          config.general?.attentionPromoteOnTurnEnd,
-          true,
-        ),
-        // Default on: a held wait stops other threads, and the thread that
-        // asks may be nowhere on screen.
-        operatorRequestNotices: this.resolveConfigBoolean(
-          config.general?.operatorRequestNotices,
-          true,
-        ),
-        // Default on: a pin means "not done with this", and a pin that sinks
-        // below newer threads in Updated or Created is easy to forget.
-        pinnedThreadsOnTop: this.resolveConfigBoolean(
-          config.general?.pinnedThreadsOnTop,
-          true,
-        ),
-        // Default on: a review is usually started to be acted on, and the
-        // point of Auto-fix is that nobody has to come back to send it.
-        autoFixReviews: this.resolveConfigBoolean(
-          config.general?.autoFixReviews,
-          true,
-        ),
+        ...this.resolveThreadSwitches(config.general),
         // Default on: agents then run the same toolchain the setup script
         // selected. The variables are filtered for secrets when captured.
         passSetupVariablesToAgents: this.resolveConfigBoolean(
@@ -6662,6 +6638,37 @@ export class DesktopSettingsService {
     return {
       value: configValue ?? DEFAULT_THREAD_TODO_MERGE_METHOD,
       source: configValue === undefined ? "default" : "config",
+    };
+  }
+
+  /** How threads ask for attention and move in the lists; all default on. */
+  private resolveThreadSwitches(general: DesktopSettingsConfig["general"]) {
+    return {
+      // Default on: with the Attention lens ranked by turn start, leaving
+      // this off would park a long-running turn below a short one that
+      // started later, which reads oddly for a review queue.
+      attentionPromoteOnTurnEnd: this.resolveConfigBoolean(
+        general?.attentionPromoteOnTurnEnd,
+        true,
+      ),
+      // Default on: a held wait stops other threads, and the thread that
+      // asks may be nowhere on screen.
+      operatorRequestNotices: this.resolveConfigBoolean(
+        general?.operatorRequestNotices,
+        true,
+      ),
+      // Default on: a pin means "not done with this", and a pin that sinks
+      // below newer threads in Updated or Created is easy to forget.
+      pinnedThreadsOnTop: this.resolveConfigBoolean(
+        general?.pinnedThreadsOnTop,
+        true,
+      ),
+      // Default on: a review is usually started to be acted on, and the
+      // point of Auto-fix is that nobody has to come back to send it.
+      autoFixReviews: this.resolveConfigBoolean(
+        general?.autoFixReviews,
+        true,
+      ),
     };
   }
 
