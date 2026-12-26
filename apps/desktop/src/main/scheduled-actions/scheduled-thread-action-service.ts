@@ -803,6 +803,7 @@ export class ScheduledThreadActionService {
           reasoningEffort: action.review.reasoningEffort,
           serviceTier: action.review.serviceTier,
           fastMode: action.review.fastMode,
+          cyberAccessProgram: action.review.cyberAccessProgram,
         }, true);
         const updated = response.status === "started"
           ? this.markReviewStarted(

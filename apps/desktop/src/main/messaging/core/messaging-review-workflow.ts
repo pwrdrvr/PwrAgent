@@ -1,3 +1,4 @@
+import { isDaybreak } from "@pwragent/shared/codex-daybreak";
 import path from "node:path";
 import { findThreadForBinding } from "./messaging-callback-helpers";
 import { asPlainRecord, federationTargetForBinding } from "./messaging-backend-event-helpers";
@@ -221,7 +222,9 @@ export class MessagingReviewWorkflow {
         ? "PwrAgent Sub Agent is required for ACP reviews."
         : secondaryWorkspace
           ? "PwrAgent Sub Agent is required for a secondary workspace."
-          : undefined;
+          : params.binding.backend === "codex" && isDaybreak(thread?.cyberAccessProgram)
+            ? "PwrAgent Sub Agent is required for Daybreak reviews."
+            : undefined;
     // A Claude thread reviews as Claude Code's /code-review in its own
     // workspace unless the operator picks another mode or reviewer. Choosing
     // Claude Code drops a picked reviewer, so only the workspace rules it out.

@@ -42,6 +42,18 @@ review instructions.
 - A `pullRequests` target (several PRs together) requires the PwrAgent Sub
   Agent or Claude Code; `branch` and `path` targets require Claude Code. Each is
   refused on any other engine before anything is fetched.
+- Codex's `review/start` has no Cyber access field; only `turn/start` does. A
+  review that uses Daybreak therefore requires the PwrAgent Sub Agent: an
+  omitted mode selects it, and an explicit `codex-sub-agent` is refused.
+  `cyberAccessProgram` on the request covers that review alone and is never
+  saved to the thread or to recent reviewers. Without it, a Codex review
+  inherits the thread's program. Another model keeps an inherited program only
+  if it offers it; the thread's own model fails the review if the program
+  cannot be confirmed.
+- Federation does not carry `cyberAccessProgram`. A viewer offers no choice for
+  another machine's review, and the owner applies the thread's program. The
+  `start_review` tool does not accept it either: only the operator selects
+  Daybreak.
 - `claude-code-review` runs only on a Claude thread whose owner advertises
   `reviewClaudeCodeReview`, as its own reviewer, in its own workspace. It
   carries no reviewer override, and the start returns the turn that sent the

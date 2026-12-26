@@ -1,3 +1,4 @@
+import { isDaybreak, reviewCyberProgram, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import {
   PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
   formatProviderAutomationRestrictionReason,
@@ -1022,6 +1023,17 @@ export class ManagedReviewService {
             threadId: params.threadId,
           })
         : undefined;
+      // Codex's review/start has no access program, so a Daybreak review needs
+      // the managed reviewer's own turn.
+      const cyberAccessProgram = launch || pinnedBranchReview
+        ? undefined
+        : await this.resolveReviewCyberProgram(params, reviewBackend, overlay);
+      if (isDaybreak(cyberAccessProgram) && !managedMode) {
+        if (params.runMode) {
+          throw new Error("Codex Sub Agent reviews cannot use Daybreak. Select PwrAgent Sub Agent, or turn Daybreak off for this review.");
+        }
+        managedMode = true;
+      }
       if (reviewBackend === "codex" && !pinnedBranchReview) {
         const threadOverride = params.backend === "codex" ? overlay?.tokenMiserEnabled : undefined;
         legacyTokenMiserEnabled = this.host().resolveTokenMiserEnabledForOverride(threadOverride);
@@ -1143,6 +1155,7 @@ export class ManagedReviewService {
                   : overlay?.fastMode,
             }
           : {};
+      if (managedMode && cyberAccessProgram) requestedModelSettings.cyberAccessProgram = cyberAccessProgram;
       modelSettings = hasExplicitModelSettings(requestedModelSettings)
         ? await this.resolveReviewModelSettings(
             reviewBackend,
@@ -1419,11 +1432,13 @@ export class ManagedReviewService {
     // An explicitly picked reviewer applies to this review only. Persisting it
     // would repoint the whole thread — one Grok review would leave the thread
     // answering as Grok afterwards.
-    if (!launch && !reviewerOverridden && hasExplicitModelSettings(modelSettings)) {
+    // Cyber access is always this review's own; only the operator changes the thread's.
+    const { cyberAccessProgram: _reviewAccess, ...threadSettings } = modelSettings;
+    if (!launch && !reviewerOverridden && hasExplicitModelSettings(threadSettings)) {
       await this.context.stores.threads.setThreadModelSettings({
         backend: params.backend,
         threadId: result.threadId,
-        ...modelSettings,
+        ...threadSettings,
       });
     }
 
@@ -2397,6 +2412,27 @@ export class ManagedReviewService {
         error: error instanceof Error ? error.message : String(error),
       });
     }
+  }
+
+  private async resolveReviewCyberProgram(
+    request: Pick<StartReviewRequest, "backend" | "cyberAccessProgram" | "model">,
+    reviewBackend: AppServerBackendKind,
+    overlay: ThreadOverlayState | undefined,
+  ): Promise<CyberAccessProgram | undefined> {
+    const chosen = request.cyberAccessProgram;
+    if (chosen || request.backend !== "codex" || reviewBackend !== "codex" || !overlay?.cyberAccessProgram) return chosen;
+    const sameModel = !request.model || request.model === overlay.model;
+    const models = sameModel ? [] : buildLaunchpadOptions(
+      "codex",
+      await this.host().readCodexDefaultModelsOnce("review-start"),
+      { allowFallbackModels: false },
+    )?.models ?? [];
+    const id = request.model && resolveModelOptionReference(models, request.model).id;
+    return reviewCyberProgram({
+      threadProgram: overlay.cyberAccessProgram,
+      sameModel,
+      model: models.find((option) => option.id === id),
+    });
   }
 
   private async resolveReviewModelSettings(
