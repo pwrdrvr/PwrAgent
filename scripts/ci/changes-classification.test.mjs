@@ -262,9 +262,10 @@ it("runs both job groups for every shared input to the actual Safari bundle on P
   }
 });
 
-it("keeps syntax and script lint in the required iPhone job when the workspace skips Lint", () => {
+it("keeps lint and typechecking in the required iPhone job when the workspace skips Lint", () => {
   const job = jobSection("ios");
   expect(job).toContain("if: needs.changes.outputs.code_impacting == 'false'");
+  expect(job).toContain("node node_modules/typescript-native/bin/tsc --project apps/ios");
   for (const check of ["oxlint", "property-budget", "codex-storage"]) {
     expect(job).toContain(`pnpm lint:${check}`);
   }
