@@ -588,6 +588,40 @@ describe("Incremental readNativeThread differential oracle MBT", () => {
     expect(harness.counters().turnsTransferred).toBe(1);
   });
 
+  // A sidebar row follows Git, pull requests and goals throughout a turn.
+  it.each([3, 6, 12])("sends one turn per read while the thread's sidebar row changes (K = %i)", async (reads) => {
+    const turns: TurnSpec[] = [...Array.from({ length: 19 }, (_, index) => makeTurn(index, "completed", 1)), makeTurn(19, "in_progress")];
+    const journal = makeJournal(turns);
+    const harness = makeNativeReadClient(() => turns, journal.snapshot, journal.earlierRevision);
+    await harness.backend.readThread({ ...THREAD, limit: 20 });
+    harness.resetCounters();
+    for (let read = 0; read < reads; read += 1) {
+      journal.report("navigation/invalidated", { sourceMethod: "navigation/threadSummary/updated" });
+      journal.report("thread/goal/updated", { goal: null });
+      await harness.backend.readThread({ ...THREAD, limit: 20 });
+    }
+    expect(harness.counters().turnsTransferred).toBe(reads);
+  });
+
+  // The transcript, a detached window and an agent's inspection tool read the
+  // same running thread with different limits.
+  it.each([3, 6, 12])("sends one turn per read when two readers alternate limits (K = %i)", async (reads) => {
+    const turns: TurnSpec[] = [...Array.from({ length: 20 }, (_, index) => makeTurn(index, "completed", 1)), makeTurn(20, "in_progress")];
+    const journal = makeJournal(turns);
+    const harness = makeNativeReadClient(() => turns, journal.snapshot, journal.earlierRevision);
+    await harness.backend.readThread({ ...THREAD, limit: 20 });
+    harness.resetCounters();
+    for (let read = 0; read < reads; read += 1) {
+      turns[20] = makeTurn(20, "in_progress", read + 1);
+      journal.report("item/completed", { turnId: "turn-20" });
+      const limit = read % 2 ? 20 : 5;
+      const actual = await harness.backend.readThread({ ...THREAD, limit });
+      const fresh = await makeNativeReadClient(() => turns, journal.snapshot).backend.readThread({ ...THREAD, limit });
+      expect(actual.replay).toEqual(fresh.replay);
+    }
+    expect(harness.counters().turnsTransferred).toBe(reads);
+  });
+
   it("recovers cleanly on rewind without duplicating the preceding turn (MBT counterexample)", async () => {
     const turns: TurnSpec[] = [
       makeTurn(0, "completed"),

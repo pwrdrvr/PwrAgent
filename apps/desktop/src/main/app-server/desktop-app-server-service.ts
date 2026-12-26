@@ -2325,6 +2325,14 @@ class DesktopAppServerService {
       threadId: request.threadId,
       activity: request.activity,
     });
+    if (response.persisted) {
+      const turnId = request.activity.turn?.id;
+      await getDesktopBackendRegistry().publishLocalEvent({
+        backend: request.backend,
+        federationLocalOnly: true,
+        notification: { method: "thread/usageActivity/recorded", params: { threadId: request.threadId, ...(turnId && { turnId }) } },
+      });
+    }
     return {
       backend: request.backend,
       threadId: request.threadId,
