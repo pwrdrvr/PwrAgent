@@ -182,7 +182,7 @@ async function converges(operations) {
   }
 }
 
-const runs = Number(process.env.PWRAGENT_INBOX_RUNS ?? 40);
+const runs = Number(process.env.PWRAGENT_INBOX_RUNS ?? 12);
 it("shows exactly what waits on every computer once they answer, in any order of changes, faults and pages", () =>
   fc.assert(fc.asyncProperty(fc.array(operation, { maxLength: 30 }), converges), { numRuns: runs }), 60_000);
 

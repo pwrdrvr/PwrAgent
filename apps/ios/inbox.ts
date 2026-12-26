@@ -4,7 +4,7 @@ import { decodeInboxReply, encodeInboxCall, type InboxReply } from "../../packag
 import { WireErrorCode, type DetCbor } from "../../packages/shared/src/contracts/pwf3";
 import { fields, ReadError, tuple, type openViewer } from "../../packages/federation/relay/viewer";
 import { age, type Computer, type Thread } from "./dashboard";
-import { hex, type InboxCoverage, type InboxItem, type InboxReads, type InboxRoute } from "./inbox-reads";
+import { failureSpacing, hex, type InboxCoverage, type InboxItem, type InboxReads, type InboxRoute } from "./inbox-reads";
 import { decodeTodos, refusalText, renderTodoCard } from "./todos";
 
 type Viewer = Awaited<ReturnType<typeof openViewer>>;
@@ -58,6 +58,9 @@ export function inboxGap({ route: { name, outdated = name, todos }, state, hidde
   if (hidden) return plural(hidden, "more item") + " on " + name + (hidden === 1 ? " belongs" : " belong") + " to threads this iPhone can’t open.";
 }
 
+/** Every update draws the list again, so it holds this many rows until more are asked for. */
+const pageRows = 50;
+
 /**
  * The inbox list. Rows keep their nodes across updates, so nothing moves the
  * VoiceOver focus or a scroll position when another computer answers.
@@ -68,10 +71,20 @@ export class InboxScreen {
   private coverage?: { node: HTMLElement; signature: string };
   private projects = new Map<string, string>();
   private readonly tail = el("p");
-  private readonly extend = press("Show more", () => void this.port.reads.more(this.port.only), "notice");
+  private readonly extend = press("Show more", () => this.more(), "notice");
+  private limit = pageRows;
+  /** Loaded items that the list does not show yet, and whether anything at all is left to show. */
+  private held = false;
+  private rest = false;
   private opened?: { owner: string; key: string; changed(): void };
 
   constructor(private readonly port: InboxScreenPort) {}
+
+  more() {
+    if (!this.rest) return;
+    this.limit += pageRows;
+    void this.port.reads.more(this.port.only, this.held ? 0 : undefined);
+  }
 
   render(): HTMLElement[] {
     this.opened?.changed();
@@ -79,8 +92,10 @@ export class InboxScreen {
     this.projects = new Map(this.port.reads.groups().flatMap(({ label, members }) =>
       members.map(({ owner, key }) => [JSON.stringify([owner, key]), sanitizeProjectDisplayName(label) ?? ""] as const)));
     const term = this.port.query().toLowerCase();
-    const shown = !term ? items : items.filter(({ item, route }) =>
+    const found = !term ? items : items.filter(({ item, route }) =>
       [item.title, item.detail ?? "", item.label, item.threadTitle ?? "", route.name, this.projectOf(route.id, item)].some(text => text.toLowerCase().includes(term)));
+    const shown = found.slice(0, this.limit);
+    this.held = found.length > shown.length;
     const keys = new Set<string>();
     const nodes: HTMLElement[] = [this.controls(), ...this.gaps(coverage)];
     for (const entry of shown) {
@@ -99,7 +114,8 @@ export class InboxScreen {
       if (this.tail.textContent !== text) this.tail.textContent = text;
       if (text) nodes.push(this.tail);
     }
-    if (more) nodes.push(this.extend);
+    this.rest = more || this.held;
+    if (this.rest) nodes.push(this.extend);
     return nodes;
   }
 
@@ -113,8 +129,14 @@ export class InboxScreen {
       const node = el("div", "", "inbox-bar");
       const project = el("select");
       project.setAttribute("aria-label", "Project");
-      project.onchange = () => reads.setProject(reads.groups().find(({ id }) => id === project.value));
-      const order = press("", () => reads.setOrder(reads.sort === "newest" ? "oldest" : "newest"));
+      project.onchange = () => {
+        this.limit = pageRows;
+        reads.setProject(reads.groups().find(({ id }) => id === project.value));
+      };
+      const order = press("", () => {
+        this.limit = pageRows;
+        reads.setOrder(reads.sort === "newest" ? "oldest" : "newest");
+      });
       node.append(project, order);
       this.bar = { node, project, order, signature: "" };
     }
@@ -215,6 +237,8 @@ class InboxDetail {
   private revision?: string;
   private writable?: boolean;
   private session?: object;
+  /** The last read, if it failed: the link it ran on, and what was said. */
+  private failed?: { session?: object; text: string };
   private reading = false;
   private again = false;
   private busy = false;
@@ -256,11 +280,14 @@ class InboxDetail {
     if (this.shown?.reply.todo && (writable !== this.writable || (route?.session && route.session !== this.session))) this.paint();
     else if (writable !== this.writable) this.paintActions();
     if (route?.state === "live") {
-      if (route.revision !== this.revision) void this.read();
+      // A new link may answer what the last one did not.
+      if (route.revision !== this.revision || (this.failed && route.session !== this.failed.session)) void this.read();
     } else if (!this.shown && !this.reading) void this.read();
   }
 
   private async read() {
+    // The pane belongs to another screen once this one is left.
+    if (this.lifetime.aborted || this.done) return;
     const { route } = this;
     if (this.reading) { this.again = true; return; }
     if (route?.state === "connecting") return;
@@ -270,6 +297,8 @@ class InboxDetail {
           : route.name + " is offline. Try again when it reconnects.");
     }
     this.reading = true;
+    const { failed } = this;
+    this.failed = undefined;
     this.revision = route.revision;
     try {
       const raw = await route.read(encodeInboxCall({ tag: "item", key: this.key }) as Map<number, DetCbor>);
@@ -277,7 +306,10 @@ class InboxDetail {
       if (this.busy) { this.revision = undefined; return; }
       const reply = decodeInboxReply("item", raw);
       const same = this.shown && hex(this.shown.reply.digest) === hex(reply.digest) && this.item.answered === reply.item.answered;
-      if (same) return;
+      if (same) {
+        if (failed && this.feedback.textContent === failed.text) this.say("");
+        return;
+      }
       const changed = !!this.shown;
       this.shown = { reply, raw };
       this.item = reply.item;
@@ -297,7 +329,11 @@ class InboxDetail {
       if (this.lifetime.aborted || this.done) return;
       if (error instanceof ReadError && error.code === WireErrorCode.ERR_RESOURCE_NOT_FOUND) return this.finish(this.item.kind === "todo"
         ? "This to-do is closed." : "This was already answered, or its thread stopped waiting.");
-      this.say(refusalText(error, route.name) ?? "Couldn’t load this from " + route.name + ".");
+      const text = refusalText(error, route.name) ?? "Couldn’t load this from " + route.name + ".";
+      const mark = this.failed = { session: route.session, text };
+      this.say(text);
+      // What is on screen may be out of date. Do not wait for another change to find out.
+      setTimeout(() => { if (this.failed === mark && !this.lifetime.aborted) void this.read(); }, failureSpacing);
       if (!this.shown) this.port.detail.replaceChildren(this.feedback, press("Try again", () => { this.say(""); void this.read(); }));
     } finally {
       this.reading = false;

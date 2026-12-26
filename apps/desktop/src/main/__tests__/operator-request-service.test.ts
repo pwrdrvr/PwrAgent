@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { FederatedOperatorRequestService } from "../federation/federation-operator-requests";
-import { disposeOperatorRequestService, installOperatorRequestService, localOperatorQuestionOperations } from "../operator-requests/operator-request-runtime";
+import { disposeOperatorRequestService, installOperatorRequestService, localOperatorQuestionOperations, readLocalOperatorQueue } from "../operator-requests/operator-request-runtime";
 import { projectOperatorItemKey } from "@pwragent/shared/contracts/operator-requests";
 import os from "node:os";
 import path from "node:path";
@@ -154,6 +154,34 @@ function createService(existing?: StateDb) {
 }
 
 describe("OperatorRequestService", () => {
+  it("says that a question may be answered again when a queued message of its thread is dropped", () => {
+    const { broadcasts, registry, service, store } = createService();
+    service.start();
+    registry.emit(askedEvent("first", "msg"));
+    broadcasts.length = 0;
+    const reads = vi.spyOn(store, "listOpenQuestions");
+    const queue = (threadId: string, status: string) => registry.emit({ backend: "codex", notification: {
+      method: "thread/turnQueue/updated", params: { threadId, queueEntryId: "entry", status } } } as never);
+    for (const status of ["queued", "started", "cancelled", "failed"]) queue("first", status);
+    // Nothing waits on the operator there.
+    queue("second", "cancelled");
+    expect(broadcasts).toEqual(["cancelled", "failed"].map(() => ({ reason: "questions", backend: "codex", threadId: "first" })));
+    expect(reads).not.toHaveBeenCalled();
+  });
+
+  it("reads the whole queue for a phone's dashboard with one scan of each part and no seen marks", () => {
+    const { registry, service, store } = createService();
+    installOperatorRequestService(service);
+    cleanups.push(disposeOperatorRequestService);
+    service.start();
+    registry.emit(askedEvent("first", "msg"));
+    registry.pending.push({ backend: "codex", notification: approval("second", "ask") });
+    const { serverRequests, questions } = service.list();
+    const reads = [vi.spyOn(registry, "listPendingServerRequests"), vi.spyOn(store, "listOpenQuestions"), vi.spyOn(store, "listSeenKeys")];
+    expect(readLocalOperatorQueue()).toEqual({ serverRequests, questions });
+    expect(reads.map(({ mock }) => mock.calls.length)).toEqual([1, 1, 0]);
+  });
+
   it("projects only the requested backend/thread pairs, with one pending scan and no repeated question reads for approvals", () => {
     const { registry, service, store } = createService();
     installOperatorRequestService(service);

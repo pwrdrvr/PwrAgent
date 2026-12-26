@@ -5,7 +5,8 @@ import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf
 import { decodeInboxReply, encodeInboxCall, type InboxCall, type InboxReply } from "@pwragent/shared/contracts/pwf3-registry";
 import type { ThreadDependencyOperatorRequest } from "@pwragent/shared/contracts/thread-dependencies";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
-import type { ConnectInboxPort } from "../federation/connect-inbox";
+import type { ConnectTodoPort } from "../federation/connect-actions";
+import { ConnectInbox, type ConnectInboxPort } from "../federation/connect-inbox";
 import { gatewayId, link, ownerIds, topology } from "./helpers/connect-topology";
 import { connectPhone, phoneIdentity } from "./helpers/connect-phone";
 
@@ -49,6 +50,7 @@ function desk(name: string) {
   const inbox: ConnectInboxPort = {
     requests: () => ({ serverRequests: state.serverRequests, questions: state.questions }),
     dependencies: () => state.dependencies,
+    replied: new Map(),
     todos: () => state.todos, todo: async todo => todo, entries, respond, reply, dismiss,
     replying: entry => !state.cancelled.has(entry),
   };
@@ -238,6 +240,33 @@ it("refuses an answer when the link loses that right while the owner checks the 
   await expect(decide(phone.viewer, owner.id, shown, "accept")).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
   expect(entries).toHaveBeenCalledTimes(1);
   expect(respond).not.toHaveBeenCalled();
+});
+
+it("refuses an answer when another request took its ID while the owner checks it", async () => {
+  const { phone, owner, desks } = await connected();
+  const { state, entries, respond } = desks.get(owner.id)!;
+  const edit = (itemId: string): Pending => ({ backend: "codex", createdAt: 100, notification: { method: "item/fileChange/requestApproval",
+    params: { threadId: "same", turnId: "turn", requestId: "1", itemId, reason: itemId } } as AppServerPendingRequestNotification });
+  state.serverRequests = [edit("read")];
+  const shown = await open(phone.viewer, owner.id, "approval");
+  // A provider that starts again counts its requests from the start.
+  entries.mockImplementationOnce(async () => { state.serverRequests = [edit("other")]; return []; });
+  await expect(decide(phone.viewer, owner.id, shown, "accept")).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+  expect(respond).not.toHaveBeenCalled();
+});
+
+it("takes one answer to a question, whether a phone comes through a gateway or is paired with that computer", async () => {
+  const { phone, owner, desks } = await connected();
+  const { inbox, reply } = desks.get(owner.id)!;
+  const shown = await open(phone.viewer, owner.id, "question");
+  const answer = { requestId: randomUUID(), answers: [{ id: shown.request!.fields[0]!.id, values: ["Stable"] }] };
+  await decide(phone.viewer, owner.id, shown, "submit", answer);
+  // Its own phones reach the same services through a port of their own.
+  const own = new ConnectInbox({ ...inbox }, {} as ConnectTodoPort, async () => owner.owner.index(new AbortController().signal));
+  const call = own.call(encodeInboxCall({ tag: "decide", key: shown.item.key, digest: Buffer.from(shown.digest), choice: "submit", ...answer }),
+    { receipts: "phone:other", allows: () => true, decides: () => true }, new AbortController().signal);
+  await expect(call).rejects.toMatchObject({ code: E.ERR_CONFLICT, message: "An answer to this question was already sent." });
+  expect(reply).toHaveBeenCalledTimes(1);
 });
 
 it("refuses to read a computer whose build predates the inbox, and keeps the session", async () => {
