@@ -227,7 +227,8 @@ export class ModelPicker {
     runs.append(...bolts(picks.speed));
     const name = model ? modelLabel(model) : backend.label;
     const row = this.row(name, () => {
-      if (row.getAttribute("aria-pressed") !== "true") this.changes.recent(backend.id, picks);
+      // Even one already on show. It can be the computer's default, and a tap makes it a choice.
+      this.changes.recent(backend.id, picks);
       this.close();
     }, runs);
     row.dataset.recent = JSON.stringify([backend.id, picks]);
@@ -237,7 +238,7 @@ export class ModelPicker {
 
   private modelRow(backend: ConnectBackendOption, model: ConnectLaunchModel | undefined) {
     const row = this.row(model ? modelLabel(model) : backend.label, () => {
-      if (row.getAttribute("aria-pressed") !== "true") this.changes.model(backend.id, model?.id);
+      this.changes.model(backend.id, model?.id);
       this.tab = backend.id;
       this.search.value = "";
       this.draw();
@@ -303,8 +304,6 @@ export class ModelPicker {
           const back = effortAfterPersistent(levels, this.level, hasModelDefault ? MODEL_DEFAULT_EFFORT : undefined);
           this.changes.setting({ effort: input.checked ? PERSISTENT_EFFORT : back });
         };
-        // It has nothing to go back to when it is all that the model offers.
-        input.disabled = !shown.length;
         foot.append(label);
       }
       if (speeds.length) {
@@ -319,7 +318,11 @@ export class ModelPicker {
     }
     for (const input of foot.querySelectorAll<HTMLInputElement>(".speed input")) input.checked = !gone.includes("speed") && input.value === speed;
     const toggle = foot.querySelector<HTMLInputElement>(".persistent input");
-    if (toggle) toggle.checked = effort === PERSISTENT_EFFORT;
+    if (toggle) {
+      toggle.checked = effort === PERSISTENT_EFFORT;
+      // Once on, it has nothing to go back to when it is all that the model offers.
+      toggle.disabled = toggle.checked && !foot.querySelector(".effort");
+    }
     const asks = (style: string, name: string, lost: boolean) => {
       const legend = foot.querySelector("." + style + " legend");
       if (!legend) return;
