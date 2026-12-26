@@ -17,7 +17,11 @@ import { buildDirectorySummaries } from "@pwragent/shared/directory-navigation";
 import type { ForgeDelivery } from "../workflows/forge-delivery";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
+import type { RecoveryRecord } from "../factory-launch-recovery";
 import { codexThread } from "./fixtures/thread-read-harness";
+import { createHash } from "node:crypto";
+import { createFactoryRecoveryStorage } from "../storage/factory-recovery-storage";
+import { live, liveFactory, observeOwner, plan, project, toml, useConfig } from "./helpers/auto-fix-factory";
 import { autoFixFixture } from "./helpers/auto-fix-owner";
 import { createDeferred } from "./helpers/backend-registry-fixture";
 
@@ -546,7 +550,7 @@ it.each(["observe", "paused", "excluded", "busy"])("distinguishes a PR Late poli
   } as unknown as ReturnType<typeof settings.getDesktopConfigStore>);
   service["threadForgeDirectoryKey"] = () => project;
   const handle = vi.fn(async () => undefined);
-  service["launchRecovery"] = { receipt: vi.fn(), observe: vi.fn(), handle };
+  service["launchRecovery"] = { receipt: vi.fn(), observe: vi.fn(), handle, resumable: vi.fn() };
   const route = service["recoveryRoute"](identity, pr)!;
   const result = await route(async () => true, async () => true);
   if (kind === "busy") expect(result).toBeUndefined();
@@ -557,6 +561,43 @@ it.each(["observe", "paused", "excluded", "busy"])("distinguishes a PR Late poli
     expect(await store.getThreadPrAutoDispatchPending(identity)).toBeUndefined();
   }
   expect(handle).toHaveBeenCalledTimes(kind === "busy" ? 1 : 0);
+});
+
+it("offers a PR held by the daily limit again only when its wait is over and its owner allows it", async () => {
+  const fixture = await autoFixFixture();
+  const { service, pr, identity, store, root } = fixture;
+  useConfig(root, toml({ ...live, costs: plan }));
+  const { state, readSetup } = liveFactory(service);
+  const { poll } = observeOwner(fixture, pr);
+  const engine = service["launchRecovery"]!;
+  // The saved limits, as the refused attempt recorded them.
+  const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  const claimId = digest([buildPullRequestStatusKey(pr), pr.headSha]);
+  const wait = { claimId, projectKey: project, threadRef: buildThreadUrl(identity), phase: "held", detail: "Factory daily budget exceeded.",
+    models: [], counters: {}, wait: { costs: digest([5, 0.5, 0.02]) } } as unknown as RecoveryRecord;
+  createFactoryRecoveryStorage().replace(claimId, undefined, JSON.stringify(wait));
+  expect(engine.receipt(pr)).toEqual(wait);
+  const pending = async () => (await store.getThreadPrAutoDispatchPending(identity))?.pending.headSha;
+  await expect(service["recoveryRoute"](identity, pr)!(async () => true, async () => true)).resolves.toEqual({ waiting: expect.stringContaining("daily limit") });
+  readSetup.mockClear();
+  for (let check = 0; check < 10; check++) await poll();
+  expect(await pending()).toBeUndefined();
+  expect(readSetup).not.toHaveBeenCalled();
+  // The operator raises the limit. Another process, then an unconfirmed plan, still refuses.
+  useConfig(root, toml({ ...live, costs: plan }).replace("automation_spend_usd = 5", "automation_spend_usd = 20"));
+  state.leaseHeld = false;
+  await poll();
+  expect(await pending()).toBeUndefined();
+  state.leaseHeld = true;
+  state.holds = ["Confirm the model costs."];
+  for (let check = 0; check < 10; check++) await poll();
+  expect(await pending()).toBeUndefined();
+  expect(readSetup).toHaveBeenCalledTimes(1);
+  state.holds = [];
+  const now = Date.now();
+  vi.spyOn(Date, "now").mockImplementation(() => now + 61_000);
+  await poll();
+  expect(await pending()).toBe(pr.headSha);
 });
 
 it("a skipped PR Late attachment cannot veto an ordinary elected winner", async () => {

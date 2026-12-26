@@ -627,3 +627,58 @@ it.each([10, 20, 40])("spends nothing on %i branches that wait for the daily lim
   await sweep();
   expect(work.offers).toBe(2 * count);
 });
+
+it("Start after a stopped turn isn't stale while an earlier check is still running", async () => {
+  const { ports, events, activity, item, identity, projectKey } = automaticFixture();
+  activity.stoppedTurn = { turnId: "mine", status: "interrupted" };
+  ports.acceptStoppedTurn = () => { activity.stoppedTurn = undefined; };
+  let refuse!: () => void;
+  const checking = new Promise<void>((resolve) => {
+    ports.confirm = () => new Promise<void>((_, reject) => {
+      refuse = () => reject(new Error("The operator's turn was stopped."));
+      ports.confirm = async () => {};
+      resolve();
+    });
+  });
+  ports.failed = () => {};
+  const scheduler = createFactoryAutomaticScheduler(ports);
+  scheduler.request();
+  await checking;
+  const { headOid, policyKey, git } = item();
+  await expect(scheduler.approve({ ...identity, projectKey, stepId: "investigate",
+    approval: { headOid: headOid!, baseOid: git.baseTipCommit!, policyKey: policyKey! } })).resolves.toEqual({ ok: true, action: "step_started" });
+  expect(events).toEqual([]);
+  refuse();
+  await scheduler.drain();
+  expect(events[0]?.step.id).toBe("investigate");
+  scheduler.dispose();
+});
+
+it.each([5, 10, 20])("checks %i threads behind a stopped turn once, not on every refresh", async (count) => {
+  const { ports, activity, setup, item } = automaticFixture();
+  activity.stoppedTurn = { turnId: "mine", status: "interrupted" };
+  let now = 0;
+  let lastActivityAt = 1;
+  ports.now = () => now;
+  const threads = Array.from({ length: count }, (_, index) => ({ threadId: "t" + index, threadRef: "ref" + index, key: `thread:codex:t${index}` as const }));
+  setup.eligibleThreadRefs = threads.map((thread) => thread.threadRef);
+  ports.discover = async () => threads.map((thread) => ({ ...item(), ...thread, run: undefined, lastActivityAt }));
+  const work = { setups: 0, checks: 0 };
+  const readSetup = ports.owner.readSetup;
+  ports.owner.readSetup = async (project) => { work.setups++; return readSetup(project); };
+  ports.confirm = async () => { work.checks++; throw new Error("The operator's turn was stopped."); };
+  ports.failed = () => {};
+  const owner = createFactoryAutomaticScheduler(ports);
+  const minutes = async (total: number) => {
+    for (let minute = 0; minute < total; minute++) { now += 60_000; owner.request(); await owner.drain(); }
+  };
+  await minutes(9);
+  expect(work).toEqual({ setups: count, checks: count });
+  // Another process can run a turn whose event this one never sees.
+  lastActivityAt++;
+  await minutes(1);
+  expect(work).toEqual({ setups: 2 * count, checks: 2 * count });
+  await minutes(60);
+  expect(work).toEqual({ setups: 8 * count, checks: 8 * count });
+  owner.dispose();
+});

@@ -34,7 +34,7 @@ export function fixture(scheduler?: fc.Scheduler) {
   const schedule = async (label: string) => { if (scheduler) await scheduler.schedule(Promise.resolve(), label); };
   let cause: "transient" | "regression" | "shared" | "unknown" | "repeat" = "transient";
   const deps: RecoveryDeps = {
-    store, now: Date.now,
+    store, now: Date.now, costs: () => automation,
     readAutomation: async () => { await schedule("grants"); return automation; },
     check: async () => schedule("remote"),
     directory: async () => "/test",

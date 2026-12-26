@@ -100,7 +100,7 @@ function FactoryLocalDrawerSheet(props: {
   const [landingMethod, setLandingMethod] = useState<FactoryLocalLandingMethod>("squash");
 
   const nextStep = item.disposition.nextStep;
-  const pausedAfter = item.disposition.pausedAfter;
+  const { pausedAfter, stoppedTurn } = item.disposition;
   const protectedLate = isPublicationWorkflow(item);
   const localOnly = item.prMode === "local";
   const verify = item.plan.find((entry) => entry.step.kind === "verify");
@@ -509,7 +509,7 @@ function FactoryLocalDrawerSheet(props: {
             head={item.headOid} base={item.git.baseTipCommit} policyKey={item.policyKey} />
         )}
         <section className="factory-decision-card" data-testid="factory-decision-card">
-          {approval && !isHeld && (
+          {approval && !isHeld && !stoppedTurn && (
             <p className="factory-stage-trace">
               Approve once for <code>{approval.headOid}</code> on base <code>{approval.baseOid}</code>
               {" "}with policy <code>{approval.policyKey}</code>.
@@ -697,7 +697,13 @@ function FactoryLocalDrawerSheet(props: {
           <div className="factory-decision-card__autopilot">
             {protectedLate ? (
               <>
-                <span>{isHeld ? factoryHoldReason(item.run) ?? "This thread is paused." : "Manage eligibility and permissions on the owning machine."}</span>
+                <span>
+                  {isHeld ? factoryHoldReason(item.run) ?? "This thread is paused."
+                    : stoppedTurn && nextStep
+                      ? `The last turn in this thread ${stoppedTurn.status === "failed" ? "failed" : "was stopped"}, so Factory is waiting. `
+                        + `It continues after another turn completes${decision ? `, or ${item.run?.running ? "continue" : "start"} ${nextStep.step.label} now` : ""}.`
+                      : "Manage eligibility and permissions on the owning machine."}
+                </span>
                 {isHeld && !item.peer && <button type="button" className="factory-link-btn" disabled={busy}
                   onClick={() => onAdvanceStep({ stepId: nextStep?.step.id ?? "commit", override: "release_hold" })}>
                   Resume for this thread

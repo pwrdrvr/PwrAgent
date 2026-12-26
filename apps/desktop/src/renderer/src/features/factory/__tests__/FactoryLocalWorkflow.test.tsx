@@ -449,6 +449,27 @@ describe("Factory v3.2 Local Threads, Workflows & Skill Composer", () => {
     expect(advance).toHaveBeenCalledWith(expect.objectContaining({ override: "release_hold" }));
   });
 
+  it.each(["interrupted", "failed"] as const)("says that Factory waits after an %s turn, and offers the step", (status) => {
+    const item = makeLocalItem({ ahead: 2, dirtyFiles: 0 });
+    const oid = "a".repeat(40);
+    const step = { id: "investigate", kind: "prompt", label: "Investigate", gate: "auto" } as const;
+    const nextStep = { step, phase: "pre_pr", status: "current" } as const;
+    Object.assign(item, { workflowId: "pr-late", prMode: "late", headOid: oid, policyKey: "policy", plan: [nextStep] });
+    item.git.baseTipCommit = "b".repeat(40);
+    item.disposition = disposeLocalThread({ plan: [nextStep], autopilotMode: "semi_auto", agentRunning: false, stoppedTurn: { turnId: "mine", status } });
+    const advance = vi.fn();
+    render(<FactoryLocalDrawer item={item} showRepo={false} snippets={[]} skills={[]}
+      drawerRef={createRef()} titleRef={createRef()} onClose={vi.fn()}
+      onOpenThread={vi.fn()} onEditWorkflow={vi.fn()} onAdvanceStep={advance} />);
+    expect(screen.getByText(`The last turn in this thread ${status === "failed" ? "failed" : "was stopped"}, so Factory is waiting. `
+      + "It continues after another turn completes, or start Investigate now.")).toBeVisible();
+    // The click accepts the stopped turn. The steps after it keep their own grants.
+    expect(screen.queryByText(/Approve once/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Start Investigate at aaaaaaaaaa" }));
+    expect(advance).toHaveBeenCalledExactlyOnceWith({ stepId: "investigate",
+      approval: { headOid: oid, baseOid: "b".repeat(40), policyKey: "policy" } });
+  });
+
   it("directs the operator to the owning peer when project keys overlap", () => {
     const item = makeLocalItem({ ahead: 2, dirtyFiles: 0 });
     item.workflowId = "pr-late";

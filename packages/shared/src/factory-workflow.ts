@@ -167,6 +167,13 @@ export class FactoryDailyLimitReached extends Error {
   }
 }
 
+/** `then` finishes the advice for a surface that needs one more action after the limit is raised. */
+export function factoryDailyLimitReason({ message, dollars }: FactoryDailyLimitReached, then = ""): string {
+  const never = dollars === "turn";
+  return message + "." + (never ? "" : " Continues after 00:00 UTC.")
+    + (dollars ? ` ${never ? "R" : "To continue sooner, r"}aise the daily limit in Project setup${then}.` : "");
+}
+
 /** Why a selected coding model cannot dispatch now, and which advertised models could.
  * Explanation only. It never grants authority or changes an approved model. */
 export interface FactoryDispatchHold {
@@ -402,6 +409,18 @@ export interface FactoryLocalDisposition {
   auto: boolean;
   nextStep?: FactoryPlannedStep;
   pausedAfter?: FactoryPlannedStep;
+  /** Set instead of `auto` while this turn keeps Factory from starting or finishing `nextStep`. Owner machine only. */
+  stoppedTurn?: FactoryStoppedTurn;
+}
+
+/** A thread's latest turn, when it didn't complete. Derived from the turn, so a later completed one clears it. */
+export interface FactoryStoppedTurn {
+  turnId: string;
+  status: "interrupted" | "cancelled" | "failed";
+}
+
+export function isStoppedTurnStatus(status: string | undefined): status is FactoryStoppedTurn["status"] {
+  return status === "interrupted" || status === "cancelled" || status === "failed";
 }
 
 export interface FactoryLocalReviewState {
@@ -1577,8 +1596,10 @@ export function disposeLocalThread(params: {
   now?: number;
   run?: FactoryWorkflowRun;
   continuation?: FactoryPostMergeContinuationProjection;
+  /** Only for a workflow whose steps wait for the thread's last turn to complete. */
+  stoppedTurn?: FactoryStoppedTurn;
 }): FactoryLocalDisposition {
-  const { plan, autopilotMode, headOid, agentRunning, idleSinceAt, run, continuation } = params;
+  const { plan, autopilotMode, headOid, agentRunning, idleSinceAt, run, continuation, stoppedTurn } = params;
   const now = params.now ?? Date.now();
   const nextStep = plan.find((entry) => entry.status === "current" || entry.status === "running" || entry.status === "blocked");
 
@@ -1633,6 +1654,27 @@ export function disposeLocalThread(params: {
     };
   }
 
+  const isSemiAuto = autopilotMode === "semi_auto" || autopilotMode === "enforce";
+  const isHeld = Boolean(run?.heldUntil && run.heldUntil > now);
+
+  function waitForTurn({ turnId, status }: FactoryStoppedTurn, next: FactoryPlannedStep): FactoryLocalDisposition {
+    const failed = status === "failed";
+    return {
+      lane: "needs_you",
+      reasonRank: 2,
+      pill: failed ? "Turn failed" : "Turn stopped",
+      pillKind: "decision",
+      reasonLine: `${next.step.label} · The last turn in this thread ${failed ? "failed" : "was stopped"}, so Factory is waiting`,
+      auto: false,
+      nextStep: next,
+      stoppedTurn: { turnId, status },
+    };
+  }
+  // A claimed step also waits, because its result can start a repair. Its own stopped turn is a failure instead.
+  if (stoppedTurn && isSemiAuto && !isHeld && !agentRunning && run?.running?.claim && run.running.turnId !== stoppedTurn.turnId) {
+    return waitForTurn(stoppedTurn, nextStep);
+  }
+
   // 1. Running step (or active agent turn) stays in Pre-PR background.
   if (nextStep.status === "running" || agentRunning) {
     const pill = nextStep.status === "running" ? runningPillForStep(nextStep.step) : "Agent working";
@@ -1664,9 +1706,6 @@ export function disposeLocalThread(params: {
       nextStep,
     };
   }
-
-  const isSemiAuto = autopilotMode === "semi_auto" || autopilotMode === "enforce";
-  const isHeld = Boolean(run?.heldUntil && run.heldUntil > now);
 
   // 3. Require consent for the current range before starting another step.
   const pausedAfter = isSemiAuto && !isHeld ? pendingWorkflowPause(plan, nextStep, run, headOid) : undefined;
@@ -1700,6 +1739,7 @@ export function disposeLocalThread(params: {
       canAuto = true;
     }
 
+    if (canAuto && stoppedTurn && step.kind !== "commit") return waitForTurn(stoppedTurn, nextStep);
     if (canAuto) {
       return {
         lane: "pre_pr",

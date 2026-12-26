@@ -7,6 +7,7 @@ import { observeWorkflowCondition } from "../workflows/workflow-evidence";
 import type { WorkflowForgeEvent } from "@pwragent/shared/workflow-setup";
 import type { ForgeDelivery } from "../workflows/forge-delivery";
 import { WorkflowService } from "../workflows/workflow-service";
+import { createFactoryStoppedTurns, type FactoryLaunchSelection } from "../factory/factory-stopped-turns";
 import { createFactoryLaunchRecovery, type FactoryRecoveryOwnerPorts } from "../factory-launch-recovery";
 import { createFactoryRecoveryAdmission, type FactoryThreadHold } from "../factory/factory-recovery-admission";
 import { createRecoveryCi } from "../factory-recovery-ci";
@@ -235,10 +236,10 @@ import {
   type FactoryAdvanceLocalStepRequestPayload,
   factoryOpenPrAuthority,
   resolveEffectiveProjectWorkflow,
+  resolveFactoryProjectAutomation,
   type FactoryAdvanceLocalStepResultPayload,
   type FactoryProjectSetupRequest,
   type FactoryProjectSetupSnapshot,
-  type FactoryWorkflowStep,
   type FactoryListProjectSkillsRequestPayload,
   type FactoryLocalItem,
   type FactoryOpenLocalPrRequestPayload,
@@ -5487,6 +5488,7 @@ class DesktopAppServerService {
           return this.canonicalizePrs(this.attachedPrsByThreadKey.get(key)?.prs ?? thread.prs ?? []);
         },
         hasActiveTurn: (identity) => registry?.getActiveTurnForThread(identity) !== undefined,
+        stoppedTurn: (identity) => this.factoryStoppedTurns.waiting(buildThreadIdentityKey(identity.backend, identity.threadId)),
         isLiveReviewRunning: (identity) => {
           if (!registry) return false;
           for (const live of registry.reviewsInProgress()) {
@@ -5563,8 +5565,14 @@ class DesktopAppServerService {
       repoKeyByProjectKey: matched,
     });
     const truncated = allItems.length > FACTORY_PEER_LOCAL_ITEMS_LIMIT;
+    // Only this machine can start the step. Peers get the reason in the row's text.
+    const items = (truncated ? allItems.slice(0, FACTORY_PEER_LOCAL_ITEMS_LIMIT) : allItems).map((item) => {
+      if (!item.disposition.stoppedTurn) return item;
+      const { stoppedTurn: _ownerOnly, ...disposition } = item.disposition;
+      return { ...item, disposition };
+    });
     return {
-      items: truncated ? allItems.slice(0, FACTORY_PEER_LOCAL_ITEMS_LIMIT) : allItems,
+      items,
       ...(truncated ? { truncated: true } : {}),
     };
   }
@@ -6283,6 +6291,8 @@ class DesktopAppServerService {
       },
       ready: (item, setup, reservation) => this.factoryLaunchReady(item, setup, reservation),
       ownsClaim: () => this.factoryLaunchLeaseHeld(),
+      acceptStoppedTurn: ({ backend, threadId }, turnId) =>
+        this.factoryStoppedTurns.accept(buildThreadIdentityKey(backend, threadId), turnId),
       confirm: (item, selected, reservation) => this.confirmFactoryLaunch(item, selected, reservation),
       failed: (error) => logDebug("Factory launch observation failed", { error: String(error) }),
     });
@@ -6320,9 +6330,11 @@ class DesktopAppServerService {
       && (reservation ? reservation.ownsReservation() : !registry.stackThreadActive(item) && !registry.threadSettleBusy(item));
   }
 
+  private readonly factoryStoppedTurns = createFactoryStoppedTurns();
+
   private async confirmFactoryLaunch(
     item: FactoryLocalItem,
-    selected: { step: FactoryWorkflowStep; resume: boolean; reconcileOnly: boolean; approved?: boolean },
+    selected: FactoryLaunchSelection,
     reservation?: FactoryLaunchReservation,
   ) {
     const registry = getDesktopBackendRegistry();
@@ -6337,18 +6349,9 @@ class DesktopAppServerService {
     const own = threads.filter((thread) => thread.threadRef === item.threadRef);
     const owner = own[0];
     const replay = selected.resume && selected.step.kind === "open_pr";
-    // A failed implementing turn can close its own claim, never a different
-    // turn's claim or a verification/publication attempt on the same branch.
-    // An earlier Factory turn still stops new work after the branch, base or settings change.
-    const stopped = activity?.latestStatus === "failed" || activity?.latestStatus === "cancelled" || activity?.latestStatus === "interrupted";
-    const claimedTurn = item.run?.running?.turnId;
-    const ownTurn = selected.resume && claimedTurn ? activity?.latestTurnId === claimedTurn
-      : !selected.approved && (selected.resume
-        || item.run?.log?.some((entry) => entry.attempt?.role !== "review" && entry.attempt?.turnId === activity?.latestTurnId));
-    const failedTurn = stopped && activity?.latestTurnId && ownTurn && !selected.reconcileOnly
-      && (!selected.resume || selected.step.kind === "prompt" || selected.step.kind === "review")
-      ? { status: "blocked" as const, reason: `Factory turn ${activity.latestTurnId} ${activity.latestStatus}.` }
-      : undefined;
+    // A reservation proves that its owner holds the thread, so it needs no turn history.
+    const turn = reservation ? undefined
+      : this.factoryStoppedTurns.decide(buildThreadIdentityKey(backend, threadId), item.run, selected, activity);
     const otherPublisher = threads.some((thread) => thread.threadRef !== item.threadRef
       && (thread.pullRequests.some((pr) => pr.headBranch === item.branch
           || owner?.pullRequests.some((mine) => mine.number === pr.number))
@@ -6364,10 +6367,7 @@ class DesktopAppServerService {
       || normalizeWorktreePathForComparison(cwd) !== normalizeWorktreePathForComparison(item.worktreePath)
       || normalizeWorktreePathForComparison(owner.worktreePath) !== normalizeWorktreePathForComparison(cwd)
       || !owner.branches.includes(item.branch) || otherPublisher || (!replay && owner.pullRequests.length)
-      || locked || (reservation ? !reservation.ownsReservation()
-        : !activity || activity.working || (!selected.reconcileOnly && !failedTurn && activity.latestStatus !== "completed"
-          // The operator saw the failed turn and asked for another.
-          && !(selected.approved && stopped)))) {
+      || locked || !(reservation ? reservation.ownsReservation() : turn?.ready)) {
       throw new Error("Factory could not confirm a single idle owner on the intended branch.");
     }
     const { host, owner: org, repo, remoteName } = project.origin;
@@ -6376,7 +6376,7 @@ class DesktopAppServerService {
     if ((overlay?.snoozedUntil ?? 0) > Date.now()) throw new Error("The Factory thread is snoozed.");
     const attached = this.attachedPrsByThreadKey.get(buildThreadIdentityKey(backend, threadId))?.prs ?? overlay?.prs ?? [];
     assertFactoryLaunchUnpublished(item, `${host}/${org}/${repo}`, this.canonicalizePrs(attached), replay);
-    if (failedTurn) return failedTurn;
+    if (turn?.failed) return turn.failed;
     if (!selected.reconcileOnly && (selected.step.kind === "verify" || selected.step.kind === "open_pr")) {
       const live = registry.reviewsInProgress();
       for (const review of live) {
@@ -6405,7 +6405,7 @@ class DesktopAppServerService {
     if (items.some((item) => item.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && item.prMode === "late"
       && !item.peer && !item.agentRunning && (!item.ownerProjectKey || item.ownerProjectKey === item.projectKey)
       && (item.run?.heldUntil ?? 0) <= now && (item.snoozedUntil ?? 0) <= now
-      && (item.disposition.auto || item.run?.running?.claim)
+      && (item.disposition.auto || item.disposition.stoppedTurn || item.run?.running?.claim)
       && hasFactoryLaunchGrant(item.projectKey, config, item.threadRef, exclusions))) this.factoryLaunchScheduler?.request();
     const item = items.find((candidate) => {
       const step = candidate.disposition.nextStep?.step;
@@ -13370,6 +13370,8 @@ class DesktopAppServerService {
       const recoveryProject = winner && this.recoveryProject(winner);
       const recoveryWinner = recoveryProject && recovery && this.isPrAutoDispatchAvailable()
         && !isTerminalPullRequest(pr) && this.ownsLaunchRecovery(recoveryProject);
+      // Only the owner can offer a waiting head again. `recoveryHold` then says whether its setup allows that now.
+      const waitOver = Boolean(recoveryWinner && receipt?.wait && recovery.resumable(pr, recoveryProject));
       if (receipt && recovery && this.backgroundPrPollingEnabled) {
         const owner = parseThreadUrl(receipt.threadRef);
         // A claim outlives the setting that admitted it, so follow the thread's
@@ -13381,8 +13383,8 @@ class DesktopAppServerService {
           }).catch(() => appServerLog.warn("Could not reconcile PR Late recovery", { prKey }));
         }
       }
-      if (winner && recoveryWinner && !receipt && getPrAutoDispatchEventKinds(pr).length) await this.refreshRecoveryHold(winner);
-      const outcomes = threadKeys.length > 0 && (!receipt || !getPrAutoDispatchEventKinds(pr).length)
+      if (winner && recoveryWinner && (!receipt || waitOver) && getPrAutoDispatchEventKinds(pr).length) await this.refreshRecoveryHold(winner);
+      const outcomes = threadKeys.length > 0 && (!receipt || waitOver || !getPrAutoDispatchEventKinds(pr).length)
         ? await coordinator.handleStatusSnapshot({
             pr,
             threadKeys,
@@ -16443,6 +16445,8 @@ class DesktopAppServerService {
       store: createFactoryRecoveryStorage(),
       ci: createRecoveryCi(this.getForgeCiClient()),
       now: Date.now,
+      costs: (projectKey) => resolveFactoryProjectAutomation(
+        getExistingDesktopConfigStore()?.read("factory")?.workflowLibrary?.assignments[projectKey]),
       readAutomation: async (projectKey, threadRef) => {
         // A failed read refuses this repair without spending its head. The
         // refresh below reports it, and the next poll can try again.
@@ -16560,7 +16564,7 @@ class DesktopAppServerService {
     const prKey = getPrStatusKey(pr);
     if (!projectKey && !receipt) return;
     return async (canAdmit: () => Promise<boolean>, claimWorkspace: () => Promise<boolean>) => {
-      if (receipt) return "PR Late already claimed this head.";
+      if (receipt && !receipt.wait) return "PR Late already claimed this head.";
       if (!projectKey) return;
       const hold = this.recoveryHold(owner);
       if (hold) return hold;
@@ -16573,6 +16577,7 @@ class DesktopAppServerService {
           && this.prStatusRegistry.get(prKey)?.pr.baseRefName === pr.baseRefName,
       };
       const result = await recovery.handle(event);
+      if (result?.wait) return { waiting: "PR Late recovery is waiting for its daily limit. Repair refunded." };
       return result && "PR Late recovery · " + result.phase;
     };
   }
@@ -18171,6 +18176,9 @@ class DesktopAppServerService {
         // Repeated notifications must not move an older turn ahead of a newer one.
         if (!this.dependencyTerminals.has(key) || this.latestDependencyTerminal.get(thread)?.id === turnId) {
           this.latestDependencyTerminal.set(thread, terminal);
+          if (this.factoryLaunchOwner) {
+            this.factoryStoppedTurns.observe(thread, turnId ?? undefined, status);
+          }
         }
         this.dependencyTerminals.set(key, { thread, turn: terminal });
         if (this.dependencyTerminals.size > 512) {

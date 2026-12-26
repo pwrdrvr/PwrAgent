@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import {
   deriveLocalPrePrPlan, disposeLocalThread, resolveEffectiveProjectWorkflow,
-  type FactoryLocalItem, type FactoryProjectSetupSnapshot, type FactoryWorkflowRun,
+  type FactoryLocalItem, type FactoryProjectSetupSnapshot, type FactoryStoppedTurn, type FactoryWorkflowRun,
 } from "@pwragent/shared/factory-workflow";
 import type { FactoryAutomaticSchedulerPorts, FactoryLaunchInput } from "../../factory-automatic-scheduler";
 import { resolveFactoryLaunchPlan } from "../../factory/factory-local-threads";
@@ -29,7 +29,7 @@ export function automaticFixture(authority: "auto_ready" | "ask" = "auto_ready",
     unpushedCommits: 1, baseAheadCommitCount: 1, baseBehindCommitCount: 0,
   };
   const review: FactoryLocalItem["review"] = { status: "none", open: 0, rounds: 0 };
-  const activity = { agentRunning: false };
+  const activity: { agentRunning: boolean; stoppedTurn?: FactoryStoppedTurn } = { agentRunning: false };
   const events: FactoryLaunchInput[] = [];
   const errors: unknown[] = [];
   let row: FactoryWorkflowRun | undefined;
@@ -51,7 +51,7 @@ export function automaticFixture(authority: "auto_ready" | "ask" = "auto_ready",
       ...identity, ...state, threadRef, projectKey, ownerProjectKey: projectKey, key: "thread:codex:ordinary",
       title: "Test", projectLabel: "Test", workflowName: workflow.workflowName, prMode: "late", run,
       detached: false, lastActivityAt: 1, plan, badges,
-      disposition: disposeLocalThread({ ...state, plan, run, autopilotMode: "semi_auto", now: ports.now!() }),
+      disposition: disposeLocalThread({ ...state, ...(review.status === "running" ? { stoppedTurn: undefined } : {}), plan, run, autopilotMode: "semi_auto", now: ports.now!() }),
     };
   }
   const ports: FactoryAutomaticSchedulerPorts = {
