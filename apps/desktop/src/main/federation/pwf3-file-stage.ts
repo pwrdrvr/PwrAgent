@@ -148,6 +148,7 @@ export class FileStage implements BulkSource {
   private written = 0;
   private sealed?: Stats;
   private pending = Promise.resolve();
+  private closing?: Promise<void>;
 
   constructor(readonly root: string, readonly path: string, readonly length: number, private readonly handle: FileHandle,
     private readonly filled: (delta: number) => void, private readonly release: () => void) {}
@@ -182,7 +183,14 @@ export class FileStage implements BulkSource {
     this.sealed = stats;
   }
 
+  private close() {
+    return this.closing ??= this.pending.catch(() => {}).then(() => this.handle.close());
+  }
+
   async verify() {
+    // Close before checking the final metadata and publishing. In particular,
+    // a writable handle can prevent the no-hard-link rename on Windows.
+    await this.close();
     const before = this.sealed;
     const after = await lstat(this.path);
     if (!before || !after.isFile() || before.dev !== after.dev || before.ino !== after.ino
@@ -193,8 +201,7 @@ export class FileStage implements BulkSource {
 
   async dispose() {
     try {
-      await this.pending.catch(() => {});
-      await this.handle.close();
+      await this.close();
     } finally {
       this.filled(this.length - this.written);
       this.release();

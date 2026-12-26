@@ -2506,6 +2506,9 @@ function buildRegistry() {
     };
     register("command.dispatch", profileId, mask, dispatch, receipt, shared, v => {
       const gate = dispatchGate(v);
+      if (tag === "file.push" && "ref" in v.typedInput) {
+        return { ...gate, coreFeatureBits: resourceFeatures(v.typedInput.ref) };
+      }
       const origin = attributedOrigin(v.typedInput);
       if (!origin?.causalMessagingSource && !origin?.causalMessagingAmbiguous) return gate;
       if (origin.causalMessagingSource && origin.causalMessagingAmbiguous) {
@@ -2527,14 +2530,20 @@ function buildRegistry() {
   }
 
   const bulk = { profileVersion: 2 };
-  function resourceGate(purpose: ResourceRef["purpose"], resume = false) {
+  // Earlier hops validate file.push receipts as u32. A reconnect may change
+  // routes between prepare, resume, commit and the one-shot delivery command.
+  function resourceFeatures(ref: { purpose: ResourceRef["purpose"]; length?: bigint }) {
+    return CORE_NATIVE | (ref.purpose === "filePush" && (ref.length ?? 0n) > 0xffffffffn ? Feature.CORE_BULK_WINDOW : 0n);
+  }
+  function resourceGate(ref: { purpose: ResourceRef["purpose"]; length?: bigint }, resume = false) {
+    const { purpose } = ref;
     const read = purpose === "filePull" || purpose === "transcriptMedia" || purpose === "preview";
     return {
       requiredGrantScopes: (read ? 256n : 512n)
         | (purpose === "transcriptMedia" || purpose === "preview" ? 3n : 0n)
         | (purpose === "messagingAttachment" ? 2049n : 0n),
       additionalProfiles: purpose === "messagingAttachment" ? [[7, 1]] as const : [],
-      coreFeatureBits: CORE_NATIVE | (resume ? Feature.CORE_BULK_RESUME : 0n),
+      coreFeatureBits: resourceFeatures(ref) | (resume ? Feature.CORE_BULK_RESUME : 0n),
     };
   }
 
@@ -2546,12 +2555,7 @@ function buildRegistry() {
       ["image", row({ kind: lit("image"), preview: opt(lit(true)) })],
     ] as const)),
   }), bulk, v => {
-    const gate = resourceGate(v.purpose);
-    // Earlier hops validate file.push receipt sizes as u32. Reject before
-    // transferring bytes if any hop cannot represent the delivery result.
-    if (v.purpose === "filePush" && v.length > 0xffffffffn) {
-      return { ...gate, coreFeatureBits: gate.coreFeatureBits | Feature.CORE_BULK_WINDOW };
-    }
+    const gate = resourceGate(v);
     if (v.direction === "download" && "url" in v.selector) {
       const { preview, offset, maxBytes, kind } = v.selector;
       if (v.purpose !== "transcriptMedia" || (preview && kind !== "image")
@@ -2566,22 +2570,23 @@ function buildRegistry() {
     ref: resourceRef, direction: one("upload", "download"), streamId: bindingId,
     verifiedOffset: u64, prefixDigest: opt(digest),
   }), "direction and verified prefix", v =>
-    (v.direction === "download") === !!(resourceGate(v.ref.purpose).requiredGrantScopes & 256n)
+    (v.direction === "download") === !!(resourceGate(v.ref).requiredGrantScopes & 256n)
     && v.verifiedOffset <= v.ref.length && (!v.verifiedOffset || !!v.prefixDigest));
   const opened = row({ acceptedOffset: u64, streamId: bindingId });
   register("resource.open", 2, 512n, open, opened,
     { ...bulk, streaming: "bulk_lane5", streamItemSchema: bytes(262144, 8) },
     v => ({
-      ...resourceGate(v.ref.purpose, !!v.verifiedOffset),
+      ...resourceGate(v.ref, !!v.verifiedOffset),
       responseSchema: refine(opened, "offset within resource", reply => reply.acceptedOffset <= v.ref.length),
     }));
   // A normal abort preserves a committed receipt for recovery. A failed
   // upload batch can explicitly surrender unclaimed staging reservations.
+  // Cleanup needs no delivery receipt, even on a downgraded route.
   register("resource.abort", 2, 512n, row({ ref: resourceRef, release: opt(lit(true)) }), status, bulk,
-    v => resourceGate(v.ref.purpose));
+    v => resourceGate({ purpose: v.ref.purpose }));
   for (const method of ["resource.status", "resource.commit"]) {
     register(method, 2, 512n, ref, method === "resource.commit" ? resourceRef : status, bulk,
-      v => resourceGate(v.ref.purpose));
+      v => resourceGate(v.ref));
   }
   for (const [method, profile, grant] of [["relay.pty", 10, 64n], ["relay.tcp", 11, 128n]] as const) {
     register(method, profile, grant, relay, relayed, {

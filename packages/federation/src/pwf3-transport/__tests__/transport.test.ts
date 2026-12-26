@@ -672,6 +672,19 @@ it("keeps serving requests if the optional frame observer becomes unavailable", 
   p.server.close();
 });
 
+it.each([9, 17, 33])("retains the minimum ACK credit charge when rebuilding %i ready streams", count => {
+  const mux = new Mux();
+  mux.credit.enableBulkWindow();
+  // Leave enough for the encoded ACK, but one byte short of its credit cost.
+  mux.credit.change(5, 100, mux.credit.bulkAvailable! - 4095);
+  for (let streamId = 1; streamId <= count; streamId++) {
+    mux.push({ lane: 5, frameType: 3, streamId, flags: 0, payload: Buffer.alloc(8) }, 0);
+  }
+  expect(mux.take()).toBeUndefined();
+  mux.credit.change(5, 100, -1);
+  expect(mux.take()?.frame.streamId).toBe(1);
+});
+
 it("keeps lanes 1–4 writable with a full negotiated Lane 5 window and a blocked bulk carrier", () => {
   const mux = new Mux();
   mux.credit.enableBulkWindow();

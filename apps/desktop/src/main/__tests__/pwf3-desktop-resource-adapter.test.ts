@@ -8,6 +8,7 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
 import { Pwf3CoreFeature, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { pushFederationFile } from "../federation/federation-file-push";
+import { FileStage, FileStagingPool } from "../federation/pwf3-file-stage";
 import { createDesktopEventPublisher } from "../federation/pwf3-desktop-event-publisher";
 import type { Receipt } from "@pwragent/shared/contracts/pwf3-registry";
 import { bindApplication } from "../federation/pwf3-application";
@@ -579,6 +580,25 @@ it.each([1, 2])("refuses unsupported file delivery before staging over %i hop(s)
   await expect(send()).resolves.toMatchObject({ purpose: "filePush" });
 });
 
+it("closes the writable stage before attempting publication", async () => {
+  const { owner, resources, links } = await topology(1);
+  owner.permissions.filePush = owner.receiving.enabled = true;
+  const create = vi.spyOn(FileStagingPool.prototype, "create");
+  try {
+    const ref = await desktopTransfers(resources, "owner").filePush("item.bin", data);
+    const disk = await create.mock.results[0].value as FileStage;
+    const directory = join(owner.originRoot, "downloads");
+    const deliver = desktopFilePush(owner.app.resources, () => links[0].server, { directory: () => directory, onCompleted() {} });
+    vi.mocked(link).mockImplementationOnce(async () => {
+      await expect(disk.read(Buffer.alloc(1), 0)).rejects.toMatchObject({ code: "EBADF" });
+      throw Object.assign(new Error("link unsupported"), { code: "ENOTSUP" });
+    });
+    expect(readFileSync((await deliver(viewer, ref)).path)).toEqual(data);
+  } finally {
+    create.mockRestore();
+  }
+});
+
 it("receives on a volume without hard links without replacing an existing destination", async () => {
   const { owner, resources, links } = await topology(1);
   owner.permissions.filePush = true;
@@ -664,6 +684,36 @@ it("separates native disk reservations from the ordinary RAM budget", async () =
   await resources.abort(other.ref);
   await resources.abort(ref);
   await expect(resources.prepare("owner", { ...file, purpose: "turnInput", target })).rejects.toThrow();
+});
+
+it.each([true, false])("protects a resume read across the idle deadline and rearms idle on valid proof %s", async valid => {
+  const { owner, resources } = await topology(1);
+  owner.permissions.filePush = owner.receiving.enabled = true;
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  const read = FileStage.prototype.read;
+  const delayed = vi.spyOn(FileStage.prototype, "read").mockImplementationOnce(async function(this: FileStage, target, offset) {
+    await vi.advanceTimersByTimeAsync(2000);
+    await read.call(this, target, offset);
+  });
+  try {
+    const { ref } = await resources.prepare("owner", {
+      direction: "upload", purpose: "filePush", name: "file.bin", target: { kind: "owner", owner: "owner" },
+      digest: hash(data), mediaType: "application/octet-stream", requestedLifetime: 120000n, length: BigInt(data.length),
+    });
+    await resources.upload(ref, data);
+    await vi.advanceTimersByTimeAsync(29000);
+    const reopen = resources.upload(ref, valid ? data : Buffer.alloc(data.length, 7), 1);
+    if (valid) await reopen;
+    else await expect(reopen).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+    expect(delayed).toHaveBeenCalledOnce();
+    expect((await resources.status(ref)).state).toBe("transferring");
+    await vi.advanceTimersByTimeAsync(30000);
+    expect((await resources.status(ref)).state).toBe("aborted");
+    await resources.abort(ref);
+  } finally {
+    delayed.mockRestore();
+    vi.useRealTimers();
+  }
 });
 
 it("keeps multi-GiB reservations on disk and removes the private stage before abort returns", async () => {

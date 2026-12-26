@@ -532,7 +532,7 @@ export class ResourceRpc {
       const status: Status = { state: "prepared", verifiedOffset: 0n };
       const entry: Receipt = { request, caller, ref, status, bytes, disk, prefix, barrier: false,
         idle: setTimeout(() => {
-          if (!entry.publishing) this.discard(entry, "aborted");
+          if (!entry.opening && !entry.publishing) this.discard(entry, "aborted");
         }, 30000).unref(),
         timer: setTimeout(() => {
           this.discard(entry, "expired");
@@ -644,6 +644,7 @@ export class ResourceRpc {
       || status.state === "committed" || open.direction !== entry.request.direction
       || (upload && start > status.verifiedOffset)) fail(E.ERR_CONFLICT);
     entry.opening = true;
+    entry.idle.refresh();
     let state: Hash;
     try {
       state = await prefix.at(disk ?? bytes!, Number(start));
@@ -652,6 +653,9 @@ export class ResourceRpc {
       if (prefix !== entry.prefix || entry.publishing || (entry.stage && entry.stage.session !== session)) fail(E.ERR_CONFLICT);
     } finally {
       entry.opening = false;
+      // A disk proof can outlast the idle interval. Rearm on rejection too,
+      // unless abort or absolute expiry already discarded this stage.
+      if (entry.prefix === prefix) entry.idle.refresh();
     }
     if (start && !state.copy().digest().equals(open.prefixDigest!)) fail(E.ERR_CONFLICT);
     if (ref.purpose === "filePush" && !entry.stage) {

@@ -203,11 +203,13 @@ class ReadyStreams {
       const live = this.ready.filter((entry): entry is Stream => !!entry);
       let capacity = 8;
       while (capacity < 2 * live.length) capacity *= 2;
+      const previous = this.minimum;
       this.minimum = new Float64Array(2 * capacity).fill(Infinity);
       this.ready = live;
       for (const [slot, entry] of live.entries()) {
+        // Keep the listed charge, including expansion and the Lane 5 floor.
+        this.minimum[capacity + slot] = previous[previous.length / 2 + entry.slot!]!;
         entry.slot = slot;
-        this.minimum[capacity + slot] = entry.items.first!.value.bytes.length;
       }
       for (let i = capacity - 1; i > 0; i--) {
         this.minimum[i] = Math.min(this.minimum[2 * i]!, this.minimum[2 * i + 1]!);

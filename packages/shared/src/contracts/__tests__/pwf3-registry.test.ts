@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { TextDecoder } from "node:util";
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { PWF3_CORE_FEATURE_MASK, WireErrorCode as E, type DetCbor } from "../pwf3";
+import { PWF3_CORE_FEATURE_MASK, Pwf3CoreFeature, WireErrorCode as E, type DetCbor } from "../pwf3";
 import {
   array, bytes, decodeCanonical, decodeValue, encodeCanonical, encodeValue, integer, optional,
   recursive, SchemaError, serializeSchema, struct, text, u32, u64, type CanonicalCodec,
@@ -142,6 +142,25 @@ function wire(name: string): Map<number, DetCbor> {
   if (!(result instanceof Map)) throw Error(name);
   return result;
 }
+
+it.each([0xffffffffn, 0x100000000n])("rechecks receipt capacity after file.push route changes at %s bytes", length => {
+  const ref = { purpose: "filePush", length, transferId: "transfer", owner: "owner", lifetime: 60000n,
+    digest: Buffer.alloc(32), name: "file.bin", mediaType: "application/octet-stream" };
+  const legacy = { ...support, coreFeatureBits: support.coreFeatureBits & ~Pwf3CoreFeature.CORE_BULK_WINDOW };
+  for (const [method, request] of [
+    ["resource.open", { ref, direction: "upload", streamId: 1, verifiedOffset: 1n, prefixDigest: Buffer.alloc(32) }],
+    ["resource.status", { ref }],
+    ["resource.commit", { ref }],
+    ["command.dispatch", { tag: "file.push", owner: ref.owner, target: { owner: ref.owner }, typedInput: { ref },
+      requestId: "request", createdAtMs: 1n, payloadHash: Buffer.alloc(32) }],
+    ["resource.abort", { ref, release: true }],
+  ] as const) {
+    const params = encodeValue(getPwf3Operation(method)!.requestSchema, request);
+    const expected = length > 0xffffffffn && method !== "resource.abort" ? E.ERR_PROFILE_UNSUPPORTED : undefined;
+    expect.soft(authorizePwf3Operation(client, legacy, 512n, method, params), method).toBe(expected);
+    expect(authorizePwf3Operation(client, support, 512n, method, params), method).toBeUndefined();
+  }
+});
 
 it("round-trips large file.push results while handoff.import retains its u32 limit", () => {
   const schema = commands["file.push"].result;
