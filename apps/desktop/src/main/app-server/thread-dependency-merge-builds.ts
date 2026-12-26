@@ -17,12 +17,19 @@ import { repositoryUrl } from "../pr-status/forge-tool-contract";
  * The wait ends when every check on that commit has finished.
  */
 
+// One snapshot per successful GET. Derived indexes share its exact lifetime.
+type MergeBuildSnapshot = { completed: number; workflows?: GithubWorkflowIndex };
+type MergeBuildResponse = { value: unknown; snapshot: MergeBuildSnapshot };
+
 /** Optional cache controls for merge-build REST GETs. */
 export type MergeBuildGetOptions = {
   /** Bypass any TTL-cached entry and fetch a fresh response from the forge. */
   bypassCache?: boolean;
   /** Invoked when a read was served from a cached entry rather than a fresh forge request. */
   onCacheHit?: () => void;
+  /** Only join requests dispatched after the prerequisite snapshot completed. */
+  after?: number;
+  onSnapshot?: (snapshot: MergeBuildSnapshot) => void;
   /** Deadline for optional workflow metadata. */
   signal?: AbortSignal;
 };
@@ -80,10 +87,10 @@ function isImmutableAncestryPath(path: string): boolean {
  * Rejected reads are never cached.
  */
 export class MergeBuildReadCache {
-  private readonly entries = new Map<string, { value: unknown; storedAt: number; expiresAt: number; seq: number }>();
-  private readonly inFlight = new Map<string, Promise<unknown>>();
+  private readonly entries = new Map<string, MergeBuildResponse & { storedAt: number; expiresAt: number; seq: number }>();
+  private readonly inFlight = new Map<string, { seq: number; response: Promise<MergeBuildResponse> }>();
   private generation = 0;
-  private dispatchSeq = 0;
+  private sequence = 0;
   private readonly ttlMs: number;
   private readonly maxEntries: number;
   private readonly now: () => number;
@@ -98,7 +105,14 @@ export class MergeBuildReadCache {
     return (repository, path, options) => this.read(repository, path, get, options);
   }
 
-  read(repository: ForgeRepository, path: string, get: MergeBuildGet, options?: MergeBuildGetOptions): Promise<unknown> {
+  async read(repository: ForgeRepository, path: string, get: MergeBuildGet, options?: MergeBuildGetOptions): Promise<unknown> {
+    const { value, snapshot } = await this.response(repository, path, get, options);
+    options?.onSnapshot?.(snapshot);
+    return value;
+  }
+
+  private response(repository: ForgeRepository, path: string, get: MergeBuildGet, options?: MergeBuildGetOptions): Promise<MergeBuildResponse> {
+    const after = options?.after ?? 0;
     const key = `${repository.provider}:${repository.host.toLowerCase()}/${repository.owner.toLowerCase()}/${repository.repo.toLowerCase()}:${path}`;
     const bypass = options?.bypassCache === true;
     const now = this.now();
@@ -107,31 +121,33 @@ export class MergeBuildReadCache {
       if (cached) {
         const fresh = cached.expiresAt === Number.POSITIVE_INFINITY
           || (cached.storedAt <= now && cached.expiresAt > now);
-        if (fresh) {
+        if (fresh && cached.seq > after) {
           this.entries.delete(key);
           this.entries.set(key, cached);
           options?.onCacheHit?.();
-          return Promise.resolve(cached.value);
+          return Promise.resolve(cached);
         }
         this.entries.delete(key);
       }
       const existing = this.inFlight.get(key);
-      if (existing) return existing;
+      if (existing && existing.seq > after) return existing.response;
     } else {
       this.entries.delete(key);
     }
     const generation = this.generation;
-    const seq = ++this.dispatchSeq;
+    const seq = ++this.sequence;
     const immutable = isImmutableAncestryPath(path);
-    const pending = Promise.resolve().then(() => options?.signal ? get(repository, path, { signal: options.signal }) : get(repository, path)).then((value) => {
-      if (this.inFlight.get(key) === pending) this.inFlight.delete(key);
+    const fetch = () => options?.signal ? get(repository, path, { signal: options.signal }) : get(repository, path);
+    const pending: Promise<MergeBuildResponse> = Promise.resolve().then(fetch).then((value) => {
+      if (this.inFlight.get(key)?.response === pending) this.inFlight.delete(key);
+      const snapshot = { completed: ++this.sequence };
       if (generation === this.generation) {
         const current = this.entries.get(key);
         if (!current || current.seq <= seq) {
           const storedAt = this.now();
           this.entries.delete(key);
           this.entries.set(key, {
-            value,
+            value, snapshot,
             storedAt,
             expiresAt: immutable ? Number.POSITIVE_INFINITY : storedAt + this.ttlMs,
             seq,
@@ -143,13 +159,13 @@ export class MergeBuildReadCache {
           }
         }
       }
-      return value;
+      return { value, snapshot };
     }, (error) => {
-      if (this.inFlight.get(key) === pending) this.inFlight.delete(key);
+      if (this.inFlight.get(key)?.response === pending) this.inFlight.delete(key);
       throw error;
     });
     if (!bypass || !this.inFlight.has(key)) {
-      this.inFlight.set(key, pending);
+      this.inFlight.set(key, { seq, response: pending });
     }
     return pending;
   }
@@ -350,7 +366,6 @@ export function readMergeBuildWorkflowDetails(get: MergeBuildGet, repository: Fo
 
 async function enrichGithubWorkflowDetails(get: MergeBuildGet, repository: ForgeRepository,
   observation: ThreadDependencyMergeBuildObservation, sha: string, failed: FailedCheck[]): Promise<ThreadDependencyMergeBuildObservation> {
-  const path = githubRunsPath(repository, sha);
   const controller = new AbortController();
   const deadline = Promise.withResolvers<undefined>();
   const timer = setTimeout(() => {
@@ -358,58 +373,71 @@ async function enrichGithubWorkflowDetails(get: MergeBuildGet, repository: Forge
     controller.abort();
   }, MERGE_BUILD_WORKFLOW_DETAILS_MS);
   timer.unref?.();
-  let body: Record<string, unknown> | undefined;
+  let index: GithubWorkflowIndex | undefined;
   try {
-    body = optionalRecord(await Promise.race([get(repository, path, { signal: controller.signal }), deadline.promise]));
+    index = await Promise.race([githubWorkflows(get, repository, sha, { signal: controller.signal }), deadline.promise]);
   } catch {
     return observation;
   } finally {
     clearTimeout(timer);
   }
-  if (!Array.isArray(body?.workflow_runs)) return observation;
-  const byUrl = new Map<string, WorkflowRun>();
-  const bySuite = new Map<number, WorkflowRun>();
-  const repoUrl = repositoryUrl(repository);
-  const headSha = sha.toLowerCase();
-  for (const value of body.workflow_runs.slice(0, 100)) {
-    const row = optionalRecord(value);
-    const id = githubId(row?.id);
-    if (!row || !id || commitId(row.head_sha) !== headSha) continue;
-    const url = `${repoUrl}/actions/runs/${id}`;
-    const name = label(row.name);
-    const event = label(row.event, 40);
-    const run = { url, ...name ? { name } : {}, ...event ? { event } : {} };
-    byUrl.set(url, run);
-    const suite = githubId(row.check_suite_id);
-    if (suite) bySuite.set(suite, run);
-  }
+  if (!index) return observation;
+  const { byUrl, bySuite } = index;
   const failedChecks = failed.map((check) => {
     const run = check.workflowRun ? byUrl.get(check.workflowRun.url) : bySuite.get(check.githubCheckSuiteId ?? 0);
-    return run ? { ...check, workflowRun: run } : check;
+    return run ? { ...check, workflowRun: run.details } : check;
   });
   return { ...observation, failedChecks };
 }
 
-type GithubRun = { id: number; attempt: number; row: Record<string, unknown> };
+type GithubRun = {
+  details: WorkflowRun;
+  suite?: number;
+  attempt?: number;
+  status: unknown;
+  conclusion: unknown;
+};
+type GithubWorkflowIndex = { byUrl: Map<string, GithubRun>; bySuite: Map<number, GithubRun | null> };
 
-/** The listing describes current attempts. Never fall back to an older attempt
- * if a rerun is in flight, even if GitHub returns both in reverse order. */
-function currentGithubRunsBySuite(body: unknown, sha: string): Map<number, GithubRun | undefined> {
-  const current = new Map<number, GithubRun>();
+/** Share the index across watches and optional enrichment, only for this response. */
+async function githubWorkflows(get: MergeBuildGet, repository: ForgeRepository, sha: string,
+  options: MergeBuildGetOptions): Promise<GithubWorkflowIndex> {
+  let snapshot: MergeBuildSnapshot | undefined;
+  const body = await get(repository, githubRunsPath(repository, sha), {
+    ...options, onSnapshot: (value) => { snapshot = value; },
+  });
+  if (snapshot?.workflows) return snapshot.workflows;
+  const index = indexGithubWorkflows(body, repositoryUrl(repository), sha.toLowerCase());
+  if (snapshot) snapshot.workflows = index;
+  return index;
+}
+
+function indexGithubWorkflows(body: unknown, repoUrl: string, sha: string): GithubWorkflowIndex {
+  const byUrl = new Map<string, GithubRun>();
+  const bySuite = new Map<number, GithubRun | null>();
+  const ambiguous = new Set<string>();
   for (const row of list(record(body).workflow_runs).slice(0, 100)) {
     const id = githubId(row.id);
+    if (!id || commitId(row.head_sha) !== sha) continue;
+    const url = `${repoUrl}/actions/runs/${id}`;
+    const previous = byUrl.get(url);
     const attempt = githubId(row.run_attempt);
-    if (!id || !attempt || commitId(row.head_sha) !== sha.toLowerCase()) continue;
-    const previous = current.get(id);
-    if (previous?.attempt === attempt) throw new Error("Duplicate GitHub Actions run attempt.");
-    if (!previous || attempt > previous.attempt) current.set(id, { id, attempt, row });
+    // An unnumbered attempt could be newer than every numbered row. Its
+    // labels are still useful, but its outcome cannot settle a watch.
+    if (!attempt || previous?.attempt === attempt) ambiguous.add(url);
+    if (previous && (previous.attempt ?? 0) >= (attempt ?? 0)) continue;
+    const name = label(row.name);
+    const event = label(row.event, 40);
+    byUrl.set(url, {
+      details: { url, ...name ? { name } : {}, ...event ? { event } : {} },
+      suite: githubId(row.check_suite_id), attempt, status: row.status, conclusion: row.conclusion,
+    });
   }
-  const bySuite = new Map<number, GithubRun | undefined>();
-  for (const run of current.values()) {
-    const suite = githubId(run.row.check_suite_id);
-    if (suite) bySuite.set(suite, bySuite.has(suite) ? undefined : run);
+  for (const [url, run] of byUrl) {
+    if (ambiguous.has(url)) run.attempt = undefined;
+    if (run.suite) bySuite.set(run.suite, bySuite.has(run.suite) ? null : run);
   }
-  return bySuite;
+  return { byUrl, bySuite };
 }
 
 type QueuedAction = { check: Check; sha?: string; links: ReturnType<typeof githubWorkflowLink>[] };
@@ -420,41 +448,57 @@ type QueuedAction = { check: Check; sha?: string; links: ReturnType<typeof githu
  * Never use the overall SHA result, a job name, or a different suite's failure.
  */
 async function reconcileQueuedActions(get: MergeBuildGet, repository: ForgeRepository, sha: string,
-  queued: QueuedAction[], checks: Check[]): Promise<Check[]> {
-  const repoUrl = repositoryUrl(repository);
-  const body = await get(repository, githubRunsPath(repository, sha)).catch(() => {
+  queued: QueuedAction[], checks: Check[], after: number): Promise<Check[]> {
+  const { bySuite, byUrl } = await githubWorkflows(get, repository, sha, { after }).catch(() => {
     // A denied/missing Actions listing doesn't mean the merge commit is gone.
     throw new Error("Could not read GitHub Actions runs for queued merge checks.");
   });
-  const bySuite = currentGithubRunsBySuite(body, sha);
-  const resolved = new Map<number, Check>();
+  const queuedSuites = new Set<number>();
   for (const action of queued) {
     const suite = action.check.githubCheckSuiteId;
-    const run = suite && bySuite.get(suite);
-    if (!suite || !run || action.sha !== sha.toLowerCase()) {
+    const run = suite ? bySuite.get(suite) : undefined;
+    if (!suite || !run?.attempt || action.sha !== sha.toLowerCase()
+      || action.links.some((ref) => ref && (ref.url !== run.details.url || (ref.attempt !== undefined && ref.attempt !== run.attempt)))) {
       throw new Error("Could not match queued merge checks to a current GitHub Actions run.");
     }
-    const url = `${repoUrl}/actions/runs/${run.id}`;
-    if (action.links.some((ref) => ref && (ref.url !== url || (ref.attempt !== undefined && ref.attempt !== run.attempt)))) {
-      throw new Error(`Queued merge check does not match GitHub Actions run ${run.id}, attempt ${run.attempt}.`);
+    queuedSuites.add(suite);
+  }
+
+  // A sibling's check may still show its previous attempt while the new
+  // attempt is active. Only consider workflows represented by these checks.
+  const resolved = new Map<number, Check>();
+  for (const check of checks) {
+    const suite = check.githubCheckSuiteId;
+    const run = suite && bySuite.has(suite) ? bySuite.get(suite) : check.workflowRun && byUrl.get(check.workflowRun.url);
+    if (run === undefined) continue;
+    if (!run?.attempt || !run.status || typeof run.status !== "string") {
+      throw new Error("Ambiguous GitHub Actions attempt for merge checks.");
     }
-    if (run.row.status !== "completed" || resolved.has(suite)) continue;
-    const conclusion = run.row.conclusion;
+    if (run.status !== "completed") return checks;
+    const owner = run.suite;
+    if (!owner || resolved.has(owner)) continue;
+    const conclusion = run.conclusion;
     if (typeof conclusion !== "string" || !(FAILED.has(conclusion) || CANCELLED.has(conclusion)
       || PASSED.has(conclusion) || SKIPPED.has(conclusion))) {
       throw new Error("GitHub Actions completed without a recognized merge build conclusion.");
     }
-    // Report one workflow outcome. The queued jobs have no failed steps.
-    resolved.set(suite, {
-      name: `Workflow ${conclusion} (attempt ${run.attempt}, checks still queued)`,
-      url, githubCheckSuiteId: suite, workflowRun: { url }, state: classify(conclusion),
+    // Keep actual job evidence. An already finished sibling may have a
+    // newer failure or cancellation that its check rows don't show yet.
+    const queuedHere = queuedSuites.has(owner);
+    if (!queuedHere && !FAILED.has(conclusion) && !CANCELLED.has(conclusion)) continue;
+    resolved.set(owner, {
+      name: `Workflow ${conclusion} (attempt ${run.attempt}${queuedHere ? ", checks still queued" : ""})`,
+      url: run.details.url, githubCheckSuiteId: owner, workflowRun: run.details, state: classify(conclusion),
     });
   }
   if (!resolved.size) return checks;
   const remaining = checks.filter((check) => check.state !== "queued" || !resolved.has(check.githubCheckSuiteId ?? 0));
   for (const check of remaining) {
     // Preserve the more specific job evidence when the run already has a failed check.
-    if (check.state === "failed" && check.githubCheckSuiteId) resolved.delete(check.githubCheckSuiteId);
+    if (check.githubCheckSuiteId && (check.state === "failed"
+      || (check.state === "cancelled" && resolved.get(check.githubCheckSuiteId)?.state === "cancelled"))) {
+      resolved.delete(check.githubCheckSuiteId);
+    }
   }
   return [...remaining, ...resolved.values()];
 }
@@ -468,8 +512,13 @@ async function readGithubChecks(get: MergeBuildGet, target: MergeBuildTarget, sh
   const fallback = `${repoUrl}/commit/${sha}`;
   let checks: Check[] = [];
   const queued: QueuedAction[] = [];
+  // Cached pages can expire independently. A listing started before any of
+  // these pages finished may describe a prior attempt of the very same run.
+  let latestPage = 0;
   for (let page = 1; page <= MAX_CHECK_PAGES; page++) {
-    const body = record(await get(repository, `${commit}/check-runs?filter=latest&per_page=100&page=${page}`));
+    const body = record(await get(repository, `${commit}/check-runs?filter=latest&per_page=100&page=${page}`, {
+      onSnapshot: ({ completed }) => { latestPage = Math.max(latestPage, completed); },
+    }));
     const rows = list(body.check_runs);
     for (const row of rows) {
       const status = typeof row.status === "string" ? row.status : "queued";
@@ -479,7 +528,7 @@ async function readGithubChecks(get: MergeBuildGet, target: MergeBuildTarget, sh
         url: link(row.html_url ?? row.details_url, fallback),
         state: status !== "completed" ? (status === "in_progress" ? "running" : "queued") : classify(conclusion ?? "unknown"),
       };
-      if ((check.state === "failed" || check.state === "queued") && optionalRecord(row.app)?.slug === "github-actions") {
+      if (optionalRecord(row.app)?.slug === "github-actions") {
         const links = [githubWorkflowLink(repoUrl, check.url), githubWorkflowLink(repoUrl, link(row.details_url, fallback))];
         const ref = links[0] ?? links[1];
         if (check.state === "queued") queued.push({ check, sha: commitId(row.head_sha), links });
@@ -494,7 +543,7 @@ async function readGithubChecks(get: MergeBuildGet, target: MergeBuildTarget, sh
   // Keep the cheap path while any other check is genuinely unfinished.
   if (settled && queued.length && !checks.some((check) => check.state === "running")
     && queued.length === checks.filter((check) => check.state === "queued").length) {
-    checks = await reconcileQueuedActions(get, repository, sha, queued, checks);
+    checks = await reconcileQueuedActions(get, repository, sha, queued, checks, latestPage);
   }
   if (checks.some((check) => check.state === "running" || check.state === "queued")) {
     return checks;

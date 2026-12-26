@@ -766,10 +766,17 @@ the commit on the target branch, one check each.
 GitHub can finish a workflow without starting or concluding some of its
 jobs. Once the settlement window has elapsed, if only GitHub Actions checks
 remain queued and nothing is running, the owner reads one page of up to 100
-workflow runs for the observed SHA. It shares this read across checks,
-watches and report enrichment through the merge-build cache. The current
-attempt must own the check suite on that SHA. Run and attempt IDs in job
-links must agree. An active attempt keeps the wait open.
+workflow runs for the observed SHA. Watches and report enrichment share
+the listing and its index. To resolve queued checks, the listing request
+must have started after every check page in that poll was fetched. A fresh
+page therefore forces a refresh even if the older listing is still cached
+or in flight. Concurrent watches can join the same refresh.
+
+The current attempt must own the check suite on that SHA. Run and attempt
+IDs in job links must agree. An active attempt of any workflow represented
+by the checks keeps the wait open, even if its jobs still show an earlier
+success. If an attempt number is missing, the owner retries instead of
+assuming an older numbered attempt is current.
 
 A completed workflow replaces its stale queued checks with one workflow
 result. The notice links to the run and preserves any actual failed jobs.
