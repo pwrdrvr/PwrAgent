@@ -125,7 +125,9 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, obse
   const reviewable = plan.changes.filter(({ grant }) => plan.requiredGrants.includes(grant) && !blocked.has(grant));
   const included = reviewable.filter(({ grant }) => grants.includes(grant));
   const issue = !pending || !decide ? undefined : spending.issues[0]
-    ?? (!approvals.length && excluded.length > 0 ? { grant: excluded[0], message: "Select at least one change to approve." } : undefined);
+    ?? (!approvals.length && excluded.length > 0 ? { grant: excluded[0], message: "Select at least one change to approve." } : undefined)
+    // Approval stays available. The operator may want a limit that spreads one branch over several days.
+    ?? (spending.coverage?.short ? { grant: "coding_turns" as const, message: spending.coverage.short } : undefined);
   const issueControl = issue?.grant && (offeredSetupGrants(plan).includes(issue.grant)
     || reviewable.some(({ grant }) => grant === issue.grant)) ? issue.grant : undefined;
   function reveal(grant?: FactorySetupGrant) {

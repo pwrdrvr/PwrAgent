@@ -38,7 +38,7 @@ for (const size of sizes) {
   test(`an amount over the daily limit is named at the field and at Approve at ${size.join("x")}`, async ({ page }) => {
     const ui = await open(page, size);
     await selectCosts(ui, "35");
-    const over = "$35.00 per coding turn exceeds $5.00 per day. Enter $5.00 or less.";
+    const over = "$35.00 per coding turn exceeds $5.00 per day. Enter $1.24 or less to finish a branch in a day.";
     await expect(ui.approve).toBeDisabled();
     await expect(ui.approve).toHaveAccessibleDescription(over);
     await expect(ui.reason).toHaveText(over);
@@ -57,7 +57,7 @@ for (const size of sizes) {
 
     await page.keyboard.press("ControlOrMeta+A");
     await page.keyboard.type("0.35");
-    await expect(ui.perTurn).toHaveAccessibleDescription("Up to $0.35 per coding turn");
+    await expect(ui.perTurn).toHaveAccessibleDescription("Up to $0.35 per coding turn · Covers 14 turns a day");
     await expect(ui.approve).toBeEnabled();
     await ui.approve.press("Enter");
     expect(await page.evaluate(() => window.setupDecisions)).toEqual([expect.objectContaining({
@@ -103,7 +103,7 @@ test("a narrower machine limit is the one the message and the readback use", asy
   const ui = await open(page, [900, 560], "&machine=3");
   await selectCosts(ui, "4");
   await expect(ui.spending).toContainText("This machine allows $3.00 · $3.00 per day applies");
-  await expect(ui.reason).toHaveText("$4.00 per coding turn exceeds $3.00 per day (set by this machine). Enter $3.00 or less.");
+  await expect(ui.reason).toHaveText("$4.00 per coding turn exceeds $3.00 per day (set by this machine). Enter $0.74 or less to finish a branch in a day.");
   await ui.perTurn.fill("3");
   await expect(ui.approve).toBeEnabled();
   await expect(ui.daily).toHaveValue("5");

@@ -10,9 +10,10 @@ type Result = NonNullable<Awaited<ReturnType<LaunchReviewPorts["readReview"]>>>;
 
 // Keep the provider transcript across owner restarts. The launch journal, review
 // admission, signed range checks and evidence parsing all run in production code.
-export function journeyTurns(branches: Branch[], events: string[], exhausted?: string) {
+export function journeyTurns(branches: Branch[], events: string[], exhausted?: string, interrupted?: string) {
   const messages = new Map<string, string>();
   const reviews = new Map<string, Result>();
+  let interrupts = interrupted ? 1 : 0;
   const turns: Pick<LaunchReviewPorts, "startTurn" | "readTurn" | "startReview" | "readReview"> = {
     async startTurn(input, { model, reasoningEffort, prompt, repair }) {
       const { threadId, worktreePath } = input;
@@ -24,6 +25,7 @@ export function journeyTurns(branches: Branch[], events: string[], exhausted?: s
       const role = repair ? "repair" : "investigate";
       const turnId = role + "-" + messages.size;
       events.push(threadId + ":" + role);
+      if (threadId === interrupted && interrupts-- > 0) return { turnId: "interrupted" };
       const commits: string[] = [];
       const verified: string[] = [];
       const regressions: { name: string; red: string; green: string }[] = [];
@@ -80,7 +82,8 @@ export function journeyTurns(branches: Branch[], events: string[], exhausted?: s
       return { backend, threadId, turnId, reviewThreadId: "independent-" + threadId };
     },
     readReview: async input => reviews.get(input.threadId),
-    readTurn: async (_input, attempt) => ({ status: "completed", text: messages.get(attempt.turnId) }),
+    readTurn: async (_input, attempt) => attempt.turnId === "interrupted" ? { status: "interrupted", text: "" }
+      : ({ status: "completed", text: messages.get(attempt.turnId) }),
   };
   return turns;
 }

@@ -1,5 +1,5 @@
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
-import type { FactoryWorkflowCompletedStep } from "@pwragent/shared/factory-workflow";
+import { FactoryDailyLimitReached, type FactoryWorkflowCompletedStep } from "@pwragent/shared/factory-workflow";
 import { FactoryLaunchHeld, type FactoryLaunchInput, type FactoryLaunchResult } from "../factory-automatic-scheduler";
 import { FactoryDispatchRefused, factoryReasoningEffort } from "../app-server/factory-turn-pin";
 import { capableCodingModel } from "./factory-selection-policy";
@@ -38,6 +38,9 @@ function running(attempt: LaunchAttempt): Result {
     detail: `${attempt.role} · ${model} · ${attempt.reviewId ?? attempt.turnId} · reserved up to $${attempt.maxUsd}`,
   };
 }
+
+const DAY_MS = 86_400_000;
+const nextUtcDay = (now: number) => (Math.floor(now / DAY_MS) + 1) * DAY_MS;
 
 async function dispatch(
   ports: LaunchReviewPorts, journal: Journal, input: FactoryLaunchInput, role: LaunchRole,
@@ -87,10 +90,22 @@ async function dispatch(
   const id = journal.reserve(input, round);
   // A provider turn has no reliable final marginal charge on every backend.
   // Keep the full reservation unless a charge can be proven.
-  const settle = await ports.reserveSpend({
-    projectKey: input.ownerProjectKey, threadRef: input.item.threadRef,
-    claimId: id, planDigest: input.planDigest, maxUsd, kind: role,
-  });
+  let settle: Awaited<ReturnType<LaunchReviewPorts["reserveSpend"]>>;
+  try {
+    settle = await ports.reserveSpend({
+      projectKey: input.ownerProjectKey, threadRef: input.item.threadRef,
+      claimId: id, planDigest: input.planDigest, maxUsd, kind: role,
+    });
+  } catch (error) {
+    if (!(error instanceof FactoryDailyLimitReached)) throw error;
+    // The ledger refused inside its own transaction, so this step was never charged or sent.
+    journal.release(input, round);
+    return {
+      status: "deferred", until: nextUtcDay(Date.now()),
+      reason: `${error.message}. Continues after 00:00 UTC.`
+        + (error.dollars ? " To continue sooner, raise the daily limit in Project setup, then resume this thread." : ""),
+    };
+  }
   const reasoningEffort = target?.reasoningEffort ?? factoryReasoningEffort(model);
   const base = { id, claimId: input.claimId, headOid: input.headOid, round, role, model, reasoningEffort, maxUsd };
   let submitting = false;

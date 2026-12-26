@@ -1,6 +1,6 @@
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import {
-  effectiveDailyUsd, formatSpendUsd as usd, offeredSetupGrants, setupSpendingIssues,
+  codingTurnCoverage, effectiveDailyUsd, formatSpendUsd as usd, offeredSetupGrants, setupSpendingIssues,
   type FactorySetupGrant, type FactorySetupPlan, type FactorySpendingApproval, type FactorySpendingGrant,
 } from "@pwragent/shared/setup-proposal";
 
@@ -39,6 +39,7 @@ export function useSetupSpending(plan: FactorySetupPlan, grants: readonly Factor
     toggle: (grant: FactorySpendingGrant) => setSelected((prev) => prev.includes(grant)
       ? prev.filter((item) => item !== grant) : [...prev, grant]),
     approval: selected.length ? spending : undefined,
+    coverage: codingTurnCoverage(plan, [...grants, ...selected], spending),
     issues: issues.sort((a, b) => order(a.grant) - order(b.grant)),
   };
 }
@@ -48,9 +49,9 @@ function keepInView(field: HTMLElement | null) {
 }
 
 /** Reads the typed amount back in dollars, so 35 entered for 35 cents shows as $35.00. The text itself never changes. */
-function SpendingAmount({ grant, label, value, unit, busy, problem, noteId, onChange }: {
+function SpendingAmount({ grant, label, value, unit, busy, problem, caution, covers, noteId, onChange }: {
   grant: FactorySpendingGrant; label: string; value: string; unit?: string; busy: boolean;
-  problem?: string; noteId: string; onChange: (value: string) => void;
+  problem?: string; caution?: string; covers?: string; noteId: string; onChange: (value: string) => void;
 }) {
   const field = useRef<HTMLDivElement>(null);
   const mounted = useRef(false);
@@ -59,7 +60,7 @@ function SpendingAmount({ grant, label, value, unit, busy, problem, noteId, onCh
   useLayoutEffect(() => {
     if (!mounted.current || field.current?.contains(document.activeElement)) keepInView(field.current);
     mounted.current = true;
-  }, [problem]);
+  }, [problem, caution]);
   return <div ref={field} className="persona-spending__field" onFocus={() => keepInView(field.current)}>
     <label className="persona-spending__amount">
       {label}
@@ -67,8 +68,9 @@ function SpendingAmount({ grant, label, value, unit, busy, problem, noteId, onCh
         aria-invalid={problem ? true : undefined} aria-describedby={noteId}
         onChange={(event) => onChange(event.target.value)} />
     </label>
-    <div id={noteId} className={problem ? "persona-spending__problem" : "persona-spending__readback"}>
-      {problem ?? (unit && `Up to ${usd(amount(value))} per ${unit}`)}
+    <div id={noteId} className={problem ? "persona-spending__problem"
+      : caution ? "persona-spending__needed" : "persona-spending__readback"}>
+      {problem ?? caution ?? (unit && `Up to ${usd(amount(value))} per ${unit}${covers ?? ""}`)}
     </div>
   </div>;
 }
@@ -155,7 +157,8 @@ export function SetupSpendingSection({ plan, state, editable, busy, approved, ob
           {needed("coding_turns")}
           {editable && selected("coding_turns") && <SpendingAmount grant="coding_turns"
             label="Most one turn can cost, including retries and fallback (USD)" value={state.perTurn} unit="coding turn"
-            busy={busy} problem={problem("coding_turns")} noteId={noteId + "coding_turns"} onChange={state.setPerTurn} />}
+            busy={busy} problem={problem("coding_turns")} caution={state.coverage?.short}
+            covers={state.coverage && ` · Covers ${state.coverage.turns} turns a day`} noteId={noteId + "coding_turns"} onChange={state.setPerTurn} />}
           <div>Confirm the Jev maximum above too. Use zero for coding only if there is no marginal cost.</div>
         </>}
         {approved?.turnMaxUsd !== undefined && <div>Approved per turn · {usd(approved.turnMaxUsd)}</div>}

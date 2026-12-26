@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import {
-  factorySetupGrants, formatSpendUsd, isSpendAmount, setupSpendingError, setupSpendingIssues,
+  codingTurnCoverage, factorySetupGrants, formatSpendUsd, isSpendAmount, setupSpendingError, setupSpendingIssues,
   type FactorySetupGrant, type FactorySetupPlan, type FactorySpendingApproval,
 } from "../setup-proposal";
 
@@ -113,4 +113,28 @@ it("names every wrong amount, and states the entered amount against the limit th
       [[{ source: "machine", usd: 3 }], { dailyUsd: 5, decisionMaxUsd: 0.03, turnMaxUsd: 4 }],
     ],
   });
+});
+
+it("counts the turns a day really covers, and suggests only an amount that finishes a branch", () => {
+  const cents = (max: number) => fc.integer({ min: 1, max }).map((value) => value / 100);
+  // The ledger admits a charge while the day's held maximums fit the limit.
+  const admitted = (limit: number, call: number, turn: number) => {
+    const micros = (value: number) => Math.round(value * 1e6);
+    let turns = 0;
+    for (let held = micros(call) + micros(turn); held <= micros(limit) && turns < 5000; held += micros(turn)) turns++;
+    return turns;
+  };
+  fc.assert(fc.property(cents(2000), cents(300), cents(2000), (dailyUsd, decisionMaxUsd, turnMaxUsd) => {
+    const amounts = { dailyUsd, decisionMaxUsd, turnMaxUsd };
+    const coverage = codingTurnCoverage(grouped([]), everyChoice, amounts);
+    if (setupSpendingError(grouped([]), everyChoice, amounts)) {
+      expect(coverage).toBeUndefined();
+      return;
+    }
+    const turns = admitted(dailyUsd, 0, turnMaxUsd);
+    expect(coverage!.turns).toBe(turns);
+    expect(coverage!.short === undefined).toBe(turns >= 4);
+    const entry = coverage!.short?.match(/Enter \$([\d.]+) or less/)?.[1];
+    if (entry) expect(admitted(dailyUsd, decisionMaxUsd, Number(entry))).toBeGreaterThanOrEqual(4);
+  }), { examples: [[5, 0.03, 5], [5, 0.03, 1.25], [5, 0.03, 1.24]] });
 });

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isPendingTurnId } from "@pwragent/shared/turn-placeholder";
 import type { FactoryLaunchInput } from "../factory-automatic-scheduler";
@@ -55,6 +55,10 @@ export function launchJournal(evidenceDir: string) {
         throw new Error("Factory dispatch is already claimed. Check the existing turn before retrying.");
       }
       return id;
+    },
+    /** Only for the caller that just reserved, after a refusal that proves nothing was sent. */
+    release(input: FactoryLaunchInput, round: number) {
+      rmSync(file(key(input, round)));
     },
     accept(input: FactoryLaunchInput, attempt: LaunchAttempt) {
       if (!attempt.turnId || isPendingTurnId(input.threadId, attempt.turnId)

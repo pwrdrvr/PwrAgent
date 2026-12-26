@@ -256,12 +256,29 @@ const spendLimitSources: Record<FactorySetupSpending["limits"][number]["source"]
   repository: "repository policy", machine: "this machine", fleet: "the fleet share", default: "PwrAgent’s default",
 };
 
+/** The ledger rounds a finer limit down. */
+const limitMicros = (usd: number) => spendMicros(usd) ?? Math.floor(usd * 1_000_000);
+
+/** PR Late investigates, reviews and repairs up to twice before it opens a PR. */
+const BRANCH_CODING_TURNS = 4;
+
+/** A started turn holds its full maximum for the rest of the UTC day, because no provider reports its final cost.
+ * Returns the most a turn can cost and still leave room for one branch and one decision call. */
+function codingTurnRoom(limit: number, call = 0) {
+  const spare = Math.max(0, limitMicros(limit) - (spendMicros(call) ?? Math.ceil(call * 1_000_000)));
+  const each = Math.floor(spare / BRANCH_CODING_TURNS);
+  // Whole cents read better. A limit too small for them keeps every digit.
+  return (each < 10_000 ? each : Math.floor(each / 10_000) * 10_000) / 1_000_000;
+}
+
 /** Restates both amounts, because 35 meant as cents is $35.00 here. Suggests only amounts within the limit. */
-function overDailyLimit(spending: FactorySetupSpending, usd: number, unit: string, limit: number, current = false) {
+function overDailyLimit(
+  spending: FactorySetupSpending, usd: number, unit: string, limit: number, { current = false, enter = limit, purpose = "" } = {},
+) {
   const source = spending.limits.find((entry) => entry.usd === limit)?.source;
   return (current ? "The current maximum of " : "") + formatSpendUsd(usd) + " per " + unit
     + " exceeds " + formatSpendUsd(limit) + " per day" + (source ? " (set by " + spendLimitSources[source] + ")" : "") + "."
-    + (current ? "" : " Enter " + formatSpendUsd(limit) + " or less.");
+    + (current ? "" : " Enter " + formatSpendUsd(enter) + " or less" + purpose + ".");
 }
 
 /** A positive amount can still be finer than the ledger counts. */
@@ -304,13 +321,16 @@ export function setupSpendingIssues(
       add(coding ? amountIssue(turn, "Enter the most one coding turn can cost, or 0 if it has no marginal cost.")
         : "Confirm coding costs before enabling automation.", "coding_turns");
     } else if (exceeds(turn, limit)) {
-      add(overDailyLimit(spending, turn, "coding turn", limit, !coding),
+      const branchUsd = codingTurnRoom(limit, isSpendAmount(call) && call < limit ? call : 0);
+      add(overDailyLimit(spending, turn, "coding turn", limit, {
+        current: !coding, ...(branchUsd > 0 ? { enter: branchUsd, purpose: " to finish a branch in a day" } : {}),
+      }),
         coding || offered.includes("coding_turns") ? "coding_turns" : "daily_spend");
     }
     if (!isSpendAmount(call)) {
       add(calls ? callMissing : "Allow decision calls and enter the most one can cost.", "decision_calls");
     } else if (exceeds(call, limit)) {
-      add(overDailyLimit(spending, call, "decision call", limit, !calls), calls ? "decision_calls" : "daily_spend");
+      add(overDailyLimit(spending, call, "decision call", limit, { current: !calls }), calls ? "decision_calls" : "daily_spend");
     }
   }
   // An amount without its grant is a mismatch between what was shown and sent.
@@ -336,10 +356,27 @@ export function setupSpendingIssues(
   if (!isSpendAmount(max)) add(callMissing, "decision_calls");
   else if (exceeds(max, limit)) {
     // The operator can't change a computed maximum, only the limit it has to fit.
-    add(overDailyLimit(spending, max, "decision call", limit, decision.bound === "computed"),
+    add(overDailyLimit(spending, max, "decision call", limit, { current: decision.bound === "computed" }),
       decision.bound === "computed" && daily ? "daily_spend" : "decision_calls");
   }
   return issues;
+}
+
+/** What valid amounts buy in a day. `short` explains a limit that would stop Factory partway through its first branch. */
+export function codingTurnCoverage(
+  plan: FactorySetupPlan, grants: readonly FactorySetupGrant[], amounts: FactorySpendingApproval,
+): { turns: number; short?: string } | undefined {
+  const { spending } = plan;
+  const { turnMaxUsd: turn } = amounts;
+  // A turn with no marginal cost holds nothing.
+  if (!spending || !turn || setupSpendingIssues(plan, grants, amounts).length) return undefined;
+  const limit = effectiveDailyUsd(spending, amounts.dailyUsd);
+  const branchUsd = codingTurnRoom(limit, amounts.decisionMaxUsd ?? spending.decision?.maxUsd);
+  const turns = Math.floor(limitMicros(limit) / spendMicros(turn)!);
+  if (turns >= BRANCH_CODING_TURNS) return { turns };
+  return { turns, short: `${formatSpendUsd(limit)} per day covers ${turns === 1 ? "1 coding turn" : turns + " coding turns"} at `
+    + `${formatSpendUsd(turn)}. One branch can take ${BRANCH_CODING_TURNS}, so Factory would stop partway until 00:00 UTC.`
+    + (branchUsd > 0 ? ` Enter ${formatSpendUsd(branchUsd)} or less to finish a branch in a day.` : "") };
 }
 
 /** The first operator-facing problem, for callers that refuse an approval. */

@@ -149,6 +149,16 @@ export const FACTORY_LAUNCH_REQUEST_CEILINGS = {
   threadsPerProjectDay: 24, turnsPerThreadDay: 8, decisionsPerThreadDay: 8,
 } as const;
 
+/** Nothing was charged or sent. The same request can be admitted on the next UTC day. */
+export class FactoryDailyLimitReached extends Error {
+  /** The operator's daily dollar limit ran out, so a higher one admits the request today. */
+  readonly dollars: boolean;
+  constructor(message: string, dollars = false) {
+    super(message);
+    this.dollars = dollars;
+  }
+}
+
 /** Why a selected coding model cannot dispatch now, and which advertised models could.
  * Explanation only. It never grants authority or changes an approved model. */
 export interface FactoryDispatchHold {
@@ -1697,12 +1707,14 @@ export function disposeLocalThread(params: {
 
   // 5. Waiting on operator.
   const pill = decisionPillForStep(nextStep.step);
+  // A hold always records why it started. Without it, a waiting branch looks like one Factory ignored.
+  const holdReason = isHeld ? run?.log?.findLast((entry) => entry.event === "note")?.detail : undefined;
   return {
     lane: "needs_you",
     reasonRank: 2,
     pill,
     pillKind: "decision",
-    reasonLine: nextStep.subLabel ? `${nextStep.step.label} · ${nextStep.subLabel}` : `Next: ${nextStep.step.label}`,
+    reasonLine: holdReason ? `${nextStep.step.label} · ${holdReason}` : nextStep.subLabel ? `${nextStep.step.label} · ${nextStep.subLabel}` : `Next: ${nextStep.step.label}`,
     auto: false,
     nextStep,
   };

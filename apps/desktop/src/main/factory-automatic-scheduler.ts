@@ -53,7 +53,8 @@ export interface FactoryLaunchInput {
 export class FactoryLaunchHeld extends Error {}
 
 export type FactoryLaunchResult =
-  | { status: "deferred"; reason: string }
+  /** Nothing was sent. `until` holds the thread, so a daily limit isn't retried on every observation. */
+  | { status: "deferred"; reason: string; until?: number }
   | { status: "running"; turnId?: string; detail?: string; attempt?: FactoryWorkflowLogEntry["attempt"] }
   | { status: "blocked"; reason: string }
   | {
@@ -151,8 +152,9 @@ function launchStep(item: FactoryLocalItem, now: number, approval?: FactoryAdvan
     const failed = failure?.stepId === step.id && (!failure.headOid || failure.headOid === item.headOid)
       && (!failure.baseOid || failure.baseOid === git.baseTipCommit)
       && (!failure.policyKey || failure.policyKey === item.policyKey);
+    // A retry is a new claim with its own reservation. It meets the live limits and grants again.
     const retry = approval && failed && current?.status === "blocked" && failure.headOid && failure.baseOid
-      && failure.policyKey && (step.kind === "verify" || step.kind === "open_pr");
+      && failure.policyKey;
     if ((!retry && (current?.status !== "current" || failed)) || item.review.status === "running"
       || (!approval && !disposition.auto)) return;
     if (approval) {
@@ -340,10 +342,14 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
       if (result.status === "deferred") {
         // Only a fresh, positively unsubmitted provider step can relinquish
         // its claim. Never discard a previous turn or retry an uncertain effect.
-        if (!previous && (step.kind === "prompt" || step.kind === "review")) {
-          store.compareAndSet(run, append({ ...run, running: undefined }, step, "note", headOid, now(), result.reason));
+        // A held review keeps the claim that owns its earlier turns.
+        const fresh = !previous && (step.kind === "prompt" || step.kind === "review");
+        if (fresh || result.until !== undefined) {
+          store.compareAndSet(run, append({
+            ...run, ...(fresh ? { running: undefined } : {}), ...(result.until !== undefined ? { heldUntil: result.until } : {}),
+          }, step, "note", headOid, now(), result.reason));
         }
-        return;
+        return result;
       }
       if (selection.reconcileOnly) {
         if (result.status === "running") return result;
@@ -398,9 +404,10 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
         && entry.backend === payload.backend && entry.threadId === payload.threadId);
       const result = item && await advance(item, payload);
       if (!result) throw new Error("Approval is stale or the thread is no longer eligible. Refresh Factory.");
-      if (result.status === "blocked") throw new Error(result.reason);
+      if (result.status === "blocked" || result.status === "deferred") throw new Error(result.reason);
       if (result.status === "gate_resumed") return { ok: true, action: result.status };
       if (payload.stepId === "verify") return { ok: true, action: result.status === "running" ? "verifying" : "verified_locally" };
+      if (item.plan.find((entry) => entry.step.id === payload.stepId)?.step.kind !== "open_pr") return { ok: true, action: "step_started" };
       if (result.status === "running") return { ok: true, action: "opening_pr" };
       return {
         ok: true, action: "opened_pr",

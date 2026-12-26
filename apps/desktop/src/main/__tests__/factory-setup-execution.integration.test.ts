@@ -1,7 +1,8 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import {
   approvableSetupGrants, awaitsSetupApproval, offeredSetupGrants, setupNeedsInput,
 } from "@pwragent/shared/setup-proposal";
+import { launchApproval } from "../../renderer/src/features/factory/factory-launch-policy";
 import { StateDb } from "../state/state-db";
 import { journeyLanding, documentPatch } from "./helpers/factory-journey-landing";
 import { journeyOperator, missingInputs, reportedApproval } from "./helpers/factory-journey-operator";
@@ -252,3 +253,91 @@ it("asks for a person instead of buying a second decision when the owner restart
     removeTempStateDbDir(tempDir);
   }
 });
+
+// The reported request: one approval for every step, with a coding maximum that fits the daily limit but not a whole branch.
+it.each(["the next UTC day", "a raised limit"] as const)(
+  "finishes a branch that ran out of its daily limit during review after %s", async (until) => {
+    const { tempDir, dbPath } = createTempStateDb("setup-daily-limit-");
+    const db = StateDb.open(dbPath);
+    let operator: ReturnType<typeof journeyOperator> | undefined;
+    let runtime: ReturnType<ReturnType<typeof journeyOwner>["start"]> | undefined;
+    try {
+      const project = journeyRepository(tempDir, ["topic"], "tests");
+      operator = journeyOperator(tempDir, project.projectKey, project.base, ["topic"], db);
+      const { setup } = operator;
+      const { models } = missingInputs;
+      const proposal = await operator.propose({ models, dailyUsd: 5, semiAuto: true });
+      expect(proposal.plan.prerequisites).toEqual([]);
+      const applied = await operator.approve(proposal,
+        [...proposal.plan.requiredGrants, "daily_spend", "decision_calls", "coding_turns"],
+        { dailyUsd: 5, decisionMaxUsd: 0.03, turnMaxUsd: 2 });
+      expect(applied.status).toBe("applied");
+      const journey = journeyOwner(project, setup);
+      journey.controls.busy = false;
+      runtime = journey.start(db);
+      for (let index = 0; index < 4; index++) await runtime.wake();
+      expect(journey.events).toEqual(["topic:investigate", "topic:review"]);
+      const waiting = runtime.store.get("codex", "topic")!;
+      expect(waiting.failed).toBeUndefined();
+      expect(waiting.heldUntil! % 86_400_000).toBe(0);
+      expect(waiting.heldUntil).toBeGreaterThan(Date.now());
+      const notes = waiting.log!.filter(({ detail }) => detail?.includes("Factory daily budget exceeded"));
+      // Further observations neither retry nor write while the thread waits.
+      expect(notes).toHaveLength(1);
+
+      if (until === "a raised limit") {
+        await operator.configure({ spendUsd: 10 });
+        // Resume for this thread.
+        const { heldUntil: _, ...resumed } = waiting;
+        expect(runtime.store.compareAndSet(waiting, resumed)).toBe(true);
+      } else {
+        vi.useFakeTimers({ toFake: ["Date"], now: waiting.heldUntil! + 1 });
+        runtime.dispose();
+        runtime = journey.start(db);
+      }
+      for (let index = 0; index < 5; index++) await runtime.wake();
+      expect(journey.events.slice(2, 3)).toEqual(["topic:repair"]);
+      expect(journey.events.at(-1)).toBe("topic:observe");
+      expect(journey.pulls.size).toBe(1);
+    } finally {
+      vi.useRealTimers();
+      runtime?.dispose();
+      operator?.setup.dispose();
+      db.close();
+      removeTempStateDbDir(tempDir);
+    }
+  }, 60_000);
+
+it("retries an interrupted turn when the operator asks, under the same daily limit, and finishes the branch", async () => {
+  const { tempDir, dbPath } = createTempStateDb("setup-retry-turn-");
+  const db = StateDb.open(dbPath);
+  let operator: ReturnType<typeof journeyOperator> | undefined;
+  let runtime: ReturnType<ReturnType<typeof journeyOwner>["start"]> | undefined;
+  try {
+    const project = journeyRepository(tempDir, ["topic"], "tests");
+    operator = journeyOperator(tempDir, project.projectKey, project.base, ["topic"], db);
+    const proposal = await operator.propose({ models: missingInputs.models, dailyUsd: 5, semiAuto: true });
+    await operator.approve(proposal, [...proposal.plan.requiredGrants, "daily_spend", "decision_calls", "coding_turns"],
+      { dailyUsd: 5, decisionMaxUsd: 0.03, turnMaxUsd: 1 });
+    const journey = journeyOwner(project, operator.setup, { interrupted: "topic" });
+    journey.controls.busy = false;
+    runtime = journey.start(db);
+    for (let index = 0; index < 4; index++) await runtime.wake();
+    // A failed turn never starts again on its own.
+    expect(journey.events).toEqual(["topic:investigate"]);
+    const consent = launchApproval(await runtime.item("topic"))!;
+    expect(consent.label).toMatch(/^Retry Investigate/);
+    await expect(runtime.approve({ projectKey: project.projectKey, backend: "codex", threadId: "topic", ...consent.request }))
+      .resolves.toEqual({ ok: true, action: "step_started" });
+    for (let index = 0; index < 5; index++) await runtime.wake();
+    expect(journey.events.slice(0, 4)).toEqual(["topic:investigate", "topic:investigate", "topic:review", "topic:repair"]);
+    expect(journey.pulls.size).toBe(1);
+    // The interrupted turn keeps its reservation. The retry paid for its own.
+    expect(db.raw.prepare("SELECT sum(micros) FROM factory_launch_days").pluck().get()).toBe(4_000_000);
+  } finally {
+    runtime?.dispose();
+    operator?.setup.dispose();
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+}, 60_000);

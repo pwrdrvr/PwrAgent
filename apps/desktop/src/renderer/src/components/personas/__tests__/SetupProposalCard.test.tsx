@@ -639,7 +639,7 @@ it("marks each wrong amount, keeps what was typed and never sends it", () => {
   enter(/Most one turn/, "35");
   const turn = screen.getByLabelText(/Most one turn/);
   expect(turn).toHaveAttribute("aria-invalid", "true");
-  expect(turn).toHaveAccessibleDescription("$35.00 per coding turn exceeds $5.00 per day. Enter $5.00 or less.");
+  expect(turn).toHaveAccessibleDescription("$35.00 per coding turn exceeds $5.00 per day. Enter $1.25 or less to finish a branch in a day.");
   // Both are marked. Approve states the one nearest the top.
   expect(screen.getByLabelText(/Most one call/)).toHaveAttribute("aria-invalid", "true");
   expect(approve).toHaveAccessibleDescription("$8.00 per decision call exceeds $5.00 per day. Enter $5.00 or less.");
@@ -659,8 +659,14 @@ it("marks each wrong amount, keeps what was typed and never sends it", () => {
   expect(screen.getByLabelText("Daily limit (USD)")).toHaveValue("5");
   fireEvent.click(approve);
   expect(decide).not.toHaveBeenCalled();
+  // Allowed, but Factory would stop partway through its first branch.
+  enter(/Most one turn/, "5");
+  expect(approve).toBeEnabled();
+  expect(approve).toHaveAccessibleDescription("$5.00 per day covers 1 coding turn at $5.00. One branch can take 4, "
+    + "so Factory would stop partway until 00:00 UTC. Enter $1.24 or less to finish a branch in a day.");
   enter(/Most one turn/, "0.35");
-  expect(screen.getByLabelText(/Most one turn/)).toHaveAccessibleDescription("Up to $0.35 per coding turn");
+  expect(approve).toHaveAccessibleDescription("");
+  expect(screen.getByLabelText(/Most one turn/)).toHaveAccessibleDescription("Up to $0.35 per coding turn · Covers 14 turns a day");
   fireEvent.click(approve);
   expect(decide).toHaveBeenCalledExactlyOnceWith({
     id: proposal.id, version: proposal.version, action: "approve",

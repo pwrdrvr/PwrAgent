@@ -376,7 +376,7 @@ it.each(["base", "policy"])("reconciles an obsolete review after a %s change wit
   expect(ids(events)).toEqual(["investigate", ...sequence]);
 });
 
-it.each(["verify", "open_pr"])("only a pinned operator retry restarts a known failed %s", async (stepId) => {
+it.each(sequence)("only a pinned operator retry restarts a known failed %s", async (stepId) => {
   const { ports, item, identity, projectKey, events } = automaticFixture();
   const complete = ports.owner.advance;
   ports.owner.advance = async (input) => input.step.id === stepId ? { status: "blocked", reason: "Transient" } : complete(input);
@@ -391,9 +391,27 @@ it.each(["verify", "open_pr"])("only a pinned operator retry restarts a known fa
   await owner.drain();
   expect(item().run?.failed?.stepId).toBe(stepId);
   await expect(owner.approve({ ...request, approval: { ...approval, baseOid: "other" } })).rejects.toThrow("stale");
-  await owner.approve(request);
+  await expect(owner.approve(request)).resolves.toMatchObject({
+    action: stepId === "open_pr" ? "opened_pr" : stepId === "verify" ? "verified_locally" : "step_started",
+  });
+  owner.request();
   await owner.drain();
   expect(ids(events)).toEqual(sequence);
+  expect(item().run?.failed).toBeUndefined();
+});
+
+it("holds a retry at the daily limit and reports why instead of reporting success", async () => {
+  const { ports, item, identity, projectKey } = automaticFixture();
+  ports.owner.advance = async () => ({ status: "blocked", reason: "Transient" });
+  const owner = createFactoryAutomaticScheduler(ports);
+  owner.request();
+  await owner.drain();
+  const current = item();
+  const approval = { policyKey: current.policyKey!, headOid: current.headOid!, baseOid: current.git.baseTipCommit! };
+  ports.owner.advance = async () => ({ status: "deferred", reason: "Daily limit", until: 999 });
+  await expect(owner.approve({ ...identity, projectKey, approval, stepId: "investigate" })).rejects.toThrow("Daily limit");
+  expect(item().run).toMatchObject({ heldUntil: 999 });
+  expect(item().run?.running).toBeUndefined();
   expect(item().run?.failed).toBeUndefined();
 });
 
