@@ -3039,7 +3039,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   // What their owner said of them on this connection. A reply is in queued only
   // while its owner's last answer was a queue entry. Delivery of any other held
   // reply is unknown or needs the operator, so nothing more is sent.
-  const queued = new Set<string>(), ended = new Map<string, "failed" | "cancelled">();
+  const queued = new Set<string>(), ended = new Map<string, "failed" | "cancelled" | "unsent">();
   const unsettled = () => held().find(item => !queued.has(item.id));
   // A lost link, an owner that went away and an access change each end what was
   // confirmed. So does an answer to a question asked before one of them.
@@ -3320,11 +3320,14 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     resolving = false;
     const outcome = ended.get(item.id);
     const actions = denied || !replyable() ? [] : [checkButton()];
-    line(outcome ? "fail" : "warn", "alert", outcome ? "Turn " + outcome + " · Resolve before resending" : "Reply not confirmed",
+    line(outcome ? "fail" : "warn", "alert", outcome === "unsent" ? "Not sent · Resolve before sending more"
+      : outcome ? "Turn " + outcome + " · Resolve before resending" : "Reply not confirmed",
       ...actions, button("Resolve", () => resolvePending(item)));
     updateSend();
   }
   const checkButton = () => button("Check delivery", () => void checkDelivery(true));
+  // The line that says what is queued. Any other line has news of its own.
+  let queuedLine: Node | null = null;
   /** Say where the held replies stand. One that blocks Send comes first. */
   function showHeld() {
     const blocking = unsettled(), items = held(), first = items[0];
@@ -3334,6 +3337,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     const preview = text.length > 48 ? text.slice(0, 47) + "…" : text;
     line(undefined, "clock", [(items.length > 1 ? items.length + " replies queued on " : "Queued on ") + named(), preview,
       first.images && counted(first.images.length)].filter(Boolean).join(" · "), checkButton());
+    queuedLine = receipt.firstChild;
   }
   /** Drop a passing notice. A held reply keeps its own line. */
   function clearNotice() {
@@ -3384,10 +3388,12 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         recheck();
       }
     };
-    const warning = outcome ? "Turn " + outcome + "." : "This reply may have arrived.";
+    const warning = outcome === "unsent" ? "This reply was not sent."
+      : outcome ? "Turn " + outcome + "." : "This reply may have arrived.";
     line("warn", "alert", warning + " Check the thread before resending.", button("Back", () => {
       resolving = false;
       showHeld();
+      recheck();
     }));
     if (item.text) receipt.append(original);
     if (item.images) receipt.append(imageCount(item.images.length));
@@ -3443,6 +3449,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       const params = submit ? await turnDispatch(owner, target, item.id, item.created, item.text,
         item.images?.map(({ digest, type }) => ({ digest: imageBytes(digest), type })), item.steer)
         : tuple("turn.start", owner, item.id, target);
+      if (signal.aborted) return;
       // Saving the receipt takes time. What let this reply go can have ended.
       if (submit && (stale() || !replyable() || held().some(({ id }) => id !== item.id && !queued.has(id)))) return "unsent";
       if (stale()) return;
@@ -3468,7 +3475,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
 
   /** Apply an owner's answer to the one reply it names. Returns what to say. */
   async function applyAnswer(item: Pending, answer: Answer) {
-    ended.delete(item.id);
+    // An owner without a record does not change what this iPhone knows.
+    if (answer !== "unknown" || ended.get(item.id) !== "unsent") ended.delete(item.id);
     if (answer === "queued") {
       queued.add(item.id);
       return;
@@ -3476,13 +3484,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     queued.delete(item.id);
     if (answer === "sent") return await finish(item) ? sent : undefined;
     if (answer === "unknown") return;
-    if (answer === "unsent") {
-      if (await returned(item)) return () => line("fail", "alert", "The connection changed. Nothing was sent. Your draft is still here.");
-      return;
-    }
     ended.set(item.id, answer);
-    if (await returned(item)) return () => line("fail", "alert",
-      "Turn " + answer + ". Draft restored. Check the thread before resending.", button("Dismiss", clearNotice));
+    if (await returned(item)) return () => line("fail", "alert", answer === "unsent"
+      ? "The connection changed. Nothing was sent. Your draft is still here."
+      : "Turn " + answer + ". Draft restored. Check the thread before resending.", ...(answer === "unsent" ? [] : [button("Dismiss", clearNotice)]));
   }
 
   // The session whose receipts are being looked up. A change that lands
@@ -3537,7 +3542,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         if (signal.aborted) return;
       }
       submitting = false;
-      if (viewer === session && (session.scopes & 7) === 7) conclude(notice ?? showHeld);
+      // "Sent" for an earlier reply must not replace what a later one was told.
+      const shown = derived ? covered?.nodes[0] : receipt.firstChild;
+      const other = !tell && notice === sent && !!shown && shown !== queuedLine && !unsettled();
+      if (!other && viewer === session && (session.scopes & 7) === 7) conclude(notice ?? showHeld);
       updateSend();
     }
     recheck();
@@ -3548,7 +3556,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   // refreshes. The last refresh still gets its check.
   let askedAt = 0, nextCheck: ReturnType<typeof setTimeout> | undefined;
   function checkRefreshed() {
-    const wait = askedAt + 400 * (held().length - 1) - Date.now();
+    const spacing = 400 * (held().length - 1);
+    // A clock set back must not push the next check out with it.
+    const wait = Math.min(spacing, askedAt + spacing - Date.now());
     if (wait <= 0) void checkDelivery();
     else nextCheck ??= setTimeout(() => {
       nextCheck = undefined;
@@ -3561,7 +3571,6 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   async function dispatch(item: Pending) {
     if (!same(item.thread) || submitting || resolving || !viewer || !replyable() || signal.aborted) return;
     submitting = true;
-    askAgain = false;
     line(undefined, "clock", "Sending…");
     updateSend();
     try {
@@ -3594,7 +3603,6 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       const answer = viewer ? await ask(viewer, item, true) : "unsent";
       if (answer) conclude(await applyAnswer(item, answer) ?? showHeld);
     } catch (error) {
-      
       // A reason for the images means the computer never took the turn.
       const reason = reasonIn(error);
       if (item.images && reason && !signal.aborted
@@ -3633,7 +3641,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         // The model can change on the computer after the image was pasted.
         refusedImages = await imageRefusal(session, { thread }, remote);
         stop.signal.throwIfAborted();
-        if (refusedImages) return clearLine();
+        if (refusedImages) return clearNotice();
         // A new thread's images can still be on their way to this iPhone's
         // storage. A refused message comes back from there.
         await shots.saved().catch(error => {
@@ -3661,6 +3669,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         submitting = false;
         shots.progress();
         updateSend();
+        if (!images) recheck();
       }
     }
     void dispatch({ id: crypto.randomUUID(), created: Date.now(), text, ...(images && { images }), ...(steer && { steer }),
