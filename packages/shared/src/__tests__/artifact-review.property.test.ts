@@ -7,6 +7,7 @@ import {
   matchArtifactByQuery,
   parseArtifactReviewSections,
   parseArtifactSlashCommand,
+  resolveArtifactReviewSection,
   type ThreadArtifactDocument,
 } from "../artifact-review";
 
@@ -170,5 +171,39 @@ describe("artifact-review", () => {
     expect(reply).toContain("Add a feature flag fallback.");
     expect(reply).toContain("### General feedback");
     expect(reply).toContain("Overall direction looks solid.");
+  });
+
+  it("keeps a comment on its section wherever a rewrite moves it", () => {
+    const headings = fc.uniqueArray(
+      fc.constantFrom("Goals", "Scope", "Risks", "Rollback", "Tests", "Owners"),
+      { minLength: 1 },
+    );
+    const render = (names: readonly string[]) =>
+      parseArtifactReviewSections(names.map((name) => `## ${name}\n\nAbout ${name}.`).join("\n\n"));
+    fc.assert(
+      fc.property(headings, headings, fc.nat(), (before, after, pick) => {
+        const section = render(before)[pick % before.length]!;
+        const next = render(after);
+        const resolved = resolveArtifactReviewSection(next, {
+          sectionIndex: section.index,
+          sectionHeading: section.heading,
+          sectionExcerpt: section.excerpt,
+        });
+        // Its own section when that survives. Otherwise some section, so the
+        // comment the footer counts is always somewhere on screen.
+        expect(next[resolved!]).toBeDefined();
+        if (after.some((name) => name === section.heading)) {
+          expect(next[resolved!]!.heading).toBe(section.heading);
+        }
+      }),
+    );
+  });
+
+  it("prefers the nearest of several sections with one heading", () => {
+    const sections = parseArtifactReviewSections("## Step\n\na\n\n## Step\n\nb\n\n## Step\n\nc");
+    const anchor = { sectionHeading: "Step", sectionExcerpt: "Step" };
+    expect(resolveArtifactReviewSection(sections, { ...anchor, sectionIndex: 1 })).toBe(1);
+    expect(resolveArtifactReviewSection(sections, { ...anchor, sectionIndex: 7 })).toBe(2);
+    expect(resolveArtifactReviewSection([], { ...anchor, sectionIndex: 0 })).toBeUndefined();
   });
 });

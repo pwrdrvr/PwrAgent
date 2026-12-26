@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useId, useMemo, useState, type RefObject } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import {
+  artifactContentRevision,
   formatArtifactApprovalReply,
   formatArtifactReviewReply,
   matchArtifactByQuery,
@@ -23,6 +24,7 @@ import {
 import type { DesktopApi } from "../../lib/desktop-api";
 import { useModalDialog } from "../../lib/useModalDialog";
 import { ArtifactReviewerBody } from "./ArtifactReviewerBody";
+import type { ArtifactReviewDraftStore } from "./artifact-review-drafts";
 import { formatArtifactTime } from "./context-panels/ThreadArtifactsSection";
 import { useFilePreviewRead } from "./useFilePreviewRead";
 
@@ -34,6 +36,8 @@ export type ArtifactReviewModalProps = {
   unavailableReason?: string;
   initialQuery?: string;
   initialArtifactPath?: string;
+  /** The listing that may contain the initial artifact has not settled yet. */
+  initialSelectionPending?: boolean;
   thread?: { backend: import("@pwragent/shared/contracts/normalized-app-server").AppServerBackendKind; threadId: string };
   federationTarget?: FederationTarget;
   applications?: DesktopApplicationsSnapshot;
@@ -46,12 +50,14 @@ export type ArtifactReviewModalProps = {
   returnFocus?: RefObject<HTMLElement | null>;
   onRefresh: () => void;
   onSendReply?: (text: string) => Promise<boolean>;
+  drafts?: ArtifactReviewDraftStore;
   onPopOut?: (artifact: ThreadArtifactDocument) => void;
   onClose: () => void;
 };
 
 export function ArtifactReviewModal(props: ArtifactReviewModalProps) {
   const { open, artifacts, initialArtifactPath, initialQuery, onClose } = props;
+  const initialSelectionPending = Boolean(props.initialSelectionPending || props.loading);
   const titleId = useId();
   const [selectedPath, setSelectedPath] = useState<string>();
   const [readSequence, setReadSequence] = useState(0);
@@ -62,18 +68,20 @@ export function ArtifactReviewModal(props: ArtifactReviewModalProps) {
     returnFocus: props.returnFocus,
   });
 
+  // What the dialog was opened for chooses the artifact once per open. After
+  // that a new listing never moves the operator off the one on screen.
+  const initialSelectionDoneRef = useRef(false);
   useEffect(() => {
     if (!open) {
+      initialSelectionDoneRef.current = false;
       return;
     }
-    if (initialArtifactPath && artifacts.some((item) => item.path === initialArtifactPath)) {
-      setSelectedPath(initialArtifactPath);
-      return;
-    }
-    if (initialQuery) {
-      const matched = matchArtifactByQuery(artifacts, initialQuery);
-      if (matched) {
-        setSelectedPath(matched.path);
+    if (!initialSelectionDoneRef.current) {
+      initialSelectionDoneRef.current = !initialSelectionPending;
+      const initial = artifacts.find((item) => item.path === initialArtifactPath)
+        ?? (initialQuery ? matchArtifactByQuery(artifacts, initialQuery) : undefined);
+      if (initial) {
+        setSelectedPath(initial.path);
         return;
       }
     }
@@ -81,7 +89,12 @@ export function ArtifactReviewModal(props: ArtifactReviewModalProps) {
       current && artifacts.some((item) => item.path === current)
         ? current
         : artifacts[0]?.path);
-  }, [artifacts, initialArtifactPath, initialQuery, open]);
+  }, [artifacts, initialArtifactPath, initialQuery, initialSelectionPending, open]);
+
+  const selectArtifact = (path: string) => {
+    initialSelectionDoneRef.current = true;
+    setSelectedPath(path);
+  };
 
   const selectedArtifact = useMemo(
     () => artifacts.find((item) => item.path === selectedPath) ?? artifacts[0],
@@ -93,7 +106,8 @@ export function ArtifactReviewModal(props: ArtifactReviewModalProps) {
     open ? selectedArtifact?.path : undefined,
     props.thread,
     props.federationTarget,
-    readSequence,
+    undefined,
+    selectedArtifact ? `${readSequence}:${artifactContentRevision(selectedArtifact)}` : undefined,
   );
 
   const handleRefresh = useCallback(() => {
@@ -227,7 +241,7 @@ export function ArtifactReviewModal(props: ArtifactReviewModalProps) {
                         active ? " artifact-review-modal__list-item--active" : ""
                       }`}
                       aria-current={active ? "true" : undefined}
-                      onClick={() => setSelectedPath(artifact.path)}
+                      onClick={() => selectArtifact(artifact.path)}
                     >
                       <span className="artifact-review-modal__item-head">
                         <ArtifactPageIcon size={13} aria-hidden="true" />
@@ -258,7 +272,7 @@ export function ArtifactReviewModal(props: ArtifactReviewModalProps) {
               <div className="artifact-review-modal__empty">
                 <p>{props.unavailableReason}</p>
               </div>
-            ) : props.error ? (
+            ) : props.error && artifacts.length === 0 ? (
               <div className="artifact-review-modal__empty" role="alert">
                 <p>{props.error}</p>
               </div>
@@ -273,6 +287,8 @@ export function ArtifactReviewModal(props: ArtifactReviewModalProps) {
               <ArtifactReviewerBody
                 artifact={selectedArtifact}
                 loadState={loadState}
+                listingError={props.error}
+                drafts={props.drafts}
                 applications={props.applications}
                 desktopApi={props.desktopApi}
                 directoryPaths={props.directoryPaths}

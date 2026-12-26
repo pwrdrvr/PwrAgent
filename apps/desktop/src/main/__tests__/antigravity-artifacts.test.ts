@@ -1,7 +1,8 @@
-import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { artifactContentRevision } from "@pwragent/shared/artifact-review";
 import { listAntigravityThreadArtifacts } from "../acp/antigravity-artifacts";
 import { upsertMarkdownFileViewerSnapshot } from "../shell/markdown-file-viewer-snapshot";
 
@@ -85,6 +86,27 @@ describe("listAntigravityThreadArtifacts", () => {
       title: "Notes",
       summary: "Earlier notes.",
     });
+  });
+
+  it("reports a rewrite that its sidecar has not caught up with", async () => {
+    const homeDir = path.join(tempDir, "home");
+    const root = path.join(homeDir, ".gemini", "antigravity-cli", "brain", "conv-mtime");
+    await mkdir(root, { recursive: true });
+    const file = path.join(root, "plan.md");
+    await writeFile(`${file}.metadata.json`, JSON.stringify({ updatedAt: "2026-12-21T16:00:00.000Z" }));
+    const revisionAt = async (seconds: number, text: string) => {
+      await writeFile(file, text);
+      await utimes(file, seconds, seconds);
+      const [listed] = await listAntigravityThreadArtifacts({
+        backend: "acp:antigravity",
+        threadId: "conv-mtime",
+        homeDir,
+      });
+      return artifactContentRevision(listed!);
+    };
+    const first = await revisionAt(1_000, "# Plan A");
+    expect(await revisionAt(1_000, "# Plan A")).toBe(first);
+    expect(await revisionAt(2_000, "# Plan B")).not.toBe(first);
   });
 
   it("returns empty for non-Antigravity backends or path traversal ids", async () => {

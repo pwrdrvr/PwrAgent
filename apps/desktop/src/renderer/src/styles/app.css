@@ -81113,6 +81113,19 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   font-size: 12px;
 }
 
+.artifact-review__notice {
+  margin: 0;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--danger-text);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.artifact-review--compact .artifact-review__notice {
+  padding: 8px 12px;
+}
+
 .artifact-review__body {
   flex: 1;
   min-height: 0;

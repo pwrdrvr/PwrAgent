@@ -173,6 +173,7 @@ export async function listAntigravityThreadArtifacts(params: {
         ...(metadata.summary ? { summary: metadata.summary } : {}),
         ...(updatedAt ? { updatedAt } : {}),
         updatedAtMs,
+        modifiedAtMs: prefix.mtimeMs,
         ...(metadata.userFacing !== undefined ? { userFacing: metadata.userFacing } : {}),
         ...(metadata.requestFeedback !== undefined ? { requestFeedback: metadata.requestFeedback } : {}),
         sizeBytes: prefix.sizeBytes,
