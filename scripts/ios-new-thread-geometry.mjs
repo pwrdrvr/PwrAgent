@@ -66,7 +66,24 @@ const levels = ["low", "medium", "high", "xhigh"], codex = { id: "codex", label:
 const claude = { id: "claude", label: "Claude", opens: "opus", models: [["opus", "Opus 5.6", undefined, "high", levels]] };
 const long = { id: "codex", label: "Codex", opens: "@x/y", models: [
   ["@x/y", "Refuseless / community-model-70b-instruct-q6_K_M", "Refuseless", "xhigh", levels, ["standard", "fast"]]] };
+const codexAll = { id: "codex", label: "OpenAI", opens: "GPT-6.1-Terra", models: [
+  ...["GPT-6.3-Astra", "GPT-6.2-Sol", "GPT-6.1-Terra", "GPT-6-Luna"].map(name => [name, undefined, undefined, "high", [...levels, "max", ...name.endsWith("Astra") ? ["persistent"] : []], ["standard", "fast", "ultrafast"]]),
+  ...["GPT-6.2-Astra", "GPT-6-Astra", "GPT-6.1-Sol", "GPT-6-Sol", "GPT-5.6-Sol"].map(name => [name, undefined, "Other", "medium", levels, ["standard", "fast"]])] };
+const claudeAll = { id: "claude", label: "Claude", opens: "opus", models: [["opus", "Opus 5.6", undefined, "high", ["default", ...levels, "max"]],
+  ["sonnet", "Sonnet 5.6", undefined, "medium", ["default", ...levels, "max"]], ["haiku", "Haiku 5.5"]] };
+const grok = { id: "acp:grok", label: "Grok", opens: "grok", models: [["grok", "Grok 5", undefined, "high", ["high", "medium", "low"]]] };
+const local = { id: "acp:x", label: "Local agent", models: [], access: ["default"] };
+const started = [["codex", "GPT-6.3-Astra", "high", "fast"], ["claude", "opus", "xhigh"], ["codex", "GPT-6.2-Sol", "medium"], ["claude", "sonnet", "high"],
+  ["acp:grok", "grok", "low"], ["codex", "gone", "low"]].map(([backend, model, effort, speed], i) => ({ backend, model, effort, speed, at: 100 - i }));
+const all = [codexAll, claudeAll, grok, local], pick = { names: ["Studio", "Mini"], backends: all, recents: started, text: "Fix the flaky test" };
 const scenes = {
+  "picker-recent": { ...pick, picker: "Recent", width: 393, height: 852 },
+  "picker-models": { ...pick, picker: "OpenAI", width: 393, height: 852 },
+  "picker-persistent": { ...pick, picker: "OpenAI", row: "GPT-6.3-Astra", persistent: true, width: 375, height: 667 },
+  "picker-default": { ...pick, picker: "Claude", row: "Opus 5.6", width: 320, height: 568 },
+  "picker-plain": { ...pick, picker: "Local agent", row: "Local agent", closes: true, width: 393, height: 852 },
+  "picker-search": { ...pick, picker: "Recent", search: "astra", width: 375, height: 407 },
+  "picker-long": { names: ["Studio"], backends: [long, claude], recents: [{ backend: "codex", model: "@x/y", effort: "xhigh", speed: "fast", at: 1 }], picker: "Recent", width: 320, height: 568 },
   opens: { names: ["Studio", "Mini"], backends: [codex, claude], environments: ["Web app", "iPhone app"] },
   writing: { names: ["Studio", "Mini"], backends: [codex, claude], width: 375, height: 407, text: "The settings header overlaps on small phones. Fix it like the second shot.", fast: true },
   long: { names: ["Avery’s 16-inch MacBook Pro", "Mini"], project: "customer-notifications-service", backends: [long, claude], width: 320, height: 352, text: "Fix the flaky test",
@@ -79,6 +96,50 @@ const scenes = {
 };
 
 const failures = [];
+/** The picker has to be reachable and readable whole, at any size and with the keyboard up. */
+async function checkPicker(page, name, scene, expect) {
+  const sheet = page.locator(".model-sheet");
+  await page.locator(".model-pill").click();
+  await page.locator(".model-tabs button", { hasText: scene.picker }).click();
+  if (scene.row) await page.locator(".model-row", { hasText: scene.row }).first().click();
+  if (scene.persistent) await page.locator(".persistent").click();
+  if (scene.search) await page.locator(".model-search").fill(scene.search);
+  // A model with nothing left to choose closes the picker.
+  if (scene.closes) await sheet.waitFor({ state: "hidden" });
+  await page.waitForTimeout(200);
+  await page.screenshot({ path: join(out, name + ".png") });
+  if (scene.closes) return;
+  expect(await sheet.evaluate(node => node.open), "the picker closed with a level still to choose");
+  const facts = await sheet.evaluate(sheet => {
+    const box = node => { const { left, right, top, bottom, width, height } = node.getBoundingClientRect(); return { left, right, top, bottom, width, height }; };
+    const seen = selector => [...sheet.querySelectorAll(selector)].filter(node => node.checkVisibility());
+    const list = sheet.querySelector(".model-list");
+    return {
+      sheet: box(sheet), list: box(list), search: seen(".model-search").map(box)[0],
+      lit: seen(".choices i").filter(bar => getComputedStyle(bar).backgroundColor === "rgb(255, 138, 31)").length,
+      level: seen(".effort label").filter(label => label.querySelector("i")).findIndex(label => label.querySelector(":checked")) + 1, wide: list.scrollWidth - list.clientWidth,
+      touch: seen("button, .choices label, .persistent, .model-search").map(node => ({ name: node.textContent || node.ariaLabel, ...box(node) })),
+      foot: seen(".model-foot, .model-foot *").map(box), hit: seen(".choices label").map(node => {
+        const { left, top, width, height } = node.getBoundingClientRect(), at = document.elementFromPoint(left + width / 2, top + height / 2);
+        return { name: node.textContent, hit: node.contains(at), cut: node.querySelector("span").scrollWidth > node.clientWidth };
+      }),
+      rows: seen(".model-row").map(node => ({ name: node.textContent, ...box(node.querySelector(".name")), row: box(node), facts: node.querySelector(".runs") && box(node.querySelector(".runs")) })),
+    };
+  });
+  const { width = 375, height = 667 } = scene;
+  expect(facts.sheet.top >= 0 && facts.sheet.bottom <= height + .5, "the picker leaves the screen");
+  expect(facts.list.height >= 96, "the list has only " + facts.list.height + "px");
+  expect(facts.wide <= 0, "the list scrolls sideways by " + facts.wide);
+  for (const { name, ...box } of facts.touch) expect(box.height >= 44 && box.width >= 44, name + " is " + box.width + " by " + box.height + "px to touch");
+  expect(facts.lit === facts.level, facts.lit + " bars are lit for level " + facts.level);
+  expect(!facts.search || facts.search.right <= width - 8, "the search field leaves the screen");
+  for (const box of facts.foot) expect(box.left >= 0 && box.right <= width + .5 && box.bottom <= height + .5, "the level leaves the screen");
+  for (const { name, hit, cut } of facts.hit) expect(hit && !cut, name + (hit ? " is cut short" : " cannot be tapped"));
+  for (const { name, width, right, facts: beside } of facts.rows) {
+    expect(width >= 90, name + " has only " + width + "px");
+    expect(!beside || right <= beside.left + .5, name + " runs into its settings");
+  }
+}
 const browser = await chromium.launch();
 try {
   await Promise.all(Object.entries(scenes).map(async ([name, scene]) => {
@@ -89,6 +150,7 @@ try {
       globalThis.__scene = ${JSON.stringify(scene)};
       window.webkit = { messageHandlers: { phone: { postMessage: async ({ action, slot }) => {
         if (action === "read" && slot === "hosts") return ${JSON.stringify(JSON.stringify(hosts(scene.names)))};
+        if (action === "readLocal") return ${JSON.stringify(JSON.stringify({ device: "A".repeat(43), watched: [], drafts: [], recents: scene.recents ?? [] }))};
         return action === "public" ? "${"A".repeat(43)}" : action === "open" ? "ready" : "";
       } } } };
     })();`);
@@ -96,12 +158,23 @@ try {
     await page.locator("#new-thread").click();
     await page.locator(".start:enabled").waitFor();
     if (scene.text) await page.locator("#first-message").fill(scene.text);
-    if (scene.fast) await page.getByLabel("Speed").selectOption("fast");
+    if (scene.fast) {
+      await page.locator(".model-pill").click();
+      await page.locator(".speed label", { hasText: "Fast" }).click();
+      await page.locator(".model-sheet .sheet-done").click();
+      await page.locator(".model-sheet").waitFor({ state: "hidden" });
+      await page.locator("#first-message").focus();
+    }
+    if (scene.picker) {
+      await checkPicker(page, name, scene, expect);
+      await page.close();
+      return;
+    }
     if (scene.start) {
       await page.locator(".start").click();
       await page.locator(scene.working ? ".new-thread-progress:visible" : ".new-thread-error:visible").waitFor();
       // The computer has dropped the model. A Start that is off has to look it.
-      if (!scene.working) await page.waitForFunction(() => document.querySelector(".pick.model.lost"));
+      if (!scene.working) await page.waitForFunction(() => document.querySelector(".model-pill.lost"));
     }
     await page.waitForTimeout(150);
     await page.screenshot({ path: join(out, name + ".png") });
@@ -111,7 +184,7 @@ try {
       return {
         sheet: box(sheet), scrolls: sheet.scrollHeight - sheet.clientHeight, wide: sheet.scrollWidth - sheet.clientWidth,
         controls: shown(".pick, button").map(node => ({ name: node.getAttribute("aria-label") ?? node.querySelector("select")?.ariaLabel ?? node.textContent,
-          ...box(node), cut: [...node.querySelectorAll("span")].some(text => text.scrollWidth > text.clientWidth), touch: box(node.querySelector("select") ?? node) })),
+          ...box(node), cut: [...node.querySelectorAll(".name, .pick > span")].concat(node.matches(".pick") ? [...node.querySelectorAll("span")] : []).some(text => text.scrollWidth > text.clientWidth), touch: box(node.querySelector("select") ?? node) })),
       };
     });
     expect(facts.sheet.height <= (scene.text ? 300 : 260), "the sheet is " + facts.sheet.height + "px tall");
@@ -128,7 +201,7 @@ try {
     for (const control of facts.controls) if (/^(Access|Workspace)$/.test(control.name)) expect(!control.cut, control.name + " is cut short");
     const environment = facts.controls.find(control => control.name === "Environment");
     expect(!environment || !environment.cut || environment.width >= 50, "a long environment name has only " + environment?.width + "px");
-    const model = facts.controls.find(control => control.name === "Model");
+    const model = facts.controls.find(control => control.name.startsWith("Model: "));
     expect(model && (!model.cut || model.width >= 100), "a long model name has only " + model?.width + "px");
     await page.close();
   }));

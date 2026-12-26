@@ -182,6 +182,7 @@ jobs:
               "packages/shared/src/contracts/pwf3-selected-detail.ts",
               "packages/shared/src/contracts/pwf3.ts",
               "packages/shared/src/contracts/thread-search.ts",
+              "packages/shared/src/effort-levels.ts",
               "packages/shared/src/forge-hosts.ts",
               "packages/shared/src/forge-product.ts",
               "packages/shared/src/github-mcp.ts",
