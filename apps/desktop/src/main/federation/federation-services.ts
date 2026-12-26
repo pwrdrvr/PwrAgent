@@ -93,6 +93,12 @@ function id(value: unknown): string {
   return value;
 }
 
+function scheduleReap(reap: () => Promise<void>) {
+  const timer = setInterval(() => { void reap(); }, 1000);
+  timer.unref();
+  return () => clearInterval(timer);
+}
+
 /** Owner-side allowlist. No persistent state, DNS resolution, or agent-controlled destination in tunnel RPCs. */
 export class FederationServices {
   private readonly services = new Map<string, ThreadService>();
@@ -102,7 +108,7 @@ export class FederationServices {
   private readonly leasesByService = new Map<string, Set<Lease>>();
   private readonly streams = new Map<string, Stream>();
   private readonly sessionId = randomUUID();
-  private readonly timer: ReturnType<typeof setInterval>;
+  private readonly stopReaping: () => void;
   private nextQuantumAt = 0;
   private disposed = false;
   private checking = false;
@@ -117,6 +123,7 @@ export class FederationServices {
     allowForwarding: () => boolean;
     threadExists: (thread: ServiceThread) => Promise<boolean>;
     now?: () => number;
+    scheduleReap?: typeof scheduleReap;
     blockedPorts?: () => readonly number[];
     /** Whether the thread's agent or terminals named this loopback port. */
     threadNamesPort?: (thread: ServiceThread, port: number) => Promise<boolean>;
@@ -128,8 +135,7 @@ export class FederationServices {
     streamFrameBytes?: number;
   }) {
     this.budget = new ServiceStreamBudget(options.streamBudgetBytes);
-    this.timer = setInterval(() => { void this.reap(); }, 1000);
-    this.timer.unref();
+    this.stopReaping = (options.scheduleReap ?? scheduleReap)(() => this.reap());
   }
 
   /** Enables windowed streams; frames to viewers leave through `link`. */
@@ -538,7 +544,7 @@ export class FederationServices {
 
   dispose(): void {
     this.disposed = true;
-    clearInterval(this.timer);
+    this.stopReaping();
     for (const lease of this.leases.values()) this.release(lease.peerId, lease.leaseId);
     this.leasesByService.clear();
     this.linkServices.clear();
