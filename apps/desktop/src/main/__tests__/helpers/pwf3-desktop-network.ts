@@ -71,9 +71,15 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     if (factoryGrant !== undefined && (local === "owner" || factoryGrant)) caps.push("factory_federation_v2");
     const permissions = { filePull: true, filePullOutsideThreadDirectories: false, filePush: false, portForwarding: false, remoteShells: false };
     const threadExists = vi.fn(async () => true);
+    let reap: (() => Promise<void>) | undefined;
     const services = new DesktopThreadServices({
       instanceId: local, allowForwarding: () => permissions.portForwarding, threadExists,
       threadNamesPort: async () => true, servers: local === "owner" ? servers : undefined,
+      // Drive inventory maintenance explicitly so it cannot consume a dispatch's probes.
+      scheduleReap(tick) {
+        reap = tick;
+        return () => { reap = undefined; };
+      },
     });
     close.push(() => services.dispose());
     const routes = new Map<string, string>();
@@ -216,7 +222,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     return {
       hostPolicy, identity, pem, engine, inheritedOrigin, connections, receiveEnvelope, pty: pty!, writers, ack, services, threadExists,
       screen, desktop, carrier, routes, sourceCapabilities, permissions, listeners, caps, entries, turnViewers, turnStore, reads,
-      queueOutcomes,
+      queueOutcomes, reapServices: () => reap?.(),
       onQueueOutcome: (fn: (event: AgentEvent) => void) => {
         queueOutcomeListeners.add(fn);
         return () => { queueOutcomeListeners.delete(fn); };
