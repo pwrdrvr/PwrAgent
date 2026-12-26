@@ -3197,11 +3197,11 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const cache = !request.before ? this.nativeLatestCache.get(client) : undefined;
     const maxRetries = 3;
     let rawTurns: { turnId: string; items: HistorySegment[] }[] = [];
-    let reusedPrefix: DecodedNativeTurn[] | undefined;
+    let reusedTurns: DecodedNativeTurn[] | undefined;
     let before: string | undefined;
     for (let attempt = 0; ; attempt++) {
       rawTurns = [];
-      reusedPrefix = undefined;
+      reusedTurns = undefined;
       before = request.before?.slice(historyPrefix.length);
       const cached = cache?.get(cacheKey);
       const canProbeLatestTurn = Boolean(
@@ -3257,18 +3257,27 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
           }
           before = page.earlierTurnId;
           if (before && before !== page.turns.at(-1)?.turnId) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
-          // On a mid-turn latest-page refresh, reuse immutable settled earlier turns
+          // On a mid-turn latest-page refresh, reuse the cached settled earlier turns
           // when the single freshly fetched trailing turn still matches the cached
-          // active turn and still has earlier turns behind it.
+          // active turn, still has earlier turns behind it, and is still active.
+          // Once that turn ends, its ID proves nothing about the turns before it:
+          // a later turn can start and be rewound, and the owner can still edit a
+          // settled turn. The end of each turn therefore rereads the full page,
+          // which bounds how long a mid-turn refresh can miss such an edit.
           if (probedLatest && cached) {
             const cachedLatest = cached.turns[cached.turns.length - 1]!;
             if (rawTurns.length === 1 && rawTurns[0]!.turnId === cachedLatest.turnId && before === cachedLatest.turnId) {
-              const prefixCount = Math.min(limit - 1, cached.turns.length - 1);
-              const startIndex = cached.turns.length - 1 - prefixCount;
-              reusedPrefix = cached.turns.slice(startIndex, cached.turns.length - 1);
-              const hasEarlier = startIndex > 0 || cached.hasPreviousPage;
-              before = hasEarlier ? reusedPrefix[0]?.turnId : undefined;
-              break;
+              const { turnId, items } = rawTurns[0]!;
+              const latest = await transcript(client, thread, turnId, items, signal, true);
+              if (inferNativeThreadStatus(latest.entries) === "active") {
+                const prefixCount = Math.min(limit - 1, cached.turns.length - 1);
+                const startIndex = cached.turns.length - 1 - prefixCount;
+                const prefix = cached.turns.slice(startIndex, cached.turns.length - 1);
+                const hasEarlier = startIndex > 0 || cached.hasPreviousPage;
+                before = hasEarlier ? prefix[0]?.turnId : undefined;
+                reusedTurns = [...prefix, { turnId, ...latest }];
+                break;
+              }
             }
             cache?.delete(cacheKey);
             // On a probe miss where earlier turns still exist, restart cleanly
@@ -3292,18 +3301,14 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         if (attempt >= maxRetries || signal.aborted || remainingBudgetMs() <= 0 || !retryable) throw error;
       }
     }
-    const turns: DecodedNativeTurn[] = [];
-    for (const turn of rawTurns) {
-      const decoded = await transcript(client, thread, turn.turnId, turn.items, signal, true);
-      turns.push({ turnId: turn.turnId, ...decoded });
-    }
-    if (reusedPrefix) {
-      // `turns` is built newest-first before reversing below.
-      for (let i = reusedPrefix.length - 1; i >= 0; i--) {
-        turns.push(reusedPrefix[i]!);
+    const turns: DecodedNativeTurn[] = reusedTurns ?? [];
+    if (!reusedTurns) {
+      for (const turn of rawTurns) {
+        const decoded = await transcript(client, thread, turn.turnId, turn.items, signal, true);
+        turns.push({ turnId: turn.turnId, ...decoded });
       }
+      turns.reverse();
     }
-    turns.reverse();
     const entries = turns.flatMap(turn => turn.entries);
     const messages = turns.flatMap(turn => turn.messages);
     const toolAccounting = request.includeAccounting || request.display?.resource === "tools"
