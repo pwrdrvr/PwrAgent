@@ -586,25 +586,22 @@ export async function hintPeerPrerequisiteOwners(
 }
 
 /**
- * A hold on the operator changed on this owner's wait: each owner that shows
- * requests on its threads reads this owner's waits again. It uses
- * `check_notices`, whose answer such an owner derives from a fresh listing.
- * A peer that does not answer catches up when it next connects.
+ * A hold on the operator changed on this owner's waits: a peer that shows
+ * requests on its threads reads them again. One listing covers every thread
+ * of the peer, so any one of them does. It uses `check_notices`, whose answer
+ * such an owner derives from a fresh listing. False when the peer did not
+ * take it; a peer that is away, or shows no requests, has nothing to take.
  */
-export async function hintPeerRequestChanges(
+export async function hintPeerRequestChange(
   runtime: ThreadDependenciesFederationRuntime,
-  changes: ReadonlyArray<{ target: FederationRemoteTarget; thread: { backend: string; threadId: string } }>,
+  { target, thread }: { target: FederationRemoteTarget; thread: { backend: string; threadId: string } },
   localInstanceId: string | undefined,
-): Promise<void> {
-  // One listing covers every thread of a peer, so one hint does too.
-  const byPeer = new Map(changes.map((change) => [change.target.instanceId, change]));
-  await Promise.all([...byPeer.values()].map(async ({ target, thread }) => {
-    if (target.instanceId === localInstanceId || !supportsNotices(runtime, target)
-      || !runtime.remoteTargetSupportsCapability(target, THREAD_DEPENDENCY_REQUESTS_FEDERATION_CAPABILITY)) return;
-    await withinPeerTimeout(manageRemoteThreadDependencies({
-      action: "check_notices", backend: thread.backend as ManageThreadDependenciesRequest["backend"], threadId: thread.threadId,
-    }, target, localInstanceId, runtime), "The peer did not take the request hint in time.").catch(() => undefined);
-  }));
+): Promise<boolean> {
+  if (target.instanceId === localInstanceId || !supportsNotices(runtime, target)
+    || !runtime.remoteTargetSupportsCapability(target, THREAD_DEPENDENCY_REQUESTS_FEDERATION_CAPABILITY)) return true;
+  return await withinPeerTimeout(manageRemoteThreadDependencies({
+    action: "check_notices", backend: thread.backend as ManageThreadDependenciesRequest["backend"], threadId: thread.threadId,
+  }, target, localInstanceId, runtime), "The peer did not take the request hint in time.").then(() => true, () => false);
 }
 
 /**

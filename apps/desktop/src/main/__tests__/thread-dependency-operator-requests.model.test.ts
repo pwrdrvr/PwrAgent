@@ -11,7 +11,7 @@ import {
 } from "@pwragent/shared/contracts/thread-dependencies";
 import { ThreadDependencyCoordinator } from "../app-server/thread-dependency-coordinator";
 import {
-  hintPeerRequestChanges, invalidatePeerActiveDependencies, readPeerActiveDependencies, type ThreadDependenciesFederationRuntime,
+  hintPeerRequestChange, invalidatePeerActiveDependencies, readPeerActiveDependencies, type ThreadDependenciesFederationRuntime,
 } from "../app-server/thread-dependencies-federation";
 import {
   PeerOperatorRequests, PeerRequestHints, PeerRequestSupport, threadsWithOperatorRequests,
@@ -27,6 +27,9 @@ import { MemoryThreadDependencyStore } from "./helpers/memory-thread-dependency-
  * machine. While apart, tank keeps what it last saw. A tank that predates
  * requests marks nothing, and rail keeps the request on its waiting thread:
  * a standing request is always marked on exactly one machine's rows.
+ *
+ * Each step finishes before the next here. What happens when they overlap is
+ * in `thread-dependency-operator-requests.dst.property.test.ts`.
  */
 
 const RAIL: FederationRemoteTarget = { scope: "remote", instanceId: "rail" };
@@ -36,6 +39,12 @@ const WORKERS = ["wagon-1", "wagon-2"] as const;
 
 const BASE: FederationCapability[] = [THREAD_DEPENDENCIES_FEDERATION_CAPABILITY, "turn_control",
   THREAD_DEPENDENCY_NOTICES_FEDERATION_CAPABILITY, THREAD_DEPENDENCY_HOLDS_FEDERATION_CAPABILITY];
+
+/** Calls to a peer rest between each other; here time passes at once. */
+const soon = (_ms: number, task: () => void) => {
+  queueMicrotask(task);
+  return () => undefined;
+};
 
 function createWorld(tankShowsRequests: boolean) {
   const tankCaps: FederationCapability[] = tankShowsRequests ? [...BASE, THREAD_DEPENDENCY_REQUESTS_FEDERATION_CAPABILITY] : BASE;
@@ -63,7 +72,7 @@ function createWorld(tankShowsRequests: boolean) {
     const toRail = runtimeTo(RAIL, BASE, async () => ({ dependencies: rail.coordinator.active() }));
     const requests = new PeerOperatorRequests({
       localInstanceId: () => "tank", read: (instanceId) => readPeerActiveDependencies(toRail, instanceId),
-      changed: (threads) => { published.push(...threads.map((thread) => thread.threadId)); },
+      changed: (threads) => { published.push(...threads.map((thread) => thread.threadId)); }, later: soon,
     });
     return { toRail, requests };
   };
@@ -82,7 +91,7 @@ function createWorld(tankShowsRequests: boolean) {
       store, now: () => ++clock,
       readThread: async () => ({ turns: [], prs: [] }),
       submit: async () => ({ status: "started", turnId: `turn-${++clock}` }),
-      changed: async (dependency) => { track(hintPeerRequestChanges(toTank, hints.changed(dependency), "rail")); },
+      changed: async (dependency) => { for (const change of hints.changed(dependency)) track(hintPeerRequestChange(toTank, change, "rail")); },
     });
     return { coordinator, support };
   };

@@ -111,6 +111,89 @@ export class PeerRequestHints {
   }
 }
 
+/** While changes to one peer keep coming, one call this often covers them all. */
+export const PEER_CALL_GAP_MS = 150;
+/** How long to leave a connected peer that did not answer, each time it does not. */
+export const PEER_CALL_RETRY_MS = [2_000, 10_000, 30_000, 60_000, 300_000] as const;
+
+/** Runs `task` after `ms`; the result cancels it. */
+export type RunLater = (ms: number, task: () => void) => () => void;
+
+const runLater: RunLater = (ms, task) => {
+  const timer = setTimeout(task, ms);
+  timer.unref();
+  return () => clearTimeout(timer);
+};
+
+type PeerCall = {
+  /** Asked for again since the running call started. */
+  again: boolean;
+  failures: number;
+  running?: Promise<void>;
+  /** Ends a gap after the last call. */
+  resting?: Promise<void>;
+  cancelRetry?: () => void;
+};
+
+/**
+ * One call per peer at a time, for a call that covers every change before it.
+ * The first change calls at once; the ones that follow within a gap share the
+ * next call, so N changes in a burst do not cost N calls. A peer that is
+ * connected and does not answer is called again, further apart each time: it
+ * is told of a change once, and nothing else would repeat it before the peer
+ * reconnects.
+ */
+export class PeerCalls {
+  private readonly peers = new Map<string, PeerCall>();
+
+  constructor(private readonly options: {
+    /** False when the peer did not answer. `wanted` turns false once the peer is forgotten. */
+    call: (instanceId: string, wanted: () => boolean) => Promise<boolean>;
+    connected: (instanceId: string) => boolean;
+    later?: RunLater;
+  }) {}
+
+  /** Resolves when a call that covers this request has ended, without waiting for a retry. Never rejects. */
+  request(instanceId: string): Promise<void> {
+    const peer = this.peers.get(instanceId) ?? { again: false, failures: 0 };
+    this.peers.set(instanceId, peer);
+    peer.failures = 0;
+    return this.start(instanceId, peer);
+  }
+
+  forget(instanceId: string): void {
+    this.peers.get(instanceId)?.cancelRetry?.();
+    this.peers.delete(instanceId);
+  }
+
+  private start(instanceId: string, peer: PeerCall): Promise<void> {
+    peer.cancelRetry?.();
+    peer.cancelRetry = undefined;
+    if (peer.running) peer.again = true;
+    else peer.running = peer.resting ? peer.resting.then(() => this.run(instanceId, peer)) : this.run(instanceId, peer);
+    return peer.running;
+  }
+
+  private async run(instanceId: string, peer: PeerCall): Promise<void> {
+    const wanted = () => this.peers.get(instanceId) === peer;
+    if (!wanted()) return;
+    peer.again = false;
+    const answered = await this.options.call(instanceId, wanted).catch(() => false);
+    peer.running = undefined;
+    if (!wanted()) return;
+    const later = this.options.later ?? runLater;
+    peer.resting = new Promise<void>((resolve) => { later(PEER_CALL_GAP_MS, resolve); }).then(() => {
+      peer.resting = undefined;
+      if (wanted() && !peer.running && !peer.cancelRetry) this.peers.delete(instanceId);
+    });
+    if (peer.again) return await this.start(instanceId, peer);
+    const delay = answered || !this.options.connected(instanceId) ? undefined : PEER_CALL_RETRY_MS[peer.failures];
+    if (delay === undefined) return;
+    peer.failures += 1;
+    peer.cancelRetry = later(delay, () => { void this.start(instanceId, peer); });
+  }
+}
+
 /**
  * The waits on peers that ask the operator for something in this owner's
  * threads, as last read from each peer. A peer that goes away or does not
@@ -119,7 +202,7 @@ export class PeerRequestHints {
  */
 export class PeerOperatorRequests {
   private readonly byPeer = new Map<string, ThreadDependency[]>();
-  private readonly reads = new Map<string, { again: boolean; done: Promise<void> }>();
+  private readonly reads: PeerCalls;
 
   constructor(private readonly options: {
     localInstanceId: () => string | undefined;
@@ -129,7 +212,21 @@ export class PeerOperatorRequests {
     changed: (threads: readonly (ThreadRef & { dependencyId: string })[]) => void | Promise<void>;
     /** A reading that could not be applied. `refresh` runs unawaited, so it never rejects. */
     failed?: (error: unknown) => void;
-  }) {}
+    /** Whether a peer that did not answer is still there to ask again. */
+    connected?: (instanceId: string) => boolean;
+    later?: RunLater;
+  }) {
+    this.reads = new PeerCalls({
+      connected: options.connected ?? (() => false),
+      later: options.later,
+      call: async (instanceId, wanted) => {
+        const active = await options.read(instanceId);
+        if (!active) return false;
+        if (wanted()) await this.apply(instanceId, active).catch((error: unknown) => options.failed?.(error));
+        return true;
+      },
+    });
+  }
 
   has(instanceId: string): boolean {
     return this.byPeer.has(instanceId);
@@ -149,33 +246,14 @@ export class PeerOperatorRequests {
       : dependencies.map((dependency) => ({ dependency, owner: { scope: "remote" as const, instanceId } })));
   }
 
-  /** Reads one peer again. Calls during a read share one more read after it. */
+  /** Reads one peer again, as `PeerCalls` does. */
   refresh(instanceId: string): Promise<void> {
-    const running = this.reads.get(instanceId);
-    if (running) {
-      running.again = true;
-      return running.done;
-    }
-    const read = { again: false, done: Promise.resolve() };
-    this.reads.set(instanceId, read);
-    read.done = (async () => {
-      try {
-        do {
-          read.again = false;
-          const active = await this.options.read(instanceId).catch(() => undefined);
-          if (active) await this.apply(instanceId, active);
-        } while (read.again);
-      } catch (error) {
-        this.options.failed?.(error);
-      } finally {
-        this.reads.delete(instanceId);
-      }
-    })();
-    return read.done;
+    return this.reads.request(instanceId);
   }
 
   /** A peer this owner no longer trusts keeps nothing here. */
   async forget(instanceId: string): Promise<void> {
+    this.reads.forget(instanceId);
     await this.apply(instanceId, []);
   }
 

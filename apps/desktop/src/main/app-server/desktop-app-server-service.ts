@@ -52,8 +52,7 @@ import { assertMergeNotHeld, blockingMergeDependencies, resolveMergePullRequest 
 import {
   appendPeerDependents, collectPeerActiveDependencies, compactAgentDependencyResponse, hasPeerNoticeOwners, hintPeerPrerequisiteOwners,
   invalidatePeerActiveDependencies, manageRemoteThreadDependencies, markPeerWaitsOnSettledThreadsDone, notePeerNoticesSent,
-  PeerNamedThreads, peerNoticeWaitsToTell, readPeerActiveDependencies, SentPeerNotices, stripContinuationField, untoldThreadsNamedByPeer,
-  hintPeerRequestChanges,
+  PeerNamedThreads, peerNoticeWaitsToTell, SentPeerNotices, stripContinuationField, untoldThreadsNamedByPeer,
   dependencyTurnSnapshot, readFederationThreadDependenciesRequest, readRemoteDependencyTurn,
 } from "./thread-dependencies-federation";
 import { detachOwnedThreadDirectory } from "../app-server/thread-directory-detach";
@@ -297,9 +296,7 @@ import { type WatchThreadPullRequestReason } from "@pwragent/shared/contracts/th
 import {
   DEFAULT_DEPENDENCY_COALESCE_WINDOW_MS,
   isThreadDependencyLocalThreadCondition,
-  THREAD_DEPENDENCY_REQUESTS_FEDERATION_CAPABILITY,
   threadDependencyDeliveryKey,
-  threadDependencyOperatorHolds,
   type DependencyTurnSnapshot,
   type ManageThreadDependenciesRequest,
   type ManageThreadDependenciesResponse,
@@ -367,8 +364,8 @@ import {
   type TerminalPullRequestLifecycle,
   type TerminalPullRequestObservation,
 } from "../thread-todos/terminal-pr-merge-todos";
-import { dependencyHoldCardPrefix, dependencyHoldCards } from "./thread-dependency-hold-cards";
-import { PeerOperatorRequests, PeerRequestHints, PeerRequestSupport, type OperatorRequestScope } from "./thread-dependency-operator-requests";
+import { OperatorRequestOwner } from "./thread-dependency-operator-request-owner";
+import type { OperatorRequestScope } from "./thread-dependency-operator-requests";
 import { archiveCandidateProtectionReason } from "../app-server/thread-archive-sweeper";
 import { threadArtifactDirectory } from "../app-server/thread-assets";
 import { readFederatedThreadFamilyPricing } from "../app-server/thread-family-pricing";
@@ -1900,18 +1897,22 @@ class DesktopAppServerService {
   private readonly sentPeerNotices = new SentPeerNotices();
   /** Local threads a peer's wait may name, so unrelated turn ends list no peers. */
   private readonly peerNamedThreads = new PeerNamedThreads();
-  /** Peers' waits that ask the operator for something in this owner's threads. */
-  private readonly peerOperatorRequests = new PeerOperatorRequests({
+  /** Requests that waits here and on peers make of the operator. */
+  private readonly operatorRequests = new OperatorRequestOwner({
+    runtime: getThreadOwner,
     localInstanceId: () => getThreadOwner().knownLocalInstanceId(),
-    read: (instanceId) => readPeerActiveDependencies(getThreadOwner(), instanceId),
-    changed: (threads) => this.publishDependencyUpdates(threads),
-    failed: (error) => appServerLog.warn("peer operator requests not applied", { error: String(error) }),
+    active: () => this.getThreadDependencyCoordinator().active(),
+    current: ({ backend, threadId, id }) => createThreadDependencyStorage().get(backend, threadId, id),
+    todos: getThreadTodoService,
+    placement: (dependency) => readThreadTodoPlacement(getDesktopBackendRegistry(), dependency),
+    publish: async ({ backend, threadId, dependencyId }) => {
+      if (!isAppServerBackendKind(backend)) return;
+      await getDesktopBackendRegistry().publishLocalEvent({
+        backend, notification: { method: "thread/dependencies/updated", params: { threadId, dependencyId } },
+      });
+    },
+    warn: (message, details) => appServerLog.warn(message, details),
   });
-  private readonly peerRequestSupport = new PeerRequestSupport(() => getThreadOwner().connectedPeerTargets()
-    .map(({ target, capabilities }) => ({
-      instanceId: target.instanceId, supported: capabilities.includes(THREAD_DEPENDENCY_REQUESTS_FEDERATION_CAPABILITY),
-    })));
-  private peerRequestHints?: PeerRequestHints;
   /** Checks CI runs that Continue After waits on; armed only while one waits. */
   private localFilePoller: LocalFilePoller | undefined;
   private resourceCheckoutPoller: LocalFilePoller | undefined;
@@ -15375,72 +15376,15 @@ class DesktopAppServerService {
 
   /** What navigation rows read about peers; see `thread-dependency-operator-requests.ts`. */
   operatorRequestScope(): OperatorRequestScope {
-    return {
-      shownByPeer: (instanceId) => this.peerRequestSupport.has(instanceId),
-      threadsHeldByPeers: () => this.peerOperatorRequests.threads(),
-    };
+    return this.operatorRequests.scope();
   }
 
-  /**
-   * A peer connected: read what its waits ask for in this owner's threads,
-   * and give this owner's held waits on its threads the right home, since
-   * only now is it known whether that machine shows requests.
-   */
   async catchUpPeerOperatorRequests(instanceId: string): Promise<void> {
-    if (!getAppStateMode()) return;
-    await this.peerOperatorRequests.refresh(instanceId);
-    await this.rehomeRequestsOnPeer(instanceId);
+    if (getAppStateMode()) await this.operatorRequests.peerConnected(instanceId);
   }
 
-  /** A peer this owner no longer trusts asks for nothing here, and shows nothing for it. */
   async forgetPeerOperatorRequests(instanceId: string): Promise<void> {
-    if (!getAppStateMode()) return;
-    this.peerRequestSupport.forget(instanceId);
-    await this.peerOperatorRequests.forget(instanceId);
-    await this.rehomeRequestsOnPeer(instanceId);
-  }
-
-  /** Whether that peer shows requests changed, so this owner's waits on it may show theirs elsewhere. */
-  private async rehomeRequestsOnPeer(instanceId: string): Promise<void> {
-    const waits = this.getThreadDependencyCoordinator().active().filter((dependency) =>
-      threadDependencyOperatorHolds(dependency).some(({ condition }) => condition.target?.instanceId === instanceId));
-    for (const dependency of waits) await this.syncDependencyHoldCards(dependency);
-    await this.publishDependencyUpdates(waits.map(({ backend, threadId, id }) => ({ backend, threadId, dependencyId: id })));
-  }
-
-  /** Windows and peers read these threads' rows and lists again. */
-  private async publishDependencyUpdates(threads: readonly { backend: string; threadId: string; dependencyId: string }[]): Promise<void> {
-    const distinct = new Map(threads.map((thread) => [JSON.stringify([thread.backend, thread.threadId]), thread]));
-    for (const { backend, threadId, dependencyId } of distinct.values()) {
-      if (!isAppServerBackendKind(backend)) continue;
-      await getDesktopBackendRegistry().publishLocalEvent({
-        backend, notification: { method: "thread/dependencies/updated", params: { threadId, dependencyId } },
-      });
-    }
-  }
-
-  /**
-   * Raises a Waiting on you card for each prerequisite this wait holds on the
-   * operator that no prerequisite thread shows, and withdraws the wait's other
-   * open ones. A card is a courtesy
-   * on top of the wait, so a failure is logged and never stops the wait.
-   */
-  private async syncDependencyHoldCards(dependency: ThreadDependency): Promise<void> {
-    try {
-      const desired = dependencyHoldCards(dependency, (instanceId) => this.peerRequestSupport.has(instanceId));
-      const todos = getThreadTodoService();
-      // Only a card still to raise needs the thread's workspace.
-      const placement = desired.some((card) => !todos.findByDependency(card.dependencyId))
-        ? await readThreadTodoPlacement(getDesktopBackendRegistry(), dependency).catch(() => ({}))
-        : {};
-      todos.syncDependencyHoldCards({
-        backend: dependency.backend, threadId: dependency.threadId,
-        dependencyPrefix: dependencyHoldCardPrefix(dependency.id),
-        desired: desired.map((card) => ({ ...card, ...placement })),
-      });
-    } catch (error) {
-      appServerLog.warn("Continue After hold card sync failed", { threadId: dependency.threadId, error: String(error) });
-    }
+    if (getAppStateMode()) await this.operatorRequests.peerRevoked(instanceId);
   }
 
   /**
@@ -17033,7 +16977,7 @@ class DesktopAppServerService {
   private getThreadDependencyCoordinator(): ThreadDependencyCoordinator {
     if (!this.threadDependencyCoordinator) {
       const store = createThreadDependencyStorage();
-      this.peerRequestHints = new PeerRequestHints(store.active());
+      this.operatorRequests.seed(store.active());
       this.threadDependencyCoordinator = new ThreadDependencyCoordinator({
         store,
         coalesceWindowMs: DEFAULT_DEPENDENCY_COALESCE_WINDOW_MS,
@@ -17135,9 +17079,7 @@ class DesktopAppServerService {
           }
           // A hold on the operator raises its card; a lifted hold, a mark or an ended wait withdraws it.
           if (dependency.conditions.some((condition) => condition.when === "marked_done")) {
-            await this.syncDependencyHoldCards(dependency);
-            const runtime = getThreadOwner();
-            void hintPeerRequestChanges(runtime, this.peerRequestHints?.changed(dependency) ?? [], runtime.knownLocalInstanceId());
+            await this.operatorRequests.dependencyChanged(dependency);
           }
           // Prerequisite threads list their dependents, so they refresh too.
           const targets = new Map<string, { backend: AppServerBackendKind; threadId: string }>();
@@ -17752,7 +17694,7 @@ class DesktopAppServerService {
     if (!getAppStateMode()) return { dependencies: [] };
     const dependencies = this.getThreadDependencyCoordinator().active();
     const peerActive = await collectPeerActiveDependencies(getThreadOwner(), undefined,
-      (answered) => this.peerOperatorRequests.lastSeen(answered));
+      this.operatorRequests.lastSeen);
     return peerActive.length ? { dependencies, peerActive } : { dependencies };
   }
 
@@ -17809,14 +17751,14 @@ class DesktopAppServerService {
       if (owned.action === "hold" || owned.action === "mark_done") {
         // The wait may name a thread here; read what its owner says now.
         invalidatePeerActiveDependencies(runtime, federationTarget.instanceId);
-        void this.peerOperatorRequests.refresh(federationTarget.instanceId);
+        void this.operatorRequests.refresh(federationTarget.instanceId);
       }
       return isAgent ? compactAgentDependencyResponse(remoteResponse, remoteOwned) : remoteResponse;
     }
     const response = await this.manageLocalThreadDependencies(owned, provenance, actor);
     if (owned.action !== "list") return response;
     const withPeers = await appendPeerDependents(response, owned as { backend: string; threadId: string }, localInstanceId, runtime,
-      (answered) => this.peerOperatorRequests.lastSeen(answered));
+      this.operatorRequests.lastSeen);
     if ((owned.brief === true || isAgent) && withPeers.peerDependents?.length) {
       return {
         ...withPeers,
@@ -17892,7 +17834,7 @@ class DesktopAppServerService {
       invalidatePeerActiveDependencies(getThreadOwner(), requesterInstanceId);
       const thread = { backend: owned.backend, threadId: owned.threadId.trim() };
       this.peerNamedThreads.note(thread);
-      void this.peerOperatorRequests.refresh(requesterInstanceId);
+      void this.operatorRequests.refresh(requesterInstanceId);
       void this.getThreadDependencyCoordinator().checkPrerequisiteNotices(thread)
         .catch((error) => appServerLog.warn("prerequisite notice check failed", { error: String(error) }));
       return { dependencies: [] };
@@ -17904,7 +17846,7 @@ class DesktopAppServerService {
     const runtime = getThreadOwner();
     const localInstanceId = (await runtime.health().catch(() => undefined))?.instanceId;
     return await appendPeerDependents(response, owned as { backend: string; threadId: string }, localInstanceId, runtime,
-      (answered) => this.peerOperatorRequests.lastSeen(answered));
+      this.operatorRequests.lastSeen);
   }
 
   private async manageLocalThreadDependencies(request: ManageThreadDependenciesRequest,
@@ -18096,14 +18038,7 @@ class DesktopAppServerService {
   }
 
   async handlePeerEventForDependencies(event: AgentEvent): Promise<void> {
-    const target = event.federationTarget;
-    if (target && isRemoteFederationTarget(target) && this.peerOperatorRequests.has(target.instanceId)
-      && (event.notification.method === "thread/dependencies/updated"
-        || (event.notification.method === "navigation/invalidated"
-          && event.notification.params.sourceMethod === "thread/dependencies/updated"))) {
-      // A request here may have ended there.
-      void this.peerOperatorRequests.refresh(target.instanceId);
-    }
+    this.operatorRequests.handlePeerEvent(event);
     const hint = remoteTurnHint(event);
     if (hint) await this.catchUpPeerTurns(hint.instanceId, hint.selection);
   }

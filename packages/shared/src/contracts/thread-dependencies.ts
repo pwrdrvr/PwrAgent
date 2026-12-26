@@ -696,6 +696,7 @@ export function groupThreadDependencyOperatorRequests(
 ): ThreadDependencyOperatorRequest[] {
   const own = (instanceId: string | undefined) => instanceId === readerInstanceId ? undefined : instanceId;
   const requests = new Map<string, ThreadDependencyOperatorRequest>();
+  const listed = new Set<string>();
   for (const { dependency, instanceId } of entries) {
     const waitOwner = own(instanceId);
     for (const { conditionIndex, condition, hold } of threadDependencyOperatorHolds(dependency)) {
@@ -706,6 +707,10 @@ export function groupThreadDependencyOperatorRequests(
         dependencyId: dependency.id, conditionIndex, heldAt: hold.heldAt,
       };
       const key = JSON.stringify([threadOwner ?? null, condition.backend, condition.threadId, hold.note]);
+      // A retained copy and a live one can list the same wait twice.
+      const waitKey = JSON.stringify([key, waitOwner ?? null, dependency.id, conditionIndex]);
+      if (listed.has(waitKey)) continue;
+      listed.add(waitKey);
       const request = requests.get(key);
       if (!request) {
         requests.set(key, {
@@ -714,9 +719,6 @@ export function groupThreadDependencyOperatorRequests(
         });
         continue;
       }
-      // A retained copy and a live one can list the same wait twice.
-      if (request.waits.some((other) => other.dependencyId === wait.dependencyId
-        && other.conditionIndex === conditionIndex && other.instanceId === waitOwner)) continue;
       request.waits.push(wait);
       request.heldAt = Math.min(request.heldAt, hold.heldAt);
       request.title ??= condition.title;
