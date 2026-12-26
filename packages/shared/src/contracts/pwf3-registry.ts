@@ -736,7 +736,10 @@ export const history = refine(row({
   thread: threadKey, limit, beforeTurnId: opt(id), gapCursor: opt(cursor), desktop: opt(lit(true)),
   // CONNECT v9. Count the images of each message for a phone that asks.
   images: opt(lit(true)),
-}), "one history continuation", v => (v.beforeTurnId === undefined || v.gapCursor === undefined) && !(v.desktop && v.images));
+  // CONNECT v11. Say whether a turn is running, for a phone that asks.
+  working: opt(lit(true)),
+}), "one history continuation", v => (v.beforeTurnId === undefined || v.gapCursor === undefined)
+  && !(v.desktop && (v.images || v.working)));
 const segment = {
   itemId: id, role: one("user", "assistant", "tool", "system", "developer"),
   content: union(body, resourceRef), origin: id, offset: u32,
@@ -754,6 +757,10 @@ const portableHistory = row({
 const imageHistory = row({
   turns: array(row({ ...turnFields, items: array(row({ ...segment, images: opt(integer(1, 255)) }), 512) }), 200),
   earlierTurnId: opt(id), gapCursor: opt(cursor), snapshot: replayCursor,
+});
+const workingHistory = row({
+  turns: array(row({ ...turnFields, items: array(row({ ...segment, images: opt(integer(1, 255)) }), 512) }), 200),
+  earlierTurnId: opt(id), gapCursor: opt(cursor), snapshot: replayCursor, working: bool,
 });
 export const historyWindow = row({
   turns: array(desktopTurn, 200), earlierTurnId: opt(id), gapCursor: opt(cursor), snapshot: replayCursor,
@@ -1361,6 +1368,8 @@ function buildCommands() {
     // CONNECT v9. Images a phone already sent ahead of this turn, in order.
     connectImages: opt(array(row({ digest, mediaType: imageType }), maxConnectImages, 1)),
     messagingOrigin: opt(messagingOrigin),
+    // CONNECT v11. Join the running turn, or start one when none runs.
+    connectSteer: opt(lit(true)),
   });
   const pushedFile = (sizeBytes: Schema<number>) => row({ path: text(4096, 1), sizeBytes, sha256: text(64, 64) });
   const receiveHandoff = command(2, Pwf3GrantScope.SCOPE_THREAD_MANAGE | Pwf3GrantScope.SCOPE_THREAD_OPERATE
@@ -2159,7 +2168,8 @@ function buildRegistry() {
 
   register("thread.describe", 2, 1n, describe, detail, {}, request => ({ responseSchema: descriptionFor(request) }));
   register("thread.history", 2, 3n, history, portableHistory, {}, request =>
-    request.images ? { additionalProfiles: [[ProfileId.CONNECT, 9]], responseSchema: imageHistory }
+    request.working ? { additionalProfiles: [[ProfileId.CONNECT, 11]], responseSchema: workingHistory }
+      : request.images ? { additionalProfiles: [[ProfileId.CONNECT, 9]], responseSchema: imageHistory }
       : request.desktop ? { profileVersion: 4, responseSchema: historyWindow } : {});
   register("search.threads", 1, 3n, ownerSearchRequest, ownerSearchSummary, {
     profileVersion: 2, additionalProfiles: [[2, 5]], streaming: "server_stream", coreFeatureBits: Feature.CORE_RPC_CANCEL, streamItemSchema: ownerSearchHit,
@@ -2466,7 +2476,7 @@ function buildRegistry() {
         || "recoverNow" in v.typedInput || "compactDetails" in v.typedInput) return { profileVersion: 5 };
       if ("messagingOrigin" in v.typedInput) {
         if (["messageOrigin", "followUp", "executionMode", "approvalPolicy", "sandbox", "boundedStart", "factoryBuilderIsolation",
-          "durableFiles", "connectImages"].some(key => key in v.typedInput)
+          "durableFiles", "connectImages", "connectSteer"].some(key => key in v.typedInput)
           // A steer that starts a turn would skip the access check of turn.start.
           || ("fallback" in v.typedInput && v.typedInput.fallback !== "none")
           || "factoryAdmission" in v.target || "durableFiles" in v.target) {
@@ -2479,11 +2489,12 @@ function buildRegistry() {
         };
       }
       const gate = turnGate(v.target);
-      if ("connectImages" in v.typedInput) {
+      if ("connectImages" in v.typedInput || "connectSteer" in v.typedInput) {
         // Only a phone uploads this way. Another caller would name images
-        // that its owner never received.
+        // that its owner never received. Computers steer with turn.steer.
         if (gate || attached(v.typedInput)) throw new SchemaError("constraint", ["typedInput"], "one kind of attachment");
-        return { additionalProfiles: [[ProfileId.CONNECT, 9]] as const, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client] };
+        return { additionalProfiles: [[ProfileId.CONNECT, "connectSteer" in v.typedInput ? 11 : 9]] as const,
+          requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client] };
       }
       if (tag === "turn.start") {
         if ("refusalReason" in v.target) {

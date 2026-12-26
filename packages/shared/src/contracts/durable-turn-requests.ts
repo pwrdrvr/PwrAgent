@@ -19,7 +19,8 @@ export const FACTORY_BUILDER_ISOLATION = "local-only-v1" as const;
 export type BoundedDurableTurnStart = { before: number; worktreePath: string; repository: string };
 export type DurableTurnPayload = Omit<StartTurnRequest, "queueEntryId" | "federationTarget"> & {
   messageOrigin?: AppServerThreadMessageOrigin;
-  delivery?: "new_turn";
+  /** "steer" joins the running turn, or starts one when none runs. */
+  delivery?: "new_turn" | "steer";
   /** A bounded start refuses busy threads and never joins their FIFO. */
   boundedStart?: BoundedDurableTurnStart;
   /** Top-level so receivers predating isolation reject the request's shape. */

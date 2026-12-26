@@ -196,7 +196,7 @@ invalidations, including renames and rewinds. A scrolled transcript requires
 a refresh before sending when the owner reports changes. Updates arrive at
 turn and item boundaries, without token streaming or background push. Paged
 replay returns message text. It omits terminal access, tools, attachments,
-workspace transfers, steering and approvals.
+workspace transfers and approvals.
 A phone can save 32 computers. Initial dashboard connections and reconnects
 share four dial slots. Each owner allows up to 16 devices. Opening a thread
 pushes over the mounted dashboard while dashboard subscriptions stay live
@@ -236,6 +236,12 @@ and thread. Only the matching composer waits for resolution. **Resolve** lets
 you copy the original text or restore
 it to an empty draft before clearing the receipt. Check the thread before
 sending another copy. Clearing the receipt cannot cancel work on the computer.
+While a thread is working, the composer offers **Steer** and **Queue**. Steer
+is selected first and puts the reply into the running turn at its next step.
+Queue holds it for a turn of its own. If the turn ends first, or the provider
+cannot steer, a steered reply starts or waits for the next turn. Both choices
+need CONNECT v11 on the phone, the thread's computer and any gateway between
+them. Without it the phone queues every reply.
 Unsubmitted drafts and watches stay in a separate per-computer entry in
 the unlocked-device-only Keychain. Forgetting the computer clears them.
 

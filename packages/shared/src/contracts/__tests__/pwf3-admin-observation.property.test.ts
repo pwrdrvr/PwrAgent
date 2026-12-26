@@ -9,7 +9,7 @@ import { encodeValue } from "../pwf3-schema";
 const ALL_PROFILES = new Map(Object.values(ProfileId).map(id => [
   id,
   id === ProfileId.NAVIGATION ? 4
-    : id === ProfileId.CONNECT ? 10
+    : id === ProfileId.CONNECT ? 11
       : id === ProfileId.THREADS_CORE ? 11
         : id === ProfileId.REALTIME_TCP ? 3
           : 2,
