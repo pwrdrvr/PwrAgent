@@ -53,7 +53,7 @@ export const INBOX_DISMISS_CHOICE = "dismiss";
 /** All the text one request may send. Past this it cannot be allowed from a list. */
 export const MAX_INBOX_DETAIL_LENGTH = 48_000;
 
-const TOO_LONG = "This request is too long to show in full here. Open its thread on the computer to allow it.";
+export const INBOX_REQUEST_TOO_LONG = "This request is too long to show in full here. Open its thread on the computer to allow it.";
 
 export type InboxRequestOptions = {
   directoryPaths?: string[];
@@ -99,7 +99,7 @@ function complete(detail: InboxRequestDetail): InboxRequestDetail {
     sections,
     fields: [],
     choices: detail.choices.filter((choice) => choice.effect !== "allow"),
-    note: TOO_LONG,
+    note: INBOX_REQUEST_TOO_LONG,
   };
 }
 
