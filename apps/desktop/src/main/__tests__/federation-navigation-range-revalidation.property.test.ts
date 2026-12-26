@@ -58,7 +58,7 @@ function contents(pages: NavigationQueryPage[]) {
   return pages.map(({ generation: _generation, ownerEpoch: _epoch, nextCursor, ...page }) => ({ ...page, more: Boolean(nextCursor) }));
 }
 
-function owner(inventory: number, titleBytes = 0) {
+function owner(inventory: number, titleBytes = 0, remote = target) {
   const threads: NavigationQueryIndex["threads"] = Array.from({ length: inventory }, (_, i) => ({
     id: String(i), source: "codex", title: `Thread ${i}` + "x".repeat(titleBytes), titleSource: "explicit",
     linkedDirectories: [], updatedAt: inventory - i, createdAt: 1, inbox: { inInbox: true },
@@ -69,7 +69,7 @@ function owner(inventory: number, titleBytes = 0) {
   let store = new NavigationQueryStore();
   const state = { permitted: true };
   const hooks: { ownerRead?: (request: NavigationQueryRequest) => Promise<void> | void } = {};
-  const router = new FederationRouter({ localInstanceId: target.instanceId, methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES });
+  const router = new FederationRouter({ localInstanceId: remote.instanceId, methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES });
   registerNavigationBackendHandlers({ router, sidebarAuthority: () => () => state.permitted, backend: {
     getNavigationQueryPage: async (query, options) => {
       await hooks.ownerRead?.(query);
@@ -81,7 +81,7 @@ function owner(inventory: number, titleBytes = 0) {
     const traffic = { rpcs: 0, requestBytes: 0, bytes: 0, rows: 0 };
     const sent: FederationNavigationPageRequest[] = [];
     const results: FederationNavigationPageResult[] = [];
-    const rpc = new FederationRpcEndpoint({ localInstanceId: viewer, remoteInstanceId: target.instanceId,
+    const rpc = new FederationRpcEndpoint({ localInstanceId: viewer, remoteInstanceId: remote.instanceId,
       sendEnvelope: (frame) => {
         const envelope = JSON.parse(JSON.stringify(frame));
         if (envelope.kind === "request") {
@@ -110,7 +110,7 @@ function owner(inventory: number, titleBytes = 0) {
     const backend = new FederationRemoteBackendClient(rpc);
     let cache = new RemoteNavigationPageBaselines(undefined, options.maxEntries);
     const raw = (sentRequest: FederationNavigationPageRequest, rpcOptions?: FederationRpcRequestOptions) =>
-      backend.getNavigationQueryPage(navigationRequestForOwner(sentRequest, target), rpcOptions);
+      backend.getNavigationQueryPage(navigationRequestForOwner(sentRequest, remote), rpcOptions);
     const flags = { range: options.viewerRange ?? true };
     const read: Read = (query) => cache.read(query, raw, true, flags.range);
     const clear = () => {
@@ -123,7 +123,7 @@ function owner(inventory: number, titleBytes = 0) {
 
   async function fresh(depth: number, pageSize = 50) {
     const oracle = new NavigationQueryStore();
-    return walk((query) => oracle.readPage({ request: navigationRequestForOwner(query, target), scopeKey: "oracle",
+    return walk((query) => oracle.readPage({ request: navigationRequestForOwner(query, remote), scopeKey: "oracle",
       incremental: true, loadIndex: async () => index }), depth, pageSize);
   }
 
@@ -179,6 +179,131 @@ it("sends only the edited row to each viewer after 17 eight-page walks cross 128
     expect(viewer.traffic.rpcs).toBe(viewer.flags.range ? 1 : 8);
   }
   expect(viewers.map(viewer => viewer.traffic.rows)).toEqual(viewers.map(() => 1));
+});
+
+it("sends one edited row across 65 pages shared by two owners and five window queries", async () => {
+  // Thirteen tiny pages per walk fit both owners' fingerprint and viewer byte budgets.
+  const cache = new RemoteNavigationPageBaselines();
+  const peers = [2, 3].map((windows, i) => {
+    const remote = { ...target, instanceId: `owner-${i}` };
+    const o = owner(windows * 26, 0, remote);
+    o.threads.forEach((thread, j) => { thread.title = `window${Math.floor(j / 26)} ${j}`; });
+    o.publish();
+    return { remote, windows, o, viewer: o.connect() };
+  });
+  async function refresh() {
+    for (const { remote, windows, o, viewer } of peers) {
+      for (let i = 0; i < windows; i++) {
+        const query = { kind: "lens", lens: "inbox", filter: `window${i}` } as const;
+        const pages = await walk(q => cache.read({ ...q, federationTarget: remote, query }, viewer.raw, true, true), 26, 2);
+        expect(pages.flatMap(p => p.entries.map(e => e.row.title)))
+          .toEqual(o.threads.slice(i * 26, (i + 1) * 26).map(t => t.title));
+      }
+    }
+  }
+  await refresh();
+  for (const { viewer } of peers) viewer.clear();
+  peers[0]!.o.rename(17, "window0 edited");
+  await refresh();
+  expect(peers.map(({ viewer }) => [viewer.traffic.rpcs, viewer.traffic.rows])).toEqual([[2, 1], [3, 0]]);
+});
+
+it("keeps cursor offsets while a second head is pending and then cancelled", async () => {
+  const o = owner(8);
+  const viewer = o.connect("viewer", { viewerRange: false });
+  await walk(viewer.read, 8, 2);
+  o.rename(5, "edited continuation");
+  viewer.clear();
+  const first = walk(viewer.read, 8, 2);
+  const pending = Promise.withResolvers<FederationNavigationPageResult>();
+  const second = viewer.cache().read(request(2), () => pending.promise, true);
+  const pages = await first;
+  pending.reject(new Error("cancelled"));
+  await expect(second).rejects.toThrow("cancelled");
+  expect(contents(pages)).toEqual(contents(await o.fresh(8, 2)));
+  expect(viewer.traffic.rows).toBe(1);
+});
+
+it("retains a live walk across 128 unrelated heads on another owner", async () => {
+  const o = owner(8);
+  const viewer = o.connect();
+  const remote = { ...target, instanceId: "other" };
+  const other = owner(0, 0, remote).connect();
+  const head = await viewer.read(request(2));
+  for (let i = 0; i < 128; i++) {
+    await viewer.cache().read({ ...request(2), federationTarget: remote,
+      query: { kind: "lens", lens: "inbox", filter: String(i) } }, other.raw);
+  }
+  let page = head;
+  while (page.nextCursor) page = await viewer.read(request(2, page.nextCursor));
+  o.rename(5, "edited continuation");
+  viewer.clear();
+  expect(contents(await walk(viewer.read, 8, 2))).toEqual(contents(await o.fresh(8, 2)));
+  expect([viewer.traffic.rpcs, viewer.traffic.rows]).toEqual([1, 1]);
+});
+
+it("releases a walk when its last cursor hint is evicted", async () => {
+  const viewer = owner(2).connect();
+  const cache = viewer.cache();
+  const first = await viewer.raw({ ...request(1), ownerPageBase: "" });
+  // Replay a two-page inventory under distinct owner scopes to fill the hint cache.
+  for (let i = 0; i < 129; i++) {
+    await cache.read({ ...request(1), federationTarget: { scope: "remote", instanceId: String(i) } }, async () => first, true);
+  }
+  expect(cache["walks"].size).toBe(128);
+});
+
+it.each(["head", "continuation"] as const)("keeps the latest completed range after a delayed %s reply", async part => {
+  const o = owner(8);
+  const viewer = o.connect();
+  await walk(viewer.read, 8, 2);
+  const cursor = part === "continuation" ? (await viewer.read(request(2))).nextCursor : undefined;
+  const reply = Promise.withResolvers<FederationNavigationPageResult>();
+  const sent = Promise.withResolvers<FederationNavigationPageRequest>();
+  const delayed = viewer.cache().read(request(2, cursor), query => {
+    sent.resolve(query);
+    return reply.promise;
+  }, true);
+  const earlier = await viewer.raw(await sent.promise);
+  o.rename(3, "new title");
+  await walk(viewer.read, 8, 2);
+  reply.resolve(earlier);
+  await delayed;
+  viewer.clear();
+  expect(contents(await walk(viewer.read, 8, 2))).toEqual(contents(await o.fresh(8, 2)));
+  expect(viewer.traffic.rpcs).toBe(1);
+  expect(viewer.traffic.rows).toBe(0);
+});
+
+it("revalidates 65 two-page walks in one reply each even when every head arrives first", async () => {
+  const cache = new RemoteNavigationPageBaselines();
+  const peers = Array.from({ length: 13 }, (_, i) => {
+    const remote = { ...target, instanceId: `owner-${i}` };
+    const o = owner(10, 0, remote);
+    o.threads.forEach((thread, j) => { thread.title = `group${Math.floor(j / 2)}: ${j}`; });
+    o.publish();
+    return { remote, o, viewer: o.connect() };
+  });
+  const windows = peers.flatMap(({ remote, o, viewer }) => Array.from({ length: 5 }, (_, i) => ({
+    read: (cursor?: string) => cache.read({ ...request(1, cursor), federationTarget: remote,
+      query: { kind: "lens", lens: "inbox", filter: `group${i}:` } }, viewer.raw, true, true),
+    expected: () => o.threads.slice(i * 2, i * 2 + 2).map(t => t.title),
+  })));
+  async function refresh() {
+    const heads: NavigationQueryPage[] = [];
+    for (const w of windows) heads.push(await w.read());
+    for (const [i, w] of windows.entries()) {
+      const head = heads[i]!;
+      const tail = await w.read(head.nextCursor);
+      expect([head.entries[0]!.row.title, tail.entries[0]!.row.title]).toEqual(w.expected());
+    }
+  }
+  await refresh();
+  peers[0]!.o.rename(1, "group0: edited");
+  for (const { viewer } of peers) viewer.clear();
+  await refresh();
+  expect(peers.reduce((sum, p) => sum + p.viewer.traffic.rows, 0)).toBe(1);
+  expect(peers.reduce((sum, p) => sum + p.viewer.traffic.rpcs, 0)).toBe(65);
 });
 
 // A range sends only new or edited rows, regardless of how many page boundaries shift.

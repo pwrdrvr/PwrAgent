@@ -18,25 +18,31 @@ it("evicts a mounted baseline and promotes hits across scopes", () => {
   expect(mounted).toEqual(new Uint8Array([1, 2]));
 });
 
+it("refuses even a single byte when the entry limit is zero", () => {
+  const cache = new NavigationBaselineLruCache(8, 8, 0);
+  expect(cache.set("a", "x", new Uint8Array(1))).toBe(false);
+  expect(cache.retainedBytes).toBe(0);
+});
+
 it("matches an oldest-first array after arbitrary cache operations", () => {
   const action = fc.record({
     op: fc.constantFrom("set", "set", "get", "delete", "invalidate", "clear"),
     scope: fc.constantFrom("a", "b"), key: fc.constantFrom("x", "y"), size: fc.nat(10),
   });
-  fc.assert(fc.property(fc.array(action, { minLength: 10, maxLength: 50 }), (actions) => {
-    const cache = new NavigationBaselineLruCache(8);
+  fc.assert(fc.property(fc.array(action, { minLength: 10, maxLength: 50 }), fc.nat(4), (actions, maxEntries) => {
+    const cache = new NavigationBaselineLruCache(8, 8, maxEntries);
     let model: typeof actions = [];
     const total = () => model.reduce((sum, entry) => sum + entry.size, 0);
     for (const step of actions) {
       const { op, scope, key, size } = step;
       const index = model.findIndex((entry) => entry.scope === scope && entry.key === key);
       if (op === "set") {
-        const accepted = size > 0 && size <= 8;
+        const accepted = maxEntries > 0 && size > 0 && size <= 8;
         expect(cache.set(scope, key, new Uint8Array(size))).toBe(accepted);
         if (accepted) {
           if (index >= 0) model.splice(index, 1);
           model.push(step);
-          while (total() > 8) model.shift();
+          while (total() > 8 || model.length > maxEntries) model.shift();
         }
       } else if (op === "get") {
         expect(cache.get(scope, key)?.length).toBe(model[index]?.size);
