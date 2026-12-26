@@ -145,6 +145,23 @@ describe("ScheduledThreadActionService", () => {
     expect(prepare).toHaveBeenCalledTimes(2);
   });
 
+  // A viewer on another machine never sees a review's Cyber access, so its edits omit it.
+  it.each([
+    ["keeps", "an edit that names none", { model: "blue" }, "daybreakBlue"],
+    ["replaces", "an edit that names one", { model: "blue", cyberAccessProgram: "standard" }, "standard"],
+    ["drops", "another model", { model: "plain" }, undefined],
+    ["drops", "another provider", { reviewBackend: "claude", model: "blue" }, undefined],
+  ] as const)("%s a scheduled review's Cyber access on %s", async (_verb, _edit, change, expected) => {
+    const harness = createHarness();
+    const target = { type: "uncommittedChanges" as const };
+    const { action } = await harness.service.create({
+      backend: "codex", threadId: "thread-1", kind: "review", scheduledFor: 20_000, displayText: "Review",
+      review: { target, reviewBackend: "codex", model: "blue", cyberAccessProgram: "daybreakBlue" },
+    });
+    await harness.service.update({ id: action.id, review: { target, reviewBackend: "codex", ...change } });
+    expect(store.get(action.id)?.review?.cyberAccessProgram).toBe(expected);
+  });
+
   it("persists future turns without dispatching them", async () => {
     const harness = createHarness();
     const response = await harness.service.create({

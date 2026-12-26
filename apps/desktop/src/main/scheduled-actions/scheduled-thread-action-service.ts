@@ -554,6 +554,12 @@ export class ScheduledThreadActionService {
       ...request.review,
       todo: current.review?.todo,
       messagingSource: current.review?.messagingSource,
+      // Another machine never sees this choice, so its edits omit it. Keep it
+      // for the same reviewer; another one follows the thread.
+      cyberAccessProgram: request.review.cyberAccessProgram
+        ?? (request.review.reviewBackend === current.review?.reviewBackend && request.review.model === current.review?.model
+          ? current.review?.cyberAccessProgram
+          : undefined),
     } };
     const candidate = {
       ...current,

@@ -1024,12 +1024,13 @@ export class ManagedReviewService {
           })
         : undefined;
       // Codex's review/start has no access program, so a Daybreak review needs
-      // the managed reviewer's own turn.
-      const cyberAccessProgram = launch || pinnedBranchReview
+      // the managed reviewer's own turn. Only a review that names both is
+      // refused: a queued review can start after its thread turned Daybreak on.
+      const cyberAccessProgram = pinnedBranchReview
         ? undefined
         : await this.resolveReviewCyberProgram(params, reviewBackend, overlay);
       if (isDaybreak(cyberAccessProgram) && !managedMode) {
-        if (params.runMode) {
+        if (params.runMode && params.cyberAccessProgram) {
           throw new Error("Codex Sub Agent reviews cannot use Daybreak. Select PwrAgent Sub Agent, or turn Daybreak off for this review.");
         }
         managedMode = true;
@@ -2420,18 +2421,21 @@ export class ManagedReviewService {
     overlay: ThreadOverlayState | undefined,
   ): Promise<CyberAccessProgram | undefined> {
     const chosen = request.cyberAccessProgram;
-    if (chosen || request.backend !== "codex" || reviewBackend !== "codex" || !overlay?.cyberAccessProgram) return chosen;
-    const sameModel = !request.model || request.model === overlay.model;
-    const models = sameModel ? [] : buildLaunchpadOptions(
-      "codex",
-      await this.host().readCodexDefaultModelsOnce("review-start"),
-      { allowFallbackModels: false },
-    )?.models ?? [];
-    const id = request.model && resolveModelOptionReference(models, request.model).id;
+    const threadProgram = overlay?.cyberAccessProgram;
+    if (chosen || request.backend !== "codex" || reviewBackend !== "codex" || !threadProgram) return chosen;
+    const requested = request.model ?? overlay.model;
+    const sameModel = requested === overlay.model;
+    if (sameModel && isDaybreak(threadProgram)) return threadProgram;
+    const catalog = await this.host().readCodexDefaultModelsOnce("review-start").catch((error: unknown) => {
+      if (isDaybreak(threadProgram)) throw error;
+      return [];
+    });
+    const models = buildLaunchpadOptions("codex", catalog, { allowFallbackModels: false })?.models ?? [];
+    const id = requested && resolveModelOptionReference(models, requested).id;
     return reviewCyberProgram({
-      threadProgram: overlay.cyberAccessProgram,
+      threadProgram,
       sameModel,
-      model: models.find((option) => option.id === id),
+      model: models.find((option) => requested ? option.id === id : option.current),
     });
   }
 

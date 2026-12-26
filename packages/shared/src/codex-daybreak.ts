@@ -38,9 +38,9 @@ export function modelCyberPrograms(model?: {
 
 /**
  * The access a review runs with: the operator's choice for this review, else
- * the reviewed Codex thread's own. Another model keeps the thread's program only
- * when it offers it. The thread's own model always keeps it, so an unconfirmed
- * catalog fails the review rather than running it without the program.
+ * the reviewed Codex thread's own where the review's model offers it. The
+ * thread's own model always keeps Daybreak, so an unconfirmed catalog fails the
+ * review rather than running it without. Standard needs no such guard.
  */
 export function reviewCyberProgram(params: {
   chosen?: CyberAccessProgram;
@@ -48,8 +48,10 @@ export function reviewCyberProgram(params: {
   sameModel: boolean;
   model?: Parameters<typeof modelCyberPrograms>[0];
 }): CyberAccessProgram | undefined {
-  if (params.chosen || !params.threadProgram || params.sameModel) return params.chosen ?? params.threadProgram;
-  return modelCyberPrograms(params.model).includes(params.threadProgram) ? params.threadProgram : undefined;
+  const { chosen, threadProgram, sameModel, model } = params;
+  if (chosen || !threadProgram) return chosen;
+  if (sameModel && isDaybreak(threadProgram)) return threadProgram;
+  return modelCyberPrograms(model).includes(threadProgram) ? threadProgram : undefined;
 }
 
 export function isDaybreak(program?: CyberAccessProgram): program is Exclude<CyberAccessProgram, "standard"> {

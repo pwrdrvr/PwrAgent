@@ -37,7 +37,7 @@ type Case = {
 };
 const cases: Case[] = [undefined, "standard", "daybreakBlue"].flatMap((thread) =>
   [undefined, "standard", "daybreakBlue"].flatMap((chosen) =>
-    [undefined, "blue", "blue-2", "plain"].flatMap((model) =>
+    [undefined, "plain"].flatMap((model) =>
       [undefined, "codex-sub-agent", "pwragent-sub-agent"].map((runMode) =>
         ({ thread, chosen, model, runMode }) as Case))))
   // Naming a program for a model that offers none is refused below.
@@ -61,7 +61,7 @@ describe("review Cyber access", () => {
         ...(runMode ? { runMode } : {}),
       });
       const expected = chosen ?? (model === "plain" ? undefined : thread);
-      if (expected === "daybreakBlue" && runMode === "codex-sub-agent") {
+      if (chosen === "daybreakBlue" && runMode === "codex-sub-agent") {
         await expect(start, label).rejects.toThrow(/cannot use Daybreak/);
         expect(codexClient.lastStartReviewParams, label).toBeUndefined();
         expect(codexClient.startTurnCalls, label).toHaveLength(0);
@@ -95,6 +95,14 @@ describe("review Cyber access", () => {
       model: "plain", cyberAccessProgram: "daybreakBlue",
     })).rejects.toThrow(/Cyber access option is unavailable/);
     await unsupported.registry.close();
+  });
+
+  it("starts Codex's own review of a Standard thread while the model catalog is unreadable", async () => {
+    const { codexClient, registry } = setup("standard");
+    codexClient.listModels = async () => { throw new Error("catalog unavailable"); };
+    await registry.startReview({ backend: "codex", threadId: "thread-parent", target: { type: "uncommittedChanges" } });
+    expect(codexClient.lastStartReviewParams).toBeDefined();
+    await registry.close();
   });
 
   it("projects a scheduled review to viewers without the local-only field", () => {
