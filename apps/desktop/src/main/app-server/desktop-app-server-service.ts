@@ -11097,6 +11097,7 @@ class DesktopAppServerService {
       if (!winners.has(candidate.prKey)) winners.set(candidate.prKey, candidate);
     }
     const selected = thread ? candidates.filter((candidate) => candidate.backend === thread.backend && candidate.threadId === thread.threadId) : candidates;
+    const holds = this.showRecoveryHolds();
     return selected.map((candidate): ThreadPrAutoFixState => {
       const lifecycle = this.prStatusRegistry.get(candidate.prKey)?.pr.lifecycleState;
       const base = {
@@ -11109,9 +11110,7 @@ class DesktopAppServerService {
       if (this.prAutoDispatchBudgetPaused) return { ...base, state: "paused" };
       const winner = winners.get(candidate.prKey)!;
       if (winner.backend === candidate.backend && winner.threadId === candidate.threadId) {
-        // Windows list again if this finds another answer. They never wait for peers.
-        void this.refreshRecoveryHold(candidate);
-        const hold = this.recoveryHold(candidate);
+        const hold = holds(candidate);
         return { ...base, state: "active", ...(hold ? { hold } : {}) };
       }
       const title = getDesktopBackendRegistry().getCachedThreadSummary({
@@ -13353,6 +13352,7 @@ class DesktopAppServerService {
   ): Promise<void> {
     await this.refreshPrAutoDispatchBudgetSafetyStop();
     const coordinator = this.getPrAutoDispatchCoordinator();
+    await this.refreshRecoveryHolds(prs);
     for (const pr of prs) {
       const prKey = getPrStatusKey(pr);
       const prObservedAt = fetchedAtByKey?.get(prKey) ?? observedAt;
@@ -16418,13 +16418,25 @@ class DesktopAppServerService {
     readRecoveryHolds(this: void, projectKey: string): Promise<FactoryThreadHold | undefined>;
   }) {
     const registry = getDesktopBackendRegistry();
+    const failed = (error: unknown) => appServerLog.warn("Could not read Factory setup for PR Late recovery", {
+      error: error instanceof Error ? error.message : String(error),
+    });
     const admission = createFactoryRecoveryAdmission({
       read: readRecoveryHolds,
+      owns: (projectKey) => Boolean(this.ownsLaunchRecovery(projectKey)),
       settings: () => getExistingDesktopConfigStore()?.read("factory"),
-      changed: () => this.refreshPrAutoFixStates(),
-      failed: (error) => appServerLog.warn("Could not read Factory setup for PR Late recovery", {
-        error: error instanceof Error ? error.message : String(error),
-      }),
+      changed: (threadRefs) => {
+        const threads = threadRefs.flatMap((threadRef) => {
+          const thread = parseThreadUrl(threadRef);
+          return thread?.backend && thread.threadId ? [{ backend: thread.backend, threadId: thread.threadId }] : [];
+        });
+        void this.publishPrWatchesUpdated(threads, { ciWatchMarksChanged: false }).catch((error: unknown) => {
+          appServerLog.warn("failed to publish a Factory hold change", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+      },
+      failed,
     });
     const engine = createFactoryLaunchRecovery({
       ...ports, ...recoveryWorktree(registry),
@@ -16432,7 +16444,12 @@ class DesktopAppServerService {
       ci: createRecoveryCi(this.getForgeCiClient()),
       now: Date.now,
       readAutomation: async (projectKey, threadRef) => {
-        const current = await ports.readAutomation(projectKey, threadRef);
+        // A failed read refuses this repair without spending its head. The
+        // refresh below reports it, and the next poll can try again.
+        const current = await ports.readAutomation(projectKey, threadRef).catch((error: unknown) => {
+          failed(error);
+          return undefined;
+        });
         if (this.launchRecovery !== engine || !this.ownsLaunchRecovery(projectKey)) return;
         // Learn the reason now, so the refund stops instead of retrying into the same refusal.
         if (!current) await admission.refresh(projectKey, true);
@@ -16476,24 +16493,64 @@ class DesktopAppServerService {
 
   private recoveryHold(owner: ForgeDelivery["context"]["owner"]) {
     const project = this.threadForgeDirectoryKey(owner);
-    if (!project) return;
-    const saved = this.savedRecoveryHold(owner, project);
-    if (saved || !this.recoveryProject(owner)) return saved;
-    // The saved policy allows recovery. The owner's live setup can still refuse
-    // it. Another process owning Factory is temporary, so that retries instead.
-    const live = this.recoveryAdmission?.hold(project, buildThreadUrl(owner));
-    return live && this.ownsLaunchRecovery(project) ? `PR Late recovery held. ${live}` : undefined;
+    return project ? this.projectRecoveryHold(project, this.recoveryAdmission?.holds(project))(owner) : undefined;
   }
 
-  private savedRecoveryHold(owner: ForgeDelivery["context"]["owner"], project: string) {
-    return factoryRecoveryHold(project, getExistingDesktopConfigStore()?.read("factory"), buildThreadUrl(owner));
+  /** Why PR Late recovery holds each of a project's threads. `live` is what the owner's setup last said. */
+  private projectRecoveryHold(project: string, live: FactoryThreadHold | undefined) {
+    const factory = getExistingDesktopConfigStore()?.read("factory");
+    const recovers = Boolean(factoryRecoveryAssignment(project, factory));
+    return (owner: ForgeDelivery["context"]["owner"]) => {
+      const threadRef = buildThreadUrl(owner);
+      const saved = factoryRecoveryHold(project, factory, threadRef);
+      if (saved || !recovers) return saved;
+      // The saved policy allows recovery. The owner's live setup can still
+      // refuse it. Another process owning Factory is temporary, so that
+      // retries instead.
+      const hold = live?.(threadRef);
+      return hold && `PR Late recovery held. ${hold}`;
+    };
   }
 
-  /** Bring `recoveryHold` up to date where only the owner's live setup can answer. At most one read a minute per project. */
-  private async refreshRecoveryHold(owner: ForgeDelivery["context"]["owner"]) {
+  /** `recoveryHold` for a window's list. Each project's settings and ownership are read once. */
+  private showRecoveryHolds() {
+    const projects = new Map<string, ReturnType<typeof this.projectRecoveryHold>>();
+    return (owner: ForgeDelivery["context"]["owner"]) => {
+      const project = this.threadForgeDirectoryKey(owner);
+      if (!project) return;
+      let hold = projects.get(project);
+      if (!hold) projects.set(project, hold = this.projectRecoveryHold(project, this.recoveryAdmission?.show(project)));
+      return hold(owner);
+    };
+  }
+
+  /** The thread's project, when only the owner's live setup can say whether recovery would take it. */
+  private liveRecoveryProject(owner: ForgeDelivery["context"]["owner"]) {
     const project = this.recoveryProject(owner);
-    if (!project || this.savedRecoveryHold(owner, project)) return;
-    await this.recoveryAdmission?.refresh(project);
+    return project && !factoryRecoveryHold(project, getExistingDesktopConfigStore()?.read("factory"), buildThreadUrl(owner))
+      ? project : undefined;
+  }
+
+  /** Bring `recoveryHold` up to date. At most one setup read a minute per project. */
+  private async refreshRecoveryHold(owner: ForgeDelivery["context"]["owner"]) {
+    const project = this.liveRecoveryProject(owner);
+    if (project) await this.recoveryAdmission?.refresh(project);
+  }
+
+  /** One poll's setup reads, together: reads that overlap share one listing of threads and peers. */
+  private async refreshRecoveryHolds(prs: PrSummary[]) {
+    const { recoveryAdmission } = this;
+    if (!recoveryAdmission || !this.isPrAutoDispatchAvailable()) return;
+    const projects = new Set<string>();
+    for (const pr of prs) {
+      if (!getPrAutoDispatchEventKinds(pr).length || this.launchRecovery?.receipt(pr)) continue;
+      for (const threadKey of this.primaryPrThreadsByKey.get(getPrStatusKey(pr)) ?? []) {
+        const owner = parseThreadIdentityKey(threadKey);
+        const project = owner && this.liveRecoveryProject(owner);
+        if (project) projects.add(project);
+      }
+    }
+    await Promise.all([...projects].map(async (project) => await recoveryAdmission.refresh(project)));
   }
 
   private recoveryRoute(owner: ForgeDelivery["context"]["owner"], pr: PrSummary) {
@@ -16566,6 +16623,7 @@ class DesktopAppServerService {
           const match = this.prHandsOff(identity, pr);
           return match ? describeHandsOffMatch(match) : this.recoveryHold(identity);
         },
+        refreshHandsOff: async (identity) => await this.refreshRecoveryHold(identity),
         providerAutomationBlockedReason: forgeProviderBlock,
         refreshPendingPrs: async (pending) =>
           await this.refreshPendingPrAutoDispatches(pending),

@@ -63,81 +63,133 @@ it("knows nothing while another process owns Factory, including when it takes ov
 });
 
 type World = { hold: string | undefined; owned: boolean; fails: boolean; settings: object };
+const unreadable = "Cannot read this project's Factory setup.";
+const idle = async () => { await new Promise<void>((resolve) => setImmediate(resolve)); };
 
 function harness(world: World) {
   let time = 1_000_000;
-  const shown = new Map<string, string | undefined>();
-  const read = vi.fn(async () => {
+  /** What each window shows for each thread. */
+  const windows = [new Map<string, string | undefined>(), new Map<string, string | undefined>()];
+  const read = vi.fn(async (): Promise<(() => string | undefined) | undefined> => {
     if (world.fails) throw new Error("setup unavailable");
-    const { hold, owned } = world;
-    return owned ? () => hold : undefined;
+    const { hold } = world;
+    return () => hold;
   });
-  const admission = createFactoryRecoveryAdmission({
-    read, settings: () => world.settings, failed: vi.fn(), now: () => time,
+  const changed = vi.fn((threadRefs: string[]) => {
     // A window lists again when it is told to, as the renderer does.
-    changed: () => { for (const ref of shown.keys()) shown.set(ref, admission.hold(project, ref)); },
+    for (const shown of windows) for (const ref of threadRefs) if (shown.has(ref)) shown.set(ref, admission.show(project)(ref));
   });
-  return { admission, read, shown, wait: (ms: number) => { time += ms; }, time: () => time };
+  const owns = vi.fn(() => world.owned);
+  const admission = createFactoryRecoveryAdmission({
+    read, owns, changed, settings: () => world.settings, failed: vi.fn(), now: () => time,
+  });
+  return {
+    admission, read, owns, changed, windows, time: () => time, wait: (ms: number) => { time += ms; },
+    open: (index: number, ref: string) => { windows[index].set(ref, admission.show(project)(ref)); },
+    held: (ref: string) => admission.holds(project)(ref),
+    /** The operator saved Factory settings, which tells every window. */
+    save() {
+      world.settings = {};
+      for (const shown of windows) changed([...shown.keys()]);
+    },
+  };
 }
 
-it("answers from a reading less than a minute old under the current settings, and never leaves a window behind it", async () => {
+it("answers from a reading less than a minute old under the current settings and lease, and never leaves a window behind it", async () => {
   await fc.assert(fc.asyncProperty(fc.array(fc.oneof(
     fc.record({ kind: fc.constant("world" as const), hold: fc.constantFrom(undefined, "a", "b"), owned: fc.boolean(), fails: fc.boolean() }),
-    fc.record({ kind: fc.constant("settings" as const) }),
-    fc.record({ kind: fc.constant("wait" as const), ms: fc.constantFrom(1, 20_000, 59_999, FACTORY_RECOVERY_ADMISSION_MS) }),
+    fc.record({ kind: fc.constant("save" as const) }),
+    fc.record({ kind: fc.constant("wait" as const), ms: fc.constantFrom(-3_600_000, -1, 1, 20_000, 59_999, FACTORY_RECOVERY_ADMISSION_MS) }),
     fc.record({ kind: fc.constant("refresh" as const), refused: fc.boolean() }),
-    fc.record({ kind: fc.constant("show" as const), ref: fc.constantFrom("one", "two") }),
+    fc.record({ kind: fc.constant("show" as const), index: fc.nat(1), ref: fc.constantFrom("one", "two") }),
   ), { maxLength: 30 }), async (steps) => {
     const world: World = { hold: undefined, owned: true, fails: false, settings: {} };
-    const { admission, read, shown, wait, time } = harness(world);
+    const { admission, read, windows, wait, time, open, held, save } = harness(world);
     // The reading a correct cache would hold, kept separately from the implementation.
-    let answer: string | undefined;
-    let good: { at: number; settings: object } | undefined;
+    let reading: { hold: string | undefined; at: number; settings: object } | undefined;
+    let reads = 0;
+    const refresh = (refused = false) => {
+      const age = reading ? time() - reading.at : -1;
+      if (world.owned && reading?.settings === world.settings && !refused && age >= 0 && age < FACTORY_RECOVERY_ADMISSION_MS) return;
+      if (world.owned) reads++;
+      reading = world.owned ? { hold: world.fails ? unreadable : world.hold, at: time(), settings: world.settings } : undefined;
+    };
     for (const step of steps) {
       if (step.kind === "world") Object.assign(world, { hold: step.hold, owned: step.owned, fails: step.fails });
-      else if (step.kind === "settings") world.settings = {};
       else if (step.kind === "wait") wait(step.ms);
-      else if (step.kind === "show") shown.set(step.ref, admission.hold(project, step.ref));
-      else {
-        const reusable = good && good.settings === world.settings
-          && (step.refused ? good.at >= time() : time() - good.at < FACTORY_RECOVERY_ADMISSION_MS);
-        const before = read.mock.calls.length;
+      else if (step.kind === "save") {
+        save();
+        if (windows.some(({ size }) => size)) refresh();
+      } else if (step.kind === "show") {
+        open(step.index, step.ref);
+        refresh();
+      } else {
         await admission.refresh(project, step.refused);
-        expect(read.mock.calls.length - before).toBe(reusable ? 0 : 1);
-        if (!reusable) {
-          if (!world.fails) answer = world.owned ? world.hold : undefined;
-          good = world.fails || world.owned ? { at: time(), settings: world.settings } : undefined;
-        }
+        refresh(step.refused);
       }
-      expect(admission.hold(project, "one")).toBe(answer);
-      for (const value of shown.values()) expect(value).toBe(answer);
+      await idle();
+      expect(read).toHaveBeenCalledTimes(reads);
+      const answer = world.owned && reading?.settings === world.settings ? reading.hold : undefined;
+      expect(held("one")).toBe(answer);
+      if (step.kind === "world" || step.kind === "wait") continue;
+      for (const shown of windows) for (const value of shown.values()) expect(value).toBe(answer);
     }
   }), { numRuns: 100 });
 });
 
+it("corrects a window after a later window was given another answer", async () => {
+  const world: World = { hold: "a", owned: true, fails: false, settings: {} };
+  const { admission, windows, open } = harness(world);
+  await admission.refresh(project);
+  open(0, "one");
+  expect(windows[0].get("one")).toBe("a");
+  // The second window hides the first one's stale answer from a cache that remembers only the last.
+  world.owned = false;
+  open(1, "one");
+  await idle();
+  expect(windows.map((shown) => shown.get("one"))).toEqual([undefined, undefined]);
+});
+
 it("shares one read among concurrent callers and one more among those refused while it ran", async () => {
   const world: World = { hold: "a", owned: true, fails: false, settings: {} };
-  const { admission, read, wait } = harness(world);
+  const { admission, read, held } = harness(world);
   let finish!: () => void;
   read.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve(() => "old"); }));
   const first = Array.from({ length: 5 }, () => admission.refresh(project));
-  wait(1);
   const refused = Array.from({ length: 5 }, () => admission.refresh(project, true));
   finish();
   await Promise.all([...first, ...refused]);
   expect(read).toHaveBeenCalledTimes(2);
-  expect(admission.hold(project, "one")).toBe("a");
+  expect(held("one")).toBe("a");
 });
 
-it("reads again when settings change while a read is running", async () => {
+it("reads again when settings change while a read is running, even for the caller that started it", async () => {
   const world: World = { hold: "new", owned: true, fails: false, settings: {} };
-  const { admission, read } = harness(world);
+  const { admission, read, held } = harness(world);
   let finish!: () => void;
   read.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve(() => "old"); }));
   const running = admission.refresh(project);
   world.settings = {};
-  const later = admission.refresh(project);
   finish();
-  await Promise.all([running, later]);
-  expect(admission.hold(project, "one")).toBe("new");
+  await running;
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(held("one")).toBe("new");
+});
+
+it("tells only the threads whose answer changed, after one ownership read for a whole list", async () => {
+  const world: World = { hold: undefined, owned: true, fails: false, settings: {} };
+  const { admission, read, owns, changed, wait } = harness(world);
+  const refs = Array.from({ length: 200 }, (_, index) => `thread ${index}`);
+  let held = refs.slice(0, 150);
+  read.mockImplementation(async () => (ref?: string) => held.includes(ref!) ? "a" : undefined);
+  await admission.refresh(project);
+  owns.mockClear();
+  const answer = admission.show(project);
+  for (const ref of refs) answer(ref);
+  // One for the list and one for the refresh it asked for.
+  expect(owns).toHaveBeenCalledTimes(2);
+  held = refs.slice(0, 149);
+  wait(FACTORY_RECOVERY_ADMISSION_MS);
+  await admission.refresh(project);
+  expect(changed.mock.calls).toEqual([[["thread 149"]]]);
 });

@@ -11101,6 +11101,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
 
   async refundThreadPrAutoDispatch(params: {
     conflictFailure?: string;
+    releaseWorkspace?: boolean;
     backend: ThreadOverlayState["backend"];
     budgetConfig: PrAutoDispatchBudgetConfig;
     threadId: string;
@@ -11139,6 +11140,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         ...record,
         pending,
         ...(params.conflictFailure ? { conflictFailure: params.conflictFailure } : {}),
+        ...(params.releaseWorkspace ? { conflictWorkspace: undefined } : {}),
       });
       this.stateDb.raw
         .prepare(

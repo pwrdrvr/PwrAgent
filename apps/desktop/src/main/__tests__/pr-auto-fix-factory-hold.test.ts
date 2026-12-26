@@ -1,49 +1,23 @@
 import { createHash } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
-import path from "node:path";
 import { expect, it, vi } from "vitest";
-import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
-import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import { buildPullRequestStatusKey, buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import type { ForgeRoutingSummary } from "@pwragent/shared/forge-routing";
-import { factoryLaunchAuthority } from "../factory/factory-launch-authority";
-import { projectSetupSnapshot } from "../factory/factory-project-setup";
-import * as leases from "../runtime-lease-manager";
 import * as navigationIndex from "../app-server/navigation-directory-index";
-import { DesktopConfigStore } from "../settings/config-store/desktop-config-store";
-import { MemoryDesktopSecretStore } from "../settings/desktop-secret-store";
-import { DesktopSettingsService } from "../settings/desktop-settings-service";
-import * as settings from "../settings/desktop-settings-singleton";
 import { createFactoryRecoveryStorage } from "../storage/factory-recovery-storage";
 import { WorkflowService } from "../workflows/workflow-service";
+import {
+  live, liveFactory, observeOwner, plan, project, threadRef, toml, useConfig, type RecoveryPorts, type Row,
+} from "./helpers/auto-fix-factory";
 import { autoFixFixture } from "./helpers/auto-fix-owner";
 
-const project = "directory:/fixture/project";
-const threadRef = buildThreadUrl({ backend: "codex", threadId: "repair" });
 /** Guidance that tells an agent a new failure will be repaired. */
 const promise = /will start a repair turn when a new failure|will receive its own repair turn/;
 
-type Fixture = Awaited<ReturnType<typeof autoFixFixture>>;
-type Owner = Pick<Fixture, "service" | "coordinator" | "registry">;
-type Automation = "none" | "observe" | "live" | "paused" | "excluded";
-type Row = { tracked?: boolean; workflow: "pr-late" | "pr-early"; automation: Automation; semiAuto: boolean; costs?: string };
-type RecoveryPorts = Parameters<Fixture["service"]["installFactoryLaunchRecovery"]>[0];
-
-function toml(row: Row): string {
-  return [
-    "[[factory.projects]]",
-    `project_key = "${project}"`,
-    ...row.tracked === undefined ? [] : [`tracked = ${row.tracked}`],
-    `workflow = "${row.workflow}"`,
-    ...row.semiAuto ? ['autopilot_mode = "semi_auto"'] : [],
-    ...row.automation === "none" ? [] : [
-      `automation_mode = "${row.automation === "observe" ? "observe" : "live"}"`,
-      `automation_paused = ${row.automation === "paused"}`,
-      `excluded_thread_refs = [${row.automation === "excluded" ? `"${threadRef}"` : ""}]`,
-      'repair_authority = "auto_push"', 'merge_authority = "observe"', "automation_spend_usd = 5",
-    ],
-    ...row.costs ? [`attested_plan_digest = "${row.costs}"`, "turn_max_usd = 0.5", "jev_max_usd = 0.02"] : [],
-    "",
-  ].join("\n");
+/** Threads whose windows were told to list Auto-fix again. */
+function watchesUpdated(registry: Awaited<ReturnType<typeof autoFixFixture>>["registry"]) {
+  const publish = vi.spyOn(registry, "publishLocalEvent");
+  return () => publish.mock.calls.flatMap(([{ notification }]) =>
+    notification.method === "thread/prWatches/updated" ? [notification.params.threadId] : []);
 }
 
 /** The rule, restated from the operator's side rather than from the implementation. */
@@ -52,60 +26,6 @@ function expectedRoute({ tracked, workflow, automation, semiAuto }: Row): "ordin
   const enrolled = tracked ?? semiAuto;
   if (automation === "none") return enrolled && workflow === "pr-late" ? "held" : "ordinary";
   return automation === "live" && enrolled && semiAuto ? "recovery" : "held";
-}
-
-function useConfig(root: string, text?: string) {
-  const configPath = path.join(root, "factory-hold.toml");
-  if (text !== undefined) writeFileSync(configPath, text);
-  const config = new DesktopConfigStore({ configPath });
-  vi.spyOn(settings, "getExistingDesktopConfigStore").mockReturnValue(config);
-  vi.spyOn(settings, "getDesktopSettingsService").mockReturnValue(new DesktopSettingsService({
-    configPath, configStore: config, env: {}, secretStore: new MemoryDesktopSecretStore(),
-  }));
-  return { read: () => readFileSync(configPath, "utf8") };
-}
-
-const plan = "d".repeat(64);
-const live: Row = { tracked: true, workflow: "pr-late", automation: "live", semiAuto: true };
-
-/** The real launch authority and recovery engine over an owner whose accounts, peers and lease a test can move. */
-function liveFactory(service: Fixture["service"]) {
-  const state = {
-    leaseHeld: true, digest: plan, holds: [] as string[], refs: [threadRef], observeOnly: false,
-    ownership: { complete: true, warnings: [] as string[] } as { complete: boolean; warnings: string[]; heldThreads?: Record<string, string> },
-  };
-  const readSetup = vi.fn(async () => {
-    const config = settings.getExistingDesktopConfigStore()!.read("factory");
-    const parsed = parseFactoryPolicy(undefined, { ref: "refs/remotes/origin/main", commitOid: "b".repeat(40), found: false },
-      config.projectPolicies?.[project]);
-    if (state.observeOnly) parsed.policy.autopilot.mode = "observe";
-    return projectSetupSnapshot(project, {
-      owner: { instanceId: "local", label: "Fixture" }, ownership: state.ownership, localThreadRefs: state.refs,
-      config, localOnly: false, modelPlan: () => ({ digest: state.digest, summaries: [], holds: [...state.holds] }),
-    }, parsed);
-  });
-  vi.spyOn(leases, "getExistingRuntimeLeaseManager").mockReturnValue(
-    { snapshot: () => ({ leaseHeld: state.leaseHeld }) } as unknown as ReturnType<typeof leases.getExistingRuntimeLeaseManager>,
-  );
-  const authority = factoryLaunchAuthority({
-    readSetup, leaseHeld: () => state.leaseHeld, primaryRepository: async () => "fixture/project",
-    store: {} as Parameters<typeof factoryLaunchAuthority>[0]["store"],
-  });
-  service.installFactoryLaunchRecovery(authority as unknown as RecoveryPorts);
-  return { state, readSetup };
-}
-
-function observeOwner({ service, coordinator, registry }: Owner, pr: Fixture["pr"]) {
-  service["threadForgeDirectoryKey"] = () => project;
-  coordinator["options"].getCurrentPr = () => pr;
-  coordinator["options"].getBudgetConfig = () => ({ capacity: 1000, refillPerMinute: 1000, pauseWhenEmpty: false });
-  return {
-    wake: vi.spyOn(registry, "submitTurnIfIdle").mockResolvedValue(
-      { status: "started", turnId: "repair-turn" } as Awaited<ReturnType<typeof registry.submitTurnIfIdle>>,
-    ),
-    activity: vi.spyOn(service["prActivity"], "record"),
-    poll: async () => await service["handlePrAutoDispatchSnapshots"]([pr], Date.now()),
-  };
 }
 
 it("repairs, routes or visibly holds every saved Factory policy", async () => {
@@ -382,20 +302,167 @@ it("cancels a countdown the owner setup refuses, then repairs once after the ope
   expect(wake).not.toHaveBeenCalled();
 });
 
-it("drops a live hold for the retry once another process owns Factory", async () => {
+it("drops a live hold for the retry once another process owns Factory, and tells the window that showed it", async () => {
   const fixture = await autoFixFixture();
-  const { service, store, identity, pr, root } = fixture;
+  const { service, registry, store, identity, pr, root } = fixture;
   const { poll } = observeOwner(fixture, pr);
   await store.setThreadPullRequests({ ...identity, prs: [pr] });
   useConfig(root, toml(live));
   const { state } = liveFactory(service);
   await poll();
   expect((await service.getThreadPullRequestAutomationStatus(identity, identity)).autoFixHold).toMatch(/model costs/);
+  const listed = async () => (await service["listThreadPrAutoFixStates"](identity))[0]?.hold;
+  expect(await listed()).toMatch(/model costs/);
 
+  const published = watchesUpdated(registry);
   state.leaseHeld = false;
   await poll();
+  expect(published()).toContain("repair");
+  expect(await listed()).toBeUndefined();
   expect(await store.getThreadPrAutoDispatchPending(identity)).toBeDefined();
   expect((await service.getThreadPullRequestAutomationStatus(identity, identity)).autoFixHold).toBeUndefined();
+});
+
+it("holds a repair whose setup read fails, then repairs the same head once the setup reads again", async () => {
+  const fixture = await autoFixFixture();
+  const { service, coordinator, store, identity, pr, root } = fixture;
+  const { wake, activity, poll } = observeOwner(fixture, pr);
+  await store.setThreadPullRequests({ ...identity, prs: [pr] });
+  useConfig(root, toml({ ...live, costs: plan }));
+  const start = Date.now();
+  let elapsed = 0;
+  vi.spyOn(Date, "now").mockImplementation(() => start + elapsed);
+  const { state } = liveFactory(service);
+  const fire = async () => {
+    const record = await store.getThreadPrAutoDispatchPending(identity);
+    await coordinator.sendPendingNow({ ...identity, fingerprint: record!.pending.fingerprint });
+  };
+  await poll();
+  state.unreadable = true;
+  await fire();
+  expect(activity.mock.calls.map(([event]) => event.message))
+    .toContain("Cancelled: PR Late recovery held. Cannot read this project's Factory setup.");
+  expect((await service.getThreadPullRequestAutomationStatus(identity, identity)).autoFixHold).toMatch(/Cannot read/);
+
+  // One failed read must not spend the head for good.
+  state.unreadable = false;
+  elapsed = 60_000;
+  await poll();
+  await fire();
+  expect(service["launchRecovery"]!.receipt(pr)).toBeDefined();
+  expect(wake).not.toHaveBeenCalled();
+});
+
+it("lets go of the branch when the owner setup refuses a merge conflict it already claimed", async () => {
+  const fixture = await autoFixFixture();
+  const { service, coordinator, store, identity, pr, root } = fixture;
+  const { wake, activity, poll } = observeOwner(fixture, pr);
+  const start = Date.now();
+  let elapsed = 0;
+  vi.spyOn(Date, "now").mockImplementation(() => start + elapsed);
+  const claim = store.claimMergeConflictWorkflow.bind(store);
+  const refusals = {
+    "setup refuses": (state: ReturnType<typeof liveFactory>["state"]) => { state.digest = "e".repeat(64); },
+    "another process takes Factory": (state: ReturnType<typeof liveFactory>["state"]) => { state.leaseHeld = false; },
+  };
+  for (const [index, [label, refuse]] of Object.entries(refusals).entries()) {
+    Object.assign(pr, {
+      headSha: String(index).repeat(40), headRefName: "topic", baseRefName: "main", baseSha: "b".repeat(40),
+      state: "passing", checkState: "passing", mergeState: "conflicting",
+    });
+    await store.setThreadPullRequests({ ...identity, prs: [pr] });
+    await coordinator.resetForOperator(identity);
+    activity.mockClear();
+    useConfig(root, toml({ ...live, costs: plan }));
+    const { state } = liveFactory(service);
+    const fire = async () => {
+      const record = await store.getThreadPrAutoDispatchPending(identity);
+      if (record) await coordinator.sendPendingNow({ ...identity, fingerprint: record.pending.fingerprint });
+    };
+    // Recovery reads the setup again after it claims the branch.
+    vi.spyOn(store, "claimMergeConflictWorkflow").mockImplementationOnce(async (params) => {
+      const claimed = await claim(params);
+      expect(claimed, label).toBe(true);
+      refuse(state);
+      return claimed;
+    });
+    await poll();
+    await fire();
+    expect(service["launchRecovery"]!.receipt(pr), label).toBeUndefined();
+
+    Object.assign(state, { digest: plan, leaseHeld: true });
+    elapsed += 60_000;
+    await poll();
+    await fire();
+    expect.soft(service["launchRecovery"]!.receipt(pr), `repaired: ${label}`).toBeDefined();
+    expect.soft(activity.mock.calls.map(([event]) => event.message).join("\n"), label).not.toMatch(/Interrupted conflict publication/);
+  }
+  expect(wake).not.toHaveBeenCalled();
+});
+
+it("checks a hold again before it cancels a countdown that outlasted the reading", async () => {
+  const fixture = await autoFixFixture();
+  const { service, coordinator, store, identity, pr, root } = fixture;
+  const { activity, poll } = observeOwner(fixture, pr);
+  await store.setThreadPullRequests({ ...identity, prs: [pr] });
+  useConfig(root, toml({ ...live, costs: plan }));
+  const start = Date.now();
+  let elapsed = 0;
+  vi.spyOn(Date, "now").mockImplementation(() => start + elapsed);
+  const { state } = liveFactory(service);
+  state.leaseHeld = false;
+  await poll();
+  const pending = await store.getThreadPrAutoDispatchPending(identity);
+  Object.assign(state, { leaseHeld: true, ownership: { complete: false, warnings: ["Workshop did not answer."] } });
+  expect((await service.getThreadPullRequestAutomationStatus(identity, identity)).autoFixHold).toMatch(/Workshop did not answer/);
+
+  state.ownership = { complete: true, warnings: [] };
+  elapsed = 60_000;
+  await coordinator.sendPendingNow({ ...identity, fingerprint: pending!.pending.fingerprint });
+  expect(activity.mock.calls.map(([event]) => event.message).join("\n")).not.toMatch(/Workshop did not answer/);
+  expect(service["launchRecovery"]!.receipt(pr)).toBeDefined();
+});
+
+it("reads every project's setup at once in a poll, and tells each thread at most once", async () => {
+  const fixture = await autoFixFixture();
+  const { service, registry, store, pr, root } = fixture;
+  const projects = Array.from({ length: 4 }, (_, index) => `directory:/fixture/p${index}`);
+  const threads = Array.from({ length: 40 }, (_, index) => ({
+    backend: "codex" as const, threadId: `t${index}`, project: projects[index % projects.length],
+    pr: { ...pr, number: 100 + index, url: `https://github.com/fixture/project/pull/${100 + index}` },
+  }));
+  useConfig(root, projects.map((key) => toml({ ...live, costs: plan }).replace(project, key)).join("\n"));
+  liveFactory(service);
+  let running = 0;
+  let together = 0;
+  const readRecoveryHolds = vi.fn(async () => {
+    together = Math.max(together, ++running);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    running--;
+    return () => "Workshop did not answer.";
+  });
+  service.installFactoryLaunchRecovery({ readRecoveryHolds, readAutomation: async () => undefined } as unknown as RecoveryPorts);
+  service["threadForgeDirectoryKey"] = ({ threadId }) => threads.find((thread) => thread.threadId === threadId)?.project;
+  vi.spyOn(store, "listPrAutoDispatchCandidates").mockResolvedValue(threads.map(({ backend, threadId, pr }) => ({
+    backend, threadId, prKey: buildPullRequestStatusKey(pr),
+  })) as Awaited<ReturnType<typeof store.listPrAutoDispatchCandidates>>);
+  for (const { backend, threadId, pr } of threads) {
+    service["primaryPrThreadsByKey"].set(buildThreadIdentityKey(backend, threadId), [buildPullRequestStatusKey(pr)]);
+  }
+  const published = watchesUpdated(registry);
+  const rows = await service["listThreadPrAutoFixStates"]();
+  expect(rows.filter(({ hold }) => hold)).toEqual([]);
+  await vi.waitFor(() => expect(published()).toHaveLength(threads.length));
+  expect(new Set(published()).size).toBe(threads.length);
+  expect(readRecoveryHolds).toHaveBeenCalledTimes(projects.length);
+
+  readRecoveryHolds.mockClear();
+  together = 0;
+  const start = Date.now();
+  vi.spyOn(Date, "now").mockImplementation(() => start + 60_000);
+  await service["handlePrAutoDispatchSnapshots"](threads.map(({ pr }) => pr), Date.now());
+  expect(readRecoveryHolds).toHaveBeenCalledTimes(projects.length);
+  expect(together).toBe(projects.length);
 });
 
 it("reads the owner setup once a minute for a held project, however often its PR is polled", async () => {
@@ -442,12 +509,12 @@ it("tells an agent, a window and the routing summary about an unconfirmed plan b
 
   // A window never waits for the owner setup. It is told to list again instead.
   liveFactory(service);
-  const published = vi.spyOn(service, "refreshPrAutoFixStates");
+  const published = watchesUpdated(registry);
   const listed = async () => (await service["listThreadPrAutoFixStates"](identity))[0]?.hold;
   expect(await listed()).toBeUndefined();
-  await vi.waitFor(() => expect(published).toHaveBeenCalledOnce());
+  await vi.waitFor(() => expect(published()).toEqual(["repair"]));
   expect(await listed()).toMatch(reason);
-  expect(published).toHaveBeenCalledOnce();
+  expect(published()).toEqual(["repair"]);
 
   liveFactory(service);
   vi.spyOn(service as unknown as { workflowProject: () => string }, "workflowProject").mockReturnValue("/fixture/project");

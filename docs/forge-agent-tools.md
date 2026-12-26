@@ -174,15 +174,22 @@ owner's live setup knows:
 | Thread ownership incomplete, or an offline peer holds the thread | Held |
 | The thread's active workspace is not the project's checkout | Held |
 | The repository's own policy requires observation | Held |
+| The setup cannot be read | Held |
 | Another PwrAgent process owns Factory | Refunded and retried every 30 seconds, because it can change at any time |
 
 `readAutomation` and `readRecoveryHolds` in `factory-launch-authority.ts` apply
 the same rules, so a refusal always has a reason. A setup read lists every
 thread, model and account and asks connected peers, so one read answers for the
 whole project for a minute (`factory-recovery-admission.ts`). Saved Factory
-settings and a refusal at dispatch both force a new read. The remembered answer
-only explains and holds. Recovery still takes its own fresh reading before it
-claims a head.
+settings and a refusal at dispatch both force a new read. An answer says nothing
+once the settings change or another process owns Factory. A poll reads all of
+its projects' setups at once, and only threads whose answer changed are listed
+again. The remembered answer only explains and holds. Recovery still takes its
+own fresh reading before it claims a head.
+
+A refused repair is refunded and keeps its head, so the next poll after the hold
+clears schedules it again. That includes a merge conflict whose branch recovery
+had already claimed: without a receipt nothing started, so the claim is let go.
 
 Turning tracking off leaves `workflow = "pr-late"` in `config.toml`. That
 preference alone never takes a project away from ordinary Auto-fix. A head PR
