@@ -81,9 +81,11 @@ class Fleet {
     // Every computer is accounted for, and one that is away never looks current.
     expect(coverage.map(({ route }) => route.id)).toEqual(owners);
     for (const { route, state } of coverage) if (this.machines.get(route.id).state !== "live") expect(state).not.toBe("current");
+    const refused = new Set(coverage.filter(({ state }) => state === "denied").map(({ route }) => route.id));
     for (const { route, stale } of items) {
       const { state } = this.machines.get(route.id);
-      expect(state).not.toBe("denied");
+      // What a refused computer said before does not stay on the phone.
+      expect(refused.has(route.id)).toBe(false);
       if (state === "offline") expect(stale).toBe(true);
     }
   }
@@ -188,5 +190,57 @@ const told = { type: "announce", id: "a" }, more = { type: "more" }, rest = { ty
 it("reads again when an item opens above the pages while the next one loads", () =>
   converges([opened(1), opened(2), opened(3), told, rest, opened(6), more, rest]));
 
+it("reads again when an item opens above a longer list that is being refreshed", () =>
+  converges([opened(1), opened(2), opened(3), opened(4), { type: "sync", id: "a" }, more, rest,
+    opened(5), told, { type: "wait", ms: 1000 }, opened(6), { type: "answer", index: 0, how: "reply" }, rest]));
+
+it("marks the items of a computer that went away as old", () =>
+  converges([opened(1), { type: "sync", id: "a" }, { type: "link", id: "a", state: "offline" }]));
+
+it("drops the items of a computer that refuses the next read", () =>
+  converges([opened(1), { type: "sync", id: "a" }, rest, opened(2), told, { type: "wait", ms: 1000 }, { type: "answer", index: 0, how: "denied" }]));
+
 it("drops an item that opened and closed between two announcements", () =>
   converges([{ type: "sync", id: "a" }, opened(1), { type: "order", order: "oldest" }, { type: "close", id: "a", index: 0 }]));
+
+it.each([16, 32, 64])("reads each of %i computers once, then only the one that changed", async count => {
+  const ids = Array.from({ length: count }, (_, i) => "m" + String(i).padStart(2, "0")), asked = [];
+  const revisions = new Map(ids.map(id => [id, "00".repeat(8)]));
+  let pending = [], peak = 0;
+  const stop = new AbortController(), reads = new InboxReads(() => {}, stop.signal), session = {};
+  const follow = () => reads.follow(ids.map(id => ({ id, host: {}, name: id, writable: true, state: "live", session, revision: revisions.get(id),
+    read: () => new Promise(resolve => {
+      asked.push(id);
+      peak = Math.max(peak, pending.push(() => resolve(encodeInboxReply("list", { total: 64, revision: Uint8Array.from(Buffer.from(revisions.get(id), "hex")), projects: [],
+        items: Array.from({ length: 50 }, (_, i) => ({ key: id + "-" + String(i).padStart(3, "0"), kind: "todo", label: "To-do", title: "Item", openedAtMs: 1000 - i, backend: "codex", threadId: "t" })),
+        next: { openedAtMs: 951, key: id + "-049" } }))));
+    }) })), true);
+  const drain = async () => {
+    while (pending.length) {
+      const batch = pending;
+      pending = [];
+      for (const answer of batch) answer();
+      await vi.advanceTimersByTimeAsync(0);
+    }
+  };
+  follow();
+  await drain();
+  expect([...asked].sort()).toEqual(ids);
+  expect(peak).toBeLessThanOrEqual(4);
+  // The whole first page of every computer is in one order.
+  expect(reads.view().items.length).toBe(49 * count + 1);
+  // Any number of dashboard updates that move no inbox reads nothing.
+  asked.length = 0;
+  for (let i = 0; i < 100; i++) follow();
+  await vi.advanceTimersByTimeAsync(600_000);
+  expect(asked).toEqual([]);
+  expect(vi.getTimerCount()).toBe(0);
+  // A burst of changes on one computer is one read, and one more after it.
+  for (let i = 1; i <= 100; i++) { revisions.set("m07", String(i).padStart(2, "0").slice(-2).repeat(8)); follow(); }
+  await drain();
+  await vi.advanceTimersByTimeAsync(1000);
+  await drain();
+  expect(new Set(asked)).toEqual(new Set(["m07"]));
+  expect(asked.length).toBeLessThanOrEqual(2);
+  stop.abort();
+});

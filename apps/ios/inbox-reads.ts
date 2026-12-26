@@ -239,8 +239,8 @@ export class InboxReads {
 
   /** One computer's next page, or its pages again from the top. */
   private async read(route: InboxRoute, entry: Entry, extend: boolean) {
-    const { generation } = this;
-    const current = () => !this.signal.aborted && generation === this.generation && this.entries.get(route.id) === entry;
+    // Another order or filter starts new entries, and so does a lost link.
+    const current = () => !this.signal.aborted && this.entries.get(route.id) === entry;
     const projects = this.filters()?.(route.id), filter = String(projects);
     entry.reading = true;
     entry.dirty = false;

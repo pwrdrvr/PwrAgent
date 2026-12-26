@@ -179,6 +179,20 @@ it("tells the phone when a link may not answer requests, and hides nothing else"
   expect(desks.get(owner.id)!.respond).not.toHaveBeenCalled();
 });
 
+it("refuses an answer when the link loses that right while the owner checks the request", async () => {
+  const { phone, owner, desks } = await connected();
+  const { state, entries, respond } = desks.get(owner.id)!;
+  // An edit that names no file is read together with its thread.
+  state.serverRequests = [{ backend: "codex", createdAt: 100, notification: { method: "item/fileChange/requestApproval",
+    params: { threadId: "same", turnId: "turn", requestId: "edit", itemId: "change" } } as AppServerPendingRequestNotification }];
+  const shown = await open(phone.viewer, owner.id, "approval");
+  entries.mockClear();
+  entries.mockImplementationOnce(async () => { owner.state.decides = false; return []; });
+  await expect(decide(phone.viewer, owner.id, shown, "accept")).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(entries).toHaveBeenCalledTimes(1);
+  expect(respond).not.toHaveBeenCalled();
+});
+
 it("refuses to read a computer whose build predates the inbox, and keeps the session", async () => {
   const { phone, owner } = await connected(10);
   await expect(list(phone.viewer, owner.id)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });

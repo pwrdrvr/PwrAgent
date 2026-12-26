@@ -140,6 +140,12 @@ selected details when a seen batch or pending set changes. Existing reconnect an
 stream recovery markers also refetch the queues. Viewers with both subscriptions
 may receive both markers; in-flight reads coalesce refreshes.
 
+A phone reads the same queues as one list per owner, `connect.inbox` (CONNECT v11).
+The owner builds each reply from these services and stores nothing. The list is
+ordered by when an item opened, pages by position, and carries no prompt or diff;
+one item’s read does. See
+[the action inbox](rfc/pwragent-federation-protocol-v3.md) in the PWF3 RFC.
+
 Remote seen keys are `remote-operator:<encoded owner>:<encoded local item key>`.
 Main dispatch splits one renderer batch by owner and strips that projection before
 writing. Repeated marks and reads make no commits. The checked write budget is one
