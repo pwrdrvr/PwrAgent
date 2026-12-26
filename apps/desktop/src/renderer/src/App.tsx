@@ -4532,7 +4532,8 @@ function DesktopAppShell(props: {
     allMachinesNav,
     desktopApi,
   );
-  const threadViewProps = buildThreadViewProps();
+  // Keep this builder separate when minifying so the shell stays within the V8 bytecode budget.
+  const threadViewProps = buildThreadViewProps.call(undefined);
 
   function buildThreadViewProps() {
     return (

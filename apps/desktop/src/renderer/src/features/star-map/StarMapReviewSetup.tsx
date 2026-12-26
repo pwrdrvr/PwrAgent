@@ -243,6 +243,7 @@ export function StarMapReviewSetup(props: StarMapReviewSetupProps) {
     requestedRunMode: runMode,
     reviewerBackend: props.thread.source,
     reviewerSummary: props.backend,
+    cyberAccessProgram: props.thread.source === "codex" ? props.thread.cyberAccessProgram : undefined,
     thread: props.thread,
     workspaceCwd,
   });

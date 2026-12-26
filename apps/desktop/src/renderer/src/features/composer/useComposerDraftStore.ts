@@ -22,7 +22,7 @@ import type {
 import type { ProviderConcurrencyWaitState } from "@pwragent/shared/provider-automation-policy";
 import type {
   AppServerCollaborationModeRequest,
-  ModelSettingsRecent,
+  ReviewerSettings,
   ReviewAfterAction,
   ReviewRunMode,
 } from "@pwragent/shared/contracts/agent";
@@ -113,7 +113,7 @@ export type ComposerQueuedTurnSnapshot = {
      * released client-side; without it that release would silently fall back
      * to the thread's own provider.
      */
-    reviewer?: ModelSettingsRecent;
+    reviewer?: ReviewerSettings;
   };
 };
 

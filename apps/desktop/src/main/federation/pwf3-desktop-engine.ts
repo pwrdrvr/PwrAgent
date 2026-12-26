@@ -2362,8 +2362,17 @@ function nativeDurable({ request }: Durable, steer: boolean) {
     && request.input.length === 1 && item?.type === "text" && Object.keys(item).every(key => key === "type" || key === "text");
 }
 
+// No released schema carries the field. An owner that never saw it would run
+// the review without the operator's choice.
+function refuseRemoteReviewAccess(program: Input<"startReview">["cyberAccessProgram"]): void {
+  if (program) {
+    throw new Error("Cyber access for one review can only be chosen on the machine that owns the thread. Change it on the thread instead.");
+  }
+}
+
 function scheduledReviewInput(review: Input<"createScheduledThreadAction">["review"]) {
   if (!review) return;
+  refuseRemoteReviewAccess(review.cyberAccessProgram);
   const { target } = review;
   if (target.type === "commit") return { ...review, target: { ...target, title: target.title ?? undefined } };
   if (target.type === "pullRequest") return { ...review, target: { type: target.type, url: target.url } };
@@ -4189,6 +4198,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   }
 
   override async startReview(request: Input<"startReview">) {
+    refuseRemoteReviewAccess(request.cyberAccessProgram);
     const client = this.native();
     if (!client) return super.startReview(request);
     const thread = identity(request);

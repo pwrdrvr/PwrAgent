@@ -1,6 +1,6 @@
 import { parseArtifactSlashCommand } from "@pwragent/shared/artifact-review";
 import { useAccessReset } from "./CyberAccess";
-import { isDaybreak, isRetiredDaybreakAlias, modelCyberPrograms, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
+import { isDaybreak, isRetiredDaybreakAlias, modelCyberPrograms, reviewCyberProgram, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { useTokenMiserComposerConsent } from "./useTokenMiserComposerConsent";
 import { codexAudioAttachmentLabel } from "@pwragent/shared/codex-audio";
 import { transcriptImagePreviewUrl } from "@pwragent/shared/transcript-image-sources";
@@ -193,6 +193,7 @@ import type {
   AppServerCollaborationModeRequest,
   CodexMcpInventoryDetail,
   ModelSettingsRecent,
+  ReviewerSettings,
   RenderComposerPdfPreviewResponse,
   ReviewAfterAction,
   ReviewRunMode,
@@ -1159,7 +1160,7 @@ type QueuedTurnDraft = {
   fileAttachments: ComposerFileAttachment[];
   scheduledSendAt?: number;
   reviewCommand?: {
-    reviewer?: ModelSettingsRecent;
+    reviewer?: ReviewerSettings;
     cwd?: string;
     displayText: string;
     runMode?: ReviewRunMode;
@@ -1244,7 +1245,7 @@ type ReviewConfigState = {
    * panel's state so it clears whenever the panel closes: a reviewer override
    * applies to one review, never to the thread.
    */
-  reviewer?: ModelSettingsRecent;
+  reviewer?: ReviewerSettings;
   /** One-shot to-do review request id that opened this panel, kept after the prop clears. */
   reviewRequestId?: number;
   reviewTodo?: ScheduledThreadReviewPayload["todo"];
@@ -1549,13 +1550,15 @@ function claudeCodeReviewCommands(params: {
  */
 function resolveReviewerSelection(params: {
   backends?: BackendSummary[];
-  override?: ModelSettingsRecent;
+  override?: ReviewerSettings;
   reviewerBackends: BackendSummary[];
   threadBackend?: AppServerBackendKind;
+  threadCyberProgram?: CyberAccessProgram;
   threadModel?: string;
   threadReasoningEffort?: string;
 }): {
   backend?: AppServerBackendKind;
+  cyberAccessProgram?: CyberAccessProgram;
   fallback: boolean;
   model?: ModelOption;
   reasoningEffort?: string;
@@ -1589,6 +1592,15 @@ function resolveReviewerSelection(params: {
     : fallbackSummary ? undefined : params.threadReasoningEffort;
   return {
     backend: backendKind,
+    // The owner applies the same rule to a review that names no program.
+    cyberAccessProgram: backendKind === "codex"
+      ? reviewCyberProgram({
+          chosen: params.override?.cyberAccessProgram,
+          threadProgram: params.threadBackend === "codex" ? params.threadCyberProgram : undefined,
+          sameModel: !params.override?.model || params.override.model === params.threadModel,
+          model,
+        })
+      : undefined,
     fallback: Boolean(fallbackSummary),
     model,
     reasoningEffort: getReasoningEffortValue(summary, model, requestedReasoning),
@@ -3642,6 +3654,47 @@ function useComposerAutocompleteEffects({
   }, [autocompleteKey, dismissedAutocompleteKey, setDismissedAutocompleteKey]);
 }
 
+function resolveComposerCommandSupport(
+  props: ComposerProps,
+  isLaunchpad: boolean,
+  backend: BackendSummary | undefined,
+) {
+  const compactCommand = findComposerCompactCommand(
+    props.providerCommands,
+    props.thread?.source,
+  );
+  const supportsCompactCommand = Boolean(compactCommand);
+  const supportsForkCommand = Boolean(
+    !isLaunchpad
+    && props.thread
+    && backend?.capabilities.forkThread
+    && props.onForkThread,
+  );
+  const supportsSubthreadCommand = Boolean(
+    !isLaunchpad && props.thread && props.onCreateSubthread,
+  );
+  const supportsMcpInventory =
+    !isLaunchpad
+    && props.thread?.source === "codex"
+    && Boolean(props.onShowMcpInventory);
+  // The menu row also serves Claude. `/mcp` stays Codex-only: Claude Code
+  // has its own `/mcp` command.
+  const mcpInventoryAgent =
+    !isLaunchpad
+    && props.onShowMcpInventory
+    && (props.thread?.source === "codex" || props.thread?.source === "claude")
+      ? props.thread.source
+      : undefined;
+  return {
+    compactCommand,
+    supportsCompactCommand,
+    supportsForkCommand,
+    supportsSubthreadCommand,
+    supportsMcpInventory,
+    mcpInventoryAgent,
+  };
+}
+
 function useComposerController(props: ComposerProps) {
   const configurationReadOnly = Boolean(props.thread) && props.threadConfigurationReady === false;
   const preview = configurationReadOnly ? props.threadConfigurationPreview : undefined;
@@ -4649,32 +4702,14 @@ function useComposerController(props: ComposerProps) {
     backend?.kind.startsWith("acp:") === true
       ? backend.capabilities.startReview !== false
       : true;
-  const compactCommand = findComposerCompactCommand(
-    props.providerCommands,
-    props.thread?.source,
-  );
-  const supportsCompactCommand = Boolean(compactCommand);
-  const supportsForkCommand = Boolean(
-    !isLaunchpad
-    && props.thread
-    && backend?.capabilities.forkThread
-    && props.onForkThread,
-  );
-  const supportsSubthreadCommand = Boolean(
-    !isLaunchpad && props.thread && props.onCreateSubthread,
-  );
-  const supportsMcpInventory =
-    !isLaunchpad
-    && props.thread?.source === "codex"
-    && Boolean(props.onShowMcpInventory);
-  // The menu row also serves Claude. `/mcp` stays Codex-only: Claude Code
-  // has its own `/mcp` command.
-  const mcpInventoryAgent =
-    !isLaunchpad
-    && props.onShowMcpInventory
-    && (props.thread?.source === "codex" || props.thread?.source === "claude")
-      ? props.thread.source
-      : undefined;
+  const {
+    compactCommand,
+    supportsCompactCommand,
+    supportsForkCommand,
+    supportsSubthreadCommand,
+    supportsMcpInventory,
+    mcpInventoryAgent,
+  } = resolveComposerCommandSupport(props, isLaunchpad, backend);
   // No `/unlock`: a locked thread's composer is disabled, and its lock card
   // carries Unlock.
   const {
@@ -8029,7 +8064,7 @@ function useComposerController(props: ComposerProps) {
     afterReview?: ReviewAfterAction;
     codeReviewLevel?: ClaudeCodeReviewLevel;
     target: AppServerReviewTarget;
-    reviewer?: ModelSettingsRecent;
+    reviewer?: ReviewerSettings;
   }, options?: {
     queueClaimed?: boolean;
     queued?: QueuedTurnDraft;
@@ -8093,7 +8128,7 @@ function useComposerController(props: ComposerProps) {
       : reviewerResolved ? reviewCommand.reviewer : reviewConfig?.reviewer;
     // A thread whose provider cannot review sends the row's default reviewer;
     // omitting it would ask the thread's own provider to review.
-    const submittedReviewer =
+    const submittedReviewer: ReviewerSettings | undefined =
       pickedReviewer
       ?? (!reviewerResolved && reviewerSelection.fallback && reviewerSelection.backend
         ? { backend: reviewerSelection.backend }
@@ -8106,6 +8141,8 @@ function useComposerController(props: ComposerProps) {
     const submittedReasoningEffort = reviewerResolved
       ? reviewCommand.reviewer?.reasoningEffort
       : reviewerSelection.reasoningEffort;
+    // Only a choice made for this review is sent; the owner inherits the rest.
+    const submittedCyberProgram = submittedReviewer?.cyberAccessProgram;
     const hookDecision = options?.queued || options?.tokenMiserDecisionMade
       ? undefined : confirmTokenMiserSend({
         kind: "review",
@@ -8213,6 +8250,7 @@ function useComposerController(props: ComposerProps) {
               ...(submittedReasoningEffort
                 ? { reasoningEffort: submittedReasoningEffort }
                 : {}),
+              ...(submittedCyberProgram ? { cyberAccessProgram: submittedCyberProgram } : {}),
             }
           : {
               ...(selectedModelOption?.id
@@ -8694,6 +8732,7 @@ function useComposerController(props: ComposerProps) {
       reviewerChosen: Boolean(config?.reviewer),
       reviewerBackend: reviewerSelection.backend,
       reviewerSummary: reviewerSelection.summary,
+      cyberAccessProgram: reviewerSelection.cyberAccessProgram,
       thread: props.thread,
       workspaceCwd: config?.workspaceCwd,
     }) : reviewRunModeDecision;
@@ -9694,7 +9733,7 @@ function useComposerController(props: ComposerProps) {
       afterReview?: ReviewAfterAction;
       codeReviewLevel?: ClaudeCodeReviewLevel;
       target: AppServerReviewTarget;
-      reviewer?: ModelSettingsRecent;
+      reviewer?: ReviewerSettings;
     },
     options?: { scheduledSendAt?: number; batchContinuation?: boolean },
   ): Promise<true | string> | undefined => {
@@ -9708,6 +9747,7 @@ function useComposerController(props: ComposerProps) {
               backend: reviewerSelection.backend,
               model: reviewerSelection.model?.id,
               reasoningEffort: reviewerSelection.reasoningEffort,
+              cyberAccessProgram: reviewConfig?.reviewer?.cyberAccessProgram,
             }
           : undefined);
       enqueueQueuedTurnInScope(composerScopeKey, {
@@ -9790,6 +9830,9 @@ function useComposerController(props: ComposerProps) {
                 reviewBackend: reviewerSelection.backend,
                 model: reviewerSelection.model?.id,
                 reasoningEffort: reviewerSelection.reasoningEffort,
+                ...(submittedReviewConfig?.reviewer?.cyberAccessProgram
+                  ? { cyberAccessProgram: submittedReviewConfig.reviewer.cyberAccessProgram }
+                  : {}),
               }
             : {
                 model: submittedThread.model,
@@ -9834,6 +9877,7 @@ function useComposerController(props: ComposerProps) {
               backend: response.action.review.reviewBackend,
               model: response.action.review.model,
               reasoningEffort: response.action.review.reasoningEffort,
+              cyberAccessProgram: response.action.review.cyberAccessProgram,
             } } : {}),
           },
         });
@@ -12876,6 +12920,7 @@ function useComposerController(props: ComposerProps) {
       override: reviewConfig?.reviewer,
       reviewerBackends: reviewerOverridesSupported ? reviewerBackendOptions : [],
       threadBackend: props.thread?.source,
+      threadCyberProgram: currentSettings?.cyberAccessProgram,
       threadModel: selectedModelOption?.id,
       threadReasoningEffort: supportsReasoning ? selectedReasoningEffort : undefined,
     });
@@ -12899,6 +12944,7 @@ function useComposerController(props: ComposerProps) {
           reviewerChosen: Boolean(reviewConfig?.reviewer),
           reviewerBackend: reviewerSelection.backend,
           reviewerSummary: reviewerSelection.summary,
+          cyberAccessProgram: reviewerSelection.cyberAccessProgram,
           thread: props.thread,
           workspaceCwd: reviewConfig?.workspaceCwd,
         })
@@ -12987,7 +13033,7 @@ function useComposerController(props: ComposerProps) {
       : -1;
 
     const patchReviewer = (
-      build: (current: ModelSettingsRecent | undefined) => ModelSettingsRecent | undefined,
+      build: (current: ReviewerSettings | undefined) => ReviewerSettings | undefined,
     ): void => {
       setReviewConfig((current) => {
         const base =
@@ -16276,9 +16322,36 @@ function useComposerController(props: ComposerProps) {
         onChange: (value) => {
           patchReviewer((current) => {
             const backend = current?.backend ?? reviewerBackend;
-            return backend ? { backend, model: value } : current;
+            const program = current?.cyberAccessProgram;
+            return backend ? {
+              backend,
+              model: value,
+              ...(program && modelCyberPrograms(findModelOption(reviewerModelOptions, value)).includes(program)
+                ? { cyberAccessProgram: program }
+                : {}),
+            } : current;
           });
         },
+        showCyberAvailability: reviewerBackend === "codex",
+        // Another machine takes no choice for one review, so its reviews keep
+        // the thread's access.
+        ...(reviewerBackend === "codex" && reviewerAuthorityKey === "local" ? {
+          cyber: {
+            scope: "review" as const,
+            program: reviewerSelection.cyberAccessProgram,
+            onSelect: (cyberAccessProgram: CyberAccessProgram, value?: string) => {
+              const model = value ?? reviewerSelection.model?.id;
+              const reasoningEffort = model === reviewerSelection.model?.id
+                ? reviewerSelection.reasoningEffort : undefined;
+              patchReviewer(() => ({
+                backend: "codex",
+                ...(model ? { model } : {}),
+                ...(reasoningEffort ? { reasoningEffort } : {}),
+                cyberAccessProgram,
+              }));
+            },
+          },
+        } : {}),
       },
       ...(stops.length > 0 || hasModelDefault ? {
         effort: {
@@ -16297,6 +16370,7 @@ function useComposerController(props: ComposerProps) {
                   ? { model: reviewerSelection.model.id }
                   : {}),
                 reasoningEffort,
+                ...(current?.cyberAccessProgram ? { cyberAccessProgram: current.cyberAccessProgram } : {}),
               };
             });
           },

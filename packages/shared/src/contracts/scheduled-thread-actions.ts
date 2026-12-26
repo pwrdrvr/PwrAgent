@@ -276,6 +276,8 @@ export type ScheduledThreadReviewPayload = {
   reasoningEffort?: string;
   serviceTier?: string;
   fastMode?: boolean;
+  /** See `StartReviewRequest.cyberAccessProgram`. */
+  cyberAccessProgram?: StartReviewRequest["cyberAccessProgram"];
 };
 
 export type ScheduledThreadAction = {

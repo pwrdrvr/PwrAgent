@@ -4,6 +4,7 @@ import { type BackendSummary } from "@pwragent/shared/contracts/backend";
 import { type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { type ReviewRunMode } from "@pwragent/shared/contracts/agent";
 import { prefersClaudeCodeReview } from "../../../shared/review-command";
+import { isDaybreak, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { formatBackendLabel } from "./backend-label";
 
 export { prefersClaudeCodeReview };
@@ -47,6 +48,9 @@ function backendLabel(
 export const PULL_REQUEST_SET_RUN_MODE_REASON =
   "PwrAgent Sub Agent is required because a combined review covers several pull requests, and Codex's own reviewer takes one.";
 
+export const DAYBREAK_RUN_MODE_REASON =
+  "PwrAgent Sub Agent is required because Codex's own reviewer cannot request Daybreak.";
+
 export function resolveReviewRunMode(params: {
   ownerSummary?: BackendSummary;
   /** Several pull requests reviewed together, which only a managed reviewer or Claude Code takes. */
@@ -56,6 +60,8 @@ export function resolveReviewRunMode(params: {
   reviewerChosen?: boolean;
   reviewerBackend?: AppServerBackendKind;
   reviewerSummary?: BackendSummary;
+  /** The access this review requests; Codex's own reviewer cannot request Daybreak. */
+  cyberAccessProgram?: CyberAccessProgram;
   thread: NavigationThreadSummary;
   workspaceCwd?: string;
 }): ReviewRunModeDecision {
@@ -100,6 +106,8 @@ export function resolveReviewRunMode(params: {
       `PwrAgent Sub Agent is required because ${reviewerLabel} runs reviews in a managed subagent.`;
   } else if (params.pullRequestSet) {
     forcedReason = PULL_REQUEST_SET_RUN_MODE_REASON;
+  } else if (isDaybreak(params.cyberAccessProgram)) {
+    forcedReason = DAYBREAK_RUN_MODE_REASON;
   }
 
   const nativeDisabled = params.ownerSummary?.capabilities.reviewCodexSubAgent !== true;

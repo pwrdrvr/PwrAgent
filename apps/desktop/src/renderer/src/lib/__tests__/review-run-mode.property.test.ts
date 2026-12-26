@@ -4,7 +4,7 @@ import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { ReviewRunMode } from "@pwragent/shared/contracts/agent";
-import { PULL_REQUEST_SET_RUN_MODE_REASON, resolveReviewRunMode } from "../review-run-mode";
+import { DAYBREAK_RUN_MODE_REASON, PULL_REQUEST_SET_RUN_MODE_REASON, resolveReviewRunMode } from "../review-run-mode";
 
 function thread(source: AppServerBackendKind): NavigationThreadSummary {
   return {
@@ -75,5 +75,22 @@ describe("resolveReviewRunMode", () => {
     });
     expect(decision).toMatchObject({ runMode: "pwragent-sub-agent", controlDisabled: true });
     expect(decision.helpText).toContain(PULL_REQUEST_SET_RUN_MODE_REASON);
+  });
+
+  it("never offers Codex's own reviewer for a Daybreak review", () => {
+    for (const requestedRunMode of [undefined, "codex-sub-agent", "pwragent-sub-agent"] as const) {
+      for (const cyberAccessProgram of [undefined, "standard", "daybreakBlue", "daybreakRed"] as const) {
+        const decision = resolveReviewRunMode({
+          ownerSummary: summary("codex", { reviewRunMode: true, reviewCodexSubAgent: true }),
+          requestedRunMode, cyberAccessProgram, reviewerBackend: "codex",
+          reviewerSummary: summary("codex", { reviewRunner: true }),
+          thread: thread("codex"),
+        });
+        const daybreak = cyberAccessProgram === "daybreakBlue" || cyberAccessProgram === "daybreakRed";
+        expect(decision.runMode).toBe(daybreak ? "pwragent-sub-agent" : requestedRunMode ?? "codex-sub-agent");
+        expect(decision.controlDisabled).toBe(daybreak);
+        expect(decision.helpText).toBe(daybreak ? DAYBREAK_RUN_MODE_REASON : undefined);
+      }
+    }
   });
 });

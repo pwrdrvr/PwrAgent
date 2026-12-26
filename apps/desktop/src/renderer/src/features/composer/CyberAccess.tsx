@@ -7,6 +7,8 @@ export type CyberPickerSettings = {
   program?: CyberAccessProgram;
   onSelect: (program: CyberAccessProgram, model?: string) => void;
   onReset?: () => void;
+  /** What the choice covers; a thread's turns unless named. */
+  scope?: "review";
 };
 
 type ModelPicker = {
@@ -56,7 +58,9 @@ export function CyberAccess({ model, persistent, speed, undo }: {
           {cyber && offered.map((program) => {
             const on = cyber.program === program;
             const next = on ? "standard" : program;
-            const description = `Every turn in this thread requests ${cyberLabel(program)}`;
+            const description = cyber.scope === "review"
+              ? `This review requests ${cyberLabel(program)}`
+              : `Every turn in this thread requests ${cyberLabel(program)}`;
             return (
               <button
                 key={program}

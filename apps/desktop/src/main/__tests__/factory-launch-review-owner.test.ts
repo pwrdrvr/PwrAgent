@@ -50,7 +50,8 @@ it("runs a real managed child on the pinned branch and charges only the existing
   const model = "gpt-5.5";
   const codexClient = new MockBackendClient({
     initializeResult: { methods: ["thread/start", "turn/start", "review/start", "thread/resume"] },
-    models: [{ id: model, label: "GPT-5.5", current: true, supportsReasoning: true }],
+    models: [{ id: model, label: "GPT-5.5", current: true, supportsReasoning: true,
+      availableAccessPrograms: { cyber: ["standard", "daybreakBlue"], daybreakAvailability: "available" } }],
     threads: [{ id: thread.threadId, source: thread.backend, title: "Test", titleSource: "explicit",
       linkedDirectories: [{ id: cwd, kind: "local", label: "Repo", path: cwd }] }],
     startThreadResult: { threadId: "independent" },
@@ -64,10 +65,14 @@ it("runs a real managed child on the pinned branch and charges only the existing
     target: { type: "baseBranch" as const, branch: baseOid },
   };
   try {
+    await overlayStore.setThreadModelSettings({ ...thread, model, cyberAccessProgram: "daybreakBlue" });
     const { result, writes } = await measureSqliteWrites(async () => registry.startFactoryLaunchReview(request, launch));
     expect(result).toMatchObject({ ...thread, reviewThreadId: "independent" });
     expect(codexClient.lastStartThreadParams).toMatchObject({ cwd, model, ephemeral: true });
-    expect(codexClient.lastStartTurnParams).toMatchObject({ threadId: "independent", cwd, model });
+    // The review reads the same code as the thread's own Daybreak turns.
+    expect(codexClient.lastStartTurnParams).toMatchObject({
+      threadId: "independent", cwd, model, cyberAccessProgram: "daybreakBlue",
+    });
     expect(JSON.stringify(codexClient.lastStartTurnParams?.input)).toContain(baseOid);
     expect(getReviewAutoFixArming().armedTurnIds(thread)).toEqual([]);
     expect(launch.authorize).toHaveBeenCalledTimes(3);
