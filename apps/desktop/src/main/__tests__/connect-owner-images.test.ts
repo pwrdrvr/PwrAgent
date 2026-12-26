@@ -55,3 +55,11 @@ it("stores the exact bytes, or the reduced PNG with a name that says so", async 
     { type: "localImage", data: reduced, mimeType: "image/png", name: "image.png" },
   ]);
 });
+
+it("requests the deferred output path for phone messages without projecting desktop display data", async () => {
+  const readThread = vi.fn();
+  const owner = connectOwnerPort({ readThread } as unknown as Registry, {} as Parameters<typeof connectOwnerPort>[1]);
+  await owner.read({ backend: "codex", threadId: "thread", limit: 10, viewOnly: true, preserveAutomaticArchive: true });
+  expect(readThread.mock.calls[0]![0]).toMatchObject({ connectMessages: true, limit: 10, preserveAutomaticArchive: true });
+  expect(readThread.mock.calls[0]![0].display).toBeUndefined();
+});

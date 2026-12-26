@@ -10474,7 +10474,7 @@ export class DesktopBackendRegistry {
       await client.readThreadPricingSnapshot?.(threadId, scope), undefined, false);
   }
 
-  private async readThreadDisplay(request: AppServerReadThreadRequest): Promise<AppServerReadThreadResponse> {
+  private async readThreadDisplay(request: RegistryReadThreadRequest): Promise<AppServerReadThreadResponse> {
     if (!request.display) return await this.readThreadData(request);
     const backend = request.backend ?? "codex";
     if (request.display.resource === "activity") {
@@ -10788,7 +10788,7 @@ export class DesktopBackendRegistry {
   }
 
   private async readThreadData(
-    request: AppServerReadThreadRequest
+    request: RegistryReadThreadRequest
   ): Promise<AppServerReadThreadResponse> {
     this.assertNotBootstrap("readThread");
     const readStartedAt = performance.now();
@@ -10869,7 +10869,7 @@ export class DesktopBackendRegistry {
           includeTurns: request.includeTurns,
           before: providerReplayCursor(request.before),
           limit: request.limit,
-          ...(request.display?.resource === "transcript" && request.display.deferCommandOutput
+          ...(request.connectMessages || request.display?.resource === "transcript" && request.display.deferCommandOutput
             ? { deferCommandOutput: true } : {}),
         }),
       // Reads are execution-mode-agnostic; skip the routing diagnostic so

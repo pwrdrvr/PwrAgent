@@ -69,7 +69,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
       return observation && Number.isSafeInteger(observation.fetchedAt) && observation.fetchedAt > 0 ? observation : undefined;
     },
     index: abort => loadLocalNavigationQueryIndex({ callerReason: "connect", reuseSettledLive: true, signal: abort }),
-    read: request => registry.readThread(request),
+    read: request => registry.readThread({ ...request, connectMessages: true }),
     replies: {
       ownerId: () => runtime.localFederationInstanceId(),
       get: (scope, lookup) => runtime.getDurableTurnRequest(scope, lookup),
