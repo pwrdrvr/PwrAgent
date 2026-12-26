@@ -383,6 +383,29 @@ it.each([0, 1, 2, 3])("sends all the text of a turn whose start is reported afte
   publisher.dispose();
 });
 
+// Viewers keep earlier turns while a turn runs, so only a reset at its end
+// makes them reread a row that changed in one of those turns.
+it.each([
+  ["a tool row", { id: "call", type: "mcpToolCall", status: "completed" }, "turn/completed", 1],
+  ["a tool row, then another turn", { id: "call", type: "mcpToolCall", status: "completed" }, "turn/started", 1],
+  ["text", { id: "answer", type: "agentMessage", text: "late" }, "turn/completed", 0],
+] as const)("waits for the running turn to end before a reset when an earlier turn completes %s", async (_, item, method, resets) => {
+  const { publisher, watch, signal } = fixture();
+  const feed = publisher.thread("a", thread, signal);
+  const { backend, threadId } = thread;
+  const send = (notification: object) => publisher.agent("a", { backend, notification } as AgentEvent);
+  send({ method: "turn/started", params: { threadId, turnId: "new", turn: { id: "new" } } });
+  const live = await watch("a", "thread", thread, feed.cursor());
+  send({ method: "item/completed", params: { threadId, turnId: "old", item } });
+  await new Promise(resolve => setImmediate(resolve));
+  expect(live.reasons()).toEqual([]);
+  const id = method === "turn/started" ? "next" : "new";
+  send({ method, params: { threadId, turnId: id, turn: { id, status: "completed" } } });
+  await new Promise(resolve => setImmediate(resolve));
+  expect(live.reasons()).toHaveLength(resets);
+  publisher.dispose();
+});
+
 type Late = "text" | "start" | "end";
 type AdmittedTurn = { end: "turn/completed" | "turn/failed" | "turn/cancelled"; pieces: number; started: number; late: Late[]; refused?: boolean };
 

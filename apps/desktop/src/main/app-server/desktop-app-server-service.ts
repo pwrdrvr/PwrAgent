@@ -367,7 +367,8 @@ import {
   type TerminalPullRequestLifecycle,
   type TerminalPullRequestObservation,
 } from "../thread-todos/terminal-pr-merge-todos";
-import { dependencyHoldCardPrefix, dependencyHoldCards } from "./thread-dependency-hold-cards";
+import { OperatorRequestOwner } from "./thread-dependency-operator-request-owner";
+import type { OperatorRequestScope } from "./thread-dependency-operator-requests";
 import { archiveCandidateProtectionReason } from "../app-server/thread-archive-sweeper";
 import { threadArtifactDirectory } from "../app-server/thread-assets";
 import { readFederatedThreadFamilyPricing } from "../app-server/thread-family-pricing";
@@ -1899,6 +1900,22 @@ class DesktopAppServerService {
   private readonly sentPeerNotices = new SentPeerNotices();
   /** Local threads a peer's wait may name, so unrelated turn ends list no peers. */
   private readonly peerNamedThreads = new PeerNamedThreads();
+  /** Requests that waits here and on peers make of the operator. */
+  private readonly operatorRequests = new OperatorRequestOwner({
+    runtime: getThreadOwner,
+    localInstanceId: () => getThreadOwner().knownLocalInstanceId(),
+    active: () => this.getThreadDependencyCoordinator().active(),
+    current: ({ backend, threadId, id }) => createThreadDependencyStorage().get(backend, threadId, id),
+    todos: getThreadTodoService,
+    placement: (dependency) => readThreadTodoPlacement(getDesktopBackendRegistry(), dependency),
+    publish: async ({ backend, threadId, dependencyId }) => {
+      if (!isAppServerBackendKind(backend)) return;
+      await getDesktopBackendRegistry().publishLocalEvent({
+        backend, notification: { method: "thread/dependencies/updated", params: { threadId, dependencyId } },
+      });
+    },
+    warn: (message, details) => appServerLog.warn(message, details),
+  });
   /** Checks CI runs that Continue After waits on; armed only while one waits. */
   private localFilePoller: LocalFilePoller | undefined;
   private resourceCheckoutPoller: LocalFilePoller | undefined;
@@ -15374,7 +15391,7 @@ class DesktopAppServerService {
   }
 
   /**
-   * A Waiting on you card's Mark done: the operator marks the held
+   * A Waiting on you card's Release wait: the operator marks the held
    * prerequisite done on this thread's own wait. The coordinator refuses one
    * that is no longer open, and the card keeps that error.
    */
@@ -15387,32 +15404,22 @@ class DesktopAppServerService {
     await this.manageLocalThreadDependencies({
       action: "mark_done", backend: request.backend, threadId: request.threadId,
       dependencyId: request.dependencyId, conditionIndex: request.conditionIndex,
-      note: "Marked done from its Waiting on you card", brief: true,
+      note: "Released by the operator from its Waiting on you card", brief: true,
     }, undefined, "operator");
-    return { summary: "Marked done" };
+    return { summary: "Wait released" };
   }
 
-  /**
-   * Raises a Waiting on you card for each prerequisite this wait holds on the
-   * operator, and withdraws the wait's other open ones. A card is a courtesy
-   * on top of the wait, so a failure is logged and never stops the wait.
-   */
-  private async syncDependencyHoldCards(dependency: ThreadDependency): Promise<void> {
-    try {
-      const desired = dependencyHoldCards(dependency);
-      const todos = getThreadTodoService();
-      // Only a card still to raise needs the thread's workspace.
-      const placement = desired.some((card) => !todos.findByDependency(card.dependencyId))
-        ? await readThreadTodoPlacement(getDesktopBackendRegistry(), dependency).catch(() => ({}))
-        : {};
-      todos.syncDependencyHoldCards({
-        backend: dependency.backend, threadId: dependency.threadId,
-        dependencyPrefix: dependencyHoldCardPrefix(dependency.id),
-        desired: desired.map((card) => ({ ...card, ...placement })),
-      });
-    } catch (error) {
-      appServerLog.warn("Continue After hold card sync failed", { threadId: dependency.threadId, error: String(error) });
-    }
+  /** What navigation rows read about peers; see `thread-dependency-operator-requests.ts`. */
+  operatorRequestScope(): OperatorRequestScope {
+    return this.operatorRequests.scope();
+  }
+
+  async catchUpPeerOperatorRequests(instanceId: string): Promise<void> {
+    if (getAppStateMode()) await this.operatorRequests.peerConnected(instanceId);
+  }
+
+  async forgetPeerOperatorRequests(instanceId: string): Promise<void> {
+    if (getAppStateMode()) await this.operatorRequests.peerRevoked(instanceId);
   }
 
   /**
@@ -17095,6 +17102,7 @@ class DesktopAppServerService {
   private getThreadDependencyCoordinator(): ThreadDependencyCoordinator {
     if (!this.threadDependencyCoordinator) {
       const store = createThreadDependencyStorage();
+      this.operatorRequests.seed(store.active());
       this.threadDependencyCoordinator = new ThreadDependencyCoordinator({
         store,
         coalesceWindowMs: DEFAULT_DEPENDENCY_COALESCE_WINDOW_MS,
@@ -17195,7 +17203,9 @@ class DesktopAppServerService {
             this.syncResourceCheckoutChecks(dependency.status === "waiting" ? 0 : undefined);
           }
           // A hold on the operator raises its card; a lifted hold, a mark or an ended wait withdraws it.
-          if (dependency.conditions.some((condition) => condition.when === "marked_done")) await this.syncDependencyHoldCards(dependency);
+          if (dependency.conditions.some((condition) => condition.when === "marked_done")) {
+            await this.operatorRequests.dependencyChanged(dependency);
+          }
           // Prerequisite threads list their dependents, so they refresh too.
           const targets = new Map<string, { backend: AppServerBackendKind; threadId: string }>();
           for (const target of [dependency, ...dependency.conditions.filter(isThreadDependencyLocalThreadCondition)]) {
@@ -17808,7 +17818,8 @@ class DesktopAppServerService {
     // Before a profile's state opens there is nothing to list, not an error.
     if (!getAppStateMode()) return { dependencies: [] };
     const dependencies = this.getThreadDependencyCoordinator().active();
-    const peerActive = await collectPeerActiveDependencies(getThreadOwner());
+    const peerActive = await collectPeerActiveDependencies(getThreadOwner(), undefined,
+      this.operatorRequests.lastSeen);
     return peerActive.length ? { dependencies, peerActive } : { dependencies };
   }
 
@@ -17862,11 +17873,17 @@ class DesktopAppServerService {
         ...provenance,
         ...(source ? { causalMessagingSource: { ...source, instanceId: source.instanceId ?? runtime.localFederationInstanceId() } } : {}),
       }, actor);
+      if (owned.action === "hold" || owned.action === "mark_done") {
+        // The wait may name a thread here; read what its owner says now.
+        invalidatePeerActiveDependencies(runtime, federationTarget.instanceId);
+        void this.operatorRequests.refresh(federationTarget.instanceId);
+      }
       return isAgent ? compactAgentDependencyResponse(remoteResponse, remoteOwned) : remoteResponse;
     }
     const response = await this.manageLocalThreadDependencies(owned, provenance, actor);
     if (owned.action !== "list") return response;
-    const withPeers = await appendPeerDependents(response, owned as { backend: string; threadId: string }, localInstanceId, runtime);
+    const withPeers = await appendPeerDependents(response, owned as { backend: string; threadId: string }, localInstanceId, runtime,
+      this.operatorRequests.lastSeen);
     if ((owned.brief === true || isAgent) && withPeers.peerDependents?.length) {
       return {
         ...withPeers,
@@ -17933,7 +17950,8 @@ class DesktopAppServerService {
     }
     if (owned.action === "read_turn") return await this.readDependencyTurnForPeer(owned);
     if (owned.action === "check_notices") {
-      // The requester just registered a wait naming this thread. Its listing
+      // The requester just registered a wait naming this thread, or a hold on
+      // the operator there changed. Its listing
       // is read fresh, and the check runs after this answer: a notice is a
       // turn start, longer than the peer waits for a reply.
       if (!requesterInstanceId || !getAppStateMode() || typeof owned.backend !== "string" || !isAppServerBackendKind(owned.backend)
@@ -17941,6 +17959,7 @@ class DesktopAppServerService {
       invalidatePeerActiveDependencies(getThreadOwner(), requesterInstanceId);
       const thread = { backend: owned.backend, threadId: owned.threadId.trim() };
       this.peerNamedThreads.note(thread);
+      void this.operatorRequests.refresh(requesterInstanceId);
       void this.getThreadDependencyCoordinator().checkPrerequisiteNotices(thread)
         .catch((error) => appServerLog.warn("prerequisite notice check failed", { error: String(error) }));
       return { dependencies: [] };
@@ -17951,7 +17970,8 @@ class DesktopAppServerService {
     // thread; the requester names its own as local.
     const runtime = getThreadOwner();
     const localInstanceId = (await runtime.health().catch(() => undefined))?.instanceId;
-    return await appendPeerDependents(response, owned as { backend: string; threadId: string }, localInstanceId, runtime);
+    return await appendPeerDependents(response, owned as { backend: string; threadId: string }, localInstanceId, runtime,
+      this.operatorRequests.lastSeen);
   }
 
   private async manageLocalThreadDependencies(request: ManageThreadDependenciesRequest,
@@ -18143,6 +18163,7 @@ class DesktopAppServerService {
   }
 
   async handlePeerEventForDependencies(event: AgentEvent): Promise<void> {
+    this.operatorRequests.handlePeerEvent(event);
     const hint = remoteTurnHint(event);
     if (hint) await this.catchUpPeerTurns(hint.instanceId, hint.selection);
   }

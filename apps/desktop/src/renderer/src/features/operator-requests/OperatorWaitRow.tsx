@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ComponentType } from "react";
 import type { SubmitServerRequestRequest } from "@pwragent/shared/contracts/agent";
 import {
   CheckIcon,
+  ContinueAfterIcon,
   EditsIcon,
   HelpCircleIcon,
   JumpToIcon,
@@ -327,5 +328,7 @@ function waitIcon(wait: OperatorWait): ComponentType<IconProps> {
       return PlanIcon;
     case "question":
       return HelpCircleIcon;
+    case "dependency":
+      return ContinueAfterIcon;
   }
 }

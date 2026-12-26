@@ -236,6 +236,7 @@ export function GeneralSettings(props: {
   snapshot: DesktopSettingsSnapshot;
   onConfirmQuitWithInProgressThreadsChange: (value: boolean) => Promise<void>;
   onAttentionPromoteOnTurnEndChange: (value: boolean) => Promise<void>;
+  onOperatorRequestNoticesChange: (value: boolean) => Promise<void>;
   onAutoFixReviewsChange: (value: boolean) => Promise<void>;
   onPinnedThreadsOnTopChange: (value: boolean) => Promise<void>;
   onInteractiveSvgChange: (patch: {
@@ -260,6 +261,7 @@ export function GeneralSettings(props: {
     props.snapshot.imageUploads.pastedImageMaxPatches;
   const confirmQuitWithInProgressThreads =
     props.snapshot.general.confirmQuitWithInProgressThreads;
+  const operatorRequestNotices = props.snapshot.general.operatorRequestNotices;
   const attentionPromoteOnTurnEnd =
     props.snapshot.general.attentionPromoteOnTurnEnd;
   const autoFixReviews = props.snapshot.general.autoFixReviews;
@@ -518,6 +520,18 @@ export function GeneralSettings(props: {
             source={sourceBadge(attentionPromoteOnTurnEnd)}
             onChange={(next) => {
               return props.onAttentionPromoteOnTurnEndChange(next);
+            }}
+          />
+          <SettingsGroupLabel>Requests from waited-on threads</SettingsGroupLabel>
+          <ToggleField
+            checked={operatorRequestNotices.value}
+            disabled={props.saving}
+            label="Show a notice when a thread that others wait on needs you"
+            searchKeywords={["toast", "notification", "waiting on you", "continue after"]}
+            sub="The notice stays until you close it or open its thread. The request stays in its thread and in Attention either way, and the threads that wait stay blocked."
+            source={sourceBadge(operatorRequestNotices)}
+            onChange={(next) => {
+              return props.onOperatorRequestNoticesChange(next);
             }}
           />
           <SettingsGroupLabel>Pinned threads</SettingsGroupLabel>

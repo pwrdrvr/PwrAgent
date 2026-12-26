@@ -72,6 +72,23 @@ const pair = () => inboxFleet([
 ]);
 const decided = fleet => fleet.calls.filter(({ tag }) => tag === "decide");
 
+it("shows a request that blocks other threads, with its thread to reply in and nothing to press here", async () => {
+  const fleet = inboxFleet([{ id: studio, name: "Studio", items: [waiting("d1", "dependency", "Start the release review", minutes(5), {
+    blocking: false, detail: "blocks 2 threads", request: { title: "Start the release review", fields: [], choices: [],
+      sections: [{ kind: "text", text: "Start the release review. Only you can." }, { kind: "fact", label: "Blocks", text: "2 threads" }],
+      note: "Reply in its thread. To release the wait instead, open the thread on a computer." } })] }]);
+  const page = await phone(fleet);
+  await page.show();
+  expect(page.main.textContent).not.toContain("Nothing waits");
+  expect(page.main.textContent).toContain("Waiting on you");
+  await page.open("Start the release review");
+  expect(page.detail.textContent).toContain("Only you can.");
+  expect(page.detail.textContent).toContain("Reply in its thread.");
+  expect(page.detail.querySelector(".todo-thread-link")).not.toBeNull();
+  expect(page.detail.querySelector(".inbox-actions").childElementCount).toBe(0);
+  expect(decided(fleet)).toEqual([]);
+});
+
 it("lists what waits on every computer by when it opened, and reads nothing until the inbox is on screen", async () => {
   const fleet = pair();
   const { tick, show, titles, tab, main, press } = await phone(fleet);

@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { AppServerPendingRequestNotification, AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { decodeInboxReply, encodeInboxCall, type InboxCall, type InboxReply } from "@pwragent/shared/contracts/pwf3-registry";
+import type { ThreadDependencyOperatorRequest } from "@pwragent/shared/contracts/thread-dependencies";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import type { ConnectInboxPort } from "../federation/connect-inbox";
 import { gatewayId, link, ownerIds, topology } from "./helpers/connect-topology";
@@ -30,7 +31,8 @@ const card = (id: string, createdAt: number, extra: Partial<ThreadTodo> = {}) =>
 
 /** One computer's pending work. Only the services that would act on it are fakes. */
 function desk(name: string) {
-  const state = { serverRequests: [approval(name, 100)] as Pending[], questions: [question("ask-" + name, 300)], todos: [card("card-" + name, 200)] };
+  const state = { serverRequests: [approval(name, 100)] as Pending[], questions: [question("ask-" + name, 300)], todos: [card("card-" + name, 200)],
+    dependencies: [] as ThreadDependencyOperatorRequest[] };
   const respond = vi.fn<ConnectInboxPort["respond"]>(async ({ requestId }) => {
     // The registry gives a request to the first answer and then forgets it.
     if (!state.serverRequests.some(({ notification }) => notification.params.requestId === requestId)) {
@@ -45,6 +47,7 @@ function desk(name: string) {
   const entries = vi.fn(async (): Promise<AppServerThreadEntry[]> => []);
   const inbox: ConnectInboxPort = {
     requests: () => ({ serverRequests: state.serverRequests, questions: state.questions }),
+    dependencies: () => state.dependencies,
     todos: () => state.todos, todo: async todo => todo, entries, respond, reply, dismiss,
   };
   return { state, inbox, respond, reply, dismiss, entries };
@@ -110,6 +113,30 @@ describe.each([["its own computer", gatewayId], ["another computer", ownerIds[0]
     await expect(decide(phone.viewer, at, shown, accept.id)).rejects.toMatchObject({ code: E.ERR_RESOURCE_NOT_FOUND,
       message: "This was already answered, or its thread stopped waiting." });
     expect((await list(phone.viewer, at)).items.some(({ kind }) => kind === "approval")).toBe(false);
+  });
+
+  it("shows what a thread asks for because others wait on it, and offers no answer here", async () => {
+    const { phone, desks } = await connected();
+    const { state, respond, reply } = desks.get(at)!;
+    const wait = (threadId: string, heldAt: number) =>
+      ({ backend: "codex" as const, threadId, dependencyId: "wait-" + threadId, conditionIndex: 0, heldAt });
+    const request = { backend: "codex" as const, threadId: "same", note: "Start the release review.\n\nOnly you can.", heldAt: 400, waits: [wait("one", 400)] };
+    state.dependencies = [request];
+    const page = await list(phone.viewer, at);
+    expect(page.items[0]).toMatchObject({ kind: "dependency", label: "Waiting on you", title: "Start the release review.", openedAtMs: 400,
+      detail: "blocks 1 thread" });
+    expect(page.items[0]!.blocking).toBeUndefined();
+    const shown = await open(phone.viewer, at, "dependency");
+    expect(shown.request).toMatchObject({ choices: [], fields: [], sections: [
+      { kind: "text", text: request.note }, { kind: "fact", label: "Blocks", text: "1 thread" }] });
+    await expect(decide(phone.viewer, at, shown, "dismiss")).rejects.toMatchObject({ code: E.ERR_INVALID_REQUEST });
+    // Another thread joins the wait. The open item is still that request.
+    state.dependencies = [{ ...request, waits: [wait("one", 400), wait("two", 500)] }];
+    expect((await ask(phone.viewer, at, { tag: "item", key: shown.item.key })).request!.sections[1]!.text).toBe("2 threads");
+    expect((await list(phone.viewer, at)).items[0]!.openedAtMs).toBe(400);
+    state.dependencies = [];
+    await expect(ask(phone.viewer, at, { tag: "item", key: shown.item.key })).rejects.toMatchObject({ code: E.ERR_RESOURCE_NOT_FOUND });
+    expect([respond.mock.calls, reply.mock.calls]).toEqual([[], []]);
   });
 
   it("refuses an answer to anything but what the person read", async () => {

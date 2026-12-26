@@ -115,7 +115,7 @@ export function inboxFleet(machines, { version = 11, scopes = 15 } = {}) {
 
 /** One request or to-do, with what its computer would send for it. */
 export function waiting(key, kind, title, openedAtMs, { project, thread = "Release checklist", detail, blocking = kind !== "todo", ...rest } = {}) {
-  const label = { approval: "Approval", "mcp-approval": "App approval", "mcp-input": "App input", questionnaire: "Questions", question: "Question", todo: "To-do" }[kind];
+  const label = { approval: "Approval", "mcp-approval": "App approval", "mcp-input": "App input", questionnaire: "Questions", question: "Question", dependency: "Waiting on you", todo: "To-do" }[kind];
   const item = { key, kind, label, title, openedAtMs, backend: "codex", threadId: "thread-" + key, threadTitle: thread,
     ...(detail && { detail }), ...(project && { project }), ...(blocking && { blocking: true }) };
   return { item, ...rest };

@@ -11,6 +11,7 @@ import { acpImageInputUnviewable } from "../acp/acp-image-input";
 import type { getDesktopBackendRegistry } from "../app-server/backend-registry";
 import { listBackgroundCodexEnvironmentOptions, listCodexEnvironmentOptions } from "../app-server/codex-environment-config";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
+import { ownOperatorRequests } from "../app-server/thread-dependency-operator-requests";
 import { stageTurnInputAttachment } from "../app-server/turn-input-attachment-files";
 import { localOperatorQuestionOperations } from "../operator-requests/operator-request-runtime";
 import type { ForgeObservation } from "../pr-status/forge-read-service";
@@ -70,7 +71,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
       return observation && Number.isSafeInteger(observation.fetchedAt) && observation.fetchedAt > 0 ? observation : undefined;
     },
     index: abort => loadLocalNavigationQueryIndex({ callerReason: "connect", reuseSettledLive: true, signal: abort }),
-    read: request => registry.readThread(request),
+    read: request => registry.readThread({ ...request, connectMessages: true }),
     replies: {
       ownerId: () => runtime.localFederationInstanceId(),
       get: (scope, lookup) => runtime.getDurableTurnRequest(scope, lookup),
@@ -207,6 +208,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
         const { questions } = localOperatorQuestionOperations.list({});
         return { serverRequests: localOperatorQuestionOperations.listPending({}), questions };
       },
+      dependencies: ownOperatorRequests,
       todos: () => getThreadTodoService().list({ status: "open" }),
       todo: async card => (await getThreadTodoService().withDispatchDefaults([card]))[0]!,
       entries: async ({ backend, threadId }) => (await registry.readThread({

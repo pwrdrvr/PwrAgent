@@ -76873,9 +76873,12 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 .continue-after-status {
   display: flex;
   flex: 0 0 auto;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  flex-direction: column;
+  gap: 10px;
+  /* Several long requests scroll here instead of pushing the transcript and
+     composer out of the window. */
+  max-height: 40%;
+  overflow-y: auto;
   padding: 8px 16px;
   border-bottom: 1px solid var(--border-subtle);
   color: var(--text-secondary);
@@ -76887,7 +76890,48 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   overflow-wrap: anywhere;
 }
 
+.continue-after-status__row {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+
+.continue-after-status__text { min-width: 0; }
+
+.continue-after-status .continue-after-status__note {
+  color: var(--text-primary);
+  white-space: pre-wrap;
+}
+
+.continue-after-status__actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.release-wait-dialog button[aria-disabled="true"] { opacity: 0.52; cursor: progress; }
+
+.pr-detach-warning-dialog .release-wait-dialog__effect--spaced,
+.pr-detach-warning-dialog .release-wait-dialog__error { margin-top: 8px; }
+
+.release-wait-dialog h2,
+.release-wait-dialog p,
+.release-wait-dialog__list { overflow-wrap: anywhere; }
+
+.pr-detach-warning-dialog__list.release-wait-dialog__list { font-family: inherit; }
+
+.pr-detach-warning-dialog .release-wait-dialog__error {
+  color: var(--danger-text);
+  white-space: pre-line;
+}
+
 .continue-after-status strong { color: var(--accent); }
+/* The operator acts on the other thread, as its quiet row chip says. */
+.continue-after-status__row[data-operator-request="blocked"] strong { color: var(--text-primary); }
 .continue-after-status .button { flex-shrink: 0; }
 
 /* Inline transcript recovery banner (rate-limit auto-continue & transient auto-retry). */

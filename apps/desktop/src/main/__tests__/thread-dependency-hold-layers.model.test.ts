@@ -2,11 +2,13 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type { AppServerThreadTurnMetadata } from "@pwragent/shared/contracts/normalized-app-server";
 import {
+  groupThreadDependencyOperatorRequests,
   threadDependencyOperatorHeldIndexes,
   type ThreadDependency,
   type ThreadDependencyCondition,
 } from "@pwragent/shared/contracts/thread-dependencies";
 import { ThreadDependencyCoordinator } from "../app-server/thread-dependency-coordinator";
+import { threadsWithOperatorRequests } from "../app-server/thread-dependency-operator-requests";
 import { dependencyHoldCardPrefix, dependencyHoldCards } from "../app-server/thread-dependency-hold-cards";
 import { StateDb } from "../state/state-db";
 import { ThreadDependencyStore } from "../state/thread-dependency-store";
@@ -22,11 +24,10 @@ import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
  * - The stored evidence shows each open prerequisite's newest hold, across
  *   Mark Done of others, Settle, turn ends and rolling re-registration.
  * - A hold never fires the plan; it fires exactly when both workers are done.
- * - The waiting thread's open Waiting on you cards are one per prerequisite
- *   held on the operator, unless the operator dismissed that very hold's card
- *   on that very wait.
- * - The navigation row mark (`operatorBlockedConsumers`, real SQL) names the
- *   waiting thread exactly while some prerequisite is held on the operator.
+ * - The rows marked as waiting on the operator (real SQL) are exactly the
+ *   workers that hold on them, never the thread that waits: the worker is
+ *   where the operator can act.
+ * - There is one request per held worker, and no to-do card repeats it.
  *
  * Real coordinator, real SQLite dependency and to-do stores, and the card
  * sync the desktop service runs from the wait's change notification. The
@@ -47,8 +48,7 @@ type Op =
   | { kind: "settle"; worker: Worker }
   | { kind: "workerTurn"; worker: Worker }
   | { kind: "cancel" }
-  | { kind: "dismissCard" }
-  | { kind: "runCard" };
+  | { kind: "release"; worker: Worker };
 
 const workerArb = fc.constantFrom(...WORKERS);
 const opArb: fc.Arbitrary<Op> = fc.oneof(
@@ -59,8 +59,7 @@ const opArb: fc.Arbitrary<Op> = fc.oneof(
   { weight: 1, arbitrary: fc.record({ kind: fc.constant("settle" as const), worker: workerArb }) },
   { weight: 2, arbitrary: fc.record({ kind: fc.constant("workerTurn" as const), worker: workerArb }) },
   { weight: 1, arbitrary: fc.constant({ kind: "cancel" as const }) },
-  { weight: 2, arbitrary: fc.constant({ kind: "dismissCard" as const }) },
-  { weight: 2, arbitrary: fc.constant({ kind: "runCard" as const }) },
+  { weight: 2, arbitrary: fc.record({ kind: fc.constant("release" as const), worker: workerArb }) },
 );
 
 type ModelHold = { note: string; operator: boolean };
@@ -96,20 +95,8 @@ async function replay(ops: readonly Op[]): Promise<void> {
       },
       notifyPrerequisite: async (target) => finishedTurn.has(target.threadId) ? "told" : "busy",
     });
-    todos.setRunners({
-      mergePullRequest: async () => { throw new Error("not modeled"); },
-      startThread: async () => { throw new Error("not modeled"); },
-      markDependencyDone: async (request) => {
-        await coordinator.manage({ action: "mark_done", backend: request.sourceBackend, threadId: request.sourceThreadId,
-          dependencyId: request.dependencyId, conditionIndex: request.conditionIndex, note: "Marked done from its card" }, undefined, "operator");
-        return { summary: "Marked done" };
-      },
-    });
-
     let plan: Plan | undefined;
     let holds = 0;
-    /** Card ids (`dependencyId`) the operator dismissed. */
-    const dismissed = new Set<string>();
     const waiting = () => store.active().filter((item) => item.status === "waiting" && item.threadId === CONSUMER.threadId);
     const evidence = (item: ThreadDependency, condition: ThreadDependencyCondition) =>
       item.evidence.find((entry) => JSON.stringify(entry.condition) === JSON.stringify(condition));
@@ -140,17 +127,20 @@ async function replay(ops: readonly Op[]): Promise<void> {
       const expected = plan ? Object.fromEntries(WORKERS.map((worker) =>
         [worker, plan!.done.has(worker) ? "done" : plan!.holds.get(worker) ?? "open"])) : {};
       const heldOnOperator = wait ? threadDependencyOperatorHeldIndexes(wait).length > 0 : false;
-      const wantedCards = wait ? dependencyHoldCards(wait).map((card) => card.dependencyId).filter((id) => !dismissed.has(id)).sort() : [];
+      const asking = plan ? [...plan.holds].filter(([, hold]) => hold.operator).map(([worker]) => worker).sort() : [];
       expect({
         label,
         evidence: shown,
         cards: openCards().map((todo) => todo.dependencyId).sort(),
-        rowMarked: store.operatorBlockedConsumers().some((row) => row.threadId === CONSUMER.threadId),
+        rowsMarked: threadsWithOperatorRequests(store.operatorHeldPrerequisites()).map((row) => row.threadId).sort(),
+        requests: groupThreadDependencyOperatorRequests(store.active().map((dependency) => ({ dependency })))
+          .map((request) => request.threadId).sort(),
       }).toEqual({
         label,
         evidence: expected,
-        cards: wantedCards,
-        rowMarked: heldOnOperator,
+        cards: [],
+        rowsMarked: asking,
+        requests: asking,
       });
       // The shared rule and the model agree on who blocks on the operator.
       expect(heldOnOperator, `${label}: rule vs model`).toBe(plan ? [...plan.holds.values()].some((hold) => hold.operator) : false);
@@ -200,18 +190,11 @@ async function replay(ops: readonly Op[]): Promise<void> {
         await coordinator.manage({ action: "cancel", ...CONSUMER, dependencyId: wait.id });
         plan = undefined;
       } else {
-        const card = openCards()[0];
-        if (!card) continue;
-        if (op.kind === "dismissCard") {
-          todos.resolve({ id: card.id, status: "dismissed" });
-          dismissed.add(card.dependencyId!);
-        } else {
-          const action = card.action?.type === "mark_dependency_done" ? card.action : undefined;
-          const worker = action && wait ? wait.conditions[action.conditionIndex]?.threadId as Worker | undefined : undefined;
-          const ran = await todos.runAction(card.id);
-          expect(ran.status, `${label}: Mark done from the card`).toBe("done");
-          if (worker) markModelDone(worker);
-        }
+        // The confirmed Release wait on either thread.
+        if (!wait || !plan || !plan.holds.get(op.worker)?.operator) continue;
+        await coordinator.manage({ action: "mark_done", ...CONSUMER, dependencyId: wait.id, conditionIndex: workerIndex(wait, op.worker),
+          note: "Released by the operator" }, undefined, "operator");
+        markModelDone(op.worker);
       }
       check(label);
     }
@@ -224,21 +207,21 @@ async function replay(ops: readonly Op[]): Promise<void> {
 describe("marked_done holds across layers", () => {
   // A child briefed by its handoff prompt holds on the operator, and the
   // orchestrator re-registers on a later turn. Before #5417's review fix the
-  // replacement dropped the hold: card, row mark and reason all vanished.
-  it("keeps the hold, its card and the row mark through a rolling re-registration", async () => {
+  // replacement dropped the hold: request, row mark and reason all vanished.
+  it("keeps the hold, its request and the row mark through a rolling re-registration", async () => {
     await replay([
       { kind: "pace" }, { kind: "register" }, { kind: "hold", worker: "w1", operator: true, peer: false },
       { kind: "pace" }, { kind: "register" },
     ]);
   });
 
-  it("clears the row mark and the card when the operator marks done from the card", async () => {
+  it("clears the row mark and the request when the operator releases the wait", async () => {
     await replay([
-      { kind: "pace" }, { kind: "register" }, { kind: "hold", worker: "w2", operator: true, peer: true }, { kind: "runCard" },
+      { kind: "pace" }, { kind: "register" }, { kind: "hold", worker: "w2", operator: true, peer: true }, { kind: "release", worker: "w2" },
     ]);
   });
 
-  it("agrees across evidence, cards and the row mark", async () => {
+  it("agrees across evidence, requests, cards and the row marks", async () => {
     // A real state database per run: five in CI. The audit searched 2,000 runs locally (about 30 s).
     await fc.assert(fc.asyncProperty(fc.array(opArb, { minLength: 4, maxLength: 24, size: "max" }), replay), { numRuns: 5 });
   });

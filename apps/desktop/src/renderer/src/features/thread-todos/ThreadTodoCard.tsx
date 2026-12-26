@@ -839,7 +839,7 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
         ? mergeQueue.kind === "merge_train" ? "Adding to merge train…" : "Adding to queue…"
         : "Merging…"
     : action?.type === "add_forge_hands_off_rule" ? "Adding rule…"
-    : action?.type === "mark_dependency_done" ? "Marking done…"
+    : action?.type === "mark_dependency_done" ? "Releasing wait…"
     : "Starting…";
   const progress = threadTodoItemProgress(todo);
   const prerequisites = threadTodoPrerequisites(todo);
@@ -1234,16 +1234,16 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
           </>
         );
       case "mark_dependency_done":
-        // No quiet "Done": beside Mark done it would read as marking the wait
-        // done. The header's Dismiss hides the card.
+        // It resumes the waiting thread without what was asked, so it is never
+        // the primary action, and no quiet "Done" sits beside it. The
+        // header's Dismiss hides the card.
         return (
           <button
             type="button"
-            className="button button--primary thread-todo-card__button"
+            className="button button--secondary thread-todo-card__button"
             onClick={() => props.onRun(todo, resolveOptions(false))}
           >
-            <CheckIcon size={12} />
-            {todo.error ? "Retry" : "Mark done"}
+            {todo.error ? "Retry" : "Release wait"}
           </button>
         );
       case "start_thread":

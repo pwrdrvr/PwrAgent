@@ -15,6 +15,7 @@ const card = (id: string, createdAt: number, extra: Partial<ThreadTodo> = {}) =>
 function owner() {
   const todos: ThreadTodo[] = [];
   const port = { requests: vi.fn(() => ({ serverRequests: [], questions: [] })), todos: vi.fn(() => todos),
+    dependencies: vi.fn(() => []),
     entries: vi.fn(async () => []) } as unknown as ConnectInboxPort;
   const inventory = vi.fn(async () => index);
   const inbox = new ConnectInbox(port, {} as ConnectTodoPort, inventory);
@@ -76,8 +77,8 @@ it("bounds a page and reads each source once, whatever waits", async () => {
     for (let i = 0; i < count; i++) todos.push(card("todo-" + String(i).padStart(4, "0"), 1_000_000 + i, { action: { type: "start_thread", prompt: "x".repeat(20_000) } as ThreadTodo["action"] }));
     const { page, bytes } = await list({});
     expect([page.items.length, page.total]).toEqual([inboxPageLimit, count]);
-    // One inventory, one queue and one card read. No transcript.
-    expect([inventory, port.requests, port.todos, port.entries].map(read => vi.mocked(read).mock.calls.length)).toEqual([1, 1, 1, 0]);
+    // One inventory, one queue, one wait and one card read. No transcript.
+    expect([inventory, port.requests, port.dependencies, port.todos, port.entries].map(read => vi.mocked(read).mock.calls.length)).toEqual([1, 1, 1, 1, 0]);
     sizes.push(bytes);
   }
   // A list never carries a prompt, and more waiting items make no page larger.

@@ -14,7 +14,9 @@ import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf
 import {
   decodeConnectTodo, encodeInboxReply, inboxPageLimit, validatePwf3Request, type InboxCall, type InboxReply, type InboxWireItem,
 } from "@pwragent/shared/contracts/pwf3-registry";
+import type { ThreadDependencyOperatorRequest } from "@pwragent/shared/contracts/thread-dependencies";
 import { resolveThreadTodoModelSettings, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { dependencyRequestKeys, dependencyRequestWaits } from "@pwragent/shared/dependency-request-waits";
 import { buildOperatorWaits, isBlockingWait, operatorWaitLabel, type OperatorWait } from "@pwragent/shared/operator-waits";
 import { boundedText, inventoryThreads, threadProject } from "./connect-inventory";
 import { connectTodoRow, opaqueConnectProjectKey, type ConnectTodoPort } from "./connect-actions";
@@ -22,6 +24,8 @@ import { connectTodoRow, opaqueConnectProjectKey, type ConnectTodoPort } from ".
 /** What waits on the operator at this computer, and how to answer it. */
 export interface ConnectInboxPort {
   requests(): Pick<ListOperatorRequestsResponse, "serverRequests" | "questions">;
+  /** What this computer's threads ask for because another thread waits on them. */
+  dependencies(): readonly ThreadDependencyOperatorRequest[];
   /** Open cards, without the settings that only one card's detail needs. */
   todos(): readonly ThreadTodo[];
   todo(card: ThreadTodo): Promise<ThreadTodo>;
@@ -92,7 +96,8 @@ export class ConnectInbox {
   private read(index: Inventory, decides: boolean) {
     const threads = inventoryThreads(index);
     const { serverRequests, questions } = this.port.requests();
-    const waits = buildOperatorWaits({ serverRequests: decides ? serverRequests : [], questions, seenKeys: [] });
+    const waits = [...buildOperatorWaits({ serverRequests: decides ? serverRequests : [], questions, seenKeys: [] }),
+      ...dependencyRequestWaits(this.port.dependencies(), new Set())];
     const open = new Set(waits.map(({ key }) => key));
     for (const key of this.replied) if (!open.has(key)) this.replied.delete(key);
     const entries: Entry[] = [];
@@ -179,7 +184,9 @@ export class ConnectInbox {
   }
 
   private find(key: string, index: Inventory, decides: boolean) {
-    const entry = this.read(index, decides).entries.find(({ item }) => item.key === key);
+    const entry = this.read(index, decides).entries.find(({ item, wait }) => item.key === key
+      // Its key follows its newest hold. A hold that joins or leaves is still the same request.
+      || (wait?.dependency && dependencyRequestKeys(wait.dependency).includes(key)));
     if (!entry) throw new InboxRefusal(E.ERR_RESOURCE_NOT_FOUND, gone);
     return entry;
   }

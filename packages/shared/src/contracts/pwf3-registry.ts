@@ -1935,7 +1935,7 @@ const inboxKey = text(1024, 1), inboxText = text(3 * 65536);
 const inboxProjectKey = text(64, 1);
 export const inboxPageLimit = 50;
 const inboxItem = row({
-  key: inboxKey, kind: one("approval", "mcp-approval", "mcp-input", "questionnaire", "question", "todo"),
+  key: inboxKey, kind: one("approval", "mcp-approval", "mcp-input", "questionnaire", "question", "dependency", "todo"),
   label: units(80), title: units(200), detail: opt(units(200)),
   // The owner's record of when the item opened. It never follows the thread.
   openedAtMs: u53,

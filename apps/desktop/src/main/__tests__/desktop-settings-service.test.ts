@@ -3701,6 +3701,17 @@ describe("DesktopSettingsService", () => {
     });
   });
 
+  it("shows operator request notices by default and persists the opt-out", async () => {
+    const configPath = path.join(createTempRoot(), "config.toml");
+    const service = new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
+
+    expect((await service.readSettingsProjection()).general.operatorRequestNotices).toEqual({ value: true, source: "default" });
+    await service.writeConfigPatchTargeted({ general: { operatorRequestNotices: false } });
+
+    expect(fs.readFileSync(configPath, "utf8")).toContain("operator_request_notices = false");
+    expect((await service.readSettingsProjection()).general.operatorRequestNotices).toEqual({ value: false, source: "config" });
+  });
+
   it("starts reviews with Auto-fix on by default and persists the opt-out", async () => {
     const root = createTempRoot();
     const configPath = path.join(root, "config.toml");

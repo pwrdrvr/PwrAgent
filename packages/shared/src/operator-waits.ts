@@ -15,6 +15,7 @@ import {
   readPendingRequestDistinctReason,
   readPendingRequestNetworkTarget,
 } from "./pending-request-response";
+import type { ThreadDependencyOperatorRequest } from "./contracts/thread-dependencies";
 import { graphemePrefix } from "./text-graphemes";
 import { threadTodoThreadKey } from "./contracts/thread-todos";
 import {
@@ -30,14 +31,17 @@ import { approvalDisplayCommand } from "./approval-display-command";
 
 /**
  * What a thread is waiting on the operator for. Every kind but `question`
- * pauses its turn until it is answered.
+ * and `dependency` pauses its turn until it is answered. A `dependency` is a
+ * request from a thread that another thread waits on; it ends with the hold
+ * behind it, never by being seen.
  */
 export type OperatorWaitKind =
   | "approval"
   | "mcp-approval"
   | "mcp-input"
   | "questionnaire"
-  | "question";
+  | "question"
+  | "dependency";
 
 export type OperatorWait = {
   /** Seen-mark key. */
@@ -53,11 +57,12 @@ export type OperatorWait = {
   /** What follows the kind label on the row's second line. */
   detail?: string;
   createdAt: number;
-  /** The server request to answer, for every kind but `question`. */
+  /** The server request to answer, for the kinds that pause a turn. */
   request?: AppServerPendingRequestNotification;
   /** Parsed elicitation, for the two MCP kinds. */
   mcp?: PendingMcpInteractionState;
   question?: OperatorAsyncQuestion;
+  dependency?: ThreadDependencyOperatorRequest;
 };
 
 /** The chip and row label for each kind. */
@@ -67,6 +72,7 @@ export const OPERATOR_WAIT_LABELS: Record<OperatorWaitKind, string> = {
   "mcp-input": "MCP input",
   questionnaire: "Input needed",
   question: "Question",
+  dependency: "Waiting on you",
 };
 
 /**
@@ -84,13 +90,14 @@ const KIND_RANK: Record<OperatorWaitKind, number> = {
   "mcp-approval": 1,
   "mcp-input": 2,
   questionnaire: 3,
-  question: 4,
+  dependency: 4,
+  question: 5,
 };
 
 const MAX_TITLE_LENGTH = 160;
 
 export function isBlockingWait(wait: Pick<OperatorWait, "kind">): boolean {
-  return wait.kind !== "question";
+  return wait.kind !== "question" && wait.kind !== "dependency";
 }
 
 /** Paused turns first, then by kind, then newest first. */

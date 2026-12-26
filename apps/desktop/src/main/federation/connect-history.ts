@@ -1,0 +1,128 @@
+import { createHash } from "node:crypto";
+import { connectOrigin } from "@pwragent/federation/connect";
+import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
+import type { AppServerThreadMessage, AppServerThreadReplay } from "@pwragent/shared/contracts/normalized-app-server";
+import type { ReplayCursor } from "@pwragent/shared/contracts/pwf3-registry";
+import { boundedText } from "./connect-inventory";
+
+type Message = Pick<AppServerThreadMessage, "id" | "role" | "text"> & {
+  kind?: NonNullable<AppServerThreadMessage["origin"]>["kind"];
+  images?: number;
+};
+
+type Seek = { index: number; id: string; end: number };
+type Window = {
+  cursor: ReplayCursor;
+  // Newest first. Continue by index, without copying the remaining prefix.
+  messages: Message[];
+  next?: HistoryPosition;
+};
+
+export type HistoryPosition = {
+  before?: string;
+  // Provider cursors address turns. A phone may still be inside a turn.
+  within?: { limit: number; seek: Seek };
+  cache?: { window: Window; index: number };
+};
+
+function previous(replay: AppServerThreadReplay) {
+  return replay.pagination.hasPreviousPage ? replay.pagination.previousCursor : undefined;
+}
+
+// Even with three UTF-8 bytes per code unit and ten pairs of 512-byte
+// identities the portable window fits in 64 KiB, including routing fields.
+const units = 16000;
+
+function startOfPart(text: string, end: number) {
+  // Stable boundaries from the beginning keep IDs stable as a turn grows.
+  let start = Math.floor((end - 1) / units) * units;
+  if (start <= 0) return 0;
+  const last = text.charCodeAt(start - 1);
+  if (last >= 0xd800 && last <= 0xdbff) start--;
+  return start;
+}
+
+function partId(id: string, start: number) {
+  // A provider ID can itself exceed the portable identity field. Also
+  // escape IDs in the generated namespace to prevent colliding with a part.
+  if (!start && id && !id.startsWith("part-") && Buffer.byteLength(id) <= 512 && !/[\uD800-\uDFFF]/u.test(id)) return id;
+  return "part-" + start + "-" + createHash("sha256").update(id, "utf16le").digest("hex");
+}
+
+// Only keep portable fields. Copy a short slice of a giant string so that
+// a retained substring cannot keep the entire provider response alive.
+function snapshot(replay: AppServerThreadReplay, position: HistoryPosition | undefined, limit: number,
+  capture: ReplayCursor): Window | undefined {
+  const cursor = previous(replay);
+  if (replay.pagination.hasPreviousPage && (!cursor || cursor === position?.before || Buffer.byteLength(cursor) > 16384)) return;
+  const { messages } = replay;
+  const within = position?.within;
+  const seek = within?.seek;
+  let index = seek?.index ?? messages.length - 1;
+  if (seek && (!messages[index] || partId(messages[index].id, 0) !== seek.id)) {
+    index = messages.findLastIndex(message => partId(message.id, 0) === seek.id);
+  }
+  if (seek && (index < 0 || messages[index]!.text.length < seek.end)) return;
+  const rows: Message[] = [];
+  let remaining = 512 * 1024;
+  let end = seek?.end ?? messages[index]?.text.length ?? 0;
+  while (index >= 0) {
+    const message = messages[index]!;
+    const start = startOfPart(message.text, end);
+    const id = partId(message.id, start);
+    remaining -= end - start + id.length;
+    if (remaining < 0 || rows.length >= 2048) {
+      return { cursor: capture, messages: rows, next: {
+        before: position?.before,
+        within: { limit: within?.limit ?? limit, seek: { index, id: partId(message.id, 0), end } },
+      } };
+    }
+    const text = message.text.slice(start, end);
+    rows.push({
+      id, role: message.role, kind: message.origin?.kind,
+      text: text.length === message.text.length ? text : Buffer.from(text, "utf16le").toString("utf16le"),
+      images: start ? undefined : message.parts?.reduce((count, part) => count + Number(part.type === "image"), 0),
+    });
+    if (start) end = start;
+    else end = messages[--index]?.text.length ?? 0;
+  }
+  return { cursor: capture, messages: rows, next: cursor ? { before: cursor } : undefined };
+}
+
+function turn(message: Message, counted: boolean) {
+  const { id } = message;
+  const items = [];
+  // Each independently readable part has its own UTF-8 segment offsets.
+  let at = 0, offset = 0;
+  do {
+    const text = boundedText(message.text.slice(at), 10000);
+    const item = tuple(id, message.role, text, connectOrigin(message.kind) ?? "local", offset);
+    if (counted && !at && message.images) item.set(6, Math.min(255, message.images));
+    items.push(item);
+    at += text.length;
+    offset += Buffer.byteLength(text);
+  } while (at < message.text.length);
+  return tuple(id, items);
+}
+
+export function historyPage(replay: AppServerThreadReplay | undefined, position: HistoryPosition | undefined,
+  limit: number, counted: boolean, capture: ReplayCursor) {
+  const window = position?.cache?.window ?? (replay && snapshot(replay, position, limit, capture));
+  if (!window) return;
+  let index = position?.cache?.index ?? 0;
+  const turns = [];
+  let left = units;
+  while (index < window.messages.length && turns.length < limit) {
+    const message = window.messages[index]!;
+    if (turns.length && message.text.length > left) break;
+    turns.push(turn(message, counted));
+    left -= message.text.length;
+    index++;
+  }
+  turns.reverse();
+  const next = index < window.messages.length ? { cache: { window, index } } : window.next;
+  // A provider page containing only tool activity can still lead to text.
+  const anchor = window.messages[index - 1]?.id
+    ?? (window.next?.before ? createHash("sha256").update(window.next.before).digest("hex") : undefined);
+  return { turns, next, anchor, cursor: window.cursor };
+}

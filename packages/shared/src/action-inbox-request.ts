@@ -23,6 +23,7 @@ import {
   type PendingMcpField,
   type PendingMcpInteractionState,
 } from "./mcp-elicitation";
+import { blockedThreads } from "./dependency-request-waits";
 import { operatorWaitLabel, type OperatorWait } from "./operator-waits";
 import { buildPendingApprovalViewModel } from "./pending-approval-model";
 import {
@@ -70,7 +71,8 @@ export function buildInboxRequestDetail(
   const detail = wait.kind === "approval" ? approvalDetail(wait, options)
     : wait.kind === "question" ? questionDetail(wait)
       : wait.kind === "questionnaire" ? questionnaireDetail(wait)
-        : mcpDetail(wait);
+        : wait.kind === "dependency" ? dependencyDetail(wait)
+          : mcpDetail(wait);
   return complete({ label: operatorWaitLabel(wait), title: wait.title, ...detail });
 }
 
@@ -155,6 +157,19 @@ function approvalDetail(wait: OperatorWait, options: InboxRequestOptions): Body 
       : "These changes can’t be shown here. Open the thread on the computer to read them." });
   }
   return { title: model.title, sections, fields: [], choices: presentChoices(wait) };
+}
+
+/**
+ * Read only. The wait can belong to a third computer, which has not verified
+ * the viewer, so releasing it stays on a desktop.
+ */
+function dependencyDetail(wait: OperatorWait): Body {
+  const request = wait.dependency!;
+  return {
+    sections: [{ kind: "text", text: request.note }, { kind: "fact", label: "Blocks", text: blockedThreads(request) }],
+    fields: [], choices: [],
+    note: "Reply in its thread. To release the wait instead, open the thread on a computer.",
+  };
 }
 
 function mcpDetail(wait: OperatorWait): Body {

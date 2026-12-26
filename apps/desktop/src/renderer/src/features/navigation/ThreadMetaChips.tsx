@@ -1064,7 +1064,7 @@ function formatWaitTooltip(waits: readonly OperatorWait[]): string {
   const shown = waits.slice(0, 3).map((wait) => `• ${operatorWaitLabel(wait)}: ${wait.title}`);
   const more = waits.length - shown.length;
   return [
-    waits.some(isBlockingWait) ? "Waiting on you" : "Asked you",
+    waits.some((wait) => isBlockingWait(wait) || wait.kind === "dependency") ? "Waiting on you" : "Asked you",
     ...shown,
     ...(more > 0 ? [`and ${more} more`] : []),
   ].join("\n");

@@ -71,6 +71,8 @@ export type RegistryThreadSearchOrigin = {
  * callers and the local Outpost CLI's `show` can.
  */
 export type RegistryReadThreadRequest = AppServerReadThreadRequest & {
+  /** Connect reads message text, never command output or desktop display rows. */
+  connectMessages?: true;
   /** Host-side attribution for a transcript search read. */
   searchOrigin?: RegistryThreadSearchOrigin;
   /**

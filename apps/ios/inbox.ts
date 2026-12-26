@@ -445,6 +445,8 @@ class InboxDetail {
     const request = this.shown?.reply.request;
     if (!request || this.done) return;
     const { route } = this;
+    // Its thread is where to answer. The note says so.
+    if (this.item.kind === "dependency") return this.actions.replaceChildren();
     const writable = this.writable = route?.state === "live" && route.writable;
     if (!writable) {
       return this.actions.replaceChildren(el("p", route?.state !== "live"
