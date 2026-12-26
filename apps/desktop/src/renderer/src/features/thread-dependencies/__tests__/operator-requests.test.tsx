@@ -12,7 +12,8 @@ import type { ThreadLinkContextValue } from "../../../lib/thread-links";
 import { AppNoticeToast } from "../../notifications/AppNoticeToast";
 import { useOperatorRequests } from "../../operator-requests/useOperatorRequests";
 import { ContinueAfterStatus } from "../ContinueAfterStatus";
-import { dependencyRequestKeys, dependencyRequestWaits, useDependencyRequestNotices } from "../operator-request-waits";
+import { dependencyRequestKeys, dependencyRequestWaits } from "@pwragent/shared/dependency-request-waits";
+import { useDependencyRequestNotices } from "../operator-request-waits";
 import { useThreadDependencies } from "../useThreadDependencyIndicators";
 
 /*

@@ -1,6 +1,6 @@
 import { operatorTodoItemKey } from "@pwragent/shared/contracts/operator-requests";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
-import { leadingOperatorWait, type OperatorWait } from "../operator-requests/operator-waits";
+import { leadingOperatorWait, type OperatorWait } from "@pwragent/shared/operator-waits";
 
 /**
  * What a thread's to-dos chip counts: the waits on the operator, then its

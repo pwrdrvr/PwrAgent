@@ -550,8 +550,8 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | Offer | Core features | Profiles | Scope ceiling |
 |---|---|---|---:|
 | Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
-| Current desktop | `0x5ed` | `{1:2,2:15,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:3,12:1,13:10}` | 8191 |
-| Verified phone | `0x120` | `{1:5,2:1,3:1,13:10}` | 15 |
+| Current desktop | `0x5ed` | `{1:2,2:15,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:3,12:1,13:11}` | 8191 |
+| Verified phone | `0x120` | `{1:5,2:1,3:1,13:11}` | 15 |
 
 - *Desktop.* Clear bit 0 when compression is disabled (`0x5ec`). Set bit 9 only while a native QUIC link is available (`0x7ed` with compression).
 - *Verified phone.* The iPhone and the gateway's phone ingress each make this offer. The gateway includes profile 13 only after it verifies Cloudflare Access (§11.3.2), and the phone omits it while pairing. The device pin grants read (3) or read and send (15).
@@ -646,7 +646,7 @@ T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demons
 | 10 REALTIME_PTY | 7 for relay or rebind | 64 | Q, D, `relay.pty` | R→O via optional G | §8.8 terminal control and Lane 4 |
 | 11 REALTIME_TCP | 7 for relay | 128 | Q, D, `relay.tcp` | R→O via optional G | §8.8 service lease and Lane 4 |
 | 12 RESOURCE_CHECKOUTS | — | 1024 | Q, D | R→O | authority v2 state / allocation and generation |
-| 13 CONNECT | — | 3, 7 or 15 within current grants | v2 Lanes 2–3, v3 conditional owner head reads, v5 routed thread access, v6 removal of one owner’s dashboard rows (phone ingress only), v7 routed actions, v8 localhost pages (phone ingress only), v9 message images, v10 new-thread settings | client↔gateway↔owner | trusted dashboard and thread access (§11.3.2) |
+| 13 CONNECT | — | 3, 7 or 15 within current grants | v2 Lanes 2–3, v3 conditional owner head reads, v5 routed thread access, v6 removal of one owner’s dashboard rows (phone ingress only), v7 routed actions, v8 localhost pages (phone ingress only), v9 message images, v10 new-thread settings, v11 action inbox | client↔gateway↔owner | trusted dashboard and thread access (§11.3.2) |
 | 1 NAVIGATION + admin policy | — | 4096 | Q, D | R→O/G | host, peer and Outpost administration, including shutdown and update snapshots |
 
 Every collection additionally requires profile 1. Bit 2 gates RangeUnchanged and Delta for all collections. Without it return Page or Unchanged. Require bit 5 for cancellable operations and propagate RPC_CANCEL with the original route. Composite operations require the union of prerequisites, e.g. Git write for a Factory PR, profile 2 v2 and blob-write for attached files, transcript access for transcript media. Preserve stricter operation-specific policy. The table assigns **new** native semantics to existing numbers. No grant is inferred from a legacy capability.
@@ -879,6 +879,8 @@ The gateway owns one THREAD_LIST projection across the caller’s authorized fed
 * *An owner that does not answer in time* before it is listed stays out of coverage, and the gateway's own entry shows `catching-up`. While a phone is subscribed, ask that owner alone again after 5 seconds, then double the wait up to 60 seconds.
 
 **CONNECT v7 on verified phone ingress.** A Coverage entry that has `access` may add key 5 `version` (7 or later): the highest CONNECT version that this phone, the gateway and that owner can carry together. Never send it without `access`. Absent means v5, the last version that changed the owner leg before it. Like `access`, it is a hint for the phone's controls and authorizes nothing, and a change of it alone is an ordinary dashboard event. Phones on v6 and earlier never receive it.
+
+**CONNECT v11 on verified phone ingress.** A Coverage entry may add key 6 `inbox` = {count: u32, revision: bstr8}: how many items wait on the operator at that owner, for this phone, and a value that changes whenever its inbox does (§11.3.2). gatewayOwner carries it too. Absent means that the owner did not report it, never that nothing waits. On the owner leg, the `connect-owner` page metadata adds it as key 3 when that link negotiates v11, and binds it to the page revision, so a known revision (v3) also covers it.
 
 A change of the phone's own authority, or of the gateway's identity, still ends the entire dashboard. On an `ERR_SCOPE_DENIED` stream reset or continuation refusal, discard the projection and replay cursor immediately. If the authenticated phone still has read grants, it may request a fresh head once under current authority. A refusal of that read is terminal. Answer a withheld head read with `ERR_CURSOR_EXPIRED` while the phone still has authority and `ERR_SCOPE_DENIED` only when it does not. Answer a continuation the same way if its view expires during the read, for example because a refresh timed out. Never carry a departed owner's rows or observations across its departure.
 
@@ -1452,6 +1454,24 @@ Offsets are multiples of 60 KiB, and only the last piece is shorter. `turn.start
 * *Memory.* The owner keeps the model, effort, speed, access and workspace of a start as New Chat’s last used for that provider, and the environment as the project’s.
 * *Versions.* Links between computers offer v10. A caller never sends these fields on a lower version. The phone then starts threads on the computer’s defaults and says which computer needs an update.
 
+**The action inbox (CONNECT ≥11, verified phone ingress).** `connect.inbox` lists what waits on the operator at one owner, shows all of one item and answers it. It is routed like the CONNECT v7 calls. A phone merges the owners itself, so no computer reads another one's items on its behalf.
+
+| Tag | Mask | Params | Result |
+| --- | --- | --- | --- |
+| `list` | 3 | order, optional project keys, optional position {openedAtMs, key}, up to 50 | items, next position, total, revision, projects, `hidden`, `withheld` |
+| `item` | 3 | item key | the item, a 32-byte digest and either `request` or `todo` |
+| `decide` | 15 | request ID, item key, digest, choice, answers | `answered`, `replied` or `dismissed` |
+
+* *Items.* An approval, an MCP approval, an MCP input form, a questionnaire, an asynchronous question, a request from a thread that another thread waits on (`dependency`) or an open to-do. A `dependency` has no choices: its answer is a reply in its thread, and the wait can belong to a computer that has not verified the phone. `openedAtMs` is when the owner recorded the item. It never follows the thread, and reopening a to-do keeps it. Equal times are ordered by owner, then key.
+* *Paging.* A position is a time and a key, not an offset, so items that open or close between pages move no other item. A phone that merges owners shows nothing past the first unread position of any owner.
+* *Projects.* An item names its project by the opaque key of the launch targets. `projects` gives each key its label, its repository identities and its count. Two computers' projects are one only when they share a repository identity. A shared folder name joins nothing.
+* *Coverage.* `hidden` counts items on threads that this phone cannot open. `withheld` says that requests wait here and that this link may not answer them. Neither describes an item.
+* *Decision.* The digest covers what the person read and what the owner would answer. The owner compares it again right before it answers and refuses a request that changed. It offers the choices that the thread's own card offers, and builds the response itself. A choice that was not offered is refused. A request too long to show in full offers no choice that allows it, and an MCP page that must be opened on the computer can only be declined.
+* *Answers.* An allowing choice sends one answer per field that was shown. `values` holds the chosen options, or the typed text of a field without options. `text` is the person's own answer beside the options. Empty `values` without `text` clear the field. The owner keeps a form's default only for a field that the answers leave out. A phone does not keep a `secret` field's answer after its form closes.
+* *One answer.* The first accepted answer closes a request. A repeated request ID returns the first outcome, and another payload under that ID is a conflict. An asynchronous question takes one reply, and stays listed as `answered` until its thread reads it. The receipts are in memory, like the requests that they answer.
+* *Authority.* On top of mask 15, a request on another computer needs that link's `pending_request_control`, as it does from a desktop. The owner checks it again right before it answers. A to-do keeps its own v7 commands and confirmations.
+* *Versions.* An owner below v11 refuses the call with `ERR_SCOPE_DENIED`. The phone reads its Coverage version first, names the computer that needs an update and still offers its to-dos on v7.
+
 ### 11.4 Graph acceptance gate
 
 Connect a phone client C to G1 with owners A and B. Add G2, a G1–G2 link and paths from G2 to both owners. Exercise direct and redundant routes in both preference orders. Keep B busy with unrelated turns, Git changes and PTY output. While C watches A's transcript, has an attached PTY and awaits an accepted mutation whose response is withheld, switch preference to the indirect path and disconnect G2. Repeat during replay, grant narrowing and reconnect.
@@ -1487,6 +1507,7 @@ Connect a phone client C to G1 with owners A and B. Add G2, a G1–G2 link and p
 | Graph gate (§11.4) | Four-node runs with isolated owner processes, including gateway loss and concurrent PTY and file load | Matched timings on the merged code. PTY and file latency parity is not established. |
 | Clients | Swift and Python application vectors. The phone's TypeScript client over serialized sessions. | An installed app, a physical phone and a live Cloudflare route |
 | CONNECT v9 (message images) and v10 (new-thread settings, §11.3.2) | Neither document covers them. Their own tests run the phone page over encrypted sessions, to the gateway and to one owner behind it. Images are refused with a v7 owner or a v8 gateway, and text still sends. With v9 on either, a thread starts on the owner's defaults. The provider, turn receipts and thread list are fakes. | A dated record. A real provider, a published build on either end, a physical phone and a live Cloudflare route. A Simulator test covers both versions over a local socket, but CI only bundles it. |
+| CONNECT v11 (action inbox, §11.3.2) | Neither document covers it. Its own tests list, open and answer items over encrypted sessions, at the gateway and at one owner behind it, and refuse a v10 owner and a link without `pending_request_control`. The registry that takes the answers is a fake. | A dated record. A real provider, a published build on either end, a physical phone and a live Cloudflare route |
 
 **Tier 1 — before wire freeze and before default auto**
 

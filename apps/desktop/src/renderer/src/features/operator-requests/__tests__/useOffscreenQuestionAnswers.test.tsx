@@ -6,7 +6,7 @@ import {
   codexAsyncQuestionItemId,
   formatCodexAsyncQuestionReply,
 } from "@pwragent/shared/codex-async-questions";
-import { buildOperatorWaits } from "../operator-waits";
+import { buildOperatorWaits } from "@pwragent/shared/operator-waits";
 import { useOffscreenQuestionAnswers } from "../useOffscreenQuestionAnswers";
 
 const [wait] = buildOperatorWaits({ serverRequests: [], questions: [{

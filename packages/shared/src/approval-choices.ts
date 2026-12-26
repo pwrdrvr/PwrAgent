@@ -1,11 +1,11 @@
-import type { ForgeApprovalRememberOptionId } from "@pwragent/shared/contracts/forge-agent-tools";
-import type { SubmitServerRequestRequest } from "@pwragent/shared/contracts/agent";
-import type { ThreadTodoMergeMethod } from "@pwragent/shared/contracts/thread-todos";
+import type { ForgeApprovalRememberOptionId } from "./contracts/forge-agent-tools";
+import type { SubmitServerRequestRequest } from "./contracts/agent";
+import type { ThreadTodoMergeMethod } from "./contracts/thread-todos";
 import {
   buildPendingRequestActions,
   buildPendingRequestResponse,
-} from "@pwragent/shared/pending-request-response";
-import { THREAD_TODO_MERGE_METHOD_LABELS } from "@pwragent/shared/contracts/thread-todos";
+} from "./pending-request-response";
+import { THREAD_TODO_MERGE_METHOD_LABELS } from "./contracts/thread-todos";
 import {
   buildMcpElicitationResponse,
   readMcpApprovalPersistence,
@@ -14,7 +14,7 @@ import {
   readMcpProjectApprovalOffer,
   readMcpRememberOptions,
   type McpApprovalPersistence,
-} from "../thread-detail/mcp-elicitation";
+} from "./mcp-elicitation";
 import type { OperatorWait } from "./operator-waits";
 
 /**

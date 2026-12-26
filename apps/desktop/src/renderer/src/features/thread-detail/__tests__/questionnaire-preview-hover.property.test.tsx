@@ -2,7 +2,7 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
-import { createQuestionnaireState } from "../questionnaire";
+import { createQuestionnaireState } from "@pwragent/shared/questionnaire";
 import { PendingQuestionnaire, PREVIEW_HOVER_SWITCH_MS } from "../PendingQuestionnaire";
 
 afterEach(() => {

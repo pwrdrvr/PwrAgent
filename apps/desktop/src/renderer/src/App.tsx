@@ -296,7 +296,7 @@ import {
 } from "./features/operator-requests/useOperatorRequests";
 import { useOffscreenQuestionAnswers } from "./features/operator-requests/useOffscreenQuestionAnswers";
 import { useApprovalNotices } from "./features/operator-requests/approval-notices";
-import type { OperatorWait } from "./features/operator-requests/operator-waits";
+import type { OperatorWait } from "@pwragent/shared/operator-waits";
 import { copyTextAsCodeBlock } from "./lib/copy-text";
 import { resolveThreadWorkingStatePath } from "./lib/thread-working-state-path";
 import { CodexConfigWarningBanner } from "./features/codex-config/CodexConfigWarningBanner";

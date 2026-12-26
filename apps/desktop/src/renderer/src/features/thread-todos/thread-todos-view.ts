@@ -17,7 +17,7 @@ import type {
   ThreadTodoStalenessThreadContext,
 } from "@pwragent/shared/thread-todo-staleness";
 import type { SubmitServerRequestRequest } from "@pwragent/shared/contracts/agent";
-import type { OperatorWait } from "../operator-requests/operator-waits";
+import type { OperatorWait } from "@pwragent/shared/operator-waits";
 import type { OperatorQuestionTarget } from "../operator-requests/useOperatorRequests";
 
 /** A federation peer a handoff card can name, with whether it can host a thread now. */

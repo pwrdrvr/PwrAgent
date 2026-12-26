@@ -4,18 +4,22 @@ import { decodeValue } from "../../packages/shared/src/contracts/pwf3-schema";
 import { fields, ReadError, tuple, type openViewer } from "../../packages/federation/relay/viewer";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
 import { route, work, type Computer, type Work } from "./dashboard";
+import { hex } from "./inbox-reads";
 
 type Viewer = Awaited<ReturnType<typeof openViewer>>;
 type Fields = ReturnType<typeof fields>;
 type Ranked = { owner: string; time: bigint; item: Work };
+// How much waits on the operator there, and a value that moves with it.
+export type OwnerInbox = { count: number; revision: string };
 // Another computer the gateway may show this phone. Without access its
 // threads are summaries only. The name is a label, never an authority. The
 // version is what the gateway and that computer can carry together.
-export type RemoteOwner = { state: string; access?: number; name?: string; version?: number };
+export type RemoteOwner = { state: string; access?: number; name?: string; version?: number; inbox?: OwnerInbox };
 export type GatewayWindow = {
   owners: Map<string, RemoteOwner>;
   local: string;
   name?: string;
+  inbox?: OwnerInbox;
   partial: boolean;
   included: number;
   revision: Uint8Array;
@@ -54,6 +58,12 @@ function row(host: Computer, local: string, value: DetCbor): Ranked {
   return { owner, time: BigInt((summary.get(8) ?? 0) as bigint), item };
 }
 
+function inbox(entry: Fields): OwnerInbox | undefined {
+  const value = entry.get(6);
+  if (!(value instanceof Map)) return;
+  return { count: Number(value.get(1)), revision: hex(value.get(2) as Uint8Array) };
+}
+
 function coverage(value: DetCbor | undefined) {
   const metadata = fields(value);
   const local = metadata.get(3);
@@ -64,11 +74,11 @@ function coverage(value: DetCbor | undefined) {
   for (const entry of states) {
     if (entry.get(1) !== local) owners.set(entry.get(1) as string, {
       state: entry.get(2) as string, access: entry.get(3) as number | undefined, name: entry.get(4) as string | undefined,
-      version: entry.get(5) as number | undefined,
+      version: entry.get(5) as number | undefined, inbox: inbox(entry),
     });
   }
   return {
-    local, owners, name: metadata.get(4) as string | undefined,
+    local, owners, name: metadata.get(4) as string | undefined, inbox: inbox(states.find(entry => entry.get(1) === local)!),
     included: states.filter(entry => entry.get(2) === "included").length,
     partial: states.some(entry => entry.get(2) !== "included"),
   };

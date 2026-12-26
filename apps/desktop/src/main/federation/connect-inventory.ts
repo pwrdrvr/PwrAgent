@@ -1,6 +1,6 @@
 import { resolveCheckState, resolveLifecycleState } from "@pwragent/shared/pull-request-rollup";
 import { isNavigationThreadInAttention, isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
-import { buildThreadIdentityKey, isNavigationThreadRunning, navigationThreadInAttentionScope, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { buildThreadIdentityKey, isNavigationThreadRunning, navigationThreadInAttentionScope, type NavigationDirectorySummary, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import {
   canonicalizeNavigationPath,
   classifyDirectory,
@@ -8,7 +8,11 @@ import {
   SCRATCH_WORKSPACE_LABEL,
 } from "@pwragent/shared/directory-navigation";
 import { isOpaqueIdentityLabel } from "@pwragent/shared/connect-display-labels";
+import { createHash } from "node:crypto";
+import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
+import type { DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { normalizeCanonicalRepositoryKey } from "@pwragent/shared/factory-federation";
 import type { NavigationQueryIndex as Inventory } from "@pwragent/owner-core/navigation-query-projection";
 import { parsePullRequestReferenceUrl } from "../pr-status/forge-reference";
 import { projectCollection, MAX_PWF3_PROJECTION_BYTES } from "../app-server/pwf3-collection-service";
@@ -135,6 +139,70 @@ function resolveProjectLabel(thread: NavigationThreadSummary, index: Inventory):
   return safeProjectedProjectLabel(classified.label, classified.key);
 }
 
+const localThreads = new WeakMap<Inventory, ReadonlyMap<string, NavigationThreadSummary>>();
+
+/** This computer's own threads by identity. A remote copy authorizes nothing. */
+export function inventoryThreads(index: Inventory) {
+  let threads = localThreads.get(index);
+  if (!threads) {
+    threads = new Map(index.threads.filter(thread => !thread.federation)
+      .map(thread => [buildThreadIdentityKey(thread.source, thread.id), thread]));
+    localThreads.set(index, threads);
+  }
+  return threads;
+}
+
+type ProjectDirectories = { byKey: Map<string, NavigationDirectorySummary>; byThread: Map<string, NavigationDirectorySummary> };
+const projectDirectories = new WeakMap<Inventory, ProjectDirectories>();
+
+function directoriesOf(index: Inventory): ProjectDirectories {
+  let found = projectDirectories.get(index);
+  if (!found) {
+    found = { byKey: new Map(), byThread: new Map() };
+    for (const directory of index.directories ?? []) {
+      if (directory.kind !== "directory") continue;
+      const aliases = [...index.directoryCaseAliases?.[directory.key] ?? [], ...index.worktreeProjectAliases?.[directory.key] ?? []];
+      for (const alias of aliases) if (!found.byKey.has(alias)) found.byKey.set(alias, directory);
+      found.byKey.set(directory.key, directory);
+      // An explicit checkout group wins over the folder it also contains.
+      for (const key of directory.threadKeys ?? []) {
+        if (directory.checkoutPaths || !found.byThread.has(key)) found.byThread.set(key, directory);
+      }
+    }
+    projectDirectories.set(index, found);
+  }
+  return found;
+}
+
+/**
+ * The project an item belongs to: the one a to-do names, or its thread's.
+ * Every worktree of a checkout is that checkout's project. Nothing for a
+ * thread that belongs to no project.
+ */
+export function threadProject(thread: NavigationThreadSummary, index: Inventory,
+  named?: { key: string; label: string; repositoryKey?: string; repositoryKeys?: readonly string[] }) {
+  const { byKey, byThread } = directoriesOf(index);
+  const [primary] = thread.linkedDirectories ?? [];
+  const place = primary && classifyDirectory(primary);
+  const home = named ?? thread.checkoutProject;
+  const directory = home ? byKey.get(home.key)
+    : byThread.get(buildThreadIdentityKey(thread.source, thread.id))
+      ?? (place && place.kind !== "workspace" ? byKey.get(place.key) ?? byKey.get(`directory:${canonicalizeNavigationPath(primary.path)}`) : undefined);
+  const key = directory?.key ?? home?.key ?? (place && place.kind !== "workspace" ? place.key : undefined);
+  if (key === undefined) return;
+  // A card can name another project than its thread's, so the thread's own
+  // repository says nothing about it.
+  const own = named ? [] : [primary?.repositoryKey, ...primary?.repositoryKeys ?? [], thread.gitOriginUrl];
+  const repositories = [
+    directory?.gitStatus?.originRepository, directory?.repositoryKey,
+    ...directory?.gitStatus?.remoteRepositories ?? directory?.repositoryKeys ?? [],
+    home && "repositoryKey" in home ? home.repositoryKey : undefined, ...named?.repositoryKeys ?? [], ...own,
+  ].flatMap(value => normalizeCanonicalRepositoryKey(value) ?? []);
+  const label = safeProjectedProjectLabel(directory && formatDirectoryDisplayLabel(directory), key)
+    ?? safeProjectedProjectLabel(home?.label ?? place?.label, key) ?? "Unnamed project";
+  return { key, label: boundedText(label, 100), repositoryKeys: [...new Set(repositories)].slice(0, 8) };
+}
+
 export const inventoryScope = tuple("lens", "summary", tuple("inventory"));
 
 export function threadRow(thread: NavigationThreadSummary, index: Inventory, now: number, mode: "compact" | "exact" | "list") {
@@ -185,6 +253,15 @@ export function project(index: Inventory, seq: bigint) {
 // Each immutable owner index has one sanitized projection. Session and device
 // bindings are applied by the collection service, outside the shared rows.
 const projections = new WeakMap<Inventory, ReturnType<typeof project> & { epoch: bigint }>();
+
+type InboxSummary = { count: number; revision: Uint8Array };
+
+/** Bind the inbox count to the revision that cursors and known-rev reads use. */
+export function withInbox<T extends Pick<ReturnType<typeof project>, "metadata" | "revision">>(snapshot: T, inbox: InboxSummary): T {
+  const metadata = new Map(snapshot.metadata as Map<number, DetCbor>).set(3, tuple(inbox.count, inbox.revision));
+  return { ...snapshot, metadata,
+    revision: createHash("sha256").update(snapshot.revision).update(encodeCbor(metadata)).digest() };
+}
 
 export function ownerSummaries(index: Inventory) {
   const prior = projections.get(index);

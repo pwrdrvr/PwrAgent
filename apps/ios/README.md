@@ -147,6 +147,27 @@ message unsent and the reason. An environment’s action does not start by itsel
 it from the computer. On a computer older than CONNECT v10 the sheet offers
 its providers, starts threads on its defaults, and says that it needs an update.
 
+On CONNECT v11 **Inbox** lists what waits for you on every connected computer:
+approvals, app requests, questions and to-dos, whatever thread they belong to.
+The newest comes first, by when its computer opened it. Later activity in the
+thread moves nothing. Tap **Newest first** to turn the order around, or choose one
+project. A project is its repository, so its clones and worktrees on every
+computer count as one, and another repository with the same name does not.
+
+Tap an item to read all of it: the command, the changes, the questions, or the whole
+prompt a to-do starts. Then answer it there. The phone sends what you read along
+with your answer, so a computer refuses an answer to a request that changed. The
+computer that has the thread decides and acts. A **Waiting on you** item is a request
+from a thread that another thread waits on. Read it here and reply in its thread.
+Releasing the wait instead is done on a computer. Leaving the app keeps the item
+open and what you filled in, in memory only.
+
+The list never passes a computer over in silence. It names each one that is offline,
+did not answer, does not let this iPhone in, or needs an update, and says nothing
+waits only when every computer said so. A computer that takes no answers over
+Federation says that approvals wait there without showing them. Inbox reads a
+computer when that computer’s inbox changes, and only while the list is open.
+
 On CONNECT v9 paste images into a reply or into the first message of a new
 thread, or tap the photo button beside the message and choose from the iPhone’s own
 picker. That picker needs no permission: the app sees only the photos you choose,
@@ -196,7 +217,7 @@ invalidations, including renames and rewinds. A scrolled transcript requires
 a refresh before sending when the owner reports changes. Updates arrive at
 turn and item boundaries, without token streaming or background push. Paged
 replay returns message text. It omits terminal access, tools, attachments,
-workspace transfers, steering and approvals.
+workspace transfers and steering. Approvals are in Inbox.
 A phone can save 32 computers. Initial dashboard connections and reconnects
 share four dial slots. Each owner allows up to 16 devices. Opening a thread
 pushes over the mounted dashboard while dashboard subscriptions stay live

@@ -33,6 +33,7 @@ const state = vi.hoisted(() => ({
   labels: vi.fn<(listener: () => void) => () => void>(() => () => {}),
   saved: undefined as ConnectRegistration | undefined,
   release: vi.fn(), secure: vi.fn(), load: vi.fn(), boundary: vi.fn(), probe: vi.fn(),
+  remote: vi.fn<(listener: (event: object) => void) => () => void>(() => () => {}),
   version: 1, offline: false, subscribe: vi.fn<(listener: (change: object) => void) => () => void>(() => () => {}),
 }));
 let gateway: FederationGatewayWebSocketServer;
@@ -46,7 +47,7 @@ vi.mock("../federation/federation-runtime", () => ({ getDesktopFederationRuntime
   connectedPeerTargets: () => state.peers,
   phoneOmissions: () => state.omissions,
   onPeerLabelsChanged: state.labels,
-  onRemoteBackendEvent: () => () => {},
+  onRemoteBackendEvent: state.remote,
 }) }));
 vi.mock("../federation/cloudflare-security-validation", () => ({ validateCloudflareBoundary: state.boundary }));
 vi.mock("../federation/cloudflare-access-sign-in", () => ({ getCloudflareAccessSignIn: () => ({ probe: state.probe }) }));
@@ -111,6 +112,26 @@ it("does not probe the phone route while the newly published DNS record propagat
   expect(state.boundary).not.toHaveBeenCalled();
   expect(state.probe).not.toHaveBeenCalled();
   expect(state.saved).toBeUndefined();
+});
+
+it("reads another computer again when something starts or stops waiting there", async () => {
+  await prepare();
+  const read = vi.spyOn(ConnectReads.prototype, "invalidateRemote").mockImplementation(() => {});
+  await getManagedConnect().run({ action: "connect-gateway" });
+  const receive = state.remote.mock.lastCall![0];
+  const reads = (method: string, params: object, scope = "remote") => {
+    read.mockClear();
+    receive({ backend: "codex", federationTarget: { scope, instanceId: "owner" }, notification: { method, params } });
+    return read.mock.calls.map(([owner]) => owner);
+  };
+  // An approval changes no thread row, and neither does a to-do.
+  expect(reads("thread/operatorRequests/changed", { reason: "requests" })).toEqual(["owner"]);
+  expect(reads("thread/operatorRequests/changed", { reason: "questions", backend: "codex", threadId: "t" })).toEqual(["owner"]);
+  expect(reads("thread/todos/delta", { epoch: "e", revision: 1 })).toEqual(["owner"]);
+  expect(reads("thread/todos/changed", {})).toEqual(["owner"]);
+  // Looking at one answers nothing.
+  expect(reads("thread/operatorRequests/changed", { reason: "seen" })).toEqual([]);
+  expect(reads("thread/operatorRequests/changed", { reason: "requests" }, "local")).toEqual([]);
 });
 
 it("binds only to the existing verified gateway and unlinks without stopping it", async () => {

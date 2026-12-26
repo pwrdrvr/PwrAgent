@@ -103,14 +103,14 @@ import {
   createQuestionnaireState,
   refreshQuestionnaireOrigin,
   type PendingQuestionnaireState,
-} from "../features/thread-detail/questionnaire";
+} from "@pwragent/shared/questionnaire";
 import { pendingRequestWaitsOnCodexWorker } from "@pwragent/shared/pending-request-response";
 import { normalizeReviewDisplayText } from "../../../shared/review-command";
 import { reviewFieldsFromItem } from "@pwragent/shared/review-output";
 import {
   createMcpElicitationState,
   type PendingMcpInteractionState,
-} from "../features/thread-detail/mcp-elicitation";
+} from "@pwragent/shared/mcp-elicitation";
 import {
   appendCommandOutputDelta,
   appendCommandOutputDeltas,

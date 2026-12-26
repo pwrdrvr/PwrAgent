@@ -6,7 +6,7 @@ import { operatorQuestionItemKey, operatorTodoItemKey } from "@pwragent/shared/c
 import { threadTodoThreadKey, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { OperatorWaitsContext } from "../../operator-requests/useOperatorRequests";
-import type { OperatorWait } from "../../operator-requests/operator-waits";
+import type { OperatorWait } from "@pwragent/shared/operator-waits";
 import { ThreadTodoCountsContext } from "../../thread-todos/useThreadTodos";
 import { ThreadTodoRevealContext } from "../../thread-todos/thread-todo-reveal";
 import { ThreadDependencyIndicatorsContext, threadDependencyIndicatorKey } from "../../thread-dependencies/useThreadDependencyIndicators";

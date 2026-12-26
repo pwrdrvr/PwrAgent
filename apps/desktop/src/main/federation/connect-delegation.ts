@@ -3,6 +3,7 @@ import { encodeWireError, type Pwf3Frame } from "@pwragent/federation/pwf3/codec
 import { CollectionRpc } from "@pwragent/federation/pwf3-navigation/rpc";
 import { body, record } from "@pwragent/federation/pwf3-navigation/wire";
 import { connectActionsVersion, connectCallVersion, connectDevice, connectGrants } from "@pwragent/federation/pwf3-transport/connect-route";
+import type { NavigationQueryIndex as Inventory } from "@pwragent/owner-core/navigation-query-projection";
 import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
 import { eventFields, subscriptionReset } from "@pwragent/federation/pwf3-transport/subscriptions";
 import { Pwf3CollectionId as Id, Pwf3FrameType, Pwf3PeerRole, Pwf3ProfileId, WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
@@ -11,6 +12,7 @@ import { decodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema"
 import { actionRefusal, ConnectActions, isConnectAction, type ConnectActionsPort } from "./connect-actions";
 import { ConnectFeed } from "./connect-feed";
 import { ConnectImages, ImageRefusal } from "./connect-images";
+import { ConnectInbox, InboxRefusal } from "./connect-inbox";
 import { imageDestination, readConnectHistory, refusal, refusalCode, replyConnect, type ConnectCaller, type ConnectThreadOwner } from "./connect-threads";
 import { deviceCallerNamespace } from "./pwf3-thread-authority";
 
@@ -45,15 +47,20 @@ export class ConnectDelegation {
   private active = 0;
   private readonly actions: ConnectActions;
   private readonly images?: ConnectImages;
+  private readonly inbox?: ConnectInbox;
   private readonly rpc = new CollectionRpc(() => { throw new Error("Owner cannot initiate phone requests"); });
 
   constructor(private readonly port: {
     threads: ConnectThreadOwner & ConnectActionsPort;
     /** This owner's live policy for the gateway link, before its wire grants. */
     grant(session: Session): number;
+    /** Whether that policy also lets the gateway answer requests. */
+    decides(session: Session): boolean;
   }) {
     this.actions = new ConnectActions(port.threads, (...thread) => this.invalidate(...thread));
     if (port.threads.images) this.images = new ConnectImages(port.threads.images);
+    const { inbox, todos } = port.threads;
+    if (inbox && todos) this.inbox = new ConnectInbox(inbox, todos, signal => port.threads.index(signal));
   }
 
   private admit(session: Session, route: Route) {
@@ -135,6 +142,11 @@ export class ConnectDelegation {
         reply(2, fields(await this.images.call(envelope.get(3)!, caller, imageDestination(this.port.threads, signal))));
         return true;
       }
+      if (method === "connect.inbox") {
+        if (!this.inbox) throw refusal(E.ERR_SCOPE_DENIED);
+        reply(2, fields(await this.inbox.call(envelope.get(3)!, { ...caller, decides: () => this.port.decides(session) }, signal)));
+        return true;
+      }
       const args = record(envelope.get(3));
       const tag = args.get(1);
       if (method === "thread.history") {
@@ -155,11 +167,16 @@ export class ConnectDelegation {
       }
     } catch (error) {
       const code = refusalCode(error);
-      reply(3, encodeWireError({ code, retryable: wireRetryable[code], ...(error instanceof ImageRefusal && { message: error.message }) }));
+      reply(3, encodeWireError({ code, retryable: wireRetryable[code], ...((error instanceof ImageRefusal || error instanceof InboxRefusal) && { message: error.message }) }));
     } finally {
       this.active--;
     }
     return true;
+  }
+
+  /** What a gateway's dashboard counts here, as its phones may read it. */
+  waiting(session: Session, index: Inventory) {
+    return this.inbox?.summary(index, this.port.decides(session));
   }
 
   // The admitted principal replaces the route. From here the read is the one

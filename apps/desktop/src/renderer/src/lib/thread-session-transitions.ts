@@ -5,8 +5,8 @@ import type {
   AppServerReadThreadResponse,
   AppServerThreadTurnMetadata,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import type { PendingQuestionnaireState } from "../features/thread-detail/questionnaire";
-import type { PendingMcpInteractionState } from "../features/thread-detail/mcp-elicitation";
+import type { PendingQuestionnaireState } from "@pwragent/shared/questionnaire";
+import type { PendingMcpInteractionState } from "@pwragent/shared/mcp-elicitation";
 
 export type ThreadAutoCompactionStatus = Extract<
   AppServerNotification,

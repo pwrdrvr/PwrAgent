@@ -10,7 +10,8 @@ import { remainingBudget, StreamRelay, validPath } from "./pwf3-stream-relay";
 import { denied } from "@pwragent/federation/pwf3-navigation/policy";
 import type { RelayDescribe } from "./pwf3-describe-rpc";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
-import { ownerSummaries } from "./connect-inventory";
+import { connectInboxVersion } from "@pwragent/federation/pwf3-transport/connect-route";
+import { ownerSummaries, withInbox } from "./connect-inventory";
 import { connectOwnerRead, registeredProjection, type CollectionRoute, type RelayRead } from "@pwragent/federation/pwf3-navigation/rpc";
 import { failure } from "@pwragent/federation/pwf3/cbor";
 import { PeerDirectoryPublisher } from "@pwragent/federation/pwf3-navigation/directory";
@@ -313,6 +314,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   const connectGrants = new WeakMap<Session, () => number>();
   const delegation = host.connectThreads && new ConnectDelegation({
     threads: host.connectThreads.threads, grant: session => connectGrants.get(session)?.() ?? 0,
+    decides: session => !!session.peer && !!host.capabilities(session.peer, get(session).upstream)?.includes("pending_request_control"),
   });
   const stopThreadChanges = host.connectThreads?.onChanged((...thread) => delegation!.invalidate(...thread));
   const stopRefresh = carrier.subscribePins?.(() => {
@@ -555,7 +557,9 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
           signal.throwIfAborted();
           requireCapability("gateway_relay");
           requireCapability("thread_detail");
-          const snapshot = ownerSummaries(index);
+          const summaries = ownerSummaries(index);
+          const inbox = session && (session.profiles?.get(13) ?? 0) >= connectInboxVersion ? delegation?.waiting(session, index) : undefined;
+          const snapshot = inbox ? withInbox(summaries, inbox) : summaries;
           return { ...this.sources, [Pwf3CollectionId.THREAD_LIST]: () => snapshot };
         }
         if (id === Pwf3CollectionId.THREAD_DEPENDENCIES && thread instanceof Map && thread.get(1) === "feed") {
@@ -753,7 +757,8 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   const routedNavigation = carrier.routedNavigation;
   carrier.supportsNative = method => method === "thread.describe" || method === "collection.read"
     || supportsApplicationMethod(method) || resourceMethods.includes(method) || !!supportsNative?.(method)
-    || (method === "connect.image" && !!host.connectThreads?.threads.images);
+    || (method === "connect.image" && !!host.connectThreads?.threads.images)
+    || (method === "connect.inbox" && !!host.connectThreads?.threads.inbox);
   carrier.routedNavigation = true;
   carrier.adaptClient = (session, callbacks) => {
     if (disposed) throw new Error("Application disposed");

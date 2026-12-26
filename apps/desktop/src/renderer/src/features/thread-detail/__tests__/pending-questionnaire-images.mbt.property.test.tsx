@@ -4,7 +4,7 @@ import fc from "fast-check";
 import { useState } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { PendingQuestionnaire } from "../PendingQuestionnaire";
-import type { PendingQuestionnaireState } from "../questionnaire";
+import type { PendingQuestionnaireState } from "@pwragent/shared/questionnaire";
 
 // Image preparation finishes when the test says so, in any order, so the
 // replay can land a screenshot after navigation, a re-render, or a new

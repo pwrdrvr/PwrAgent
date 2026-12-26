@@ -277,17 +277,22 @@ function createWorld(scheduler: Scheduler, scenario: Scenario) {
     const tankShows = link.up && link.shows;
     const expected = {
       tank: tankShows ? distinct(holds.map((hold) => hold.worker)) : [],
+      // One inbox item per thread and note, on the computer whose thread asks.
+      inboxes: tankShows ? distinct(holds.map((hold) => `tank ${hold.worker} ${hold.note}`)) : [],
       railRows: tankShows ? [] : distinct(holds.map((hold) => hold.waiter)),
       railCards: tankShows ? [] : holds.map((hold) => hold.note).sort(),
     };
+    const asked = (name: string, { owner }: typeof tank | typeof rail) =>
+      owner.scope().requests().map((request) => `${name} ${request.threadId} ${request.note}`);
     const actual = {
+      inboxes: [...asked("tank", tank), ...asked("rail", rail)].sort(),
       tank: distinct(tank.owner.scope().threadsHeldByPeers().map((thread) => thread.threadId)),
       railRows: distinct(threadsWithOperatorRequests(store.operatorHeldPrerequisites(), rail.owner.scope()).map((row) => row.threadId)),
       railCards: [...cards.values()].filter((card) => card.open).map((card) => card.note).sort(),
     };
     // The side that was revoked is not told: to it, the other is away.
     if (revokedBy === "tank") expect({ tank: actual.tank }).toEqual({ tank: [] });
-    else if (revokedBy === "rail") expect({ ...actual, tank: [] }).toEqual(expected);
+    else if (revokedBy === "rail") expect({ ...actual, tank: [], inboxes: [] }).toEqual(expected);
     else expect(actual).toEqual(expected);
   };
   return { apply, settle: steps.settle, check, calls, revoked: () => revokedBy, connected: () => link.up, sim };

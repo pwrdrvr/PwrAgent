@@ -1,6 +1,6 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { redactDisplayValue } from "../mcp-elicitation";
+import { redactDisplayValue } from "@pwragent/shared/mcp-elicitation";
 
 // A git object id: SHA-1 (40) or SHA-256 (64) lowercase hex.
 const objectId = fc.oneof(

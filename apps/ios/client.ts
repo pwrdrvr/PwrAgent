@@ -15,7 +15,7 @@ import {
 } from "../../packages/federation/relay/viewer";
 import { maxConnectImages } from "../../packages/shared/src/contracts/pwf3-registry";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
-import { connectImageVersion, connectLaunchVersion, createdSetupFailureField } from "../../packages/federation/src/pwf3-transport/connect-route";
+import { connectImageVersion, connectInboxVersion, connectLaunchVersion, createdSetupFailureField } from "../../packages/federation/src/pwf3-transport/connect-route";
 import type { OpenReview, ReviewLink } from "./forge-links";
 import { LinkPage, loopbackLink, type LoopbackLink } from "./links";
 import { messageArticle } from "./transcript";
@@ -29,6 +29,8 @@ import { gatewaySession, type GatewayWindow, type RemoteOwner } from "./gateway"
 import { age, groups, route, work, type Computer, type Review, type Thread, type Work } from "./dashboard";
 import { belongs, combine, pairedWith, serves, through } from "./combined";
 import { TodoReads } from "./todo-reads";
+import { InboxScreen, type InboxReturn } from "./inbox";
+import { InboxReads, type InboxRoute } from "./inbox-reads";
 import { followStart, LaunchControls, launchState, launchValues, lostAnswer, lostMisses, modelItems, modelValue, parseModelValue, Pick, pickModel, pickSetting, type LaunchPicks, type LaunchPlace } from "./launch";
 import { decodeLaunchTargets, decodeTodos, refusalText, renderTodoCard, type ConnectLaunchTargets, type ConnectTodo } from "./todos";
 import { keychainItemBytes, PendingReplies, PendingRepliesFull, type Pending } from "./pending-replies";
@@ -202,6 +204,7 @@ type ActiveDashboard = {
   newThread(): boolean;
   reopenReview(target: ReviewReturn): void;
   openSettings(): void;
+  openInbox(from: InboxReturn): void;
   dismissControls(): void;
   currentTab(): Exclude<Tab, "Settings">;
   /** Current access to an owner behind host, or undefined before its list loads. */
@@ -858,6 +861,22 @@ function openDashboard(returnTo?: ReviewReturn) {
   const mounted = new Map<string, HTMLButtonElement>();
   const liveRows = new Map<string, { item: Work; opens: boolean; machine?: string }>();
   const versions = new WeakMap<HTMLElement, string>();
+  const inboxReads = new InboxReads(() => { render(); }, signal);
+  const inboxFilter = (route: InboxRoute) => belongs(owners, route, filter);
+  const inbox: InboxScreen = new InboxScreen({
+    reads: inboxReads, only: inboxFilter, query: () => controls.viewFilter("Inbox").query,
+    viewer: host => byHost.get(host)?.viewer, openThread: (host, thread) => connect(host, thread),
+    push(name, previous, again) {
+      const view = pushView(name, previous, "‹ Inbox");
+      rejoin = () => {
+        openDashboard();
+        activeDashboard?.openInbox(again());
+      };
+      return view;
+    },
+    pop: () => popView(),
+    detail: detailContent, status: detailStatus, announce: text => { byId("page-update").textContent = text; },
+  });
   let selectionId = 0;
   let reviewView: { owner: Owner; viewer: Viewer; item: Work; key: string; baseline: string } | undefined;
   let routes = through(owners);
@@ -1647,6 +1666,7 @@ function openDashboard(returnTo?: ReviewReturn) {
   }
 
   function loadMore() {
+    if (tab === "Inbox") return inbox.more();
     let available = 4 - owners.filter(o => o.busy || o.reading?.()).length;
     for (const owner of owners) {
       if (available <= 0) break;
@@ -1797,6 +1817,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       if (owner.viewer) void owner.load?.();
       else owner.reconnect?.();
     },
+    openInbox: from => inbox.open(from),
     viewer: host => byHost.get(host)?.viewer,
     newThread: () => {
       openNewThreadSheet();
@@ -1909,6 +1930,13 @@ function openDashboard(returnTo?: ReviewReturn) {
     if (filter) filter = pairedWith(owners, filter)?.host.id ?? filter;
     remoteLabels = resolveRemoteLabels(owners, routes, filter || undefined);
     for (const owner of owners) if (owner.window) owner.todoReads?.follow(owner.window);
+    const inboxes = inboxRoutes(owners, routes, id => remoteLabels.get(id));
+    inboxReads.follow(inboxes, tab === "Inbox");
+    const waiting = inboxes.reduce((sum, { state, count }) => sum + (state === "live" ? count ?? 0 : 0), 0);
+    const inboxTab = byId("inbox");
+    if (waiting) inboxTab.dataset.count = waiting > 99 ? "99+" : String(waiting);
+    else delete inboxTab.dataset.count;
+    inboxTab.setAttribute("aria-label", waiting ? "Inbox, " + waiting + " waiting" : "Inbox");
     if (reviewView) {
       const { owner, viewer, item, key } = reviewView;
       const live = owner.items.get(route(item.host, item));
@@ -1979,7 +2007,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       if (picker.value !== filter) picker.value = filter;
     }
     const included = owners.filter(shows);
-    const panel = recoveryPanel(included);
+    const panel = tab === "Inbox" ? undefined : recoveryPanel(included);
     if (panel) nodes.push(panel);
     for (const owner of pending) for (const item of owner.pending!.values()) {
       const machine = item.thread.remote ? nameOf(owner.host, item.thread.remote) : displayName(owner.host);
@@ -1989,7 +2017,8 @@ function openDashboard(returnTo?: ReviewReturn) {
     for (const owner of problems) {
       if (owner.state === "Sign in") nodes.push(button("Sign in · " + displayName(owner.host), () => connect(owner.host), "notice"));
     }
-    for (const owner of included) {
+    // The inbox says what each computer leaves out.
+    for (const owner of tab === "Inbox" ? [] : included) {
       if (owner.coverage) {
         const warning = owner.window ? "Some results are still catching up."
           : owner.coverage === "checking" ? "Providers are still updating." : "Some providers are unavailable.";
@@ -2088,6 +2117,10 @@ function openDashboard(returnTo?: ReviewReturn) {
         nodes.push(element("h2", (group === "Other" ? "Threads" : group) + " · " + rows.length, "group-label"));
         rows.forEach(append);
       }
+    } else if (tab === "Inbox") {
+      todoSection = undefined;
+      todoSectionKey = "";
+      nodes.push(...inbox.render());
     } else if (tab === "Threads") {
       todoSection = undefined;
       todoSectionKey = "";
@@ -2242,7 +2275,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     restore?.();
     if (!atEnd()) inEndZone = false;
     restored();
-    if (!restoring && detailPane.hidden && (controls.filtered() || scope !== "All" || tab !== "Threads")
+    if (!restoring && tab !== "Inbox" && detailPane.hidden && (controls.filtered() || scope !== "All" || tab !== "Threads")
       && content.clientHeight > 0 && content.scrollHeight <= content.clientHeight && autoFillWaves < 10
       && included.some(owner => !owner.busy && !owner.reading?.() && !owner.issue && owner.next && owner.load)) {
       autoFillWaves++;
@@ -2308,6 +2341,36 @@ function preservePosition(list: HTMLElement) {
       (current.get(focused.dataset.key) ?? anchor)?.focus({ preventScroll: true });
     }
   };
+}
+
+/** Every computer whose inbox belongs in the list, by the best way to reach it. */
+function inboxRoutes(owners: Owner[], routes: ReturnType<typeof through<Owner>>, label: (id: string) => string | undefined) {
+  const link = ({ state, viewer }: Owner): InboxRoute["state"] => state === "Live" && viewer ? "live"
+    : state === "Connecting" || state === "Catching up" ? "connecting"
+      : state === "Access removed" || state === "Identity changed" ? "denied" : "offline";
+  const found = new Map<string, InboxRoute>();
+  const add = (owner: Owner, state: InboxRoute["state"], route: Omit<InboxRoute, "host" | "session" | "state" | "read">) => {
+    const { host, viewer } = owner, { remote } = route;
+    found.set(route.id, { host, session: viewer, state,
+      ...(viewer && { read: params => viewer.read("connect.inbox", params, remote) }), ...route });
+  };
+  const manages = (owner: Owner) => ((owner.viewer?.scopes ?? 0) & 15) === 15;
+  for (const [id, { view, owner }] of routes) {
+    const name = label(id) ?? remoteName(view.host, id, view.window?.owners);
+    const up = link(view), current = (owner.version ?? 0) >= connectInboxVersion && !!view.viewer?.inbox;
+    add(view, up !== "live" ? up : owner.state === "not-responding" ? "offline" : owner.state === "needs-update" ? "update"
+      : owner.state !== "included" ? "connecting" : !owner.access ? "denied" : current ? "live" : "update",
+    { id, remote: id, name, writable: manages(view) && owner.access === 7, count: owner.inbox?.count, revision: owner.inbox?.revision,
+      todos: serves(owner), ...(view.viewer && !view.viewer.inbox && { outdated: displayName(view.host) }) });
+  }
+  for (const owner of owners) {
+    const id = owner.window?.local ?? "pairing:" + owner.host.id, up = link(owner);
+    // A gateway can still reach a computer whose own pairing is down.
+    if (up !== "live" && found.get(id)?.state === "live") continue;
+    add(owner, up === "live" && !owner.viewer?.inbox ? "update" : up, { id, name: displayName(owner.host), writable: manages(owner),
+      count: owner.window?.inbox?.count, revision: owner.window?.inbox?.revision, todos: (owner.viewer?.todos ?? 0) >= 1 });
+  }
+  return [...found.values()];
 }
 
 function threadOf({ id, title, backend, remote }: Work, machine?: string): Thread {

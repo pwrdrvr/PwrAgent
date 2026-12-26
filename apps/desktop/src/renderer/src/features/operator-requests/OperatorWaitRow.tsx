@@ -18,13 +18,13 @@ import {
   APPROVAL_STILL_OPEN_MESSAGE,
   approvalChoices,
   type ApprovalChoice,
-} from "./approval-choices";
+} from "@pwragent/shared/approval-choices";
 import { OperatorQuestionForm } from "./OperatorQuestionForm";
 import {
   operatorWaitLabel,
   isBlockingWait,
   type OperatorWait,
-} from "./operator-waits";
+} from "@pwragent/shared/operator-waits";
 import { PendingSpinner } from "../../components/PendingSpinner";
 
 export type OperatorWaitRowProps = {

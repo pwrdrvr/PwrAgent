@@ -12,8 +12,8 @@ import {
   buildMcpElicitationResponse,
   type McpApprovalPersistence,
   type PendingMcpInteractionState,
-} from "./mcp-elicitation";
-import { buildQuestionnaireResponse, type PendingQuestionnaireState } from "./questionnaire";
+} from "@pwragent/shared/mcp-elicitation";
+import { buildQuestionnaireResponse, type PendingQuestionnaireState } from "@pwragent/shared/questionnaire";
 import { imageDataUrlToBytes } from "../../lib/image-normalization";
 import type { QuestionnaireAnswerImageUpload } from "../../../../shared/questionnaire-answer-images";
 

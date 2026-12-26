@@ -3,7 +3,7 @@ import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import type { DesktopApi } from "../../lib/desktop-api";
 import type { DesktopSettingsState } from "../settings/useDesktopSettings";
 import type { AppNoticeToastNotice } from "../notifications/AppNoticeToast";
-import type { OperatorWait } from "../operator-requests/operator-waits";
+import type { OperatorWait } from "@pwragent/shared/operator-waits";
 import { useOperatorRequests, type OperatorRequestsController } from "../operator-requests/useOperatorRequests";
 import { useDependencyRequestNotices } from "./operator-request-waits";
 import { useThreadDependencies, type ThreadDependencyIndicator } from "./useThreadDependencyIndicators";

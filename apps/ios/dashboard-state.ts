@@ -1,7 +1,7 @@
 import type { Computer, Work } from "./dashboard";
 import type { GatewayWindow } from "./gateway";
 
-export type Tab = "Attention" | "Threads" | "Reviews" | "Settings";
+export type Tab = "Attention" | "Inbox" | "Threads" | "Reviews" | "Settings";
 type Range = {
   items: Map<string, Work>;
   depth: number;

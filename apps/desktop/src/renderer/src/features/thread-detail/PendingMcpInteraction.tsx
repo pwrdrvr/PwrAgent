@@ -18,6 +18,8 @@ import {
   mcpSecretFields,
   redactDisplayValue,
   readMcpApprovalPersistence,
+  readMcpMetaText,
+  readMcpToolParams,
   readMcpMergeMethods,
   readMcpMergeQueue,
   readMcpProjectApprovalOffer,
@@ -26,7 +28,7 @@ import {
   type McpApprovalPersistence,
   type PendingMcpField,
   type PendingMcpInteractionState,
-} from "./mcp-elicitation";
+} from "@pwragent/shared/mcp-elicitation";
 import { isLongMcpText, markdownNeedsSource, PendingMcpLongText } from "./PendingMcpLongText";
 import { ThreadMarkdown } from "./ThreadMarkdown";
 
@@ -46,15 +48,15 @@ type PendingMcpInteractionProps = {
 
 export function PendingMcpInteraction(props: PendingMcpInteractionProps) {
   const canAccept = canAcceptMcpElicitation(props.state);
-  const toolDescription = readStringMeta(props.state._meta, "tool_description");
-  const toolParams = readToolParamsDisplay(props.state._meta);
+  const toolDescription = readMcpMetaText(props.state._meta, "tool_description");
+  const toolParams = readMcpToolParams(props.state._meta);
   const persistModes = readMcpApprovalPersistence(props.state);
   const sessionApproval = persistModes.includes("session");
   const gatewayApproval = props.state._meta?.pwragent_approval_kind === "mcp_tool_call";
   const serverApproval = gatewayApproval && persistModes.includes("server-session");
-  const connectorName = readStringMeta(props.state._meta, "connector_name");
-  const subtitle = readStringMeta(props.state._meta, "subtitle");
-  const highRisk = readStringMeta(props.state._meta, "riskLevel") === "high";
+  const connectorName = readMcpMetaText(props.state._meta, "connector_name");
+  const subtitle = readMcpMetaText(props.state._meta, "subtitle");
+  const highRisk = readMcpMetaText(props.state._meta, "riskLevel") === "high";
   const purpose = props.state.purpose;
   const secretFields = mcpSecretFields(props.state);
   const url = props.state.url;
@@ -689,47 +691,4 @@ function PendingMcpFieldControl(props: PendingMcpFieldControlProps) {
       ) : null}
     </label>
   );
-}
-
-function readStringMeta(
-  meta: Record<string, unknown> | null,
-  key: string
-): string | undefined {
-  const value = meta?.[key];
-  return typeof value === "string" && value.trim() ? value.trim() : undefined;
-}
-
-function readToolParamsDisplay(
-  meta: Record<string, unknown> | null
-): Array<{ format?: "markdown"; key: string; label: string; location: boolean; named: boolean; value: unknown }> {
-  const raw = meta?.tool_params_display;
-  if (!Array.isArray(raw)) {
-    return [];
-  }
-
-  return raw.flatMap((entry) => {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-      return [];
-    }
-    const record = entry as Record<string, unknown>;
-    // `label` and `display_name` are written for people (Computer Use sends
-    // `{ name: "app", display_name: "App" }`); `name` and `key` are the raw
-    // parameter key, drawn verbatim in mono.
-    const named = readStringMeta(record, "label") ?? readStringMeta(record, "display_name");
-    // PwrAgent's inline review comments are labelled `path:line`, verbatim.
-    const location = readStringMeta(record, "location");
-    const label = location ?? named ?? readStringMeta(record, "name") ?? readStringMeta(record, "key");
-    if (!label) {
-      return [];
-    }
-    return [{
-      // PwrAgent's own forge rows mark a body the forge renders as Markdown.
-      ...(record.format === "markdown" ? { format: "markdown" as const } : {}),
-      key: readStringMeta(record, "name") ?? readStringMeta(record, "key") ?? label,
-      label,
-      location: location !== undefined,
-      named: location === undefined && named !== undefined,
-      value: record.value,
-    }];
-  });
 }

@@ -34,7 +34,7 @@ import {
   type IconProps,
 } from "../../icons";
 import { OperatorWaitRow } from "../operator-requests/OperatorWaitRow";
-import { isBlockingWait, type OperatorWait } from "../operator-requests/operator-waits";
+import { isBlockingWait, type OperatorWait } from "@pwragent/shared/operator-waits";
 import { ThreadTodoCard, formatTodoAge, type ThreadTodoReviewSetup } from "./ThreadTodoCard";
 import { threadTodoCiApprovals, threadTodoCiApprovalTitle } from "./thread-todo-ci-approval";
 import type { ThreadTodoDoHereOptions, ThreadTodoResolveOptions, ThreadTodosView } from "./thread-todos-view";

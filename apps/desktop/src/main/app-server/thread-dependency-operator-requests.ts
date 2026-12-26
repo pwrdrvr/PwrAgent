@@ -4,6 +4,7 @@ import {
   threadDependencyRequestShownOnPrerequisite,
   type ThreadDependency,
   type ThreadDependencyCondition,
+  type ThreadDependencyOperatorRequest,
 } from "@pwragent/shared/contracts/thread-dependencies";
 
 /*
@@ -25,14 +26,21 @@ export type OperatorRequestScope = {
   shownByPeer: (instanceId: string) => boolean;
   /** This owner's threads that a peer's wait has held on the operator. */
   threadsHeldByPeers: () => readonly ThreadRef[];
+  /** What this owner's threads ask the operator for, for waits here and on peers. */
+  requests: () => ThreadDependencyOperatorRequest[];
 };
 
-const LOCAL_ONLY: OperatorRequestScope = { shownByPeer: () => false, threadsHeldByPeers: () => [] };
+const LOCAL_ONLY: OperatorRequestScope = { shownByPeer: () => false, threadsHeldByPeers: () => [], requests: () => [] };
 let scope = LOCAL_ONLY;
 
 /** Registered by the owner composition root; without it only this machine's waits count. */
 export function setOperatorRequestScope(next: OperatorRequestScope | undefined): void {
   scope = next ?? LOCAL_ONLY;
+}
+
+/** The requests that this owner's own threads show. */
+export function ownOperatorRequests(): ThreadDependencyOperatorRequest[] {
+  return scope.requests();
 }
 
 /**
@@ -43,7 +51,7 @@ export function setOperatorRequestScope(next: OperatorRequestScope | undefined):
  */
 export function threadsWithOperatorRequests(
   held: readonly (ThreadRef & { condition: ThreadDependencyCondition })[],
-  { shownByPeer, threadsHeldByPeers }: OperatorRequestScope = scope,
+  { shownByPeer, threadsHeldByPeers }: Pick<OperatorRequestScope, "shownByPeer" | "threadsHeldByPeers"> = scope,
 ): ThreadRef[] {
   const threads = [
     ...held.flatMap(({ backend, threadId, condition }): ThreadRef[] => {

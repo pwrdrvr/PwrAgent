@@ -281,8 +281,8 @@ import {
   pwrGitConnectionIds,
 } from "./PwrGitConnectionPrompt";
 import { BoatConnectionPrompt, boatConnectionIds } from "./BoatConnectionPrompt";
-import type { PendingQuestionnaireState } from "./questionnaire";
-import type { PendingMcpInteractionState } from "./mcp-elicitation";
+import type { PendingQuestionnaireState } from "@pwragent/shared/questionnaire";
+import type { PendingMcpInteractionState } from "@pwragent/shared/mcp-elicitation";
 import { usePendingRequestControls } from "./usePendingRequestControls";
 import { segmentedTranscriptDisplay } from "../../lib/segmented-transcript";
 import { ThreadLockCard } from "../thread-lock/ThreadLockCard";

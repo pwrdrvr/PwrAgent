@@ -11,7 +11,7 @@ import {
   redactDisplayValue,
   readMcpApprovalPersistence,
   updateMcpFieldValue,
-} from "../mcp-elicitation";
+} from "@pwragent/shared/mcp-elicitation";
 
 function buildRequest(
   params: Partial<AppServerMcpElicitationRequestNotification["params"]>

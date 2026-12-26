@@ -409,6 +409,8 @@ class ManagedConnect {
       if (target?.scope !== "remote") return;
       const { method, params } = event.notification;
       if (method === "federation/eventStream/changed" || method === "item/completed"
+        || method === "thread/todos/delta" || method === "thread/todos/changed"
+        || (method === "thread/operatorRequests/changed" && params.reason !== "seen")
         || navigationQueryEventRequiresRefresh(method, params)) reads.invalidateRemote(target.instanceId);
     });
     let pending: NodeJS.Timeout | undefined;

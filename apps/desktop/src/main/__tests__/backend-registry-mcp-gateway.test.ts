@@ -37,7 +37,7 @@ import { McpConnectionRegistry } from "../mcp-connections/mcp-connection-registr
 import type { AcpBackendAdapter } from "../app-server/acp-backend-adapter";
 import type { AgentToolCallContext } from "../agent-tools/agent-tool-definition";
 import type { McpGatewayInvocation, McpGatewayTool } from "../mcp-connections/mcp-gateway-catalog";
-import { buildMcpElicitationResponse, createMcpElicitationState, readMcpApprovalPersistence } from "../../renderer/src/features/thread-detail/mcp-elicitation";
+import { buildMcpElicitationResponse, createMcpElicitationState, readMcpApprovalPersistence } from "@pwragent/shared/mcp-elicitation";
 import { nativeCodexMcpApprovalFixture } from "./fixtures/native-codex-mcp-approval";
 
 type McpApprovalEvent = Pick<AgentEvent, "backend"> & { notification: AppServerMcpElicitationRequestNotification };

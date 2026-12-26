@@ -13,8 +13,8 @@ import { operatorQuestionItemKey, parseRemoteOperatorItemKey } from "@pwragent/s
 import { useThreadItemGroups } from "../../lib/thread-item-groups";
 import type { DesktopApi } from "../../lib/desktop-api";
 import type { ThreadDependencyOperatorRequest } from "@pwragent/shared/contracts/thread-dependencies";
-import { dependencyRequestKeysToSettle, dependencyRequestWaits } from "../thread-dependencies/operator-request-waits";
-import { buildOperatorWaits, compareOperatorWaits, type OperatorWait } from "./operator-waits";
+import { dependencyRequestKeysToSettle, dependencyRequestWaits } from "@pwragent/shared/dependency-request-waits";
+import { buildOperatorWaits, compareOperatorWaits, type OperatorWait } from "@pwragent/shared/operator-waits";
 
 export type OperatorRequestsController = {
   ready: boolean;

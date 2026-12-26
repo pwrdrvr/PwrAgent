@@ -8,24 +8,24 @@ import {
   type ForgeApprovalMergeQueue,
   type ForgeApprovalRememberOption,
   type ForgeApprovalRememberOptionId,
-} from "@pwragent/shared/contracts/forge-agent-tools";
+} from "./contracts/forge-agent-tools";
 import {
   MCP_PROJECT_TOOL_APPROVAL_CHOICE_META_KEY,
   readMcpProjectToolApprovalOffer,
   type McpProjectToolApprovalOffer,
-} from "@pwragent/shared/contracts/mcp-connections";
-import { isGitObjectId } from "@pwragent/shared/git-object-id";
-import { isSecretFieldLabel, isSecretFieldName } from "@pwragent/shared/secret-field-names";
+} from "./contracts/mcp-connections";
+import { isGitObjectId } from "./git-object-id";
+import { isSecretFieldLabel, isSecretFieldName } from "./secret-field-names";
 import {
   mcpElicitationPurpose,
   normalizeMcpElicitationMode,
   type McpElicitationPurpose,
-} from "@pwragent/shared/mcp-elicitation-purpose";
+} from "./mcp-elicitation-purpose";
 import {
   type AppServerMcpElicitationRequestNotification,
   type AppServerMcpElicitationResponse,
-} from "@pwragent/shared/contracts/normalized-app-server";
-import { type ThreadTodoMergeMethod } from "@pwragent/shared/contracts/thread-todos";
+} from "./contracts/normalized-app-server";
+import { type ThreadTodoMergeMethod } from "./contracts/thread-todos";
 
 export type PendingMcpFieldOption = {
   value: string;
@@ -403,6 +403,50 @@ export function buildMcpElicitationResponse(
         }
       : null,
   };
+}
+
+export function readMcpMetaText(
+  meta: Record<string, unknown> | null,
+  key: string,
+): string | undefined {
+  const value = meta?.[key];
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+/** The arguments a tool approval shows. Draw each value through `redactDisplayValue`. */
+export function readMcpToolParams(
+  meta: Record<string, unknown> | null,
+): Array<{ format?: "markdown"; key: string; label: string; location: boolean; named: boolean; value: unknown }> {
+  const raw = meta?.tool_params_display;
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+
+  return raw.flatMap((entry) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      return [];
+    }
+    const record = entry as Record<string, unknown>;
+    // `label` and `display_name` are written for people (Computer Use sends
+    // `{ name: "app", display_name: "App" }`); `name` and `key` are the raw
+    // parameter key, drawn verbatim in mono.
+    const named = readMcpMetaText(record, "label") ?? readMcpMetaText(record, "display_name");
+    // PwrAgent's inline review comments are labelled `path:line`, verbatim.
+    const location = readMcpMetaText(record, "location");
+    const label = location ?? named ?? readMcpMetaText(record, "name") ?? readMcpMetaText(record, "key");
+    if (!label) {
+      return [];
+    }
+    return [{
+      // PwrAgent's own forge rows mark a body the forge renders as Markdown.
+      ...(record.format === "markdown" ? { format: "markdown" as const } : {}),
+      key: readMcpMetaText(record, "name") ?? readMcpMetaText(record, "key") ?? label,
+      label,
+      location: location !== undefined,
+      named: location === undefined && named !== undefined,
+      value: record.value,
+    }];
+  });
 }
 
 export function redactDisplayValue(

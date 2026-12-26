@@ -7,7 +7,7 @@ import type {
   AppServerReadThreadResponse,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
-import { updateMcpFieldValue } from "../../features/thread-detail/mcp-elicitation";
+import { updateMcpFieldValue } from "@pwragent/shared/mcp-elicitation";
 import { usePendingRequestControls } from "../../features/thread-detail/usePendingRequestControls";
 import type { DesktopApi } from "../desktop-api";
 import { useThreadSessionState } from "../useThreadSessionState";

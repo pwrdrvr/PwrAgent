@@ -39,7 +39,7 @@ import {
   type PendingApprovalActionPresentation,
   type PendingApprovalCodePreview,
   type PendingApprovalKind,
-} from "./pending-approval-model";
+} from "@pwragent/shared/pending-approval-model";
 import { PendingRequestSubAgentLine } from "./PendingRequestSubAgentLine";
 import { useSyntaxHighlight } from "./syntax-highlight";
 import { ThreadMarkdown } from "./ThreadMarkdown";

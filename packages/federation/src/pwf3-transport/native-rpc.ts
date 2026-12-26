@@ -102,7 +102,7 @@ function decodeConnect(session: Session, direction: Direction, method: string, p
   wireRoute: DetCbor): Pwf3IpcResult<NativeCall> | undefined {
   // Decode a route once, and only for a method a phone could route.
   if (method !== "collection.read" && method !== "command.dispatch" && method !== "command.receipt"
-    && method !== "connect.image") return;
+    && method !== "connect.image" && method !== "connect.inbox") return;
   const leg = connectLeg(session, direction === "incoming", method, params, decodeValue(routeSchema, wireRoute));
   if (!leg) return;
   const { kind: connect, grants, version } = leg;

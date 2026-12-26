@@ -1,9 +1,9 @@
 import type {
   AppServerPendingRequestNotification,
   PendingRequestSubAgentOrigin,
-} from "@pwragent/shared/contracts/normalized-app-server";
-import { readPendingRequestSubAgent } from "@pwragent/shared/pending-request-response";
-import { shortSubAgentThreadId } from "@pwragent/shared/subagent-kind";
+} from "./contracts/normalized-app-server";
+import { readPendingRequestSubAgent } from "./pending-request-response";
+import { shortSubAgentThreadId } from "./subagent-kind";
 import {
   extractPendingRequestApprovalWarnings,
   formatApprovalPath,
@@ -12,7 +12,7 @@ import {
   splitPendingRequestWarnings,
   type PendingRequestAction,
   type PendingRequestApprovalContext,
-} from "@pwragent/shared/pending-request-response";
+} from "./pending-request-response";
 import { approvalDisplayCommand } from "./approval-display-command";
 
 export type PendingApprovalKind =

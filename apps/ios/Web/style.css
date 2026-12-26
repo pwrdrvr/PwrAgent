@@ -85,7 +85,7 @@ h2:first-child { margin-top: 6px; }
 }
 .compact #status:not(.live):active { background: #14110d; }
 .compact main { padding: 4px 0 16px; overscroll-behavior-y: contain; }
-.compact main > :is(p, h2:not(.group-label), small, button:not(.thread, .review)) { padding-inline: 14px; }
+.compact main > :is(p, h2:not(.group-label), small, button:not(.thread, .review, .inbox-row)) { padding-inline: 14px; }
 .compact .group-label:not(:first-child) + .thread { margin-top: 6px; }
 .thread, .review {
   display: grid; grid-template-columns: 26px minmax(0, 1fr) auto; column-gap: 8px;
@@ -305,7 +305,7 @@ article.streaming > .message-body::after {
   flex: none; gap: 0; padding: 0 0 env(safe-area-inset-bottom, 0px);
   min-height: calc(49px + env(safe-area-inset-bottom, 0px)); align-items: flex-start;
 }
-#tabs { display: flex; flex: 3; min-width: 132px; }
+#tabs { display: flex; flex: 4; min-width: 176px; }
 #dock button {
   position: relative; flex: 1; min-width: 44px; height: 48px; font-size: min(.63rem, 2.8vw);
   padding: 2px 0; color: var(--muted); white-space: nowrap;
@@ -316,6 +316,8 @@ article.streaming > .message-body::after {
   content: attr(data-count); position: absolute; left: 56%; top: 0; padding: 1px 4px;
   border-radius: 10px; font: bold 11px/14px system-ui; color: black; background: var(--accent);
 }
+/* Eight targets do not fit. The Projects drawer starts a thread too. */
+@media (max-width: 351px) { #new-thread { display: none; } }
 #searchbar { padding: 4px 12px; }
 #clear-view { padding-inline: 14px; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #filter-sheet, #computers-sheet, #new-thread-sheet, #drawer {
@@ -544,3 +546,60 @@ article.streaming > .message-body::after {
 .image-count { display: inline-flex; align-items: center; gap: 6px; font-size: .86rem; color: var(--bright); }
 .image-count svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; }
 @media (prefers-reduced-motion: reduce) { .shot.waiting::after { animation: none; } }
+
+.inbox-bar { display: flex; gap: 8px; padding: 6px 12px; }
+.inbox-bar > * {
+  border: 1px solid #363330; border-radius: 24px; padding: 6px 13px; font-size: .84rem;
+  color: var(--secondary); background: black;
+}
+.inbox-bar select { flex: 1 1 0; min-width: 0; text-overflow: ellipsis; }
+.inbox-bar button { flex: none; }
+.inbox-gaps { margin: 2px 12px 8px; padding: 4px 12px; border: 1px solid #593514; border-radius: 12px; background: #18130d; }
+.inbox-gaps div { display: flex; align-items: center; gap: 10px; }
+.inbox-gaps p { flex: 1; margin: 5px 0; font-size: .8rem; line-height: 1.35; color: var(--bright); }
+.inbox-gaps button { flex: none; font-size: .8rem; padding: 0 4px; }
+.inbox-row {
+  display: grid; gap: 3px; width: 100%; padding: 10px 14px; text-align: left; color: inherit; font-weight: 600;
+  line-height: 1.3; border-radius: 0; box-shadow: inset 0 -1px var(--line); touch-action: pan-y pinch-zoom;
+}
+.inbox-row:active { background: #14110d; }
+.inbox-row.offline > :not(.row-meta) { opacity: .55; }
+.inbox-row-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.inbox-row .row-title { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.inbox-row-detail { margin: 0; font-size: .8rem; font-weight: normal; color: var(--secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.inbox-row .row-meta { grid-column: auto; color: var(--muted); font-weight: normal; }
+#detail-main > .todo-thread-link { display: block; max-width: 100%; min-height: 44px; }
+/* The whole prompt is what gets started. It is not a preview here. */
+.inbox-todo .todo-prompt { max-height: none; }
+#detail-main > h1 { font-size: 1.2rem; line-height: 1.3; letter-spacing: -.01em; margin: 12px 0 4px; }
+.inbox-warning { margin: 10px 0; padding: 9px 12px; border-radius: 10px; font-size: .86rem; color: #ffb0a1; background: #3a1714; }
+.inbox-text { margin: 10px 0; white-space: pre-wrap; line-height: 1.45; }
+.inbox-note { margin: 12px 0; font-size: .84rem; color: var(--bright); }
+.inbox-fact { padding: 8px 0; border-top: 1px solid var(--line); }
+.inbox-fact small { display: block; margin: 0 0 2px; color: var(--muted); }
+.inbox-fact span { font-size: .88rem; white-space: pre-wrap; }
+.inbox-code {
+  margin: 8px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel);
+  font: .82rem/1.45 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.inbox-diff { margin: 8px 0; }
+.inbox-diff summary { min-height: 44px; padding: 10px 0; display: flex; gap: 10px; justify-content: space-between; cursor: pointer; font-size: .86rem; }
+.inbox-diff summary small { flex: none; margin: 0; color: var(--muted); }
+.inbox-diff .added { color: var(--ready); }
+.inbox-diff .removed { color: #ffb0a1; }
+.inbox-field { margin: 14px 0; padding: 0; border: 0; min-width: 0; }
+.inbox-field legend { padding: 0; margin-bottom: 6px; font-weight: 600; line-height: 1.35; }
+.inbox-option { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 6px 2px; border-top: 1px solid var(--line); }
+.inbox-option input { flex: none; width: 22px; height: 22px; min-height: 0; margin: 0; accent-color: var(--accent); }
+.inbox-option small { display: block; margin: 2px 0 0; color: var(--muted); }
+.inbox-field textarea, .inbox-field > input { margin-top: 6px; }
+.inbox-actions {
+  position: sticky; bottom: calc(-24px - env(safe-area-inset-bottom, 0px)); margin: 16px -16px calc(-24px - env(safe-area-inset-bottom, 0px));
+  padding: 10px 16px calc(10px + env(safe-area-inset-bottom, 0px)); border-top: 1px solid var(--line); background: var(--panel);
+}
+.inbox-answers { display: flex; gap: 10px; }
+.inbox-answers button { flex: 1; min-height: 46px; border-radius: 24px; }
+.inbox-answers button:not(.primary) { border: 1px solid #363330; }
+.inbox-more summary { min-height: 44px; padding: 12px 0 0; color: var(--secondary); font-size: .86rem; cursor: pointer; }
+.inbox-more button { display: block; width: 100%; text-align: left; padding: 10px 0; border-radius: 0; border-top: 1px solid var(--line); }
+#detail-main .todo-prompt { max-height: none; }

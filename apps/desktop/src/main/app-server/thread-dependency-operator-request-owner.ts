@@ -1,5 +1,6 @@
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import {
+  groupThreadDependencyOperatorRequests,
   THREAD_DEPENDENCY_REQUESTS_FEDERATION_CAPABILITY,
   threadDependencyOperatorHolds,
   type ThreadDependency,
@@ -70,7 +71,13 @@ export class OperatorRequestOwner {
 
   /** What navigation rows read about peers. */
   scope(): OperatorRequestScope {
-    return { shownByPeer: (instanceId) => this.support.has(instanceId), threadsHeldByPeers: () => this.peerRequests.threads() };
+    return {
+      shownByPeer: (instanceId) => this.support.has(instanceId), threadsHeldByPeers: () => this.peerRequests.threads(),
+      requests: () => groupThreadDependencyOperatorRequests([
+        ...this.options.active().map((dependency) => ({ dependency })),
+        ...this.lastSeen(new Set()).map(({ dependency, owner }) => ({ dependency, instanceId: owner.instanceId })),
+      ], this.options.localInstanceId()).filter(({ instanceId }) => !instanceId),
+    };
   }
 
   /** Held waits of the peers outside `answered`, as last read. */

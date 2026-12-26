@@ -2,9 +2,9 @@ import type {
   AppServerToolRequestUserInputNotification,
   AppServerToolRequestUserInputResponse,
   PendingRequestSubAgentOrigin,
-} from "@pwragent/shared/contracts/normalized-app-server";
-import { questionnairePreview } from "@pwragent/shared/questionnaire-preview";
-import { readPendingRequestSubAgent } from "@pwragent/shared/pending-request-response";
+} from "./contracts/normalized-app-server";
+import { questionnairePreview } from "./questionnaire-preview";
+import { readPendingRequestSubAgent } from "./pending-request-response";
 
 export type PendingQuestionnaireOption = {
   key: string;
