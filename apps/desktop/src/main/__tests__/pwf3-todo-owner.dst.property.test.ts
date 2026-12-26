@@ -321,7 +321,7 @@ interface OwnerHarness {
   cards: ThreadTodoService;
   caps: FederationCapability[];
   revoked: boolean;
-  waitForScheduledTask: () => Promise<void>;
+  hasPendingLookup: () => boolean;
   dispatch: (body: Omit<Dispatch, "owner" | "requestId" | "createdAtMs" | "payloadHash">, requestId: string) => Promise<Receipt>;
   close: () => void;
 }
@@ -334,16 +334,12 @@ function makeOwnerHarness(options: {
   const store = new MemoryThreadTodoStore();
   const receiptStore = new MemoryReceiptStore();
   const projects = options.projects ?? PROJECTS;
-  const scheduledWaiters: Array<() => void> = [];
+  const { scheduler } = options;
+  let pendingLookups = 0;
   const schedule = <T>(label: string, fn: () => Promise<T> | T): Promise<T> => {
-    if (!options.scheduler) return Promise.resolve().then(fn);
-    const task = options.scheduler.schedule(Promise.resolve().then(fn), label);
-    while (scheduledWaiters.length > 0) scheduledWaiters.shift()!();
-    return task;
-  };
-  const waitForScheduledTask = (): Promise<void> => {
-    if (!options.scheduler || options.scheduler.count() > 0) return Promise.resolve();
-    return new Promise<void>(resolve => { scheduledWaiters.push(resolve); });
+    if (!scheduler) return Promise.resolve().then(fn);
+    pendingLookups += 1;
+    return scheduler.schedule(Promise.resolve().then(fn), label).finally(() => { pendingLookups -= 1; });
   };
 
   todoRuntime.resetThreadTodoServiceForTests();
@@ -361,6 +357,15 @@ function makeOwnerHarness(options: {
       findBySourceKey: () => undefined,
     } as unknown as ReturnType<typeof runtimeStorage.createThreadReviewStorage>),
   ];
+
+  if (scheduler) {
+    // Both the sender and receipt admission await WebCrypto. Keep each real
+    // digest under waitOne so a late redelivery cannot outlive the test clock.
+    const digest = crypto.subtle.digest.bind(crypto.subtle);
+    spies.push(vi.spyOn(crypto.subtle, "digest").mockImplementation((algorithm, data) =>
+      scheduler.schedule(digest(algorithm, data), "commandHash"),
+    ));
+  }
 
   const registry = {
     onEvent: () => () => {},
@@ -456,7 +461,7 @@ function makeOwnerHarness(options: {
     store,
     cards,
     caps,
-    waitForScheduledTask,
+    hasPendingLookup: () => pendingLookups > 0,
     get revoked() { return state.revoked; },
     set revoked(value: boolean) { state.revoked = value; },
     async dispatch(body, requestId) {
@@ -500,8 +505,7 @@ it("DST pinned: todo.plan writes nothing and reports failed when revoked while r
       typedInput: { itemId: "plan", revision: Buffer.alloc(16), plan: "Ship\nStep 1" },
     }, "dst-plan-revoke").then(r => { receipt = r; });
 
-    await owner.waitForScheduledTask();
-    expect(scheduler.count()).toBeGreaterThan(0);
+    await drainSchedulerUntil(scheduler, owner.hasPendingLookup);
     owner.caps.splice(owner.caps.indexOf("thread_todos"), 1);
 
     await drainSchedulerUntil(scheduler, () => receipt !== undefined);
@@ -531,8 +535,7 @@ it("DST pinned: todo.project writes nothing and reports failed when revoked whil
       },
     }, "dst-project-revoke").then(r => { receipt = r; });
 
-    await owner.waitForScheduledTask();
-    expect(scheduler.count()).toBeGreaterThan(0);
+    await drainSchedulerUntil(scheduler, owner.hasPendingLookup);
     owner.revoked = true;
 
     await drainSchedulerUntil(scheduler, () => receipt !== undefined);
@@ -558,8 +561,7 @@ it("DST pinned: todo.change raisePlan and setProject write nothing when revoked 
       typedInput: { kind: "raisePlan", value: { ...THREAD, title: "Revoked plan", items: ["Step 1"] } },
     }, "dst-change-plan").then(r => { planReceipt = r; });
 
-    await owner.waitForScheduledTask();
-    expect(scheduler.count()).toBeGreaterThan(0);
+    await drainSchedulerUntil(scheduler, owner.hasPendingLookup);
     owner.caps.splice(owner.caps.indexOf("thread_todos"), 1);
 
     await drainSchedulerUntil(scheduler, () => planReceipt !== undefined);
@@ -575,8 +577,7 @@ it("DST pinned: todo.change raisePlan and setProject write nothing when revoked 
       typedInput: { kind: "setProject", value: { id: card.id, projectKey: PROJECTS[0]!.key } },
     }, "dst-change-project").then(r => { projReceipt = r; });
 
-    await owner.waitForScheduledTask();
-    expect(scheduler.count()).toBeGreaterThan(0);
+    await drainSchedulerUntil(scheduler, owner.hasPendingLookup);
     owner.revoked = true;
 
     await drainSchedulerUntil(scheduler, () => projReceipt !== undefined);
@@ -911,9 +912,10 @@ it("DST property: scheduled todo.plan and todo.project respect mid-flight revoca
             ));
           }
 
-          // Let dispatches reach their first scheduled async seam before queuing revocation,
-          // so fc.scheduler explores revoking before, between, and after placement/project awaits.
-          if (results.length > 0) await owner.waitForScheduledTask();
+          // A hash or edit isn't a lookup. A stale project command may also
+          // finish without a lookup if an edit won the race.
+          const complete = () => results.every(item => item.completed);
+          await drainSchedulerUntil(scheduler, () => owner.hasPendingLookup() || complete());
           if (revokeMode !== "none") {
             scheduler.schedule(Promise.resolve().then(() => {
               revokedAtStep = true;
@@ -926,7 +928,7 @@ it("DST property: scheduled todo.plan and todo.project respect mid-flight revoca
             }), `revoke:${revokeMode}`);
           }
 
-          await drainSchedulerUntil(scheduler, () => results.every(item => item.completed));
+          await drainSchedulerUntil(scheduler, () => complete() && scheduler.count() === 0);
           await Promise.all(pending);
 
           expect(peerWritesAfterRevocation).toBe(0);
@@ -1175,18 +1177,23 @@ async function replayPlanRace(scheduler: fc.Scheduler, { start, plans, racing }:
       }, `dst-race-${index}`).then(receipt => { receipts.push({ index, receipt }); });
       return redelivered ? [send(), send()] : [send()];
     });
-    await owner.waitForScheduledTask();
-    racing.forEach((kind, index) => {
-      void scheduler.schedule(Promise.resolve(), kind).then(() => {
+    // Observe rejections immediately and surface them after all deliveries settle.
+    let settled = false;
+    const deliveries = Promise.allSettled(pending).finally(() => { settled = true; });
+    if (racing.length) await drainSchedulerUntil(scheduler, () => owner.hasPendingLookup() || settled);
+    const edits = Promise.allSettled(racing.map((kind, index) =>
+      scheduler.schedule(Promise.resolve(), kind).then(() => {
         const open = openPlan();
         if (kind === "back" || kind === "forward") clock.jump(kind === "back" ? -5000 : 5000);
         else if (kind === "raise") owner.cards.raisePlan({ ...THREAD, plan: { title: `Owner ${index}`, items: ["Step"] } });
         else if (open && kind === "resolve") owner.cards.resolve({ id: open.id, status: "done", allowOpenItems: true });
         else if (open) owner.cards.setItemsChecked({ id: open.id, check: [open.items![0]!.id], uncheck: [] });
-      });
-    });
-    await drainSchedulerUntil(scheduler, () => receipts.length === pending.length && scheduler.count() === 0);
-    await Promise.all(pending);
+      }),
+    ));
+    await drainSchedulerUntil(scheduler, () => settled && scheduler.count() === 0);
+    for (const result of [...await deliveries, ...await edits]) {
+      if (result.status === "rejected") throw result.reason;
+    }
 
     for (const { index, receipt } of receipts) {
       const title = `Plan: Race ${index}`;
@@ -1208,6 +1215,19 @@ async function replayPlanRace(scheduler: fc.Scheduler, { start, plans, racing }:
     clock.restore();
   }
 }
+
+it("DST pinned: a late todo.plan redelivery finishes admission before the simulated clock is restored", async () => {
+  // Hash all four sends (1–4), admit three (5–7), finish both placement
+  // lookups (9–12), then release the last redelivery's admission hash (8).
+  const scheduler = fc.schedulerFor([1, 2, 3, 4, 5, 6, 7, 10, 9, 12, 11, 8]);
+  await replayPlanRace(scheduler, {
+    start: "none",
+    plans: [{ names: "zero", redelivered: true }, { names: "current", redelivered: true }],
+    racing: [],
+  });
+  // The scheduler must own that last hash even when no placement work remains.
+  expect(scheduler.report().at(-1)).toMatchObject({ taskId: 8, label: "commandHash", status: "resolved" });
+});
 
 it("DST property: concurrent todo.plan commands never overwrite a plan card they did not name", async () => {
   await fc.assert(
