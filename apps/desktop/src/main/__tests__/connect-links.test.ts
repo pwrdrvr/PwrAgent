@@ -509,7 +509,7 @@ it.each([false, true])("discovers and stops only the owner's verified server ove
   expect(h.legacy).not.toHaveBeenCalled();
 });
 
-it.each([false, true].flatMap(routed => [{ routed, version: undefined }, { routed, version: 11 }]))(
+it.each([false, true].flatMap(routed => [{ routed, version: undefined }, { routed, version: 13 }]))(
   "carries the short-lived mark only from an owner that knows it ($version, routed $routed)", async ({ routed, version }) => {
     const h = await nativeOwner(routed, version);
     h.process.startedAt = Date.now();

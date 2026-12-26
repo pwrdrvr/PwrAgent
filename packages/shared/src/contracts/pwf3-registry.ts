@@ -17,7 +17,7 @@ import { CELESTIAL_ICON_IDS } from "./celestial";
 import { fleetConfiguration, fleetConfigured, fleetDispatch, fleetDispatched, fleetRequest, fleetStatus } from "./pwf3-factory-fleet";
 import {
   Pwf3CollectionId as Id, Pwf3CoreFeature as Feature, Pwf3GrantScope, PWF3_CORE_FEATURE_MASK, PWF3_LENS_RANGE_VERSION,
-  PWF3_MCP_AUTHORIZATION_FAILURES_VERSION,
+  PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, PWF3_SHORT_LIVED_SERVERS_VERSION,
   WireErrorCode as E, wireRetryable,
   type DetCbor,
 } from "./pwf3";
@@ -2298,10 +2298,10 @@ function buildRegistry() {
       continue;
     }
     if (tag === "tcp.servers") {
-      // THREADS_CORE v12. Only a viewer that asks can read the mark on a row.
+      // THREADS_CORE v14. Only a viewer that asks can read the mark on a row.
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, {
         variant: tag, profileVersion: 3, additionalProfiles: [[2, 5]],
-      }, ({ selector }) => selector.shortLived ? { additionalProfiles: [[2, PWF3_LENS_RANGE_VERSION]] } : {});
+      }, ({ selector }) => selector.shortLived ? { additionalProfiles: [[2, PWF3_SHORT_LIVED_SERVERS_VERSION]] } : {});
       continue;
     }
     if (tag === "tools.history" || tag === "tcp.services" || tag === "usage.pricing") {
