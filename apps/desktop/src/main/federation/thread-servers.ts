@@ -50,7 +50,9 @@ export type ServerProbe = {
   dynamicPorts?(): Promise<PortRange>;
 };
 type KnownProcess = { started: string; marks: readonly string[]; ancestors: readonly number[] };
-type FoundServer = ThreadServer & { pid: number; started: string; marks: readonly string[] };
+type ServerProcess = { pid: number; started: string };
+/** `workers` hold the same socket, and are listed as this one server. */
+type FoundServer = ThreadServer & ServerProcess & { marks: readonly string[]; ancestors: readonly number[]; workers: ServerProcess[] };
 
 const threadMark = ({ backend, threadId }: ServiceThread): string => `${backend}:${threadId}`;
 
@@ -316,30 +318,54 @@ export class ThreadServers {
     return this.owned(await this.verify().catch(() => []), thread).some((server) => server.port === port);
   }
 
-  /** Ends one server. A fresh scan proves the process is still the one that was listed. */
+  /**
+   * Ends one server, and is done only when nothing of it holds the port. A
+   * fresh scan proves each process is still the one that was listed.
+   */
   async stop(thread: ServiceThread, serverId: string, port: number, recheck?: () => void): Promise<void> {
-    const find = async () => this.owned(await this.verify(), thread).find((entry) => entry.serverId === serverId && entry.port === port);
-    const server = await find();
+    const server = this.owned(await this.verify(), thread).find((entry) => entry.serverId === serverId && entry.port === port);
     if (!server) throw new Error(`This thread no longer runs a server on port ${port}.`);
-    recheck?.();
+    const alive = this.options.alive ?? isProcessIdAlive;
+    const end = async (processes: readonly ServerProcess[]) => {
+      recheck?.();
+      for (const process of processes) await this.end(process);
+      const deadline = performance.now() + (this.options.stopWaitMs ?? STOP_WAIT_MS);
+      while (processes.some(({ pid }) => alive(pid)) && performance.now() < deadline) {
+        await new Promise<void>((resolve) => { setTimeout(resolve, 50); });
+      }
+    };
+    const known = [server, ...server.workers];
+    // A server may stop listening and take longer to exit.
+    const listening = async (): Promise<ServerProcess[]> => {
+      try {
+        return (await this.verify())
+          .filter((entry) => entry.port === port && (entry.serverId === serverId || entry.ancestors.includes(server.pid)))
+          .flatMap((entry) => [entry, ...entry.workers]);
+      } catch (error) {
+        if (known.some(({ pid }) => alive(pid))) throw error;
+        // They exited, which needs no scan to prove. The row goes with them.
+        if (this.scanned) this.scanned.servers = this.scanned.servers.filter(({ pid }) => !known.some((entry) => entry.pid === pid));
+        return [];
+      }
+    };
+    await end([server]);
+    let left = await listening();
+    // Most servers end their workers. One that only exits leaves them holding its port.
+    if (left.length && !left.some(({ pid }) => pid === server.pid)) {
+      await end(left);
+      left = await listening();
+    }
+    if (left.length) throw new Error(`The server on port ${port} did not stop. Stop it in its terminal, or ask the agent.`);
+  }
+
+  private async end({ pid, started }: ServerProcess): Promise<void> {
     try {
-      if (this.options.signal) this.options.signal(server.pid);
-      else if (this.probe?.end) await this.probe.end(server.pid, server.started);
-      else process.kill(server.pid, "SIGTERM");
+      if (this.options.signal) this.options.signal(pid);
+      else if (this.probe?.end) await this.probe.end(pid, started);
+      else process.kill(pid, "SIGTERM");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
     }
-    const alive = this.options.alive ?? isProcessIdAlive;
-    const deadline = performance.now() + (this.options.stopWaitMs ?? STOP_WAIT_MS);
-    while (alive(server.pid) && performance.now() < deadline) await new Promise<void>((resolve) => { setTimeout(resolve, 50); });
-    // A server may stop listening and take longer to exit.
-    const still = await find().catch((error: unknown) => {
-      if (alive(server.pid)) throw error;
-      // It exited, which needs no scan to prove. Its row goes with it.
-      if (this.scanned) this.scanned.servers = this.scanned.servers.filter(({ pid }) => pid !== server.pid);
-      return undefined;
-    });
-    if (still) throw new Error(`The server on port ${port} did not stop. Stop it in its terminal, or ask the agent.`);
   }
 
   private owned(servers: readonly FoundServer[], thread: ServiceThread): FoundServer[] {
@@ -399,13 +425,19 @@ export class ThreadServers {
         } else known.set(pid, { started: "", marks: [], ancestors: [] });
       }
       this.known = known;
-      const owned = new Set(listeners.flatMap(({ pid, port }) => known.get(pid)!.marks.length ? [`${pid}:${port}`] : []));
-      const servers = listeners.flatMap((listener) => {
+      const found = new Map(listeners.flatMap((listener) => {
         const { started, marks, ancestors } = known.get(listener.pid)!;
-        // A server's workers inherit its socket. They are that one server, and stopping it ends them.
-        if (ancestors.some((pid) => owned.has(`${pid}:${listener.port}`))) return [];
-        return marks.length ? [{ ...listener, started, serverId: `${listener.pid}:${started}`, marks }] : [];
-      }).sort((left, right) => left.port - right.port);
+        const server: FoundServer = { ...listener, started, serverId: `${listener.pid}:${started}`, marks, ancestors, workers: [] };
+        return marks.length ? [[`${listener.pid}:${listener.port}`, server] as const] : [];
+      }));
+      const servers: FoundServer[] = [];
+      for (const server of found.values()) {
+        // A server's workers inherit its socket, so they are that one server. The last match is the topmost.
+        const top = server.ancestors.flatMap((pid) => found.get(`${pid}:${server.port}`) ?? []).at(-1);
+        if (top) top.workers.push(server);
+        else servers.push(server);
+      }
+      servers.sort((left, right) => left.port - right.port);
       this.scanned = { at: this.now(), servers };
       return servers;
     } catch (error) {

@@ -262,6 +262,48 @@ describe("ThreadServers", () => {
     await expect(servers.list(thread)).resolves.toMatchObject([{ serverId: "201:start-201" }]);
   });
 
+  // The rule: Stop succeeds exactly when nothing of the server holds its port, and signals nothing else.
+  it("says a server stopped only once its workers have let go of the port too", async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.array(fc.record({
+        parent: fc.nat(), root: fc.boolean(), listens: fc.boolean(), port: fc.constantFrom(3000, 3001),
+        // What the process does when asked to end: exit alone, end its children too, or nothing.
+        onSignal: fc.constantFrom("exits" as const, "ends-children" as const, "ignores" as const),
+      }), { minLength: 1, maxLength: 7 }),
+      fc.nat(),
+      async (shape, pick) => {
+        const up = new Set(shape.map((_entry, index) => 200 + index));
+        const parentOf = new Map(shape.map(({ parent, root }, index) => [200 + index, index === 0 || root ? APP : 200 + parent % index]));
+        const under = (pid: number, top: number): boolean => pid === top || (parentOf.has(pid) && under(parentOf.get(pid)!, top));
+        const signalled: number[] = [];
+        const end = (pid: number): void => {
+          const { onSignal } = shape[pid - 200]!;
+          if (onSignal === "ignores") return;
+          up.delete(pid);
+          if (onSignal === "ends-children") for (const [child, parent] of parentOf) if (parent === pid && up.has(child)) end(child);
+        };
+        const listening = () => shape.flatMap(({ listens, port }, index) => listens && up.has(200 + index) ? [{ pid: 200 + index, port, command: "python3" }] : []);
+        const servers = new ThreadServers({
+          self: APP, now: () => 0, stopWaitMs: 0, alive: (pid) => up.has(pid), signal: (pid) => { signalled.push(pid); end(pid); },
+          probe: {
+            listeners: async () => listening(),
+            // The system gives a process whose parent exited to another one.
+            processes: async () => table(row(APP, 1, APP), ...[...up].map((pid) =>
+              row(pid, up.has(parentOf.get(pid)!) || parentOf.get(pid) === APP ? parentOf.get(pid)! : 1, pid, ["codex:thread-a"]))),
+          },
+        });
+        const listed = await servers.list(thread);
+        if (!listed.length) return;
+        const { serverId, port } = listed[pick % listed.length]!;
+        const top = Number(serverId.split(":")[0]);
+        const ofServer = new Set(listening().filter((entry) => entry.port === port && under(entry.pid, top)).map(({ pid }) => pid));
+        const stopped = await servers.stop(thread, serverId, port).then(() => true, () => false);
+        const holding = listening().filter((entry) => entry.port === port && ofServer.has(entry.pid));
+        expect({ stopped, strangers: signalled.filter((pid) => !ofServer.has(pid)) }).toEqual({ stopped: holding.length === 0, strangers: [] });
+      },
+    ), { numRuns: dstRunCount(40) });
+  });
+
   it("starts at most six lsof and one ps in a minute, however many windows poll", async () => {
     const { servers, probe, state } = running();
     for (state.clock.now = 0; state.clock.now < 60_000; state.clock.now += 3000) {

@@ -104,9 +104,10 @@ folded. Older owners send no mark, and all of their servers are listed.
 
 **Workers.** A server that forks, or restarts itself when a file changes, hands its
 listening socket to child processes, and each of them shows up as a listener on the
-same port. On macOS and Linux the owner lists only the topmost one, so Stop Server
-ends the server and not one of its workers. Windows tells no process's parent, so
-there each one is listed.
+same port. On macOS and Linux the owner lists only the topmost one. Stop Server ends
+that one first, then any worker it left holding the port, and reports success only
+once a new scan finds none of them there. Windows tells no process's parent, so there
+each one is listed.
 
 **Attribution.** A listener belongs to a thread only when its process says so.
 Nothing is guessed from working directories or port numbers.
