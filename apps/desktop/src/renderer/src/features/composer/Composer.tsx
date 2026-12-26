@@ -3642,6 +3642,47 @@ function useComposerAutocompleteEffects({
   }, [autocompleteKey, dismissedAutocompleteKey, setDismissedAutocompleteKey]);
 }
 
+function resolveComposerCommandSupport(
+  props: ComposerProps,
+  isLaunchpad: boolean,
+  backend: BackendSummary | undefined,
+) {
+  const compactCommand = findComposerCompactCommand(
+    props.providerCommands,
+    props.thread?.source,
+  );
+  const supportsCompactCommand = Boolean(compactCommand);
+  const supportsForkCommand = Boolean(
+    !isLaunchpad
+    && props.thread
+    && backend?.capabilities.forkThread
+    && props.onForkThread,
+  );
+  const supportsSubthreadCommand = Boolean(
+    !isLaunchpad && props.thread && props.onCreateSubthread,
+  );
+  const supportsMcpInventory =
+    !isLaunchpad
+    && props.thread?.source === "codex"
+    && Boolean(props.onShowMcpInventory);
+  // The menu row also serves Claude. `/mcp` stays Codex-only: Claude Code
+  // has its own `/mcp` command.
+  const mcpInventoryAgent =
+    !isLaunchpad
+    && props.onShowMcpInventory
+    && (props.thread?.source === "codex" || props.thread?.source === "claude")
+      ? props.thread.source
+      : undefined;
+  return {
+    compactCommand,
+    supportsCompactCommand,
+    supportsForkCommand,
+    supportsSubthreadCommand,
+    supportsMcpInventory,
+    mcpInventoryAgent,
+  };
+}
+
 function useComposerController(props: ComposerProps) {
   const configurationReadOnly = Boolean(props.thread) && props.threadConfigurationReady === false;
   const preview = configurationReadOnly ? props.threadConfigurationPreview : undefined;
@@ -4649,32 +4690,14 @@ function useComposerController(props: ComposerProps) {
     backend?.kind.startsWith("acp:") === true
       ? backend.capabilities.startReview !== false
       : true;
-  const compactCommand = findComposerCompactCommand(
-    props.providerCommands,
-    props.thread?.source,
-  );
-  const supportsCompactCommand = Boolean(compactCommand);
-  const supportsForkCommand = Boolean(
-    !isLaunchpad
-    && props.thread
-    && backend?.capabilities.forkThread
-    && props.onForkThread,
-  );
-  const supportsSubthreadCommand = Boolean(
-    !isLaunchpad && props.thread && props.onCreateSubthread,
-  );
-  const supportsMcpInventory =
-    !isLaunchpad
-    && props.thread?.source === "codex"
-    && Boolean(props.onShowMcpInventory);
-  // The menu row also serves Claude. `/mcp` stays Codex-only: Claude Code
-  // has its own `/mcp` command.
-  const mcpInventoryAgent =
-    !isLaunchpad
-    && props.onShowMcpInventory
-    && (props.thread?.source === "codex" || props.thread?.source === "claude")
-      ? props.thread.source
-      : undefined;
+  const {
+    compactCommand,
+    supportsCompactCommand,
+    supportsForkCommand,
+    supportsSubthreadCommand,
+    supportsMcpInventory,
+    mcpInventoryAgent,
+  } = resolveComposerCommandSupport(props, isLaunchpad, backend);
   // No `/unlock`: a locked thread's composer is disabled, and its lock card
   // carries Unlock.
   const {
