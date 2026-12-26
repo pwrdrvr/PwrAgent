@@ -27,6 +27,7 @@ import { appendViewerNavigationPins } from "../app-server/navigation-viewer-pins
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import {
   collectUnretainedLiveIndexesForTests,
+  disposeLiveIndexesForTests,
   inspectLiveIndexRetentionForTests,
   loadLocalNavigationQueryIndex,
   loadSidebarNavigationQueryIndex,
@@ -999,15 +1000,18 @@ function createRetentionHarness(options: {
   const ready = () => inspectLiveIndexRetentionForTests(registry).every((scope) => !scope.alive || scope.current);
   const drain = async (steps: number) => {
     for (let i = 0; i < steps && !ready(); i++) {
-      if (scheduler?.count()) await scheduler.waitOne();
       await new Promise<void>((resolve) => setImmediate(resolve));
+      // A batch of independent leaf probes costs one turn, regardless of width.
+      while (scheduler?.count()) await scheduler.waitOne();
     }
     expect(ready(), "live navigation reconciliation did not settle").toBe(true);
   };
   const settle = async (backend: "all" | "codex", viewerPins?: Parameters<typeof read>[2]) => {
-    const index = await read(backend, "settle", viewerPins);
-    if (ready()) return index;
-    await drain(20);
+    // A warm rebuild after collection awaits its probes in the foreground.
+    // Start driving those probes before awaiting the read that needs them.
+    const pending = read(backend, "settle", viewerPins);
+    if (ready()) return pending;
+    await Promise.all([pending, drain(20)]);
     return read(backend, "settled", viewerPins);
   };
 
@@ -1035,6 +1039,7 @@ function createRetentionHarness(options: {
       return probes;
     },
     close: () => {
+      disposeLiveIndexesForTests(registry);
       listingDiagnostics.setEnabled(false, "replay");
       rootProbe.mockRestore();
       separateProbe.mockRestore();
@@ -1073,6 +1078,39 @@ it("publishes the edited title when a refresh overtakes the edit during project 
     expect(settled.coverage?.state).toBe("complete");
     expect(settled.threads.find((row) => row.id === "t-0")?.title).toBe(h.rows[0]!.title);
   } finally { h.close(); }
+});
+
+it("settles scheduled directory probes across multiple batches", async () => {
+  const h = createRetentionHarness({ threadCount: 32, directoryCount: 32 });
+  try {
+    const scheduler = h.scheduleProbes(Array.from({ length: 32 }, (_, i) => i + 1));
+    expect((await h.settle("all")).coverage?.state).toBe("complete");
+    expect(scheduler.report()).toHaveLength(32);
+  } finally { h.close(); }
+});
+
+it("rebuilds an expired inventory while verification is scheduled", async () => {
+  const h = createRetentionHarness({ threadCount: 8, budgetBytes: 3 * 1024 });
+  try {
+    expect((await h.settle("all")).coverage?.state).toBe("complete");
+    h.advance(60_001);
+    expect(collectUnretainedLiveIndexesForTests(h.registry)).toBe(1);
+    h.editRow(19);
+    const scheduler = h.scheduleProbes([2, 1]);
+    const rebuilt = await h.settle("all");
+    expect(scheduler.report()).toHaveLength(2);
+    expect(rebuilt.coverage?.state).toBe("complete");
+    expect(rebuilt.threads.find((row) => row.id === "t-0")?.title).toBe(h.rows[0]!.title);
+  } finally { h.close(); }
+});
+
+it("leaves no active idle leases after a retention replay", async () => {
+  const h = createRetentionHarness({ threadCount: 8, budgetBytes: 3 * 1024 });
+  try {
+    await h.settle("all");
+    expect(inspectLiveIndexRetentionForTests(h.registry)[0]?.idleReleaseAt).toBeDefined();
+  } finally { h.close(); }
+  expect(inspectLiveIndexRetentionForTests(h.registry)).toHaveLength(0);
 });
 
 it("does not rebuild or emit repeated coverage notices for an unchanged inventory over the retention budget", async () => {

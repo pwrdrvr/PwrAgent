@@ -1908,6 +1908,20 @@ export function collectUnretainedLiveIndexesForTests(
   return collected;
 }
 
+function disposeLiveOwner(owner: LiveOwner): void {
+  for (const scope of owner.scopes.values()) {
+    clearOverBudgetIdleRelease(scope);
+    scope.unsubscribe();
+    scope.reference.deref()?.close();
+  }
+}
+
+export function disposeLiveIndexesForTests(registry: DesktopBackendRegistry): void {
+  const owner = liveOwners.get(registry);
+  if (owner) disposeLiveOwner(owner);
+  liveOwners.delete(registry);
+}
+
 /** Test-only inspection of current live-index retention state for a registry. */
 export function inspectLiveIndexRetentionForTests(registry: DesktopBackendRegistry): Array<{
   backend: AppServerBackendScope;
@@ -2005,11 +2019,7 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
   overlay: ReturnType<typeof getDesktopOverlayStore>, announce: boolean): LiveNavigationIndex {
   let owner = liveOwners.get(registry);
   if (owner?.overlay !== overlay) {
-    for (const scope of owner?.scopes.values() ?? []) {
-      clearOverBudgetIdleRelease(scope);
-      scope.unsubscribe();
-      scope.reference.deref()?.close();
-    }
+    if (owner) disposeLiveOwner(owner);
     liveOwners.set(registry, owner = { overlay, scopes: new Map(), seededScopes: new Set() });
   }
   const existing = owner.scopes.get(backend);
