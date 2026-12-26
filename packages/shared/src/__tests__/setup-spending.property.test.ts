@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import {
-  factorySetupGrants, isSpendAmount, setupSpendingError,
+  factorySetupGrants, formatSpendUsd, isSpendAmount, setupSpendingError, setupSpendingIssues,
   type FactorySetupGrant, type FactorySetupPlan, type FactorySpendingApproval,
 } from "../setup-proposal";
 
@@ -63,4 +63,54 @@ it("accepts an amount only when it is a whole number of millionths", () => {
   }));
   // The ledger would count this at $2.010001 against a $2.01 limit, so the approved call could never run.
   for (const usd of [2.0100000001, 0.0000005, 1e-7]) expect(isSpendAmount(usd)).toBe(false);
+});
+
+// The grouped request. Every choice is on, so only an amount can be wrong.
+const everyChoice: FactorySetupGrant[] = ["semi_auto", "model_plan", "route_jev", "daily_spend", "decision_calls", "coding_turns"];
+function grouped(limits: { source: "machine" | "repository"; usd: number }[]): FactorySetupPlan {
+  const [base] = fc.sample(plan, { numRuns: 1, seed: 1 });
+  return {
+    ...base!, requiredGrants: ["semi_auto", "model_plan", "route_jev"], codingPlan: { digest: "d", requiresConfirmation: true },
+    optIns: [
+      { grant: "daily_spend", setting: "dailySpendUsd", before: 0, after: 5 },
+      { grant: "decision_calls", setting: "decisionCallsApproved", before: false, after: true },
+      { grant: "coding_turns", setting: "turnMaxUsd", before: null, after: null },
+    ],
+    spending: {
+      ...base!.spending!, limits,
+      decision: { provider: "jev", model: "m", account: "a", bound: "operator", enabled: false, requiresRoute: true },
+    },
+  };
+}
+
+it("names every wrong amount, and states the entered amount against the limit that applies", () => {
+  const limit = fc.record({ source: fc.constantFrom("machine" as const, "repository" as const), usd: fc.constantFrom(0.5, 3, 60) });
+  const sent = fc.record({
+    dailyUsd: entered, decisionMaxUsd: entered,
+    turnMaxUsd: fc.option(fc.constantFrom(0, 0.35, 4, 35, -1, Number.NaN, 1e-7), { nil: undefined }),
+  });
+  fc.assert(fc.property(fc.array(limit, { maxLength: 2 }), sent, (limits, amounts) => {
+    const { dailyUsd, decisionMaxUsd, turnMaxUsd } = amounts;
+    // Worked out from the promise on the card, not from the rule's own steps.
+    const cap = micros(dailyUsd) ? Math.min(dailyUsd!, ...limits.map(({ usd }) => usd)) : undefined;
+    const wrong = new Map<string, number | undefined>();
+    if (cap === undefined) wrong.set("daily_spend", undefined);
+    if (!micros(decisionMaxUsd)) wrong.set("decision_calls", undefined);
+    else if (cap !== undefined && decisionMaxUsd! > cap) wrong.set("decision_calls", decisionMaxUsd);
+    if (turnMaxUsd !== 0 && !micros(turnMaxUsd)) wrong.set("coding_turns", undefined);
+    else if (cap !== undefined && turnMaxUsd! > cap) wrong.set("coding_turns", turnMaxUsd);
+    const issues = setupSpendingIssues(grouped(limits), everyChoice, amounts);
+    expect(issues.map(({ grant }) => grant).sort()).toEqual([...wrong.keys()].sort());
+    for (const { grant, message } of issues) {
+      const over = wrong.get(grant!);
+      if (over !== undefined) expect(message).toContain(formatSpendUsd(over) + " per ");
+      if (over !== undefined) expect(message).toContain("exceeds " + formatSpendUsd(cap!) + " per day");
+    }
+    expect(setupSpendingError(grouped(limits), everyChoice, amounts)).toBe(issues[0]?.message);
+  }), {
+    examples: [
+      [[], { dailyUsd: 5, decisionMaxUsd: 0.03, turnMaxUsd: 35 }],
+      [[{ source: "machine", usd: 3 }], { dailyUsd: 5, decisionMaxUsd: 0.03, turnMaxUsd: 4 }],
+    ],
+  });
 });

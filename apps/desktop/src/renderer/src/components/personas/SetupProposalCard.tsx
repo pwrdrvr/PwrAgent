@@ -1,11 +1,11 @@
-import { type FocusEvent, memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type FocusEvent, memo, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { TaskThread } from "@pwragent/shared/assigned-agents";
 import type { FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
 import {
-  type FactorySetupGrant, missingSetupInputs, replaceableSetupWorker, setupNeedsInput, setupNextStep,
+  type FactorySetupGrant, missingSetupInputs, offeredSetupGrants, replaceableSetupWorker, setupNeedsInput, setupNextStep,
   setupProposalOwnerLabel, type SetupProposal, type SetupProposalDecisionInput,
 } from "@pwragent/shared/setup-proposal";
-import { CloseIcon } from "../../icons";
+import { ChevronRightIcon, CloseIcon } from "../../icons";
 import { SELF_APPROVAL_WARNING, setupProposalStoreKey, useSetupProposals } from "../../lib/useSetupProposals";
 import { PendingSpinner } from "../PendingSpinner";
 import { PersonaWarning } from "./PersonaLabels";
@@ -44,8 +44,17 @@ const optInLabels: Partial<Record<FactorySetupGrant, string>> = {
   auto_merge_low: "Merge low-risk PRs automatically",
 };
 
+const issueLinks: Partial<Record<FactorySetupGrant, string>> = {
+  daily_spend: "Go to daily limit", decision_calls: "Go to decision calls", coding_turns: "Go to coding costs",
+};
+
 function valueText(value: unknown) {
   return value === undefined ? "Unset" : JSON.stringify(value);
+}
+
+/** A summary written in words, such as the model plan. It wraps, because a clipped one can't be read by keyboard. */
+function isProse(value: unknown) {
+  return typeof value === "string" && value.includes(" ") || undefined;
 }
 
 /** Viewer-local presentation. None of it reaches the owner. */
@@ -67,6 +76,18 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, obse
   const [excluded, setExcluded] = useState<FactorySetupGrant[]>([]);
   const [optedIn, setOptedIn] = useState<FactorySetupGrant[]>([]);
   const [checked, setChecked] = useState(false);
+  // A new object for each request, so asking twice for the same control focuses it again.
+  const [target, setTarget] = useState<{ grant?: FactorySetupGrant }>();
+  const body = useRef<HTMLDivElement>(null);
+  const cardId = useId();
+  useLayoutEffect(() => {
+    if (!target) return;
+    const { grant } = target;
+    const find = (selector: string) => body.current?.querySelector<HTMLInputElement>(selector + ":enabled");
+    const control = grant ? `input[data-setup-control="${grant}"]` : ".persona-diff input";
+    // The amount, once its choice is on. Focus also scrolls it to the middle of the card.
+    (find(control + ":not([type=checkbox])") ?? find(control))?.focus();
+  }, [target]);
   const [clockTick, setClockTick] = useState(0);
   const viewerNow = Date.now();
   const timing = computeSetupTiming(proposal, viewerNow, observedAt);
@@ -101,7 +122,17 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, obse
   const requested = [...grants, ...optIns.map(({ grant }) => grant).filter((grant) => optedIn.includes(grant))];
   const spending = useSetupSpending(plan, requested);
   const approvals = [...requested, ...spending.selected];
-  const canApprove = pending && !expired && !busy && !spending.error
+  const reviewable = plan.changes.filter(({ grant }) => plan.requiredGrants.includes(grant) && !blocked.has(grant));
+  const included = reviewable.filter(({ grant }) => grants.includes(grant));
+  const issue = !pending || !decide ? undefined : spending.issues[0]
+    ?? (!approvals.length && excluded.length > 0 ? { grant: excluded[0], message: "Select at least one change to approve." } : undefined);
+  const issueControl = issue?.grant && (offeredSetupGrants(plan).includes(issue.grant)
+    || reviewable.some(({ grant }) => grant === issue.grant)) ? issue.grant : undefined;
+  function reveal(grant?: FactorySetupGrant) {
+    if (!grant || reviewable.some((change) => change.grant === grant)) setExpanded(true);
+    setTarget({ grant });
+  }
+  const canApprove = pending && !expired && !busy && !spending.issues.length
     && (approvals.length > 0 || !plan.requiredGrants.length && !needsInput);
   const targetField = federationTarget ? { federationTarget } : {};
   function approve() {
@@ -233,19 +264,25 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, obse
         {failure}
         {error && <div role="alert">{error}</div>}
         {proposal.selfApprovalRefused && pending && <PersonaWarning>{SELF_APPROVAL_WARNING}</PersonaWarning>}
-        {pending && spending.error && <div role="status">{spending.error}</div>}
+        {issue && <div className="persona-warning-row persona-issue">
+          <span id={cardId + "issue"} role="status">{issue.message}</span>
+          {issueControl && <button type="button" className="button button--secondary" disabled={busy}
+            onClick={() => reveal(issueControl)}>{issueLinks[issueControl] ?? "Go to changes"}</button>}
+        </div>}
         {decide && <div className="persona-row">
           {(status === "stale" || status === "expired") &&
             <button className="button button--primary" disabled={busy}
               onClick={() => void refresh()}>Refresh proposal</button>}
           {status === "stale" && <button className="button button--secondary" disabled={busy} onClick={deny}>Deny</button>}
-          {pending && (!needsInput || approvals.length > 0) && <button className="button button--primary" disabled={!canApprove} onClick={approve}>Approve</button>}
+          {pending && (!needsInput || approvals.length > 0) && <button className="button button--primary" disabled={!canApprove}
+            aria-describedby={issue ? cardId + "issue" : undefined} onClick={approve}>Approve</button>}
           {pending && !needsInput && <>
             {(status === "blocked" || replacedAgent) &&
               <button className="button button--secondary" disabled={busy}
                 onClick={() => void refresh()}>{replacedAgent ? "Check again" : "Refresh proposal"}</button>}
-            <button className="button button--secondary" aria-expanded={expanded} aria-pressed={expanded}
-              onClick={() => setExpanded(!expanded)}>Review each</button>
+            {reviewable.length > 0 && <button className="button button--secondary persona-review" aria-expanded={expanded}
+              aria-controls={cardId + "changes"} onClick={() => expanded ? setExpanded(false) : reveal()}>
+              <ChevronRightIcon className="persona-task-chevron" size={12} />Review each</button>}
             <button className="button button--secondary" disabled={busy} onClick={deny}>Deny</button>
             <input aria-label="Reason for denial" maxLength={512} placeholder="Reason (optional)"
               value={reason} onChange={(event) => setReason(event.target.value)} />
@@ -272,7 +309,7 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, obse
           {checked && !busy && !error && (resolving || pending && replacedAgent) && "Nothing has changed since the last check."}
         </div>
       </footer>
-      <div className="persona-body">
+      <div className="persona-body" ref={body}>
         {status === "denied" && <div>
           {[operatorReason, setupKeptSummary(proposal) ?? (!proposal.dismissedFrom && !readback.length && "No changes made.")]
             .filter(Boolean).join(" · ")}
@@ -319,8 +356,11 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, obse
           {" "}{!proposal.approvedGrants.length && !kept ? "Nothing was applied." : "Nothing new was applied."}
           {" "}Next: choose Refresh proposal to create a fresh version for review. {refreshNote}
         </div>}
-        <section aria-label={actual ? "Actual settings" : "Changes"}>
+        <section id={cardId + "changes"} aria-label={actual ? "Actual settings" : "Changes"}>
           <strong>Changes</strong>
+          {pending && decide && (expanded || excluded.length > 0) && <div className="persona-muted">
+            {included.length} of {reviewable.length} selected{expanded && ". Clear any change you don’t want to approve."}
+          </div>}
           <div className="persona-diff persona-head"><span>Setting</span><span>{actual ? "Was" : "Now"}</span>
             <span>{actual ? "Effective now" : "Proposed"}</span></div>
           {Array.from(settings, (setting) => {
@@ -328,17 +368,20 @@ export function SetupProposalCard({ proposal, busy, error, decide, receipt, obse
             const grant = change?.grant;
             const blocker = !actual && grant && blocked.get(grant);
             const failure = grant && failures.get(grant);
-            return <div key={setting} className="persona-diff" data-blocked={Boolean(blocker)}>
+            const left = !actual && pending && grant && excluded.includes(grant);
+            return <div key={setting} className="persona-diff" data-blocked={Boolean(blocker || left)}>
               <label>
                 {expanded && grant && decide && pending && !expired && <input type="checkbox"
-                  aria-label={setting} checked={grants.includes(grant)} disabled={busy || blocked.has(grant)}
+                  data-setup-control={grant} aria-label={setting} checked={grants.includes(grant)} disabled={busy || blocked.has(grant)}
                   onChange={() => setExcluded((prev) => prev.includes(grant)
                     ? prev.filter((item) => item !== grant) : [...prev, grant])} />}
                 <code>{setting}</code>
+                {left && <span>Not selected</span>}
                 {blocker && !needsInput && Array.from(blocker, (reason) => <span key={reason}>Blocked · {reason}</span>)}
               </label>
-              <code data-column={actual ? "Was" : "Now"}>{change ? valueText(change.before) : "—"}</code>
-              <code data-column={actual ? "Effective now" : "Proposed"}>{actual ? observed.has(setting) ? valueText(observed.get(setting)) : "—" : valueText(change?.after)}
+              <code data-column={actual ? "Was" : "Now"} data-prose={isProse(change?.before)}>{change ? valueText(change.before) : "—"}</code>
+              <code data-column={actual ? "Effective now" : "Proposed"}
+                data-prose={isProse(actual ? observed.get(setting) : change?.after)}>{actual ? observed.has(setting) ? valueText(observed.get(setting)) : "—" : valueText(change?.after)}
                 {failure && Array.from(failure, (message) => <span key={message}>Not applied · {message}</span>)}
               </code>
             </div>;

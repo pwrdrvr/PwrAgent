@@ -298,7 +298,7 @@ it("settles OpenAI calls to reported cost and never adds it as a fallback for Je
 it.each([
   ...[0, -1, Number.NaN, undefined].map((daily) => [daily, 1, "Enter a daily limit above $0."] as const),
   ...[0, undefined].map((max) => [5, max, "Enter the most one decision call can cost."] as const),
-  [5, 6, "The per-call maximum is above the daily limit."] as const,
+  [5, 6, "$6.00 per decision call exceeds $5.00 per day. Enter $5.00 or less."] as const,
 ])(
   "refuses $%s a day with $%s a call and leaves the proposal open", async (dailyUsd, decisionMaxUsd, message) => {
     const h = await harness();
@@ -476,7 +476,7 @@ it("enforces a narrower machine limit and shows it before approval", async () =>
   const h = await harness(jevModels() + accounts + project("daily_spend_usd = 3\n"));
   const p = await h.propose();
   expect(p.plan.spending?.limits).toEqual([{ source: "machine", usd: 3 }]);
-  await expect(h.approve(p, spendGrants, { dailyUsd: 5, decisionMaxUsd: 4 })).rejects.toThrow("above the daily limit");
+  await expect(h.approve(p, spendGrants, { dailyUsd: 5, decisionMaxUsd: 4 })).rejects.toThrow("exceeds $3.00 per day (set by this machine)");
   const result = await approveFive(h);
   expect(value(result, "effectiveSpendUsd")).toBe(3);
   expect(await h.decide(1)).toMatchObject({ status: "assessed" });
