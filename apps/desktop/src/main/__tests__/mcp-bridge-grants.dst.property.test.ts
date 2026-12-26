@@ -6,6 +6,7 @@ import {
   McpConnectionGatewayService,
   type McpConnectionGatewayServiceOptions,
 } from "../mcp-connections/mcp-connection-gateway-service";
+import { McpGatewayToolService } from "../mcp-connections/mcp-gateway-tool-service";
 import { drainSchedulerUntil, dstRunCount, SimulatedEnvelopeQueue } from "./helpers/dst-kit";
 
 type Backend = "codex" | "claude";
@@ -32,6 +33,8 @@ function fixture(options: Pick<McpConnectionGatewayServiceOptions, "readGatewayS
     bridgeSocketPath: string;
     startBridgeServer(): Promise<void>;
     threadRegistrations: Map<string, { token: string }>;
+    grants: Map<string, unknown>;
+    requireGatewaySelection(grant: unknown): Promise<void>;
     dispatchBrokerOperation(operation: string, params: unknown): Promise<unknown>;
     boatSessionScope(token: string): Promise<BoatSessionScope>;
   };
@@ -126,7 +129,9 @@ it("keeps a broker's late monitor denial off an ordinary gateway resume", async 
     selectionOwner: { backend: "claude", threadId: "parent" }, connectionIds: [BOAT], readOnly: true,
   }]);
   const open = (threadId: string) => owner.dispatchBrokerOperation("broker/register", { connectionId: BOAT, threadId });
-  const notify = () => owner.dispatchBrokerOperation("broker/boat-gateway-denied", { scopeKey: run });
+  const notify = () => owner.dispatchBrokerOperation("broker/boat-gateway-denied", {
+    scopeKey: run, observedAt: process.hrtime.bigint().toString(),
+  });
   const read = async () => (await service.readThreadSessionStates("worker", "codex"))[BOAT]?.denied;
   try {
     await notify();
@@ -146,6 +151,52 @@ it("keeps a broker's late monitor denial off an ordinary gateway resume", async 
     await service.close();
   }
 });
+
+it.each(["first bind", "replacement", "successful retry", "unrelated retry"])(
+  "delivers a second instance's delayed Boat denial only to the original check after %s",
+  async (event) => {
+    const { service, owner } = fixture();
+    const host = fixture().service;
+    const scope = (id: string) => JSON.stringify(["gateway", "codex", id]);
+    const open = (id: string) => service.registerBridge(BOAT, scope(id));
+    const report = async () => (await service.readThreadSessionStates("worker", "codex"))[BOAT]?.denied;
+    const sent = Promise.withResolvers<void>();
+    const delivery = Promise.withResolvers<void>();
+    Object.assign(host, {
+      nonOwnerHolder: { instanceId: "owner" },
+      requestOwnerBroker: async (_holder: unknown, operation: string, params: unknown) => {
+        if (operation === "broker/boat-gateway-denied") {
+          sent.resolve();
+          await delivery.promise;
+        }
+        return await owner.dispatchBrokerOperation(operation, params);
+      },
+    });
+    const tools = new McpGatewayToolService({
+      connections: host, selectedConnections: async () => [], approve: async () => false,
+    });
+    try {
+      const first = event === "first bind" ? undefined : await open("worker");
+      const search = tools.search({ connectionId: BOAT, query: "account_status" }, {
+        backend: "codex", threadId: "worker", turnId: "old", transport: "mcp",
+      });
+      const denied = expect(search).rejects.toThrow("not selected");
+      expect(await Promise.race([sent.promise.then(() => "sent"), denied.then(() => "ended")])).toBe("sent");
+      if (event === "replacement") first!.revoke();
+      const target = await open(event === "unrelated retry" ? "other" : "worker");
+      if (event === "successful retry" || event === "unrelated retry") {
+        await owner.requireGatewaySelection(owner.grants.get(target.server.env.PWRAGENT_MCP_CONNECTION_TOKEN!));
+      }
+      expect(await report()).toBeUndefined();
+      delivery.resolve();
+      await denied;
+      expect(await report()).toEqual(event === "unrelated retry" ? ["gateway"] : undefined);
+    } finally {
+      delivery.resolve();
+      await Promise.all([host.close(), service.close()]);
+    }
+  },
+);
 
 it.each([true, false])("ignores a late Boat decision after a newer check (latest selected=%s)", async (selected) => {
   const first = Promise.withResolvers<string[]>();

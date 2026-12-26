@@ -810,7 +810,7 @@ export class McpConnectionGatewayService {
   private bridgeStart?: Promise<void>;
   private closePromise?: Promise<void>;
   private readonly grants = new Map<string, BridgeGrant>();
-  private readonly boatSelectionChecks = new WeakMap<BridgeGrant, { denied: boolean }>();
+  private readonly boatSelectionChecks = new WeakMap<BridgeGrant, { denied: boolean; startedAt: bigint }>();
   // Diagnostics only. Execution threads must never resume with a run's allowance.
   private readonly boatRunTokens = new Map<string, string>();
   private readonly threadRegistrations = new Map<
@@ -2007,7 +2007,7 @@ export class McpConnectionGatewayService {
   // only update its own object, never a newer check or a replacement grant.
   // This is diagnostic evidence only. Every request still checks selection.
   private beginBoatSelectionCheck(grant: BridgeGrant) {
-    const check = { denied: this.boatSelectionChecks.get(grant)?.denied ?? false };
+    const check = { denied: this.boatSelectionChecks.get(grant)?.denied ?? false, startedAt: process.hrtime.bigint() };
     this.boatSelectionChecks.set(grant, check);
     return check;
   }
@@ -2017,18 +2017,25 @@ export class McpConnectionGatewayService {
     if (connectionId !== BOAT_MCP_CONNECTION_ID || !scopeKey.startsWith('["gateway",')) return;
     const holder = this.nonOwnerHolder;
     if (holder) {
-      // Only a denial needs a message. An older or unavailable owner must
-      // never change the host's selection error or allow the tool to run.
+      // The broker is local to this machine. Use the host's monotonic clock
+      // to order a delayed message against the owner's binding and checks.
+      // No extra broker round trip on a successful selection.
+      const observedAt = process.hrtime.bigint().toString();
       return async () => {
-        await this.requestOwnerBroker(holder, "broker/boat-gateway-denied", { scopeKey }).catch(() => undefined);
+        await this.requestOwnerBroker(holder, "broker/boat-gateway-denied", { scopeKey, observedAt }).catch(() => undefined);
       };
     }
-    const registration = this.findRegistration(connectionId, scopeKey);
+    return this.boatGatewayDenial(scopeKey);
+  }
+
+  private boatGatewayDenial(scopeKey: string, observedAt?: bigint): (() => void) | undefined {
+    const registration = this.findRegistration(BOAT_MCP_CONNECTION_ID, scopeKey);
     const grant = registration && this.grants.get(registration.token);
     if (!grant) return;
     const previous = this.boatSelectionChecks.get(grant);
+    if (observedAt !== undefined && (!previous || observedAt <= previous.startedAt)) return;
     return () => {
-      if (this.boatSelectionChecks.get(grant) === previous) this.boatSelectionChecks.set(grant, { denied: true });
+      if (this.boatSelectionChecks.get(grant) === previous) this.beginBoatSelectionCheck(grant).denied = true;
     };
   }
 
@@ -3460,6 +3467,8 @@ export class McpConnectionGatewayService {
   private noteBoatExecution(token: string): void {
     const grant = this.grants.get(token);
     if (grant?.connectionId !== BOAT_MCP_CONNECTION_ID || !grant.threadId) return;
+    // A fresh gateway binding must reject observations from before its first check.
+    if (grant.threadId.startsWith('["gateway",')) this.beginBoatSelectionCheck(grant);
     const key = this.boatRunKey(grant);
     if (key) this.boatRunTokens.set(key, token);
     else this.boatRunTokens.delete(bridgeKey(grant.connectionId, grant.threadId, grant.backend));
@@ -6035,8 +6044,11 @@ export class McpConnectionGatewayService {
       });
     }
     if (operation === "broker/boat-gateway-denied") {
-      if (typeof values.scopeKey !== "string") throw new Error("Invalid Boat gateway scope.");
-      await this.observeGatewaySelection(BOAT_MCP_CONNECTION_ID, values.scopeKey)?.();
+      if (typeof values.scopeKey !== "string" || !values.scopeKey.startsWith('["gateway",')
+        || typeof values.observedAt !== "string" || !/^\d{1,20}$/.test(values.observedAt)) {
+        throw new Error("Invalid Boat gateway observation.");
+      }
+      this.boatGatewayDenial(values.scopeKey, BigInt(values.observedAt))?.();
       return true;
     }
     if (operation === "broker/thread-session-states" || operation === "broker/reconnect-thread") {
