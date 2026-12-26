@@ -57,6 +57,13 @@ export function bindOwnerTurnInbox(owner: string, registry: DesktopBackendRegist
   // Only scopes constructed by durableFederationCallerScope reach these ports.
   const caller = (scope: string) => JSON.parse(scope) as ["federation", string, string];
   const joining = new Map<string, () => void>();
+  // Dispatch passes over paused messages. Summaries copy text, so stop at the first other one.
+  const isDue = (thread: Pick<StartTurnResponse, "backend" | "threadId">, queueEntryId: string) => {
+    for (const entry of registry.iterateQueuedTurnSummaries(thread)) {
+      if (!entry.paused) return entry.queueEntryId === queueEntryId && !entry.manualReleaseRequired;
+    }
+    return false;
+  };
   const service = new DurableTurnRequestService({
     storage,
     ownerInstanceId: owner,
@@ -113,10 +120,10 @@ export function bindOwnerTurnInbox(owner: string, registry: DesktopBackendRegist
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         const response = await submit();
-        // Dispatch passes over paused messages. Behind any other one, the steer
-        // really waits, and so must its sender.
-        const next = registry.getQueuedTurnsForThread(response).find(entry => !entry.paused);
-        if (response.queueStatus === "queued" && (!next || next.queueEntryId === queueEntryId)) {
+        // A steer that left the queue is on its way. One still in it is due when
+        // it is first. Behind another message, or held, it really waits.
+        if (response.queueStatus === "queued"
+          && (!registry.hasQueuedTurn({ ...response, queueEntryId }) || isDue(response, queueEntryId))) {
           timer = setTimeout(resolve, steerJoinMs);
           await promise;
         }
@@ -131,7 +138,10 @@ export function bindOwnerTurnInbox(owner: string, registry: DesktopBackendRegist
       viewers.accepted(sourceInstanceId, { backend: response.backend, threadId: response.threadId },
         startTurnInputOutcome(response));
     },
-    isQueued: async (receipt) => registry.hasQueuedTurn(receipt),
+    // A message on its way to the provider is outside the queue, and goes back
+    // if a turn cannot take it. Only one the queue does not know at all is lost.
+    isQueued: async (receipt) => registry.hasQueuedTurn(receipt)
+      || registry.locateQueuedEntry(receipt.queueEntryId)?.admitted !== undefined,
     steer: async (request, scope) => {
       const [, sourceInstanceId] = caller(scope);
       const response = await backend.controlActiveTurn!({

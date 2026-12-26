@@ -4189,7 +4189,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (signal.aborted || denied || retry !== undefined) return;
     clearUpdate();
     clearTimeout(awayRetry);
-    away = false;
+    away = working = false;
     revision++;
     viewer = undefined;
     refresh.hidden = latest.hidden = true;

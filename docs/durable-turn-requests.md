@@ -173,6 +173,9 @@ becomes uncertain on replay/status; a late proven start can resolve it. Provider
 submission errors are conservatively uncertain, including errors that might
 actually precede acceptance. Queue terminal proof survives an ACK race.
 
+An entry the queue is handing to the provider is neither waiting nor lost. Its
+receipt stays `accepted` until the provider takes it or the entry waits again.
+
 The existing desktop turn queue is in memory. If a queued receipt's entry is
 missing after restart/ownership change, it becomes uncertain: it could have
 started before the crash. There is no new durable prompt-content outbox at the
