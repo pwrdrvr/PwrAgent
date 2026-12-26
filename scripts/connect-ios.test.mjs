@@ -424,6 +424,35 @@ it.each(["threads", "transcript"])("mounts each distinct row once while paging %
   observer.disconnect();
 });
 
+it("preserves paged history across a moving live window and retries the failed page", async () => {
+  let advanced = false, fail = true;
+  const { main, detail, tick, invalidate, reads } = await phone({ history(cursor, _limit, rows) {
+    if (!cursor && advanced) {
+      rows.shift();
+      rows.push(tuple("3", "assistant", "new", "message", 0));
+    }
+    if (cursor === 2 && fail) {
+      fail = false;
+      throw new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED);
+    }
+  } });
+  main.querySelector(".thread").click();
+  await tick();
+  const keys = () => [...detail.querySelectorAll("[data-key]")].map(row => row.dataset.key);
+  detail.firstElementChild.click();
+  await tick();
+  advanced = true;
+  invalidate();
+  await tick(401);
+  expect(keys()).toEqual(["-2", "-1", "0", "1", "2", "3"]);
+  detail.firstElementChild.click();
+  await tick();
+  document.getElementById("refresh").click();
+  await tick();
+  expect(reads.slice(-2)).toEqual([["thread.history", 2], ["thread.history", 2]]);
+  expect(keys()).toEqual(["-4", "-3", "-2", "-1", "0", "1", "2", "3"]);
+});
+
 it.each(["fits", "oversized", "denied"])("shrinks an oversized history page at most once (%s)", async outcome => {
   const attempts = [];
   const { main, detail, tick } = await phone({ history(cursor, limit) {
