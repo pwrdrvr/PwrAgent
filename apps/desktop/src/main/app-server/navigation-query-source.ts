@@ -1908,23 +1908,43 @@ export function collectUnretainedLiveIndexesForTests(
   return collected;
 }
 
+function disposeLiveOwner(owner: LiveOwner): void {
+  for (const scope of owner.scopes.values()) {
+    clearOverBudgetIdleRelease(scope);
+    scope.unsubscribe();
+    scope.reference.deref()?.close();
+  }
+}
+
+export function disposeLiveIndexesForTests(registry: DesktopBackendRegistry): void {
+  const owner = liveOwners.get(registry);
+  if (owner) disposeLiveOwner(owner);
+  liveOwners.delete(registry);
+}
+
 /** Test-only inspection of current live-index retention state for a registry. */
 export function inspectLiveIndexRetentionForTests(registry: DesktopBackendRegistry): Array<{
   backend: AppServerBackendScope;
   retained: boolean;
   alive: boolean;
+  current: boolean;
   bytes: number;
   idleReleaseAt?: number;
 }> {
   const owner = liveOwners.get(registry);
   if (!owner) return [];
-  return [...owner.scopes.entries()].map(([backend, scope]) => ({
-    backend,
-    retained: Boolean(scope.live),
-    alive: Boolean(scope.reference.deref()),
-    bytes: scope.bytes,
-    ...(scope.overBudgetDeadlineAt !== undefined ? { idleReleaseAt: scope.overBudgetDeadlineAt } : {}),
-  }));
+  return [...owner.scopes.entries()].map(([backend, scope]) => {
+    const live = scope.reference.deref();
+    const published = live?.readPublished();
+    return {
+      backend,
+      retained: Boolean(scope.live),
+      alive: Boolean(live),
+      current: Boolean(published && live?.isCurrent(published)),
+      bytes: scope.bytes,
+      ...(scope.overBudgetDeadlineAt !== undefined ? { idleReleaseAt: scope.overBudgetDeadlineAt } : {}),
+    };
+  });
 }
 
 // A single oversized inventory can finish serving its readers and background
@@ -1999,11 +2019,7 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
   overlay: ReturnType<typeof getDesktopOverlayStore>, announce: boolean): LiveNavigationIndex {
   let owner = liveOwners.get(registry);
   if (owner?.overlay !== overlay) {
-    for (const scope of owner?.scopes.values() ?? []) {
-      clearOverBudgetIdleRelease(scope);
-      scope.unsubscribe();
-      scope.reference.deref()?.close();
-    }
+    if (owner) disposeLiveOwner(owner);
     liveOwners.set(registry, owner = { overlay, scopes: new Map(), seededScopes: new Set() });
   }
   const existing = owner.scopes.get(backend);

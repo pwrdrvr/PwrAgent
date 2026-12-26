@@ -366,7 +366,7 @@ export class LiveNavigationIndex {
 
   private charge(index: NavigationQueryIndex, previous?: NavigationQueryIndex,
     changes?: { rows: number[]; directories: number[] }, sharedRows = 0,
-    sharedDirectories?: ReadonlySet<unknown>): number {
+    ownerDirectories?: NavigationQueryIndex["directories"]): number {
     let bytes = this.snapshotBytes.get(index);
     if (bytes === undefined) {
       const before = previous && this.snapshotBytes.get(previous);
@@ -388,7 +388,12 @@ export class LiveNavigationIndex {
         if (index.openQuestionThreadKeys !== previous.openQuestionThreadKeys) {
           bytes += jsonBytes([...(index.openQuestionThreadKeys ?? [])]) - jsonBytes([...(previous.openQuestionThreadKeys ?? [])]);
         }
-      } else bytes = retainedIndexBytes(index, sharedRows, Infinity, undefined, sharedDirectories);
+      } else {
+        // Cached viewer leases and incremental patches already have a byte
+        // baseline. Only a full measurement needs to index owner directories.
+        const sharedDirectories = ownerDirectories && new Set(ownerDirectories);
+        bytes = retainedIndexBytes(index, sharedRows, Infinity, undefined, sharedDirectories);
+      }
       this.snapshotBytes.set(index, bytes);
     }
     return bytes + navigationQuerySnapshotAuxiliaryBytes(index);
@@ -431,7 +436,7 @@ export class LiveNavigationIndex {
           undefined,
           undefined,
           this.viewerSharedRows(page.owner, page.index, true),
-          new Set<unknown>(page.owner.directories),
+          page.owner.directories,
         );
       }
       this.viewerBytes = viewerBytes;
@@ -788,7 +793,7 @@ export class LiveNavigationIndex {
               undefined,
               undefined,
               this.viewerSharedRows(currentOwner, index, viewer.appendsPins),
-              new Set<unknown>(currentOwner.directories),
+              currentOwner.directories,
             );
             this.reportRetention();
           }
@@ -853,7 +858,7 @@ export class LiveNavigationIndex {
           priorViewer,
           undefined,
           this.viewerSharedRows(owner, wokenViewer, viewer.appendsPins),
-          new Set<unknown>(owner.directories),
+          owner.directories,
         );
         this.reportRetention();
       }
@@ -903,7 +908,7 @@ export class LiveNavigationIndex {
         page?.index,
         changed,
         this.viewerSharedRows(owner, index, viewer.appendsPins),
-        new Set<unknown>(owner.directories),
+        owner.directories,
       );
       this.reportRetention();
     }
