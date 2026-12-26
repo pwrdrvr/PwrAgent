@@ -1325,14 +1325,15 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       const detachedDirectory = omitUndefinedFields(await workspace.detach({ ...local(t), directory: i.detachment }));
       return { ...completed, result: { revision: revision(detachedDirectory), detachedDirectory } };
     },
-    async launchpadMaterialize({ dirId }, { resources, messageOrigin, ...settings }, c, w) {
+    async launchpadMaterialize({ dirId }, { resources, messageOrigin, pwragentOrigin, ...settings }, c, w) {
       const caller = { ...c, ...w };
       const resolve = d.launchpadInput?.bind(d);
       if (!c.threadAuthority || (resources?.length && !resolve)) return failed;
       // Register the operation before resolving its single-use attachments.
       const created = await workspace.materialize({
         ...settings, dirId,
-        ...(messageOrigin && { messageOrigin: authenticateMessageOrigin({ messageOrigin, sourceInstanceId: c.authenticatedOrigin }) }),
+        ...(pwragentOrigin ? { messageOrigin: { kind: "pwragent" as const } }
+          : messageOrigin && { messageOrigin: authenticateMessageOrigin({ messageOrigin, sourceInstanceId: c.authenticatedOrigin }) }),
         ...(resources?.length && resolve && { resolveInput: () => resolve(caller, dirId, settings.input ?? "", resources) }),
       }, caller);
       if (!created) return failed;

@@ -1,9 +1,28 @@
+import type { StartTurnRequest } from "@pwragent/shared/contracts/agent";
 import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
 import type { Dispatch, DomainRead, Lookup } from "@pwragent/shared/contracts/pwf3-registry";
-import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
+import { isThreadExecutionMode, threadExecutionModeForRawPermissions } from "@pwragent/shared/thread-execution-mode";
 
 /** The first THREADS_CORE version whose owners accept Full Access from a peer. */
 export const FULL_ACCESS_THREADS_VERSION = 6;
+
+// An explicit read-only sandbox or untrusted approval policy cannot be
+// represented by a named mode. Keep both fields verbatim. Privileged values
+// require an explicit mode so they go through the owner's Full Access checks.
+export function allowsAgentTurnPermissions(
+  backend: string,
+  turn: Pick<StartTurnRequest, "approvalPolicy" | "sandbox" | "executionMode"> & {
+    messageOrigin?: { kind: string; sourceThread?: object };
+  },
+): boolean {
+  const { approvalPolicy, sandbox, messageOrigin } = turn;
+  if (approvalPolicy === undefined && sandbox === undefined) return true;
+  if (backend !== "codex" || messageOrigin?.kind !== "agent" || !messageOrigin.sourceThread) return false;
+  if (approvalPolicy !== undefined && approvalPolicy !== "on-request" && approvalPolicy !== "untrusted"
+    && approvalPolicy !== "never" && approvalPolicy !== "on-failure") return false;
+  if (sandbox !== undefined && sandbox !== "read-only" && sandbox !== "workspace-write" && sandbox !== "danger-full-access") return false;
+  return turn.executionMode === "full-access" || threadExecutionModeForRawPermissions(turn) !== "full-access";
+}
 
 // Launch drafts and handoffs were published with only Default and Auto. Their
 // v6 marker carries Full Access without changing those rows.

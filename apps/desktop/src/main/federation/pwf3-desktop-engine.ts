@@ -7,7 +7,7 @@ import { buildDesktopPlatformServices, readCheckoutViews, type DesktopEngineServ
 import { type NavigationRow } from "@pwragent/shared/contracts/navigation";
 import { collections, commands, fullRow, queries, scheduleMetadata, type scheduleSelection } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
-import { PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, Pwf3CollectionId as Id } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_LAUNCH_ORIGIN_VERSION, PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, Pwf3CollectionId as Id } from "@pwragent/shared/contracts/pwf3";
 import { normalizeThreadSearchLimit, type ThreadSearchResponse } from "@pwragent/shared/contracts/thread-search";
 import { Pwf3DesktopNavigation, type Reader } from "./pwf3-desktop-navigation";
 const emptyRev = () => new Uint8Array(16);
@@ -62,7 +62,7 @@ import { decodeEntry, installImages, replayImages, validateImageSlots } from "./
 import { fillHistoryTurn } from "./pwf3-history-search-rpc";
 import { createDesktopHistoryAdapter } from "./pwf3-desktop-history-adapter";
 import { setTimeout as waitForReceipt } from "node:timers/promises";
-import { allowsRequestedAccess, FULL_ACCESS_THREADS_VERSION, requestedAccess, wireAccess } from "./pwf3-full-access";
+import { allowsAgentTurnPermissions, allowsRequestedAccess, FULL_ACCESS_THREADS_VERSION, requestedAccess, wireAccess } from "./pwf3-full-access";
 import { checkoutCommand } from "./pwf3-checkout-operations";
 import { isDeepStrictEqual } from "node:util";
 import { terminalScreen, boundedBody, operatorText, policy as policyState, createDesktopPlatformHandlers, type DesktopPlatformServices } from "./pwf3-desktop-platform-handlers";
@@ -636,8 +636,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         if (boundedStart) return !!(context.grants & Pwf3GrantScope.SCOPE_FACTORY_OPERATE)
           && caps.includes("factory_federation_v2")
           && executionMode === "auto" && sandbox === "workspace-write" && approvalPolicy === "never";
-        return sandbox === undefined && approvalPolicy === undefined
-          && !context.callerNamespace && caps.includes("turn_control");
+        return !context.callerNamespace && caps.includes("turn_control")
+          && allowsAgentTurnPermissions(request.target.backend, request.typedInput);
       },
       authorize(context, request, caps) {
         // Do not reserve a command receipt for an unsupported operation.
@@ -3028,6 +3028,15 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const [{ directoryKey, launchpad, input, federationTarget: _target, collaborationMode, ...settings }, options] = args;
     // Refuse before uploading the draft's images.
     client.assertAccessSupported(launchpad?.executionMode);
+    const intake = options?.messageOrigin?.kind === "pwragent";
+    if (intake) {
+      // Only the plain intake origin fits this marker. Never discard contact
+      // provenance or other system attribution to send a launch.
+      if (Object.keys(options.messageOrigin).some(key => key !== "kind")) throw new CommandError(E.ERR_SCOPE_DENIED);
+      if (client.threadsVersion < PWF3_LAUNCH_ORIGIN_VERSION) {
+        throw new CommandError(E.ERR_PROFILE_UNSUPPORTED, "Update PwrAgent on the destination and any gateway to start a thread from Star Map.");
+      }
+    }
     // An owner accepts a contact's text only on a turn, which can carry the
     // contact. Create the thread empty, and only if that owner takes the turn.
     const contact = options?.messageOrigin?.kind === "messaging";
@@ -3058,10 +3067,11 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     }
     const { messageOrigin, collaborationMode: mode, clearDeveloperInstructions } = composerSettings(client, {
       backend: launchpad?.backend ?? "codex", threadId: directoryKey, input: [], collaborationMode,
-      messageOrigin: contact ? undefined : options?.messageOrigin,
+      messageOrigin: contact || intake ? undefined : options?.messageOrigin,
     });
     const typedInput = omitUndefinedFields({
       ...settings, messageOrigin, collaborationMode: mode, clearDeveloperInstructions, input: staged?.input,
+      pwragentOrigin: intake ? true as const : undefined,
       reviewTarget: settings.reviewTarget?.type === "commit"
         ? { ...settings.reviewTarget, title: settings.reviewTarget.title ?? undefined } : settings.reviewTarget,
       launchpad: launchpad && project(launchpad),
@@ -3494,6 +3504,10 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   }
 
   private async nativeStart(client: Client, request: Input<"startTurn">): ReturnType<Backend["startTurn"]> {
+    if (!allowsAgentTurnPermissions(request.backend, request)) {
+      throw new CommandError(E.ERR_SCOPE_DENIED,
+        "Unsupported approval policy or sandbox for this remote turn. Use the thread's access or an authorized execution mode.");
+    }
     const contact = request.messageOrigin?.kind === "messaging";
     const result = await this.submitInput(client, request, request.queueEntryId).catch((error: unknown) => {
       throw contact ? contactRefusal(error, true) : error;

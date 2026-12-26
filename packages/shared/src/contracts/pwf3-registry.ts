@@ -17,7 +17,7 @@ import { CELESTIAL_ICON_IDS } from "./celestial";
 import { fleetConfiguration, fleetConfigured, fleetDispatch, fleetDispatched, fleetRequest, fleetStatus } from "./pwf3-factory-fleet";
 import {
   Pwf3CollectionId as Id, Pwf3CoreFeature as Feature, Pwf3GrantScope, PWF3_CORE_FEATURE_MASK, PWF3_LENS_RANGE_VERSION,
-  PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, PWF3_SHORT_LIVED_SERVERS_VERSION,
+  PWF3_LAUNCH_ORIGIN_VERSION, PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, PWF3_SHORT_LIVED_SERVERS_VERSION,
   WireErrorCode as E, wireRetryable,
   type DetCbor,
 } from "./pwf3";
@@ -1631,6 +1631,8 @@ function buildCommands() {
       scheduledFor: opt(u53), releaseLaunchpadOnSubmit: opt(bool), codexEnvironmentSetupProgressKey: opt(id),
       codexEnvironmentSelector: opt(id), worktreeBase: opt(one("current_branch", "default_branch")),
       requiredWorkMode: opt(one("local", "worktree")), collaborationMode: opt(collaborationMode), reviewTarget: opt(reviewTarget),
+      // THREADS_CORE v15. An intake launch is automated even without a source thread.
+      pwragentOrigin: opt(lit(true)),
     }), materialized),
     "launchpad.manage": manage(union(directory, row({ creationKey: row({ operationId: id }) })),
       union(row({ action: one("create", "cancel"), revision, operationId: opt(id) }), row({ cancelCreation: lit(true) })),
@@ -2506,6 +2508,10 @@ function buildRegistry() {
     };
     register("command.dispatch", profileId, mask, dispatch, receipt, shared, v => {
       const gate = dispatchGate(v);
+      if (tag === "launchpad.materialize" && "pwragentOrigin" in v.typedInput) {
+        if ("messageOrigin" in v.typedInput) throw new SchemaError("constraint", ["typedInput"], "one launch origin");
+        return { ...gate, profileVersion: PWF3_LAUNCH_ORIGIN_VERSION };
+      }
       if (tag === "file.push" && "ref" in v.typedInput) {
         return { ...gate, coreFeatureBits: resourceFeatures(v.typedInput.ref) };
       }

@@ -143,6 +143,49 @@ it.each([false, true])("matches PWF2 for a Full Access agent launching a remote 
   expect(graph.legacy).not.toHaveBeenCalled();
 });
 
+it.each([false, true])("preserves Star Map intake attribution and project access like PWF2 (gateway %s)", async routed => {
+  const graph = await network(routed);
+  operations(graph);
+  const launch = vi.spyOn(graph.owner.desktop.backend, "materializeDirectoryLaunchpad");
+  const previous = legacyClient(graph);
+  previous.capabilities.push("environment_actions");
+  for (const executionMode of modes) {
+    const request = {
+      directoryKey: "dir", operationId: "intake-" + executionMode, input,
+      launchpad: { backend: "codex", directoryKey: "dir", directoryKind: "directory", directoryLabel: "repo", prompt: "go",
+        createdAt: 1, updatedAt: 1, workMode: "local", executionMode } as const,
+    };
+    for (const client of [previous.engine, graph.backend]) {
+      launch.mockClear();
+      await client.materializeDirectoryLaunchpad(request, { messageOrigin: { kind: "pwragent" } });
+      expect(launch).toHaveBeenCalledOnce();
+      expect(launch.mock.lastCall?.[0].launchpad?.executionMode).toBe(executionMode);
+      expect(launch.mock.lastCall?.[1]?.messageOrigin).toEqual({ kind: "pwragent" });
+    }
+  }
+  expect(graph.legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("refuses intake before staging on a route that would lose its origin (gateway %s)", async routed => {
+  const graph = await network(routed, false, undefined, undefined, 14);
+  const { seen } = operations(graph);
+  await expect(graph.backend.materializeDirectoryLaunchpad({ directoryKey: "dir", input }, {
+    messageOrigin: { kind: "pwragent" },
+  })).rejects.toMatchObject({ code: E.ERR_PROFILE_UNSUPPORTED, message: expect.stringContaining("Update PwrAgent") });
+  expect(graph.methods).not.toContain("command.dispatch");
+  expect(seen).not.toHaveBeenCalled();
+});
+
+it("never converts a system message with additional attribution into a plain intake", async () => {
+  const graph = await network(false);
+  const { seen } = operations(graph);
+  await expect(graph.backend.materializeDirectoryLaunchpad({ directoryKey: "dir", input }, {
+    messageOrigin: { kind: "pwragent", causalMessagingAmbiguous: true },
+  })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(graph.methods).not.toContain("command.dispatch");
+  expect(seen).not.toHaveBeenCalled();
+});
+
 it.each([false, true])("preserves an agent's explicit access on sends and scheduled turns (gateway %s)", async routed => {
   const graph = await network(routed);
   const { seen } = operations(graph);
@@ -152,6 +195,56 @@ it.each([false, true])("preserves an agent's explicit access on sends and schedu
     ...thread, kind: "turn", origin: "agent", scheduledFor: 400, displayText: "go", turn,
   });
   expect(seen.mock.calls).toEqual([["send", "full-access"], ["schedule", "full-access"]]);
+});
+
+it.each([false, true])("forwards agent turn permissions unchanged like PWF2 (gateway %s)", async routed => {
+  const graph = await network(routed);
+  operations(graph);
+  const previous = legacyClient(graph);
+  const start = vi.fn(async (_request: object) => ({ ...thread, turnId: "next" }));
+  Object.assign(graph.owner.desktop.backend, { startTurn: start });
+  for (const permissions of [
+    { sandbox: "read-only" },
+    { approvalPolicy: "untrusted", sandbox: "workspace-write" },
+    { approvalPolicy: "on-request", executionMode: "default" },
+    { approvalPolicy: "never", sandbox: "danger-full-access", executionMode: "full-access" },
+  ] as const) {
+    const request = { ...thread, input, messageOrigin: agent, ...permissions };
+    await previous.engine.startTurn(request);
+    await graph.backend.startTurn(request);
+    const expected = { ...permissions, messageOrigin: { kind: "agent", sourceThread: { ...agent.sourceThread, instanceId: "viewer" } } };
+    expect(start.mock.lastCall?.[0]).toMatchObject(expected);
+    expect(graph.submitTurn.mock.lastCall?.[0]).toMatchObject(expected);
+  }
+});
+
+it("refuses unsupported or higher privilege raw settings before admission", async () => {
+  const graph = await network(false);
+  for (const permissions of [
+    { sandbox: "danger-full-access" }, { approvalPolicy: "never", executionMode: "auto" },
+    { approvalPolicy: "unknown" }, { sandbox: "unknown", executionMode: "full-access" },
+    { sandbox: "read-only", messageOrigin: undefined },
+  ] as const) {
+    await expect(graph.backend.startTurn({ ...thread, input, messageOrigin: agent, ...permissions }))
+      .rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  }
+  expect(graph.submitTurn).not.toHaveBeenCalled();
+});
+
+it("checks raw permissions at the owner even when the sender did not check them", async () => {
+  const graph = await network(false);
+  const send = (requestId: string, permissions: Partial<Extract<Dispatch, { tag: "turn.start" }>["typedInput"]>) =>
+    graph.client.command({
+      owner: "owner", tag: "turn.start", target: thread, requestId, createdAtMs: BigInt(Date.now()),
+      payloadHash: new Uint8Array(32), typedInput: { input: "go", queuePolicy: "queue", messageOrigin: agent, ...permissions },
+    });
+  const denied = { code: E.ERR_SCOPE_DENIED };
+  await expect(send("implicit", { approvalPolicy: "never" })).rejects.toMatchObject(denied);
+  await expect(send("mismatch", { sandbox: "danger-full-access", executionMode: "auto" })).rejects.toMatchObject(denied);
+  await expect(send("anonymous", { messageOrigin: { kind: "agent" }, sandbox: "read-only" })).rejects.toMatchObject(denied);
+  graph.owner.hostPolicy.executionModes = ["default"];
+  await expect(send("restricted", { executionMode: "full-access", approvalPolicy: "never" })).rejects.toMatchObject(denied);
+  expect(graph.submitTurn).not.toHaveBeenCalled();
 });
 
 it("asks for an update when the owner predates Full Access, without sending anything", async () => {
