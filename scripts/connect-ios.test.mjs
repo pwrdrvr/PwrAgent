@@ -1821,6 +1821,26 @@ it("drops the choice when the turn ends, and steers several replies into one tur
     .toEqual([["First", true], ["Second", true], ["Third", undefined]]);
 });
 
+it("offers no running turn after a reconnect until the owner names one", async () => {
+  let page = Promise.resolve();
+  const { thread, tick, disconnect, routed } = await remotePhone({ versions: [11, 5], durableVault: true,
+    async answer(method, owner) { if (method === "thread.history") { await page; return historyPage(owner, true); } } });
+  const reads = () => routed.filter(([method]) => method === "thread.history").length;
+  thread("Task A").click();
+  await tick();
+  const box = document.getElementById("delivery");
+  expect(box.hidden).toBe(false);
+  // The turn may have ended while the phone was away. Only a new page knows.
+  const { promise, resolve } = Promise.withResolvers();
+  page = promise;
+  disconnect(ownerId);
+  await tick(2000);
+  expect([reads(), document.querySelector("footer").classList.contains("read-only"), box.hidden]).toEqual([2, false, true]);
+  resolve();
+  await tick();
+  expect(box.hidden).toBe(false);
+});
+
 it("requires an explicit computer when a reopened draft loses its selected owner", async () => {
   const fixture = await remotePhone({ scopes: 15, versions: [7, 7], navigation: 5, answer: actionsAnswer() });
   await newThread(fixture);
