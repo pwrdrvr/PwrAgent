@@ -3,7 +3,7 @@ import { SubAgentsIcon } from "../../icons";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { readRendererFederationTarget } from "../../lib/federation-window";
 import type { ThreadLinkSource } from "../../lib/thread-links";
-import type { PendingApprovalSubAgent } from "./pending-approval-model";
+import type { PendingApprovalSubAgent } from "@pwragent/shared/pending-approval-model";
 
 /**
  * Names the sub-agent that asked, on a request that waits on the thread that

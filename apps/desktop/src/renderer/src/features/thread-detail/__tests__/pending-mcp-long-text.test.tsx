@@ -2,7 +2,7 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PendingMcpInteraction } from "../PendingMcpInteraction";
-import { createMcpElicitationState } from "../mcp-elicitation";
+import { createMcpElicitationState } from "@pwragent/shared/mcp-elicitation";
 
 vi.mock("../../../lib/open-external-url", () => ({ openExternalUrl: vi.fn() }));
 

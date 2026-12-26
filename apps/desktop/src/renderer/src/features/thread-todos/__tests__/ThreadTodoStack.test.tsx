@@ -23,7 +23,7 @@ import { resetThreadTodoLaunchesForTests } from "../thread-todo-launches";
 import { ThreadTodoRevealContext } from "../thread-todo-reveal";
 import { unwrapNavigationRead } from "../../../../../shared/navigation-ipc-result";
 import type { ThreadTodosView } from "../thread-todos-view";
-import { buildOperatorWaits, type OperatorWait } from "../../operator-requests/operator-waits";
+import { buildOperatorWaits, type OperatorWait } from "@pwragent/shared/operator-waits";
 import { OperatorWaitsContext } from "../../operator-requests/useOperatorRequests";
 
 vi.mock("../../../lib/copy-text", () => ({

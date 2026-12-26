@@ -13,7 +13,7 @@ import {
   goToNextQuestion,
   goToPreviousQuestion,
   toggleQuestionnaireOption,
-} from "../questionnaire";
+} from "@pwragent/shared/questionnaire";
 
 function buildRequest(
   questions: AppServerToolRequestUserInputNotification["params"]["questions"]

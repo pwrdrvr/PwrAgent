@@ -8,7 +8,7 @@ import {
   buildMcpElicitationResponse,
   createMcpElicitationState,
   type PendingMcpInteractionState,
-} from "../mcp-elicitation";
+} from "@pwragent/shared/mcp-elicitation";
 import {
   FORGE_APPROVAL_MERGE_METHOD_CHOICE_META_KEY,
   FORGE_APPROVAL_MERGE_METHODS_META_KEY,

@@ -37,7 +37,7 @@ import {
   leadingOperatorWait,
   operatorWaitLabel,
   type OperatorWait,
-} from "../operator-requests/operator-waits";
+} from "@pwragent/shared/operator-waits";
 import { useOperatorWaitsContext } from "../operator-requests/useOperatorRequests";
 import {
   readThreadDependencyIndicator,

@@ -3,7 +3,7 @@ import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigat
 import { parseCodexAsyncQuestionReply } from "@pwragent/shared/codex-async-questions";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { useEventCallback } from "../../lib/useEventCallback";
-import type { OperatorWait } from "./operator-waits";
+import type { OperatorWait } from "@pwragent/shared/operator-waits";
 
 export type OffscreenQuestionAnswers = {
   /** Absent when this bridge cannot send to a thread no composer shows. */

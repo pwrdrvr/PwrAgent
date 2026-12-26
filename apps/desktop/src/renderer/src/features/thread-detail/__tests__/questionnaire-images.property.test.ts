@@ -13,7 +13,7 @@ import {
   questionnaireQuestionImages,
   removeQuestionnaireImage,
   type PendingQuestionnaireState,
-} from "../questionnaire";
+} from "@pwragent/shared/questionnaire";
 
 // Two questions take free text; the middle one is choice-only and has
 // nowhere to carry a screenshot.

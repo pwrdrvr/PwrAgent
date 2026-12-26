@@ -10,7 +10,7 @@ import {
   buildQuestionnaireResponse,
   createQuestionnaireState,
   removeQuestionnaireImage,
-} from "../../renderer/src/features/thread-detail/questionnaire";
+} from "@pwragent/shared/questionnaire";
 
 type Option = { const: string; title: string };
 type Field =

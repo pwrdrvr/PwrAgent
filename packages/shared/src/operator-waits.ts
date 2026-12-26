@@ -3,30 +3,30 @@ import type {
   AppServerMcpElicitationRequestNotification,
   AppServerPendingRequestNotification,
   AppServerToolRequestUserInputNotification,
-} from "@pwragent/shared/contracts/normalized-app-server";
-import type { FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
+} from "./contracts/normalized-app-server";
+import type { FederationRemoteTarget } from "./contracts/federation";
 import type {
   ListOperatorRequestsResponse,
   OperatorAsyncQuestion,
-} from "@pwragent/shared/contracts/operator-requests";
+} from "./contracts/operator-requests";
 import {
   extractPendingRequestApprovalWarnings,
   readPendingRequestBypassSandbox,
   readPendingRequestDistinctReason,
   readPendingRequestNetworkTarget,
-} from "@pwragent/shared/pending-request-response";
-import { graphemePrefix } from "@pwragent/shared/text-graphemes";
-import { threadTodoThreadKey } from "@pwragent/shared/contracts/thread-todos";
+} from "./pending-request-response";
+import { graphemePrefix } from "./text-graphemes";
+import { threadTodoThreadKey } from "./contracts/thread-todos";
 import {
   operatorQuestionItemKey,
   operatorServerRequestItemKey,
-} from "@pwragent/shared/contracts/operator-requests";
+} from "./contracts/operator-requests";
 import {
   createMcpElicitationState,
   mcpElicitationPurposeLabel,
   type PendingMcpInteractionState,
-} from "../thread-detail/mcp-elicitation";
-import { approvalDisplayCommand } from "../thread-detail/approval-display-command";
+} from "./mcp-elicitation";
+import { approvalDisplayCommand } from "./approval-display-command";
 
 /**
  * What a thread is waiting on the operator for. Every kind but `question`

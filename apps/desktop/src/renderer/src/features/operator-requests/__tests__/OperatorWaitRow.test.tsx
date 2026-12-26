@@ -5,8 +5,8 @@ import {
   parseCodexAsyncQuestionReply,
 } from "@pwragent/shared/codex-async-questions";
 import { OperatorWaitRow } from "../OperatorWaitRow";
-import { APPROVAL_STILL_OPEN_MESSAGE } from "../approval-choices";
-import { buildOperatorWaits } from "../operator-waits";
+import { APPROVAL_STILL_OPEN_MESSAGE } from "@pwragent/shared/approval-choices";
+import { buildOperatorWaits } from "@pwragent/shared/operator-waits";
 
 afterEach(cleanup);
 

@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ThreadTodo, ThreadTodoProject } from "@pwragent/shared/contracts/thread-todos";
 import { threadTodoThreadKey } from "@pwragent/shared/contracts/thread-todos";
 import { operatorTodoItemKey } from "@pwragent/shared/contracts/operator-requests";
-import { buildOperatorWaits, type OperatorWait } from "../../operator-requests/operator-waits";
+import { buildOperatorWaits, type OperatorWait } from "@pwragent/shared/operator-waits";
 import { ThreadTodoStack } from "../ThreadTodoStack";
 import { ThreadTodosPanel, type ThreadTodoScope } from "../ThreadTodosPanel";
 import {

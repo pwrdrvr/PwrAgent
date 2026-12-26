@@ -1,5 +1,5 @@
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
-import type { OperatorWait } from "../operator-requests/operator-waits";
+import type { OperatorWait } from "@pwragent/shared/operator-waits";
 
 export type ThreadTodoCategory = "questions" | "approvals" | "reviews" | "todos";
 export type ThreadTodoFilter = Readonly<Partial<Record<ThreadTodoCategory, boolean>>>;

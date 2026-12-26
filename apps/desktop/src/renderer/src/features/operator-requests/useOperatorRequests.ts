@@ -12,7 +12,7 @@ import type { TodoUnavailableInstance } from "@pwragent/shared/contracts/thread-
 import { operatorQuestionItemKey, parseRemoteOperatorItemKey } from "@pwragent/shared/contracts/operator-requests";
 import { useThreadItemGroups } from "../../lib/thread-item-groups";
 import type { DesktopApi } from "../../lib/desktop-api";
-import { buildOperatorWaits, compareOperatorWaits, type OperatorWait } from "./operator-waits";
+import { buildOperatorWaits, compareOperatorWaits, type OperatorWait } from "@pwragent/shared/operator-waits";
 
 export type OperatorRequestsController = {
   ready: boolean;

@@ -9,7 +9,7 @@ import {
 import {
   buildPendingApprovalViewModel,
   partitionApprovalActions,
-} from "../pending-approval-model";
+} from "@pwragent/shared/pending-approval-model";
 
 const nonEmptyWordArb = fc
   .stringMatching(/^[A-Za-z][A-Za-z0-9._-]{1,18}$/)
