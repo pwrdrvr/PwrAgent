@@ -162,6 +162,17 @@ describe("ScheduledThreadActionService", () => {
     expect(store.get(action.id)?.review?.cyberAccessProgram).toBe(expected);
   });
 
+  // Standard matters as much as Daybreak: without it the review inherits the thread's Daybreak.
+  it.each(["standard", "daybreakBlue", undefined] as const)("dispatches a scheduled review with its Cyber access %s", async (program) => {
+    const harness = createHarness();
+    const { action } = await harness.service.create({
+      backend: "codex", threadId: "thread-1", kind: "review", scheduledFor: 20_000, displayText: "Review",
+      review: { target: { type: "uncommittedChanges" }, reviewBackend: "codex", model: "blue", ...(program ? { cyberAccessProgram: program } : {}) },
+    });
+    await harness.service.sendNow({ id: action.id });
+    expect(harness.submitReview).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cyberAccessProgram: program }), true);
+  });
+
   it("persists future turns without dispatching them", async () => {
     const harness = createHarness();
     const response = await harness.service.create({

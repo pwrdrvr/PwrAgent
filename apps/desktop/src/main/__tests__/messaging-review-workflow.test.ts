@@ -163,6 +163,46 @@ describe("messaging review on a peer's thread", () => {
   });
 });
 
+describe("messaging reviews of a Daybreak thread", () => {
+  /** Rule: a review needs the PwrAgent Sub Agent only if the owner would run it with Daybreak. */
+  it.each([
+    [undefined, false],
+    ["codex-model", false],
+    ["other-blue", false],
+    ["plain", true],
+  ] as const)("with reviewer model %s, offers Codex Sub Agent: %s", async (model, offered) => {
+    const real = await messagingReviewHarness();
+    try {
+      real.thread.model = "codex-model";
+      real.thread.cyberAccessProgram = "daybreakBlue";
+      const daybreak = { cyber: ["standard" as const, "daybreakBlue" as const], daybreakAvailability: "available" as const };
+      const listBackends = real.backend.listBackends!;
+      real.backend.listBackends = async (request) => {
+        const response = await listBackends(request);
+        response.backends.find((entry) => entry.kind === "codex")!.launchpadOptions!.models = [
+          { id: "codex-model", availableAccessPrograms: daybreak }, { id: "other-blue", availableAccessPrograms: daybreak }, { id: "plain" },
+        ];
+        return response;
+      };
+      await real.command();
+      if (model) {
+        await real.click("review:summary:reviewer");
+        await real.click("review:reviewer:provider:0");
+        await real.click(`review:reviewer:model:${["codex-model", "other-blue", "plain"].indexOf(model)}`);
+        expect(real.review().review.reviewer).toMatchObject({ backend: "codex", model });
+      }
+      expect(real.review().review.runMode).toBe("pwragent-sub-agent");
+      await real.click("review:summary:mode");
+      expect(real.review().actions.some((action) => action.id === "review:mode:codex-sub-agent")).toBe(offered);
+      if (offered) {
+        await real.click("review:mode:codex-sub-agent");
+        await real.click("review:summary:start");
+        expect(real.requests).toMatchObject([{ model, runMode: "codex-sub-agent" }]);
+      }
+    } finally { await real.close(); }
+  });
+});
+
 describe("messaging review picker actions on a peer's thread", () => {
   /** Rule: a review picker action on a peer-bound conversation checks peer scope first. */
   it.each([true, false])("gates Start on peer scope (peer-bound: %s)", async (peerBound) => {
