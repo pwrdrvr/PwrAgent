@@ -408,6 +408,7 @@ export type DesktopSettingsConfig = {
     editedFilesDock?: string;
     actionRunsDock?: string;
     launchpadConnectionsDock?: string;
+    threadPortsDock?: string;
     logs?: Partial<DesktopLogsViewerPreferences>;
   };
   federation?: {
@@ -1921,6 +1922,13 @@ export function desktopSettingsPatchToEdits(
       set(["ui", "launchpad_connections_dock"], patch.ui.launchpadConnectionsDock);
     }
   }
+  if (patch.ui?.threadPortsDock !== undefined) {
+    if (patch.ui.threadPortsDock === "header") {
+      edits.push({ op: "delete", path: ["ui", "thread_ports_dock"] });
+    } else {
+      set(["ui", "thread_ports_dock"], patch.ui.threadPortsDock);
+    }
+  }
   // Help → Logs viewer prefs: same delete-on-default rule, in [ui.logs].
   const logsPatch = patch.ui?.logs;
   if (logsPatch) {
@@ -3376,6 +3384,7 @@ function normalizeDesktopConfig(
       editedFilesDock: readString(ui?.edited_files_dock),
       actionRunsDock: readString(ui?.action_runs_dock),
       launchpadConnectionsDock: readString(ui?.launchpad_connections_dock),
+      threadPortsDock: readString(ui?.thread_ports_dock),
       logs: readLogsViewerConfig(uiLogs),
     },
     federation: {

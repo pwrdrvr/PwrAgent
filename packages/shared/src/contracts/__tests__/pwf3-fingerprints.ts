@@ -103,6 +103,7 @@ const optionalSuffixes = new Map([
   ["command.receipt/git.resolveWake", ["results/2"]],
   ["command.dispatch/git.detach", ["provider/3", "detached/2"]],
   ["command.receipt/git.detach", ["detached/2"]],
+  ["domain.read/tcp.servers", ["shortLived/3", "shortLived/4"]],
   ["domain.read/navigation.launchpad", ["configuration/3", "configuration/7"]],
   ["domain.read/launchpad.status", ["creationStatus/2"]],
   ["command.dispatch/launchpad.ensure", ["ensure/1", "ensured/2"]],

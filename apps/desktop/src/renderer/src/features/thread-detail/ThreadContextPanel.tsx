@@ -61,6 +61,8 @@ import { ThreadAutomationsPanel } from "../automations/ThreadAutomationsPanel";
 import { ThreadTodosPanel } from "../thread-todos/ThreadTodosPanel";
 import type { ThreadTodoReviewSetup } from "../thread-todos/ThreadTodoCard";
 import { ResearchPanel } from "../research/ResearchPanel";
+import { describeThreadPorts, ThreadPortsPanel, type ThreadPortsView } from "../federation/ThreadPorts";
+import { summarizeThreadPorts, useThreadPortsSnapshot } from "../federation/thread-ports";
 import type { ThreadTodoRevealRequest } from "../thread-todos/thread-todo-reveal";
 import type {
   ThreadTodoDoHereOptions,
@@ -135,6 +137,7 @@ const CONTEXT_TABS: ContextTab[] = [
   { id: "waiting", label: "Waiting for", hint: "wakes, watches, and follow-ups", Icon: HourglassIcon },
   { id: "pricing", label: "Pricing", hint: "token usage and cost", Icon: PricingIcon },
   { id: "decisions", label: "Decisions", hint: "typed questions agents run in bulk", Icon: DecisionsIcon },
+  { id: "ports", label: "Ports", hint: "servers this thread runs", Icon: PlugIcon },
   {
     id: "providers",
     label: "AI provider info",
@@ -158,6 +161,8 @@ type ThreadContextPanelProps = {
     /** `keyboard` is true when the button was activated from the keyboard. */
     onShowOnLaunchpad: (keyboard: boolean) => void;
   };
+  /** The thread's servers, once the operator moved them here from the header. */
+  ports?: ThreadPortsView & { onShowInHeader: () => void };
   /** The always-visible tab spine, which the launchpad cards fly into. */
   spineRef?: Ref<HTMLDivElement>;
   /** To-dos for the thread on screen. */
@@ -391,6 +396,8 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
   useEffect(() => {
     if (connectionsLanding > 0) setLaunchpadTabOverride("connections");
   }, [connectionsLanding]);
+  const portsSummary = summarizeThreadPorts(useThreadPortsSnapshot(props.ports?.store));
+  const portsVisible = props.ports !== undefined && portsSummary.visible;
   const activeTab = !props.thread
     ? props.launchpadConnections && launchpadTab === "connections"
       ? "connections"
@@ -404,6 +411,8 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
       : props.activeTab === "research" && !researchEnabled
         ? "info"
       : props.activeTab === "decisions" && !decisionsVisible
+        ? "info"
+      : props.activeTab === "ports" && !portsVisible
         ? "info"
       : props.activeTab;
   // The eight tabs Details took in name a segment, and some a section in it.
@@ -483,6 +492,7 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
         && (tab.id !== "todos" || props.todos !== undefined)
         && (tab.id !== "research" || researchEnabled)
         && (tab.id !== "decisions" || decisionsVisible)
+        && (tab.id !== "ports" || portsVisible)
       : tab.id === "providers"
         || (tab.id === "connections" && props.launchpadConnections !== undefined),
   );
@@ -948,7 +958,10 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
     const suspended = tab.id === "waiting" && (followUpsSuspended || monitorWakesSuspended);
     const artifactCount = tab.id === "artifacts" ? (props.artifactReviewer?.artifacts.length ?? 0) : 0;
     const artifactFeedbackRequested = tab.id === "artifacts" && props.artifactReviewer?.hasFeedbackRequest === true;
-    const baseLabel = jobsRunning
+    const portCount = tab.id === "ports" ? portsSummary.rows.length : 0;
+    const baseLabel = tab.id === "ports"
+      ? `${tab.label} · ${describeThreadPorts(portsSummary)}`
+      : jobsRunning
       ? `${tab.label} · ${jobsRunning} job${jobsRunning === 1 ? "" : "s"} running`
       : artifactFeedbackRequested
         ? `${tab.label} · review requested`
@@ -1003,6 +1016,16 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
             aria-hidden="true"
           >
             {artifactCount > 9 ? "9+" : artifactCount}
+          </span>
+        ) : null}
+        {portCount > 0 ? (
+          <span
+            className={`context-rail__activity context-rail__activity--todos${
+              portsSummary.live ? "" : " context-rail__activity--quiet"
+            }`}
+            aria-hidden="true"
+          >
+            {portCount > 9 ? "9+" : portCount}
           </span>
         ) : null}
         {todoBadge ? (
@@ -1082,6 +1105,9 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
             {props.launchpadConnections.content}
           </ConnectionsPanel>
         );
+      case "ports":
+        if (!props.ports) return null;
+        return <ThreadPortsPanel {...props.ports} onRowMenuOpenChange={handlePortaledInteractionChange} />;
       case "research": {
         const ownerTarget = props.thread
           ? resolveThreadOwnerFederationTarget(props.thread, readRendererFederationTarget()?.instanceId)
