@@ -3,7 +3,7 @@
 // capture screenshots. jsdom has no layout, so padding, button width,
 // auto-grow and caret visibility are checked here.
 //
-//   node scripts/ios-composer-geometry.mjs [--source <dir with client.ts and Web/>] [--out <dir>] [--no-assert]
+//   node scripts/ios-composer-geometry.mjs [--source <dir with client.ts and Web/>] [--out <dir>] [--no-assert] [--webkit]
 //
 // The page is the real bundle (esbuild, as Xcode builds it). Only the owner
 // is fake: openViewer serves two threads and a short transcript.
@@ -15,7 +15,7 @@ import { build } from "esbuild";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 // Playwright is a desktop development dependency.
-const { chromium } = createRequire(join(root, "apps/desktop/package.json"))("@playwright/test");
+const { chromium, webkit } = createRequire(join(root, "apps/desktop/package.json"))("@playwright/test");
 const args = process.argv.slice(2);
 const option = name => {
   const index = args.indexOf(name);
@@ -93,7 +93,8 @@ const bridge = `(() => {
 
 const failures = [];
 const expect = (ok, message) => { if (!ok) failures.push(message); };
-const browser = await chromium.launch();
+// The app is a WebKit page. --webkit needs `playwright install webkit`.
+const browser = await (args.includes("--webkit") ? webkit : chromium).launch();
 try {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true });
   await page.addInitScript(bridge);
