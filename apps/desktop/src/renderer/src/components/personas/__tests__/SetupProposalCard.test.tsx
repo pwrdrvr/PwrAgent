@@ -662,8 +662,11 @@ it("marks each wrong amount, keeps what was typed and never sends it", () => {
   // Allowed, but Factory would stop partway through its first branch.
   enter(/Most one turn/, "5");
   expect(approve).toBeEnabled();
-  expect(approve).toHaveAccessibleDescription("$5.00 per day covers 1 coding turn at $5.00. One branch can take 4, "
-    + "so Factory would stop partway until 00:00 UTC. Enter $1.24 or less to finish a branch in a day.");
+  expect(approve).toHaveAccessibleDescription("After one decision call, $5.00 per day covers 0 coding turns at $5.00. "
+    + "One branch can take 4, so Factory would stop partway until 00:00 UTC. Enter $1.24 or less to finish a branch in a day.");
+  // Four turns fit the limit alone, but not beside the decision call.
+  enter(/Most one turn/, "1.25");
+  expect(approve).toHaveAccessibleDescription(expect.stringContaining("covers 3 coding turns at $1.25."));
   enter(/Most one turn/, "0.35");
   expect(approve).toHaveAccessibleDescription("");
   expect(screen.getByLabelText(/Most one turn/)).toHaveAccessibleDescription("Up to $0.35 per coding turn · Covers 14 turns a day");

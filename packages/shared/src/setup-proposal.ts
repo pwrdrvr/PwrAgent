@@ -262,11 +262,14 @@ const limitMicros = (usd: number) => spendMicros(usd) ?? Math.floor(usd * 1_000_
 /** PR Late investigates, reviews and repairs up to twice before it opens a PR. */
 const BRANCH_CODING_TURNS = 4;
 
+/** What one decision call leaves for coding turns. Both hold their maximums against the same daily limit. */
+const codingMicros = (limit: number, call = 0) =>
+  Math.max(0, limitMicros(limit) - (spendMicros(call) ?? Math.ceil(call * 1_000_000)));
+
 /** A started turn holds its full maximum for the rest of the UTC day, because no provider reports its final cost.
  * Returns the most a turn can cost and still leave room for one branch and one decision call. */
-function codingTurnRoom(limit: number, call = 0) {
-  const spare = Math.max(0, limitMicros(limit) - (spendMicros(call) ?? Math.ceil(call * 1_000_000)));
-  const each = Math.floor(spare / BRANCH_CODING_TURNS);
+function codingTurnRoom(limit: number, call?: number) {
+  const each = Math.floor(codingMicros(limit, call) / BRANCH_CODING_TURNS);
   // Whole cents read better. A limit too small for them keeps every digit.
   return (each < 10_000 ? each : Math.floor(each / 10_000) * 10_000) / 1_000_000;
 }
@@ -371,10 +374,11 @@ export function codingTurnCoverage(
   // A turn with no marginal cost holds nothing.
   if (!spending || !turn || setupSpendingIssues(plan, grants, amounts).length) return undefined;
   const limit = effectiveDailyUsd(spending, amounts.dailyUsd);
-  const branchUsd = codingTurnRoom(limit, amounts.decisionMaxUsd ?? spending.decision?.maxUsd);
-  const turns = Math.floor(limitMicros(limit) / spendMicros(turn)!);
+  const call = amounts.decisionMaxUsd ?? spending.decision?.maxUsd;
+  const branchUsd = codingTurnRoom(limit, call);
+  const turns = Math.floor(codingMicros(limit, call) / spendMicros(turn)!);
   if (turns >= BRANCH_CODING_TURNS) return { turns };
-  return { turns, short: `${formatSpendUsd(limit)} per day covers ${turns === 1 ? "1 coding turn" : turns + " coding turns"} at `
+  return { turns, short: `${call ? "After one decision call, " : ""}${formatSpendUsd(limit)} per day covers ${turns === 1 ? "1 coding turn" : turns + " coding turns"} at `
     + `${formatSpendUsd(turn)}. One branch can take ${BRANCH_CODING_TURNS}, so Factory would stop partway until 00:00 UTC.`
     + (branchUsd > 0 ? ` Enter ${formatSpendUsd(branchUsd)} or less to finish a branch in a day.` : "") };
 }

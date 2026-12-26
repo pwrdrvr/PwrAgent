@@ -117,7 +117,7 @@ it("names every wrong amount, and states the entered amount against the limit th
 
 it("counts the turns a day really covers, and suggests only an amount that finishes a branch", () => {
   const cents = (max: number) => fc.integer({ min: 1, max }).map((value) => value / 100);
-  // The ledger admits a charge while the day's held maximums fit the limit.
+  // Decision calls and coding turns share one ledger. It admits a charge while the day's held maximums fit the limit.
   const admitted = (limit: number, call: number, turn: number) => {
     const micros = (value: number) => Math.round(value * 1e6);
     let turns = 0;
@@ -131,7 +131,7 @@ it("counts the turns a day really covers, and suggests only an amount that finis
       expect(coverage).toBeUndefined();
       return;
     }
-    const turns = admitted(dailyUsd, 0, turnMaxUsd);
+    const turns = admitted(dailyUsd, decisionMaxUsd, turnMaxUsd);
     expect(coverage!.turns).toBe(turns);
     expect(coverage!.short === undefined).toBe(turns >= 4);
     const entry = coverage!.short?.match(/Enter \$([\d.]+) or less/)?.[1];
