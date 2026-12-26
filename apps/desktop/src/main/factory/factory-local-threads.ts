@@ -45,6 +45,7 @@ import {
   type FactoryProjectSkillCatalogEntry,
   type FactoryProjectSkillsResponse,
   type FactorySkillOriginKind,
+  type FactoryStoppedTurn,
   type FactoryWorkflowLibrarySnapshot,
   type FactoryWorkflowRun,
   type FactoryWorkflowStep,
@@ -222,6 +223,8 @@ export async function collectFactoryProjectSkills(
 export interface FactoryLocalItemsPorts {
   listThreads: () => Promise<readonly NavigationThreadSummary[]> | readonly NavigationThreadSummary[];
   hasActiveTurn: (identity: { backend: AppServerBackendKind; threadId: string }) => boolean;
+  /** The owner's last observation, unless the operator accepted that turn. Never reads the thread. */
+  stoppedTurn?: (identity: { backend: AppServerBackendKind; threadId: string }) => FactoryStoppedTurn | undefined;
   isLiveReviewRunning: (identity: { backend: AppServerBackendKind; threadId: string }) => boolean;
   iterateThreadReviews: (identity: { backend: AppServerBackendKind; threadId: string }) => Iterable<ThreadReview>;
   readWorkflowRun: (backend: AppServerBackendKind, threadId: string) => FactoryWorkflowRun | undefined;
@@ -1131,6 +1134,7 @@ export async function collectFactoryLocalItems(
       now,
       run,
       continuation,
+      ...(late && !isRemote && review.status !== "running" ? { stoppedTurn: ports.stoppedTurn?.(identity) } : {}),
     });
 
     const threadRef = buildThreadUrl({

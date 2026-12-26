@@ -3,6 +3,7 @@ import type { MergeConflictDispatch } from "./pr-status/pr-auto-dispatch";
 import { conflictPrerequisite, normalizeBranch } from "./pr-status/pr-auto-dispatch";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { createHash } from "node:crypto";
+import { FactoryDailyLimitReached, factoryDailyLimitReason } from "@pwragent/shared/factory-workflow";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
 import { buildPullRequestStatusKey, type PrSummary } from "@pwragent/shared/contracts/navigation";
 
@@ -83,6 +84,13 @@ export type RecoveryRecord = {
   candidate?: string;
   models: string[];
   counters: FactoryRecoveryCounters;
+  /** Held by the daily limit before any repair turn, job retry or push. The same head is offered again
+   * from `until`, or once the cost settings change. Without `until`, waiting alone never helps. */
+  wait?: { until?: number; costs: string };
+  /** How many times this head was offered again. It keeps every charge ID unique. */
+  resumed?: number;
+  /** Paid answers from the attempt that ran out, so waiting never buys the same decision twice. */
+  decided?: Record<string, unknown>;
 };
 
 export type RecoveryStore = {
@@ -114,7 +122,11 @@ const stale = "PR, owner, plan or repair authority changed. Confirm the current 
 const ambiguous = "CI evidence is incomplete or ambiguous. Inspect the failed jobs and base run before retrying.";
 const repeat = "Failure repeated. Inspect the latest attempt and fix the cause before retrying.";
 
+const COST_CHECK_MS = 5 * 60_000;
+
 class Hold extends Error {}
+
+const costsOf = ({ spendUsd, turnMaxUsd, jevMaxUsd }: FactoryRecoveryAutomation) => digest([spendUsd, turnMaxUsd, jevMaxUsd]);
 
 export function createFactoryLaunchRecovery(deps: RecoveryDeps) {
   const active = new Set<string>();
@@ -166,14 +178,37 @@ export function createFactoryLaunchRecovery(deps: RecoveryDeps) {
     }
   }
 
+  const waitOver = ({ until, costs }: NonNullable<RecoveryRecord["wait"]>, automation: FactoryRecoveryAutomation) =>
+    (until !== undefined && deps.now() >= until) || costs !== costsOf(automation);
+  const checkedCosts = new Map<string, number>();
+  /** Whether a head held by the daily limit is worth offering again. `handle` decides from live settings.
+   * Every PR check asks, and each settings read lists every thread, so an unforced one waits its turn. */
+  async function resumable(event: Pick<FactoryRecoveryEvent, "pr" | "projectKey" | "threadRef">, force = false) {
+    const key = keyOf(event.pr);
+    const wait = read(key)?.wait;
+    if (!wait) return false;
+    const now = deps.now();
+    const last = checkedCosts.get(key) ?? -Infinity;
+    const newDay = wait.until !== undefined && last < wait.until && now >= wait.until;
+    if (!force && !newDay && now >= last && now - last < COST_CHECK_MS) return false;
+    if (checkedCosts.size >= 512) checkedCosts.clear();
+    checkedCosts.set(key, now);
+    const automation = await deps.readAutomation(event.projectKey, event.threadRef);
+    return Boolean(automation && waitOver(wait, automation));
+  }
+
   async function handle(event: FactoryRecoveryEvent): Promise<RecoveryRecord | undefined> {
     const { pr, threadRef, projectKey } = event;
     const claimId = keyOf(pr);
     const prior = read(claimId);
-    if (prior) return prior;
+    if (prior && !prior.wait) return prior;
     // Auto-fix and Factory have independent process leases. A non-owner
     // returns the dispatch to the queue without tombstoning a shared head.
     const readPolicy = () => deps.readAutomation(projectKey, threadRef);
+    if (prior?.wait) {
+      const current = await readPolicy();
+      if (!current || !waitOver(prior.wait, current)) return prior;
+    }
     if (pr.mergeState === "conflicting" && (!await readPolicy() || !await event.claimWorkspace?.())) return;
     const automation = await readPolicy();
     if (!automation) return;
@@ -186,9 +221,24 @@ export function createFactoryLaunchRecovery(deps: RecoveryDeps) {
       detail: interrupted, models: [],
       counters: { interventions: 0, failedJobRetries: 0, repairTurns: 0, pushes: 0, reservedUsd: 0 },
     };
-    if (!save(event, undefined, record)) return read(claimId)!;
+    if (prior) {
+      const { counters, models, resumed = 0 } = prior;
+      record = { ...record, models, counters: { ...counters, interventions: 0 }, resumed: resumed + 1 };
+    }
+    if (!save(event, prior, record)) return read(claimId)!;
     active.add(claimId);
     let reason = stale;
+    let refused: FactoryDailyLimitReached | undefined;
+    const decided: Record<string, unknown> = { ...prior?.decided };
+    /** The ledger refuses inside its own transaction, before it records a charge. */
+    async function withinLimit<T>(work: Promise<T>) {
+      try {
+        return await work;
+      } catch (error) {
+        if (error instanceof FactoryDailyLimitReached) refused = error;
+        throw error;
+      }
+    }
     function update(patch: Partial<RecoveryRecord>, alias?: string) {
       const next = { ...record, ...patch };
       if (!save(event, record, next, alias)) throw new Hold(interrupted);
@@ -223,14 +273,17 @@ export function createFactoryLaunchRecovery(deps: RecoveryDeps) {
       }
       await ready();
       let calls = 0;
-      const charge = () => claimId + "/" + ++calls;
+      const charge = () => [claimId, ...(record.resumed ? ["again-" + record.resumed] : []), ++calls].join("/");
       const reserved = (model: string, usd: number) => update({
         models: [...record.models, model],
         counters: { ...record.counters, reservedUsd: record.counters.reservedUsd + usd },
       });
       const decide = async (definition: Record<string, unknown>, input: unknown, signal?: AbortSignal) => {
         await ready();
-        const result = await deps.classify({ event, automation, claimId: charge(), authorize: ready, reserved, definition, input, signal });
+        const question = digest([automation.planDigest, automation.models.decision, definition, input]);
+        if (question in decided) return { answers: decided[question], estimatedUsd: 0, usage: undefined };
+        const result = await withinLimit(deps.classify({ event, automation, claimId: charge(), authorize: ready, reserved, definition, input, signal }));
+        decided[question] = result.answers;
         if (result.estimatedUsd !== undefined) update({ counters: { ...record.counters,
           estimatedUsd: (record.counters.estimatedUsd ?? 0) + result.estimatedUsd } });
         return { ...result, usage: result.estimatedUsd === undefined ? undefined
@@ -243,8 +296,8 @@ export function createFactoryLaunchRecovery(deps: RecoveryDeps) {
         await deps.validateModel(model, backend);
         await deps.check(event, cwd!);
         await authorize();
-        await deps.reserveSpend({ projectKey, threadRef, claimId: charge(), planDigest: automation.planDigest, maxUsd,
-          kind: fallback ? "fallback" : "repair" });
+        await withinLimit(deps.reserveSpend({ projectKey, threadRef, claimId: charge(), planDigest: automation.planDigest, maxUsd,
+          kind: fallback ? "fallback" : "repair" }));
         // No provider invoice is available for an owner turn. Retain the entire reservation.
         reserved(model, maxUsd);
         update({ counters: { ...record.counters, repairTurns: record.counters.repairTurns + 1 } });
@@ -349,12 +402,21 @@ export function createFactoryLaunchRecovery(deps: RecoveryDeps) {
         }
       }
     } catch (error) {
-      return hold(event, record, error instanceof Hold ? error.message : reason);
+      if (!refused) return hold(event, record, error instanceof Hold ? error.message : reason);
+      const { repairTurns, failedJobRetries, pushes } = record.counters;
+      if (repairTurns || failedJobRetries || pushes || record.candidate) {
+        return hold(event, record, refused.message + " after a repair turn ran. Factory won't repeat it on this commit. Finish the repair in the thread.");
+      }
+      const waiting: RecoveryRecord = { ...record, phase: "held", detail: factoryDailyLimitReason(refused), decided,
+        wait: { ...(refused.dollars === "turn" ? {} : { until: refused.until }), costs: costsOf(automation) } };
+      if (!save(event, record, waiting)) return read(claimId);
+      deps.report(event, waiting);
+      return waiting;
     } finally {
       active.delete(claimId);
     }
     deps.report(event, record);
     return record;
   }
-  return { handle, observe, receipt: (pr: PrSummary) => read(keyOf(pr)) };
+  return { handle, observe, resumable, receipt: (pr: PrSummary) => read(keyOf(pr)) };
 }

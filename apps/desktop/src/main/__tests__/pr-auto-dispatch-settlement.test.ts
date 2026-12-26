@@ -23,6 +23,7 @@ import {
   disposeDesktopBackendRegistry,
   initializeDesktopBackendRegistry,
 } from "../app-server/backend-registry";
+import type { RecoveryRecord } from "../factory-launch-recovery";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import {
   disposeDesktopAppServerService,
@@ -612,7 +613,7 @@ it.each(["observe", "paused", "excluded", "busy"])("distinguishes a PR Late poli
   } as unknown as ReturnType<typeof settings.getDesktopConfigStore>);
   service["threadForgeDirectoryKey"] = () => project;
   const handle = vi.fn(async () => undefined);
-  service["launchRecovery"] = { receipt: vi.fn(), observe: vi.fn(), handle };
+  service["launchRecovery"] = { receipt: vi.fn(), observe: vi.fn(), handle, resumable: vi.fn() };
   const route = service["recoveryRoute"](identity, pr)!;
   const result = await route(async () => true, async () => true);
   if (kind === "busy") expect(result).toBeUndefined();
@@ -623,6 +624,24 @@ it.each(["observe", "paused", "excluded", "busy"])("distinguishes a PR Late poli
     expect(await store.getThreadPrAutoDispatchPending(identity)).toBeUndefined();
   }
   expect(handle).toHaveBeenCalledTimes(kind === "busy" ? 1 : 0);
+});
+
+it("schedules a PR held by the daily limit only once its wait is over", async () => {
+  const { service, pr, identity, store } = await autoFixFixture();
+  const project = "directory:/project";
+  service["recoveryProject"] = () => project;
+  service["recoveryHold"] = () => undefined;
+  const wait = { claimId: "one", projectKey: project, threadRef: buildThreadUrl(identity), phase: "held", wait: { costs: "old" } } as RecoveryRecord;
+  let over = false;
+  const resumable = vi.fn(async () => over);
+  service["launchRecovery"] = { receipt: () => wait, observe: vi.fn(async () => wait), handle: async () => wait, resumable };
+  await expect(service["recoveryRoute"](identity, pr)!(async () => true, async () => true)).resolves.toEqual({ waiting: expect.stringContaining("daily limit") });
+  await service["handlePrAutoDispatchSnapshots"]([pr], Date.now());
+  expect(await store.getThreadPrAutoDispatchPending(identity)).toBeUndefined();
+  over = true;
+  await service["handlePrAutoDispatchSnapshots"]([pr], Date.now(), true);
+  expect(resumable).toHaveBeenLastCalledWith(expect.objectContaining({ projectKey: project, threadRef: wait.threadRef }), true);
+  expect((await store.getThreadPrAutoDispatchPending(identity))?.pending.headSha).toBe(pr.headSha);
 });
 
 it("a skipped PR Late attachment cannot veto an ordinary elected winner", async () => {

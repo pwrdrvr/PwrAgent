@@ -155,8 +155,10 @@ export class PrAutoDispatchCoordinator {
       mergeConflictWorkflow?: MergeConflictWorkflow;
       // The operator-selected recovery path consumes the same election, budget
       // and lease as Auto-fix. A stop must never fall through to another wake.
+      // `waiting` proves that nothing ran, so the incident can be offered again.
       recovery?: (owner: Identity, pr: PrSummary) =>
-        ((canAdmit: () => Promise<boolean>, claimWorkspace: () => Promise<boolean>) => Promise<string | undefined>) | undefined;
+        ((canAdmit: () => Promise<boolean>, claimWorkspace: () => Promise<boolean>) =>
+          Promise<string | { waiting: string } | undefined>) | undefined;
       // Resolve only on the winning thread. A bound CI workflow replaces the
       // wake for this incident. Its own isolated workers acquire provider slots.
       ciWorkflow?: (owner: Identity, pr: PrSummary) =>
@@ -826,7 +828,8 @@ export class PrAutoDispatchCoordinator {
     };
     const stopLeaseHeartbeat = this.startLeaseHeartbeat(identity, fingerprint, () => { leaseLost = true; });
     let submission: Awaited<ReturnType<PrAutoDispatchRegistry["submitTurnIfIdle"]>>
-      | { status: "silent"; receipt: string; warning?: boolean };
+      | { status: "silent"; receipt: string; warning?: boolean }
+      | { status: "waiting"; reason: string };
     let conflictFailure = begin.record.conflictFailure;
     try {
       const wakeOwner = () => this.options.registry.submitTurnIfIdle({
@@ -877,7 +880,8 @@ export class PrAutoDispatchCoordinator {
             ?? "Interrupted conflict publication. Inspect workflow runs and remote head before taking action." };
         } else {
           const receipt = await recovery(canAdmit, claimWorkspace);
-          submission = receipt ? { status: "silent", receipt } : { status: "busy" };
+          submission = !receipt ? { status: "busy" }
+            : typeof receipt === "string" ? { status: "silent", receipt } : { status: "waiting", reason: receipt.waiting };
         }
       } else if (ciWorkflow) {
         const receipt = await ciWorkflow(canAdmit);
@@ -944,6 +948,18 @@ export class PrAutoDispatchCoordinator {
       stopLeaseHeartbeat();
     }
 
+    if (submission.status === "waiting") {
+      // No timer runs meanwhile. The next PR check schedules the incident again once the wait ends.
+      if (await this.options.store.refundThreadPrAutoDispatch({
+        ...identity, budgetConfig: this.budgetConfig(), fingerprint, ownerId: this.ownerId,
+        next: { status: "deferred", releaseWorkspace: true }, now: this.now(),
+      })) {
+        this.clearTimer(threadKey);
+        activity(submission.reason, "warning", { delta: 1 });
+        await this.notifyPending(identity, null);
+      }
+      return;
+    }
     if (submission.status === "busy") {
       if (admissionHandsOff) {
         await this.cancelForProject(identity, record.pending, this.now(), `Cancelled: ${admissionHandsOff}`, "dispatching");

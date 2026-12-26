@@ -36,14 +36,16 @@ afterAll(() => {
 
 type Outcome = "completed" | "interrupted";
 type Op =
-  | { kind: "wake" | "resume" | "hold" | "retry" | "restart" | "base" | "models" | "commit" }
+  | { kind: "wake" | "resume" | "hold" | "retry" | "restart" | "base" | "models" | "commit" | "chat" }
   | { kind: "finish"; outcome: Outcome; callback: boolean }
   | { kind: "advance"; hours: number }
   | { kind: "limit"; usd: number };
 /** `settle` is how many pending awaits finish before the next operation arrives. */
 type Step = Op & { settle: number };
 /** `turns` completes that many turns undisturbed first, so repairs and verification are searched as hard as the start. */
-interface Scenario { turns: number; findings: boolean; lostReply: number; limit: number; steps: Step[] }
+interface Scenario { turns: number; findings: boolean; lostReply: number; limit: number; steps: Step[];
+  /** After a stopped turn of their own, the operator starts the step. Otherwise they finish another turn. */
+  click: boolean }
 
 const op: fc.Arbitrary<Op> = fc.oneof(
   { weight: 5, arbitrary: fc.constant<Op>({ kind: "wake" }) },
@@ -51,28 +53,37 @@ const op: fc.Arbitrary<Op> = fc.oneof(
     outcome: fc.constantFrom<Outcome>("completed", "completed", "completed", "interrupted"), callback: fc.boolean() }) },
   { weight: 2, arbitrary: fc.record({ kind: fc.constant("advance" as const), hours: fc.constantFrom(1, 12, 24) }) },
   { weight: 1, arbitrary: fc.record({ kind: fc.constant("limit" as const), usd: fc.constantFrom(1, 2, 4, 20) }) },
+  { weight: 2, arbitrary: fc.constant<Op>({ kind: "chat" }) },
   { weight: 3, arbitrary: fc.constantFrom<Op>({ kind: "resume" }, { kind: "hold" }, { kind: "retry" }, { kind: "restart" },
     { kind: "base" }, { kind: "models" }, { kind: "commit" }) },
 );
 const scenario: fc.Arbitrary<Scenario> = fc.record({
   turns: fc.constantFrom(0, 0, 1, 2, 3), findings: fc.boolean(), lostReply: fc.constantFrom(-1, -1, 0, 1, 2), limit: fc.constantFrom(1, 2, 4, 20),
+  click: fc.boolean(),
   steps: fc.array(fc.tuple(op, fc.integer({ min: 0, max: 40 })).map(([value, settle]) => ({ ...value, settle })),
     { minLength: 1, maxLength: 24, size: "max" }),
 });
 
 /** Real scheduler, launch adapter, journal files, ledger and operator controls. Only the provider and Git are simulated. */
-async function replay({ turns: warm, findings, lostReply, limit, steps }: Scenario) {
+async function replay({ turns: warm, findings, lostReply, limit, steps, click }: Scenario) {
   const id = ++trial;
   const clock = createSimulatedClock(1_700_000_000_000);
   const fixture = automaticFixture("auto_ready", "directory:/test/progress-" + id);
   const { ports, setup, item, checkout, review, activity, projectKey, identity, errors } = fixture;
   ports.now = clock.now;
-  ports.confirm = async (observed, { resume, reconcileOnly, approved }) => {
+  ports.confirm = async (observed, { resume, reconcileOnly, operator }) => {
     await pause();
     // Without an operator, nothing follows a turn in this thread that didn't complete.
-    const latest = [...turns.values()].findLast((turn) => turn.role !== "review");
-    if (!reconcileOnly && !approved && latest?.status === "interrupted") {
+    const [turnId, latest] = [...turns].findLast(([, turn]) => turn.role !== "review") ?? [];
+    const stopped = !reconcileOnly && !operator && latest?.status === "interrupted";
+    // A claim without a recorded turn can't tell whose turn stopped.
+    if (stopped && (latest.role !== "operator" || (resume && !observed.run?.running?.turnId))) {
+      excused = true;
       return { status: "blocked", reason: "The turn was interrupted." };
+    }
+    if (turnId && stopped && accepted !== turnId) {
+      activity.stoppedTurn = { turnId, status: "interrupted" };
+      throw new Error("The operator's turn was stopped.");
     }
     // The owner reads Git and the thread again before it sends anything.
     if (observed.headOid !== checkout.headOid || observed.git.baseTipCommit !== fixture.git.baseTipCommit) {
@@ -80,7 +91,10 @@ async function replay({ turns: warm, findings, lostReply, limit, steps }: Scenar
       throw new Error("The checkout changed.");
     }
   };
-  ports.failed = (error) => { if (!String(error).includes("The checkout changed.")) errors.push(error); };
+  ports.failed = (error) => { if (!/The checkout changed|operator's turn was stopped/.test(String(error))) errors.push(error); };
+  ports.ready = () => !live().some((turn) => turn.role === "operator");
+  ports.ownsClaim = () => true;
+  ports.acceptStoppedTurn = (_item, turnId) => { accepted = turnId; activity.stoppedTurn = undefined; };
   setup.automation.turnMaxUsd = TURN_USD;
   setup.automation.models = { investigation: "gpt-6", review: "gpt-6", repair: "gpt-6" };
   setup.automation.spendUsd = limit;
@@ -98,7 +112,11 @@ async function replay({ turns: warm, findings, lostReply, limit, steps }: Scenar
   let refusedDay: number | undefined;
   let head = 0;
   let bases = 0;
-  const turns = new Map<string, { role: "investigation" | "review" | "repair"; headOid: string; baseOid: string; status: string; text: string; review?: ThreadReview }>();
+  const turns = new Map<string, { role: "investigation" | "review" | "repair" | "operator"; headOid: string; baseOid: string;
+    status: string; text: string; review?: ThreadReview }>();
+  /** The latest turn when the operator last pressed a button. */
+  let seen: string | undefined;
+  let accepted: string | undefined;
   const started: string[] = [];
   let paid = 0;
   /** Something a person must judge happened: a stopped turn, a lost reply, or an interrupted dispatch. */
@@ -112,6 +130,8 @@ async function replay({ turns: warm, findings, lostReply, limit, steps }: Scenar
     expect(started).not.toContain(key);
     expect(started.length).toBeLessThan(paid);
     expect(live()).toEqual([]);
+    const [last, before] = [...turns].findLast(([, turn]) => turn.role !== "review") ?? [];
+    if (before?.status === "interrupted") expect(seen).toBe(last);
     expect(item().run?.heldUntil ?? 0).toBeLessThanOrEqual(clock.now());
     const lost = started.push(key) - 1 === lostReply;
     const turnId = `${role}-${started.length}`;
@@ -165,6 +185,12 @@ async function replay({ turns: warm, findings, lostReply, limit, steps }: Scenar
     const [turnId, turn] = [...turns].find(([, value]) => value.status === "in_progress") ?? [];
     if (!turnId || !turn) return;
     turn.status = outcome;
+    if (turn.role !== "review") activity.stoppedTurn = outcome === "interrupted" ? { turnId, status: outcome } : undefined;
+    if (turn.role === "operator") {
+      // Stopping their own turn fails nothing of Factory's.
+      activity.agentRunning = false;
+      return;
+    }
     if (outcome === "interrupted") excused = true;
     if (turn.role === "review") {
       review.status = "none";
@@ -247,8 +273,16 @@ async function replay({ turns: warm, findings, lostReply, limit, steps }: Scenar
     });
     change.finish();
   };
+  const chat = () => {
+    if (item().agentRunning) return;
+    // Taking over the thread mid-step stops the step for a person. A review runs in its own thread.
+    if (pending || (item().run?.running && !live().length)) excused = true;
+    turns.set("operator-" + turns.size, { role: "operator", headOid: checkout.headOid, baseOid: "", status: "in_progress", text: "" });
+    activity.agentRunning = true;
+  };
   const retry = () => {
     const consent = launchApproval(item());
+    if (consent) seen = [...turns].findLast(([, turn]) => turn.role !== "review")?.[0];
     if (consent) actions.push(scheduler.approve({ ...identity, projectKey, ...consent.request }).catch((error: unknown) => error));
     return consent;
   };
@@ -279,6 +313,7 @@ async function replay({ turns: warm, findings, lostReply, limit, steps }: Scenar
       else if (step.kind === "hold") control("hold");
       else if (step.kind === "resume") control("release_hold");
       else if (step.kind === "retry") retry();
+      else if (step.kind === "chat") chat();
       else if (step.kind === "base") fixture.git.baseTipCommit = (++bases).toString(16).padStart(40, "d");
       else if (step.kind === "commit") {
         // Someone else's commit voids the evidence of the step in progress.
@@ -294,6 +329,7 @@ async function replay({ turns: warm, findings, lostReply, limit, steps }: Scenar
         parked.length = 0;
         actions.length = 0;
         pending = false;
+        activity.stoppedTurn = accepted = undefined;
         adapter = createFactoryLaunchReview(launchPorts);
         scheduler = createFactoryAutomaticScheduler(ports);
       }
@@ -310,7 +346,10 @@ async function replay({ turns: warm, findings, lostReply, limit, steps }: Scenar
       finish("completed", true);
       const run = item().run;
       if (run?.heldUntil && run.heldUntil > clock.now()) control("release_hold");
-      else if (run?.failed) retry();
+      else if (item().disposition.stoppedTurn && !click) {
+        chat();
+        finish("completed", true);
+      } else if (run?.failed || item().disposition.stoppedTurn) retry();
       // A thread has a daily turn ceiling that no button lifts.
       if (round % 8 === 7) clock.advance(DAY);
       scheduler.request();
@@ -326,7 +365,7 @@ async function replay({ turns: warm, findings, lostReply, limit, steps }: Scenar
 }
 
 const wake = (settle: number): Step => ({ kind: "wake", settle });
-const at = (kind: "resume" | "hold" | "restart" | "base" | "models" | "commit"): Step => ({ kind, settle: 0 });
+const at = (kind: "resume" | "hold" | "restart" | "base" | "models" | "commit" | "chat" | "retry"): Step => ({ kind, settle: 0 });
 const save = (usd: number): Step => ({ kind: "limit", usd, settle: 0 });
 const finish = (outcome: Outcome, settle = 0): Step => ({ kind: "finish", outcome, callback: false, settle });
 // Each stopped the branch, or discarded paid work, before its fix.
@@ -342,7 +381,16 @@ it.each<[string, Partial<Scenario> & { steps: Step[] }]>([
   ["restarting while a turn is being sent, then a new base", { steps: [wake(5), at("restart"), at("base")] }],
   ["a new commit after an interrupted turn", { limit: 4, steps: [wake(40), finish("interrupted", 1), wake(40), at("commit"), wake(40)] }],
   ["an interrupted turn at a step that passed on an older base", { turns: 1, steps: [at("base"), wake(40), wake(40), finish("interrupted")] }],
-])("finishes the branch after %s", (_name, scenario) => replay({ turns: 0, findings: false, lostReply: -1, limit: 20, ...scenario }));
+  ["the operator stops their own turn, then starts the step", { steps: [at("chat"), finish("interrupted"), wake(40)] }],
+  ["the operator stops their own turn, then finishes another", { click: false, steps: [at("chat"), finish("interrupted"), wake(40)] }],
+  ["a restart hides the operator's stopped turn", { turns: 1, steps: [at("chat"), finish("interrupted"), at("restart"), wake(40)] }],
+  ["the operator stops their own turn while a review runs", { turns: 1, findings: true,
+    steps: [wake(40), at("chat"), finish("completed"), finish("interrupted"), wake(40)] }],
+  ["the operator stops their own turn while the PR opens", { turns: 3, findings: true, click: false,
+    steps: [wake(21), finish("completed", 3), at("chat"), finish("interrupted"), wake(0)] }],
+  ["a restart during a step started after a stopped turn",
+    { turns: 2, steps: [at("chat"), finish("interrupted"), { ...at("retry"), settle: 6 }, at("restart"), wake(40)] }],
+])("finishes the branch after %s", (_name, scenario) => replay({ turns: 0, click: true, findings: false, lostReply: -1, limit: 20, ...scenario }));
 
 it("always leaves a branch a way forward, and never overspends or runs a turn twice", async () => {
   // SQLite tests get five runs in CI. Raise this locally: 2,500 take about 30 seconds.

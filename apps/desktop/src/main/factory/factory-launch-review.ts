@@ -1,5 +1,5 @@
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
-import { FactoryDailyLimitReached, type FactoryWorkflowCompletedStep } from "@pwragent/shared/factory-workflow";
+import { FactoryDailyLimitReached, factoryDailyLimitReason, type FactoryWorkflowCompletedStep } from "@pwragent/shared/factory-workflow";
 import { FactoryLaunchHeld, type FactoryLaunchInput, type FactoryLaunchResult } from "../factory-automatic-scheduler";
 import { FactoryDispatchRefused, factoryReasoningEffort } from "../app-server/factory-turn-pin";
 import { capableCodingModel } from "./factory-selection-policy";
@@ -99,8 +99,7 @@ async function dispatch(
     journal.release(input, round);
     return {
       status: "deferred", until: error.until,
-      reason: error.message + "." + (error.dollars === "turn" ? "" : " Continues after 00:00 UTC.")
-        + (error.dollars ? ` ${error.dollars === "turn" ? "R" : "To continue sooner, r"}aise the daily limit in Project setup, then resume this thread.` : ""),
+      reason: factoryDailyLimitReason(error, ", then resume this thread"),
     };
   }
   const reasoningEffort = target?.reasoningEffort ?? factoryReasoningEffort(model);

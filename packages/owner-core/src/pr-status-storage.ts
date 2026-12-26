@@ -156,7 +156,8 @@ export interface PrAutoDispatchStorage {
     threadId: string;
     fingerprint: string;
     ownerId: string;
-    next: { status: "pending"; scheduledAt: number } | { status: "deferred" };
+    /** `releaseWorkspace` only when the workflow proved that it changed and sent nothing. */
+    next: { status: "pending"; scheduledAt: number } | { status: "deferred"; releaseWorkspace?: boolean };
     now: number;
   }): Promise<PrAutoDispatchRefundResult | undefined>;
   renewThreadPrAutoDispatchLease(params: {

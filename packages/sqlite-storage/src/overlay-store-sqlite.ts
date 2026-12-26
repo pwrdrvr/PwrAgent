@@ -11106,7 +11106,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     threadId: string;
     fingerprint: string;
     ownerId: string;
-    next: { status: "pending"; scheduledAt: number } | { status: "deferred" };
+    /** `releaseWorkspace` only when the workflow proved that it changed and sent nothing. */
+    next: { status: "pending"; scheduledAt: number } | { status: "deferred"; releaseWorkspace?: boolean };
     now: number;
   }): Promise<PrAutoDispatchRefundResult | undefined> {
     const refund = this.stateDb.raw.transaction((): PrAutoDispatchRefundResult | undefined => {
@@ -11140,6 +11141,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         pending,
         ...(params.conflictFailure ? { conflictFailure: params.conflictFailure } : {}),
       });
+      if (params.next.status === "deferred" && params.next.releaseWorkspace) delete pendingRecord.conflictWorkspace;
       this.stateDb.raw
         .prepare(
           `UPDATE pr_auto_dispatch_claims

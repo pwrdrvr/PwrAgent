@@ -79,11 +79,13 @@ export interface FactoryAutomaticSchedulerPorts {
   discover(): Promise<FactoryLocalItem[]>;
   /** Synchronous final lease, activity and grant fence. */
   ready(item: FactoryLocalItem, setup?: FactoryProjectSetupSnapshot, reservation?: FactoryLaunchReservation): boolean;
+  /** The operator saw this turn stop and wants Factory to continue. A later turn needs its own decision. */
+  acceptStoppedTurn?(item: FactoryLocalItem, turnId: string): void;
   /** A dispatched turn may already occupy the thread when its ID comes back. */
   ownsClaim?(): boolean;
-  /** Confirm the checkout and activity. A matching failed turn is settlement-only. Only an
-   * operator's `approved` retry may follow a turn that didn't complete. */
-  confirm(item: FactoryLocalItem, selected: { step: FactoryWorkflowStep; resume: boolean; reconcileOnly: boolean; approved: boolean },
+  /** Confirm the checkout and activity. A matching failed turn is settlement-only. Work follows a turn that
+   * didn't complete only if the `operator` asked for this step or accepted that turn. */
+  confirm(item: FactoryLocalItem, selected: { step: FactoryWorkflowStep; resume: boolean; reconcileOnly: boolean; operator: boolean },
     reservation?: FactoryLaunchReservation): Promise<void | Extract<FactoryLaunchResult, { status: "blocked" }>>;
   store: {
     get(backend: AppServerBackendKind, threadId: string): FactoryWorkflowRun | undefined;
@@ -163,8 +165,9 @@ function launchStep(item: FactoryLocalItem, now: number, approval?: FactoryAdvan
     // A retry is a new claim with its own reservation. It meets the live limits and grants again.
     const retry = approval && failed && current?.status === "blocked" && failure.headOid && failure.baseOid
       && failure.policyKey;
+    // Without the operator, a stopped turn is only checked again. The owner refuses until a later one completes.
     if ((!retry && (current?.status !== "current" || failed)) || item.review.status === "running"
-      || (!approval && !disposition.auto)) return;
+      || (!approval && !disposition.auto && !disposition.stoppedTurn)) return;
     if (approval) {
       if (approval.stepId !== step.id || (!retry && (step.kind !== "open_pr" || factoryOpenPrAuthority(step) !== "ask"))) return;
       approved = step.kind !== "open_pr" || factoryOpenPrAuthority(step) === "ask";
@@ -175,7 +178,7 @@ function launchStep(item: FactoryLocalItem, now: number, approval?: FactoryAdvan
   if (!reconcileOnly && step.kind === "open_pr"
     && (step.draft || factoryOpenPrAuthority(step) !== (approved ? "ask" : "auto_ready"))) return;
   return {
-    reconcileOnly, resume: Boolean(claim), gate,
+    reconcileOnly, resume: Boolean(claim), gate, operator: approved || Boolean(approval),
     step, approved, headOid: item.headOid, baseOid: git.baseTipCommit,
     policyKey: item.policyKey, branch: item.branch, worktreePath: item.worktreePath,
   };
@@ -443,9 +446,23 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
     async approve(payload: FactoryAdvanceLocalStepRequestPayload): Promise<FactoryAdvanceLocalStepResultPayload> {
       if (!payload.approval || payload.instanceId || payload.ownerProjectKey && payload.ownerProjectKey !== payload.projectKey
         || (payload.override && payload.override !== "continue_gate") || payload.draft || disposed) throw new Error("A local operator approval is required.");
-      const item = (await ports.discover()).find((entry) => entry.projectKey === payload.projectKey
+      const find = async () => (await ports.discover()).find((entry) => entry.projectKey === payload.projectKey
         && entry.backend === payload.backend && entry.threadId === payload.threadId);
-      const result = item && await advance(item, payload);
+      let item = await find();
+      if (!item) throw new Error("Approval is stale or the thread is no longer eligible. Refresh Factory.");
+      const stopped = item.disposition.stoppedTurn;
+      if (stopped && !payload.override) {
+        const { approval, stepId } = payload;
+        if (item.disposition.nextStep?.step.id !== stepId || approval.headOid !== item.headOid
+          || approval.baseOid !== item.git.baseTipCommit || approval.policyKey !== item.policyKey) {
+          throw new Error("Approval is stale or the thread is no longer eligible. Refresh Factory.");
+        }
+        ports.acceptStoppedTurn?.(item, stopped.turnId);
+        item = await find() ?? item;
+      }
+      const result = await advance(item, stopped ? undefined : payload);
+      // A step that was already claimed can settle without anything left to report.
+      if (!result && stopped && item.run?.running) return { ok: true, action: "step_started" };
       if (!result) throw new Error("Approval is stale or the thread is no longer eligible. Refresh Factory.");
       if (result.status === "blocked" || result.status === "deferred") throw new Error(result.reason);
       if (result.status === "gate_resumed") return { ok: true, action: result.status };

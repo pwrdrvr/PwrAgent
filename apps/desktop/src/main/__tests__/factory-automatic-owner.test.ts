@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import * as runtime from "../storage/desktop-runtime-storage";
 import * as registry from "../app-server/backend-registry";
+import { gitLaunchCircuitBreaker } from "../git-info/git-launch-circuit-breaker";
 import * as launchCheckout from "../factory/factory-launch-checkout";
 import * as admission from "../storage/factory-admission-storage";
+import { launchApproval } from "../../renderer/src/features/factory/factory-launch-policy";
 import { automaticFixture } from "./helpers/factory-automatic-fixture";
 import { resolveEffectiveProjectWorkflow } from "@pwragent/shared/factory-workflow";
 import { afterEach, expect, it, vi } from "vitest";
@@ -240,6 +242,46 @@ it("starts without a Factory window and rechecks a real linked checkout and the 
       projectKey: key, ...identity, stepId: "investigate", approval: { headOid, baseOid, policyKey },
     })).resolves.toEqual({ ok: true, action: "step_started" });
     expect(events.map((input) => input.step.id)).toEqual(["investigate"]);
+    // The operator's own stopped turn fails nothing. Factory says why it waits, and starts nothing.
+    const rows = () => (appServerService as unknown as {
+      readLocalOnlyFactoryItems(keys: string[], options: { launch: boolean }): Promise<FactoryLocalItem[]>;
+    }).readLocalOnlyFactoryItems([key], { launch: true });
+    const idle: FactoryWorkflowRun = { ...investigating!, running: undefined, done: [], failed: undefined, log: [] };
+    const stop = async (turnId: string, next: string) => {
+      latestTurnId = turnId;
+      status = next;
+      events.length = 0;
+      ports.store.compareAndSet(read(), idle);
+      // These turns would be minutes apart, not one burst of Git launches.
+      gitLaunchCircuitBreaker.reset();
+      await appServerService.requestFactoryLaunch();
+      return (await rows())[0]!;
+    };
+    for (const next of ["interrupted", "cancelled", "failed"]) {
+      const row = await stop("mine-" + next, next);
+      expect(events).toEqual([]);
+      expect(read()).toEqual(idle);
+      expect(row.disposition).toMatchObject({ lane: "needs_you", auto: false, stoppedTurn: { turnId: "mine-" + next, status: next },
+        reasonLine: `Investigate · The last turn in this thread ${next === "failed" ? "failed" : "was stopped"}, so Factory is waiting` });
+    }
+    const { label, request } = launchApproval((await rows())[0]!)!;
+    expect(label).toBe("Start Investigate at " + headOid.slice(0, 10));
+    await expect(appServerService.approveFactoryLaunch({ projectKey: key, ...identity, ...request,
+      approval: { ...request.approval, policyKey: "older" } })).rejects.toThrow("stale");
+    expect(events).toEqual([]);
+    await appServerService.approveFactoryLaunch({ projectKey: key, ...identity, ...request });
+    await appServerService.requestFactoryLaunch();
+    // One click accepts that turn, so the later automatic steps don't ask again.
+    expect(events.map((input) => input.step.id)).toEqual(["investigate", "review", "rebase", "verify"]);
+    expect((await rows())[0]!.disposition.stoppedTurn).toBeUndefined();
+    // Another stopped turn needs its own decision, and a completed one needs none.
+    expect((await stop("mine-again", "interrupted")).disposition.stoppedTurn?.turnId).toBe("mine-again");
+    expect(events).toEqual([]);
+    latestTurnId = "mine-done";
+    status = "completed";
+    await appServerService.requestFactoryLaunch();
+    expect(events.map((input) => input.step.id)).toEqual(["investigate", "review", "rebase", "verify"]);
+    expect((await rows())[0]!.disposition.stoppedTurn).toBeUndefined();
     checkout.mockRestore();
     expect(ports.store.compareAndSet(read(), interrupted)).toBe(true);
     // Restart may recover a claim, but it cannot use an idle thread as
