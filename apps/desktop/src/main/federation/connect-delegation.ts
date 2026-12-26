@@ -11,7 +11,8 @@ import { decodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema"
 import { actionRefusal, ConnectActions, isConnectAction, type ConnectActionsPort } from "./connect-actions";
 import { ConnectFeed } from "./connect-feed";
 import { ConnectImages, ImageRefusal } from "./connect-images";
-import { imageDestination, readConnectHistory, refusal, refusalCode, replyConnect, type ConnectCaller, type ConnectThreadOwner } from "./connect-threads";
+import { ConnectPictures } from "./connect-pictures";
+import { imageDestination, readConnectHistory, readConnectPicture, refusal, refusalCode, replyConnect, type ConnectCaller, type ConnectThreadOwner } from "./connect-threads";
 import { deviceCallerNamespace } from "./pwf3-thread-authority";
 
 type Route = Infer<typeof routeSchema>;
@@ -45,6 +46,7 @@ export class ConnectDelegation {
   private active = 0;
   private readonly actions: ConnectActions;
   private readonly images?: ConnectImages;
+  private readonly pictures?: ConnectPictures;
   private readonly rpc = new CollectionRpc(() => { throw new Error("Owner cannot initiate phone requests"); });
 
   constructor(private readonly port: {
@@ -54,6 +56,7 @@ export class ConnectDelegation {
   }) {
     this.actions = new ConnectActions(port.threads, (...thread) => this.invalidate(...thread));
     if (port.threads.images) this.images = new ConnectImages(port.threads.images);
+    if (port.threads.pictures) this.pictures = new ConnectPictures(port.threads.pictures);
   }
 
   private admit(session: Session, route: Route) {
@@ -131,8 +134,10 @@ export class ConnectDelegation {
       };
       if (method === "collection.read") return await this.read(frame, envelope, signal, session, caller);
       if (method === "connect.image") {
-        if (!this.images) throw refusal(E.ERR_SCOPE_DENIED);
-        reply(2, fields(await this.images.call(envelope.get(3)!, caller, imageDestination(this.port.threads, signal))));
+        const params = envelope.get(3)!, reads = record(params).get(1) === "get";
+        if (reads ? !this.pictures : !this.images) throw refusal(E.ERR_SCOPE_DENIED);
+        reply(2, fields(reads ? await readConnectPicture(this.port.threads, this.pictures!, params, caller, signal)
+          : await this.images!.call(params, caller, imageDestination(this.port.threads, signal))));
         return true;
       }
       const args = record(envelope.get(3));
@@ -141,7 +146,7 @@ export class ConnectDelegation {
         if (!caller.allows(3n)) throw refusal(E.ERR_SCOPE_DENIED);
         const target = record(args.get(1));
         const feed = this.feed(session, principal.caller, [String(target.get(2)), String(target.get(1))]);
-        await readConnectHistory(this.port.threads, args, feed, caller, signal, page => reply(2, fields(page)));
+        await readConnectHistory(this.port.threads, args, feed, caller, signal, page => reply(2, fields(page)), this.pictures);
       } else if (isConnectAction(tag)) {
         try {
           reply(2, fields(await this.actions.command(tag, method === "command.dispatch", args, caller)));
@@ -227,6 +232,7 @@ export class ConnectDelegation {
   dispose() {
     clearTimeout(this.pending);
     this.images?.dispose();
+    this.pictures?.dispose();
     for (const feeds of this.feeds.values()) for (const feed of feeds.values()) feed.close();
     this.feeds.clear();
   }

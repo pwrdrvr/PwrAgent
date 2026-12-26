@@ -736,7 +736,10 @@ export const history = refine(row({
   thread: threadKey, limit, beforeTurnId: opt(id), gapCursor: opt(cursor), desktop: opt(lit(true)),
   // CONNECT v9. Count the images of each message for a phone that asks.
   images: opt(lit(true)),
-}), "one history continuation", v => (v.beforeTurnId === undefined || v.gapCursor === undefined) && !(v.desktop && v.images));
+  // CONNECT v11. Name and measure them instead, so the phone can read them.
+  pictures: opt(lit(true)),
+}), "one history continuation", v => (v.beforeTurnId === undefined || v.gapCursor === undefined)
+  && Number(!!v.desktop) + Number(!!v.images) + Number(!!v.pictures) < 2);
 const segment = {
   itemId: id, role: one("user", "assistant", "tool", "system", "developer"),
   content: union(body, resourceRef), origin: id, offset: u32,
@@ -753,6 +756,16 @@ const portableHistory = row({
 });
 const imageHistory = row({
   turns: array(row({ ...turnFields, items: array(row({ ...segment, images: opt(integer(1, 255)) }), 512) }), 200),
+  earlierTurnId: opt(id), gapCursor: opt(cursor), snapshot: replayCursor,
+});
+// A picture's reference is the owner's own name for it. `source` is where its
+// message embeds it, as an absolute address, when the text names a file.
+const picture = row({
+  ref: bytes(16, 16), width: opt(integer(1, 0xffffffff)), height: opt(integer(1, 0xffffffff)),
+  source: opt(text(4096, 1)), alt: opt(text(512, 1)),
+});
+const pictureHistory = row({
+  turns: array(row({ ...turnFields, items: array(row({ ...segment, pictures: opt(array(picture, 255, 1)) }), 512) }), 200),
   earlierTurnId: opt(id), gapCursor: opt(cursor), snapshot: replayCursor,
 });
 export const historyWindow = row({
@@ -1917,6 +1930,25 @@ const imageCalls = {
   }), "one aligned piece", v => v.offset % connectImagePiece === 0
     && v.data.length === Math.min(connectImagePiece, v.length - v.offset)), row({ complete: bool })],
 } as const;
+// CONNECT v11: a phone reads a picture of a message it can read, in pieces
+// that fit its frames. It names the picture as the history did, never a file.
+const pictureType = one("image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/bmp", "image/svg+xml");
+export type ConnectPictureType = Infer<typeof pictureType>;
+export const connectPictureTypes: ReadonlySet<string> = new Set<ConnectPictureType>([
+  "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/bmp", "image/svg+xml",
+]);
+const pictureCall = [
+  refine(row({
+    tag: lit("get"), thread: threadKey, message: id, ref: bytes(16, 16), size: one("preview", "full"), offset: u32,
+  }), "one aligned piece", v => v.offset % connectImagePiece === 0),
+  refine(row({
+    digest, mediaType: pictureType, length: integer(1, 0xffffffff), data: bytes(connectImagePiece, 1),
+    // A smaller copy. Without it a preview is already the whole picture.
+    reduced: opt(lit(true)),
+  }), "one piece of the picture", v => v.data.length <= v.length),
+] as const;
+export type PictureCall = Infer<(typeof pictureCall)[0]>;
+export type PicturePiece = Infer<(typeof pictureCall)[1]>;
 export type ImageCall = Infer<(typeof imageCalls)["check"][0]> | Infer<(typeof imageCalls)["put"][0]>;
 export const reset = row({ subId: u32, current: replayCursor, reasonCode: u16 });
 export const close = row({ subId: u32, reasonCode: opt(u16) });
@@ -2160,6 +2192,7 @@ function buildRegistry() {
   register("thread.describe", 2, 1n, describe, detail, {}, request => ({ responseSchema: descriptionFor(request) }));
   register("thread.history", 2, 3n, history, portableHistory, {}, request =>
     request.images ? { additionalProfiles: [[ProfileId.CONNECT, 9]], responseSchema: imageHistory }
+      : request.pictures ? { additionalProfiles: [[ProfileId.CONNECT, 11]], responseSchema: pictureHistory }
       : request.desktop ? { profileVersion: 4, responseSchema: historyWindow } : {});
   register("search.threads", 1, 3n, ownerSearchRequest, ownerSearchSummary, {
     profileVersion: 2, additionalProfiles: [[2, 5]], streaming: "server_stream", coreFeatureBits: Feature.CORE_RPC_CANCEL, streamItemSchema: ownerSearchHit,
@@ -2612,6 +2645,10 @@ function buildRegistry() {
       variant: tag, profileVersion: 9, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
     });
   }
+  // Reading a picture takes what reading its message takes.
+  register<unknown>("connect.image", ProfileId.CONNECT, 3n, ...pictureCall, {
+    variant: "get", profileVersion: 11, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
+  });
   register("events.subscribe", ProfileId.CONNECT, 3n,
     refine(subscription("dashboard", dashboardScope), "direct dashboard", v => !v.route), ack, {
       variant: "dashboard", lane: 3, streaming: "server_stream", profileVersion: 2, requiresConnectIngress: true,

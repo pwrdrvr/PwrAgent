@@ -9,9 +9,10 @@ import { ConnectDashboard, type DashboardGateway } from "./connect-dashboard";
 import { DashboardStreams } from "./connect-dashboard-streams";
 import { ConnectFeed } from "./connect-feed";
 import { ConnectImages, ImageRefusal } from "./connect-images";
+import { ConnectPictures } from "./connect-pictures";
 import { ConnectLinks, type ConnectLinksPort } from "./connect-links";
 import { ConnectRelay } from "./connect-relay";
-import { imageDestination, readConnectHistory, refusalCode, replyConnect, type ConnectCaller, type ConnectThreadOwner } from "./connect-threads";
+import { imageDestination, readConnectHistory, readConnectPicture, refusalCode, replyConnect, type ConnectCaller, type ConnectThreadOwner } from "./connect-threads";
 import { body, record, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { fields, type Options, type Session } from "@pwragent/federation/pwf3-transport/session";
 import { findLocalNavigationThread, type NavigationQueryIndex as Inventory } from "@pwragent/owner-core/navigation-query-projection";
@@ -36,6 +37,7 @@ export class ConnectReads {
   private readonly relay?: ConnectRelay;
   private readonly links?: ConnectLinks;
   private readonly images?: ConnectImages;
+  private readonly pictures?: ConnectPictures;
 
   constructor(private readonly owner: Owner) {
     const { gateway } = owner;
@@ -45,6 +47,7 @@ export class ConnectReads {
       local: () => gateway.local(), threads: (phone, target) => gateway.threads!(phone, target),
     });
     if (owner.images) this.images = new ConnectImages(owner.images);
+    if (owner.pictures) this.pictures = new ConnectPictures(owner.pictures);
     if (owner.links) this.links = new ConnectLinks(owner.links);
     if (owner.gateway) this.aggregate = new DashboardStreams(new ConnectDashboard(owner.gateway, async (session, cursor, signal, knownRev) => {
       const index = await this.inventory(signal);
@@ -102,6 +105,7 @@ export class ConnectReads {
     this.aggregate?.dispose();
     this.links?.dispose();
     this.images?.dispose();
+    this.pictures?.dispose();
   }
 
   closed = (session: Session) => {
@@ -141,7 +145,7 @@ export class ConnectReads {
     if (method === "connect.link" && this.links) return this.links.handle(frame, signal, session);
     if (method !== "collection.read" && method !== "thread.history"
       && method !== "command.dispatch" && method !== "command.receipt"
-      && !(method === "connect.image" && this.images)) return refuse(E.ERR_SCOPE_DENIED);
+      && !(method === "connect.image" && (this.images || this.pictures))) return refuse(E.ERR_SCOPE_DENIED);
     if (this.busy >= 8) return refuse(E.ERR_OVERLOADED_BUSY);
     this.busy++;
     try {
@@ -208,7 +212,10 @@ export class ConnectReads {
         }, page, true);
       })) return;
       if (method === "connect.image") {
-        const reply = await this.images!.call(envelope.get(3)!, caller, imageDestination(this.owner, signal));
+        const params = envelope.get(3)!, reads = record(params).get(1) === "get";
+        if (reads ? !this.pictures : !this.images) return refuse(E.ERR_SCOPE_DENIED);
+        const reply = reads ? await readConnectPicture(this.owner, this.pictures!, params, caller, signal)
+          : await this.images!.call(params, caller, imageDestination(this.owner, signal));
         if (!signal.aborted) session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(reply) });
         return;
       }
@@ -236,7 +243,7 @@ export class ConnectReads {
       }
       await readConnectHistory(this.owner, args, feed, caller, signal, page => {
         session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(page) });
-      });
+      }, this.pictures);
     } catch (error) {
       refuse(refusalCode(error), error instanceof ImageRefusal ? error.message : undefined);
     } finally {

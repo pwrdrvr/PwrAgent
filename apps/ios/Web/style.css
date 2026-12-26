@@ -555,3 +555,42 @@ article.streaming > .message-body::after {
 .image-count { display: inline-flex; align-items: center; gap: 6px; font-size: .86rem; color: var(--bright); }
 .image-count svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; }
 @media (prefers-reduced-motion: reduce) { .shot.waiting::after { animation: none; } }
+/* The images of a message. A tile has its size before its picture arrives. */
+.pictures { margin-top: 8px; }
+.pictures:first-child { margin-top: 0; }
+.picture {
+  position: relative; display: block; overflow: hidden; padding: 0; border-radius: 12px; background: #1c1814;
+  width: min(100%, 320px * var(--ratio, 1.5), max(44px, var(--w, 9999) * 1px)); min-width: 44px; min-height: 44px;
+  aspect-ratio: var(--ratio, 1.5); -webkit-touch-callout: none;
+}
+.pictures.many { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.many .picture { width: 100%; aspect-ratio: 1; }
+.message-body p .picture { margin: 6px 0; }
+.picture img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: top left; }
+.picture span:not(:empty) {
+  position: absolute; inset: 0; display: grid; place-items: center; padding: 8px; font-size: .85rem; color: var(--secondary);
+}
+.picture[data-state=waiting] { animation: picture-waiting 1.1s ease-in-out infinite alternate; }
+@keyframes picture-waiting { to { background: #302a23; } }
+.picture-viewer {
+  width: 100%; max-width: none; height: 100dvh; max-height: none; margin: 0; padding: 0; border: 0; border-radius: 0;
+  background: #000; overflow: hidden;
+}
+.picture-viewer[open] { display: block; }
+.picture-stage { position: absolute; inset: 0; overflow: auto; overscroll-behavior: contain; }
+.picture-stage:focus-visible { outline: none; }
+.picture-stage img {
+  display: block; object-fit: contain; -webkit-touch-callout: none;
+  width: calc(100vw * var(--zoom, 1)); height: calc(100dvh * var(--zoom, 1));
+}
+.picture-viewer > button {
+  position: absolute; top: calc(8px + env(safe-area-inset-top, 0px)); right: 12px; min-height: 44px; padding: 0 16px;
+  border-radius: 22px; background: rgb(28 24 20 / 88%); color: #f7f3eb; font-weight: 600;
+}
+.picture-viewer > p {
+  position: absolute; left: 50%; bottom: calc(16px + env(safe-area-inset-bottom, 0px)); transform: translateX(-50%); margin: 0;
+  max-width: calc(100% - 32px); padding: 7px 14px; border-radius: 16px; background: rgb(28 24 20 / 88%); font-size: .85rem; color: var(--secondary);
+  pointer-events: none;
+}
+.picture-viewer > p:empty { display: none; }
+@media (prefers-reduced-motion: reduce) { .picture[data-state=waiting] { animation: none; } }

@@ -51,12 +51,14 @@ function mediaSelector(turnId: string, itemId: string, index: number) {
   return createHash("sha256").update(JSON.stringify([turnId, itemId, index])).digest("hex");
 }
 
-async function readImage(url: string, additionalAllowedRoots: string[]) {
+/** One transcript image, from the roots its thread may show and no others. */
+export async function readImage(url: string, additionalAllowedRoots: string[], preview = false) {
   const parsed = parseTranscriptImageUrl(url);
   const local = parsed.kind === "file" ? toTranscriptImageProtocolUrl(url)
     : parsed.kind === "local-file" ? url : fail(E.ERR_RESOURCE_NOT_FOUND);
-  const image = await readTranscriptImageProtocolRequest(local, { additionalAllowedRoots });
-  return { name: "image", mediaType: image.mimeType, bytes: Buffer.from(image.dataBase64, "base64") };
+  const image = await readTranscriptImageProtocolRequest(local, { additionalAllowedRoots, preview });
+  return { name: "image", mediaType: image.mimeType, bytes: Buffer.from(image.dataBase64, "base64"),
+    ...(image.preview && { reduced: true }) };
 }
 
 export function desktopHistoryMedia(owner: string, options: Pick<Access, "registry" | "canRead">) {

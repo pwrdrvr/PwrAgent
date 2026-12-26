@@ -10,17 +10,18 @@ import {
   sanitizeUserVisibleErrorText,
 } from "../../packages/shared/src/connect-display-labels";
 import {
-  ReadError, createThreadDispatch, createThreadLookup, imageRefusal, inventory, openViewer, projectTargets, readHistory, selectedReview, selectedRow,
+  ReadError, createThreadDispatch, createThreadLookup, imageRefusal, inventory, openViewer, projectTargets, readHistory, readPicture, selectedReview, selectedRow,
   sendImage, threadTodos, transcriptItems, turnDispatch, tuple, type LaunchChoice, type LiveChange, type PhoneIdentity, type ViewerSocket,
 } from "../../packages/federation/relay/viewer";
 import { maxConnectImages } from "../../packages/shared/src/contracts/pwf3-registry";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
-import { connectImageVersion, connectLaunchVersion, createdSetupFailureField } from "../../packages/federation/src/pwf3-transport/connect-route";
+import { connectImageVersion, connectLaunchVersion, connectPictureVersion, createdSetupFailureField } from "../../packages/federation/src/pwf3-transport/connect-route";
 import type { OpenReview, ReviewLink } from "./forge-links";
 import { LinkPage, loopbackLink, type LoopbackLink } from "./links";
 import { bindThreadLinks } from "./thread-links";
 import { parseThreadUrl, type ThreadLinkRef } from "../../packages/shared/src/contracts/thread-link";
 import { messageArticle } from "./transcript";
+import { Pictures, pictures, type Picture } from "./pictures";
 import { composerCap, grow, pillLabel, receiptLine, SEND_ARC, SEND_ARROW, sendBlocker, type Icon, type Tone } from "./composer";
 import { counted, DraftImages, drawImages, icon, imageBytes, imageCount, insertText, pasted, photosButton, type ImageStore, type StoredImage, type Strip } from "./images";
 import { connectKey, hostId } from "../../packages/federation/src/connect";
@@ -3011,7 +3012,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   const remoteActions = () => !!remote && !refused && !!viewer?.actions && serves(activeDashboard?.remote(host, remote));
   let refused = false, away = false, awayAttempts = 0;
   let awayRetry: ReturnType<typeof setTimeout> | undefined;
-  type MessageEntry = { streaming?: boolean; role: string; origin: unknown; text: string; images?: number; answer: boolean; node: HTMLElement };
+  // An owner before CONNECT v11 only counts them.
+  type MessageImages = number | Picture[];
+  type MessageEntry = { streaming?: boolean; role: string; origin: unknown; text: string; images?: MessageImages; answer: boolean; node: HTMLElement };
   const displayed = new Map<string, MessageEntry>();
   let more: HTMLButtonElement | undefined;
   const draftKey = (thread: Thread) => route(host, thread);
@@ -3790,17 +3793,25 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   signal.addEventListener("abort", () => threadSheet?.close(), { once: true });
 
   // An author can paste a link without a title. Use the listed one.
-  function article(...message: Parameters<typeof messageArticle>) {
-    const node = messageArticle(...message);
-    for (const chip of node.querySelectorAll<HTMLElement>("[data-unnamed]")) {
-      chip.textContent = namedBy(chip, leadsTo(chip)?.row);
-    }
-    return node;
+  function article(role: string, origin: unknown, text: string, answer: boolean, images?: MessageImages) {
+    return messageArticle(role, origin, text, answer, openReview, body => {
+      for (const chip of body.querySelectorAll<HTMLElement>("[data-unnamed]")) {
+        chip.textContent = namedBy(chip, leadsTo(chip)?.row);
+      }
+      if (Array.isArray(images)) gallery.place(body, images);
+      else if (images && role === "user") body.append(imageCount(images));
+    });
   }
+  const gallery = new Pictures((picture, size, stop, progress) => {
+    if (!viewer || !selected) throw new Error("Disconnected");
+    return readPicture(viewer, selected, picture, size, stop, progress);
+  }, detailContent, signal);
+  const sameImages = (a?: MessageImages, b?: MessageImages) => a === b || Array.isArray(a) && Array.isArray(b)
+    && a.length === b.length && a.every((picture, i) => picture.key === b[i]!.key);
 
   // Render a live entry exactly as a snapshot would render the same row.
   function render(key: string, entry: MessageEntry) {
-    const node = article(entry.role, entry.origin, entry.text, entry.answer, openReview, entry.images);
+    const node = article(entry.role, entry.origin, entry.text, entry.answer, entry.images);
     node.dataset.key = key;
     entry.node.replaceWith(node);
     entry.node = node;
@@ -3829,7 +3840,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         render(latestAnswer.node.dataset.key!, latestAnswer);
       }
       detailContent.querySelector(":scope > .empty-transcript")?.remove();
-      const node = article(role, origin, text, answer, openReview);
+      const node = article(role, origin, text, answer);
       node.dataset.key = id;
       // A pushed answer arrives as its first streamed bytes.
       const streaming = role === "assistant" && !!node.querySelector(":scope > .message-body");
@@ -3937,8 +3948,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       title?.catch(() => {});
       // Render and bind the page as soon as it arrives. Its feed batches can
       // follow the reply before a slower title read finishes.
-      const counts = session.images && (!remote || (behind()?.version ?? 0) >= connectImageVersion);
-      const page = await readHistory(session, thread, cursor, counts).catch(handleRefusal);
+      const carries = remote ? behind()?.version ?? 0 : connectPictureVersion;
+      const images = session.pictures && carries >= connectPictureVersion ? "name"
+        : session.images && carries >= connectImageVersion ? "count" : undefined;
+      const page = await readHistory(session, thread, cursor, images).catch(handleRefusal);
       if (signal.aborted || revision !== version) return;
       away = false;
       awayAttempts = 0;
@@ -3953,13 +3966,14 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         // with an earlier snapshot or walk the previously loaded history.
         if ((cursor && previous) || incoming.has(key)) continue;
         const role = String(row.get(2)), origin = row.get(4), text = String(row.get(3));
-        const images = row.get(6) as number | undefined;
+        const listed = row.get(6);
+        const images = Array.isArray(listed) ? pictures(key, listed) : listed as number | undefined;
         const answer = index === lastAnswer;
         if (previous && !previous.streaming && previous.role === role && previous.origin === origin
-          && previous.text === text && previous.images === images && previous.answer === answer) {
+          && previous.text === text && sameImages(previous.images, images) && previous.answer === answer) {
           incoming.set(key, previous);
         } else {
-          const node = article(role, origin, text, answer, openReview, images);
+          const node = article(role, origin, text, answer, images);
           node.dataset.key = key;
           incoming.set(key, { role, origin, text, images, answer, node });
         }

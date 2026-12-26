@@ -7,7 +7,7 @@ import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { codexSpeedSettings, type CodexSpeed } from "@pwragent/shared/codex-speed";
 import { check, decodeCbor, encodeBytes } from "../src/pwf3/cbor-values";
 import { connectKey, hostId } from "../src/connect";
-import { connectActionsVersion, connectCallVersion, connectImageVersion, connectLaunchVersion, connectLinkVersion, historyImagesField, launchFields, turnImagesField } from "../src/pwf3-transport/connect-route";
+import { connectActionsVersion, connectCallVersion, connectImageVersion, connectLaunchVersion, connectLinkVersion, connectPictureVersion, historyImagesField, historyPicturesField, launchFields, turnImagesField } from "../src/pwf3-transport/connect-route";
 
 export interface Machine {
   id: string;
@@ -163,6 +163,58 @@ export async function imageRefusal(viewer: Awaited<ReturnType<typeof openViewer>
   return typeof refusal === "string" ? refusal : undefined;
 }
 
+/** One piece of an image, either way. A busy computer did nothing, so repeating it is always safe. */
+async function imagePiece(viewer: Awaited<ReturnType<typeof openViewer>>, params: Fields, owner: string | undefined, signal: AbortSignal) {
+  for (let attempt = 1;; attempt++) {
+    try {
+      const reply = await viewer.read("connect.image", params, owner);
+      signal.throwIfAborted();
+      return reply;
+    } catch (error) {
+      if (signal.aborted || attempt === 4 || !(error instanceof ReadError) || error.code !== WireErrorCode.ERR_OVERLOADED_BUSY) throw error;
+    }
+    await new Promise(resolve => setTimeout(resolve, 250 * 2 ** attempt));
+    signal.throwIfAborted();
+  }
+}
+
+/** One picture of a message, by the name its history page gave it (CONNECT v11). */
+export async function readPicture(viewer: Awaited<ReturnType<typeof openViewer>>, thread: { id: string; backend: string; remote?: string },
+  picture: { message: string; ref: Uint8Array }, size: "preview" | "full", signal: AbortSignal, progress?: (share: number) => void) {
+  const piece = async (offset: number) => {
+    const reply = await imagePiece(viewer, tuple("get", tuple(thread.id, thread.backend), picture.message, picture.ref, size, offset),
+      thread.remote, signal);
+    return { digest: reply.get(1) as Uint8Array, type: reply.get(2) as string, length: Number(reply.get(3)),
+      data: reply.get(4) as Uint8Array, reduced: reply.get(5) === true };
+  };
+  signal.throwIfAborted();
+  const first = await piece(0);
+  const { length, type, reduced } = first;
+  const bytes = new Uint8Array(length);
+  let next = connectImagePiece, got = 0;
+  const place = (offset: number, { data, ...from }: typeof first) => {
+    // The owner may have read a changed file in between.
+    check(from.length === length && data.length === Math.min(connectImagePiece, length - offset)
+      && from.digest.every((byte, i) => byte === first.digest[i]));
+    bytes.set(data, offset);
+    progress?.((got += data.length) / length);
+  };
+  const lane = async () => {
+    while (next < length) {
+      const offset = next;
+      next += connectImagePiece;
+      try { place(offset, await piece(offset)); }
+      catch (error) {
+        next = length;
+        throw error;
+      }
+    }
+  };
+  place(0, first);
+  await Promise.all([lane(), lane()]);
+  return { bytes, type, reduced };
+}
+
 /**
  * Send one image ahead of its turn, a few pieces at a time. The owner keeps
  * pieces by content, so sending again after a failure resumes or repeats
@@ -171,27 +223,17 @@ export async function imageRefusal(viewer: Awaited<ReturnType<typeof openViewer>
 export async function sendImage(viewer: Awaited<ReturnType<typeof openViewer>>, image: WireImage & { bytes: Uint8Array },
   owner: string | undefined, signal: AbortSignal, progress: (sent: number) => void) {
   const { bytes, digest, type } = image;
+  const stop = () => { next = bytes.length; };
   let sent = 0, next = 0, complete = false;
   const piece = async () => {
     const offset = next;
     next += connectImagePiece;
     const data = bytes.slice(offset, next);
     const params = tuple("put", digest, type, bytes.length, offset, data);
-    let reply: Fields | undefined;
-    for (let attempt = 1; !reply; attempt++) {
-      try { reply = await viewer.read("connect.image", params, owner); }
-      catch (error) {
-        // A busy computer took nothing. Repeating a piece is always safe.
-        if (signal.aborted || attempt === 4 || !(error instanceof ReadError) || error.code !== WireErrorCode.ERR_OVERLOADED_BUSY) {
-          next = bytes.length;
-          throw error;
-        }
-        await new Promise(resolve => setTimeout(resolve, 250 * 2 ** attempt));
-        if (signal.aborted) next = bytes.length;
-        signal.throwIfAborted();
-      }
-      signal.throwIfAborted();
-    }
+    const reply = await imagePiece(viewer, params, owner, signal).catch(error => {
+      stop();
+      throw error;
+    });
     complete ||= reply.get(1) === true;
     progress(complete ? bytes.length : sent += data.length);
   };
@@ -314,7 +356,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
   const offered = "sign" in identity ? 5 : 2;
   const offeredTodos = "sign" in identity ? 1 : 0;
   // A thread of the paired computer needs CONNECT too, to open its localhost links.
-  const gateway = "sign" in identity && !identity.pairingNonce ? connectLaunchVersion : 0;
+  const gateway = "sign" in identity && !identity.pairingNonce ? connectPictureVersion : 0;
   const profiles = (navigation: number, todosVer: number, routes: number) => {
     const entries: [number, number][] = [[1, navigation], [2, 1]];
     if (todosVer) entries.push([3, todosVer]);
@@ -424,10 +466,10 @@ export class ReadError extends Error {
 }
 
 export async function readHistory(viewer: Awaited<ReturnType<typeof openViewer>>,
-  thread: { id: string; backend: string; remote?: string }, before?: string | Uint8Array, images = false) {
+  thread: { id: string; backend: string; remote?: string }, before?: string | Uint8Array, images?: "count" | "name") {
   const request = (limit: number) => {
     const params = tuple(tuple(thread.id, thread.backend), limit, before);
-    return images ? params.set(historyImagesField, true) : params;
+    return images ? params.set(images === "name" ? historyPicturesField : historyImagesField, true) : params;
   };
   try {
     return await viewer.read("thread.history", request(10), thread.remote);
@@ -751,6 +793,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     get links() { return !!keys && keys.routes >= connectLinkVersion; },
     // Whether it can carry a message's images, for itself or another owner.
     get images() { return !!keys && keys.routes >= connectImageVersion; },
+    // Whether it can carry the pictures of a message to this phone.
+    get pictures() { return !!keys && keys.routes >= connectPictureVersion; },
     // Whether it can offer and carry the settings of a new thread.
     get launch() { return !!keys && keys.routes >= connectLaunchVersion; },
     get dashboard() { return !!keys && keys.routes >= 3 && keys.navigation >= 3 && (keys.scopes & 3) === 3; },
@@ -933,7 +977,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
           } catch (cause) { reject(cause); close(); }
         });
         try { send(2, 1, id, tuple(method, deadline, params, method === "command.dispatch" ? params.get(3) : undefined,
-          via(image ? 7 : !command ? 3 : params.get(1) === "turn.start" ? 7 : 15))); } catch { close(); }
+          via(image ? params.get(1) === "get" ? 3 : 7 : !command ? 3 : params.get(1) === "turn.start" ? 7 : 15))); } catch { close(); }
       });
     },
   };

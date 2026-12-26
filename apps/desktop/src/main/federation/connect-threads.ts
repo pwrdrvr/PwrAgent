@@ -7,11 +7,12 @@ import type { DurableTurnPayload, DurableTurnReceipt, GetDurableTurnRequest, Sub
 import type { AppServerReadThreadRequest, AppServerThreadReplay } from "@pwragent/shared/contracts/normalized-app-server";
 import { WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
-import { historyImagesField, turnImagesField } from "@pwragent/federation/pwf3-transport/connect-route";
+import { historyImagesField, historyPicturesField, turnImagesField } from "@pwragent/federation/pwf3-transport/connect-route";
 import type { ConnectImageType } from "@pwragent/shared/contracts/pwf3-registry";
 import type { ConnectFeed } from "./connect-feed";
 import { ImageRefusal, type ConnectImageDestination, type ConnectImages, type ConnectImagesPort, type TurnImage } from "./connect-images";
 import { boundedText } from "./connect-inventory";
+import type { ConnectPictures, ConnectPicturesPort, PictureThread } from "./connect-pictures";
 
 export interface ConnectThreadOwner {
   index(signal: AbortSignal): Promise<Inventory>;
@@ -23,6 +24,8 @@ export interface ConnectThreadOwner {
   };
   /** Absent where this owner cannot take images from a phone. */
   images?: ConnectImagesPort;
+  /** Absent where this owner cannot show a phone the images of a message. */
+  pictures?: ConnectPicturesPort;
 }
 
 /** The authenticated phone behind one call, however it reached this owner. */
@@ -64,6 +67,25 @@ export function imageDestination(owner: ConnectThreadOwner, signal: AbortSignal)
   };
 }
 
+/** Read one piece of a picture, with the authority that reads its message. */
+export function readConnectPicture(owner: ConnectThreadOwner, pictures: ConnectPictures, params: DetCbor,
+  caller: ConnectCaller, signal: AbortSignal) {
+  return pictures.call(params, async ({ backend, threadId }) => {
+    if (!caller.allows(3n)) throw refusal(E.ERR_SCOPE_DENIED);
+    const thread = findLocalNavigationThread(await inventory(owner, signal), backend, threadId);
+    if (!thread || !caller.allows(3n)) throw refusal(E.ERR_SCOPE_DENIED);
+    return { backend: thread.source, threadId: thread.id };
+  }, async thread => (await owner.read(page(thread, 10))).replay?.messages ?? []);
+}
+
+/** A bounded read that never marks a thread seen or resumes its provider. */
+function page({ backend, threadId }: PictureThread, limit: number, before?: string) {
+  return {
+    backend: backend as AppServerReadThreadRequest["backend"], threadId, before, limit, viewOnly: true,
+    includeTurns: true, countsAsActivity: false, includeAccounting: false, preserveAutomaticArchive: true,
+  } as const;
+}
+
 function turnImages(input: Fields): TurnImage[] {
   const rows = input.get(turnImagesField);
   return !Array.isArray(rows) ? [] : rows.map(row => {
@@ -74,7 +96,7 @@ function turnImages(input: Fields): TurnImage[] {
 
 /** Read one bounded page of messages. Never marks seen or resumes a provider. */
 export async function readConnectHistory(owner: ConnectThreadOwner, args: Fields, feed: ConnectFeed,
-  caller: ConnectCaller, signal: AbortSignal, send: (page: Map<number, DetCbor>) => void) {
+  caller: ConnectCaller, signal: AbortSignal, send: (page: Map<number, DetCbor>) => void, pictures?: ConnectPictures) {
   const target = record(args.get(1));
   const id = string(target.get(1)), source = string(target.get(2));
   if (!caller.allows(3n) || args.has(4) || args.has(5)) throw refusal(E.ERR_SCOPE_DENIED);
@@ -84,11 +106,10 @@ export async function readConnectHistory(owner: ConnectThreadOwner, args: Fields
   const thread = findLocalNavigationThread(await inventory(owner, signal), source, id);
   if (!thread) throw refusal(E.ERR_SCOPE_DENIED);
   const { epoch, seq } = feed.select({ threadId: id, backend: source });
-  const { replay } = await owner.read({
-    backend: thread.source, threadId: thread.id, before, limit: Math.min(10, Number(args.get(2))), viewOnly: true,
-    includeTurns: true, countsAsActivity: false, includeAccounting: false, preserveAutomaticArchive: true,
-  });
+  const read = { backend: thread.source, threadId: thread.id };
+  const { replay } = await owner.read(page(read, Math.min(10, Number(args.get(2))), before));
   if (!replay) throw refusal(E.ERR_RESOURCE_NOT_FOUND);
+  const shown = args.has(historyPicturesField) ? await pictures?.list(read, replay.messages) : undefined;
   signal.throwIfAborted();
   const latest = await inventory(owner, signal);
   if (!caller.allows(3n) || !findLocalNavigationThread(latest, source, id) || signal.aborted) throw refusal(E.ERR_SCOPE_DENIED);
@@ -103,6 +124,8 @@ export async function readConnectHistory(owner: ConnectThreadOwner, args: Fields
       const item = tuple(message.id, message.role, text, connectOrigin(message.origin?.kind) ?? "local", offset);
       const images = counted && !at ? message.parts?.filter(part => part.type === "image").length : 0;
       if (images) item.set(6, Math.min(255, images));
+      const named = at ? undefined : shown?.get(message.id);
+      if (named) item.set(6, named);
       items.push(item);
       if (!text) break;
       at += text.length;
