@@ -504,21 +504,21 @@ it.each(["uncommitted", "cancel", "reject"] as const)("releases every unclaimed 
   expect(command).toHaveBeenCalledTimes(fault === "reject" ? 9 : 0);
 });
 
-it("hashes each sender prefix byte at most once across two reconnects", async () => {
-  const drops = 2;
+it("retains even the first ACK and hashes each sender prefix byte at most once across reconnects", async () => {
   const { owner, viewer, resources, links } = await topology(1);
   owner.permissions.filePush = owner.receiving.enabled = true;
-  const checkpoint = 1024 * 1024;
-  const bytes = Buffer.alloc(drops * checkpoint + 12345, 42);
+  const chunk = 256 * 1024 - 24;
+  const cuts = [chunk, 6 * chunk];
+  const bytes = Buffer.alloc(8 * chunk + 12345, 42);
   let link: Awaited<ReturnType<typeof connect>> = links[0];
   let disconnected = 0;
   const resumed = new Set<number>();
   const updates = vi.spyOn(Hash.prototype, "update");
   try {
     const ref = await desktopTransfers(resources, "owner").filePush("item.bin", bytes, undefined, {
-      progress(_sent, committed, from) {
+      progress(sent, _committed, from) {
         if (from) resumed.add(from);
-        if (committed > disconnected * checkpoint) {
+        if (sent === cuts[disconnected]) {
           disconnected++;
           link.client.close();
           link.server.close();
@@ -526,11 +526,11 @@ it("hashes each sender prefix byte at most once across two reconnects", async ()
       },
       async reconnect() { link = await connect(viewer, owner); },
     });
-    expect([...resumed]).toEqual(Array.from({ length: drops }, (_, i) => (i + 1) * checkpoint));
+    expect([...resumed]).toEqual(cuts);
     expect(await resources.status(ref)).toEqual({ state: "committed", verifiedOffset: ref.length });
     const scanned = updates.mock.calls.reduce((sum, [input]) => sum + (Buffer.isBuffer(input)
       && input.buffer === bytes.buffer && input.length < bytes.length ? input.length : 0), 0);
-    expect(scanned).toBeLessThanOrEqual(bytes.length);
+    expect(scanned).toBe(cuts.at(-1));
   } finally {
     updates.mockRestore();
   }

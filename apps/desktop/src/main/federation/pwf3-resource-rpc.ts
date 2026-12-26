@@ -21,7 +21,7 @@ import { createInboxDirectory, THREAD_FILE_MIME, verifiedThreadFilePrompt } from
 import { MAX_TURN_INPUT_ATTACHMENT_BYTES as maxBytes, sanitizeTurnAttachmentName } from "../app-server/turn-input-attachment-files";
 import { checkHostFilePathSafety, readSafeRegularFileBounded, resolveCanonicalPwragentRoots } from "../host-path-safety";
 import {
-  checkpoint, filePushLifetime, filePushQuota, FileStagingPool, PrefixDigest, type FileStage, type UploadSource,
+  filePushLifetime, filePushQuota, FileStagingPool, PrefixDigest, type FileStage, type UploadSource,
 } from "./pwf3-file-stage";
 import { RemoteResourceAbort, type BlobBridge, type RawBinding } from "./pwf3-blob-bridge";
 import { remainingBudget, validPath, type Routing } from "./pwf3-stream-relay";
@@ -264,9 +264,10 @@ export class ResourceRpc {
       }
       try {
         return await this.transfer(ref, "upload", bytes, committed, signal, offset => {
-          const sent = Number(offset);
-          committed = sent - sent % checkpoint;
-          report.progress(sent, committed, resumed);
+          // Each ordered ACK proves a contiguous write. Sparse hash snapshots
+          // bound proof I/O but do not restrict where a stream may resume.
+          committed = Number(offset);
+          report.progress(committed, committed, resumed);
         }, prefix?.copy().digest());
       } catch (error) {
         signal?.throwIfAborted();
@@ -561,7 +562,7 @@ export class ResourceRpc {
       const recoverableCommit = entry.status.state === "committed"
         && (entry.ref.purpose === "filePush" || entry.ref.purpose === "turnInput" || entry.ref.purpose === "messagingAttachment");
       const recoverablePrefix = entry.ref.purpose === "filePush"
-        && entry.status.state === "transferring" && entry.status.verifiedOffset >= BigInt(checkpoint);
+        && entry.status.state === "transferring" && entry.status.verifiedOffset > 0n;
       if (session.closeCode === E.ERR_PEER_DISCONNECTED && !entry.claim && (recoverableCommit || recoverablePrefix)) {
         entry.idle.refresh();
         entry.stage = undefined;
