@@ -46,6 +46,8 @@ describe("managed embedding server boundary", () => {
     expect(server.endpoint).toBe("http://127.0.0.1:45321/v1");
     const [, args, options] = mocks.spawn.mock.calls[0]!;
     expect(args).toEqual(expect.arrayContaining(["--embedding", "--pooling", "cls", "127.0.0.1", "--port", "0"]));
+    expect(args[args.indexOf("--n-gpu-layers") + 1]).toBe(process.platform === "darwin" ? "99" : "0");
+    expect(options.windowsHide).toBe(true);
     expect(server.authorization).toBe("Bearer " + options.env.LLAMA_API_KEY);
     expect(mocks.request.mock.calls.map(([url, headers]) => [url.href, headers.Authorization])).toEqual([
       [server.endpoint + "/embeddings", undefined], [server.endpoint + "/embeddings", server.authorization],

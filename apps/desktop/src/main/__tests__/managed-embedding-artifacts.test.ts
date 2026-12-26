@@ -5,16 +5,19 @@ import { join } from "node:path";
 import { create as createTar } from "tar";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { installManagedEmbeddingArtifacts, readManagedEmbeddingArtifacts } from "../embeddings/managed-embedding-artifacts";
-import { MANAGED_EMBEDDING_MODEL, MANAGED_EMBEDDING_RUNTIME } from "../embeddings/managed-embedding-manifest";
+import { MANAGED_EMBEDDING_MODEL, managedEmbeddingRuntime } from "../embeddings/managed-embedding-manifest";
 
-vi.mock("../embeddings/managed-embedding-manifest", () => ({
-  MANAGED_EMBEDDING_MODEL: { name: "model.gguf", url: "https://huggingface.co/fixture" },
-  MANAGED_EMBEDDING_RUNTIME: { name: "runtime.tar.gz", archiveRoot: "runtime", url: "https://github.com/fixture" },
-}));
+vi.mock("../embeddings/managed-embedding-manifest", () => {
+  const runtime = { name: "runtime.tar.gz", archiveRoot: "runtime", executable: "llama-server", url: "https://github.com/fixture" };
+  return {
+    MANAGED_EMBEDDING_MODEL: { name: "model.gguf", url: "https://huggingface.co/fixture" },
+    managedEmbeddingRuntime: () => runtime,
+  };
+});
 
 const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 
-// The managed macOS installer invokes /usr/bin/tar and requires POSIX execute bits.
+// The managed POSIX installer invokes /usr/bin/tar and requires POSIX execute bits.
 describe.skipIf(process.platform === "win32")("pinned runtime installation", () => {
   let root: string;
   afterEach(async () => {
@@ -32,8 +35,8 @@ describe.skipIf(process.platform === "win32")("pinned runtime installation", () 
     await createTar({ file: join(root, "fixture.tar.gz"), gzip: true, cwd: root, portable: true }, ["runtime"]);
     const archive = await readFile(join(root, "fixture.tar.gz"));
     Object.assign(MANAGED_EMBEDDING_MODEL, { bytes: model.length, sha256: hash(model) });
-    Object.assign(MANAGED_EMBEDDING_RUNTIME, {
-      bytes: archive.length, sha256: hash(archive),
+    Object.assign(managedEmbeddingRuntime(), {
+      extractedBytes: server.length, bytes: archive.length, sha256: hash(archive),
       extractedSha256: hash(JSON.stringify([["llama-server", "file", hash(server)]])),
     });
     const request = vi.fn(async (url: URL) => new Response(url.hostname === "github.com" ? new Uint8Array(archive) : model));
@@ -64,8 +67,8 @@ describe.skipIf(process.platform === "win32")("pinned runtime installation", () 
   it.each(["model", "archive", "inventory"])("rejects a mismatched %s pin before publishing", async stage => {
     const f = await fixture();
     if (stage === "model") f.request.mockResolvedValueOnce(new Response("x".repeat(f.model.length)));
-    else if (stage === "archive") Object.assign(MANAGED_EMBEDDING_RUNTIME, { sha256: hash("other") });
-    else Object.assign(MANAGED_EMBEDDING_RUNTIME, { extractedSha256: hash("other") });
+    else if (stage === "archive") Object.assign(managedEmbeddingRuntime(), { sha256: hash("other") });
+    else Object.assign(managedEmbeddingRuntime(), { extractedSha256: hash("other") });
     await expect(f.install()).rejects.toThrow(stage === "inventory" ? /extracted/ : /checksum/);
     expect(await readdir(root)).toEqual(["fixture.tar.gz", "runtime"]);
   });

@@ -1,7 +1,7 @@
 import type { EmbeddingSettings } from "@pwragent/shared/embeddings";
 import type { ManagedEmbeddingStatus } from "@pwragent/shared/managed-embeddings";
 import type { InstalledEmbeddingArtifacts } from "./managed-embedding-artifacts";
-import { MANAGED_EMBEDDING_MODEL, MANAGED_EMBEDDING_RUNTIME } from "./managed-embedding-manifest";
+import { MANAGED_EMBEDDING_MODEL, managedEmbeddingRuntime } from "./managed-embedding-manifest";
 import type { ManagedEmbeddingConnection } from "./managed-embedding-process";
 
 type Server = ManagedEmbeddingConnection & { stop(): Promise<void> };
@@ -30,9 +30,10 @@ export function createManagedEmbeddingOwner(ports: Ports) {
   const selectionKey = (value?: EmbeddingSettings) => value?.managedLocal ? "managed" : JSON.stringify(value);
 
   function status(): ManagedEmbeddingStatus {
+    const runtime = managedEmbeddingRuntime();
     return {
       model: { name: MANAGED_EMBEDDING_MODEL.label, bytes: MANAGED_EMBEDDING_MODEL.bytes, context: MANAGED_EMBEDDING_MODEL.context },
-      runtime: { name: MANAGED_EMBEDDING_RUNTIME.label, bytes: MANAGED_EMBEDDING_RUNTIME.bytes },
+      runtime: { name: runtime.label, bytes: runtime.bytes },
       selected: selected(), phase, downloadedBytes, error,
     };
   }

@@ -68,8 +68,8 @@ export function embeddingChoiceOf(provider: EmbeddingProviderChoice, managedLoca
   return provider === "local" && managedLocal === true ? "managed" : provider;
 }
 
-const HOSTED_GROUP = "Hosted · text leaves this Mac";
-const LOCAL_GROUP = "On this Mac";
+const HOSTED_GROUP = "Hosted · text leaves this device";
+const LOCAL_GROUP = "On this device";
 
 /** The picker's rows. The managed model is listed only where the owner runs it. */
 export function embeddingChoiceOptions(managedDownload: string | undefined, includeManaged: boolean): SelectOption<EmbeddingChoice>[] {
@@ -522,7 +522,7 @@ export function EmbeddingsScreen(props: {
           <SettingsField
             layout="trailing"
             label="Embedding model"
-            searchKeywords={["provider", "BGE Small", "local model", "on this Mac", "download", "OpenAI", "OpenRouter", "own server"]}
+            searchKeywords={["provider", "BGE Small", "local model", "on this device", "download", "OpenAI", "OpenRouter", "own server"]}
             sub={(
               <span className="settings-embeddings__status" id={statusId} data-testid="embeddings-status">
                 <span aria-hidden="true" className={`status-dot status-dot--${status.tone}`} />

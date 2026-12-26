@@ -442,7 +442,7 @@ describe("managed local model settings", () => {
     selected: false, phase: "idle", downloadedBytes: 0,
   };
   const TOTAL = IDLE.model.bytes + IDLE.runtime.bytes;
-  const BGE = "BGE Small · On this Mac";
+  const BGE = "BGE Small · On this device";
   const OPENAI_SAVED: EmbeddingSettings = { provider: "openai", model: "text-embedding-3-small", dimensions: 1536 };
   const MANAGED_SAVED: EmbeddingSettings = { provider: "local", managedLocal: true, mcpAccess: "off" };
 
@@ -511,8 +511,8 @@ describe("managed local model settings", () => {
     const managed = screen.getByRole("option", { name: BGE });
     expect(managed).toHaveAccessibleDescription("Recommended · 85.4 MB download · no API key");
     expect(screen.getAllByRole("option")).toHaveLength(6);
-    expect(screen.getByRole("group", { name: "On this Mac" })).toContainElement(managed);
-    expect(screen.getByRole("group", { name: "Hosted · text leaves this Mac" }))
+    expect(screen.getByRole("group", { name: "On this device" })).toContainElement(managed);
+    expect(screen.getByRole("group", { name: "Hosted · text leaves this device" }))
       .toContainElement(screen.getByRole("option", { name: "OpenAI" }));
     expect(setup.actions()).toEqual([]);
   });
@@ -618,7 +618,7 @@ describe("managed local model settings", () => {
     await act(async () => fireEvent.click(retry));
     expect(setup.actions()).toEqual(["enable"]);
     expect(screen.queryByText(/and enable\?/)).not.toBeInTheDocument();
-    expect(screen.getByText("Looking for verified files already on this Mac.")).toBeVisible();
+    expect(screen.getByText("Looking for verified files already on this device.")).toBeVisible();
     expect(screen.getByRole("button", { name: "Cancel" })).toHaveFocus();
   });
 

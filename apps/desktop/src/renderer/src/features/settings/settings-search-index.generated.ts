@@ -456,7 +456,7 @@ export const SETTINGS_SEARCH_INDEX: readonly SettingsSearchIndexEntry[] = [
   {"kind":"field","label":"Base URL","section":"models","page":"embeddings","sectionSlug":"embeddings-provider","sectionTitle":"Embedding model","requires":"embeddings-endpoint"},
   {"kind":"field","label":"Cost","section":"models","page":"embeddings","sectionSlug":"embeddings-provider","sectionTitle":"Embedding model","requires":"embeddings-provider"},
   {"kind":"field","label":"Destination","section":"models","page":"embeddings","sectionSlug":"embeddings-provider","sectionTitle":"Embedding model","requires":"embeddings-provider"},
-  {"kind":"field","label":"Embedding model","section":"models","page":"embeddings","sectionSlug":"embeddings-provider","sectionTitle":"Embedding model","keywords":["provider","BGE Small","local model","on this Mac","download","OpenAI","OpenRouter","own server"]},
+  {"kind":"field","label":"Embedding model","section":"models","page":"embeddings","sectionSlug":"embeddings-provider","sectionTitle":"Embedding model","keywords":["provider","BGE Small","local model","on this device","download","OpenAI","OpenRouter","own server"]},
   {"kind":"section","label":"Connection test","section":"models","page":"embeddings","sectionSlug":"embeddings-test","requires":"embeddings-provider"},
   {"kind":"field","label":"Detected paths","section":"models","page":"grok"},
   {"kind":"field","label":"Runtime","section":"models","page":"grok","description":"PwrAgent downloads SpaceXAI's official Grok Build from npm, verifies its SHA-512 checksum and version, and checks for a newer release when you open this page."},

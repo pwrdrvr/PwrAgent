@@ -49,6 +49,22 @@ function fixture(initial: EmbeddingSettings = { provider: "off" }) {
 }
 
 describe("managed local encoder lifecycle", () => {
+  it.each([manual, managed, { provider: "off" }, { provider: "openai" }] as const)(
+    "never installs or changes %j when an owner boots without files",
+    async (selection) => {
+      const f = fixture(selection);
+      f.findInstalled.mockImplementationOnce(async () => { throw new Error("missing or corrupt"); });
+      f.owner.reconcile();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(f.findInstalled).toHaveBeenCalledTimes(selection === managed ? 1 : 0);
+      expect(f.install).not.toHaveBeenCalled();
+      expect(f.enable).not.toHaveBeenCalled();
+      expect(f.start).not.toHaveBeenCalled();
+      expect(f.owner.connection()).toBeUndefined();
+      await f.owner.dispose();
+    },
+  );
+
   it("publishes a connection only after verified startup and configuration activation", async () => {
     const f = fixture(manual);
     f.owner.enable();
