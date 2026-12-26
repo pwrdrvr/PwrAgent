@@ -13,7 +13,7 @@ import { listBackgroundCodexEnvironmentOptions, listCodexEnvironmentOptions } fr
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { ownOperatorRequests } from "../app-server/thread-dependency-operator-requests";
 import { stageTurnInputAttachment } from "../app-server/turn-input-attachment-files";
-import { localOperatorQuestionOperations } from "../operator-requests/operator-request-runtime";
+import { localOperatorQuestionOperations, readLocalOperatorQueue } from "../operator-requests/operator-request-runtime";
 import type { ForgeObservation } from "../pr-status/forge-read-service";
 import { getThreadTodoService } from "../thread-todos/thread-todo-runtime";
 import { ThreadTodoError } from "../thread-todos/thread-todo-service";
@@ -29,6 +29,9 @@ import type { ConnectOwner } from "./owner-access";
 
 /** How long an open New Thread sheet waits for its projects' environments. */
 const environmentOfferMs = 1_500;
+
+// Phones paired here and phones of a gateway each get a port of their own.
+const repliedQuestions = new Map<string, string | undefined>();
 
 type Runtime = Pick<ConnectOwner, "getDurableTurnRequest" | "localFederationInstanceId" | "submitDurableTurnRequest">;
 
@@ -204,11 +207,10 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
       };
     },
     inbox: {
-      requests: () => {
-        const { questions } = localOperatorQuestionOperations.list({});
-        return { serverRequests: localOperatorQuestionOperations.listPending({}), questions };
-      },
+      // Read on every dashboard refresh. Seen marks cover weeks of items, and no phone shows them.
+      requests: readLocalOperatorQueue,
       dependencies: ownOperatorRequests,
+      replied: repliedQuestions,
       todos: () => getThreadTodoService().list({ status: "open" }),
       todo: async card => (await getThreadTodoService().withDispatchDefaults([card]))[0]!,
       entries: async ({ backend, threadId }) => (await registry.readThread({
@@ -216,7 +218,9 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
         includeAccounting: false, preserveAutomaticArchive: true,
       })).replay.entries ?? [],
       respond: request => registry.submitServerRequest(request),
-      reply: ({ backend, threadId, text }) => localOperatorQuestionOperations.reply({ backend, threadId, input: [{ type: "text", text }] }),
+      reply: async ({ backend, threadId, text }) =>
+        (await localOperatorQuestionOperations.reply({ backend, threadId, input: [{ type: "text", text }] })).queueEntryId,
+      replying: queueEntryId => registry.locateQueuedEntry(queueEntryId) !== undefined,
       dismiss: request => localOperatorQuestionOperations.dismiss(request),
     },
     todos: {

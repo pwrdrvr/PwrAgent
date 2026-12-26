@@ -5,7 +5,8 @@ import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf
 import { decodeInboxReply, encodeInboxCall, type InboxCall, type InboxReply } from "@pwragent/shared/contracts/pwf3-registry";
 import type { ThreadDependencyOperatorRequest } from "@pwragent/shared/contracts/thread-dependencies";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
-import type { ConnectInboxPort } from "../federation/connect-inbox";
+import type { ConnectTodoPort } from "../federation/connect-actions";
+import { ConnectInbox, type ConnectInboxPort } from "../federation/connect-inbox";
 import { gatewayId, link, ownerIds, topology } from "./helpers/connect-topology";
 import { connectPhone, phoneIdentity } from "./helpers/connect-phone";
 
@@ -32,7 +33,7 @@ const card = (id: string, createdAt: number, extra: Partial<ThreadTodo> = {}) =>
 /** One computer's pending work. Only the services that would act on it are fakes. */
 function desk(name: string) {
   const state = { serverRequests: [approval(name, 100)] as Pending[], questions: [question("ask-" + name, 300)], todos: [card("card-" + name, 200)],
-    dependencies: [] as ThreadDependencyOperatorRequest[] };
+    dependencies: [] as ThreadDependencyOperatorRequest[], cancelled: new Set<string>() };
   const respond = vi.fn<ConnectInboxPort["respond"]>(async ({ requestId }) => {
     // The registry gives a request to the first answer and then forgets it.
     if (!state.serverRequests.some(({ notification }) => notification.params.requestId === requestId)) {
@@ -40,7 +41,8 @@ function desk(name: string) {
     }
     state.serverRequests = state.serverRequests.filter(({ notification }) => notification.params.requestId !== requestId);
   });
-  const reply = vi.fn<ConnectInboxPort["reply"]>(async () => {});
+  let sent = 0;
+  const reply = vi.fn<ConnectInboxPort["reply"]>(async () => "reply-" + ++sent);
   const dismiss = vi.fn<ConnectInboxPort["dismiss"]>(({ messageId }) => {
     state.questions = state.questions.filter(entry => entry.messageId !== messageId);
   });
@@ -48,7 +50,9 @@ function desk(name: string) {
   const inbox: ConnectInboxPort = {
     requests: () => ({ serverRequests: state.serverRequests, questions: state.questions }),
     dependencies: () => state.dependencies,
+    replied: new Map(),
     todos: () => state.todos, todo: async todo => todo, entries, respond, reply, dismiss,
+    replying: entry => !state.cancelled.has(entry),
   };
   return { state, inbox, respond, reply, dismiss, entries };
 }
@@ -175,6 +179,24 @@ describe.each([["its own computer", gatewayId], ["another computer", ownerIds[0]
     expect(state.questions).toEqual([]);
   });
 
+  it("takes another answer once the first is cancelled in the queue", async () => {
+    const { phone, desks } = await connected();
+    const { state, reply } = desks.get(at)!;
+    const shown = await open(phone.viewer, at, "question");
+    const answers = [{ id: shown.request!.fields[0]!.id, values: ["Stable"] }];
+    await decide(phone.viewer, at, shown, "submit", { answers });
+    const sent = await list(phone.viewer, at);
+    expect(sent.items[0]!.answered).toBe(true);
+    state.cancelled.add("reply-1");
+    const again = await open(phone.viewer, at, "question");
+    expect(again.item.answered).toBeUndefined();
+    // The list says it moved, so a phone reads it again.
+    expect((await list(phone.viewer, at)).revision).not.toEqual(sent.revision);
+    expect(await decide(phone.viewer, at, again, "submit", { answers })).toEqual({ outcome: "replied" });
+    expect(reply).toHaveBeenCalledTimes(2);
+    expect((await open(phone.viewer, at, "question")).item.answered).toBe(true);
+  });
+
   it("shows a whole start prompt and the hash that starts it", async () => {
     const { phone } = await connected();
     const { todo, request } = await open(phone.viewer, at, "todo");
@@ -218,6 +240,33 @@ it("refuses an answer when the link loses that right while the owner checks the 
   await expect(decide(phone.viewer, owner.id, shown, "accept")).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
   expect(entries).toHaveBeenCalledTimes(1);
   expect(respond).not.toHaveBeenCalled();
+});
+
+it("refuses an answer when another request took its ID while the owner checks it", async () => {
+  const { phone, owner, desks } = await connected();
+  const { state, entries, respond } = desks.get(owner.id)!;
+  const edit = (itemId: string): Pending => ({ backend: "codex", createdAt: 100, notification: { method: "item/fileChange/requestApproval",
+    params: { threadId: "same", turnId: "turn", requestId: "1", itemId, reason: itemId } } as AppServerPendingRequestNotification });
+  state.serverRequests = [edit("read")];
+  const shown = await open(phone.viewer, owner.id, "approval");
+  // A provider that starts again counts its requests from the start.
+  entries.mockImplementationOnce(async () => { state.serverRequests = [edit("other")]; return []; });
+  await expect(decide(phone.viewer, owner.id, shown, "accept")).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+  expect(respond).not.toHaveBeenCalled();
+});
+
+it("takes one answer to a question, whether a phone comes through a gateway or is paired with that computer", async () => {
+  const { phone, owner, desks } = await connected();
+  const { inbox, reply } = desks.get(owner.id)!;
+  const shown = await open(phone.viewer, owner.id, "question");
+  const answer = { requestId: randomUUID(), answers: [{ id: shown.request!.fields[0]!.id, values: ["Stable"] }] };
+  await decide(phone.viewer, owner.id, shown, "submit", answer);
+  // Its own phones reach the same services through a port of their own.
+  const own = new ConnectInbox({ ...inbox }, {} as ConnectTodoPort, async () => owner.owner.index(new AbortController().signal));
+  const call = own.call(encodeInboxCall({ tag: "decide", key: shown.item.key, digest: Buffer.from(shown.digest), choice: "submit", ...answer }),
+    { receipts: "phone:other", allows: () => true, decides: () => true }, new AbortController().signal);
+  await expect(call).rejects.toMatchObject({ code: E.ERR_CONFLICT, message: "An answer to this question was already sent." });
+  expect(reply).toHaveBeenCalledTimes(1);
 });
 
 it("refuses to read a computer whose build predates the inbox, and keeps the session", async () => {

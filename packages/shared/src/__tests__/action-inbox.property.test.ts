@@ -4,7 +4,7 @@ import {
   compareInboxItems,
   findInboxProjectGroup,
   groupInboxProjects,
-  inboxOpenDuration,
+  INBOX_NO_PROJECT,
   mergeInboxSources,
   type InboxOrder,
   type InboxPosition,
@@ -51,12 +51,6 @@ describe("action inbox order", () => {
   it("shows an item once when a page repeats it", () => {
     const item = { owner: "m1", key: "a", openedAt: 1 };
     expect(mergeInboxSources([{ items: [item, item], more: false }], "newest").items).toEqual([item]);
-  });
-
-  it("never reads a clock behind its owner's as negative", () => {
-    expect(inboxOpenDuration(10_000, 0)).toBe("just now");
-    expect(inboxOpenDuration(0, 59 * 60_000)).toBe("59m");
-    expect(inboxOpenDuration(0, 47 * 3_600_000)).toBe("1d");
   });
 });
 
@@ -112,5 +106,16 @@ describe("action inbox projects", () => {
     expect(joined!.id).not.toBe(selected!.id);
     expect(findInboxProjectGroup([joined!], selected!)).toBe(joined);
     expect(findInboxProjectGroup(groupInboxProjects([]), selected!)).toBeUndefined();
+  });
+
+  it("keeps the filter on items without a project, whichever computers have them", () => {
+    const none = { key: INBOX_NO_PROJECT, label: "No project", repositoryKeys: [], count: 1 };
+    const holders = fc.uniqueArray(fc.constantFrom("m1", "m2", "m3"), { minLength: 1 });
+    fc.assert(fc.property(holders, holders, inboxOwners, (before, after, others) => {
+      const [selected] = groupInboxProjects(before.map((owner) => ({ owner, projects: [none] })));
+      const groups = groupInboxProjects([...others, ...after.map((owner) => ({ owner, projects: [none] }))]);
+      expect(findInboxProjectGroup(groups, selected!)?.members.map(({ owner }) => owner).sort()).toEqual([...after].sort());
+      expect(findInboxProjectGroup(groupInboxProjects(others), selected!)).toBeUndefined();
+    }), { examples: [[["m1"], ["m2"], []]] });
   });
 });

@@ -1666,7 +1666,7 @@ function openDashboard(returnTo?: ReviewReturn) {
   }
 
   function loadMore() {
-    if (tab === "Inbox") return void inboxReads.more(inboxFilter);
+    if (tab === "Inbox") return inbox.more();
     let available = 4 - owners.filter(o => o.busy || o.reading?.()).length;
     for (const owner of owners) {
       if (available <= 0) break;

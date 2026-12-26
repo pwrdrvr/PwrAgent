@@ -1,10 +1,10 @@
-import { INBOX_NO_PROJECT, type InboxAnswers, type InboxChoice, type InboxField, type InboxSection } from "../../packages/shared/src/action-inbox";
+import { findInboxProjectGroup, INBOX_NO_PROJECT, type InboxAnswers, type InboxChoice, type InboxField, type InboxSection } from "../../packages/shared/src/action-inbox";
 import { sanitizeProjectDisplayName } from "../../packages/shared/src/connect-display-labels";
 import { decodeInboxReply, encodeInboxCall, type InboxReply } from "../../packages/shared/src/contracts/pwf3-registry";
 import { WireErrorCode, type DetCbor } from "../../packages/shared/src/contracts/pwf3";
 import { fields, ReadError, tuple, type openViewer } from "../../packages/federation/relay/viewer";
 import { age, type Computer, type Thread } from "./dashboard";
-import { hex, type InboxCoverage, type InboxItem, type InboxReads, type InboxRoute } from "./inbox-reads";
+import { failureSpacing, hex, type InboxCoverage, type InboxItem, type InboxReads, type InboxRoute } from "./inbox-reads";
 import { decodeTodos, refusalText, renderTodoCard } from "./todos";
 
 type Viewer = Awaited<ReturnType<typeof openViewer>>;
@@ -58,6 +58,9 @@ export function inboxGap({ route: { name, outdated = name, todos }, state, hidde
   if (hidden) return plural(hidden, "more item") + " on " + name + (hidden === 1 ? " belongs" : " belong") + " to threads this iPhone can’t open.";
 }
 
+/** Every update draws the list again, so it holds this many rows until more are asked for. */
+const pageRows = 50;
+
 /**
  * The inbox list. Rows keep their nodes across updates, so nothing moves the
  * VoiceOver focus or a scroll position when another computer answers.
@@ -68,10 +71,20 @@ export class InboxScreen {
   private coverage?: { node: HTMLElement; signature: string };
   private projects = new Map<string, string>();
   private readonly tail = el("p");
-  private readonly extend = press("Show more", () => void this.port.reads.more(this.port.only), "notice");
+  private readonly extend = press("Show more", () => this.more(), "notice");
+  private limit = pageRows;
+  /** Loaded items that the list does not show yet, and whether anything at all is left to show. */
+  private held = false;
+  private rest = false;
   private opened?: { owner: string; key: string; changed(): void };
 
   constructor(private readonly port: InboxScreenPort) {}
+
+  more() {
+    if (!this.rest) return;
+    this.limit += pageRows;
+    void this.port.reads.more(this.port.only, this.held ? 0 : undefined);
+  }
 
   render(): HTMLElement[] {
     this.opened?.changed();
@@ -79,8 +92,10 @@ export class InboxScreen {
     this.projects = new Map(this.port.reads.groups().flatMap(({ label, members }) =>
       members.map(({ owner, key }) => [JSON.stringify([owner, key]), sanitizeProjectDisplayName(label) ?? ""] as const)));
     const term = this.port.query().toLowerCase();
-    const shown = !term ? items : items.filter(({ item, route }) =>
+    const found = !term ? items : items.filter(({ item, route }) =>
       [item.title, item.detail ?? "", item.label, item.threadTitle ?? "", route.name, this.projectOf(route.id, item)].some(text => text.toLowerCase().includes(term)));
+    const shown = found.slice(0, this.limit);
+    this.held = found.length > shown.length;
     const keys = new Set<string>();
     const nodes: HTMLElement[] = [this.controls(), ...this.gaps(coverage)];
     for (const entry of shown) {
@@ -99,7 +114,8 @@ export class InboxScreen {
       if (this.tail.textContent !== text) this.tail.textContent = text;
       if (text) nodes.push(this.tail);
     }
-    if (more) nodes.push(this.extend);
+    this.rest = more || this.held;
+    if (this.rest) nodes.push(this.extend);
     return nodes;
   }
 
@@ -113,15 +129,20 @@ export class InboxScreen {
       const node = el("div", "", "inbox-bar");
       const project = el("select");
       project.setAttribute("aria-label", "Project");
-      project.onchange = () => reads.setProject(reads.groups().find(({ id }) => id === project.value));
-      const order = press("", () => reads.setOrder(reads.sort === "newest" ? "oldest" : "newest"));
+      project.onchange = () => {
+        this.limit = pageRows;
+        reads.setProject(reads.groups().find(({ id }) => id === project.value));
+      };
+      const order = press("", () => {
+        this.limit = pageRows;
+        reads.setOrder(reads.sort === "newest" ? "oldest" : "newest");
+      });
       node.append(project, order);
       this.bar = { node, project, order, signature: "" };
     }
     const { node, project, order } = this.bar;
     const groups = reads.groups(), { project: selected } = reads;
-    const current = selected && groups.find(({ members }) => members.some(member =>
-      selected.members.some(({ owner, key }) => owner === member.owner && key === member.key)));
+    const current = selected && findInboxProjectGroup(groups, selected);
     const options = [["", "All projects"], ...groups.map(({ id, label, detail, count }) =>
       [id, (sanitizeProjectDisplayName(label) ?? "Project") + (detail ? " · " + detail : "") + " (" + count + ")"])];
     // A chosen project with nothing left in it stays chosen.
@@ -216,6 +237,8 @@ class InboxDetail {
   private revision?: string;
   private writable?: boolean;
   private session?: object;
+  /** The last read, if it failed: the link it ran on, and what was said. */
+  private failed?: { session?: object; text: string };
   private reading = false;
   private again = false;
   private busy = false;
@@ -256,15 +279,26 @@ class InboxDetail {
     // A to-do's card holds the link it was made with.
     if (this.shown?.reply.todo && (writable !== this.writable || (route?.session && route.session !== this.session))) this.paint();
     else if (writable !== this.writable) this.paintActions();
-    if (route?.state === "live" && route.revision !== this.revision) void this.read();
+    if (route?.state === "live") {
+      // A new link may answer what the last one did not.
+      if (route.revision !== this.revision || (this.failed && route.session !== this.failed.session)) void this.read();
+    } else if (!this.shown && !this.reading) void this.read();
   }
 
   private async read() {
+    // The pane belongs to another screen once this one is left.
+    if (this.lifetime.aborted || this.done) return;
     const { route } = this;
     if (this.reading) { this.again = true; return; }
-    if (!route || route.state === "connecting") return;
-    if (!route.read || route.state !== "live") return this.say(route.name + " is offline. Try again when it reconnects.");
+    if (route?.state === "connecting") return;
+    if (!route?.read || route.state !== "live") {
+      return this.say(!route ? "That computer is no longer connected."
+        : route.state === "denied" || route.state === "update" ? inboxGap({ route, state: route.state, hidden: 0, withheld: false })!
+          : route.name + " is offline. Try again when it reconnects.");
+    }
     this.reading = true;
+    const { failed } = this;
+    this.failed = undefined;
     this.revision = route.revision;
     try {
       const raw = await route.read(encodeInboxCall({ tag: "item", key: this.key }) as Map<number, DetCbor>);
@@ -272,7 +306,10 @@ class InboxDetail {
       if (this.busy) { this.revision = undefined; return; }
       const reply = decodeInboxReply("item", raw);
       const same = this.shown && hex(this.shown.reply.digest) === hex(reply.digest) && this.item.answered === reply.item.answered;
-      if (same) return;
+      if (same) {
+        if (failed && this.feedback.textContent === failed.text) this.say("");
+        return;
+      }
       const changed = !!this.shown;
       this.shown = { reply, raw };
       this.item = reply.item;
@@ -292,7 +329,11 @@ class InboxDetail {
       if (this.lifetime.aborted || this.done) return;
       if (error instanceof ReadError && error.code === WireErrorCode.ERR_RESOURCE_NOT_FOUND) return this.finish(this.item.kind === "todo"
         ? "This to-do is closed." : "This was already answered, or its thread stopped waiting.");
-      this.say(refusalText(error, route.name) ?? "Couldn’t load this from " + route.name + ".");
+      const text = refusalText(error, route.name) ?? "Couldn’t load this from " + route.name + ".";
+      const mark = this.failed = { session: route.session, text };
+      this.say(text);
+      // What is on screen may be out of date. Do not wait for another change to find out.
+      setTimeout(() => { if (this.failed === mark && !this.lifetime.aborted) void this.read(); }, failureSpacing);
       if (!this.shown) this.port.detail.replaceChildren(this.feedback, press("Try again", () => { this.say(""); void this.read(); }));
     } finally {
       this.reading = false;
@@ -305,8 +346,11 @@ class InboxDetail {
 
   private say(text: string) {
     this.feedback.hidden = !text;
-    this.feedback.textContent = text;
-    if (!this.feedback.isConnected) this.port.detail.append(this.feedback);
+    // Setting the same text again would make VoiceOver repeat it.
+    if (this.feedback.textContent !== text) this.feedback.textContent = text;
+    // Until the item is read there is only "Loading…" to replace.
+    if (!this.shown && text) this.port.detail.replaceChildren(this.feedback);
+    else if (!this.feedback.isConnected) this.port.detail.append(this.feedback);
   }
 
   /** Nothing more can be done here. Leave what was read on screen. */
@@ -530,9 +574,12 @@ function section({ kind, label, text }: InboxSection): HTMLElement {
     return node;
   }
   const lines = text.split("\n");
-  let added = 0, removed = 0;
+  let added = 0, removed = 0, hunk = false;
   for (const line of lines) {
-    const sign = line.startsWith("+++") || line.startsWith("---") ? "" : line[0];
+    // Inside a hunk these are changed lines, such as a deleted SQL comment.
+    if (line.startsWith("@@")) hunk = true;
+    else if (line.startsWith("diff --git ")) hunk = false;
+    const sign = !hunk && /^(\+\+\+|---)/.test(line) ? "" : line[0];
     if (sign === "+") added++;
     if (sign === "-") removed++;
     code.append(el("span", line + "\n", sign === "+" ? "added" : sign === "-" ? "removed" : ""));

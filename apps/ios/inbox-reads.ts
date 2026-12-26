@@ -60,7 +60,9 @@ type Entry = {
   retryAt: number;
 };
 
-const parallel = 4, spacing = 1000, failureSpacing = 30_000;
+const parallel = 4, spacing = 1000;
+/** How long a failed read waits before it is tried again. */
+export const failureSpacing = 30_000;
 export const hex = (bytes: Uint8Array) => Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
 
 /**
@@ -178,13 +180,12 @@ export class InboxReads {
     });
   }
 
-  /** Read on where the merged list stops, until it grows. */
-  async more(only?: (route: InboxRoute) => boolean) {
+  /** Read on where the merged list stops, until it has more than `before` items. */
+  async more(only?: (route: InboxRoute) => boolean, before = this.view(only).items.length) {
     if (this.extending) return;
     this.extending = true;
     const { generation } = this;
     try {
-      const before = this.view(only).items.length;
       const compare = compareInboxItems(this.order);
       for (let page = 0; page < 8 && !this.signal.aborted && generation === this.generation; page++) {
         const now = this.view(only);
@@ -243,7 +244,8 @@ export class InboxReads {
     const current = () => !this.signal.aborted && this.entries.get(route.id) === entry;
     const projects = this.filters()?.(route.id), filter = String(projects);
     entry.reading = true;
-    entry.dirty = false;
+    // The next page alone does not answer a refresh that waits for its turn.
+    if (!extend) entry.dirty = false;
     const depth = extend ? 0 : entry.items.length, asked = route.revision, { session } = route;
     this.running++;
     let revision: string | undefined;

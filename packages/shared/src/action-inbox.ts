@@ -167,17 +167,9 @@ export function findInboxProjectGroup(
 ): InboxProjectGroup | undefined {
   return groups.find((group) => group.repositoryKeys.some((key) => selected.repositoryKeys.includes(key)))
     ?? groups.find((group) => group.members.some((member) =>
-      selected.members.some((prior) => prior.owner === member.owner && prior.key === member.key)));
-}
-
-/** How long an item has been open. A clock behind its owner's reads as just now. */
-export function inboxOpenDuration(openedAt: number, now: number): string {
-  const minutes = Math.floor(Math.max(0, now - openedAt) / 60_000);
-  if (minutes < 1) return "just now";
-  if (minutes < 60) return `${minutes}m`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h`;
-  return `${Math.floor(hours / 24)}d`;
+      selected.members.some((prior) => prior.key === member.key
+        // No project is one group, whichever computers have such items now.
+        && (prior.owner === member.owner || member.key === INBOX_NO_PROJECT))));
 }
 
 /** Part of what the operator reads before deciding, in reading order. */

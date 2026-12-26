@@ -113,8 +113,7 @@ export class OperatorRequestService {
   list(filter: FederationOperatorQueueRead = {}): ListOperatorRequestsResponse {
     const serverRequests = this.listPending(filter);
     const scopes = queueScopes(filter);
-    const questions = scopes.flatMap(scope => this.store.listOpenQuestions(scope))
-      .map((entry) => ({ ...entry, threadTitle: this.registry.getThreadInfo(entry)?.title }));
+    const questions = this.listQuestions(filter);
     const seenKeys = filter.backend || filter.threadId
       ? this.store.listSeenKeys([
         ...scopes.flatMap(scope => this.store.listTodoItemKeys(scope)),
@@ -123,6 +122,12 @@ export class OperatorRequestService {
       ])
       : this.store.listSeenKeys();
     return { serverRequests, questions, seenKeys };
+  }
+
+  /** Open questions alone, for a reader that needs no seen marks. */
+  listQuestions(filter: FederationOperatorQueueRead = {}): ListOperatorRequestsResponse["questions"] {
+    return queueScopes(filter).flatMap(scope => this.store.listOpenQuestions(scope))
+      .map((entry) => ({ ...entry, threadTitle: this.registry.getThreadInfo(entry)?.title }));
   }
 
   markSeen(keys: readonly string[]): void {
@@ -168,6 +173,16 @@ export class OperatorRequestService {
           || this.store.listOpenQuestions().some((entry) =>
             entry.backend === event.backend && entry.threadId === threadId))) {
         this.broadcast({ reason: "requests", backend: event.backend, threadId });
+      }
+      return;
+    }
+    if (notification.method === "thread/turnQueue/updated") {
+      // A question whose queued reply never reached its thread can be answered
+      // again. Viewers elsewhere hear about questions, not about the queue.
+      const { threadId, status } = notification.params;
+      if (typeof threadId === "string" && (status === "cancelled" || status === "failed")
+        && this.getOpenQuestionThreadKeys().has(buildThreadIdentityKey(event.backend, threadId))) {
+        this.broadcast({ reason: "questions", backend: event.backend, threadId });
       }
       return;
     }
