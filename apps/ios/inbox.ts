@@ -230,8 +230,15 @@ class InboxDetail {
     this.owner = from.owner;
     this.key = from.item.key;
     this.feedback.setAttribute("role", "status");
+    lifetime.addEventListener("abort", () => this.forget(), { once: true });
     port.detail.append(el("p", "Loading…", "todo-sub"));
     void this.read();
+  }
+
+  // Nothing keeps a secret once its form is gone, not even to come back to.
+  private forget() {
+    for (const { id, secret } of this.shown?.reply.request?.fields ?? []) if (secret) this.answers.delete(id);
+    this.request = undefined;
   }
 
   left(): InboxReturn {
@@ -384,7 +391,9 @@ class InboxDetail {
       box.append(input);
       return input;
     };
-    const choices = kind === "boolean" ? [{ value: "true", label: "Yes" }, { value: "false", label: "No" }] : options;
+    const choices: { value?: string; label: string; description?: string; preview?: string }[] | undefined = kind === "boolean" ? [{ value: "true", label: "Yes" }, { value: "false", label: "No" }]
+      // A radio cannot be taken back, so an optional choice offers none.
+      : kind === "single" && !field.required && options ? [...options, { label: "No answer" }] : options;
     if (!choices) {
       const input = typed(text => { answer.values = text ? [text] : []; }, label, answer.values[0]);
       if (kind === "number") input.inputMode = "decimal";
@@ -394,19 +403,19 @@ class InboxDetail {
     let other: HTMLElement & { value: string } | undefined;
     for (const option of choices) {
       const line = el("label", "", "inbox-option");
-      const input = Object.assign(el("input"), { type: kind === "multi" ? "checkbox" : "radio", name: "field-" + id, value: option.value });
-      input.checked = answer.values.includes(option.value);
+      const input = Object.assign(el("input"), { type: kind === "multi" ? "checkbox" : "radio", name: "field-" + id, value: option.value ?? "" });
+      input.checked = option.value === undefined ? !answer.values.length && !answer.text : answer.values.includes(option.value);
       input.onchange = () => {
-        answer.values = inputs.filter(({ checked }) => checked).map(({ value }) => value);
+        answer.values = choices.flatMap(({ value }, i) => value !== undefined && inputs[i]!.checked ? [value] : []);
         if (kind !== "multi" && other) { other.value = ""; answer.text = undefined; }
         this.gate();
       };
       inputs.push(input);
       const text = el("span", option.label);
-      if ("description" in option && option.description) text.append(el("small", option.description));
+      if (option.description) text.append(el("small", option.description));
       line.append(input, text);
       box.append(line);
-      if ("preview" in option && option.preview) box.append(el("pre", option.preview, "inbox-code"));
+      if (option.preview) box.append(el("pre", option.preview, "inbox-code"));
     }
     if (field.other) {
       other = typed(text => {
@@ -466,8 +475,9 @@ class InboxDetail {
     const { route, shown } = this;
     if (this.busy || this.settling || this.done || !shown || !route?.read || route.state !== "live" || !route.writable) return;
     const given: InboxAnswers = this.answers;
+    // An emptied field is an answer too, or its default would be sent.
     const answers = choice.effect === "allow"
-      ? [...given].filter(([, { values, text }]) => values.length || text).map(([id, { values, text }]) => ({ id, values, ...(text && { text }) })) : [];
+      ? [...given].map(([id, { values, text }]) => ({ id, values, ...(text && { text }) })) : [];
     const asks = JSON.stringify([choice.id, answers]);
     if (this.request?.asks !== asks) this.request = { id: crypto.randomUUID(), asks };
     this.busy = true;

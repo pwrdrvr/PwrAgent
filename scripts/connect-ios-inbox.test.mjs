@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { JSDOM } from "jsdom";
 import { afterEach, expect, it, vi } from "vitest";
 import { openViewer } from "../packages/federation/relay/viewer";
+import { buildOperatorWaits } from "../packages/shared/src/operator-waits";
 import { decisions, inboxFleet, waiting } from "./ios-inbox-fixture.mjs";
 
 vi.mock("../packages/federation/relay/viewer", async importOriginal => ({ ...await importOriginal(), openViewer: vi.fn() }));
@@ -328,4 +329,80 @@ it("starts a to-do with the whole prompt its computer will run", async () => {
   const sent = fleet.calls.filter(({ tag }) => tag === "command");
   expect(sent).toHaveLength(1);
   expect(sent[0].machine).toBe(mini);
+});
+
+// These requests go through the owner's own rules, so the phone cannot send
+// an answer that no owner takes.
+const pending = (method, params) => buildOperatorWaits({ questions: [], seenKeys: [], serverRequests: [{ backend: "codex", createdAt: 1,
+  notification: { method, params: { threadId: "t", requestId: "r", ...params } } }] })[0];
+const asked = (...questions) => buildOperatorWaits({ serverRequests: [], seenKeys: [],
+  questions: [{ backend: "codex", threadId: "t", messageId: "m", createdAt: 1, questions }] })[0];
+const input = questions => pending("item/tool/requestUserInput", { questions: questions.map(question =>
+  ({ header: question.id, question: question.id + "?", isOther: true, isSecret: false, options: [], ...question })) });
+const only = (wait, kind = "question") => inboxFleet([{ id: studio, name: "Studio", items: [waiting("w", kind, "Waiting", minutes(1), { wait })] }]);
+const write = (node, text) => { node.value = text; node.dispatchEvent(new window.Event("input")); };
+
+it.each([
+  ["question", asked({ title: "Why?", options: null }), decision => decision.text, "Because"],
+  ["questionnaire", input([{ id: "why" }]), decision => decision.response.answers.why.answers.join(), "Because"],
+])("sends a typed answer to a %s that lists no options", async (kind, wait, answerOf, text) => {
+  const fleet = only(wait, kind);
+  const { show, open, press, detail } = await phone(fleet);
+  await show();
+  await open("Waiting");
+  write(detail.querySelector("textarea"), text);
+  await press("Send answer");
+  expect(detail.textContent).not.toContain("Choose one of the listed answers");
+  expect(fleet.decisions).toHaveLength(1);
+  expect(answerOf(fleet.decisions[0])).toContain(text);
+});
+
+const every = {
+  text: { type: "string", default: "Bug" }, count: { type: "integer", default: 3 }, urgent: { type: "boolean", default: true },
+  one: { type: "string", enum: ["a", "b"], default: "a" }, many: { type: "array", items: { type: "string", enum: ["x", "y"] }, default: ["x"] },
+};
+it.each([
+  ["keeps", () => {}, { text: "Bug", count: 3, urgent: true, one: "a", many: ["x"] }],
+  ["clears", detail => {
+    const [text, count] = detail.querySelectorAll("textarea");
+    write(text, "");
+    write(count, "");
+    detail.querySelector("input[value=x]").click();
+    detail.querySelector("input[value=false]").click();
+    [...detail.querySelectorAll("label")].find(({ textContent }) => textContent === "No answer").click();
+  }, { text: "", count: null, urgent: false, one: "", many: [] }],
+  ["changes", detail => {
+    const [text, count] = detail.querySelectorAll("textarea");
+    write(text, "Task");
+    write(count, "5");
+    for (const value of ["false", "b", "y"]) detail.querySelector("input[value=" + value + "]").click();
+  }, { text: "Task", count: 5, urgent: false, one: "b", many: ["x", "y"] }],
+])("sends what an app's form shows when the person %s its defaults", async (_, edit, content) => {
+  const fleet = only(pending("mcpServer/elicitation/request", { serverName: "linear", message: "File it?", mode: "form",
+    requestedSchema: { type: "object", properties: every } }), "mcp-input");
+  const { show, open, press, detail } = await phone(fleet);
+  await show();
+  await open("Waiting");
+  edit(detail);
+  await press("Send");
+  expect(fleet.decisions).toMatchObject([{ response: { action: "accept", content } }]);
+});
+
+it("forgets a secret when the app is left, and keeps the other answers", async () => {
+  const fleet = only(input([{ id: "token", isSecret: true }, { id: "region" }]), "questionnaire");
+  const { show, open, press, detail, tick } = await phone(fleet);
+  await show();
+  await open("Waiting");
+  write(detail.querySelector("input[type=password]"), "hunter2");
+  write(detail.querySelector("textarea"), "EU");
+  for (const hidden of [true, false]) {
+    Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+    document.dispatchEvent(new window.Event("visibilitychange"));
+    await tick(1000);
+  }
+  expect(detail.querySelector("input[type=password]").value).toBe("");
+  expect(detail.querySelector("textarea").value).toBe("EU");
+  write(detail.querySelector("input[type=password]"), "again");
+  await press("Send answers");
+  expect(fleet.decisions).toMatchObject([{ response: { answers: { token: { answers: ["again"] }, region: { answers: ["EU"] } } } }]);
 });

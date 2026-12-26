@@ -213,7 +213,11 @@ export type InboxField = {
   value?: string[];
 };
 
-/** The operator's answer to one field: chosen values, and any typed text. */
+/**
+ * The operator's answer to one field. `values` holds what was chosen, or what
+ * was typed into a field without options. `text` is an answer of the
+ * operator's own beside the options. No value means the field was left empty.
+ */
 export type InboxFieldAnswer = { values: string[]; text?: string };
 export type InboxAnswers = ReadonlyMap<string, InboxFieldAnswer>;
 

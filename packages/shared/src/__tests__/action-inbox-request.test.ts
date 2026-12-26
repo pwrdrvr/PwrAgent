@@ -135,5 +135,9 @@ describe("action inbox requests", () => {
     expect(decision.type === "reply" && parseCodexAsyncQuestionReply(decision.text)).toEqual([expect.objectContaining({ answer: "B", question: "Which?" })]);
     expect(resolveInboxDecision(wait, INBOX_DISMISS_CHOICE, none)).toEqual({ type: "dismiss" });
     expect(() => resolveInboxDecision(wait, INBOX_SUBMIT_CHOICE, new Map([["1", { values: [] }]]))).toThrow("Write an answer");
+    // A field without options holds what was typed as its value.
+    const typed = resolveInboxDecision(wait, INBOX_SUBMIT_CHOICE, new Map([["0", { values: [] }], ["1", { values: [" Because "] }]]));
+    expect(typed.type === "reply" && parseCodexAsyncQuestionReply(typed.text)).toEqual([expect.objectContaining({ answer: "Because", question: "Why?" })]);
+    expect(() => resolveInboxDecision(wait, INBOX_SUBMIT_CHOICE, new Map([["0", { values: ["C"] }]]))).toThrow("listed answers");
   });
 });

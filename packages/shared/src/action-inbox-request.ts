@@ -339,15 +339,20 @@ function questionnaireResponse(wait: OperatorWait, answers: InboxAnswers) {
   return buildQuestionnaireResponse(answered);
 }
 
+/** What was typed: beside the options, or as a field without any. */
+function typedAnswer(answer: InboxFieldAnswer | undefined, options: readonly unknown[] | null | undefined): string {
+  return answer?.text?.trim() || (!options?.length && answer?.values[0]?.trim()) || "";
+}
+
 function questionnaireAnswer(
   question: PendingQuestionnaireQuestion,
   answer: InboxFieldAnswer | undefined,
 ): PendingQuestionnaireAnswer | null {
   if (!answer) return null;
-  const text = answer.text?.trim() ?? "";
+  const text = typedAnswer(answer, question.options);
   if (text && !question.allowFreeform) throw new InboxDecisionError("Choose one of the listed answers.");
   const chosen = question.options.filter((option) => answer.values.includes(option.label));
-  if (answer.values.some((value) => !question.options.some((option) => option.label === value))) {
+  if (question.options.length && answer.values.some((value) => !question.options.some((option) => option.label === value))) {
     throw new InboxDecisionError("Choose one of the listed answers.");
   }
   if (question.multiSelect && !(question.otherAnswerExclusive && text)) {
@@ -362,8 +367,9 @@ function questionReply(wait: OperatorWait, answers: InboxAnswers): string {
   const question = wait.question!;
   const text = formatCodexAsyncQuestionReply(question.questions.flatMap((entry, index) => {
     const answer = answers.get(String(index));
-    const value = answer?.text?.trim() || answer?.values[0]?.trim() || "";
-    if (!answer?.text?.trim() && value && !entry.options?.includes(answer!.values[0]!)) {
+    const typed = typedAnswer(answer, entry.options);
+    const value = typed || answer?.values[0]?.trim() || "";
+    if (!typed && value && !entry.options?.includes(answer!.values[0]!)) {
       throw new InboxDecisionError("Choose one of the listed answers.");
     }
     return value ? [{ questionItemId: codexAsyncQuestionItemId(question.messageId, index), question: entry.title, answer: value }] : [];

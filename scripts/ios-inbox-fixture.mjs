@@ -2,15 +2,21 @@
 // Everything they say goes through the registered codec, so a field the
 // protocol does not carry cannot appear here.
 import { ReadError, tuple } from "../packages/federation/relay/viewer";
+import { buildInboxRequestDetail, InboxDecisionError, resolveInboxDecision } from "../packages/shared/src/action-inbox-request";
 import { WireErrorCode } from "../packages/shared/src/contracts/pwf3";
 import { encodeInboxReply } from "../packages/shared/src/contracts/pwf3-registry";
+
+/** What an owner sends: no unset field, as its own encoder drops them. */
+const set = value => Array.isArray(value) ? value.map(set) : value && typeof value === "object"
+  ? Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== undefined && entry !== false).map(([key, entry]) => [key, set(entry)])) : value;
+const requestOf = ({ title, sections, fields, choices, note }) => set({ title, sections, fields, choices, note });
 
 const seed = (length, value) => new Uint8Array(length).fill(value);
 
 /** `machines[0]` is the paired computer. It carries the others. */
 export function inboxFleet(machines, { version = 11, scopes = 15 } = {}) {
   for (const machine of machines) Object.assign(machine, { state: "included", access: 7, version, items: [], revision: 1, ...machine });
-  const calls = [], listeners = new Set();
+  const calls = [], decisions = [], listeners = new Set();
   let sequence = 0, hold;
   const summary = ({ items, revision, silent }) => silent ? undefined : tuple(items.length, seed(8, revision));
   const metadata = () => tuple(machines.map((machine, i) => {
@@ -46,9 +52,15 @@ export function inboxFleet(machines, { version = 11, scopes = 15 } = {}) {
     const entry = machine.items.find(({ item }) => item.key === call.get(tag === "item" ? 2 : 3));
     if (!entry) throw new ReadError(WireErrorCode.ERR_RESOURCE_NOT_FOUND, "Closed", false);
     const digest = seed(32, entry.version ?? 1);
-    if (tag === "item") return encodeInboxReply("item", { item: entry.item, digest, ...(entry.todo ? { todo: entry.todo } : { request: entry.request }) });
+    if (tag === "item") return encodeInboxReply("item", { item: entry.item, digest, ...(entry.todo ? { todo: entry.todo } : { request: entry.wait ? requestOf(buildInboxRequestDetail(entry.wait)) : entry.request }) });
     if (machine.loses) { machine.loses--; throw new Error("Connection lost"); }
     if (call.get(4)[0] !== digest[0]) throw new ReadError(WireErrorCode.ERR_CONFLICT, "This request changed. Read it again.", false);
+    if (entry.wait) try {
+      decisions.push(resolveInboxDecision(entry.wait, call.get(5), new Map((call.get(6) ?? []).map(answer => [answer.get(1), { values: answer.get(2), text: answer.get(3) }]))));
+    } catch (error) {
+      if (!(error instanceof InboxDecisionError)) throw error;
+      throw new ReadError(WireErrorCode.ERR_INVALID_REQUEST, error.message, false);
+    }
     machine.items = machine.items.filter(other => other !== entry);
     fleet.change(machine);
     return encodeInboxReply("decide", { outcome: entry.outcome ?? "answered" });
@@ -56,6 +68,8 @@ export function inboxFleet(machines, { version = 11, scopes = 15 } = {}) {
 
   const fleet = {
     calls, machines,
+    /** What each owner did with an answer to a real pending request. */
+    decisions,
     /** One computer's inbox moved, and the paired computer says so. */
     change(machine) {
       if (machine) machine.revision++;
