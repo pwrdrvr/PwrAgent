@@ -49,7 +49,7 @@ async function replay(s: fc.Scheduler, commands: readonly Command[]) {
         params: { threadId: "t", turnId: "turn", requestId: "1", itemId: state.edit, reason: state.edit } } as AppServerPendingRequestNotification }] : [],
       questions: state.ask ? [{ backend: "codex", threadId: "t", messageId: state.ask, createdAt: 2, questions: [{ title: state.ask, options: null }] }] : [],
     }),
-    replied: new Map(), dependencies: () => [], todos: () => [], todo: async todo => todo,
+    replied: new Map(), queued: () => [], dependencies: () => [], todos: () => [], todo: async todo => todo,
     entries: () => step("entries", () => []),
     respond: () => {
       if (!state.edit) throw new Error("No pending server request matched");

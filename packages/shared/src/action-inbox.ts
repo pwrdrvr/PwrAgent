@@ -172,6 +172,9 @@ export function findInboxProjectGroup(
         && (prior.owner === member.owner || member.key === INBOX_NO_PROJECT))));
 }
 
+/** The most parts one request may have on the wire, and the UTF-8 bytes of one answer to it. */
+export const inboxLimits = { sections: 1024, fields: 128, options: 256, answerBytes: 8192 } as const;
+
 /** Part of what the operator reads before deciding, in reading order. */
 export type InboxSection = {
   kind: "text" | "code" | "diff" | "fact" | "warning";

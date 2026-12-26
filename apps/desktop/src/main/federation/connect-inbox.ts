@@ -6,6 +6,7 @@ import {
   buildInboxRequestDetail, INBOX_DISMISS_CHOICE, inboxNeedsTranscript, InboxDecisionError, resolveInboxDecision,
   type InboxRequestOptions,
 } from "@pwragent/shared/action-inbox-request";
+import { codexAsyncQuestionReplyMessageId, parseCodexAsyncQuestionReply } from "@pwragent/shared/codex-async-questions";
 import type { SubmitServerRequestRequest } from "@pwragent/shared/contracts/agent";
 import { buildThreadIdentityKey, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { AppServerBackendKind, AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
@@ -42,6 +43,8 @@ export interface ConnectInboxPort {
   reply(request: { backend: AppServerBackendKind; threadId: string; text: string }): Promise<string>;
   /** Whether that entry still waits or was taken. Neither holds once it is cancelled or fails. */
   replying(queueEntryId: string): boolean;
+  /** The text of each message that waits in the thread's queue, whoever sent it. */
+  queued(thread: { backend: AppServerBackendKind; threadId: string }): Iterable<string>;
   dismiss(request: { backend: AppServerBackendKind; threadId: string; messageId: string }): void;
 }
 
@@ -100,9 +103,16 @@ export class ConnectInbox {
     private readonly index: (signal: AbortSignal) => Promise<Inventory>) {}
 
   /** A reply that never reached its thread leaves the question to be answered. */
-  private hasReply(key: string) {
+  private hasReply({ key, question }: OperatorWait) {
+    if (!question) return false;
     const entry = this.port.replied.get(key);
-    return this.port.replied.has(key) && (entry === undefined || this.port.replying(entry));
+    if (this.port.replied.has(key) && (entry === undefined || this.port.replying(entry))) return true;
+    // A desktop's answer waits in the same queue.
+    for (const text of this.port.queued(question)) {
+      if (parseCodexAsyncQuestionReply(text)?.some(({ questionItemId }) =>
+        codexAsyncQuestionReplyMessageId(questionItemId) === question.messageId)) return true;
+    }
+    return false;
   }
 
   private read(index: Inventory, decides: boolean) {
@@ -126,7 +136,7 @@ export class ConnectInbox {
         key: wait.key, kind: wait.kind, label: boundedText(operatorWaitLabel(wait), 80), title: boundedText(wait.title, 200),
         detail: wait.detail && boundedText(wait.detail, 200), openedAtMs: wait.createdAt,
         ...place(thread), project: undefined,
-        blocking: isBlockingWait(wait) || undefined, answered: this.hasReply(wait.key) || undefined,
+        blocking: isBlockingWait(wait) || undefined, answered: this.hasReply(wait) || undefined,
       } };
     });
     for (const todo of this.port.todos()) if (todo.status === "open") add(operatorTodoItemKey(todo.id), todo.backend, todo.threadId, thread => {
@@ -207,11 +217,12 @@ export class ConnectInbox {
     const { item, wait, todo, thread } = this.find(key, index, decides);
     if (todo) {
       const card = await this.port.todo(todo);
-      return { item, digest: sha256(todo.id, String(todo.updatedAt)), request: undefined,
-        todo: todoDetail(card, connectTodoRow(card, thread, this.todos)) };
+      const detail = todoDetail(card, connectTodoRow(card, thread, this.todos));
+      // A default that its start would use can change while the card does not.
+      return { item, digest: sha256(todo.id, String(todo.updatedAt), JSON.stringify(detail.sections)), request: undefined, todo: detail };
     }
     const { digest, detail } = this.present(wait!, await this.options(wait!, thread));
-    const answered = this.hasReply(key);
+    const answered = this.hasReply(wait!);
     return { item, digest, todo: undefined, request: {
       title: detail.title, sections: detail.sections,
       fields: answered ? [] : detail.fields.map(field => ({
@@ -278,7 +289,7 @@ export class ConnectInbox {
     if (!this.present(wait, options).digest.equals(digest)) {
       throw new InboxRefusal(E.ERR_CONFLICT, "This request changed. Review it again before you answer.");
     }
-    if (this.hasReply(key) && choice !== INBOX_DISMISS_CHOICE) {
+    if (this.hasReply(wait) && choice !== INBOX_DISMISS_CHOICE) {
       throw new InboxRefusal(E.ERR_CONFLICT, "An answer to this question was already sent.");
     }
     let decision;

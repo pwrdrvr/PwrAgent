@@ -1,10 +1,11 @@
-import type {
-  InboxAnswers,
-  InboxChoice,
-  InboxField,
-  InboxFieldAnswer,
-  InboxRequestDetail,
-  InboxSection,
+import {
+  inboxLimits,
+  type InboxAnswers,
+  type InboxChoice,
+  type InboxField,
+  type InboxFieldAnswer,
+  type InboxRequestDetail,
+  type InboxSection,
 } from "./action-inbox";
 import { approvalChoices, type ApprovalChoice } from "./approval-choices";
 import { codexAsyncQuestionItemId, formatCodexAsyncQuestionReply } from "./codex-async-questions";
@@ -79,11 +80,12 @@ export function buildInboxRequestDetail(
 /** Cut an oversized request, and never offer to allow what was cut. */
 function complete(detail: InboxRequestDetail): InboxRequestDetail {
   let left = MAX_INBOX_DETAIL_LENGTH - JSON.stringify([detail.fields, detail.choices]).length;
-  let cut = left < 0;
+  let cut = left < 0 || detail.fields.length > inboxLimits.fields
+    || detail.fields.some(({ options }) => options !== undefined && options.length > inboxLimits.options);
   const sections: InboxSection[] = [];
   for (const section of detail.sections) {
     const size = section.text.length + (section.label?.length ?? 0) + 32;
-    if (size > left) {
+    if (size > left || sections.length === inboxLimits.sections) {
       cut = true;
       if (left > 400) sections.push({ ...section, text: wholeCharacters(section.text, left - 200) });
       break;

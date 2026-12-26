@@ -14945,6 +14945,13 @@ export class DesktopBackendRegistry {
     return this.threadTurnQueue.locateQueuedEntry(entryId);
   }
 
+  /** The text of each message that waits in a thread's queue. */
+  *queuedTexts(thread: { backend: AppServerBackendKind; threadId: string }): IterableIterator<string> {
+    for (const { input } of this.threadTurnQueue.iterateQueuedEntries(thread)) {
+      for (const item of input) if (item.type === "text") yield item.text;
+    }
+  }
+
   hasQueuedTurn(request: ReadQueuedTurnRequest): boolean {
     return this.threadTurnQueue.hasQueuedEntry(request);
   }
