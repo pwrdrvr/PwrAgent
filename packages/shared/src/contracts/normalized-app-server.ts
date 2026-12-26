@@ -3324,6 +3324,11 @@ export type AppServerNotification =
       params: AppServerThreadTurnRecoveryStatus;
     }
   | {
+      /** Sent when the owner stores a finished turn's usage row, which its transcript shows. */
+      method: "thread/usageActivity/recorded";
+      params: { threadId: string; turnId?: string };
+    }
+  | {
       method: "thread/pricing/updated";
       params: {
         /** Owner listeners may receive changed turn lines. Viewers refetch their selected display. */

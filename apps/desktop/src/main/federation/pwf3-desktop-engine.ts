@@ -3168,6 +3168,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const maxRetries = 3;
     let rawTurns: { turnId: string; items: HistorySegment[]; bytes: number }[] = [];
     let reusedTurns: DecodedNativeTurn[] | undefined;
+    let reusedPage: CachedNativeLatestPage | undefined;
     let before: string | undefined;
     // An owner on v16 reports when anything before the running turn last
     // changed. An older one cannot, so every read fetches its full page.
@@ -3176,6 +3177,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     for (let attempt = 0; ; attempt++) {
       rawTurns = [];
       reusedTurns = undefined;
+      reusedPage = undefined;
       earlierRevision = undefined;
       before = request.before?.slice(historyPrefix.length);
       const cached = cache?.get(cacheKey);
@@ -3261,6 +3263,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
                 const hasEarlier = startIndex > 0 || cached.hasPreviousPage;
                 before = hasEarlier ? prefix[0]?.turnId : undefined;
                 reusedTurns = [...prefix, { turnId, bytes, ...latest }];
+                reusedPage = cached;
                 break;
               }
             }
@@ -3319,7 +3322,8 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         let pages = nativeLatestPages.get(sessionSignal);
         if (!pages) nativeLatestPages.set(sessionSignal, pages = new Map());
         pages.delete(cacheKey);
-        pages.set(cacheKey, {
+        // A smaller read keeps the larger page for the reader that asked for it.
+        pages.set(cacheKey, reusedPage ? { ...reusedPage, turns: [...reusedPage.turns.slice(0, -1), turns.at(-1)!] } : {
           peer: client.peer,
           hasPreviousPage: !!before,
           turns,

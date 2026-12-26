@@ -55,7 +55,9 @@ const nonTranscriptHistoryCursorMethods: ReadonlySet<string> = new Set([
 ]);
 
 // These advance the cursor but never change a row of any turn.
-const stateMethods: ReadonlySet<string> = new Set(["thread/status/changed", "serverRequest/resolved"]);
+const stateMethods: ReadonlySet<string> = new Set([
+  "thread/status/changed", "serverRequest/resolved", "navigation/invalidated", "thread/goal/updated",
+]);
 
 // The turn an event names, unless it reports a turn starting, ending or being
 // rerouted. Such an event can change which turn is the latest.
@@ -100,10 +102,11 @@ export function createHistoryJournal(activeTurn: (thread: { backend: AppServerBa
       const current = entries.get(key(backend, params.threadId));
       if (!current) return;
       const active = activeTurn({ backend, threadId: params.threadId });
-      if ((method === "item/started" || method === "thread/subAgents/updated") && active) return;
+      const turn = changedTurn(notification);
+      if (active && (method === "thread/subAgents/updated" || (method === "item/started" && (turn ?? active) === active))) return;
       current.seq++;
       if (stateMethods.has(method)) return;
-      if (!active || changedTurn(notification) !== active) current.earlier = current.seq;
+      if (!active || turn !== active) current.earlier = current.seq;
     },
   };
 }

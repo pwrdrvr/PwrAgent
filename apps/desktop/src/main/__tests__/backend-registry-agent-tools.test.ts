@@ -1023,6 +1023,38 @@ describe("DesktopBackendRegistry", () => {
       .resolves.toEqual({ backend: "codex", threadId: "gone" });
   });
 
+  // The row it leaves in the sender's transcript can belong to a turn that is
+  // over, and only an event tells a reader that kept that turn.
+  it("reports a message to another thread that could not be sent", async () => {
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["turn/start"] },
+      startTurnError: new Error("The provider is offline"),
+      threads: ["parent-thread", "target-thread"].map(id => ({ id, title: id, titleSource: "explicit", source: "codex", linkedDirectories: [] })),
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient, overlayStore: createOverlayStoreMock(), threadTitleGenerationService: null,
+    });
+    const receipts: string[] = [];
+    registry.onEvent(({ notification }) => {
+      if (notification.method !== "item/completed" || notification.params.threadId !== "parent-thread") return;
+      const { turnId, item } = notification.params as { turnId?: string; item: { text?: string } };
+      receipts.push(`${turnId}: ${item.text}`);
+    });
+    await registry.publishLocalEvent({ backend: "codex", notification: {
+      method: "turn/started", params: { threadId: "parent-thread", turnId: "turn-1", turn: { id: "turn-1" } },
+    } });
+    const response = await codexClient.emitRequest({
+      method: "item/tool/call",
+      params: {
+        threadId: "parent-thread", turnId: "turn-1", callId: "call-1", requestId: "call-1",
+        namespace: "pwragent", tool: "send_message_to_thread",
+        arguments: { backend: "codex", threadId: "target-thread", prompt: "Please pick up the CI failure." },
+      },
+    } as AppServerPendingRequestNotification);
+    expect(response).toMatchObject({ success: false });
+    expect(receipts).toEqual([expect.stringMatching(/^turn-1: .*target-thread/s)]);
+  });
+
   it("sends a follow-up prompt to another thread from an active turn", async () => {
     const codexClient = new MockBackendClient({
       initializeResult: { methods: ["turn/start"] },

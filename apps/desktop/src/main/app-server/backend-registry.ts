@@ -29049,7 +29049,7 @@ export class DesktopBackendRegistry {
           });
         }
       } else if (correspondenceRecorded) {
-        this.correspondenceStore.update(source, correspondenceId, {
+        this.updateCorrespondenceStatus(source, correspondenceId, {
           state: "failed",
         });
       }

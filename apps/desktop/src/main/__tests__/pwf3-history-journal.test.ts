@@ -15,8 +15,13 @@ it.each([
   ["the turn's start", "turn/started", { turn: { id: "running" } }, true, true],
   ["the turn's end", "turn/completed", { turnId: "running" }, true, true],
   ["a status change", "thread/status/changed", {}, true, false],
+  ["a sidebar row's change", "navigation/invalidated", {}, true, false],
+  ["a goal's progress", "thread/goal/updated", {}, true, false],
   ["streamed text", "item/agentMessage/delta", { turnId: "running" }, false, false],
-  ["a started row while a turn runs", "item/started", { turnId: "running" }, false, false],
+  ["a started row of the running turn", "item/started", { turnId: "running" }, false, false],
+  ["a started row that names no turn", "item/started", {}, false, false],
+  ["a started row of an earlier turn", "item/started", { turnId: "settled" }, true, true],
+  ["a finished turn's stored usage", "thread/usageActivity/recorded", { turnId: "settled" }, true, true],
 ] as const)("records %s", (_, method, params, moves, earlier) => {
   const journal = createHistoryJournal(() => "running");
   const [cursor, revision] = [journal.cursor(thread), journal.earlierRevision(thread)];
