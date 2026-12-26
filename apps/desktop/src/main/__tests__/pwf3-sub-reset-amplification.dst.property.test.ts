@@ -251,7 +251,7 @@ describe("PWFv3 SUB_RESET amplification controlled scaling probes (K = 5, 10, 20
     }
   });
 
-  it("transfers O(K) turns instead of O(K * page_size) across K = 5, 10, 20 spaced mid-turn refreshes on a 20-turn thread", async () => {
+  it("transfers O(K + page_size) turns instead of O(K * page_size) across K = 5, 10, 20 spaced mid-turn refreshes on a 20-turn thread", async () => {
     const pageSize = 20;
     const transferredByK: number[] = [];
 
@@ -275,7 +275,8 @@ describe("PWFv3 SUB_RESET amplification controlled scaling probes (K = 5, 10, 20
         expect(refreshed.threadStatus).toBe("active");
         expect(refreshed.replay.entries.at(-1)?.id).toBe(`tool:turn-${pageSize - 1}:${tool - 1}`);
       }
-      // Final turn-completion refresh must also reuse the 19 settled earlier turns.
+      expect(harness.counters().turnsTransferred).toBe(toolCount);
+      // The turn-completion refresh probes once, then rereads the full page.
       epoch += 1n;
       turns[turns.length - 1] = makeTurn(pageSize - 1, "completed", toolCount);
       const completed = await harness.backend.readThread({ ...THREAD, limit: pageSize });
@@ -284,12 +285,12 @@ describe("PWFv3 SUB_RESET amplification controlled scaling probes (K = 5, 10, 20
 
       const { turnsTransferred } = harness.counters();
       transferredByK.push(turnsTransferred);
-      // Exactly 1 turn per mid-turn refresh + 1 turn for completion = K + 1,
-      // eliminating the * page_size (20x) multiplier.
-      expect(turnsTransferred).toBe(toolCount + 1);
+      // Exactly 1 turn per mid-turn refresh, plus one probe and one page for
+      // completion, eliminating the * page_size (20x) multiplier.
+      expect(turnsTransferred).toBe(toolCount + 1 + pageSize);
     }
 
-    expect(transferredByK).toEqual([6, 11, 21]);
+    expect(transferredByK).toEqual([26, 31, 41]);
   });
 
   it("scopes NativeEventSubscriptionManager resets to the reset thread without triggering peer-wide navigation or cross-thread invalidations", () => {
@@ -463,8 +464,49 @@ describe("Incremental readNativeThread differential oracle MBT", () => {
           }
         },
       ),
-      { numRuns: dstRunCount(50) },
+      {
+        numRuns: dstRunCount(50),
+        examples: [
+          // A rewind makes the cached turn the latest again, after an earlier
+          // settled turn gained a row. The turn ID alone cannot show that.
+          [[
+            { kind: "startTurn", inProgressTaskInEarlier: false },
+            { kind: "read", limit: 4 },
+            { kind: "finishTurn", status: "completed" },
+            { kind: "startTurn", inProgressTaskInEarlier: true },
+            { kind: "rewind", dropCount: 1 },
+            { kind: "read", limit: 4 },
+          ]],
+        ],
+      },
     );
+  });
+
+  it("shows a late edit to a settled turn once the running turn ends", async () => {
+    let epoch = 1n;
+    const turns: TurnSpec[] = [makeTurn(0, "completed", 1), makeTurn(1, "in_progress")];
+    const cachedHarness = makeNativeReadClient(() => turns, () => ({ epoch, seq: 0n }));
+    await cachedHarness.backend.readThread({ ...THREAD, limit: 10 });
+
+    // Claude adds a finished task's files to the completed row that started
+    // it, which can belong to an earlier turn than the running one.
+    epoch += 1n;
+    turns[0]!.entries = turns[0]!.entries.map((entry) => entry.type === "activity"
+      ? {
+          ...entry,
+          details: entry.details.map((detail) => ({
+            ...detail,
+            outputFiles: [{ kind: "resource" as const, server: "reports", name: "Summary", uri: "reports:1" }],
+          })),
+        }
+      : entry);
+    turns[1] = makeTurn(1, "completed");
+
+    const completed = await cachedHarness.backend.readThread({ ...THREAD, limit: 10 });
+    const fresh = await makeNativeReadClient(() => turns, () => ({ epoch, seq: 0n }))
+      .backend.readThread({ ...THREAD, limit: 10 });
+    expect(JSON.stringify(fresh.replay.entries)).toContain("reports:1");
+    expect(completed.replay.entries).toEqual(fresh.replay.entries);
   });
 
   it("recovers cleanly on rewind without duplicating the preceding turn (MBT counterexample)", async () => {

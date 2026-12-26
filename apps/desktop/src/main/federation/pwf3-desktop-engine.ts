@@ -2749,17 +2749,21 @@ export function inferNativeThreadStatus(
   return trailingInProgress ? "active" : undefined;
 }
 
-async function transcript(client: Client, thread: ThreadKey, turnId: string, items: HistorySegment[], signal: AbortSignal, desktop = false) {
-  const entries: AppServerThreadEntry[] = [];
-  const messages: AppServerThreadMessage[] = [];
-  const downloaded = new Map<string, string>();
+type TranscriptItem = Pick<HistorySegment, "itemId" | "role"> & {
+  entry?: AppServerThreadEntry;
+  content: string;
+  resources: Map<number, ResourceRef>;
+};
+
+// Validate and decode a turn without downloading its media.
+function transcriptItems(turnId: string, items: HistorySegment[], desktop: boolean): TranscriptItem[] {
+  const parsed: TranscriptItem[] = [];
   for (let i = 0; i < items.length;) {
     const { itemId, role } = items[i]!;
     const start = i;
     while (items[i]?.itemId === itemId && items[i]?.entry) i++;
     const entry = i > start ? decodeEntry(turnId, items.slice(start, i)) : undefined;
     const text: string[] = [];
-    const images = new Map<number, string>();
     const resources = new Map<number, ResourceRef>();
     const slots = entry ? validateImageSlots(entry) : 0;
     let offset = 0;
@@ -2782,6 +2786,17 @@ async function transcript(client: Client, thread: ThreadKey, turnId: string, ite
         resources.set(slot, ref);
       }
     }
+    parsed.push({ itemId, role, entry, content: text.join(""), resources });
+  }
+  return parsed;
+}
+
+async function loadTranscript(client: Client, thread: ThreadKey, turnId: string, items: TranscriptItem[], signal: AbortSignal, desktop: boolean) {
+  const entries: AppServerThreadEntry[] = [];
+  const messages: AppServerThreadMessage[] = [];
+  const downloaded = new Map<string, string>();
+  for (const { itemId, role, entry, content, resources } of items) {
+    const images = new Map<number, string>();
     for (const [slot, ref] of resources) {
       let url = downloaded.get(ref.transferId);
       if (!url) {
@@ -2791,7 +2806,6 @@ async function transcript(client: Client, thread: ThreadKey, turnId: string, ite
       }
       images.set(slot, url);
     }
-    const content = text.join("");
     if (entry) {
       if (entry.type === "message") {
         entry.text = content;
@@ -2817,6 +2831,10 @@ async function transcript(client: Client, thread: ThreadKey, turnId: string, ite
     } else throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
   }
   return { entries, messages };
+}
+
+async function transcript(client: Client, thread: ThreadKey, turnId: string, items: HistorySegment[], signal: AbortSignal, desktop = false) {
+  return await loadTranscript(client, thread, turnId, transcriptItems(turnId, items, desktop), signal, desktop);
 }
 
 async function projectNames(read: (cursor?: Uint8Array) => Promise<{ items: { name: string }[]; nextCursor?: Uint8Array }>) {
@@ -3207,11 +3225,11 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const cache = !request.before ? this.nativeLatestCache.get(client) : undefined;
     const maxRetries = 3;
     let rawTurns: { turnId: string; items: HistorySegment[] }[] = [];
-    let reusedPrefix: DecodedNativeTurn[] | undefined;
+    let reusedTurns: DecodedNativeTurn[] | undefined;
     let before: string | undefined;
     for (let attempt = 0; ; attempt++) {
       rawTurns = [];
-      reusedPrefix = undefined;
+      reusedTurns = undefined;
       before = request.before?.slice(historyPrefix.length);
       const cached = cache?.get(cacheKey);
       const canProbeLatestTurn = Boolean(
@@ -3267,18 +3285,28 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
           }
           before = page.earlierTurnId;
           if (before && before !== page.turns.at(-1)?.turnId) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
-          // On a mid-turn latest-page refresh, reuse immutable settled earlier turns
+          // On a mid-turn latest-page refresh, reuse the cached settled earlier turns
           // when the single freshly fetched trailing turn still matches the cached
-          // active turn and still has earlier turns behind it.
+          // active turn, still has earlier turns behind it, and is still active.
+          // Once that turn ends, its ID proves nothing about the turns before it:
+          // a later turn can start and be rewound, and the owner can still edit a
+          // settled turn. A read after the turn ends therefore fetches the full
+          // page. Check the status before downloading media that read fetches too.
           if (probedLatest && cached) {
             const cachedLatest = cached.turns[cached.turns.length - 1]!;
             if (rawTurns.length === 1 && rawTurns[0]!.turnId === cachedLatest.turnId && before === cachedLatest.turnId) {
-              const prefixCount = Math.min(limit - 1, cached.turns.length - 1);
-              const startIndex = cached.turns.length - 1 - prefixCount;
-              reusedPrefix = cached.turns.slice(startIndex, cached.turns.length - 1);
-              const hasEarlier = startIndex > 0 || cached.hasPreviousPage;
-              before = hasEarlier ? reusedPrefix[0]?.turnId : undefined;
-              break;
+              const { turnId, items } = rawTurns[0]!;
+              const parsed = transcriptItems(turnId, items, true);
+              if (inferNativeThreadStatus(parsed.flatMap(({ entry }) => entry ?? [])) === "active") {
+                const latest = await loadTranscript(client, thread, turnId, parsed, signal, true);
+                const prefixCount = Math.min(limit - 1, cached.turns.length - 1);
+                const startIndex = cached.turns.length - 1 - prefixCount;
+                const prefix = cached.turns.slice(startIndex, cached.turns.length - 1);
+                const hasEarlier = startIndex > 0 || cached.hasPreviousPage;
+                before = hasEarlier ? prefix[0]?.turnId : undefined;
+                reusedTurns = [...prefix, { turnId, ...latest }];
+                break;
+              }
             }
             cache?.delete(cacheKey);
             // On a probe miss where earlier turns still exist, restart cleanly
@@ -3302,18 +3330,14 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         if (attempt >= maxRetries || signal.aborted || remainingBudgetMs() <= 0 || !retryable) throw error;
       }
     }
-    const turns: DecodedNativeTurn[] = [];
-    for (const turn of rawTurns) {
-      const decoded = await transcript(client, thread, turn.turnId, turn.items, signal, true);
-      turns.push({ turnId: turn.turnId, ...decoded });
-    }
-    if (reusedPrefix) {
-      // `turns` is built newest-first before reversing below.
-      for (let i = reusedPrefix.length - 1; i >= 0; i--) {
-        turns.push(reusedPrefix[i]!);
+    const turns: DecodedNativeTurn[] = reusedTurns ?? [];
+    if (!reusedTurns) {
+      for (const turn of rawTurns) {
+        const decoded = await transcript(client, thread, turn.turnId, turn.items, signal, true);
+        turns.push({ turnId: turn.turnId, ...decoded });
       }
+      turns.reverse();
     }
-    turns.reverse();
     const entries = turns.flatMap(turn => turn.entries);
     const messages = turns.flatMap(turn => turn.messages);
     const toolAccounting = request.includeAccounting || request.display?.resource === "tools"
