@@ -30,9 +30,8 @@ import { belongs, combine, pairedWith, serves, through } from "./combined";
 import { TodoReads } from "./todo-reads";
 import { followStart, LaunchControls, launchState, launchValues, lostAnswer, lostMisses, modelItems, modelValue, parseModelValue, Pick, pickModel, pickSetting, type LaunchPicks, type LaunchPlace } from "./launch";
 import { decodeLaunchTargets, decodeTodos, refusalText, renderTodoCard, type ConnectLaunchTargets, type ConnectTodo } from "./todos";
+import { PendingReplies, type Pending } from "./pending-replies";
 
-
-type Pending = { id: string; created: number; text: string; images?: StoredImage[]; thread: Thread; device: string; host: string };
 type Viewer = Awaited<ReturnType<typeof openViewer>>;
 type Cursor = string | Uint8Array;
 
@@ -216,8 +215,12 @@ const drafts = new Map<string, string>();
 // Images belong to a draft as its text does, under the same key. Their bytes
 // are files on this iPhone until the message is answered for.
 const draftImages = new Map<string, DraftImages>();
-// Files that a computer's unconfirmed reply still needs, once it is known.
-const heldImages = new Map<string, string[]>();
+const receipts = new WeakMap<Computer, PendingReplies>();
+function replies(host: Computer) {
+  let store = receipts.get(host);
+  if (!store) receipts.set(host, store = new PendingReplies(host, vault));
+  return store;
+}
 type NewThreadDraft = {
   text: string; images: DraftImages; owner?: string; project?: string; backend?: string;
   /** The last Start, and what it asked for. Asking for the same again must repeat it exactly. */
@@ -396,9 +399,10 @@ function imagesOf(host: Computer, key: string) {
 // Delete files that no draft and no unconfirmed reply names. The bridge runs
 // calls in order, so a file written after this one is never in question.
 async function sweepImages(host: Computer) {
-  const held = heldImages.get(host.id);
-  if (!held || !localReady.has(host)) return;
-  const kept = new Set(held);
+  const held = receipts.get(host);
+  if (!held?.ready || !localReady.has(host)) return;
+  const kept = new Set<string>();
+  for (const item of held.items.values()) for (const image of item.images ?? []) kept.add(image.id);
   for (const [key, images] of draftImages) if (JSON.parse(key)[0] === host.id) for (const id of images.ids) kept.add(id);
   await vault("sweepImages", host.id, JSON.stringify([...kept]));
 }
@@ -432,11 +436,10 @@ async function pickPhotos(images: DraftImages, update: string | undefined) {
 }
 
 async function readPending(host: Computer) {
-  const item = JSON.parse(await vault("read", host.id) || "null") as Pending | null;
-  const pending = item?.host === host.id && item.device === host.device ? item : undefined;
-  heldImages.set(host.id, pending?.images?.map(({ id }) => id) ?? []);
+  const store = replies(host);
+  await store.read();
   void sweepImages(host).catch(() => {});
-  return pending;
+  return store.items;
 }
 
 function saveLocal(host: Computer) {
@@ -698,7 +701,7 @@ type Owner = {
   next?: Cursor;
   updated?: number;
   lastSeen?: number;
-  pending?: Pending;
+  pending?: ReadonlyMap<string, Pending>;
   viewer?: Viewer;
   viewerGen?: number;
   load?: (cursor?: Cursor) => Promise<void>;
@@ -1396,10 +1399,12 @@ function openDashboard(returnTo?: ReviewReturn) {
         // The list can be another one by now, as this iPhone may have slept.
         const list = await listShown(draft);
         if (!computers.some(({ id }) => id === owner.host.id)) throw new Error(name + " is no longer paired with this iPhone.");
+        check(receiptPage.get(1) === reqId && receiptPage.get(2) === (remote ?? owner.host.id));
         const result = receiptPage.get(9);
         if (!(result instanceof Map)) throw new Error("Unexpected response from computer.");
         const createdThreadId = String(result.get(1) ?? "");
         const createdBackend = String(result.get(2) ?? asking);
+        check(createdBackend === asking);
         if (!createdThreadId) throw new Error("Computer returned no thread ID.");
         newThreadSheet.close();
         if (newThread === draft) newThread = emptyThread();
@@ -1905,9 +1910,9 @@ function openDashboard(returnTo?: ReviewReturn) {
     const included = owners.filter(shows);
     const panel = recoveryPanel(included);
     if (panel) nodes.push(panel);
-    for (const owner of pending) {
-      const item = owner.pending!;
-      nodes.push(button("Check delivery · " + displayName(owner.host) + " · " + item.thread.title,
+    for (const owner of pending) for (const item of owner.pending!.values()) {
+      const machine = item.thread.remote ? nameOf(owner.host, item.thread.remote) : displayName(owner.host);
+      nodes.push(button("Check delivery · " + machine + " · " + item.thread.title,
         () => connect(owner.host, item.thread), "notice"));
     }
     for (const owner of problems) {
@@ -2587,7 +2592,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
       });
       if (signal.aborted || stopped) return;
       if ((viewer.scopes & 3) !== 3) return offline("Access removed");
-      let pending: Pending | undefined;
+      let pending: ReadonlyMap<string, Pending>;
       try { pending = await readPending(host); }
       catch { return offline("Storage unavailable"); }
       if (signal.aborted || stopped) return;
@@ -3245,14 +3250,11 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
 
   async function finish(item: Pending, show: () => void) {
     if (signal.aborted || pending !== item) return;
-    await vault("write", host.id, "");
+    await replies(host).change(item, "release");
+    if (item.images) void sweepImages(host).catch(() => {});
     if (signal.aborted) return;
     pending = undefined;
     resolving = false;
-    if (item.images) {
-      heldImages.set(host.id, []);
-      void sweepImages(host).catch(() => {});
-    }
     show();
     updateSend();
   }
@@ -3282,15 +3284,23 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
 
   async function checkDelivery(submit = false) {
     const item = pending;
-    if (!item || submitting || resolving || !viewer || !replyable() || signal.aborted) return;
+    if (!item || !same(item.thread) || submitting || resolving || !viewer || !replyable() || signal.aborted) return;
     submitting = true;
     line(undefined, "clock", submit ? "Sending…" : "Checking delivery…");
     updateSend();
     try {
       check(item.device === host.device && item.host === host.id);
       if (submit) {
-        await vault("write", host.id, JSON.stringify(item));
-        if (item.images) heldImages.set(host.id, item.images.map(({ id }) => id));
+        try {
+          await replies(host).change(item, "hold");
+        } catch {
+          if (!signal.aborted) {
+            pending = replies(host).items.get(draftKey(item.thread));
+            if (pending) showPending();
+            else line("fail", "alert", "Couldn’t save the reply on this iPhone. Nothing was sent. Your draft is still here.");
+          }
+          return;
+        }
         if (signal.aborted) return;
         const key = draftKey(item.thread);
         if (item.images) draftImages.get(key)?.clear();
@@ -3314,7 +3324,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (signal.aborted || session !== viewer || (session.scopes & 7) !== 7) return;
       const result = await session.read(submit ? "command.dispatch" : "command.receipt", params, item.thread.remote);
       if (signal.aborted || viewer !== session || (session.scopes & 7) !== 7) return;
-      check(result.get(1) === item.id);
+      check(result.get(1) === item.id && result.get(2) === owner);
       const state = result.get(4), outcome = result.get(10);
       if (state === "completed" && (outcome === "failed" || outcome === "cancelled")) {
         if (!await returned(item, () => line("fail", "alert", "Turn " + outcome + ". Draft restored. Check the thread before resending.",
@@ -3343,7 +3353,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   async function submitReply(text: string) {
     const session = viewer;
     if (!session || !selected) return;
-    const thread = selected;
+    pendingInitialPrompt = undefined;
+    const { id, backend, title, machine } = selected;
+    const thread: Thread = { id, backend, title, ...(remote && { remote, machine }) };
     let images: StoredImage[] | undefined;
     if (shots?.count) {
       const stop = new AbortController();
@@ -3722,6 +3734,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   }
 
   editor.oninput = () => {
+    pendingInitialPrompt = undefined;
     if (selected && route(host, selected) === expectedKey) changeDraft(host, draftKey(selected), editor.value);
     fit();
     updateSend();
@@ -3741,6 +3754,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     let shown = shots.count;
     shots.changed = () => {
       if (signal.aborted) return;
+      if (shots.count !== shown) pendingInitialPrompt = undefined;
       const first = !shown && shots.count;
       shown = shots.count;
       const pinned = nearBottom();
@@ -3954,8 +3968,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     clearPage();
     detailTitle.textContent = threadOnly ? named() : displayName(host);
     detailStatus.textContent = threadOnly ? "No access to this thread" : displayName(host) + " removed access";
-    // A thread refusal must not strand this device's local receipt and
-    // block replies on every other thread. No network actions remain.
+    // A thread refusal still permits local recovery. No network actions remain.
     if (threadOnly && pending && same(pending.thread) && viewer && (viewer.scopes & 7) === 7) showPending();
     viewer?.close();
     viewer = undefined;
@@ -4115,15 +4128,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       const before = pending, busy = submitting;
       const stored = await readPending(host);
       if (signal.aborted || !viewer) return;
-      if (!busy && !submitting && pending === before) pending = stored;
+      if (!busy && !submitting && pending === before) pending = stored.get(draftKey(selected));
       // A reply tapped during the read is still sending and shows its own line.
-      if (pending && (busy || !submitting) && (viewer.scopes & 7) === 7) {
-        if (same(pending.thread)) showPending();
-        else {
-          const target = pending.thread;
-          line("warn", "alert", "Reply not confirmed in " + target.title, button("Resolve reply in " + target.title, () => connect(host, target)));
-        }
-      }
+      if (pending) pendingInitialPrompt = undefined;
+      if (pending && (busy || !submitting) && (viewer.scopes & 7) === 7) showPending();
       attempts = 0;
       refresh.hidden = false;
       online();

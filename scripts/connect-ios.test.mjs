@@ -4554,15 +4554,10 @@ it("keeps the receipt of a reply tapped while a reconnect's Keychain read is out
   expect(document.getElementById("receipt").textContent).toContain("Reply not confirmed");
 });
 
-// DST across views: the operator taps Back, opens another thread or follows
-// "Resolve reply in" while the Keychain, dispatch and receipt awaits are
-// still out. The Keychain applies calls in order, like the native handler;
-// dispatch and receipt replies land whenever the sequence releases them.
-// Promises: one receipt slot is shared by the owner's threads, so a reply
-// is dispatched once per receipt and never two at a time; tapped text stays
-// in a composer, a saved draft, the Keychain or with an owner that accepted
-// it; and a quiet view's Send equals its blockers, including another
-// thread's unconfirmed reply.
+// DST across views: the operator taps Back, resolves a reply or opens
+// another thread while the Keychain, dispatch and receipt awaits are
+// still out. Each route can keep one unconfirmed receipt. Other routes
+// remain usable, and a late response must never evict another reply.
 const viewCommand = fc.oneof(
   { weight: 2, arbitrary: fc.record({ op: fc.constant("type"), text: fc.constantFrom("", "Reply", "λ😀 two") }) },
   { weight: 2, arbitrary: fc.record({ op: fc.constant("send"), now: fc.constantFrom("dispatched", "queued", "failed", "lost"), later: fc.constantFrom("dispatched", "queued", "failed") }) },
@@ -4572,7 +4567,7 @@ const viewCommand = fc.oneof(
   { weight: 1, arbitrary: fc.constant({ op: "check" }) },
   { weight: 1, arbitrary: fc.constant({ op: "back" }) },
   { weight: 2, arbitrary: fc.record({ op: fc.constant("open"), index: fc.constantFrom(0, 1) }) },
-  { weight: 2, arbitrary: fc.constant({ op: "follow" }) },
+  { weight: 2, arbitrary: fc.constant({ op: "resolve" }) },
   { weight: 3, arbitrary: fc.constant({ op: "step" }) },
   // Everything out settles, including what it starts.
   { weight: 3, arbitrary: fc.constant({ op: "settle" }) },
@@ -4583,7 +4578,7 @@ const viewCommand = fc.oneof(
 
 async function replayViews(commands, scheduler) {
   const owner = new Map(), sent = new Map(), delivered = new Set();
-  let outcome = { now: "dispatched", later: "dispatched" }, inFlight = 0;
+  let outcome = { now: "dispatched", later: "dispatched" };
   const shape = (id, state) => state === "queued"
     ? tuple(id, ownerId, undefined, "accepted", undefined, undefined, undefined, 1)
     : state === "failed"
@@ -4591,22 +4586,21 @@ async function replayViews(commands, scheduler) {
       : tuple(id, ownerId, undefined, state === "lost" ? "accepted" : state);
   dom?.window.close();
   vi.resetModules();
-  let receipt = () => undefined;
+  let receipts = () => [];
+  const receipt = index => receipts().find(item => item.thread.id === String(index));
   let keychain = Promise.resolve();
   const local = new Map();
   const fixture = await phone({ durableVault: true, local,
     vaultReply: action => keychain = keychain.then(() => scheduler.schedule(Promise.resolve(), action)),
     async reply(id) {
-      expect(receipt()?.id).toBe(id);
+      const held = receipts().find(item => item.id === id);
+      expect(held).toBeDefined();
+      expect(receipt(held.thread.id)).toBe(held);
       expect(owner.has(id)).toBe(false);
-      expect(inFlight).toBe(0);
-      inFlight++;
       const { now, later } = outcome;
       owner.set(id, now === "lost" ? later : now);
-      sent.set(id, receipt().text);
-      try {
-        await scheduler.schedule(Promise.resolve(), "dispatch");
-      } finally { inFlight--; }
+      sent.set(id, held.text);
+      await scheduler.schedule(Promise.resolve(), "dispatch");
       if (now === "lost") throw new Error("Lost reply");
       if (now === "dispatched") delivered.add(id);
       return shape(id, now);
@@ -4622,7 +4616,7 @@ async function replayViews(commands, scheduler) {
         return shape(args.get(3), state);
       };
     } });
-  receipt = fixture.receipt;
+  receipts = () => [fixture.receipt()].flat().filter(Boolean);
   const { main, tick, calls, downgrade, opens } = fixture;
   const drain = async () => {
     for (let round = 0; round < 50; round++) {
@@ -4652,12 +4646,13 @@ async function replayViews(commands, scheduler) {
   const tapped = new Map();
   // Tapped text a failed turn put back in this view's composer.
   const restored = new Set();
-  const kept = text => (view !== undefined && editor.value === text) || receipt()?.text === text
+  const kept = text => (view !== undefined && editor.value === text) || receipts().some(item => item.text === text)
     || saved().some(([, value]) => value === text)
     || [...sent].some(([id, value]) => value === text && (delivered.has(id) || ["dispatched", "queued"].includes(owner.get(id))));
   const failed = text => [...sent].some(([id, value]) => value === text && owner.get(id) === "failed");
   const check = command => {
     expect(dispatches(calls)).toBeLessThanOrEqual(taps);
+    expect(new Set(receipts().map(item => item.thread.id)).size).toBe(receipts().length);
     for (const text of tapped.keys()) expect({ command, text, kept: kept(text) }).toEqual({ command, text, kept: true });
   };
   for (const command of commands) {
@@ -4670,18 +4665,17 @@ async function replayViews(commands, scheduler) {
         // The operator replaces this thread's draft on purpose, even while a
         // restored draft's receipt is still being cleared.
         for (const [text, index] of tapped) {
-          if (index === view && (receipt()?.text !== text || shown === text && restored.has(text))) tapped.delete(text);
+          if (index === view && (receipt(view)?.text !== text || shown === text && restored.has(text))) tapped.delete(text);
         }
         restored.clear();
         type(command.text);
       }
       if (sending) {
         outcome = command;
-        const blocked = sendBlocked(), text = editor.value, held = receipt()?.id;
+        const blocked = sendBlocked(), text = editor.value, held = receipt(view)?.id;
         document.getElementById("send").click();
-        // The Keychain applies the write at once. An unconfirmed reply's
-        // receipt is never replaced, from any of the owner's threads.
-        if (held) expect({ command, view, receipt: receipt()?.id }).toEqual({ command, view, receipt: held });
+        // A second tap cannot replace this route’s existing receipt.
+        if (held) expect({ command, view, receipt: receipt(view)?.id }).toEqual({ command, view, receipt: held });
         if (!blocked) {
           taps++;
           restored.clear();
@@ -4689,7 +4683,7 @@ async function replayViews(commands, scheduler) {
         }
       }
     } else if (command.op === "owner") {
-      const held = receipt()?.id;
+      const held = receipt(view)?.id;
       if (held && owner.has(held)) owner.set(held, command.state);
     } else if (command.op === "check") {
       [...line.querySelectorAll("button")].find(node => node.textContent === "Check delivery")?.click();
@@ -4704,12 +4698,12 @@ async function replayViews(commands, scheduler) {
         await tick();
       }
       open(command.index);
-    } else if (command.op === "follow") {
-      const link = [...line.querySelectorAll("button")].find(node => node.textContent.startsWith("Resolve reply in "));
-      if (link) {
-        view = Number(link.textContent.slice("Resolve reply in Thread ".length));
-        link.click();
-      }
+    } else if (command.op === "resolve" && view !== undefined) {
+      const click = name => [...line.querySelectorAll("button")].find(node => node.textContent === name)?.click();
+      click("Resolve");
+      // Restoring never authorizes an automatic resend.
+      click("Restore draft");
+      click("Back");
     } else if (command.op === "grant") {
       if (opens() > granted) grant = 7;
       if (view !== undefined && !footer.hidden && command.scopes !== grant) {
@@ -4740,7 +4734,7 @@ async function replayViews(commands, scheduler) {
   if (view === undefined) return;
   if (opens() > granted) grant = 7;
   const text = editor.value;
-  const blocked = !text.trim() || !!receipt() || grant !== 7;
+  const blocked = !text.trim() || !!receipt(view) || grant !== 7;
   expect({ quiet: true, view, blocked: sendBlocked() }).toEqual({ quiet: true, view, blocked });
   if (blocked && text.trim() && grant === 7) expect(line.textContent).not.toBe("");
   // Nothing is in flight once quiet, so no line may still claim progress.
