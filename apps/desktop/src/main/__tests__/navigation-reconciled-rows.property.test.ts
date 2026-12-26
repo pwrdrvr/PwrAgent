@@ -1173,20 +1173,62 @@ it("still reports genuine checking and degraded coverage after initial startup c
   } finally { h.close(); }
 });
 
+function retentionViewerPins() {
+  const pin: NavigationThreadSummary = {
+    id: "remote-pin", source: "codex", title: "Remote pinned thread", titleSource: "explicit",
+    createdAt: 1, updatedAt: 1, threadStatus: "idle", inbox: { inInbox: false }, pinnedRank: "100",
+    linkedDirectories: [{ id: "d-0", label: "Project 0", kind: "local", path: "/fixture/0" }],
+    federation: { ref: buildFederatedThreadRef({ backend: "codex", threadId: "remote-pin", instanceId: "peer" }), instanceLabel: "Peer" },
+  };
+  return {
+    source: {},
+    appendsPins: true as const,
+    prepare: async () => (index: NavigationQueryIndex) => appendViewerNavigationPins({ ...index, localInstanceId: "local" }, [pin]),
+  };
+}
+
+async function measureWarmViewer(directoryCount: number, reads: number) {
+  const h = createRetentionHarness({ threadCount: directoryCount, directoryCount, budgetBytes: 3 * 1024 });
+  try {
+    const pins = retentionViewerPins();
+    const owner = await h.settle("all");
+    const baseline = await h.settle("all", pins);
+    expect(baseline.threads.some((row) => row.id === "remote-pin")).toBe(true);
+    const [scope] = inspectLiveIndexRetentionForTests(h.registry);
+    expect(scope?.idleReleaseAt).toBeDefined();
+    const descriptor = Object.getOwnPropertyDescriptor(Array.prototype, Symbol.iterator)!;
+    const iterator = Array.prototype[Symbol.iterator];
+    let visited = 0;
+    Object.defineProperty(Array.prototype, Symbol.iterator, {
+      ...descriptor,
+      value(this: unknown[]) {
+        if (this === owner.directories) visited += this.length;
+        return iterator.call(this);
+      },
+    });
+    try {
+      for (let i = 0; i < reads; i++) {
+        h.advance(100);
+        expect(await h.read("all", "warm-viewer", pins)).toBe(baseline);
+      }
+    } finally {
+      Object.defineProperty(Array.prototype, Symbol.iterator, descriptor);
+    }
+    expect(inspectLiveIndexRetentionForTests(h.registry)[0]).toMatchObject({
+      bytes: scope!.bytes, idleReleaseAt: h.now() + 60_000,
+    });
+    return visited;
+  } finally { h.close(); }
+}
+
+it("renews an over-budget viewer lease without rescanning unchanged owner directories", async () => {
+  expect(await measureWarmViewer(8, 3)).toBe(0);
+});
+
 it("keeps a realistic multi-repo inventory with bulky gitStatus and viewer pins within the 8 MiB retention budget", async () => {
   const h = createRetentionHarness({ threadCount: 200, titlePadding: 40, directoryCount: 40, bulkyGitStatus: true });
   try {
-    const pin: NavigationThreadSummary = {
-      id: "remote-pin", source: "codex", title: "Remote pinned thread", titleSource: "explicit",
-      createdAt: 1, updatedAt: 1, threadStatus: "idle", inbox: { inInbox: false }, pinnedRank: "100",
-      linkedDirectories: [{ id: "d-0", label: "Project 0", kind: "local", path: "/fixture/0" }],
-      federation: { ref: buildFederatedThreadRef({ backend: "codex", threadId: "remote-pin", instanceId: "peer" }), instanceLabel: "Peer" },
-    };
-    const viewerPins = {
-      source: {},
-      appendsPins: true as const,
-      prepare: async () => (index: NavigationQueryIndex) => appendViewerNavigationPins({ ...index, localInstanceId: "local" }, [pin]),
-    };
+    const viewerPins = retentionViewerPins();
     const settled = await h.settle("all", viewerPins);
     expect(settled.coverage?.state).toBe("complete");
     // Compacted gitStatus stripped branch/commit lists from the retained index.
