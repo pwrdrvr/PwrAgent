@@ -5,6 +5,10 @@ export type Pending = {
   id: string; created: number; text: string; images?: StoredImage[]; thread: Thread; device: string; host: string;
 };
 
+// Vault.write bounds each Keychain item by its encoded byte count.
+export const keychainItemBytes = 131072;
+export class PendingRepliesFull extends Error {}
+
 /**
  * One Keychain item per pairing, one unresolved operation per thread route.
  * A dashboard and its detail views share the same set. A read already in
@@ -47,6 +51,7 @@ export class PendingReplies {
     const all = [...next.values()];
     // Keep the original representation when only one reply remains.
     const data = all.length ? JSON.stringify(all.length === 1 ? all[0] : all) : "";
+    if (new TextEncoder().encode(data).byteLength > keychainItemBytes) throw new PendingRepliesFull();
     this.revision++;
     this.writing = this.vault("write", this.host.id, data).then(() => {
       if (action === "hold") this.items.set(key, item);

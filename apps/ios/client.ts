@@ -11,7 +11,7 @@ import {
 } from "../../packages/shared/src/connect-display-labels";
 import {
   ReadError, createThreadDispatch, createThreadLookup, imageRefusal, inventory, openViewer, projectTargets, readHistory, selectedReview, selectedRow,
-  sendImage, threadTodos, transcriptItems, turnDispatch, tuple, type LaunchChoice, type LiveChange, type PhoneIdentity, type ViewerSocket,
+  sendImage, threadTodos, transcriptItems, turnDispatch, tuple, type LiveChange, type PhoneIdentity, type ViewerSocket,
 } from "../../packages/federation/relay/viewer";
 import { maxConnectImages } from "../../packages/shared/src/contracts/pwf3-registry";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
@@ -31,7 +31,7 @@ import { belongs, combine, pairedWith, serves, through } from "./combined";
 import { TodoReads } from "./todo-reads";
 import { followStart, LaunchControls, launchState, launchValues, lostAnswer, lostMisses, modelItems, modelValue, parseModelValue, Pick, pickModel, pickSetting, type LaunchPicks, type LaunchPlace } from "./launch";
 import { decodeLaunchTargets, decodeTodos, refusalText, renderTodoCard, type ConnectLaunchTargets, type ConnectTodo } from "./todos";
-import { PendingReplies, type Pending } from "./pending-replies";
+import { keychainItemBytes, PendingReplies, PendingRepliesFull, type Pending } from "./pending-replies";
 
 type Viewer = Awaited<ReturnType<typeof openViewer>>;
 type Cursor = string | Uint8Array;
@@ -192,6 +192,8 @@ let computersSheetSignature = "";
 
 type ActiveDashboard = {
   signal: AbortSignal;
+  receiptsChanged(host: Computer): void;
+  flushReceipts(): void;
   purge(host: Computer, threadKey?: string): void;
   reconnect(host: Computer): void;
   /** The live session with a paired computer. */
@@ -225,10 +227,15 @@ function replies(host: Computer) {
 type NewThreadDraft = {
   text: string; images: DraftImages; owner?: string; project?: string; backend?: string;
   /** The last Start, and what it asked for. Asking for the same again must repeat it exactly. */
-  request?: { id: string; asks: string; created: number; model?: string; choice?: LaunchChoice; picks?: string };
+  request?: {
+    id: string; created: number; asks: string; picks: string;
+    owner: string; backend: string; model?: string; choice?: ReturnType<typeof launchValues>;
+  };
   /** Explicit settings follow the provider. Project settings stay on their computer. */
   picks?: Map<string, LaunchPicks>;
   places?: Map<string, LaunchPlace>;
+  /** A refused default must be replaced on that computer before starting there. */
+  refused?: { owner: string; backend: string; defaults: LaunchPicks };
   /** A Start is on its way. It outlives the sheet it began in. */
   starting?: boolean;
   /** The computer that said it is still working on this Start. */
@@ -458,7 +465,7 @@ function saveLocal(host: Computer) {
   let data = JSON.stringify({ ...local, ownerName });
   // Mirror Vault.write's UTF-8 limit. A display cache must never take
   // space needed by watches, draft edits or delivery transitions.
-  if (ownerName && new TextEncoder().encode(data).byteLength > 131072) data = JSON.stringify(local);
+  if (ownerName && new TextEncoder().encode(data).byteLength > keychainItemBytes) data = JSON.stringify(local);
   return vault("writeLocal", host.id, data);
 }
 
@@ -594,6 +601,7 @@ function popView(afterPop?: () => void) {
   setBaseInert(false);
   const finish = (restoreFocus: boolean, runAfterPop: boolean) => {
     detailPane.hidden = true;
+    activeDashboard?.flushReceipts();
     detailPane.style.pointerEvents = "";
     detailContent.replaceChildren();
     if (restoreFocus) {
@@ -1082,7 +1090,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     newThreadSheet.addEventListener("close", () => { if (!newThreadSheet.open) leaveNewThread(); }, { signal: shownSheet.signal });
     const kept = inUse(draft);
     if (!kept) {
-      draft.request = draft.picks = draft.places = undefined;
+      draft.request = draft.picks = draft.places = draft.refused = undefined;
       draft.owner = draft.backend = draft.project = undefined;
     }
     let selected = (kept ? eligible.find(target => target.id === draft.owner) : undefined)
@@ -1099,6 +1107,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     const ownerSelect = computer.select, projectSelect = project.select;
     const computersOffered = eligible.map(({ id, name }) => ({ value: id, label: name }));
     computer.show(computersOffered, selected.id, { lost: missing ? "Choose a computer" : undefined });
+    const confirmedOwner = () => ownerSelect.value === selected.id && draft.owner === selected.id;
     const words = (text: string, pick: Pick) => {
       const node = element("span", text);
       node.append(" ", pick.node);
@@ -1154,7 +1163,23 @@ function openDashboard(returnTo?: ReviewReturn) {
     foot.append(old, controls.access.node, controls.workspace.node, controls.environment.node, clear);
     const progress = element("p", "", "new-thread-progress");
     progress.setAttribute("role", "status");
-    newThreadForm.append(box, errorNode, progress, foot);
+    const reset = button("Reset unavailable settings", () => {
+      const state = settings();
+      if (!state || draft.starting) return;
+      const picks = { ...picksOf() }, defaults = refusedDefaults();
+      for (const key of state.gone) {
+        if (key === "effort" || key === "speed") {
+          delete picks[key];
+          if (defaults) delete defaults[key];
+        }
+      }
+      choose(picks);
+      draw();
+    });
+    reset.type = "button";
+    reset.className = "reset-settings";
+    reset.hidden = true;
+    newThreadForm.append(box, errorNode, progress, reset, foot);
 
     let targetLoadGen = 0;
     let cachedTargets: ConnectLaunchTargets | undefined;
@@ -1178,10 +1203,15 @@ function openDashboard(returnTo?: ReviewReturn) {
     const picksOf = (): LaunchPicks => draft.picks?.get(backend) ?? {};
     const choose = (picks: LaunchPicks) => { (draft.picks ??= new Map()).set(backend, picks); };
     const provider = () => cachedTargets?.backends.find(({ id }) => id === backend);
-    const settings = () => {
+    const refusedDefaults = () => draft.refused?.owner === selected.id && draft.refused.backend === backend
+      ? draft.refused.defaults : undefined;
+    const settings = (retry?: LaunchPicks & LaunchPlace) => {
       const options = provider()?.launch;
-      return options && launchState(options, picksOf(),
-        cachedTargets!.projects.find(({ key }) => key === projectSelect.value), placeOf());
+      const defaults = refusedDefaults(), picks = picksOf();
+      // Changing access alone must not substitute a different model.
+      const local = defaults && !picks.model ? { ...defaults, ...picks, model: defaults.model } : picks;
+      return options && launchState(options, retry ?? local,
+        cachedTargets!.projects.find(({ key }) => key === projectSelect.value), retry ?? placeOf());
     };
     model.select.onchange = () => {
       const [picked, id] = parseModelValue(model.select.value);
@@ -1226,7 +1256,8 @@ function openDashboard(returnTo?: ReviewReturn) {
       clear.hidden = starting || !(draft.images.count || promptInput.value);
       promptInput.readOnly = starting;
       // An unconfirmed Start is shown as it was sent, to be repeated.
-      const now = settings(), again = !!now && repeats();
+      const again = repeats();
+      const now = settings(again ? draft.request?.choice : undefined);
       const state = now && again ? { ...now, gone: [] } : now;
       if (cachedTargets) {
         model.show(modelItems(cachedTargets.backends), modelValue(backend, state?.model?.id), {
@@ -1235,6 +1266,7 @@ function openDashboard(returnTo?: ReviewReturn) {
         });
       }
       controls.show(state);
+      reset.hidden = starting || !state?.gone.some(key => key === "effort" || key === "speed");
       const update = cachedTargets && !state && launchNeedsUpdate(selected);
       old.hidden = !update;
       old.textContent = update || "";
@@ -1246,7 +1278,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       if (progress.textContent !== working) progress.textContent = working;
       progress.hidden = !working;
       dot.replaceChildren(icon("0 0 16 16", starting ? SEND_ARC : SEND_ARROW));
-      submitBtn.disabled = starting || !provider() || !projectSelect.value || draft.images.waiting || !!blockedImages()
+      submitBtn.disabled = starting || !confirmedOwner() || !provider() || !projectSelect.value || draft.images.waiting || !!blockedImages()
         || !!state?.gone.length;
       grow(promptInput);
       reveal();
@@ -1297,7 +1329,9 @@ function openDashboard(returnTo?: ReviewReturn) {
       showProject(targets);
       const mine = kept && draft.owner === selected.id;
       const opens = targets.backends.find(b => b.id === targets.defaultBackend) ?? targets.backends[0];
-      backend = !targets.backends.length ? "" : (userPickedBackend && backend) || (mine && draft.backend) || opens!.id;
+      const last = draft.request ?? draft.refused;
+      const attempted = last?.owner === selected.id && last.backend;
+      backend = !targets.backends.length ? "" : (userPickedBackend && backend) || (mine && draft.backend) || attempted || opens!.id;
       void askImages().catch(() => {});
       if (!backend) {
         errorNode.hidden = false;
@@ -1306,6 +1340,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     };
 
     const loadTargets = async (target: LaunchTarget, keepProblem = false) => {
+      if (!confirmedOwner()) return;
       const { owner, remote } = target;
       const viewer = owner.viewer;
       const gen = ++targetLoadGen;
@@ -1367,27 +1402,16 @@ function openDashboard(returnTo?: ReviewReturn) {
         errorNode.textContent = "Your message exceeds 16 KiB.";
         return;
       }
-      // The draft owns these, so they survive the sheet that sent them. A
-      // computer refuses an ID it knows with any other request, such as one
-      // that names a new default model.
-      const { title: titleHint, choice, asks } = wanted();
-      // What goes out stays chosen, whatever the computer opens on next.
-      const settle = () => {
-        if (choice && !again) {
-          choose({ model: choice.model, effort: choice.effort, speed: choice.speed, access: choice.access });
-          putPlace({ ...(choice.workspace && { workspace: choice.workspace }),
-            ...(choice.environment !== undefined && { environment: choice.environment }) });
-        }
-        request.picks = wanted().picks;
-      };
-      const again = repeats();
-      if (!again) {
-        draft.request = { asks, id: crypto.randomUUID(), created: Date.now(), choice,
+      // A repeated ID must carry the same request even if defaults change.
+      // Only explicit picks follow the draft to another computer.
+      const { title: titleHint, choice, asks, picks } = wanted();
+      if (!repeats()) {
+        draft.request = { asks, picks, id: crypto.randomUUID(), created: Date.now(), owner: selected.id, backend, choice,
           model: choice ? choice.model : provider()?.defaultModel };
       }
       const request = draft.request!, { id: reqId, created, model } = request;
       const sent = request.choice, asking = backend;
-      Object.assign(draft, { owner: selected.id, project: projectSelect.value, backend, starting: true, problem: undefined });
+      Object.assign(draft, { owner: selected.id, project: projectSelect.value, starting: true, problem: undefined });
       userPickedProject = userPickedBackend = true;
       draft.show?.();
       let problem: string | undefined, stale = false;
@@ -1402,7 +1426,6 @@ function openDashboard(returnTo?: ReviewReturn) {
         const req = await createThreadDispatch(
           remote ?? owner.host.id, reqId, created, asking, projectKey, model, titleHint, sent,
         );
-        settle();
         const lookup = createThreadLookup(remote ?? owner.host.id, reqId);
         // The session can be another one by now, or none for a while.
         const ask = () => activeDashboard?.viewer(owner.host)?.read("command.receipt", lookup, remote);
@@ -1461,6 +1484,11 @@ function openDashboard(returnTo?: ReviewReturn) {
         // request it would not run at all may change, as its model may be gone.
         if (error instanceof ReadError && error.code === WireErrorCode.ERR_INVALID_REQUEST) {
           draft.request = undefined;
+          if (sent) {
+            const { model, effort, speed, access, workspace, environment } = sent;
+            draft.refused = { owner: selected.id, backend: asking, defaults: { model, effort, speed, access } };
+            putPlace({ workspace, environment });
+          }
           stale = true;
         }
         problem = refusalText(error, name) ?? (error instanceof Error ? error.message : "Couldn’t start thread.");
@@ -1730,8 +1758,20 @@ function openDashboard(returnTo?: ReviewReturn) {
     }
   }
 
+  // Coalesce receipt writes while detail covers the dashboard. A Keychain
+  // write can also finish after Back, when the list is already visible.
+  let receiptsDirty = false;
+  const flushReceipts = () => {
+    if (receiptsDirty && detailPane.hidden) render();
+  };
   activeDashboard = {
     signal,
+    receiptsChanged(host) {
+      if (!byHost.has(host)) return;
+      receiptsDirty = true;
+      flushReceipts();
+    },
+    flushReceipts,
     purge(host, threadKey) {
       const owner = byHost.get(host);
       if (!owner) return;
@@ -1894,6 +1934,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     if (status.textContent !== message) status.textContent = message;
     if (computersSheet.open) renderComputersSheet(owners);
     const items = all();
+    receiptsDirty = false;
     const pending = owners.filter(owner => owner.pending && owner.viewer && (owner.viewer.scopes & 7) === 7);
     const chips: HTMLElement[] = [];
     const nodes: HTMLElement[] = [];
@@ -3281,6 +3322,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   async function finish(item: Pending, show: () => void) {
     if (signal.aborted || pending !== item) return;
     await replies(host).change(item, "release");
+    activeDashboard?.receiptsChanged(host);
     if (item.images) void sweepImages(host).catch(() => {});
     if (signal.aborted) return;
     pending = undefined;
@@ -3328,14 +3370,17 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (submit) {
         try {
           await replies(host).change(item, "hold");
-        } catch {
+        } catch (error) {
           if (!signal.aborted) {
             pending = replies(host).items.get(draftKey(item.thread));
             if (pending) showPending();
+            else if (error instanceof PendingRepliesFull) line("fail", "alert",
+              "Pending replies reached 128 KiB. Nothing was sent. Go back and use Check delivery to resolve earlier replies, then try again.");
             else line("fail", "alert", "Couldn’t save the reply on this iPhone. Nothing was sent. Your draft is still here.");
           }
           return;
         }
+        activeDashboard?.receiptsChanged(host);
         if (signal.aborted) return;
         const key = draftKey(item.thread);
         if (item.images) draftImages.get(key)?.clear();
@@ -3796,7 +3841,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     let shown = shots.count;
     shots.changed = () => {
       if (signal.aborted) return;
-      if (shots.count !== shown) pendingInitialPrompt = undefined;
+      if (shots.converting || shots.count !== shown) pendingInitialPrompt = undefined;
       const first = !shown && shots.count;
       shown = shots.count;
       const pinned = nearBottom();
@@ -3941,7 +3986,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         const text = pendingInitialPrompt;
         pendingInitialPrompt = undefined;
         // A draft whose images cannot go stays in the composer, with the reason.
-        if (text || shots?.count) if (!shots?.count || !blocker()) void submitReply(text);
+        if ((text || shots?.count) && !blocker()) void submitReply(text);
       }
       if (problem) {
         line("fail", "alert", problem);

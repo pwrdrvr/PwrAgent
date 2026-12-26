@@ -1537,6 +1537,136 @@ const newThread = async ({ tick }) => {
   await tick();
   return () => sheet.querySelector("button.start").click();
 };
+it.each(["", "Edited"])("cancels the automatic first turn on edit to %j before history arrives", async text => {
+  const history = Promise.withResolvers();
+  const answer = actionsAnswer({});
+  const { routed, tick } = await startOnLaptop(async (method, ...args) => {
+    if (method === "thread.history") await history.promise;
+    return answer(method, ...args);
+  });
+  type(text);
+  history.resolve();
+  await tick();
+  expect(commands(routed)).toEqual([["thread.create", "remote-a", "remote-a"]]);
+  expect(document.querySelector("footer textarea").value).toBe(text);
+});
+
+it("keeps Start blocked after a late refusal refreshes a reopened draft with no computer", async () => {
+  const held = Promise.withResolvers();
+  const fixture = await remotePhone({ scopes: 15, versions: [7, 7], navigation: 5,
+    answer: actionsAnswer({ fail: method => method === "command.dispatch" ? held.promise : undefined }) });
+  const start = await newThread(fixture);
+  const sheet = document.getElementById("new-thread-sheet");
+  sheet.querySelector("textarea").value = "Only on Laptop";
+  start();
+  await fixture.tick();
+  sheet.close();
+  await fixture.setAccess([3, 3]);
+  document.getElementById("new-thread").click();
+  await fixture.tick();
+  const reads = fixture.routed.length;
+  held.resolve(new ReadError(WireErrorCode.ERR_INVALID_REQUEST));
+  await fixture.tick();
+  expect(sheet.querySelector('select[aria-label="Computer"]').value).toBe("");
+  expect(sheet.querySelector("button.start").disabled).toBe(true);
+  expect(fixture.routed).toHaveLength(reads);
+  expect(commands(fixture.routed)).toEqual([["thread.create", "remote-a", "remote-a"]]);
+});
+
+it("coalesces live boundaries while a queued receipt check is outstanding", async () => {
+  const held = Promise.withResolvers();
+  const queued = id => tuple(id, "remote-a", undefined, "accepted", undefined, undefined, undefined, "waiting");
+  let first = true;
+  const { thread, tick, push, receipt, routed } = await remotePhone({ durableVault: true,
+    answer(method, owner, params) {
+      if (method === "command.dispatch") return queued(params.get(3));
+      if (method === "command.receipt" && first) {
+        first = false;
+        return held.promise;
+      }
+    } });
+  thread("Task A").click();
+  await tick();
+  type("Follow this one");
+  document.getElementById("send").click();
+  await tick();
+  const id = receipt().id;
+  const checks = () => routed.filter(([method]) => method === "command.receipt")
+    .map(([, owner, params]) => [owner, params.get(3), params.get(4)]);
+  const expected = ["remote-a", id, tuple("same", "codex")];
+  push({ kind: "turn", turnId: "old", fresh: false });
+  await tick();
+  push({ kind: "turn", turnId: "next", fresh: true }, { kind: "turn", turnId: "next", fresh: false });
+  await tick();
+  expect(checks()).toEqual([expected]);
+  held.resolve(queued(id));
+  await tick();
+  expect(checks()).toEqual([expected, expected]);
+  expect(receipt()).toBeUndefined();
+  expect(commands(routed)).toHaveLength(1);
+});
+
+it.each([false, true])("updates dashboard delivery notices without an owner event (late write %s)", async late => {
+  const hold = Promise.withResolvers(), release = Promise.withResolvers();
+  const { main, tick, calls } = await phone({ durableVault: true,
+    write: (action, data) => action === "write" ? (data ? hold : release).promise : undefined,
+    reply: async () => { throw new Error("Lost response"); },
+    configureViewer(viewer) {
+      const read = viewer.read;
+      viewer.read = async (method, args) => {
+        if (method === "command.receipt") throw new Error("Unconfirmed");
+        return read(method, args);
+      };
+    } });
+  main.querySelector(".thread").click();
+  await tick();
+  type("Hold");
+  document.getElementById("send").click();
+  await tick();
+  if (late) back();
+  hold.resolve();
+  await tick();
+  if (!late) back();
+  await tick();
+  const notice = () => [...main.querySelectorAll("button")].find(node => node.textContent.startsWith("Check delivery"));
+  expect(notice()?.textContent).toContain("Thread 0");
+  notice().click();
+  await tick();
+  const click = name => [...document.querySelectorAll("#receipt button")].find(b => b.textContent === name).click();
+  click("Resolve");
+  click("Clear local receipt");
+  await tick();
+  if (late) back();
+  release.resolve();
+  await tick();
+  if (!late) back();
+  await tick();
+  expect(notice()).toBeUndefined();
+  expect(dispatches(calls)).toBe(late ? 0 : 1);
+});
+
+it("explains a full pending reply store and keeps the next 16 KiB draft unsent", async () => {
+  const text = "λ".repeat(8192);
+  const pending = Array.from({ length: 7 }, (_, i) => ({ id: String(i), text, host: ownerId, device: phoneKey,
+    thread: { backend: "codex", id: String(i + 1), title: "Held" } }));
+  const writes = [];
+  const { main, tick, calls, receipt } = await phone({ pending, durableVault: true, write(action, data) {
+    if (action !== "write") return;
+    writes.push(data.length);
+    if (new TextEncoder().encode(data).length > 131072) throw new Error("Storage full");
+  } });
+  main.querySelector(".thread").click();
+  await tick();
+  type(text);
+  document.getElementById("send").click();
+  await tick();
+  expect(document.getElementById("receipt").textContent).toContain("Check delivery");
+  expect(writes).toEqual([]);
+  expect(receipt()).toEqual(pending);
+  expect(document.querySelector("footer textarea").value).toBe(text);
+  expect(dispatches(calls)).toBe(0);
+});
+
 it("requires an explicit computer when a reopened draft loses its selected owner", async () => {
   const fixture = await remotePhone({ scopes: 15, versions: [7, 7], navigation: 5, answer: actionsAnswer() });
   await newThread(fixture);
@@ -4723,6 +4853,7 @@ async function replayViews(commands, scheduler) {
       : tuple(id, ownerId, undefined, state === "lost" ? "accepted" : state);
   dom?.window.close();
   vi.resetModules();
+  const attempts = [];
   let receipts = () => [];
   const receipt = index => receipts().find(item => item.thread.id === String(index));
   let keychain = Promise.resolve();
@@ -4731,12 +4862,9 @@ async function replayViews(commands, scheduler) {
     vaultReply: action => keychain = keychain.then(() => scheduler.schedule(Promise.resolve(), action)),
     async reply(id) {
       const held = receipts().find(item => item.id === id);
-      expect(held).toBeDefined();
-      expect(receipt(held.thread.id)).toBe(held);
-      expect(owner.has(id)).toBe(false);
       const { now, later } = outcome;
       owner.set(id, now === "lost" ? later : now);
-      sent.set(id, held.text);
+      sent.set(id, held?.text);
       await scheduler.schedule(Promise.resolve(), "dispatch");
       if (now === "lost") throw new Error("Lost reply");
       if (now === "dispatched") delivered.add(id);
@@ -4745,6 +4873,11 @@ async function replayViews(commands, scheduler) {
     configureViewer(viewer) {
       const read = viewer.read;
       viewer.read = async (method, args) => {
+        if (method === "command.dispatch") {
+          const id = args.get(3);
+          attempts.push(structuredClone({ id, owner: args.get(2), target: args.get(6), text: args.get(7).get(1),
+            held: receipts().find(item => item.id === id) }));
+        }
         if (method !== "command.receipt") return read(method, args);
         await scheduler.schedule(Promise.resolve(), "receipt");
         const state = owner.get(args.get(3));
@@ -4788,7 +4921,15 @@ async function replayViews(commands, scheduler) {
     || [...sent].some(([id, value]) => value === text && (delivered.has(id) || ["dispatched", "queued"].includes(owner.get(id))));
   const failed = text => [...sent].some(([id, value]) => value === text && owner.get(id) === "failed");
   const check = command => {
+    // checkDelivery catches transport failures. Assert on the captured wire
+    // request here so even a rejected call must match its durable route.
     expect(dispatches(calls)).toBeLessThanOrEqual(taps);
+    expect(new Set(attempts.map(attempt => attempt.id)).size).toBe(attempts.length);
+    for (const { id, owner, target, text, held } of attempts) {
+      expect(held).toMatchObject({ id, device: phoneKey, host: ownerId, text });
+      expect(owner).toBe(held.thread.remote ?? held.host);
+      expect(target).toEqual(tuple(held.thread.id, held.thread.backend));
+    }
     expect(new Set(receipts().map(item => item.thread.id)).size).toBe(receipts().length);
     for (const text of tapped.keys()) expect({ command, text, kept: kept(text) }).toEqual({ command, text, kept: true });
   };

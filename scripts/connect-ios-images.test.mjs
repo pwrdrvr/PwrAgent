@@ -83,7 +83,10 @@ function desk(id) {
       threads: desk.threads.map(thread => ({ id: thread, source: "codex", title: thread + " on " + id, model: desk.models.get(thread) ?? "sees", updatedAt: 1,
         linkedDirectories: [], inbox: { inInbox: false } })) }),
     backends: owner.backends, launch: owner.launch, environments: owner.environments, createThread: owner.createThread,
-    read: async ({ threadId }) => ({ replay: { messages: desk.messages.get(threadId) ?? [], pagination: { hasPreviousPage: false } } }),
+    read: async ({ threadId }) => {
+      if (desk.history) await desk.history;
+      return { replay: { messages: desk.messages.get(threadId) ?? [], pagination: { hasPreviousPage: false } } };
+    },
     images: {
       async refusal({ backend, model }) {
         desk.asked.push(model);
@@ -1055,6 +1058,89 @@ it("names the actual computer and project after each switch", async () => {
   const app = [...page.menu("Project").options].find(option => option.text === "App");
   await page.pick("Project", app.value);
   expect(page.shown("Project")).toBe("App");
+});
+
+it.each([
+  ["codex", "fast", "Fast one"],
+  ["claude", "calm", "Calm one"],
+])("leaves implicit Full Access behind after a failed Start when the destination opens on %s", async (backend, model, label) => {
+  const net = await network();
+  net.studio.defaults = { model: "plain", executionMode: "full-access" };
+  net.box.defaults = { backend, model, executionMode: "auto" };
+  const { page } = await launchSheet(net);
+  if (backend === "claude") net.box.backends = [...catalog].reverse();
+  expect(sheetShows(page)).toMatchObject({ Model: "Plain one", Access: "Full Access" });
+  net.studio.create = async () => { throw new Error("Setup refused"); };
+  page.type(page.$(form + " textarea"), "Run here");
+  start(page).click();
+  await soon(() => expect(page.$(form + " .new-thread-error").hidden).toBe(false));
+  await page.pick("Computer", boxId);
+  await soon(() => expect(start(page).disabled).toBe(false));
+  expect(sheetShows(page)).toMatchObject({ Model: label, Access: "Auto" });
+  start(page).click();
+  await soon(() => expect(net.box.created).toHaveLength(1));
+  expect(net.box.created[0]).toMatchObject({ backend, model, executionMode: "auto" });
+});
+
+it("requires a new choice when the original computer refuses its implicit model", async () => {
+  const net = await network();
+  const { page } = await launchSheet(net);
+  net.studio.backends = [{ ...catalog[0], defaultModel: "plain", models: catalog[0].models.slice(1) }];
+  start(page).click();
+  await soon(() => expect(page.$(form + " .new-thread-error").hidden).toBe(false));
+  await soon(() => expect(page.shown("Model")).toBe("Choose a model"));
+  await page.pick("Access", "auto");
+  expect(page.shown("Model")).toBe("Choose a model");
+  expect(start(page).disabled).toBe(true);
+  expect(net.studio.created).toEqual([]);
+  await page.pick("Model", modelValue("codex", "plain"));
+  start(page).click();
+  await soon(() => expect(net.studio.created.map(ran)).toMatchObject([{ model: "plain" }]));
+});
+
+it("offers a reset when the destination model has no reasoning or speed controls", async () => {
+  const net = await network();
+  const { page } = await launchSheet(net);
+  net.box.backends = [{ ...catalog[0], models: [{ id: "fast", label: "Same model" }] }];
+  await page.pick("Reasoning", "high");
+  await page.pick("Speed", "fast");
+  await page.pick("Access", "auto");
+  await page.pick("Computer", boxId);
+  await soon(() => expect(page.shown("Model")).toBe("Same model"));
+  expect(start(page).disabled).toBe(true);
+  const reset = page.$$(form + " button").find(node => node.textContent === "Reset unavailable settings");
+  expect(reset?.hidden).toBe(false);
+  reset.click();
+  expect(reset.hidden).toBe(true);
+  expect(start(page).disabled).toBe(false);
+  start(page).click();
+  await soon(() => expect(net.box.created).toHaveLength(1));
+  expect(net.box.created.map(ran)).toMatchObject([{ model: "fast", executionMode: "auto",
+    reasoningEffort: undefined, fastMode: undefined }]);
+});
+
+it("cancels the automatic first turn while a photo picker is still open", async () => {
+  const net = await network();
+  const history = Promise.withResolvers(), chosen = Promise.withResolvers();
+  net.studio.history = history.promise;
+  net.photos = vi.fn(() => chosen.promise);
+  const page = await launch(net);
+  page.type(await page.newThread(), "Include this photo");
+  start(page).click();
+  await soon(() => expect(page.$("footer").hidden).toBe(false));
+  expect(page.$(".empty-transcript")).toBeNull();
+  expect(net.studio.turns).toEqual([]);
+  page.$("#photos").click();
+  await soon(() => expect(net.photos).toHaveBeenCalledOnce());
+  history.resolve();
+  await soon(() => expect(page.$(".empty-transcript")).toBeTruthy());
+  await settled();
+  chosen.resolve([photo(8)]);
+  await page.ready(composer, 1);
+  expect(net.studio.turns).toEqual([]);
+  expect(page.$("#composer textarea").value).toBe("Include this photo");
+  page.$("#send").click();
+  await soon(() => expect(net.studio.turns).toEqual([{ thread: "new-1", text: "Include this photo", images: [8] }]));
 });
 
 it("keeps compatible model choices across computers but leaves the workspace on its computer", async () => {

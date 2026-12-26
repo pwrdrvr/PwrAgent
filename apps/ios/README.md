@@ -132,6 +132,9 @@ and is how to change them. The words under the message are the model, reasoning
 level, speed, access, workspace and environment; tap one to change it. They open on
 what New Chat on that computer last used, Full Access included. Switching computers
 keeps your explicit provider settings and checks them against the destination.
+An unanswered Start keeps its exact choices for retry on that computer.
+If the destination lacks the selected reasoning level or speed, tap
+**Reset unavailable settings** to use its defaults for those choices.
 Projects, worktrees and environments belong to each computer. The computer
 checks each choice again at Start. If one is gone, the sheet says so and waits for
 another; it never picks one for you.
@@ -221,7 +224,10 @@ those pages together only after they all load.
 
 An approved sender can submit one pending reply per thread, with up to
 16 KiB of text. The phone stores each ID and pending reply in the device Keychain before
-transmission. The computer validates the pinned device, grant and local thread,
+transmission. Pending replies for a pairing share 128 KiB including metadata.
+If a new reply would exceed that limit, the draft stays unsent. Use **Check delivery**
+on earlier replies to free space before trying again.
+The computer validates the pinned device, grant and local thread,
 constructs the turn itself and uses its durable request ledger. Only a confirmed
 queue result shows **Queued on computer**. On ambiguous delivery, use **Check
 delivery**. The phone checks the original receipt after reconnect and never
