@@ -21,6 +21,8 @@ const FederationDisplayLabels = createContext<
   ReadonlyMap<string, FederationInstanceNames> | undefined
 >(undefined);
 
+const LocalFederationShortName = createContext<string | undefined>(undefined);
+
 /**
  * Reuses the window's live health read for chips on thread and search rows,
  * and for `@` mentions in a transcript, which can name this instance too.
@@ -52,7 +54,22 @@ export function FederationDisplayLabelsProvider(props: {
       ...health.peers.map((peer) => [peer.id, names(peer)] as const),
     ]);
   }, [props.health]);
-  return <FederationDisplayLabels.Provider value={labels}>{props.children}</FederationDisplayLabels.Provider>;
+  return (
+    <FederationDisplayLabels.Provider value={labels}>
+      <LocalFederationShortName.Provider value={props.health?.localShortLabel}>
+        {props.children}
+      </LocalFederationShortName.Provider>
+    </FederationDisplayLabels.Provider>
+  );
+}
+
+/**
+ * This machine's short name and nothing else: no full label, hostname, or
+ * profile fallback. For text that leaves the app, where the fallbacks of
+ * {@link federationLocalDisplayLabel} would disclose more than was offered.
+ */
+export function useLocalFederationShortName(): string | undefined {
+  return useContext(LocalFederationShortName);
 }
 
 /** The short and full names for a chip, falling back to the text it was given. */

@@ -1302,7 +1302,7 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
-  it("enriches default-model managed review cards from durable usage", async () => {
+  it("uses the same reported model on the managed result before and after replay", async () => {
     const codexClient = new MockBackendClient({
       initializeResult: { methods: ["thread/start", "turn/start"] },
       startThreadResult: { threadId: "managed-review-child" },
@@ -1376,7 +1376,7 @@ describe("DesktopBackendRegistry", () => {
       overlay?.managedReviewEntries?.map((entry) => entry.reviewer),
     ).toEqual([
       { backend: "codex" },
-      { backend: "codex" },
+      { backend: "codex", model: "gpt-5.5" },
     ]);
 
     const hydrated = await registry.readThread({
@@ -2516,7 +2516,18 @@ describe("DesktopBackendRegistry", () => {
         turnId: "turn-review-1",
       },
     });
-    const overlayStore = createOverlayStoreMock();
+    const overlayStore = createOverlayStoreMock({
+      overlays: {
+        "codex:thread-1": {
+          backend: "codex",
+          threadId: "thread-1",
+          executionMode: "default",
+          extraLinkedDirectories: [],
+          model: "gpt-5.6-sol",
+          reasoningEffort: "high",
+        },
+      },
+    });
     const registry = createDesktopBackendRegistry({ codexClient, overlayStore });
     vi.spyOn(registryModules(registry).managedReviewService, "resolveReviewContext").mockResolvedValue(context);
 
@@ -2527,6 +2538,9 @@ describe("DesktopBackendRegistry", () => {
       delivery: "inline",
     });
 
+    // Capture the inherited settings without turning them into review overrides.
+    expect(codexClient.lastStartReviewParams?.model).toBeUndefined();
+    expect(codexClient.lastStartReviewParams?.reasoningEffort).toBeUndefined();
     await expect(
       overlayStore.getThreadOverlayState({
         backend: "codex",
@@ -2536,6 +2550,8 @@ describe("DesktopBackendRegistry", () => {
       subAgents: [
         expect.objectContaining({
           monitorId: "review:turn-review-1",
+          preferredModel: "gpt-5.6-sol",
+          preferredReasoningEffort: "high",
           reviewContext: context,
         }),
       ],

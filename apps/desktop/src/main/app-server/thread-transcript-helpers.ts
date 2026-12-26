@@ -341,12 +341,13 @@ export function mergeManagedReviewEntries(params: {
 export function reviewEntryReviewer(
   record: Pick<
     ReviewSubAgentRecord,
-    "backend" | "model" | "reasoningEffort"
+    "backend" | "model" | "reasoningEffort" | "latestUsage"
   >,
 ): NonNullable<AppServerThreadReviewEntry["reviewer"]> {
+  const model = record.latestUsage?.model ?? record.model ?? record.latestUsage?.cost?.model;
   return {
     backend: record.backend,
-    ...(record.model ? { model: record.model } : {}),
+    ...(model ? { model } : {}),
     ...(record.reasoningEffort ? { reasoningEffort: record.reasoningEffort } : {}),
   };
 }
@@ -363,17 +364,12 @@ function reviewerFromSubAgent(
   if (!subAgent.backend) {
     return undefined;
   }
-  const model =
-    subAgent.preferredModel
-    ?? subAgent.monitorUsage?.model
-    ?? subAgent.monitorUsage?.cost?.model;
-  return {
+  return reviewEntryReviewer({
     backend: subAgent.backend,
-    ...(model ? { model } : {}),
-    ...(subAgent.preferredReasoningEffort
-      ? { reasoningEffort: subAgent.preferredReasoningEffort }
-      : {}),
-  };
+    model: subAgent.preferredModel,
+    reasoningEffort: subAgent.preferredReasoningEffort,
+    latestUsage: subAgent.monitorUsage,
+  });
 }
 
 /**
@@ -604,23 +600,14 @@ export function attachReviewEntryMetadata(params: {
     if (
       !subAgent.monitorId.startsWith("review:")
       || !subAgent.monitorTurnId
-      || !subAgent.backend
     ) {
       continue;
     }
-    const model =
-      subAgent.preferredModel
-      ?? subAgent.monitorUsage?.model
-      ?? subAgent.monitorUsage?.cost?.model;
+    const reviewer = reviewerFromSubAgent(subAgent);
+    if (!reviewer) continue;
     metadataByTurnId.set(subAgent.monitorTurnId, {
       ...(subAgent.reviewContext ? { context: subAgent.reviewContext } : {}),
-      reviewer: {
-        backend: subAgent.backend,
-        ...(model ? { model } : {}),
-        ...(subAgent.preferredReasoningEffort
-          ? { reasoningEffort: subAgent.preferredReasoningEffort }
-          : {}),
-      },
+      reviewer,
     });
   }
 

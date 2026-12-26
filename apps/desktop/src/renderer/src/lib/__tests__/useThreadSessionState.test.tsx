@@ -16007,7 +16007,10 @@ describe("useThreadSessionState", () => {
     });
   });
 
-  it("carries the review's frozen workspace and pull request onto the entry", async () => {
+  it.each([
+    { baseBranch: "origin/main" },
+    { reviewedTree: "d".repeat(40) },
+  ])("carries the review's frozen workspace and pull request onto the entry (%o)", async (scope) => {
     let agentEventHandler:
       | Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0]
       | undefined;
@@ -16061,7 +16064,7 @@ describe("useThreadSessionState", () => {
                   workspacePath: "/Users/dev/pwrdrvr/PwrAgent",
                   projectLabel: "PwrAgent",
                   gitBranch: "fix/dock-icon",
-                  baseBranch: "origin/main",
+                  ...scope,
                   pullRequest: {
                     provider: "github.com",
                     org: "pwrdrvr",
@@ -16087,7 +16090,7 @@ describe("useThreadSessionState", () => {
         workspacePath: "/Users/dev/pwrdrvr/PwrAgent",
         projectLabel: "PwrAgent",
         gitBranch: "fix/dock-icon",
-        baseBranch: "origin/main",
+        ...scope,
         pullRequest: {
           number: 1918,
           baseRefName: "main",

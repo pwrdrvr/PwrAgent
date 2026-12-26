@@ -14,11 +14,11 @@ import { reviewContextPullRequests } from "@pwragent/shared/contracts/thread-rev
 import {
   DEFAULT_REVIEW_ARTIFACT_NAME,
   githubPullRequestArtifactsUrl,
-  isValidArtifactCommitOid,
   sanitizePullRequestArtifactUrl,
 } from "@pwragent/shared/contracts/pull-request-artifacts";
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { ArtifactPageIcon, CheckIcon, PopoutIcon } from "../../icons";
+import { useLocalFederationShortName } from "../../lib/federation-display-label";
 import { readRendererFederationTarget } from "../../lib/federation-window";
 import { openExternalUrl } from "../../lib/open-external-url";
 import { normalizeReviewDisplayText } from "../../../../shared/review-command";
@@ -43,6 +43,7 @@ import type { ThreadLinkSource } from "../../lib/thread-links";
 import { renderMarkdownToClipboardHtml } from "./markdown-clipboard-html";
 import { matchReviewFindingItems } from "./review-finding-items";
 import { ReviewProvenance } from "./ReviewProvenance";
+import { buildReviewArtifact } from "./review-artifact";
 import {
   formatFindingProvenance,
   formatReviewFindingForClipboard,
@@ -394,14 +395,30 @@ export function TranscriptReview(props: TranscriptReviewProps) {
     publishSeqRef.current += 1;
     setPublishState({ status: "idle" });
   }, [props.entry.id, publishableGithubPr?.artifactsTabUrl]);
+  // Offered only with evidence that the review ran here: a thread this machine
+  // owns, still linked to the workspace the review names. A thread handed over
+  // from a peer can hold reviews that ran on that peer.
+  const localShortName = useLocalFederationShortName();
+  const offeredMachineName = publishableGithubPr
+    && props.fileViewerContext
+    && context
+    && props.directoryPaths?.includes(context.workspacePath)
+    ? localShortName
+    : undefined;
+  // Consent covers one name on one review, so a rename asks again.
+  const [machineNameConsent, setMachineNameConsent] = useState<{ entryId: string; name: string }>();
+  useEffect(() => {
+    setMachineNameConsent(undefined);
+  }, [props.entry.id, publishableGithubPr?.artifactsTabUrl, offeredMachineName]);
+  const optionalMachineName = offeredMachineName !== undefined
+    && machineNameConsent?.entryId === props.entry.id
+    && machineNameConsent.name === offeredMachineName
+    ? offeredMachineName
+    : undefined;
   const handlePublishReviewArtifact = useCallback(async () => {
     if (!publishableGithubPr || !props.desktopApi?.publishPullRequestReviewArtifact) return;
     const seq = ++publishSeqRef.current;
     setPublishState({ status: "publishing" });
-    const rawHeadCommit = context?.pullRequestSnapshot?.headCommit ?? context?.headCommit;
-    const commitOid = rawHeadCommit && isValidArtifactCommitOid(rawHeadCommit) && rawHeadCommit !== ""
-      ? rawHeadCommit
-      : undefined;
     try {
       const response = await props.desktopApi.publishPullRequestReviewArtifact({
         pr: {
@@ -412,8 +429,7 @@ export function TranscriptReview(props: TranscriptReviewProps) {
           url: publishableGithubPr.pr.url,
         },
         artifactName: DEFAULT_REVIEW_ARTIFACT_NAME,
-        markdownBody: reviewClipboardText,
-        ...(commitOid ? { commitOid } : {}),
+        ...buildReviewArtifact(clipboardModel, publishableGithubPr.pr, props.entry.id, optionalMachineName),
       });
       if (seq !== publishSeqRef.current) return;
       if (response.ok) {
@@ -433,7 +449,7 @@ export function TranscriptReview(props: TranscriptReviewProps) {
         message: error instanceof Error ? error.message : "Could not publish review artifact.",
       });
     }
-  }, [context?.headCommit, context?.pullRequestSnapshot?.headCommit, props.desktopApi, publishableGithubPr, reviewClipboardText]);
+  }, [clipboardModel, optionalMachineName, props.desktopApi, props.entry.id, publishableGithubPr]);
 
   return (
     <aside className="transcript-review" role="group" aria-label="Code review">
@@ -550,6 +566,21 @@ export function TranscriptReview(props: TranscriptReviewProps) {
               </button>
             )}
           </div>
+          {offeredMachineName ? (
+            <label className="composer__checkbox transcript-review__artifact-option">
+              <input
+                checked={optionalMachineName !== undefined}
+                disabled={publishState.status === "publishing"}
+                type="checkbox"
+                onChange={(event) => setMachineNameConsent(
+                  event.currentTarget.checked
+                    ? { entryId: props.entry.id, name: offeredMachineName }
+                    : undefined,
+                )}
+              />
+              <span>Include machine name: <strong>{offeredMachineName}</strong></span>
+            </label>
+          ) : null}
           {publishState.status === "error" ? (
             <p className="transcript-review__artifact-error" role="alert">
               {publishState.message}
