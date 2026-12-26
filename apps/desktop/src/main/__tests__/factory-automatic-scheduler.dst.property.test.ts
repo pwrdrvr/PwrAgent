@@ -627,3 +627,29 @@ it.each([10, 20, 40])("spends nothing on %i branches that wait for the daily lim
   await sweep();
   expect(work.offers).toBe(2 * count);
 });
+
+it("Start after a stopped turn isn't stale while an earlier check is still running", async () => {
+  const { ports, events, activity, item, identity, projectKey } = automaticFixture();
+  activity.stoppedTurn = { turnId: "mine", status: "interrupted" };
+  ports.acceptStoppedTurn = () => { activity.stoppedTurn = undefined; };
+  let refuse!: () => void;
+  const checking = new Promise<void>((resolve) => {
+    ports.confirm = () => new Promise<void>((_, reject) => {
+      refuse = () => reject(new Error("The operator's turn was stopped."));
+      ports.confirm = async () => {};
+      resolve();
+    });
+  });
+  ports.failed = () => {};
+  const scheduler = createFactoryAutomaticScheduler(ports);
+  scheduler.request();
+  await checking;
+  const { headOid, policyKey, git } = item();
+  await expect(scheduler.approve({ ...identity, projectKey, stepId: "investigate",
+    approval: { headOid: headOid!, baseOid: git.baseTipCommit!, policyKey: policyKey! } })).resolves.toEqual({ ok: true, action: "step_started" });
+  expect(events).toEqual([]);
+  refuse();
+  await scheduler.drain();
+  expect(events[0]?.step.id).toBe("investigate");
+  scheduler.dispose();
+});

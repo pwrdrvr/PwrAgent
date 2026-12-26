@@ -71,17 +71,20 @@ async function replay({ turns: warm, findings, lostReply, limit, steps, click }:
   const fixture = automaticFixture("auto_ready", "directory:/test/progress-" + id);
   const { ports, setup, item, checkout, review, activity, projectKey, identity, errors } = fixture;
   ports.now = clock.now;
-  ports.confirm = async (observed, { resume, reconcileOnly, operator }) => {
+  ports.confirm = async (observed, { resume, reconcileOnly, gate, operator }) => {
     await pause();
     // Without an operator, nothing follows a turn in this thread that didn't complete.
     const [turnId, latest] = [...turns].findLast(([, turn]) => turn.role !== "review") ?? [];
-    const stopped = !reconcileOnly && !operator && latest?.status === "interrupted";
+    const stopped = !reconcileOnly && latest?.status === "interrupted";
+    if (stopped && operator && !resume && !gate) accepted = turnId;
+    const consented = operator || accepted === turnId;
+    const claimed = resume ? observed.run?.running?.turnId : undefined;
     // A claim without a recorded turn can't tell whose turn stopped.
-    if (stopped && (latest.role !== "operator" || (resume && !observed.run?.running?.turnId))) {
+    if (stopped && (claimed ? claimed === turnId : !consented && (resume || latest.role !== "operator"))) {
       excused = true;
       return { status: "blocked", reason: "The turn was interrupted." };
     }
-    if (turnId && stopped && accepted !== turnId) {
+    if (turnId && stopped && !consented) {
       activity.stoppedTurn = { turnId, status: "interrupted" };
       throw new Error("The operator's turn was stopped.");
     }
@@ -118,6 +121,7 @@ async function replay({ turns: warm, findings, lostReply, limit, steps, click }:
   let seen: string | undefined;
   let accepted: string | undefined;
   const started: string[] = [];
+  const violations: unknown[] = [];
   let paid = 0;
   /** Something a person must judge happened: a stopped turn, a lost reply, or an interrupted dispatch. */
   let excused = false;
@@ -126,13 +130,19 @@ async function replay({ turns: warm, findings, lostReply, limit, steps, click }:
   const reviews = new Map<string, { entry: AppServerThreadReviewEntry; review: ThreadReview }>();
   const live = () => [...turns.values()].filter((turn) => turn.status === "in_progress");
   const begin = async (key: string, role: "investigation" | "review" | "repair", { headOid, baseOid }: FactoryLaunchInput, repaired?: ThreadReview) => {
-    // Nothing runs unpaid, and two turns never share the checkout.
-    expect(started).not.toContain(key);
-    expect(started.length).toBeLessThan(paid);
-    expect(live()).toEqual([]);
-    const [last, before] = [...turns].findLast(([, turn]) => turn.role !== "review") ?? [];
-    if (before?.status === "interrupted") expect(seen).toBe(last);
-    expect(item().run?.heldUntil ?? 0).toBeLessThanOrEqual(clock.now());
+    try {
+      // Nothing runs unpaid, and two turns never share the checkout.
+      expect(started).not.toContain(key);
+      expect(started.length).toBeLessThan(paid);
+      expect(live()).toEqual([]);
+      const [last, before] = [...turns].findLast(([, turn]) => turn.role !== "review") ?? [];
+      if (before?.status === "interrupted") expect(seen).toBe(last);
+      expect(item().run?.heldUntil ?? 0).toBeLessThanOrEqual(clock.now());
+    } catch (error) {
+      // The adapter would report this as a failed dispatch.
+      violations.push(error);
+      throw error;
+    }
     const lost = started.push(key) - 1 === lostReply;
     const turnId = `${role}-${started.length}`;
     turns.set(turnId, { role, headOid, baseOid, status: "in_progress", text: "", ...(repaired ? { review: repaired } : {}) });
@@ -289,6 +299,7 @@ async function replay({ turns: warm, findings, lostReply, limit, steps, click }:
   function check() {
     const { run, plan } = item();
     expect(errors).toEqual([]);
+    expect(violations).toEqual([]);
     // A failure at an earlier base or model plan no longer stops the branch.
     if (run?.failed && plan.some((entry) => entry.status === "blocked")) expect({ reason: run.failed.reason, excused }).toEqual({ reason: run.failed.reason, excused: true });
     // Factory's own hold ends with the day whose budget ran out.
@@ -388,6 +399,8 @@ it.each<[string, Partial<Scenario> & { steps: Step[] }]>([
     steps: [wake(40), at("chat"), finish("completed"), finish("interrupted"), wake(40)] }],
   ["the operator stops their own turn while the PR opens", { turns: 3, findings: true, click: false,
     steps: [wake(21), finish("completed", 3), at("chat"), finish("interrupted"), wake(0)] }],
+  ["the operator stops their own turn while a retried review runs", { turns: 1, findings: true,
+    steps: [wake(40), finish("interrupted"), wake(40), { ...at("retry"), settle: 40 }, at("chat"), finish("completed"), finish("interrupted"), wake(40)] }],
   ["a restart during a step started after a stopped turn",
     { turns: 2, steps: [at("chat"), finish("interrupted"), { ...at("retry"), settle: 6 }, at("restart"), wake(40)] }],
 ])("finishes the branch after %s", (_name, scenario) => replay({ turns: 0, click: true, findings: false, lostReply: -1, limit: 20, ...scenario }));

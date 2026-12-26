@@ -79,112 +79,123 @@ it("idle alone cannot certify a claimed investigation after a restart", () => {
   })).toEqual({ run, changed: false });
 });
 
-it("starts without a Factory window and rechecks a real linked checkout and the implementing turn", async () => {
-  resetAppServerServiceForTests();
+/** The real owner on a real linked checkout. Only the provider, its history and the forge are simulated. */
+async function withLinkedOwner(run: (owner: Awaited<ReturnType<typeof linkedOwner>>) => Promise<void>) {
   const root = mkdtempSync(path.join(tmpdir(), "factory-owner-"));
+  try {
+    await run(await linkedOwner(root));
+  } finally {
+    appServerService.preparePrPollingShutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+async function linkedOwner(root: string) {
+  resetAppServerServiceForTests();
   const repo = path.join(root, "project");
   const linked = path.join(root, "linked");
   const git = (cwd: string, ...args: string[]) => execFileSync("git", [
     "-c", "user.name=Test", "-c", "user.email=test@example.org", "-c", "commit.gpgsign=false", ...args,
   ], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-  try {
-    git(root, "init", "-b", "main", repo);
-    git(repo, "remote", "add", "origin", "https://github.com/example/project.git");
-    git(repo, "commit", "--allow-empty", "-m", "Base");
-    const base = git(repo, "rev-parse", "HEAD");
-    git(repo, "update-ref", "refs/remotes/origin/main", base);
-    git(repo, "worktree", "add", "-b", "topic", linked);
-    writeFileSync(path.join(linked, "work"), "done");
-    git(linked, "add", "work");
-    git(linked, "commit", "-m", "Work");
-    const fixture = automaticFixture("auto_ready", `directory:${repo}`);
-    const { ports, events, setup, identity, library } = fixture;
-    const key = setup.projectKey;
-    const config = { tracking: { [key]: true }, projectPolicies: { [key]: setup.localPolicy }, workflowLibrary: library };
-    const thread = {
-      source: identity.backend, id: identity.threadId, title: "Ordinary", threadStatus: "idle", updatedAt: 1,
-      projectKey: linked, factoryTurnCwd: linked, gitBranch: "topic",
-      linkedDirectories: [{ path: repo, worktreePath: linked, gitBranch: "topic", kind: "worktree" }],
-    };
-    let active = true;
-    let granted = true;
-    let status = "in_progress";
-    let latestTurnId = "implement";
-    const backend = {
-      listThreads: async () => [thread], isRestartGateClosed: () => false, getStartupProviderRefreshStatus: () => ({ state: "ready" }),
-      getActiveTurnForThread: () => active ? "implement" : undefined, reviewsInProgress: () => [],
-      stackThreadActive: () => active, threadSettleBusy: () => undefined, resolvePausedThreadProject: () => undefined,
-      resolveThreadWorkspaceCwd: async () => linked, isThreadLocked: async () => false,
-      readThread: async () => ({ replay: { entries: [{ turn: { id: latestTurnId, status } }] } }),
-    };
-    vi.spyOn(registry, "getDesktopBackendRegistry").mockReturnValue(backend as never);
-    vi.spyOn(leases, "getExistingRuntimeLeaseManager").mockReturnValue({ snapshot: () => ({ leaseHeld: granted }) } as never);
-    vi.spyOn(settings, "getExistingDesktopConfigStore").mockReturnValue({ read: () => config } as never);
-    vi.spyOn(admission, "createFactoryWorkflowRunStorage").mockReturnValue(ports.store as never);
-    const host = appServerService as unknown as {
-      ownerNavigationActive: boolean;
-      hydrateFactoryLocalThreadSummaries: () => Promise<unknown[]>;
-      resolveFactoryProject: () => Promise<unknown>;
-      getOverlayStore: () => unknown;
-      readEffectiveFactoryProjectPolicies: () => Promise<unknown>;
-    };
-    host.ownerNavigationActive = true;
-    let snoozedUntil = 0;
-    let open = false;
-    host.getOverlayStore = () => ({ getThreadOverlayState: async () => ({ snoozedUntil }) });
-    vi.spyOn(runtime, "createThreadReviewStorage").mockReturnValue({
-      iterate: () => open ? [{ id: "second", status: "open", updatedAt: 2, items: [{ status: "open" }] }] : [],
-    } as never);
-    host.hydrateFactoryLocalThreadSummaries = async () => [thread];
-    host.resolveFactoryProject = async () => ({ path: repo, origin: { host: "github.com", owner: "example", repo: "project" } });
-    const restrict = { steps: [{ id: "open_pr", kind: "open_pr", gate: "ask", label: "Open PR" }] } as const;
-    setup.workflow = resolveEffectiveProjectWorkflow(key, library, { steps: [...restrict.steps] });
-    setup.openPrAuthority = "ask";
-    host.readEffectiveFactoryProjectPolicies = async () => new Map([[key, {
-      workflow: restrict,
-      source: { ref: "refs/remotes/origin/main", commitOid: base }, autopilot: { mode: "semi_auto" },
-    }]]);
-    vi.spyOn(appServerService, "readFactoryDeliveryRepoThreads").mockImplementation(async () => [{
-      threadRef: setup.eligibleThreadRefs[0]!, title: "Work", hostLabel: "local", status: active ? "active" : "idle", adoptionAllowed: true,
-      worktreePath: linked, branches: ["topic"], issueReferences: [], pullRequests: [],
-    }]);
-    const complete = ports.owner.advance;
-    const authorized: string[] = [];
-    ports.owner.advance = async (input) => {
-      if (input.step.kind === "prompt" || input.step.kind === "review") {
-        await input.authorize();
-        active = true;
-        const review = input.step.kind === "review";
-        try {
-          await input.authorizeReserved!({
-            kind: review ? "review" : "turn", turnId: review ? input.claimId : `pending:${input.threadId}`,
-            ownsReservation: () => active,
-          });
-          authorized.push(input.step.kind);
-        } finally {
-          active = false;
-        }
+  git(root, "init", "-b", "main", repo);
+  git(repo, "remote", "add", "origin", "https://github.com/example/project.git");
+  git(repo, "commit", "--allow-empty", "-m", "Base");
+  const base = git(repo, "rev-parse", "HEAD");
+  git(repo, "update-ref", "refs/remotes/origin/main", base);
+  git(repo, "worktree", "add", "-b", "topic", linked);
+  writeFileSync(path.join(linked, "work"), "done");
+  git(linked, "add", "work");
+  git(linked, "commit", "-m", "Work");
+  const fixture = automaticFixture("auto_ready", `directory:${repo}`);
+  const { ports, events, setup, identity, library } = fixture;
+  const key = setup.projectKey;
+  const config = { tracking: { [key]: true }, projectPolicies: { [key]: setup.localPolicy }, workflowLibrary: library };
+  const thread = {
+    source: identity.backend, id: identity.threadId, title: "Ordinary", threadStatus: "idle", updatedAt: 1,
+    projectKey: linked, factoryTurnCwd: linked, gitBranch: "topic",
+    linkedDirectories: [{ path: repo, worktreePath: linked, gitBranch: "topic", kind: "worktree" }],
+  };
+  const state = { active: true, granted: true, status: "in_progress", latestTurnId: "implement", snoozedUntil: 0, open: false };
+  const backend = {
+    listThreads: async () => [thread], isRestartGateClosed: () => false, getStartupProviderRefreshStatus: () => ({ state: "ready" }),
+    getActiveTurnForThread: () => state.active ? "implement" : undefined, reviewsInProgress: () => [],
+    stackThreadActive: () => state.active, threadSettleBusy: () => undefined, resolvePausedThreadProject: () => undefined,
+    resolveThreadWorkspaceCwd: async () => linked, isThreadLocked: async () => false,
+    readThread: async () => ({ replay: { entries: [{ turn: { id: state.latestTurnId, status: state.status } }] } }),
+  };
+  vi.spyOn(registry, "getDesktopBackendRegistry").mockReturnValue(backend as never);
+  vi.spyOn(leases, "getExistingRuntimeLeaseManager").mockReturnValue({ snapshot: () => ({ leaseHeld: state.granted }) } as never);
+  vi.spyOn(settings, "getExistingDesktopConfigStore").mockReturnValue({ read: () => config } as never);
+  vi.spyOn(admission, "createFactoryWorkflowRunStorage").mockReturnValue(ports.store as never);
+  const host = appServerService as unknown as {
+    ownerNavigationActive: boolean;
+    hydrateFactoryLocalThreadSummaries: () => Promise<unknown[]>;
+    resolveFactoryProject: () => Promise<unknown>;
+    getOverlayStore: () => unknown;
+    readEffectiveFactoryProjectPolicies: () => Promise<unknown>;
+  };
+  host.ownerNavigationActive = true;
+  host.getOverlayStore = () => ({ getThreadOverlayState: async () => ({ snoozedUntil: state.snoozedUntil }) });
+  vi.spyOn(runtime, "createThreadReviewStorage").mockReturnValue({
+    iterate: () => state.open ? [{ id: "second", status: "open", updatedAt: 2, items: [{ status: "open" }] }] : [],
+  } as never);
+  host.hydrateFactoryLocalThreadSummaries = async () => [thread];
+  host.resolveFactoryProject = async () => ({ path: repo, origin: { host: "github.com", owner: "example", repo: "project" } });
+  const restrict = { steps: [{ id: "open_pr", kind: "open_pr", gate: "ask", label: "Open PR" }] } as const;
+  setup.workflow = resolveEffectiveProjectWorkflow(key, library, { steps: [...restrict.steps] });
+  setup.openPrAuthority = "ask";
+  host.readEffectiveFactoryProjectPolicies = async () => new Map([[key, {
+    workflow: restrict,
+    source: { ref: "refs/remotes/origin/main", commitOid: base }, autopilot: { mode: "semi_auto" },
+  }]]);
+  vi.spyOn(appServerService, "readFactoryDeliveryRepoThreads").mockImplementation(async () => [{
+    threadRef: setup.eligibleThreadRefs[0]!, title: "Work", hostLabel: "local", status: state.active ? "active" : "idle", adoptionAllowed: true,
+    worktreePath: linked, branches: ["topic"], issueReferences: [], pullRequests: [],
+  }]);
+  const complete = ports.owner.advance;
+  const authorized: string[] = [];
+  ports.owner.advance = async (input) => {
+    if (input.step.kind === "prompt" || input.step.kind === "review") {
+      await input.authorize();
+      state.active = true;
+      const review = input.step.kind === "review";
+      try {
+        await input.authorizeReserved!({
+          kind: review ? "review" : "turn", turnId: review ? input.claimId : `pending:${input.threadId}`,
+          ownsReservation: () => state.active,
+        });
+        authorized.push(input.step.kind);
+      } finally {
+        state.active = false;
       }
-      if (input.step.kind === "verify") {
-        open = true;
-        await expect(input.authorize()).rejects.toThrow("review");
-        open = false;
-        snoozedUntil = Date.now() + 30_000;
-        await expect(input.authorize()).rejects.toThrow("snooz");
-        snoozedUntil = 0;
-      }
-      const receipt = await complete(input);
-      return input.step.kind === "open_pr" ? { ...receipt, prNumber: 88, prUrl: "https://example.com/pull/88" } : receipt;
-    };
-    appServerService.installFactoryLaunchOwner(ports.owner);
+    }
+    if (input.step.kind === "verify") {
+      state.open = true;
+      await expect(input.authorize()).rejects.toThrow("review");
+      state.open = false;
+      state.snoozedUntil = Date.now() + 30_000;
+      await expect(input.authorize()).rejects.toThrow("snooz");
+      state.snoozedUntil = 0;
+    }
+    const receipt = await complete(input);
+    return input.step.kind === "open_pr" ? { ...receipt, prNumber: 88, prUrl: "https://example.com/pull/88" } : receipt;
+  };
+  appServerService.installFactoryLaunchOwner(ports.owner);
+  const read = () => ports.store.get(identity.backend, identity.threadId);
+  return { state, fixture, key, linked, base, git, authorized, read };
+}
+
+it("starts without a Factory window and rechecks a real linked checkout and the implementing turn", () =>
+  withLinkedOwner(async ({ state, fixture, key, linked, base, git, authorized, read }) => {
+    const { ports, events, identity } = fixture;
     await appServerService.requestFactoryLaunch();
-    active = false;
+    state.active = false;
     await appServerService.requestFactoryLaunch();
     expect(events).toEqual([]);
-    status = "completed";
-    granted = false;
+    state.status = "completed";
+    state.granted = false;
     await appServerService.requestFactoryLaunch();
-    granted = true;
+    state.granted = true;
     writeFileSync(path.join(linked, "unfinished"), "edits");
     await appServerService.requestFactoryLaunch();
     expect(events).toEqual([]);
@@ -205,31 +216,30 @@ it("starts without a Factory window and rechecks a real linked checkout and the 
     // repair. Failed unrelated turns cannot settle or authorize anything.
     // Reuse the checkout already verified above while varying terminal metadata.
     const checkout = vi.spyOn(launchCheckout, "confirmFactoryLaunchCheckout").mockResolvedValue(undefined);
-    const read = () => ports.store.get(identity.backend, identity.threadId);
     const claims = events.slice(0, 2).map((input) => input.item.run!);
     events.length = 0;
     for (const claim of claims) {
-      for (status of ["failed", "interrupted", "cancelled"]) {
+      for (state.status of ["failed", "interrupted", "cancelled"]) {
         const turnId = claim.running!.stepId === "review" ? "repair" : "investigation";
         const running = { ...claim, running: { ...claim.running!, turnId } };
         expect(ports.store.compareAndSet(read(), running)).toBe(true);
-        latestTurnId = "unrelated";
+        state.latestTurnId = "unrelated";
         await appServerService.requestFactoryLaunch();
         expect(read()).toEqual(running);
-        latestTurnId = turnId;
+        state.latestTurnId = turnId;
         await appServerService.requestFactoryLaunch();
         const stopped = read()!;
         expect(stopped.running).toBeUndefined();
-        expect(stopped.failed).toMatchObject({ stepId: claim.running!.stepId, reason: expect.stringContaining(status) });
+        expect(stopped.failed).toMatchObject({ stepId: claim.running!.stepId, reason: expect.stringContaining(state.status) });
         await appServerService.requestFactoryLaunch();
         expect(read()).toEqual(stopped);
         expect(events).toEqual([]);
       }
     }
     const [investigating] = claims;
-    status = "interrupted";
-    latestTurnId = "investigation";
-    const attempt = { role: "investigation" as const, turnId: latestTurnId, model: "gpt-6", reservedUsd: 1 };
+    state.status = "interrupted";
+    state.latestTurnId = "investigation";
+    const attempt = { role: "investigation" as const, turnId: state.latestTurnId, model: "gpt-6", reservedUsd: 1 };
     // The base moved after the turn stopped, so the failure recorded for the old range no longer shows.
     const moved: FactoryWorkflowRun = { ...investigating!, running: undefined, done: [], failed: undefined,
       log: [{ stepId: "investigate", stepLabel: "Investigate", event: "note", headOid, at: 1, attempt }] };
@@ -242,14 +252,40 @@ it("starts without a Factory window and rechecks a real linked checkout and the 
       projectKey: key, ...identity, stepId: "investigate", approval: { headOid, baseOid, policyKey },
     })).resolves.toEqual({ ok: true, action: "step_started" });
     expect(events.map((input) => input.step.id)).toEqual(["investigate"]);
+    checkout.mockRestore();
+    expect(ports.store.compareAndSet(read(), interrupted)).toBe(true);
+    // Restart may recover a claim, but it cannot use an idle thread as
+    // permission for effects after a newer unsuccessful or unknown turn.
+    events.length = 0;
+    for (state.status of ["failed", "cancelled", ""]) {
+      await appServerService.requestFactoryLaunch();
+      expect(events).toEqual([]);
+      expect(ports.store.get(identity.backend, identity.threadId)).toEqual(interrupted);
+    }
+    git(linked, "commit", "--allow-empty", "-m", "Work after a cancelled turn");
+    for (state.status of ["failed", "cancelled"]) {
+      await appServerService.requestFactoryLaunch();
+      expect(ports.store.get(identity.backend, identity.threadId)).toEqual(interrupted);
+    }
+  }));
+
+it("says why it waits after the operator stops a turn, and starts nothing until they accept it or finish another", () =>
+  withLinkedOwner(async ({ state, fixture, key, read }) => {
+    const { ports, events, identity } = fixture;
+    state.active = false;
+    state.status = "completed";
+    await appServerService.requestFactoryLaunch();
+    const { headOid, baseOid } = events[0]!;
+    const investigating = events[0]!.item.run!;
+    vi.spyOn(launchCheckout, "confirmFactoryLaunchCheckout").mockResolvedValue(undefined);
     // The operator's own stopped turn fails nothing. Factory says why it waits, and starts nothing.
     const rows = () => (appServerService as unknown as {
       readLocalOnlyFactoryItems(keys: string[], options: { launch: boolean }): Promise<FactoryLocalItem[]>;
     }).readLocalOnlyFactoryItems([key], { launch: true });
-    const idle: FactoryWorkflowRun = { ...investigating!, running: undefined, done: [], failed: undefined, log: [] };
+    const idle: FactoryWorkflowRun = { ...investigating, running: undefined, done: [], failed: undefined, log: [] };
     const stop = async (turnId: string, next: string) => {
-      latestTurnId = turnId;
-      status = next;
+      state.latestTurnId = turnId;
+      state.status = next;
       events.length = 0;
       ports.store.compareAndSet(read(), idle);
       // These turns would be minutes apart, not one burst of Git launches.
@@ -264,6 +300,11 @@ it("starts without a Factory window and rechecks a real linked checkout and the 
       expect(row.disposition).toMatchObject({ lane: "needs_you", auto: false, stoppedTurn: { turnId: "mine-" + next, status: next },
         reasonLine: `Investigate · The last turn in this thread ${next === "failed" ? "failed" : "was stopped"}, so Factory is waiting` });
     }
+    // History can lack the status that the turn's own event reported.
+    state.status = "";
+    await appServerService.requestFactoryLaunch();
+    expect((await rows())[0]!.disposition.stoppedTurn?.turnId).toBe("mine-failed");
+    state.status = "failed";
     const { label, request } = launchApproval((await rows())[0]!)!;
     expect(label).toBe("Start Investigate at " + headOid.slice(0, 10));
     await expect(appServerService.approveFactoryLaunch({ projectKey: key, ...identity, ...request,
@@ -277,31 +318,33 @@ it("starts without a Factory window and rechecks a real linked checkout and the 
     // Another stopped turn needs its own decision, and a completed one needs none.
     expect((await stop("mine-again", "interrupted")).disposition.stoppedTurn?.turnId).toBe("mine-again");
     expect(events).toEqual([]);
-    latestTurnId = "mine-done";
-    status = "completed";
+    state.latestTurnId = "mine-done";
+    state.status = "completed";
     await appServerService.requestFactoryLaunch();
     expect(events.map((input) => input.step.id)).toEqual(["investigate", "review", "rebase", "verify"]);
     expect((await rows())[0]!.disposition.stoppedTurn).toBeUndefined();
-    checkout.mockRestore();
-    expect(ports.store.compareAndSet(read(), interrupted)).toBe(true);
-    // Restart may recover a claim, but it cannot use an idle thread as
-    // permission for effects after a newer unsuccessful or unknown turn.
-    events.length = 0;
-    for (status of ["failed", "cancelled", ""]) {
-      await appServerService.requestFactoryLaunch();
-      expect(events).toEqual([]);
-      expect(ports.store.get(identity.backend, identity.threadId)).toEqual(interrupted);
-    }
-    git(linked, "commit", "--allow-empty", "-m", "Work after a cancelled turn");
-    for (status of ["failed", "cancelled"]) {
-      await appServerService.requestFactoryLaunch();
-      expect(ports.store.get(identity.backend, identity.threadId)).toEqual(interrupted);
-    }
-  } finally {
-    appServerService.preparePrPollingShutdown();
-    rmSync(root, { recursive: true, force: true });
-  }
-});
+    // A Retry covers the turn the operator saw, never one that they stop while its review runs.
+    const row = (await rows())[0]!;
+    const claim = { ...investigating.running!.claim!, headOid, baseOid, policyKey: row.policyKey!, approved: true };
+    await stop("mine-later", "interrupted");
+    const reviewing: FactoryWorkflowRun = { ...idle, done: [{ stepId: "investigate", at: 1, headOid, baseOid, policyKey: row.policyKey!, turnId: "mine-done" }],
+      running: { stepId: "review", startedAt: 2, turnId: "review-1", claim } };
+    expect(ports.store.compareAndSet(read(), reviewing)).toBe(true);
+    await appServerService.requestFactoryLaunch();
+    expect(events).toEqual([]);
+    expect((await rows())[0]!.disposition.stoppedTurn?.turnId).toBe("mine-later");
+    // Accepting a stopped turn of Factory's own starts the step. It doesn't report that turn as a new failure.
+    state.latestTurnId = "factory-1";
+    state.status = "interrupted";
+    gitLaunchCircuitBreaker.reset();
+    ports.store.compareAndSet(read(), { ...idle, log: [{ stepId: "investigate", stepLabel: "Investigate", event: "note", at: 1,
+      attempt: { role: "investigation", model: "gpt-6", reservedUsd: 1, turnId: "factory-1" } }] });
+    (appServerService as unknown as { observeFactoryTurn(thread: typeof identity, turnId: string, status: string): void })
+      .observeFactoryTurn(identity, "factory-1", "interrupted");
+    const own = launchApproval((await rows())[0]!)!;
+    await expect(appServerService.approveFactoryLaunch({ projectKey: key, ...identity, ...own.request })).resolves.toMatchObject({ ok: true });
+    expect(events[0]!.step.id).toBe("investigate");
+  }));
 
 it("refuses approval through the Agent and Federation owner entry points", async () => {
   resetAppServerServiceForTests();

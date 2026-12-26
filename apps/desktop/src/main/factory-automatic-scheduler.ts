@@ -84,8 +84,9 @@ export interface FactoryAutomaticSchedulerPorts {
   /** A dispatched turn may already occupy the thread when its ID comes back. */
   ownsClaim?(): boolean;
   /** Confirm the checkout and activity. A matching failed turn is settlement-only. Work follows a turn that
-   * didn't complete only if the `operator` asked for this step or accepted that turn. */
-  confirm(item: FactoryLocalItem, selected: { step: FactoryWorkflowStep; resume: boolean; reconcileOnly: boolean; operator: boolean },
+   * didn't complete only if the `operator` asks for this step now or accepted that turn. Asking for a new step
+   * accepts the turn, so the step can finish. Continuing past a gate doesn't. */
+  confirm(item: FactoryLocalItem, selected: { step: FactoryWorkflowStep; resume: boolean; reconcileOnly: boolean; gate: boolean; operator: boolean },
     reservation?: FactoryLaunchReservation): Promise<void | Extract<FactoryLaunchResult, { status: "blocked" }>>;
   store: {
     get(backend: AppServerBackendKind, threadId: string): FactoryWorkflowRun | undefined;
@@ -178,7 +179,8 @@ function launchStep(item: FactoryLocalItem, now: number, approval?: FactoryAdvan
   if (!reconcileOnly && step.kind === "open_pr"
     && (step.draft || factoryOpenPrAuthority(step) !== (approved ? "ask" : "auto_ready"))) return;
   return {
-    reconcileOnly, resume: Boolean(claim), gate, operator: approved || Boolean(approval),
+    // An approval covers the turn that the operator saw. Only Open PR, which starts no turn, keeps it while it runs.
+    reconcileOnly, resume: Boolean(claim), gate, operator: Boolean(approval) || (approved && step.kind === "open_pr"),
     step, approved, headOid: item.headOid, baseOid: git.baseTipCommit,
     policyKey: item.policyKey, branch: item.branch, worktreePath: item.worktreePath,
   };
@@ -461,8 +463,12 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
         item = await find() ?? item;
       }
       const result = await advance(item, stopped ? undefined : payload);
-      // A step that was already claimed can settle without anything left to report.
-      if (!result && stopped && item.run?.running) return { ok: true, action: "step_started" };
+      // A step that was already claimed can settle without anything left to report. A check that was
+      // already running can also hold or claim the step. The accepted turn lets the next check start it.
+      if (!result && stopped && (item.run?.running || read(item)?.running || busy.has(item.key))) {
+        request();
+        return { ok: true, action: "step_started" };
+      }
       if (!result) throw new Error("Approval is stale or the thread is no longer eligible. Refresh Factory.");
       if (result.status === "blocked" || result.status === "deferred") throw new Error(result.reason);
       if (result.status === "gate_resumed") return { ok: true, action: result.status };

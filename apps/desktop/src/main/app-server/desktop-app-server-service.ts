@@ -6347,7 +6347,7 @@ class DesktopAppServerService {
 
   private async confirmFactoryLaunch(
     item: FactoryLocalItem,
-    selected: { step: FactoryWorkflowStep; resume: boolean; reconcileOnly: boolean; operator: boolean },
+    selected: { step: FactoryWorkflowStep; resume: boolean; reconcileOnly: boolean; gate: boolean; operator: boolean },
     reservation?: FactoryLaunchReservation,
   ) {
     const registry = getDesktopBackendRegistry();
@@ -6367,12 +6367,14 @@ class DesktopAppServerService {
     // An earlier Factory turn still stops new work after the branch, base or settings change.
     const latestStatus = activity?.latestStatus;
     const stopped = isStoppedTurnStatus(latestStatus);
-    if (activity && !activity.working) this.observeFactoryTurn({ backend, threadId }, activity.latestTurnId, latestStatus);
-    const accepted = stopped && (selected.operator
-      || this.factoryStoppedTurns.get(buildThreadIdentityKey(backend, threadId))?.accepted);
+    // History without a status can't overrule the turn's own event.
+    if (latestStatus && !activity.working) this.observeFactoryTurn({ backend, threadId }, activity.latestTurnId, latestStatus);
+    const observed = stopped ? this.factoryStoppedTurns.get(buildThreadIdentityKey(backend, threadId)) : undefined;
+    if (observed && selected.operator && !selected.resume && !selected.gate) observed.accepted = true;
+    const accepted = stopped && (selected.operator || observed?.accepted);
     const claimedTurn = item.run?.running?.turnId;
     const ownTurn = selected.resume && claimedTurn ? activity?.latestTurnId === claimedTurn
-      : !selected.operator && (selected.resume
+      : !accepted && (selected.resume
         || item.run?.log?.some((entry) => entry.attempt?.role !== "review" && entry.attempt?.turnId === activity?.latestTurnId));
     const failedTurn = stopped && activity?.latestTurnId && ownTurn && !selected.reconcileOnly
       && (!selected.resume || selected.step.kind === "prompt" || selected.step.kind === "review")
