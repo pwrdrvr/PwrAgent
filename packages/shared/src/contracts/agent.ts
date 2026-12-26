@@ -536,6 +536,12 @@ export type StartReviewRequest = {
   serviceTier?: string;
   reasoningEffort?: string;
   fastMode?: boolean;
+  /**
+   * Cyber access for this review alone. Omitted, a Codex review inherits the
+   * thread's program. Codex's `review/start` cannot name one, so Daybreak runs
+   * on the PwrAgent Sub Agent. Local owners only: Federation does not carry it.
+   */
+  cyberAccessProgram?: CyberAccessProgram;
 };
 
 export type StartReviewResponse = {
@@ -1734,6 +1740,11 @@ export type ModelSettingsRecent = {
   reasoningEffort?: string;
   serviceTier?: string;
   fastMode?: boolean;
+};
+
+/** A picked reviewer. Recents never keep its Cyber access. */
+export type ReviewerSettings = ModelSettingsRecent & {
+  cyberAccessProgram?: CyberAccessProgram;
 };
 
 export type ListModelSettingsRecentsResponse = {

@@ -528,10 +528,12 @@ function scheduledOrigin(origin: AppServerThreadMessageOrigin, contacts: boolean
 
 export function scheduledRow(action: ScheduledThreadAction, contacts = false) {
   const { id, kind, status, scheduledFor, displayText, review, turn } = action;
-  const target = review?.target;
   const { messageOrigin, ...settings } = turn ?? {};
-  const projected = target?.type === "commit" && target.title === null
-    ? { ...action, review: { ...review, target: { ...target, title: undefined } } }
+  // Released viewers reject a review with a field they do not know.
+  const { cyberAccessProgram: _access, ...sharedReview } = review ?? {};
+  const target = review?.target;
+  const projected = review
+    ? { ...action, review: { ...sharedReview, target: target?.type === "commit" ? { ...target, title: target.title ?? undefined } : target } }
     : messageOrigin ? { ...action, turn: { ...settings, ...scheduledOrigin(messageOrigin, contacts) } } : action;
   return projectReply("schedule.row", collections[Id.SCHEDULED_ACTIONS].item, defined({
     id, kind, status, scheduledTime: BigInt(scheduledFor), displayText: displayText.slice(0, 512), action: projected,
