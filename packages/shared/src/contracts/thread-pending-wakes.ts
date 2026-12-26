@@ -95,6 +95,7 @@ export type ThreadPendingWakeSource =
       prKey: string;
       prNumber?: number;
       state: ThreadPrAutoFixState["state"];
+      hold?: ThreadPrAutoFixState["hold"];
       handledBy?: ThreadPrAutoFixState["handledBy"];
       prEnded?: ThreadPrAutoFixState["prEnded"];
     }

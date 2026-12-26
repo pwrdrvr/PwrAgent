@@ -15,81 +15,11 @@ import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 import { buildPullRequestStatusKey, buildThreadIdentityKey, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import { buildDirectorySummaries } from "@pwragent/shared/directory-navigation";
 import type { ForgeDelivery } from "../workflows/forge-delivery";
-import { mkdtemp, rm } from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
-import { expect, it, onTestFinished, vi } from "vitest";
-import {
-  disposeDesktopBackendRegistry,
-  initializeDesktopBackendRegistry,
-} from "../app-server/backend-registry";
-import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
-import {
-  disposeDesktopAppServerService,
-  initializeDesktopAppServerService,
-} from "../app-server/desktop-app-server-service";
-import { disposeAppState, initializeAppState } from "../state/app-state";
+import { expect, it, vi } from "vitest";
 import { codexThread } from "./fixtures/thread-read-harness";
-import { createDeferred, MockBackendClient } from "./helpers/backend-registry-fixture";
-
-async function autoFixFixture() {
-  const identity = { backend: "codex", threadId: "repair" } as const;
-  const headSha = "a".repeat(40);
-  const pr: PrSummary = {
-    provider: "github.com", org: "fixture", repo: "project", number: 42,
-    url: "https://github.com/fixture/project/pull/42",
-    lifecycleState: "open", state: "failing", checkState: "failing",
-    headSha,
-  };
-  const prKey = buildPullRequestStatusKey(pr);
-  const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-autofix-settle-"));
-  vi.stubEnv("PWRAGENT_HOME", root);
-  vi.stubEnv("PWRAGENT_PROFILE", "fixture");
-  onTestFinished(async () => {
-    disposeDesktopAppServerService();
-    await disposeDesktopBackendRegistry();
-    disposeAppState();
-    vi.restoreAllMocks();
-    vi.unstubAllEnvs();
-    await rm(root, { recursive: true, force: true });
-  });
-  const { overlayStore: store } = initializeAppState();
-  const rows = [codexThread({ id: identity.threadId })];
-  const client = new MockBackendClient({ threads: rows });
-  const registry = initializeDesktopBackendRegistry(() => createDesktopBackendRegistry({
-    codexClient: client, overlayStore: store, threadTitleGenerationService: null,
-    mcpConnectionService: null, discoverLocalAcpAgents: async () => [],
-  }));
-  vi.spyOn(registry, "listThreads").mockResolvedValue(rows);
-  await store.setThreadPrAutoDispatchEnabled({ ...identity, enabled: true });
-  await store.syncThreadPrAutoDispatchCandidates({ ...identity, prKeys: [prKey], now: Date.now() });
-  const watchNow = Date.now();
-  await store.registerThreadPrStatusWatch({
-    watch: {
-      ...identity, prKey, prNumber: pr.number, prUrl: pr.url, headSha,
-      watchId: "merge-watch", kind: "terminal", notifyOn: ["merged"],
-      createdAt: watchNow, failureHandledByAutoFix: false,
-    },
-    now: watchNow,
-  });
-
-  const service = initializeDesktopAppServerService();
-  service["backgroundPrPollingEnabled"] = true;
-  service["prAutoDispatchAllowed"] = true;
-  service["setThreadPrAttachment"](buildThreadIdentityKey(identity.backend, identity.threadId), {
-    backend: identity.backend, workspace: rows[0]!, primaryRepoKey: "github.com/fixture/project", prs: [pr],
-  });
-  const probes = service as unknown as {
-    prStackHold: typeof service["prStackHold"];
-    isPrimaryPrAttached: typeof service["isPrimaryPrAttached"];
-    fetchForgePullRequests: typeof service["fetchForgePullRequests"];
-  };
-  const stack = vi.spyOn(probes, "prStackHold").mockResolvedValue(undefined);
-  const attachment = vi.spyOn(probes, "isPrimaryPrAttached").mockResolvedValue(true);
-  const coordinator = service["getPrAutoDispatchCoordinator"]();
-  onTestFinished(() => coordinator.close());
-  return { service, registry, client, coordinator, store, identity, pr, prKey, probes, stack, attachment };
-}
+import { autoFixFixture } from "./helpers/auto-fix-owner";
+import { createDeferred } from "./helpers/backend-registry-fixture";
 
 it("dispatches failing CI through the registered nested project without waking the owner", async () => {
   const { service, registry, coordinator, store, identity, pr } = await autoFixFixture();
@@ -608,7 +538,11 @@ it.each(["observe", "paused", "excluded", "busy"])("distinguishes a PR Late poli
   };
   const assignment = { workflowId: "pr-late", automation };
   vi.spyOn(settings, "getExistingDesktopConfigStore").mockReturnValue({
-    read: () => ({ workflowLibrary: { assignments: { [project]: assignment } } }),
+    // Enrolled, so a live project reaches recovery and only the owner's own state can refuse it.
+    read: () => ({
+      tracking: { [project]: true }, projectPolicies: { [project]: { autopilotMode: "semi_auto" } },
+      workflowLibrary: { assignments: { [project]: assignment } },
+    }),
   } as unknown as ReturnType<typeof settings.getDesktopConfigStore>);
   service["threadForgeDirectoryKey"] = () => project;
   const handle = vi.fn(async () => undefined);

@@ -1375,6 +1375,8 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     async gitWatch(t, i) {
       if (!("gitThread" in t) || !("watchCommand" in i)) return failed;
       const watchResult = omitUndefinedFields(await git.watch({ ...local(t.gitThread), ...i.watchCommand }));
+      // The v2 result has no key for this. `prAutomation.guidance` states the same reason.
+      if (watchResult.ok && watchResult.watch) delete watchResult.watch.prAutomation.autoFixHold;
       return { ...completed, result: { revision: revision(watchResult), watchResult } };
     },
     async gitAutomation(t, i) {
