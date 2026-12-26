@@ -1,7 +1,6 @@
 import type { FederationActivitySeries } from "@pwragent/shared/contracts/federation";
-import type { CSSProperties, FocusEvent, MouseEvent } from "react";
+import type { CSSProperties } from "react";
 import { AllMachinesIcon, CelestialIcon } from "../../icons";
-import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import { InstanceGlyph } from "../federation/InstanceGlyph";
 import {
   federationChipFaceLabel,
@@ -12,6 +11,7 @@ import {
   type FederationInstanceChipModel,
 } from "./FederationInstanceChips";
 import { federationTransportTone } from "./federation-transport";
+import { useLiveTooltip } from "./useLiveTooltip";
 
 /** Most bodies the sky draws; past this the last one says how many it stands for. */
 const MAX_BODIES = 8;
@@ -75,7 +75,7 @@ export function FederationStarMapPreview(props: {
   onOpenAllMachines?: () => void;
   onOpenInstance: (instanceId: string) => void;
 }) {
-  const tooltip = useViewportTooltip({ className: "viewport-tooltip" });
+  const tooltip = useLiveTooltip();
   const online = props.chips.filter((chip) => chip.online);
   const serving = props.serving ?? true;
   const offline = props.chips.length - online.length;
@@ -95,13 +95,6 @@ export function FederationStarMapPreview(props: {
   const minuteOf = (chip: FederationInstanceChipModel) =>
     props.peerSeries?.find((peer) => peer.peerId === chip.instanceId)?.series.windows["1m"];
   const placeStyle = (index: number): CSSProperties => ({ left: `${places[index].x}%`, top: `${places[index].y}px` });
-  const describe = (text: string) => ({
-    "aria-describedby": tooltip.visible ? tooltip.tooltipId : undefined,
-    onMouseEnter: (event: MouseEvent<HTMLElement>) => tooltip.show(event.currentTarget, text),
-    onFocus: (event: FocusEvent<HTMLElement>) => tooltip.show(event.currentTarget, text),
-    onMouseLeave: tooltip.hide,
-    onBlur: tooltip.hide,
-  });
   const hasFooter = props.chips.length > 0 || Boolean(props.onOpenAllMachines);
   // The tooltip renders beside the group, not in it: a portal's events
   // bubble through the React tree, and the group opens the map on a click.
@@ -124,7 +117,7 @@ export function FederationStarMapPreview(props: {
             className={`federation-sky__body federation-sky__body--${places[index].side}`}
             style={placeStyle(index)}
             aria-label={`Open ${federationChipName(chip)} on the Star Map`}
-            {...describe(federationChipTooltip(chip, minuteOf(chip), "Click to open on the Star Map"))}
+            {...tooltip.triggerProps(`body:${chip.instanceId}`, federationChipTooltip(chip, minuteOf(chip), "Click to open on the Star Map"))}
             onClick={() => { tooltip.hide(); props.onOpenInstance(chip.instanceId); }}>
             <span aria-hidden="true" className="federation-sky__planet">
               {chip.icon ? <CelestialIcon icon={chip.icon} size={10} /> : <InstanceGlyph instanceId={chip.instanceId} size={10} />}
@@ -139,7 +132,7 @@ export function FederationStarMapPreview(props: {
           className={`federation-sky__body federation-sky__body--more federation-sky__body--${places[bodies.length].side}`}
           style={placeStyle(bodies.length)}
           aria-label={`${hidden.length} more instances; open the Star Map`}
-          {...describe(hidden.map((chip) => chip.label).join("\n"))}
+          {...tooltip.triggerProps("hidden", hidden.map((chip) => chip.label).join("\n"))}
           onClick={() => { tooltip.hide(); props.onOpen(); }}>
           <span aria-hidden="true" className="federation-sky__planet" />
           <span className="federation-sky__name">+{hidden.length} more</span>
@@ -171,9 +164,10 @@ export function FederationStarMapPreview(props: {
               {bodies.map((chip) => {
                 const route = federationChipRoute(chip);
                 // The body above has the same tooltip for the keyboard.
+                const { onMouseEnter, onMouseLeave } = tooltip.triggerProps(
+                  `chip:${chip.instanceId}`, federationChipTooltip(chip, minuteOf(chip)));
                 return <span key={chip.instanceId} className="federation-sky__chip is-online"
-                  onMouseEnter={(event) => tooltip.show(event.currentTarget, federationChipTooltip(chip, minuteOf(chip)))}
-                  onMouseLeave={tooltip.hide}>
+                  onMouseEnter={onMouseEnter} onMouseLeave={onMouseLeave}>
                   <span aria-hidden="true" className="federation-sky__chip-icon">
                     {chip.icon ? <CelestialIcon icon={chip.icon} size={10} /> : <InstanceGlyph instanceId={chip.instanceId} size={10} />}
                   </span>
@@ -185,7 +179,7 @@ export function FederationStarMapPreview(props: {
               {away.length ? (
                 <button type="button" className="federation-sky__chip is-offline"
                   aria-label={`+${away.length} ${awayWord}; open the Star Map`}
-                  {...describe(away.map(federationChipFaceLabel).join("\n"))}
+                  {...tooltip.triggerProps("away", away.map(federationChipFaceLabel).join("\n"))}
                   onClick={() => { tooltip.hide(); props.onOpen(); }}>
                   +{away.length} {awayWord}
                 </button>

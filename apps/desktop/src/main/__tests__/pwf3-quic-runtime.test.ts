@@ -214,7 +214,7 @@ describe.skipIf(process.platform === "win32")("QUIC between two desktop runtimes
     // The addresses of the first socket no longer describe this connection.
     for (const [runtime, direction] of [[gateway, "incoming"], [client, "outgoing"]] as const) {
       const [connection] = (await runtime.health()).activeConnections!;
-      expect(connection).toMatchObject({ direction, path: { kind: expect.stringMatching(/^direct-/), rttMs: expect.any(Number) } });
+      expect(connection).toMatchObject({ direction, carrier: "quic", path: { kind: expect.stringMatching(/^direct-/), rttMs: expect.any(Number) } });
       expect(connection.remoteAddress).toBeUndefined();
     }
     expect(first.signal.aborted).toBe(true);
@@ -460,7 +460,7 @@ describe.skipIf(process.platform === "win32")("PwrDrvr Connect between two paire
     await connected(client);
     await vi.waitFor(async () => {
       for (const runtime of [gateway, client]) {
-        expect((await runtime.health()).activeConnections).toEqual([expect.objectContaining({ path: { kind: "connect-relay" } })]);
+        expect((await runtime.health()).activeConnections).toEqual([expect.objectContaining({ path: { kind: "connect-relay" }, carrier: "websocket" })]);
       }
     }, waiting);
     await expect(read()).resolves.toMatchObject({ threadId: thread.threadId });

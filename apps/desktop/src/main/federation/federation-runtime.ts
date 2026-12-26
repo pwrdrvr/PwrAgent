@@ -28,7 +28,7 @@ import type {
   GetFederationTelemetryToolArgs,
 } from "@pwragent/shared/contracts/federation-tools";
 import type { TelemetryExportStatusRequest } from "@pwragent/shared/otlp-export";
-import { Pwf3LiveSessions, sessionPath } from "./pwf3-live-sessions";
+import { formatPwf3CoreFeatures, Pwf3LiveSessions, sessionPath } from "./pwf3-live-sessions";
 import { Pwf3ObservabilityHub, pwf3WireErrorName } from "./pwf3-observability";
 import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
@@ -3546,7 +3546,8 @@ export class DesktopFederationRuntime {
     }
     health.activeConnections = (this.server?.activeConnections() ?? [])
       .filter(conn => this.router?.getConnection(conn.peerId)?.wireVersion !== 3)
-      .map(conn => ({ ...conn, protocol: "legacy" }));
+      // The legacy protocol has no other carrier.
+      .map(conn => ({ ...conn, carrier: "websocket", protocol: "legacy" }));
     const incomingPeers = new Set(
       health.activeConnections
         .filter((conn) => conn.direction === "incoming")
@@ -3563,24 +3564,26 @@ export class DesktopFederationRuntime {
           direction: "incoming",
           ...active.ingress,
           ...(path ? { path } : {}),
+          carrier: active.carrier,
           protocol: "pwf3",
           pwf3Features: [...active.features],
         });
       }
     }
     if (this.client && this.gatewayInstanceId && this.gatewayUrl) {
-      const outgoingPwf3 = this.pwf3Session && this.liveSessions.active.get(this.gatewayInstanceId);
       // Read the session itself. Two computers that dial each other share one
       // registry entry, and it can describe the incoming half.
       const outgoing = this.client.wireVersion === 3 ? this.pwf3Session : undefined;
       const path = outgoing && sessionPath({ path: outgoing.carrierPath, relayed: outgoing.relayed });
+      const carrier = this.client.wireVersion === 3 ? outgoing?.carrier : "websocket";
       health.activeConnections.push({
         peerId: this.gatewayInstanceId,
         direction: "outgoing",
         endpoint: this.gatewayUrl,
         ...(path ? { path } : {}),
+        ...(carrier ? { carrier } : {}),
         protocol: this.client.wireVersion === 3 ? "pwf3" : "legacy",
-        ...(outgoingPwf3 ? { pwf3Features: [...outgoingPwf3.features] } : {}),
+        ...(outgoing ? { pwf3Features: formatPwf3CoreFeatures(outgoing.features) } : {}),
       });
     }
     if (this.gatewayListenerError) {

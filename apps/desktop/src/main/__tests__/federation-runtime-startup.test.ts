@@ -242,11 +242,15 @@ describe("DesktopFederationRuntime startup lease fence", () => {
     harness.gatewayInstanceId = "gateway";
     harness.gatewayUrl = "ws://192.168.1.30:47830";
     expect((await runtime.health()).activeConnections).toEqual([
-      { ...incoming, protocol: "legacy" },
-      { peerId: "gateway", direction: "outgoing", endpoint: harness.gatewayUrl, protocol: "legacy" },
+      { ...incoming, carrier: "websocket", protocol: "legacy" },
+      { peerId: "gateway", direction: "outgoing", endpoint: harness.gatewayUrl, carrier: "websocket", protocol: "legacy" },
     ]);
+    // A native client whose session is gone cannot say what carries it.
+    harness.client = { wireVersion: 3 };
+    expect((await runtime.health()).activeConnections?.[1]).toEqual(
+      { peerId: "gateway", direction: "outgoing", endpoint: harness.gatewayUrl, protocol: "pwf3" });
     harness.client = undefined;
-    expect((await runtime.health()).activeConnections).toEqual([{ ...incoming, protocol: "legacy" }]);
+    expect((await runtime.health()).activeConnections).toEqual([{ ...incoming, carrier: "websocket", protocol: "legacy" }]);
     harness.server = undefined;
     expect((await runtime.health()).activeConnections).toEqual([]);
   });

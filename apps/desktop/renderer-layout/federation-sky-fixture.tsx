@@ -15,7 +15,8 @@ export type SkyBodyMeasure = {
   parts: Array<{ kind: string; rect: SkyRect; clipped: boolean }>;
 };
 
-export type SkyMeasure = { sky: SkyRect; sun: SkyRect; caption: SkyRect; bodies: SkyBodyMeasure[]; card: SkyRect; chips: SkyRect[]; badges: SkyRect[] };
+export type SkyMeasure = { sky: SkyRect; sun: SkyRect; caption: SkyRect; bodies: SkyBodyMeasure[]; card: SkyRect; chips: SkyRect[];
+  badges: Array<{ label: string; rect: SkyRect; clipped: boolean }> };
 
 declare global {
   interface Window {
@@ -44,7 +45,10 @@ window.renderSky = (chips) => {
     caption: rect(document.querySelector(".federation-sky__caption")!),
     card: rect(document.querySelector(".federation-sky-card")!),
     chips: [...document.querySelectorAll(".federation-sky__chip")].map(rect),
-    badges: [...document.querySelectorAll(".federation-sky__chip .federation-route")].map(rect),
+    badges: [...document.querySelectorAll(".federation-sky__chip .federation-route")].map((badge) => {
+      const label = badge.querySelector(".federation-route__label")!;
+      return { label: label.textContent ?? "", rect: rect(badge), clipped: label.scrollWidth > label.clientWidth + 1 };
+    }),
     bodies: [...document.querySelectorAll(".federation-sky__body")].map((body) => {
       const name = body.querySelector(".federation-sky__name")!;
       const parts = name.children.length ? [...name.children] : [name];
