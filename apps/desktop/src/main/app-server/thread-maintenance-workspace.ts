@@ -7,8 +7,9 @@ import {
   type ThreadMaintenanceWorkspace,
 } from "@pwragent/shared/thread-maintenance";
 import { runGitCommand } from "./git-executable";
-import { snapshotForPath } from "./checkout-hibernation";
-import { resolveThreadWorkspaceCwd } from "./linked-directory-identity";
+import { canonicalWorktreePaths } from "./archive-worktree-references";
+import { findHibernatedSnapshotForCwd } from "./checkout-hibernation";
+import { isHandoffDirectory, resolveThreadWorkspaceCwd } from "./linked-directory-identity";
 import { isOutsideAnyGitRepository, type ThreadArchiveCandidate, WORKSPACE_KEEP_REASONS } from "./thread-archive-sweeper";
 
 /** Only a missing directory permits a historical snapshot to supply the project.
@@ -37,6 +38,7 @@ async function observeProject(cwd: string, signal: AbortSignal): Promise<{ missi
 /** Share filesystem and Git reads within a review. Each thread supplies its
  * own fallback evidence, even when several threads name the same missing cwd. */
 export function createMaintenanceProjectResolver(signal: AbortSignal) {
+  const canonical = canonicalWorktreePaths();
   const observations = new Map<string, ReturnType<typeof observeProject>>();
   return async ({ thread, overlay }: ThreadArchiveCandidate): Promise<string | undefined> => {
     const extra = overlay?.extraLinkedDirectories ?? [];
@@ -54,11 +56,14 @@ export function createMaintenanceProjectResolver(signal: AbortSignal) {
     }
     const project = await pending;
     if (project.missing) {
-      const snapshot = snapshotForPath(overlay?.worktreeSnapshots ?? thread.worktreeSnapshots, cwd);
-      if (snapshot?.state === "hibernated" && snapshot.threadId === thread.id && snapshot.backend === thread.source
-        && path.isAbsolute(snapshot.repositoryPath)) return snapshot.repositoryPath;
+      const snapshot = await findHibernatedSnapshotForCwd(
+        overlay?.worktreeSnapshots ?? thread.worktreeSnapshots ?? [], cwd,
+        extra.some(isHandoffDirectory) || thread.linkedDirectories.some(isHandoffDirectory), canonical,
+      );
+      if (snapshot && snapshot.threadId === thread.id && snapshot.backend === thread.source
+        && path.isAbsolute(snapshot.repositoryPath)) return path.resolve(snapshot.repositoryPath);
     } else if (project.repository) {
-      return project.repository;
+      return path.resolve(project.repository);
     }
     return directory?.path ?? thread.projectKey;
   };

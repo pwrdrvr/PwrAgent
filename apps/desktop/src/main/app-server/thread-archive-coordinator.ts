@@ -100,6 +100,7 @@ import { runMaintenanceItems } from "./maintenance-runner";
 import { describeHibernatedThreadWorkspace, primaryThreadWorktree } from "./missing-thread-workspace";
 import {
   HIBERNATION_KEEP_REASONS,
+  findHibernatedSnapshotForCwd,
   hibernationKeepReason,
   checkoutHibernationLastActivity,
   hibernationTarget,
@@ -532,7 +533,7 @@ export class ThreadArchiveCoordinator {
   /** In-memory, per-thread approvals from a reviewed maintenance run to
    * snapshot past the normal size limit. Never persisted: a restart drops
    * them, and the cleanup retry then keeps the checkout. */
-  private readonly reviewedSnapshotLimits = new Map<string, { bytes: number; expiresAt: number }>();
+  private readonly reviewedSnapshotLimits = new Map<string, { worktreePath: string; bytes: number; expiresAt: number }>();
 
   private readonly threadArchiveSweepStatusListeners = new Set<(status: DesktopThreadArchiveSweepStatus) => void>();
 
@@ -1379,29 +1380,7 @@ export class ThreadArchiveCoordinator {
       ? resolveThreadWorkspaceCwd(thread, directories)
       : await this.host().resolveThreadEnvironmentCwd(identity.backend, identity.threadId, overlay);
     if (!cwd) return undefined;
-    const hibernated = snapshots.filter((snapshot) => snapshot.state === "hibernated");
-    const resolvedCwd = path.resolve(cwd);
-    const exact = hibernated.find((snapshot) => path.resolve(snapshot.worktreePath) === resolvedCwd);
-    if (exact) return exact;
-
-    // Git cannot resolve a deleted checkout. Canonicalize through the
-    // surviving parents, then look for the nearest missing checkout root.
-    // A committed handoff already identifies its root, even if it is missing.
-    const canonical = canonicalWorktreePaths();
-    const workspacePath = await canonical(cwd).catch(() => undefined);
-    if (!workspacePath) return undefined;
-    const byPath = new Map<string, WorktreeSnapshotSummary>();
-    for (const snapshot of hibernated) {
-      const root = await canonical(snapshot.worktreePath).catch(() => undefined);
-      if (root) byPath.set(root, snapshot);
-    }
-    const canonicalMatch = byPath.get(workspacePath);
-    if (canonicalMatch || hasHandoff) return canonicalMatch;
-    for (let parent = path.dirname(workspacePath); parent !== path.dirname(parent); parent = path.dirname(parent)) {
-      const snapshot = byPath.get(parent);
-      if (snapshot) return await pathExists(parent).catch(() => true) ? undefined : snapshot;
-    }
-    return undefined;
+    return await findHibernatedSnapshotForCwd(snapshots, cwd, !!hasHandoff);
   }
 
   /**
@@ -3624,11 +3603,10 @@ export class ThreadArchiveCoordinator {
       ?? { status: "kept", worktreePath: item.worktreePath, reason: "Kept" }) };
   }
 
-  /** Approve one thread's next archive to snapshot up to `bytes`. Expires on
-   * its own so a stale approval never applies to a later archive. */
-  approveReviewedSnapshotLimit(backend: AppServerBackendKind, threadId: string, bytes: number): void {
+  /** Only the checkout shown at review can use this temporary increase. */
+  approveReviewedSnapshotLimit(backend: AppServerBackendKind, threadId: string, limit: { worktreePath: string; bytes: number }): void {
     this.reviewedSnapshotLimits.set(buildThreadIdentityKey(backend, threadId), {
-      bytes, expiresAt: Date.now() + REVIEWED_SNAPSHOT_LIMIT_TTL_MS,
+      ...limit, expiresAt: Date.now() + REVIEWED_SNAPSHOT_LIMIT_TTL_MS,
     });
   }
 
@@ -3636,7 +3614,7 @@ export class ThreadArchiveCoordinator {
     this.reviewedSnapshotLimits.delete(buildThreadIdentityKey(backend, threadId));
   }
 
-  private reviewedSnapshotLimitFor(backend: AppServerBackendKind, threadId: string): number | undefined {
+  private reviewedSnapshotLimitFor(backend: AppServerBackendKind, threadId: string, worktreePath: string): number | undefined {
     const key = buildThreadIdentityKey(backend, threadId);
     const approval = this.reviewedSnapshotLimits.get(key);
     if (!approval) return undefined;
@@ -3644,7 +3622,8 @@ export class ThreadArchiveCoordinator {
       this.reviewedSnapshotLimits.delete(key);
       return undefined;
     }
-    return approval.bytes;
+    return normalizeWorktreePathForComparison(approval.worktreePath) === normalizeWorktreePathForComparison(worktreePath)
+      ? approval.bytes : undefined;
   }
 
   /** Housekeeping hooks shared with the reviewed Thread maintenance run. */
@@ -4389,7 +4368,7 @@ export class ThreadArchiveCoordinator {
                 if (stage === "removing") removalStarted = true;
                 params.onStage?.(stage);
               } : params.onStage,
-              maxSnapshotBytes: params.snapshotLimitBytes ?? this.reviewedSnapshotLimitFor(params.backend, params.thread.id),
+              maxSnapshotBytes: params.snapshotLimitBytes ?? this.reviewedSnapshotLimitFor(params.backend, params.thread.id, candidate.worktreePath),
               ...(params.approvedLockReason !== undefined ? { approvedLockReason: params.approvedLockReason } : {}),
               beforeRemove: usesRemovalAdmission ? () => admitRemoval(admission) : undefined,
               ...(usesRemovalAdmission ? {

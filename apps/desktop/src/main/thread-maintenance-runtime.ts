@@ -43,15 +43,15 @@ export function getThreadMaintenanceService(): ThreadMaintenanceService {
       await getMaintenanceOwner().ungroupRemoteChildrenOfArchivedThread({
         backend: thread.source, parentThreadId: thread.id,
       });
-      if (options.snapshotLimitBytes) {
-        registry.approveReviewedSnapshotLimit(thread.source, thread.id, options.snapshotLimitBytes);
+      if (options.snapshotLimit) {
+        registry.approveReviewedSnapshotLimit(thread.source, thread.id, options.snapshotLimit);
       }
       try {
         const response = await registry.archiveThread({ backend: thread.source, threadId: thread.id,
           preserveWorktrees: options.preserveWorktrees });
         return { lockedWorktrees: lockedWorktreesKeptBy(response.cleanup) };
       } finally {
-        if (options.snapshotLimitBytes) registry.clearReviewedSnapshotLimit(thread.source, thread.id);
+        if (options.snapshotLimit) registry.clearReviewedSnapshotLimit(thread.source, thread.id);
       }
     },
     removeArchivedCheckouts: async (selection, options) => await getDesktopBackendRegistry().removeArchivedCheckouts(selection, options),

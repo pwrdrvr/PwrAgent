@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -127,6 +127,119 @@ describe("ThreadMaintenanceService.scan", () => {
     expect(outputReads).toBeLessThanOrEqual(4 * size);
   });
 
+  it("keeps the reviewed thread if another repository reuses its hibernated checkout before apply", async () => {
+    const root = await tempRoot();
+    const { git } = await gitRepo(root, "replacement");
+    const original = path.join(root, "original");
+    const cwd = path.join(root, "checkout");
+    const item = candidate("owner", { cwd });
+    item.thread.worktreeSnapshots = [{ id: "snapshot", threadId: "owner", backend: "codex",
+      worktreePath: cwd, repositoryPath: original, snapshotRef: "refs/codex/snapshots/s",
+      snapshotCommit: "c", createdAt: 1, state: "hibernated", ignoredFilesExcluded: true }];
+    const { service, deps } = harness([item], { resolveProject: undefined, inspectWorkspace: undefined });
+    const scan = await service.scan({ steps: ["threads"], projectKey: original, rules: { keepPerProject: 0 } });
+    expect(scan.threads.projects[0]?.idle[0]?.threadId).toBe("owner");
+    await git("worktree", "add", "--detach", cwd);
+    const run = await service.apply({ scanId: scan.scanId, archive: [{ backend: "codex", threadId: "owner" }],
+      removeCheckouts: [], trashCheckouts: [], removeEmptyFolders: false });
+    expect(deps.archiveFamily).not.toHaveBeenCalled();
+    expect(run.problems).toMatchObject([{ kind: "kept", reason: "Repository changed since the scan" }]);
+    expect(run.steps[0]).toMatchObject({ kept: 1, failed: 0 });
+  });
+
+  it("rechecks the repository of a retained checkout even when the active project stays the same", async () => {
+    const root = await realpath(await tempRoot());
+    const current = await gitRepo(root, "current");
+    const replacement = await gitRepo(root, "replacement");
+    const retained = path.join(root, "retained");
+    await current.git("worktree", "add", "--detach", retained);
+    const item = candidate("owner", { cwd: current.repo });
+    item.overlay = { retainedWorktrees: [{ id: "old", kind: "worktree", label: "old", path: current.repo,
+      worktreePath: retained }] } as ThreadArchiveCandidate["overlay"];
+    const { service, deps } = harness([item], { resolveProject: undefined, inspectWorkspace: undefined });
+    const scan = await service.scan({ steps: ["threads"], rules: { keepPerProject: 0 } });
+    expect(scan.threads.projects[0]?.idle[0]?.worktreePath).toBe(retained);
+    await current.git("worktree", "remove", retained);
+    await replacement.git("worktree", "add", "--detach", retained);
+    const run = await service.apply({ scanId: scan.scanId, archive: [{ backend: "codex", threadId: "owner" }],
+      removeCheckouts: [], trashCheckouts: [], removeEmptyFolders: false });
+    expect(deps.archiveFamily).not.toHaveBeenCalled();
+    expect(run.problems).toMatchObject([{ kind: "kept", reason: "Workspace changed since the scan" }]);
+    expect(run.steps[0]).toMatchObject({ kept: 1, failed: 0 });
+  });
+
+  it("groups native snapshot and Git path spellings under one project quota", async () => {
+    const root = await realpath(await tempRoot());
+    const { repo } = await gitRepo(root);
+    const live = candidate("live", { cwd: repo, daysIdle: 1 });
+    const cwd = path.join(root, "gone");
+    const gone = candidate("gone", { cwd });
+    gone.thread.worktreeSnapshots = [{ id: "s", threadId: "gone", backend: "codex",
+      worktreePath: cwd, repositoryPath: root + path.sep + path.sep + path.basename(repo),
+      snapshotRef: "refs/codex/snapshots/s", snapshotCommit: "c", createdAt: 1,
+      state: "hibernated", ignoredFilesExcluded: true }];
+    const { service } = harness([gone, live], { resolveProject: undefined });
+    const scan = await service.scan({ steps: ["threads"] });
+    expect(scan.threads.projects).toMatchObject([{ key: repo, idle: [{ threadId: "gone" }] }]);
+  });
+
+  it("matches the nearest missing snapshot through a surviving alias without crossing a handoff or live root", async () => {
+    const root = await realpath(await tempRoot());
+    const alias = path.join(root, "alias");
+    const base = path.join(root, "base");
+    await mkdir(base);
+    await symlink(base, alias, process.platform === "win32" ? "junction" : "dir");
+    const checkout = path.join(base, "outer", "checkout");
+    const repository = path.join(root, "repo");
+    const cwd = path.join(alias, "outer", "checkout", "src");
+    const item = candidate("owner", { cwd });
+    item.thread.linkedDirectories = [];
+    item.thread.projectKey = cwd;
+    const snapshot = { id: "s", threadId: "owner", backend: "codex" as const, worktreePath: checkout,
+      repositoryPath: repository, snapshotRef: "refs/codex/snapshots/s", snapshotCommit: "c", createdAt: 1,
+      state: "hibernated" as const, ignoredFilesExcluded: true };
+    item.thread.worktreeSnapshots = [
+      { ...snapshot, id: "outer", worktreePath: path.dirname(checkout), repositoryPath: root }, snapshot,
+    ];
+    const { service } = harness([item], { resolveProject: undefined });
+    const project = async () => (await service.scan({ steps: ["threads"] })).threads.projects[0]?.key;
+    expect(await project()).toBe(repository);
+    item.thread.linkedDirectories = [{ id: "pwragent-handoff:owner", kind: "worktree",
+      path: root, label: "handoff", worktreePath: cwd }];
+    expect(await project()).toBe(root);
+    item.thread.linkedDirectories = [];
+    await mkdir(checkout, { recursive: true });
+    expect(await project()).toBe(cwd);
+  });
+
+  it.each(["swap", "both", "additional", "growth"] as const)("limits snapshot approval to the path and size shown at review (%s)", async (change) => {
+    const current = path.resolve("/worktrees/new");
+    const retained = path.resolve("/worktrees/old");
+    const item = candidate("owner", { cwd: current });
+    item.overlay = { retainedWorktrees: [{ id: "old", kind: "worktree", label: "old", path: "/projects/app",
+      worktreePath: retained }] } as ThreadArchiveCandidate["overlay"];
+    const { service, deps, workspaces } = harness([item]);
+    const big = { kind: "overLimit" as const, files: 1, bytes: 1000, limitBytes: 100, largest: [] };
+    const approved = change === "additional" ? current : retained;
+    workspaces.set(approved, big);
+    const scan = await service.scan({ steps: ["threads"], rules: { keepPerProject: 0 } });
+    expect(scan.threads.projects[0]?.idle[0]?.worktreePath).toBe(approved);
+    if (change === "swap") workspaces.set(retained, { kind: "clean" });
+    if (change === "growth") workspaces.set(retained, { ...big, bytes: 1090 });
+    else workspaces.set(change === "additional" ? retained : current, big);
+    const run = await service.apply({ scanId: scan.scanId,
+      archive: [{ backend: "codex", threadId: "owner", overLimit: "snapshotAll" }],
+      removeCheckouts: [], trashCheckouts: [], removeEmptyFolders: false });
+    if (change === "growth") {
+      expect(vi.mocked(deps.archiveFamily).mock.calls[0]?.[1]).toEqual({
+        preserveWorktrees: false, snapshotLimit: { worktreePath: retained, bytes: 1100 },
+      });
+    } else {
+      expect(deps.archiveFamily).not.toHaveBeenCalled();
+      expect(run.steps[0]).toMatchObject({ kept: 1, failed: 0 });
+    }
+  });
+
   it("gives missing checkouts one quota per repository across handoffs and provider order", async () => {
     const root = await tempRoot();
     const repository = path.join(root, "app");
@@ -169,7 +282,7 @@ describe("ThreadMaintenanceService.scan", () => {
     expect(await project()).toBe(path.join(root, "original"));
     await execFileAsync("git", ["-C", repo, "worktree", "add", "--detach", cwd]);
     const { stdout } = await execFileAsync("git", ["-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
-    expect(await project()).toBe(path.dirname(stdout.trim()));
+    expect(await project()).toBe(path.resolve(path.dirname(stdout.trim())));
   });
 
   it("shares a checkout inspection across archive rows but rechecks it before applying", async () => {
@@ -972,7 +1085,9 @@ describe("ThreadMaintenanceService.apply", () => {
     expect(run.problems).toEqual([expect.objectContaining({ threadId: "big", reason: "Changes are over the snapshot limit" })]);
     expect(deps.archiveFamily).toHaveBeenCalledTimes(2);
     expect(vi.mocked(deps.archiveFamily).mock.calls[0]![1]).toEqual({ preserveWorktrees: true });
-    expect(vi.mocked(deps.archiveFamily).mock.calls[1]![1]).toEqual({ preserveWorktrees: false, snapshotLimitBytes: 1_100 });
+    expect(vi.mocked(deps.archiveFamily).mock.calls[1]![1]).toEqual({
+      preserveWorktrees: false, snapshotLimit: { worktreePath: "/w/big3", bytes: 1_100 },
+    });
   });
 
   it("moves a reviewed orphan once for a duplicate selection and keeps unselected checkouts", async () => {
