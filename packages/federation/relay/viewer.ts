@@ -7,7 +7,7 @@ import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { codexSpeedSettings, type CodexSpeed } from "@pwragent/shared/codex-speed";
 import { check, decodeCbor, encodeBytes } from "../src/pwf3/cbor-values";
 import { connectKey, hostId } from "../src/connect";
-import { connectActionsVersion, connectCallVersion, connectImageVersion, connectLaunchVersion, connectLinkVersion, historyImagesField, launchFields, turnImagesField } from "../src/pwf3-transport/connect-route";
+import { connectActionsVersion, connectCallVersion, connectImageVersion, connectInboxVersion, connectLaunchVersion, connectLinkVersion, historyImagesField, launchFields, turnImagesField } from "../src/pwf3-transport/connect-route";
 
 export interface Machine {
   id: string;
@@ -314,7 +314,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
   const offered = "sign" in identity ? 5 : 2;
   const offeredTodos = "sign" in identity ? 1 : 0;
   // A thread of the paired computer needs CONNECT too, to open its localhost links.
-  const gateway = "sign" in identity && !identity.pairingNonce ? connectLaunchVersion : 0;
+  const gateway = "sign" in identity && !identity.pairingNonce ? connectInboxVersion : 0;
   const profiles = (navigation: number, todosVer: number, routes: number) => {
     const entries: [number, number][] = [[1, navigation], [2, 1]];
     if (todosVer) entries.push([3, todosVer]);
@@ -753,6 +753,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     get images() { return !!keys && keys.routes >= connectImageVersion; },
     // Whether it can offer and carry the settings of a new thread.
     get launch() { return !!keys && keys.routes >= connectLaunchVersion; },
+    // Whether it can carry the action inbox, for itself or another owner.
+    get inbox() { return !!keys && keys.routes >= connectInboxVersion; },
     get dashboard() { return !!keys && keys.routes >= 3 && keys.navigation >= 3 && (keys.scopes & 3) === 3; },
     closeDashboard() {
       if (!dashboard) return;
@@ -888,9 +890,10 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         const command = dispatch || method === "command.receipt";
         // Opening a link searches the thread for its port on the owner. A pull
         // may wait there for 8 seconds, then send 128 KB over a slow network.
-        const deadline = (dispatch && "sign" in pair) || link || image ? 30000 : 10000;
+        const inbox = method === "connect.inbox";
+        const deadline = (dispatch && "sign" in pair) || link || image || inbox ? 30000 : 10000;
         // Another owner can stall on any call. That never ends this session.
-        const phoneRpc = "sign" in pair && (method === "collection.read" || method === "thread.history" || dispatch || link || image || !!owner
+        const phoneRpc = "sign" in pair && (method === "collection.read" || method === "thread.history" || dispatch || link || image || inbox || !!owner
           || (command && params.get(1) === "thread.create"));
         // Session can abort a read or command silently at its deadline. Allow an error
         // to cross the wire, then cancel just this RPC and probe liveness
@@ -933,7 +936,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
           } catch (cause) { reject(cause); close(); }
         });
         try { send(2, 1, id, tuple(method, deadline, params, method === "command.dispatch" ? params.get(3) : undefined,
-          via(image ? 7 : !command ? 3 : params.get(1) === "turn.start" ? 7 : 15))); } catch { close(); }
+          via(image ? 7 : inbox ? 15 : !command ? 3 : params.get(1) === "turn.start" ? 7 : 15))); } catch { close(); }
       });
     },
   };

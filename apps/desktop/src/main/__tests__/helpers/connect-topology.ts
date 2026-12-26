@@ -44,7 +44,8 @@ export async function computer(id: string, extend: Partial<ConnectThreadOwner & 
   const receipts = new Map<string, DurableTurnReceipt>();
   const submitted: string[] = [];
   const created: string[] = [], dismissed: string[] = [];
-  const state = { text: "Hello from " + id, listed: true, changed: () => {}, indexed: async () => {} };
+  // Answering another computer's requests is a permission of its own on a link.
+  const state = { text: "Hello from " + id, listed: true, decides: true, changed: () => {}, indexed: async () => {} };
   const owner: ConnectThreadOwner & ConnectActionsPort = {
     async index() {
       await state.indexed();
@@ -97,7 +98,10 @@ export async function computer(id: string, extend: Partial<ConnectThreadOwner & 
   };
   const app = bindApplication(policy, carrier, {
     connectBridge, originRoot: root, full: () => true, directory: () => [],
-    capabilities: (peer: string) => capabilities[grants.get(peer) ?? 0],
+    capabilities: (peer: string) => {
+      const grant = grants.get(peer) ?? 0;
+      return grant === 7 && state.decides ? [...capabilities[7], "pending_request_control"] : capabilities[grant];
+    },
     permissions: () => ({ remoteShells: false, portForwarding: false }),
     services: () => undefined, pty: () => undefined, resourceCheckoutProtocol: () => undefined,
     connected() {}, disconnected() {}, callbacks: () => ({ onEnvelope() {} }),

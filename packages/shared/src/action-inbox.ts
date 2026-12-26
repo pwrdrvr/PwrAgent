@@ -87,6 +87,9 @@ export type InboxProject = {
   count: number;
 };
 
+/** The key of items that belong to no project, on every computer. */
+export const INBOX_NO_PROJECT = "none";
+
 export type InboxProjectGroup = {
   id: string;
   label: string;
@@ -123,7 +126,8 @@ export function groupInboxProjects(
     else parent[root(index)] = root(prior);
   };
   for (const [index, entry] of entries.entries()) {
-    join(byKey, JSON.stringify([entry.owner, entry.project.key]), index);
+    const { key } = entry.project;
+    join(byKey, key === INBOX_NO_PROJECT ? key : JSON.stringify([entry.owner, key]), index);
     for (const repository of entry.repositories) join(byRepository, repository, index);
   }
   const grouped = new Map<number, Entry[]>();

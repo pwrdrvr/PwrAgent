@@ -1048,6 +1048,9 @@ type IncomingEventSubscription = {
   viaPeerId: FederationInstanceId;
 };
 
+/** An owner feed this viewer holds open on a native link. */
+type NativeWatchTopic = OwnerEvent["interest"] | "operator";
+
 type DesiredEventSubscription = {
   eventClasses: Set<FederationEventClass>;
   threadSelection: FederationThreadSelection;
@@ -11376,7 +11379,7 @@ export class DesktopFederationRuntime {
       && (!this.desiredEventStreams.has(instanceId) || this.receivedEventStreams.has(instanceId));
   }
 
-  private readonly nativeWatches = new Map<string, Map<OwnerEvent["interest"], {
+  private readonly nativeWatches = new Map<string, Map<NativeWatchTopic, {
     signal?: AbortSignal;
     acknowledged?: boolean;
     suspend(): void;
@@ -11428,17 +11431,26 @@ export class DesktopFederationRuntime {
       }
     }
     if (!client || client.threadsVersion < 5 || client.sessionSignal?.aborted) return;
-    const watches = this.nativeWatches.get(peer) ?? new Map<OwnerEvent["interest"], {
+    const watches = this.nativeWatches.get(peer) ?? new Map<NativeWatchTopic, {
       signal?: AbortSignal;
       acknowledged?: boolean;
       suspend(): void;
     }>();
     this.nativeWatches.set(peer, watches);
-    const topics: OwnerEvent["interest"][] = control
+    const topics: NativeWatchTopic[] = control
       ? ["identity", "shutdown"]
-      : ["todo_feed", "agent_notifications", "scheduled_actions", "setup_proposals", "thread_dependencies"];
+      : ["operator", "todo_feed", "agent_notifications", "scheduled_actions", "setup_proposals", "thread_dependencies"];
     const target = { scope: "remote", instanceId: peer } as const;
-    const wantsTopic = (topic: OwnerEvent["interest"]): boolean => {
+    const wantsTopic = (topic: NativeWatchTopic): boolean => {
+      // Navigation subscribers learn from a legacy peer that a thread began or
+      // stopped waiting. A native peer reports it on this feed.
+      if (topic === "operator") {
+        return wanted.has("navigation")
+          && this.remoteTargetSupportsCapability(target, "event_subscriptions")
+          && this.remoteTargetSupportsCapability(target, "thread_detail")
+          && this.remoteTargetSupportsCapability(target, "operator_requests")
+          && this.remoteTargetSupportsCapability(target, "pending_request_control");
+      }
       if (topic !== "thread_dependencies") return wanted.has(topic);
       return wanted.has("navigation")
         && client.threadsVersion >= 9
@@ -11561,12 +11573,13 @@ export class DesktopFederationRuntime {
           }, delayMs);
           retryTimer.unref?.();
         };
-        activeStream = client.watchOwner(topic, event => {
+        const received = <T>(deliver: (event: T) => void) => (event: T) => {
           if (stream !== activeStream || !current()) return;
           cursorRetries = 0;
           retryAttempt = 0;
-          this.receiveNativeOwnerEvent(peer, event);
-        }, failed, () => {
+          deliver(event);
+        };
+        const acknowledged = () => {
           if (stream !== activeStream || !current()) return;
           handle.acknowledged = true;
           cursorRetries = 0;
@@ -11585,7 +11598,14 @@ export class DesktopFederationRuntime {
               notification: { method: "federation/eventStream/changed", params: { instanceId: peer, epoch: randomUUID() } },
             });
           }
-        });
+        };
+        activeStream = topic === "operator"
+          ? client.subscribeChanges({ topic }, () => {
+            // Whatever changed before this snapshot was not announced.
+            if (stream === activeStream && current()) this.receiveNativeOperatorChange(peer, { reason: "requests" });
+          }, received(({ kind, thread }) =>
+            this.receiveNativeOperatorChange(peer, { reason: kind, ...thread })), failed)
+          : client.watchOwner(topic, received(event => this.receiveNativeOwnerEvent(peer, event)), failed, acknowledged);
         stream = activeStream;
         void activeStream.resume().catch(failed);
       };
@@ -11594,6 +11614,13 @@ export class DesktopFederationRuntime {
       start();
     }
     if (!watches.size) this.nativeWatches.delete(peer);
+  }
+
+  private receiveNativeOperatorChange(peer: string, change: { reason: "requests" | "questions" | "seen"; backend?: string; threadId?: string }) {
+    const { reason, backend, threadId } = change;
+    const thread = backend && isAppServerBackendKind(backend) && threadId ? { backend, threadId } : undefined;
+    this.publishReceivedBackendEvent({ backend: thread?.backend ?? "codex", federationTarget: { scope: "remote", instanceId: peer },
+      notification: { method: "thread/operatorRequests/changed", params: { reason, ...thread } } });
   }
 
   private receiveNativeOwnerEvent(peer: string, event: OwnerEvent) {

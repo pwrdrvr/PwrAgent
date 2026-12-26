@@ -339,7 +339,7 @@ const optionalSuffixes = new Map([
     "ensured/2", "creationStatus/2", "attachedDirectory/2", "detachedDirectory/2",
     "terminated/2", "watchResult/2", "configured/2", "results/2", "detached/2",
     "autoFix/2", "cancellation/2", "acceptance/2", "environmentResult/2", "runtimeResult/2", "modelResult/2", "answered/2", "approved/2"]],
-  ["events.subscribe/dashboard", ["access/3", "name/4", "version/5"]],
+  ["events.subscribe/dashboard", ["access/3", "name/4", "version/5", "inbox/6"]],
   ["thread.subscribe/thread", ["status/4"]],
   ["thread.describe", ["headCommit/19", "mergeProtectionBlocked/36", "viewerCanMergeAsAdmin/37"]],
   ["search.threads", ["headCommit/19", "mergeProtectionBlocked/36", "viewerCanMergeAsAdmin/37"]],

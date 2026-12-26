@@ -240,6 +240,11 @@ const inventoryRow = refine(row({
   : v.reviewCount !== undefined && v.reviewCount >= v.reviews.length);
 const coverageState = one("checking", "degraded", "complete");
 const inventoryMetadata = row({ coverageState });
+// CONNECT v11: how many items wait on the operator at one computer. The
+// revision changes whenever that list does, so a phone reads only that owner.
+const inboxSummary = row({ count: u32, revision: bytes(8, 8) });
+// Key 2 names an owner in the local projection, so it stays unused here.
+const connectOwnerMetadata = row({ coverageState, inbox: opt(inboxSummary) }, { coverageState: 1, inbox: 3 });
 const namedInventoryMetadata = row({
   coverageState,
   ownerName: opt(refine(units(64), "owner display name",
@@ -496,6 +501,7 @@ export const dashboardMetadata = row({
     // CONNECT v7: the version this phone's calls to the owner can use, when
     // that is at least v7. It adds to-dos, new threads and review checks.
     version: opt(integer(7, 255)),
+    inbox: opt(inboxSummary),
   }), 32),
   graceSeconds: lit(90),
   gatewayOwner: opt(peer),
@@ -612,6 +618,10 @@ const connectTodoRow = row({
   error: opt(units(400)), running: opt(bool), action: opt(connectTodoAction),
   items: opt(array(connectTodoStep, 32, 1)),
 });
+
+export function decodeConnectTodo(value: DetCbor) {
+  return decodeValue(connectTodoRow, value);
+}
 
 function collection<S, T>(profileId: ProfileId, mask: bigint, scope: Schema<S>, item: Schema<T>) {
   return { profileId, mask, scope, item };
@@ -1917,6 +1927,90 @@ const imageCalls = {
   }), "one aligned piece", v => v.offset % connectImagePiece === 0
     && v.data.length === Math.min(connectImagePiece, v.length - v.offset)), row({ complete: bool })],
 } as const;
+// CONNECT v11, on verified phone ingress, for any computer. One computer's
+// share of the action inbox: a page of what waits on the operator, everything
+// about one item, and the operator's decision on a request. A to-do's own
+// action still runs through the v7 commands.
+const inboxKey = text(1024, 1), inboxText = text(3 * 65536);
+const inboxProjectKey = text(64, 1);
+export const inboxPageLimit = 50;
+const inboxItem = row({
+  key: inboxKey, kind: one("approval", "mcp-approval", "mcp-input", "questionnaire", "question", "todo"),
+  label: units(80), title: units(200), detail: opt(units(200)),
+  // The owner's record of when the item opened. It never follows the thread.
+  openedAtMs: u53,
+  backend: id, threadId: id, threadTitle: opt(units(160)), project: opt(inboxProjectKey),
+  // Its turn is paused until this is answered.
+  blocking: opt(lit(true)),
+  // An answer was accepted and has not reached the thread yet.
+  answered: opt(lit(true)),
+});
+const inboxPosition = row({ openedAtMs: u53, key: inboxKey });
+const inboxSection = row({ kind: one("text", "code", "diff", "fact", "warning"), label: opt(inboxText), text: inboxText });
+const inboxChoice = row({
+  id: inboxKey, label: inboxText, effect: one("allow", "decline", "cancel"), role: one("primary", "decline", "other"),
+});
+const inboxField = row({
+  id: inboxKey, label: inboxText, description: opt(inboxText), kind: one("text", "number", "boolean", "single", "multi"),
+  required: opt(lit(true)), options: opt(array(row({
+    value: inboxText, label: inboxText, description: opt(inboxText), preview: opt(inboxText),
+  }), 256, 1)),
+  other: opt(lit(true)), secret: opt(lit(true)), value: opt(array(inboxText, 256)),
+});
+const inboxRequest = row({
+  title: inboxText, sections: array(inboxSection, 1024), fields: array(inboxField, 128), choices: array(inboxChoice, 128),
+  note: opt(units(400)),
+});
+const inboxTodo = row({
+  todo: connectTodoRow, sections: array(inboxSection, 64),
+  // The whole prompt, and the hash that the v7 start command repeats.
+  prompt: opt(inboxText), promptHash: opt(digest),
+});
+const inboxCalls = {
+  list: [
+    row({
+      tag: lit("list"), oldestFirst: opt(lit(true)), projects: opt(array(inboxProjectKey, 64, 1)),
+      after: opt(inboxPosition), limit: opt(integer(1, inboxPageLimit)),
+    }),
+    row({
+      items: array(inboxItem, inboxPageLimit), next: opt(inboxPosition),
+      // Everything the filter matches, not just this page.
+      total: u32, revision: bytes(8, 8),
+      projects: array(row({
+        key: inboxProjectKey, label: units(100), repositoryKeys: array(text(512, 1), 8), count: u32,
+      }), 64),
+      // Items this phone cannot open, and whether requests were left out
+      // because this link may not answer them.
+      hidden: opt(u32), withheld: opt(lit(true)),
+    }),
+  ],
+  item: [
+    row({ tag: lit("item"), key: inboxKey }),
+    refine(row({ item: inboxItem, digest, request: opt(inboxRequest), todo: opt(inboxTodo) }), "one kind of item",
+      v => (v.item.kind === "todo") === !!v.todo && !v.request === !!v.todo),
+  ],
+  decide: [
+    row({
+      tag: lit("decide"), requestId: id, key: inboxKey, digest, choice: inboxKey,
+      answers: opt(array(row({ id: inboxKey, values: array(text(8192), 256), text: opt(text(8192)) }), 128, 1)),
+    }),
+    row({ outcome: one("answered", "replied", "dismissed") }),
+  ],
+} as const;
+type InboxCalls = typeof inboxCalls;
+export type InboxCall = { [K in keyof InboxCalls]: Infer<InboxCalls[K][0]> }[keyof InboxCalls];
+export type InboxReply<K extends keyof InboxCalls> = Infer<InboxCalls[K][1]>;
+export type InboxWireItem = Infer<typeof inboxItem>;
+export function encodeInboxReply<K extends keyof InboxCalls>(tag: K, value: InboxReply<K>): DetCbor {
+  return encodeValue(inboxCalls[tag][1] as unknown as Schema<InboxReply<K>>, value);
+}
+export function decodeInboxReply<K extends keyof InboxCalls>(tag: K, value: DetCbor): InboxReply<K> {
+  return decodeValue(inboxCalls[tag][1] as unknown as Schema<InboxReply<K>>, value);
+}
+export function encodeInboxCall(value: InboxCall): DetCbor {
+  return encodeValue(inboxCalls[value.tag][0] as unknown as Schema<InboxCall>, value);
+}
+
 export type ImageCall = Infer<(typeof imageCalls)["check"][0]> | Infer<(typeof imageCalls)["put"][0]>;
 export const reset = row({ subId: u32, current: replayCursor, reasonCode: u16 });
 export const close = row({ subId: u32, reasonCode: opt(u16) });
@@ -2062,7 +2156,7 @@ function buildRegistry() {
           return {
             requiredGrantScopes: 3n, additionalProfiles: [[ProfileId.CONNECT, value.knownRev ? 3 : 2]] as const,
             allowedCallerRoles: gateways, requiresConnectOwner: true,
-            responseSchema: refine(collectionResponse(inventoryLinkRow, inventoryMetadata), "owner summaries", response =>
+            responseSchema: refine(collectionResponse(inventoryLinkRow, connectOwnerMetadata), "owner summaries", response =>
               !!response.metadata && (response.kind === 1
                 ? !!value.knownRev && sameValue(value.knownRev, response.collectionRev)
                 : response.kind === 3 && response.items.length <= (value.pageLimit ?? 50)
@@ -2610,6 +2704,11 @@ function buildRegistry() {
   for (const [tag, [request, response]] of Object.entries(imageCalls)) {
     register<unknown>("connect.image", ProfileId.CONNECT, 7n, request, response, {
       variant: tag, profileVersion: 9, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
+    });
+  }
+  for (const [tag, [request, response]] of Object.entries(inboxCalls)) {
+    register<unknown>("connect.inbox", ProfileId.CONNECT, tag === "decide" ? 15n : 3n, request, response, {
+      variant: tag, profileVersion: 11, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
     });
   }
   register("events.subscribe", ProfileId.CONNECT, 3n,

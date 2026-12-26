@@ -12,6 +12,7 @@ import type { getDesktopBackendRegistry } from "../app-server/backend-registry";
 import { listBackgroundCodexEnvironmentOptions, listCodexEnvironmentOptions } from "../app-server/codex-environment-config";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { stageTurnInputAttachment } from "../app-server/turn-input-attachment-files";
+import { localOperatorQuestionOperations } from "../operator-requests/operator-request-runtime";
 import type { ForgeObservation } from "../pr-status/forge-read-service";
 import { getThreadTodoService } from "../thread-todos/thread-todo-runtime";
 import { ThreadTodoError } from "../thread-todos/thread-todo-service";
@@ -201,6 +202,21 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
         ...(created.codexEnvironmentStartupFailure ? { setupFailure: created.codexEnvironmentStartupFailure } : {}),
       };
     },
+    inbox: {
+      requests: () => {
+        const { questions } = localOperatorQuestionOperations.list({});
+        return { serverRequests: localOperatorQuestionOperations.listPending({}), questions };
+      },
+      todos: () => getThreadTodoService().list({ status: "open" }),
+      todo: async card => (await getThreadTodoService().withDispatchDefaults([card]))[0]!,
+      entries: async ({ backend, threadId }) => (await registry.readThread({
+        backend, threadId, limit: 10, viewOnly: true, includeTurns: true, countsAsActivity: false,
+        includeAccounting: false, preserveAutomaticArchive: true,
+      })).replay.entries ?? [],
+      respond: request => registry.submitServerRequest(request),
+      reply: ({ backend, threadId, text }) => localOperatorQuestionOperations.reply({ backend, threadId, input: [{ type: "text", text }] }),
+      dismiss: request => localOperatorQuestionOperations.dismiss(request),
+    },
     todos: {
       list: async thread => {
         const todos = getThreadTodoService();
@@ -304,9 +320,8 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
           if (!start) {
             throw new ThreadTodoError("invalid_arguments", "Review this start card before starting.");
           }
-          if (boundedText(current.action.prompt, 1000) !== current.action.prompt) {
-            throw new ThreadTodoError("invalid_arguments", "Prompt is too long to review on mobile. Open on desktop to review and start.");
-          }
+          // The hash covers the whole prompt. A phone has it only when it read
+          // all of that prompt, however long.
           const expectedHash = createHash("sha256").update(current.action.prompt, "utf8").digest();
           if (!expectedHash.equals(start.promptHash)) {
             throw new ThreadTodoError("conflict", "The proposal changed. Refresh and review it before starting.");

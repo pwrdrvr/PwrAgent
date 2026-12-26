@@ -24,6 +24,7 @@ import { createCollectionService, projectCollection } from "../app-server/pwf3-c
 import { prSummariesEqual } from "../app-server/thread-pull-request-summaries";
 import { ThreadTodoError } from "../thread-todos/thread-todo-service";
 import { boundedText, threadRow } from "./connect-inventory";
+import type { ConnectInboxPort } from "./connect-inbox";
 import {
   launchRow, maxEnvironmentBytes,
   type ConnectLaunchOptions, type ConnectLaunchRequest, type ConnectProjectEnvironments,
@@ -137,6 +138,8 @@ export interface ConnectActionsPort {
     choice?: ConnectLaunchChoice;
   }): Promise<{ backend: AppServerBackendKind; threadId: string; executionMode: ThreadExecutionMode; setupFailure?: ConnectSetupFailure }>;
   todos?: ConnectTodoPort;
+  /** Requests, questions and cards that wait on the operator (CONNECT v11). */
+  inbox?: ConnectInboxPort;
 }
 
 const actionTags = ["thread.create", "todo.action", "todo.resolve", "todo.check", "todo.deploy"] as const;
@@ -295,7 +298,8 @@ function formatTodoAction(todo: ThreadTodo, todos: ConnectTodoPort) {
   return undefined;
 }
 
-function todoRow(todo: ThreadTodo, thread: NavigationThreadSummary, todos: ConnectTodoPort) {
+/** One card as a phone lists it. Its prompt is a preview; CONNECT v11 reads the whole one. */
+export function connectTodoRow(todo: ThreadTodo, thread: NavigationThreadSummary, todos: ConnectTodoPort) {
   const projectLabel = sanitizeProjectDisplayName(todo.targetProject?.label, { projectKey: todo.targetProject?.key })
     ?? sanitizeProjectDisplayName(todo.sourceProject?.label, { projectKey: todo.sourceProject?.key });
   const action = formatTodoAction(todo, todos);
@@ -549,7 +553,7 @@ export class ConnectActions {
       if (pa !== pb) return pa - pb;
       return b.item.updatedAt - a.item.updatedAt || a.item.id.localeCompare(b.item.id);
     });
-    const rows = openTodos.slice(0, 100).map(({ item, thread }) => todoRow(item, thread, this.port.todos!));
+    const rows = openTodos.slice(0, 100).map(({ item, thread }) => connectTodoRow(item, thread, this.port.todos!));
     const snapshot = projectCollection(rows, 1n);
     abort.throwIfAborted();
     if (!caller.allows(3n)) return failure(E.ERR_SCOPE_DENIED);

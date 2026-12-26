@@ -16,6 +16,9 @@ export const connectImageVersion = 9;
 // in the launch targets, and the choices in the request. It changes no older
 // call, so an owner without it still starts threads on its defaults.
 export const connectLaunchVersion = 10;
+// v11 adds connect.inbox, one computer's share of the action inbox, and a
+// count of it in the dashboard. An older owner still sends its to-dos on v7.
+export const connectInboxVersion = 11;
 /** The input fields of a new thread that carry a choice. Anything up to the title is older. */
 export const launchFields = {
   executionMode: 5, serviceTier: 6, reasoningEffort: 7, fastMode: 8, workMode: 14, environment: 22,
@@ -40,6 +43,7 @@ const actions = new Set<DetCbor | undefined>([
 export function connectCallVersion(method: unknown, params: DetCbor | undefined) {
   if (method === "thread.history") return params instanceof Map && params.has(historyImagesField) ? connectImageVersion : 5;
   if (method === "connect.image") return connectImageVersion;
+  if (method === "connect.inbox") return connectInboxVersion;
   if (!(params instanceof Map)) return;
   const tag = params.get(1);
   if (method === "command.dispatch" || method === "command.receipt") {

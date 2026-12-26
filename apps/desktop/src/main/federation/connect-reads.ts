@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { Pwf3CollectionId as Id, Pwf3FrameType, WireErrorCode as E, wireRetryable } from "@pwragent/shared/contracts/pwf3";
-import { inventoryScope, project, threadRow } from "./connect-inventory";
+import { inventoryScope, project, threadRow, withInbox } from "./connect-inventory";
 import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
 import { encodeWireError } from "@pwragent/federation/pwf3/codec";
 import { CollectionRpc } from "@pwragent/federation/pwf3-navigation/rpc";
@@ -9,10 +9,12 @@ import { ConnectDashboard, type DashboardGateway } from "./connect-dashboard";
 import { DashboardStreams } from "./connect-dashboard-streams";
 import { ConnectFeed } from "./connect-feed";
 import { ConnectImages, ImageRefusal } from "./connect-images";
+import { ConnectInbox, InboxRefusal } from "./connect-inbox";
 import { ConnectLinks, type ConnectLinksPort } from "./connect-links";
 import { ConnectRelay } from "./connect-relay";
 import { imageDestination, readConnectHistory, refusalCode, replyConnect, type ConnectCaller, type ConnectThreadOwner } from "./connect-threads";
 import { body, record, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
+import { connectInboxVersion } from "@pwragent/federation/pwf3-transport/connect-route";
 import { fields, type Options, type Session } from "@pwragent/federation/pwf3-transport/session";
 import { findLocalNavigationThread, type NavigationQueryIndex as Inventory } from "@pwragent/owner-core/navigation-query-projection";
 import { createCollectionService, MAX_PWF3_PROJECTION_BYTES, projectCollection } from "../app-server/pwf3-collection-service";
@@ -36,6 +38,7 @@ export class ConnectReads {
   private readonly relay?: ConnectRelay;
   private readonly links?: ConnectLinks;
   private readonly images?: ConnectImages;
+  private readonly inbox?: ConnectInbox;
 
   constructor(private readonly owner: Owner) {
     const { gateway } = owner;
@@ -45,12 +48,17 @@ export class ConnectReads {
       local: () => gateway.local(), threads: (phone, target) => gateway.threads!(phone, target),
     });
     if (owner.images) this.images = new ConnectImages(owner.images);
+    if (owner.inbox && owner.todos) this.inbox = new ConnectInbox(owner.inbox, owner.todos, signal => this.inventory(signal));
     if (owner.links) this.links = new ConnectLinks(owner.links);
     if (owner.gateway) this.aggregate = new DashboardStreams(new ConnectDashboard(owner.gateway, async (session, cursor, signal, knownRev) => {
       const index = await this.inventory(signal);
       return this.collections.read("local:" + session.peer, {
         collection_id: Id.THREAD_LIST, scope_params: inventoryScope, cursor, page_limit: 50, known_rev: knownRev,
-      }, { ...deniedSources, [Id.THREAD_LIST]: () => this.dashboard(index, session) });
+      }, { ...deniedSources, [Id.THREAD_LIST]: () => {
+        const snapshot = this.dashboard(index, session);
+        return (session.profiles?.get(13) ?? 0) >= connectInboxVersion && this.inbox
+          ? withInbox(snapshot, this.inbox.summary(index, true)) : snapshot;
+      } });
     }));
   }
 
@@ -141,7 +149,8 @@ export class ConnectReads {
     if (method === "connect.link" && this.links) return this.links.handle(frame, signal, session);
     if (method !== "collection.read" && method !== "thread.history"
       && method !== "command.dispatch" && method !== "command.receipt"
-      && !(method === "connect.image" && this.images)) return refuse(E.ERR_SCOPE_DENIED);
+      && !(method === "connect.image" && this.images)
+      && !(method === "connect.inbox" && this.inbox)) return refuse(E.ERR_SCOPE_DENIED);
     if (this.busy >= 8) return refuse(E.ERR_OVERLOADED_BUSY);
     this.busy++;
     try {
@@ -212,6 +221,12 @@ export class ConnectReads {
         if (!signal.aborted) session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(reply) });
         return;
       }
+      if (method === "connect.inbox") {
+        // A phone paired here answers for its operator, as the desktop does.
+        const reply = await this.inbox!.call(envelope.get(3)!, { ...caller, decides: () => true }, signal);
+        if (!signal.aborted) session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(reply) });
+        return;
+      }
       const args = record(envelope.get(3));
       const dispatch = method === "command.dispatch";
       const reply = method !== "thread.history";
@@ -238,7 +253,7 @@ export class ConnectReads {
         session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(page) });
       });
     } catch (error) {
-      refuse(refusalCode(error), error instanceof ImageRefusal ? error.message : undefined);
+      refuse(refusalCode(error), error instanceof ImageRefusal || error instanceof InboxRefusal ? error.message : undefined);
     } finally {
       this.busy--;
     }

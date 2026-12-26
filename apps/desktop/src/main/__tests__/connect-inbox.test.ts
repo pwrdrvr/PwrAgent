@@ -1,0 +1,193 @@
+import { createHash, randomUUID } from "node:crypto";
+import { describe, expect, it, vi } from "vitest";
+import type { AppServerPendingRequestNotification, AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
+import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { decodeInboxReply, encodeInboxCall, type InboxCall, type InboxReply } from "@pwragent/shared/contracts/pwf3-registry";
+import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import type { ConnectInboxPort } from "../federation/connect-inbox";
+import { gatewayId, link, ownerIds, topology } from "./helpers/connect-topology";
+import { connectPhone, phoneIdentity } from "./helpers/connect-phone";
+
+vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: () => ({}) }));
+vi.mock("../storage/desktop-overlay-store", () => ({ getDesktopOverlayStore: () => ({}) }));
+
+type Requests = ReturnType<ConnectInboxPort["requests"]>;
+type Pending = Requests["serverRequests"][number];
+type Question = Requests["questions"][number];
+
+function approval(requestId: string, createdAt: number, params: Record<string, unknown> = {}): Pending {
+  return { backend: "codex", createdAt, notification: {
+    method: "item/commandExecution/requestApproval",
+    params: { threadId: "same", turnId: "turn", requestId, command: "git push " + requestId, cwd: "/work/app", ...params },
+  } as AppServerPendingRequestNotification };
+}
+const question = (messageId: string, createdAt: number): Question => ({ backend: "codex", threadId: "same", messageId, createdAt,
+  questions: [{ title: "Which release?", options: ["Beta", "Stable"] }] });
+const prompt = "Audit the importer. ".repeat(400);
+const card = (id: string, createdAt: number, extra: Partial<ThreadTodo> = {}) => ({ id, backend: "codex", threadId: "same",
+  title: "Audit the importer", kind: "handoff", status: "open", createdAt, updatedAt: createdAt + 5,
+  action: { type: "start_thread", prompt, executionMode: "full-access" }, ...extra }) as ThreadTodo;
+
+/** One computer's pending work. Only the services that would act on it are fakes. */
+function desk(name: string) {
+  const state = { serverRequests: [approval(name, 100)] as Pending[], questions: [question("ask-" + name, 300)], todos: [card("card-" + name, 200)] };
+  const respond = vi.fn<ConnectInboxPort["respond"]>(async ({ requestId }) => {
+    // The registry gives a request to the first answer and then forgets it.
+    if (!state.serverRequests.some(({ notification }) => notification.params.requestId === requestId)) {
+      throw new Error("No pending server request matched");
+    }
+    state.serverRequests = state.serverRequests.filter(({ notification }) => notification.params.requestId !== requestId);
+  });
+  const reply = vi.fn<ConnectInboxPort["reply"]>(async () => {});
+  const dismiss = vi.fn<ConnectInboxPort["dismiss"]>(({ messageId }) => {
+    state.questions = state.questions.filter(entry => entry.messageId !== messageId);
+  });
+  const entries = vi.fn(async (): Promise<AppServerThreadEntry[]> => []);
+  const inbox: ConnectInboxPort = {
+    requests: () => ({ serverRequests: state.serverRequests, questions: state.questions }),
+    todos: () => state.todos, todo: async todo => todo, entries, respond, reply, dismiss,
+  };
+  return { state, inbox, respond, reply, dismiss, entries };
+}
+
+async function connected(version = 11, scopes = 15n) {
+  const desks = new Map([gatewayId, ...ownerIds].map(id => [id, desk(id.at(-1)!)]));
+  const t = await topology(gatewayId, ownerIds, id => ({ inbox: desks.get(id)!.inbox }));
+  const [owner] = t.owners;
+  t.gateway.grants.set(owner!.id, 7);
+  owner!.grants.set(t.gateway.id, 7);
+  const active = await link(t.gateway, owner!, version);
+  const dial = (allowed = scopes, user = phoneIdentity()) => connectPhone(t.gateway, t.reads, allowed, user);
+  const phone = await dial();
+  return { ...t, owner: owner!, desks, phone, dial, link: active };
+}
+type Connected = Awaited<ReturnType<typeof connected>>;
+type Viewer = Connected["phone"]["viewer"];
+async function ask<K extends InboxCall["tag"]>(viewer: Viewer, owner: string, call: InboxCall & { tag: K }): Promise<InboxReply<K>> {
+  const reply = await viewer.read("connect.inbox", encodeInboxCall(call) as Map<number, DetCbor>, owner === gatewayId ? undefined : owner);
+  return decodeInboxReply(call.tag, reply) as InboxReply<K>;
+}
+const list = (viewer: Viewer, owner: string) => ask(viewer, owner, { tag: "list" });
+const open = async (viewer: Viewer, owner: string, kind: string) => {
+  const { items } = await list(viewer, owner);
+  return ask(viewer, owner, { tag: "item", key: items.find(item => item.kind === kind)!.key });
+};
+const decide = (viewer: Viewer, owner: string, { item, digest }: InboxReply<"item">, choice: string,
+  extra: Partial<InboxCall & { tag: "decide" }> = {}) =>
+  ask(viewer, owner, { tag: "decide", requestId: randomUUID(), key: item.key, digest: Buffer.from(digest), choice, ...extra });
+
+// The gateway serves its own inbox, and carries another computer's.
+describe.each([["its own computer", gatewayId], ["another computer", ownerIds[0]]] as const)("the action inbox of %s", (_name, at) => {
+  it("lists everything that waits, newest first, with its place", async () => {
+    const { phone, desks } = await connected();
+    const page = await list(phone.viewer, at);
+    expect(page.items.map(({ kind, openedAtMs }) => [kind, openedAtMs])).toEqual([["question", 300], ["todo", 200], ["approval", 100]]);
+    expect(page.items[2]).toMatchObject({ blocking: true, backend: "codex", threadId: "same", threadTitle: at, title: "Run git push " + at.at(-1) });
+    expect([page.total, page.next, page.hidden, page.withheld]).toEqual([3, undefined, undefined, undefined]);
+    expect((await ask(phone.viewer, at, { tag: "list", oldestFirst: true })).items.map(({ openedAtMs }) => openedAtMs)).toEqual([100, 200, 300]);
+    // A thread this phone cannot open is counted and not described.
+    desks.get(at)!.state.serverRequests.push(approval("elsewhere", 900, { threadId: "archived" }));
+    const partial = await list(phone.viewer, at);
+    expect(partial).toMatchObject({ total: 3, hidden: 1 });
+    expect(JSON.stringify(partial)).not.toContain("elsewhere");
+  });
+
+  it("answers an approval once, with the response the desktop card sends", async () => {
+    const { phone, desks } = await connected();
+    const shown = await open(phone.viewer, at, "approval");
+    expect(shown.request!.sections).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "code", text: "git push " + at.at(-1) }),
+      expect.objectContaining({ kind: "fact", label: "Folder", text: "/work/app" }),
+    ]));
+    const accept = shown.request!.choices.find(({ role }) => role === "primary")!;
+    const requestId = randomUUID();
+    expect(await decide(phone.viewer, at, shown, accept.id, { requestId })).toEqual({ outcome: "answered" });
+    // A lost reply is asked for again. It answers nothing twice.
+    expect(await decide(phone.viewer, at, shown, accept.id, { requestId })).toEqual({ outcome: "answered" });
+    const { respond } = desks.get(at)!;
+    expect(respond).toHaveBeenCalledExactlyOnceWith({ backend: "codex", threadId: "same", requestId: at.at(-1), turnId: "turn",
+      response: { decision: "accept" } });
+    await expect(decide(phone.viewer, at, shown, accept.id)).rejects.toMatchObject({ code: E.ERR_RESOURCE_NOT_FOUND,
+      message: "This was already answered, or its thread stopped waiting." });
+    expect((await list(phone.viewer, at)).items.some(({ kind }) => kind === "approval")).toBe(false);
+  });
+
+  it("refuses an answer to anything but what the person read", async () => {
+    const { phone, desks } = await connected();
+    const { state, respond } = desks.get(at)!;
+    const shown = await open(phone.viewer, at, "approval");
+    const [accept, decline] = ["primary", "decline"].map(role => shown.request!.choices.find(choice => choice.role === role)!.id);
+    await expect(decide(phone.viewer, at, shown, "always")).rejects.toMatchObject({ code: E.ERR_INVALID_REQUEST });
+    state.serverRequests = [approval(at.at(-1)!, 100, { command: "git push --force" })];
+    await expect(decide(phone.viewer, at, shown, accept!)).rejects.toMatchObject({ code: E.ERR_CONFLICT,
+      message: "This request changed. Review it again before you answer." });
+    expect(respond).not.toHaveBeenCalled();
+    // Nothing was answered, so reading it again is enough to decide.
+    expect(await decide(phone.viewer, at, await open(phone.viewer, at, "approval"), decline!)).toEqual({ outcome: "answered" });
+    expect(respond).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives a question to the first phone that answers it", async () => {
+    const { phone, dial, desks } = await connected();
+    const { state, reply, dismiss } = desks.get(at)!;
+    const second = await dial();
+    const [shown, other] = [await open(phone.viewer, at, "question"), await open(second.viewer, at, "question")];
+    const [field] = shown.request!.fields;
+    const answers = [{ id: field!.id, values: ["Stable"] }];
+    expect(await decide(phone.viewer, at, shown, "submit", { answers })).toEqual({ outcome: "replied" });
+    expect(reply).toHaveBeenCalledTimes(1);
+    expect(reply.mock.calls[0]![0]).toMatchObject({ backend: "codex", threadId: "same", text: expect.stringContaining("Stable") });
+    // It stays open until the thread reads the reply. Nobody can send another.
+    await expect(decide(second.viewer, at, other, "submit", { answers })).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+    expect(reply).toHaveBeenCalledTimes(1);
+    const waiting = await open(second.viewer, at, "question");
+    expect(waiting.item.answered).toBe(true);
+    expect(waiting.request).toMatchObject({ fields: [], choices: [expect.objectContaining({ id: "dismiss" })] });
+    expect(await decide(second.viewer, at, waiting, "dismiss")).toEqual({ outcome: "dismissed" });
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(state.questions).toEqual([]);
+  });
+
+  it("shows a whole start prompt and the hash that starts it", async () => {
+    const { phone } = await connected();
+    const { todo, request } = await open(phone.viewer, at, "todo");
+    expect(request).toBeUndefined();
+    expect(todo!.prompt).toBe(prompt);
+    expect(Buffer.from(todo!.promptHash!)).toEqual(createHash("sha256").update(prompt).digest());
+    expect(todo!.sections).toContainEqual({ kind: "fact", label: "Provider", text: "codex" });
+  });
+
+  it("lets a phone with read access look and not answer", async () => {
+    const { dial, desks } = await connected();
+    const reader = await dial(3n);
+    const shown = await open(reader.viewer, at, "approval");
+    await expect(decide(reader.viewer, at, shown, "decline")).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+    expect(desks.get(at)!.respond).not.toHaveBeenCalled();
+  });
+});
+
+it("tells the phone when a link may not answer requests, and hides nothing else", async () => {
+  const { phone, owner, desks } = await connected();
+  const shown = await open(phone.viewer, owner.id, "approval");
+  owner.state.decides = false;
+  const page = await list(phone.viewer, owner.id);
+  expect(page).toMatchObject({ withheld: true, total: 2 });
+  expect(page.items.map(({ kind }) => kind)).toEqual(["question", "todo"]);
+  expect(JSON.stringify(page)).not.toContain("git push");
+  // What the phone read before the change no longer answers anything.
+  await expect(decide(phone.viewer, owner.id, shown, "decline")).rejects.toMatchObject({ code: E.ERR_RESOURCE_NOT_FOUND });
+  expect(desks.get(owner.id)!.respond).not.toHaveBeenCalled();
+});
+
+it("refuses to read a computer whose build predates the inbox, and keeps the session", async () => {
+  const { phone, owner } = await connected(10);
+  await expect(list(phone.viewer, owner.id)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect((await list(phone.viewer, gatewayId)).total).toBe(3);
+  expect(phone.closed).not.toHaveBeenCalled();
+});
+
+it("names the computer that disconnected instead of an empty inbox", async () => {
+  const { phone, owner, link: active } = await connected();
+  active.close();
+  await expect(list(phone.viewer, owner.id)).rejects.toMatchObject({ code: E.ERR_PEER_OFFLINE });
+});
