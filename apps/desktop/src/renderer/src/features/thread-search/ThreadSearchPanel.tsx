@@ -51,7 +51,6 @@ import {
   type ThreadSearchResponse,
   type ThreadSearchResult,
 } from "@pwragent/shared/contracts/thread-search";
-import type { DesktopApplicationDiscoveryCandidate } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../lib/desktop-api";
 import {
   describeRemotePeerOffline,
@@ -70,9 +69,9 @@ import {
   createProjectSearchState,
   ProjectSearchPanel,
   type ProjectSearchState,
-  type ProjectSearchThread,
 } from "./ProjectSearchPanel";
 import { highlightSnippet } from "./highlight-snippet";
+import type { ProjectSearchFiles } from "./project-search-files";
 import { mergeAgentMatches, mergePrNumberMatches } from "./thread-match";
 import {
   BranchIcon,
@@ -236,7 +235,7 @@ type ThreadSearchPanelProps = {
    */
   state?: ThreadSearchPanelState;
   /** Enables the Files subject. Omitted where the project files are on another machine. */
-  files?: { thread?: ProjectSearchThread; editorApplication?: DesktopApplicationDiscoveryCandidate };
+  files?: ProjectSearchFiles;
 };
 
 const MATCH_REASON_LABELS: Record<ThreadSearchMatchReasonKind, string> = {
