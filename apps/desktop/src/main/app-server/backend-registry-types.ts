@@ -957,6 +957,8 @@ export type ReviewSubAgentRecord = {
   latestUsage?: TaskMonitorUsageSnapshot;
   mode: "managed" | "native";
   model?: string;
+  /** Last model named by the provider for this review, independent of the requested alias. */
+  reportedModel?: string;
   reasoningEffort?: string;
   /** Backend owning the thread being reviewed. */
   parentBackend: AppServerBackendKind;

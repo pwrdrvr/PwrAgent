@@ -28,24 +28,37 @@ function publicLocation(path: string, roots: string[]): string {
   return relative;
 }
 
-// Reviewers also quote filenames in prose, code spans and link destinations.
-// Preserve repository-relative references and web URLs. Never use the
-// clipboard's absolute-path fallback for a file outside the reviewed roots.
-function publicText(text: string, roots: string[]): string {
-  // A quoted filename can contain spaces, including in the checkout itself.
-  const unquoted = text.replace(
-    /([`"'])((?:file:\/\/|[a-z]:[\\/]|\\\\|~?\/)[^`"'\r\n]+?)\1/giu,
-    (_, quote: string, path: string) => quote + (publicLocation(path, roots) || "[local path]") + quote,
-  );
-  return unquoted.replace(
-    /(^|[\s`"'(<[=*,;|—{]|:(?!\/\/))((?:file:\/\/|[a-z]:[\\/]|\\\\|~?\/)[^\s`"'<>)\]*,;|—{}]+)/giu,
-    (_, prefix: string, path: string) => prefix + (publicLocation(path, roots) || "[local path]"),
-  );
-}
+// Outside the checkout, require a filesystem indicator. Case matters here
+// because /users/123 can be an API route while /Users/ is a macOS home root.
+const localPrefix = /(?:[Ff][Ii][Ll][Ee]:\/\/|[a-zA-Z]:[\\/]|\\\\|~\/|\/(?:Users|home|private|tmp|var|Volumes|opt|etc|mnt)\/)/u;
+const quotedPath = new RegExp(/([`"'])/.source + localPrefix.source + /[^`"'\r\n]+/.source + "\\1", "gu");
+const barePath = new RegExp(
+  /(^|[\s`"'(<[=*,;|—{_]|:(?!\/\/))/.source + localPrefix.source + /[^\s`"'<>)\]*,;|—{}]+/.source,
+  "gu",
+);
 
-function field(value: string | undefined): string {
-  const text = value?.trim().replace(/[\s`]+/gu, " ");
-  return text && publicText(text, []) === text ? text : "Not recorded";
+// Match the complete checkout before tokenizing prose. A root may contain
+// spaces or regex punctuation and may directly follow Markdown emphasis.
+function reviewTextSanitizer(roots: string[]): (text: string) => string {
+  const patterns = roots
+    .map((root) => root.trim().replace(/[\\/]+$/u, ""))
+    .filter((root) => isAbsolutePath(root))
+    .sort((a, b) => b.length - a.length)
+    .map((root) => root.split(/[\\/]/u).map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[\\\\/]"));
+  const webLink = /https?:\/\/[^\s<>"'`)?]+/iu;
+  const known = patterns.length
+    ? new RegExp(`${webLink.source}|(?:file://)?(${patterns.join("|")})([\\\\/]|(?![\\p{L}\\p{N}-]))`, "giu")
+    : undefined;
+
+  return (text) => {
+    const relative = known
+      ? text.replace(known, (match, root, separator) => {
+          if (!root) return match; // Web link containing a checkout-like path.
+          return separator ? "" : "[local path]";
+        })
+      : text;
+    return relative.replace(quotedPath, "$1[local path]$1").replace(barePath, "$1[local path]");
+  };
 }
 
 export function buildReviewArtifact(
@@ -58,6 +71,11 @@ export function buildReviewArtifact(
   if (!target) throw new Error("Invalid GitHub pull request.");
   const { context, reviewer } = model;
   const roots = [context?.workspacePath, context?.repositoryPath].filter((root): root is string => Boolean(root));
+  const publicText = reviewTextSanitizer(roots);
+  function field(value: string | undefined): string {
+    const text = value?.trim().replace(/[\s`]+/gu, " ");
+    return text && !isAbsolutePath(text) && publicText(text) === text ? text : "Not recorded";
+  }
   const repo = `https://${target.host}/${encodeURIComponent(target.org)}/${encodeURIComponent(target.repo)}`;
   const snapshot = context?.pullRequestSnapshot;
   const head = snapshot?.headCommit ?? context?.headCommit;
@@ -85,12 +103,12 @@ export function buildReviewArtifact(
   const markdownBody = formatReviewMarkdown({
     ...model,
     context: undefined,
-    summary: "Code review",
-    body: publicText(model.body, roots),
+    summary: model.partialTitle ?? "Code review",
+    body: publicText(model.body),
     findings: model.findings.map((finding) => ({
       ...finding,
-      title: publicText(finding.title, roots),
-      body: publicText(finding.body, roots),
+      title: publicText(finding.title),
+      body: publicText(finding.body),
       code_location: {
         ...finding.code_location,
         absolute_file_path: publicLocation(finding.code_location.absolute_file_path, roots),

@@ -24,6 +24,8 @@ export type ReviewClipboardModel = {
   correctness?: AppServerReviewOutput["overall_correctness"];
   createdAt?: number;
   findings: readonly AppServerReviewFinding[];
+  /** Generated recovery counts, separate from the free-form display title. */
+  partialTitle?: string;
   reviewer?: AppServerThreadReviewEntry["reviewer"];
   summary: string;
 };

@@ -1355,9 +1355,10 @@ export class ManagedReviewService {
     // Native review/start inherits the thread settings when no override was
     // sent. Freeze them on this attempt without issuing a settings update.
     // A managed child can use a different provider or its own defaults.
-    const inherited = managedMode ? undefined : overlay;
-    const model = modelSettings.model ?? inherited?.model;
-    const reasoningEffort = modelSettings.reasoningEffort ?? inherited?.reasoningEffort;
+    // Resolution can intentionally clear effort for a non-reasoning model.
+    const { model, reasoningEffort } = managedMode || hasExplicitModelSettings(params)
+      ? modelSettings
+      : overlay ?? {};
     const reviewSubAgentRecord: ReviewSubAgentRecord = {
       backend: reviewBackend,
       ...(checkoutRoot ? { checkoutRoot } : {}),

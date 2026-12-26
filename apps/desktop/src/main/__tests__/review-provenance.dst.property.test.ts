@@ -5,7 +5,7 @@ import type { AppServerThreadReviewEntry } from "@pwragent/shared/contracts/norm
 import { attachReviewEntryMetadata, reviewEntryReviewer } from "../app-server/thread-transcript-helpers";
 import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 
-type Delivery = "usage" | "result" | "read";
+type Delivery = "usage" | "result" | "read" | "legacyTokens";
 
 // A review can be saved before its provider's usage is reported. Once both
 // have arrived, the settled replay must agree with the model the provider
@@ -17,6 +17,7 @@ function fixture() {
     preferredModel: "configured", preferredReasoningEffort: "high",
   };
   let entry: AppServerThreadReviewEntry | undefined;
+  let reported = false;
   function read() {
     if (!entry) return;
     const [result] = attachReviewEntryMetadata({
@@ -29,14 +30,18 @@ function fixture() {
     expect(result).toMatchObject({
       reviewer: {
         backend: "codex",
-        model: card.monitorUsage ? "reported" : "configured",
+        model: reported ? "reported" : "configured",
         reasoningEffort: "high",
       },
     });
   }
   return (delivery: Delivery) => {
     if (delivery === "usage") {
+      reported = true;
       card.monitorUsage = { model: "reported", tokenUsage: { totalTokens: 1 }, summary: "1 token" };
+    } else if (delivery === "legacyTokens") {
+      // Older writers filled model-less notifications with the configured alias.
+      card.monitorUsage = { model: "configured", tokenUsage: { totalTokens: 2 }, summary: "2 tokens" };
     } else if (delivery === "result") {
       card.status = "success";
       entry = {
@@ -51,6 +56,14 @@ function fixture() {
     }
   };
 }
+
+it("keeps a saved provider model when a later token-only update stored the alias", () => {
+  const deliver = fixture();
+  deliver("usage");
+  deliver("result");
+  deliver("legacyTokens");
+  deliver("read");
+});
 
 it("updates the configured alias on replay when usage follows the saved review", () => {
   const deliver = fixture();

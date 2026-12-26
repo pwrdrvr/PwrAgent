@@ -2120,13 +2120,14 @@ export class SubAgentMonitorService {
       const reviewRecord = reviewMatch.active ? reviewMatch.record : undefined;
       const completedReviewRecord = reviewMatch.active ? undefined : reviewMatch.record;
       const canonicalTurnId = reviewMatch.record.turnId;
-      const model =
-        readTaskMonitorUsageModel({
-          notificationModel: notification.params.model,
-          tokenUsage: notification.params.tokenUsage,
-        }) ??
-        reviewRecord?.model ??
-        completedReviewRecord?.model;
+      // Usage can continue after the result. Keep the last explicit model on
+      // the same turn record through completion and token-only notifications.
+      const reportedModel = readTaskMonitorUsageModel({
+        notificationModel: notification.params.model,
+        tokenUsage: notification.params.tokenUsage,
+      });
+      if (reportedModel) reviewMatch.record.reportedModel = reportedModel;
+      const model = reviewMatch.record.reportedModel ?? reviewMatch.record.model;
       const serviceTier =
         readTaskMonitorUsageServiceTier(notification.params.tokenUsage) ??
         reviewRecord?.serviceTier ??

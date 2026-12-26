@@ -608,7 +608,11 @@ export function attachReviewEntryMetadata(params: {
     if (!reviewer) continue;
     metadataByTurnId.set(subAgent.monitorTurnId, {
       ...(subAgent.reviewContext ? { context: subAgent.reviewContext } : {}),
-      reportedModel: subAgent.monitorUsage?.model,
+      // Older token-only snapshots used the configured alias as a fallback.
+      // That value cannot supersede a concrete model on a saved result.
+      reportedModel: subAgent.monitorUsage?.model !== subAgent.preferredModel
+        ? subAgent.monitorUsage?.model
+        : undefined,
       reviewer,
     });
   }

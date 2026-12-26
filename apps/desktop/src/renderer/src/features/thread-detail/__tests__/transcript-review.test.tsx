@@ -1028,6 +1028,18 @@ describe("TranscriptReview PR Artifact publishing", () => {
 
     beforeEach(() => publish.mockClear());
 
+    it("publishes partial counts even when the lost finding has no usable title", async () => {
+      render(card(undefined, { entry: {
+        ...githubReviewEntry,
+        displayText: undefined,
+        output: undefined,
+        review: partialReviewText(["Valid", "", "Last"], 1),
+      } }));
+      const body = await publishedBody("Publish to #5489 Artifacts");
+      expect(body).toContain("# Partial review · 2 validated findings, 1 damaged finding");
+      expect(body).toContain("Overall verdict inconclusive.");
+    });
+
     it("keeps consent and a delayed publish response with their original thread even if item IDs repeat", async () => {
       const response = Promise.withResolvers<typeof published>();
       publish.mockImplementationOnce(() => response.promise);

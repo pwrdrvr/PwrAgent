@@ -19,6 +19,30 @@ const model: ReviewClipboardModel = {
 };
 
 describe("published review Markdown", () => {
+  it.each([
+    ["/Users/alice/Client Files/repo", "/Users/alice/Client Files/repo"],
+    ["/Users/alice/repo", "/Users/alice/repo"],
+    ["C:\\Users\\Alice\\Client Files\\repo", "c:/users/alice/Client Files/repo"],
+  ])("strips known roots in emphasis and unquoted prose, including spaces in %s", (root, spelling) => {
+    const body = `_${spelling}/src/a.ts_ and ${spelling}/src/b.ts, repo=/opt/My Repo/file.ts`;
+    const artifact = buildReviewArtifact({
+      ...model, body, context: { workspacePath: root, repositoryPath: "/opt/My Repo" },
+    }, pr, "native");
+    expect(artifact.markdownBody).toContain("_src/a.ts_ and src/b.ts, repo=file.ts");
+    expect(artifact.markdownBody).not.toMatch(/alice|Client Files|My Repo/i);
+  });
+
+  it("retains slash commands, API routes, regexes, HTML and web links as review evidence", () => {
+    const body = "GET /api/users returns 404. POST /users/123. Run `/review`. Check /abc/i, </div> and https://example.org/private/work/docs.";
+    expect(buildReviewArtifact({ ...model, body }, pr, "native").markdownBody).toContain(body);
+  });
+
+  it("preserves similar route names and hides quoted outside paths with spaces", () => {
+    const body = "See `/Users/alice/Client Files/notes.txt` and /repository/status.";
+    const artifact = buildReviewArtifact({ ...model, context: { workspacePath: "/repo" }, body }, pr, "native");
+    expect(artifact.markdownBody).toContain("See `[local path]` and /repository/status.");
+  });
+
   it.each([",", ";", "|", "—", "{"])("hides a checkout path after the separator %s", (separator) => {
     const body = `Changed src/a.ts${separator}/private/work/src/b.ts`;
     const artifact = buildReviewArtifact({ ...model, body }, pr, "native");

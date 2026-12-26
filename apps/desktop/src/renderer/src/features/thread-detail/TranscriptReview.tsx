@@ -338,6 +338,7 @@ export function TranscriptReview(props: TranscriptReviewProps) {
       body,
       findings,
       summary,
+      partialTitle: content?.partialTitle,
       ...(output?.overall_confidence_score === undefined
         ? {}
         : { confidence: output.overall_confidence_score }),
@@ -346,7 +347,7 @@ export function TranscriptReview(props: TranscriptReviewProps) {
       ...(createdAt === undefined ? {} : { createdAt }),
       ...(reviewer ? { reviewer } : {}),
     }),
-    [body, context, createdAt, findings, output, reviewer, summary],
+    [body, content?.partialTitle, context, createdAt, findings, output, reviewer, summary],
   );
   // The transcript re-renders on every streamed delta, and a review with ten
   // findings would otherwise rebuild eleven Markdown documents each time.
