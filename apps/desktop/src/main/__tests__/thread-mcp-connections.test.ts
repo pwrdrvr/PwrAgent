@@ -166,6 +166,6 @@ describe("ThreadMcpConnections", () => {
     expect(connections.threadMcpServerNameInAgent("pwrgit", { backend: "claude", threadId: "agent" }))
       .toMatch(/^pwragent_pwragent-pwrgit-bridge_[0-9a-f]{32}$/u);
     expect(connections.threadMcpServerNameInAgent("linear", { backend: "codex", threadId: "agent" })).toBeUndefined();
-    expect(peekThreadBridge).toHaveBeenCalledWith("linear", "agent");
+    expect(peekThreadBridge).toHaveBeenCalledWith("linear", "agent", "codex");
   });
 });

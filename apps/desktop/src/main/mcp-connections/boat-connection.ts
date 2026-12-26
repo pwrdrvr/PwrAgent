@@ -21,6 +21,7 @@ import {
 import { BoatApi, BoatApiError, type BoatAccountEvent } from "./boat-api";
 import {
   BOAT_SERVER_INSTRUCTIONS,
+  BOAT_TOOLS,
   BoatTools,
   type BoatOwnedSandbox,
   type BoatToolRole,
@@ -293,28 +294,31 @@ export class BoatConnection {
    * One MCP session's tools, served in this process. The returned transport
    * is the client's end; closing it closes the server.
    */
-  async createTransport(scope: BoatSessionScope): Promise<Transport> {
+  async createTransport(readScope: () => Promise<BoatSessionScope>): Promise<Transport> {
     const [{ Server }, { InMemoryTransport }, types] = await Promise.all([
       mcpServer.load(),
       mcpInMemory.load(),
       mcpTypes.load(),
     ]);
     const session = `session-${this.nextSession++}`;
-    const { workspaceRoots, ...owned } = scope;
-    const tools = new BoatTools({
-      api: this.api,
-      policy: this.options.policy,
-      ...owned,
-      forwards: { manager: this.forwards, session },
-      ...(workspaceRoots ? { workspace: this.workspace(workspaceRoots) } : {}),
-    });
     const server = new Server({ name: "pwragent-boat", version: "1" }, {
       capabilities: { tools: {} },
       instructions: BOAT_SERVER_INSTRUCTIONS,
     });
-    server.setRequestHandler(types.ListToolsRequestSchema, async () => ({ tools: [...tools.list()] }));
-    server.setRequestHandler(types.CallToolRequestSchema, async (request, extra) =>
-      await tools.call(request.params.name, request.params.arguments, extra.signal, async (message) => {
+    server.setRequestHandler(types.ListToolsRequestSchema, async () => ({ tools: [...BOAT_TOOLS] }));
+    server.setRequestHandler(types.CallToolRequestSchema, async (request, extra) => {
+      // Discovery can precede thread creation. Pin one owner for the entire
+      // call, including any sandbox recorded after an asynchronous approval.
+      const { workspaceRoots, ...owned } = await readScope();
+      extra.signal.throwIfAborted();
+      const tools = new BoatTools({
+        api: this.api,
+        policy: this.options.policy,
+        ...owned,
+        forwards: { manager: this.forwards, session },
+        ...(workspaceRoots ? { workspace: this.workspace(workspaceRoots) } : {}),
+      });
+      return await tools.call(request.params.name, request.params.arguments, extra.signal, async (message) => {
         // A form with no fields: the person approves or declines. It reaches
         // them through the tool call that asked, or not at all.
         try {
@@ -327,7 +331,8 @@ export class BoatConnection {
           if (extra.signal.aborted) throw error;
           return "unavailable";
         }
-      }));
+      });
+    });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     // The session's tunnels do not outlive it.
     server.onclose = () => void this.forwards.closeForSession(session);
