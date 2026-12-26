@@ -149,6 +149,12 @@ export const FACTORY_LAUNCH_REQUEST_CEILINGS = {
   threadsPerProjectDay: 24, turnsPerThreadDay: 8, decisionsPerThreadDay: 8,
 } as const;
 
+/** Why Factory itself paused a held thread. An operator's own pause has no reason to repeat. */
+export function factoryHoldReason(run?: Pick<FactoryWorkflowRun, "log">): string | undefined {
+  const note = run?.log?.findLast((entry) => entry.event === "note");
+  return note?.stepLabel === "Autopilot" ? undefined : note?.detail;
+}
+
 /** Nothing was charged or sent. The same request can be admitted on the next UTC day. */
 export class FactoryDailyLimitReached extends Error {
   /** The operator's daily dollar limit ran out, so a higher one admits the request today. */
@@ -1707,8 +1713,8 @@ export function disposeLocalThread(params: {
 
   // 5. Waiting on operator.
   const pill = decisionPillForStep(nextStep.step);
-  // A hold always records why it started. Without it, a waiting branch looks like one Factory ignored.
-  const holdReason = isHeld ? run?.log?.findLast((entry) => entry.event === "note")?.detail : undefined;
+  // Without its reason, a waiting branch looks like one Factory ignored.
+  const holdReason = isHeld ? factoryHoldReason(run) : undefined;
   return {
     lane: "needs_you",
     reasonRank: 2,

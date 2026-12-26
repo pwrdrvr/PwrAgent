@@ -431,6 +431,24 @@ describe("Factory v3.2 Local Threads, Workflows & Skill Composer", () => {
     }
   });
 
+  it.each([
+    ["Factory", "/review", "Daily limit reached. Continues after 00:00 UTC.", "Daily limit reached. Continues after 00:00 UTC."],
+    ["the operator", "Autopilot", "Paused Autopilot for this thread", "This thread is paused."],
+  ])("says why %s paused a branch beside its Resume button", (_by, stepLabel, detail, shown) => {
+    const item = makeLocalItem({ ahead: 2, dirtyFiles: 0 });
+    item.workflowId = "pr-late";
+    item.run = { backend: item.backend, threadId: item.threadId, workflowId: item.workflowId, done: [], resumedGates: [],
+      updatedAt: NOW, heldUntil: Date.now() + 60_000, log: [{ stepId: "review", stepLabel, event: "note", detail, at: NOW }] };
+    const advance = vi.fn();
+    render(<FactoryLocalDrawer item={item} showRepo={false} snippets={[]} skills={[]}
+      drawerRef={createRef()} titleRef={createRef()} onClose={vi.fn()}
+      onOpenThread={vi.fn()} onEditWorkflow={vi.fn()} onAdvanceStep={advance} />);
+    const resume = screen.getByRole("button", { name: "Resume for this thread" });
+    expect(resume.previousSibling).toHaveTextContent(shown);
+    fireEvent.click(resume);
+    expect(advance).toHaveBeenCalledWith(expect.objectContaining({ override: "release_hold" }));
+  });
+
   it("directs the operator to the owning peer when project keys overlap", () => {
     const item = makeLocalItem({ ahead: 2, dirtyFiles: 0 });
     item.workflowId = "pr-late";
