@@ -294,7 +294,8 @@ export function registerFederationIpcHandlers(): void {
         subscriptions: runtime.setRendererEventSubscriptions(
           event.sender.id,
           request.consumer === "queue_projection" ? `queue-projection:${request.consumerInstanceId}`
-            : request.consumer === "thread_view" ? "thread-view" : "star-map",
+            : request.consumer === "thread_view" ? "thread-view"
+              : request.consumer === "action_inbox" ? "action-inbox" : "star-map",
           subscriptions,
         ),
       };

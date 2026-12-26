@@ -17,6 +17,7 @@ import { ThreadMetaChips } from "../../navigation/ThreadMetaChips";
 import { ThreadTodoStack } from "../ThreadTodoStack";
 import { TodoDispatchProvider } from "../TodoDispatchProvider";
 import { PullRequestLinkProvider } from "../../../lib/pull-request-links";
+import { showAllTodos } from "../../../test/todo-inbox";
 import { ThreadTodosPanel } from "../ThreadTodosPanel";
 import { ThreadTodoCountsContext } from "../useThreadTodos";
 import { resetThreadTodoLaunchesForTests } from "../thread-todo-launches";
@@ -1229,7 +1230,7 @@ describe("ThreadTodosPanel", () => {
     expect(screen.getByRole("tab", { name: /Thread/ }).getAttribute("aria-selected")).toBe("true");
     expect(screen.queryByText("Elsewhere")).toBeNull();
 
-    fireEvent.click(screen.getByRole("tab", { name: /All/ }));
+    showAllTodos("By project");
     // All groups by project; neither card has one.
     const groups = screen.getAllByRole("heading", { level: 4 });
     expect(groups.map((group) => group.textContent)).toEqual(["No project2"]);
@@ -1297,7 +1298,7 @@ describe("ThreadTodosPanel", () => {
     expect(screen.getByText("From PwrGit")).toBeTruthy();
     expect(screen.queryByText("Build it in PwrSnap")).toBeNull();
 
-    fireEvent.click(screen.getByRole("tab", { name: /All/ }));
+    showAllTodos("By project");
     const groups = screen.getAllByRole("heading", { level: 4 });
     expect(groups.map((group) => group.textContent)).toEqual(["PwrAgent1", "PwrGit2"]);
     // The thread is named once, in its heading; the row keeps the route.
@@ -1616,7 +1617,7 @@ describe("federated To-do project scope", () => {
     ];
     render(<ThreadTodosPanel view={createView(cards)} threadKey="remote:peer:codex:thread-a"
       projectKey={AGENT.key} projectOwner={peer} onStartReview={vi.fn()} />);
-    fireEvent.click(screen.getByRole("tab", { name: /^All,/ }));
+    showAllTodos("By project");
     const groups = screen.getAllByRole("region", { name: "PwrAgent" });
     expect(groups).toHaveLength(3);
     expect(within(groups[0]!).getByText("Peer card")).toBeTruthy();
@@ -1634,7 +1635,7 @@ describe("ThreadTodosPanel group disclosure", () => {
   function renderAll(cards: ThreadTodo[], overrides: Partial<ThreadTodosView> = {}) {
     const view = createView(cards, overrides);
     const result = render(<ThreadTodosPanel view={view} threadKey="codex:disclosure-here" onStartReview={vi.fn()} />);
-    fireEvent.click(screen.getByRole("tab", { name: /^All,/ }));
+    showAllTodos("By project");
     return { ...result, view };
   }
 
@@ -1784,7 +1785,7 @@ describe("ThreadTodosPanel group disclosure", () => {
     const initialPanel = render(
       <ThreadTodosPanel view={view} threadKey="codex:questions-only" onStartReview={vi.fn()} />,
     );
-    fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
+    showAllTodos("By project");
     initialPanel.unmount();
 
     // While the rail is closed, the empty stack must not consume the reveal click.
@@ -1882,7 +1883,7 @@ describe("ThreadTodosPanel group disclosure", () => {
       const setup = render(
         <ThreadTodosPanel view={view} threadKey="codex:other-unseen-thread" onStartReview={vi.fn()} />,
       );
-      fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
+      showAllTodos("By project");
       setup.unmount();
       markSeen.mockClear();
 
@@ -1917,7 +1918,7 @@ describe("ThreadTodosPanel group disclosure", () => {
       const setup2 = render(
         <ThreadTodosPanel view={view} threadKey="codex:other-unseen-thread" onStartReview={vi.fn()} />,
       );
-      fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
+      showAllTodos("By project");
       setup2.unmount();
       markSeen.mockClear();
 
@@ -1947,7 +1948,7 @@ describe("ThreadTodosPanel group disclosure", () => {
     const setup = render(
       <ThreadTodosPanel view={view} threadKey="codex:stack-empty" onStartReview={vi.fn()} />,
     );
-    fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
+    showAllTodos("By project");
     setup.unmount();
 
     // A stack-targeted reveal when the deck is empty (e.g. cards in launch tray
@@ -2000,7 +2001,7 @@ describe("ThreadTodosPanel group disclosure", () => {
     const setup = render(
       <ThreadTodosPanel view={view} threadKey="codex:mixed-thread" onStartReview={vi.fn()} />,
     );
-    fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
+    showAllTodos("By project");
     setup.unmount();
 
     const railRequest = { threadKey: "codex:mixed-thread", target: "rail" as const };

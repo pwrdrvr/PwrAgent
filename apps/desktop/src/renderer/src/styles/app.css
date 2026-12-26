@@ -38445,6 +38445,200 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   outline-offset: 1px;
 }
 
+/* The order and project of All's list, under the lens switch. */
+.thread-todos-panel__inbox-controls {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.thread-todos-panel__inbox-select.select-trigger {
+  flex: 0 1 auto;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.thread-todos-panel__inbox-select.select-trigger:first-child {
+  flex: 1 1 0;
+}
+
+.thread-todos-panel__inbox-select.select-trigger:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.thread-todos-panel__inbox-select.select-trigger:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.inbox-entry {
+  min-width: 0;
+}
+
+.inbox-entry + .inbox-entry {
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* Where an item belongs: its project, its computer and its thread. */
+.inbox-entry__place {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 8px 0 30px;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.inbox-entry__context {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-width: 0;
+  column-gap: 12px;
+  /* Cuts the dot in front of a part that starts a line. */
+  overflow-x: clip;
+}
+
+.inbox-entry__part {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.inbox-entry__part::before {
+  content: "·";
+  position: absolute;
+  top: 50%;
+  left: -8px;
+  transform: translateY(-50%);
+}
+
+.inbox-entry__part > * {
+  overflow: hidden;
+  min-width: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.inbox-entry__toggle {
+  flex: none;
+}
+
+.inbox-entry__project {
+  color: var(--text-secondary);
+}
+
+button.inbox-entry__thread {
+  min-height: 24px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  text-align: start;
+}
+
+button.inbox-entry__thread:hover {
+  color: var(--text-primary);
+  text-decoration: underline;
+}
+
+button.inbox-entry__thread:focus-visible {
+  border-radius: 3px;
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.inbox-details {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  margin: 6px 0 4px 30px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.inbox-details p,
+.inbox-details ul,
+.inbox-details__block {
+  min-width: 0;
+  margin: 0;
+}
+
+.inbox-details ul {
+  padding-inline-start: 16px;
+}
+
+.inbox-details__text {
+  white-space: pre-wrap;
+}
+
+.inbox-details__warning {
+  color: var(--status-warning-text);
+}
+
+.inbox-details__label,
+.inbox-details__block figcaption {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.inbox-details__label {
+  margin-inline-end: 6px;
+}
+
+.inbox-details__block pre {
+  overflow: auto;
+  max-height: 260px;
+  margin: 3px 0 0;
+  padding: 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  white-space: pre-wrap;
+}
+
+.inbox-details__block pre:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.thread-todos-panel__more {
+  width: 100%;
+  margin-top: 12px;
+}
+
+.thread-todos-panel__coverage p {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.thread-todos-panel__coverage {
+  display: grid;
+  gap: 4px;
+}
+
+.thread-todos-panel__coverage-reason {
+  color: var(--text-secondary);
+}
+
 .stale-todos-tray {
   margin-top: 12px;
   border: 1px solid var(--border-subtle);

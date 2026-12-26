@@ -46,6 +46,29 @@ on these markers. The To-do queue follows the owner's snapshot and deltas,
 which are described below. It falls back to these markers only for owners
 that predate the feed.
 
+## All connected computers
+
+The panel's **All** scope in a local window is the exception to mounted pins: it
+lists what waits on every connected computer. `InboxFleetStore`
+(`renderer/src/features/thread-todos/inbox-fleet.ts`) reads each owner through
+the same two targeted reads, `listOperatorRequests` and `listThreadTodos`, so an
+owner's grants decide what it returns. It never uses `connect.inbox`, which
+serves phones only.
+
+- It reads only while All is on screen, plus a three-second linger. The rail's
+  counts and tab badges stay on mounted pins.
+- Each owner has at most one read in flight and at most eight owners are read at
+  once. A change marker rereads only the owner that sent it. The `action_inbox`
+  event consumer asks owners for those markers without letting their other
+  thread events into the window.
+- Rows are ordered by `createdAt`, newest first, then by owner and key, never by
+  thread activity. An item that closes and opens again is a new item with a new
+  time.
+- The project filter joins clones by repository identity. Projects that only
+  share a name stay apart.
+- Every computer that is offline, out of date, withholds approvals or failed is
+  named under the list. "Nothing to do" shows only when every computer answered.
+
 ## Snapshot and deltas
 
 An owner keeps its open, eligible cards live in memory, as a Kubernetes

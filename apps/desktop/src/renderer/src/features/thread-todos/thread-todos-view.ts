@@ -18,6 +18,8 @@ import type {
 } from "@pwragent/shared/thread-todo-staleness";
 import type { SubmitServerRequestRequest } from "@pwragent/shared/contracts/agent";
 import type { OperatorWait } from "@pwragent/shared/operator-waits";
+import type { InboxFleetStore } from "./inbox-fleet";
+import type { InboxThreadProject } from "./inbox-project";
 import type { OperatorQuestionTarget } from "../operator-requests/useOperatorRequests";
 
 /** A federation peer a handoff card can name, with whether it can host a thread now. */
@@ -186,8 +188,10 @@ export type ThreadTodosView = {
   answerQuestion?: (wait: OperatorWait, text: string) => Promise<boolean>;
   /** Answers `answerQuestion` sent, by `backend:threadId` NUL question item id. */
   sentQuestionAnswers?: ReadonlyMap<string, string>;
-  /** Name of a thread, by `backend:threadId`. */
-  threadTitleForKey: (threadKey: string) => string;
+  /** Name of a thread, by `backend:threadId`. `title` is what its owner last called it. */
+  threadTitleForKey: (threadKey: string, title?: string) => string;
   /** The project a thread belongs to, by `backend:threadId`. */
-  threadProjectForKey: (threadKey: string) => { key: string; label: string } | undefined;
+  threadProjectForKey: (threadKey: string) => InboxThreadProject | undefined;
+  /** The other computers' queues, which All lists. Absent in a remote window. */
+  fleet?: InboxFleetStore;
 };

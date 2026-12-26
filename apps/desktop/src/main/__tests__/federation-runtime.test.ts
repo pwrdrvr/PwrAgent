@@ -203,7 +203,7 @@ type RuntimeHarness = {
   ) => FederationEventSubscription[];
   setRendererEventSubscriptions: (
     webContentsId: number,
-    consumerId: "remote-window" | "star-map" | "thread-view",
+    consumerId: "remote-window" | "star-map" | "thread-view" | "action-inbox",
     subscriptions: readonly FederationEventSubscription[],
   ) => FederationEventSubscription[];
   setRemoteWindowEventSubscription: (
@@ -213,7 +213,7 @@ type RuntimeHarness = {
   ) => FederationEventSubscription[];
   clearRendererEventSubscriptions: (
     webContentsId: number,
-    consumerId?: "remote-window" | "star-map" | "thread-view",
+    consumerId?: "remote-window" | "star-map" | "thread-view" | "action-inbox",
   ) => void;
   rendererWantsRemoteEvent: (
     webContentsId: number,
@@ -3568,6 +3568,29 @@ describe("DesktopFederationRuntime", () => {
     runtime.clearRendererEventSubscriptions(7, "thread-view");
     expect(runtime.rendererWantsRemoteEvent(7, "owner_two", "navigation"))
       .toBe(false);
+  });
+
+  it("reads other owners' queue markers for the inbox without sending the window their thread events", () => {
+    const runtime = new DesktopFederationRuntime() as unknown as RuntimeHarness;
+    runtime.localInstanceId = "viewer_one";
+    runtime.router = new FederationRouter({ localInstanceId: "viewer_one" });
+    const sent: FederationProtocolEnvelope[] = [];
+    runtime.router.registerConnection(createConnection({
+      peerId: "owner_one",
+      capabilities: ["thread_navigation", "event_subscriptions"],
+      sendEnvelope: (envelope) => { sent.push(envelope); },
+    }));
+    const inbox = [{
+      sourceInstanceId: "owner_one", eventClasses: ["navigation"], threadSelection: { kind: "all" },
+    }] satisfies FederationEventSubscription[];
+    runtime.setRendererEventSubscriptions(7, "action-inbox", inbox);
+    expect(sent.some((envelope) => JSON.stringify(envelope).includes('"navigation"'))).toBe(true);
+    expect(runtime.rendererWantsRemoteEvent(7, "owner_one", "navigation")).toBe(false);
+    // A thread this window does show keeps its own demand beside the inbox.
+    runtime.setRendererEventSubscriptions(7, "thread-view", inbox);
+    expect(runtime.rendererWantsRemoteEvent(7, "owner_one", "navigation")).toBe(true);
+    runtime.clearRendererEventSubscriptions(7, "action-inbox");
+    expect(runtime.rendererWantsRemoteEvent(7, "owner_one", "navigation")).toBe(true);
   });
 
   it("publishes only the event classes and source instances Star Map requests", () => {

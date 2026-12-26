@@ -35,6 +35,7 @@ import {
 } from "../../icons";
 import { OperatorWaitRow } from "../operator-requests/OperatorWaitRow";
 import { isBlockingWait, type OperatorWait } from "@pwragent/shared/operator-waits";
+import { findInboxProjectGroup } from "@pwragent/shared/action-inbox";
 import { ThreadTodoCard, formatTodoAge, type ThreadTodoReviewSetup } from "./ThreadTodoCard";
 import { threadTodoCiApprovals, threadTodoCiApprovalTitle } from "./thread-todo-ci-approval";
 import type { ThreadTodoDoHereOptions, ThreadTodoResolveOptions, ThreadTodosView } from "./thread-todos-view";
@@ -50,6 +51,12 @@ import { useMenuNavigation } from "../../lib/useMenuNavigation";
 import { useCloseOnOutsidePointer } from "./TodoFactMenu";
 import { isNavigationBusy } from "../../../../shared/navigation-ipc-result";
 import { StaleTodosTray } from "./StaleTodosTray";
+import { hasInboxDetails, InboxControls, InboxCoverage, InboxRequestDetails } from "./InboxParts";
+import {
+  arrangeInboxEntries, inboxEntries, inboxProjectGroups, mergeInboxFleet, panelItemThreadKey,
+  type InboxArrangement, type InboxEntry, type InboxProjectSelection, type PanelItem,
+} from "./inbox-list";
+import { useInboxFleetSnapshot } from "./useInboxFleet";
 import { useStaleTodoKeepActiveIds } from "./stale-todo-keep-active";
 
 const EMPTY_STALENESS_MAP: ReadonlyMap<string, ThreadTodoStalenessThreadContext> = new Map();
@@ -96,10 +103,12 @@ function collapseKey(scope: ThreadTodoScope, groupKey: string): string {
   return `${scope}\0${groupKey}`;
 }
 
-/** A row in the panel: something a thread waits on, or a to-do card. */
-type PanelItem =
-  | { type: "wait"; key: string; wait: OperatorWait }
-  | { type: "todo"; key: string; todo: ThreadTodo };
+/** All's order and project, kept across thread switches like the lens. */
+let rememberedArrangement: InboxArrangement = "newest";
+let rememberedProject: InboxProjectSelection | undefined;
+
+/** Rows All draws before "Show more". Only drawn rows are marked seen. */
+const INBOX_ROWS = 100;
 
 type TodoGroup = {
   key: string;
@@ -144,8 +153,12 @@ export type ThreadTodosPanelProps = {
  * open cards render whole, with their actions; every other card is a row
  * that opens its thread.
  *
- * What threads are waiting on (approvals, MCP input, questionnaires, async
- * questions) lists first in each group, most urgent first. Each lens counts
+ * All is the action inbox: one list of what every connected computer waits on
+ * the operator for, newest first by when each item opened. A computer that
+ * cannot be read is named under the list.
+ *
+ * In a group, what threads are waiting on (approvals, MCP input,
+ * questionnaires, async questions) lists first, most urgent first. Each lens counts
  * its open items and, in a filled pill, the ones not yet seen. Rows on screen
  * in a focused window are marked seen; the cookie stays on a row for as long
  * as the panel is open, so the operator can still tell what was new.
@@ -188,6 +201,10 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
   const controlId = useId();
   const coverageTooltip = useViewportTooltip({ className: "viewport-tooltip" });
   const listResolved = view.listResolved;
+  const [arrangement, setArrangement] = useState(rememberedArrangement);
+  const [inboxProject, setInboxProject] = useState(rememberedProject);
+  const [inboxRows, setInboxRows] = useState(INBOX_ROWS);
+  const [detailKey, setDetailKey] = useState<string>();
   const scopes = projectKey ? SCOPES : SCOPES.filter((entry) => entry.id !== "project");
   const activeScope = scope === "project" && !projectKey ? "thread" : scope;
   const setScope = (next: ThreadTodoScope): void => {
@@ -237,7 +254,13 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
     };
   }, [showResolved, listResolved, view.revision, busyRelistedRevision]);
 
-  const threadProjectForKey = view.threadProjectForKey;
+  const inInbox = activeScope === "all" && !showResolved;
+  const fleet = useInboxFleetSnapshot(view.fleet, inInbox);
+  const seenKeys = useMemo(() => fleet.seenKeys.size === 0 ? view.seenKeys
+    : new Set([...view.seenKeys, ...fleet.seenKeys]), [view.seenKeys, fleet.seenKeys]);
+  const ownThreadProject = view.threadProjectForKey;
+  const threadProjectForKey = useCallback((key: string) => ownThreadProject(key) ?? fleet.projects.get(key),
+    [ownThreadProject, fleet.projects]);
   const todoInScope = (todo: ThreadTodo, lens: ThreadTodoScope): boolean => {
     switch (lens) {
       case "thread":
@@ -277,11 +300,14 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
     );
   }, [effectiveKeepActiveIds, view.open, view.staleEntries, view.staleIds, view.threadStalenessByKey]);
 
+  const everywhere = useMemo(() => mergeInboxFleet({ waits: view.waits, todos: stalenessPartition.active }, fleet,
+    { threadKey, staleIds: new Set(stalenessPartition.stale.map(({ todo }) => todo.id)) }),
+  [view.waits, stalenessPartition, fleet, threadKey]);
   const openItemsIn = (lens: ThreadTodoScope): PanelItem[] => [
-    ...view.waits
+    ...(lens === "all" ? everywhere.waits : view.waits)
       .filter((wait) => waitInScope(wait, lens) && operatorWaitMatchesFilter(wait, props.filter))
       .map((wait): PanelItem => ({ type: "wait", key: wait.key, wait })),
-    ...stalenessPartition.active
+    ...(lens === "all" ? everywhere.todos : stalenessPartition.active)
       .filter((todo) => todoInScope(todo, lens) && threadTodoMatchesFilter(todo, props.filter))
       .map((todo): PanelItem => ({ type: "todo", key: operatorTodoItemKey(todo.id), todo })),
   ];
@@ -323,7 +349,16 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
       ?.filter((todo) => todoInScope(todo, activeScope) && threadTodoMatchesFilter(todo, props.filter))
       .map((todo) => ({ type: "todo", key: operatorTodoItemKey(todo.id), todo }))
     : openItemsIn(activeScope);
-  const groups = items ? groupItems(items, activeScope, props) : undefined;
+  const machineLabel = (owner: string): string | undefined => owner
+    ? view.instances.find(({ instanceId }) => instanceId === owner)?.label ?? "Another computer"
+    : view.localMachine?.label;
+  const entries = inInbox && items ? inboxEntries(items, threadProjectForKey) : [];
+  const inboxGroups = inboxProjectGroups(entries, machineLabel);
+  const arranged = arrangeInboxEntries(entries, { arrangement, groups: inboxGroups, project: inboxProject });
+  const flat = inInbox && arrangement !== "project";
+  const drawn = arranged.slice(0, inboxRows);
+  const groups = flat ? [] : items
+    ? groupItems(inInbox ? arranged.map(({ item }) => item) : items, activeScope, props, threadProjectForKey) : undefined;
   const isCollapsed = (group: TodoGroup): boolean => collapsed.has(collapseKey(activeScope, group.key));
 
   // Rows on screen in a focused window are seen. The panel is mounted only
@@ -336,10 +371,10 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
     && (activeScope !== "thread" || revealRequest?.threadKey !== threadKey || showResolved);
   const unseenKeys = showResolved || awaitingRevealSettle || !groups
     ? []
-    : groups
+    : (flat ? drawn.map(({ item }) => item) : groups
       .filter((group) => !isCollapsed(group))
-      .flatMap((group) => group.items)
-      .filter((item) => !view.seenKeys.has(item.key))
+      .flatMap((group) => group.items))
+      .filter((item) => !seenKeys.has(item.key))
       .map((item) => item.key);
   const unseenSignature = unseenKeys.join("\n");
   const [freshKeys, setFreshKeys] = useState<ReadonlySet<string>>(() => new Set());
@@ -357,7 +392,7 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
     window.addEventListener("focus", mark);
     return () => window.removeEventListener("focus", mark);
   }, [unseenSignature, markSeen]);
-  const isUnread = (key: string): boolean => !view.seenKeys.has(key) || freshKeys.has(key);
+  const isUnread = (key: string): boolean => !seenKeys.has(key) || freshKeys.has(key);
 
   const handleScopeKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
     if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
@@ -373,7 +408,7 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
     const lensItems = openItemsIn(entry.id);
     return [entry.id, {
       open: lensItems.length,
-      unread: lensItems.filter((item) => !view.seenKeys.has(item.key)).length,
+      unread: lensItems.filter((item) => !seenKeys.has(item.key)).length,
     }];
   })) as Record<ThreadTodoScope, { open: number; unread: number }>;
 
@@ -383,7 +418,11 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
       ? "No to-dos for this thread."
       : activeScope === "project"
         ? "No to-dos for this project."
-        : "Nothing to do.";
+        : inInbox && inboxProject && entries.length > 0
+          ? `Nothing waits in ${inboxProject.label}.`
+          : inInbox && (fleet.gaps.length > 0 || fleet.reading > 0)
+            ? "Nothing waits on the computers read so far."
+            : "Nothing to do.";
   const unavailableInstances = [...new Map(
     view.unavailableInstances?.map((instance) => [instance.instanceId, instance]),
   ).values()].sort((left, right) => left.label.localeCompare(right.label));
@@ -434,6 +473,145 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
     : undefined;
   const alertText = [...new Set([actionError, listingError, view.queueError]
     .flatMap((error) => error?.split("\n") ?? []))].join("\n");
+
+  // Another computer's change event can be lost, so each action reads that
+  // computer again. A row still here afterwards is still open there.
+  const refreshOwner = (target: { federationTarget?: FederationRemoteTarget }): Promise<void> =>
+    (inInbox ? view.fleet?.refresh(target.federationTarget?.instanceId) : undefined) ?? Promise.resolve();
+  const act = (todo: ThreadTodo, work: Promise<unknown> | undefined): void => {
+    setActionError(undefined);
+    void work?.catch((error: unknown) => { setActionError(String(error)); }).finally(() => refreshOwner(todo));
+  };
+  const reviewCiDeployment = view.reviewCiDeployment;
+  const renderCard = (todo: ThreadTodo, shown: PanelItem[]) => (
+    <ThreadTodoCard
+      todo={todo}
+      copyAllTodos={threadOpenCards(shown, threadKey)}
+      running={view.runningIds.has(todo.id)}
+      mergeMethods={view.mergeMethods}
+      instances={view.instances}
+      localMachine={view.localMachine}
+      projectMenu={view.projectMenu}
+      onResolve={(target, status, resolution, options) => act(target, view.resolve(target, status, resolution, options))}
+      onRun={(target, options) => act(target, view.run(target, options))}
+      {...(reviewCiDeployment ? {
+        onReviewCiDeployment: (target: ThreadTodo, approval: ThreadTodoCiApproval) =>
+          act(target, reviewCiDeployment(target, approval)),
+      } : {})}
+      // These act in the thread on screen, through its composer.
+      {...(threadTodoThreadKey(todo) === threadKey ? {
+        threadRunning: props.threadRunning, onStartReview: props.onStartReview, reviewSetup: props.reviewSetup, onDoHere,
+      } : {})}
+      onShowReview={view.openReview}
+      onSetItemChecked={(target, item, checked) => act(target, view.setItemChecked(target, item.id, checked))}
+    />
+  );
+  const renderItem = (item: PanelItem, shown: PanelItem[]) => {
+    if (item.type === "wait") {
+      const { wait } = item;
+      const mine = wait.threadKey === threadKey;
+      const asked = wait.question;
+      const answerOffscreen = view.answerQuestion;
+      // The thread on screen answers through its composer, which also draws
+      // the reply in its transcript. Any other thread answers through its
+      // owner's turn FIFO.
+      const answerQuestion = !asked
+        ? undefined
+        : mine
+          ? props.onAnswerQuestion
+          : answerOffscreen
+            ? (text: string) => answerOffscreen(wait, text)
+            : undefined;
+      // Any reply closes all of a message's questions. The composer's
+      // answers include the panel's for its thread.
+      const questionSent = asked?.questions.some((_, index) => {
+        const itemId = codexAsyncQuestionItemId(asked.messageId, index);
+        return mine
+          ? props.sentQuestionAnswers?.has(itemId)
+          : view.sentQuestionAnswers?.has(`${wait.threadKey}\0${itemId}`);
+      }) ?? false;
+      return (
+        <OperatorWaitRow
+          wait={wait}
+          current={mine}
+          unread={isUnread(item.key)}
+          respond={async (target, response) => {
+            await view.respond(target, response);
+            await refreshOwner(target);
+          }}
+          dismissQuestion={async (target) => {
+            if (!target.question) return;
+            await view.dismissQuestion(target.question);
+            await refreshOwner(target);
+          }}
+          openWait={view.openWait}
+          answerQuestion={answerQuestion}
+          questionSent={questionSent}
+        />
+      );
+    }
+    const { todo } = item;
+    const mine = threadTodoThreadKey(todo) === threadKey;
+    return todo.status === "open" && (mine || (flat && detailKey === item.key)) ? renderCard(todo, shown) : (
+      <TodoRow
+        todo={todo}
+        current={mine}
+        scope={activeScope}
+        projectKey={projectKey}
+        unread={todo.status === "open" && isUnread(item.key)}
+        view={view}
+      />
+    );
+  };
+  // A list row stands alone, so it says where it belongs. A card that acts
+  // through its own thread's composer opens that thread instead.
+  const renderEntry = ({ item, project, owner }: InboxEntry) => {
+    const itemThreadKey = panelItemThreadKey(item);
+    const mine = itemThreadKey === threadKey;
+    const id = `${controlId}-details-${JSON.stringify([owner, item.key])}`;
+    const open = detailKey === item.key;
+    const details = item.type === "wait" ? hasInboxDetails(item.wait)
+      : !mine && !item.todo.reviewId && item.todo.action?.type !== "start_review";
+    const title = item.type === "wait" ? view.threadTitleForKey(itemThreadKey, item.wait.threadTitle) : view.threadTitle(item.todo);
+    const about = item.type === "wait" ? item.wait.title : item.todo.title;
+    return (
+      <li key={JSON.stringify([owner, item.key])} className="inbox-entry" data-open={open ? "true" : undefined}>
+        {renderItem(item, drawn.map((entry) => entry.item))}
+        {open && item.type === "wait" ? <InboxRequestDetails wait={item.wait} id={id} /> : null}
+        <div className="inbox-entry__place">
+          <span className="inbox-entry__context">
+            <span className="inbox-entry__part">
+              <span className="inbox-entry__project">{project?.label ?? "No project"}</span>
+            </span>
+            {owner ? <span className="inbox-entry__part"><span className="inbox-entry__machine">{machineLabel(owner)}</span></span> : null}
+            <span className="inbox-entry__part">
+              {mine ? <span>{title}</span> : (
+                <button
+                  type="button"
+                  className="inbox-entry__thread"
+                  aria-label={`Open thread: ${title}`}
+                  onClick={() => (item.type === "wait" ? view.openWait(item.wait) : view.openThread(item.todo))}
+                >
+                  {title}
+                </button>
+              )}
+            </span>
+          </span>
+          {details ? (
+            <button
+              type="button"
+              className="thread-todos-panel__row-link thread-todos-panel__row-link--quiet inbox-entry__toggle"
+              aria-expanded={open}
+              aria-label={`${open ? "Hide details" : "Details"}: ${about}`}
+              onClick={() => setDetailKey(open ? undefined : item.key)}
+            >
+              {open ? "Hide" : "Details"}
+            </button>
+          ) : null}
+        </div>
+      </li>
+    );
+  };
 
   return (
     <section className="context-panel__section context-panel__section--todos thread-todos-panel">
@@ -490,6 +668,20 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
             Resolved
           </button>
         </div>
+        {inInbox && (entries.length > 0 || inboxProject) ? (
+          <InboxControls
+            arrangement={arrangement}
+            groups={inboxGroups}
+            group={inboxProject && findInboxProjectGroup(inboxGroups, inboxProject)}
+            project={inboxProject}
+            total={entries.length}
+            onArrange={(next) => { setArrangement(rememberedArrangement = next); }}
+            onProject={(next) => {
+              setInboxProject(rememberedProject = next);
+              setInboxRows(INBOX_ROWS);
+            }}
+          />
+        ) : null}
       </div>
       <div className="thread-todos-panel__body">
         <div
@@ -499,6 +691,17 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
         >
           {!groups ? (
             <p className="context-empty">Loading to-dos…</p>
+          ) : flat && drawn.length > 0 ? (
+            <>
+              <ul className="thread-todos-panel__list thread-todos-panel__inbox" aria-label="Waiting on you">
+                {drawn.map(renderEntry)}
+              </ul>
+              {arranged.length > drawn.length ? (
+                <button type="button" className="button thread-todos-panel__more" onClick={() => setInboxRows((rows) => rows + INBOX_ROWS)}>
+                  {`Show ${Math.min(INBOX_ROWS, arranged.length - drawn.length)} more`}
+                </button>
+              ) : null}
+            </>
           ) : groups.length === 0 ? (
             scopedStaleEntries.length > 0 && !showResolved ? null : <p className="context-empty">{emptyText}</p>
           ) : (
@@ -509,7 +712,7 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
               // lens tabs count: rows already seen are not new.
               const unread = folded && !showResolved
                 ? group.items.filter((item) =>
-                  (item.type === "wait" || item.todo.status === "open") && !view.seenKeys.has(item.key)).length
+                  (item.type === "wait" || item.todo.status === "open") && !seenKeys.has(item.key)).length
                 : 0;
               const count = group.items.length;
               return (
@@ -547,117 +750,16 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
                   {folded ? null : (
                     <ul className="thread-todos-panel__list" id={listId}>
                       {(activeScope === "all" ? threadRuns(group.items, threadKey) : [{ key: group.key, items: group.items }]).map((run) => {
-                        const rows = run.items.map((item) => {
-                        if (item.type === "wait") {
-                          const { wait } = item;
-                          const mine = wait.threadKey === threadKey;
-                          const asked = wait.question;
-                          const answerOffscreen = view.answerQuestion;
-                          // The thread on screen answers through its composer, which
-                          // also draws the reply in its transcript. Any other local
-                          // thread answers through its owner's turn FIFO.
-                          const answerQuestion = !asked
-                            ? undefined
-                            : mine
-                              ? props.onAnswerQuestion
-                              : answerOffscreen
-                                ? (text: string) => answerOffscreen(wait, text)
-                                : undefined;
-                          // Any reply closes all of a message's questions. The
-                          // composer's answers include the panel's for its thread.
-                          const questionSent = asked?.questions.some((_, index) => {
-                            const itemId = codexAsyncQuestionItemId(asked.messageId, index);
-                            return mine
-                              ? props.sentQuestionAnswers?.has(itemId)
-                              : view.sentQuestionAnswers?.has(`${wait.threadKey}\0${itemId}`);
-                          }) ?? false;
-                          return (
-                            <li key={item.key}>
-                              <OperatorWaitRow
-                                wait={wait}
-                                current={mine}
-                                unread={isUnread(item.key)}
-                                respond={view.respond}
-                                dismissQuestion={(target) => {
-                                  const question = target.question;
-                                  return question ? view.dismissQuestion(question) : Promise.resolve();
-                                }}
-                                openWait={view.openWait}
-                                answerQuestion={answerQuestion}
-                                questionSent={questionSent}
-                              />
-                            </li>
-                          );
-                        }
-                        const { todo } = item;
-                        const mine = threadTodoThreadKey(todo) === threadKey;
-                        return (
-                          <li key={todo.id}>
-                            {mine && todo.status === "open" ? (
-                              <ThreadTodoCard
-                                todo={todo}
-                                copyAllTodos={threadOpenCards(group.items, threadKey)}
-                                running={view.runningIds.has(todo.id)}
-                                threadRunning={props.threadRunning}
-                                mergeMethods={view.mergeMethods}
-                                instances={view.instances}
-                                localMachine={view.localMachine}
-                                projectMenu={view.projectMenu}
-                                onResolve={(target, status, resolution, options) => {
-                                  setActionError(undefined);
-                                  void view.resolve(target, status, resolution, options).catch(
-                                    (error: unknown) => {
-                                      setActionError(String(error));
-                                    },
-                                  );
-                                }}
-                                onRun={(target, options) => {
-                                  setActionError(undefined);
-                                  void view.run(target, options).catch((error: unknown) => {
-                                    setActionError(String(error));
-                                  });
-                                }}
-                                {...(view.reviewCiDeployment ? {
-                                  onReviewCiDeployment: (target: ThreadTodo, approval: ThreadTodoCiApproval) => {
-                                    setActionError(undefined);
-                                    void view.reviewCiDeployment?.(target, approval).catch((error: unknown) => {
-                                      setActionError(String(error));
-                                    });
-                                  },
-                                } : {})}
-                                onStartReview={props.onStartReview}
-                                reviewSetup={props.reviewSetup}
-                                onShowReview={view.openReview}
-                                onDoHere={onDoHere}
-                                onSetItemChecked={(target, item, checked) => {
-                                  setActionError(undefined);
-                                  void view.setItemChecked(target, item.id, checked).catch(
-                                    (error: unknown) => {
-                                      setActionError(String(error));
-                                    },
-                                  );
-                                }}
-                              />
-                            ) : (
-                              <TodoRow
-                                todo={todo}
-                                current={mine}
-                                scope={activeScope}
-                                projectKey={projectKey}
-                                unread={todo.status === "open" && isUnread(item.key)}
-                                view={view}
-                              />
-                            )}
-                          </li>
-                        );
-                        });
+                        const rows = run.items.map((item) => (
+                          <li key={item.key}>{renderItem(item, group.items)}</li>
+                        ));
                         if (activeScope !== "all") return <Fragment key={run.key}>{rows}</Fragment>;
                         // All groups by project; each thread in it gets a
                         // heading that holds the top under the project's.
                         const current = run.key === threadKey;
                         const first = run.items[0]!;
                         const runTitle = first.type === "wait"
-                          ? view.threadTitleForKey(first.wait.threadKey)
+                          ? view.threadTitleForKey(first.wait.threadKey, first.wait.threadTitle)
                           : view.threadTitle(first.todo);
                         return (
                           <li key={`thread:${run.key}`} className="thread-todos-panel__thread">
@@ -715,7 +817,7 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
             />
           ) : null}
         </div>
-        {unavailableInstances.length > 0 ? (
+        {inInbox && view.fleet ? <InboxCoverage gaps={fleet.gaps} reading={fleet.reading} /> : unavailableInstances.length > 0 ? (
           <footer className="thread-todos-panel__footnote">
             <button
               type="button"
@@ -927,6 +1029,7 @@ function groupItems(
   items: PanelItem[],
   scope: ThreadTodoScope,
   props: ThreadTodosPanelProps,
+  threadProject: (threadKey: string) => { key: string; label: string } | undefined,
 ): TodoGroup[] {
   const { view } = props;
   const groups = new Map<string, TodoGroup>();
@@ -939,11 +1042,11 @@ function groupItems(
       ? item.wait.federationTarget?.instanceId
       : item.todo.federationTarget?.instanceId;
     if (item.type === "wait") {
-      const project = view.threadProjectForKey(item.wait.threadKey);
+      const project = threadProject(item.wait.threadKey);
       key = scope === "all" ? projectGroupKey(project?.key, item.wait.federationTarget) : item.wait.threadKey;
       title = scope === "all"
         ? project?.label ?? "No project"
-        : view.threadTitleForKey(item.wait.threadKey);
+        : view.threadTitleForKey(item.wait.threadKey, item.wait.threadTitle);
     } else {
       key = scope === "all"
         ? projectGroupKey(item.todo.sourceProject?.key, item.todo.federationTarget)
