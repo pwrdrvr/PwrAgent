@@ -1046,16 +1046,56 @@ it("keeps each provider’s choices to itself, and opens another model on its ow
   expect(net.studio.created.map(ran)).toMatchObject([{ model: "plain", reasoningEffort: "low", fastMode: undefined, executionMode: "auto" }]);
 });
 
-it("takes no choice from one computer to another", async () => {
+it("keeps compatible model choices across computers but leaves the workspace on its computer", async () => {
   const net = await network();
   const { page } = await launchSheet(net);
   await page.pick("Model", modelValue("codex", "plain"));
+  await page.pick("Reasoning", "high");
+  await page.pick("Access", "auto");
+  await page.pick("Workspace", "worktree");
   await page.pick("Computer", boxId);
-  await vi.waitFor(() => expect(sheetShows(page)).toMatchObject({ Model: "Fast one", Reasoning: "Medium" }), 5000);
+  await vi.waitFor(() => expect(sheetShows(page)).toMatchObject({
+    Model: "Plain one", Reasoning: "High", Access: "Auto", Workspace: "Local",
+  }), 5000);
   start(page).click();
   await vi.waitFor(() => expect(net.box.created).toHaveLength(1), 5000);
-  expect(net.box.created).toMatchObject([{ model: "fast" }]);
+  expect(net.box.created).toMatchObject([{ model: "plain", reasoningEffort: "high", executionMode: "auto", workMode: "local" }]);
   expect(net.studio.created).toEqual([]);
+});
+
+it("admits a first turn with its image once despite an unresolved reply behind the same gateway", async () => {
+  const net = await network();
+  const page = await launch(net);
+  const { submit } = net.box.port.replies;
+  net.box.port.replies.submit = async (...args) => {
+    const receipt = await submit(...args);
+    return { ...receipt, state: "accepted", result: undefined };
+  };
+  const editor = await page.thread("same on " + boxId);
+  page.paste(editor, { files: [png(7)] });
+  await page.ready(composer, 1);
+  page.type(editor, "Older reply");
+  page.$("#send").click();
+  await said(page, "Reply not confirmed");
+  const original = JSON.parse(net.keychain.get(gatewayId));
+  page.$("#back").click();
+  const message = await page.newThread();
+  page.paste(message, { files: [png(9)] });
+  await page.ready(form, 1);
+  page.type(message, "Picker\nFull prompt");
+  start(page).click();
+  start(page).click();
+  await soon(() => expect(page.$("#receipt").textContent).toBe("Sent"));
+  expect(net.studio.created).toHaveLength(1);
+  expect(net.studio.turns).toEqual([{ thread: "new-1", text: "Picker\nFull prompt", images: [9] }]);
+  expect(JSON.parse(net.keychain.get(gatewayId))).toEqual(original);
+  expect([...net.files.keys()]).toEqual([original.images[0].id]);
+  const again = await launch(net);
+  await again.thread("same on " + boxId);
+  await said(again, "Sent");
+  expect(net.files.size).toBe(0);
+  expect(net.box.turns).toEqual([{ thread: "same", text: "Older reply", images: [7] }]);
+  expect(net.studio.turns).toHaveLength(1);
 });
 
 it.each([

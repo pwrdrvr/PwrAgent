@@ -1128,6 +1128,55 @@ it("keeps the draft while another computer is away, and never sends a reply twic
   expect(document.getElementById("receipt").textContent).toContain("Sent");
 });
 
+it("isolates unresolved replies with identical thread ids on two machines, including manual recovery", async () => {
+  const { thread, tick, routed, receipt } = await remotePhone({ durableVault: true,
+    answer(method) {
+      if (method.startsWith("command.")) throw new ReadError(WireErrorCode.ERR_PEER_DISCONNECTED);
+    } });
+  const line = document.getElementById("receipt");
+  const click = name => [...line.querySelectorAll("button")].find(node => node.textContent === name).click();
+  for (const label of ["Task A", "Task B"]) {
+    thread(label).click();
+    await tick();
+    expect(line.textContent).toBe("");
+    expect(type(label)).toBe(false);
+    document.getElementById("send").click();
+    await tick();
+    expect(line.textContent).toContain("Reply not confirmed");
+    document.getElementById("back").click();
+    await tick();
+  }
+  expect(commands(routed)).toEqual([["turn.start", "remote-a", "remote-a"], ["turn.start", "remote-b", "remote-b"]]);
+  for (const label of ["Task B", "Task A"]) {
+    thread(label).click();
+    await tick();
+    expect(type("Newer")).toBe(true);
+    click("Resolve");
+    expect(line.querySelector("textarea").value).toBe(label);
+    click("Clear local receipt");
+    await tick();
+    expect(sendBlocked()).toBe(false);
+    document.getElementById("back").click();
+    await tick();
+  }
+  expect(receipt()).toBeUndefined();
+  expect(commands(routed)).toHaveLength(2);
+});
+
+it("never settles a reply with another owner's receipt for the same request id", async () => {
+  const { thread, tick, receipt } = await remotePhone({ durableVault: true,
+    answer(method, owner, params) {
+      if (method === "command.dispatch") return tuple(params.get(3), "remote-b", params.get(5), "dispatched");
+    } });
+  thread("Task A").click();
+  await tick();
+  type("Keep this");
+  document.getElementById("send").click();
+  await tick();
+  expect(receipt()?.text).toBe("Keep this");
+  expect(document.getElementById("receipt").textContent).toContain("Reply not confirmed");
+});
+
 it("follows a downgrade and its restoration while the thread is open", async () => {
   const { thread, tick, setAccess, detail, detailStatus } = await remotePhone();
   thread("Task A").click();
@@ -1323,6 +1372,47 @@ it("reads a computer's to-dos when something changed there, one at a time and wi
   expect(new Set(reads().slice(3))).toEqual(new Set(["remote-a"]));
   expect(reads().slice(3).length).toBeLessThanOrEqual(2);
   expect(most).toBe(1);
+});
+
+async function startOnLaptop(answer) {
+  const fixture = await remotePhone({ scopes: 15, versions: [7, 5], navigation: 5, durableVault: true, answer });
+  document.getElementById("new-thread").click();
+  await fixture.tick();
+  const sheet = document.getElementById("new-thread-sheet");
+  const computer = sheet.querySelector('select[aria-label="Computer"]');
+  computer.value = "remote-a";
+  computer.onchange();
+  await fixture.tick();
+  sheet.querySelector("textarea").value = "First message";
+  sheet.querySelector("button.start").click();
+  await fixture.tick();
+  return fixture;
+}
+
+it("does not open or send to a thread from a mismatched create receipt", async () => {
+  const answer = actionsAnswer({});
+  const { routed } = await startOnLaptop(async (method, owner, params) => {
+    const result = await answer(method, owner, params);
+    if (params.get(1) === "thread.create") result.set(2, "remote-b");
+    return result;
+  });
+  expect(commands(routed)).toEqual([["thread.create", "remote-a", "remote-a"]]);
+  expect(document.getElementById("new-thread-sheet").open).toBe(true);
+});
+
+it("never repeats the first message when manually sent before history arrives", async () => {
+  const history = Promise.withResolvers();
+  const answer = actionsAnswer({});
+  const { routed, tick } = await startOnLaptop(async (method, ...args) => {
+    if (method === "thread.history") await history.promise;
+    return answer(method, ...args);
+  });
+  document.getElementById("send").click();
+  await tick();
+  expect(commands(routed)).toHaveLength(2);
+  history.resolve();
+  await tick();
+  expect(commands(routed)).toEqual([["thread.create", "remote-a", "remote-a"], ["turn.start", "remote-a", "remote-a"]]);
 });
 
 it("starts a thread on another computer and opens it there", async () => {
