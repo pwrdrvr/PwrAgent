@@ -29,7 +29,7 @@ const MERGED: Record<string, { segment: DetailsSegmentId; section?: DetailsSecti
 };
 
 const SPINE_TABS: readonly ContextRailTabId[] = [
-  "details", "artifacts", "todos", "research", "waiting", "pricing", "decisions", "providers", "connections",
+  "details", "artifacts", "todos", "research", "waiting", "pricing", "decisions", "ports", "providers", "connections",
 ];
 
 // Every id a stored setting, deep link or reveal request can carry.

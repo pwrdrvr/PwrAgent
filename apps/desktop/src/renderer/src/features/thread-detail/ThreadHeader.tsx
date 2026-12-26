@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { DaybreakIndicator } from "../DaybreakIndicator";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { MessagingChannelKind } from "@pwragent/shared/contracts/messaging";
@@ -117,6 +118,8 @@ type ThreadHeaderProps = {
     label: string;
     onOpen: () => void;
   };
+  /** The thread's Ports button. First in the chrome, so only the title gives way to it. */
+  ports?: ReactNode;
 };
 
 export type ThreadTitleRenameControls = {
@@ -283,6 +286,7 @@ export function ThreadHeader(props: ThreadHeaderProps) {
           </div>
         </div>
         <div className="thread-header__chrome">
+          {props.ports}
           {props.openInOwnerWindow ? (
             <button
               type="button"

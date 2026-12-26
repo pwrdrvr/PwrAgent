@@ -187,6 +187,7 @@ export function createSettingsSnapshot(
       editedFilesDock: { value: "above", source: "default" },
       actionRunsDock: { value: "above", source: "default" },
       launchpadConnectionsDock: { value: "launchpad", source: "default" },
+      threadPortsDock: { value: "header", source: "default" },
     },
     federation: {
       mode: { value: "disabled", source: "default" },

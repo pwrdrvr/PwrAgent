@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import type { FederationInstanceId, FederationThreadSelection, ReadOutpostHostPolicyResponse } from "@pwragent/shared/contracts/federation";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { ThreadEvent } from "@pwragent/shared/contracts/pwf3-registry";
-import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_SHORT_LIVED_SERVERS_VERSION, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { type Dispatch, type DomainRead, type Lookup, type Receipt, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
@@ -21,6 +21,7 @@ import { omitUndefinedFields } from "./pwf3-desktop-domain-adapter";
 
 type NativeClient = {
   peer: string;
+  threadsVersion: number;
   read<Q extends DomainRead>(query: Q, signal?: AbortSignal): Promise<import("../app-server/pwf3-domain-dispatch").QueryResult<Q["tag"]>>;
   command(input: Dispatch, signal?: AbortSignal): Promise<Receipt>;
   receipt(lookup: Lookup, signal?: AbortSignal): Promise<Receipt>;
@@ -417,7 +418,9 @@ export async function requestNativeMessagingOriginals(
 }
 
 export async function listNativeThreadServers(client: NativeClient, thread: ServiceThread, signal: AbortSignal) {
-  const { servers } = await client.read({ tag: "tcp.servers", selector: thread }, signal);
+  const { servers } = await client.read({
+    tag: "tcp.servers", selector: { ...thread, ...(client.threadsVersion >= PWF3_SHORT_LIVED_SERVERS_VERSION && { shortLived: true as const }) },
+  }, signal);
   return servers;
 }
 

@@ -1,0 +1,266 @@
+/* The header's Ports button and popover, and the list both it and the rail's
+   Ports tab show. Rows reuse `.details-row`. */
+.thread-ports-control {
+  position: relative;
+  display: inline-flex;
+}
+
+/* The header drags the window, so everything in it that takes a click opts out. */
+.thread-ports-control,
+.thread-ports-control * {
+  -webkit-app-region: no-drag;
+}
+
+.thread-ports-control__button {
+  display: inline-flex;
+  height: 24px;
+  align-items: center;
+  gap: 5px;
+  margin: 0;
+  padding: 0 7px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.thread-ports-control__button:hover {
+  background: var(--bg-row-active);
+  color: var(--text-primary);
+}
+
+.thread-ports-control__button.is-open {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+/* A live forward reads from across the window, open or not. */
+.thread-ports-control__button.is-live {
+  border-color: transparent;
+  background: var(--accent-fill);
+  color: var(--button-text);
+}
+
+.thread-ports-control__button:focus-visible,
+.thread-ports-control__move:focus-visible,
+.thread-ports__port:focus-visible,
+.thread-ports__fold:focus-visible,
+.thread-ports__notice button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.thread-ports-control__popover {
+  position: absolute;
+  z-index: 60;
+  top: calc(100% + 8px);
+  right: 0;
+  width: min(320px, calc(100vw - 32px));
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-panel-elevated);
+  box-shadow: var(--shadow-popover);
+  color: var(--text-primary);
+  text-align: left;
+}
+
+.thread-ports-control__body {
+  max-height: min(420px, calc(100vh - 140px));
+  padding: 12px;
+  overflow: auto;
+}
+
+/* The popover and the rail panel set the edges, not the section. */
+.thread-ports-control__body .context-panel__section {
+  padding: 0;
+  border: 0;
+}
+
+.thread-ports-control__move {
+  display: flex;
+  width: 100%;
+  min-height: 34px;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 18px;
+  border: 0;
+  border-top: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.thread-ports-control__move:hover {
+  background: var(--bg-panel-hover);
+  color: var(--text-primary);
+}
+
+.thread-ports-control__move:focus-visible {
+  outline-offset: -2px;
+}
+
+.thread-ports {
+  container: thread-ports / inline-size;
+}
+
+.thread-ports__text {
+  gap: 1px;
+}
+
+.thread-ports__subtitle {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.thread-ports__subtitle.is-live {
+  color: var(--accent-bright);
+}
+
+.thread-ports__ports {
+  display: flex;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.thread-ports__port {
+  display: inline-flex;
+  height: 22px;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+  padding: 0 7px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  background: var(--bg-panel-elevated);
+  color: var(--text-primary);
+  font: var(--font-weight-medium) 11.5px/1 var(--font-mono);
+}
+
+button.thread-ports__port {
+  cursor: pointer;
+}
+
+button.thread-ports__port:hover,
+.thread-ports__port.is-live {
+  border-color: var(--accent-border);
+  color: var(--accent-bright);
+}
+
+.thread-ports__port.is-live {
+  background: var(--accent-soft);
+}
+
+.thread-ports__port[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: progress;
+}
+
+.thread-ports__fold {
+  display: flex;
+  width: 100%;
+  min-height: 30px;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+  padding: 3px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.thread-ports__fold:hover {
+  background: var(--bg-panel-hover);
+}
+
+.thread-ports__fold .is-open {
+  transform: rotate(90deg);
+}
+
+.thread-ports__fold .details-row__meta {
+  margin-left: auto;
+}
+
+.thread-ports__notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 6px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--bg-panel-hover);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.thread-ports__notice button {
+  flex: 0 0 auto;
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent-bright);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.thread-ports__alert {
+  margin: 0;
+  color: var(--status-error);
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.thread-ports__content > .thread-ports__alert,
+.thread-ports__empty {
+  margin: 0;
+  padding: 4px 6px;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.thread-ports__empty {
+  color: var(--text-muted);
+}
+
+/* In a narrow rail the ports take a second line, so the name keeps its own. */
+@container thread-ports (max-width: 260px) {
+  .thread-ports__row {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+
+  .thread-ports__text {
+    flex-basis: calc(100% - 60px);
+  }
+
+  .thread-ports__ports {
+    order: 1;
+    flex-basis: 100%;
+    justify-content: flex-start;
+    padding-left: 22px;
+  }
+}

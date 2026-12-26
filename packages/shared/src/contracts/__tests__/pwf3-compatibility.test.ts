@@ -28,6 +28,8 @@ it("preserves v1.6.32 with the three published v1.6.33 Connect changes after rem
     ["command.dispatch", "tcp.stopServer", 11, 3, 128n],
     ["command.receipt", "tcp.stopServer", 11, 3, 128n],
   ]);
+  // Owners and viewers from v1.6.41 and v1.6.42 read these bytes, so what THREADS_CORE v14 adds must stay optional.
+  expect(fingerprints(serverOps, true)["domain.read/tcp.servers"]).toBe("28TQN+0sNbRY2N3VascyQpXl4GU+7qcqw6Ic0LHEvgQ=");
   const unbindOps = pwf3Operations.filter(op => op.variant === "messaging.unbind");
   expect(unbindOps.map(op => [op.method, op.profileId, op.profileVersion, op.additionalProfiles, op.requiredGrantScopes])).toEqual([
     ["command.dispatch", 7, 3, [[2, 5]], 2052n],

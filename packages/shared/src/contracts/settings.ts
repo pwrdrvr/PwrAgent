@@ -2074,7 +2074,8 @@ export type DesktopSettingsSnapshot = {
    * pattern: "above" (default, edited files render above the composer)
    * or "sidebar" (the content only shows in its context-rail tab).
    * `launchpadConnectionsDock` is the same idea for the new-thread
-   * connection cards: "launchpad" (default) or "sidebar".
+   * connection cards: "launchpad" (default) or "sidebar". `threadPortsDock`
+   * is where a thread's Ports control sits: "header" (default) or "sidebar".
    */
   ui: {
     sidebarHidden: DesktopSettingsValue<boolean>;
@@ -2087,6 +2088,7 @@ export type DesktopSettingsSnapshot = {
     editedFilesDock: DesktopSettingsValue<string>;
     actionRunsDock: DesktopSettingsValue<string>;
     launchpadConnectionsDock: DesktopSettingsValue<string>;
+    threadPortsDock: DesktopSettingsValue<string>;
   };
   federation: DesktopFederationSettingsSnapshot;
   messaging: {
@@ -2598,6 +2600,7 @@ export type DesktopSettingsConfigPatch = {
     editedFilesDock?: string;
     actionRunsDock?: string;
     launchpadConnectionsDock?: string;
+    threadPortsDock?: string;
     logs?: Partial<DesktopLogsViewerPreferences>;
   };
   federation?: {
