@@ -208,7 +208,7 @@ article details:not([open]) summary { overflow: hidden; text-overflow: ellipsis;
 }
 .message-body .md-issue-title { font-weight: 650; font-size: .95rem; color: #f7f3eb; }
 .message-body .md-issue-meta { display: flex; flex-wrap: wrap; gap: 5px; margin: 0 0 8px; }
-.message-body .md-issue-tag, .message-body .thread-ref, .message-body .file-chip {
+.message-body .md-issue-tag, .message-body .file-chip {
   display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px;
   font-size: .78rem; line-height: 1.4; background: var(--panel); border: 1px solid var(--line);
   color: var(--bright); white-space: normal; max-width: 100%; overflow-wrap: anywhere;
@@ -440,6 +440,15 @@ article.streaming > .message-body::after {
   color: var(--bright); background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
   overflow-wrap: anywhere; text-align: start;
 }
+/* A hold opens the thread, so it must not select the title or raise a callout. */
+.message-body .thread-ref {
+  display: inline-flex; align-items: center; vertical-align: middle; max-width: 100%; min-height: 44px;
+  padding: 6px 10px; font-size: .95em; font-weight: 600; line-height: 1.3; text-align: start;
+  color: var(--bright); background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+  overflow-wrap: anywhere; white-space: normal; touch-action: manipulation;
+  -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+}
+.message-body button.thread-ref:active { background: var(--soft); }
 .message-body .localhost-link {
   display: inline; min-height: 0; padding: 0; font: inherit; color: var(--bright); text-align: start;
   text-decoration: underline; text-underline-offset: .18em; overflow-wrap: anywhere; border-radius: 4px;
@@ -453,6 +462,9 @@ article.streaming > .message-body::after {
 .forge-sheet .row { position: sticky; top: 0; background: var(--panel); padding: 6px 0; }
 .forge-sheet .row h2 { font: 550 .87rem ui-monospace, monospace; text-transform: none; margin: 0; }
 .forge-sheet h1 { font-size: 1.35rem; }
+.forge-sheet .facts { margin: 12px 0; }
+.forge-sheet .facts span { white-space: pre-line; }
+.forge-sheet > .primary { width: 100%; min-height: 48px; }
 .forge-sheet a { display: flex; align-items: center; min-height: 44px; color: var(--bright); }
 
 @media (prefers-reduced-motion: reduce) {

@@ -4,6 +4,7 @@ import {
   FALLBACK_LOCAL_MACHINE_LABEL,
   FALLBACK_NO_PROJECT_LABEL,
   FALLBACK_REMOTE_MACHINE_LABEL,
+  FALLBACK_UNKNOWN_MACHINE_LABEL,
   RetainedDisplayNameCache,
   sanitizeMachineDisplayName,
   sanitizeUserVisibleErrorText,
@@ -17,6 +18,8 @@ import { check } from "../../packages/federation/src/pwf3/cbor-values";
 import { connectImageVersion, connectLaunchVersion, createdSetupFailureField } from "../../packages/federation/src/pwf3-transport/connect-route";
 import type { OpenReview, ReviewLink } from "./forge-links";
 import { LinkPage, loopbackLink, type LoopbackLink } from "./links";
+import { bindThreadLinks } from "./thread-links";
+import { parseThreadUrl, type ThreadLinkRef } from "../../packages/shared/src/contracts/thread-link";
 import { messageArticle } from "./transcript";
 import { composerCap, grow, pillLabel, receiptLine, SEND_ARC, SEND_ARROW, sendBlocker, type Icon, type Tone } from "./composer";
 import { counted, DraftImages, drawImages, icon, imageBytes, imageCount, insertText, pasted, photosButton, type ImageStore, type StoredImage, type Strip } from "./images";
@@ -26,7 +29,7 @@ import { DashboardSupervisor, RetrySchedule } from "./connection-supervisor";
 import { DashboardState, type Tab } from "./dashboard-state";
 import { gatewaySession, type GatewayWindow, type RemoteOwner } from "./gateway";
 import { age, groups, route, work, type Computer, type Review, type Thread, type Work } from "./dashboard";
-import { belongs, combine, pairedWith, serves, through } from "./combined";
+import { belongs, combine, linked, pairedWith, serves, through } from "./combined";
 import { TodoReads } from "./todo-reads";
 import { followStart, LaunchControls, launchState, launchValues, lostAnswer, lostMisses, modelItems, modelValue, parseModelValue, Pick, pickModel, pickSetting, type LaunchPicks, type LaunchPlace } from "./launch";
 import { decodeLaunchTargets, decodeTodos, refusalText, renderTodoCard, type ConnectLaunchTargets, type ConnectTodo } from "./todos";
@@ -208,6 +211,8 @@ type ActiveDashboard = {
   machineName(host: Computer, id: string): string;
   /** The listed row for an open thread, with its attached reviews. */
   row(host: Computer, threadKey: string): Work | undefined;
+  /** Where a link in a thread of host, or of remote behind it, leads. */
+  linked(host: Computer, remote: string | undefined, ref: ThreadLinkRef): ReturnType<typeof linked>;
 };
 let activeDashboard: ActiveDashboard | undefined;
 // The open thread follows access changes that the list learns first.
@@ -725,6 +730,14 @@ type ReviewReturn = {
   reviewKey: string;
   label: string;
   scroll: number;
+};
+
+/** Where a transcript opens. Without one it opens at the newest message. */
+type Place = {
+  /** Go back to the thread whose link opened this one. */
+  back?: () => void;
+  /** A message, and how far below the top of the view it was. */
+  at?: { key: string; offset: number };
 };
 
 function home() {
@@ -1745,6 +1758,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       return resolveRemoteLabels(owners, through(owners)).get(id) ?? nameOf(host, id);
     },
     row: (host, threadKey) => byHost.get(host)?.items.get(threadKey),
+    linked: (host, remote, ref) => linked(owners, { host, remote }, ref),
   };
 
   let recovery: HTMLElement | undefined;
@@ -2315,7 +2329,7 @@ function checkedAt(observed?: number) {
 
 type Verification = "checking" | "checked" | "failed" | "reading" | "unavailable" | "unknown";
 
-function reviewFacts(pr: Review) {
+function factList() {
   const summary = element("section", "", "facts");
   const add = (label: string, value: string | undefined, mono = false) => {
     if (!value) return;
@@ -2323,6 +2337,23 @@ function reviewFacts(pr: Review) {
     field.append(element("small", label), element(mono ? "code" : "span", value));
     summary.append(field);
   };
+  return { summary, add };
+}
+
+function threadFacts(item: Work, machine: string) {
+  const { summary, add } = factList();
+  add("State", [item.state, item.unread ? "Unread" : ""].filter(Boolean).join(" · "));
+  add("Project", item.project);
+  add("Computer", machine);
+  add("Updated", item.updated ? new Date(item.updated).toLocaleString() : "");
+  add("Summary", item.summary);
+  add(item.reviews.length > 1 ? "Reviews" : "Review", item.reviews.map(pr =>
+    (pr.kind === "gitlab" ? "!" : "#") + pr.number + " " + pr.title + (pr.lifecycle ? " · " + pr.lifecycle : "")).join("\n"));
+  return summary;
+}
+
+function reviewFacts(pr: Review) {
+  const { summary, add } = factList();
   add("State", [pr.lifecycle, pr.review.replaceAll("_", " ")].filter(Boolean).join(" · "));
   add(pr.kind === "gitlab" ? "Pipeline" : "Checks", checks(pr));
   add("Changes", pr.changes);
@@ -2934,14 +2965,18 @@ function reviewLink(link: string, initial = false) {
 }
 
 function connect(host: Computer, selected?: Thread, invite?: { expires: number; nonce: string; code: string },
-  returnTo?: ReviewReturn, initialPrompt?: string, problem?: string) {
+  returnTo?: ReviewReturn, initialPrompt?: string, problem?: string, place: Place = {}) {
   const onBack = () => {
-    if (activeDashboard && !activeDashboard.signal.aborted) {
+    if (place.back) {
+      // This replaces the open thread, so a finished back swipe pops nothing.
+      skipNextPopAnim = false;
+      place.back();
+    } else if (activeDashboard && !activeDashboard.signal.aborted) {
       popView(returnTo ? () => activeDashboard?.reopenReview(returnTo) : undefined);
     } else if (returnTo) openDashboard(returnTo);
     else home();
   };
-  const backLabel = selected ? "‹ " + (returnTo?.label ?? tab) : "Back";
+  const backLabel = place.back ? "‹ Back" : selected ? "‹ " + (returnTo?.label ?? tab) : "Back";
   const signal = pushView(selected?.title ?? displayName(host), onBack, backLabel);
   let viewer: Viewer | undefined;
   let revision = 0, attempts = 0, loading = false, dirty = false, submitting = false;
@@ -3027,7 +3062,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   const hadDashboard = !!activeDashboard;
   rejoin = () => {
     if (hadDashboard) openDashboard();
-    connect(host, selected, pairing, returnTo);
+    connect(host, selected, pairing, returnTo, undefined, undefined, { back: place.back });
   };
   // The gateway reads what it carries for another owner, so name it too.
   const online = () => {
@@ -3653,9 +3688,119 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     void read();
   };
 
+  let threadSheet: HTMLDialogElement | undefined;
+  const leadsTo = (chip: HTMLElement) => {
+    const ref = parseThreadUrl(chip.dataset.thread!);
+    return ref && activeDashboard?.linked(host, remote, ref);
+  };
+  // What keeps this iPhone from opening a linked thread, if anything does.
+  function threadBlocked(found: ReturnType<typeof leadsTo>, machine: string) {
+    if (!found) return "This iPhone is not connected to the computer that has this thread.";
+    if (!found.backend) return "This thread is not in the list from " + machine + ".";
+    if (found.remote && !activeDashboard?.remote(found.host, found.remote)?.access) {
+      return "Update PwrAgent on " + machine + " and " + displayName(found.host) + " to open this thread here.";
+    }
+  }
+  const machineOf = (found: ReturnType<typeof leadsTo>) => !found ? "" : found.remote
+    ? activeDashboard!.machineName(found.host, found.remote) : displayName(found.host);
+  const namedBy = (chip: HTMLElement, row: Work | undefined) => row?.title ?? chip.textContent!;
+
+  function openLinked(chip: HTMLElement) {
+    if (!selected || signal.aborted) return;
+    const found = leadsTo(chip);
+    const machine = machineOf(found);
+    // The card says why a thread cannot open.
+    if (!found?.backend || threadBlocked(found, machine)) return openCard(chip);
+    const { threadId: id, messageId } = parseThreadUrl(chip.dataset.thread!)!;
+    const thread: Thread = { id, backend: found.backend, title: namedBy(chip, found.row),
+      ...(found.remote && { remote: found.remote, machine }) };
+    const message = chip.closest<HTMLElement>("article");
+    const top = detailContent.getBoundingClientRect().top;
+    threadSheet?.close();
+    if (route(found.host, thread) === expectedKey) {
+      const node = messageId === undefined ? undefined : displayed.get(messageId)?.node;
+      if (node) detailContent.scrollTop += node.getBoundingClientRect().top - top;
+      return;
+    }
+    const at = message?.dataset.key === undefined ? undefined
+      : { key: message.dataset.key, offset: message.getBoundingClientRect().top - top };
+    connect(found.host, thread, undefined, undefined, undefined, undefined, {
+      back: () => connect(host, selected, undefined, returnTo, undefined, undefined, { back: place.back, at }),
+      at: messageId === undefined ? undefined : { key: messageId, offset: 0 },
+    });
+  }
+
+  function openCard(chip: HTMLElement) {
+    if (!selected || threadSheet || signal.aborted) return;
+    const found = leadsTo(chip);
+    const machine = machineOf(found);
+    const blocked = threadBlocked(found, machine);
+    const sheet = threadSheet = element("dialog", "", "forge-sheet");
+    sheet.tabIndex = -1;
+    sheet.setAttribute("aria-labelledby", "thread-card-title");
+    const grabber = element("div", "", "sheet-grabber");
+    grabber.setAttribute("aria-hidden", "true");
+    const header = element("div", "", "row");
+    header.append(element("h2", "Thread"), button("Done", () => sheet.close(), "sheet-done"));
+    const heading = element("h1", namedBy(chip, found?.row));
+    heading.id = "thread-card-title";
+    const state = element("p", blocked ?? "");
+    state.setAttribute("role", "status");
+    const body = element("section", "");
+    const show = (row: Work) => {
+      heading.textContent = row.title;
+      body.replaceChildren(threadFacts(row, machine));
+    };
+    if (found?.row) show(found.row);
+    else if (found) {
+      const { summary, add } = factList();
+      add("Computer", machine);
+      body.append(summary);
+    }
+    sheet.append(grabber, header, heading, state, body);
+    if (!blocked) sheet.append(button("Open thread", () => openLinked(chip), "primary"));
+    bindSheetDismiss(sheet, { signal });
+    sheet.onclose = () => {
+      if (threadSheet === sheet) threadSheet = undefined;
+      sheet.remove();
+      if (!signal.aborted && chip.isConnected) chip.focus({ preventScroll: true });
+    };
+    document.body.append(sheet);
+    openModalDialog(sheet);
+    // Only a paired computer reads one exact row. Another owner's facts are
+    // those of its listed row.
+    const session = found && !found.remote ? found.host === host ? viewer : activeDashboard?.viewer(found.host) : undefined;
+    if (blocked || !found?.backend || found.remote) return;
+    if (!session) {
+      state.textContent = machine + " is not connected.";
+      return;
+    }
+    const { threadId: id } = parseThreadUrl(chip.dataset.thread!)!;
+    state.textContent = "Checking with " + machine + "…";
+    selectedRow(session, { id, backend: found.backend }, "summary").then(row => {
+      if (threadSheet !== sheet) return;
+      state.textContent = "";
+      show(work(found.host, row));
+    }, () => {
+      // The thread may still open. Its own view reports a lasting refusal.
+      if (threadSheet === sheet) state.textContent = "Couldn’t check this thread with " + machine + ".";
+    });
+  }
+  bindThreadLinks(detailContent, signal, openCard, openLinked);
+  signal.addEventListener("abort", () => threadSheet?.close(), { once: true });
+
+  // An author can paste a link without a title. Use the listed one.
+  function article(...message: Parameters<typeof messageArticle>) {
+    const node = messageArticle(...message);
+    for (const chip of node.querySelectorAll<HTMLElement>("[data-unnamed]")) {
+      chip.textContent = namedBy(chip, leadsTo(chip)?.row);
+    }
+    return node;
+  }
+
   // Render a live entry exactly as a snapshot would render the same row.
   function render(key: string, entry: MessageEntry) {
-    const node = messageArticle(entry.role, entry.origin, entry.text, entry.answer, openReview, entry.images);
+    const node = article(entry.role, entry.origin, entry.text, entry.answer, openReview, entry.images);
     node.dataset.key = key;
     entry.node.replaceWith(node);
     entry.node = node;
@@ -3684,7 +3829,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         render(latestAnswer.node.dataset.key!, latestAnswer);
       }
       detailContent.querySelector(":scope > .empty-transcript")?.remove();
-      const node = messageArticle(role, origin, text, answer, openReview);
+      const node = article(role, origin, text, answer, openReview);
       node.dataset.key = id;
       // A pushed answer arrives as its first streamed bytes.
       const streaming = role === "assistant" && !!node.querySelector(":scope > .message-body");
@@ -3716,6 +3861,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
 
   function clearPage() {
     dismissReview();
+    threadSheet?.close();
     displayed.clear();
     more = undefined;
     detailContent.replaceChildren();
@@ -3813,7 +3959,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
           && previous.text === text && previous.images === images && previous.answer === answer) {
           incoming.set(key, previous);
         } else {
-          const node = messageArticle(role, origin, text, answer, openReview, images);
+          const node = article(role, origin, text, answer, openReview, images);
           node.dataset.key = key;
           incoming.set(key, { role, origin, text, images, answer, node });
         }
@@ -3871,8 +4017,14 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
           !signal.aborted && session === viewer && selected === thread && !denied
           && applyLive(change, latestAnswer, next => { latestAnswer = next; }));
       }
+      const landing = cursor ? undefined : place.at;
+      if (landing) place.at = undefined;
+      const landed = landing && displayed.get(landing.key)?.node;
       if (cursor) detailContent.scrollTop = top + detailContent.scrollHeight - height;
-      else if (wasBottom) toBottom();
+      else if (landed) {
+        detailContent.scrollTop += landed.getBoundingClientRect().top - frame - landing.offset;
+        onScroll();
+      } else if (wasBottom) toBottom();
       else {
         const anchor = anchorKey === undefined ? undefined : displayed.get(anchorKey)?.node;
         detailContent.scrollTop = top + (anchor?.isConnected ? anchor.getBoundingClientRect().top - frame - anchorAt : 0);

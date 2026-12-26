@@ -120,6 +120,13 @@ action once. After any failure, trying again repeats the same request.
 To-dos of each computer refresh when one of its own threads changes, after an
 action and when Attention opens, with at least five seconds between reads.
 
+A link to another thread shows that thread’s title. Tap it for a card with the
+thread’s state, project, computer, summary and reviews. Hold it, or tap **Open
+thread** on the card, to open the thread at the message the link names if that is
+among the newest messages. **Back** returns to where you were reading. A link that
+names no computer means the computer that wrote it. When this iPhone cannot reach
+the thread, the card says why.
+
 On CONNECT v8, tap a `localhost` or `127.0.0.1` link in a thread to open the page
 from the computer that runs the thread. This needs **Read and send**, and **Allow
 port forwarding** on that computer. The thread must show the link or run the

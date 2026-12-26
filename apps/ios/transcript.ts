@@ -1,5 +1,6 @@
 import { parseCodexAsyncQuestionReply } from "../../packages/shared/src/codex-async-questions";
 import { stripCodexGitActionDirectives } from "../../packages/shared/src/codex-git-action-directives";
+import { parseThreadUrl } from "../../packages/shared/src/contracts/thread-link";
 import { parseLinearPaste, type LinearPasteLayout } from "../../packages/shared/src/linear-paste";
 import { connectAuthor, connectOrigin } from "../../packages/federation/src/connect";
 
@@ -216,15 +217,19 @@ function summarizeDependencyResume(text: string): string | undefined {
   return (summary ? `Resumed · ${summary}` : "Resumed by dependency").slice(0, 110);
 }
 
-function parseCorrespondence(text: string): { summary: string; body: string } | undefined {
+/** Markdown's escapes, which a thread title with brackets needs in a link. */
+function unescapeLabel(label: string): string {
+  return label.replace(/\\([!-/:-@[-`{-~])/g, "$1");
+}
+
+function correspondenceSummary(text: string): string | undefined {
   const nl = text.indexOf("\n");
   const first = nl < 0 ? text : text.slice(0, nl);
   const match = CORRESPONDENCE_HEADING.exec(first);
   if (!match) return undefined;
-  const title = match[1]!.replace(/\\(.)/g, "$1").trim() || "thread";
+  const title = unescapeLabel(match[1]!).trim() || "thread";
   const state = match[3]!.trim();
-  const body = nl < 0 ? "" : text.slice(nl + 1).replace(/^\n+/, "");
-  return { summary: `Message to ${title} · ${state}`.slice(0, 120), body };
+  return `Message to ${title} · ${state}`.slice(0, 120);
 }
 
 // Split a GFM table row into cells while respecting escaped pipes and inline
@@ -378,12 +383,22 @@ function markdown(text: string, openReview: OpenReview, budget: { remaining: num
   }
 
   function link(parent: HTMLElement, raw: string, label: string | undefined, source: string) {
-    // Render PwrAgent thread links as non-navigating chips so raw pwragent://
-    // identifiers never clutter transcripts while keeping href strictly https://.
-    if (/^pwragent:\/\/thread\/[^\s]+$/i.test(raw) && label?.trim()) {
-      const chip = append(parent, "span", label.trim());
-      chip.className = "thread-ref";
-      return;
+    // A thread link is a button, never an href: the thread view decides where
+    // it leads. Raw pwragent:// identifiers never clutter the transcript.
+    if (/^pwragent:\/\/thread\/[^\s]+$/i.test(raw)) {
+      const name = label?.trim();
+      const opens = parseThreadUrl(raw);
+      if (opens || name) {
+        const chip = append(parent, opens ? "button" : "span", name || "Thread");
+        chip.className = "thread-ref";
+        if (opens) {
+          chip.dataset.thread = raw;
+          chip.setAttribute("aria-haspopup", "dialog");
+          // The thread view knows the title of a listed thread.
+          if (!name) chip.dataset.unnamed = "";
+        }
+        return;
+      }
     }
     // A localhost link names a port on the computer that runs this thread.
     // The thread view opens it, or says why it cannot.
@@ -423,23 +438,34 @@ function markdown(text: string, openReview: OpenReview, budget: { remaining: num
   }
 
   function inline(parent: HTMLElement, line: string) {
+    // A title may hold any character, so a delivery heading's link cannot be
+    // found by its bold delimiters.
+    const sent = CORRESPONDENCE_HEADING.exec(line);
+    if (sent) {
+      const heading = append(parent, "strong", "Message to ");
+      link(heading, sent[2]!, unescapeLabel(sent[1]!), sent[1]!);
+      literal(parent, " · " + sent[3]!);
+      return;
+    }
     // Single-line delimiters with bounded lookahead. Unfinished input remains
-    // literal until the owner's next snapshot closes the delimiter.
-    const token = /``([^`]+(?:`[^`]+)*)``|`([^`]+)`|(!?)\[([^[\]]{0,512})\]\(([^\s()]{1,2048})\)|\*\*\*([^*]+)\*\*\*|\*\*([^*]+)\*\*|__([^_]+)__|~~([^~]+)~~|\*([^*]+)\*|\b_([^_]+)_\b|\bhttps:\/\/[^\s<>"'`]+|\bhttp:\/\/(?:[\w.-]*localhost|127\.0\.0\.1|\[::1\])(?![\w.-])[^\s<>"'`]*/gi;
+    // literal until the owner's next snapshot closes the delimiter. Emphasis
+    // excludes its own delimiter, so nesting ends after one level of each kind.
+    const token = /``([^`]+(?:`[^`]+)*)``|`([^`]+)`|(!?)\[((?:\\.|[^[\]\\]){0,512})\]\(([^\s()]{1,2048})\)|\*\*\*([^*]+)\*\*\*|\*\*([^*]+)\*\*|__([^_]+)__|~~([^~]+)~~|\*([^*]+)\*|\b_([^_]+)_\b|\bpwragent:\/\/thread\/[^\s()<>[\]"'`]+|\bhttps:\/\/[^\s<>"'`]+|\bhttp:\/\/(?:[\w.-]*localhost|127\.0\.0\.1|\[::1\])(?![\w.-])[^\s<>"'`]*/gi;
     let start = 0;
     for (const match of line.matchAll(token)) {
-      const [source, code2, code1, image, label, target, strongEm, strong, bold, strike, emphasis, italic] = match;
+      const [source, code2, code1, image, escaped, target, strongEm, strong, bold, strike, emphasis, italic] = match;
       if (match.index > start) literal(parent, line.slice(start, match.index));
       const code = code2 ?? code1;
+      const label = escaped && unescapeLabel(escaped);
       if (code !== undefined) append(parent, "code", code);
       else if (image) append(parent, "span", (label || "Image") + " · Preview unavailable").className = "image-fallback";
       else if (target) link(parent, target, label, source);
       else if (strongEm) {
         const em = append(append(parent, "strong"), "em");
-        literal(em, strongEm);
-      } else if (strong || bold) append(parent, "strong", strong || bold);
-      else if (strike) append(parent, "del", strike);
-      else if (emphasis || italic) append(parent, "em", emphasis || italic);
+        inline(em, strongEm);
+      } else if (strong || bold) inline(append(parent, "strong"), (strong || bold)!);
+      else if (strike) inline(append(parent, "del"), strike);
+      else if (emphasis || italic) inline(append(parent, "em"), (emphasis || italic)!);
       else {
         let end = source.length;
         while (end && ".,;:!?])".includes(source[end - 1]!)) end--;
@@ -844,9 +870,10 @@ export function messageArticle(role: string, origin: unknown, text: string, late
       renderCollapsed(article, author, dependencySummary, () => markdown(cleaned, openReview));
       return article;
     }
-    const correspondence = parseCorrespondence(cleaned);
+    const correspondence = correspondenceSummary(cleaned);
     if (correspondence) {
-      renderCollapsed(article, author, correspondence.summary, () => markdown(correspondence.body || cleaned, openReview));
+      // Keep the heading: its link opens the thread that got the message.
+      renderCollapsed(article, author, correspondence, () => markdown(cleaned, openReview));
       return article;
     }
     article.classList.add("user");
