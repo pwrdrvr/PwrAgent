@@ -4,6 +4,7 @@ import fc from "fast-check";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import {
   commandHash,
+  CommandError,
   type CommandReceiptStore,
   type StoredCommand,
 } from "@pwragent/owner-core/pwf3-command-receipts";
@@ -15,6 +16,7 @@ import type {
   ThreadTodoStorage,
 } from "@pwragent/owner-core/thread-todo-storage";
 import { FEDERATION_CAPABILITIES, type FederationCapability } from "@pwragent/shared/contracts/federation";
+import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import type { Dispatch, Receipt } from "@pwragent/shared/contracts/pwf3-registry";
 import {
   THREAD_TODO_ITEM_TEXT_MAX_LENGTH,
@@ -784,173 +786,178 @@ it("MBT pinned: todo.check preserves colons inside step IDs", async () => {
 
 // Generated DST + MBT properties
 
-it("DST property: scheduled todo.plan and todo.project respect mid-flight revocation, concurrent edits and clock jumps", async () => {
-  const actionArb = fc.oneof(
-    fc.record({
-      kind: fc.constant("plan" as const),
-      viaChange: fc.boolean(),
-      title: fc.constantFrom("Alpha", "Beta", "Gamma"),
-      step: fc.constantFrom("Step 1", "Step 2"),
-    }),
-    fc.record({
-      kind: fc.constant("project" as const),
-      viaChange: fc.boolean(),
-      projectIndex: fc.integer({ min: 0, max: PROJECTS.length - 1 }),
-    }),
-    fc.record({
-      kind: fc.constant("edit" as const),
-      title: fc.constantFrom("Owner Edit A", "Owner Edit B"),
-    }),
-    fc.record({
-      kind: fc.constant("clock" as const),
-      deltaMs: fc.integer({ min: -5000, max: 5000 }),
-    }),
-  );
+const ownerStep = fc.oneof(
+  fc.record({
+    kind: fc.constant("plan" as const),
+    viaChange: fc.boolean(),
+    title: fc.constantFrom("Alpha", "Beta", "Gamma"),
+    step: fc.constantFrom("Step 1", "Step 2"),
+  }),
+  fc.record({
+    kind: fc.constant("project" as const),
+    viaChange: fc.boolean(),
+    projectIndex: fc.integer({ min: 0, max: PROJECTS.length - 1 }),
+  }),
+  fc.record({
+    kind: fc.constant("edit" as const),
+    title: fc.constantFrom("Owner Edit A", "Owner Edit B"),
+  }),
+  fc.record({
+    kind: fc.constant("clock" as const),
+    deltaMs: fc.integer({ min: -5000, max: 5000 }),
+  }),
+);
 
+type OwnerStep = typeof ownerStep extends fc.Arbitrary<infer Step> ? Step : never;
+
+async function replayOwnerSteps(
+  scheduler: fc.Scheduler,
+  steps: OwnerStep[],
+  revokeMode: "none" | "cap" | "trust",
+) {
+  const clock = createSimulatedClock();
+  const owner = makeOwnerHarness({ scheduler, workspaceCwd: "/proj/alpha" });
+  try {
+    const baseCard = owner.cards.add({ ...THREAD, input: { title: "Seed" } }).todo;
+    let revokedAtStep = false;
+    let peerWritesAfterRevocation = 0;
+    let ownerEditsActive = false;
+    const origInsert = owner.store.insert.bind(owner.store);
+    const origReplace = owner.store.replaceContent.bind(owner.store);
+    owner.store.insert = (record) => {
+      if (revokedAtStep && !ownerEditsActive) peerWritesAfterRevocation += 1;
+      return origInsert(record);
+    };
+    owner.store.replaceContent = (record) => {
+      if (revokedAtStep && !ownerEditsActive) peerWritesAfterRevocation += 1;
+      return origReplace(record);
+    };
+    let seq = 0;
+    const pending: Promise<void>[] = [];
+    let outstanding = 0;
+    const track = (command: Promise<Receipt>) => {
+      outstanding += 1;
+      pending.push(command.then(
+        receipt => {
+          expect(receipt.state).toBe("completed");
+          expect(["completed", "failed"]).toContain(receipt.outcome);
+        },
+        error => {
+          // Check at rejection time. A later revocation cannot excuse an earlier error.
+          if (!revokedAtStep || !(error instanceof CommandError) || error.code !== WireErrorCode.ERR_SCOPE_DENIED) throw error;
+        },
+      ).finally(() => { outstanding -= 1; }));
+    };
+
+    for (const step of steps) {
+      if (step.kind === "clock") {
+        pending.push(scheduler.schedule(Promise.resolve(), "clock").then(() => { clock.jump(step.deltaMs); }));
+        continue;
+      }
+      if (step.kind === "edit") {
+        pending.push(scheduler.schedule(Promise.resolve(), `edit:${step.title}`).then(() => {
+          ownerEditsActive = true;
+          try {
+            const prev = owner.cards.get(baseCard.id);
+            const next = owner.cards.update({ id: baseCard.id, title: step.title });
+            expect(next.updatedAt).toBeGreaterThan(prev.updatedAt);
+          } finally {
+            ownerEditsActive = false;
+          }
+        }));
+        continue;
+      }
+      if (step.kind === "plan") {
+        const reqId = `dst-plan-${++seq}`;
+        track(step.viaChange
+          ? owner.dispatch({
+              tag: "todo.change",
+              target: { owner: OWNER },
+              typedInput: { kind: "raisePlan", value: { ...THREAD, title: step.title, items: [step.step] } },
+            }, reqId)
+          : owner.dispatch({
+              tag: "todo.plan",
+              target: { kind: "thread", thread: THREAD },
+              typedInput: { itemId: "plan", revision: Buffer.alloc(16), plan: `${step.title}\n${step.step}` },
+            }, reqId)
+        );
+        continue;
+      }
+      const current = owner.cards.get(baseCard.id);
+      const reqId = `dst-proj-${++seq}`;
+      const projectKey = PROJECTS[step.projectIndex]!.key;
+      track(step.viaChange
+        ? owner.dispatch({
+            tag: "todo.change",
+            target: { owner: OWNER },
+            typedInput: { kind: "setProject", value: { id: baseCard.id, projectKey } },
+          }, reqId)
+        : owner.dispatch({
+            tag: "todo.project",
+            target: { kind: "thread", thread: THREAD },
+            typedInput: { itemId: baseCard.id, revision: todoRevision(current.updatedAt), projectKey },
+          }, reqId)
+      );
+    }
+
+    // A hash or edit isn't a lookup. A stale project command may also
+    // finish without a lookup if an edit won the race.
+    const tasks = Promise.allSettled(pending);
+    const complete = () => outstanding === 0;
+    await drainSchedulerUntil(scheduler, () => owner.hasPendingLookup() || complete());
+    let revocation: Promise<void> | undefined;
+    if (revokeMode !== "none") {
+      revocation = scheduler.schedule(Promise.resolve(), `revoke:${revokeMode}`).then(() => {
+        revokedAtStep = true;
+        if (revokeMode === "cap") {
+          const idx = owner.caps.indexOf("thread_todos");
+          if (idx >= 0) owner.caps.splice(idx, 1);
+        } else {
+          owner.revoked = true;
+        }
+      });
+    }
+
+    await drainSchedulerUntil(scheduler, () => complete() && scheduler.count() === 0);
+    await revocation;
+    for (const result of await tasks) {
+      if (result.status === "rejected") throw result.reason;
+    }
+    expect(peerWritesAfterRevocation).toBe(0);
+    // Every stored card maintains non-negative monotonic updatedAt.
+    for (const card of owner.store.snapshot()) {
+      expect(card.updatedAt).toBeGreaterThanOrEqual(card.createdAt);
+    }
+    return owner.cards.get(baseCard.id);
+  } finally {
+    owner.close();
+    clock.restore();
+  }
+}
+
+it("DST pinned: owner edits apply in release order even without a peer command", async () => {
+  const card = await replayOwnerSteps(fc.schedulerFor([2, 1]), [
+    { kind: "edit", title: "Owner Edit A" },
+    { kind: "edit", title: "Owner Edit B" },
+  ], "none");
+  expect(card.title).toBe("Owner Edit A");
+});
+
+it("DST pinned: a project lookup released before trust revocation can commit", async () => {
+  // Sender hash, admission hash, project lookup, revocation.
+  const card = await replayOwnerSteps(fc.schedulerFor([1, 2, 3, 4]), [
+    { kind: "project", viaChange: false, projectIndex: 1 },
+  ], "trust");
+  expect(card.targetProject?.key).toBe(PROJECTS[1]!.key);
+});
+
+it("DST property: scheduled todo.plan and todo.project respect mid-flight revocation, concurrent edits and clock jumps", async () => {
   await fc.assert(
     fc.asyncProperty(
       fc.scheduler(),
-      fc.array(actionArb, { minLength: 2, maxLength: 5, size: "max" }),
+      fc.array(ownerStep, { minLength: 2, maxLength: 5, size: "max" }),
       fc.constantFrom("none" as const, "cap" as const, "trust" as const),
-      async (scheduler, steps, revokeMode) => {
-        const clock = createSimulatedClock();
-        const owner = makeOwnerHarness({ scheduler, workspaceCwd: "/proj/alpha" });
-        try {
-          const baseCard = owner.cards.add({ ...THREAD, input: { title: "Seed" } }).todo;
-          let revokedAtStep = false;
-          let peerWritesAfterRevocation = 0;
-          let ownerEditsActive = false;
-          const origInsert = owner.store.insert.bind(owner.store);
-          const origReplace = owner.store.replaceContent.bind(owner.store);
-          owner.store.insert = (record) => {
-            if (revokedAtStep && !ownerEditsActive) peerWritesAfterRevocation += 1;
-            return origInsert(record);
-          };
-          owner.store.replaceContent = (record) => {
-            if (revokedAtStep && !ownerEditsActive) peerWritesAfterRevocation += 1;
-            return origReplace(record);
-          };
-          let seq = 0;
-          const results: Array<{
-            kind: "plan" | "project";
-            viaChange: boolean;
-            submittedRevision: number;
-            completed: boolean;
-            receipt?: Receipt;
-            error?: unknown;
-          }> = [];
-          const pending: Promise<void>[] = [];
-
-          for (const step of steps) {
-            if (step.kind === "clock") {
-              clock.jump(step.deltaMs);
-              continue;
-            }
-            if (step.kind === "edit") {
-              scheduler.schedule(Promise.resolve().then(() => {
-                ownerEditsActive = true;
-                try {
-                  const prev = owner.cards.get(baseCard.id);
-                  const next = owner.cards.update({ id: baseCard.id, title: step.title });
-                  expect(next.updatedAt).toBeGreaterThan(prev.updatedAt);
-                } finally {
-                  ownerEditsActive = false;
-                }
-              }), `edit:${step.title}`);
-              continue;
-            }
-            if (step.kind === "plan") {
-              const entry: typeof results[number] = {
-                kind: "plan",
-                viaChange: step.viaChange,
-                submittedRevision: 0,
-                completed: false,
-              };
-              results.push(entry);
-              const reqId = `dst-plan-${++seq}`;
-              pending.push((step.viaChange
-                ? owner.dispatch({
-                    tag: "todo.change",
-                    target: { owner: OWNER },
-                    typedInput: { kind: "raisePlan", value: { ...THREAD, title: step.title, items: [step.step] } },
-                  }, reqId)
-                : owner.dispatch({
-                    tag: "todo.plan",
-                    target: { kind: "thread", thread: THREAD },
-                    typedInput: { itemId: "plan", revision: Buffer.alloc(16), plan: `${step.title}\n${step.step}` },
-                  }, reqId)
-              ).then(
-                r => { entry.receipt = r; entry.completed = true; },
-                e => { entry.error = e; entry.completed = true; },
-              ));
-              continue;
-            }
-            const current = owner.cards.get(baseCard.id);
-            const entry: typeof results[number] = {
-              kind: "project",
-              viaChange: step.viaChange,
-              submittedRevision: current.updatedAt,
-              completed: false,
-            };
-            results.push(entry);
-            const reqId = `dst-proj-${++seq}`;
-            const projectKey = PROJECTS[step.projectIndex]!.key;
-            pending.push((step.viaChange
-              ? owner.dispatch({
-                  tag: "todo.change",
-                  target: { owner: OWNER },
-                  typedInput: { kind: "setProject", value: { id: baseCard.id, projectKey } },
-                }, reqId)
-              : owner.dispatch({
-                  tag: "todo.project",
-                  target: { kind: "thread", thread: THREAD },
-                  typedInput: { itemId: baseCard.id, revision: todoRevision(current.updatedAt), projectKey },
-                }, reqId)
-            ).then(
-              r => { entry.receipt = r; entry.completed = true; },
-              e => { entry.error = e; entry.completed = true; },
-            ));
-          }
-
-          // A hash or edit isn't a lookup. A stale project command may also
-          // finish without a lookup if an edit won the race.
-          const complete = () => results.every(item => item.completed);
-          await drainSchedulerUntil(scheduler, () => owner.hasPendingLookup() || complete());
-          if (revokeMode !== "none") {
-            scheduler.schedule(Promise.resolve().then(() => {
-              revokedAtStep = true;
-              if (revokeMode === "cap") {
-                const idx = owner.caps.indexOf("thread_todos");
-                if (idx >= 0) owner.caps.splice(idx, 1);
-              } else {
-                owner.revoked = true;
-              }
-            }), `revoke:${revokeMode}`);
-          }
-
-          await drainSchedulerUntil(scheduler, () => complete() && scheduler.count() === 0);
-          await Promise.all(pending);
-
-          expect(peerWritesAfterRevocation).toBe(0);
-          for (const item of results) {
-            if (item.receipt) {
-              // Revocation or stale revision must NEVER produce uncertain.
-              expect(item.receipt.state).toBe("completed");
-              expect(item.receipt.outcome === "completed" || item.receipt.outcome === "failed").toBe(true);
-            } else {
-              // Refused before admission is allowed only after revocation.
-              expect(revokedAtStep).toBe(true);
-            }
-          }
-          // Every stored card maintains non-negative monotonic updatedAt.
-          for (const card of owner.store.snapshot()) {
-            expect(card.updatedAt).toBeGreaterThanOrEqual(card.createdAt);
-          }
-        } finally {
-          owner.close();
-          clock.restore();
-        }
-      },
+      async (scheduler, steps, revokeMode) => { await replayOwnerSteps(scheduler, steps, revokeMode); },
     ),
     { numRuns: dstRunCount(25) },
   );
@@ -1195,6 +1202,12 @@ async function replayPlanRace(scheduler: fc.Scheduler, { start, plans, racing }:
       if (result.status === "rejected") throw result.reason;
     }
 
+    // Duplicate deliveries join the original admission. Only a distinct
+    // command can trigger another workspace and primary-directory lookup.
+    const lookups = scheduler.report().filter(task =>
+      task.label === "resolveThreadWorkspaceCwd" || task.label === "resolveThreadPrimaryDirectory",
+    );
+    expect(lookups.length).toBeLessThanOrEqual(2 * plans.length);
     for (const { index, receipt } of receipts) {
       const title = `Plan: Race ${index}`;
       expect({ index, state: receipt.state, outcome: receipt.outcome })
