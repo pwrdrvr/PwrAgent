@@ -598,6 +598,15 @@ it("retires TCP leases for every viewer of a removed service and keeps other ser
   expect(owner.tcpOpen).toHaveBeenCalledOnce();
 });
 
+it("copies only the requested declaration when leasing one of many ports on a thread", async () => {
+  const owner = tcpOwner();
+  for (let port = 8000; port < 8031; port++) await owner.advertise(port);
+  const service = await owner.advertise(8031);
+  await owner.lease(service);
+  const rows = await Promise.all(owner.list.mock.results.map(result => result.value));
+  expect(rows.flat().length).toBeLessThanOrEqual(2);
+});
+
 it("removes a renewed TCP lease's service without rediscovering unrelated threads", async () => {
   const owner = tcpOwner(16);
   const input = await owner.renew(await owner.lease(await owner.advertise(8080)));

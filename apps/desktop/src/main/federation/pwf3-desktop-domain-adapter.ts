@@ -964,11 +964,11 @@ function bindTcp(tcp: NonNullable<DesktopDomainOptions["tcp"]>, reads: Partial<O
   const leases = new Map<string, {
     viewer: string; thread: ReturnType<typeof local>; serviceId: string; port: number; expiresAtMs: bigint;
   }>();
-  async function* visible(viewer: string, signal?: AbortSignal) {
+  async function* visible(viewer: string, signal?: AbortSignal, serviceId?: string) {
     for (const key of tcp.threads(viewer)) {
       signal?.throwIfAborted();
       const thread = local(key);
-      for (const service of await services.list(thread)) yield { thread, service };
+      for (const service of await services.list(thread, serviceId)) yield { thread, service };
     }
   }
   function ownedLease(viewer: string, serviceId: string, input: Parameters<OwnerCommands["tcpRenew"]>[1], cleanup = false) {
@@ -1021,7 +1021,7 @@ function bindTcp(tcp: NonNullable<DesktopDomainOptions["tcp"]>, reads: Partial<O
     return { ...completed, result };
   };
   writes.tcpLease = async ({ serviceId }, { port, requestedExpiry }, { authenticatedOrigin: viewer, recheck }) => {
-    for await (const { service, thread } of visible(viewer)) {
+    for await (const { service, thread } of visible(viewer, undefined, serviceId)) {
       if (service.serviceId !== serviceId || service.port !== port) continue;
       const now = BigInt(Date.now());
       for (const [id, lease] of leases) if (lease.expiresAtMs <= now) leases.delete(id);

@@ -2107,48 +2107,12 @@ function terminalLeases(host: DesktopHost, ingress: (peer: string) => Session | 
 // Index declarations only. The service still validates thread membership
 // and expiry on list and lease, including removal during a concurrent probe.
 export class DesktopThreadServices extends FederationServices {
-  private readonly advertised = new Map<string, { thread: ThreadKey; ids: Set<string> }>();
-  private readonly serviceThreads = new Map<string, ThreadKey>();
-
-  private threadKey({ backend, threadId }: ThreadKey) {
-    return JSON.stringify([backend, threadId]);
-  }
-
-  protected override declare(...args: Parameters<FederationServices["advertise"]>) {
-    const record = super.declare(...args);
-    const thread = { backend: record.backend, threadId: record.threadId };
-    const key = this.threadKey(thread);
-    const entry = this.advertised.get(key) ?? { thread, ids: new Set<string>() };
-    this.serviceThreads.set(record.serviceId, thread);
-    entry.ids.add(record.serviceId);
-    this.advertised.set(key, entry);
-    return record;
-  }
-
-  override remove(thread: Parameters<FederationServices["remove"]>[0], serviceId: string) {
-    super.remove(thread, serviceId);
-    this.serviceThreads.delete(serviceId);
-    const key = this.threadKey(thread);
-    const entry = this.advertised.get(key);
-    if (entry?.ids.delete(serviceId) && !entry.ids.size) this.advertised.delete(key);
-  }
-
   threads(serviceId?: string) {
-    if (serviceId !== undefined) {
-      const thread = this.serviceThreads.get(serviceId);
-      return thread ? [{ ...thread }] : [];
-    }
-    return Array.from(this.advertised.values(), ({ thread }) => ({ ...thread }));
+    return this.declaredThreads(serviceId);
   }
 
   hasThread(thread: ThreadKey) {
-    return this.advertised.has(this.threadKey(thread));
-  }
-
-  override dispose() {
-    this.serviceThreads.clear();
-    this.advertised.clear();
-    super.dispose();
+    return this.hasDeclarations(thread);
   }
 }
 
