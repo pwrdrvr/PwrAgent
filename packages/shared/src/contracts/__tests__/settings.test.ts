@@ -31,6 +31,7 @@ describe("desktop settings contracts", () => {
           value: true,
           source: "default",
         },
+        operatorRequestNotices: { value: true, source: "default" },
         attentionPromoteOnTurnEnd: {
           value: true,
           source: "default",

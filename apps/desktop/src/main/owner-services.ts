@@ -111,6 +111,7 @@ import {
 import { createFactoryLinkedThreadReader } from "./factory/factory-linked-threads";
 import { setLocalThreadSettled } from "./app-server/thread-settle-service";
 import { setSettledThreadsReleaser } from "./app-server/settled-thread-release";
+import { setOperatorRequestScope } from "./app-server/thread-dependency-operator-requests";
 import { setLocalThreadSnooze } from "./app-server/thread-snooze-service";
 import { desktopThreadPullRequestMergeDeps } from "./pr-status/desktop-thread-pull-request-merge";
 import { mergeThreadPullRequest } from "./pr-status/thread-pull-request-merge";
@@ -2979,6 +2980,7 @@ export async function disposeAppServerOwnerServices(): Promise<void> {
   disposeOwnerRendererEvents();
   setNavigationDetailPendingWakesProjector(undefined);
   setSettledThreadsReleaser(undefined);
+  setOperatorRequestScope(undefined);
   unsubscribeSettledPeerCatchUp?.();
   unsubscribeSettledPeerCatchUp = undefined;
   setBundledGitLfsAdvisory(undefined);
@@ -3264,6 +3266,7 @@ export function wireAppServerOwnerServices(): void {
     await appServerService.manageThreadDependenciesForPeer(request, requesterInstanceId, provenance));
   setNavigationDetailPendingWakesProjector(async (thread, activePrWatches) =>
     await appServerService.listThreadPendingWakes(thread, 0, activePrWatches));
+  setOperatorRequestScope(appServerService.operatorRequestScope?.());
   setSettledThreadsReleaser(async (threads) => await appServerService.releaseSettledThreads(threads));
   unsubscribeSettledPeerCatchUp?.();
   unsubscribeSettledPeerCatchUp = federationRuntime.onPeerStatusChanged((instanceId, status) => {
@@ -3271,6 +3274,7 @@ export function wireAppServerOwnerServices(): void {
       void appServerService.catchUpPeerTurns(instanceId);
       void appServerService.catchUpPeerWaitsOnSettledThreads(instanceId);
       void appServerService.catchUpPeerPrerequisiteNotices(instanceId);
+      void appServerService.catchUpPeerOperatorRequests?.(instanceId);
       void appServerService.syncRefineryAssignmentsToPeer(instanceId);
       void activeFactoryFleet?.syncPeer(instanceId).catch((error: unknown) => {
         mainLog.warn("Factory project sync failed after peer reconnect", {
@@ -3286,6 +3290,8 @@ export function wireAppServerOwnerServices(): void {
           });
         });
       }
+    } else if (status === "revoked") {
+      void appServerService.forgetPeerOperatorRequests?.(instanceId);
     }
   });
   ownerSubscriptions.add(observeFactoryRevisions(

@@ -97,6 +97,13 @@ type RecoveryGuard = {
   attemptsInTurn?: number;
 };
 
+/** A waiting thread and its prerequisite that is held on the operator. */
+export type ThreadDependencyHeldPrerequisite = {
+  backend: string;
+  threadId: string;
+  condition: ThreadDependency["conditions"][number];
+};
+
 export class ThreadDependencyStore {
   constructor(private readonly db: Database.Database) {}
 
@@ -130,20 +137,25 @@ export class ThreadDependencyStore {
   }
 
   /**
-   * The threads with a waiting registration whose open `marked_done`
-   * prerequisite is held on the operator (`hold.blockedOn: "operator"`), as
-   * `[backend, threadId]` pairs. The status index narrows the scan to waiting
-   * rows, and a substring test skips parsing the JSON of rows that hold on no
-   * one (most of them; at 512 waits of 16 prerequisites it cut ~8.6 ms per
-   * listing). Navigation rows carry it as `dependencyBlocked`.
+   * Each open `marked_done` prerequisite a waiting registration has held on
+   * the operator (`hold.blockedOn: "operator"`): the waiting thread, and the
+   * prerequisite as its condition names it. The status index narrows the
+   * scan to waiting rows, and a substring test skips parsing the JSON of
+   * rows that hold on no one (most of them; at 512 waits of 16 prerequisites
+   * it cut ~8.6 ms per listing). Navigation rows carry the thread that shows
+   * the request as `dependencyBlocked`.
    */
-  operatorBlockedConsumers(): Array<{ backend: string; threadId: string }> {
-    return (this.db.prepare(
-      "SELECT DISTINCT backend, thread_id AS threadId FROM thread_dependencies WHERE status = 'waiting'"
-      + " AND instr(payload, '\"blockedOn\":\"operator\"') > 0"
-      + " AND EXISTS (SELECT 1 FROM json_each(payload, '$.evidence') WHERE json_extract(value, '$.state') = 'waiting'"
-      + " AND json_extract(value, '$.condition.when') = 'marked_done' AND json_extract(value, '$.hold.blockedOn') = 'operator')",
-    ).all() as Array<{ backend: string; threadId: string }>);
+  operatorHeldPrerequisites(): ThreadDependencyHeldPrerequisite[] {
+    const rows = this.db.prepare(
+      "SELECT DISTINCT d.backend AS backend, d.thread_id AS threadId, json_extract(e.value, '$.condition') AS condition"
+      + " FROM thread_dependencies d, json_each(d.payload, '$.evidence') e WHERE d.status = 'waiting'"
+      + " AND instr(d.payload, '\"blockedOn\":\"operator\"') > 0"
+      + " AND json_extract(e.value, '$.state') = 'waiting'"
+      + " AND json_extract(e.value, '$.condition.when') = 'marked_done' AND json_extract(e.value, '$.hold.blockedOn') = 'operator'",
+    ).all() as Array<{ backend: string; threadId: string; condition: string }>;
+    return rows.map(({ backend, threadId, condition }) => ({
+      backend, threadId, condition: JSON.parse(condition) as ThreadDependencyHeldPrerequisite["condition"],
+    }));
   }
 
   /**

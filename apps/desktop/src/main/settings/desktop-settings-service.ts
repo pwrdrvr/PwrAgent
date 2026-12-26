@@ -1327,6 +1327,12 @@ export class DesktopSettingsService {
           config.general?.attentionPromoteOnTurnEnd,
           true,
         ),
+        // Default on: a held wait stops other threads, and the thread that
+        // asks may be nowhere on screen.
+        operatorRequestNotices: this.resolveConfigBoolean(
+          config.general?.operatorRequestNotices,
+          true,
+        ),
         // Default on: a pin means "not done with this", and a pin that sinks
         // below newer threads in Updated or Created is easy to forget.
         pinnedThreadsOnTop: this.resolveConfigBoolean(

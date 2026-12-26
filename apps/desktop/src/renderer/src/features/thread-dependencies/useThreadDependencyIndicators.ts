@@ -3,12 +3,18 @@ import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
-import type { ThreadDependency } from "@pwragent/shared/contracts/thread-dependencies";
+import type {
+  ManageThreadDependenciesResponse,
+  ThreadDependency,
+  ThreadDependencyOperatorRequest,
+} from "@pwragent/shared/contracts/thread-dependencies";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import {
+  groupThreadDependencyOperatorRequests,
   threadDependencyConditionPhrase,
   threadDependencyDeliveryTarget,
   threadDependencyOperatorHeldIndexes,
+  threadDependencyOperatorHolds,
 } from "@pwragent/shared/contracts/thread-dependencies";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { ownMergeBuildWaits } from "../pr-watches/merge-build-watches";
@@ -136,10 +142,24 @@ export function isThreadDependencyRefreshEvent(event: AgentEvent): boolean {
  * wait having ended.
  */
 export function useThreadDependencyIndicators(desktopApi?: DesktopApi): ReadonlyMap<string, ThreadDependencyIndicator> {
+  return useThreadDependencies(desktopApi).indicators;
+}
+
+/**
+ * The same list as `useThreadDependencyIndicators`, with the requests its
+ * holds make of the operator, grouped by the thread that asks.
+ * `readerInstanceId` is the instance this window lists.
+ */
+export function useThreadDependencies(desktopApi?: DesktopApi, readerInstanceId?: string): {
+  indicators: ReadonlyMap<string, ThreadDependencyIndicator>;
+  requests: readonly ThreadDependencyOperatorRequest[];
+} {
   const [indicators, setIndicators] = useState(EMPTY);
+  const [held, setHeld] = useState(NO_HELD);
   useEffect(() => {
     if (!desktopApi?.manageThreadDependencies) {
       setIndicators(EMPTY);
+      setHeld(NO_HELD);
       return;
     }
     let disposed = false;
@@ -151,6 +171,8 @@ export function useThreadDependencyIndicators(desktopApi?: DesktopApi): Readonly
         const response = await desktopApi.manageThreadDependencies!({ action: "active" });
         if (disposed || sequence !== latest) return;
         const next = summarizeThreadDependencies(response.dependencies, response.peerActive);
+        const nextHeld = heldDependencyEntries(response);
+        setHeld((current) => JSON.stringify(current) === JSON.stringify(nextHeld) ? current : nextHeld);
         // Rows read this through context; an equal list keeps its identity so
         // an update that changes no chip re-renders no row.
         setIndicators((current) => {
@@ -178,7 +200,21 @@ export function useThreadDependencyIndicators(desktopApi?: DesktopApi): Readonly
       unsubscribe?.();
     };
   }, [desktopApi]);
-  return indicators;
+  const requests = useMemo(() => groupThreadDependencyOperatorRequests(held, readerInstanceId), [held, readerInstanceId]);
+  return useMemo(() => ({ indicators, requests }), [indicators, requests]);
+}
+
+type HeldEntry = { dependency: ThreadDependency; instanceId?: string };
+const NO_HELD: readonly HeldEntry[] = [];
+
+/** The listed waits held on the operator; the rest never reach a comparison. */
+function heldDependencyEntries(response: Pick<ManageThreadDependenciesResponse, "dependencies" | "peerActive">): readonly HeldEntry[] {
+  const entries = [
+    ...response.dependencies.map((dependency): HeldEntry => ({ dependency })),
+    ...(response.peerActive ?? []).map(({ dependency, owner }): HeldEntry =>
+      ({ dependency, ...(owner.scope === "remote" ? { instanceId: owner.instanceId } : {}) })),
+  ].filter(({ dependency }) => threadDependencyOperatorHeldIndexes(dependency).length > 0);
+  return entries.length ? entries : NO_HELD;
 }
 
 export function summarizeThreadDependencies(
@@ -202,8 +238,12 @@ export function summarizeThreadDependencies(
     items.sort((left, right) => left.createdAt - right.createdAt);
     const reviewCount = items.filter(needsDeliveryReview).length;
     const alert = reviewCount > 0;
-    // A prerequisite held on the operator: the row says so before anything that only informs.
-    const blocked = items.some((item) => threadDependencyOperatorHeldIndexes(item).length > 0);
+    // A prerequisite held on the operator: the row says so before anything
+    // that only informs. A thread that asks says "Waiting on you" on its own
+    // row, so this one is blocked; something else has only this row to ask on.
+    const holds = items.flatMap(threadDependencyOperatorHolds);
+    const blocked = holds.length > 0;
+    const asksHere = holds.some(({ condition }) => condition.subject !== undefined);
     const mergeHeld = items.some(holdsMerge);
     const mergeBuildWaits = ownMergeBuildWaits(items, { backend: items[0]!.backend, threadId: items[0]!.threadId });
     indicators.set(key, {
@@ -214,7 +254,7 @@ export function summarizeThreadDependencies(
         ? { mergeBuildWaits, mergeBuildSignature: signMergeBuildWaits(mergeBuildWaits) }
         : {}),
       label: alert ? `Check delivery${reviewCount > 1 ? ` · ${reviewCount}` : ""}`
-        : blocked ? "Waiting on you"
+        : blocked ? asksHere ? "Waiting on you" : "Blocked"
         : mergeHeld ? "Merge held" : items.length > 1 ? `${items.length} waiting` : progressLabel(items[0]!),
       tooltip: describeRegistrations(items, reviewCount),
       card: describeCardLead(items, reviewCount),
@@ -322,6 +362,7 @@ function clip(text: string, max: number): string {
 }
 
 function describeRegistration(dependency: ThreadDependency, identify: boolean): string {
+  const holds = threadDependencyOperatorHolds(dependency);
   const heading = dependency.conditions.length > 1
     ? `Continue after ${dependency.mode === "any" ? "any" : "all"} of:`
     : "Continue after:";
@@ -332,6 +373,9 @@ function describeRegistration(dependency: ThreadDependency, identify: boolean): 
     return `${mark} ${name.length > 80 ? `${name.slice(0, 79)}…` : name} ${threadDependencyConditionPhrase(condition)}`;
   });
   if (dependency.conditions.length > MAX_TOOLTIP_CONDITIONS) lines.push(`+${dependency.conditions.length - MAX_TOOLTIP_CONDITIONS} more prerequisites. Open Continue After for details.`);
+  for (const { condition, hold } of holds.slice(0, MAX_TOOLTIP_CONDITIONS)) {
+    lines.push(`${clip(conditionName(condition), 80)} is waiting on you: ${clip(hold.note, MAX_TOOLTIP_CAUSE_LENGTH)}`);
+  }
   if (holdsMerge(dependency)) lines.push("Merging waits.");
   if (threadDependencyDeliveryTarget(dependency) === "operator") lines.push("Then reminds you.");
   if (needsDeliveryReview(dependency)) lines.push("Delivery needs review.");

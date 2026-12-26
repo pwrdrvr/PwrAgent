@@ -23,6 +23,7 @@ import {
   THREAD_DEPENDENCY_MARK_DONE_NOTE_MAX_LENGTH,
   THREAD_DEPENDENCY_NOTICES_FEDERATION_CAPABILITY,
   THREAD_DEPENDENCY_PROVENANCE_FEDERATION_CAPABILITY,
+  THREAD_DEPENDENCY_REQUESTS_FEDERATION_CAPABILITY,
   parseThreadDependencyMarkDoneCaller,
   resolveThreadDependencyMarkDoneIndex,
   threadDependencyCiRunOutcomes,
@@ -278,8 +279,41 @@ export function createPeerActiveDependencyCollector(
   runtime: ThreadDependenciesFederationRuntime,
   now: () => number = Date.now,
 ) {
-  const entries = new Map<string, { promise: Promise<ThreadDependency[]>; expiresAt?: number }>();
+  /** Undefined: the peer did not answer. Its waits are unknown, not ended. */
+  const entries = new Map<string, { promise: Promise<ThreadDependency[] | undefined>; expiresAt?: number }>();
+  const snapshot = (target: FederationRemoteTarget): Promise<ThreadDependency[] | undefined> => {
+    const cached = entries.get(target.instanceId);
+    if (cached && (cached.expiresAt === undefined || now() < cached.expiresAt)) return cached.promise;
+    // Cache the promise before starting the RPC so all callers share
+    // slow peers too. A failed peer is briefly cached as absent.
+    const next: { promise: Promise<ThreadDependency[] | undefined>; expiresAt?: number } = {
+      promise: Promise.resolve().then(async () => {
+        const remote = runtime.remoteBackend(target);
+        if (!remote.manageThreadDependencies) return undefined;
+        // A background snapshot can outlive its transport during shutdown.
+        // Keep the deadline while the owner runs, but let an idle owner exit.
+        const response = await withinPeerTimeout(
+          remote.manageThreadDependencies({ action: "active" }),
+          "The peer did not list its waits in time.",
+          { ref: false },
+        );
+        return response.dependencies;
+      }).catch(() => undefined).then((dependencies) => {
+        // An invalidation detaches this entry. Its late reply cannot
+        // put an older snapshot back into the cache.
+        next.expiresAt = now() + PEER_ACTIVE_CACHE_MS;
+        return dependencies;
+      }),
+    };
+    entries.set(target.instanceId, next);
+    return next.promise;
+  };
   return {
+    /** One connected peer's active registrations, or undefined when it did not answer. */
+    async read(instanceId: string): Promise<ThreadDependency[] | undefined> {
+      const peer = runtime.connectedPeerTargets().find((entry) => entry.target.instanceId === instanceId);
+      return peer && supports(runtime, peer.target) ? await snapshot(peer.target) : undefined;
+    },
     invalidate(instanceId?: string): void {
       if (instanceId === undefined) entries.clear();
       else entries.delete(instanceId);
@@ -291,35 +325,8 @@ export function createPeerActiveDependencyCollector(
       const connected = new Set(peers.map((peer) => peer.target.instanceId));
       for (const instanceId of entries.keys()) if (!connected.has(instanceId)) entries.delete(instanceId);
       const asked = onlyInstanceId === undefined ? peers : peers.filter((peer) => peer.target.instanceId === onlyInstanceId);
-      const results = await Promise.allSettled(asked.map(async ({ target }) => {
-        let entry = entries.get(target.instanceId);
-        if (!entry || (entry.expiresAt !== undefined && now() >= entry.expiresAt)) {
-          // Cache the promise before starting the RPC so all callers share
-          // slow peers too. A failed peer is briefly cached as absent.
-          const next: NonNullable<typeof entry> = {
-            promise: Promise.resolve().then(async () => {
-              const remote = runtime.remoteBackend(target);
-              if (!remote.manageThreadDependencies) return [];
-              // A background snapshot can outlive its transport during shutdown.
-              // Keep the deadline while the owner runs, but let an idle owner exit.
-              const response = await withinPeerTimeout(
-                remote.manageThreadDependencies({ action: "active" }),
-                "The peer did not list its waits in time.",
-                { ref: false },
-              );
-              return response.dependencies;
-            }).catch(() => []).then((dependencies) => {
-              // An invalidation detaches this entry. Its late reply cannot
-              // put an older snapshot back into the cache.
-              next.expiresAt = now() + PEER_ACTIVE_CACHE_MS;
-              return dependencies;
-            }),
-          };
-          entries.set(target.instanceId, next);
-          entry = next;
-        }
-        return (await entry.promise).map((dependency) => ({ dependency, owner: target }));
-      }));
+      const results = await Promise.allSettled(asked.map(async ({ target }) =>
+        (await snapshot(target) ?? []).map((dependency) => ({ dependency, owner: target }))));
       return results.flatMap((result) => result.status === "fulfilled" ? result.value : []);
     },
   };
@@ -341,12 +348,28 @@ export async function collectPeerActiveDependencies(
   runtime: ThreadDependenciesFederationRuntime,
   onlyInstanceId?: string,
 ): Promise<Array<{ dependency: ThreadDependency; owner: FederationRemoteTarget }>> {
+  return await peerActiveCollector(runtime).collect(onlyInstanceId);
+}
+
+/**
+ * One peer's active registrations from the same snapshots, or undefined when
+ * it is away or did not answer: a reader that keeps what it last saw must
+ * not take silence for "no waits".
+ */
+export async function readPeerActiveDependencies(
+  runtime: ThreadDependenciesFederationRuntime,
+  instanceId: string,
+): Promise<ThreadDependency[] | undefined> {
+  return await peerActiveCollector(runtime).read(instanceId);
+}
+
+function peerActiveCollector(runtime: ThreadDependenciesFederationRuntime): ReturnType<typeof createPeerActiveDependencyCollector> {
   let collector = peerActiveCollectors.get(runtime);
   if (!collector) {
     collector = createPeerActiveDependencyCollector(runtime);
     peerActiveCollectors.set(runtime, collector);
   }
-  return await collector.collect(onlyInstanceId);
+  return collector;
 }
 
 /** Adds the waits other machines keep on this machine's thread. */
@@ -355,11 +378,14 @@ export async function appendPeerDependents(
   thread: { backend: string; threadId: string },
   localInstanceId: string | undefined,
   runtime: ThreadDependenciesFederationRuntime,
+  /** Held waits of peers that are away, as this owner last saw them. */
+  away: (connected: ReadonlySet<string>) => Array<{ dependency: ThreadDependency; owner: FederationRemoteTarget }> = () => [],
 ): Promise<ManageThreadDependenciesResponse> {
   if (!localInstanceId) return response;
+  const connected = new Set(runtime.connectedPeerTargets().map((peer) => peer.target.instanceId));
   const peerDependents = [
     ...response.peerDependents ?? [],
-    ...(await collectPeerActiveDependencies(runtime)).filter(({ dependency }) => dependency.conditions.some((condition) =>
+    ...[...await collectPeerActiveDependencies(runtime), ...away(connected)].filter(({ dependency }) => dependency.conditions.some((condition) =>
       condition.target?.instanceId === localInstanceId && condition.backend === thread.backend && condition.threadId === thread.threadId)),
   ];
   return peerDependents.length ? { ...response, peerDependents } : response;
@@ -532,6 +558,28 @@ export async function hintPeerPrerequisiteOwners(
     await withinPeerTimeout(manageRemoteThreadDependencies({
       action: "check_notices", backend: backend as ManageThreadDependenciesRequest["backend"], threadId,
     }, owner, localInstanceId, runtime), "The peer did not take the notice check in time.").catch(() => undefined);
+  }));
+}
+
+/**
+ * A hold on the operator changed on this owner's wait: each owner that shows
+ * requests on its threads reads this owner's waits again. It uses
+ * `check_notices`, whose answer such an owner derives from a fresh listing.
+ * A peer that does not answer catches up when it next connects.
+ */
+export async function hintPeerRequestChanges(
+  runtime: ThreadDependenciesFederationRuntime,
+  changes: ReadonlyArray<{ target: FederationRemoteTarget; thread: { backend: string; threadId: string } }>,
+  localInstanceId: string | undefined,
+): Promise<void> {
+  // One listing covers every thread of a peer, so one hint does too.
+  const byPeer = new Map(changes.map((change) => [change.target.instanceId, change]));
+  await Promise.all([...byPeer.values()].map(async ({ target, thread }) => {
+    if (target.instanceId === localInstanceId || !supportsNotices(runtime, target)
+      || !runtime.remoteTargetSupportsCapability(target, THREAD_DEPENDENCY_REQUESTS_FEDERATION_CAPABILITY)) return;
+    await withinPeerTimeout(manageRemoteThreadDependencies({
+      action: "check_notices", backend: thread.backend as ManageThreadDependenciesRequest["backend"], threadId: thread.threadId,
+    }, target, localInstanceId, runtime), "The peer did not take the request hint in time.").catch(() => undefined);
   }));
 }
 

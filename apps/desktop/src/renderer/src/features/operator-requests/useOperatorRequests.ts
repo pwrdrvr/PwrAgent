@@ -12,6 +12,8 @@ import type { TodoUnavailableInstance } from "@pwragent/shared/contracts/thread-
 import { operatorQuestionItemKey, parseRemoteOperatorItemKey } from "@pwragent/shared/contracts/operator-requests";
 import { useThreadItemGroups } from "../../lib/thread-item-groups";
 import type { DesktopApi } from "../../lib/desktop-api";
+import type { ThreadDependencyOperatorRequest } from "@pwragent/shared/contracts/thread-dependencies";
+import { dependencyRequestKeysToSettle, dependencyRequestWaits } from "../thread-dependencies/operator-request-waits";
 import { buildOperatorWaits, compareOperatorWaits, type OperatorWait } from "./operator-waits";
 
 export type OperatorRequestsController = {
@@ -50,6 +52,7 @@ type OperatorRequestsApi = Pick<
 >;
 
 const EMPTY_WAITS: OperatorWait[] = [];
+const EMPTY_REQUESTS: readonly ThreadDependencyOperatorRequest[] = [];
 const waitThreadKey = (wait: OperatorWait): string => wait.threadKey;
 const EMPTY_SET: ReadonlySet<string> = new Set();
 const EMPTY_UNAVAILABLE: TodoUnavailableInstance[] = [];
@@ -62,12 +65,14 @@ const EMPTY_UNAVAILABLE: TodoUnavailableInstance[] = [];
  */
 export function useOperatorRequests(
   desktopApi: OperatorRequestsApi | undefined,
+  /** Requests derived from Continue After waits, joined to the queue's own. */
+  dependencyRequests: readonly ThreadDependencyOperatorRequest[] = EMPTY_REQUESTS,
 ): OperatorRequestsController {
   const api = desktopApi;
   const [ready, setReady] = useState(false);
   const [error, setError] = useState<string>();
   const [unavailableInstances, setUnavailableInstances] = useState(EMPTY_UNAVAILABLE);
-  const [waits, setWaits] = useState<OperatorWait[]>(EMPTY_WAITS);
+  const [queueWaits, setWaits] = useState<OperatorWait[]>(EMPTY_WAITS);
   const [seenKeys, setSeenKeys] = useState<ReadonlySet<string>>(EMPTY_SET);
   const loadingRef = useRef<Promise<void> | undefined>(undefined);
   // A full refresh supersedes any pending owner-specific invalidations.
@@ -222,6 +227,14 @@ export function useOperatorRequests(
     setDismissedQuestionKeys((current) => current.has(key) ? current : new Set([...current, key]));
   }, [api]);
 
+  const waits = useMemo(() => dependencyRequests.length === 0 ? queueWaits
+    : [...queueWaits, ...dependencyRequestWaits(dependencyRequests, seenKeys)].sort(compareOperatorWaits),
+  [queueWaits, dependencyRequests, seenKeys]);
+  useEffect(() => {
+    if (!ready) return;
+    const keys = dependencyRequestKeysToSettle(dependencyRequests, seenKeys);
+    if (keys.length) markSeen(keys);
+  }, [ready, dependencyRequests, seenKeys, markSeen]);
   const waitsByThreadKey = useThreadItemGroups(waits, waitThreadKey, sameWait);
 
   return useMemo(
@@ -246,7 +259,7 @@ function sameWaits(left: readonly OperatorWait[], right: readonly OperatorWait[]
 }
 
 function sameWait(left: OperatorWait, right: OperatorWait): boolean {
-  return left.key === right.key && left.threadTitle === right.threadTitle;
+  return left.key === right.key && left.threadTitle === right.threadTitle && left.title === right.title && left.detail === right.detail;
 }
 
 export type OperatorWaitsContextValue = {

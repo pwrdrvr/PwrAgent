@@ -329,30 +329,63 @@ its parent waits on the child, deadlocks silently.
 - **Shown in Continue After** under the prerequisite's activity line: "Waiting
   on you since 10:46 AM: …" when only the operator can unblock it, "Held
   since 10:46 AM: …" otherwise.
-- **A Waiting on you card** on the waiting thread, for each prerequisite held
-  on the operator while the wait waits: "\<prerequisite\> is waiting on you",
-  with the hold's note. Its Mark done (`mark_dependency_done`) marks that
-  prerequisite done as the operator; Dismiss only hides it. The waiting
-  thread hosts it because the wait, and so the hold, lives with that thread's
-  owner, whichever machine the prerequisite runs on. Each card names one hold
+
+#### Requests to the operator
+
+A hold with `blockedOn: "operator"` asks the operator to act on the
+prerequisite thread, so that thread shows the request. The waiting
+thread shows it too, and each says whether it is blocking or blocked. Only the
+prerequisite counts in Attention. The hold on the wait stays the only record. Every surface below reads it again and stores no copy,
+so a changed or ended hold withdraws the request everywhere.
+
+| Thread | Row | In the thread |
+| --- | --- | --- |
+| Prerequisite, which asks | `dependencyBlocked`: an Attention member, with a "Waiting on you" chip | "This thread is blocking …", the note, "Review…" and "Release wait…" |
+| Waiting | A quiet "Blocked" chip | "This thread is blocked by …", the same note, "Open request" and "Release wait…" |
+
+- **One request per note.** Several waits held with the same note on one
+  thread are one request that names every thread it blocks. Different notes
+  stay separate.
+- **Releasing is its own action.** "Release wait…" confirms first, then marks
+  the prerequisite done as the operator (`mark_done`). It does not do what the
+  thread asked for. "Review…" opens the review panel and leaves the wait alone.
+- **An optional notice.** While `general.operator_request_notices` is on (the
+  default), a request the operator has not seen raises a notice in the
+  corner. "Open request" opens the prerequisite thread. Opening or closing the
+  notice records only that it was seen, in the viewer's
+  `operator_seen_items`, so the request, the row mark and the wait stay. The
+  key names the thread and `heldAt`: a restart does not raise the notice
+  again, and a new hold does. Opening the prerequisite thread also counts as
+  seeing it.
+- **Across machines.** The wait stays with its owner. An owner that advertises
+  `thread_dependency_requests_v1` reads the waits its peers keep on its
+  threads, and marks its own rows from them. The waiting thread's owner sends
+  it a `check_notices` when a hold changes, and it reads again when a peer
+  connects. A reading is kept while its peer is away and dropped when the peer
+  is revoked. A peer that does not answer leaves the last reading in place.
+- **When the prerequisite cannot show it**, the waiting thread does. This
+  covers a prerequisite that names a `subject` instead of a thread, and one
+  whose owner lacks the capability or has not connected since this owner
+  started. The waiting thread then wears `dependencyBlocked` and gets a
+  Waiting on you card with the hold's note. The card's Release wait
+  (`mark_dependency_done`) marks that prerequisite done; Dismiss only hides
+  it. Each card names one hold
   (`marked-done-hold:<wait>:<condition>:<heldAt>`), so a dismissed card stays
-  dismissed until the prerequisite holds on the operator again. A rolling
-  re-registration carries the hold into the replacement wait, whose new id
-  raises the card again. A lifted hold,
-  Mark Done, Settle or an ended wait withdraws it. The owner syncs the cards
-  from the wait's change notification; agents can neither raise nor edit one,
-  and messaging offers its Mark done under `message.reply`.
-- **In Attention.** The owner marks the waiting thread's row
-  `dependencyBlocked` (`operatorBlockedConsumers`), so it stays an Attention
-  member once read and through Snooze, under its own Waiting on you card row
-  and Directories filter, and its Continue After chip says "Waiting on you".
-  See [Attention lens](thread-navigation-rules.md#attention-lens). The card,
-  the row mark and the chip share one rule,
-  `threadDependencyOperatorHeldIndexes`.
+  dismissed until the prerequisite holds on the operator again. A lifted hold,
+  Mark Done, Settle, an ended wait, or an owner that can now show the request
+  withdraws it. Agents can neither raise nor edit one, and messaging offers
+  its Release wait under `message.reply`.
+
+See [Attention lens](thread-navigation-rules.md#attention-lens).
+`threadDependencyRequestShownOnPrerequisite` decides which thread shows a
+request.
 
 The rules are a model test, `thread-dependency-hold.property.test.ts`, over
 holds, Mark Done, Settle, turn ends and cancels on waits of either mode, and
-`thread-dependency-hold-cards.test.ts` for the cards. The
+`thread-dependency-hold-cards.test.ts` for the cards.
+`thread-dependency-operator-requests.model.test.ts` checks where a request
+shows across two machines through repeated holds, several waiting threads,
+restarts, disconnects and older peers. The
 `thread-dependency-hold` write budget is one commit per changed hold, and
 `thread-dependency-hold-card` one commit to raise a card and one to withdraw
 it.

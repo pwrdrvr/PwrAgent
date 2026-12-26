@@ -3,6 +3,7 @@ import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   threadDependencyOperatorHeldIndexes,
+  threadDependencyOperatorHolds,
   type ManageThreadDependenciesRequest,
   type ThreadDependency,
   type ThreadDependencyCondition,
@@ -1325,7 +1326,10 @@ describe("marked-done prerequisites", () => {
     await wait("plain");
     const fromRule = [...new Set(store.active().filter((item) => threadDependencyOperatorHeldIndexes(item).length)
       .map((item) => item.threadId))].sort();
-    expect(store.operatorBlockedConsumers().map((row) => row.threadId).sort()).toEqual(fromRule);
+    expect(store.operatorHeldPrerequisites().map((row) => row.threadId).sort()).toEqual(fromRule);
+    // The prerequisite as its condition names it, which decides whose row is marked.
+    expect(store.operatorHeldPrerequisites()).toEqual(store.active().flatMap((item) =>
+      threadDependencyOperatorHolds(item).map(({ condition: held }) => ({ backend: item.backend, threadId: item.threadId, condition: held }))));
     expect(fromRule).toEqual(["blocked"]);
   });
 
