@@ -127,7 +127,7 @@ export class DurableTurnRequestService {
       ? ALLOWED_DURABLE_STEER_KEYS
       : ALLOWED_DURABLE_TURN_KEYS;
     if (Object.keys(request).some((key) => !allowed.has(key))
-      || ("delivery" in request && request.delivery !== undefined && request.delivery !== "new_turn")
+      || ("delivery" in request && request.delivery !== undefined && request.delivery !== "new_turn" && request.delivery !== "steer")
       || ("reviewFix" in request && request.reviewFix !== undefined && typeof request.reviewFix !== "boolean")
       || ("clientUserMessageId" in request && request.clientUserMessageId !== undefined
         && (typeof request.clientUserMessageId !== "string" || !request.clientUserMessageId || request.clientUserMessageId.length > 512))) this.fail("request_invalid");
@@ -220,7 +220,8 @@ export class DurableTurnRequestService {
     try {
       const response = operation === "steerTurn"
         ? await this.options.steer!({ ...(request as DurableSteerPayload), requestId: admitted.queueEntryId }, this.originalScope(scope))
-        : await this.options.dispatch({ ...(request as DurableTurnPayload), delivery: "new_turn", queueEntryId: admitted.queueEntryId }, scope);
+        : await this.options.dispatch({ ...(request as DurableTurnPayload),
+          delivery: (request as DurableTurnPayload).delivery ?? "new_turn", queueEntryId: admitted.queueEntryId }, scope);
       // Control error text may contain provider/private details. Keep only its code.
       const sanitized = "ok" in response && !response.ok
         ? { ...response, error: { code: response.error.code, message: `Steering could not be proved: ${response.error.code}.` } }

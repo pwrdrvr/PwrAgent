@@ -550,8 +550,8 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | Offer | Core features | Profiles | Scope ceiling |
 |---|---|---|---:|
 | Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
-| Current desktop | `0x5ed` | `{1:2,2:15,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:3,12:1,13:10}` | 8191 |
-| Verified phone | `0x120` | `{1:5,2:1,3:1,13:10}` | 15 |
+| Current desktop | `0x5ed` | `{1:2,2:15,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:3,12:1,13:11}` | 8191 |
+| Verified phone | `0x120` | `{1:5,2:1,3:1,13:11}` | 15 |
 
 - *Desktop.* Clear bit 0 when compression is disabled (`0x5ec`). Set bit 9 only while a native QUIC link is available (`0x7ed` with compression).
 - *Verified phone.* The iPhone and the gateway's phone ingress each make this offer. The gateway includes profile 13 only after it verifies Cloudflare Access (§11.3.2), and the phone omits it while pairing. The device pin grants read (3) or read and send (15).
@@ -646,7 +646,7 @@ T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demons
 | 10 REALTIME_PTY | 7 for relay or rebind | 64 | Q, D, `relay.pty` | R→O via optional G | §8.8 terminal control and Lane 4 |
 | 11 REALTIME_TCP | 7 for relay | 128 | Q, D, `relay.tcp` | R→O via optional G | §8.8 service lease and Lane 4 |
 | 12 RESOURCE_CHECKOUTS | — | 1024 | Q, D | R→O | authority v2 state / allocation and generation |
-| 13 CONNECT | — | 3, 7 or 15 within current grants | v2 Lanes 2–3, v3 conditional owner head reads, v5 routed thread access, v6 removal of one owner’s dashboard rows (phone ingress only), v7 routed actions, v8 localhost pages (phone ingress only), v9 message images, v10 new-thread settings | client↔gateway↔owner | trusted dashboard and thread access (§11.3.2) |
+| 13 CONNECT | — | 3, 7 or 15 within current grants | v2 Lanes 2–3, v3 conditional owner head reads, v5 routed thread access, v6 removal of one owner’s dashboard rows (phone ingress only), v7 routed actions, v8 localhost pages (phone ingress only), v9 message images, v10 new-thread settings, v11 steering | client↔gateway↔owner | trusted dashboard and thread access (§11.3.2) |
 | 1 NAVIGATION + admin policy | — | 4096 | Q, D | R→O/G | host, peer and Outpost administration, including shutdown and update snapshots |
 
 Every collection additionally requires profile 1. Bit 2 gates RangeUnchanged and Delta for all collections. Without it return Page or Unchanged. Require bit 5 for cancellable operations and propagate RPC_CANCEL with the original route. Composite operations require the union of prerequisites, e.g. Git write for a Factory PR, profile 2 v2 and blob-write for attached files, transcript access for transcript media. Preserve stricter operation-specific policy. The table assigns **new** native semantics to existing numbers. No grant is inferred from a legacy capability.
@@ -1451,6 +1451,14 @@ Offsets are multiples of 60 KiB, and only the last piece is shorter. `turn.start
 * *Retry.* A receipt answers a repeated request before admission, so an uncertain start that already ran returns its thread even if its model has gone since.
 * *Memory.* The owner keeps the model, effort, speed, access and workspace of a start as New Chat’s last used for that provider, and the environment as the project’s.
 * *Versions.* Links between computers offer v10. A caller never sends these fields on a lower version. The phone then starts threads on the computer’s defaults and says which computer needs an update.
+
+**Steering from a phone (CONNECT ≥11, verified phone ingress).** A reply can join the turn that is running. It adds no operation.
+
+* *Offer.* `thread.history` accepts field 7, `working: true`. The page then has field 5, a boolean that says whether a turn is running. Sub-agents and background tasks that outlive a turn do not count, because no turn is left to join.
+* *Request.* `turn.start` adds input field 25, `connectSteer: true`. The command hash covers it, and `queuePolicy` stays `queue`. The receipt, its lookup and its retention are those of any other `turn.start`.
+* *Meaning.* The reply enters the thread's queue in order. At the head it joins the running turn, or starts one if none runs. It therefore needs no expected turn, and a turn that ends on the way cannot lose it. Where the provider cannot steer, or while the turn compacts, it waits like a queued reply.
+* *Answer.* The owner waits up to 2 seconds for the running turn to take the reply. The receipt is then `dispatched` and names that turn. Otherwise it is `accepted` and names the queue entry.
+* *Versions.* Links between computers offer v11. A caller never sends either field on a lower version, and the phone then queues every reply.
 
 ### 11.4 Graph acceptance gate
 

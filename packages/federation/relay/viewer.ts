@@ -7,7 +7,7 @@ import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { codexSpeedSettings, type CodexSpeed } from "@pwragent/shared/codex-speed";
 import { check, decodeCbor, encodeBytes } from "../src/pwf3/cbor-values";
 import { connectKey, hostId } from "../src/connect";
-import { connectActionsVersion, connectCallVersion, connectImageVersion, connectLaunchVersion, connectLinkVersion, historyImagesField, launchFields, turnImagesField } from "../src/pwf3-transport/connect-route";
+import { connectActionsVersion, connectCallVersion, connectImageVersion, connectLaunchVersion, connectLinkVersion, connectSteerVersion, historyImagesField, historyWorkingField, launchFields, turnImagesField, turnSteerField } from "../src/pwf3-transport/connect-route";
 
 export interface Machine {
   id: string;
@@ -136,9 +136,10 @@ export function transcriptItems(turns: DetCbor | undefined) {
 export interface WireImage { digest: Uint8Array; type: string }
 
 export async function turnDispatch(owner: string, target: Fields, id: string, created: number, text: string,
-  images: readonly WireImage[] = []) {
+  images: readonly WireImage[] = [], steer = false) {
   const input = tuple(text, undefined, "queue");
   if (images.length) input.set(turnImagesField, images.map(({ digest, type }) => tuple(digest, type)));
+  if (steer) input.set(turnSteerField, true);
   const hash = await digest(encodeBytes(tuple("turn.start", owner, undefined, undefined, undefined, target, input)));
   return tuple("turn.start", owner, id, created, hash, target, input);
 }
@@ -314,7 +315,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
   const offered = "sign" in identity ? 5 : 2;
   const offeredTodos = "sign" in identity ? 1 : 0;
   // A thread of the paired computer needs CONNECT too, to open its localhost links.
-  const gateway = "sign" in identity && !identity.pairingNonce ? connectLaunchVersion : 0;
+  const gateway = "sign" in identity && !identity.pairingNonce ? connectSteerVersion : 0;
   const profiles = (navigation: number, todosVer: number, routes: number) => {
     const entries: [number, number][] = [[1, navigation], [2, 1]];
     if (todosVer) entries.push([3, todosVer]);
@@ -424,10 +425,12 @@ export class ReadError extends Error {
 }
 
 export async function readHistory(viewer: Awaited<ReturnType<typeof openViewer>>,
-  thread: { id: string; backend: string; remote?: string }, before?: string | Uint8Array, images = false) {
+  thread: { id: string; backend: string; remote?: string }, before?: string | Uint8Array, images = false,
+  working = false) {
   const request = (limit: number) => {
     const params = tuple(tuple(thread.id, thread.backend), limit, before);
-    return images ? params.set(historyImagesField, true) : params;
+    if (images) params.set(historyImagesField, true);
+    return working ? params.set(historyWorkingField, true) : params;
   };
   try {
     return await viewer.read("thread.history", request(10), thread.remote);
@@ -753,6 +756,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     get images() { return !!keys && keys.routes >= connectImageVersion; },
     // Whether it can offer and carry the settings of a new thread.
     get launch() { return !!keys && keys.routes >= connectLaunchVersion; },
+    /** Whether a reply can join a running turn on this computer. */
+    get steer() { return !!keys && keys.routes >= connectSteerVersion; },
     get dashboard() { return !!keys && keys.routes >= 3 && keys.navigation >= 3 && (keys.scopes & 3) === 3; },
     closeDashboard() {
       if (!dashboard) return;

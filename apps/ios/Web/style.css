@@ -256,6 +256,19 @@ footer { padding: 6px 8px calc(6px + env(safe-area-inset-bottom, 0px)); }
   fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round;
 }
 
+/* How a reply reaches a thread that is working: into its running turn, or
+   after it. The pills are the labels, so each is a full tap target. */
+#delivery {
+  display: flex; align-items: center; gap: 6px; min-width: 0; margin: 0; padding: 0 6px 6px; border: 0;
+}
+#delivery legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+#delivery label { position: relative; display: flex; align-items: center; flex: none; min-height: 44px; }
+#delivery input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; }
+#delivery span { padding: 5px 13px; border: 1px solid #2f2b26; border-radius: 16px; font-size: 13.5px; font-weight: 600; color: var(--secondary); }
+#delivery input:checked + span { border-color: #93500f; background: #2a1a0a; color: var(--bright); }
+#delivery input:focus-visible + span { outline: 2px solid var(--bright); outline-offset: 2px; }
+#delivery p { flex: 1; min-width: 0; margin: 0; padding-left: 4px; font-size: 13px; line-height: 17px; color: var(--muted); }
+
 #composer {
   display: flex; align-items: flex-end; background: #16130f; border: 1px solid #2f2b26; border-radius: 22px;
 }

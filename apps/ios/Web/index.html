@@ -41,6 +41,7 @@
     </div>
     <div id="receipt" role="status"></div>
     <footer hidden>
+      <fieldset id="delivery" aria-describedby="delivery-note" hidden><legend class="visually-hidden">While this thread works</legend><label><input type="radio" name="delivery" value="steer" checked><span>Steer</span></label><label><input type="radio" name="delivery" value="queue"><span>Queue</span></label><p id="delivery-note"></p></fieldset>
       <div id="composer"><ul id="shots" class="shots" aria-label="Images in this message" hidden></ul><p id="shots-note" class="shots-note" role="status"></p><button id="photos" class="add-photos" type="button" aria-label="Add photos"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="15" rx="3"/><circle cx="8.5" cy="9.8" r="1.6"/><path d="m4 17 4.8-4.6 3.6 3.4 2.8-2.6 5 4.6"/></svg></button><textarea rows="1" placeholder="Message" aria-label="Message"></textarea><button id="send" aria-label="Send" aria-disabled="true" aria-describedby="receipt"><span class="dot"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg></span></button></div>
       <p id="read-only"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg><span>Read only</span></p>
     </footer>

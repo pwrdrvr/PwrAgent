@@ -1039,7 +1039,8 @@ it("isolates remote summaries and resumes only the applied dashboard membership"
 
 // Two more computers behind the paired one. calls records each read with the
 // owner it was addressed to, and answer decides what that owner returns.
-async function remotePhone({ access = [7, 7], versions = [5, 5], names = ["Laptop", "Office"], answer, reviews = [], scopes = 7, todos = 0, ...options } = {}) {
+async function remotePhone({ access = [7, 7], versions = [5, 5], names = ["Laptop", "Office"], answer, reviews = [], scopes = 7, todos = 0,
+  steer = versions.some(version => version >= 11), ...options } = {}) {
   const remotes = ["remote-a", "remote-b"];
   const coverage = grants => tuple([tuple("local", "included"),
     ...remotes.map((id, i) => tuple(id, "included", grants[i], names[i], grants[i] && versions[i]))], 90, "local", "Studio");
@@ -1056,6 +1057,7 @@ async function remotePhone({ access = [7, 7], versions = [5, 5], names = ["Lapto
     viewer.routing = true;
     viewer.actions = versions.some(version => version >= 7);
     viewer.scopes = scopes;
+    viewer.steer = steer;
     if (todos) viewer.todos = todos;
     const read = viewer.read, close = viewer.close;
     changed = openViewer.mock.calls.at(-1)[3];
@@ -1752,6 +1754,62 @@ it("explains a full pending reply store and keeps the next 16 KiB draft unsent",
   expect(receipt()).toEqual(pending);
   expect(document.querySelector("footer textarea").value).toBe(text);
   expect(dispatches(calls)).toBe(0);
+});
+
+// Everything that decides whether a reply can join a turn: the owner's build,
+// the gateway's build, a turn to join, and the operator's choice.
+const historyPage = (owner, working) => {
+  const page = tuple([tuple("m", [tuple("m", "assistant", "From " + owner, "message", 0)])], undefined, undefined, tuple(1, 0));
+  return working === undefined ? page : page.set(5, working);
+};
+it.each([10, 11].flatMap(version => [false, true].flatMap(gateway => [false, true].flatMap(running =>
+  ["steer", "queue"].map(choice => [version, gateway, running, choice])))))(
+  "steers only into a running turn both computers can steer (owner v%i, gateway %s, running %s, %s)",
+  async (version, gateway, running, choice) => {
+    const { thread, tick, routed } = await remotePhone({ versions: [version, 5], steer: gateway, durableVault: true,
+      answer(method, owner, params) {
+        if (method === "thread.history") return historyPage(owner, params.has(7) ? running : undefined);
+      } });
+    thread("Task A").click();
+    await tick();
+    const able = version >= 11 && gateway, box = document.getElementById("delivery");
+    // An older computer refuses fields it does not know. Never send one there.
+    expect(routed.filter(([method]) => method === "thread.history").every(([, , params]) => params.has(7) === able)).toBe(true);
+    expect(box.hidden).toBe(!(able && running));
+    if (!box.hidden) {
+      expect(box.querySelector("input:checked").value).toBe("steer");
+      box.querySelector(`input[value=${choice}]`).click();
+      expect(document.getElementById("delivery-note").textContent)
+        .toBe(choice === "steer" ? "Joins the running turn" : "Waits for this turn to end");
+    }
+    type("Change course");
+    document.getElementById("send").click();
+    await tick();
+    const [[, owner, params], ...others] = routed.filter(([method]) => method === "command.dispatch");
+    expect(others).toEqual([]);
+    expect([owner, params.get(1), params.get(7).get(1), params.get(7).get(25)])
+      .toEqual(["remote-a", "turn.start", "Change course", able && running && choice === "steer" ? true : undefined]);
+  });
+
+it("drops the choice when the turn ends, and steers several replies into one turn", async () => {
+  let running = true;
+  const { thread, tick, routed, receipt, invalidateThread } = await remotePhone({ versions: [11, 5], durableVault: true,
+    answer(method, owner) { if (method === "thread.history") return historyPage(owner, running); } });
+  thread("Task A").click();
+  await tick();
+  const box = document.getElementById("delivery");
+  const send = async text => { type(text); document.getElementById("send").click(); await tick(); };
+  // A steer is confirmed at once, so the next one does not wait for the turn.
+  await send("First");
+  expect(receipt()).toBeUndefined();
+  await send("Second");
+  running = false;
+  invalidateThread();
+  await tick(1000);
+  expect(box.hidden).toBe(true);
+  await send("Third");
+  expect(routed.filter(([method]) => method === "command.dispatch").map(([, , params]) => [params.get(7).get(1), params.get(7).get(25)]))
+    .toEqual([["First", true], ["Second", true], ["Third", undefined]]);
 });
 
 it("requires an explicit computer when a reopened draft loses its selected owner", async () => {

@@ -16,6 +16,13 @@ export const connectImageVersion = 9;
 // in the launch targets, and the choices in the request. It changes no older
 // call, so an owner without it still starts threads on its defaults.
 export const connectLaunchVersion = 10;
+// v11 lets a reply join the running turn, and says in a thread's history that
+// one is running. An owner without it queues every reply for its own turn.
+export const connectSteerVersion = 11;
+/** Where a turn's input asks to join the running turn. */
+export const turnSteerField = 25;
+/** Where a history read asks for a running turn, and where its page answers. */
+export const historyWorkingField = 7, workingField = 5;
 /** The input fields of a new thread that carry a choice. Anything up to the title is older. */
 export const launchFields = {
   executionMode: 5, serviceTier: 6, reasoningEffort: 7, fastMode: 8, workMode: 14, environment: 22,
@@ -38,13 +45,19 @@ const actions = new Set<DetCbor | undefined>([
 
 /** The CONNECT version that lets a phone send this call to another owner. */
 export function connectCallVersion(method: unknown, params: DetCbor | undefined) {
-  if (method === "thread.history") return params instanceof Map && params.has(historyImagesField) ? connectImageVersion : 5;
+  if (method === "thread.history") {
+    return !(params instanceof Map) ? 5 : params.has(historyWorkingField) ? connectSteerVersion
+      : params.has(historyImagesField) ? connectImageVersion : 5;
+  }
   if (method === "connect.image") return connectImageVersion;
   if (!(params instanceof Map)) return;
   const tag = params.get(1);
   if (method === "command.dispatch" || method === "command.receipt") {
     const input = params.get(7);
-    if (tag === "turn.start") return input instanceof Map && input.has(turnImagesField) ? connectImageVersion : 5;
+    if (tag === "turn.start") {
+      return !(input instanceof Map) ? 5 : input.has(turnSteerField) ? connectSteerVersion
+        : input.has(turnImagesField) ? connectImageVersion : 5;
+    }
     if (tag === "thread.create" && input instanceof Map
       && [...input.keys()].some(key => Number(key) > lastPlainLaunchField)) return connectLaunchVersion;
     return actions.has(tag) ? connectActionsVersion : undefined;

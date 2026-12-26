@@ -27,6 +27,8 @@ CONNECT v9 adds the `connect.image` family (`check` and `put`), the optional `co
 
 CONNECT v10 adds no operation. It adds the optional `launch` field to the PROJECT_DIRS roots scope, and lets a phone use six `thread.create` input fields that exist since v1.6.32. The compatibility test removes that field and finds the published signatures.
 
+CONNECT v11 adds no operation. It adds the optional `connectSteer` field to `turn.start` and the optional `working` field to `thread.history`. Both suffixes are removed for the historical comparison. [The steering test](../../../apps/desktop/src/main/__tests__/connect-steer.property.test.ts) runs the phone's request through the owner's inbox and queue, and [the page tests](../../../scripts/connect-ios.test.mjs) check that neither field reaches a computer on v10.
+
 ## Executable examples
 
 The [application JSON](../../shared/src/contracts/pwf3-golden-vectors.json) holds 39 valid and 13 invalid or denied examples. Vitest checks the production TypeScript encoder, the shared schema codec, the desktop history projection and two Python producers. The application Python script constructs integer maps and expected errors from fixed inputs, including dispatch hash inputs, independently of JSON field order and the live registry. Swift decodes the same bytes, maps the expected names to explicit positions and checks the negative rules against their positive controls. Run Swift separately on a Swift host. The iOS application uses a TypeScript client behind a Swift shell. The standalone reader does not exercise that app.

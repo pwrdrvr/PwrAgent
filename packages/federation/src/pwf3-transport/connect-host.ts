@@ -79,7 +79,7 @@ export function phoneOptions(options: ConnectHostOptions, pins: Options["pins"],
   if (options.local) profiles.set(3, 1);
   const verifiedConnectIngress = verifiedAccess && !!options.local;
   const dashboard = verifiedConnectIngress && !!options.dashboard;
-  if (dashboard) profiles.set(13, 10);
+  if (dashboard) profiles.set(13, 11);
   return {
     // Only the verified dashboard ingress can name another owner.
     identity: options.identity, role: dashboard ? Pwf3PeerRole.dual : Pwf3PeerRole.owner, features: 0x120n, profiles, scopes: options.local ? 15n : 3n,
