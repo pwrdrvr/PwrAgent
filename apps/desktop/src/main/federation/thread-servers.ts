@@ -49,6 +49,7 @@ export type ServerProbe = {
   /** The ports this machine hands out, where they differ from `DYNAMIC_PORTS`. */
   dynamicPorts?(): Promise<PortRange>;
 };
+type KnownProcess = { started: string; marks: readonly string[]; ancestors: readonly number[] };
 type FoundServer = ThreadServer & { pid: number; started: string; marks: readonly string[] };
 
 const threadMark = ({ backend, threadId }: ServiceThread): string => `${backend}:${threadId}`;
@@ -84,6 +85,14 @@ export function owningMarks(pid: number, processes: ReadonlyMap<number, ProcessR
     row = parent;
   }
   return marks;
+}
+
+/** The processes above `pid`, nearest first. Windows tells none. */
+function ancestorsOf(pid: number, processes: ReadonlyMap<number, ProcessRow>): number[] {
+  const above: number[] = [];
+  let row = processes.get(pid);
+  while (row && above.length < MAX_ANCESTORS && (row = processes.get(row.ppid))) above.push(row.pid);
+  return above;
 }
 
 /** `lsof -F pcn`: a process's `p` and `c` lines come before the `n` line of each of its sockets. */
@@ -275,7 +284,7 @@ export class ThreadServers {
   /** The scan that everyone who asks for proof during this one will share. */
   private proof?: Promise<FoundServer[]>;
   /** Owners of the processes listening now, so a repeated scan needs no process table. */
-  private known = new Map<number, { started: string; marks: readonly string[] }>();
+  private known = new Map<number, KnownProcess>();
   private dynamicPorts?: PortRange;
 
   constructor(private readonly options: {
@@ -373,7 +382,7 @@ export class ThreadServers {
     try {
       const listeners = (await probe.listeners()).filter(({ port }) => port >= SERVICE_MIN_PORT);
       this.dynamicPorts ??= await probe.dynamicPorts?.();
-      const known = new Map<number, { started: string; marks: readonly string[] }>();
+      const known = new Map<number, KnownProcess>();
       // Windows soon gives a free process ID to another process.
       const unfamiliar = ({ pid, started }: Listener) =>
         !this.known.has(pid) || (started !== undefined && started !== this.known.get(pid)!.started);
@@ -384,12 +393,17 @@ export class ThreadServers {
         // An owner found once stays: its shell may have exited since.
         if (before && before.started === started) known.set(pid, before);
         else if (processes && started !== undefined) {
-          known.set(pid, { started, marks: owningMarks(pid, processes, this.options.self ?? process.pid) });
-        } else known.set(pid, { started: "", marks: [] });
+          known.set(pid, {
+            started, marks: owningMarks(pid, processes, this.options.self ?? process.pid), ancestors: ancestorsOf(pid, processes),
+          });
+        } else known.set(pid, { started: "", marks: [], ancestors: [] });
       }
       this.known = known;
+      const owned = new Set(listeners.flatMap(({ pid, port }) => known.get(pid)!.marks.length ? [`${pid}:${port}`] : []));
       const servers = listeners.flatMap((listener) => {
-        const { started, marks } = known.get(listener.pid)!;
+        const { started, marks, ancestors } = known.get(listener.pid)!;
+        // A server's workers inherit its socket. They are that one server, and stopping it ends them.
+        if (ancestors.some((pid) => owned.has(`${pid}:${listener.port}`))) return [];
         return marks.length ? [{ ...listener, started, serverId: `${listener.pid}:${started}`, marks }] : [];
       }).sort((left, right) => left.port - right.port);
       this.scanned = { at: this.now(), servers };

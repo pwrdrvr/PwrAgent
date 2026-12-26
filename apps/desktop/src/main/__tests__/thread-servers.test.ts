@@ -226,6 +226,42 @@ describe("ThreadServers", () => {
     await expect(servers.listens(thread, 47830)).resolves.toBe(false);
   });
 
+  it("lists a server and the workers that share its socket once, as the process that started them", async () => {
+    await fc.assert(fc.asyncProperty(
+      // Each process has a parent before it, or a shell of its own, and may take the socket it was given.
+      fc.array(fc.record({ parent: fc.nat(), root: fc.boolean(), listens: fc.boolean(), port: fc.constantFrom(3000, 3001) }),
+        { minLength: 1, maxLength: 8 }),
+      fc.nat(),
+      async (shape, late) => {
+        const rows = shape.map(({ parent, root }, index) =>
+          row(200 + index, index === 0 || root ? APP : 200 + parent % index, 200 + index, ["codex:thread-a"]));
+        const listening = shape.flatMap(({ listens, port }, index) => listens ? [{ pid: 200 + index, port, command: "python3" }] : []);
+        const { servers, state } = running();
+        // Workers often start after the scan that first saw their server.
+        for (const count of [late % (listening.length + 1), listening.length]) {
+          state.rows = rows;
+          state.listeners = listening.slice(0, count);
+          state.clock.now += 10_000;
+          const listed = (await servers.list(thread)).map(({ serverId, port }) => `${serverId.split(":")[0]}:${port}`).sort();
+          const above = (pid: number): number[] => pid === APP ? [] : [pid, ...above(rows[pid - 200]!.ppid)];
+          const tops = state.listeners.filter(({ pid, port }) =>
+            !above(rows[pid - 200]!.ppid).some((parent) => state.listeners.some((entry) => entry.pid === parent && entry.port === port)));
+          expect(listed).toEqual(tops.map(({ pid, port }) => `${pid}:${port}`).sort());
+        }
+      },
+    ), { numRuns: dstRunCount(40) });
+  });
+
+  it("lists a worker once the server above it has exited", async () => {
+    const { servers, state } = running();
+    state.rows = [row(200, APP, 200, ["codex:thread-a"]), row(201, 200, 200, ["codex:thread-a"])];
+    state.listeners = [{ pid: 200, port: 3000, command: "node" }, { pid: 201, port: 3000, command: "node" }];
+    await expect(servers.list(thread)).resolves.toMatchObject([{ serverId: "200:start-200" }]);
+    state.listeners = state.listeners.slice(1);
+    state.clock.now += 10_000;
+    await expect(servers.list(thread)).resolves.toMatchObject([{ serverId: "201:start-201" }]);
+  });
+
   it("starts at most six lsof and one ps in a minute, however many windows poll", async () => {
     const { servers, probe, state } = running();
     for (state.clock.now = 0; state.clock.now < 60_000; state.clock.now += 3000) {

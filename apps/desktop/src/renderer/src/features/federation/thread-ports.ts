@@ -184,6 +184,11 @@ export class ThreadPortsStore {
     let consecutiveErrors = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const refresh = async (): Promise<void> => {
+      // A list read while a click is under way may lack what the click does, and its answer brings a list.
+      if (this.snapshot.busy) {
+        timer = setTimeout(() => { void refresh(); }, WATCH_BASE_POLL_MS);
+        return;
+      }
       const seq = ++this.requestSeq;
       try {
         // Registration is idempotent. Re-establish it after runtime restarts,
@@ -192,7 +197,10 @@ export class ThreadPortsStore {
           action: "watch", viewId, backend, threadId, instanceId, discover: !document.hidden,
         });
         consecutiveErrors = 0;
-        if (alive && !result.cancelled) this.apply(seq, result);
+        if (alive && !result.cancelled) {
+          this.apply(seq, result);
+          this.dropSettledError();
+        }
       } catch (cause) {
         consecutiveErrors += 1;
         if (alive && seq >= this.appliedSeq) {
@@ -220,13 +228,15 @@ export class ThreadPortsStore {
   async act(port: number, request: ThreadPortsAction): Promise<void> {
     const { viewId, target: { api, backend, threadId, instanceId } } = this;
     if (!viewId || this.snapshot.busy) return;
-    const seq = ++this.requestSeq;
+    // The poll under way may lack what this does too, so its answer no longer counts.
+    const seq = this.appliedSeq = ++this.requestSeq;
     const view = { viewId, backend, threadId, instanceId };
     this.update({ busy: true, actionError: undefined });
     try {
       let result = await api({ ...request, ...view });
       // Opening a link reports that link alone, not every port of the thread.
-      if (request.action === "open_link") result = await api({ action: "watch", discover: true, ...view });
+      // Asking for a view it left would take the window from the thread it shows now.
+      if (request.action === "open_link" && this.viewId === viewId) result = await api({ action: "watch", discover: true, ...view });
       if (this.viewId === viewId && !result.cancelled) this.apply(seq, result);
     } catch (cause) {
       if (this.viewId === viewId) {
@@ -251,6 +261,12 @@ export class ThreadPortsStore {
     };
     const listed = threadPortRows({ ...this.snapshot, ...next }).some((row) => !row.shortLived);
     this.update({ ...next, hadPorts: this.snapshot.hadPorts || listed });
+  }
+
+  /** What a click could not do to a port stops mattering once a later look finds the port gone. */
+  private dropSettledError(): void {
+    const { actionError, services, servers } = this.snapshot;
+    if (actionError && ![...services, ...servers].some(({ port }) => port === actionError.port)) this.update({ actionError: undefined });
   }
 
   private update(change: Partial<ThreadPortsSnapshot>): void {
