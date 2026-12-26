@@ -2090,7 +2090,7 @@ it("keeps an open review on a later page mounted during a stalled repair", async
     } });
   more();
   await tick();
-  document.querySelector("#tabs button:nth-child(3)").click();
+  document.querySelector("#tabs [data-tab=Reviews]").click();
   main.querySelector(".review").click();
   await tick();
   const heading = detail.querySelector("h1");
@@ -2114,7 +2114,7 @@ it("keeps a verified review across unrelated revisions until the local baseline 
     result.get(6)[0].set(21, [new Map(pr).set(7, "merged")]);
     return result.set(10, tuple(100));
   } });
-  document.querySelector("#tabs button:nth-child(3)").click();
+  document.querySelector("#tabs [data-tab=Reviews]").click();
   main.querySelector(".review").click();
   await tick();
   document.getElementById("back").click();

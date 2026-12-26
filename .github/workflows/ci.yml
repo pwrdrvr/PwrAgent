@@ -137,6 +137,9 @@ jobs:
               || path === "scripts/connect-ios.property.test.mjs"
               || path === "scripts/connect-ios-launch.property.test.mjs"
               || path === "scripts/connect-ios-images.test.mjs"
+              || path === "scripts/connect-ios-inbox.test.mjs"
+              || path === "scripts/connect-ios-inbox.property.test.mjs"
+              || path === "scripts/ios-inbox-fixture.mjs"
               || path === "scripts/connect-ios-draft-images.dst.property.test.mjs"
               || path === "scripts/connect-iphone.test.ts"
               || path === "scripts/connect-iphone-images.test.ts";
@@ -146,6 +149,7 @@ jobs:
               "packages/federation/src/connect.ts",
               "packages/federation/src/pwf3-transport/connect-route.ts",
               "packages/federation/src/pwf3/cbor-values.ts",
+              "packages/shared/src/action-inbox.ts",
               "packages/shared/src/api-keys.ts",
               "packages/shared/src/codex-async-questions.ts",
               "packages/shared/src/codex-git-action-directives.ts",
@@ -529,7 +533,7 @@ jobs:
           pnpm lint:property-budget
           pnpm lint:codex-storage
       - name: Test the iOS client and signing settings
-        run: pnpm exec vitest run --config vitest.workspace.mts scripts/connect-ios.test.mjs scripts/connect-ios.property.test.mjs scripts/connect-ios-launch.property.test.mjs scripts/connect-ios-images.test.mjs scripts/connect-ios-draft-images.dst.property.test.mjs
+        run: pnpm exec vitest run --config vitest.workspace.mts scripts/connect-ios.test.mjs scripts/connect-ios.property.test.mjs scripts/connect-ios-launch.property.test.mjs scripts/connect-ios-images.test.mjs scripts/connect-ios-draft-images.dst.property.test.mjs scripts/connect-ios-inbox.test.mjs scripts/connect-ios-inbox.property.test.mjs
       - name: Bundle the standalone simulator fixtures
         run: >-
           pnpm exec esbuild scripts/connect-iphone.test.ts scripts/connect-iphone-images.test.ts

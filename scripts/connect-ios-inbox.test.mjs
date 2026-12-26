@@ -1,0 +1,331 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { JSDOM } from "jsdom";
+import { afterEach, expect, it, vi } from "vitest";
+import { openViewer } from "../packages/federation/relay/viewer";
+import { decisions, inboxFleet, waiting } from "./ios-inbox-fixture.mjs";
+
+vi.mock("../packages/federation/relay/viewer", async importOriginal => ({ ...await importOriginal(), openViewer: vi.fn() }));
+
+let dom;
+afterEach(() => {
+  dom?.window.close();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.resetModules();
+  vi.clearAllMocks();
+  vi.restoreAllMocks();
+});
+
+const start = Date.UTC(2026, 11, 26, 12), minutes = n => start - n * 60_000;
+const key = "A".repeat(43);
+const studio = "00000000-0000-4000-8000-000000000001", mini = "00000000-0000-4000-8000-000000000002", travel = "00000000-0000-4000-8000-000000000003";
+
+/** The shipped page over a paired computer that carries the others. */
+async function phone(fleet, ...others) {
+  vi.spyOn(crypto.subtle, "digest").mockImplementation(async (_, bytes) => Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer);
+  dom = new JSDOM(readFileSync(new URL("../apps/ios/Web/index.html", import.meta.url), "utf8"), { pretendToBeVisual: true });
+  const { window } = dom;
+  vi.stubGlobal("window", window);
+  vi.stubGlobal("document", window.document);
+  window.HTMLDialogElement.prototype.showModal ??= function() { this.open = true; };
+  window.HTMLDialogElement.prototype.close ??= function() { this.open = false; this.dispatchEvent(new window.Event("close")); };
+  vi.useFakeTimers({ now: start, toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  const host = { id: studio, hostname: "studio.example.com", label: "Studio", key, team: "team.cloudflareaccess.com", device: key, protocol: 3, provisioned: true };
+  window.webkit = { messageHandlers: { phone: { postMessage: vi.fn(async ({ action, slot }) =>
+    action === "read" && slot === "hosts" ? JSON.stringify([host, ...others.map(({ machines: [{ id, name: label }] }) => ({ ...host, id, label }))]) : action === "public" ? key : action === "open" ? "ready" : "") } } };
+  openViewer.mockImplementation((host, ...rest) => (others.find(({ machines }) => machines[0].id === host.id) ?? fleet).openViewer(host, ...rest));
+  await import("../apps/ios/client");
+  const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+  await tick();
+  await tick();
+  const main = document.getElementById("main"), detail = document.getElementById("detail-main"), tab = document.getElementById("inbox");
+  const named = (root, text) => [...root.querySelectorAll("button")].find(button => button.textContent === text);
+  return {
+    tick, main, detail, tab,
+    titles: () => [...main.querySelectorAll(".inbox-row .row-title")].map(node => node.textContent),
+    gaps: () => [...main.querySelectorAll(".inbox-gaps p")].map(node => node.textContent),
+    async show() { tab.click(); await tick(); },
+    async open(title) {
+      [...main.querySelectorAll(".inbox-row")].find(row => row.textContent.includes(title)).click();
+      await tick();
+    },
+    async press(text, root = detail) { named(root, text).click(); await tick(); },
+    button: (text, root = detail) => named(root, text),
+    async pick(value) {
+      const select = main.querySelector(".inbox-bar select");
+      select.value = [...select.options].find(({ textContent }) => textContent.startsWith(value)).value;
+      select.dispatchEvent(new window.Event("change"));
+      await tick();
+    },
+  };
+}
+
+const command = (title = "Codex wants to run a command", extra = {}) => ({
+  request: { title, sections: [{ kind: "code", label: "Command", text: "pnpm publish --tag next" }, { kind: "fact", label: "Folder", text: "~/work/app" }],
+    fields: [], choices: decisions, ...extra },
+});
+const pair = () => inboxFleet([
+  { id: studio, name: "Studio", items: [waiting("s1", "approval", "Publish the package", minutes(30), command())] },
+  { id: mini, name: "Mini", items: [waiting("m1", "approval", "Delete the branch", minutes(5), command())] },
+]);
+const decided = fleet => fleet.calls.filter(({ tag }) => tag === "decide");
+
+it("lists what waits on every computer by when it opened, and reads nothing until the inbox is on screen", async () => {
+  const fleet = pair();
+  const { tick, show, titles, tab, main, press } = await phone(fleet);
+  expect(tab.dataset.count).toBe("2");
+  expect(fleet.calls).toEqual([]);
+  await show();
+  expect(titles()).toEqual(["Delete the branch", "Publish the package"]);
+  expect([...main.querySelectorAll(".inbox-row time")].map(node => node.textContent)).toEqual(["5m", "30m"]);
+  await press("Newest first", main);
+  await tick();
+  expect(titles()).toEqual(["Publish the package", "Delete the branch"]);
+
+  // Only the computer whose inbox moved is read again.
+  await tick(1000);
+  fleet.calls.length = 0;
+  const [, box] = fleet.machines;
+  box.items.push(waiting("m2", "question", "Which region?", minutes(0)));
+  fleet.change(box);
+  await tick(1000);
+  expect(fleet.calls.map(({ machine }) => machine)).toEqual([mini]);
+  expect(titles()).toEqual(["Publish the package", "Delete the branch", "Which region?"]);
+  expect(tab.dataset.count).toBe("3");
+});
+
+it("filters by repository across computers and keeps same-named projects of other repositories apart", async () => {
+  const repositories = key => ({ [key]: { label: "app", repositories: ["github.com/" + key + "/app"] } });
+  const item = (key, title, time, project) => waiting(key, "approval", title, minutes(time), { project, ...command() });
+  const { show, pick, titles, main } = await phone(inboxFleet([
+    { id: studio, name: "Studio", projects: repositories("acme"), items: [item("s1", "Acme here", 3, "acme")] },
+    { id: mini, name: "Mini", projects: { ...repositories("acme"), ...repositories("other") }, items: [item("m1", "Acme there", 2, "acme"), item("m2", "Someone else’s", 1, "other")] },
+  ]));
+  await show();
+  expect(titles()).toEqual(["Someone else’s", "Acme there", "Acme here"]);
+  const options = [...main.querySelector(".inbox-bar select").options].map(({ textContent }) => textContent);
+  expect(options).toHaveLength(3);
+  expect(options[1]).toMatch(/^app · .*\(2\)$/);
+  await pick(options[1]);
+  expect(titles()).toEqual(["Acme there", "Acme here"]);
+});
+
+it.each([
+  ["offline", { state: "not-responding" }, "Mini is offline. Anything waiting there isn’t shown."],
+  ["not letting this phone in", { access: undefined }, "This iPhone can’t read the inbox on Mini."],
+  ["too old", { version: 10 }, "Update PwrAgent on Mini to see what waits there. Its to-dos are in Attention."],
+  ["refusing the read", { fails: "denied" }, "This iPhone can’t read the inbox on Mini."],
+  ["failing", { fails: true }, "Mini didn’t answer. Anything new there isn’t shown."],
+  ["keeping its approvals to itself", { withheld: true }, "Approvals are waiting on Mini. Only that computer may answer them."],
+])("names a computer that is %s instead of saying nothing waits", async (_, state, sentence) => {
+  const { show, gaps, main, tick } = await phone(inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini", ...state }]));
+  await show();
+  await tick(1000);
+  expect(gaps()).toEqual([sentence]);
+  expect(main.textContent).not.toContain("Nothing waits on you");
+  expect(main.textContent).toContain("Nothing else to show.");
+});
+
+it("says nothing waits only when every computer said so", async () => {
+  const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini" }]);
+  const { show, main, tick } = await phone(fleet);
+  const release = fleet.hold();
+  await show();
+  expect(main.textContent).not.toContain("Nothing waits on you");
+  expect(main.textContent).toContain("Checking Mini…");
+  release();
+  await tick();
+  expect(main.textContent).toContain("Nothing waits on you.");
+  expect(main.querySelector(".inbox-gaps")).toBeNull();
+});
+
+it("keeps the list when a filtered computer without a name leaves", async () => {
+  const fleet = pair();
+  delete fleet.machines[1].name;
+  const { main, tick } = await phone(fleet, inboxFleet([{ id: travel, name: "Office" }]));
+  const picker = document.querySelector("select[aria-label='Filter by computer']");
+  picker.value = mini;
+  picker.dispatchEvent(new window.Event("change"));
+  await tick();
+  fleet.machines.pop();
+  fleet.change();
+  await tick();
+  expect(picker.selectedOptions[0].textContent).toBe("Unknown computer");
+  expect(main.isConnected).toBe(true);
+});
+
+it("shows the whole request before it takes an answer, and sends the one that was read", async () => {
+  const fleet = pair();
+  const { show, open, press, detail, titles } = await phone(fleet);
+  await show();
+  await open("Delete the branch");
+  expect(detail.querySelector("h1").textContent).toBe("Codex wants to run a command");
+  expect(detail.querySelector(".inbox-code").textContent).toBe("pnpm publish --tag next");
+  expect([...detail.querySelectorAll(".inbox-answers button")].map(node => node.textContent)).toEqual(["Decline", "Approve once"]);
+  // A wider approval is there, and is not next to the usual one.
+  expect(detail.querySelector(".inbox-more").open).toBe(false);
+  await press("Approve once");
+  const [{ machine, call }] = decided(fleet);
+  expect(machine).toBe(mini);
+  expect(call.get(3)).toBe("m1");
+  expect(call.get(5)).toBe("accept");
+  expect(document.getElementById("detail").hidden).toBe(true);
+  expect(titles()).toEqual(["Publish the package"]);
+});
+
+it("repeats a lost answer under the same ID, and sends one answer for two taps", async () => {
+  const fleet = pair();
+  fleet.machines[1].loses = 1;
+  const { show, open, press, button, detail, tick } = await phone(fleet);
+  await show();
+  await open("Delete the branch");
+  const approve = button("Approve once");
+  approve.click();
+  approve.click();
+  await tick();
+  expect(decided(fleet)).toHaveLength(1);
+  expect(detail.textContent).toContain("Couldn’t send your answer to Mini.");
+  await press("Approve once");
+  const ids = decided(fleet).map(({ call }) => call.get(2));
+  expect(ids).toHaveLength(2);
+  expect(new Set(ids).size).toBe(1);
+});
+
+it("holds the buttons for a moment when the request changes under the reader", async () => {
+  const fleet = pair();
+  const { show, open, button, detail, tick } = await phone(fleet);
+  await show();
+  await open("Delete the branch");
+  const [, box] = fleet.machines, [entry] = box.items;
+  entry.version = 2;
+  entry.request = { ...entry.request, sections: [{ kind: "code", label: "Command", text: "rm -rf build" }] };
+  fleet.change(box);
+  await tick();
+  expect(detail.textContent).toContain("rm -rf build");
+  expect(detail.textContent).toContain("This changed while it was open.");
+  expect(button("Approve once").disabled).toBe(true);
+  button("Approve once").click();
+  await tick(1000);
+  expect(decided(fleet)).toEqual([]);
+  button("Approve once").click();
+  await tick();
+  expect(decided(fleet)[0].call.get(4)[0]).toBe(2);
+});
+
+it("leaves the request on screen and takes no answer once someone else has answered it", async () => {
+  const fleet = pair();
+  const { show, open, press, detail, tick, titles } = await phone(fleet);
+  await show();
+  await open("Delete the branch");
+  const [, box] = fleet.machines;
+  box.items = [];
+  fleet.change(box);
+  await tick(1000);
+  expect(detail.textContent).toContain("pnpm publish --tag next");
+  expect(detail.textContent).toContain("This was already answered, or its thread stopped waiting.");
+  expect(detail.querySelector(".inbox-answers")).toBeNull();
+  await press("Back to Inbox");
+  expect(titles()).toEqual(["Publish the package"]);
+});
+
+it.each([
+  ["its computer goes away", fleet => { fleet.machines[1].state = "not-responding"; }, "Mini isn’t connected. You can answer when it reconnects."],
+  ["its computer stops taking answers", fleet => { fleet.machines[1].access = 3; }, "This iPhone can’t answer requests on Mini."],
+])("keeps an open request readable without its buttons when %s", async (_, change, sentence) => {
+  const fleet = pair();
+  const { show, open, detail, tick } = await phone(fleet);
+  await show();
+  await open("Delete the branch");
+  change(fleet);
+  fleet.change();
+  await tick();
+  expect(detail.textContent).toContain("pnpm publish --tag next");
+  expect(detail.textContent).toContain(sentence);
+  expect(detail.querySelector("button[data-effect]")).toBeNull();
+});
+
+it("waits for every required answer, and one typed answer takes the choice back", async () => {
+  const fleet = inboxFleet([{ id: studio, name: "Studio", items: [waiting("q", "questionnaire", "Two questions", minutes(1), {
+    outcome: "replied",
+    request: { title: "Two questions", sections: [], choices: [{ id: "submit", label: "Send answers", effect: "allow", role: "primary" }], fields: [
+      { id: "region", label: "Which region?", kind: "single", required: true, other: true, options: [{ value: "us", label: "US" }, { value: "eu", label: "EU", description: "Slower" }] },
+      { id: "extras", label: "Extras", kind: "multi", options: [{ value: "logs", label: "Logs" }, { value: "traces", label: "Traces" }] },
+    ] } })] }]);
+  const { show, open, press, button, detail, tick } = await phone(fleet);
+  await show();
+  await open("Two questions");
+  expect(button("Send answers").disabled).toBe(true);
+  detail.querySelector("input[value=eu]").click();
+  expect(button("Send answers").disabled).toBe(false);
+  const typed = detail.querySelector("textarea");
+  typed.value = "Canada";
+  typed.dispatchEvent(new window.Event("input"));
+  expect(detail.querySelector("input[value=eu]").checked).toBe(false);
+  for (const box of detail.querySelectorAll("input[type=checkbox]")) box.click();
+  await press("Send answers");
+  await tick();
+  expect(decided(fleet)[0].call.get(6).map(answer => [answer.get(1), answer.get(2), answer.get(3)]))
+    .toEqual([["region", [], "Canada"], ["extras", ["logs", "traces"], undefined]]);
+});
+
+it("comes back to the open request with what was filled in, after the app was away", async () => {
+  const request = { title: "Name it", sections: [], choices: [{ id: "submit", label: "Send answer", effect: "allow", role: "primary" }],
+    fields: [{ id: "name", label: "What should it be called?", kind: "single", required: true, other: true, options: [{ value: "a", label: "Atlas" }] }] };
+  const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini", items: [waiting("q", "question", "Name it", minutes(1), { request })] }]);
+  const { show, open, detail, tick, press } = await phone(fleet);
+  const away = async hidden => {
+    Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+    document.dispatchEvent(new window.Event("visibilitychange"));
+    await tick(1000);
+  };
+  await show();
+  await open("Name it");
+  const typed = detail.querySelector("textarea");
+  typed.value = "Borealis";
+  typed.dispatchEvent(new window.Event("input"));
+  await away(true);
+  await away(false);
+  expect(detail.querySelector("textarea").value).toBe("Borealis");
+  await away(true);
+  await away(false);
+  await press("Send answer");
+  expect(decided(fleet).map(({ call }) => call.get(6)[0].get(3))).toEqual(["Borealis"]);
+  expect(document.getElementById("detail").hidden).toBe(true);
+});
+
+it("does not carry an answer over to a request that changed while the app was away", async () => {
+  const fleet = pair();
+  const [, box] = fleet.machines, [entry] = box.items;
+  entry.request = { ...entry.request, fields: [{ id: "why", label: "Why?", kind: "text" }] };
+  const { show, open, detail, tick } = await phone(fleet);
+  await show();
+  await open("Delete the branch");
+  detail.querySelector("textarea").value = "Old reason";
+  detail.querySelector("textarea").dispatchEvent(new window.Event("input"));
+  Object.defineProperty(document, "hidden", { configurable: true, value: true });
+  document.dispatchEvent(new window.Event("visibilitychange"));
+  entry.version = 2;
+  Object.defineProperty(document, "hidden", { configurable: true, value: false });
+  document.dispatchEvent(new window.Event("visibilitychange"));
+  await tick(1000);
+  expect(detail.querySelector("textarea").value).toBe("");
+});
+
+it("starts a to-do with the whole prompt its computer will run", async () => {
+  const prompt = "Fix the flaky test. ".repeat(200), promptHash = Uint8Array.from(createHash("sha256").update(prompt).digest());
+  const card = { id: "card", backend: "codex", threadId: "thread-t", title: "Fix the flaky test", kind: "action", updatedAtMs: 5n,
+    action: { type: "start_thread", label: "Start thread", prompt: prompt.slice(0, 100), promptHash, executionMode: "default" } };
+  const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini", items: [waiting("todo:card", "todo", "Fix the flaky test", minutes(9), {
+    todo: { todo: card, sections: [{ kind: "fact", label: "Model", text: "Opus 5.6 · High" }], prompt, promptHash } })] }]);
+  const { show, open, press, detail, tick } = await phone(fleet);
+  await show();
+  await open("Fix the flaky test");
+  expect(detail.querySelector(".todo-prompt").textContent).toBe(prompt);
+  expect(detail.textContent).toContain("Opus 5.6 · High");
+  await press("Start thread");
+  await tick();
+  const sent = fleet.calls.filter(({ tag }) => tag === "command");
+  expect(sent).toHaveLength(1);
+  expect(sent[0].machine).toBe(mini);
+});

@@ -93,7 +93,12 @@ try {
       } } } };
     })();`);
     await page.goto(pathToFileURL(join(out, "Web/index.html")).href);
-    await page.locator("#new-thread").click();
+    // The smallest phones start a thread from the Projects drawer.
+    if ((scene.width ?? 375) > 351) await page.locator("#new-thread").click();
+    else {
+      await page.locator("#projects").click();
+      await page.locator("#drawer-new-thread").click();
+    }
     await page.locator(".start:enabled").waitFor();
     if (scene.text) await page.locator("#first-message").fill(scene.text);
     if (scene.fast) await page.getByLabel("Speed").selectOption("fast");

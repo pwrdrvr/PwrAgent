@@ -710,7 +710,7 @@ it("scaling: bounds preservePosition layout reads and avoids redundant DOM rebui
 
   ui.drawer.close();
   ui.computersSheet.open = false;
-  document.querySelector("#tabs button:nth-child(3)").click();
+  document.querySelector("#tabs [data-tab=Reviews]").click();
   await ui.tick();
   const reviewBefore = [...ui.main.querySelectorAll(".review")];
   ui.drop(officeId);
@@ -729,7 +729,7 @@ it("scaling: bounds preservePosition layout reads and avoids redundant DOM rebui
 // its linked thread must still clear reviewView so returning and opening other reviews work.
 it("pinned review fix: re-checking a review then opening its thread keeps Reviews navigation alive", async () => {
   const ui = await mountPhone({ width: 4, reviews: true, waapi: true });
-  document.querySelector("#tabs button:nth-child(3)").click();
+  document.querySelector("#tabs [data-tab=Reviews]").click();
   await ui.tick();
 
   // Open PR 1, tap "Check now" (increments selectionId with fresh === false), then open its thread.
@@ -774,7 +774,7 @@ it("pinned review fix: re-checking a review then opening its thread keeps Review
 // review-linked thread must NOT fire the superseded pop's afterPop (reopenReview).
 it("pinned review fix: pushing a new review mid-pop does not run superseded afterPop", async () => {
   const ui = await mountPhone({ width: 4, reviews: true, waapi: true });
-  document.querySelector("#tabs button:nth-child(3)").click();
+  document.querySelector("#tabs [data-tab=Reviews]").click();
   await ui.tick();
   const reviewButtons = [...ui.main.querySelectorAll("button.review")];
 
@@ -807,13 +807,13 @@ it("pinned review fix: re-attaching cached thread rows after tab switch refreshe
   expect(row.querySelector("time[data-updated]").textContent).toBe("Now");
 
   // Switch away to Reviews so the cached thread row detaches from #main.
-  document.querySelector("#tabs button:nth-child(3)").click();
+  document.querySelector("#tabs [data-tab=Reviews]").click();
   await ui.tick();
   expect(row.isConnected).toBe(false);
 
   // Advance clock by 5 minutes without hitting a 60s interval after return.
   vi.setSystemTime(Date.now() + 5 * 60_000);
-  document.querySelector("#tabs button:nth-child(1)").click();
+  document.querySelector("#tabs [data-tab=Threads]").click();
   await ui.tick();
   expect(row.isConnected).toBe(true);
   expect(row.querySelector("time[data-updated]").textContent).toBe("5m");
