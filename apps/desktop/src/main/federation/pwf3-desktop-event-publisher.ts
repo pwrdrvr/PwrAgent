@@ -336,8 +336,10 @@ export function createDesktopEventPublisher({
           arrived(turnId ?? undefined);
           if (active && turnId && turnId !== active) {
             // A row of an earlier turn changed, so followers reread it. Repeated
-            // text of a turn that is over changes nothing.
-            if (!item || typeof item !== "object" || !("type" in item) || item.type !== "agentMessage") rotateMidTurn();
+            // text of a turn that is over changes nothing, but a row the owner
+            // wrote itself, such as a delivery receipt, has a new status.
+            if (!item || typeof item !== "object" || !("type" in item) || item.type !== "agentMessage"
+              || ("origin" in item && item.origin)) rotateMidTurn();
             return;
           }
           // A full item can establish a missing prefix even while the

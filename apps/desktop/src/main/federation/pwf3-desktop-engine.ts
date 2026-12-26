@@ -3320,7 +3320,11 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       const { sessionSignal } = client;
       if (threadStatus === "active" && turns.length >= 2 && earlierRevision && sessionSignal && !sessionSignal.aborted) {
         let pages = nativeLatestPages.get(sessionSignal);
-        if (!pages) nativeLatestPages.set(sessionSignal, pages = new Map());
+        if (!pages) {
+          nativeLatestPages.set(sessionSignal, pages = new Map());
+          // Others can hold the signal of a closed connection.
+          sessionSignal.addEventListener("abort", () => nativeLatestPages.delete(sessionSignal), { once: true });
+        }
         pages.delete(cacheKey);
         // A smaller read keeps the larger page for the reader that asked for it.
         pages.set(cacheKey, reusedPage ? { ...reusedPage, turns: [...reusedPage.turns.slice(0, -1), turns.at(-1)!] } : {
