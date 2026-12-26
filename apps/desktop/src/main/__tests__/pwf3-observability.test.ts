@@ -557,6 +557,7 @@ describe("get_federation_telemetry MCP tool and list_federation_instances transp
       expect(health.activeConnections).toContainEqual({
         peerId: "pwr_m5_max",
         direction: "incoming",
+        carrier: "websocket",
         protocol: "pwf3",
         pwf3Features: ["zstd", "native"],
       });

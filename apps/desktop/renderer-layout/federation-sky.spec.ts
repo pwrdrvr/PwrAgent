@@ -36,7 +36,9 @@ function violations(measure: SkyMeasure): string[] {
     if (!inside(chip, measure.card)) found.push(`chip ${i} leaves the card`);
   });
   measure.badges.forEach((badge, i) => {
-    if (!measure.chips.some((chip) => inside(badge, chip))) found.push(`route badge ${i} leaves its chip`);
+    if (!measure.chips.some((chip) => inside(badge.rect, chip))) found.push(`route badge ${i} leaves its chip`);
+    // A long gateway name may give way; a carrier may not, or QUIC and WebSocket read alike.
+    if (badge.clipped && !badge.label.startsWith("Via ")) found.push(`route badge ${i} cuts "${badge.label}"`);
   });
   measure.bodies.forEach((a, i) => measure.bodies.slice(i + 1).forEach((b) => {
     if (overlaps(a.name, b.name) || overlaps(a.planet, b.planet)) found.push(`${a.label} overlaps ${b.label}`);
@@ -51,6 +53,9 @@ const chips = (list: Chip[]) => list.map((chip, index) => ({
   ...(chip.profileName ? { profileName: chip.profileName } : {}),
   online: chip.online ?? true,
   ...(chip.online === false ? {} : { transport: ROUTES[index % ROUTES.length], viaHost: LONG_HOST }),
+  // The longest carrier word, on every route this instance holds itself.
+  ...(chip.online === false || ROUTES[index % ROUTES.length] === "Via gateway" ? {}
+    : { connection: { peerId: `instance-${index}`, direction: "incoming" as const, carrier: "websocket" as const } }),
 }));
 
 const LONG_PROFILE = "feature-branch-experiment-long";

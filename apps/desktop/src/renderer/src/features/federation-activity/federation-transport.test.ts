@@ -1,7 +1,13 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type { FederationActiveConnection } from "@pwragent/shared/contracts/federation";
-import { federationTransportTag, federationTransportTone } from "./federation-transport";
+import {
+  federationCarrierLabel,
+  federationCarrierTag,
+  federationRttLabel,
+  federationTransportTag,
+  federationTransportTone,
+} from "./federation-transport";
 
 const incoming = (remoteAddress: string): FederationActiveConnection =>
   ({ peerId: "peer", direction: "incoming", remoteAddress, localAddress: "192.168.1.10:47830" });
@@ -77,6 +83,27 @@ describe("federationTransportTag", () => {
         .map(federationTransportTag);
       expect(tags).toEqual(tags.map(() => tags[0]));
     }), { numRuns: 100 });
+  });
+
+  // A session that began on `ws://` can be on QUIC by now, so no address may
+  // decide the carrier, and a session that did not report one gets none.
+  it.each([
+    [{ carrier: "quic", path: { kind: "direct-lan", rttMs: 7.2 } }, "QUIC", "Native QUIC", "7 ms"],
+    [{ carrier: "quic", path: { kind: "direct-wan", vpn: true, rttMs: 0.4 } }, "QUIC", "Native QUIC", "<1 ms"],
+    [{ carrier: "quic", path: { kind: "turn-udp", rttMs: 0 } }, "QUIC", "Native QUIC", undefined],
+    [{ path: { kind: "direct-wan" } }, "QUIC", "Native QUIC", undefined],
+    [{ carrier: "websocket", path: { kind: "connect-relay" } }, "WebSocket", "PwrDrvr Connect relay", undefined],
+    [{ carrier: "websocket" }, "WebSocket", "WebSocket", undefined],
+    [{}, undefined, undefined, undefined],
+  ] as const)("names the carrier of a session reporting %o, whatever address it began on", (session, tag, label, rtt) => {
+    for (const began of [
+      incoming("192.168.1.20:1"), { ...incoming("127.0.0.1:1"), via: "cloudflare-tunnel" as const },
+      outgoing("pwrdrvr-connect://gateway"), outgoing("ws://192.168.1.20:47830"), outgoing("ssh://studio.local"),
+    ]) {
+      const connection = { ...began, ...session };
+      expect([federationCarrierTag(connection), federationCarrierLabel(connection), federationRttLabel(connection)])
+        .toEqual([tag, label, rtt]);
+    }
   });
 
   it("claims no route it has no evidence for", () => {

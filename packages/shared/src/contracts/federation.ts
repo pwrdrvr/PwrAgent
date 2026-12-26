@@ -1063,6 +1063,11 @@ export type FederationActiveConnection = {
    * It outranks every address here, which only describe the first socket.
    */
   path?: FederationConnectionPath;
+  /**
+   * What carries the session now, as the session itself reports it. Absent
+   * when no live session can say; never derived from `endpoint`.
+   */
+  carrier?: "websocket" | "quic";
   /** Active transport protocol for this connection when known (`pwf3` or `legacy`). */
   protocol?: "pwf3" | "legacy";
   /** Negotiated PWF3 core features on this connection when `protocol === "pwf3"`. */

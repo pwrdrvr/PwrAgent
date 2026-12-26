@@ -3,6 +3,7 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
+  FederationActiveConnection,
   FederationActivityTotals,
   ReadFederationActivityResponse,
 } from "@pwragent/shared/contracts/federation";
@@ -170,17 +171,51 @@ describe("Federation activity surfaces", () => {
     const health = fixture().health;
     health.activeConnections = [
       { peerId: "mini", direction: "outgoing", endpoint: "pwrdrvr-connect://gateway", protocol: "pwf3",
-        path: { kind: "direct-wan", rttMs: 24.4 } },
-      { peerId: "laptop", direction: "incoming", protocol: "pwf3", path: { kind: "connect-relay" } },
-      { peerId: "dev", direction: "incoming", protocol: "pwf3", path: { kind: "direct-lan", rttMs: 0.04 } },
+        carrier: "quic", path: { kind: "direct-wan", rttMs: 24.4 } },
+      { peerId: "laptop", direction: "incoming", protocol: "pwf3", carrier: "websocket", path: { kind: "connect-relay" } },
+      { peerId: "dev", direction: "incoming", protocol: "pwf3", carrier: "quic", path: { kind: "direct-lan", rttMs: 0.04 } },
     ];
     render(<FederationConnections health={health} />);
     expect(screen.getAllByRole("listitem").map((row) => row.textContent)).toEqual([
-      "miniDirect WANPWF3Outgoing · PwrDrvr Connect · 24 ms",
-      "laptopRelay TCPPWF3Incoming · PwrDrvr Connect",
+      "miniDirect WANPWF3Outgoing · Native QUIC (via PwrDrvr Connect) · 24 ms",
+      "laptopRelay TCPPWF3Incoming · PwrDrvr Connect relay",
       "devDirect LANPWF3Incoming · Native QUIC · <1 ms",
     ]);
     expect(screen.queryByText(/Socket addresses show this hop/)).not.toBeInTheDocument();
+  });
+
+  // Both rows used to show the dialed URL and nothing else.
+  it("tells native QUIC from WebSocket on an outgoing connection, whatever URL it dialed", () => {
+    const health = fixture().health;
+    const row = (connection: Partial<FederationActiveConnection>) => {
+      const { unmount } = render(<FederationConnections health={{ ...health,
+        activeConnections: [{ peerId: "mini", direction: "outgoing", endpoint: "ws://192.168.1.20:47830", ...connection }] }} />);
+      const text = screen.getByRole("listitem").textContent;
+      unmount();
+      return text;
+    };
+    expect(row({ carrier: "quic", path: { kind: "direct-lan", rttMs: 7.2 } }))
+      .toBe("miniDirect LANOutgoing · Native QUIC · 7 msEndpoint: ws://192.168.1.20:47830");
+    expect(row({ carrier: "websocket" })).toBe("miniDirect LANOutgoing · WebSocketEndpoint: ws://192.168.1.20:47830");
+    expect(row({ carrier: "websocket", endpoint: "pwrdrvr-connect://gateway", path: { kind: "connect-relay" } }))
+      .toBe("miniRelay TCPOutgoing · PwrDrvr Connect relay");
+    // No session reported a carrier, so the URL must not stand in for one.
+    expect(row({})).toBe("miniDirect LANOutgoingEndpoint: ws://192.168.1.20:47830");
+  });
+
+  it("names a WebSocket carrier beside the socket or tunnel an incoming connection used", () => {
+    const health = fixture().health;
+    health.activeConnections = [
+      { peerId: "lan", direction: "incoming", carrier: "websocket", remoteAddress: "192.168.1.20:5", localAddress: "192.168.1.10:47830" },
+      { peerId: "tunnel", direction: "incoming", carrier: "websocket", via: "cloudflare-tunnel", localAddress: "127.0.0.1:47831" },
+      { peerId: "funnel", direction: "incoming", carrier: "websocket", via: "tailscale-funnel", localAddress: "127.0.0.1:47831" },
+    ];
+    render(<FederationConnections health={health} />);
+    expect(screen.getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+      "lanDirect LANIncoming · WebSocket · Remote socket: 192.168.1.20:5Local socket: 192.168.1.10:47830",
+      "tunnelCloudflareIncoming · WebSocket · via Cloudflare TunnelLocal socket: 127.0.0.1:47831",
+      "funnelTS FunnelIncoming · WebSocket · via Tailscale FunnelLocal socket: 127.0.0.1:47831",
+    ]);
   });
 
   it("folds the Activity window's connection list behind a count so it cannot push the charts down", () => {
@@ -562,6 +597,45 @@ describe("Activity report controls", () => {
     expect(onOpen).toHaveBeenCalledTimes(1);
     fireEvent.click(await openSky());
     expect(onOpen).toHaveBeenCalledTimes(2);
+  });
+
+  it("tells native QUIC from WebSocket on a peer's body, machine chip and tooltip", async () => {
+    const snapshot = fixture();
+    snapshot.health.instanceId = "local";
+    snapshot.health.peers = ["Laptop", "Mini", "Relayed"].map((label) =>
+      ({ id: label.toLowerCase(), label, role: "client", status: "connected", capabilities: [] }));
+    snapshot.health.activeConnections = [
+      { peerId: "laptop", direction: "outgoing", endpoint: "ws://192.168.1.20:47830", carrier: "quic",
+        path: { kind: "direct-lan", rttMs: 7.2 } },
+      { peerId: "mini", direction: "incoming", carrier: "websocket",
+        remoteAddress: "192.168.1.30:54321", localAddress: "192.168.1.10:47830" },
+    ];
+    render(<FederationStatusControl desktopApi={{ readFederationActivity: async () => structuredClone(snapshot) }}
+      onOpen={vi.fn()} />);
+    const sky = await openSky();
+    const bodies = within(sky).getAllByRole("button").slice(0, 3);
+    expect(bodies.map((body) => body.getAttribute("aria-label"))).toEqual([
+      "Open Laptop Direct LAN · QUIC on the Star Map",
+      "Open Mini Direct LAN · WebSocket on the Star Map",
+      // Another instance holds that link, and its carrier is not known here.
+      "Open Relayed Via gateway on the Star Map",
+    ]);
+    expect([...screen.getByRole("group", { name: "Machines" }).children].map((chip) => chip.textContent))
+      .toEqual(["LaptopDirect LAN · QUIC", "MiniDirect LAN · WebSocket", "RelayedVia gateway"]);
+    fireEvent.focus(bodies[0]);
+    expect((await screen.findByRole("tooltip")).textContent).toBe([
+      "Laptop · Direct LAN · QUIC · 7 ms · outgoing",
+      "Straight to that computer on your network.",
+      "Found through ws://192.168.1.20:47830",
+      "Click to open on the Star Map",
+    ].join("\n"));
+    fireEvent.focus(bodies[1]);
+    await waitFor(() => expect(screen.getByRole("tooltip").textContent).toBe([
+      "Mini · Direct LAN · WebSocket · incoming",
+      "Straight to that computer on your network.",
+      "192.168.1.30:54321 → 192.168.1.10:47830",
+      "Click to open on the Star Map",
+    ].join("\n")));
   });
 
   it("keeps the profile apart from the host, draws only direct connections solid, and spreads a small federation", async () => {

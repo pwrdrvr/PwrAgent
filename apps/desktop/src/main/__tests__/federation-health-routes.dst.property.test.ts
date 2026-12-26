@@ -138,7 +138,8 @@ async function replay(commands: Command[]) {
       const link = links.get(rows[index]!);
       // A lost outgoing session keeps its row until the runtime hears of it.
       if (!link) expect([step, connection.direction, lost.length > 0]).toEqual([step, "outgoing", true]);
-      else expect([step, rows[index], shown(connection)]).toEqual([step, rows[index], link.carrier]);
+      else expect([step, rows[index], shown(connection), connection.carrier])
+        .toEqual([step, rows[index], link.carrier, link.session.carrier]);
     }
     for (const peer of peers) {
       const direct = links.has(`incoming:${peer.id}`) || links.has(`outgoing:${peer.id}`);

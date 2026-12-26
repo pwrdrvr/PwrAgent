@@ -3546,7 +3546,8 @@ export class DesktopFederationRuntime {
     }
     health.activeConnections = (this.server?.activeConnections() ?? [])
       .filter(conn => this.router?.getConnection(conn.peerId)?.wireVersion !== 3)
-      .map(conn => ({ ...conn, protocol: "legacy" }));
+      // The legacy protocol has no other carrier.
+      .map(conn => ({ ...conn, carrier: "websocket", protocol: "legacy" }));
     const incomingPeers = new Set(
       health.activeConnections
         .filter((conn) => conn.direction === "incoming")
@@ -3563,6 +3564,7 @@ export class DesktopFederationRuntime {
           direction: "incoming",
           ...active.ingress,
           ...(path ? { path } : {}),
+          carrier: active.carrier,
           protocol: "pwf3",
           pwf3Features: [...active.features],
         });
@@ -3574,11 +3576,13 @@ export class DesktopFederationRuntime {
       // registry entry, and it can describe the incoming half.
       const outgoing = this.client.wireVersion === 3 ? this.pwf3Session : undefined;
       const path = outgoing && sessionPath({ path: outgoing.carrierPath, relayed: outgoing.relayed });
+      const carrier = this.client.wireVersion === 3 ? outgoing?.carrier : "websocket";
       health.activeConnections.push({
         peerId: this.gatewayInstanceId,
         direction: "outgoing",
         endpoint: this.gatewayUrl,
         ...(path ? { path } : {}),
+        ...(carrier ? { carrier } : {}),
         protocol: this.client.wireVersion === 3 ? "pwf3" : "legacy",
         ...(outgoingPwf3 ? { pwf3Features: [...outgoingPwf3.features] } : {}),
       });
