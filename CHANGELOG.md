@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.6.43 - 2026-12-26
+- Factory - See why work is waiting and resume it when eligible. Continue from a setup proposal through to its first Factory PR.
+- Federation - See whether each link uses native QUIC or WebSocket. Stream large file pushes and resume from the last acknowledged byte. Preserve authorized Full Access when launching agents on paired computers.
+- Thread Ports - Find the selected thread's servers in its header or sidebar. Short-lived helper servers are grouped separately.
+- Pull Requests and Reviews - Keep PR stack positions consistent across threads. Published GitHub review artifacts identify the reviewer and omit local checkout paths.
+- Telemetry - Export OTLP through the OpenTelemetry SDK and distinguish data by host, profile, and runtime.
+- Thread Cards and Archiving - Restore committed line counts and include hibernated threads in repository archive quotas.
+
 ## v1.6.42 - 2026-12-25
 - Reviews - Use Daybreak access for managed reviews and keep the artifact reviewer open at the same place while other threads update.
 - Factory and Setup - Keep work on reachable computers moving when a peer goes offline. Explain ownership holds and show when a setup decision was refused.
