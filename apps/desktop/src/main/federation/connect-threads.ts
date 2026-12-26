@@ -85,7 +85,7 @@ export async function readConnectHistory(owner: ConnectThreadOwner, args: Fields
   if (!thread) throw refusal(E.ERR_SCOPE_DENIED);
   const { epoch, seq } = feed.select({ threadId: id, backend: source });
   const limit = Math.min(10, Number(args.get(2)));
-  const cached = position?.within?.window;
+  const cached = position?.cache;
   const { replay } = cached ? {} : await owner.read({
     backend: thread.source, threadId: thread.id, before: position?.before, limit: position?.within?.limit ?? limit, viewOnly: true,
     includeTurns: true, countsAsActivity: false, includeAccounting: false, preserveAutomaticArchive: true,

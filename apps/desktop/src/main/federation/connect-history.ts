@@ -9,40 +9,19 @@ type Message = Pick<AppServerThreadMessage, "id" | "role" | "text"> & {
   images?: number;
 };
 
+type Seek = { index: number; id: string; end: number };
 type Window = {
+  // Newest first. Continue by index, without copying the remaining prefix.
   messages: Message[];
-  previous?: string;
+  next?: HistoryPosition;
 };
 
 export type HistoryPosition = {
   before?: string;
   // Provider cursors address turns. A phone may still be inside a turn.
-  within?: {
-    id: string;
-    index: number;
-    end: number;
-    limit: number;
-    window?: Window;
-  };
+  within?: { limit: number; seek: Seek };
+  cache?: { window: Window; index: number };
 };
-
-function project(message: AppServerThreadMessage): Message {
-  const { id, role, text } = message;
-  return { id, role, text, kind: message.origin?.kind,
-    images: message.parts?.reduce((count, part) => count + Number(part.type === "image"), 0) };
-}
-
-// Keep a bounded snapshot per continuation, never provider entries, image
-// data or tool results. For larger windows re-seek by identity on demand.
-function snapshot(replay: AppServerThreadReplay): Window | undefined {
-  if (replay.messages.length > 2048) return;
-  let remaining = 512 * 1024;
-  for (const row of replay.messages) {
-    remaining -= row.text.length + row.id.length;
-    if (remaining < 0) return;
-  }
-  return { messages: replay.messages.map(project), previous: previous(replay) };
-}
 
 function previous(replay: AppServerThreadReplay) {
   return replay.pagination.hasPreviousPage ? replay.pagination.previousCursor : undefined;
@@ -68,55 +47,79 @@ function partId(id: string, start: number) {
   return "part-" + start + "-" + createHash("sha256").update(id, "utf16le").digest("hex");
 }
 
-function turn(message: Message, start: number, end: number, counted: boolean) {
-  const id = partId(message.id, start);
+// Only keep portable fields. Copy a short slice of a giant string so that
+// a retained substring cannot keep the entire provider response alive.
+function snapshot(replay: AppServerThreadReplay, position: HistoryPosition | undefined, limit: number): Window | undefined {
+  const cursor = previous(replay);
+  if (replay.pagination.hasPreviousPage && (!cursor || cursor === position?.before || Buffer.byteLength(cursor) > 16384)) return;
+  const { messages } = replay;
+  const within = position?.within;
+  const seek = within?.seek;
+  let index = seek?.index ?? messages.length - 1;
+  if (seek && (!messages[index] || partId(messages[index].id, 0) !== seek.id)) {
+    index = messages.findLastIndex(message => partId(message.id, 0) === seek.id);
+  }
+  if (seek && (index < 0 || messages[index]!.text.length < seek.end)) return;
+  const rows: Message[] = [];
+  let remaining = 512 * 1024;
+  let end = seek?.end ?? messages[index]?.text.length ?? 0;
+  while (index >= 0) {
+    const message = messages[index]!;
+    const start = startOfPart(message.text, end);
+    const id = partId(message.id, start);
+    remaining -= end - start + id.length;
+    if (remaining < 0 || rows.length >= 2048) {
+      return { messages: rows, next: {
+        before: position?.before,
+        within: { limit: within?.limit ?? limit, seek: { index, id: partId(message.id, 0), end } },
+      } };
+    }
+    const text = message.text.slice(start, end);
+    rows.push({
+      id, role: message.role, kind: message.origin?.kind,
+      text: text.length === message.text.length ? text : Buffer.from(text, "utf16le").toString("utf16le"),
+      images: start ? undefined : message.parts?.reduce((count, part) => count + Number(part.type === "image"), 0),
+    });
+    if (start) end = start;
+    else end = messages[--index]?.text.length ?? 0;
+  }
+  return { messages: rows, next: cursor ? { before: cursor } : undefined };
+}
+
+function turn(message: Message, counted: boolean) {
+  const { id } = message;
   const items = [];
   // Each independently readable part has its own UTF-8 segment offsets.
-  let at = start, offset = 0;
+  let at = 0, offset = 0;
   do {
-    const text = boundedText(message.text.slice(at, end), 10000);
+    const text = boundedText(message.text.slice(at), 10000);
     const item = tuple(id, message.role, text, connectOrigin(message.kind) ?? "local", offset);
     if (counted && !at && message.images) item.set(6, Math.min(255, message.images));
     items.push(item);
     at += text.length;
     offset += Buffer.byteLength(text);
-  } while (at < end);
+  } while (at < message.text.length);
   return tuple(id, items);
 }
 
 export function historyPage(replay: AppServerThreadReplay | undefined, position: HistoryPosition | undefined,
   limit: number, counted: boolean) {
-  const within = position?.within;
-  const window = within?.window;
-  const messages = window?.messages ?? replay!.messages;
-  const previousCursor = window ? window.previous : previous(replay!);
-  if (previousCursor && (previousCursor === position?.before || Buffer.byteLength(previousCursor) > 16384)) return;
-  if (replay?.pagination.hasPreviousPage && !previousCursor) return;
-  let index = within?.index ?? messages.length - 1;
-  if (within && messages[index]?.id !== within.id) index = messages.findLastIndex(row => row.id === within.id);
-  if (within && (index < 0 || messages[index]!.text.length < within.end)) return;
-  let end = within?.end ?? messages[index]?.text.length ?? 0;
+  const window = position?.cache?.window ?? (replay && snapshot(replay, position, limit));
+  if (!window) return;
+  let index = position?.cache?.index ?? 0;
   const turns = [];
   let left = units;
-  while (index >= 0 && turns.length < limit) {
-    const message = window ? window.messages[index]! : project(replay!.messages[index]!);
-    const start = startOfPart(message.text, end);
-    if (turns.length && end - start > left) break;
-    turns.push(turn(message, start, end, counted));
-    left -= end - start;
-    if (start) {
-      end = start;
-      break;
-    }
-    end = messages[--index]?.text.length ?? 0;
+  while (index < window.messages.length && turns.length < limit) {
+    const message = window.messages[index]!;
+    if (turns.length && message.text.length > left) break;
+    turns.push(turn(message, counted));
+    left -= message.text.length;
+    index++;
   }
   turns.reverse();
-  const next: HistoryPosition | undefined = index >= 0 ? {
-    before: position?.before,
-    within: { id: messages[index]!.id, index, end, limit: within?.limit ?? limit, window: window ?? snapshot(replay!) },
-  } : previousCursor ? { before: previousCursor } : undefined;
+  const next = index < window.messages.length ? { cache: { window, index } } : window.next;
   // A provider page containing only tool activity can still lead to text.
-  const anchor = turns[0]?.get(1) as string | undefined
-    ?? (previousCursor ? createHash("sha256").update(previousCursor).digest("hex") : undefined);
+  const anchor = window.messages[index - 1]?.id
+    ?? (window.next?.before ? createHash("sha256").update(window.next.before).digest("hex") : undefined);
   return { turns, next, anchor };
 }

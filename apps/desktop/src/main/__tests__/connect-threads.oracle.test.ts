@@ -227,12 +227,13 @@ it.each([16, 32, 64, 227, "long"] as const)("pages %s messages from one provider
     const ids = new Set<string>();
     let before: string | undefined;
     do {
-      const started = performance.now();
       const page = await readHistory(active.viewer, { ...thread, remote: owner.id }, before, size !== 16);
       const rows = transcriptItems(page.get(1));
       const bytes = [forwarded, delivered].map(spy => spy.mock.calls
         .filter(([frame]) => frame.lane === 2).map(([frame]) => frame.payload.length));
-      if (!before) console.log("initial history", size, bytes, performance.now() - started);
+      if (!before && size !== "long") {
+        for (const hopBytes of bytes) expect(hopBytes[0]).toBeLessThan(2600);
+      }
       for (const hopBytes of bytes) {
         expect(hopBytes).toHaveLength(1);
         expect(hopBytes[0]).toBeLessThan(65536);

@@ -427,6 +427,33 @@ it("never admits a stale, malformed or unbounded grant", () => {
   expect(() => allowedPins(Array(65).fill({ key, until: now + 1 }), now)).toThrow();
 });
 
+it("refills a giant message by bounded batches instead of rereading the provider per tap", async () => {
+  const text = "a".repeat(15999) + "📱".repeat(300000) + "end";
+  const read = vi.fn(async () => ({
+    replay: { ...empty.replay, messages: [{ id: "m", role: "assistant" as const, text }] },
+  }));
+  const f = await fixture(read);
+  try {
+    let anchor;
+    const parts: string[] = [];
+    do {
+      const reply = await f.call("thread.history", tuple(target, 10, anchor));
+      expect(reply.frameType).toBe(2);
+      expect(reply.payload.length).toBeLessThan(65536);
+      const page = record(body(reply.payload).get(1));
+      const turns = page.get(1);
+      if (!Array.isArray(turns)) throw new Error("missing history");
+      const segments = record(turns[0]).get(2);
+      if (!Array.isArray(segments)) throw new Error("missing message");
+      parts.unshift(segments.map(item => record(item).get(3)).join(""));
+      anchor = page.get(2);
+      expect(parts.length).toBeLessThan(50);
+    } while (anchor);
+    expect(parts.join("") === text).toBe(true);
+    expect(read).toHaveBeenCalledTimes(2);
+  } finally { f.close(); }
+});
+
 it("serves a bounded suffix of an oversized transcript and keeps the session", async () => {
   const f = await fixture(async request => request.limit === 1 ? empty : {
     replay: { ...empty.replay, messages: [{ id: "m", role: "user", text: "x".repeat(262145) }] },
