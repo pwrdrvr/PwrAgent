@@ -69,9 +69,42 @@ export function installImages(entry: AppServerThreadEntry, images: Map<number, s
   });
 }
 
-// A length-prefixed canonical record followed by its long UTF-8 fields in
-// field order. Four-byte byte strings in the record are lengths, never
-// offsets or references into another entry. No frame limit is relaxed.
+// A four-byte length in a CBOR byte string occupies five header bytes.
+// Normally only long fields use it. If many shorter fields overflow the
+// header, move every string that saves space into the same UTF-8 tail.
+function encodeRecord(metadata: DetCbor, compact: boolean) {
+  const fields: string[] = [];
+  let length = 4;
+  const record = mapLeaves(metadata, value => {
+    if (typeof value !== "string" || (!compact && value.length <= 1024)) return value;
+    const bytes = Buffer.byteLength(value);
+    if (bytes <= 4) return value;
+    if (/[\uD800-\uDFFF]/u.test(value)) invalid();
+    length += bytes;
+    fields.push(value);
+    if (length > maxEntry || fields.length * 5 > 256 * 1024) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+    const count = Buffer.alloc(4);
+    count.writeUInt32BE(bytes);
+    return count;
+  });
+  let header: Uint8Array;
+  try {
+    header = encodeCbor(record);
+  } catch (error) {
+    if (error instanceof CborSizeError) return undefined;
+    throw error;
+  }
+  if (length + header.length > maxEntry) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+  // Only copy the body once, after the header fits. Keep field order even
+  // when newly extracted strings precede the original long fields.
+  const data = Buffer.alloc(length + header.length);
+  data.writeUInt32BE(header.length);
+  data.set(header, 4);
+  let offset = 4 + header.length;
+  for (const field of fields) offset += data.write(field, offset);
+  return data;
+}
+
 export function entrySegments(entry: AppServerThreadEntry): HistorySegment[] {
   function clean(value: unknown, depth = 0): unknown {
     if (depth > 64) invalid();
@@ -87,32 +120,11 @@ export function entrySegments(entry: AppServerThreadEntry): HistorySegment[] {
     }
     return result;
   }
-  const fields: Buffer[] = [];
-  let length = 4;
   const copy = clean(entry.type === "message" ? { ...entry, text: "" } : entry) as AppServerThreadEntry;
   mapImageSlots(copy, (_, slot) => String(slot));
   const metadata = desktopEntry.parse(copy, "encode", []).wire;
-  const record = mapLeaves(metadata, value => {
-    if (typeof value !== "string" || value.length <= 1024) return value;
-    const bytes = Buffer.from(value);
-    length += bytes.length;
-    if (length > maxEntry) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
-    fields.push(bytes);
-    const count = Buffer.alloc(4);
-    count.writeUInt32BE(bytes.length);
-    return count;
-  });
-  let header: Uint8Array;
-  try {
-    header = encodeCbor(record);
-  } catch (error) {
-    if (error instanceof CborSizeError) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
-    throw error;
-  }
-  if (length + header.length > maxEntry) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
-  const size = Buffer.alloc(4);
-  size.writeUInt32BE(header.length);
-  const data = Buffer.concat([size, header, ...fields]);
+  const data = encodeRecord(metadata, false) ?? encodeRecord(metadata, true);
+  if (!data) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
   const pieces: HistorySegment[] = [];
   for (let start = 0; start < data.length; start += chunk) {
     pieces.push({ itemId: entry.id, role: "tool", origin: "desktop", offset: base + start,

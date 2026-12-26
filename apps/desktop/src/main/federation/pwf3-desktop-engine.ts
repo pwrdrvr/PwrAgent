@@ -3297,6 +3297,10 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         } while (restartFullRead || (before && rawTurns.length < limit));
         break;
       } catch (error) {
+        if (error instanceof Error && "code" in error && error.code === E.ERR_ITEM_TOO_LARGE) {
+          error.message = `This history page is too large to load remotely (PWF3 ${error.code}). Open the thread on its owning machine.`;
+          throw error;
+        }
         const retryable = error instanceof Error && "code" in error
           && (error.code === E.ERR_CONFLICT || error.code === E.ERR_CURSOR_EXPIRED);
         if (attempt >= maxRetries || signal.aborted || remainingBudgetMs() <= 0 || !retryable) throw error;

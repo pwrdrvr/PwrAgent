@@ -1687,6 +1687,37 @@ it("matches an attributed assistant message ahead of identical reasoning", async
   expect(legacy).not.toHaveBeenCalled();
 });
 
+it("preserves a 480-operation review across cold and cached desktop history pages", async () => {
+  const { backend, owner, methods, legacy } = await network(false);
+  const activity = {
+    type: "activity", id: "review", turn: { id: "review-child", rootTurnId: "parent" },
+    summary: "Ran 479 commands · Used 1 tool",
+    details: Array.from({ length: 480 }, (_, i) => ({
+      id: "exec-" + i, kind: "command", label: "Run " + i + " " + "界".repeat(75),
+      command: {
+        displayCommand: "display " + i + " " + "a".repeat(200),
+        rawCommand: "command " + i + " " + "b".repeat(200),
+        source: i === 479 ? "tool" : "shell",
+        output: "result " + i + " " + "🙂".repeat(1000),
+      },
+    })),
+  };
+  owner.entries.unshift(activity, { type: "activity", id: "setup", summary: "Environment setup", details: [] });
+  vi.spyOn(owner.desktop.registry, "getActiveTurnForThread").mockReturnValue(undefined);
+  const read = vi.spyOn(owner.desktop.registry, "readThread");
+  // Both the initial window and its continuation must agree with the local replay.
+  const full = await backend.readThread({ ...thread, limit: 3 });
+  expect(full.replay.entries).toEqual(owner.entries);
+  const latest = await backend.readThread({ ...thread, limit: 2 });
+  expect(latest.replay.pagination.previousCursor).toBe("pwf3:turn:setup");
+  const earlier = await backend.readThread({ ...thread, limit: 1, before: latest.replay.pagination.previousCursor });
+  expect([...earlier.replay.entries, ...latest.replay.entries]).toEqual(owner.entries);
+  expect(earlier.replay.pagination.hasPreviousPage).toBe(false);
+  expect(methods.filter(method => method === "thread.history").length).toBeGreaterThan(3);
+  expect(read).toHaveBeenCalledOnce();
+  expect(legacy).not.toHaveBeenCalled();
+});
+
 it.each(["sequence", "capture", "header"])("rejects native %s failures without a compatibility read", async mode => {
   const { client, legacy, owner } = await network(true);
   const backend = new DesktopRemoteBackend(() => client, () => [], new FederationRpcEndpoint({
@@ -1711,13 +1742,17 @@ it.each(["sequence", "capture", "header"])("rejects native %s failures without a
   };
   owner.entries.unshift(mode === "header" ? {
     type: "activity", id: "tool", turn: { id: "prior" }, summary: "tool",
-    details: Array.from({ length: 300 }, (_, i) => ({ id: String(i), kind: "command", label: "x".repeat(1000) })),
+    // Even with all useful strings out of line, the structure alone exceeds 256 KiB.
+    details: Array.from({ length: 12000 }, (_, i) => ({
+      id: "exec-" + i, kind: "command", label: "test", status: "completed",
+    })),
   } : {
     type: "message", id: "large", turn: { id: "prior" }, role: "assistant",
     text: "x".repeat(mode === "capture" ? 17 * 1024 * 1024 : 140000),
   });
   await expect(backend.readThread({ ...thread, limit: 2 })).rejects.toMatchObject({
     code: mode === "sequence" ? E.ERR_CURSOR_EXPIRED : E.ERR_ITEM_TOO_LARGE,
+    ...(mode !== "sequence" && { message: expect.stringContaining("owning machine") }),
   });
   expect(continuation).toHaveBeenCalledTimes(mode === "sequence" ? 4 : 0);
   expect(compat).not.toHaveBeenCalled();
