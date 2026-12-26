@@ -1202,6 +1202,47 @@ it("offers what threads started with as recents, on every computer that has it a
   expect(net.box.created.map(ran)).toMatchObject([{ model: "fast", reasoningEffort: "high", fastMode: true, executionMode: "default" }]);
 });
 
+it.each(["recent", "model"])("carries a tapped %s to another computer although it was already on show", async kind => {
+  const net = await network();
+  const { page: first } = await launchSheet(net);
+  start(first).click();
+  await vi.waitFor(() => expect(net.keychain.get("local." + gatewayId)).toContain('"recents"'), 5000);
+  // The other computer opens on something else. Only a choice moves there.
+  net.box.defaults = { model: "plain", reasoningEffort: "high" };
+  const page = await launch(net);
+  await page.newThread();
+  await page.picker();
+  if (kind === "model") page.tab("Codex");
+  const row = page.$(".model-row");
+  expect([row.querySelector(".name").textContent, row.getAttribute("aria-pressed")]).toEqual(["Fast one", "true"]);
+  row.click();
+  expect(sheetShows(page)).toMatchObject({ Model: "Fast one", Reasoning: "Medium", Speed: undefined });
+  if (page.$(".model-sheet").open) page.$(".model-sheet .sheet-done").click();
+  await page.pick("Computer", boxId);
+  await soon(() => expect(start(page).disabled).toBe(false));
+  expect(sheetShows(page)).toMatchObject({ Model: "Fast one", Reasoning: "Medium", Speed: undefined });
+});
+
+it("lets a person choose Persistent where it is the only level left", async () => {
+  const net = await network();
+  const { page } = await launchSheet(net);
+  net.box.backends = [{ ...catalog[0], models: [{ ...catalog[0].models[0], reasoningEfforts: ["persistent"], defaultReasoningEffort: undefined }] }];
+  await page.pick("Reasoning", "high");
+  await page.pick("Computer", boxId);
+  await soon(() => expect(page.shown("Model")).toBe("Choose reasoning"));
+  expect(start(page).disabled).toBe(true);
+  await page.picker();
+  const toggle = page.$(".persistent input");
+  expect([toggle.checked, toggle.disabled]).toEqual([false, false]);
+  toggle.click();
+  // There is no other level to go back to.
+  expect([toggle.checked, toggle.disabled]).toEqual([true, true]);
+  expect(page.shown("Reasoning")).toBe("Persistent");
+  page.$(".model-sheet .sheet-done").click();
+  start(page).click();
+  await soon(() => expect(net.box.created.map(ran)).toMatchObject([{ model: "fast", reasoningEffort: "persistent" }]));
+});
+
 it("records no recent for a Start that made no thread", async () => {
   const net = await network();
   const { page } = await launchSheet(net);

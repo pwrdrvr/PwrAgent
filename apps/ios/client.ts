@@ -1151,7 +1151,11 @@ function openDashboard(returnTo?: ReviewReturn) {
       void askImages().catch(() => {});
     };
     const model = new ModelPicker({
-      model: (on, id) => run(on, options => id === undefined ? picksOf() : pickModel(options, picksOf(), id)),
+      model: (on, id) => {
+        // The model on show keeps its level and speed. It only becomes a choice, if it was the computer's default.
+        const same = on === backend && settings()?.model?.id === id;
+        run(on, options => id === undefined ? picksOf() : same ? { ...picksOf(), model: id } : pickModel(options, picksOf(), id));
+      },
       // Access is not part of a recent. It stays as it is for the provider.
       recent: (on, picks) => run(on, () => ({ ...picks, access: picksOf().access })),
       setting,
