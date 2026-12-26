@@ -1750,6 +1750,37 @@ it.each([[0], [3], [1, 1], [1], [1, 2]].map(offsets => ({ offsets })))(
   },
 );
 
+it("downloads each image of a turn once when that turn ends", async () => {
+  const { client, legacy } = await network(false);
+  const backend = new DesktopRemoteBackend(() => client, () => [], new FederationRpcEndpoint({
+    localInstanceId: "viewer", remoteInstanceId: "owner", sendEnvelope: legacy,
+  }));
+  const ref = { owner: "owner", purpose: "transcriptMedia" as const, transferId: "shot", length: 1n,
+    mediaType: "image/png", digest: new Uint8Array(32), lifetime: 100n, name: "shot" };
+  const download = vi.spyOn(client.transfers, "transcriptMedia").mockResolvedValue({ ref, bytes: Buffer.from("x") });
+  let status: "in_progress" | "completed" = "in_progress";
+  vi.spyOn(client.history, "read").mockImplementation(async ({ limit }) => {
+    const earlier = { turnId: "one", items: entrySegments({
+      type: "message", id: "ask", role: "user", text: "ask", turn: { id: "one", status: "completed" },
+    }) };
+    const latest = { turnId: "two", items: [...entrySegments({
+      type: "activity", id: "a", summary: "work", turn: { id: "two", status },
+      details: [{ kind: "command", id: "d", label: "tool", images: [{ type: "image", url: "file:///shot.png" }] }],
+    }), { itemId: "a", role: "tool" as const, origin: "activity", offset: 1, content: ref }] };
+    return { ok: true, value: {
+      snapshot: { epoch: 1n, seq: 1n },
+      ...(limit === 1 ? { turns: [latest], earlierTurnId: "two" } : { turns: [earlier, latest] }),
+    } };
+  });
+  expect((await backend.readThread(thread)).threadStatus).toBe("active");
+  download.mockClear();
+  status = "completed";
+  const ended = await backend.readThread(thread);
+  expect(ended.threadStatus).toBe("idle");
+  expect(ended.replay.entries.at(-1)).toMatchObject({ details: [{ images: [{ url: "data:image/png;base64,eA==" }] }] });
+  expect(download).toHaveBeenCalledOnce();
+});
+
 it("rejects noncanonical slot names even when they coerce to an existing index", () => {
   expect(() => installImages({ id: "m", type: "message", text: "", role: "assistant",
     parts: [{ type: "image", url: "00" }] }, new Map([[0, "data:image/png;base64,eA=="]])))
