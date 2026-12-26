@@ -31,9 +31,31 @@ it.each(["list", "sweep"])("keeps a fresh advertisement when an older %s reports
     const fresh = await services.advertise(thread, { ...declaration, name: "fresh" });
     const lease = await services.lease("viewer", thread, fresh.serviceId);
     delayed.resolve(false);
-    await pending;
+    const result = await pending;
+    if (operation === "list") expect(result).toEqual([fresh]);
     expect(await services.list(thread)).toEqual([fresh]);
     expect(services.ownsLease("viewer", lease.leaseId, fresh.serviceId, fresh.port)).toBe(true);
+  } finally {
+    services.dispose();
+  }
+});
+
+it.each([true, false])("revalidates a protocol replacement during a delayed positive poll (present %s)", async present => {
+  const exists = vi.fn(async () => true);
+  const { services } = inventory(exists);
+  try {
+    await services.advertise(thread, declaration);
+    const delayed = Promise.withResolvers<boolean>();
+    exists.mockReturnValueOnce(delayed.promise);
+    const poll = services.list(thread);
+    const replacement = await services.advertise(thread, { ...declaration, protocol: "https" });
+    const lease = await services.lease("viewer", thread, replacement.serviceId);
+
+    exists.mockClear().mockResolvedValue(present);
+    delayed.resolve(true);
+    expect(await poll).toEqual(present ? [replacement] : []);
+    expect(exists).toHaveBeenCalledExactlyOnceWith(thread);
+    expect(services.ownsLease("viewer", lease.leaseId, replacement.serviceId, replacement.port)).toBe(present);
   } finally {
     services.dispose();
   }

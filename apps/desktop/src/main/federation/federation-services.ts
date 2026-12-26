@@ -302,15 +302,24 @@ export class FederationServices {
     const thread = serviceThread(threadInput);
     this.prune();
     const key = this.threadKey(thread);
-    const inventory = this.inventories.get(key);
-    if (!inventory || !await this.checkInventory(inventory)) return [];
-    this.prune();
-    if (this.inventories.get(key) !== inventory) return [];
-    if (serviceId !== undefined) {
-      const service = this.services.get(serviceId);
-      return service && sameThread(service, thread) ? [{ ...service }] : [];
+    let inventory = this.inventories.get(key);
+    while (inventory) {
+      const present = await this.checkInventory(inventory);
+      this.prune();
+      const current = this.inventories.get(key);
+      if (serviceId !== undefined) {
+        if (!present || current !== inventory) return [];
+        const service = this.services.get(serviceId);
+        return service && sameThread(service, thread) ? [{ ...service }] : [];
+      }
+      if (present && current === inventory) {
+        return Array.from(inventory.endpoints.values(), ({ service }) => ({ ...service }));
+      }
+      // Polls disconnect missing forwards. Check any replacement or declarations
+      // that survived a stale negative probe before reporting absence.
+      inventory = current;
     }
-    return Array.from(inventory.endpoints.values(), ({ service }) => ({ ...service }));
+    return [];
   }
 
   remove(threadInput: ServiceThread, serviceId: string): void {
