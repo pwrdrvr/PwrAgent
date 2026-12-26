@@ -18,8 +18,8 @@ export function inboxFleet(machines, { version = 11, scopes = 15 } = {}) {
     for (const [key, value] of row) if (value === undefined) row.delete(key);
     return row;
   }), 90, machines[0].id).set(4, machines[0].name);
-  const threads = () => machines.flatMap(({ id, state, threads = [] }) => state !== "included" ? [] : threads.map(({ id: thread, title, updatedAt }) =>
-    tuple(id, tuple(thread, undefined, undefined, title, undefined, 1, undefined, updatedAt).set(17, "codex").set(18, "recent").set(19, false))));
+  const threads = () => machines.flatMap(({ id, state, threads = [] }) => state !== "included" ? [] : threads.map(({ id: thread, title, updatedAt, attention = "recent" }) =>
+    tuple(id, tuple(thread, undefined, undefined, title, undefined, 1, undefined, updatedAt).set(17, "codex").set(18, attention).set(19, false))));
 
   function list(machine, call) {
     const oldest = call.get(2) === true, wanted = call.get(3), after = call.get(4), limit = Number(call.get(5) ?? machine.page ?? 50);

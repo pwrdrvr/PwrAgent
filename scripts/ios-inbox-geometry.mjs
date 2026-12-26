@@ -54,7 +54,7 @@ const machines = [
         { kind: "code", label: "Command", text: "pnpm db:migrate --env staging --only 20261201_add_checkout_state,20261203_backfill_checkout_state" }, { kind: "fact", label: "Folder", text: "~/work/storefront" },
         { kind: "warning", text: "This command uses the network." }] } }),
     waiting("s2", "todo", "Merge the retry fix once CI is green", 95, { project: "api", thread: "Orders retry storm", detail: "All 14 checks passed." }),
-  ], threads: [{ id: "a", title: "Ship the checkout redesign", updatedAt: ago(4) }, { id: "b", title: "Orders retry storm", updatedAt: ago(20) }] },
+  ], threads: [{ id: "a", title: "Ship the checkout redesign", updatedAt: ago(4), attention: "approval" }, { id: "b", title: "Orders retry storm", updatedAt: ago(20), attention: "review" }] },
   { id: id(2), name: "Mini", projects, items: [
     waiting("m1", "questionnaire", "Which region should the new queue use?", 22, { project: "api", thread: "Move orders to the regional queue",
       request: { title: "Codex has 2 questions", sections: [], choices: [{ id: "submit", label: "Send answers", effect: "allow", role: "primary" }, { id: "dismiss", label: "Dismiss", effect: "decline", role: "decline" }], fields: [
@@ -62,7 +62,8 @@ const machines = [
         { id: "d", label: "What should happen to the old queue?", kind: "single", required: true, options: [{ value: "drain", label: "Drain it, then delete it" }, { value: "keep", label: "Keep it for a week" }] }] } }),
     waiting("m2", "approval", "Codex wants to change 2 files", 210, { project: "api", thread: "Orders retry storm",
       request: { title: "Codex wants to change 2 files", fields: [], choices, sections: [{ kind: "diff", label: "src/queue/retry.ts", text: diff }, { kind: "diff", label: "src/queue/limits.ts", text: diff }] } }),
-  ], threads: [{ id: "c", title: "Move orders to the regional queue", updatedAt: ago(22) }] },
+  ], threads: [{ id: "c", title: "Move orders to the regional queue", updatedAt: ago(22), attention: "input" },
+    { id: "d", title: "Orders retry storm", updatedAt: ago(1), attention: "approval" }] },
 ];
 const travel = extra => ({ id: id(3), name: "Avery’s 16-inch MacBook Pro", ...extra });
 const scenes = {
