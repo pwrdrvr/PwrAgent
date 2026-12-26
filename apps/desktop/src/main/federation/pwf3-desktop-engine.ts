@@ -895,7 +895,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   let domain: ReturnType<typeof dispatcher> | undefined;
   const get = () => domain ??= dispatcher();
   const resources = createDesktopResourceAdapter({
-    ...access, filePushEnabled, inlineMedia: media.inline.bind(media),
+    ...access, filePushEnabled, filePushDirectory: desktop.push?.directory.bind(desktop.push),
+    inlineMedia: media.inline.bind(media),
     // Owner-scoped selectors only reach the retained-media readers. They
     // must never enter the generic filesystem or thread preview path.
     async ownerMedia(viewer, selector) {

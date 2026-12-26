@@ -1361,7 +1361,7 @@ function buildCommands() {
     connectImages: opt(array(row({ digest, mediaType: imageType }), maxConnectImages, 1)),
     messagingOrigin: opt(messagingOrigin),
   });
-  const pushedFile = row({ path: text(4096, 1), sizeBytes: u32, sha256: text(64, 64) });
+  const pushedFile = row({ path: text(4096, 1), sizeBytes: u53, sha256: text(64, 64) });
   const receiveHandoff = command(2, Pwf3GrantScope.SCOPE_THREAD_MANAGE | Pwf3GrantScope.SCOPE_THREAD_OPERATE
     | Pwf3GrantScope.SCOPE_BLOB_WRITE);
   const handoffResult = row({
@@ -2544,6 +2544,11 @@ function buildRegistry() {
     ] as const)),
   }), bulk, v => {
     const gate = resourceGate(v.purpose);
+    // Earlier hops validate file.push receipt sizes as u32. Reject before
+    // transferring bytes if any hop cannot represent the delivery result.
+    if (v.purpose === "filePush" && v.length > 0xffffffffn) {
+      return { ...gate, coreFeatureBits: gate.coreFeatureBits | Feature.CORE_BULK_WINDOW };
+    }
     if (v.direction === "download" && "url" in v.selector) {
       const { preview, offset, maxBytes, kind } = v.selector;
       if (v.purpose !== "transcriptMedia" || (preview && kind !== "image")

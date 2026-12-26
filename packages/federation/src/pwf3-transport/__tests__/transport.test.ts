@@ -671,3 +671,20 @@ it("keeps serving requests if the optional frame observer becomes unavailable", 
   p.client.close();
   p.server.close();
 });
+
+it("keeps lanes 1–4 writable with a full negotiated Lane 5 window and a blocked bulk carrier", () => {
+  const mux = new Mux();
+  mux.credit.enableBulkWindow();
+  for (let i = 0; i < 32; i++) mux.credit.change(5, 1, 256 * 1024);
+  expect(() => mux.credit.change(5, 2, 1)).toThrow();
+  expect(mux.credit.available).toBe(4 * 1024 * 1024);
+  mux.push(bulk(1), 0);
+  mux.push({ lane: 1, frameType: 3, streamId: 0, flags: 0, payload: fields(1) }, 0);
+  mux.push({ lane: 2, frameType: 4, streamId: 1, flags: 0, payload: fields(1) }, 0);
+  mux.push({ lane: 3, frameType: 1, streamId: 0, flags: 0, payload: fields(1) }, 0);
+  mux.push({ lane: 4, frameType: 1, streamId: 3, flags: 0, payload: Buffer.alloc(12) }, 0);
+  expect(Array.from({ length: 4 }, () => mux.take(lane => lane !== 5)?.frame.lane).sort()).toEqual([1, 2, 3, 4]);
+  expect(mux.take()).toBeUndefined();
+  mux.credit.change(5, 1, -262144);
+  expect(mux.take()?.frame.lane).toBe(5);
+});

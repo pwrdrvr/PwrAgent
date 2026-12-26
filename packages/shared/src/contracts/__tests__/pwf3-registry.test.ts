@@ -143,6 +143,14 @@ function wire(name: string): Map<number, DetCbor> {
   return result;
 }
 
+it("round-trips file.push results across the 32-bit byte boundary", () => {
+  const schema = commands["file.push"].result;
+  for (const sizeBytes of [0xffffffff, 2 ** 32, 2 ** 32 + 12345]) {
+    const result = { path: "/Downloads/item.bin", sizeBytes, sha256: "0".repeat(64) };
+    expect(decodeValue(schema, encodeValue(schema, result))).toEqual(result);
+  }
+});
+
 it("binds the dispatch to the same receipt, including the hash and the exact target", () => {
   const dispatch = wire("command.dispatch.turn.start");
   const receipt = wire("command.receipt.uncertain");

@@ -79,8 +79,10 @@ export const Pwf3CoreFeature = {
   CORE_STREAM_RELAY: 128n,
   CORE_NATIVE: 256n,
   CORE_CARRIER_UPGRADE: 512n,
+  // Independent Lane 5 credit and safe-integer file.push result sizes.
+  CORE_BULK_WINDOW: 1024n,
 } as const;
-export const PWF3_CORE_FEATURE_MASK = 1023n;
+export const PWF3_CORE_FEATURE_MASK = 2047n;
 export type Pwf3CoreFeature = typeof Pwf3CoreFeature[keyof typeof Pwf3CoreFeature];
 
 export const Pwf3PeerRole = { client: 1, owner: 2, gateway: 3, dual: 4 } as const;
