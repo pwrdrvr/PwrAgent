@@ -2,6 +2,7 @@ import type {
   AppServerReviewOutput,
   AppServerThreadReviewEntry,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import type { FederationHealthStatus } from "@pwragent/shared/contracts/federation";
 import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
 import "@testing-library/jest-dom/vitest";
 import {
@@ -12,7 +13,9 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ComponentProps } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { FederationDisplayLabelsProvider } from "../../../lib/federation-display-label";
 import { PullRequestLinkProvider } from "../../../lib/pull-request-links";
 import { checkLabelContentNameMatch } from "../../../test/ui-interaction-invariants";
 import { TranscriptReview } from "../TranscriptReview";
@@ -784,8 +787,11 @@ describe("TranscriptReview PR Artifact publishing", () => {
     id: "review-gh-1",
     review: "Clean implementation.",
     displayText: "Review of PR #5489",
+    reviewer: { backend: "codex", model: "gpt-5.6-sol", reasoningEffort: "high" },
     context: {
       workspacePath: "/repo/PwrAgent",
+      repositoryPath: "/private/checkouts/PwrAgent",
+      baseCommit: "b".repeat(40),
       headCommit: "a".repeat(40),
       pullRequest: {
         provider: "github.com",
@@ -805,7 +811,7 @@ describe("TranscriptReview PR Artifact publishing", () => {
 
   it("publishes a completed single-PR GitHub review to the Artifacts tab and opens the sanitized URL externally", async () => {
     const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
-    const publishPullRequestReviewArtifact = vi.fn(async () => ({
+    const publishPullRequestReviewArtifact = vi.fn(async (_request: { markdownBody: string }) => ({
       ok: true as const,
       created: true,
       artifactsTabUrl: "https://github.com/pwrdrvr/PwrAgent/pull/5489/artifacts",
@@ -836,6 +842,13 @@ describe("TranscriptReview PR Artifact publishing", () => {
       commitOid: "a".repeat(40),
       markdownBody: expect.stringContaining("No blocking defects found."),
     }));
+    const [{ markdownBody }] = publishPullRequestReviewArtifact.mock.calls[0]!;
+    expect(markdownBody).not.toContain("/repo/PwrAgent");
+    expect(markdownBody).not.toContain("/private/checkouts");
+    expect(markdownBody).toContain(`https://github.com/pwrdrvr/PwrAgent/compare/${"b".repeat(40)}...${"a".repeat(40)}`);
+    expect(markdownBody).toContain("Codex built-in");
+    expect(markdownBody).toContain("gpt-5.6-sol");
+    expect(markdownBody).toContain("high");
     expect(await screen.findByRole("status")).toHaveTextContent("Published to #5489 Artifacts");
 
     fireEvent.click(screen.getByRole("button", { name: "Open artifact" }));
@@ -962,5 +975,158 @@ describe("TranscriptReview PR Artifact publishing", () => {
       />,
     );
     expect(screen.queryByRole("button", { name: /Publish to .* Artifacts/ })).toBeNull();
+  });
+
+  describe("machine name option", () => {
+    const localContext = { key: "local-thread", title: "Local thread" };
+    const published = {
+      ok: true as const,
+      created: true,
+      artifactsTabUrl: "https://github.com/pwrdrvr/PwrAgent/pull/5489/artifacts",
+      artifact: {
+        number: 14,
+        name: "PwrAgent Code Review",
+        type: "generic",
+        url: "https://github.com/pwrdrvr/PwrAgent/pull/5489/artifacts/14",
+      },
+    };
+    const health = (localShortLabel?: string): FederationHealthStatus => ({
+      enabled: true,
+      role: "gateway",
+      status: "listening",
+      instanceId: "pwr_local-id",
+      localLabel: "Full-Host-Name.local",
+      localProfileName: "dev",
+      ...(localShortLabel ? { localShortLabel } : {}),
+      peers: [{
+        id: "peer-1", label: "Viewer-Full-Name", shortLabel: "Viewer",
+        role: "client", status: "connected", capabilities: [],
+      }],
+    });
+    const publish = vi.fn(async (_request: { markdownBody: string }) => published);
+    const card = (
+      shortName: string | undefined,
+      overrides: Partial<ComponentProps<typeof TranscriptReview>> = {},
+    ) => (
+      <FederationDisplayLabelsProvider health={health(shortName)}>
+        <TranscriptReview
+          desktopApi={{ publishPullRequestReviewArtifact: publish }}
+          directoryPaths={["/repo/PwrAgent"]}
+          entry={githubReviewEntry}
+          fileViewerContext={localContext}
+          {...overrides}
+        />
+      </FederationDisplayLabelsProvider>
+    );
+    const option = () => screen.queryByRole("checkbox", { name: /Include machine name/ });
+    const publishedBody = async (button: string): Promise<string> => {
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: button }));
+      });
+      return publish.mock.lastCall![0].markdownBody;
+    };
+
+    beforeEach(() => publish.mockClear());
+
+    it("publishes partial counts even when the lost finding has no usable title", async () => {
+      render(card(undefined, { entry: {
+        ...githubReviewEntry,
+        displayText: undefined,
+        output: undefined,
+        review: partialReviewText(["Valid", "", "Last"], 1),
+      } }));
+      const body = await publishedBody("Publish to #5489 Artifacts");
+      expect(body).toContain("# Partial review · 2 validated findings, 1 damaged finding");
+      expect(body).toContain("Overall verdict inconclusive.");
+    });
+
+    it("keeps consent and a delayed publish response with their original thread even if item IDs repeat", async () => {
+      const response = Promise.withResolvers<typeof published>();
+      publish.mockImplementationOnce(() => response.promise);
+      const { rerender } = render(card("Studio", { parentThreadId: "first" }));
+      fireEvent.click(option()!);
+      fireEvent.click(screen.getByRole("button", { name: "Publish to #5489 Artifacts" }));
+      expect(publish.mock.lastCall![0].markdownBody).toContain("Studio");
+      rerender(card("Studio", { parentThreadId: "second" }));
+      await act(async () => response.resolve(published));
+      expect({
+        consent: option()?.matches(":checked"),
+        staleStatus: screen.queryByRole("status")?.textContent,
+      }).toEqual({ consent: false, staleStatus: undefined });
+      expect(await publishedBody("Publish to #5489 Artifacts")).not.toContain("Studio");
+    });
+
+    it("checks linked workspaces once across cards sharing a transcript directory list", () => {
+      const reviews = 4;
+      const directories = 4;
+      let reads = 0;
+      const paths = Array.from({ length: directories }, (_, index) => `/other/${index}`);
+      paths[directories - 1] = "/repo/PwrAgent";
+      const directoryPaths = new Proxy(paths, {
+        get(target, key, receiver) {
+          if (typeof key === "string" && /^\d+$/.test(key)) reads++;
+          return Reflect.get(target, key, receiver);
+        },
+      });
+      const view = render(<>{Array.from({ length: reviews }, (_, index) => (
+        <div key={index}>{card("Studio", { directoryPaths })}</div>
+      ))}</>);
+      expect(view.container.querySelectorAll("input[type=checkbox]")).toHaveLength(reviews);
+      view.unmount();
+      // Each Markdown body also reads the first directory for relative images.
+      expect(reads).toBeLessThanOrEqual(directories + reviews);
+    });
+
+    it("publishes in one click without the name, and includes only the shown name once chosen", async () => {
+      render(card("Studio"));
+      expect(option()).not.toBeChecked();
+      expect(option()).toHaveAccessibleName("Include machine name: Studio");
+      expect(await publishedBody("Publish to #5489 Artifacts")).not.toContain("Studio");
+
+      fireEvent.click(option()!);
+      const body = await publishedBody("Republish");
+      expect(body).toContain("Studio");
+      expect(body).not.toMatch(/Full-Host-Name|pwr_local-id|Viewer|\/ dev/);
+
+      fireEvent.click(option()!);
+      expect(await publishedBody("Republish")).not.toContain("Studio");
+    });
+
+    it("clears the choice for another review and for a renamed machine", async () => {
+      const { rerender } = render(card("Studio"));
+      fireEvent.click(option()!);
+      expect(option()).toBeChecked();
+
+      rerender(card("Studio", { entry: { ...githubReviewEntry, id: "review-gh-2" } }));
+      expect(option()).not.toBeChecked();
+      rerender(card("Studio"));
+      expect(option()).not.toBeChecked();
+
+      fireEvent.click(option()!);
+      rerender(card("Laptop"));
+      expect(option()).not.toBeChecked();
+      expect(await publishedBody("Publish to #5489 Artifacts")).not.toMatch(/Studio|Laptop/);
+    });
+
+    it.each([
+      ["no short name", undefined, {}],
+      ["no known thread owner", "Studio", { fileViewerContext: undefined }],
+      ["a workspace this thread does not link", "Studio", { directoryPaths: ["/elsewhere/PwrAgent"] }],
+      ["no linked workspaces", "Studio", { directoryPaths: undefined }],
+    ] as const)("offers no name with %s, and still publishes", async (_case, shortName, overrides) => {
+      render(card(shortName, overrides as Partial<ComponentProps<typeof TranscriptReview>>));
+      expect(option()).toBeNull();
+      expect(await publishedBody("Publish to #5489 Artifacts")).not.toMatch(/Studio|Full-Host-Name/);
+    });
+
+    it("offers no name for a peer's thread", () => {
+      render(card("Studio", {
+        fileViewerContext: {
+          ...localContext,
+          federationTarget: { scope: "remote", instanceId: "peer-1" },
+        },
+      }));
+      expect(option()).toBeNull();
+    });
   });
 });

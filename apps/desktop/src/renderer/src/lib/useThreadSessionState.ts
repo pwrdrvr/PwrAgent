@@ -7074,6 +7074,7 @@ function normalizeReviewContext(
     : [];
   const headCommit = readTrimmedString(record.headCommit);
   const baseCommit = readTrimmedString(record.baseCommit);
+  const reviewedTree = readTrimmedString(record.reviewedTree);
   const snapshot = record.pullRequestSnapshot as Record<string, unknown> | undefined;
   const snapshotPr = snapshot && normalizeReviewPullRequest(snapshot.pullRequest);
   const pullRequestSnapshot = snapshot && snapshotPr
@@ -7097,6 +7098,7 @@ function normalizeReviewContext(
     ...(baseBranch ? { baseBranch } : {}),
     ...(headCommit ? { headCommit } : {}),
     ...(baseCommit ? { baseCommit } : {}),
+    ...(reviewedTree ? { reviewedTree } : {}),
     ...(pullRequestSnapshot ? { pullRequestSnapshot } : {}),
     ...(record.pullRequest === null || pullRequest
       ? { pullRequest: pullRequest ?? null }
