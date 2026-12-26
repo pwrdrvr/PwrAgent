@@ -3,14 +3,18 @@ const longestWaitMs = 600_000;
 /**
  * A failed Connect call. `code` is the service's own code when it refused, or
  * one of: network, timeout, protocol, signed_out, denied, expired, identity,
- * offline, closed. It is safe to log and carries no token or address.
+ * offline, closed. The code is safe to log and carries no token or address.
  */
 export class ConnectError extends Error {
   readonly retryAfterMs?: number;
 
   constructor(
     readonly code: string,
-    readonly detail: { status?: number; retryAfterMs?: number; serverTime?: number; closeCode?: number } = {},
+    readonly detail: {
+      status?: number; retryAfterMs?: number; serverTime?: number; closeCode?: number;
+      /** A page of the service that a 402 names. */
+      upgradeUrl?: string;
+    } = {},
   ) {
     super("PwrDrvr Connect: " + code + (detail.closeCode === undefined ? "" : " " + detail.closeCode));
     this.name = "ConnectError";

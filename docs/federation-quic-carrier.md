@@ -85,7 +85,7 @@ have no prefix.
 ## Shared relay
 
 `openRelay` in `packages/federation/src/pwf3-transport/shared-relay.ts` runs
-the same encrypted session through the session relay of the PwrApps Connect
+the same encrypted session through the session relay of the PwrDrvr Connect
 service (contract version 1). It then moves to QUIC in the same way, with the
 service's STUN and TURN servers. Without a direct path it stays on the relay.
 
@@ -126,6 +126,22 @@ and the default service, `https://connect.pwrapps.dev`, is for testing only.
   encrypted by the system's secure storage. Access tokens stay in memory.
   An account that this computer cannot decrypt counts as signed out. Its file
   stays until the next sign-in replaces it.
+- Settings names the account only when it belongs to a shared team. The service
+  sends no email address, and its label for a personal account ("Personal
+  workspace", or a generated ID) is not shown.
+- **Manage Connect account** opens `/dashboard` on the service's address.
+- A `402` or a `429 limit_reached` never ends the sign-in or replaces the device
+  key. Settings shows the reason until the same request works or 15 minutes
+  pass. After a `402` the device tries again every 5 minutes, or when
+  `Retry-After` says. `limit_reached` does not hold back other requests, because
+  ending a session is what makes room.
+- `GET /v1/usage` is read at most every 5 minutes, while someone looks at the
+  section. Its later fields (`billing`, `relay.enabled`, `turn.minutesUsed`,
+  `turn.minutesLimit`) are optional. A billing link is used only when it is on
+  the service's own address.
+- PwrAgent starts every PwrDrvr Connect link over the session relay, also one
+  that then moves to a direct path. A plan with the relay off or used up
+  therefore stops this route. Used-up TURN minutes do not.
 - Links that start over a direct WebSocket use Cloudflare's STUN server, but
   only while this computer is signed in.
 

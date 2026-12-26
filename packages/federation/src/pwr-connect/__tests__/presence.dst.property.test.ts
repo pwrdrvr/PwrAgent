@@ -201,6 +201,31 @@ describe("Connect device socket", () => {
     presence.stop();
   });
 
+  it("comes back by itself once a refusal by the account's plan is lifted", async () => {
+    // A 402 used to end in "failed", which only another sign-in or a restart could leave.
+    const refusal = fc.record({
+      status: fc.constantFrom(402, 429), retryAfterMs: fc.option(fc.integer({ min: 0, max: 600_000 }), { nil: undefined }),
+      code: fc.constantFrom("subscription_required", "limit_reached", "something_new"), ms: fc.integer({ min: 1, max: 900_000 }),
+    });
+    await fc.assert(fc.asyncProperty(fc.array(refusal, { minLength: 1, maxLength: 4 }), async refusals => {
+      vi.clearAllTimers();
+      const { service, presence, states } = setup();
+      presence.start();
+      await tick(1);
+      for (const { code, ms, ...detail } of refusals) {
+        service.refuse = new ConnectError(code, detail);
+        service.socket?.drop(1006);
+        await tick(ms);
+      }
+      service.refuse = undefined;
+      await tick(600_001);
+      expect(presence.state).toBe("online");
+      expect(states).not.toContain("failed");
+      presence.stop();
+      await tick(3000);
+    }), { numRuns: 50 });
+  });
+
   it("stops when returning cannot help", async () => {
     const refused = (code: string, detail = {}) => new ConnectError(code, detail);
     const cases: [ConnectError, PresenceState][] = [

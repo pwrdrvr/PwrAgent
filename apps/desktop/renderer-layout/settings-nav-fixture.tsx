@@ -329,17 +329,23 @@ async function connectScenario(request: CloudflareSetupRequest): Promise<Cloudfl
 function directConnections(state: string): FederationDirectConnectionsStatus {
   const signedOut: PwrDrvrConnectStatus = {
     origin: "https://connect.example.test", account: "signed_out", presence: "stopped", computers: [],
+    manageUrl: "https://connect.example.test/dashboard",
   };
   const computers = [
     { name: "MacBook Air", self: true, online: true, paired: false },
     { name: "Mac Studio", self: false, online: true, paired: true },
     { name: "build-box-with-a-long-unbroken-host-name.lab.example.test", self: false, online: false, paired: false },
   ];
-  const signedIn: PwrDrvrConnectStatus = { ...signedOut, account: "signed_in", workspace: "Home", computers };
+  const signedIn: PwrDrvrConnectStatus = { ...signedOut, account: "signed_in", computers };
+  const upgradeUrl = "https://connect.example.test/billing";
   const connect: Record<string, PwrDrvrConnectStatus> = {
     wait: { ...signedOut, account: "signing_in" },
     failed: { ...signedOut, notice: "sign_in_expired" },
     in: { ...signedIn, presence: "online" },
+    team: { ...signedIn, presence: "online", team: "Example Robotics Platform Engineering" },
+    unpaid: { ...signedIn, presence: "waiting", limit: { kind: "subscription_required", upgradeUrl } },
+    relay: { ...signedIn, presence: "online", limit: { kind: "relay_used_up", upgradeUrl } },
+    refused: { ...signedOut, limit: { kind: "subscription_required", upgradeUrl } },
     offline: { ...signedIn, presence: "waiting" },
     revoked: { ...signedOut, notice: "device_revoked" },
   };

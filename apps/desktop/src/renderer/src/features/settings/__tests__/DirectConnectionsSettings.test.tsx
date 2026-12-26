@@ -23,9 +23,10 @@ afterEach(() => {
 
 const signedOut: PwrDrvrConnectStatus = {
   origin: "https://connect.example.test", account: "signed_out", presence: "stopped", computers: [],
+  manageUrl: "https://connect.example.test/dashboard",
 };
 const signedIn: PwrDrvrConnectStatus = {
-  ...signedOut, account: "signed_in", workspace: "Home", presence: "online",
+  ...signedOut, account: "signed_in", presence: "online",
   computers: [
     { name: "Laptop", self: true, online: true, paired: false },
     { name: "Studio", self: false, online: true, paired: true },
@@ -251,6 +252,51 @@ describe("DirectConnectionsSettings", () => {
     const { container } = await renderSettings(status({ connect: { ...signedOut, notice } }));
     expect(screen.getByText(title)).toBeVisible();
     expect(chip(container)).toBe(label);
+    expect(screen.getByRole("button", { name: "Sign in again" })).toBeEnabled();
+  });
+
+  it("names the account only when it is a team's, and links to the page that manages it", async () => {
+    const personal = await renderSettings(status({ connect: signedIn }));
+    expect(personal.container).toHaveTextContent("Signed in on connect.example.test.");
+    expect(personal.container).not.toHaveTextContent(/workspace|PwrApps/i);
+    expect(screen.getByRole("link", { name: "Manage Connect account" }))
+      .toHaveAttribute("href", "https://connect.example.test/dashboard");
+    personal.unmount();
+
+    const team = await renderSettings(status({ connect: { ...signedIn, team: "Example Robotics" } }));
+    expect(team.container).toHaveTextContent("Signed in to Example Robotics on connect.example.test.");
+    team.unmount();
+
+    await renderSettings(status());
+    expect(screen.queryByRole("link", { name: "Manage Connect account" })).toBeNull();
+  });
+
+  it.each([
+    ["subscription_required", "waiting", "PwrDrvr Connect needs a subscription", "Subscription needed"],
+    ["limit_reached", "waiting", "Your Connect account is at its limit", "Limit reached"],
+    ["subscription_required", "failed", "PwrDrvr Connect refused this computer", "Action needed"],
+    ["relay_used_up", "online", "This month's Connect relay allowance is used up", "Online"],
+    ["relay_off", "online", "Your Connect plan doesn't include the relay", "Online"],
+    ["relay_used_up", "waiting", "Can't reach PwrDrvr Connect", "Offline"],
+  ] as const)("explains %s while the device is %s, and stays signed in", async (kind, presence, title, label) => {
+    const upgradeUrl = "https://connect.example.test/billing";
+    const { container } = await renderSettings(status({ connect: { ...signedIn, presence, limit: { kind, upgradeUrl } } }));
+    expect(screen.getByText(title)).toBeVisible();
+    expect(container.querySelectorAll(".tailscale-setup__notice")).toHaveLength(1);
+    expect(chip(container)).toBe(label);
+    expect(screen.getByRole("button", { name: "Sign out" })).toBeEnabled();
+    const plans = screen.queryByRole("link", { name: "View plans" });
+    if (presence === "failed" || label === "Offline") expect(plans).toBeNull();
+    else expect(plans).toHaveAttribute("href", upgradeUrl);
+  });
+
+  it("explains a sign-in that the plan refused, without a link the service did not name", async () => {
+    const { container } = await renderSettings(status({ connect: { ...signedOut, limit: { kind: "subscription_required" } } }));
+    expect(chip(container)).toBe("Subscription needed");
+    expect(screen.getByText(/Sign-in didn't finish/)).toBeVisible();
+    expect(screen.queryByText(/still signed in/)).toBeNull();
+    expect(screen.queryByRole("link", { name: "View plans" })).toBeNull();
+    expect(screen.getByRole("link", { name: "Manage Connect account" })).toBeVisible();
     expect(screen.getByRole("button", { name: "Sign in again" })).toBeEnabled();
   });
 

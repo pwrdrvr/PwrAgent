@@ -1,6 +1,7 @@
 import fc from "fast-check";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ConnectClient } from "@pwragent/federation/pwr-connect/client";
+import { ConnectError } from "@pwragent/federation/pwr-connect/errors";
 import type { PwrDrvrConnectAccount } from "../federation/cloudflare-setup-storage";
 import { generateFederationIdentityKeyPair } from "../federation/federation-identity";
 import { PwrDrvrConnect, type PwrDrvrConnectHost } from "../federation/pwrdrvr-connect";
@@ -23,8 +24,17 @@ class World {
   directoryMs: number[] = [];
   saveMs = 0;
   saveFails = false;
+  /** Whether the account may use the service. Signing in works either way. */
+  paid = true;
+  usage?: unknown;
+  usageReads = 0;
+  /** What the directory answers instead of its list. */
+  directoryRefusal?: { status: number; body: unknown; retryAfter?: number };
+  directoryReads = 0;
   /** Whether the service answers at all. */
   reachable = true;
+  /** The address in the settings, as the operator typed it. */
+  address = origin;
   disk?: PwrDrvrConnectAccount;
 
   fetch = async (input: unknown, init?: RequestInit) => {
@@ -47,7 +57,17 @@ class World {
     // Access tokens end with their login.
     const token = new Headers(init?.headers).get("authorization")?.replace("DPoP for-", "");
     if (!this.live.has(token ?? "")) return json({ error: "invalid_token" }, 401);
+    if (!this.paid) return json({ error: "subscription_required", upgradeUrl: origin + "/billing" }, 402);
+    if (path === "/v1/usage") {
+      this.usageReads++;
+      return json(this.usage ?? {});
+    }
     if (path === "/v1/devices") {
+      this.directoryReads++;
+      if (this.directoryRefusal) {
+        const { status, body, retryAfter } = this.directoryRefusal;
+        return new Response(JSON.stringify(body), { status, headers: retryAfter ? { "Retry-After": String(retryAfter) } : {} });
+      }
       const devices = this.devices;
       const ms = this.directoryMs.shift();
       if (ms) await new Promise(resolve => setTimeout(resolve, ms));
@@ -64,7 +84,7 @@ class World {
         if (this.saveFails) throw new Error("The key store is locked.");
         this.disk = account && structuredClone(account);
       },
-      openExternal: async () => {}, origin: () => origin,
+      openExternal: async () => {}, origin: () => this.address,
     });
     const attach = () => connect.attach({
       name: "Studio", roles: ["viewer"], identityPrivateKeyPem, trusted: () => false, paired: () => new Set(),
@@ -277,4 +297,161 @@ it("reads the directory again after a read failed", async () => {
   await tick(10);
   expect((await connect.status()).computers).toMatchObject([{ name: "first" }]);
   connect.detach();
+});
+
+it("keeps the sign-in and the device key while the account is unpaid, and returns by itself once it is paid", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(fc.boolean(), { minLength: 1, maxLength: 5 }), async plan => {
+    vi.clearAllTimers();
+    const world = new World();
+    vi.stubGlobal("fetch", world.fetch);
+    const { connect, attach } = world.process();
+    await attach();
+    world.paid = plan[0]!;
+    await connect.signIn();
+    const stored = structuredClone(world.disk);
+    expect(stored?.login).toBeDefined();
+    for (const paid of plan) {
+      world.paid = paid;
+      // Losing the socket makes the device enroll again, which is where an unpaid account is refused.
+      await attach();
+      await tick(400_000);
+      expect(await connect.status()).toMatchObject({ account: "signed_in", presence: paid ? "online" : "waiting" });
+      expect((await connect.status()).limit).toEqual(
+        paid ? undefined : { kind: "subscription_required", upgradeUrl: origin + "/billing" });
+      expect(world.disk).toEqual(stored);
+    }
+    world.paid = true;
+    await tick(400_000);
+    const { presence, limit, notice } = await connect.status();
+    expect([presence, limit, notice]).toEqual(["online", undefined, undefined]);
+    connect.detach();
+    await tick(3000);
+  }), { numRuns: dstRunCount(20) });
+});
+
+it("explains a sign-in that the plan refused, and keeps the key for the next one", async () => {
+  const world = new World();
+  vi.stubGlobal("fetch", world.fetch);
+  const { connect, attach } = world.process();
+  await attach();
+  await connect.signIn();
+  await connect.signOut();
+  const key = world.disk!.privateKeyPem;
+  const signIn = browser.login;
+  browser.login = async () => {
+    throw new ConnectError("subscription_required", { status: 402, upgradeUrl: origin + "/billing" });
+  };
+  await connect.signIn();
+  const refused = await connect.status();
+  expect(refused).toMatchObject({ account: "signed_out", limit: { kind: "subscription_required", upgradeUrl: origin + "/billing" } });
+  expect(refused.notice).toBeUndefined();
+  expect(world.disk!.privateKeyPem).toBe(key);
+  browser.login = signIn;
+  await connect.signIn();
+  expect((await connect.status()).limit).toBeUndefined();
+  expect(world.disk).toMatchObject({ privateKeyPem: key, login: {} });
+  connect.detach();
+});
+
+it("reads usage only for whoever looks at it, and says when the relay is used up", async () => {
+  const world = new World();
+  vi.stubGlobal("fetch", world.fetch);
+  const usage = (bytes: number, more = {}) => ({
+    limits: { relayBytesPerMonth: 1_000_000 }, devices: 1, sessions: 0, relay: { month: "2026-12", bytes, reserved: 0 },
+    turn: { day: "2026-12-24", issued: 0, bytesMeasured: false }, ...more,
+  });
+  world.usage = usage(1_000_000);
+  const { connect, attach } = world.process();
+  await attach();
+  await connect.signIn();
+  await tick(600_000);
+  expect(world.usageReads).toBe(0);
+  for (let polls = 0; polls < 50; polls++) {
+    await connect.status();
+    await tick(5000);
+  }
+  expect(world.usageReads).toBe(1);
+  expect((await connect.status()).limit).toEqual({ kind: "relay_used_up" });
+  world.usage = usage(1_000_000, { billing: { relayBytesLimit: 2_000_000, upgradeUrl: origin + "/billing" } });
+  await tick(300_000);
+  await connect.status();
+  await tick(10);
+  expect((await connect.status()).limit).toBeUndefined();
+  expect(world.usageReads).toBe(2);
+  connect.detach();
+});
+
+it("does not repeat a refused directory read before the service allows it", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.constantFrom({ status: 429, error: "limit_reached", ms: 60_000 }, { status: 402, error: "subscription_required", ms: 300_000 }),
+    fc.option(fc.integer({ min: 10, max: 600 }), { nil: undefined }),
+    async ({ status, error, ms }, retryAfter) => {
+      vi.clearAllTimers();
+      const world = new World();
+      vi.stubGlobal("fetch", world.fetch);
+      world.devices = [{ deviceId: "d", publicKey: "x", name: "first", roles: [] }];
+      world.directoryRefusal = { status, body: { error }, retryAfter };
+      const { connect, attach } = world.process();
+      await attach();
+      await connect.signIn();
+      await tick(1600);
+      expect(world.directoryReads).toBe(1);
+      const wait = retryAfter === undefined ? ms : retryAfter * 1000;
+      // Settings asks for the status every 5 seconds.
+      for (let waited = 1600; waited + 5000 < wait; waited += 5000) {
+        await connect.status();
+        await tick(5000);
+      }
+      expect(world.directoryReads).toBe(1);
+      world.directoryRefusal = undefined;
+      await tick(10_000);
+      await connect.status();
+      await tick(10);
+      expect((await connect.status()).computers).toMatchObject([{ name: "first" }]);
+      connect.detach();
+      await tick(3000);
+    }), { numRuns: dstRunCount(20) });
+});
+
+it("says nothing about a limit while the route is not in use", async () => {
+  const world = new World();
+  vi.stubGlobal("fetch", world.fetch);
+  const { connect, attach } = world.process();
+  await attach();
+  world.paid = false;
+  await connect.signIn();
+  await tick(10);
+  expect((await connect.status()).limit).toMatchObject({ kind: "subscription_required" });
+  connect.detach();
+  expect(await connect.status()).toMatchObject({ account: "signed_in", presence: "stopped" });
+  expect((await connect.status()).limit).toBeUndefined();
+});
+
+it("links only to the service in the settings, whatever that was before", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.boolean(), fc.array(fc.constantFrom(origin, "https://other.example.test", "not a url", "ftp://other.example.test"), { minLength: 1, maxLength: 4 }),
+    async (refused, addresses) => {
+      vi.clearAllTimers();
+      const world = new World();
+      vi.stubGlobal("fetch", world.fetch);
+      const { connect, attach } = world.process();
+      await attach();
+      const signIn = browser.login;
+      if (refused) {
+        browser.login = async () => {
+          throw new ConnectError("subscription_required", { status: 402, upgradeUrl: origin + "/billing" });
+        };
+      }
+      await connect.signIn();
+      browser.login = signIn;
+      expect((await connect.status()).limit?.upgradeUrl).toBe(refused ? origin + "/billing" : undefined);
+      for (const address of addresses) {
+        world.address = address;
+        const { limit, manageUrl } = await connect.status();
+        expect(manageUrl).toBe(address.startsWith("https:") ? address + "/dashboard" : undefined);
+        if (limit?.upgradeUrl) expect(limit.upgradeUrl).toBe(address + "/billing");
+      }
+      connect.detach();
+      await tick(3000);
+    }), { numRuns: dstRunCount(30) });
 });

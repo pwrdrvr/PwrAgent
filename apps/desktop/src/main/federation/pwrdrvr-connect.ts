@@ -1,12 +1,15 @@
 import { browserLogin } from "@pwragent/federation/pwr-connect/browser-login";
-import { ConnectClient, connectOrigin } from "@pwragent/federation/pwr-connect/client";
-import type { DeviceRole, Join } from "@pwragent/federation/pwr-connect/contract";
+import { ConnectClient, connectOrigin, planRefusal, type PlanRefusal } from "@pwragent/federation/pwr-connect/client";
+import type { DeviceRole, Join, Usage } from "@pwragent/federation/pwr-connect/contract";
 import { ConnectError } from "@pwragent/federation/pwr-connect/errors";
 import { DeviceKey, vouch } from "@pwragent/federation/pwr-connect/key";
 import { ConnectPresence, type PresenceState } from "@pwragent/federation/pwr-connect/presence";
 import { capability, ConnectRendezvous } from "@pwragent/federation/pwr-connect/rendezvous";
+import { relayStopped } from "@pwragent/federation/pwr-connect/usage";
 import type { RelayLink } from "@pwragent/federation/pwf3-transport/shared-relay";
-import type { PwrDrvrConnectNotice, PwrDrvrConnectStatus } from "@pwragent/shared/contracts/federation-direct-connections";
+import type {
+  PwrDrvrConnectLimit, PwrDrvrConnectNotice, PwrDrvrConnectStatus,
+} from "@pwragent/shared/contracts/federation-direct-connections";
 import type { PwrDrvrConnectAccount } from "./cloudflare-setup-storage";
 
 /**
@@ -24,6 +27,8 @@ export const PWRDRVR_CONNECT_ENDPOINT = "pwrdrvr-connect://gateway";
 const stunServers = [{ urls: ["stun:stun.cloudflare.com:3478"] }];
 // A start or a wake opens the socket and dials at the same moment.
 const onlineMs = 10_000;
+// Read only while someone looks at Settings. The service limits requests for each address.
+const usageMs = 300_000;
 
 /** The part of the Federation runtime that is running now. */
 export interface PwrDrvrConnectHost {
@@ -51,6 +56,30 @@ export interface PwrDrvrConnectDependencies {
 
 const platforms: Partial<Record<NodeJS.Platform, string>> = { darwin: "macos", win32: "windows" };
 const codeOf = (error: unknown) => error instanceof ConnectError ? error.code : "failed";
+/** The service at the address in the settings, unless that is not one. */
+function serviceAt(address: string) {
+  try {
+    return connectOrigin(address);
+  } catch {
+    return undefined;
+  }
+}
+const limitOf = ({ code: kind, upgradeUrl }: PlanRefusal): PwrDrvrConnectLimit =>
+  ({ kind, ...(upgradeUrl ? { upgradeUrl } : {}) });
+
+/**
+ * The name of a shared team, or nothing for a personal account. The service
+ * calls a personal account "Personal workspace", or sends a generated ID for
+ * one nobody named. Neither means anything to a person using PwrAgent.
+ */
+export function teamName({ id, name }: { id: string; name: string }) {
+  const shown = name.trim();
+  const unnamed = !shown || shown === id
+    || /^(personal|unnamed)( (workspace|space|account))?$/i.test(shown)
+    || /^(a-)?[0-9a-f]{16,}$/i.test(shown)
+    || /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(shown);
+  return unnamed ? undefined : shown;
+}
 
 interface SigningIn {
   stopping: AbortController;
@@ -61,6 +90,8 @@ interface Active {
   client: ConnectClient;
   presence: ConnectPresence;
   rendezvous: ConnectRendezvous<RelayLink>;
+  usage?: Usage;
+  usageReadAt?: number;
 }
 
 /** A directory entry as `status` shows it. Checking its signature once is enough. */
@@ -85,7 +116,11 @@ export class PwrDrvrConnect {
   private directoryShown = 0;
   /** The list on hand is older than the directory. The next `status` reads it again. */
   private directoryStale = false;
+  /** In `performance.now()` time. A refused read must not repeat with every `status`. */
+  private directoryRetryAt = 0;
   private notice?: PwrDrvrConnectNotice;
+  /** Why the last sign-in was refused, when that was the account's plan. */
+  private signInLimit?: PwrDrvrConnectLimit;
   private signingIn?: SigningIn;
 
   constructor(private readonly deps: PwrDrvrConnectDependencies) {}
@@ -97,6 +132,8 @@ export class PwrDrvrConnect {
       this.deactivate();
       this.client = undefined;
       this.loading = undefined;
+      // They tell of the service that was used before.
+      this.notice = this.signInLimit = undefined;
     }
     this.loading ??= (async () => {
       await this.saving.catch(() => undefined);
@@ -184,6 +221,7 @@ export class PwrDrvrConnect {
       ended: id => rendezvous.ended(id),
       directory: () => {
         if (this.active !== active) return;
+        this.directoryRetryAt = 0;
         // Only Settings shows the list. Reading it for every computer that comes or goes
         // would use up the requests that all computers behind one address share.
         if (this.computers.length) this.directoryStale = true;
@@ -230,9 +268,35 @@ export class PwrDrvrConnect {
       }));
       this.deps.changed?.();
     } catch (error) {
-      if (this.active === active) this.directoryStale = true;
+      if (this.active === active) {
+        this.directoryStale = true;
+        this.directoryRetryAt = performance.now() + (error instanceof ConnectError ? error.retryAfterMs ?? 0 : 0);
+      }
       this.deps.log?.("PwrDrvr Connect directory could not be read", { code: codeOf(error) });
     }
+  }
+
+  private async readUsage(active: Active) {
+    const now = performance.now();
+    if (active.usageReadAt !== undefined && now - active.usageReadAt < usageMs) return;
+    active.usageReadAt = now;
+    try {
+      active.usage = await active.client.usage();
+      if (this.active === active) this.deps.changed?.();
+    } catch (error) {
+      this.deps.log?.("PwrDrvr Connect usage could not be read", { code: codeOf(error) });
+    }
+  }
+
+  private limit(): PwrDrvrConnectLimit | undefined {
+    const { active, client } = this;
+    if (!client?.login) return this.signInLimit;
+    // A route that is not in use is not held back by anything, and does not try again.
+    if (!active) return undefined;
+    const upgradeUrl = active.usage?.billing?.upgradeUrl ?? undefined;
+    if (client.refusal) return limitOf({ upgradeUrl, ...client.refusal });
+    const kind = active.usage && relayStopped(active.usage);
+    return kind && { kind, ...(upgradeUrl ? { upgradeUrl } : {}) };
   }
 
   /** Runs one browser sign-in. Resolves with the outcome, which `status` also shows. */
@@ -240,7 +304,7 @@ export class PwrDrvrConnect {
     if (this.signingIn) throw new Error("A PwrDrvr Connect sign-in is already open.");
     const signing: SigningIn = { stopping: new AbortController() };
     this.signingIn = signing;
-    this.notice = undefined;
+    this.notice = this.signInLimit = undefined;
     this.deps.changed?.();
     try {
       await this.load();
@@ -250,11 +314,11 @@ export class PwrDrvrConnect {
       const client = this.createClient({ origin, privateKeyPem });
       await client.discover();
       signing.stopping.signal.throwIfAborted();
-      await browserLogin(client, url => {
-        signing.url = url;
-        void this.deps.openExternal(url).catch(() => undefined);
-      }, signing.stopping.signal);
       try {
+        await browserLogin(client, url => {
+          signing.url = url;
+          void this.deps.openExternal(url).catch(() => undefined);
+        }, signing.stopping.signal, () => this.saving);
         await this.saving;
         signing.stopping.signal.throwIfAborted();
         if (this.origin !== origin) throw new ConnectError("invalid_origin");
@@ -271,7 +335,9 @@ export class PwrDrvrConnect {
       this.deps.log?.("PwrDrvr Connect sign-in did not finish", { code });
       if (signing.stopping.signal.aborted) return;
       if (code === "device_revoked") this.forget();
-      this.notice = code === "device_revoked" ? code
+      const refused = planRefusal(error);
+      if (refused) this.signInLimit = limitOf(refused);
+      else this.notice = code === "device_revoked" ? code
         : code === "expired" ? "sign_in_expired" : code === "denied" ? "sign_in_denied" : "sign_in_failed";
     } finally {
       this.signingIn = undefined;
@@ -291,7 +357,7 @@ export class PwrDrvrConnect {
   /** Signs out here even when the service cannot be told. The device key stays. */
   async signOut() {
     await this.load();
-    this.notice = undefined;
+    this.notice = this.signInLimit = undefined;
     this.deactivate();
     // Handled from the start: this can fail while the key store is still writing.
     const signedOut = this.client?.signOut().catch(error => {
@@ -322,15 +388,23 @@ export class PwrDrvrConnect {
   async status(): Promise<PwrDrvrConnectStatus> {
     await this.load().catch(() => undefined);
     const { active, client, host, notice, signingIn } = this;
-    if (active && this.directoryStale) void this.readDirectory(active);
+    if (active && this.directoryStale && performance.now() >= this.directoryRetryAt) void this.readDirectory(active);
+    // The service answers this only for a computer that is enrolled.
+    if (active?.presence.state === "online") void this.readUsage(active);
     const login = client?.login;
+    const team = login && teamName(login.workspace);
+    // An address that is not a URL leaves the last service in use. Nothing may link to that one.
+    const service = serviceAt(this.deps.origin());
+    const limit = service === this.origin ? this.limit() : undefined;
     const paired = this.computers.length ? host?.paired() : undefined;
     return {
       origin: this.deps.origin(),
       account: signingIn ? "signing_in" : login ? "signed_in" : "signed_out",
-      ...(login ? { workspace: login.workspace.name } : {}),
+      ...(team ? { team } : {}),
+      ...(service ? { manageUrl: service + "/dashboard" } : {}),
       presence: active?.presence.state ?? "stopped",
       ...(notice ? { notice } : {}),
+      ...(limit ? { limit } : {}),
       computers: this.computers.map(({ identity, ...computer }) => (
         { ...computer, paired: identity !== undefined && (paired?.has(identity) ?? false) }
       )),
