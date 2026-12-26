@@ -222,3 +222,60 @@ it("resolves a refresh only once a read that began after it has landed", async (
   await vi.advanceTimersByTimeAsync(0);
   expect([landed, shown(store, "a")]).toEqual([true, { waits: [], todos: [] }]);
 });
+
+// Found by the scheduler model. The list then kept what it had read first, and looked current.
+it.each([
+  ["refuses the subscription", () => { throw new Error("busy"); }],
+  ["leaves a computer out of it without a word", () => ({ subscriptions: [] })],
+])("asks again when the main process %s, and reads what changed until then", async (_name, first) => {
+  const world = fleet(["a"]);
+  vi.mocked(world.api.setFederationEventSubscriptions!).mockImplementationOnce(async () => first());
+  const store = new InboxFleetStore(world.api);
+  store.setPeers([peer("a", { capabilities: [...FULL, "event_subscriptions", "thread_navigation"] })]);
+  store.watch();
+  await settle();
+  // Nobody announces this one: the computer has no subscriber.
+  world.truth.get("a")!.items.add("a0");
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(shown(store, "a")).toEqual({ waits: ["a0"], todos: ["a0"] });
+  expect([world.subscriptions, world.total(), vi.getTimerCount()]).toEqual([[["a"]], 2, 0]);
+});
+
+it("does not wait for a computer whose link carries no changes", async () => {
+  const world = fleet(["old"]);
+  vi.mocked(world.api.setFederationEventSubscriptions!).mockImplementation(async () => ({ subscriptions: [] }));
+  const store = new InboxFleetStore(world.api);
+  store.setPeers([peer("old")]);
+  store.watch();
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect([vi.mocked(world.api.setFederationEventSubscriptions!).mock.calls.length, world.total(), vi.getTimerCount()]).toEqual([1, 1, 0]);
+});
+
+it("looks a thread without a project up once, not on every change", async () => {
+  const world = fleet(["a"]);
+  world.truth.get("a")!.items.add("a0");
+  const lookups = vi.fn(async () => ({ entries: [{ row: { id: "t-a", source: "codex", linkedDirectories: [] } }] }));
+  const store = new InboxFleetStore({ ...world.api, getNavigationQueryPage: lookups as unknown as InboxFleetApi["getNavigationQueryPage"] });
+  store.setPeers([peer("a")]);
+  store.watch();
+  await settle();
+  for (let i = 0; i < 5; i++) { world.announce("a", "request"); await settle(); }
+  expect(lookups).toHaveBeenCalledTimes(1);
+  expect(store.snapshot().projects.size).toBe(0);
+});
+
+// Found by the scheduler model. The computer went on announcing to a list that had closed.
+it("releases its subscription on closing, also when the last release was refused", async () => {
+  const world = fleet(["a"]);
+  const store = new InboxFleetStore(world.api);
+  store.setPeers([peer("a")]);
+  const stop = store.watch();
+  await settle();
+  vi.mocked(world.api.setFederationEventSubscriptions!).mockImplementationOnce(async () => { throw new Error("busy"); });
+  store.setPeers([peer("a", { status: "connecting" })]);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(world.subscriptions).toEqual([["a"]]);
+  stop();
+  await vi.advanceTimersByTimeAsync(INBOX_FLEET_LINGER_MS);
+  expect([world.subscriptions, vi.getTimerCount()]).toEqual([[["a"], []], 0]);
+});

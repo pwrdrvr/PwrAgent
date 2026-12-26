@@ -57,6 +57,8 @@ export const INBOX_FLEET_READS = 8;
 const PROJECT_BATCH = 50;
 /** Answers that land this close together while a list opens are drawn once. */
 const OPENING_BATCH_MS = 50;
+/** How long a refused subscription waits before it is asked for again. */
+const SUBSCRIBE_RETRY_MS = 15_000;
 /** Opening an item replaces the panel. Its list must not read every computer again. */
 export const INBOX_FLEET_LINGER_MS = 3_000;
 
@@ -72,12 +74,16 @@ const connected = ({ peer }: Owner) => peer.status === "connected";
 export class InboxFleetStore {
   private readonly owners = new Map<string, Owner>();
   private readonly listeners = new Set<() => void>();
-  private readonly projects = new Map<string, InboxThreadProject>();
+  /** By thread key. Absent until the owner answered, and undefined when the thread has none. */
+  private readonly projects = new Map<string, InboxThreadProject | undefined>();
   private readonly slots: Array<() => void> = [];
   private reads = 0;
   private watchers = 0;
   private following = false;
   private subscribed = "";
+  /** A computer may still announce to this window: no release has gone through since one was asked to. */
+  private held = false;
+  private resubscribe?: ReturnType<typeof setTimeout>;
   private linger?: ReturnType<typeof setTimeout>;
   private opening?: ReturnType<typeof setTimeout>;
   private stopEvents?: () => void;
@@ -155,13 +161,14 @@ export class InboxFleetStore {
   private stop(): void {
     this.following = false;
     this.stopEvents?.();
+    clearTimeout(this.resubscribe);
     for (const owner of this.owners.values()) clearTimeout(owner.retry);
-    if (this.subscribed) this.demand([]);
+    if (this.held) void this.demand([]);
   }
 
   /** Asks for changes first, so that none falls between a read and the subscription. */
   private follow(changed: readonly string[]): void {
-    const ids = [...this.owners.values()].filter(connected).map(({ peer }) => peer.instanceId).sort();
+    const ids = this.connectedIds();
     const ready = ids.join("\n") === this.subscribed ? Promise.resolve() : this.demand(ids);
     for (const id of changed) {
       const owner = this.owners.get(id);
@@ -171,15 +178,47 @@ export class InboxFleetStore {
     }
   }
 
-  private async demand(ids: readonly string[]): Promise<void> {
-    this.subscribed = ids.join("\n");
-    await this.api.setFederationEventSubscriptions?.({
-      consumer: "action_inbox",
-      subscriptions: ids.map((sourceInstanceId) => ({
-        // A card changes no thread row, so its feed has to say so itself.
-        sourceInstanceId, eventClasses: ["navigation", "todo_feed"], threadSelection: { kind: "all" },
-      })),
-    }).catch(() => undefined);
+  private connectedIds(): string[] {
+    return [...this.owners.values()].filter(connected).map(({ peer }) => peer.instanceId).sort();
+  }
+
+  /** Whether that computer's link carries the changes this list asks for at all. */
+  private announces(id: string): boolean {
+    const capabilities = this.owners.get(id)?.peer.capabilities;
+    return !!capabilities?.includes("event_subscriptions") && capabilities.includes("thread_navigation");
+  }
+
+  /** Whether this is what the list hears about now. */
+  private async demand(ids: readonly string[]): Promise<boolean> {
+    const wanted = this.subscribed = ids.join("\n");
+    this.held ||= ids.length > 0;
+    clearTimeout(this.resubscribe);
+    try {
+      const reply = await this.api.setFederationEventSubscriptions?.({
+        consumer: "action_inbox",
+        subscriptions: ids.map((sourceInstanceId) => ({
+          // A card changes no thread row, so its feed has to say so itself.
+          sourceInstanceId, eventClasses: ["navigation", "todo_feed"], threadSelection: { kind: "all" },
+        })),
+      });
+      const heard = new Set(reply?.subscriptions.map(({ sourceInstanceId }) => sourceInstanceId));
+      // A computer whose link was just lost is left out without a word.
+      if (reply && ids.some((id) => !heard.has(id) && this.announces(id))) throw new Error("Not every computer is subscribed.");
+      if (this.subscribed !== wanted) return false;
+      this.held = ids.length > 0;
+      return true;
+    } catch {
+      if (this.following && this.subscribed === wanted) {
+        // Without it the list would stay as it is, and look current.
+        this.resubscribe = setTimeout(() => {
+          void this.demand(this.connectedIds()).then((heard) => {
+            // Nobody said what changed until now.
+            if (heard) for (const id of this.owners.keys()) void this.refresh(id);
+          });
+        }, SUBSCRIBE_RETRY_MS);
+      }
+      return false;
+    }
   }
 
   private reset(owner: Owner): void {
@@ -281,9 +320,9 @@ export class InboxFleetStore {
       for (const { row } of page.entries) {
         const project = threadInboxProject(row);
         const key = threadTodoThreadKey({ backend: row.source, threadId: row.id, federationTarget: target });
-        if (!project || !missing.has(key)) continue;
+        if (!missing.has(key)) continue;
         this.projects.set(key, project);
-        found = true;
+        found ||= project !== undefined;
       }
       if (found) this.opening ??= setTimeout(() => this.publish(), OPENING_BATCH_MS);
     }
@@ -297,7 +336,7 @@ export class InboxFleetStore {
       owners: new Map(owners.filter(({ requests, todos }) => requests || todos)
         .map(({ peer, requests, todos }) => [peer.instanceId, { waits: requests?.waits ?? [], todos: todos ?? [] }])),
       seenKeys: new Set(owners.flatMap(({ requests }) => requests?.seenKeys ?? [])),
-      projects: new Map(this.projects),
+      projects: new Map([...this.projects].flatMap(([key, project]) => project ? [[key, project] as const] : [])),
       gaps: owners.flatMap((owner): InboxFleetGap[] => {
         const { instanceId, label } = owner.peer;
         if (!connected(owner)) return [{ instanceId, label, reason: "offline" }];

@@ -9,6 +9,15 @@ import { InboxFleetStore, type InboxFleetApi, type InboxFleetPeer } from "../inb
 import { ThreadTodosPanel } from "../ThreadTodosPanel";
 import type { ThreadTodosView } from "../thread-todos-view";
 
+const work = vi.hoisted(() => ({ details: 0 }));
+vi.mock("@pwragent/shared/action-inbox-request", async (original) => {
+  const actual = await original<typeof import("@pwragent/shared/action-inbox-request")>();
+  return { ...actual, buildInboxRequestDetail: (...input: Parameters<typeof actual.buildInboxRequestDetail>) => {
+    work.details++;
+    return actual.buildInboxRequestDetail(...input);
+  } };
+});
+
 const mini = { scope: "remote" as const, instanceId: "mini" };
 const card = (id: string, createdAt: number, extra: Partial<ThreadTodo> = {}): ThreadTodo => ({
   id, backend: "codex", threadId: `t-${id}`, threadTitle: `Thread ${id}`, title: `Card ${id}`, kind: "handoff", status: "open",
@@ -140,4 +149,18 @@ it("draws and marks seen 100 items at a time", async () => {
   expect(new Set(vi.mocked(view.markSeen).mock.calls.flatMap(([keys]) => keys)).size).toBe(100);
   fireEvent.click(screen.getByRole("button", { name: "Show 30 more" }));
   expect(rows()).toHaveLength(130);
+});
+
+// Each render built every request's whole text again, up to 48,000 characters
+// a row, to decide whether its row has a Details button.
+it.each([20, 40, 80])("builds the details of %d requests once, however often the list draws", async (count) => {
+  setup({ local: [], requests: Array.from({ length: count }, (_, index) => approval(`r${index}`, index)) });
+  work.details = 0;
+  showAllTodos("Newest first");
+  await waitFor(() => expect(rows()).toHaveLength(count));
+  for (let index = 0; index < 4; index++) {
+    fireEvent.click(within(rows()[index]!).getByRole("button", { name: /^Details/ }));
+    expect(rows()[index]!.querySelector(".inbox-details")!.textContent).toContain("/work/app");
+  }
+  expect(work.details).toBe(count);
 });

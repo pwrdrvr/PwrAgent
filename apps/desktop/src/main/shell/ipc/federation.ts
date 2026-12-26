@@ -140,6 +140,8 @@ function peerAllowsEventClass(
       return capabilities.includes("pending_request_control");
     case "scheduled_actions":
       return capabilities.includes("scheduled_actions");
+    case "todo_feed":
+      return capabilities.includes("thread_navigation") && capabilities.includes("thread_detail") && capabilities.includes("thread_todo_feed");
     default:
       return false;
   }

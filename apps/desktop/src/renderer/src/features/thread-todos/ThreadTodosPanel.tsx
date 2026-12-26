@@ -483,10 +483,10 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
     void work?.catch((error: unknown) => { setActionError(String(error)); }).finally(() => refreshOwner(todo));
   };
   const reviewCiDeployment = view.reviewCiDeployment;
-  const renderCard = (todo: ThreadTodo, shown: PanelItem[]) => (
+  const renderCard = (todo: ThreadTodo, copyAll: ThreadTodo[]) => (
     <ThreadTodoCard
       todo={todo}
-      copyAllTodos={threadOpenCards(shown, threadKey)}
+      copyAllTodos={copyAll}
       running={view.runningIds.has(todo.id)}
       mergeMethods={view.mergeMethods}
       instances={view.instances}
@@ -506,7 +506,7 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
       onSetItemChecked={(target, item, checked) => act(target, view.setItemChecked(target, item.id, checked))}
     />
   );
-  const renderItem = (item: PanelItem, shown: PanelItem[]) => {
+  const renderItem = (item: PanelItem, copyAll: ThreadTodo[]) => {
     if (item.type === "wait") {
       const { wait } = item;
       const mine = wait.threadKey === threadKey;
@@ -552,7 +552,7 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
     }
     const { todo } = item;
     const mine = threadTodoThreadKey(todo) === threadKey;
-    return todo.status === "open" && (mine || (flat && detailKey === item.key)) ? renderCard(todo, shown) : (
+    return todo.status === "open" && (mine || (flat && detailKey === item.key)) ? renderCard(todo, copyAll) : (
       <TodoRow
         todo={todo}
         current={mine}
@@ -565,6 +565,7 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
   };
   // A list row stands alone, so it says where it belongs. A card that acts
   // through its own thread's composer opens that thread instead.
+  const drawnCards = flat ? threadOpenCards(drawn.map(({ item }) => item), threadKey) : [];
   const renderEntry = ({ item, project, owner }: InboxEntry) => {
     const itemThreadKey = panelItemThreadKey(item);
     const mine = itemThreadKey === threadKey;
@@ -576,7 +577,7 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
     const about = item.type === "wait" ? item.wait.title : item.todo.title;
     return (
       <li key={JSON.stringify([owner, item.key])} className="inbox-entry" data-open={open ? "true" : undefined}>
-        {renderItem(item, drawn.map((entry) => entry.item))}
+        {renderItem(item, drawnCards)}
         {open && item.type === "wait" ? <InboxRequestDetails wait={item.wait} id={id} /> : null}
         <div className="inbox-entry__place">
           <span className="inbox-entry__context">
@@ -715,6 +716,7 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
                   (item.type === "wait" || item.todo.status === "open") && !seenKeys.has(item.key)).length
                 : 0;
               const count = group.items.length;
+              const groupCards = folded ? [] : threadOpenCards(group.items, threadKey);
               return (
                 <section
                   key={group.key}
@@ -751,7 +753,7 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
                     <ul className="thread-todos-panel__list" id={listId}>
                       {(activeScope === "all" ? threadRuns(group.items, threadKey) : [{ key: group.key, items: group.items }]).map((run) => {
                         const rows = run.items.map((item) => (
-                          <li key={item.key}>{renderItem(item, group.items)}</li>
+                          <li key={item.key}>{renderItem(item, groupCards)}</li>
                         ));
                         if (activeScope !== "all") return <Fragment key={run.key}>{rows}</Fragment>;
                         // All groups by project; each thread in it gets a

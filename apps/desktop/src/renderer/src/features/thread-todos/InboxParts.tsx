@@ -1,6 +1,5 @@
-import { useMemo } from "react";
 import { INBOX_REQUEST_TOO_LONG, buildInboxRequestDetail } from "@pwragent/shared/action-inbox-request";
-import type { InboxProjectGroup } from "@pwragent/shared/action-inbox";
+import type { InboxProjectGroup, InboxRequestDetail } from "@pwragent/shared/action-inbox";
 import type { OperatorWait } from "@pwragent/shared/operator-waits";
 import { Select } from "../../components/Select";
 import type { InboxFleetGap, InboxFleetGapReason } from "./inbox-fleet";
@@ -78,9 +77,20 @@ export function InboxCoverage(props: { gaps: readonly InboxFleetGap[]; reading: 
   );
 }
 
+/** By request. The list asks for every drawn row on each render, and one request can hold 48,000 characters. */
+const requestDetails = new WeakMap<OperatorWait, InboxRequestDetail>();
+
+function requestDetail(wait: OperatorWait): InboxRequestDetail {
+  const known = requestDetails.get(wait);
+  if (known) return known;
+  const detail = buildInboxRequestDetail(wait);
+  requestDetails.set(wait, detail);
+  return detail;
+}
+
 /** Everything a request asks for, as the phone's Inbox shows it. */
 export function InboxRequestDetails(props: { wait: OperatorWait; id: string }) {
-  const detail = useMemo(() => buildInboxRequestDetail(props.wait), [props.wait]);
+  const detail = requestDetail(props.wait);
   return (
     <div className="inbox-details" id={props.id}>
       {detail.sections.map((section, index) => section.kind === "code" || section.kind === "diff" ? (
@@ -113,6 +123,6 @@ export function InboxRequestDetails(props: { wait: OperatorWait; id: string }) {
 
 /** Whether a request says more than its row does. */
 export function hasInboxDetails(wait: OperatorWait): boolean {
-  const { sections, fields } = buildInboxRequestDetail(wait);
+  const { sections, fields } = requestDetail(wait);
   return sections.length + fields.length > 0;
 }

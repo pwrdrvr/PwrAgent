@@ -5,6 +5,7 @@ import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type {
   FederationCapability,
+  FederationEventSubscription,
   FederationProtocolEnvelope,
   FederationRemoteTarget,
 } from "@pwragent/shared/contracts/federation";
@@ -592,7 +593,17 @@ describe("PWFv3 to-do schema and live update parity", () => {
     }
   });
 
-  it("delivers live to-do updates over PWFv3 for a selected unpinned remote thread in a project mount", async () => {
+  it.each<[string, "thread-view" | "action-inbox", Omit<FederationEventSubscription, "sourceInstanceId">]>([
+    // Renderer selects an unpinned remote thread in a project mount (no pins, no remote window).
+    ["a selected unpinned remote thread in a project mount", "thread-view", {
+      eventClasses: ["navigation", "transcript"],
+      threadSelection: { kind: "threads", threads: [{ backend: "codex", threadId: "unpinned-t" }] },
+    }],
+    // The desktop inbox reads no transcript, so it has to name the feed itself.
+    ["the desktop inbox, which selects no thread", "action-inbox", {
+      eventClasses: ["navigation", "todo_feed"], threadSelection: { kind: "all" },
+    }],
+  ])("delivers live to-do updates over PWFv3 for %s", async (_name, consumer, asked) => {
     const { owner, client } = await network(false);
     owner.caps.push("thread_todo_feed", "thread_todos", "event_subscriptions");
 
@@ -614,12 +625,7 @@ describe("PWFv3 to-do schema and live update parity", () => {
     const received: AgentEvent[] = [];
     const off = viewerRuntime.onRemoteBackendEvent((event) => { received.push(event); });
     try {
-      // Renderer selects an unpinned remote thread in a project mount (no pins, no remote window).
-      viewerRuntime.setRendererEventSubscriptions(1, "thread-view", [{
-        sourceInstanceId: "owner",
-        eventClasses: ["navigation", "transcript"],
-        threadSelection: { kind: "threads", threads: [{ backend: "codex", threadId: "unpinned-t" }] },
-      }]);
+      viewerRuntime.setRendererEventSubscriptions(1, consumer, [{ sourceInstanceId: "owner", ...asked }]);
       await flush();
 
       received.length = 0;
