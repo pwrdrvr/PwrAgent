@@ -1,11 +1,12 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { dirname } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { postEmbeddingBatch, requestEmbeddingHttp } from "./embedding-http";
 import type { ActiveEmbeddingSettings } from "./embedding-config";
 import type { InstalledEmbeddingArtifacts } from "./managed-embedding-artifacts";
-import { MANAGED_EMBEDDING_MODEL, MANAGED_EMBEDDING_REVISION } from "./managed-embedding-manifest";
+import { MANAGED_EMBEDDING_MODEL, MANAGED_EMBEDDING_REVISION, managedEmbeddingRuntime } from "./managed-embedding-manifest";
 
 export type ManagedEmbeddingConnection = {
   endpoint: string;
@@ -19,6 +20,7 @@ export async function startManagedEmbeddingProcess(
 ): Promise<ManagedEmbeddingConnection & { stop(): Promise<void> }> {
   signal.throwIfAborted();
   const model = MANAGED_EMBEDDING_MODEL;
+  const runtime = managedEmbeddingRuntime();
   const key = randomBytes(32).toString("hex");
   const authorization = "Bearer " + key;
   // llama-server itself asks the kernel for a port and reports the socket it
@@ -27,10 +29,16 @@ export async function startManagedEmbeddingProcess(
     "-m", files.model, "--alias", model.id, "--host", "127.0.0.1", "--port", "0",
     "--embedding", "--pooling", model.pooling, "--ctx-size", String(model.context),
     "--batch-size", "2048", "--ubatch-size", "2048", "--parallel", "1",
-    "--threads", "2", "--threads-batch", "2", "--n-gpu-layers", "99", "--fit", "off",
+    "--threads", "2", "--threads-batch", "2",
+    "--n-gpu-layers", runtime.acceleration === "Metal" ? "99" : "0", "--fit", "off",
     "--no-webui", "--no-slots",
   ], {
-    env: { PATH: "/usr/bin:/bin", LLAMA_API_KEY: key, LLAMA_LOG_VERBOSITY: "3" },
+    cwd: dirname(files.server),
+    windowsHide: true,
+    env: {
+      ...(process.platform === "win32" ? { SystemRoot: process.env.SystemRoot } : { PATH: "/usr/bin:/bin" }),
+      LLAMA_API_KEY: key, LLAMA_LOG_VERBOSITY: "3",
+    },
     stdio: ["ignore", "ignore", "pipe"],
   });
 

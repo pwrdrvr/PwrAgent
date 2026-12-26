@@ -1,0 +1,36 @@
+name: Managed embedding runtime smoke
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/managed-embeddings.yml"
+      - "apps/desktop/scripts/smoke-managed-embeddings.ts"
+      - "apps/desktop/src/main/embeddings/managed-embedding-*.ts"
+      - "apps/desktop/src/main/embeddings/provision-managed-embeddings.ts"
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
+        with:
+          node-version: "^24.24.0"
+      - name: Build the Outpost owner for the CLI probe
+        if: runner.os != 'Windows'
+        run: |
+          node --input-type=module -e 'import { buildHeadless } from "./apps/desktop/scripts/build-headless.mjs";
+            await buildHeadless({ outputDirectory: "packages/pwragent/dist", portable: true, sourcemap: false });'
+      - name: Verify download, authenticated readiness, restart and shutdown
+        run: pnpm --filter @pwragent/desktop exec tsx scripts/smoke-managed-embeddings.ts --confirm-download ${{ runner.os != 'Windows' && '--outpost' || '' }}

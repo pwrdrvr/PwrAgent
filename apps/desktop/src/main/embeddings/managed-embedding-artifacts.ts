@@ -9,7 +9,7 @@ import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { promisify } from "node:util";
 import { sha256File } from "../managed-git-verify";
 
-import { MANAGED_EMBEDDING_MODEL, MANAGED_EMBEDDING_RUNTIME } from "./managed-embedding-manifest";
+import { MANAGED_EMBEDDING_MODEL, MANAGED_EMBEDDING_REVISION, managedEmbeddingRuntime } from "./managed-embedding-manifest";
 
 type Artifact = Pick<typeof MANAGED_EMBEDDING_MODEL, "name" | "bytes" | "sha256" | "url">;
 export type InstalledEmbeddingArtifacts = { model: string; server: string };
@@ -20,10 +20,15 @@ const DOWNLOAD_HOSTS = new Set([
   "huggingface.co", "us.aws.cdn.hf.co", "cas-bridge.xethub.hf.co", "cdn-lfs.huggingface.co",
 ]);
 
+export function managedEmbeddingDirectory(profileDirectory: string): string {
+  return join(profileDirectory, "models", "managed-embeddings", MANAGED_EMBEDDING_REVISION);
+}
+
 export function managedEmbeddingArtifactPaths(directory: string): InstalledEmbeddingArtifacts {
+  const runtime = managedEmbeddingRuntime();
   return {
     model: join(directory, MANAGED_EMBEDDING_MODEL.name),
-    server: join(directory, MANAGED_EMBEDDING_RUNTIME.archiveRoot, "llama-server"),
+    server: join(directory, runtime.archiveRoot, runtime.executable),
   };
 }
 
@@ -66,30 +71,40 @@ async function fetchArtifact(artifact: Artifact, destination: string, signal: Ab
 }
 
 async function unpackRuntime(archive: string, directory: string, signal: AbortSignal) {
-  const args = { signal, maxBuffer: 64 * 1024, env: { PATH: "/usr/bin:/bin", LC_ALL: "C" } };
-  const { stdout } = await run("/usr/bin/tar", ["-tf", archive], args);
-  // This pinned upstream archive is deliberately flat below one directory.
-  const prefix = MANAGED_EMBEDDING_RUNTIME.archiveRoot;
-  const members = stdout.trimEnd().split("\n");
-  if (members.length > 256 || !members.includes(prefix + "/llama-server")
-    || members.some((name) => name !== prefix + "/" && (
-      !name.startsWith(prefix + "/") || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(name.slice(prefix.length + 1))
+  const runtime = managedEmbeddingRuntime();
+  const systemRoot = process.platform === "win32" ? process.env.SystemRoot : undefined;
+  if (runtime.flat && !systemRoot) throw new Error("Windows SystemRoot is unavailable.");
+  const tar = systemRoot ? join(systemRoot, "System32", "tar.exe") : "/usr/bin/tar";
+  const args = {
+    windowsHide: true, signal, maxBuffer: 64 * 1024,
+    env: systemRoot ? { SystemRoot: systemRoot } : { PATH: "/usr/bin:/bin", LC_ALL: "C" },
+  };
+  const { stdout } = await run(tar, ["-tf", archive], args);
+  // Windows ships a flat ZIP. Keep it isolated from the model and archive.
+  const prefix = runtime.flat ? "" : runtime.archiveRoot + "/";
+  const members = stdout.trimEnd().split(/\r?\n/);
+  if (members.length > 256 || !members.includes(prefix + runtime.executable)
+    || members.some((name) => (runtime.flat || name !== prefix) && (
+      !name.startsWith(prefix) || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(name.slice(prefix.length))
     ))) throw new Error("The llama.cpp archive layout is unexpected.");
-  const listing = await run("/usr/bin/tar", ["-tvf", archive], args);
-  if (listing.stdout.trimEnd().split("\n").some((entry) => {
-    if (entry.startsWith("-") || (entry.startsWith("d") && entry.endsWith(prefix + "/"))) return false;
-    if (!entry.startsWith("l")) return true;
+  const listing = await run(tar, ["-tvf", archive], args);
+  if (listing.stdout.trimEnd().split(/\r?\n/).some((entry) => {
+    if (entry.startsWith("-") || (!runtime.flat && entry.startsWith("d") && entry.endsWith(prefix))) return false;
+    if (runtime.flat || !entry.startsWith("l")) return true;
     const target = entry.split(" -> ")[1];
-    return !target || !members.includes(prefix + "/" + target);
+    return !target || !members.includes(prefix + target);
   })) throw new Error("The llama.cpp archive contains an unexpected link or entry.");
-  await run("/usr/bin/tar", ["-xf", archive, "-C", directory, "--no-same-owner", "--no-same-permissions"], args);
+  const destination = runtime.flat ? join(directory, runtime.archiveRoot) : directory;
+  if (runtime.flat) await mkdir(destination, { mode: 0o700 });
+  await run(tar, ["-xf", archive, "-C", destination, "--no-same-owner", "--no-same-permissions"], args);
 }
 
 async function runtimeMatchesPin(directory: string, signal: AbortSignal): Promise<boolean> {
-  const root = join(directory, MANAGED_EMBEDDING_RUNTIME.archiveRoot);
+  const runtime = managedEmbeddingRuntime();
+  const root = join(directory, runtime.archiveRoot);
   if (!(await lstat(root)).isDirectory()) return false;
   const names = (await readdir(root)).sort();
-  if (names.length > 256 || !names.includes("llama-server")) return false;
+  if (names.length > 256 || !names.includes(runtime.executable)) return false;
   const inventory = [];
   let bytes = 0;
   for (const name of names) {
@@ -100,13 +115,14 @@ async function runtimeMatchesPin(directory: string, signal: AbortSignal): Promis
       inventory.push([name, "link", await readlink(file)]);
     } else if (entry.isFile()) {
       bytes += entry.size;
-      if (bytes > 64 * 1024 * 1024 || (name === "llama-server" && (entry.mode & 0o111) === 0)) return false;
+      if (bytes > runtime.extractedBytes || (!runtime.flat && name === runtime.executable && (entry.mode & 0o111) === 0)) return false;
       inventory.push([name, "file", await sha256File(file, signal)]);
     } else {
       return false;
     }
   }
-  return createHash("sha256").update(JSON.stringify(inventory)).digest("hex") === MANAGED_EMBEDDING_RUNTIME.extractedSha256;
+  return bytes === runtime.extractedBytes
+    && createHash("sha256").update(JSON.stringify(inventory)).digest("hex") === runtime.extractedSha256;
 }
 
 export async function readManagedEmbeddingArtifacts(directory: string, signal: AbortSignal) {
@@ -139,10 +155,10 @@ export async function installManagedEmbeddingArtifacts(
   const stage = await mkdtemp(join(parent, ".embedding-install-"));
   try {
     const paths = managedEmbeddingArtifactPaths(stage);
-    const archive = join(stage, MANAGED_EMBEDDING_RUNTIME.name);
+    const archive = join(stage, managedEmbeddingRuntime().name);
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(10 * 60_000)]);
     await fetchArtifact(MANAGED_EMBEDDING_MODEL, paths.model, deadline, progress);
-    await fetchArtifact(MANAGED_EMBEDDING_RUNTIME, archive, deadline, (bytes) => progress(MANAGED_EMBEDDING_MODEL.bytes + bytes));
+    await fetchArtifact(managedEmbeddingRuntime(), archive, deadline, (bytes) => progress(MANAGED_EMBEDDING_MODEL.bytes + bytes));
     await unpackRuntime(archive, stage, deadline);
     if (!await runtimeMatchesPin(stage, deadline)) throw new Error("The extracted llama.cpp runtime does not match the pinned files.");
     await rm(archive);
@@ -152,7 +168,8 @@ export async function installManagedEmbeddingArtifacts(
     try {
       await rename(stage, directory);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOTEMPTY" && (error as NodeJS.ErrnoException).code !== "EEXIST") {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOTEMPTY" && code !== "EEXIST" && !(process.platform === "win32" && code === "EPERM")) {
         throw error;
       }
       const concurrent = await readManagedEmbeddingArtifacts(directory, deadline);
