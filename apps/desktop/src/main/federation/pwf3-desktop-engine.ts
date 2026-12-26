@@ -1977,8 +1977,9 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
           code, requestId: request.requestId, uncertain: true, retryable: false,
         });
       }
+      // Scope denial does not identify which permission check refused the request.
       throw Object.assign(new Error(access === "full-access" && code === E.ERR_SCOPE_DENIED
-        ? "The other instance does not allow Full Access from here." : "PWF3 command failed (" + code + ")"), error, { requestId: request.requestId });
+        ? "The other instance refused this Full Access request." : "PWF3 command failed (" + code + ")"), error, { requestId: request.requestId });
     },
   };
 }

@@ -46,7 +46,7 @@ export function requestedAccess(request: Dispatch | DomainRead | Lookup): string
   }
 }
 
-function requestOrigin(request: Dispatch | DomainRead | Lookup): { kind: string; threadTodo?: object } | undefined {
+function requestOrigin(request: Dispatch | DomainRead | Lookup): { kind: string; sourceThread?: object; threadTodo?: object } | undefined {
   if (!("typedInput" in request)) return undefined;
   switch (request.tag) {
     case "turn.start":
@@ -63,13 +63,11 @@ function requestOrigin(request: Dispatch | DomainRead | Lookup): { kind: string;
 }
 
 /**
- * Only the peer's own operator can ask for Full Access. A delegated caller,
- * such as a phone or an agent's durable send, never can. Neither can a request
- * attributed to an agent or automation, unless the operator started its to-do
- * card. Some commands carry no attribution: there, the access ceiling on the
- * agent's own instance applies. An owner can also limit its modes. Refuse
- * before the command is admitted: a refusal inside it is recorded as an
- * unknown outcome.
+ * The sending instance checks a thread agent's access ceiling, including
+ * project defaults. Keep that attribution on launches, sends and schedules.
+ * The owner still checks the target thread on sends and can limit its modes.
+ * Namespaced callers (e.g. a phone) cannot request Full Access. Refuse before
+ * admission so a denial cannot be recorded as an unknown outcome.
  */
 export function allowsRequestedAccess(request: Dispatch | DomainRead | Lookup, callerNamespace: string | undefined,
   ownerModes?: readonly ThreadExecutionMode[]): boolean {
@@ -78,5 +76,5 @@ export function allowsRequestedAccess(request: Dispatch | DomainRead | Lookup, c
   if (!isThreadExecutionMode(mode) || (ownerModes && !ownerModes.includes(mode))) return false;
   if (mode !== "full-access") return true;
   const origin = requestOrigin(request);
-  return !callerNamespace && (!origin || !!origin.threadTodo);
+  return !callerNamespace && (!origin || !!origin.threadTodo || (origin.kind === "agent" && !!origin.sourceThread));
 }

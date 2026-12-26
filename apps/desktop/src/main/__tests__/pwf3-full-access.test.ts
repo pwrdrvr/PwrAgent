@@ -4,9 +4,10 @@ import type { Dispatch } from "@pwragent/shared/contracts/pwf3-registry";
 import { THREAD_EXECUTION_MODES_BY_ACCESS as modes } from "@pwragent/shared/thread-execution-mode";
 import { expect, it, vi } from "vitest";
 import { allowsRequestedAccess, ownerAccess, wireAccess } from "../federation/pwf3-full-access";
-import { network } from "./helpers/pwf3-desktop-network";
+import { legacyClient, network } from "./helpers/pwf3-desktop-network";
 
 const thread = { backend: "codex", threadId: "t" } as const;
+const agent = { kind: "agent", sourceThread: { backend: "codex", threadId: "parent" } } as const;
 const input = [{ type: "text" as const, text: "go" }];
 type Graph = Awaited<ReturnType<typeof network>>;
 
@@ -114,6 +115,45 @@ it.each(modes.flatMap(mode => [[mode, false], [mode, true]] as const))(
     expect(graph.legacy).not.toHaveBeenCalled();
   });
 
+it.each([false, true])("matches PWF2 for a Full Access agent launching a remote worktree (gateway %s)", async routed => {
+  const graph = await network(routed);
+  const { backend, owner } = graph;
+  const { seen } = operations(graph);
+  const launch = vi.spyOn(owner.desktop.backend, "materializeDirectoryLaunchpad");
+  const previous = legacyClient(graph);
+  previous.capabilities.push("environment_actions");
+  const request = {
+    directoryKey: "dir", operationId: "agent-launch", input,
+    launchpad: { backend: "codex", directoryKey: "dir", directoryKind: "directory", directoryLabel: "repo", prompt: "go",
+      createdAt: 1, updatedAt: 1, workMode: "worktree", executionMode: "full-access" } as const,
+  };
+  for (const client of [previous.engine, backend]) {
+    launch.mockClear();
+    await client.materializeDirectoryLaunchpad(request, { messageOrigin: agent });
+    expect(launch).toHaveBeenCalledOnce();
+    expect(seen).toHaveBeenLastCalledWith("launch", "full-access");
+    expect(launch.mock.lastCall?.[1]).toMatchObject({
+      messageOrigin: { kind: "agent", sourceThread: { ...agent.sourceThread, instanceId: "viewer" } },
+    });
+  }
+  owner.hostPolicy.executionModes = ["default", "auto"];
+  await expect(backend.materializeDirectoryLaunchpad({ ...request, operationId: "restricted" }, { messageOrigin: agent }))
+    .rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(seen).toHaveBeenCalledTimes(2);
+  expect(graph.legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("preserves an agent's explicit access on sends and scheduled turns (gateway %s)", async routed => {
+  const graph = await network(routed);
+  const { seen } = operations(graph);
+  const turn = { input, executionMode: "full-access", messageOrigin: agent } as const;
+  await graph.backend.startTurn({ ...thread, ...turn });
+  await graph.backend.createScheduledThreadAction({
+    ...thread, kind: "turn", origin: "agent", scheduledFor: 400, displayText: "go", turn,
+  });
+  expect(seen.mock.calls).toEqual([["send", "full-access"], ["schedule", "full-access"]]);
+});
+
 it("asks for an update when the owner predates Full Access, without sending anything", async () => {
   const { run, seen } = operations(await network(false, false, undefined, undefined, 5));
   for (const [name, send] of Object.entries(run)) {
@@ -166,7 +206,7 @@ it.each([false, true])("refuses a level the owner's configuration does not allow
   for (const [name, send] of Object.entries(run)) {
     if (replies.has(name)) continue;
     const refused = await send("full-access").catch((error: unknown) => error);
-    expect(refused).toMatchObject({ code: E.ERR_SCOPE_DENIED, message: "The other instance does not allow Full Access from here." });
+    expect(refused).toMatchObject({ code: E.ERR_SCOPE_DENIED, message: "The other instance refused this Full Access request." });
     expect(refused).not.toHaveProperty("uncertain");
     await expect(send("auto")).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
   }
@@ -211,11 +251,26 @@ it.each(modes)("never gives a delegated caller Full Access: %s", mode => {
   }
 });
 
-it.each(modes)("gives an attributed request Full Access only for the operator's to-do card: %s", mode => {
+type TurnOrigin = NonNullable<Extract<Dispatch, { tag: "turn.start" }>["typedInput"]["messageOrigin"]>;
+
+// Only thread agents go through the sending thread's access ceiling. An
+// operator-started card carries its own authorization.
+const canUseCallerMode = {
+  agent: true,
+  "sub-agent": false,
+  automation: false,
+} satisfies Record<TurnOrigin["kind"], boolean>;
+
+it.each(modes)("preserves the mode checked by the sending thread or operator across attributed commands: %s", mode => {
   const identity = { owner: "owner", requestId: "r", createdAtMs: 1n, payloadHash: new Uint8Array(32) };
   const threadTodo = { id: "card" };
-  for (const kind of ["agent", "sub-agent", "automation"] as const) {
-    for (const messageOrigin of [{ kind }, { kind, threadTodo }]) {
+  for (const kind of Object.keys(canUseCallerMode) as TurnOrigin["kind"][]) {
+    for (const [messageOrigin, fullAccess] of [
+      [{ kind }, false],
+      [{ kind, threadTodo }, true],
+      [{ kind, sourceThread: thread }, canUseCallerMode[kind]],
+      [{ kind, sourceThread: thread, threadTodo }, true],
+    ] as const) {
       const commands = [
         { ...identity, tag: "turn.start", target: thread, typedInput: { input: "go", queuePolicy: "queue", executionMode: mode, messageOrigin } },
         { ...identity, tag: "launchpad.materialize", target: { dirId: "dir" }, typedInput: { messageOrigin, launchpad: {
@@ -225,7 +280,9 @@ it.each(modes)("gives an attributed request Full Access only for the operator's 
           scheduleWrite: { operation: "create", kind: "turn", displayText: "go", turn: { input, executionMode: mode, messageOrigin } } } },
       ] satisfies Dispatch[];
       for (const command of commands) {
-        expect(allowsRequestedAccess(command, undefined)).toBe(mode !== "full-access" || "threadTodo" in messageOrigin);
+        expect(allowsRequestedAccess(command, undefined), command.tag).toBe(mode !== "full-access" || fullAccess);
+        expect(allowsRequestedAccess(command, "phone:p"), command.tag).toBe(mode !== "full-access");
+        expect(allowsRequestedAccess(command, undefined, ["default"]), command.tag).toBe(mode === "default");
       }
     }
   }
