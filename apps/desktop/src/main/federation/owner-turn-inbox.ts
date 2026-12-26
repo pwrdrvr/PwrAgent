@@ -113,7 +113,10 @@ export function bindOwnerTurnInbox(owner: string, registry: DesktopBackendRegist
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         const response = await submit();
-        if (response.queueStatus === "queued" && response.position === 1) {
+        // Dispatch passes over paused messages. Behind any other one, the steer
+        // really waits, and so must its sender.
+        const next = registry.getQueuedTurnsForThread(response).find(entry => !entry.paused);
+        if (response.queueStatus === "queued" && (!next || next.queueEntryId === queueEntryId)) {
           timer = setTimeout(resolve, steerJoinMs);
           await promise;
         }
