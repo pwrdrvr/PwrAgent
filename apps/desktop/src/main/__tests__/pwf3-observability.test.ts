@@ -620,7 +620,7 @@ it("counts legacy sockets without projecting them or refreshing gauges on a stal
   expect(gauges).toHaveBeenCalledWith("pwf3", 0);
 });
 
-it("maps both link protocols to bounded local aliases and preserves total bytes and frames", () => {
+it("maps both link protocols to bounded local aliases and preserves total bytes and frames", async () => {
   const exporter = new Pwf3OtlpExporter({ endpoint: "http://127.0.0.1:4318" });
   const hub = new Pwf3ObservabilityHub({ otlpExporter: exporter });
   const peers: FederationPeerSummary[] = [];
@@ -633,7 +633,7 @@ it("maps both link protocols to bounded local aliases and preserves total bytes 
   const health = buildFederationHealthStatus({ config: { mode: "gateway", publicUrl: "" }, instanceId: "local", peers });
   const first = hub.snapshotTelemetry({ health }).peers[0].otlpPeer;
   expect(first).toMatch(/^peer-/);
-  const payload = exporter.buildMetricsPayload();
+  const payload = await exporter.collectMetricsPayload();
   expect(JSON.stringify(payload)).not.toContain("private-peer-");
   const metrics = payload.resourceMetrics[0].scopeMetrics[0].metrics;
   for (const [suffix, total] of [["wire.bytes", 128 * 8], ["frames", 128 * 2]] as const) {
@@ -648,7 +648,7 @@ it("maps both link protocols to bounded local aliases and preserves total bytes 
   }
 });
 
-it("reports the router code on both telemetry surfaces without exporting the peer", () => {
+it("reports the router code on both telemetry surfaces without exporting the peer", async () => {
   const exporter = new Pwf3OtlpExporter({ endpoint: "http://127.0.0.1:4318" });
   const hub = new Pwf3ObservabilityHub({ otlpExporter: exporter });
   hub.recordRefusal({ peerId: "private-peer", surface: "router", reason: "instance_shutting_down" });
@@ -658,7 +658,7 @@ it("reports the router code on both telemetry surfaces without exporting the pee
     peers: [],
   });
   expect(hub.snapshotTelemetry({ health }).resetsAndRefusals.refusalsByReason).toEqual({ instance_shutting_down: 1 });
-  const metrics = JSON.stringify(exporter.buildMetricsPayload());
+  const metrics = JSON.stringify(await exporter.collectMetricsPayload());
   expect(metrics).toContain("instance_shutting_down");
   expect(metrics).not.toContain("private-peer");
 });

@@ -309,7 +309,7 @@ type Registry = Pick<DesktopBackendRegistry,
   | "setThreadJobMonitorCreation" | "setThreadTokenMiser" | "setThreadModelSettings" | "interruptTurn"
   | "runCodexEnvironmentAction" | "setCodexThreadEnvironment" | "undoThreadRewind"
   | "onEvent" | "unsnoozeThreadAndAncestorsOnOperatorReply" | "submitTurn" | "submitTurnIfIdle" | "steerTurn"
-  | "resolveNextTurnExecutionMode" | "resolveTurnExecutionMode">;
+  | "resolveNextTurnExecutionMode" | "resolveTurnExecutionMode" | "assertAgentMessageWithinThreadAccess">;
 
 type Request = DomainRead | Dispatch | Lookup;
 type Policy = {
@@ -966,11 +966,11 @@ function bindTcp(tcp: NonNullable<DesktopDomainOptions["tcp"]>, reads: Partial<O
   const leases = new Map<string, {
     viewer: string; thread: ReturnType<typeof local>; serviceId: string; port: number; expiresAtMs: bigint;
   }>();
-  async function* visible(viewer: string, signal?: AbortSignal) {
+  async function* visible(viewer: string, signal?: AbortSignal, serviceId?: string) {
     for (const key of tcp.threads(viewer)) {
       signal?.throwIfAborted();
       const thread = local(key);
-      for (const service of await services.list(thread)) yield { thread, service };
+      for (const service of await services.list(thread, serviceId)) yield { thread, service };
     }
   }
   function ownedLease(viewer: string, serviceId: string, input: Parameters<OwnerCommands["tcpRenew"]>[1], cleanup = false) {
@@ -1025,7 +1025,7 @@ function bindTcp(tcp: NonNullable<DesktopDomainOptions["tcp"]>, reads: Partial<O
     return { ...completed, result };
   };
   writes.tcpLease = async ({ serviceId }, { port, requestedExpiry }, { authenticatedOrigin: viewer, recheck }) => {
-    for await (const { service, thread } of visible(viewer)) {
+    for await (const { service, thread } of visible(viewer, undefined, serviceId)) {
       if (service.serviceId !== serviceId || service.port !== port) continue;
       const now = BigInt(Date.now());
       for (const [id, lease] of leases) if (lease.expiresAtMs <= now) leases.delete(id);
@@ -1434,6 +1434,19 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
           provider: backend, callerOrigin: request.tag === "turn.start" && request.typedInput.boundedStart
               ? "factory" : resolveDurableFederationCallerOrigin({ callerScope: context.callerNamespace }),
         });
+      }
+      if (request.tag === "turn.start" && request.typedInput.messageOrigin?.kind === "agent") {
+        const { executionMode, sandbox, approvalPolicy, messageOrigin } = request.typedInput;
+        if (executionMode !== undefined || sandbox !== undefined || approvalPolicy !== undefined) {
+          if (!options.registry) unsupported();
+          try {
+            await options.registry.assertAgentMessageWithinThreadAccess({
+              ...local(request.target), messageOrigin, executionMode, sandbox, approvalPolicy,
+            });
+          } catch {
+            deny();
+          }
+        }
       }
       if (request.tag === "turn.start" && request.typedInput.messagingOrigin && !request.typedInput.messagingOrigin.fullAccess) {
         // The peer decides whether a contact may use Full Access, from the

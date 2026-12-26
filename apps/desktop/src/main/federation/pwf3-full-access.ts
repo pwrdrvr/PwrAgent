@@ -1,9 +1,28 @@
+import type { StartTurnRequest } from "@pwragent/shared/contracts/agent";
 import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
 import type { Dispatch, DomainRead, Lookup } from "@pwragent/shared/contracts/pwf3-registry";
-import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
+import { isThreadExecutionMode, threadExecutionModeForRawPermissions } from "@pwragent/shared/thread-execution-mode";
 
 /** The first THREADS_CORE version whose owners accept Full Access from a peer. */
 export const FULL_ACCESS_THREADS_VERSION = 6;
+
+// An explicit read-only sandbox or untrusted approval policy cannot be
+// represented by a named mode. Keep both fields verbatim. Privileged values
+// require an explicit mode so they go through the owner's Full Access checks.
+export function allowsAgentTurnPermissions(
+  backend: string,
+  turn: Pick<StartTurnRequest, "approvalPolicy" | "sandbox" | "executionMode"> & {
+    messageOrigin?: { kind: string; sourceThread?: object };
+  },
+): boolean {
+  const { approvalPolicy, sandbox, messageOrigin } = turn;
+  if (approvalPolicy === undefined && sandbox === undefined) return true;
+  if (backend !== "codex" || messageOrigin?.kind !== "agent" || !messageOrigin.sourceThread) return false;
+  if (approvalPolicy !== undefined && approvalPolicy !== "on-request" && approvalPolicy !== "untrusted"
+    && approvalPolicy !== "never" && approvalPolicy !== "on-failure") return false;
+  if (sandbox !== undefined && sandbox !== "read-only" && sandbox !== "workspace-write" && sandbox !== "danger-full-access") return false;
+  return turn.executionMode === "full-access" || threadExecutionModeForRawPermissions(turn) !== "full-access";
+}
 
 // Launch drafts and handoffs were published with only Default and Auto. Their
 // v6 marker carries Full Access without changing those rows.
@@ -46,7 +65,7 @@ export function requestedAccess(request: Dispatch | DomainRead | Lookup): string
   }
 }
 
-function requestOrigin(request: Dispatch | DomainRead | Lookup): { kind: string; threadTodo?: object } | undefined {
+function requestOrigin(request: Dispatch | DomainRead | Lookup): { kind: string; sourceThread?: object; threadTodo?: object } | undefined {
   if (!("typedInput" in request)) return undefined;
   switch (request.tag) {
     case "turn.start":
@@ -63,13 +82,11 @@ function requestOrigin(request: Dispatch | DomainRead | Lookup): { kind: string;
 }
 
 /**
- * Only the peer's own operator can ask for Full Access. A delegated caller,
- * such as a phone or an agent's durable send, never can. Neither can a request
- * attributed to an agent or automation, unless the operator started its to-do
- * card. Some commands carry no attribution: there, the access ceiling on the
- * agent's own instance applies. An owner can also limit its modes. Refuse
- * before the command is admitted: a refusal inside it is recorded as an
- * unknown outcome.
+ * The sending instance checks a thread agent's access ceiling, including
+ * project defaults. Keep that attribution on launches, sends and schedules.
+ * The owner still checks the target thread on sends and can limit its modes.
+ * Namespaced callers (e.g. a phone) cannot request Full Access. Refuse before
+ * admission so a denial cannot be recorded as an unknown outcome.
  */
 export function allowsRequestedAccess(request: Dispatch | DomainRead | Lookup, callerNamespace: string | undefined,
   ownerModes?: readonly ThreadExecutionMode[]): boolean {
@@ -78,5 +95,5 @@ export function allowsRequestedAccess(request: Dispatch | DomainRead | Lookup, c
   if (!isThreadExecutionMode(mode) || (ownerModes && !ownerModes.includes(mode))) return false;
   if (mode !== "full-access") return true;
   const origin = requestOrigin(request);
-  return !callerNamespace && (!origin || !!origin.threadTodo);
+  return !callerNamespace && (!origin || !!origin.threadTodo || (origin.kind === "agent" && !!origin.sourceThread));
 }

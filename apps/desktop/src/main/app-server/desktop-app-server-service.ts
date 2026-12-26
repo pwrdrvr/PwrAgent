@@ -9,6 +9,7 @@ import type { ForgeDelivery } from "../workflows/forge-delivery";
 import { WorkflowService } from "../workflows/workflow-service";
 import { createFactoryStoppedTurns, type FactoryLaunchSelection } from "../factory/factory-stopped-turns";
 import { createFactoryLaunchRecovery, type FactoryRecoveryOwnerPorts } from "../factory-launch-recovery";
+import { createFactoryRecoveryAdmission, type FactoryThreadHold } from "../factory/factory-recovery-admission";
 import { createRecoveryCi } from "../factory-recovery-ci";
 import { recoveryWorktree } from "../factory-recovery-owner";
 import { createFactoryLaunchSpendStorage } from "../storage/factory-admission-storage";
@@ -78,6 +79,8 @@ import { ForgeReadError, repositoryKey as forgeRepositoryKey, type ForgeReadArgs
 import { createScopedSshResolver, readForgeRepositoryRemotes, type GitHubRepoRef } from "../pr-status/git-remote";
 import { isGitLaunchCircuitOpenError } from "../git-info/git-launch-circuit-breaker";
 import {
+  factoryRecoveryAssignment,
+  factoryRecoveryHold,
   hasFactoryAutomaticWorkflowGrant,
   hasFactoryLaunchGrant,
   isFactoryProjectTracked,
@@ -232,8 +235,8 @@ import {
   BUILTIN_PR_LATE_WORKFLOW_ID,
   type FactoryAdvanceLocalStepRequestPayload,
   factoryOpenPrAuthority,
-  resolveFactoryProjectAutomation,
   resolveEffectiveProjectWorkflow,
+  resolveFactoryProjectAutomation,
   type FactoryAdvanceLocalStepResultPayload,
   type FactoryProjectSetupRequest,
   type FactoryProjectSetupSnapshot,
@@ -801,7 +804,7 @@ import {
 import {
   PrActivityJournal,
   describePrCheck,
-  describePrRepairDecision,
+  describePrRepairOutcome,
   prCheckTone,
   prRepairDecisionTone,
 } from "../pr-status/pr-activity";
@@ -4526,6 +4529,10 @@ class DesktopAppServerService {
         projectOf: thread => this.workflowProject(thread),
         automation: project => getProjectForgeAutomationIndex().get("directory:" + project),
         active: this.canUseAutomaticPrAttachment,
+        hold: async thread => {
+          await this.refreshRecoveryHold(thread);
+          return this.recoveryHold(thread);
+        },
         current: (key, owner) => {
           const current = this.prStatusRegistry.get(key);
           if (current) return current.pr;
@@ -10484,7 +10491,9 @@ class DesktopAppServerService {
       backend: args.backend,
       threadId,
     }, undefined, "pr-watch");
+    // A held failure starts no repair turn, so the watch has to wake for it.
     const failureCoveredByAutoFix = prAutomation.autoFixActive
+      && !prAutomation.autoFixHold
       && ciEvents.includes("failure");
     if (isTerminalPullRequest(pr)) {
       // A merged or closed PR has nothing left to watch. Report it now, with
@@ -11088,6 +11097,7 @@ class DesktopAppServerService {
       if (!winners.has(candidate.prKey)) winners.set(candidate.prKey, candidate);
     }
     const selected = thread ? candidates.filter((candidate) => candidate.backend === thread.backend && candidate.threadId === thread.threadId) : candidates;
+    const holds = this.showRecoveryHolds();
     return selected.map((candidate): ThreadPrAutoFixState => {
       const lifecycle = this.prStatusRegistry.get(candidate.prKey)?.pr.lifecycleState;
       const base = {
@@ -11100,7 +11110,8 @@ class DesktopAppServerService {
       if (this.prAutoDispatchBudgetPaused) return { ...base, state: "paused" };
       const winner = winners.get(candidate.prKey)!;
       if (winner.backend === candidate.backend && winner.threadId === candidate.threadId) {
-        return { ...base, state: "active" };
+        const hold = holds(candidate);
+        return { ...base, state: "active", ...(hold ? { hold } : {}) };
       }
       const title = getDesktopBackendRegistry().getCachedThreadSummary({
         backend: winner.backend,
@@ -11198,6 +11209,17 @@ class DesktopAppServerService {
     const watches = await this.getOverlayStore().listActiveThreadPrStatusWatches(
       params,
     );
+    // Owning the monitoring is not enough: the scheduler refuses every repair
+    // under a Factory hold, so the status must not promise one.
+    if (autoFixActive) await this.refreshRecoveryHold(params);
+    const autoFixHold = autoFixActive ? this.recoveryHold(params) : undefined;
+    const factoryHoldGuidance = autoFixHold
+      ? `Auto-fix PR monitoring is ${waitingForPr ? "armed" : "active"} ${isInvokingThread ? "for this thread" : "for the inspected thread"}, but PwrAgent will not start a repair turn for a CI failure or merge conflict here. ${autoFixHold} This hold comes from Factory${forgeProject ? ` in ${forgeProject.label}` : ""}, not from another agent's repair. Do not poll CI or create a monitor in its place. Use watch_thread_pull_request to be woken by the next CI result. Tell the operator, who can change it in the project's Factory setup.`
+      : undefined;
+    const factoryRecovery = autoFixActive && !autoFixHold ? this.recoveryAssignment(params) : undefined;
+    const factoryRecoveryGuidance = factoryRecovery
+      ? ` Factory's PR Late recovery takes new failures in this project under its saved limits.${factoryRecovery.assignment.automation?.repairAuthority === "auto_push" ? "" : " Its repair authority is Ask, so recovery stops for the operator instead of pushing a fix."}${this.ownsLaunchRecovery(factoryRecovery.project) ? "" : " This PwrAgent instance does not own Factory now, so a repair retries every 30 seconds until it does."}`
+      : "";
     const baseGuidance = autoFixActive && waitingForPr
       ? "Auto-fix PR monitoring is armed. This is monitoring state, not a repair-turn event. This primary workspace has no linked PR yet; PwrAgent will begin monitoring when one is linked. Do not poll CI or create a monitor thread after a PR is linked."
       : autoFixActive
@@ -11270,9 +11292,10 @@ class DesktopAppServerService {
       });
     const automationGuidance = autoFixEnabled && forgeProject && projectBlocksAutoFix
       ? `Auto-fix PR is saved for this thread, but it is in ${forgeProject.label}, where ${forgeProject.automation.paused ? "forge activity is paused" : "Auto-fix is turned off in Forge Automation"}. PwrAgent will not start a repair turn. Do not poll CI or create a monitor in its place. Tell the operator, who can change it from the project menu: Forge Automation.`
+      : factoryHoldGuidance ? factoryHoldGuidance
       : autoFixActive && forgeProject && (projectSkipsMergeConflicts || projectSkipsCiFailures)
         ? `${baseGuidance} ${forgeProject.label} skips ${projectSkippedKind} in Forge Automation, so PwrAgent will not start a repair turn for ${projectSkippedKind}.`
-        : baseGuidance;
+        : `${baseGuidance}${factoryRecoveryGuidance}`;
     // Readiness lines name the project only for PRs this thread owns offers
     // for; any other thread in a never-merge project still hears it, unless
     // every PR it shows targets a branch the project still merges into.
@@ -11284,7 +11307,8 @@ class DesktopAppServerService {
     const stackGuidance = await this.threadStackGuidance(primaryPrs, stackCheckoutSource);
     const stackLines = stackGuidance.map(({ text }) => text);
     const guidance = (stackGuidance.some(({ held }) => held)
-      ? [...stackLines, ...handsOffGuidance, ...switchedOffGuidance, ...neverMergeGuidance]
+      // Settling the stack would not lift a Factory hold, so name both.
+      ? [...stackLines, ...(factoryHoldGuidance ? [factoryHoldGuidance] : []), ...handsOffGuidance, ...switchedOffGuidance, ...neverMergeGuidance]
       : [
         ...stackLines,
         ...handsOffGuidance,
@@ -11298,6 +11322,7 @@ class DesktopAppServerService {
       autoFixAllowed: this.prAutoDispatchAllowed,
       autoFixEnabled,
       autoFixActive,
+      ...(autoFixHold ? { autoFixHold } : {}),
       ...(overlay?.prAutoDispatchPending
         ? { autoFixPending: overlay.prAutoDispatchPending }
         : {}),
@@ -12679,12 +12704,17 @@ class DesktopAppServerService {
     }
     if (pauseStateChanged) {
       // Auto-fix rows read "paused" from the PR watch list.
-      void this.publishPrAutoFixStatesChanged().catch((error: unknown) => {
-        appServerLog.warn("failed to publish Auto-fix state change", {
-          error: error instanceof Error ? error.message : String(error),
-        });
-      });
+      this.refreshPrAutoFixStates();
     }
+  }
+
+  /** The repair budget or a project's Factory policy changed what Auto-fix does. */
+  refreshPrAutoFixStates(): void {
+    void this.publishPrAutoFixStatesChanged().catch((error: unknown) => {
+      appServerLog.warn("failed to publish Auto-fix state change", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
   }
 
   private broadcastPrAutoDispatchBudgetStatus(
@@ -13322,6 +13352,7 @@ class DesktopAppServerService {
   ): Promise<void> {
     await this.refreshPrAutoDispatchBudgetSafetyStop();
     const coordinator = this.getPrAutoDispatchCoordinator();
+    await this.refreshRecoveryHolds(prs);
     for (const pr of prs) {
       const prKey = getPrStatusKey(pr);
       const prObservedAt = fetchedAtByKey?.get(prKey) ?? observedAt;
@@ -13336,21 +13367,23 @@ class DesktopAppServerService {
         : [];
       const recovery = this.launchRecovery;
       const receipt = recovery && pr.headSha && !isTerminalPullRequest(pr) ? recovery.receipt(pr) : undefined;
-      const waitOver = Boolean(receipt?.wait && winner && await recovery!.resumable({
-        pr, projectKey: this.recoveryProject(winner) ?? receipt.projectKey, threadRef: buildThreadUrl(winner),
-      }, operatorInitiated));
       const recoveryProject = winner && this.recoveryProject(winner);
       const recoveryWinner = recoveryProject && recovery && this.isPrAutoDispatchAvailable()
         && !isTerminalPullRequest(pr) && this.ownsLaunchRecovery(recoveryProject);
+      // Only the owner can offer a waiting head again. `recoveryHold` then says whether its setup allows that now.
+      const waitOver = Boolean(recoveryWinner && receipt?.wait && recovery.resumable(pr, recoveryProject));
       if (receipt && recovery && this.backgroundPrPollingEnabled) {
         const owner = parseThreadUrl(receipt.threadRef);
-        if (owner?.backend && owner.threadId && this.recoveryProject({ backend: owner.backend, threadId: owner.threadId }) === receipt.projectKey) {
+        // A claim outlives the setting that admitted it, so follow the thread's
+        // project rather than its current recovery assignment.
+        if (owner?.backend && owner.threadId && this.threadForgeDirectoryKey({ backend: owner.backend, threadId: owner.threadId }) === receipt.projectKey) {
           void recovery.observe({
             backend: owner.backend, threadId: owner.threadId, pr, projectKey: receipt.projectKey,
             threadRef: receipt.threadRef, canAdmit: async () => false,
           }).catch(() => appServerLog.warn("Could not reconcile PR Late recovery", { prKey }));
         }
       }
+      if (winner && recoveryWinner && (!receipt || waitOver) && getPrAutoDispatchEventKinds(pr).length) await this.refreshRecoveryHold(winner);
       const outcomes = threadKeys.length > 0 && (!receipt || waitOver || !getPrAutoDispatchEventKinds(pr).length)
         ? await coordinator.handleStatusSnapshot({
             pr,
@@ -13375,7 +13408,7 @@ class DesktopAppServerService {
         const reason = outcome.status === "gate-off"
           ? budgetBlocked ? "Repair blocked: budget paused"
             : !this.backgroundPrPollingEnabled ? "Background polling is off" : "Auto-fix is disabled globally"
-          : outcome.stackHold ?? describePrRepairDecision(outcome.status);
+          : describePrRepairOutcome(outcome);
         this.prActivity.record({
           category: budgetBlocked ? "budget" : "repair",
           source: "Auto-fix",
@@ -16376,14 +16409,37 @@ class DesktopAppServerService {
   }
 
   private launchRecovery?: ReturnType<typeof createFactoryLaunchRecovery>;
+  private recoveryAdmission?: ReturnType<typeof createFactoryRecoveryAdmission>;
 
   private ownsLaunchRecovery(projectKey: string) {
     return getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld
       && hasFactoryAutomaticWorkflowGrant(projectKey, getExistingDesktopConfigStore()?.read("factory"));
   }
 
-  installFactoryLaunchRecovery(ports: FactoryRecoveryOwnerPorts) {
+  installFactoryLaunchRecovery({ readRecoveryHolds, ...ports }: FactoryRecoveryOwnerPorts & {
+    readRecoveryHolds(this: void, projectKey: string): Promise<FactoryThreadHold | undefined>;
+  }) {
     const registry = getDesktopBackendRegistry();
+    const failed = (error: unknown) => appServerLog.warn("Could not read Factory setup for PR Late recovery", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    const admission = createFactoryRecoveryAdmission({
+      read: readRecoveryHolds,
+      owns: (projectKey) => Boolean(this.ownsLaunchRecovery(projectKey)),
+      settings: () => getExistingDesktopConfigStore()?.read("factory"),
+      changed: (threadRefs) => {
+        const threads = threadRefs.flatMap((threadRef) => {
+          const thread = parseThreadUrl(threadRef);
+          return thread?.backend && thread.threadId ? [{ backend: thread.backend, threadId: thread.threadId }] : [];
+        });
+        void this.publishPrWatchesUpdated(threads, { ciWatchMarksChanged: false }).catch((error: unknown) => {
+          appServerLog.warn("failed to publish a Factory hold change", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+      },
+      failed,
+    });
     const engine = createFactoryLaunchRecovery({
       ...ports, ...recoveryWorktree(registry),
       store: createFactoryRecoveryStorage(),
@@ -16392,8 +16448,15 @@ class DesktopAppServerService {
       costs: (projectKey) => resolveFactoryProjectAutomation(
         getExistingDesktopConfigStore()?.read("factory")?.workflowLibrary?.assignments[projectKey]),
       readAutomation: async (projectKey, threadRef) => {
-        const current = await ports.readAutomation(projectKey, threadRef);
+        // A failed read refuses this repair without spending its head. The
+        // refresh below reports it, and the next poll can try again.
+        const current = await ports.readAutomation(projectKey, threadRef).catch((error: unknown) => {
+          failed(error);
+          return undefined;
+        });
         if (this.launchRecovery !== engine || !this.ownsLaunchRecovery(projectKey)) return;
+        // Learn the reason now, so the refund stops instead of retrying into the same refusal.
+        if (!current) await admission.refresh(projectKey, true);
         return current;
       },
       conflict: input => this.runMergeConflictWorkflow(input),
@@ -16413,16 +16476,19 @@ class DesktopAppServerService {
       },
     });
     this.launchRecovery = engine;
-    return () => { if (this.launchRecovery === engine) this.launchRecovery = undefined; };
+    this.recoveryAdmission = admission;
+    return () => {
+      if (this.launchRecovery !== engine) return;
+      this.launchRecovery = undefined;
+      this.recoveryAdmission = undefined;
+    };
   }
 
   private recoveryAssignment(owner: ForgeDelivery["context"]["owner"]) {
     const project = this.threadForgeDirectoryKey(owner);
     if (!project) return;
-    const assignment = getExistingDesktopConfigStore()?.read("factory")?.workflowLibrary?.assignments[project];
-    if (assignment && (assignment.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID || "automation" in assignment)) {
-      return { project, assignment };
-    }
+    const assignment = factoryRecoveryAssignment(project, getExistingDesktopConfigStore()?.read("factory"));
+    return assignment && { project, assignment };
   }
 
   private recoveryProject(owner: ForgeDelivery["context"]["owner"]) {
@@ -16430,12 +16496,65 @@ class DesktopAppServerService {
   }
 
   private recoveryHold(owner: ForgeDelivery["context"]["owner"]) {
-    const selected = this.recoveryAssignment(owner);
-    if (!selected) return;
-    const policy = resolveFactoryProjectAutomation(selected.assignment);
-    if (policy.mode !== "live") return "PR Late recovery held in observe mode.";
-    if (policy.paused) return "PR Late recovery held while automation is paused.";
-    if (policy.excludedThreadRefs.includes(buildThreadUrl(owner))) return "PR Late recovery held for an excluded thread.";
+    const project = this.threadForgeDirectoryKey(owner);
+    return project ? this.projectRecoveryHold(project, this.recoveryAdmission?.holds(project))(owner) : undefined;
+  }
+
+  /** Why PR Late recovery holds each of a project's threads. `live` is what the owner's setup last said. */
+  private projectRecoveryHold(project: string, live: FactoryThreadHold | undefined) {
+    const factory = getExistingDesktopConfigStore()?.read("factory");
+    const recovers = Boolean(factoryRecoveryAssignment(project, factory));
+    return (owner: ForgeDelivery["context"]["owner"]) => {
+      const threadRef = buildThreadUrl(owner);
+      const saved = factoryRecoveryHold(project, factory, threadRef);
+      if (saved || !recovers) return saved;
+      // The saved policy allows recovery. The owner's live setup can still
+      // refuse it. Another process owning Factory is temporary, so that
+      // retries instead.
+      const hold = live?.(threadRef);
+      return hold && `PR Late recovery held. ${hold}`;
+    };
+  }
+
+  /** `recoveryHold` for a window's list. Each project's settings and ownership are read once. */
+  private showRecoveryHolds() {
+    const projects = new Map<string, ReturnType<typeof this.projectRecoveryHold>>();
+    return (owner: ForgeDelivery["context"]["owner"]) => {
+      const project = this.threadForgeDirectoryKey(owner);
+      if (!project) return;
+      let hold = projects.get(project);
+      if (!hold) projects.set(project, hold = this.projectRecoveryHold(project, this.recoveryAdmission?.show(project)));
+      return hold(owner);
+    };
+  }
+
+  /** The thread's project, when only the owner's live setup can say whether recovery would take it. */
+  private liveRecoveryProject(owner: ForgeDelivery["context"]["owner"]) {
+    const project = this.recoveryProject(owner);
+    return project && !factoryRecoveryHold(project, getExistingDesktopConfigStore()?.read("factory"), buildThreadUrl(owner))
+      ? project : undefined;
+  }
+
+  /** Bring `recoveryHold` up to date. At most one setup read a minute per project. */
+  private async refreshRecoveryHold(owner: ForgeDelivery["context"]["owner"]) {
+    const project = this.liveRecoveryProject(owner);
+    if (project) await this.recoveryAdmission?.refresh(project);
+  }
+
+  /** One poll's setup reads, together: reads that overlap share one listing of threads and peers. */
+  private async refreshRecoveryHolds(prs: PrSummary[]) {
+    const { recoveryAdmission } = this;
+    if (!recoveryAdmission || !this.isPrAutoDispatchAvailable()) return;
+    const projects = new Set<string>();
+    for (const pr of prs) {
+      if (!getPrAutoDispatchEventKinds(pr).length || this.launchRecovery?.receipt(pr)) continue;
+      for (const threadKey of this.primaryPrThreadsByKey.get(getPrStatusKey(pr)) ?? []) {
+        const owner = parseThreadIdentityKey(threadKey);
+        const project = owner && this.liveRecoveryProject(owner);
+        if (project) projects.add(project);
+      }
+    }
+    await Promise.all([...projects].map(async (project) => await recoveryAdmission.refresh(project)));
   }
 
   private recoveryRoute(owner: ForgeDelivery["context"]["owner"], pr: PrSummary) {
@@ -16509,6 +16628,7 @@ class DesktopAppServerService {
           const match = this.prHandsOff(identity, pr);
           return match ? describeHandsOffMatch(match) : this.recoveryHold(identity);
         },
+        refreshHandsOff: async (identity) => await this.refreshRecoveryHold(identity),
         providerAutomationBlockedReason: forgeProviderBlock,
         refreshPendingPrs: async (pending) =>
           await this.refreshPendingPrAutoDispatches(pending),

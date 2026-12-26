@@ -1257,6 +1257,9 @@ class CompactionRecoveryRevoked extends Error {
 }
 
 type IdleSubmission = {
+  executionMode?: ThreadExecutionMode;
+  approvalPolicy?: AppServerApprovalPolicy;
+  sandbox?: string;
   routing?: ThreadTurnQueueEntry["routing"];
   backend: AppServerBackendKind;
   threadId: string;
@@ -4374,7 +4377,7 @@ export class DesktopBackendRegistry {
    * instance before the send. Operator, messaging-app, PwrAgent and
    * operator-approved to-do deliveries pass.
    */
-  private async assertAgentMessageWithinThreadAccess(params: {
+  async assertAgentMessageWithinThreadAccess(params: {
     backend: AppServerBackendKind;
     threadId: string;
     executionMode?: ThreadExecutionMode;
@@ -14873,6 +14876,10 @@ export class DesktopBackendRegistry {
     reviewAutoFixHandoff?: boolean;
   }): Promise<JoinedSubmissionResult> {
     this.assertThreadNotHandingOff(params.backend, params.threadId);
+    if (params.messageOrigin?.kind === "agent") {
+      assertOwnerExecutionPolicy(getOwnerHostServices().runtimePolicy, params);
+      await this.assertAgentMessageWithinThreadAccess(params);
+    }
     if (params.origin === "automation" && !params.messageOrigin?.operatorApproved) {
       assertDesktopProviderAutomationAllowed({
         provider: params.backend,

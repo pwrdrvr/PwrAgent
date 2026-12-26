@@ -681,6 +681,13 @@ export type ThreadPullRequestAutomationStatus = {
   autoFixEnabled: boolean;
   /** Monitoring ownership for this thread. This does not identify the current turn as an Auto-fix repair turn. */
   autoFixActive: boolean;
+  /**
+   * Why the thread's Factory policy keeps a new failure from starting a repair,
+   * though `autoFixActive` says this thread owns the monitoring. Stack and
+   * hands-off blockers are per PR and stay in `guidance`. A federated watch
+   * result leaves this out; its `guidance` carries the reason.
+   */
+  autoFixHold?: string;
   autoFixPending?: ThreadPrAutoDispatchPending;
   watches?: ThreadPullRequestWatchSummary[];
   /**

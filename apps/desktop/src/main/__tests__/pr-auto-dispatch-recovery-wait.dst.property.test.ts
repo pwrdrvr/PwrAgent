@@ -90,8 +90,8 @@ async function replay({ cause, limit, turn, steps }: Scenario) {
   const poll = async (operatorInitiated = false) => {
     const { engine, coordinator } = live;
     const receipt = engine.receipt(pr);
-    const over = receipt?.wait && await engine.resumable(f.event, operatorInitiated);
-    if (live.engine !== engine || (receipt && !over)) return;
+    const over = receipt?.wait && engine.resumable(pr, f.event.projectKey);
+    if (receipt && !over) return;
     await coordinator.handleStatusSnapshot({ pr, threadKeys: [buildThreadIdentityKey(identity.backend, identity.threadId)],
       observedAt: Date.now(), backgroundPollingEnabled: true, operatorInitiated });
   };

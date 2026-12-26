@@ -100,12 +100,12 @@ it.each([["transient"], ["regression"], ["shared"], ["regression", 9.99], ["regr
         const waiting = await active().handle(event);
         expect(waiting).toMatchObject({ phase: "held", detail: "Factory daily budget exceeded. Continues after 00:00 UTC. "
           + "To continue sooner, raise the daily limit in Project setup.", counters: { repairTurns: 0, pushes: 0 } });
-        expect(await active().resumable(event, true)).toBe(false);
+        expect(active().resumable(event.pr, event.projectKey)).toBe(false);
         expect(await active().handle(event)).toEqual(waiting);
         expect(fetcher).toHaveBeenCalledTimes(spent === 9.99 ? 0 : 1);
         expect(attempts).toEqual([]);
         clock!.mockReturnValue(waiting!.wait!.until!);
-        expect(await active().resumable(event)).toBe(true);
+        expect(active().resumable(event.pr, event.projectKey)).toBe(true);
       }
       const first = active();
       const record = await first.handle(event);

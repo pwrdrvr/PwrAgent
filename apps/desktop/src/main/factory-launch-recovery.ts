@@ -126,8 +126,6 @@ const repeat = "Failure repeated. Inspect the latest attempt and fix the cause b
 
 const repriced = "The project's cost settings changed before this repair started. Factory checks this commit again with the new ones.";
 
-const OFFER_CHECK_MS = 5 * 60_000;
-
 class Hold extends Error {}
 
 export function createFactoryLaunchRecovery(deps: RecoveryDeps) {
@@ -186,21 +184,11 @@ export function createFactoryLaunchRecovery(deps: RecoveryDeps) {
   };
   const waitOver = ({ until, costs }: NonNullable<RecoveryRecord["wait"]>, projectKey: string) =>
     (until !== undefined && deps.now() >= until) || costs !== costsOf(projectKey);
-  const offered = new Map<string, { at: number; costs: string }>();
-  /** Whether a head held by the daily limit is worth offering again. Every PR check asks, so a wait that
-   * isn't over reads no setup. One that is over but still refused, such as in a paused project, takes turns. */
-  async function resumable(event: Pick<FactoryRecoveryEvent, "pr" | "projectKey" | "threadRef">, force = false) {
-    const { projectKey, threadRef } = event;
-    const key = keyOf(event.pr);
-    const wait = read(key)?.wait;
-    if (!wait || !waitOver(wait, projectKey)) return false;
-    const now = deps.now();
-    const costs = costsOf(projectKey);
-    const last = offered.get(key);
-    if (!force && last?.costs === costs && now >= last.at && now - last.at < OFFER_CHECK_MS) return false;
-    if (offered.size >= 512) offered.clear();
-    offered.set(key, { at: now, costs });
-    return Boolean(await deps.readAutomation(projectKey, threadRef));
+  /** Whether a head held by the daily limit is worth offering again. Every PR check asks, so this reads no
+   * project setup. `handle` still refuses while the live setup does. */
+  function resumable(pr: PrSummary, projectKey: string) {
+    const wait = read(keyOf(pr))?.wait;
+    return Boolean(wait && waitOver(wait, projectKey));
   }
 
   async function handle(event: FactoryRecoveryEvent): Promise<RecoveryRecord | undefined> {

@@ -253,17 +253,19 @@ export function PullRequestWatchList(props: PullRequestWatchListProps) {
             <span className="pr-watch-list__title">
               {autoFixBlocked.reason === "paused"
                 ? "Auto-fix paused"
+                : autoFixBlocked.reason === "held" ? "Auto-fix held"
                 : `Auto-fix handled by ${autoFixBlocked.threadTitle ?? "another thread"}`}
             </span>
             <span className="pr-watch-list__sub">
               {autoFixBlocked.reason === "paused"
                 ? "The repair budget is empty. Resume it from the safety notice."
+                : autoFixBlocked.reason === "held" ? autoFixBlocked.detail
                 : "That thread gets the repair turn when this PR fails CI."}
             </span>
           </span>
           {/* Turning this thread's Auto-fix off changes nothing while another
-              thread owns the PR's repairs. Paused, it still resumes here. */}
-          {!readOnly && props.onTurnOffAutoFix && autoFixBlocked.reason === "paused" ? (
+              thread owns the PR's repairs. Paused or held, it still resumes here. */}
+          {!readOnly && props.onTurnOffAutoFix && autoFixBlocked.reason !== "handled_by_other_thread" ? (
             <button
               type="button"
               className="pr-watch-list__action"

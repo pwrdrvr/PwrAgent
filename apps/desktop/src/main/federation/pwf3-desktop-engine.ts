@@ -7,7 +7,7 @@ import { buildDesktopPlatformServices, readCheckoutViews, type DesktopEngineServ
 import { type NavigationRow } from "@pwragent/shared/contracts/navigation";
 import { collections, commands, fullRow, queries, scheduleMetadata, type scheduleSelection } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
-import { PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, Pwf3CollectionId as Id } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_LAUNCH_ORIGIN_VERSION, PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, Pwf3CollectionId as Id } from "@pwragent/shared/contracts/pwf3";
 import { normalizeThreadSearchLimit, type ThreadSearchResponse } from "@pwragent/shared/contracts/thread-search";
 import { Pwf3DesktopNavigation, type Reader } from "./pwf3-desktop-navigation";
 const emptyRev = () => new Uint8Array(16);
@@ -62,7 +62,7 @@ import { decodeEntry, installImages, replayImages, validateImageSlots } from "./
 import { fillHistoryTurn } from "./pwf3-history-search-rpc";
 import { createDesktopHistoryAdapter } from "./pwf3-desktop-history-adapter";
 import { setTimeout as waitForReceipt } from "node:timers/promises";
-import { allowsRequestedAccess, FULL_ACCESS_THREADS_VERSION, requestedAccess, wireAccess } from "./pwf3-full-access";
+import { allowsAgentTurnPermissions, allowsRequestedAccess, FULL_ACCESS_THREADS_VERSION, requestedAccess, wireAccess } from "./pwf3-full-access";
 import { checkoutCommand } from "./pwf3-checkout-operations";
 import { isDeepStrictEqual } from "node:util";
 import { terminalScreen, boundedBody, operatorText, policy as policyState, createDesktopPlatformHandlers, type DesktopPlatformServices } from "./pwf3-desktop-platform-handlers";
@@ -636,8 +636,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         if (boundedStart) return !!(context.grants & Pwf3GrantScope.SCOPE_FACTORY_OPERATE)
           && caps.includes("factory_federation_v2")
           && executionMode === "auto" && sandbox === "workspace-write" && approvalPolicy === "never";
-        return sandbox === undefined && approvalPolicy === undefined
-          && !context.callerNamespace && caps.includes("turn_control");
+        return !context.callerNamespace && caps.includes("turn_control")
+          && allowsAgentTurnPermissions(request.target.backend, request.typedInput);
       },
       authorize(context, request, caps) {
         // Do not reserve a command receipt for an unsupported operation.
@@ -701,6 +701,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         if (request.tag.startsWith("schedule.") && context.callerNamespace) return false;
         if (request.tag === "schedule.upsert" && "typedInput" in request) {
           const write = request.typedInput.scheduleWrite;
+          if (write?.operation === "create" && write.origin === "agent") return false;
           const turn = write?.turn;
           if (turn && (turn.sandbox !== undefined || turn.approvalPolicy !== undefined || turn.steerFallbackInputSource)) return false;
           if (write?.operation === "create" && write.origin === "messaging" && write.review?.todo
@@ -1904,7 +1905,7 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
         throw error;
       }
     },
-    async command(input: Dispatch, signal?: AbortSignal) {
+    async command(input: Dispatch, signal?: AbortSignal, beforeDispatch?: () => Promise<void>) {
       const long = ["handoff.import", "handoff.send", "thread.create", "thread.fork", "thread.hibernate",
         "launchpad.materialize"].includes(input.tag)
         || input.tag === "todo.change" && (input.typedInput.kind === "runAction" || input.typedInput.kind === "reviewCiDeployment")
@@ -1927,6 +1928,7 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
       // bytes at the owner. Transient resource handles never enter identity.
       const payloadHash = request.tag === "turn.start" && request.target.durableFiles && request.typedInput.durableFiles
         ? request.payloadHash : await commandHash(request, encodeCbor);
+      if (beforeDispatch) await beforeDispatch();
       if (!domains()) throw new CommandError(E.ERR_PEER_DISCONNECTED);
       const abortCode = () => active.reason?.name === "TimeoutError" ? E.ERR_DEADLINE_EXCEEDED : E.ERR_CANCELLED;
       if (active.aborted) throw new CommandError(abortCode());
@@ -1977,8 +1979,9 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
           code, requestId: request.requestId, uncertain: true, retryable: false,
         });
       }
+      // Scope denial does not identify which permission check refused the request.
       throw Object.assign(new Error(access === "full-access" && code === E.ERR_SCOPE_DENIED
-        ? "The other instance does not allow Full Access from here." : "PWF3 command failed (" + code + ")"), error, { requestId: request.requestId });
+        ? "The other instance refused this Full Access request." : "PWF3 command failed (" + code + ")"), error, { requestId: request.requestId });
     },
   };
 }
@@ -2108,48 +2111,12 @@ function terminalLeases(host: DesktopHost, ingress: (peer: string) => Session | 
 // Index declarations only. The service still validates thread membership
 // and expiry on list and lease, including removal during a concurrent probe.
 export class DesktopThreadServices extends FederationServices {
-  private readonly advertised = new Map<string, { thread: ThreadKey; ids: Set<string> }>();
-  private readonly serviceThreads = new Map<string, ThreadKey>();
-
-  private threadKey({ backend, threadId }: ThreadKey) {
-    return JSON.stringify([backend, threadId]);
-  }
-
-  protected override declare(...args: Parameters<FederationServices["advertise"]>) {
-    const record = super.declare(...args);
-    const thread = { backend: record.backend, threadId: record.threadId };
-    const key = this.threadKey(thread);
-    const entry = this.advertised.get(key) ?? { thread, ids: new Set<string>() };
-    this.serviceThreads.set(record.serviceId, thread);
-    entry.ids.add(record.serviceId);
-    this.advertised.set(key, entry);
-    return record;
-  }
-
-  override remove(thread: Parameters<FederationServices["remove"]>[0], serviceId: string) {
-    super.remove(thread, serviceId);
-    this.serviceThreads.delete(serviceId);
-    const key = this.threadKey(thread);
-    const entry = this.advertised.get(key);
-    if (entry?.ids.delete(serviceId) && !entry.ids.size) this.advertised.delete(key);
-  }
-
   threads(serviceId?: string) {
-    if (serviceId !== undefined) {
-      const thread = this.serviceThreads.get(serviceId);
-      return thread ? [{ ...thread }] : [];
-    }
-    return Array.from(this.advertised.values(), ({ thread }) => ({ ...thread }));
+    return this.declaredThreads(serviceId);
   }
 
   hasThread(thread: ThreadKey) {
-    return this.advertised.has(this.threadKey(thread));
-  }
-
-  override dispose() {
-    this.serviceThreads.clear();
-    this.advertised.clear();
-    super.dispose();
+    return this.hasDeclarations(thread);
   }
 }
 
@@ -3027,6 +2994,16 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const [{ directoryKey, launchpad, input, federationTarget: _target, collaborationMode, ...settings }, options] = args;
     // Refuse before uploading the draft's images.
     client.assertAccessSupported(launchpad?.executionMode);
+    const origin = options?.messageOrigin;
+    const intake = origin?.kind === "pwragent";
+    if (intake) {
+      // Only the plain intake origin fits this marker. Never discard contact
+      // provenance or other system attribution to send a launch.
+      if (Object.keys(origin).some(key => key !== "kind")) throw new CommandError(E.ERR_SCOPE_DENIED);
+      if (client.threadsVersion < PWF3_LAUNCH_ORIGIN_VERSION) {
+        throw new CommandError(E.ERR_PROFILE_UNSUPPORTED, "Update PwrAgent on the destination and any gateway to start a thread from Star Map.");
+      }
+    }
     // An owner accepts a contact's text only on a turn, which can carry the
     // contact. Create the thread empty, and only if that owner takes the turn.
     const contact = options?.messageOrigin?.kind === "messaging";
@@ -3057,20 +3034,53 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     }
     const { messageOrigin, collaborationMode: mode, clearDeveloperInstructions } = composerSettings(client, {
       backend: launchpad?.backend ?? "codex", threadId: directoryKey, input: [], collaborationMode,
-      messageOrigin: contact ? undefined : options?.messageOrigin,
+      messageOrigin: contact || intake ? undefined : origin,
     });
     const typedInput = omitUndefinedFields({
       ...settings, messageOrigin, collaborationMode: mode, clearDeveloperInstructions, input: staged?.input,
+      pwragentOrigin: intake ? true as const : undefined,
       reviewTarget: settings.reviewTarget?.type === "commit"
         ? { ...settings.reviewTarget, title: settings.reviewTarget.title ?? undefined } : settings.reviewTarget,
       launchpad: launchpad && project(launchpad),
     });
-    const resources = staged?.fingerprints.length ? await staged.upload(client.resources, client.peer, directoryKey) : undefined;
+    const base = {
+      ...admission(client, settings.operationId), tag: "launchpad.materialize" as const, target: { dirId: directoryKey },
+    };
+    const { owner, tag, target, requestId } = base;
+    const lookup = { owner, tag, target, requestId };
+    // Agent calls recreate their draft at redelivery. Only the two local clock
+    // fields and temporary transfer handles may differ for the same call.
+    const agentCall = settings.operationId?.startsWith("create-instance-thread:");
+    const record = agentCall ? client.digests.key(lookup) : undefined;
+    const hash = record && digest([{
+      ...typedInput,
+      launchpad: typedInput.launchpad && { ...typedInput.launchpad, createdAt: undefined, updatedAt: undefined },
+    }, staged?.fingerprints ?? []]);
+    const upload = async () => staged?.fingerprints.length
+      ? staged.upload(client.resources, client.peer, directoryKey) : undefined;
+    let resources: Awaited<ReturnType<typeof upload>>;
+    const send = async () => {
+      if (record && hash) {
+        const saved = await client.digests.read(record);
+        if (saved) {
+          if (saved.hash !== hash) throw new CommandError(E.ERR_CONFLICT);
+          const result = await client.domain.receipt(lookup, 5000, signal);
+          if (result.ok || result.error.code !== E.ERR_RESOURCE_NOT_FOUND) {
+            const prior = unwrap(result);
+            if (prior.tag !== tag || saved.native !== Buffer.from(prior.payloadHash).toString("hex")) {
+              throw new CommandError(E.ERR_CONFLICT);
+            }
+            return prior;
+          }
+        }
+      }
+      resources = await upload();
+      const command = { ...base, typedInput: { ...typedInput, ...(resources && { resources }) } };
+      if (record && hash) await client.digests.save(record, hash, command);
+      return client.command(command, signal, options?.beforeDispatch);
+    };
     try {
-      const receipt = await client.command({
-        ...admission(client, settings.operationId), tag: "launchpad.materialize", target: { dirId: directoryKey },
-        typedInput: { ...typedInput, ...(resources && { resources }) },
-      }, signal);
+      const receipt = record && hash ? await client.digests.run(record, hash, send) : await send();
       if (receipt.tag !== "launchpad.materialize" || receipt.outcome !== "completed" || !receipt.result) {
         throw unconfirmedCreation("Launchpad creation was not confirmed.", receipt);
       }
@@ -3493,6 +3503,10 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   }
 
   private async nativeStart(client: Client, request: Input<"startTurn">): ReturnType<Backend["startTurn"]> {
+    if (!allowsAgentTurnPermissions(request.backend, request)) {
+      throw new CommandError(E.ERR_SCOPE_DENIED,
+        "Unsupported approval policy or sandbox for this remote turn. Use the thread's access or an authorized execution mode.");
+    }
     const contact = request.messageOrigin?.kind === "messaging";
     const result = await this.submitInput(client, request, request.queueEntryId).catch((error: unknown) => {
       throw contact ? contactRefusal(error, true) : error;

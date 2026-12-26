@@ -1903,6 +1903,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   });
   ownerSubscriptions.add(service.installFactoryLaunchRecovery({
     readAutomation: launchAuthority.readAutomation,
+    readRecoveryHolds: launchAuthority.readRecoveryHolds,
     reserveSpend: launchAuthority.reserveSpend,
     classify: createRecoveryClassifier(decisionHandler, settings, launchAuthority.reserveSpend),
     verify: launch.verifyRecovery,
@@ -3291,7 +3292,11 @@ export function wireAppServerOwnerServices(): void {
   ownerSubscriptions.add(observeFactoryRevisions(
     onFactoryWorkflowRevision,
     listener => getDesktopConfigStore().subscribe(["factory"], listener),
-    kind => federationRuntime.factoryRevision(kind),
+    kind => {
+      federationRuntime.factoryRevision(kind);
+      // Tracking and setup decide whether Auto-fix is held, so open windows re-list it.
+      if (kind === "policies") appServerService.refreshPrAutoFixStates();
+    },
   ));
   const heldWork = factoryHeldWork(appServerService, () => federationRuntime.knownLocalInstanceId());
   let factoryDispatchHost: ReturnType<typeof createFactoryDispatchHost> | undefined;

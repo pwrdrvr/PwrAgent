@@ -12,7 +12,7 @@ import type {
 import type { ThreadPullRequestWatchSummary } from "@pwragent/shared/contracts/thread-tools";
 
 export type PrAutoDispatchPendingRecord = {
-  /** Once set, only escalation delivery may be retried, never the rebase. */
+  /** Once set, only escalation delivery may be retried, never the rebase, unless a refund proves that nothing started. */
   conflictWorkspace?: string;
   conflictFailure?: string;
   dispatchLease?: {
@@ -151,13 +151,14 @@ export interface PrAutoDispatchStorage {
   }): Promise<boolean>;
   refundThreadPrAutoDispatch(params: {
     conflictFailure?: string;
+    /** Nothing started in the claimed branch, so a later dispatch may claim it again. */
+    releaseWorkspace?: boolean;
     backend: AppServerBackendKind;
     budgetConfig: PrAutoDispatchBudgetConfig;
     threadId: string;
     fingerprint: string;
     ownerId: string;
-    /** `releaseWorkspace` only when the workflow proved that it changed and sent nothing. */
-    next: { status: "pending"; scheduledAt: number } | { status: "deferred"; releaseWorkspace?: boolean };
+    next: { status: "pending"; scheduledAt: number } | { status: "deferred" };
     now: number;
   }): Promise<PrAutoDispatchRefundResult | undefined>;
   renewThreadPrAutoDispatchLease(params: {

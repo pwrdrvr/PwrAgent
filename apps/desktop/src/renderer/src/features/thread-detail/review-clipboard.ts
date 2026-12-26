@@ -24,6 +24,8 @@ export type ReviewClipboardModel = {
   correctness?: AppServerReviewOutput["overall_correctness"];
   createdAt?: number;
   findings: readonly AppServerReviewFinding[];
+  /** Generated recovery counts, separate from the free-form display title. */
+  partialTitle?: string;
   reviewer?: AppServerThreadReviewEntry["reviewer"];
   summary: string;
 };
@@ -48,6 +50,10 @@ function collapseToOneLine(value: string): string {
  * the ones that do not still read as an ordinary plain-text outline.
  */
 export function formatReviewForClipboard(model: ReviewClipboardModel): string {
+  return formatReviewMarkdown(model, formatReviewMetadata(model));
+}
+
+export function formatReviewMarkdown(model: ReviewClipboardModel, metadata: string[]): string {
   const sections: string[] = [
     `# ${collapseToOneLine(model.summary) || "Code review"}`,
   ];
@@ -57,7 +63,6 @@ export function formatReviewForClipboard(model: ReviewClipboardModel): string {
     sections.push(verdict);
   }
 
-  const metadata = formatReviewMetadata(model);
   if (metadata.length > 0) {
     sections.push("## What was reviewed", metadata.join("\n"));
   }
@@ -228,7 +233,7 @@ function formatReviewMetadata(model: ReviewClipboardModel): string[] {
  * so an unguarded throw would take the whole transcript down rather than one
  * copy button. An unprintable timestamp is an absent row.
  */
-function formatReviewedAt(createdAt: number | undefined): string | undefined {
+export function formatReviewedAt(createdAt: number | undefined): string | undefined {
   if (createdAt === undefined || !Number.isFinite(createdAt)) {
     return undefined;
   }

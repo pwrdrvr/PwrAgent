@@ -442,6 +442,17 @@ describe("WaitingForPanel", () => {
     expect(turnOff).toHaveBeenCalledTimes(1);
   });
 
+  it("gives the project's reason instead of promising a repair turn it holds", () => {
+    const held: ThreadPendingWake = {
+      kind: "pr_auto_fix", key: "pr_auto_fix:github/acme/widgets#3204", prKey: "github/acme/widgets#3204",
+      prNumber: 3204, state: "active", hold: "PR Late recovery held in observe mode.", durable: true, stop: "turn_off",
+    };
+    render(<WaitingForPanel thread={thread} controller={controller(ready([held], []))} now={NOW} onTurnOffAutoFix={vi.fn()} />);
+    expect(screen.getByRole("button", { name: "Auto-fix held" })).toBeInTheDocument();
+    expect(screen.getByText("PR Late recovery held in observe mode.")).toBeInTheDocument();
+    expect(screen.queryByText("Starts a repair turn when a new push fails CI.")).toBeNull();
+  });
+
   it("counts only live wakes and lists an ended PR after the open ones", () => {
     const closed: ThreadPendingWake = {
       kind: "pr_auto_fix", key: "pr_auto_fix:github/acme/widgets#3100", prKey: "github/acme/widgets#3100",

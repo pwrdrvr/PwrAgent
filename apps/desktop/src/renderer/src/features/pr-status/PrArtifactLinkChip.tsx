@@ -286,6 +286,7 @@ export const PrArtifactLinkChip = memo(function PrArtifactLinkChip(props: {
     watch?.autoFixBlocked?.reason,
     watch?.autoFixBlocked?.reason === "handled_by_other_thread"
       ? watch.autoFixBlocked.threadTitle
+      : watch?.autoFixBlocked?.reason === "held" ? watch.autoFixBlocked.detail
       : undefined,
     merge?.thread.backend,
     merge?.thread.threadId,

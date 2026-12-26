@@ -60,7 +60,7 @@ describe("federation-observability skill", () => {
     exporter.operatorQueue("peer-2", "list", "thread", 1);
 
     const emittedMetrics = new Set(
-      exporter.buildMetricsPayload().resourceMetrics[0].scopeMetrics[0].metrics.map((m) => m.name),
+      (await exporter.collectMetricsPayload()).resourceMetrics[0].scopeMetrics[0].metrics.map((m) => m.name),
     );
     const documentedMetrics = [...body.matchAll(/`(pwragent\.(?:federation|operator\.queue)\.[a-z0-9._]+)`/gu)].map(([, m]) => m);
     expect(new Set(documentedMetrics).size).toBeGreaterThanOrEqual(13);
@@ -69,7 +69,7 @@ describe("federation-observability skill", () => {
     }
   });
 
-  it("documents build diagnostics resource attributes and lifecycle log fields accurately", () => {
+  it("documents build diagnostics resource attributes and lifecycle log fields accurately", async () => {
     const body = skill!.body;
     expect(body).toContain("localBuild");
     expect(body).toContain("pwragent.build.kind");
@@ -90,12 +90,13 @@ describe("federation-observability skill", () => {
       },
       now: () => 1_700_000_000_000,
     });
+    const payload = await exporter.collectMetricsPayload();
     const resourceAttrs = new Map(
-      exporter.buildMetricsPayload().resourceMetrics[0].resource.attributes.map((kv) => [kv.key, kv.value]),
+      payload.resourceMetrics[0].resource.attributes.map((kv) => [kv.key, kv.value]),
     );
     expect(resourceAttrs.get("service.version")).toEqual({ stringValue: "1.6.33" });
     expect(resourceAttrs.get("pwragent.build.kind")).toEqual({ stringValue: "development" });
     expect(resourceAttrs.get("pwragent.build.commit")).toEqual({ stringValue: "b565dfdc1234567890abcdef" });
-    expect(JSON.stringify(exporter.buildMetricsPayload())).not.toContain("private/feature-branch");
+    expect(JSON.stringify(payload)).not.toContain("private/feature-branch");
   });
 });

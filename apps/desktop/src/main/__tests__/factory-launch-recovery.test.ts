@@ -339,23 +339,21 @@ it("a repair that waits for the daily limit reads no project setup until its cos
   const readAutomation = vi.fn(f.deps.readAutomation);
   f.deps.readAutomation = readAutomation;
   const engine = createFactoryLaunchRecovery(f.deps);
-  expect((await engine.handle(f.event))?.wait).toBeDefined();
+  const { pr, projectKey } = f.event;
+  const held = await engine.handle(f.event);
+  expect(held?.wait).toBeDefined();
   readAutomation.mockClear();
   for (let minute = 0; minute < 60; minute++) {
     now += 60_000;
-    expect(await engine.resumable(f.event)).toBe(false);
+    expect(engine.resumable(pr, projectKey)).toBe(false);
+    expect(await engine.handle(f.event)).toEqual(held);
   }
   expect(readAutomation).not.toHaveBeenCalled();
-  // The raise is noticed at the next check. A project that still refuses isn't read again on every one.
   f.automation.spendUsd = 20;
+  expect(engine.resumable(pr, projectKey)).toBe(true);
+  // The live setup can still refuse. That keeps the wait.
   readAutomation.mockResolvedValue(undefined);
-  for (let minute = 0; minute < 10; minute++) {
-    now += 60_000;
-    expect(await engine.resumable(f.event)).toBe(false);
-  }
-  expect(readAutomation).toHaveBeenCalledTimes(2);
-  readAutomation.mockResolvedValue(f.automation);
-  expect(await engine.resumable(f.event, true)).toBe(true);
+  expect(await engine.handle(f.event)).toEqual(held);
 });
 
 it("a limit raised while the ledger refuses the old one is noticed at the next check", async () => {
@@ -368,5 +366,5 @@ it("a limit raised while the ledger refuses the old one is noticed at the next c
   };
   const engine = createFactoryLaunchRecovery(f.deps);
   expect((await engine.handle(f.event))?.wait).toBeDefined();
-  expect(await engine.resumable(f.event)).toBe(true);
+  expect(engine.resumable(f.event.pr, f.event.projectKey)).toBe(true);
 });

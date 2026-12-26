@@ -1352,16 +1352,21 @@ export class ManagedReviewService {
     } else if (acpReviewReservationKey) {
       this.host().reservedAcpStartThreadKeys.delete(acpReviewReservationKey);
     }
+    // Native review/start inherits the thread settings when no override was
+    // sent. Freeze them on this attempt without issuing a settings update.
+    // A managed child can use a different provider or its own defaults.
+    // Resolution can intentionally clear effort for a non-reasoning model.
+    const { model, reasoningEffort } = managedMode || hasExplicitModelSettings(params)
+      ? modelSettings
+      : overlay ?? {};
     const reviewSubAgentRecord: ReviewSubAgentRecord = {
       backend: reviewBackend,
       ...(checkoutRoot ? { checkoutRoot } : {}),
       createdAt: Date.now(),
       displayText: reviewTaskLabel(params.target),
       ...(modelSettings.fastMode !== undefined ? { fastMode: modelSettings.fastMode } : {}),
-      ...(modelSettings.model ? { model: modelSettings.model } : {}),
-      ...(modelSettings.reasoningEffort
-        ? { reasoningEffort: modelSettings.reasoningEffort }
-        : {}),
+      ...(model ? { model } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
       mode: managedMode ? "managed" : "native",
       ...(reviewContext ? { context: reviewContext } : {}),
       parentBackend: params.backend,

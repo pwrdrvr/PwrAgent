@@ -48637,6 +48637,16 @@ div.composer-error-row__toggle {
   cursor: default;
 }
 
+.transcript-review__artifact-option.composer__checkbox {
+  align-self: flex-start;
+  font-size: 11px;
+}
+
+.transcript-review__artifact-option strong {
+  color: var(--text-primary);
+  font-weight: var(--font-weight-medium);
+}
+
 .transcript-review__artifact-error {
   margin: 0;
   color: var(--danger-text);

@@ -360,7 +360,8 @@ export class Pwf3ObservabilityHub {
     let replaced = false;
     if (key !== this.otlpKey) {
       this.otlp?.setBeforeFlush(undefined);
-      this.otlp?.stop();
+      if (this.otlp === this.customOtlp) this.otlp?.stop();
+      else this.otlp?.dispose();
       this.otlp = !desired
         ? undefined
         : "custom" in desired

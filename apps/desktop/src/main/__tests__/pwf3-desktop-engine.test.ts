@@ -142,6 +142,12 @@ it("bounds owner inventory probes for actual TCP lease dispatches", async () => 
     expect(lease.outcome).toBe("completed");
     expect.soft(owner.threadExists.mock.calls.length, "declarations " + i).toBeLessThanOrEqual(2);
   }
+
+  // A sweep during the last dispatch used to charge all 32 threads to that lease.
+  // Run the same sweep in its own measurement window.
+  owner.threadExists.mockClear();
+  await owner.reapServices();
+  expect(owner.threadExists).toHaveBeenCalledTimes(32);
 });
 
 it.each([false, true])("returns the registered clone and cancels only the caller's active clone (gateway %s)", async routed => {

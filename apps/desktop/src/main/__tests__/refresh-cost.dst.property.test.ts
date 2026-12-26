@@ -33,7 +33,7 @@ it("shares the owner's byte measurement across coalesced navigation callers", as
     expect(pages[0].entries.length).toBe(8);
     // Only the existing owner and pool budget checks may serialize the page.
     expect(passes).toBeLessThanOrEqual(3);
-    const bytes = exporter.buildMetricsPayload().resourceMetrics[0].scopeMetrics[0].metrics
+    const bytes = (await exporter.collectMetricsPayload()).resourceMetrics[0].scopeMetrics[0].metrics
       .find(metric => metric.name === "pwragent.refresh.bytes");
     if (!bytes || !("sum" in bytes)) throw new Error("missing byte counts");
     expect(bytes.sum.dataPoints.map(point => Number(point.asInt)).sort((a, b) => a - b))
@@ -79,7 +79,7 @@ it("ignores completions from a stopped recording even after restart", async () =
       await drainSchedulerUntil(scheduler, () => done);
       await finished;
       expect(reads).toBe(0);
-      expect(exporter.buildMetricsPayload().resourceMetrics[0].scopeMetrics[0].metrics
+      expect((await exporter.collectMetricsPayload()).resourceMetrics[0].scopeMetrics[0].metrics
         .some(metric => metric.name === "pwragent.operation.duration")).toBe(false);
     } finally {
       exporter.stop();
@@ -106,9 +106,9 @@ it("measures each shared result once while accounting for every overlapping call
       const results = await all;
       expect(results.every((page, index) => page === pages[order[index]])).toBe(true);
       expect(visits).toEqual(pages.map((_, key) => Number(order.includes(key))));
-      const metrics = exporter.buildMetricsPayload().resourceMetrics[0].scopeMetrics[0].metrics;
+      const metrics = (await exporter.collectMetricsPayload()).resourceMetrics[0].scopeMetrics[0].metrics;
       expect(metrics.find(metric => metric.name === "pwragent.refresh.rows"))
-        .toMatchObject({ sum: { dataPoints: [{ asInt: String(order.length) }] } });
+        .toMatchObject({ sum: { dataPoints: [{ asInt: order.length }] } });
     } finally {
       exporter.stop();
       clock.restore();

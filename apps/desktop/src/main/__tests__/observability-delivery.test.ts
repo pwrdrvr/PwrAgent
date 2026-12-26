@@ -4,17 +4,17 @@ import { openInMemoryStateDb } from "./sqlite-test-utils";
 
 const endpoint = "http://127.0.0.1:4318";
 
-it("shares an opaque resource identity across exporters without labeling metrics by peer", () => {
-  const resource = (instanceId: string) => {
+it("shares an opaque resource identity across exporters without labeling metrics by peer", async () => {
+  const resource = async (instanceId: string) => {
     const exporter = new Pwf3OtlpExporter({ endpoint, instanceId });
-    const payload = exporter.buildMetricsPayload().resourceMetrics[0];
+    const payload = (await exporter.collectMetricsPayload()).resourceMetrics[0];
     expect(JSON.stringify(payload)).not.toContain(instanceId);
     expect(JSON.stringify(payload.scopeMetrics)).not.toContain("service.instance.id");
     return payload.resource.attributes.find(attr => attr.key === "service.instance.id")?.value;
   };
-  const first = resource("private-peer");
+  const first = await resource("private-peer");
   expect(first).toMatchObject({ stringValue: expect.stringMatching(/^[a-f0-9-]{36}$/) });
-  expect(resource("another-private-peer")).toEqual(first);
+  expect(await resource("another-private-peer")).toEqual(first);
 });
 
 function traceFixture(rejectFirst = false) {
@@ -180,12 +180,12 @@ it("keeps a callback failure and rollback after 63 routine writes fill a refresh
     ]));
     expect(spans).toHaveLength(65);
     expect(spans.slice(1).every(span => span.parentSpanId === spans[0].spanId)).toBe(true);
-    const duration = exporter.buildMetricsPayload().resourceMetrics[0].scopeMetrics[0].metrics
+    const duration = (await exporter.collectMetricsPayload()).resourceMetrics[0].scopeMetrics[0].metrics
       .find(metric => metric.name === "pwragent.operation.duration");
     if (!duration || !("histogram" in duration)) throw new Error("missing histogram");
-    expect(duration.histogram.dataPoints.find(point => point.attributes.some(attr =>
+    expect(Number(duration.histogram.dataPoints.find(point => point.attributes.some(attr =>
       attr.key === "operation" && "stringValue" in attr.value && attr.value.stringValue === "sqlite.write",
-    ))?.count).toBe("63");
+    ))?.count)).toBe(63);
   } finally {
     random.mockRestore();
     exporter.stop();

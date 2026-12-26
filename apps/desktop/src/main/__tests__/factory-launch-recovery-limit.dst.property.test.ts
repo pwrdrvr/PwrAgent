@@ -67,10 +67,10 @@ async function recoverUnderLimit({ cause, limit, turn, steps }: LimitScenario) {
     const sent = () => f.effects.filter((effect) => effect === "retry" || effect.startsWith("push"));
     let engine = createFactoryLaunchRecovery(f.deps);
     /** One PR check, as the desktop service makes it. */
-    const check = async (operator = false) => {
+    const check = async () => {
       const before = f.effects.length;
       const receipt = engine.receipt(f.event.pr);
-      const again = await engine.resumable(f.event, operator);
+      const again = engine.resumable(f.event.pr, f.event.projectKey);
       if (receipt && !again) return;
       const denied = refused;
       const saved = saving !== undefined && saving !== f.automation.spendUsd;
@@ -110,7 +110,7 @@ async function recoverUnderLimit({ cause, limit, turn, steps }: LimitScenario) {
     const stuck = engine.receipt(f.event.pr);
     saving = undefined;
     f.automation.spendUsd = 1_000;
-    await check(true);
+    await check();
     expect(sent()).toHaveLength(stuck && !stuck.wait && !stuck.counters.pushes && !stuck.counters.failedJobRetries ? 0 : 1);
   } finally {
     db.close();
