@@ -399,6 +399,7 @@ import {
   ThreadSearchPanel,
   useThreadSearchPanelState,
 } from "./features/thread-search/ThreadSearchPanel";
+import { resolvePreferredEditor } from "./lib/preferred-application";
 import { planSearchResultOpen } from "./features/thread-search/search-result-open";
 
 const SETTINGS_SECTIONS = new Set<SettingsSection>([
@@ -2591,6 +2592,13 @@ function DesktopAppShell(props: {
   // modal-ish chrome. Search query/results live up here so Back lands on a
   // still-populated results list after opening a result unmounts the panel.
   const threadSearchState = useThreadSearchPanelState();
+  const searchedThread = selectedThreadFederationTarget && isRemoteFederationTarget(selectedThreadFederationTarget)
+    ? undefined : navigation.selectedThread;
+  const projectSearchFiles = {
+    thread: searchedThread
+      ? { backend: searchedThread.source, threadId: searchedThread.id, title: searchedThread.title } : undefined,
+    editorApplication: resolvePreferredEditor(applications),
+  };
   // Setup progress replaces a creation's object many times a second. Read
   // only the fields history uses, so those updates do not touch history.
   const selectedPendingThreadStart = navigation.pendingThreadStartRows.find(
@@ -5400,6 +5408,7 @@ function DesktopAppShell(props: {
                 remotePeerOffline={remotePeerOffline}
                 state={threadSearchState}
                 threads={windowThreads}
+                files={windowFederationTarget ? undefined : projectSearchFiles}
                 {...allMachinesShell.searchExtras}
                 onClose={() => {
                   // Esc pops the search screen off the history stack (same as the

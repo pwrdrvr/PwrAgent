@@ -11,6 +11,7 @@ export const headlessEntries = {
   index: "src/main/headless/index.ts",
   "script-executor": "src/main/scripts/script-executor.ts",
   "file-outline-worker": "src/main/file-outline/file-outline-worker.ts",
+  "project-search-worker": "src/main/project-search/project-search-worker.ts",
   "automation-savings-worker": "src/main/storage/automation-savings-worker.ts",
   "storage-maintenance-worker": "src/main/state/storage-maintenance-worker.ts",
   "claude-session-reader-worker": "src/main/claude/claude-session-reader-worker.ts",

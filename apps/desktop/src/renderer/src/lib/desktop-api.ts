@@ -665,6 +665,7 @@ import type {
   UpdateSubthreadOrderResponse,
 } from "@pwragent/shared/contracts/navigation";
 import type { ThreadSearchRequest, ThreadSearchResponse } from "@pwragent/shared/contracts/thread-search";
+import type { ProjectSearchRequest, ProjectSearchResponse } from "@pwragent/shared/contracts/project-search";
 import type {
   InspectTokenMiserOutputRequest,
   InspectTokenMiserOutputResponse,
@@ -2335,6 +2336,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
     onProgress?: (response: ThreadSearchResponse) => void,
   ) => Promise<ThreadSearchResponse>;
   cancelThreadSearch?: () => Promise<void>;
+  /** Searches the files of a project on this machine. */
+  searchProject?: (request: ProjectSearchRequest) => Promise<ProjectSearchResponse>;
+  cancelProjectSearch?: () => Promise<void>;
   markThreadSeen?: (request: MarkThreadSeenRequest) => Promise<unknown>;
   setThreadReaction?: (
     request: SetThreadReactionRequest

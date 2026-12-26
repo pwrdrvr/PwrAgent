@@ -11,10 +11,10 @@ import type {
 import {
   basename,
   createThreadSearchPanelState,
-  highlightSnippet,
   ThreadSearchPanel,
   useThreadSearchPanelState,
 } from "../ThreadSearchPanel";
+import { highlightSnippet } from "../highlight-snippet";
 import { prMatchToSearchResult } from "../thread-match";
 import { formatFullTimestamp } from "../../navigation/thread-time";
 import type { DesktopApi } from "../../../lib/desktop-api";

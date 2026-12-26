@@ -1,0 +1,66 @@
+{
+  "tuning": {
+    "symbol": [
+      ["resolveReadableLocalFilePath", "packages/agent-tools/src/local-file-access.ts"],
+      ["EmbeddingError", "packages/owner-core/src/embeddings.ts"],
+      ["runGitCommand", "apps/desktop/src/main/app-server/git-executable.ts"],
+      ["ThreadSearchPanel", "apps/desktop/src/renderer/src/features/thread-search/ThreadSearchPanel.tsx"],
+      ["computeWorktreePath", "apps/desktop/src/main/app-server/git-directory-service.ts"],
+      ["rememberBoundedMap", "packages/owner-core/src/bounded-map.ts"],
+      ["normalizeEmbeddingEndpoint", "packages/shared/src/embeddings.ts"],
+      ["useDismissableLayer", "apps/desktop/src/renderer/src/lib/useDismissableLayer.ts"],
+      ["retryQuitAfterDispatch", "apps/desktop/src/main/shell/quit-retry.ts"],
+      ["planSearchResultOpen", "apps/desktop/src/renderer/src/features/thread-search/search-result-open.ts"]
+    ],
+    "code": [
+      ["limit how many embedding requests run at once", "packages/owner-core/src/embeddings.ts"],
+      ["reject loopback spellings like hex or short IPv4 addresses", "packages/shared/src/embeddings.ts"],
+      ["cut a document into chunks without splitting a surrogate pair", "apps/desktop/src/main/embeddings/embedding-documents.ts"],
+      ["queue for outlining files when too many requests are waiting", "apps/desktop/src/main/agent-tools/file-outline-tool.ts"],
+      ["order search results by newest activity", "apps/desktop/src/renderer/src/features/thread-search/ThreadSearchPanel.tsx"],
+      ["evict the oldest entry when a map grows too large", "packages/owner-core/src/bounded-map.ts"],
+      ["which tools may an untrusted model on the contained outpost call", "apps/desktop/src/main/headless/outpost-agent-tools.ts"],
+      ["quit again after a listener deferred it", "apps/desktop/src/main/shell/quit-retry.ts"],
+      ["refuse to open a symlink swapped in after resolving the path", "apps/desktop/src/main/host-path-safety.ts"],
+      ["kill the git process once the consumer has enough output", "apps/desktop/src/main/app-server/git-executable.ts"],
+      ["start the local model server on a random port", "apps/desktop/src/main/embeddings/managed-embedding-process.ts"]
+    ],
+    "prose": [
+      ["how long should I hold a CPU reservation", "docs/local-cpu-checkout.md"],
+      ["which encoder has the smallest memory footprint", "docs/embedding-provider-evaluation.md"],
+      ["attach screenshots to a pull request", "docs/pull-request-guidance.md"],
+      ["why can't an agent raise its own permissions", "apps/desktop/docs/full-access-escalation.md"],
+      ["renaming a config key without breaking older versions", "docs/config-file-evolution.md"],
+      ["where are worktrees stored on disk", "apps/desktop/docs/worktree-paths.md"],
+      ["how much disk does the app write per day", "apps/desktop/docs/sqlite-write-volume.md"],
+      ["what counts as an unread conversation", "docs/thread-navigation-rules.md"],
+      ["adding a new chat platform", "docs/messaging-adding-a-provider.md"],
+      ["legal notices for bundled open source", "docs/third-party-license-notices.md"],
+      ["app launch fails on Linux because of the sandbox helper", "docs/development-checks.md"],
+      ["signing and notarizing a release", "docs/desktop-release-runbook.md"],
+      ["measuring CI speed fairly across different runner hardware", "docs/gha-ci-benchmarking.md"]
+    ]
+  },
+  "heldOut": {
+    "code": [
+      ["hash an API key so it can be compared without storing it", "packages/shared/src/api-keys.ts"],
+      ["run a few items at a time in batches", "packages/owner-core/src/map-limited.ts"],
+      ["decide whether a link is safe to open in the browser", "apps/desktop/src/main/external-url-policy.ts"],
+      ["read image width and height from the file header", "apps/desktop/src/main/image-dimensions.ts"],
+      ["shorten a home directory path with a tilde", "apps/desktop/src/renderer/src/lib/tildify-path.ts"],
+      ["wait for shutdown steps with a time limit on each phase", "apps/desktop/src/main/shutdown-barrier.ts"],
+      ["recognize Windows device names such as con and nul", "apps/desktop/src/main/host-path-safety.ts"],
+      ["find the project mention under the text cursor", "apps/desktop/src/renderer/src/features/thread-search/ProjectSearchInput.tsx"]
+    ],
+    "prose": [
+      ["how do I capture protocol traffic from an agent", "apps/desktop/docs/protocol-captures.md"],
+      ["rules for pictures and logos of other companies", "apps/desktop/docs/brand-assets.md"],
+      ["rendering math equations", "docs/markdown-math-loading.md"],
+      ["set up a tunnel for webhooks", "docs/messaging-platform-integration.md"],
+      ["pausing a job until another thread finishes", "docs/thread-dependencies.md"],
+      ["who can run which chat commands", "docs/messaging-rbac.md"],
+      ["undo a conversation back to an earlier message", "docs/thread-rewind.md"],
+      ["icon looks wrong in the macOS Dock", "docs/macos-app-icons.md"]
+    ]
+  }
+}

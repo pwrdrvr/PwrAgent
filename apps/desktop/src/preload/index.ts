@@ -868,6 +868,7 @@ import type {
   UpdateSubthreadOrderResponse,
 } from "@pwragent/shared/contracts/navigation";
 import type { ThreadSearchRequest, ThreadSearchResponse } from "@pwragent/shared/contracts/thread-search";
+import type { ProjectSearchRequest, ProjectSearchResponse } from "@pwragent/shared/contracts/project-search";
 import type {
   InspectTokenMiserOutputRequest,
   InspectTokenMiserOutputResponse,
@@ -1293,6 +1294,8 @@ import {
   THREAD_SEARCH_CHANNEL,
   THREAD_SEARCH_PROGRESS_CHANNEL,
   THREAD_SEARCH_CANCEL_CHANNEL,
+  PROJECT_SEARCH_CANCEL_CHANNEL,
+  PROJECT_SEARCH_CHANNEL,
   APP_SERVER_ARCHIVE_THREAD_CHANNEL,
   APP_SERVER_ARCHIVE_WORKTREE_CHANNEL,
   APP_SERVER_HANDOFF_THREAD_WORKSPACE_CHANNEL,
@@ -2663,6 +2666,11 @@ const desktopApi = Object.freeze({
   },
   cancelThreadSearch: async (): Promise<void> => {
     await ipcRenderer.invoke(THREAD_SEARCH_CANCEL_CHANNEL);
+  },
+  searchProject: async (request: ProjectSearchRequest): Promise<ProjectSearchResponse> =>
+    await ipcRenderer.invoke(PROJECT_SEARCH_CHANNEL, request),
+  cancelProjectSearch: async (): Promise<void> => {
+    await ipcRenderer.invoke(PROJECT_SEARCH_CANCEL_CHANNEL);
   },
   listSkills: async (
     request?: AppServerListSkillsRequest
