@@ -1362,6 +1362,7 @@ export type BackendRegistryMcpConnectionService =
       | "createConnection"
       | "probeConnection"
       | "requestGatewayToolOperation"
+      | "observeGatewaySelection"
       | "closeThreadSessions"
       | "readThreadSessionStates"
       | "reconnectThreadConnection"

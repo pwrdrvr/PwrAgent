@@ -7,7 +7,7 @@ import { buildDesktopPlatformServices, readCheckoutViews, type DesktopEngineServ
 import { type NavigationRow } from "@pwragent/shared/contracts/navigation";
 import { collections, commands, fullRow, queries, scheduleMetadata, type scheduleSelection } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
-import { Pwf3CollectionId as Id } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, Pwf3CollectionId as Id } from "@pwragent/shared/contracts/pwf3";
 import { normalizeThreadSearchLimit, type ThreadSearchResponse } from "@pwragent/shared/contracts/thread-search";
 import { Pwf3DesktopNavigation, type Reader } from "./pwf3-desktop-navigation";
 const emptyRev = () => new Uint8Array(16);
@@ -4321,7 +4321,10 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async describeThreadMcpConnections(request: Input<"describeThreadMcpConnections">) {
     const client = this.native();
     if (!client) return super.describeThreadMcpConnections(request);
-    const result = await client.read({ tag: "mcp.describe", selector: { thread: identity(request), mcpDetails: true } });
+    const result = await client.read({ tag: "mcp.describe", selector: {
+      thread: identity(request), mcpDetails: true,
+      ...(client.threadsVersion >= PWF3_MCP_AUTHORIZATION_FAILURES_VERSION && { mcpAuthorizationFailures: true as const }),
+    } });
     if (!result.mcpReport) unsupported();
     return { backend: request.backend, threadId: request.threadId, ...result.mcpReport };
   }

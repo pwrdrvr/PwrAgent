@@ -455,6 +455,19 @@ function sample(d: Descriptor): DetCbor {
   }
 }
 
+it("keeps MCP details on THREADS_CORE v5 and requires v13 for authorization failures", () => {
+  const operation = getPwf3Operation("domain.read", "mcp.describe")!;
+  const thread = { backend: "codex", threadId: "worker" };
+  for (const diagnostics of [false, true]) {
+    const wire = encodeValue(operation.requestSchema, {
+      tag: "mcp.describe", selector: { thread, mcpDetails: true, ...(diagnostics && { mcpAuthorizationFailures: true }) },
+    });
+    expect(operation.resolve(wire)).toMatchObject({
+      profileId: ProfileId.THREADS_CORE, profileVersion: diagnostics ? 13 : 5,
+    });
+  }
+});
+
 it("admits every registered variant, then denies missing profiles, grants and client responders", () => {
   expect(new Set(Object.values(ProfileId)).size).toBe(13);
   const keys = new Set<string>();

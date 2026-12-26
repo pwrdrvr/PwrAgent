@@ -474,6 +474,8 @@ function registryReads(registry: Registry, { admissionState: admission, listProv
       if (selector.mcpDetails) {
         const { backend, threadId, ...report } = await registry.describeThreadMcpConnections(local(selector.thread));
         if (backend !== selector.thread.backend || threadId !== selector.thread.threadId) deny();
+        // Older viewers reject unknown record keys, even optional ones.
+        if (!selector.mcpAuthorizationFailures) delete report.authorizationFailures;
         return { items: [], mcpReport: omitUndefinedFields(report) };
       }
       const { connections } = await registry.describeThreadMcpConnections(local(selector.thread));

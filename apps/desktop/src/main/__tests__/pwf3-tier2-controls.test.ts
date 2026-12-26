@@ -484,6 +484,29 @@ it.each([false, true])("refuses extended edits before an older owner can apply a
   expect(legacy).not.toHaveBeenCalled();
 });
 
+it.each([
+  { routed: false, version: 12 }, { routed: true, version: 12 },
+  { routed: false, version: 13 }, { routed: true, version: 13 },
+])("negotiates Boat denials after deselection on THREADS_CORE v$version (routed $routed)", async ({ routed, version }) => {
+  const { owner, viewer, gateway, backend, legacy } = await network(routed, false, undefined, undefined, version === 12 ? 12 : undefined);
+  for (const node of [owner, viewer, gateway]) node?.caps.push("thread_mcp_connections");
+  const thread = { backend: "codex", threadId: "worker" } as const;
+  const prior = { providerServersEnabled: true, appliesAt: "next_turn", agentInventoryAvailable: true, connections: [] };
+  const report = {
+    ...thread, ...prior,
+    authorizationFailures: [
+      { connectionId: "builtin:boat", displayName: "Boat", route: "native", reason: "not_selected", session: "ready" },
+      { connectionId: "builtin:boat", displayName: "Boat", route: "gateway", reason: "not_selected", session: "not_started" },
+    ],
+  };
+  Object.assign(owner.desktop.registry, { describeThreadMcpConnections: async () => report });
+  expect(await backend.describeThreadMcpConnections(thread)).toEqual(version >= 13 ? report : { ...thread, ...prior });
+  // A v5-v12 viewer asks for details without opting into the new field.
+  const legacyRead = await backend.readDesktop({ tag: "mcp.describe", selector: { thread, mcpDetails: true } });
+  expect(legacyRead.mcpReport).toEqual(prior);
+  expect(legacy).not.toHaveBeenCalled();
+});
+
 it.each([false, true])("keeps owner MCP state, redaction and invocation data (routed %s)", async routed => {
   const { owner, viewer, gateway, backend, legacy } = await network(routed);
   for (const node of [owner, viewer, gateway]) node?.caps.push("thread_mcp_connections");
