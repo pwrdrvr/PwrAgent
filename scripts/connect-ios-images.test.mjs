@@ -596,6 +596,55 @@ it("does not repeat a turn whose answer was lost, and then deletes its files", a
   await vi.waitFor(() => expect(net.files.size).toBe(0));
 });
 
+it("keeps the images of two queued replies apart through a restart, a failure and a delivery", async () => {
+  const net = await network();
+  const { replies } = net.studio.port, { submit, get } = replies;
+  // The queue on that computer: what became of each reply, by its text.
+  const states = new Map(), texts = new Map();
+  const shape = receipt => {
+    const state = states.get(texts.get(receipt.id)) ?? "queued";
+    if (state === "queued") return { ...receipt, state: "accepted", queueEntryId: "entry-" + receipt.id, result: { queueStatus: "queued" } };
+    return state === "failed" ? { ...receipt, state: "completed", outcome: "failed" } : receipt;
+  };
+  replies.submit = async (caller, request, ...rest) => {
+    const receipt = await submit(caller, request, ...rest);
+    texts.set(receipt.id, request.request.input.find(part => part.type === "text").text);
+    return shape(receipt);
+  };
+  replies.get = async (...args) => {
+    const receipt = await get(...args);
+    return receipt && shape(receipt);
+  };
+  let page = await launch(net), editor = await page.thread("same on " + gatewayId);
+  for (const [n, text] of [[1, "First"], [2, "Second"]]) {
+    page.paste(editor, { files: [png(n)] });
+    await page.ready(composer, 1);
+    page.type(editor, text);
+    page.$("#send").click();
+    await said(page, n === 1 ? "Queued on Studio · First" : "2 replies queued on Studio · First");
+  }
+  const held = () => [JSON.parse(net.keychain.get(gatewayId) || "[]")].flat();
+  const [first, second] = held().map(item => item.images[0].id);
+  expect(held().map(({ text }) => text)).toEqual(["First", "Second"]);
+  expect([...net.files.keys()].sort()).toEqual([first, second].sort());
+  states.set("First", "failed");
+  page = await launch(net);
+  editor = await page.thread("same on " + gatewayId);
+  await said(page, "Turn failed. Draft restored.");
+  await page.ready(composer, 1);
+  expect(editor.value).toBe("First");
+  expect(held().map(({ text }) => text)).toEqual(["Second"]);
+  expect([...net.files.keys()].sort()).toEqual([first, second].sort());
+  states.set("Second", "sent");
+  page = await launch(net);
+  editor = await page.thread("same on " + gatewayId);
+  await said(page, "Sent");
+  await soon(() => expect([...net.files.keys()]).toEqual([first]));
+  await page.ready(composer, 1);
+  expect(held()).toEqual([]);
+  expect(net.studio.turns.map(({ text, images }) => ({ text, images }))).toEqual([{ text: "First", images: [1] }, { text: "Second", images: [2] }]);
+});
+
 it.each(["put", "stage"])("never shows an instance ID from a refusal by %s", async step => {
   const net = await network();
   const page = await launch(net);
