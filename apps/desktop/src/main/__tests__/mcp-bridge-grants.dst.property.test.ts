@@ -81,12 +81,62 @@ async function replay(steps: Step[]) {
       for (const [source, current] of active) {
         const scope = await owner.boatSessionScope(current.token);
         expect({ source, role: scope.role }).toEqual({ source, role: source === "codex" ? "thread" : "none" });
+        const states = await service.readThreadSessionStates("same-id", source);
+        expect(states[BOAT]?.denied).toEqual(source === "codex" ? undefined : ["native"]);
       }
     }
   } finally {
     await service.close();
   }
 }
+
+it.each(["local", "broker"] as const)("isolates Boat denials by binding across %s resumes and replacements", async (route) => {
+  const { service, owner, register } = fixture({ readGatewaySelection: async () => [] });
+  const denied = async (threadId: string, backend: Backend) =>
+    (await service.readThreadSessionStates(threadId, backend))[BOAT]?.denied;
+  try {
+    const binding = await register(route, "codex", "a");
+    await register(route, "claude", "a");
+    await register(route, "codex", "b");
+    await owner.boatSessionScope(binding.token);
+    for (const backend of ["codex", "claude"] as const) {
+      for (const id of ["a", "b"]) {
+        expect(await denied(id, backend)).toEqual(backend === "codex" && id === "a" ? ["native"] : undefined);
+      }
+    }
+    await binding.bind("a");
+    expect(await denied("a", "codex")).toEqual(["native"]);
+    await binding.bind("b");
+    expect(await denied("a", "codex")).toBeUndefined();
+    expect(await denied("b", "codex")).toBeUndefined();
+    await owner.boatSessionScope(binding.token);
+    expect(await denied("b", "codex")).toEqual(["native"]);
+    await binding.revoke();
+    await register(route, "codex", "b");
+    expect(await denied("b", "codex")).toBeUndefined();
+  } finally {
+    await service.close();
+  }
+});
+
+it.each([true, false])("ignores a late Boat decision after a newer check (latest selected=%s)", async (selected) => {
+  const first = Promise.withResolvers<string[]>();
+  let count = 0;
+  const { service, owner, register } = fixture({
+    readGatewaySelection: async () => ++count === 1 ? first.promise : selected ? [BOAT] : [],
+  });
+  try {
+    const binding = await register("local", "codex", "child");
+    const pending = owner.boatSessionScope(binding.token);
+    await owner.boatSessionScope(binding.token);
+    first.resolve(selected ? [] : [BOAT]);
+    expect((await pending).role).toBe(selected ? "none" : "thread");
+    const states = await service.readThreadSessionStates("child", "codex");
+    expect(states[BOAT]?.denied).toEqual(selected ? undefined : ["native"]);
+  } finally {
+    await service.close();
+  }
+});
 
 it("does not reuse an enabled Codex bridge when a disabled Claude thread has the same id", async () => {
   await replay([

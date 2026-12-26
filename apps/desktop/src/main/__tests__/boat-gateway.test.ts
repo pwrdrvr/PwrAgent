@@ -16,6 +16,7 @@ import { McpConnectionRegistry } from "../mcp-connections/mcp-connection-registr
 import type { McpStdioSecretVault } from "../mcp-connections/mcp-stdio-secret-vault";
 import { FAKE_HOST_KEY, fakeTunnelRuntime } from "./helpers/boat-tunnel-fake";
 import { createOverlayStoreMock, createTestDesktopBackendRegistry, MockBackendClient } from "./helpers/backend-registry-fixture";
+import { registryModules } from "../app-server/backend-registry-wiring";
 
 /**
  * Boat end to end through the gateway: a pasted key is checked and vaulted,
@@ -290,7 +291,9 @@ describe("Boat through the MCP gateway", () => {
     } as AppServerPendingRequestNotification);
     expect(response).toMatchObject({ success: true });
     const scope = { backend: "codex", threadId: "thread-1" } as const;
-    await expect(desktop.describeThreadMcpConnections(scope)).resolves.toMatchObject({
+    const bound = await desktop.describeThreadMcpConnections(scope);
+    expect(bound).not.toHaveProperty("authorizationFailures");
+    expect(bound).toMatchObject({
       connections: [{
         connectionId: BOAT, configured: true, enabled: true, state: "ready", toolCount: BOAT_TOOLS.length,
         sessions: { native: "ready", gateway: "not_started" },
@@ -306,6 +309,86 @@ describe("Boat through the MCP gateway", () => {
     await rpc.request("tools/call", { name: "create_sandbox" });
     expect(rows).toMatchObject([{ ...scope, connectionId: BOAT, sandboxId: "bx_0" }]);
     expect(boat.sent.filter(({ method }) => method === "POST")).toHaveLength(1);
+  });
+
+  it("reports a local Boat denial independently of selection, transport and account health", async () => {
+    const scope = { backend: "codex", threadId: "child" } as const;
+    const overlayStore = createOverlayStoreMock();
+    const select = (enabled: boolean) =>
+      overlayStore.setThreadMcpConnectionIds({ ...scope, connectionIds: enabled ? [BOAT] : [] });
+    const { boat, registry, service, stored } = harness(fakeBoat(), async (owner) =>
+      (await overlayStore.getThreadOverlayState(owner))?.mcpConnectionIds ?? []);
+    registry.setEnabled(BOAT, true);
+    await service.connectBoat(KEY);
+    const desktop = createTestDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }), overlayStore, mcpConnectionService: service,
+    });
+    onTestFinished(() => desktop.close());
+    const report = () => desktop.describeThreadMcpConnections(scope);
+    await select(true);
+    const bridge = await service.registerBridge(BOAT, scope.threadId, undefined, scope.backend);
+    const rpc = nativeBridge(bridge.server.env);
+    const call = () => rpc.request("tools/call", { name: "account_status" });
+    await rpc.request("tools/list", {});
+    await select(false);
+    boat.sent.length = 0;
+    await expect(call()).resolves.toMatchObject({ isError: true });
+    expect(boat.sent).toEqual([]);
+    const failure = {
+      connectionId: BOAT, displayName: "Boat", route: "native", reason: "not_selected", session: "ready",
+    };
+    // A stale native bridge can still issue requests after deselection.
+    // Diagnostics must not put it back into the saved selection.
+    await expect(report()).resolves.toMatchObject({ connections: [], authorizationFailures: [failure] });
+    const agent = registryModules(desktop).threadMcpConnections;
+    await expect(agent.handleAgentMcpConnectionRequest({
+      operation: "manage_mcp_connections", args: { action: "describe_thread" }, context: scope,
+    })).resolves.toMatchObject({ ok: true, data: { action: "describe_thread", authorizationFailures: [failure] } });
+    expect((await service.listConnections()).find(({ id }) => id === BOAT))
+      .toMatchObject({ state: "ready", configured: true, enabled: true });
+    await select(true);
+    await rpc.request("tools/list", {});
+    await expect(report()).resolves.toMatchObject({
+      connections: [{ connectionId: BOAT, state: "ready", sessions: { native: "ready" } }],
+      authorizationFailures: [failure],
+    });
+    await expect(call()).resolves.toMatchObject({ structuredContent: { canStart: true } });
+    expect(await report()).not.toHaveProperty("authorizationFailures");
+
+    // A real HTTP 401 from the fixture must follow the stored-key path,
+    // even when this exact bridge previously failed the local check.
+    await select(false);
+    await expect(call()).resolves.toMatchObject({ isError: true });
+    await select(true);
+    stored.set(BOAT, { BOAT_API_KEY: "boat_live_expired1234567890" });
+    await expect(call()).resolves.toMatchObject({ isError: true, content: [{ text: expect.stringContaining("rejected") }] });
+    const rejected = await report();
+    expect(rejected).not.toHaveProperty("authorizationFailures");
+    expect(rejected.connections).toMatchObject([{
+      connectionId: BOAT, state: "reauthorization_required", configured: false, sessions: { native: "ready" },
+    }]);
+    expect(JSON.stringify(rejected)).not.toContain("boat_live_");
+  });
+
+  it("tracks the gateway selection check separately from native Boat access", async () => {
+    let selected = false;
+    const { registry, service } = harness(fakeBoat(), async () => selected ? [BOAT] : []);
+    registry.setEnabled(BOAT, true);
+    await service.connectBoat(KEY);
+    const gateway = await service.registerBridge(BOAT, JSON.stringify(["gateway", "codex", "child"]));
+    const native = await service.registerBridge(BOAT, "child", undefined, "codex");
+    const search = () => nativeBridge(gateway.server.env).request("gateway/tools/list", {});
+    const call = () => nativeBridge(native.server.env).request("tools/call", { name: "account_status" });
+    const state = async () => (await service.readThreadSessionStates("child", "codex"))[BOAT];
+    await expect(search()).rejects.toThrow("no longer selected");
+    expect(await state()).toEqual({ native: "not_started", gateway: "not_started", denied: ["gateway"] });
+    await expect(call()).resolves.toMatchObject({ isError: true });
+    expect(await state()).toMatchObject({ denied: ["native", "gateway"] });
+    selected = true;
+    await search();
+    expect(await state()).toEqual({ native: "ready", gateway: "ready", denied: ["native"] });
+    await call();
+    expect(await state()).toEqual({ native: "ready", gateway: "ready" });
   });
 
   it.each(["before", "after"] as const)("checks the live selection when native discovery runs %s binding", async (discovery) => {

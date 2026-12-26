@@ -597,6 +597,48 @@ describe("thread verification", () => {
     });
   });
 
+  it.each(["native", "gateway"] as const)("shows a %s denial and clears it on a fresh report", async (route) => {
+    const boat = connection({ id: "builtin:boat", displayName: "Boat", kind: "boat" });
+    const selected = route === "gateway";
+    let denied = true;
+    const describe = vi.fn(async () => ({
+      backend: "codex" as const, threadId: "child",
+      connections: selected ? [{
+        connectionId: boat.id, displayName: boat.displayName, state: "ready" as const,
+        configured: true, enabled: true, toolCount: 23,
+      }] : [],
+      providerServersEnabled: true, appliesAt: "next_turn" as const, agentInventoryAvailable: true,
+      authorizationFailures: denied ? [{
+        connectionId: boat.id, displayName: "Boat", route,
+        reason: "not_selected" as const, session: "ready" as const,
+      }] : undefined,
+    }));
+    const panel = (verifyToken: number) => (
+      <McpAccessPanel
+        backend="codex"
+        threadId="child"
+        verifyToken={verifyToken}
+        desktopApi={{
+          listMcpConnections: async () => ({ connections: [boat] }),
+          describeThreadMcpConnections: describe,
+        }}
+        selection={{ connectionIds: selected ? [boat.id] : [], providerServersEnabled: true }}
+        onDismiss={vi.fn()}
+        onSelectionChange={vi.fn()}
+      />
+    );
+    const { rerender } = render(panel(0));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Boat access denied in this thread");
+    expect(alert.textContent).toContain(route === "native" ? "native MCP" : "tool search");
+    expect(screen.queryByText("Authorize")).toBeNull();
+    denied = false;
+    rerender(panel(1));
+    await waitFor(() => expect(describe).toHaveBeenCalledTimes(2));
+    if (selected) expect(await screen.findByText("23 tools")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("shows a managed connection by the operator's own name, not its hashed alias", async () => {
     // The only surface that could confirm a thread loaded the tools was the
     // agent's own inventory, which names a managed connection

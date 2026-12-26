@@ -372,6 +372,10 @@ type UpstreamSession = {
   transport: Transport;
 };
 
+type ThreadSessionObservation = McpThreadSessionStates & {
+  denied?: Array<keyof McpThreadSessionStates>;
+};
+
 /** Answers an upstream server's form for a thread session. */
 type UpstreamElicitHandler = (
   client: Client,
@@ -806,6 +810,7 @@ export class McpConnectionGatewayService {
   private bridgeStart?: Promise<void>;
   private closePromise?: Promise<void>;
   private readonly grants = new Map<string, BridgeGrant>();
+  private readonly boatSelectionChecks = new WeakMap<BridgeGrant, { denied: boolean }>();
   private readonly threadRegistrations = new Map<
     string,
     { server: McpConnectionBridgeServer; token: string }
@@ -1996,6 +2001,15 @@ export class McpConnectionGatewayService {
     return this.registry.get(connectionId)?.boatCleanupOnPrClose !== false;
   }
 
+  // Keep the last decision visible while checking again. A late read can
+  // only update its own object, never a newer check or a replacement grant.
+  // This is diagnostic evidence only. Every request still checks selection.
+  private beginBoatSelectionCheck(grant: BridgeGrant) {
+    const check = { denied: this.boatSelectionChecks.get(grant)?.denied ?? false };
+    this.boatSelectionChecks.set(grant, check);
+    return check;
+  }
+
   /**
    * What one Boat session may reach: the sandboxes its thread created. A
    * session that names no thread (a Settings tool listing) may call nothing.
@@ -2013,14 +2027,15 @@ export class McpConnectionGatewayService {
     // delegation). A native bridge can outlive the thread's selection.
     if (!thread.backend) {
       if (!grant.backend) return NO_BOAT_SCOPE;
+      const check = this.beginBoatSelectionCheck(grant);
       const selected = await this.readGatewaySelection({
         backend: grant.automation?.backend ?? grant.backend,
         threadId: grant.automation?.threadId ?? thread.threadId,
       });
-      if (this.grants.get(token) !== grant || grant.threadId !== thread.threadId
-        || (!selected.includes(BOAT_MCP_CONNECTION_ID) && !grant.automation?.granted)) {
-        return NO_BOAT_SCOPE;
-      }
+      if (this.grants.get(token) !== grant || grant.threadId !== thread.threadId) return NO_BOAT_SCOPE;
+      const denied = !selected.includes(BOAT_MCP_CONNECTION_ID) && !grant.automation?.granted;
+      check.denied = denied;
+      if (denied) return NO_BOAT_SCOPE;
     }
     return this.boatThreadScope({ threadId: thread.threadId, backend: thread.backend ?? grant.backend }, "thread");
   }
@@ -5382,7 +5397,7 @@ export class McpConnectionGatewayService {
   async readThreadSessionStates(
     threadId: string,
     backend: AppServerBackendKind,
-  ): Promise<Record<string, McpThreadSessionStates>> {
+  ): Promise<Record<string, ThreadSessionObservation>> {
     const ownership = await this.ensureOwnerBroker();
     if (!ownership.owned) {
       return await this.requestOwnerBroker(ownership.holder, "broker/thread-session-states", { threadId, backend });
@@ -5401,11 +5416,21 @@ export class McpConnectionGatewayService {
       if (this.upstreamStarts.has(token)) return "connecting";
       return "not_started";
     };
-    const result: Record<string, McpThreadSessionStates> = {};
+    const result: Record<string, ThreadSessionObservation> = {};
     for (const connection of this.registry.list()) {
       const native = this.findRegistration(connection.id, threadId, backend)?.token;
       const gateway = this.findRegistration(connection.id, JSON.stringify(["gateway", backend, threadId]))?.token;
-      result[connection.id] = { native: state(native), gateway: state(gateway) };
+      const observation: ThreadSessionObservation = { native: state(native), gateway: state(gateway) };
+      if (connection.id === BOAT_MCP_CONNECTION_ID) {
+        for (const route of ["native", "gateway"] as const) {
+          const token = route === "native" ? native : gateway;
+          const grant = token && this.grants.get(token);
+          if (grant && this.boatSelectionChecks.get(grant)?.denied) {
+            (observation.denied ??= []).push(route);
+          }
+        }
+      }
+      result[connection.id] = observation;
     }
     return result;
   }
@@ -6267,11 +6292,12 @@ export class McpConnectionGatewayService {
   private async requireGatewaySelection(grant: BridgeGrant): Promise<void> {
     const scope = this.gatewaySelectionScope(grant);
     const delegation = scope.delegation;
+    const check = grant.connectionId === BOAT_MCP_CONNECTION_ID ? this.beginBoatSelectionCheck(grant) : undefined;
     const selected = await this.readGatewaySelection(delegation?.selectionOwner ?? scope);
-    if ((delegation && !delegation.connectionIds.includes(grant.connectionId))
-      || (!selected.includes(grant.connectionId) && !delegation?.grantedConnectionIds?.includes(grant.connectionId))) {
-      throw new Error("This connection is no longer selected for the calling thread.");
-    }
+    const denied = (delegation !== undefined && !delegation.connectionIds.includes(grant.connectionId))
+      || (!selected.includes(grant.connectionId) && !delegation?.grantedConnectionIds?.includes(grant.connectionId));
+    if (check) check.denied = denied;
+    if (denied) throw new Error("This connection is no longer selected for the calling thread.");
   }
 
   private async readGatewayCatalog(

@@ -585,7 +585,12 @@ function ThreadMcpVerification({ report, pending, selected }: ReturnType<typeof 
       </section>
     );
   }
-  if (report.connections.length === 0) return null;
+  const denials = report.authorizationFailures?.map(({ connectionId, displayName, route }) => (
+    <p className="mcp-access-panel__state mcp-access-panel__state--error" role="alert" key={`${connectionId}:${route}`}>
+      {displayName} access denied in this thread. Check that {displayName} is selected before using {route === "native" ? "native MCP" : "tool search"} again.
+    </p>
+  ));
+  if (report.connections.length === 0) return denials ?? null;
   const viaGateway = report.managedConnectionsViaGateway === true;
 
   const handedOver = report.handedOverAt
@@ -602,6 +607,7 @@ function ThreadMcpVerification({ report, pending, selected }: ReturnType<typeof 
           ? "In this thread"
           : "Handed to this session"}
       </h3>
+      {denials}
       <ul className="mcp-access-panel__verify-list">
         {report.connections.map((entry) => (
           <li key={entry.connectionId}>
