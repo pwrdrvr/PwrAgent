@@ -4,6 +4,7 @@ import {
   FALLBACK_LOCAL_MACHINE_LABEL,
   FALLBACK_NO_PROJECT_LABEL,
   FALLBACK_REMOTE_MACHINE_LABEL,
+  FALLBACK_UNKNOWN_MACHINE_LABEL,
   RetainedDisplayNameCache,
   sanitizeMachineDisplayName,
   sanitizeUserVisibleErrorText,
@@ -1080,9 +1081,14 @@ function openDashboard(returnTo?: ReviewReturn) {
     };
     newThreadSheet.addEventListener("close", () => { if (!newThreadSheet.open) leaveNewThread(); }, { signal: shownSheet.signal });
     const kept = inUse(draft);
-    if (!kept) draft.request = draft.picks = draft.places = undefined;
+    if (!kept) {
+      draft.request = draft.picks = draft.places = undefined;
+      draft.owner = draft.backend = draft.project = undefined;
+    }
     let selected = (kept ? eligible.find(target => target.id === draft.owner) : undefined)
       ?? (filter ? eligible.find(target => target.id === filter) : undefined) ?? eligible[0]!;
+    const missing = !!draft.owner && selected.id !== draft.owner;
+    draft.owner ??= selected.id;
     newThreadForm.replaceChildren();
 
     const errorNode = element("p", "", "new-thread-error");
@@ -1091,7 +1097,8 @@ function openDashboard(returnTo?: ReviewReturn) {
     // The title says where the thread goes, and is how to change it.
     const project = new Pick("Project"), computer = new Pick("Computer");
     const ownerSelect = computer.select, projectSelect = project.select;
-    computer.show(eligible.map(({ id, name }) => ({ value: id, label: name })), selected.id);
+    const computersOffered = eligible.map(({ id, name }) => ({ value: id, label: name }));
+    computer.show(computersOffered, selected.id, { lost: missing ? "Choose a computer" : undefined });
     const words = (text: string, pick: Pick) => {
       const node = element("span", text);
       node.append(" ", pick.node);
@@ -1100,7 +1107,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     const where = words(" in", project);
     // A narrow phone leaves out "thread" before it wraps the title.
     where.prepend("New", element("small", " thread"));
-    newThreadTitle.replaceChildren(where, ...eligible.length > 1 ? [" ", words("on", computer)] : []);
+    newThreadTitle.replaceChildren(where, ...eligible.length > 1 || missing ? [" ", words("on", computer)] : []);
 
     const promptInput = document.createElement("textarea");
     promptInput.rows = 2;
@@ -1157,7 +1164,13 @@ function openDashboard(returnTo?: ReviewReturn) {
     let refusedImages: string | undefined, asked = 0;
 
     const typed = () => { draft.text = promptInput.value; draw(); };
-    projectSelect.onchange = () => { userPickedProject = true; Object.assign(draft, { owner: selected.id, project: projectSelect.value }); draw(); };
+    projectSelect.onchange = () => {
+      if (!cachedTargets || draft.starting) return;
+      userPickedProject = true;
+      Object.assign(draft, { owner: selected.id, project: projectSelect.value });
+      showProject(cachedTargets);
+      draw();
+    };
     // Only the destination's launchState can validate the provider's choices.
     const placeKey = () => JSON.stringify([selected.id, projectSelect.value]);
     const placeOf = (): LaunchPlace => draft.places?.get(placeKey()) ?? {};
@@ -1269,8 +1282,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     promptInput.onpaste = event => void pasteImages(event, promptInput, draft.images, () => !draft.starting);
     photos.onclick = () => void pickPhotos(draft.images, outdated());
 
-    const populateOptions = (targets: ConnectLaunchTargets) => {
-      cachedTargets = targets;
+    const showProject = (targets: ConnectLaunchTargets) => {
       const projects = targets.projects.length ? targets.projects : [{ key: "scratch", label: "Scratch" }];
       const mine = kept && draft.owner === selected.id;
       // A project or provider that the person chose has to be chosen again if
@@ -1279,6 +1291,11 @@ function openDashboard(returnTo?: ReviewReturn) {
         || (preferredProject ? projects.find(p => p.label === preferredProject)?.key : mine && draft.project) || projects[0]!.key;
       project.show(projects.map(({ key, label }) => ({ value: key, label })), chosen,
         { lost: projects.some(({ key }) => key === chosen) ? undefined : "Choose a project" });
+    };
+    const populateOptions = (targets: ConnectLaunchTargets) => {
+      cachedTargets = targets;
+      showProject(targets);
+      const mine = kept && draft.owner === selected.id;
       const opens = targets.backends.find(b => b.id === targets.defaultBackend) ?? targets.backends[0];
       backend = !targets.backends.length ? "" : (userPickedBackend && backend) || (mine && draft.backend) || opens!.id;
       void askImages().catch(() => {});
@@ -1330,6 +1347,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       const match = eligible.find(target => target.id === ownerSelect.value);
       if (!match || draft.starting) return;
       selected = match;
+      computer.show(computersOffered, match.id);
       Object.assign(draft, { owner: match.id, project: undefined });
       userPickedProject = false;
       userPickedBackend = !!draft.backend;
@@ -1472,7 +1490,11 @@ function openDashboard(returnTo?: ReviewReturn) {
     openModalDialog(newThreadSheet);
     const { problem } = draft;
     draft.problem = undefined;
-    void loadTargets(selected);
+    if (missing) {
+      draw();
+      errorNode.textContent = "The selected computer is unavailable. Choose where to start this thread.";
+      errorNode.hidden = false;
+    } else void loadTargets(selected);
     if (problem) draft.show(problem);
   }
   let focus: string | undefined;

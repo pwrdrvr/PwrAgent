@@ -1481,6 +1481,87 @@ const newThread = async ({ tick }) => {
   await tick();
   return () => sheet.querySelector("button.start").click();
 };
+it("requires an explicit computer when a reopened draft loses its selected owner", async () => {
+  const fixture = await remotePhone({ scopes: 15, versions: [7, 7], navigation: 5, answer: actionsAnswer() });
+  await newThread(fixture);
+  const sheet = document.getElementById("new-thread-sheet"), input = sheet.querySelector("textarea");
+  input.value = "Only on Laptop";
+  input.dispatchEvent(new window.Event("input"));
+  sheet.close();
+  await fixture.setAccess([3, 3]);
+  document.getElementById("new-thread").click();
+  await fixture.tick();
+  expect(sheet.querySelector("textarea").value).toBe("Only on Laptop");
+  expect(sheet.querySelector("button.start").disabled).toBe(true);
+  const select = sheet.querySelector('select[aria-label="Computer"]');
+  expect(select.value).toBe("");
+  select.value = ownerId;
+  select.onchange();
+  await fixture.tick();
+  expect(sheet.querySelector("button.start").disabled).toBe(false);
+  expect(commands(fixture.routed)).toEqual([]);
+});
+
+it("keeps the final machine and one initial turn through switching, retry, navigation and resolution", async () => {
+  const walk = fc.record({
+    switches: fc.array(fc.constantFrom("remote-a", "remote-b"), { minLength: 1, maxLength: 5 }),
+    lost: fc.boolean(), resolveFirst: fc.boolean(), checks: fc.integer({ min: 0, max: 3 }),
+  });
+  await fc.assert(fc.asyncProperty(walk, async ({ switches, lost, resolveFirst, checks }) => {
+    dom?.window.close();
+    vi.resetModules();
+    const destination = switches.at(-1);
+    let loseCreate = lost;
+    const answer = actionsAnswer({ fail(method, owner, params) {
+      if (method === "command.dispatch" && params.get(1) === "thread.create" && loseCreate) {
+        loseCreate = false;
+        return new ReadError(WireErrorCode.ERR_PEER_DISCONNECTED);
+      }
+      if (method.startsWith("command.") && params.get(1) === "turn.start" && params.get(method === "command.dispatch" ? 6 : 4).get(1) === "same") {
+        return new ReadError(WireErrorCode.ERR_PEER_DISCONNECTED);
+      }
+    } });
+    const fixture = await remotePhone({ scopes: 15, versions: [7, 7], navigation: 5, durableVault: true, answer });
+    const { routed, tick, thread, receipt } = fixture;
+    const openOld = async () => { thread(destination === "remote-a" ? "Task B" : "Task A").click(); await tick(); };
+    const click = name => [...document.querySelectorAll("#receipt button")].find(b => b.textContent === name).click();
+    const resolve = async () => {
+      click("Resolve");
+      click("Clear local receipt");
+      await tick();
+      expect(receipt()).toBeUndefined();
+    };
+    await openOld();
+    type("Older");
+    document.getElementById("send").click();
+    await tick();
+    const older = receipt().id;
+    for (let i = 0; i < checks; i++) { click("Check delivery"); await tick(); }
+    if (resolveFirst) await resolve();
+    back();
+    await tick();
+    const start = await newThread(fixture);
+    const sheet = document.getElementById("new-thread-sheet"), select = sheet.querySelector('select[aria-label="Computer"]');
+    for (const target of switches) { select.value = target; select.onchange(); }
+    await tick();
+    sheet.querySelector("textarea").value = "First";
+    start();
+    await tick();
+    if (lost) { start(); await tick(); }
+    const dispatches = routed.filter(([method]) => method === "command.dispatch").slice(1);
+    expect(dispatches.map(([, owner, params]) => [owner, params.get(2)])).toEqual(Array(lost ? 3 : 2).fill([destination, destination]));
+    expect(new Set(dispatches.filter(([, , p]) => p.get(1) === "thread.create").map(([, , p]) => p.get(3))).size).toBe(1);
+    expect(dispatches.filter(([, , p]) => p.get(1) === "turn.start").map(([, , p]) => p.get(6))).toEqual([tuple("created", "codex")]);
+    if (!resolveFirst) {
+      expect(receipt().id).toBe(older);
+      back();
+      await tick();
+      await openOld();
+      await resolve();
+    }
+  }), { numRuns: 5 });
+});
+
 const runTodo = async ({ tick, main }) => {
   tab("Attention");
   await tick();

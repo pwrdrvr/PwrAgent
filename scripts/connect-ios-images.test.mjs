@@ -1046,6 +1046,17 @@ it("keeps each provider’s choices to itself, and opens another model on its ow
   expect(net.studio.created.map(ran)).toMatchObject([{ model: "plain", reasoningEffort: "low", fastMode: undefined, executionMode: "auto" }]);
 });
 
+it("names the actual computer and project after each switch", async () => {
+  const net = await network();
+  const { page } = await launchSheet(net);
+  await page.pick("Computer", boxId);
+  await soon(() => expect(page.menu("Project").options.length).toBeGreaterThan(1));
+  expect(page.shown("Computer")).toBe(page.menu("Computer").selectedOptions[0].text);
+  const app = [...page.menu("Project").options].find(option => option.text === "App");
+  await page.pick("Project", app.value);
+  expect(page.shown("Project")).toBe("App");
+});
+
 it("keeps compatible model choices across computers but leaves the workspace on its computer", async () => {
   const net = await network();
   const { page } = await launchSheet(net);
