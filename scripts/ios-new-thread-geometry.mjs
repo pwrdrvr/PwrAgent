@@ -1,9 +1,11 @@
 #!/usr/bin/env node
-// Measure the iOS New thread sheet in real Chromium at iPhone sizes, and
+// Measure the iOS New thread sheet in a real browser at iPhone sizes, and
 // capture screenshots. jsdom has no layout, so what fits is checked here.
 //
-//   node scripts/ios-new-thread-geometry.mjs [--out <dir>]
+//   node scripts/ios-new-thread-geometry.mjs [--webkit] [--out <dir>]
 //
+// It uses Chromium. --webkit uses Playwright's WebKit, which is closer to the
+// iPhone, once `playwright install webkit` has fetched it.
 // The page is the real bundle (esbuild, as Xcode builds it). Only the
 // computers are fake: openViewer serves their launch targets.
 import { cpSync, mkdirSync, writeFileSync } from "node:fs";
@@ -14,7 +16,7 @@ import { build } from "esbuild";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 // Playwright is a desktop development dependency.
-const { chromium } = createRequire(join(root, "apps/desktop/package.json"))("@playwright/test");
+const playwright = createRequire(join(root, "apps/desktop/package.json"))("@playwright/test");
 const at = process.argv.indexOf("--out");
 const out = resolve(at < 0 ? join(root, ".local/ios-new-thread-geometry") : process.argv[at + 1]);
 const viewer = join(root, "packages/federation/relay/viewer.ts");
@@ -140,7 +142,7 @@ async function checkPicker(page, name, scene, expect) {
     expect(!beside || right <= beside.left + .5, name + " runs into its settings");
   }
 }
-const browser = await chromium.launch();
+const browser = await playwright[process.argv.includes("--webkit") ? "webkit" : "chromium"].launch();
 try {
   await Promise.all(Object.entries(scenes).map(async ([name, scene]) => {
     const expect = (ok, message) => { if (!ok) failures.push(name + ": " + message); };
@@ -155,6 +157,8 @@ try {
       } } } };
     })();`);
     await page.goto(pathToFileURL(join(out, "Web/index.html")).href);
+    // The iPhone's own body text. Each desktop browser has another size.
+    await page.evaluate(() => { document.documentElement.style.fontSize = "17px"; });
     await page.locator("#new-thread").click();
     await page.locator(".start:enabled").waitFor();
     if (scene.text) await page.locator("#first-message").fill(scene.text);

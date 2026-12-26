@@ -387,7 +387,8 @@ used the retired tunnel without Access and cannot verify this flow.
 
 `node scripts/ios-new-thread-geometry.mjs` measures the New thread sheet in headless
 Chromium at iPhone sizes and saves screenshots. The page is the real one; only the
-computers are made up.
+computers are made up. Add `--webkit` to measure in Playwright's WebKit, which is
+closer to the iPhone and finds overflow that Chromium does not.
 
 `scripts/connect-iphone-images.test.ts` runs the same way. It fills the
 Simulator's clipboard, sends UIKit's Paste action to the app and checks the

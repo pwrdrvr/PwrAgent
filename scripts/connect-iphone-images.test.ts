@@ -308,7 +308,7 @@ enum TestPicture {
         const form = "#new-thread-form";
         await until("New", () => !q("#new-thread").hidden);
         q("#new-thread").click();
-        const field = await until("providers", () => q('[aria-label="Model"]')?.value === '["codex","sees"]' && q(form + " textarea"));
+        const field = await until("providers", () => q(".model-pill:enabled .name") && q(form + " textarea"));
         await shot("opens");
         await picker("picker");
         // WebKit gives a page the first and the last. Swift has all three.
@@ -323,12 +323,30 @@ enum TestPicture {
           select.value = value;
           select.dispatchEvent(new Event("change"));
         };
-        pick("Model", '["claude","blind"]');
+        // The picker is this app's own sheet over the other one.
+        const run = async (provider, name, setting) => {
+          if (!q(".model-sheet[open]")) q(".model-pill").click();
+          await until("the model picker", () => q(".model-sheet[open]"));
+          q('.model-tabs [data-tab="' + provider + '"]')?.click();
+          const row = all(".model-row").find(row => row.dataset.model === JSON.stringify([provider, name]));
+          if (row.getAttribute("aria-pressed") !== "true") row.click();
+          for (const value of setting ?? []) q('.model-foot input[value="' + value + '"]').click();
+          if (setting) {
+            await sleep(500);
+            const sheet = q(".model-sheet").getBoundingClientRect();
+            for (const node of [q(".model-foot"), ...all(".choices label")]) {
+              const rect = node.getBoundingClientRect(), at = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+              if (!node.contains(at) || rect.bottom > sheet.bottom || rect.right > innerWidth) throw Error("Covered " + node.textContent);
+            }
+            await tell("shot-model-picker");
+          }
+          if (q(".model-sheet[open]")) q(".model-sheet .sheet-done").click();
+          await until("the model picker to close", () => !q(".model-sheet[open]"));
+        };
+        await run("claude", "blind");
         await until("refusal", () => q(form + " .shots-note").textContent.includes("can’t read images"));
         await shot("refused");
-        pick("Model", '["codex","sees"]');
-        pick("Reasoning", "low");
-        pick("Speed", "fast");
+        await run("codex", "sees", ["low", "fast"]);
         pick("Project", all('[aria-label="Project"] option').find(option => option.text === "Mobile").value);
         pick("Workspace", "worktree");
         await until("ready again", () => !q(form + " .start").disabled);

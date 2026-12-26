@@ -510,7 +510,7 @@ article.streaming > .message-body::after {
 .pick > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pick > svg { flex: none; width: 10px; height: 10px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; opacity: .6; }
 /* The menu opens from the words and a little around them. */
-.pick select { position: absolute; inset: -5px -4px; width: calc(100% + 8px); height: calc(100% + 10px); padding: 0; opacity: 0; font-size: 16px; }
+.pick select { position: absolute; inset: -5px -4px; width: calc(100% + 8px); height: calc(100% + 10px); padding: 0; overflow: hidden; opacity: 0; font-size: 16px; }
 .pick:has(select:focus-visible) { outline: 2px solid var(--bright); outline-offset: 1px; border-radius: 8px; }
 .pick:has(select:disabled) { opacity: .55; }
 #new-thread-form { padding-top: 4px; }
@@ -550,10 +550,10 @@ article.streaming > .message-body::after {
 .launch-old { margin: 0; padding-block: 3px; line-height: 1.35; }
 @media (max-width: 359px) {
   .new-how .pick > svg, #new-thread-title small { display: none; }
-  .new-how { gap: 14px; }
+  .new-how { gap: 12px; }
 }
 /* The list has a steady height, so the level stays under the thumb from one tab to the next. */
-.model-sheet[open] { display: flex; flex-direction: column; height: min(85dvh, 42rem); padding-inline: 0; overflow: hidden; }
+.model-sheet[open] { display: flex; flex-direction: column; height: min(85dvh, max(42rem, 680px)); padding-inline: 0; overflow: hidden; }
 .model-sheet > * { flex: none; }
 .model-sheet .row { padding: 0 14px; }
 .model-sheet .row h2 { flex: 1; margin: 0; }
