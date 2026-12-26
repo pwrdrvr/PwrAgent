@@ -221,6 +221,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
       reply: async ({ backend, threadId, text }) =>
         (await localOperatorQuestionOperations.reply({ backend, threadId, input: [{ type: "text", text }] })).queueEntryId,
       replying: queueEntryId => registry.locateQueuedEntry(queueEntryId) !== undefined,
+      queued: thread => registry.queuedTexts(thread),
       dismiss: request => localOperatorQuestionOperations.dismiss(request),
     },
     todos: {

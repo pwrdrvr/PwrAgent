@@ -118,6 +118,7 @@ const paths = [
   { path: "scripts/connect-ios-draft-images.dst.property.test.mjs", product: false, ios: true },
   { path: "scripts/connect-ios-inbox.test.mjs", product: false, ios: true },
   { path: "scripts/connect-ios-inbox.property.test.mjs", product: false, ios: true },
+  { path: "scripts/connect-ios-inbox-detail.property.test.mjs", product: false, ios: true },
   { path: "scripts/ios-inbox-fixture.mjs", product: false, ios: true },
   { path: "scripts/connect-ios.test.mjs", product: false, ios: true },
   { path: "scripts/connect-ios.property.test.mjs", product: false, ios: true },

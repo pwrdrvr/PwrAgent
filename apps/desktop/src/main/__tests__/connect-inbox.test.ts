@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
+import { codexAsyncQuestionItemId, formatCodexAsyncQuestionReply } from "@pwragent/shared/codex-async-questions";
 import type { AppServerPendingRequestNotification, AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { decodeInboxReply, encodeInboxCall, type InboxCall, type InboxReply } from "@pwragent/shared/contracts/pwf3-registry";
@@ -33,7 +34,7 @@ const card = (id: string, createdAt: number, extra: Partial<ThreadTodo> = {}) =>
 /** One computer's pending work. Only the services that would act on it are fakes. */
 function desk(name: string) {
   const state = { serverRequests: [approval(name, 100)] as Pending[], questions: [question("ask-" + name, 300)], todos: [card("card-" + name, 200)],
-    dependencies: [] as ThreadDependencyOperatorRequest[], cancelled: new Set<string>() };
+    dependencies: [] as ThreadDependencyOperatorRequest[], cancelled: new Set<string>(), queue: [] as string[] };
   const respond = vi.fn<ConnectInboxPort["respond"]>(async ({ requestId }) => {
     // The registry gives a request to the first answer and then forgets it.
     if (!state.serverRequests.some(({ notification }) => notification.params.requestId === requestId)) {
@@ -52,7 +53,7 @@ function desk(name: string) {
     dependencies: () => state.dependencies,
     replied: new Map(),
     todos: () => state.todos, todo: async todo => todo, entries, respond, reply, dismiss,
-    replying: entry => !state.cancelled.has(entry),
+    replying: entry => !state.cancelled.has(entry), queued: () => state.queue,
   };
   return { state, inbox, respond, reply, dismiss, entries };
 }
@@ -197,6 +198,37 @@ describe.each([["its own computer", gatewayId], ["another computer", ownerIds[0]
     expect((await open(phone.viewer, at, "question")).item.answered).toBe(true);
   });
 
+  it("counts an answer that a desktop sent, while it waits in the thread’s queue", async () => {
+    const { phone, desks } = await connected();
+    const { state, reply } = desks.get(at)!;
+    const reads = async () => (await list(phone.viewer, at)).items[0]!.answered;
+    const shown = await open(phone.viewer, at, "question");
+    const answers = [{ id: shown.request!.fields[0]!.id, values: ["Stable"] }];
+    const sent = (messageId: string) => formatCodexAsyncQuestionReply([{ questionItemId: codexAsyncQuestionItemId(messageId, 0), question: "Which release?", answer: "Beta" }])!;
+    state.queue = ["Which release?", sent("another")];
+    expect(await reads()).toBeUndefined();
+    state.queue.push(sent("ask-" + at.at(-1)));
+    expect(await reads()).toBe(true);
+    await expect(decide(phone.viewer, at, shown, "submit", { answers })).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+    expect(reply).not.toHaveBeenCalled();
+    // It was taken out of the queue, so the question is open again.
+    state.queue = [];
+    expect(await decide(phone.viewer, at, shown, "submit", { answers })).toEqual({ outcome: "replied" });
+  });
+
+  it("gives an open to-do a new digest when the model it would start changes", async () => {
+    const { phone, desks } = await connected();
+    const { inbox } = desks.get(at)!;
+    const read = async (model: string) => {
+      inbox.todo = async todo => ({ ...todo, dispatchDefaults: { thread: { backend: "codex", model } } }) as ThreadTodo;
+      return open(phone.viewer, at, "todo");
+    };
+    const [first, same, other] = [await read("one"), await read("one"), await read("two")];
+    expect(first.todo!.sections).toContainEqual({ kind: "fact", label: "Model", text: "one" });
+    expect(other.todo!.sections).toContainEqual({ kind: "fact", label: "Model", text: "two" });
+    expect([Buffer.from(same.digest).equals(first.digest), Buffer.from(other.digest).equals(first.digest)]).toEqual([true, false]);
+  });
+
   it("shows a whole start prompt and the hash that starts it", async () => {
     const { phone } = await connected();
     const { todo, request } = await open(phone.viewer, at, "todo");
@@ -267,6 +299,19 @@ it("takes one answer to a question, whether a phone comes through a gateway or i
     { receipts: "phone:other", allows: () => true, decides: () => true }, new AbortController().signal);
   await expect(call).rejects.toMatchObject({ code: E.ERR_CONFLICT, message: "An answer to this question was already sent." });
   expect(reply).toHaveBeenCalledTimes(1);
+});
+
+it("sends a form with more choices than the wire carries, so that it can be declined", async () => {
+  const { phone, desks } = await connected();
+  const { state, respond } = desks.get(gatewayId)!;
+  state.serverRequests = [{ backend: "codex", createdAt: 100, notification: { method: "mcpServer/elicitation/request", params: { threadId: "same", turnId: "turn",
+    requestId: "zone", serverName: "calendar", message: "Which time zone?", mode: "form", requestedSchema: { type: "object", required: ["zone"],
+      properties: { zone: { type: "string", enum: Array.from({ length: 418 }, (_, index) => "Zone/" + index) } } } } } as unknown as AppServerPendingRequestNotification }];
+  const shown = await open(phone.viewer, gatewayId, "mcp-input");
+  expect(shown.request).toMatchObject({ fields: [], note: expect.stringContaining("too long to show in full") });
+  expect(shown.request!.choices.map(({ effect }) => effect)).toEqual(["decline", "cancel"]);
+  expect(await decide(phone.viewer, gatewayId, shown, "decline")).toEqual({ outcome: "answered" });
+  expect(respond.mock.calls[0]![0].response).toMatchObject({ action: "decline" });
 });
 
 it("refuses to read a computer whose build predates the inbox, and keeps the session", async () => {

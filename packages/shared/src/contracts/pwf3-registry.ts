@@ -1,3 +1,4 @@
+import { inboxLimits } from "../action-inbox";
 import { nil } from "./pwf3-history-entry";
 import * as ownerWork from "./pwf3-owner-work";
 import { forgeRead, forgeReply } from "./pwf3-forge-reads";
@@ -1954,11 +1955,11 @@ const inboxField = row({
   id: inboxKey, label: inboxText, description: opt(inboxText), kind: one("text", "number", "boolean", "single", "multi"),
   required: opt(lit(true)), options: opt(array(row({
     value: inboxText, label: inboxText, description: opt(inboxText), preview: opt(inboxText),
-  }), 256, 1)),
+  }), inboxLimits.options, 1)),
   other: opt(lit(true)), secret: opt(lit(true)), value: opt(array(inboxText, 256)),
 });
 const inboxRequest = row({
-  title: inboxText, sections: array(inboxSection, 1024), fields: array(inboxField, 128), choices: array(inboxChoice, 128),
+  title: inboxText, sections: array(inboxSection, inboxLimits.sections), fields: array(inboxField, inboxLimits.fields), choices: array(inboxChoice, 128),
   note: opt(units(400)),
 });
 const inboxTodo = row({
@@ -1992,7 +1993,9 @@ const inboxCalls = {
   decide: [
     row({
       tag: lit("decide"), requestId: id, key: inboxKey, digest, choice: inboxKey,
-      answers: opt(array(row({ id: inboxKey, values: array(text(8192), 256), text: opt(text(8192)) }), 128, 1)),
+      answers: opt(array(row({
+        id: inboxKey, values: array(text(inboxLimits.answerBytes), inboxLimits.options), text: opt(text(inboxLimits.answerBytes)),
+      }), inboxLimits.fields, 1)),
     }),
     row({ outcome: one("answered", "replied", "dismissed") }),
   ],

@@ -1,10 +1,11 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import type { InboxAnswers } from "../action-inbox";
+import { inboxLimits, type InboxAnswers } from "../action-inbox";
 import {
   buildInboxRequestDetail,
   InboxDecisionError,
   INBOX_DISMISS_CHOICE,
+  INBOX_REQUEST_TOO_LONG,
   INBOX_SUBMIT_CHOICE,
   MAX_INBOX_DETAIL_LENGTH,
   resolveInboxDecision,
@@ -76,6 +77,18 @@ describe("action inbox requests", () => {
       expect(detail.choices.some(({ effect }) => effect === "decline")).toBe(true);
       if (shown !== text) expect(() => resolveInboxDecision(wait, approvalChoices(wait)!.accept!.id, none)).toThrow(InboxDecisionError);
     }), { numRuns: 40 });
+  });
+
+  it("cuts a request with more parts than one reply may hold", () => {
+    const { options, fields } = inboxLimits;
+    const names = (count: number) => Array.from({ length: count }, (_, index) => `n${index}`);
+    const choose = (count: number) => buildInboxRequestDetail(form({ zone: { type: "string", enum: names(count) } }));
+    const ask = (count: number) => buildInboxRequestDetail(form(Object.fromEntries(names(count).map((name) => [name, { type: "boolean" }]))));
+    for (const detail of [choose(options), ask(fields)]) expect([detail.note, detail.choices[0]!.effect]).toEqual([undefined, "allow"]);
+    for (const detail of [choose(options + 1), ask(fields + 1)]) {
+      expect(detail).toMatchObject({ fields: [], note: INBOX_REQUEST_TOO_LONG });
+      expect(detail.choices.map(({ effect }) => effect)).toEqual(["decline", "cancel"]);
+    }
   });
 
   it("warns when an edit does not say what it changes", () => {

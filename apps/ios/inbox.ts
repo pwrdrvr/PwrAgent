@@ -1,4 +1,4 @@
-import { findInboxProjectGroup, INBOX_NO_PROJECT, type InboxAnswers, type InboxChoice, type InboxField, type InboxSection } from "../../packages/shared/src/action-inbox";
+import { findInboxProjectGroup, inboxLimits, INBOX_NO_PROJECT, type InboxAnswers, type InboxChoice, type InboxField, type InboxSection } from "../../packages/shared/src/action-inbox";
 import { sanitizeProjectDisplayName } from "../../packages/shared/src/connect-display-labels";
 import { decodeInboxReply, encodeInboxCall, type InboxReply } from "../../packages/shared/src/contracts/pwf3-registry";
 import { WireErrorCode, type DetCbor } from "../../packages/shared/src/contracts/pwf3";
@@ -54,8 +54,10 @@ export function inboxGap({ route: { name, outdated = name, todos }, state, hidde
   if (state === "denied") return "This iPhone can’t read the inbox on " + name + ".";
   if (state === "update") return "Update PwrAgent on " + outdated + " to see what waits " + (outdated === name ? "there." : "on " + name + ".")
     + (todos ? " Its to-dos are in Attention." : "");
-  if (withheld) return "Approvals are waiting on " + name + ". Only that computer may answer them.";
-  if (hidden) return plural(hidden, "more item") + " on " + name + (hidden === 1 ? " belongs" : " belong") + " to threads this iPhone can’t open.";
+  return [
+    withheld && "Approvals are waiting on " + name + ". Only that computer may answer them.",
+    hidden && plural(hidden, "more item") + " on " + name + (hidden === 1 ? " belongs" : " belong") + " to threads this iPhone can’t open.",
+  ].filter(Boolean).join(" ") || undefined;
 }
 
 /** Every update draws the list again, so it holds this many rows until more are asked for. */
@@ -237,8 +239,8 @@ class InboxDetail {
   private revision?: string;
   private writable?: boolean;
   private session?: object;
-  /** The last read, if it failed: the link it ran on, and what was said. */
-  private failed?: { session?: object; text: string };
+  /** The last read, if it failed: the link it ran on, if any, and what was said. */
+  private failed?: { session?: object; text?: string };
   private reading = false;
   private again = false;
   private busy = false;
@@ -290,11 +292,14 @@ class InboxDetail {
     if (this.lifetime.aborted || this.done) return;
     const { route } = this;
     if (this.reading) { this.again = true; return; }
-    if (route?.state === "connecting") return;
+    // Its computer can come back on the same session, with the inbox it had.
+    if (route?.state === "connecting") { this.failed = { text: this.failed?.text }; return; }
     if (!route?.read || route.state !== "live") {
-      return this.say(!route ? "That computer is no longer connected."
+      const text = !route ? "That computer is no longer connected."
         : route.state === "denied" || route.state === "update" ? inboxGap({ route, state: route.state, hidden: 0, withheld: false })!
-          : route.name + " is offline. Try again when it reconnects.");
+          : route.name + " is offline. Try again when it reconnects.";
+      this.failed = { text };
+      return this.say(text);
     }
     this.reading = true;
     const { failed } = this;
@@ -524,6 +529,9 @@ class InboxDetail {
     // An emptied field is an answer too, or its default would be sent.
     const answers = choice.effect === "allow"
       ? [...given].map(([id, { values, text }]) => ({ id, values, ...(text && { text }) })) : [];
+    if (answers.some(({ values, text = "" }) => [...values, text].some(value => new TextEncoder().encode(value).length > inboxLimits.answerBytes))) {
+      return this.say("This answer is too long to send from here. Shorten it, or answer in its thread on a computer.");
+    }
     const asks = JSON.stringify([choice.id, answers]);
     if (this.request?.asks !== asks) this.request = { id: crypto.randomUUID(), asks };
     this.busy = true;

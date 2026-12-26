@@ -163,6 +163,8 @@ it.each([
   ["refusing the read", { fails: "denied" }, "This iPhone can’t read the inbox on Mini."],
   ["failing", { fails: true }, "Mini didn’t answer. Anything new there isn’t shown."],
   ["keeping its approvals to itself", { withheld: true }, "Approvals are waiting on Mini. Only that computer may answer them."],
+  ["keeping approvals to itself and items in closed threads", { withheld: true, hidden: 3 },
+    "Approvals are waiting on Mini. Only that computer may answer them. 3 more items on Mini belong to threads this iPhone can’t open."],
 ])("names a computer that is %s instead of saying nothing waits", async (_, state, sentence) => {
   const { show, gaps, main, tick } = await phone(inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini", ...state }]));
   await show();
@@ -322,6 +324,24 @@ it.each([
   expect(detail.textContent).toContain("pnpm publish --tag next");
   expect(detail.textContent).toContain(sentence);
   expect(detail.querySelector("button[data-effect]")).toBeNull();
+});
+
+it("says that an answer is too long instead of blaming the computer, and sends it once it is shorter", async () => {
+  const fleet = inboxFleet([{ id: studio, name: "Studio", items: [waiting("q", "question", "What failed?", minutes(1), { outcome: "replied",
+    request: { title: "What failed?", sections: [], fields: [{ id: "0", label: "What failed?", kind: "text", required: true }],
+      choices: [{ id: "submit", label: "Send answer", effect: "allow", role: "primary" }] } })] }]);
+  const { show, open, press, detail } = await phone(fleet);
+  await show();
+  await open("What failed?");
+  const type = text => { const input = detail.querySelector("textarea"); input.value = text; input.dispatchEvent(new window.Event("input")); };
+  // Three bytes a character: short enough to count, too long to carry.
+  type("日".repeat(2731));
+  await press("Send answer");
+  expect(detail.querySelector(".todo-error").textContent).toBe("This answer is too long to send from here. Shorten it, or answer in its thread on a computer.");
+  expect(decided(fleet)).toEqual([]);
+  type("日".repeat(2730));
+  await press("Send answer");
+  expect(decided(fleet)).toHaveLength(1);
 });
 
 it("waits for every required answer, and one typed answer takes the choice back", async () => {

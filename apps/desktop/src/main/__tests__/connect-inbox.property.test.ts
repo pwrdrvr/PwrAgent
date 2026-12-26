@@ -15,7 +15,7 @@ const card = (id: string, createdAt: number, extra: Partial<ThreadTodo> = {}) =>
 function owner() {
   const todos: ThreadTodo[] = [];
   const port = { requests: vi.fn(() => ({ serverRequests: [], questions: [] })), todos: vi.fn(() => todos),
-    dependencies: vi.fn(() => []), replied: new Map(),
+    dependencies: vi.fn(() => []), replied: new Map(), queued: () => [],
     entries: vi.fn(async () => []) } as unknown as ConnectInboxPort;
   const inventory = vi.fn(async () => index);
   const inbox = new ConnectInbox(port, {} as ConnectTodoPort, inventory);

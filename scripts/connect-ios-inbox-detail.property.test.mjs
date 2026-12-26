@@ -157,6 +157,24 @@ it("reads an item again as soon as a new link is up", async () => {
 });
 it("tries a failed read again while an old request is on screen", () => replay([answer(0), close, announce, answer(0, true)]));
 it("clears the error once an unchanged request is read again", () => replay([answer(0), announce, link("offline"), link("live"), answer(0, true)]));
+// A computer behind a gateway comes and goes on the gateway’s one session, and its inbox can be what it was.
+it.each(["offline", "connecting"])("reads again when its computer comes back on the same session, after a try while it was %s", async state => {
+  const phone = new Phone(), link = to => { phone.state = to; phone.follow(); };
+  phone.revision = phone.now();
+  phone.follow();
+  for (const op of [answer(0), { type: "open" }, answer(0)]) await phone.run(op);
+  phone.id = ++phone.made;
+  await phone.run(announce);
+  while (phone.pending.length) await phone.run({ ...answer(0, true) });
+  link(state);
+  await phone.run({ type: "wait", ms: 31000 });
+  link("live");
+  await phone.drain();
+  expect(phone.shownVersion()).toBe(phone.id);
+  expect(phone.detail.querySelector(".todo-error:not([hidden])")?.textContent ?? "").not.toMatch(/offline|Couldn’t load/);
+  phone.stop.abort();
+  phone.page.abort();
+});
 it("writes nothing over the next screen from an item that was left", () => replay([announce, away, answer(3), link("denied")]));
 
 it.each([2, 6])("draws 50 rows for each update, whatever %i computers sent", async count => {
