@@ -7,10 +7,17 @@ Each archive has a distinct revision, including in the embedding space ID.
 
 | Target | Runtime | Execution | Native evidence |
 | --- | --- | --- | --- |
-| macOS arm64 | b13435 macos-arm64 | CPU, BLAS and Metal, 99 layers requested | [Original probe and shutdown](https://github.com/pwrdrvr/PwrAgent/pull/5605) |
-| Linux x64 | b13435 ubuntu-x64 | CPU dispatch, zero GPU layers | Pending |
-| Windows x64 desktop | b13435 win-cpu-x64 | CPU dispatch, zero GPU layers | Pending |
+| macOS arm64 | b13435 macos-arm64 | CPU, BLAS and Metal, 99 layers requested | [Passed on macos-26](https://github.com/pwrdrvr/PwrAgent/actions/runs/51885766873/job/160415473822) |
+| Linux x64 | b13435 ubuntu-x64 | CPU dispatch, zero GPU layers | [Passed on ubuntu-latest](https://github.com/pwrdrvr/PwrAgent/actions/runs/51885766873/job/160415473872) |
+| Windows x64 desktop | b13435 win-cpu-x64 | CPU dispatch, zero GPU layers | [Passed on windows-latest](https://github.com/pwrdrvr/PwrAgent/actions/runs/51885766873/job/160415473662) |
 | Intel Mac | b13000 macos-x64 | CPU and BLAS, no Metal library | Staged only, disabled. No native Intel smoke. |
+
+The three native jobs ran against `a9cb1d3f01` on 2026-12-26 UTC. All three
+verified installation, anonymous rejection, authenticated 384-dimensional
+readiness, offline restoration and listener shutdown. Linux and macOS ran
+the built Outpost CLI. Windows ran the installer and owner directly. The
+same CLI smoke passed on an Apple M5 Max, where `llama-server --list-devices`
+reported Metal (MTL0) and Accelerate.
 
 The Linux server requires glibc 2.34 or later, libstdc++ with
 GLIBCXX_3.4.30, OpenSSL 3 and libgomp. The glibc gate excludes musl.
@@ -51,6 +58,10 @@ On a native runner with workspace dependencies installed, run
 ```sh
 pnpm --filter @pwragent/desktop exec tsx scripts/smoke-managed-embeddings.ts --confirm-download
 ```
+
+To include the actual CLI on Linux or macOS, build the Outpost package and
+append `--outpost` to the smoke command. The smoke checks that a manual
+profile configuration is byte-identical after provisioning.
 
 The [workflow](../.github/workflows/managed-embeddings.yml) uses disposable
 profiles. It exercises the one-shot provisioning path, waits for child close,
