@@ -74329,11 +74329,13 @@ select.composer__review-input {
 .federation-chip__label { overflow: hidden; text-overflow: ellipsis; }
 /* How an instance is reached. The words carry the meaning; the tone repeats
    it: green goes straight there, neutral passes a tunnel, blue is relayed. */
-.federation-route { display: inline-flex; flex: none; align-items: center; gap: 4px; max-width: 14em; padding: 1px 5px; border-radius: 4px; background: var(--bg-panel-hover); color: var(--text-secondary); font: 550 10px/1.4 var(--font-sans, sans-serif); white-space: nowrap; }
+.federation-route { display: inline-flex; flex: none; align-items: center; gap: 4px; padding: 1px 5px; border-radius: 4px; background: var(--bg-panel-hover); color: var(--text-secondary); font: 550 10px/1.4 var(--font-sans, sans-serif); white-space: nowrap; }
 .federation-route__dot { flex: none; width: 5px; height: 5px; border-radius: 999px; background: currentColor; }
 .federation-route__label { overflow: hidden; text-overflow: ellipsis; }
 .federation-route--direct { background: var(--success-soft); color: var(--success-text); }
 .federation-route--relay { background: var(--info-soft); color: var(--info-text); }
+/* Only a gateway's name can be any length. Routes and carriers are short words that must not be cut. */
+.federation-route--via { max-width: 14em; }
 .federation-connections__head { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; }
 .federation-connections__protocol { color: var(--text-muted); font: 550 10px/1.4 var(--font-mono); }
 .federation-chip__offline { width: 6px; height: 6px; border-radius: 999px; background: var(--text-muted); }

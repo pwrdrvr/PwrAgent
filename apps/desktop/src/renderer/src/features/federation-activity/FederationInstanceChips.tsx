@@ -159,7 +159,8 @@ export function FederationRouteBadge({ transport, label = transport }: {
   transport: FederationTransportTag;
   label?: string;
 }) {
-  return <span className={`federation-route federation-route--${federationTransportTone(transport)}`}>
+  const via = transport === "Via gateway" ? " federation-route--via" : "";
+  return <span className={`federation-route federation-route--${federationTransportTone(transport)}${via}`}>
     <span aria-hidden="true" className="federation-route__dot" />
     <span className="federation-route__label">{label}</span>
   </span>;
