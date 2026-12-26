@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.6.42 - 2026-12-25
+- Reviews - Use Daybreak access for managed reviews and keep the artifact reviewer open at the same place while other threads update.
+- Factory and Setup - Keep work on reachable computers moving when a peer goes offline. Explain ownership holds and show when a setup decision was refused.
+- Federation - Keep navigation updates smaller across paired computers and windows. Check that a plan update still targets the current to-do card before saving it.
+- Git and Pull Requests - Push the correct branch when a tag has the same name, and settle merge-build watches when completed Actions runs leave stale checks queued.
+- Boat - Check access when a Codex handoff is bound or resumed, and show authorization denials in thread MCP diagnostics.
+- Minor - Update Electron and editor dependencies, and clear the Antigravity compacting indicator when the turn resumes.
+
 ## v1.6.41 - 2026-12-25
 - Federation - Restore live updates for to-dos and thread dependencies on paired computers, recover subscriptions after reconnecting, and load large thread histories more reliably.
 - Remote Git and Pull Requests - Restore Git writes in both directions and support the available PR merge methods on paired computers.
