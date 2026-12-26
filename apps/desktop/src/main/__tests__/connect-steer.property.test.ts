@@ -65,6 +65,7 @@ async function owner() {
     replyConnect(port, method, record(params), { owner: ownerId, receipts: "phone", allows: () => true }, new AbortController().signal);
   return {
     delivered,
+    pause: (queueEntryId: string) => registry.setQueuedTurnPaused({ queueEntryId, paused: true }),
     send: async (n: number, steer: boolean) =>
       call("command.dispatch", await turnDispatch(ownerId, target, requestId(n), created, "reply " + n, [], steer)),
     look: (n: number) => call("command.receipt", tuple("turn.start", ownerId, requestId(n), target)),
@@ -142,6 +143,18 @@ it("steers a phone's reply into the running turn and confirms it at once", async
       { text: "reply 1", how: "start", turn: "turn-1" }, { text: "reply 2", how: "steer", turn: "turn-1" }]);
     // The phone holds one unconfirmed reply per thread. A steer that still
     // reads "queued" would block the next one until the turn ends.
+    expect(receipt.get(4)).toBe("dispatched");
+  } finally { await phone.close(); }
+});
+
+it("confirms a steer that passes a paused message", async () => {
+  const phone = await owner();
+  try {
+    await phone.send(1, false);
+    const waiting = await phone.send(2, false);
+    await phone.pause(waiting.get(8) as string);
+    const receipt = await phone.send(3, true);
+    expect(phone.delivered.at(-1)).toEqual({ text: "reply 3", how: "steer", turn: "turn-1" });
     expect(receipt.get(4)).toBe("dispatched");
   } finally { await phone.close(); }
 });

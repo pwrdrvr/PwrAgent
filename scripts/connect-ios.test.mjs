@@ -1791,6 +1791,15 @@ it.each([10, 11].flatMap(version => [false, true].flatMap(gateway => [false, tru
       .toEqual(["remote-a", "turn.start", "Change course", able && running && choice === "steer" ? true : undefined]);
   });
 
+it.each([[3, 7], [7, 3]])("offers no choice to a phone that cannot reply (owner access %i, phone scopes %i)", async (grant, scopes) => {
+  const { thread, tick } = await remotePhone({ versions: [11, 5], access: [grant, 7], scopes,
+    answer(method, owner) { if (method === "thread.history") return historyPage(owner, true); } });
+  thread("Task A").click();
+  await tick();
+  expect(document.querySelector("footer").classList.contains("read-only")).toBe(true);
+  expect(document.getElementById("delivery").hidden).toBe(true);
+});
+
 it("drops the choice when the turn ends, and steers several replies into one turn", async () => {
   let running = true;
   const { thread, tick, routed, receipt, invalidateThread } = await remotePhone({ versions: [11, 5], durableVault: true,

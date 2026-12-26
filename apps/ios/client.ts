@@ -3070,7 +3070,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   let refusedImages: string | undefined, asked = 0;
   const behind = () => remote ? activeDashboard?.remote(host, remote) : undefined;
   const takesSteer = (session = viewer) => !!session?.steer && (!remote || (behind()?.version ?? 0) >= connectSteerVersion);
-  const steerable = () => working && !away && takesSteer();
+  const steerable = () => working && !away && replyScope && takesSteer();
   const blockedImages = () => !shots?.count ? undefined : imagesNeedUpdate(host, viewer, remote, behind(), named())
     ?? (refusedImages && refusedImages + " Remove them to send.");
   // Ask when an image arrives, not after a message is written around it.
