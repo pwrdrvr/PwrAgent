@@ -76903,6 +76903,8 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   gap: 6px;
 }
 
+.release-wait-dialog button[aria-disabled="true"] { opacity: 0.52; cursor: progress; }
+
 .pr-detach-warning-dialog .release-wait-dialog__effect--spaced,
 .pr-detach-warning-dialog .release-wait-dialog__error { margin-top: 8px; }
 

@@ -362,7 +362,8 @@ so a changed or ended hold withdraws the request everywhere.
   threads, and marks its own rows from them. The waiting thread's owner sends
   it a `check_notices` when a hold changes, and it reads again when a peer
   connects. A reading is kept while its peer is away and dropped when the peer
-  is revoked. A peer that does not answer leaves the last reading in place.
+  is revoked. A peer that does not answer is asked once more, then
+  leaves the last reading in place.
 - **When the prerequisite cannot show it**, the waiting thread does. This
   covers a prerequisite that names a `subject` instead of a thread, and one
   whose owner lacks the capability or has not connected since this owner

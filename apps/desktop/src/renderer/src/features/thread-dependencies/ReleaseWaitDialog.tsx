@@ -36,7 +36,11 @@ export function ReleaseWaitDialog(props: {
   // behind it is not released, or refused, without the operator seeing it.
   const [waits] = useState(props.waits);
   const [released, setReleased] = useState<ReadonlySet<string>>(() => new Set());
-  const dialogRef = useModalDialog({ onClose: props.onClose, initialFocus: cancelRef });
+  // Releases already sent cannot be cancelled, and a refused one must be read.
+  const close = (): void => {
+    if (!busy) props.onClose();
+  };
+  const dialogRef = useModalDialog({ onClose: close, initialFocus: cancelRef });
   const several = waits.length > 1;
   const release = async (): Promise<void> => {
     setBusy(true);
@@ -70,7 +74,7 @@ export function ReleaseWaitDialog(props: {
       className="pr-detach-warning-modal"
       role="presentation"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) props.onClose();
+        if (event.target === event.currentTarget) close();
       }}
     >
       <div
@@ -94,8 +98,8 @@ export function ReleaseWaitDialog(props: {
         <p className={several ? undefined : "release-wait-dialog__effect--spaced"}>This marks {props.prerequisite} done. It does not do what {props.prerequisite} asked you for.</p>
         {error ? <p className="release-wait-dialog__error" role="alert">{error}</p> : null}
         <div className="pr-detach-warning-dialog__actions">
-          <button ref={cancelRef} type="button" onClick={props.onClose}>Cancel</button>
-          <button type="button" disabled={busy} onClick={() => { void release(); }}>
+          <button ref={cancelRef} type="button" aria-disabled={busy} onClick={close}>Cancel</button>
+          <button type="button" aria-disabled={busy} onClick={() => { if (!busy) void release(); }}>
             {busy ? "Releasing…" : several ? `Release ${waits.length} waits` : "Release wait"}
           </button>
         </div>

@@ -1905,6 +1905,7 @@ class DesktopAppServerService {
     localInstanceId: () => getThreadOwner().knownLocalInstanceId(),
     read: (instanceId) => readPeerActiveDependencies(getThreadOwner(), instanceId),
     changed: (threads) => this.publishDependencyUpdates(threads),
+    failed: (error) => appServerLog.warn("peer operator requests not applied", { error: String(error) }),
   });
   private readonly peerRequestSupport = new PeerRequestSupport(() => getThreadOwner().connectedPeerTargets()
     .map(({ target, capabilities }) => ({
@@ -15388,15 +15389,23 @@ class DesktopAppServerService {
   async catchUpPeerOperatorRequests(instanceId: string): Promise<void> {
     if (!getAppStateMode()) return;
     await this.peerOperatorRequests.refresh(instanceId);
+    await this.rehomeRequestsOnPeer(instanceId);
+  }
+
+  /** A peer this owner no longer trusts asks for nothing here, and shows nothing for it. */
+  async forgetPeerOperatorRequests(instanceId: string): Promise<void> {
+    if (!getAppStateMode()) return;
+    this.peerRequestSupport.forget(instanceId);
+    await this.peerOperatorRequests.forget(instanceId);
+    await this.rehomeRequestsOnPeer(instanceId);
+  }
+
+  /** Whether that peer shows requests changed, so this owner's waits on it may show theirs elsewhere. */
+  private async rehomeRequestsOnPeer(instanceId: string): Promise<void> {
     const waits = this.getThreadDependencyCoordinator().active().filter((dependency) =>
       threadDependencyOperatorHolds(dependency).some(({ condition }) => condition.target?.instanceId === instanceId));
     for (const dependency of waits) await this.syncDependencyHoldCards(dependency);
     await this.publishDependencyUpdates(waits.map(({ backend, threadId, id }) => ({ backend, threadId, dependencyId: id })));
-  }
-
-  /** A peer this owner no longer trusts asks for nothing here. */
-  async forgetPeerOperatorRequests(instanceId: string): Promise<void> {
-    await this.peerOperatorRequests.forget(instanceId);
   }
 
   /** Windows and peers read these threads' rows and lists again. */
@@ -17742,9 +17751,8 @@ class DesktopAppServerService {
     // Before a profile's state opens there is nothing to list, not an error.
     if (!getAppStateMode()) return { dependencies: [] };
     const dependencies = this.getThreadDependencyCoordinator().active();
-    const peerActive = await collectPeerActiveDependencies(getThreadOwner());
-    const connected = new Set(getThreadOwner().connectedPeerTargets().map((peer) => peer.target.instanceId));
-    peerActive.push(...this.peerOperatorRequests.away(connected));
+    const peerActive = await collectPeerActiveDependencies(getThreadOwner(), undefined,
+      (answered) => this.peerOperatorRequests.lastSeen(answered));
     return peerActive.length ? { dependencies, peerActive } : { dependencies };
   }
 
@@ -17808,7 +17816,7 @@ class DesktopAppServerService {
     const response = await this.manageLocalThreadDependencies(owned, provenance, actor);
     if (owned.action !== "list") return response;
     const withPeers = await appendPeerDependents(response, owned as { backend: string; threadId: string }, localInstanceId, runtime,
-      (connected) => this.peerOperatorRequests.away(connected));
+      (answered) => this.peerOperatorRequests.lastSeen(answered));
     if ((owned.brief === true || isAgent) && withPeers.peerDependents?.length) {
       return {
         ...withPeers,
@@ -17896,7 +17904,7 @@ class DesktopAppServerService {
     const runtime = getThreadOwner();
     const localInstanceId = (await runtime.health().catch(() => undefined))?.instanceId;
     return await appendPeerDependents(response, owned as { backend: string; threadId: string }, localInstanceId, runtime,
-      (connected) => this.peerOperatorRequests.away(connected));
+      (answered) => this.peerOperatorRequests.lastSeen(answered));
   }
 
   private async manageLocalThreadDependencies(request: ManageThreadDependenciesRequest,

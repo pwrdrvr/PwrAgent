@@ -231,10 +231,32 @@ describe("requests from a peer's waits", () => {
     await requests.refresh("rail");
     await requests.refresh("rail");
     expect(requests.threads().map((row) => row.threadId)).toEqual(["wagon-1"]);
-    expect(requests.away(new Set()).map(({ owner }) => owner.instanceId)).toEqual(["rail", "rail"]);
-    expect(requests.away(new Set(["rail"]))).toEqual([]);
+    expect(requests.lastSeen(new Set()).map(({ owner }) => owner.instanceId)).toEqual(["rail", "rail"]);
+    expect(requests.lastSeen(new Set(["rail"]))).toEqual([]);
     await requests.forget("rail");
     expect(requests.threads()).toEqual([]);
+  });
+
+  it("gives a revoked peer's request back to the waiting thread", () => {
+    const peers = [{ instanceId: "tank", supported: true }];
+    const support = new PeerRequestSupport(() => peers);
+    const held = [{ backend: "codex", threadId: "rail-1",
+      condition: { backend: "codex" as const, threadId: "wagon-1", when: "marked_done" as const, target: TANK } }];
+    const rows = () => threadsWithOperatorRequests(held, { shownByPeer: (id) => support.has(id), threadsHeldByPeers: () => [] });
+    expect(rows()).toEqual([]);
+    peers.length = 0;
+    expect(rows(), "a disconnected peer keeps it").toEqual([]);
+    support.forget("tank");
+    expect(rows().map((row) => row.threadId)).toEqual(["rail-1"]);
+  });
+
+  it("reports a reading it cannot apply instead of rejecting", async () => {
+    const world = await replay(held, true);
+    const failed: unknown[] = [];
+    const requests = new PeerOperatorRequests({ localInstanceId: () => "tank", read: async () => world.store.active(),
+      changed: () => { throw new Error("closing"); }, failed: (error) => failed.push(error) });
+    await expect(requests.refresh("rail")).resolves.toBeUndefined();
+    expect(failed).toHaveLength(1);
   });
 
   it("marks exactly the threads standing waits hold on the operator", async () => {

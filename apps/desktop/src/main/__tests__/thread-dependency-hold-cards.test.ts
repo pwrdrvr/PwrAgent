@@ -125,6 +125,23 @@ describe("Waiting on you cards", () => {
     expect(dependencyHoldCards(held, (instanceId) => instanceId === "new-peer").map((card) => card.action.conditionIndex)).toEqual([2, 3]);
   });
 
+  it("opens a card it withdrew when the prerequisite can no longer show the request, but not one the operator dismissed", async () => {
+    const world = createWorld(db);
+    const wait = await world.register(["w1"]);
+    await world.hold(wait.id, 0, "Decide", true);
+    const held = world.store.active()[0]!;
+    const sync = (shownByPeer: boolean) => world.todos.syncDependencyHoldCards({ backend: BACKEND, threadId: WAITING,
+      dependencyPrefix: dependencyHoldCardPrefix(wait.id), desired: dependencyHoldCards(held, () => shownByPeer) });
+    sync(true);
+    expect(world.holdCards()).toEqual([]);
+    sync(false);
+    expect(world.holdCards()).toHaveLength(1);
+    world.todos.resolve({ id: world.holdCards()[0]!.id, status: "dismissed" });
+    sync(true);
+    sync(false);
+    expect(world.holdCards()).toEqual([]);
+  });
+
   it("withdraws the card when the hold is lifted, and raises a fresh one for a new hold on the operator", async () => {
     const world = createWorld(db);
     const wait = await world.register(["w1"]);

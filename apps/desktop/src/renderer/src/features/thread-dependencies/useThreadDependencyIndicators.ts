@@ -200,7 +200,11 @@ export function useThreadDependencies(desktopApi?: DesktopApi, readerInstanceId?
       unsubscribe?.();
     };
   }, [desktopApi]);
-  const requests = useMemo(() => groupThreadDependencyOperatorRequests(held, readerInstanceId), [held, readerInstanceId]);
+  // A peer's wait names this instance's threads by its id. Until that is
+  // known they would read as another machine's, with none of their seen marks.
+  const requests = useMemo(() => groupThreadDependencyOperatorRequests(
+    readerInstanceId === undefined ? held.filter((entry) => entry.instanceId === undefined) : held, readerInstanceId,
+  ), [held, readerInstanceId]);
   return useMemo(() => ({ indicators, requests }), [indicators, requests]);
 }
 

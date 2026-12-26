@@ -69,6 +69,11 @@ export class PeerRequestSupport {
     for (const peer of this.peers()) this.known.set(peer.instanceId, peer.supported);
     return this.known.get(instanceId) ?? false;
   }
+
+  /** A peer no longer trusted shows nothing, so its requests come back here. */
+  forget(instanceId: string): void {
+    this.known.delete(instanceId);
+  }
 }
 
 /**
@@ -122,6 +127,8 @@ export class PeerOperatorRequests {
     read: (instanceId: string) => Promise<ThreadDependency[] | undefined>;
     /** Threads whose request appeared, changed or ended, each with a wait behind it. */
     changed: (threads: readonly (ThreadRef & { dependencyId: string })[]) => void | Promise<void>;
+    /** A reading that could not be applied. `refresh` runs unawaited, so it never rejects. */
+    failed?: (error: unknown) => void;
   }) {}
 
   has(instanceId: string): boolean {
@@ -136,9 +143,9 @@ export class PeerOperatorRequests {
     return [...threads.values()];
   }
 
-  /** The held waits of peers outside `connected`, for a list their owners cannot answer now. */
-  away(connected: ReadonlySet<string>): Array<{ dependency: ThreadDependency; owner: FederationRemoteTarget }> {
-    return [...this.byPeer].flatMap(([instanceId, dependencies]) => connected.has(instanceId) ? []
+  /** The held waits last read from peers outside `answered`: away, or connected and silent. */
+  lastSeen(answered: ReadonlySet<string>): Array<{ dependency: ThreadDependency; owner: FederationRemoteTarget }> {
+    return [...this.byPeer].flatMap(([instanceId, dependencies]) => answered.has(instanceId) ? []
       : dependencies.map((dependency) => ({ dependency, owner: { scope: "remote" as const, instanceId } })));
   }
 
@@ -158,6 +165,8 @@ export class PeerOperatorRequests {
           const active = await this.options.read(instanceId).catch(() => undefined);
           if (active) await this.apply(instanceId, active);
         } while (read.again);
+      } catch (error) {
+        this.options.failed?.(error);
       } finally {
         this.reads.delete(instanceId);
       }

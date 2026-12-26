@@ -309,28 +309,51 @@ export function createPeerActiveDependencyCollector(
     return next.promise;
   };
   return {
-    /** One connected peer's active registrations, or undefined when it did not answer. */
+    /**
+     * One connected peer's active registrations, or undefined when it did
+     * not answer. It is asked twice: a reader is told once that something
+     * changed, so one lost reply would hide that until the peer reconnects.
+     */
     async read(instanceId: string): Promise<ThreadDependency[] | undefined> {
-      const peer = runtime.connectedPeerTargets().find((entry) => entry.target.instanceId === instanceId);
-      return peer && supports(runtime, peer.target) ? await snapshot(peer.target) : undefined;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const peer = runtime.connectedPeerTargets().find((entry) => entry.target.instanceId === instanceId);
+        if (!peer || !supports(runtime, peer.target)) return undefined;
+        const reply = snapshot(peer.target);
+        const entry = entries.get(instanceId);
+        const dependencies = await reply;
+        if (dependencies) return dependencies;
+        if (entries.get(instanceId) === entry) entries.delete(instanceId);
+      }
+      return undefined;
     },
     invalidate(instanceId?: string): void {
       if (instanceId === undefined) entries.clear();
       else entries.delete(instanceId);
     },
-    /** `onlyInstanceId` asks that one peer alone, as a reconnect does. */
-    async collect(onlyInstanceId?: string): Promise<Array<{ dependency: ThreadDependency; owner: FederationRemoteTarget }>> {
+    /**
+     * `onlyInstanceId` asks that one peer alone, as a reconnect does.
+     * `lastSeen` stands in for the peers that did not answer.
+     */
+    async collect(onlyInstanceId?: string, lastSeen?: LastSeenPeerDependencies): Promise<PeerDependencyEntry[]> {
       // Recheck connectivity and grants even when a snapshot is cached.
       const peers = runtime.connectedPeerTargets().filter((peer) => supports(runtime, peer.target));
       const connected = new Set(peers.map((peer) => peer.target.instanceId));
       for (const instanceId of entries.keys()) if (!connected.has(instanceId)) entries.delete(instanceId);
       const asked = onlyInstanceId === undefined ? peers : peers.filter((peer) => peer.target.instanceId === onlyInstanceId);
-      const results = await Promise.allSettled(asked.map(async ({ target }) =>
-        (await snapshot(target) ?? []).map((dependency) => ({ dependency, owner: target }))));
-      return results.flatMap((result) => result.status === "fulfilled" ? result.value : []);
+      const answered = new Set<string>();
+      const results = await Promise.allSettled(asked.map(async ({ target }) => {
+        const dependencies = await snapshot(target);
+        if (dependencies) answered.add(target.instanceId);
+        return (dependencies ?? []).map((dependency) => ({ dependency, owner: target }));
+      }));
+      return [...results.flatMap((result) => result.status === "fulfilled" ? result.value : []), ...lastSeen?.(answered) ?? []];
     },
   };
 }
+
+type PeerDependencyEntry = { dependency: ThreadDependency; owner: FederationRemoteTarget };
+/** What a caller last read from the peers outside `answered`. */
+type LastSeenPeerDependencies = (answered: ReadonlySet<string>) => PeerDependencyEntry[];
 
 const peerActiveCollectors = new WeakMap<ThreadDependenciesFederationRuntime, ReturnType<typeof createPeerActiveDependencyCollector>>();
 
@@ -342,13 +365,15 @@ export function invalidatePeerActiveDependencies(runtime: ThreadDependenciesFede
 /**
  * Every capable peer's active registrations, named by owner. Window `active`
  * and per-thread `list` reads share the same short-lived snapshots. A peer
- * that fails or times out is left out, so it cannot hold up local chips.
+ * that fails or times out is left out, so it cannot hold up local chips,
+ * unless `lastSeen` still knows waits of its own.
  */
 export async function collectPeerActiveDependencies(
   runtime: ThreadDependenciesFederationRuntime,
   onlyInstanceId?: string,
-): Promise<Array<{ dependency: ThreadDependency; owner: FederationRemoteTarget }>> {
-  return await peerActiveCollector(runtime).collect(onlyInstanceId);
+  lastSeen?: LastSeenPeerDependencies,
+): Promise<PeerDependencyEntry[]> {
+  return await peerActiveCollector(runtime).collect(onlyInstanceId, lastSeen);
 }
 
 /**
@@ -378,14 +403,13 @@ export async function appendPeerDependents(
   thread: { backend: string; threadId: string },
   localInstanceId: string | undefined,
   runtime: ThreadDependenciesFederationRuntime,
-  /** Held waits of peers that are away, as this owner last saw them. */
-  away: (connected: ReadonlySet<string>) => Array<{ dependency: ThreadDependency; owner: FederationRemoteTarget }> = () => [],
+  /** Held waits of peers that do not answer, as this owner last saw them. */
+  lastSeen?: LastSeenPeerDependencies,
 ): Promise<ManageThreadDependenciesResponse> {
   if (!localInstanceId) return response;
-  const connected = new Set(runtime.connectedPeerTargets().map((peer) => peer.target.instanceId));
   const peerDependents = [
     ...response.peerDependents ?? [],
-    ...[...await collectPeerActiveDependencies(runtime), ...away(connected)].filter(({ dependency }) => dependency.conditions.some((condition) =>
+    ...(await collectPeerActiveDependencies(runtime, undefined, lastSeen)).filter(({ dependency }) => dependency.conditions.some((condition) =>
       condition.target?.instanceId === localInstanceId && condition.backend === thread.backend && condition.threadId === thread.threadId)),
   ];
   return peerDependents.length ? { ...response, peerDependents } : response;

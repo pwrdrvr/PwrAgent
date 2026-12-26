@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { operatorTodoItemKey } from "@pwragent/shared/contracts/operator-requests";
 import { threadReviewTodo, type ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import { OperatorRequestService } from "../operator-requests/operator-request-service";
+import { operatorDependencyRequestItemKey } from "@pwragent/shared/contracts/operator-requests";
 import { OperatorRequestStore, OPERATOR_REQUEST_RETENTION_MS } from "../storage/operator-request-store";
 import { ThreadReviewService } from "../thread-reviews/thread-review-service";
 import { StateDb } from "../state/state-db";
@@ -91,6 +92,21 @@ describe("operator review seen retention", () => {
         prune();
       } finally { operator.stop(); db.close(); }
     }), { numRuns: 25 });
+  });
+
+  it("keeps the mark of a Continue After request that can still stand", () => {
+    const temp = createTempStateDb("pwragent-request-seen-retention-");
+    const { db, clock, store, operator } = createFixture(StateDb.open(temp.dbPath));
+    try {
+      const key = operatorDependencyRequestItemKey({ backend: "codex", threadId: "tank" }, 1);
+      operator.markSeen([key, "todo:gone"]);
+      clock.now += OPERATOR_REQUEST_RETENTION_MS + 1;
+      store.prune(clock.now);
+      expect(store.listSeenKeys()).toEqual([key]);
+      clock.now += 12 * OPERATOR_REQUEST_RETENTION_MS;
+      store.prune(clock.now);
+      expect(store.listSeenKeys()).toEqual([]);
+    } finally { operator.stop(); db.close(); removeTempStateDbDir(temp.tempDir); }
   });
 
   it("budgets zero writes for open reviews and one cleanup commit for old closed or missing reviews", async () => {

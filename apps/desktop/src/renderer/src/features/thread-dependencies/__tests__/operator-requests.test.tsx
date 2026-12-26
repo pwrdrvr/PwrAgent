@@ -195,6 +195,26 @@ describe("a request to the operator on the thread that asks", () => {
       .toEqual(["rail", "rail2", "rail2"]);
   });
 
+  it("stays open while it releases, so a refusal is read", async () => {
+    const owner = createOwner([wait("rail", { heldAt: 1 })]);
+    const answer = owner.manage.getMockImplementation()!;
+    let refuse!: (error: Error) => void;
+    owner.manage.mockImplementation(async (request) => request.action === "mark_done"
+      ? await new Promise<never>((_resolve, reject) => { refuse = reject; }) : await answer(request));
+    render(<ContinueAfterStatus thread={summary("tank")} api={owner.api} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Release wait…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Release wait" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Releasing…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    expect(screen.getByRole("dialog")).toBeVisible();
+    expect(owner.manage.mock.calls.filter(([request]) => request.action === "mark_done")).toHaveLength(1);
+    await act(async () => { refuse(new Error("The peer is away.")); });
+    expect(screen.getByRole("alert")).toHaveTextContent("The peer is away.");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
   it("releases a peer's wait on the machine that keeps it", async () => {
     const target = { scope: "remote" as const, instanceId: "me" };
     const owner = createOwner([], [], [{ dependency: wait("rail", { heldAt: 1 }, { target }), owner: { scope: "remote", instanceId: "peer" } }]);
@@ -298,6 +318,17 @@ describe("the request's notice", () => {
 });
 
 describe("useThreadDependencies", () => {
+  it("leaves out peers' waits until this window's instance is known", async () => {
+    const target = { scope: "remote" as const, instanceId: "me" };
+    const owner = createOwner([], [], [{ dependency: wait("rail", { heldAt: 1 }, { target }), owner: { scope: "remote", instanceId: "peer" } }]);
+    const { result, rerender } = renderHook(({ id }: { id?: string }) => useThreadDependencies(owner.api, id), { initialProps: {} });
+    await waitFor(() => expect(result.current.indicators.size).toBe(1));
+    expect(result.current.requests).toEqual([]);
+    rerender({ id: "me" });
+    expect(result.current.requests).toEqual([expect.objectContaining({ threadId: "tank" })]);
+    expect(result.current.requests[0]).not.toHaveProperty("instanceId");
+  });
+
   it("names a peer's request about this machine's thread as this machine's", async () => {
     const target = { scope: "remote" as const, instanceId: "me" };
     const owner = createOwner([], [], [{ dependency: wait("rail", { heldAt: 1 }, { target }), owner: { scope: "remote", instanceId: "peer" } }]);

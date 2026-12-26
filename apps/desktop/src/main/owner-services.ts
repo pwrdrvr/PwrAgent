@@ -3274,7 +3274,9 @@ export function wireAppServerOwnerServices(): void {
       void appServerService.catchUpPeerTurns(instanceId);
       void appServerService.catchUpPeerWaitsOnSettledThreads(instanceId);
       void appServerService.catchUpPeerPrerequisiteNotices(instanceId);
-      void appServerService.catchUpPeerOperatorRequests?.(instanceId);
+      void appServerService.catchUpPeerOperatorRequests?.(instanceId).catch((error: unknown) => {
+        mainLog.warn("Continue After requests not read after peer connected", { error: String(error), instanceId });
+      });
       void appServerService.syncRefineryAssignmentsToPeer(instanceId);
       void activeFactoryFleet?.syncPeer(instanceId).catch((error: unknown) => {
         mainLog.warn("Factory project sync failed after peer reconnect", {
@@ -3291,7 +3293,9 @@ export function wireAppServerOwnerServices(): void {
         });
       }
     } else if (status === "revoked") {
-      void appServerService.forgetPeerOperatorRequests?.(instanceId);
+      void appServerService.forgetPeerOperatorRequests?.(instanceId).catch((error: unknown) => {
+        mainLog.warn("Continue After requests not cleared after peer was revoked", { error: String(error), instanceId });
+      });
     }
   });
   ownerSubscriptions.add(observeFactoryRevisions(
