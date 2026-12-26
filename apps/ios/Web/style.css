@@ -449,6 +449,10 @@ article.streaming > .message-body::after {
   -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
 }
 .message-body button.thread-ref:active { background: var(--soft); }
+/* Chips read as words in a line. The room a finger gets around one is its own
+   margin, so on stacked lines it never reaches into the next chip. */
+.message-body :is(button.thread-ref, .forge-chip) { position: relative; min-height: 0; margin-block: 4px; padding-block: 1px; line-height: 1.3; }
+.message-body :is(button.thread-ref, .forge-chip)::after { content: ""; position: absolute; inset: -5px -1px; }
 .message-body .localhost-link {
   display: inline; min-height: 0; padding: 0; font: inherit; color: var(--bright); text-align: start;
   text-decoration: underline; text-underline-offset: .18em; overflow-wrap: anywhere; border-radius: 4px;
