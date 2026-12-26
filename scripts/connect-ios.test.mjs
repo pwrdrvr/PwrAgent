@@ -4220,17 +4220,19 @@ it("rebinds Attention to-do cards to the new live Viewer after reconnect and pre
   await tick();
   await vi.waitFor(() => expect(gateSecondTargets).toBeTypeOf("function"));
   const projSelect = sheet.querySelector('select[aria-label="Project"]');
-  const backendSelect = sheet.querySelector('select[aria-label="Model"]');
+  const pill = sheet.querySelector(".model-pill");
   const submit = sheet.querySelector("button.start");
   projSelect.value = "proj:abc";
   projSelect.dispatchEvent(new window.Event("change"));
-  backendSelect.value = '["claude"]';
-  backendSelect.dispatchEvent(new window.Event("change"));
+  pill.click();
+  document.querySelector('.model-tabs [data-tab="claude"]').click();
+  document.querySelector(".model-row").click();
+  const chosen = pill.textContent;
   gateSecondTargets();
   await tick();
   // User selections must survive the refresh resolution.
   expect(projSelect.value).toBe("proj:abc");
-  expect(backendSelect.value).toBe('["claude"]');
+  expect(pill.textContent).toBe(chosen);
   expect(submit.disabled).toBe(false);
   submit.click();
   await tick();

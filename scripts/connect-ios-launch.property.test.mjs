@@ -2,6 +2,7 @@ import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
 import { ReadError } from "../packages/federation/relay/viewer";
 import { WireErrorCode as E } from "../packages/shared/src/contracts/pwf3";
+import { recentRows, recentsKept, recentsShown, rememberRecent, storedRecents } from "../apps/ios/recents";
 import { followEveryMs, followMisses, followStart, launchState, launchValues, lostMisses, pickModel, pickSetting } from "../apps/ios/launch";
 
 const levels = ["low", "medium", "high"], speeds = ["standard", "fast", "ultrafast"], access = ["default", "auto", "full-access"];
@@ -71,6 +72,45 @@ it("property: an untouched sheet starts with what the computer opens on", () => 
     expect(values).toEqual({ model: options.model, effort: open?.effort, speed: open?.speeds.length ? options.speed : undefined,
       access: options.opens, workspace: project.workspace,
       environment: project.environments && (project.environment ?? "") });
+  }), { numRuns: 100 });
+});
+
+const recent = fc.record({ backend: fc.constantFrom("codex", "claude", "gone"), model: fc.constantFrom(undefined, "a", "b", "c", "d"),
+  effort: fc.constantFrom(undefined, ...levels, "max"), speed: fc.constantFrom(undefined, ...speeds) });
+
+it("property: every recent on show starts as it reads, newest first, and nothing it leaves out could", () => {
+  fc.assert(fc.property(fc.array(recent, { maxLength: 40 }), offer, offer, (started, codex, claude) => {
+    const backends = [{ id: "codex", label: "Codex", launch: codex }, { id: "claude", label: "Claude", launch: claude }];
+    let kept = [];
+    for (const [at, item] of started.entries()) kept = rememberRecent(kept, { ...item, at });
+    expect(kept.length).toBeLessThanOrEqual(recentsKept);
+    expect(storedRecents(JSON.parse(JSON.stringify(kept)))).toEqual(JSON.parse(JSON.stringify(kept)));
+    // The order in storage is by computer, not by time.
+    const rows = recentRows([...kept].reverse(), backends);
+    const asked = rows.map(({ backend, picks }) => {
+      const state = launchState(backend.launch, picks), values = launchValues(state, picks);
+      expect(state.gone).toEqual([]);
+      expect(offers(backend.launch, values, {})).toBe(true);
+      return JSON.stringify([backend.id, values.model, values.effort, values.speed ?? "standard"]);
+    });
+    expect(new Set(asked).size).toBe(rows.length);
+    // The oracle asks for each in turn, and takes what the computer would start.
+    const want = new Set();
+    for (const { backend, model, effort, speed } of kept) {
+      const options = backends.find(({ id }) => id === backend)?.launch, row = options?.models.find(({ id }) => id === model);
+      if (!options || (options.models.length ? !row : model !== undefined) || (effort !== undefined && !row?.efforts.includes(effort))) continue;
+      want.add(JSON.stringify([backend, model, effort ?? row?.effort, row?.speeds.includes(speed) ? speed : "standard"]));
+    }
+    expect(asked).toEqual([...want].slice(0, recentsShown));
+  }), { numRuns: 100 });
+});
+
+it("property: storage that another build wrote never breaks the picker", () => {
+  fc.assert(fc.property(fc.oneof(fc.jsonValue(), fc.array(fc.oneof(fc.jsonValue(), recent.map(item => ({ ...item, at: 1 })),
+    fc.record({ backend: fc.jsonValue(), model: fc.jsonValue(), effort: fc.jsonValue(), speed: fc.jsonValue(), at: fc.jsonValue() })))), value => {
+    const recents = storedRecents(value);
+    for (const { backend, model } of recents) expect([typeof backend, ["string", "undefined"].includes(typeof model)]).toEqual(["string", true]);
+    expect(() => recentRows(recents, [])).not.toThrow();
   }), { numRuns: 100 });
 });
 

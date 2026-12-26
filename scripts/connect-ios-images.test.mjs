@@ -279,8 +279,40 @@ async function launch(net, { frame, version } = {}) {
     },
     menu: name => $(`#new-thread-sheet select[aria-label="${name}"]`),
     /** The words on the sheet, or nothing for a choice it does not show. */
-    shown: name => page.menu(name).parentElement.hidden ? undefined : page.menu(name).parentElement.querySelector("span").textContent,
+    shown(name) {
+      if (name === "Model") return $(".model-pill .name").textContent;
+      if (name === "Reasoning") return $(".model-pill .level > :last-child")?.textContent;
+      if (name === "Speed") return { 1: "Fast", 2: "Ultrafast" }[$$(".model-pill .bolt").length];
+      return page.menu(name).parentElement.hidden ? undefined : page.menu(name).parentElement.querySelector("span").textContent;
+    },
+    /** The model picker, opened as a person does. */
+    async picker() {
+      await vi.waitFor(() => expect($(".model-pill").disabled).toBe(false), 3000);
+      if (!$(".model-sheet").open) $(".model-pill").click();
+      return $(".model-sheet");
+    },
+    tab(name) { $$(".model-tabs button").find(tab => tab.textContent === name)?.click(); },
+    rows: () => $$(".model-row").map(row => row.getAttribute("aria-label") ?? row.querySelector(".name").textContent),
     async pick(name, value) {
+      if (name === "Model") {
+        await page.picker();
+        const [backend] = JSON.parse(value);
+        const row = await vi.waitFor(() => {
+          $$(".model-tabs button").find(tab => tab.dataset.tab === backend)?.click();
+          const row = $$(".model-row").find(row => row.dataset.model === value);
+          expect(row).toBeTruthy();
+          return row;
+        }, 3000);
+        row.click();
+        if ($(".model-sheet").open) $(".model-sheet .sheet-done").click();
+        return;
+      }
+      if (name === "Reasoning" || name === "Speed") {
+        await page.picker();
+        $(`.model-foot .${name === "Speed" ? "speed" : "effort"} input[value="${value}"]`).click();
+        $(".model-sheet .sheet-done").click();
+        return;
+      }
       const select = await vi.waitFor(() => {
         expect([...page.menu(name).options].map(option => option.value)).toContain(value);
         return page.menu(name);
@@ -310,8 +342,7 @@ async function launch(net, { frame, version } = {}) {
       }, 5000);
       $("#new-thread").click();
       if (computer) await page.pick("Computer", computer);
-      await vi.waitFor(() => expect([...page.menu("Model").options].flatMap(({ value, disabled }) => value && !disabled ? JSON.parse(value)[0] : []))
-        .toEqual(expect.arrayContaining(["codex", "claude"])), 3000);
+      await vi.waitFor(() => expect($(".model-pill .name").textContent).not.toMatch(/^(Loading models…|—)?$/), 3000);
       return $("#new-thread-form textarea");
     },
   };
@@ -1009,7 +1040,7 @@ it.each([["this computer", undefined], ["a computer behind the gateway", boxId]]
   "starts a thread on %s with exactly what the sheet shows, and remembers it there", async (_name, computer) => {
     const net = await network();
     const { page, desk } = await launchSheet(net, { computer });
-    expect(sheetShows(page)).toEqual({ Model: "Fast one", Reasoning: "Medium", Speed: "", Access: "Default Access", Workspace: "Local" });
+    expect(sheetShows(page)).toEqual({ Model: "Fast one", Reasoning: "Medium", Speed: undefined, Access: "Default Access", Workspace: "Local" });
     await page.pick("Reasoning", "high");
     await page.pick("Speed", "fast");
     await page.pick("Access", "auto");
@@ -1143,6 +1174,63 @@ it("cancels the automatic first turn while a photo picker is still open", async 
   await soon(() => expect(net.studio.turns).toEqual([{ thread: "new-1", text: "Include this photo", images: [8] }]));
 });
 
+it("offers what threads started with as recents, on every computer that has it and after a restart", async () => {
+  const net = await network();
+  const { page } = await launchSheet(net);
+  // Nothing has started from this iPhone, so there is no Recent to open on.
+  await page.picker();
+  expect(page.$$(".model-tabs button").map(tab => tab.textContent)).toEqual(["Codex", "Claude"]);
+  page.$(".model-sheet .sheet-done").click();
+  await page.pick("Reasoning", "high");
+  await page.pick("Speed", "fast");
+  start(page).click();
+  await vi.waitFor(() => expect(net.studio.created).toHaveLength(1), 5000);
+  await vi.waitFor(() => expect(JSON.parse(net.keychain.get("local." + gatewayId)).recents).toMatchObject([{ backend: "codex", model: "fast", effort: "high", speed: "fast" }]), 5000);
+
+  const again = await launch(net);
+  await again.newThread(boxId);
+  await again.pick("Model", modelValue("claude", "calm"));
+  await again.pick("Access", "auto");
+  const sheet = await again.picker();
+  expect(again.rows()).toEqual(["Codex, Fast one, High reasoning, Fast"]);
+  // One tap takes the whole setting, and there is nothing left to choose.
+  again.$(".model-row").click();
+  expect(sheet.open).toBe(false);
+  expect(sheetShows(again)).toMatchObject({ Model: "Fast one", Reasoning: "High", Speed: "Fast", Access: "Default Access" });
+  start(again).click();
+  await vi.waitFor(() => expect(net.box.created).toHaveLength(1), 5000);
+  expect(net.box.created.map(ran)).toMatchObject([{ model: "fast", reasoningEffort: "high", fastMode: true, executionMode: "default" }]);
+});
+
+it("records no recent for a Start that made no thread", async () => {
+  const net = await network();
+  const { page } = await launchSheet(net);
+  net.studio.backends = [{ ...catalog[0], models: catalog[0].models.slice(1), defaultModel: "plain" }, catalog[1]];
+  await page.pick("Reasoning", "high");
+  start(page).click();
+  await vi.waitFor(() => expect(page.shown("Model")).toBe("Choose a model"), 5000);
+  await page.picker();
+  expect(page.$$(".model-tabs button").map(tab => tab.textContent)).toEqual(["Codex", "Claude"]);
+});
+
+it("keeps the picker open on a new model while its level is left to choose", async () => {
+  const net = await network();
+  const { page } = await launchSheet(net);
+  const sheet = await page.picker(), row = name => page.$$(".model-row").find(row => row.textContent === name);
+  row("Plain one").click();
+  expect(sheet.open).toBe(true);
+  expect(page.$$(".model-foot .effort input").map(({ value, checked }) => [value, checked])).toEqual([["low", true], ["high", false]]);
+  expect(sheet.querySelector(".model-foot .speed")).toBe(null);
+  // The same model again is no change. It would put its level back.
+  page.$('.model-foot input[value="high"]').click();
+  row("Plain one").click();
+  expect(page.shown("Reasoning")).toBe("High");
+  page.tab("Claude");
+  row("Calm one").click();
+  expect(sheet.open).toBe(false);
+  expect(page.shown("Model")).toBe("Calm one");
+});
+
 it("keeps compatible model choices across computers but leaves the workspace on its computer", async () => {
   const net = await network();
   const { page } = await launchSheet(net);
@@ -1231,7 +1319,7 @@ it.each([
   start(page).click();
   const error = page.$(form + " .new-thread-error");
   await vi.waitFor(() => expect(error.textContent).toContain(says), 5000);
-  await vi.waitFor(() => expect(page.shown(field)).toBe(asks), 5000);
+  await vi.waitFor(() => expect(page.shown("Model")).toBe(asks), 5000);
   // The reason stays while the list is read again.
   expect(error.hidden).toBe(false);
   expect(start(page).disabled).toBe(true);
@@ -1296,7 +1384,15 @@ it.each([["this computer", undefined], ["a computer behind the gateway", boxId]]
   await page.newThread(computer);
   await vi.waitFor(() => expect(page.shown("Model")).toBe("Some long model name 250"), 5000);
   // The rest are on the computer, and the sheet says so.
-  expect([...page.menu("Model").options].filter(option => option.disabled).map(({ text }) => text)).toEqual(["200 more on the computer", "200 more on the computer"]);
+  const sheet = await page.picker();
+  for (const provider of ["Codex", "Claude"]) {
+    page.tab(provider);
+    expect(page.rows()).toHaveLength(100);
+    expect(sheet.querySelector(".model-note").textContent).toMatch(/^200 more on /);
+  }
+  page.type(sheet.querySelector(".model-search"), "claude 97");
+  expect(page.rows()).toEqual(["Some long model name 97"]);
+  expect(sheet.querySelector(".model-note").textContent).toMatch(/^400 more on .* can’t be searched here$/);
 });
 
 /** A project whose `.codex/environments` holds real files. */
@@ -1532,7 +1628,10 @@ it("repeats an unanswered Start exactly, though the computer has dropped its mod
   // The longer it was away, the longer it waits before it connects again.
   await soon(() => expect(page.$("#new-thread").hidden).toBe(false));
   await page.newThread();
-  await vi.waitFor(() => expect([...page.menu("Model").options].map(({ value }) => value)).toContain(modelValue("codex", "other")), 5000);
+  await page.picker();
+  page.tab("Codex");
+  await vi.waitFor(() => expect(page.rows()).toContain("other"), 5000);
+  page.$(".model-sheet .sheet-done").click();
   expect(start(page).disabled).toBe(false);
   start(page).click();
   await said(page, "Sent");

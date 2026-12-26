@@ -128,8 +128,9 @@ app for long enough to disconnect, and the page stops. When a page cannot open,
 the phone says why. Ports below 1024 do not open.
 
 **New** opens one small composer. Its title names the project and the computer,
-and is how to change them. The words under the message are the model, reasoning
-level, speed, access, workspace and environment; tap one to change it. They open on
+and is how to change them. One pill under the message holds the model, reasoning
+level and speed. Below it are the access, workspace and environment; tap one to
+change it. They open on
 what New Chat on that computer last used, Full Access included. Switching computers
 keeps your explicit provider settings and checks them against the destination.
 An unanswered Start keeps its exact choices for retry on that computer.
@@ -138,6 +139,14 @@ If the destination lacks the selected reasoning level or speed, tap
 Projects, worktrees and environments belong to each computer. The computer
 checks each choice again at Start. If one is gone, the sheet says so and waits for
 another; it never picks one for you.
+
+The pill opens the model picker. **Recent** lists up to six settings that threads
+started with from this iPhone, on any paired computer, and leaves out those that the
+selected computer does not offer. Tap one to use its model, level and speed as they
+are. Each provider has its own tab, and a longer list has a search field. After you
+tap a model the picker stays open, so you can set its level and speed at the bottom.
+Recents are kept in the device Keychain with each computer's drafts, and forgetting
+the computer removes them. Recents from the computer's own New Chat are not shown.
 
 A project with environments in `.codex/environments` shows **Environment**, and its
 setup runs in the new thread’s workspace before the first message goes out. That can
