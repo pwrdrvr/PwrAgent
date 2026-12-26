@@ -264,7 +264,7 @@ const optionalSuffixes = new Map([
   ["domain.read/files.recent", ["references/4", "recentFiles/3"]],
   ["domain.read/mcp.connections", ["mcpDetails/3", "connectionPage/3"]],
   ["domain.read/mcp.threadConnections", ["mcpDetails/4", "mcpSelection/3"]],
-  ["domain.read/mcp.describe", ["mcpDetails/4", "mcpReport/3"]],
+  ["domain.read/mcp.describe", ["mcpDetails/4", "mcpAuthorizationFailures/5", "mcpReport/3"]],
   ["domain.read/mcp.servers", ["mcpDetails/4", "mcpInventory/3"]],
   ["domain.read/mcp.app", ["invocation/2", "mcpDocument/3"]],
   ["command.dispatch/mcp.configure", ["mcpOptions/2", "mcpSelection/2"]],

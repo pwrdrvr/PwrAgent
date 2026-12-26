@@ -482,6 +482,20 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+// A command can still be hashing its payload on a native worker while the
+// scheduler has no tasks. Wait for a real transition in that gap. Counting
+// empty event-loop turns races the worker and can tear down the virtual
+// clock while receipt admission is still running.
+async function drainCommands(owner: OwnerHarness, scheduler: fc.Scheduler, pending: Promise<void>[]) {
+  let finished = false;
+  const completion = Promise.allSettled(pending).then(() => { finished = true; });
+  while (!finished || scheduler.count() > 0) {
+    if (scheduler.count() > 0) await drainSchedulerUntil(scheduler, () => scheduler.count() === 0);
+    else await Promise.race([completion, owner.waitForScheduledTask()]);
+  }
+  await Promise.all(pending);
+}
+
 // Pinned DST counterexamples
 
 function pinnedScheduler() {
@@ -834,7 +848,6 @@ it("DST property: scheduled todo.plan and todo.project respect mid-flight revoca
             kind: "plan" | "project";
             viaChange: boolean;
             submittedRevision: number;
-            completed: boolean;
             receipt?: Receipt;
             error?: unknown;
           }> = [];
@@ -863,7 +876,6 @@ it("DST property: scheduled todo.plan and todo.project respect mid-flight revoca
                 kind: "plan",
                 viaChange: step.viaChange,
                 submittedRevision: 0,
-                completed: false,
               };
               results.push(entry);
               const reqId = `dst-plan-${++seq}`;
@@ -879,8 +891,8 @@ it("DST property: scheduled todo.plan and todo.project respect mid-flight revoca
                     typedInput: { itemId: "plan", revision: Buffer.alloc(16), plan: `${step.title}\n${step.step}` },
                   }, reqId)
               ).then(
-                r => { entry.receipt = r; entry.completed = true; },
-                e => { entry.error = e; entry.completed = true; },
+                r => { entry.receipt = r; },
+                e => { entry.error = e; },
               ));
               continue;
             }
@@ -889,7 +901,6 @@ it("DST property: scheduled todo.plan and todo.project respect mid-flight revoca
               kind: "project",
               viaChange: step.viaChange,
               submittedRevision: current.updatedAt,
-              completed: false,
             };
             results.push(entry);
             const reqId = `dst-proj-${++seq}`;
@@ -906,8 +917,8 @@ it("DST property: scheduled todo.plan and todo.project respect mid-flight revoca
                   typedInput: { itemId: baseCard.id, revision: todoRevision(current.updatedAt), projectKey },
                 }, reqId)
             ).then(
-              r => { entry.receipt = r; entry.completed = true; },
-              e => { entry.error = e; entry.completed = true; },
+              r => { entry.receipt = r; },
+              e => { entry.error = e; },
             ));
           }
 
@@ -926,8 +937,7 @@ it("DST property: scheduled todo.plan and todo.project respect mid-flight revoca
             }), `revoke:${revokeMode}`);
           }
 
-          await drainSchedulerUntil(scheduler, () => results.every(item => item.completed));
-          await Promise.all(pending);
+          await drainCommands(owner, scheduler, pending);
 
           expect(peerWritesAfterRevocation).toBe(0);
           for (const item of results) {
@@ -1185,8 +1195,8 @@ async function replayPlanRace(scheduler: fc.Scheduler, { start, plans, racing }:
         else if (open) owner.cards.setItemsChecked({ id: open.id, check: [open.items![0]!.id], uncheck: [] });
       });
     });
-    await drainSchedulerUntil(scheduler, () => receipts.length === pending.length && scheduler.count() === 0);
-    await Promise.all(pending);
+    await drainCommands(owner, scheduler, pending);
+    expect(receipts).toHaveLength(pending.length);
 
     for (const { index, receipt } of receipts) {
       const title = `Plan: Race ${index}`;

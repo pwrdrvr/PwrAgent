@@ -17,6 +17,7 @@ import { CELESTIAL_ICON_IDS } from "./celestial";
 import { fleetConfiguration, fleetConfigured, fleetDispatch, fleetDispatched, fleetRequest, fleetStatus } from "./pwf3-factory-fleet";
 import {
   Pwf3CollectionId as Id, Pwf3CoreFeature as Feature, Pwf3GrantScope, PWF3_CORE_FEATURE_MASK, PWF3_LENS_RANGE_VERSION,
+  PWF3_MCP_AUTHORIZATION_FAILURES_VERSION,
   WireErrorCode as E, wireRetryable,
   type DetCbor,
 } from "./pwf3";
@@ -1092,7 +1093,7 @@ function buildQueries() {
       row({ items: array(state, 200), nextCursor: opt(cursor), connectionPage: opt(array(mcp.connections, 200)) })),
     "mcp.threadConnections": sensitive(row({ thread: threadKey, ...page, mcpDetails: opt(lit(true)) }),
       row({ items: array(state, 200), nextCursor: opt(cursor), mcpSelection: opt(mcp.selection) })),
-    "mcp.describe": sensitive(row({ thread: threadKey, ...page, mcpDetails: opt(lit(true)) }),
+    "mcp.describe": sensitive(row({ thread: threadKey, ...page, mcpDetails: opt(lit(true)), mcpAuthorizationFailures: opt(lit(true)) }),
       row({ items: array(named, 200), nextCursor: opt(cursor), mcpReport: opt(mcp.report) })),
     "mcp.app": sensitive(row({ appId: id, invocation: opt(mcp.invocation) }),
       row({ id, name: label, mcpDocument: opt(mcp.document) })),
@@ -2262,7 +2263,8 @@ function buildRegistry() {
     }
     if (tag.startsWith("mcp.")) {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
-        "mcpDetails" in selector || "invocation" in selector ? { profileVersion: 5 } : {});
+        "mcpAuthorizationFailures" in selector ? { profileVersion: PWF3_MCP_AUTHORIZATION_FAILURES_VERSION }
+          : "mcpDetails" in selector || "invocation" in selector ? { profileVersion: 5 } : {});
       continue;
     }
     if (tag === "agent.memory" || tag === "rewind.preview") {

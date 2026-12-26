@@ -199,6 +199,7 @@ export type DetCbor = null | boolean | string | number | bigint | Uint8Array
   | readonly DetCbor[] | ReadonlyMap<number, DetCbor>;
 
 export const PWF3_LENS_RANGE_VERSION = 12;
+export const PWF3_MCP_AUTHORIZATION_FAILURES_VERSION = 13;
 
 export interface CollectionRead {
   collection_id: Pwf3CollectionId;
