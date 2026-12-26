@@ -17,21 +17,23 @@ const snapshot = (owners: InboxFleetSnapshot["owners"]): InboxFleetSnapshot => (
 
 const owned = fc.record({ owner: fc.constantFrom("", "mini", "studio"), id: fc.nat(3), copy: fc.constantFrom("window", "owner", "both") });
 
-it("shows each item once: what a computer that answered holds, and the window's copy of the others", () =>
-  fc.assert(fc.property(fc.uniqueArray(owned, { selector: ({ owner, id }) => `${owner}${id}` }), fc.subarray(["mini", "studio"]), (items, answered) => {
+const owners = fc.subarray(["mini", "studio"]);
+it("shows each item once: what each queue that a computer answered holds, and the window's copy of the others", () =>
+  fc.assert(fc.property(fc.uniqueArray(owned, { selector: ({ owner, id }) => `${owner}${id}` }), owners, owners, (items, waits, todos) => {
     const here = (kind: "window" | "owner") => items.filter(({ copy }) => copy === kind || copy === "both");
     const merged = mergeInboxFleet(
       { waits: here("window").map(({ owner, id }) => wait(owner, `${id}`)), todos: here("window").map(({ owner, id }) => card(owner, `${id}`)) },
-      snapshot(new Map(answered.map((name) => [name, {
-        waits: here("owner").filter(({ owner }) => owner === name).map(({ owner, id }) => wait(owner, `${id}`)),
-        todos: here("owner").filter(({ owner }) => owner === name).map(({ owner, id }) => card(owner, `${id}`)),
+      // One queue can fail while the other answers.
+      snapshot(new Map([...new Set([...waits, ...todos])].map((name) => [name, {
+        ...(waits.includes(name) && { waits: here("owner").filter(({ owner }) => owner === name).map(({ owner, id }) => wait(owner, `${id}`)) }),
+        ...(todos.includes(name) && { todos: here("owner").filter(({ owner }) => owner === name).map(({ owner, id }) => card(owner, `${id}`)) }),
       }]))),
       { threadKey: "another thread", staleIds: new Set() },
     );
-    const expected = items.filter(({ owner, copy }) => copy === "both" || copy === (answered.includes(owner) ? "owner" : "window"))
+    const expected = (answered: readonly string[]) => items.filter(({ owner, copy }) => copy === "both" || copy === (answered.includes(owner) ? "owner" : "window"))
       .map(({ owner, id }) => `${owner}:${id}`).sort();
-    expect(merged.waits.map(({ key }) => key).sort()).toEqual(expected);
-    expect(merged.todos.map(({ id }) => id).sort()).toEqual(expected);
+    expect(merged.waits.map(({ key }) => key).sort()).toEqual(expected(waits));
+    expect(merged.todos.map(({ id }) => id).sort()).toEqual(expected(todos));
   }), { numRuns: 100 }));
 
 it("keeps requests that only this window derives, the open thread's own cards, and filed stale cards out", () => {

@@ -23,8 +23,8 @@ export type InboxFleetGapReason = "offline" | "update" | "withheld" | "failed";
 export type InboxFleetGap = { instanceId: string; label: string; reason: InboxFleetGapReason; message?: string };
 
 export type InboxFleetSnapshot = {
-  /** The queues of each computer that has answered. */
-  owners: ReadonlyMap<string, { waits: readonly OperatorWait[]; todos: readonly ThreadTodo[] }>;
+  /** What each computer has answered. A queue that it has not answered is absent, not empty. */
+  owners: ReadonlyMap<string, { waits?: readonly OperatorWait[]; todos?: readonly ThreadTodo[] }>;
   seenKeys: ReadonlySet<string>;
   /** Projects of threads this window does not list, by thread key. */
   projects: ReadonlyMap<string, InboxThreadProject>;
@@ -266,6 +266,9 @@ export class InboxFleetStore {
     // It disconnected meanwhile. What it said then is not its list now.
     if (!connected(owner) || this.owners.get(peer.instanceId) !== owner) return;
     const gaps: NonNullable<Owner["gap"]>[] = [];
+    // An owner that could not be asked replies with an empty list and says so. That is no answer.
+    const unasked = (value: { unavailableInstances?: readonly { instanceId: string; reason: string }[] } | undefined) =>
+      value?.unavailableInstances?.find(({ instanceId }) => instanceId === peer.instanceId);
     for (const result of [requests, cards]) {
       if (result.status === "rejected") {
         const expected = expectedNavigationReadFailure(result.reason)?.code;
@@ -278,15 +281,15 @@ export class InboxFleetStore {
           : { reason: "failed", message: result.reason instanceof Error ? result.reason.message : String(result.reason) });
         continue;
       }
-      const missing = result.value?.unavailableInstances?.find(({ instanceId }) => instanceId === peer.instanceId);
+      const missing = unasked(result.value);
       if (missing) gaps.push({ reason: missing.reason === "disconnected" ? "offline" : "update" });
       if (result.value?.errors?.length) gaps.push({ reason: "failed", message: result.value.errors.join("\n") });
     }
     // A failed half keeps its last rows. The gap says that they may be old.
-    if (requests.status === "fulfilled" && requests.value) {
+    if (requests.status === "fulfilled" && requests.value && !unasked(requests.value)) {
       owner.requests = { waits: buildOperatorWaits(requests.value), seenKeys: requests.value.seenKeys };
     }
-    if (cards.status === "fulfilled" && cards.value) owner.todos = cards.value.todos;
+    if (cards.status === "fulfilled" && cards.value && !unasked(cards.value)) owner.todos = cards.value.todos;
     // The owner leaves approvals out without a word when this link may not answer them.
     if (!peer.capabilities.includes("pending_request_control")) gaps.push({ reason: "withheld" });
     owner.gap = (["offline", "failed", "update", "withheld"] as const)
@@ -334,7 +337,7 @@ export class InboxFleetStore {
     const owners = [...this.owners.values()];
     this.current = {
       owners: new Map(owners.filter(({ requests, todos }) => requests || todos)
-        .map(({ peer, requests, todos }) => [peer.instanceId, { waits: requests?.waits ?? [], todos: todos ?? [] }])),
+        .map(({ peer, requests, todos }) => [peer.instanceId, { ...(requests && { waits: requests.waits }), ...(todos && { todos }) }])),
       seenKeys: new Set(owners.flatMap(({ requests }) => requests?.seenKeys ?? [])),
       projects: new Map([...this.projects].flatMap(([key, project]) => project ? [[key, project] as const] : [])),
       gaps: owners.flatMap((owner): InboxFleetGap[] => {

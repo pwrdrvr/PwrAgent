@@ -119,7 +119,7 @@ async function replay(s: fc.Scheduler, steps: readonly Step[]) {
     const { items, down } = world.get(id)!, gap = gaps.find(({ instanceId }) => instanceId === id)?.reason;
     if (down) { expect([owners.has(id), gap]).toEqual([false, "offline"]); continue; }
     if (gap === "failed") continue;
-    expect([gap, owners.get(id)?.waits.map(({ question }) => question!.messageId).sort(), owners.get(id)?.todos.map(({ title }) => title).sort()])
+    expect([gap, owners.get(id)?.waits?.map(({ question }) => question!.messageId).sort(), owners.get(id)?.todos?.map(({ title }) => title).sort()])
       .toEqual([undefined, [...items].sort(), [...items].sort()]);
     // It hears about the next change.
     expect(subscribed.has(id)).toBe(true);

@@ -1,5 +1,5 @@
 import fc from "fast-check";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi, type Mock } from "vitest";
 import type { FederationCapability } from "@pwragent/shared/contracts/federation";
 import type { ListOperatorRequestsRequest, ListOperatorRequestsResponse, OperatorRequestsChangedEvent } from "@pwragent/shared/contracts/operator-requests";
 import type { ListThreadTodosRequest, ThreadTodo, ThreadTodosChangedEvent } from "@pwragent/shared/contracts/thread-todos";
@@ -79,7 +79,7 @@ function fleet(ids: readonly string[]) {
 const settle = () => vi.advanceTimersByTimeAsync(5_000);
 const shown = (store: InboxFleetStore, id: string) => {
   const owner = store.snapshot().owners.get(id);
-  return owner && { waits: owner.waits.map(({ question }) => question!.messageId).sort(), todos: owner.todos.map(({ title }) => title).sort() };
+  return owner && { waits: owner.waits?.map(({ question }) => question!.messageId).sort(), todos: owner.todos?.map(({ title }) => title).sort() };
 };
 
 type Step =
@@ -278,4 +278,33 @@ it("releases its subscription on closing, also when the last release was refused
   stop();
   await vi.advanceTimersByTimeAsync(INBOX_FLEET_LINGER_MS);
   expect([world.subscriptions, vi.getTimerCount()]).toEqual([[["a"], []], 0]);
+});
+
+// An approval that the window already had went away when only the to-dos could be read.
+it.each([
+  ["listOperatorRequests", { waits: undefined, todos: ["a0"] }],
+  ["listThreadTodos", { waits: ["a0"], todos: undefined }],
+] as const)("does not report %s as empty while it cannot be read, and keeps what it last read", async (half, first) => {
+  const world = fleet(["a"]);
+  world.truth.get("a")!.items.add("a0");
+  const read = vi.mocked(world.api[half]!) as unknown as Mock<(request: unknown) => Promise<unknown>>, answer = read.getMockImplementation()!;
+  const label = "Machine a", store = new InboxFleetStore(world.api);
+  const fails = async () => { throw new Error("no answer"); };
+  // The main process answers for a computer that is away, or too old to ask.
+  const away = async () => ({ serverRequests: [], questions: [], seenKeys: [], todos: [], unavailableInstances: [{ instanceId: "a", label, reason: "disconnected" }] });
+  const tell = async (reply: typeof answer) => { read.mockImplementation(reply); world.announce("a", "todo"); await settle(); };
+  read.mockImplementation(fails);
+  store.setPeers([peer("a")]);
+  store.watch();
+  await settle();
+  expect(shown(store, "a")).toEqual(first);
+  await tell(away);
+  expect([shown(store, "a"), store.snapshot().gaps[0]?.reason]).toEqual([first, "offline"]);
+  await tell(answer);
+  expect([shown(store, "a"), store.snapshot().gaps]).toEqual([{ waits: ["a0"], todos: ["a0"] }, []]);
+  for (const reply of [fails, away]) {
+    await tell(reply);
+    expect(shown(store, "a")).toEqual({ waits: ["a0"], todos: ["a0"] });
+    expect(store.snapshot().gaps).toHaveLength(1);
+  }
 });

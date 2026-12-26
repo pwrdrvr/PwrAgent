@@ -32,9 +32,9 @@ export const panelItemThreadKey = (item: PanelItem): string =>
  * The window's own items with those of every other computer that answered.
  *
  * The window follows this machine, its pinned threads and the thread on
- * screen. A computer that answered in full replaces what the window has from
- * it, so an item that closed there cannot stay in the list through an older
- * copy. Two exceptions stay the window's: requests that Continue After waits
+ * screen. A queue that a computer answered replaces what the window has of that
+ * queue, so an item that closed there cannot stay in the list through an older
+ * copy. A queue that could not be read leaves the window's copy. Two exceptions stay the window's: requests that Continue After waits
  * derive, which no queue holds, and the cards of the thread on screen.
  */
 export function mergeInboxFleet(
@@ -43,16 +43,16 @@ export function mergeInboxFleet(
   options: { threadKey: string; staleIds: ReadonlySet<string> },
 ): { waits: readonly OperatorWait[]; todos: readonly ThreadTodo[] } {
   if (fleet.owners.size === 0) return own;
-  const answered = (entry: { federationTarget?: { instanceId: string } }) =>
-    entry.federationTarget !== undefined && fleet.owners.has(entry.federationTarget.instanceId);
+  const answered = (queue: "waits" | "todos", { federationTarget }: { federationTarget?: { instanceId: string } }) =>
+    federationTarget !== undefined && fleet.owners.get(federationTarget.instanceId)?.[queue] !== undefined;
   const here = (todo: ThreadTodo) => threadTodoThreadKey(todo) === options.threadKey;
   const shownHere = own.todos.some(here);
   const owners = [...fleet.owners.values()];
   return {
-    waits: [...own.waits.filter((wait) => wait.kind === "dependency" || !answered(wait)), ...owners.flatMap(({ waits }) => waits)],
+    waits: [...own.waits.filter((wait) => wait.kind === "dependency" || !answered("waits", wait)), ...owners.flatMap(({ waits = [] }) => waits)],
     todos: [
-      ...own.todos.filter((todo) => !answered(todo) || here(todo)),
-      ...owners.flatMap(({ todos }) => todos).filter((todo) =>
+      ...own.todos.filter((todo) => !answered("todos", todo) || here(todo)),
+      ...owners.flatMap(({ todos = [] }) => todos).filter((todo) =>
         !options.staleIds.has(todo.id) && !(shownHere && here(todo))),
     ],
   };
