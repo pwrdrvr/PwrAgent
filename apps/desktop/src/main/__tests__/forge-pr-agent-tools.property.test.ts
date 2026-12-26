@@ -8,7 +8,7 @@ import { resolveArtifactType, validateForgePrToolArgs } from "../pr-status/forge
 import { FORGE_ARTIFACT_BODY_FILE_MAX_BYTES, pageArtifactBody, readValidatedArtifactBodyFile } from "../pr-status/forge-pr-tool-shared";
 import { ForgePrToolService } from "../pr-status/forge-pr-tool-service";
 import { computeGithubStackExtensionDelta, parseGhPrArtifactPublishOutput, type GhRunner } from "../pr-status/github-pr-tool-client";
-import { forgetGithubForgeStacks, recordGithubForgeStack } from "../stacks/github-forge-stacks";
+import { forgetGithubForgeStacks, readGithubForgeStack, recordGithubForgeStack } from "../stacks/github-forge-stacks";
 import { ctx, harness, json, pull, repo } from "./github-pr-tool-test-fixture";
 
 const nativeStack = (numbers: number[]) => ({
@@ -198,6 +198,10 @@ describe("GitHub stack registration", () => {
       firstReceipt.resolve(new Response(null, { status: 201 }));
     }
     await expect(winner).resolves.toMatchObject({ created: true, stack: { number: 42, pullRequests: pair } });
+    // Confirmation of the first registration may read back its original pair.
+    // It cannot replace the extension already confirmed by the second tool.
+    expect(readGithubForgeStack("github.com:fixture/project", 42)?.layers.map((layer) => layer.number))
+      .toEqual(sameChain ? pair : [...pair, 4680]);
     expect(calls.map((call) => call.method)).toEqual(sameChain ? ["POST", "POST", "GET", "GET"] : ["POST", "POST", "GET", "POST", "GET"]);
   });
 

@@ -3,7 +3,7 @@ import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { normalizeRenamedTitleSource } from "@pwragent/shared/contracts/normalized-app-server";
 import type { AppServerBackendKind, AppServerBackendScope, AppServerThreadSummary, CodexNativeSubAgentSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import { buildThreadIdentityKey, parseThreadIdentityKey, type NavigationDirectoryGitRevisions, type NavigationDirectorySummary, type NavigationThreadSummary, type NavigationIdentity } from "@pwragent/shared/contracts/navigation";
-import { NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS, NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD, navigationInvalidationMayChangeMembership, navigationQueryEventRequiresRefresh, readNavigationDirectoryScope, readNavigationReconciledDirectories, readNavigationReconciledRows, readReconciledDirectoryGit,
+import { NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS, NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, NAVIGATION_STACK_MEMBERSHIP_UPDATED_METHOD, NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD, navigationInvalidationMayChangeMembership, navigationQueryEventRequiresRefresh, readNavigationDirectoryScope, readNavigationReconciledDirectories, readNavigationReconciledRows, readReconciledDirectoryGit,
   type NavigationReconciledDirectories, type NavigationReconciledRows } from "@pwragent/shared/navigation-query-events";
 import { navigationReconciliationBroadField, type NavigationReconciliationBroadField, type NavigationReconciliationEvidence,
   type NavigationReconciliationGapSource } from "@pwragent/shared/navigation-reconciliation-diagnostics";
@@ -502,6 +502,7 @@ export class LiveNavigationIndex {
   event(event: AgentEvent): void {
     const n = event.notification;
     if (n.method === "navigation/invalidated" && (n.params.sourceMethod === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD
+      || n.params.sourceMethod === NAVIGATION_STACK_MEMBERSHIP_UPDATED_METHOD
       || n.params.sourceMethod === NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD)) return;
     if (n.method === "navigation/remoteThreadPins/changed" || n.method === "federation/peerStatus/changed"
       || n.method === "federation/eventStream/changed" || event.federationTarget?.scope === "remote") {

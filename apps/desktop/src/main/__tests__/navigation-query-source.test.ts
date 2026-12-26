@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
-import type { StackSummary } from "@pwragent/shared/stacks/stack-status";
+import { MAX_GITHUB_STACK_OPEN_BELOW, type StackSummary } from "@pwragent/shared/stacks/stack-status";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { AppServerBackendScope } from "@pwragent/shared/contracts/normalized-app-server";
 import type { NavigationLaunchpadDraft, NavigationQueryRequest, NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
@@ -723,6 +723,104 @@ it("drops a revoked named messaging binding from the next warm sidebar read", as
     namedBindings.setNamedMessagingBindingReader(undefined);
     mocks.store.readNavigationQueryIndex.mockImplementation(previous);
   }
+});
+
+it("shows the same stack position on every attachment even when a layer has no unique repair owner", () => {
+  const prs = [253, 254, 256, 257, 258].map((number): PrSummary => ({
+    number, provider: "github.com", org: "Fixture", repo: "Project",
+    url: `https://github.com/Fixture/Project/pull/${number}`, lifecycleState: "open", state: "passing",
+  }));
+  const threads = prs.map((pr, index): NavigationThreadSummary => ({
+    id: String(pr.number), source: "codex", title: "PR", titleSource: "derived",
+    linkedDirectories: [], inbox: { inInbox: false }, prs: index === 2 ? [prs[1]!, pr] : [pr],
+  }));
+  const stack: StackSummary = {
+    key: "stack", name: "topic", repository: "github.com:fixture/project", inferred: false, trunk: "main",
+    layers: prs.map((pr, index) => ({
+      branch: String(pr.number), parent: index ? String(prs[index - 1]!.number) : "main",
+      pullRequest: { number: pr.number, lifecycleState: "open" },
+      ...(index === 1 ? { health: "ambiguous" as const, role: "ambiguous" as const } : {
+        thread: { key: `codex:${pr.number}`, title: "PR" }, health: "in_sync" as const, role: "layer" as const,
+      }),
+    })),
+  };
+  const projection = projectBoundNavigationStacks(threads, [stack])!;
+  expect(projection.threads.map((row) => row.stackMemberships?.map((member) => member.position).sort()))
+    .toEqual([[1], [2], [2, 3], [4], [5]]);
+  expect(projection.threads[1]?.stackMemberships?.[0]?.threadKey).toBeUndefined();
+  expect(projectSelectedStackLayers({ directories: [], ...projection }, { backend: "codex", threadId: "254" }).count).toBe(5);
+});
+
+it("only shares stack membership with verified or explicitly attached PRs", async () => {
+  const source = createSource();
+  const threads = ["owner", "unverified", "explicit", "verified"].map((id): NavigationThreadSummary => ({
+    source: "codex", id, title: id, titleSource: "derived", inbox: { inInbox: false }, gitBranch: "topic",
+    linkedDirectories: [{ id, path: "/" + id, label: id, kind: "local" }],
+  }));
+  const pr: PrSummary = {
+    number: 17, provider: "github.com", org: "fixture", repo: "project", state: "passing",
+    url: "https://github.com/fixture/project/pull/17",
+  };
+  const stack: StackSummary = {
+    key: "catalog", name: "topic", repository: "github.com:fixture/project", inferred: false, trunk: "main",
+    layers: [{ branch: "topic", parent: "main", role: "layer", health: "in_sync",
+      thread: { key: "codex:owner", title: "owner" }, pullRequest: { number: 17 } }],
+  };
+  const verified = { ...pr, linkedDirectoryPaths: ["/verified"] };
+  const reader = vi.spyOn(StackReader.prototype, "read").mockResolvedValue({
+    stacks: [stack], catalogs: [], verifiedAttachments: new Map([["codex:verified", [verified]]]),
+  });
+  const canonicalize = vi.fn(async (prs: PrSummary[], _demand?: unknown, verify = true) => verify ? [] : prs);
+  try {
+    mocks.store.readNavigationQueryIndex.mockReturnValueOnce({ threads, directories: [] });
+    mocks.store.readNavigationPullRequests.mockReturnValueOnce([[], [{ ...pr, linkedDirectoryPaths: ["/unverified"] }],
+      [{ ...pr, explicitlyAttached: true }], [verified]]);
+    source.finish();
+    const registry = { ...source.registry, canonicalizeNavigationPullRequests: canonicalize } as unknown as DesktopBackendRegistry;
+    const result = await loadLocalNavigationQueryIndex({ registry, callerReason: "test-stack-admission", includeStacks: true });
+    expect(result.threads.filter((row) => row.stackMemberships?.length).map((row) => row.id)).toEqual(["owner", "explicit", "verified"]);
+    expect(canonicalize).toHaveBeenCalledTimes(3);
+  } finally {
+    reader.mockRestore();
+  }
+});
+
+it("pages shared stacks past eight display-only memberships", async () => {
+  const prs = Array.from({ length: 9 }, (_, index): PrSummary => ({
+    number: index + 1, provider: "github.com", org: "fixture", repo: "project", state: "passing",
+    url: `https://github.com/fixture/project/pull/${index + 1}`, explicitlyAttached: true,
+  }));
+  const thread: NavigationThreadSummary = {
+    id: "shared", source: "codex", title: "Shared", titleSource: "derived",
+    linkedDirectories: [], inbox: { inInbox: false }, prs,
+  };
+  const inventory = prs.map(({ number }): StackSummary => ({
+    key: `stack-${number}`, name: String(number), repository: "github.com:fixture/project", inferred: false, trunk: "main",
+    layers: [{ branch: String(number), parent: "main", health: "ambiguous", role: "ambiguous", pullRequest: { number } }],
+  }));
+  const projection = projectBoundNavigationStacks([thread], inventory)!;
+  expect(projection.threads[0]?.stackMemberships).toHaveLength(8);
+  const detail = projectSelectedStackLayers({ directories: [], ...projection }, { backend: "codex", threadId: "shared" });
+  expect(detail.count).toBe(9);
+  expect(detail.page(8, 1)[0]?.stackKey).toBe("stack-9");
+
+  await withNavigationStackSource("/fixture", async ({ source, read, viewer }) => {
+    const reader = vi.spyOn(StackReader.prototype, "read").mockResolvedValue({ stacks: inventory, catalogs: [] });
+    const saved = mocks.store.readNavigationPullRequests.getMockImplementation();
+    source.registry.canonicalizeNavigationPullRequests = async (rows) => rows;
+    mocks.store.readNavigationPullRequests.mockReturnValue([prs]);
+    try {
+      const [owner, pinned] = await Promise.all([read(), read(viewer)]);
+      for (const index of [owner, pinned]) {
+        const selected = projectSelectedStackLayers(index, { backend: "codex", threadId: "stacked" });
+        expect(selected.count).toBe(9);
+        expect(selected.page(8, 1)[0]?.stackKey).toBe("stack-9");
+      }
+    } finally {
+      reader.mockRestore();
+      mocks.store.readNavigationPullRequests.mockImplementation(saved!);
+    }
+  });
 });
 
 it("stores only serviceable stacks and pages past the compact membership preview", () => {
@@ -2803,5 +2901,30 @@ it("reuses the warm sidebar index across historical fill corrections and rereads
     mocks.profileStore = undefined;
     db.close();
     vi.useRealTimers();
+  }
+});
+
+it("projects open lower PRs without rescanning every stack prefix", () => {
+  for (const size of [40, 80, 160]) {
+    const threads = Array.from({ length: size }, (_, index): NavigationThreadSummary => ({
+      id: String(index), source: "codex", title: "Layer", titleSource: "derived",
+      linkedDirectories: [], inbox: { inInbox: false },
+    }));
+    let visits = 0;
+    const stack: StackSummary = {
+      key: "topic", name: "topic", repository: "github.com:fixture/project", inferred: false, trunk: "main", githubStack: 1,
+      layers: threads.map(({ id }, index) => ({
+        branch: id, parent: index ? String(index - 1) : "main", health: "in_sync", role: "layer",
+        thread: { key: `codex:${id}`, title: "Layer" },
+        pullRequest: { number: index + 1, get lifecycleState() { visits++; return index % 2 ? "merged" as const : "open" as const; } },
+      })),
+    };
+    const rows = projectBoundNavigationStacks(threads, [stack])!.threads;
+    const lower: number[] = [];
+    for (const [index, row] of rows.entries()) {
+      expect(row.stackMemberships?.[0]?.openBelow).toEqual(lower.length && lower.length <= MAX_GITHUB_STACK_OPEN_BELOW ? lower : undefined);
+      if (!(index % 2)) lower.push(index + 1);
+    }
+    expect(visits).toBeLessThanOrEqual(6 * size);
   }
 });

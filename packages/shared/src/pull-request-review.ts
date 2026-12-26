@@ -480,22 +480,27 @@ export function pullRequestStackOrder<T>(
 ): T[] | undefined {
   if (members.length < 2) return undefined;
   const heads = members.map((member) => refName(refs(member).headRefName));
-  const bases = members.map((member) => refName(refs(member).baseRefName));
-  if (heads.some((head) => !head) || bases.some((base) => !base)) return undefined;
-  if (new Set(heads).size !== heads.length) return undefined;
-  const bottoms = members.flatMap((_, index) => heads.includes(bases[index]!) ? [] : [index]);
-  if (bottoms.length !== 1) return undefined;
+  const distinctHeads = new Set(heads);
+  if (distinctHeads.size !== heads.length || heads.some((head) => !head)) return undefined;
+  const byBase = new Map<string, number>();
+  let bottom: number | undefined;
+  for (const [index, member] of members.entries()) {
+    const base = refName(refs(member).baseRefName);
+    if (!base || byBase.has(base)) return undefined;
+    byBase.set(base, index);
+    if (!distinctHeads.has(base)) {
+      if (bottom !== undefined) return undefined;
+      bottom = index;
+    }
+  }
   const ordered: T[] = [];
   const visited = new Set<number>();
-  let current: number | undefined = bottoms[0];
+  let current = bottom;
   while (current !== undefined) {
     if (visited.has(current)) return undefined;
     visited.add(current);
     ordered.push(members[current]!);
-    const head: string = heads[current]!;
-    const above: number[] = bases.flatMap((base, index) => base === head ? [index] : []);
-    if (above.length > 1) return undefined;
-    current = above[0];
+    current = byBase.get(heads[current]!);
   }
   return ordered.length === members.length ? ordered : undefined;
 }

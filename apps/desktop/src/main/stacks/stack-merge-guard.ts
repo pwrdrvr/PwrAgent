@@ -3,7 +3,7 @@ import type { PrSummary } from "@pwragent/shared/contracts/navigation";
 import { catalogMergeBlock } from "@pwragent/shared/stacks/stack-status";
 import { ForgeReadError, type ForgeRepository } from "../pr-status/forge-tool-contract";
 import { githubStackBlock, readGithubStackParents, type GithubStackGraphql, type GithubStackPull } from "./github-stack-evidence";
-import { parseGithubForgeStack, recordGithubForgeStack } from "./github-forge-stacks";
+import { beginGithubForgeStackRead, parseGithubForgeStack } from "./github-forge-stacks";
 
 export function stackRepositoryKey(repository: ForgeRepository): string {
   return `${repository.host}:${repository.owner}/${repository.repo}`.toLowerCase();
@@ -135,6 +135,7 @@ export async function assertGithubNativeStackMergeAllowed(
     || stack.position! < 1 || stack.position! > stack.size!) throw unreadable();
   const known = { number: stack.number!, position: stack.position!, size: stack.size! };
   if (known.position === 1 && !options.readLayers) return known;
+  const record = beginGithubForgeStackRead();
   let response: unknown;
   try {
     response = await get(`/stacks/${stack.number}`);
@@ -144,7 +145,7 @@ export async function assertGithubNativeStackMergeAllowed(
   }
   if (options.repository) {
     const read = parseGithubForgeStack(options.repository, known.number, response);
-    if (read) recordGithubForgeStack(read);
+    if (read) record(read);
   }
   const layers = (response as { pull_requests?: GithubNativeStackLayer[] } | undefined)?.pull_requests;
   const index = Array.isArray(layers) ? layers.findIndex((layer) => layer?.number === number) : -1;
