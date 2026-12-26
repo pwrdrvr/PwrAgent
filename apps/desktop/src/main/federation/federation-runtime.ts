@@ -2792,7 +2792,7 @@ export class DesktopFederationRuntime {
 
   setRendererEventSubscriptions(
     webContentsId: number,
-    consumerId: "remote-window" | "star-map" | "thread-view" | `queue-projection:${string}`,
+    consumerId: "remote-window" | "star-map" | "thread-view" | "action-inbox" | `queue-projection:${string}`,
     subscriptions: readonly FederationEventSubscription[],
   ): FederationEventSubscription[] {
     const key = `renderer:${webContentsId}:${consumerId}`;
@@ -2834,7 +2834,7 @@ export class DesktopFederationRuntime {
 
   clearRendererEventSubscriptions(
     webContentsId: number,
-    consumerId?: "remote-window" | "star-map" | "thread-view" | `queue-projection:${string}`,
+    consumerId?: "remote-window" | "star-map" | "thread-view" | "action-inbox" | `queue-projection:${string}`,
   ): void {
     const prefix = `renderer:${webContentsId}:`;
     if (consumerId) {
@@ -2864,6 +2864,9 @@ export class DesktopFederationRuntime {
         && subscription?.eventClasses.has("navigation") ? "navigation" : eventClass;
       if (
         consumerId.startsWith(prefix)
+        // The inbox reads a changed owner's queues again. Its own markers reach
+        // the window, so every other owner's thread events must not follow.
+        && consumerId !== `${prefix}action-inbox`
         && subscription?.eventClasses.has(subscriptionClass)
         && (!event || subscriptionClass === "star_map" || eventMatchesThreadSelection(
           event, subscriptionClass, selectionForEventClass(subscription, subscriptionClass),

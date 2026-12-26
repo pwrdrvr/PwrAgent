@@ -118,6 +118,26 @@ describe("federation read-instance-load ipc", () => {
     expect(runtime.clearRendererEventSubscriptions).toHaveBeenCalledWith(88);
   });
 
+  // The desktop inbox follows cards on every computer. Without this class a
+  // card added on a computer with no open thread view never reached the list.
+  it.each([
+    [["thread_navigation", "thread_detail", "thread_todo_feed", "event_subscriptions"], ["navigation", "todo_feed"]],
+    [["thread_navigation", "thread_detail", "event_subscriptions"], ["navigation"]],
+    [["thread_navigation", "thread_todo_feed", "event_subscriptions"], ["navigation"]],
+    [["thread_detail", "thread_todo_feed", "event_subscriptions"], []],
+  ])("follows cards only on a peer that shares them: %j", async (capabilities, eventClasses) => {
+    const { registerFederationIpcHandlers } = await import("../shell/ipc/federation");
+    registerFederationIpcHandlers();
+    runtime.connectedPeerTargets.mockReturnValue([{ target: { scope: "remote", instanceId: "owner_one" }, capabilities }]);
+    const asked = { sourceInstanceId: "owner_one", eventClasses: ["navigation", "todo_feed"], threadSelection: { kind: "all" } };
+    await handlers.get(FEDERATION_SET_EVENT_SUBSCRIPTIONS_CHANNEL)!({
+      sender: { id: 89, once: vi.fn() },
+    }, { consumer: "action_inbox", subscriptions: [asked] });
+    expect(runtime.setRendererEventSubscriptions).toHaveBeenCalledWith(
+      89, "action-inbox", eventClasses.length > 0 ? [{ ...asked, eventClasses }] : [],
+    );
+  });
+
   it("samples locally for the local instance's own id", async () => {
     await expect(
       invokeReadInstanceLoad({ instanceId: "pwr_local" }),

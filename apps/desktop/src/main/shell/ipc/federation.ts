@@ -140,6 +140,8 @@ function peerAllowsEventClass(
       return capabilities.includes("pending_request_control");
     case "scheduled_actions":
       return capabilities.includes("scheduled_actions");
+    case "todo_feed":
+      return capabilities.includes("thread_navigation") && capabilities.includes("thread_detail") && capabilities.includes("thread_todo_feed");
     default:
       return false;
   }
@@ -294,7 +296,8 @@ export function registerFederationIpcHandlers(): void {
         subscriptions: runtime.setRendererEventSubscriptions(
           event.sender.id,
           request.consumer === "queue_projection" ? `queue-projection:${request.consumerInstanceId}`
-            : request.consumer === "thread_view" ? "thread-view" : "star-map",
+            : request.consumer === "thread_view" ? "thread-view"
+              : request.consumer === "action_inbox" ? "action-inbox" : "star-map",
           subscriptions,
         ),
       };

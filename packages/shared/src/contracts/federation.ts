@@ -401,7 +401,9 @@ export type FederationEventSubscription = {
 export type FederationEventSubscriptionConsumer =
   | "star_map"
   | "thread_view"
-  | "queue_projection";
+  | "queue_projection"
+  /** The To-dos list of every computer. It brings no agent event to the window; see `rendererWantsRemoteEvent`. */
+  | "action_inbox";
 
 export type SetFederationEventSubscriptionsRequest = {
   consumer?: FederationEventSubscriptionConsumer;

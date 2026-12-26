@@ -276,6 +276,8 @@ import {
   ThreadTodoCountsContext,
   useThreadTodos,
 } from "./features/thread-todos/useThreadTodos";
+import { useInboxFleet } from "./features/thread-todos/useInboxFleet";
+import { useThreadTitlesAndProjects } from "./features/thread-todos/useThreadTitlesAndProjects";
 import { useThreadTodoStaleness } from "./features/thread-todos/stale-todo-keep-active";
 import { newestResolvedFirst } from "./features/thread-todos/busy-thread-todos";
 import { StackRailContext } from "./features/stacks/stack-presentation";
@@ -3060,32 +3062,7 @@ function DesktopAppShell(props: {
   const threadProviders = useStableThreadProviders(
     directoryIndexCounts?.providers ?? directoryIndexCounts?.backends,
   );
-  const localThreadTitles = useMemo(() => {
-    const titles = new Map<string, string>();
-    for (const thread of navigation.threads) {
-      titles.set(threadSummaryIdentityKey(thread), thread.title);
-    }
-    return titles;
-  }, [navigation.threads]);
-  // The project each thread files under, by its primary workspace, as
-  // the sidebar groups it.
-  const localThreadProjects = useMemo(() => {
-    const projects = new Map<string, { key: string; label: string }>();
-    for (const thread of navigation.threads) {
-      if (thread.checkoutProject) {
-        projects.set(threadSummaryIdentityKey(thread), thread.checkoutProject);
-        continue;
-      }
-      const linked = thread.linkedDirectories[0];
-      if (!linked) continue;
-      const descriptor = classifyDirectory(linked);
-      projects.set(threadSummaryIdentityKey(thread), {
-        key: descriptor.key,
-        label: descriptor.label,
-      });
-    }
-    return projects;
-  }, [navigation.threads]);
+  const { titles: localThreadTitles, projects: localThreadProjects } = useThreadTitlesAndProjects(navigation.threads);
   // What the selected thread shows is on screen: its cards in the stack and
   // its waits in the transcript. Marked only while the window has focus, so
   // a thread left selected behind another app still counts what arrives.
@@ -3114,8 +3091,9 @@ function DesktopAppShell(props: {
   // it only closes the card; the request stays in its thread and To-dos.
   // One lookup for every surface that names a wait's thread.
   const waitThreadTitle = useCallback(
-    (threadKey: string) => localThreadTitles.get(threadKey)
+    (threadKey: string, title?: string) => localThreadTitles.get(threadKey)
       ?? operatorRequests.waitsByThreadKey.get(threadKey)?.[0]?.threadTitle
+      ?? title
       ?? "Untitled thread",
     [localThreadTitles, operatorRequests.waitsByThreadKey],
   );
@@ -3352,6 +3330,7 @@ function DesktopAppShell(props: {
     // and clear its errors for nothing.
     if (threadKey !== selectedThreadKeyRef.current) selectThreadNavigation(thread);
   });
+  const inboxFleet = useInboxFleet(desktopApi, windowFederationTarget, liveFederationHealth, todoHandoffInstances);
   const threadTodosView = useMemo<ThreadTodosView | undefined>(() => {
     if (!listThreadTodos) return undefined;
     const showTodoThread = (todo: ThreadTodo): void => {
@@ -3451,12 +3430,14 @@ function DesktopAppShell(props: {
       ...offscreenQuestionAnswers,
       threadTitleForKey: waitThreadTitle,
       threadProjectForKey: (threadKey) => localThreadProjects.get(threadKey),
+      fleet: inboxFleet,
     };
   }, [
     configuredMergeMethod,
     desktopApi,
     federationMachines,
     gateTodoRun,
+    inboxFleet,
     listThreadTodos,
     localThreadProjects,
     localThreadTitles,
