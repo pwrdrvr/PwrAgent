@@ -1,11 +1,17 @@
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
+import { Pwf3ObservabilityHub } from "../federation/pwf3-observability";
 import {
   Pwf3OtlpExporter,
   type OtlpLogsPayload,
   type OtlpMetricsPayload,
 } from "../federation/pwf3-otlp-exporter";
-import { DynamicOtlpResource } from "../federation/otlp-sdk-transport";
+import {
+  DynamicOtlpResource,
+  formatOtlpServiceInstanceId,
+  sanitizeProfileSegment,
+  shortHostSegment,
+} from "../federation/otlp-sdk-transport";
 import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 
 const endpoint = "http://127.0.0.1:4318";
@@ -97,13 +103,84 @@ describe("Scaling Audit: multi-flush cardinality and resource allocation", () =>
     const resource = new DynamicOtlpResource({
       appVersion: "1.6.36",
       build: { kind: "development", commitSha: "abc1234", detachedHead: true },
+      hostName: "Harold-MBP-M5-Max.local",
+      profileName: "dev",
     });
     const firstAttrs = resource.attributes;
     resource.setIdentity({
       appVersion: "1.6.36",
       build: { kind: "development", commitSha: "abc1234", detachedHead: true },
+      hostName: "Harold-MBP-M5-Max.local",
+      profileName: "dev",
     });
     expect(resource.attributes).toBe(firstAttrs);
+  });
+
+  it("always produces Aspire/Prometheus-safe, collision-free service.instance.id keys for hostile host/profile inputs", () => {
+    const cleanSegment = /^[a-z0-9_](?:[a-z0-9_-]{0,30}[a-z0-9_])?$/;
+    const cleanId = /^[a-z0-9_](?:[a-z0-9_-]{0,30}[a-z0-9_])?:[a-z0-9_](?:[a-z0-9_-]{0,30}[a-z0-9_])?:[a-f0-9]{8}$/;
+
+    // Pinned counterexamples: trailing dash after 32-char slice, leading dot, and repeated dashes.
+    expect(shortHostSegment(`${"a".repeat(31)}!bbb`)).toBe("a".repeat(31));
+    expect(shortHostSegment(".my-mac.local")).toBe("my-mac");
+    expect(shortHostSegment(`a${"-".repeat(40)}b`)).toBe("a-b");
+
+    fc.assert(
+      fc.property(
+        fc.string({ maxLength: 160 }),
+        fc.string({ maxLength: 160 }),
+        fc.string({ maxLength: 160 }),
+        fc.string({ maxLength: 160 }),
+        (hostA, profileA, hostB, profileB) => {
+          const hA = shortHostSegment(hostA);
+          const pA = sanitizeProfileSegment(profileA);
+          const idA = formatOtlpServiceInstanceId({ hostName: hostA, profileName: profileA, runId: "a1b2c3d4" });
+          const idB = formatOtlpServiceInstanceId({ hostName: hostB, profileName: profileB, runId: "a1b2c3d4" });
+          expect(hA).toMatch(cleanSegment);
+          expect(pA).toMatch(cleanSegment);
+          expect(hA).not.toContain("--");
+          expect(pA).not.toContain("--");
+          expect(idA).toMatch(cleanId);
+          expect(idB).toMatch(cleanId);
+          // Distinct normalized (host, profile) pairs never collide under the same runId.
+          const sameKey =
+            hA === shortHostSegment(hostB)
+            && pA === sanitizeProfileSegment(profileB);
+          expect(idA === idB).toBe(sameKey);
+        },
+      ),
+      { numRuns: dstRunCount(50) },
+    );
+  });
+
+  it("never wipes known host, profile, version, or build on undefined or blank setIdentity calls", () => {
+    expect(new DynamicOtlpResource({ appVersion: "   " }).attributes["service.version"]).toBeUndefined();
+
+    const resource = new DynamicOtlpResource({
+      appVersion: "1.6.42",
+      build: { kind: "development", commitSha: "abc1234", detachedHead: true },
+      hostName: "Harold-Mac-Mini-M4.local",
+      profileName: "dev",
+    });
+    const before = resource.attributes;
+    resource.setIdentity({
+      appVersion: "   ",
+      build: undefined,
+      hostName: "   ",
+      profileName: "   ",
+    });
+    expect(resource.attributes).toBe(before);
+    resource.setIdentity({
+      appVersion: " 1.6.42 ",
+      hostName: " Harold-Mac-Mini-M4.local ",
+      profileName: " dev ",
+    });
+    expect(resource.attributes).toBe(before);
+    expect(resource.attributes["service.version"]).toBe("1.6.42");
+    expect(resource.attributes["pwragent.profile"]).toBe("dev");
+    expect(resource.attributes["host.name"]).toBe("Harold-Mac-Mini-M4.local");
+    expect(resource.attributes["pwragent.build.kind"]).toBe("development");
+    expect(resource.attributes["deployment.environment.name"]).toBe("development");
   });
 });
 
@@ -562,5 +639,162 @@ describe("DST State-Machine Audit: multi-signal SDK exporter", () => {
         replayMultiSignalDst,
       ),
       { numRuns: dstRunCount(12) },
+    ));
+});
+
+type IdentityHubOp =
+  | { kind: "startFull" }
+  | { kind: "startTransientUndefined" }
+  | { kind: "startBlankInvalid" }
+  | { kind: "sendNowWithIdentity" }
+  | { kind: "sendNowPartialUndefined" }
+  | { kind: "toggleOff" }
+  | { kind: "toggleOn" }
+  | { kind: "stopStart" };
+
+const identityHubOpArb: fc.Arbitrary<IdentityHubOp> = fc.oneof(
+  fc.constant({ kind: "startFull" as const }),
+  fc.constant({ kind: "startTransientUndefined" as const }),
+  fc.constant({ kind: "startBlankInvalid" as const }),
+  fc.constant({ kind: "sendNowWithIdentity" as const }),
+  fc.constant({ kind: "sendNowPartialUndefined" as const }),
+  fc.constant({ kind: "toggleOff" as const }),
+  fc.constant({ kind: "toggleOn" as const }),
+  fc.constant({ kind: "stopStart" as const }),
+);
+
+async function replayIdentityHubDst(scheduler: fc.Scheduler, ops: IdentityHubOp[]): Promise<void> {
+  const fullIdentity = {
+    instanceId: "pwr_secret_hub_instance",
+    appVersion: "1.6.42",
+    build: { kind: "development" as const, commitSha: "f32fbc4641" },
+    hostName: "Harold-Mac-Mini-M4.local",
+    profileName: "dev",
+  };
+  let seenFullIdentity = false;
+  let lastMetricsAttrs: Map<string, Record<string, unknown>> | undefined;
+  let otlpEnabledSetting = true;
+
+  const hub = new Pwf3ObservabilityHub({
+    env: {},
+    readOtlpSettings: () => ({ enabled: otlpEnabledSetting, endpoint, intervalMs: 5_000 }),
+    otlpFetch: async (url, init) => {
+      const body = init?.body ?? "{}";
+      expect(body).not.toContain(fullIdentity.instanceId);
+      const outcome = await scheduler.schedule(Promise.resolve({ ok: true, status: 200 }), `POST ${url}`);
+      if (url.endsWith("/v1/metrics")) {
+        const parsed = JSON.parse(body) as OtlpMetricsPayload;
+        const attrs = parsed.resourceMetrics[0]?.resource.attributes ?? [];
+        lastMetricsAttrs = new Map(attrs.map((a) => [a.key, a.value as Record<string, unknown>]));
+      }
+      return outcome;
+    },
+  });
+
+  try {
+    hub.start({ profileName: "dev" });
+    for (const op of ops) {
+      if (op.kind === "startFull") {
+        seenFullIdentity = true;
+        hub.start(fullIdentity);
+      } else if (op.kind === "startTransientUndefined") {
+        // Simulates collectFederationHostInfo() failing transiently on restart.
+        hub.start({
+          appVersion: undefined,
+          build: undefined,
+          hostName: undefined,
+          profileName: "dev",
+        });
+      } else if (op.kind === "startBlankInvalid") {
+        hub.start({
+          instanceId: "   ",
+          appVersion: "   ",
+          build: { kind: "bogus" } as unknown as { kind: "packaged" },
+          hostName: "   ",
+          profileName: "   ",
+        });
+      } else if (op.kind === "sendNowWithIdentity") {
+        seenFullIdentity = true;
+        let done = false;
+        const p = hub.configureOtlp({ flushNow: true }, fullIdentity).finally(() => { done = true; });
+        await drainSchedulerUntil(scheduler, () => done);
+        await p;
+      } else if (op.kind === "sendNowPartialUndefined") {
+        let done = false;
+        const p = hub.configureOtlp(
+          { flushNow: true },
+          { appVersion: undefined, build: undefined, hostName: undefined, profileName: "dev" },
+        ).finally(() => { done = true; });
+        await drainSchedulerUntil(scheduler, () => done);
+        await p;
+      } else if (op.kind === "toggleOff") {
+        otlpEnabledSetting = false;
+        hub.refreshOtlpSettings();
+      } else if (op.kind === "toggleOn") {
+        otlpEnabledSetting = true;
+        hub.refreshOtlpSettings();
+      } else if (op.kind === "stopStart") {
+        hub.stop();
+        hub.start({
+          appVersion: undefined,
+          build: undefined,
+          hostName: undefined,
+          profileName: "dev",
+        });
+      }
+    }
+
+    // Ensure OTLP is on and perform a final Send Now to verify converged resource identity.
+    otlpEnabledSetting = true;
+    hub.refreshOtlpSettings();
+    hub.recordRefusal({ reason: "rate_limited" });
+    let flushDone = false;
+    const finalFlush = hub.configureOtlp({ flushNow: true }).finally(() => {
+      flushDone = true;
+    });
+    await drainSchedulerUntil(scheduler, () => flushDone);
+    const finalStatus = await finalFlush;
+
+    expect(lastMetricsAttrs).toBeDefined();
+    expect(lastMetricsAttrs!.get("pwragent.profile")).toEqual({ stringValue: "dev" });
+    if (seenFullIdentity) {
+      expect(finalStatus.ok && finalStatus.data.localInstanceId).toBe(fullIdentity.instanceId);
+      expect(lastMetricsAttrs!.get("service.version")).toEqual({ stringValue: "1.6.42" });
+      expect(lastMetricsAttrs!.get("host.name")).toEqual({ stringValue: "Harold-Mac-Mini-M4.local" });
+      expect(lastMetricsAttrs!.get("pwragent.build.kind")).toEqual({ stringValue: "development" });
+      expect(lastMetricsAttrs!.get("deployment.environment.name")).toEqual({ stringValue: "development" });
+      expect(lastMetricsAttrs!.get("service.instance.id")).toMatchObject({
+        stringValue: expect.stringMatching(/^harold-mac-mini-m4:dev:[a-f0-9]{8}$/),
+      });
+    }
+  } finally {
+    hub.stop();
+    await hub.configureOtlp({ otlpEnabled: false });
+  }
+}
+
+describe("DST State-Machine Audit: Pwf3ObservabilityHub resource identity propagation", () => {
+  it("propagates identity learned during read-only Send now and survives transient undefined or blank restarts", () =>
+    fc.assert(
+      fc.asyncProperty(fc.scheduler(), (scheduler) =>
+        replayIdentityHubDst(scheduler, [
+          { kind: "sendNowWithIdentity" },
+          { kind: "startTransientUndefined" },
+          { kind: "startBlankInvalid" },
+          { kind: "toggleOff" },
+          { kind: "toggleOn" },
+        ]),
+      ),
+      { numRuns: 1 },
+    ));
+
+  it("model: preserves host, profile, version, and build monotonically across hub restarts and toggles", () =>
+    fc.assert(
+      fc.asyncProperty(
+        fc.scheduler(),
+        fc.array(identityHubOpArb, { minLength: 2, maxLength: 16, size: "max" }),
+        replayIdentityHubDst,
+      ),
+      { numRuns: dstRunCount(10) },
     ));
 });

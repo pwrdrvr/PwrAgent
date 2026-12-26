@@ -198,7 +198,11 @@ opaque aliases for that process lifetime. Additional peers share `other`.
 Build diagnostics in OTLP stay strictly low-cardinality and privacy-bounded:
 
 - Exported resource attributes on `/v1/metrics`, `/v1/logs`, and `/v1/traces`
-  carry local startup identity: `service.version`, `pwragent.build.kind`
+  carry local startup identity: `service.name`, `service.instance.id`
+  (`<host>:<profile>:<8-hex-run-id>` so multiple profiles, machines, and
+  restarts stay separate and identifiable), `host.name`, `pwragent.profile`,
+  `deployment.environment.name` (`development` or `production`),
+  `process.runtime.*`, `service.version`, `pwragent.build.kind`
   (`packaged` or `development`), and for development builds
   `pwragent.build.commit` and `pwragent.build.detached_head`.
 - Connection lifecycle log events (`federation.pwf3.session.*`,

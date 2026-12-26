@@ -120,13 +120,30 @@ describe("OpenTelemetry JS SDK OTLP parity", () => {
       }>;
     };
 
-    // Resource attributes remain minimal and free of telemetry.sdk.* noise.
-    const resourceKeys = metricsPayload.resourceMetrics[0].resource.attributes.map((a) => a.key);
+    // Resource attributes carry multi-profile/multi-machine OTel SemConv identity
+    // and stay free of telemetry.sdk.* noise.
+    const resourceMap = new Map(
+      metricsPayload.resourceMetrics[0].resource.attributes.map((a) => [a.key, a.value]),
+    );
+    const resourceKeys = [...resourceMap.keys()];
     expect(resourceKeys).toContain("service.name");
     expect(resourceKeys).toContain("service.instance.id");
     expect(resourceKeys).toContain("service.version");
     expect(resourceKeys).toContain("pwragent.build.kind");
+    expect(resourceKeys).toContain("pwragent.profile");
+    expect(resourceKeys).toContain("host.name");
+    expect(resourceKeys).toContain("deployment.environment.name");
+    expect(resourceKeys).toContain("process.runtime.name");
+    expect(resourceKeys).toContain("process.runtime.version");
+    expect(resourceKeys).toContain("process.runtime.description");
+    expect(resourceMap.get("deployment.environment.name")).toEqual({ stringValue: "production" });
+    expect(resourceMap.get("process.runtime.name")).toEqual({ stringValue: "nodejs" });
+    expect(resourceMap.get("service.instance.id")).toMatchObject({
+      stringValue: expect.stringMatching(/^[a-z0-9_-]{1,32}:[a-z0-9_-]{1,32}:[a-f0-9]{8}$/),
+    });
     expect(resourceKeys.some((key) => key.startsWith("telemetry.sdk."))).toBe(false);
+    // Do not set service.namespace: Prometheus would rewrite job to <namespace>/<service>.
+    expect(resourceKeys).not.toContain("service.namespace");
 
     // Scope names match Aspire & Grafana consumers.
     expect(metricsPayload.resourceMetrics[0].scopeMetrics[0].scope).toEqual({
@@ -343,6 +360,77 @@ describe("OpenTelemetry JS SDK OTLP parity", () => {
     } finally {
       exporter.dispose();
     }
+  });
+
+  it("keys multiple profiles and machines cleanly in service.instance.id and resource attributes", async () => {
+    const captureResource = async (options: {
+      hostName: string;
+      profileName: string;
+      buildKind: "packaged" | "development";
+      instanceId: string;
+    }) => {
+      const exporter = new Pwf3OtlpExporter({
+        endpoint,
+        instanceId: options.instanceId,
+        hostName: options.hostName,
+        profileName: options.profileName,
+        appVersion: "1.6.42",
+        build: options.buildKind === "development"
+          ? { kind: "development", commitSha: "f32fbc4641" }
+          : { kind: "packaged" },
+      });
+      try {
+        const payload = await exporter.collectMetricsPayload();
+        expect(JSON.stringify(payload)).not.toContain(options.instanceId);
+        return new Map(
+          payload.resourceMetrics[0].resource.attributes.map((a) => [a.key, a.value]),
+        );
+      } finally {
+        exporter.dispose();
+      }
+    };
+
+    const mbpDefault = await captureResource({
+      hostName: "Harold-MBP-M5-Max.local",
+      profileName: "default",
+      buildKind: "packaged",
+      instanceId: "pwr_secret_mbp_default",
+    });
+    const mbpDev = await captureResource({
+      hostName: "Harold-MBP-M5-Max.local",
+      profileName: "dev",
+      buildKind: "development",
+      instanceId: "pwr_secret_mbp_dev",
+    });
+    const miniDefault = await captureResource({
+      hostName: "harold-mac-mini-m4.taildd15ae.ts.net",
+      profileName: "default",
+      buildKind: "packaged",
+      instanceId: "pwr_secret_mini_default",
+    });
+    const ipv4Outpost = await captureResource({
+      hostName: "192.168.1.42",
+      profileName: "outpost",
+      buildKind: "packaged",
+      instanceId: "pwr_secret_outpost",
+    });
+
+    const idOf = (m: Map<string, unknown>) =>
+      (m.get("service.instance.id") as { stringValue: string }).stringValue;
+
+    expect(idOf(mbpDefault)).toMatch(/^harold-mbp-m5-max:default:[a-f0-9]{8}$/);
+    expect(idOf(mbpDev)).toMatch(/^harold-mbp-m5-max:dev:[a-f0-9]{8}$/);
+    expect(idOf(miniDefault)).toMatch(/^harold-mac-mini-m4:default:[a-f0-9]{8}$/);
+    expect(idOf(ipv4Outpost)).toMatch(/^192-168-1-42:outpost:[a-f0-9]{8}$/);
+
+    // Every machine/profile combination gets a distinct instance key while sharing service.name.
+    expect(new Set([idOf(mbpDefault), idOf(mbpDev), idOf(miniDefault), idOf(ipv4Outpost)]).size).toBe(4);
+    expect(mbpDefault.get("host.name")).toEqual({ stringValue: "Harold-MBP-M5-Max.local" });
+    expect(mbpDefault.get("pwragent.profile")).toEqual({ stringValue: "default" });
+    expect(mbpDefault.get("deployment.environment.name")).toEqual({ stringValue: "production" });
+    expect(mbpDev.get("pwragent.profile")).toEqual({ stringValue: "dev" });
+    expect(mbpDev.get("deployment.environment.name")).toEqual({ stringValue: "development" });
+    expect(miniDefault.get("host.name")).toEqual({ stringValue: "harold-mac-mini-m4.taildd15ae.ts.net" });
   });
 
   it("aborts cleanly if stop() lands before /v1/metrics POST starts and requeues logs", async () => {

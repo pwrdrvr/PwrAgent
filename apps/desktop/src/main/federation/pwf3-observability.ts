@@ -29,6 +29,10 @@ import {
 import { snapshotPwf3Telemetry } from "./pwf3-telemetry";
 import { clampOtlpExportIntervalMs, normalizeOtlpEndpoint } from "@pwragent/shared/otlp-export";
 import {
+  sanitizeOptionalAttrValue,
+  sanitizeOptionalProfileSegment,
+} from "./otlp-sdk-transport";
+import {
   FEDERATION_BYTE_ACCOUNTING,
   federationPeerAlias,
   knownFederationPeerAlias,
@@ -237,7 +241,13 @@ export class Pwf3ObservabilityHub {
   private readonly warnedInvalid = new Set<string>();
   /** Between stop() and the next start(): keep the choice, run no timers. */
   private suspended = false;
-  private lastIdentity?: { instanceId?: string; appVersion?: string; build?: FederationBuildInfo };
+  private lastIdentity?: {
+    instanceId?: string;
+    appVersion?: string;
+    build?: FederationBuildInfo;
+    hostName?: string;
+    profileName?: string;
+  };
 
   constructor(private readonly hooks: Pwf3ObservabilityHooks = {}) {
     this.sessions = hooks.sessions ?? new Pwf3LiveSessions();
@@ -252,10 +262,37 @@ export class Pwf3ObservabilityHub {
     }
   }
 
-  start(identity?: { instanceId?: string; appVersion?: string; build?: FederationBuildInfo }): void {
-    if (identity) {
-      this.lastIdentity = { ...this.lastIdentity, ...identity };
-    }
+  private mergeIdentity(identity?: {
+    instanceId?: string;
+    appVersion?: string;
+    build?: FederationBuildInfo;
+    hostName?: string;
+    profileName?: string;
+  }): void {
+    if (!identity) return;
+    const instanceId = identity.instanceId?.trim() || undefined;
+    const appVersion = sanitizeOptionalAttrValue(identity.appVersion);
+    const build = sanitizeFederationBuildInfo(identity.build);
+    const hostName = sanitizeOptionalAttrValue(identity.hostName);
+    const profileName = sanitizeOptionalProfileSegment(identity.profileName);
+    this.lastIdentity = {
+      ...this.lastIdentity,
+      ...(instanceId !== undefined ? { instanceId } : {}),
+      ...(appVersion !== undefined ? { appVersion } : {}),
+      ...(build !== undefined ? { build } : {}),
+      ...(hostName !== undefined ? { hostName } : {}),
+      ...(profileName !== undefined ? { profileName } : {}),
+    };
+  }
+
+  start(identity?: {
+    instanceId?: string;
+    appVersion?: string;
+    build?: FederationBuildInfo;
+    hostName?: string;
+    profileName?: string;
+  }): void {
+    this.mergeIdentity(identity);
     this.suspended = false;
     this.settingsKey = otlpSettingsKey(this.readOtlpSettings());
     this.reconcileOtlp();
@@ -372,6 +409,8 @@ export class Pwf3ObservabilityHub {
             instanceId: this.lastIdentity?.instanceId,
             appVersion: this.lastIdentity?.appVersion,
             build: this.lastIdentity?.build,
+            hostName: this.lastIdentity?.hostName,
+            profileName: this.lastIdentity?.profileName,
             now: this.now,
             fetchImpl: this.hooks.otlpFetch,
           });
@@ -412,13 +451,20 @@ export class Pwf3ObservabilityHub {
 
   async configureOtlp(
     args: ConfigureFederationObservabilityToolArgs,
-    identity?: { instanceId?: string; appVersion?: string; build?: FederationBuildInfo },
+    identity?: {
+      instanceId?: string;
+      appVersion?: string;
+      build?: FederationBuildInfo;
+      hostName?: string;
+      profileName?: string;
+    },
   ): Promise<
     | { ok: true; data: ConfigureFederationObservabilityResult }
     | { ok: false; message: string }
   > {
-    if (identity) {
-      this.lastIdentity = { ...this.lastIdentity, ...identity };
+    this.mergeIdentity(identity);
+    if (this.otlp && this.lastIdentity) {
+      this.otlp.setResourceIdentity(this.lastIdentity);
     }
     const envVars = {
       endpoint: PWF3_OTLP_ENDPOINT_ENV,

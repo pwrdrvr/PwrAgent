@@ -67,8 +67,13 @@ suffix. The renderer IPC fields are unchanged.
 ## Attributes and sampling
 
 Only fixed operation, trigger, result, process and error categories belong on
-metrics. A random service.instance.id resource attribute distinguishes process
-lifetimes. Keep application identifiers on spans only. Never include arguments, SQL, paths,
+metrics. Each process sets `service.instance.id` to `<host>:<profile>:<run-id>`
+(using the sanitized short hostname, active profile name, and an 8-hex-char
+per-process random suffix, never the raw Federation `instanceId`) alongside
+resource attributes `host.name`, `pwragent.profile`, `deployment.environment.name`,
+`service.version`, `pwragent.build.*`, and `process.runtime.*` so multiple
+profiles, machines, and restarts stay both isolated and identifiable in Aspire
+and Grafana. Keep application identifiers on spans only. Never include arguments, SQL, paths,
 titles, text, error messages or credentials. Local refusal records retain the
 existing peer and method plus a bounded router code. Correlate sampled owner work
 through async context. Keep slow operations (10 ms or longer), rollbacks, stalls and errors,
