@@ -13,7 +13,7 @@ import type {
 } from "@pwragent/shared/contracts/thread-todos";
 import { afterEach, expect, it, vi } from "vitest";
 import * as runtimeStorage from "../storage/desktop-runtime-storage";
-import { listThreadTodoDispatchEnvironments } from "../thread-todos/thread-todo-dispatch";
+import { listThreadEnvironments, listThreadTodoDispatchEnvironments } from "../thread-todos/thread-todo-dispatch";
 import type { ThreadTodoProjectCandidate } from "../thread-todos/thread-todo-projects";
 import * as todoRuntime from "../thread-todos/thread-todo-runtime";
 import { ThreadTodoService } from "../thread-todos/thread-todo-service";
@@ -293,6 +293,48 @@ it("scaling: listThreadTodoDispatchEnvironments skips unused lookups and keys re
       expect(res.repositoryKey).toBe(projects[0]!.repositoryKey);
     }
     expect({ n, p, projectRowsScanned }, "repositoryOnly keyed").toEqual({ n, p, projectRowsScanned: n });
+  }
+});
+
+it("scaling: listThreadEnvironments lists one checkout and reads each default at most once per call", async () => {
+  for (const [n, e] of [[10, 20], [20, 40], [40, 80]] as const) {
+    const options = Array.from({ length: e }, (_, i) => ({ id: `env-${i}`, name: `Env ${i}`, sourcePath: `/env-${i}.toml`, actions: [] }));
+    const project = { key: "directory:/workspace/repo-0", label: "Repo 0", path: "/workspace/repo-0" };
+    for (const [offered, threadEnvironmentId, defaultSource, perCall] of [
+      [[], "env-0", "none", { lists: 1, threadReads: 0, presetReads: 0 }],
+      [options, "env-0", "thread", { lists: 1, threadReads: 1, presetReads: 0 }],
+      [options, "gone", "project", { lists: 1, threadReads: 1, presetReads: 1 }],
+    ] as const) {
+      const counts = { lists: 0, threadReads: 0, presetReads: 0 };
+      for (let i = 0; i < n; i += 1) {
+        const answer = await listThreadEnvironments(
+          { backend: "codex", threadId: `t-${i}` },
+          { cwd: project.path, sourceProject: project },
+          {
+            listOptions: async () => {
+              counts.lists += 1;
+              return [...offered];
+            },
+            readThreadEnvironmentId: async () => {
+              counts.threadReads += 1;
+              return threadEnvironmentId;
+            },
+            readProjectPresetId: async () => {
+              counts.presetReads += 1;
+              return "env-1";
+            },
+          },
+        );
+        expect(answer.defaultSource).toBe(defaultSource);
+      }
+      expect({ n, e, ...counts }, defaultSource).toEqual({
+        n,
+        e,
+        lists: perCall.lists * n,
+        threadReads: perCall.threadReads * n,
+        presetReads: perCall.presetReads * n,
+      });
+    }
   }
 });
 

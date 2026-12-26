@@ -51,9 +51,10 @@ import {
   listThreadTodoProjectCandidates,
   listThreadTodoProjects,
   raiseThreadTodoPlan,
+  readThreadTodoPlacement,
   setThreadTodoProject,
 } from "../thread-todos/thread-todo-runtime";
-import { listThreadTodoDispatchEnvironments } from "../thread-todos/thread-todo-dispatch";
+import { listThreadEnvironments, listThreadTodoDispatchEnvironments } from "../thread-todos/thread-todo-dispatch";
 import { hydrateThreadTodosProjectIdentity } from "../thread-todos/thread-todo-projects";
 import { getThreadReviewService } from "../thread-reviews/thread-review-runtime";
 import { getReviewAutoFixArming, readReviewAutoFixStatus } from "../thread-reviews/review-auto-fix";
@@ -144,6 +145,28 @@ function reviewAutoFixThread(request: { backend?: unknown; threadId?: unknown })
     throw new Error("A thread's backend and id are required.");
   }
   return { backend: request.backend, threadId: request.threadId };
+}
+
+/** Where a handoff's default environment comes from on this machine. */
+const environmentDefaults: Parameters<typeof listThreadEnvironments>[2] = {
+  readThreadEnvironmentId: async (thread) =>
+    (await getDesktopBackendRegistry().readThreadHandoffSettings(thread)).codexEnvironmentRuntime?.environmentId,
+  readProjectPresetId: async (directoryKey) =>
+    (await getDesktopOverlayStore().getDirectoryLaunchpad({ directoryKey }))?.codexEnvironmentId,
+};
+
+/**
+ * What a handoff card this thread raises in its own project would offer. Not
+ * one of the operations below, because peers can call each of those by name.
+ */
+export async function listLocalThreadEnvironments(
+  thread: { backend: AppServerBackendKind; threadId: string },
+): Promise<ListThreadTodoDispatchEnvironmentsResponse> {
+  return await listThreadEnvironments(
+    thread,
+    await readThreadTodoPlacement(getDesktopBackendRegistry(), thread),
+    environmentDefaults,
+  );
 }
 
 /**
@@ -372,10 +395,7 @@ export const localThreadTodoOperations = {
   ): Promise<ListThreadTodoDispatchEnvironmentsResponse> => await listThreadTodoDispatchEnvironments(request, {
     getTodo: (id) => getThreadTodoService().get(id),
     listProjects: listThreadTodoProjectCandidates,
-    readThreadEnvironmentId: async (thread) =>
-      (await getDesktopBackendRegistry().readThreadHandoffSettings(thread)).codexEnvironmentRuntime?.environmentId,
-    readProjectPresetId: async (directoryKey) =>
-      (await getDesktopOverlayStore().getDirectoryLaunchpad({ directoryKey }))?.codexEnvironmentId,
+    ...environmentDefaults,
   }),
   listProjects: async (_request: ListThreadTodoProjectsRequest = {}): Promise<ListThreadTodoProjectsResponse> => ({
     projects: await listThreadTodoProjects(),
@@ -408,6 +428,7 @@ export const localThreadTodoOperations = {
   raisePlan: async (
     request: RaiseThreadTodoPlanRequest,
     beforeWrite?: () => void,
+    mayReplace?: (open: ThreadTodo) => boolean,
   ): Promise<ThreadTodoMutationResponse> => {
     const { backend, threadId, title } = request;
     if (!isBackendKind(backend) || typeof threadId !== "string" || !threadId.trim()
@@ -423,8 +444,8 @@ export const localThreadTodoOperations = {
       items: items.value,
     };
     return {
-      todo: beforeWrite
-        ? await raiseThreadTodoPlan(getDesktopBackendRegistry(), { backend, threadId }, plan, getThreadTodoService(), beforeWrite)
+      todo: beforeWrite || mayReplace
+        ? await raiseThreadTodoPlan(getDesktopBackendRegistry(), { backend, threadId }, plan, getThreadTodoService(), beforeWrite, mayReplace)
         : await raiseThreadTodoPlan(getDesktopBackendRegistry(), { backend, threadId }, plan),
     };
   },

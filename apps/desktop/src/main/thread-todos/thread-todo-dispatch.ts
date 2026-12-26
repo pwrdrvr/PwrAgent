@@ -139,6 +139,51 @@ export async function resolveThreadTodoStartEnvironment(params: {
   };
 }
 
+type EnvironmentPlace = {
+  cwd?: string;
+  project?: { key: string; label: string };
+  threadEnvironmentId?: () => Promise<string | undefined>;
+};
+
+type EnvironmentDefaults = {
+  readThreadEnvironmentId: (thread: { backend: ThreadTodo["backend"]; threadId: string }) => Promise<string | undefined>;
+  readProjectPresetId: (directoryKey: string) => Promise<string | undefined>;
+  listOptions?: typeof listCodexEnvironmentOptions;
+};
+
+async function describeEnvironments(
+  params: EnvironmentPlace,
+  deps: EnvironmentDefaults,
+): Promise<ListThreadTodoDispatchEnvironmentsResponse> {
+  const options = params.cwd ? await (deps.listOptions ?? listCodexEnvironmentOptions)(params.cwd) : [];
+  const environments = options.map((option) => ({ id: option.id, name: option.name }));
+  const base = { projectFound: true, ...(params.project ? { projectLabel: params.project.label } : {}), environments };
+  if (environments.length === 0) return { ...base, defaultSource: "none" };
+  const offered = (id: string | undefined) => id !== undefined && environments.some((entry) => entry.id === id);
+  const threadId = await params.threadEnvironmentId?.().catch(() => undefined);
+  if (offered(threadId)) return { ...base, defaultEnvironmentId: threadId, defaultSource: "thread" };
+  const presetId = params.project ? await deps.readProjectPresetId(params.project.key).catch(() => undefined) : undefined;
+  if (offered(presetId)) return { ...base, defaultEnvironmentId: presetId, defaultSource: "project" };
+  return { ...base, defaultSource: "none" };
+}
+
+/**
+ * The environments a handoff card this thread raises in its own project
+ * would offer, without a card.
+ */
+export async function listThreadEnvironments(
+  thread: { backend: ThreadTodo["backend"]; threadId: string },
+  placement: { cwd?: string; sourceProject?: ThreadTodoProject },
+  deps: EnvironmentDefaults,
+): Promise<ListThreadTodoDispatchEnvironmentsResponse> {
+  const project = placement.sourceProject;
+  return await describeEnvironments({
+    cwd: await resolveThreadTodoStartCwd({ cwd: placement.cwd, project }),
+    ...(project ? { project } : {}),
+    threadEnvironmentId: () => deps.readThreadEnvironmentId(thread),
+  }, deps);
+}
+
 /**
  * The environments a handoff card can start with on this machine, and the
  * one it starts with unless the operator picks.
@@ -155,28 +200,9 @@ export async function listThreadTodoDispatchEnvironments(
   deps: {
     getTodo: (id: string) => ThreadTodo;
     listProjects: (key?: string) => Promise<ThreadTodoProjectCandidate[]>;
-    readThreadEnvironmentId: (thread: { backend: ThreadTodo["backend"]; threadId: string }) => Promise<string | undefined>;
-    readProjectPresetId: (directoryKey: string) => Promise<string | undefined>;
-    listOptions?: typeof listCodexEnvironmentOptions;
-  },
+  } & EnvironmentDefaults,
 ): Promise<ListThreadTodoDispatchEnvironmentsResponse> {
-  const listOptions = deps.listOptions ?? listCodexEnvironmentOptions;
-  const describe = async (params: {
-    cwd?: string;
-    project?: { key: string; label: string };
-    threadEnvironmentId?: () => Promise<string | undefined>;
-  }): Promise<ListThreadTodoDispatchEnvironmentsResponse> => {
-    const options = params.cwd ? await listOptions(params.cwd) : [];
-    const environments = options.map((option) => ({ id: option.id, name: option.name }));
-    const base = { projectFound: true, ...(params.project ? { projectLabel: params.project.label } : {}), environments };
-    if (environments.length === 0) return { ...base, defaultSource: "none" };
-    const offered = (id: string | undefined) => id !== undefined && environments.some((entry) => entry.id === id);
-    const threadId = await params.threadEnvironmentId?.().catch(() => undefined);
-    if (offered(threadId)) return { ...base, defaultEnvironmentId: threadId, defaultSource: "thread" };
-    const presetId = params.project ? await deps.readProjectPresetId(params.project.key).catch(() => undefined) : undefined;
-    if (offered(presetId)) return { ...base, defaultEnvironmentId: presetId, defaultSource: "project" };
-    return { ...base, defaultSource: "none" };
-  };
+  const describe = (params: EnvironmentPlace) => describeEnvironments(params, deps);
   const missing: ListThreadTodoDispatchEnvironmentsResponse = { projectFound: false, environments: [], defaultSource: "none" };
   const describeExact = async (key: string | undefined): Promise<ListThreadTodoDispatchEnvironmentsResponse> => {
     const project = key ? findExactThreadTodoDirectory(await deps.listProjects(key), key) : undefined;

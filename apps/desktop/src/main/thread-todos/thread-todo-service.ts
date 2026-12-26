@@ -548,6 +548,8 @@ export class ThreadTodoService {
     sourceProject?: ThreadTodoProject;
     targetProject?: ThreadTodoProject;
     input: AddThreadTodoInput;
+    /** Refuses to replace an open card the caller did not name. Asked under the write lock. */
+    mayReplace?: (open: ThreadTodo) => boolean;
   }): { todo: ThreadTodo; created: boolean } {
     const { backend, threadId, input, sourceProject } = params;
     const action: ThreadTodoAction | undefined =
@@ -587,6 +589,9 @@ export class ThreadTodoService {
       if (existing) {
         if (params.draftsOnly && !isThreadTodoDraft(existing)) {
           throw new ThreadTodoError("conflict", "Choose a different card key.");
+        }
+        if (params.mayReplace && !params.mayReplace(existing)) {
+          throw new ThreadTodoError("conflict", "This to-do changed. Refresh and try again.");
         }
         if (this.running.has(existing.id)) throw new ThreadTodoError("conflict", "This to-do is already running.");
         const todo = this.store.replaceContent({
@@ -830,8 +835,10 @@ export class ThreadTodoService {
     cwd?: string;
     sourceProject?: ThreadTodoProject;
     plan: ThreadTodoPlan;
+    mayReplace?: (open: ThreadTodo) => boolean;
   }): ThreadTodo {
     return this.add({
+      ...(params.mayReplace ? { mayReplace: params.mayReplace } : {}),
       backend: params.backend,
       threadId: params.threadId,
       ...(params.cwd ? { cwd: params.cwd } : {}),

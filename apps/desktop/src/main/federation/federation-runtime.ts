@@ -174,7 +174,7 @@ import { FEDERATION_OPERATOR_QUESTION_CAPABILITIES, FEDERATION_OPERATOR_QUESTION
   registerFederationOperatorQuestionHandlers, type OperatorQuestionOperation,
   type OperatorQuestionOperationRequest, type OperatorQuestionOperationResponse } from "./federation-operator-questions";
 import { localOperatorQuestionOperations } from "../operator-requests/operator-request-runtime";
-import { localThreadTodoOperations } from "../thread-todos/thread-todo-operations";
+import { listLocalThreadEnvironments, localThreadTodoOperations } from "../thread-todos/thread-todo-operations";
 import { localResearchOperations } from "../research/research-operations";
 import { manageLocalAgentNotifications } from "../scheduled-actions/agent-notification-operations";
 import {
@@ -7527,6 +7527,7 @@ export class DesktopFederationRuntime {
               } },
               reviewedStart: { get: id => getThreadTodoService().get(id), run: localThreadTodoOperations.runAction },
               readReview: id => getThreadReviewService().get(id),
+              listThreadEnvironments: listLocalThreadEnvironments,
               receiveAttachment: (...args) => this.messagingAttachmentExports.receiveAttachment(...args),
             },
             originRoot: resolveActiveProfilePath("state/pwf3/thread-origins"),

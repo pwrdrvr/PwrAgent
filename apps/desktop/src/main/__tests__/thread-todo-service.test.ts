@@ -73,6 +73,27 @@ describe("ThreadTodoService", () => {
     expect(service.get(todo.id)).not.toEqual(edited);
   });
 
+  it("raisePlan asks whether it may replace the open card under the write lock", () => {
+    const store = new ThreadTodoStore(db);
+    const service = new ThreadTodoService({ store, now: () => clock, newId: () => `todo-${++ids}` });
+    const otherInstance = createService();
+    const seen = service.raisePlan({ ...THREAD, plan: { title: "Seen", items: ["Step"] } });
+    const raise = (updatedAt: number) => service.raisePlan({
+      ...THREAD,
+      plan: { title: "Next", items: ["Step"] },
+      mayReplace: open => open.id === seen.id && open.updatedAt === updatedAt,
+    });
+    const transaction = store.transaction.bind(store);
+    vi.spyOn(store, "transaction").mockImplementationOnce((run) => {
+      otherInstance.update({ id: seen.id, title: "Edited" });
+      return transaction(run);
+    });
+    expect(() => raise(seen.updatedAt)).toThrow("This to-do changed");
+    const edited = service.get(seen.id);
+    expect(edited).toMatchObject({ title: "Edited", updatedAt: seen.updatedAt + 1 });
+    expect(raise(edited.updatedAt)).toMatchObject({ id: seen.id, title: "Plan: Next" });
+  });
+
   // A viewer names the card it saw by `updatedAt`. Two edits that share one
   // would let a command for the first change the second.
   it("moves a card's updatedAt forward on every change, whatever the clock says", async () => {

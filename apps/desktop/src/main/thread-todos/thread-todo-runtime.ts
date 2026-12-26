@@ -321,10 +321,11 @@ export async function raiseThreadTodoPlan(
   plan: ThreadTodoPlan,
   todos: Pick<ThreadTodoService, "raisePlan"> = getThreadTodoService(),
   beforeWrite?: () => void,
+  mayReplace?: (open: ThreadTodo) => boolean,
 ): Promise<ThreadTodo> {
   const placement = await readThreadTodoPlacement(registry, thread);
   (beforeWrite ?? todoBeforeWrite.getStore())?.();
-  return todos.raisePlan({ ...thread, ...placement, plan });
+  return todos.raisePlan({ ...thread, ...placement, plan, ...(mayReplace ? { mayReplace } : {}) });
 }
 
 /** A peer's plan cards, through `threadTodos.raisePlan`. */

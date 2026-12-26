@@ -1060,3 +1060,169 @@ it("MBT property: todo.plan never fabricates cards or returns uncertain for inva
     { numRuns: dstRunCount(30) },
   );
 });
+
+it("MBT property: todo.plan replaces only the open plan card its itemId and revision name, and otherwise creates one", async () => {
+  // Each step names the open plan card exactly, by a wrong ID, at another
+  // revision, or not at all, after the card may have changed or closed.
+  const stepArb = fc.record({
+    before: fc.constantFrom("nothing" as const, "nothing" as const, "tick" as const, "resolve" as const),
+    names: fc.constantFrom("current" as const, "current" as const, "other-id" as const, "older" as const, "newer" as const, "zero" as const),
+  });
+
+  await fc.assert(
+    fc.asyncProperty(
+      fc.array(stepArb, { minLength: 2, maxLength: 6, size: "max" }),
+      async (steps) => {
+        const clock = createSimulatedClock();
+        const owner = makeOwnerHarness();
+        try {
+          // The model: the open plan card, if any, and how many cards exist.
+          let open: { id: string } | undefined;
+          let last: { id: string; updatedAt: number } = { id: "plan", updatedAt: 0 };
+          let total = 0;
+          for (const [index, step] of steps.entries()) {
+            clock.advance(1);
+            if (open && step.before === "tick") {
+              owner.cards.setItemsChecked({ id: open.id, check: [owner.cards.get(open.id).items![0]!.id], uncheck: [] });
+            } else if (open && step.before === "resolve") {
+              owner.cards.resolve({ id: open.id, status: "done", allowOpenItems: true });
+              open = undefined;
+            }
+            if (total) last = owner.cards.get(last.id);
+            const before = owner.store.snapshot();
+            const receipt = await owner.dispatch({
+              tag: "todo.plan",
+              target: { kind: "thread", thread: THREAD },
+              typedInput: {
+                itemId: step.names === "other-id" ? "another-card" : last.id,
+                revision: step.names === "zero" ? Buffer.alloc(16) : todoRevision(
+                  Math.max(0, last.updatedAt + (step.names === "older" ? -1 : step.names === "newer" ? 1 : 0)),
+                ),
+                plan: `Plan ${index}\nStep ${index}`,
+              },
+            }, `mbt-plan-${index}`);
+
+            const accepted = !open || step.names === "current";
+            expect({ step: index, state: receipt.state, outcome: receipt.outcome })
+              .toEqual({ step: index, state: "completed", outcome: accepted ? "completed" : "failed" });
+            const after = owner.store.snapshot();
+            if (!accepted) {
+              expect(after).toEqual(before);
+              continue;
+            }
+            if (!open) total++;
+            expect(after).toHaveLength(total);
+            const card = after.find(entry => entry.status === "open")!;
+            expect(card.title).toBe(`Plan: Plan ${index}`);
+            if (open) expect(card.id).toBe(open.id);
+            open = { id: card.id };
+            last = card;
+          }
+        } finally {
+          owner.close();
+          clock.restore();
+        }
+      },
+    ),
+    { numRuns: dstRunCount(30) },
+  );
+});
+
+type PlanRace = {
+  start: "open" | "none";
+  plans: Array<{ names: "current" | "zero"; redelivered: boolean }>;
+  racing: Array<"tick" | "resolve" | "raise" | "back" | "forward">;
+};
+
+/**
+ * Concurrent todo.plan commands against a plan card other owner work may
+ * change, close or raise. The log holds the open plan card each write found,
+ * so the check does not depend on the order the scheduler picked.
+ */
+async function replayPlanRace(scheduler: fc.Scheduler, { start, plans, racing }: PlanRace): Promise<void> {
+  const clock = createSimulatedClock();
+  const owner = makeOwnerHarness({ scheduler, workspaceCwd: "/proj/alpha" });
+  try {
+    const seen = start === "open"
+      ? owner.cards.raisePlan({ ...THREAD, plan: { title: "Seen", items: ["Step"] } })
+      : undefined;
+    const writes = new Map<string, { id: string; updatedAt: number } | undefined>();
+    const openPlan = () => owner.store.findOpenByKey({ ...THREAD, key: "plan" });
+    const insert = owner.store.insert.bind(owner.store);
+    const replace = owner.store.replaceContent.bind(owner.store);
+    owner.store.insert = (record) => {
+      expect(writes.has(record.title)).toBe(false);
+      writes.set(record.title, openPlan());
+      return insert(record);
+    };
+    owner.store.replaceContent = (record) => {
+      expect(writes.has(record.title)).toBe(false);
+      writes.set(record.title, openPlan());
+      return replace(record);
+    };
+
+    const receipts: Array<{ index: number; receipt: Receipt }> = [];
+    const pending = plans.flatMap(({ names, redelivered }, index) => {
+      const named = names === "current" && seen;
+      const send = () => owner.dispatch({
+        tag: "todo.plan",
+        target: { kind: "thread", thread: THREAD },
+        typedInput: {
+          itemId: named ? named.id : "plan",
+          revision: named ? todoRevision(named.updatedAt) : Buffer.alloc(16),
+          plan: `Race ${index}\nStep`,
+        },
+      }, `dst-race-${index}`).then(receipt => { receipts.push({ index, receipt }); });
+      return redelivered ? [send(), send()] : [send()];
+    });
+    await owner.waitForScheduledTask();
+    racing.forEach((kind, index) => {
+      void scheduler.schedule(Promise.resolve(), kind).then(() => {
+        const open = openPlan();
+        if (kind === "back" || kind === "forward") clock.jump(kind === "back" ? -5000 : 5000);
+        else if (kind === "raise") owner.cards.raisePlan({ ...THREAD, plan: { title: `Owner ${index}`, items: ["Step"] } });
+        else if (open && kind === "resolve") owner.cards.resolve({ id: open.id, status: "done", allowOpenItems: true });
+        else if (open) owner.cards.setItemsChecked({ id: open.id, check: [open.items![0]!.id], uncheck: [] });
+      });
+    });
+    await drainSchedulerUntil(scheduler, () => receipts.length === pending.length && scheduler.count() === 0);
+    await Promise.all(pending);
+
+    for (const { index, receipt } of receipts) {
+      const title = `Plan: Race ${index}`;
+      expect({ index, state: receipt.state, outcome: receipt.outcome })
+        .toEqual({ index, state: "completed", outcome: writes.has(title) ? "completed" : "failed" });
+      const replaced = writes.get(title);
+      // A write over an open card names that card at the revision it had.
+      if (replaced) expect({ index, id: replaced.id, updatedAt: replaced.updatedAt }).toEqual({ index, id: seen?.id, updatedAt: seen?.updatedAt });
+      if (replaced) expect(plans[index]!.names).toBe("current");
+    }
+    // With no other owner work, exactly one of the commands that may write does.
+    if (!racing.some(kind => kind === "tick" || kind === "resolve" || kind === "raise")) {
+      const eligible = plans.filter(plan => !seen || plan.names === "current").length;
+      expect(writes.size).toBe(Math.min(eligible, 1));
+    }
+    expect(owner.store.snapshot().filter(card => card.key === "plan" && card.status === "open").length).toBeLessThanOrEqual(1);
+  } finally {
+    owner.close();
+    clock.restore();
+  }
+}
+
+it("DST property: concurrent todo.plan commands never overwrite a plan card they did not name", async () => {
+  await fc.assert(
+    fc.asyncProperty(
+      fc.scheduler(),
+      fc.record({
+        start: fc.constantFrom("open" as const, "none" as const),
+        plans: fc.array(fc.record({
+          names: fc.constantFrom("current" as const, "current" as const, "zero" as const),
+          redelivered: fc.boolean(),
+        }), { minLength: 2, maxLength: 4, size: "max" }),
+        racing: fc.array(fc.constantFrom("tick" as const, "resolve" as const, "raise" as const, "back" as const, "forward" as const), { maxLength: 3, size: "max" }),
+      }),
+      replayPlanRace,
+    ),
+    { numRuns: dstRunCount(10) },
+  );
+});

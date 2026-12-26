@@ -98,6 +98,15 @@ Two thread commands stay outside it:
 - `files.record` adds to the owner's recent files and does not change the thread.
 - `factory.continuation` does nothing in its compact form. The form that acts also needs the operate grant and has its own origin check.
 
+## Settled since the map
+
+`todo.plan` and `todo.environment` were unproven when this map was made. `pwf3-tier2-todo-plan-environment.test.ts` and `pwf3-todo-owner.dst.property.test.ts` now run both against the real to-do service. [RFC §11.5](rfc/pwragent-federation-protocol-v3.md) states what their fields mean.
+
+| Gap | Rule now |
+|---|---|
+| `todo.plan` ignored its item and revision, so a stale plan replaced a newer card. | They must name the open plan card, compared under the write lock. With none open, it creates a card. |
+| `todo.environment` looked its thread ID up as a card ID, so every real thread failed. | It answers for the thread. A card ID still gets that card's answer. |
+
 ## Still unproven
 
 - Real effects for everything in the "Bound port only" column. Git writes matter most, because they change repositories.
@@ -105,6 +114,4 @@ Two thread commands stay outside it:
 - A published binary on either end. The synthetic sessions and the source codec do not replace one.
 - An owner process that dies between an effect and its receipt. These tests fail the commit in a live process.
 - Revocation while a provider call is already running.
-- `todo.plan` against a real owner. It creates a card and does not check the revision it carries.
-- `todo.environment`, which passes a thread ID where the owner expects a card ID. It is a read with no sender.
 - Live providers, a physical phone, real hosts and latency.

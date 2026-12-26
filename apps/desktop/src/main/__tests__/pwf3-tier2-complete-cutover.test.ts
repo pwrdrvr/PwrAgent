@@ -47,6 +47,7 @@ it("checks registry size and production Outpost and to-do bindings", () => {
       checkoutCatalog: vi.fn(),
       reviewedStart: { get: vi.fn(), run: vi.fn() },
       readReview: vi.fn(),
+      listThreadEnvironments: vi.fn(),
       turnViewers: {} as never,
       preview: {} as never,
       receiveAttachment: vi.fn(async () => true),
