@@ -31,7 +31,8 @@ function memoryStorage(): DurableTurnRequestStorage {
 /** What a test makes of each provider call. Nothing: it is taken at once. */
 interface Provider {
   before?: (call: "start" | "steer") => Promise<void>;
-  refuses?: () => boolean;
+  /** Refuses input for now, or fails and leaves unknown what became of it. */
+  refuses?: (call: "start" | "steer", text: string) => boolean | "throws";
   after?: (call: "start" | "steer", text: string) => Promise<void>;
   /** The owner's own work between queueing a message and answering for it. */
   queued?: () => Promise<void>;
@@ -45,6 +46,7 @@ async function owner(provider: Provider = {}) {
   vi.spyOn(client, "startTurn").mockImplementation(async params => {
     await provider.before?.("start");
     expect(running, "one turn at a time").toBeUndefined();
+    if (provider.refuses?.("start", said(params.input)) === "throws") throw new Error("The connection closed");
     running = "turn-" + ++turns;
     const turnId = running;
     delivered.push({ text: said(params.input), how: "start", turn: turnId });
@@ -54,7 +56,9 @@ async function owner(provider: Provider = {}) {
   vi.spyOn(client, "steerTurn").mockImplementation(async params => {
     await provider.before?.("steer");
     // A turn that ended, or one that takes no input now, refuses it unsent.
-    if (params.expectedTurnId !== running || provider.refuses?.()) {
+    const refusal = params.expectedTurnId !== running || provider.refuses?.("steer", said(params.input));
+    if (refusal === "throws") throw new Error("The connection closed");
+    if (refusal) {
       throw new Error(`Thread ${params.threadId} has no active turn to steer`);
     }
     delivered.push({ text: said(params.input), how: "steer", turn: params.expectedTurnId });
@@ -251,6 +255,22 @@ it("answers a steer at once when the queue holds for its operator", async () => 
   } finally { await phone.close(); }
 });
 
+it.each(["queued reply", "steer"])("says a %s's delivery is unknown when the provider fails on it", async kind => {
+  const phone = await owner({ refuses: (_call, text) => text === "reply 2" && "throws" });
+  try {
+    await phone.send(1, false);
+    await phone.send(2, kind === "steer");
+    await phone.finish();
+    await vi.waitFor(() => expect(phone.entries()).toMatchObject([{ manualReleaseRequired: true }]), { timeout: 1000, interval: 1 });
+    // The first look comes after the failure. It must not depend on an earlier one.
+    expect((await phone.look(2)).get(4)).toBe("uncertain");
+    // What waits behind it was never tried.
+    await phone.send(3, false);
+    expect((await phone.look(3)).get(4)).toBe("accepted");
+    expect(phone.delivered.map(({ text }) => text)).toEqual(["reply 1"]);
+  } finally { await phone.close(); }
+});
+
 it("keeps a queued reply out of the running turn", async () => {
   await run([{ kind: "send", steer: false }, { kind: "send", steer: false }, { kind: "send", steer: true }, { kind: "finish" }]);
 });
@@ -277,9 +297,9 @@ it("does not call a waiting reply lost while it is on its way to the provider", 
   } finally { gate.resolve(); await phone.close(); }
 });
 
-// DST: provider calls settle in any order. A steer can be refused, its turn can
-// end under it, sends overlap and repeat, and the owner pauses or cancels what
-// waits. Promises: a message reaches the provider at most once; Queue always
+// DST: provider calls settle in any order. A steer can be refused or fail, its
+// turn can end under it, sends overlap and repeat, and the owner pauses or
+// cancels what waits. Promises: a message reaches the provider at most once; Queue always
 // gets a turn of its own; every send is answered; no answer calls a message
 // waiting that the provider has taken, or a new steer that is on its way; and
 // once quiet each receipt says what happened to its own message.
@@ -287,17 +307,21 @@ const seam = fc.oneof(
   { weight: 6, arbitrary: fc.record({ kind: fc.constant("send" as const), steer: fc.boolean() }) },
   { weight: 2, arbitrary: fc.record({ kind: fc.constant("again" as const), nth: fc.nat(5) }) },
   { weight: 4, arbitrary: fc.record({ kind: fc.constant("finish" as const) }) },
-  { weight: 2, arbitrary: fc.record({ kind: fc.constant("refuse" as const), on: fc.boolean() }) },
+  { weight: 2, arbitrary: fc.record({ kind: fc.constant("refuse" as const), on: fc.constantFrom(false, true, true, "throws" as const) }) },
   { weight: 2, arbitrary: fc.record({ kind: fc.constant("pause" as const), nth: fc.nat(3), on: fc.boolean() }) },
   { weight: 1, arbitrary: fc.record({ kind: fc.constant("cancel" as const), nth: fc.nat(3) }) },
   { weight: 8, arbitrary: fc.record({ kind: fc.constant("step" as const) }) },
 );
 type Seam = typeof seam extends fc.Arbitrary<infer T> ? T : never;
 async function interleave(steps: readonly Seam[], scheduler: fc.Scheduler) {
-  let refusing = false;
+  let refusing: boolean | "throws" = false;
+  const failed = new Set<string>();
   const phone = await owner({
     before: call => scheduler.schedule(Promise.resolve(), call),
-    refuses: () => refusing,
+    refuses: (_call, text) => {
+      if (refusing === "throws") failed.add(text);
+      return refusing;
+    },
     after: async (call, text) => {
       await scheduler.schedule(Promise.resolve(), call + " answer");
       acknowledged.add(text);
@@ -354,9 +378,11 @@ async function interleave(steps: readonly Seam[], scheduler: fc.Scheduler) {
       if (at && !steer) expect({ n: i + 1, how: at.how }).toEqual({ n: i + 1, how: "start" });
       const receipt = await phone.look(i + 1);
       const waits = phone.entries().some(entry => entry.queueEntryId === receipt.get(8));
-      expect({ n: i + 1, delivered: !!at, state: receipt.get(4), waits }).toEqual(at
-        ? { n: i + 1, delivered: true, state: expect.stringMatching(/^(dispatched|completed)$/), waits: false }
-        : { n: i + 1, delivered: false, state: receipt.get(10) === "cancelled" ? "completed" : "accepted", waits: receipt.get(10) !== "cancelled" });
+      const state = String(receipt.get(4)), cancelled = receipt.get(10) === "cancelled";
+      if (at) expect({ n: i + 1, state, waits }).toEqual({ n: i + 1, state: expect.stringMatching(/^(dispatched|completed)$/), waits: false });
+      // One that failed when sent never joined the queue. One released from it is back there.
+      else if (failed.has("reply " + (i + 1)) && !cancelled) expect({ n: i + 1, state }).toEqual({ n: i + 1, state: "uncertain" });
+      else expect({ n: i + 1, state, waits }).toEqual({ n: i + 1, state: cancelled ? "completed" : "accepted", waits: !cancelled });
       if (at) expect((receipt.get(9) as Map<number, unknown>).get(1)).toBe(at.turn);
     }
   } finally { await phone.close(); }
