@@ -92,6 +92,41 @@ function harness(candidates: ThreadArchiveCandidate[], overrides: Partial<Thread
 }
 
 describe("ThreadMaintenanceService.scan", () => {
+  it("reads each restore timestamp and checkout output a bounded number of times per review", async () => {
+    const size = 32;
+    let activityReads = 0;
+    let outputReads = 0;
+    const rows = Array.from({ length: size }, (_, index) => {
+      const cwd = path.resolve("/worktrees", String(index), "repo");
+      const row = candidate(String(index), { daysIdle: (index * 7) % size, cwd });
+      row.overlay = { worktreeSnapshots: [{ id: String(index), backend: "codex", threadId: String(index),
+        worktreePath: cwd, repositoryPath: "/projects/app", snapshotRef: "refs/codex/snapshots/s",
+        snapshotCommit: "c", createdAt: 1, state: "restored", ignoredFilesExcluded: true,
+        get restoredAt() { activityReads += 1; return 1; },
+      }] } as ThreadArchiveCandidate["overlay"];
+      return row;
+    });
+    const owners = rows.map((row) => ({ path: row.thread.linkedDirectories[0]!.worktreePath!, threads: [], candidates: [row] }));
+    const { service } = harness(rows, {
+      auditArchivedCheckouts: async () => ({ candidates: [], kept: {}, emptyFolders: 0,
+        inventory: { owners, providers: [], roots: [], paths: owners.map((owner) => owner.path) } }),
+      buildOutputs: {
+        scan: async ([cwd]) => ({ kept: [], items: [{ identity: "fixture", row: {
+          get checkoutPath() { outputReads += 1; return cwd!; },
+          kind: "cargo" as const, outputPath: path.join(cwd!, "target/debug"), manifestPath: path.join(cwd!, "Cargo.toml"),
+        } }] }),
+        remove: async () => ({}),
+      },
+    });
+    const scan = await service.scan({ steps: ["threads", "checkouts"] });
+    expect(scan.threads.projects[0]?.idle).toHaveLength(size - 1);
+    expect(scan.checkouts.buildOutputs).toHaveLength(size);
+    // Rank from one activity observation per thread. Owner attribution can
+    // revisit it, but neither sorting nor unrelated checkouts should do so.
+    expect(activityReads).toBeLessThanOrEqual(3 * size);
+    expect(outputReads).toBeLessThanOrEqual(4 * size);
+  });
+
   it("gives missing checkouts one quota per repository across handoffs and provider order", async () => {
     const root = await tempRoot();
     const repository = path.join(root, "app");

@@ -81,7 +81,9 @@ export async function resolveOwnedMaintenanceCheckouts(
 ): Promise<{ path: string; candidates: ThreadArchiveCandidate[] }[]> {
   const byCwd = new Map<string, ThreadArchiveCandidate[]>();
   for (const candidate of candidates) for (const cwd of candidateCheckoutDirectories(candidate)) {
-    byCwd.set(cwd, [...byCwd.get(cwd) ?? [], candidate]);
+    const owners = byCwd.get(cwd);
+    if (owners) owners.push(candidate);
+    else byCwd.set(cwd, [candidate]);
   }
   const entries = [...byCwd];
   const resolved: { path: string; candidates: ThreadArchiveCandidate[] }[] = [];
