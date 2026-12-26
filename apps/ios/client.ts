@@ -225,7 +225,7 @@ type NewThreadDraft = {
   text: string; images: DraftImages; owner?: string; project?: string; backend?: string;
   /** The last Start, and what it asked for. Asking for the same again must repeat it exactly. */
   request?: { id: string; asks: string; created: number; model?: string; choice?: LaunchChoice; picks?: string };
-  /** What the person chose, by computer and provider, and where the thread works, by computer and project. */
+  /** Explicit settings follow the provider. Project settings stay on their computer. */
   picks?: Map<string, LaunchPicks>;
   places?: Map<string, LaunchPlace>;
   /** A Start is on its way. It outlives the sheet it began in. */
@@ -1117,7 +1117,12 @@ function openDashboard(returnTo?: ReviewReturn) {
     const strip: Strip = { list, note, field: promptInput, photos };
     const model = new Pick("Model", "model");
     const controls = new LaunchControls({
-      pick: picks => { choose(pickSetting(provider()!.launch!, picksOf(), picks)); draw(); },
+      pick: picks => {
+        userPickedBackend = true;
+        Object.assign(draft, { owner: selected.id, backend });
+        choose(pickSetting(provider()!.launch!, picksOf(), picks));
+        draw();
+      },
       place: place => { putPlace(place); draw(); },
     });
     const submitBtn = button("", () => {});
@@ -1153,13 +1158,12 @@ function openDashboard(returnTo?: ReviewReturn) {
 
     const typed = () => { draft.text = promptInput.value; draw(); };
     projectSelect.onchange = () => { userPickedProject = true; Object.assign(draft, { owner: selected.id, project: projectSelect.value }); draw(); };
-    // Choices belong to one provider on one computer, and never move to another.
+    // Only the destination's launchState can validate the provider's choices.
     const placeKey = () => JSON.stringify([selected.id, projectSelect.value]);
     const placeOf = (): LaunchPlace => draft.places?.get(placeKey()) ?? {};
     const putPlace = (place: LaunchPlace) => { (draft.places ??= new Map()).set(placeKey(), { ...placeOf(), ...place }); };
-    const pickKey = () => JSON.stringify([selected.id, backend]);
-    const picksOf = (): LaunchPicks => draft.picks?.get(pickKey()) ?? {};
-    const choose = (picks: LaunchPicks) => { (draft.picks ??= new Map()).set(pickKey(), picks); };
+    const picksOf = (): LaunchPicks => draft.picks?.get(backend) ?? {};
+    const choose = (picks: LaunchPicks) => { (draft.picks ??= new Map()).set(backend, picks); };
     const provider = () => cachedTargets?.backends.find(({ id }) => id === backend);
     const settings = () => {
       const options = provider()?.launch;
@@ -1287,9 +1291,13 @@ function openDashboard(returnTo?: ReviewReturn) {
     const loadTargets = async (target: LaunchTarget, keepProblem = false) => {
       const { owner, remote } = target;
       const viewer = owner.viewer;
-      if (!viewer) return;
       const gen = ++targetLoadGen;
-      const current = () => !signal.aborted && newThreadSheet.open && gen === targetLoadGen;
+      const current = () => !signal.aborted && !shownSheet.signal.aborted && newThreadSheet.open && gen === targetLoadGen;
+      if (!viewer) {
+        cachedTargets = undefined;
+        draw();
+        return;
+      }
       if (!keepProblem) errorNode.hidden = true;
       const cached = keepProblem ? undefined : owner.targets?.get(remote ?? "");
       if (cached) {
@@ -1320,12 +1328,12 @@ function openDashboard(returnTo?: ReviewReturn) {
 
     ownerSelect.onchange = () => {
       const match = eligible.find(target => target.id === ownerSelect.value);
-      if (!match) return;
+      if (!match || draft.starting) return;
       selected = match;
-      // Neither names anything on another computer.
-      Object.assign(draft, { owner: match.id, project: undefined, backend: undefined });
+      Object.assign(draft, { owner: match.id, project: undefined });
       userPickedProject = false;
-      userPickedBackend = false;
+      userPickedBackend = !!draft.backend;
+      backend = draft.backend ?? "";
       void loadTargets(selected);
     };
 

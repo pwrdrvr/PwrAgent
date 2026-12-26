@@ -130,7 +130,9 @@ the phone says why. Ports below 1024 do not open.
 **New** opens one small composer. Its title names the project and the computer,
 and is how to change them. The words under the message are the model, reasoning
 level, speed, access, workspace and environment; tap one to change it. They open on
-what New Chat on that computer last used, Full Access included. The computer
+what New Chat on that computer last used, Full Access included. Switching computers
+keeps your explicit provider settings and checks them against the destination.
+Projects, worktrees and environments belong to each computer. The computer
 checks each choice again at Start. If one is gone, the sheet says so and waits for
 another; it never picks one for you.
 

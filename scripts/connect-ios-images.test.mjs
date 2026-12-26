@@ -1054,13 +1054,38 @@ it("keeps compatible model choices across computers but leaves the workspace on 
   await page.pick("Access", "auto");
   await page.pick("Workspace", "worktree");
   await page.pick("Computer", boxId);
+  await vi.waitFor(() => expect([...page.menu("Project").options].some(option => option.text === "App")).toBe(true));
+  await page.pick("Project", [...page.menu("Project").options].find(option => option.text === "App").value);
   await vi.waitFor(() => expect(sheetShows(page)).toMatchObject({
     Model: "Plain one", Reasoning: "High", Access: "Auto", Workspace: "Local",
   }), 5000);
   start(page).click();
   await vi.waitFor(() => expect(net.box.created).toHaveLength(1), 5000);
-  expect(net.box.created).toMatchObject([{ model: "plain", reasoningEffort: "high", executionMode: "auto", workMode: "local" }]);
+  expect(net.box.created.map(ran)).toMatchObject([{ model: "plain", reasoningEffort: "high", executionMode: "auto", workMode: undefined }]);
   expect(net.studio.created).toEqual([]);
+});
+
+it("keeps the chosen provider when switching away and back before launch targets arrive", async () => {
+  const net = await network();
+  const { page } = await launchSheet(net);
+  await page.pick("Model", modelValue("claude", "calm"));
+  for (const id of [boxId, gatewayId, boxId]) await page.pick("Computer", id);
+  await soon(() => expect(page.shown("Model")).toBe("Calm one"));
+  start(page).click();
+  await soon(() => expect(net.box.created).toHaveLength(1));
+  expect(net.box.created).toMatchObject([{ backend: "claude", model: "calm" }]);
+  expect(net.studio.created).toEqual([]);
+});
+
+it("requires a new model choice instead of silently using another machine’s default", async () => {
+  const net = await network();
+  const { page } = await launchSheet(net);
+  net.box.backends = [catalog[0], { ...catalog[1], defaultModel: "other", models: [{ id: "other" }] }];
+  await page.pick("Model", modelValue("claude", "calm"));
+  await page.pick("Computer", boxId);
+  await soon(() => expect(page.shown("Model")).toBe("Choose a model"));
+  expect(start(page).disabled).toBe(true);
+  expect(net.box.created).toEqual([]);
 });
 
 it("admits a first turn with its image once despite an unresolved reply behind the same gateway", async () => {
