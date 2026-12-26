@@ -258,6 +258,24 @@ export class Pwf3ObservabilityHub {
     }
   }
 
+  private mergeIdentity(identity?: {
+    instanceId?: string;
+    appVersion?: string;
+    build?: FederationBuildInfo;
+    hostName?: string;
+    profileName?: string;
+  }): void {
+    if (!identity) return;
+    this.lastIdentity = {
+      ...this.lastIdentity,
+      ...(identity.instanceId !== undefined ? { instanceId: identity.instanceId } : {}),
+      ...(identity.appVersion !== undefined ? { appVersion: identity.appVersion } : {}),
+      ...(identity.build !== undefined ? { build: identity.build } : {}),
+      ...(identity.hostName !== undefined ? { hostName: identity.hostName } : {}),
+      ...(identity.profileName !== undefined ? { profileName: identity.profileName } : {}),
+    };
+  }
+
   start(identity?: {
     instanceId?: string;
     appVersion?: string;
@@ -265,9 +283,7 @@ export class Pwf3ObservabilityHub {
     hostName?: string;
     profileName?: string;
   }): void {
-    if (identity) {
-      this.lastIdentity = { ...this.lastIdentity, ...identity };
-    }
+    this.mergeIdentity(identity);
     this.suspended = false;
     this.settingsKey = otlpSettingsKey(this.readOtlpSettings());
     this.reconcileOtlp();
@@ -437,8 +453,9 @@ export class Pwf3ObservabilityHub {
     | { ok: true; data: ConfigureFederationObservabilityResult }
     | { ok: false; message: string }
   > {
-    if (identity) {
-      this.lastIdentity = { ...this.lastIdentity, ...identity };
+    this.mergeIdentity(identity);
+    if (this.otlp && this.lastIdentity) {
+      this.otlp.setResourceIdentity(this.lastIdentity);
     }
     const envVars = {
       endpoint: PWF3_OTLP_ENDPOINT_ENV,

@@ -63,23 +63,33 @@ function sanitizeSlugSegment(value: string): string {
   return value
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/-{2,}/g, "-")
     .replace(/^-+|-+$/g, "")
-    .slice(0, MAX_IDENTITY_SEGMENT_LENGTH);
+    .slice(0, MAX_IDENTITY_SEGMENT_LENGTH)
+    .replace(/-+$/g, "");
+}
+
+function sanitizeOptionalProfileSegment(profileName: string | undefined): string | undefined {
+  const cleaned = sanitizeOptionalHostName(profileName);
+  if (!cleaned) return undefined;
+  return sanitizeSlugSegment(cleaned) || undefined;
 }
 
 export function shortHostSegment(hostName: string | undefined): string {
   const cleaned = sanitizeOptionalHostName(hostName);
   if (!cleaned) return "host";
-  const base = IPV4_PATTERN.test(cleaned)
-    ? cleaned.replaceAll(".", "-")
-    : cleaned.split(".")[0] ?? cleaned;
-  return sanitizeSlugSegment(base) || "host";
+  if (IPV4_PATTERN.test(cleaned)) {
+    return sanitizeSlugSegment(cleaned.replaceAll(".", "-")) || "host";
+  }
+  for (const part of cleaned.split(".")) {
+    const slug = sanitizeSlugSegment(part);
+    if (slug) return slug;
+  }
+  return "host";
 }
 
 export function sanitizeProfileSegment(profileName: string | undefined): string {
-  const cleaned = sanitizeOptionalHostName(profileName);
-  if (!cleaned) return "default";
-  return sanitizeSlugSegment(cleaned) || "default";
+  return sanitizeOptionalProfileSegment(profileName) ?? "default";
 }
 
 export function formatOtlpServiceInstanceId(params: {
@@ -172,9 +182,7 @@ export class DynamicOtlpResource implements Resource {
     this.appVersion = identity?.appVersion;
     this.build = sanitizeFederationBuildInfo(identity?.build);
     this.hostName = sanitizeOptionalHostName(identity?.hostName) ?? sanitizeOptionalHostName(os.hostname());
-    this.profileName = identity?.profileName !== undefined
-      ? sanitizeProfileSegment(identity.profileName)
-      : safeActiveProfileName();
+    this.profileName = sanitizeOptionalProfileSegment(identity?.profileName) ?? safeActiveProfileName();
     this.current = this.buildResource();
   }
 
@@ -184,9 +192,9 @@ export class DynamicOtlpResource implements Resource {
       this.appVersion = identity.appVersion;
       changed = true;
     }
-    if ("build" in identity) {
+    if (identity.build !== undefined) {
       const nextBuild = sanitizeFederationBuildInfo(identity.build);
-      if (!sameBuildInfo(this.build, nextBuild)) {
+      if (nextBuild && !sameBuildInfo(this.build, nextBuild)) {
         this.build = nextBuild;
         changed = true;
       }
@@ -199,8 +207,8 @@ export class DynamicOtlpResource implements Resource {
       }
     }
     if (identity.profileName !== undefined) {
-      const nextProfile = sanitizeProfileSegment(identity.profileName);
-      if (nextProfile !== this.profileName) {
+      const nextProfile = sanitizeOptionalProfileSegment(identity.profileName);
+      if (nextProfile && nextProfile !== this.profileName) {
         this.profileName = nextProfile;
         changed = true;
       }
