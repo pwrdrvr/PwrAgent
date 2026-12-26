@@ -119,6 +119,34 @@ it.each(["local", "broker"] as const)("isolates Boat denials by binding across %
   }
 });
 
+it("keeps a broker's late monitor denial off an ordinary gateway resume", async () => {
+  const { service, owner } = fixture();
+  const scope = ["gateway", "codex", "worker"];
+  const run = JSON.stringify([...scope, {
+    selectionOwner: { backend: "claude", threadId: "parent" }, connectionIds: [BOAT], readOnly: true,
+  }]);
+  const open = (threadId: string) => owner.dispatchBrokerOperation("broker/register", { connectionId: BOAT, threadId });
+  const notify = () => owner.dispatchBrokerOperation("broker/boat-gateway-denied", { scopeKey: run });
+  const read = async () => (await service.readThreadSessionStates("worker", "codex"))[BOAT]?.denied;
+  try {
+    await notify();
+    expect(owner.threadRegistrations.size).toBe(0);
+    const monitor = await open(run);
+    await notify();
+    expect(await read()).toEqual(["gateway"]);
+    const regular = await open(JSON.stringify(scope));
+    expect(regular).not.toEqual(monitor);
+    expect(await read()).toBeUndefined();
+    // Every tool operation re-registers its scope. An in-flight monitor
+    // retry still names the old grant and cannot reclaim the worker's row.
+    expect(await open(run)).toEqual(monitor);
+    await notify();
+    expect(await read()).toBeUndefined();
+  } finally {
+    await service.close();
+  }
+});
+
 it.each([true, false])("ignores a late Boat decision after a newer check (latest selected=%s)", async (selected) => {
   const first = Promise.withResolvers<string[]>();
   let count = 0;

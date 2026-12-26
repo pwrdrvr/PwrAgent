@@ -370,6 +370,82 @@ describe("Boat through the MCP gateway", () => {
     expect(JSON.stringify(rejected)).not.toContain("boat_live_");
   });
 
+  it.each(["search_mcp_tools", "call_mcp_tool"])("reports a host denial before %s reaches the Boat broker", async (tool) => {
+    const scope = { backend: "codex", threadId: "worker" } as const;
+    const overlayStore = createOverlayStoreMock();
+    const select = (enabled: boolean) =>
+      overlayStore.setThreadMcpConnectionIds({ ...scope, connectionIds: enabled ? [BOAT] : [] });
+    const { registry, service, boat } = harness(fakeBoat(), async (owner) =>
+      (await overlayStore.getThreadOverlayState(owner))?.mcpConnectionIds ?? []);
+    registry.setEnabled(BOAT, true);
+    await service.connectBoat(KEY);
+    const codexClient = new MockBackendClient({ threads: [] });
+    const desktop = createTestDesktopBackendRegistry({ codexClient, overlayStore, mcpConnectionService: service });
+    onTestFinished(() => desktop.close());
+    registryModules(desktop).turnState.registerTurn("codex:worker:turn");
+    let next = 0;
+    const invoke = (name: string, args: Record<string, unknown>) => {
+      const callId = `boat-${++next}`;
+      return codexClient.emitRequest({
+        method: "item/tool/call",
+        params: { threadId: "worker", turnId: "turn", callId, requestId: callId, namespace: "pwragent", tool: name, arguments: args },
+      } as AppServerPendingRequestNotification);
+    };
+    const target = { query: "account_status", connectionId: BOAT };
+    await select(true);
+    const found = await invoke("search_mcp_tools", target);
+    expect(found).toMatchObject({ success: true });
+    const catalog = JSON.parse((found as { contentItems: Array<{ text: string }> }).contentItems[0]!.text);
+    const { schemaRevision } = catalog.tools.find((entry: { toolName: string }) => entry.toolName === "account_status");
+    await select(false);
+    const dispatch = vi.spyOn(service, "requestGatewayToolOperation");
+    boat.sent.length = 0;
+    const args = tool === "search_mcp_tools" ? target : {
+      connectionId: BOAT, toolName: "account_status", schemaRevision, arguments: {},
+    };
+    await expect(invoke(tool, args)).resolves.toMatchObject({ success: false });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(boat.sent).toEqual([]);
+    await expect(desktop.describeThreadMcpConnections(scope)).resolves.toMatchObject({
+      connections: [],
+      authorizationFailures: [{ connectionId: BOAT, route: "gateway", reason: "not_selected", session: "ready" }],
+    });
+    await select(true);
+    await expect(invoke("search_mcp_tools", target)).resolves.toMatchObject({ success: true });
+    expect(await desktop.describeThreadMcpConnections(scope)).not.toHaveProperty("authorizationFailures");
+    const key = JSON.stringify(["gateway", scope.backend, scope.threadId]);
+    const lateDenial = service.observeGatewaySelection(BOAT, key);
+    expect(lateDenial).toBeDefined();
+    await expect(invoke("search_mcp_tools", target)).resolves.toMatchObject({ success: true });
+    await lateDenial!();
+    expect(await desktop.describeThreadMcpConnections(scope)).not.toHaveProperty("authorizationFailures");
+  });
+
+  it("reports delegated Boat denial only on the monitor's current execution binding", async () => {
+    const { registry, service } = harness(fakeBoat(), async () => []);
+    registry.setEnabled(BOAT, true);
+    await service.connectBoat(KEY);
+    const delegated = {
+      selectionOwner: { backend: "claude", threadId: "parent" }, connectionIds: [BOAT], readOnly: true,
+    };
+    const scope = ["gateway", "codex", "worker"];
+    const monitor = await service.registerBridge(BOAT, JSON.stringify([...scope, delegated]));
+    const search = () => nativeBridge(monitor.server.env).request("gateway/tools/list", {});
+    const state = async (id = "worker", backend: "codex" | "claude" = "codex") =>
+      (await service.readThreadSessionStates(id, backend))[BOAT];
+    await expect(search()).rejects.toThrow("no longer selected");
+    expect(await state()).toMatchObject({ denied: ["gateway"] });
+    expect(await state("parent", "claude")).not.toHaveProperty("denied");
+    expect(await state("worker", "claude")).not.toHaveProperty("denied");
+    const resumed = await service.registerBridge(BOAT, JSON.stringify(scope));
+    expect(resumed.server.env.PWRAGENT_MCP_CONNECTION_TOKEN).not.toBe(monitor.server.env.PWRAGENT_MCP_CONNECTION_TOKEN);
+    await expect(search()).rejects.toThrow("no longer selected");
+    expect(await state()).not.toHaveProperty("denied");
+    monitor.revoke();
+    await expect(nativeBridge(resumed.server.env).request("gateway/tools/list", {})).rejects.toThrow("no longer selected");
+    expect(await state()).toMatchObject({ denied: ["gateway"] });
+  });
+
   it("tracks the gateway selection check separately from native Boat access", async () => {
     let selected = false;
     const { registry, service } = harness(fakeBoat(), async () => selected ? [BOAT] : []);
@@ -512,9 +588,15 @@ describe("Boat through the MCP gateway", () => {
       granted ? { structuredContent: { canStart: true } } : { isError: true },
     );
     expect(boat.sent.length > 0).toBe(granted);
+    const state = async () => (await service.readThreadSessionStates("run", "codex"))[BOAT];
+    expect(await state()).toEqual({
+      native: "ready", gateway: "not_started", ...(!granted ? { denied: ["native"] } : {}),
+    });
+    expect((await service.readThreadSessionStates("agent", "claude"))[BOAT]).not.toHaveProperty("denied");
     // A run's allowance ends with the run. An ordinary resume may race
     // cleanup of the old registration and must use the saved selection.
     const resumed = await service.registerBridge(BOAT, "run", undefined, "codex");
+    expect(await state()).toEqual({ native: "not_started", gateway: "not_started" });
     const ordinary = nativeBridge(resumed.server.env);
     await expect(ordinary.request("tools/call", { name: "account_status" })).resolves.toMatchObject({ isError: true });
     expect(resumed.server.env.PWRAGENT_MCP_CONNECTION_TOKEN).not.toBe(bridge.server.env.PWRAGENT_MCP_CONNECTION_TOKEN);

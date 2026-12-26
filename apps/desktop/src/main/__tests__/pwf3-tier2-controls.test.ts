@@ -484,6 +484,23 @@ it.each([false, true])("refuses extended edits before an older owner can apply a
   expect(legacy).not.toHaveBeenCalled();
 });
 
+it.each([false, true])("preserves Boat denials after deselection on the MCP report wire (routed %s)", async routed => {
+  const { owner, viewer, gateway, backend, legacy } = await network(routed);
+  for (const node of [owner, viewer, gateway]) node?.caps.push("thread_mcp_connections");
+  const thread = { backend: "codex", threadId: "worker" } as const;
+  const report = {
+    ...thread, providerServersEnabled: true, appliesAt: "next_turn", agentInventoryAvailable: true,
+    connections: [],
+    authorizationFailures: [
+      { connectionId: "builtin:boat", displayName: "Boat", route: "native", reason: "not_selected", session: "ready" },
+      { connectionId: "builtin:boat", displayName: "Boat", route: "gateway", reason: "not_selected", session: "not_started" },
+    ],
+  };
+  Object.assign(owner.desktop.registry, { describeThreadMcpConnections: async () => report });
+  expect(await backend.describeThreadMcpConnections(thread)).toEqual(report);
+  expect(legacy).not.toHaveBeenCalled();
+});
+
 it.each([false, true])("keeps owner MCP state, redaction and invocation data (routed %s)", async routed => {
   const { owner, viewer, gateway, backend, legacy } = await network(routed);
   for (const node of [owner, viewer, gateway]) node?.caps.push("thread_mcp_connections");

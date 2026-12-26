@@ -811,6 +811,8 @@ export class McpConnectionGatewayService {
   private closePromise?: Promise<void>;
   private readonly grants = new Map<string, BridgeGrant>();
   private readonly boatSelectionChecks = new WeakMap<BridgeGrant, { denied: boolean }>();
+  // Diagnostics only. Execution threads must never resume with a run's allowance.
+  private readonly boatRunTokens = new Map<string, string>();
   private readonly threadRegistrations = new Map<
     string,
     { server: McpConnectionBridgeServer; token: string }
@@ -2008,6 +2010,26 @@ export class McpConnectionGatewayService {
     const check = { denied: this.boatSelectionChecks.get(grant)?.denied ?? false };
     this.boatSelectionChecks.set(grant, check);
     return check;
+  }
+
+  /** Observe a host-side rejection without registering a bridge or calling Boat. */
+  observeGatewaySelection(connectionId: string, scopeKey: string): (() => void | Promise<void>) | undefined {
+    if (connectionId !== BOAT_MCP_CONNECTION_ID || !scopeKey.startsWith('["gateway",')) return;
+    const holder = this.nonOwnerHolder;
+    if (holder) {
+      // Only a denial needs a message. An older or unavailable owner must
+      // never change the host's selection error or allow the tool to run.
+      return async () => {
+        await this.requestOwnerBroker(holder, "broker/boat-gateway-denied", { scopeKey }).catch(() => undefined);
+      };
+    }
+    const registration = this.findRegistration(connectionId, scopeKey);
+    const grant = registration && this.grants.get(registration.token);
+    if (!grant) return;
+    const previous = this.boatSelectionChecks.get(grant);
+    return () => {
+      if (this.boatSelectionChecks.get(grant) === previous) this.boatSelectionChecks.set(grant, { denied: true });
+    };
   }
 
   /**
@@ -3394,6 +3416,7 @@ export class McpConnectionGatewayService {
     const server = this.buildBridgeServer(connectionId, token, socketPath);
     if (threadId && !isolated) {
       this.threadRegistrations.set(bridgeKey(connectionId, threadId, backend), { server, token });
+      this.noteBoatExecution(token);
     }
     return this.registrationHandle(token, server);
   }
@@ -3401,7 +3424,12 @@ export class McpConnectionGatewayService {
   private findRegistration(connectionId: string, threadId: string, backend?: AppServerBackendKind, adopt = false) {
     const key = bridgeKey(connectionId, threadId, backend);
     const registered = this.threadRegistrations.get(key);
-    if (registered && this.grants.has(registered.token)) return registered;
+    if (registered && this.grants.has(registered.token)) {
+      // A regular resume supersedes the run, even if it reuses an earlier
+      // regular bridge. A retry on the longer delegated key cannot reclaim it.
+      if (adopt && connectionId === BOAT_MCP_CONNECTION_ID) this.boatRunTokens.delete(key);
+      return registered;
+    }
     if (!backend) return undefined;
     // A grant registered before its backend was known learns it once.
     // A status read must not claim a registration on a backend's behalf.
@@ -3414,12 +3442,33 @@ export class McpConnectionGatewayService {
       grant.backend = backend;
       this.threadRegistrations.delete(bare);
       this.threadRegistrations.set(key, provisional);
+      if (connectionId === BOAT_MCP_CONNECTION_ID) this.boatRunTokens.delete(key);
     }
     return provisional;
   }
 
+  private boatRunKey(grant: BridgeGrant): string | undefined {
+    if (grant.connectionId !== BOAT_MCP_CONNECTION_ID || !grant.threadId) return;
+    if (grant.automation) return bridgeKey(grant.connectionId, grant.threadId, grant.backend);
+    const thread = readGrantThread(grant.threadId);
+    if (thread?.delegated) return bridgeKey(grant.connectionId, JSON.stringify(["gateway", thread.backend, thread.threadId]));
+  }
+
+  // A monitor's full registration key includes the delegation. Only the
+  // execution identity belongs in the diagnostic lookup. A regular resume
+  // supersedes that observation even if the run has yet to revoke its token.
+  private noteBoatExecution(token: string): void {
+    const grant = this.grants.get(token);
+    if (grant?.connectionId !== BOAT_MCP_CONNECTION_ID || !grant.threadId) return;
+    const key = this.boatRunKey(grant);
+    if (key) this.boatRunTokens.set(key, token);
+    else this.boatRunTokens.delete(bridgeKey(grant.connectionId, grant.threadId, grant.backend));
+  }
+
   private removeRegistration(token: string, grant: BridgeGrant): void {
     if (!grant.threadId) return;
+    const executionKey = this.boatRunKey(grant);
+    if (executionKey && this.boatRunTokens.get(executionKey) === token) this.boatRunTokens.delete(executionKey);
     const key = bridgeKey(grant.connectionId, grant.threadId, grant.backend);
     if (this.threadRegistrations.get(key)?.token === token) this.threadRegistrations.delete(key);
   }
@@ -3454,6 +3503,7 @@ export class McpConnectionGatewayService {
     if (server && !alreadyBound && !next.automation) {
       this.threadRegistrations.set(bridgeKey(next.connectionId, threadId, next.backend), { server, token });
     }
+    if (!alreadyBound) this.noteBoatExecution(token);
     this.announceGrantRoots(token, next);
   }
 
@@ -3544,6 +3594,7 @@ export class McpConnectionGatewayService {
     await this.boatSignIn.cancel({ wait: true });
     await this.boat.closePortForwards();
     this.grants.clear();
+    this.boatRunTokens.clear();
     this.relayGrantEpochs.clear();
     this.threadRegistrations.clear();
     for (const sockets of this.bridgeAttachments.values()) {
@@ -5417,9 +5468,17 @@ export class McpConnectionGatewayService {
       return "not_started";
     };
     const result: Record<string, ThreadSessionObservation> = {};
+    const gatewayScope = JSON.stringify(["gateway", backend, threadId]);
+    const observedToken = (id: string, scope: string, source?: AppServerBackendKind) => {
+      if (id === BOAT_MCP_CONNECTION_ID) {
+        const run = this.boatRunTokens.get(bridgeKey(id, scope, source));
+        if (run) return run;
+      }
+      return this.findRegistration(id, scope, source)?.token;
+    };
     for (const connection of this.registry.list()) {
-      const native = this.findRegistration(connection.id, threadId, backend)?.token;
-      const gateway = this.findRegistration(connection.id, JSON.stringify(["gateway", backend, threadId]))?.token;
+      const native = observedToken(connection.id, threadId, backend);
+      const gateway = observedToken(connection.id, gatewayScope);
       const observation: ThreadSessionObservation = { native: state(native), gateway: state(gateway) };
       if (connection.id === BOAT_MCP_CONNECTION_ID) {
         for (const route of ["native", "gateway"] as const) {
@@ -5975,6 +6034,11 @@ export class McpConnectionGatewayService {
         ...(typeof values.connectionId === "string" ? { connectionId: values.connectionId } : {}),
       });
     }
+    if (operation === "broker/boat-gateway-denied") {
+      if (typeof values.scopeKey !== "string") throw new Error("Invalid Boat gateway scope.");
+      await this.observeGatewaySelection(BOAT_MCP_CONNECTION_ID, values.scopeKey)?.();
+      return true;
+    }
     if (operation === "broker/thread-session-states" || operation === "broker/reconnect-thread") {
       if (typeof values.threadId !== "string" || !values.threadId || typeof values.backend !== "string"
         || !(values.backend === "codex" || values.backend === "claude" || isAcpBackendId(values.backend))) {
@@ -6235,6 +6299,7 @@ export class McpConnectionGatewayService {
           ),
           token,
         });
+        this.noteBoatExecution(token);
       }
       return { token };
     }
@@ -7190,7 +7255,7 @@ let mcpConnectionGatewayService: McpConnectionGatewayService | undefined;
  */
 function readGrantThread(
   scope: string | undefined,
-): { backend?: string; threadId: string } | undefined {
+): { backend?: string; threadId: string; delegated?: boolean } | undefined {
   const value = scope?.trim();
   if (!value) return undefined;
   if (!value.startsWith("[")) return { threadId: value };
@@ -7204,7 +7269,7 @@ function readGrantThread(
       && typeof parsed[2] === "string"
       && parsed[2]
     ) {
-      return { backend: parsed[1], threadId: parsed[2] };
+      return { backend: parsed[1], threadId: parsed[2], delegated: parsed.length === 4 };
     }
   } catch {
     // Not a thread scope.
