@@ -222,9 +222,15 @@ pages retry automatically with backoff. For an expired page or new activity,
 refresh the affected computer to reload the browsed range. The phone replaces
 those pages together only after they all load.
 
-An approved sender can submit one pending reply per thread, with up to
-16 KiB of text. The phone stores each ID and pending reply in the device Keychain before
-transmission. Pending replies for a pairing share 128 KiB including metadata.
+An approved sender can submit replies with up to 16 KiB of text. The phone
+stores each ID and pending reply in the device Keychain before transmission.
+It takes another reply in the same thread once the computer confirms every
+earlier one there as queued. Each keeps its own receipt, and the computer keeps
+their order. A reply whose delivery is unknown or failed blocks that thread's
+composer until it is resolved. A queued answer counts only for the current
+connection, so the phone asks again after it reconnects. An app version from before
+this change cannot open a pairing that holds two replies for one thread. It
+keeps them, and shows a storage error until the app is updated again. Pending replies for a pairing share 128 KiB including metadata.
 If a new reply would exceed that limit, the draft stays unsent. Use **Check delivery**
 on earlier replies to free space before trying again.
 The computer validates the pinned device, grant and local thread,
@@ -238,7 +244,8 @@ it to an empty draft before clearing the receipt. Check the thread before
 sending another copy. Clearing the receipt cannot cancel work on the computer.
 While a thread is working, the composer offers **Steer** and **Queue**. Steer
 is selected first and puts the reply into the running turn at its next step.
-Queue holds it for a turn of its own. If the turn ends first, or the provider
+Queue holds it for a turn of its own. A steer sent after a queued reply waits
+behind it. If the turn ends first, or the provider
 cannot steer, a steered reply starts or waits for the next turn. Both choices
 need CONNECT v11 on the phone, the thread's computer and any gateway between
 them. Without it the phone queues every reply.
