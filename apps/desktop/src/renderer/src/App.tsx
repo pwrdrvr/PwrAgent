@@ -277,7 +277,7 @@ import {
   useThreadTodos,
 } from "./features/thread-todos/useThreadTodos";
 import { useInboxFleet } from "./features/thread-todos/useInboxFleet";
-import { threadInboxProject, type InboxThreadProject } from "./features/thread-todos/inbox-project";
+import { useThreadTitlesAndProjects } from "./features/thread-todos/useThreadTitlesAndProjects";
 import { useThreadTodoStaleness } from "./features/thread-todos/stale-todo-keep-active";
 import { newestResolvedFirst } from "./features/thread-todos/busy-thread-todos";
 import { StackRailContext } from "./features/stacks/stack-presentation";
@@ -3062,23 +3062,7 @@ function DesktopAppShell(props: {
   const threadProviders = useStableThreadProviders(
     directoryIndexCounts?.providers ?? directoryIndexCounts?.backends,
   );
-  const localThreadTitles = useMemo(() => {
-    const titles = new Map<string, string>();
-    for (const thread of navigation.threads) {
-      titles.set(threadSummaryIdentityKey(thread), thread.title);
-    }
-    return titles;
-  }, [navigation.threads]);
-  // The project each thread files under, by its primary workspace, as
-  // the sidebar groups it.
-  const localThreadProjects = useMemo(() => {
-    const projects = new Map<string, InboxThreadProject>();
-    for (const thread of navigation.threads) {
-      const project = threadInboxProject(thread);
-      if (project) projects.set(threadSummaryIdentityKey(thread), project);
-    }
-    return projects;
-  }, [navigation.threads]);
+  const { titles: localThreadTitles, projects: localThreadProjects } = useThreadTitlesAndProjects(navigation.threads);
   // What the selected thread shows is on screen: its cards in the stack and
   // its waits in the transcript. Marked only while the window has focus, so
   // a thread left selected behind another app still counts what arrives.
