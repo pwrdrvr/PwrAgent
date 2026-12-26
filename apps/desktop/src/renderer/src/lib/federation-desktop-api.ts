@@ -166,6 +166,9 @@ export function scopeDesktopApiToFederationTarget(
     revealPwrSuiteInstaller: undefined,
     onPwrSuiteInstaller: undefined,
     openPath: undefined,
+    // It searches this machine, where a peer's project has no files.
+    searchProject: undefined,
+    cancelProjectSearch: undefined,
     revealPath: undefined,
     resolveTranscriptFiles: resolveTranscriptFiles
       ? async (request) => await resolveTranscriptFiles({ ...request, federationTarget })

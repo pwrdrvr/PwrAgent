@@ -16,11 +16,12 @@ export const MAX_EMBEDDING_FILE_INPUTS = 500;
 const MAX_CHUNKS = 4096;
 const MAX_CELLS = MAX_EMBEDDING_FILE_INPUTS * EMBEDDING_LIMITS.maxDimensions;
 type Part = { text: string; page?: number };
+/** Paths that usually hold credentials. Their text is never read for a model. */
+export const SENSITIVE_PATH = /(?:^|[\\/])(?:\.ssh|\.aws|\.gnupg|\.env(?:\.[^\\/]*)?|\.credentials\.json|auth\.json|\.npmrc|\.netrc|\.git-credentials)(?:[\\/]|$)/iu;
 type Source = { sourceIndex: number; chunkIndex: number; page?: number };
 
 export function requireLocalPath(path: string, access: DecisionFileAccess) {
-  const sensitive = /(?:^|[\\/])(?:\.ssh|\.aws|\.gnupg|\.env(?:\.[^\\/]*)?|\.credentials\.json|auth\.json|\.npmrc|\.netrc|\.git-credentials)(?:[\\/]|$)/iu;
-  if (sensitive.test(path) || !isAbsolute(path) || !checkHostFilePathSafety(path, { approvedRoots: access.allowedRoots }).ok) {
+  if (SENSITIVE_PATH.test(path) || !isAbsolute(path) || !checkHostFilePathSafety(path, { approvedRoots: access.allowedRoots }).ok) {
     throw new DecisionFileError("file_access_denied", "Expected an absolute local file path.");
   }
 }
@@ -60,6 +61,15 @@ export function* documentChunks(text: string, limit: number) {
   }
 }
 
+/** How many UTF-8 bytes of text one input may hold beside the purpose prefix. */
+export function embeddingInputByteLimit(space: EmbeddingSpace, purpose: EmbeddingPurpose): number {
+  // A conservative byte bound for the pinned WordPiece model leaves room
+  // for special tokens. A manual server's tokenizer is unknown.
+  const managed = space.configVersion === MANAGED_EMBEDDING_REVISION;
+  return (managed ? MANAGED_EMBEDDING_MODEL.context - 8 : EMBEDDING_LIMITS.maxInputBytes)
+    - Buffer.byteLength(purpose === "query" ? space.queryPrefix : space.documentPrefix);
+}
+
 function decode(bytes: Buffer) {
   const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   if (text.includes("\0")) throw new EmbeddingError("invalid_input");
@@ -81,11 +91,7 @@ export async function prepareEmbeddingDocuments(
   let remainingChars = DECISION_INPUT_FILE_MAX_BYTES;
   let mapped = false;
   const prefix = purpose === "query" ? space.queryPrefix : space.documentPrefix;
-  // A conservative byte bound for the pinned WordPiece model leaves room
-  // for special tokens. A manual server's tokenizer is unknown.
-  const managed = space.configVersion === MANAGED_EMBEDDING_REVISION;
-  const limit = (managed ? MANAGED_EMBEDDING_MODEL.context - 8 : EMBEDDING_LIMITS.maxInputBytes)
-    - Buffer.byteLength(prefix);
+  const limit = embeddingInputByteLimit(space, purpose);
 
   function split(parts: Part[]) {
     const chunks: Part[] = [];

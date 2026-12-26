@@ -1,6 +1,9 @@
 import { ownerCapabilities, subscribeLocalTranscript } from "./app-server/owner-capabilities";
 import { KnowledgeService } from "./knowledge/knowledge-service";
 import { embeddingAgentTool } from "./agent-tools/pwragent-embeddings-tool";
+import { buildProjectSearchTool } from "./agent-tools/project-search-tool";
+import { createOwnerProjectSearch } from "./project-search/owner-project-search";
+import { createProjectSearchService } from "./project-search/project-search-service";
 import { createOwnerEmbeddingRuntime } from "./embeddings/embedding-runtime";
 import { installManagedEmbeddingArtifacts, readManagedEmbeddingArtifacts } from "./embeddings/managed-embedding-artifacts";
 import { managedEmbeddingAvailable, MANAGED_EMBEDDING_REVISION } from "./embeddings/managed-embedding-manifest";
@@ -691,7 +694,22 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       privateStorageRoots: [...registry.getLocalFilePrivateStorageRoots(), resolvePwragentRoot()],
     }),
   ));
+  const projectSearch = createProjectSearchService({
+    privateStorageRoots: () => [...registry.getLocalFilePrivateStorageRoots(), resolvePwragentRoot()],
+  });
+  registry.setProjectSearchTool(buildProjectSearchTool({
+    service: projectSearch,
+    embeddings: mcpEmbeddings,
+    workspace: ({ backend, threadId }) => registry.resolveThreadWorkspaceCwd(backend, threadId),
+    roots: ({ backend, threadId }) => registry.resolveThreadFileAccessRoots(backend, threadId),
+  }));
   const service = initializeDesktopAppServerService();
+  const searchProject = createOwnerProjectSearch({
+    service: projectSearch,
+    embeddings,
+    projectDirectory: (directoryKey) => service.projectDirectory(directoryKey),
+    threadDirectory: (backend, threadId) => registry.resolveThreadWorkspaceCwd(backend, threadId),
+  });
   ownerSubscriptions.add(installGithubMergeStackTransport({
     requestGithubForOperatorMergePreflight: (...args) => service.getForgeCiClient().requestGithubForOperatorMergePreflight(...args),
   }));
@@ -2881,7 +2899,7 @@ wireOwnerRendererEvents();
   if (bootMode === "active-profile") void getManagedConnect().run({ action: "restore" });
   const outpost: OutpostOwner = federationRuntime;
   return {
-    isRunning, registry, service, config, settings, embeddings, knowledge, managedEmbeddings, federationRuntime: outpost, messagingRuntime,
+    isRunning, registry, service, config, settings, embeddings, searchProject, knowledge, managedEmbeddings, federationRuntime: outpost, messagingRuntime,
     mcpGateway, scheduledActions, automations, leaseManager, federationLease, messagingLease,
     queues, resourceCheckouts, factoryAdmission, factoryBranchReview, factoryScaling,
     factoryPublication: factoryCommands?.factoryPublication,

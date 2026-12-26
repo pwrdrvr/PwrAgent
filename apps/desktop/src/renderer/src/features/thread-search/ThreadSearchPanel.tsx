@@ -10,7 +10,6 @@ import {
   type FormEvent,
   type KeyboardEvent,
   type ReactElement,
-  type ReactNode,
 } from "react";
 import {
   NAVIGATION_GIT_FILTER_KINDS,
@@ -33,7 +32,6 @@ import {
   matchesThreadSearchMachineFilter,
   parseThreadSearchFilterQuery,
   serializeThreadSearchFilterQuery,
-  threadSearchTextTerms,
   matchesThreadSearchProjects,
   type ThreadSearchMachineOption,
 } from "@pwragent/shared/thread-search-query";
@@ -53,6 +51,7 @@ import {
   type ThreadSearchResponse,
   type ThreadSearchResult,
 } from "@pwragent/shared/contracts/thread-search";
+import type { DesktopApplicationDiscoveryCandidate } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../lib/desktop-api";
 import {
   describeRemotePeerOffline,
@@ -67,6 +66,13 @@ import { useProviderChipNeeded } from "../navigation/provider-chip-visibility";
 import { useThreadProviderLabel } from "../../lib/thread-provider-label";
 import { formatFullTimestamp, formatRelativeTime } from "../navigation/thread-time";
 import { ProjectSearchInput } from "./ProjectSearchInput";
+import {
+  createProjectSearchState,
+  ProjectSearchPanel,
+  type ProjectSearchState,
+  type ProjectSearchThread,
+} from "./ProjectSearchPanel";
+import { highlightSnippet } from "./highlight-snippet";
 import { mergeAgentMatches, mergePrNumberMatches } from "./thread-match";
 import {
   BranchIcon,
@@ -81,10 +87,14 @@ import {
 /** Result order: the search's own ranking, or the latest activity first. */
 export type ThreadSearchSort = "relevance" | "latest";
 
+/** What the screen looks through. */
+export type ThreadSearchSubject = "threads" | "files";
+
 type ThreadSearchPanelSnapshot = {
   query: string;
   response: ThreadSearchResponse | undefined;
   sort: ThreadSearchSort;
+  subject: ThreadSearchSubject;
   /**
    * A search asked for from outside the panel (⌘K's "search all") that has
    * not produced a response yet. A new object per request, so asking again
@@ -109,6 +119,8 @@ export type ThreadSearchPanelState = {
   setQuery: (query: string) => void;
   setResponse: (response: ThreadSearchResponse | undefined) => void;
   setSort: (sort: ThreadSearchSort) => void;
+  setSubject: (subject: ThreadSearchSubject) => void;
+  files: ProjectSearchState;
   /** Puts `query` in the field and has the panel run it, now or when it mounts. */
   requestSearch: (query: string) => void;
   settleSearchRequest: () => void;
@@ -119,6 +131,7 @@ export function createThreadSearchPanelState(): ThreadSearchPanelState {
     query: "",
     response: undefined,
     sort: "relevance",
+    subject: "threads",
     searchRequest: undefined,
   };
   const listeners = new Set<() => void>();
@@ -128,6 +141,7 @@ export function createThreadSearchPanelState(): ThreadSearchPanelState {
       next.query === snapshot.query
       && next.response === snapshot.response
       && next.sort === snapshot.sort
+      && next.subject === snapshot.subject
       && next.searchRequest === snapshot.searchRequest
     ) {
       return;
@@ -146,9 +160,11 @@ export function createThreadSearchPanelState(): ThreadSearchPanelState {
     setQuery: (query) => update({ query }),
     setResponse: (response) => update({ response }),
     setSort: (sort) => update({ sort }),
+    setSubject: (subject) => update({ subject }),
+    files: createProjectSearchState(),
     // The last search's results go at once, so the screen never opens on
     // them under the new query.
-    requestSearch: (query) => update({ query, response: undefined, searchRequest: {} }),
+    requestSearch: (query) => update({ query, response: undefined, subject: "threads", searchRequest: {} }),
     settleSearchRequest: () => update({ searchRequest: undefined }),
   };
 }
@@ -219,6 +235,8 @@ type ThreadSearchPanelProps = {
    * App supplies it so results survive opening a result.
    */
   state?: ThreadSearchPanelState;
+  /** Enables the Files subject. Omitted where the project files are on another machine. */
+  files?: { thread?: ProjectSearchThread; editorApplication?: DesktopApplicationDiscoveryCandidate };
 };
 
 const MATCH_REASON_LABELS: Record<ThreadSearchMatchReasonKind, string> = {
@@ -252,39 +270,6 @@ export function basename(value: string): string {
   const trimmed = value.replace(/[\\/]+$/, "");
   const cut = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
   return cut >= 0 ? trimmed.slice(cut + 1) : trimmed;
-}
-
-/**
- * Wrap each query token where it appears in a snippet so the matched text
- * reads as a tangerine highlight instead of a flat gray run. React owns the
- * escaping; we only split on literal, regex-escaped tokens.
- */
-export function highlightSnippet(text: string, query: string): ReactNode[] {
-  const tokens = Array.from(
-    new Set(
-      threadSearchTextTerms(query)
-        .map((term) => term.text.toLowerCase())
-        .filter((token) => token.length >= 2),
-    ),
-  ).sort((a, b) => b.length - a.length);
-  if (tokens.length === 0) {
-    return [text];
-  }
-  const escaped = tokens.map((token) => token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-  const splitter = new RegExp(`(${escaped.join("|")})`, "ig");
-  const tokenSet = new Set(tokens);
-  return text
-    .split(splitter)
-    .filter((part) => part.length > 0)
-    .map((part, index) =>
-      tokenSet.has(part.toLowerCase()) ? (
-        <mark key={index} className="thread-search-result__mark">
-          {part}
-        </mark>
-      ) : (
-        <span key={index}>{part}</span>
-      ),
-    );
 }
 
 // One timer for every age label on screen, running only while one is.
@@ -796,6 +781,8 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
   // typed query, so a keystroke renders the form and nothing else here.
   const response = useSyncExternalStore(store.subscribe, () => store.getSnapshot().response);
   const sort = useSyncExternalStore(store.subscribe, () => store.getSnapshot().sort);
+  const subject = useSyncExternalStore(store.subscribe, () => store.getSnapshot().subject);
+  const canSearchFiles = Boolean(props.files && props.desktopApi?.searchProject);
   const [helpOpen, setHelpOpen] = useState(false);
   const helpId = useId();
   // A search asked for before the panel mounted starts in its first effect;
@@ -993,6 +980,60 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
 
   const resultCount = response?.results.length ?? 0;
 
+  const header = (
+    <ThreadPlaceholderHeader
+      desktopApi={props.desktopApi}
+      title="Search"
+      onOpenMessagingActivity={props.onOpenMessagingActivity}
+      onOpenMessagingSettings={props.onOpenMessagingSettings}
+      layout={
+        props.layout ? { ...props.layout, railToggleDisabled: true } : undefined
+      }
+      masthead={props.masthead}
+      history={props.history}
+    />
+  );
+  const subjectSwitch = canSearchFiles ? (
+    <div aria-label="Search in" className="thread-search-sort thread-search-subject" role="group">
+      {(["threads", "files"] as const).map((option) => (
+        <button
+          key={option}
+          aria-pressed={subject === option}
+          className="thread-search-sort__option"
+          type="button"
+          onClick={() => store.setSubject(option)}
+        >
+          {option === "threads" ? "Threads" : "Files"}
+        </button>
+      ))}
+    </div>
+  ) : null;
+
+  if (canSearchFiles && subject === "files") {
+    return (
+      <section
+        className="thread-view thread-search"
+        aria-label="File search"
+        onKeyDown={(event) => {
+          if (event.defaultPrevented || event.nativeEvent.isComposing || event.key !== "Escape" || !props.onClose) return;
+          event.preventDefault();
+          props.onClose();
+        }}
+      >
+        {header}
+        <div className="thread-search__body">
+          {subjectSwitch}
+          <ProjectSearchPanel
+            desktopApi={props.desktopApi}
+            state={store.files}
+            thread={props.files?.thread}
+            editorApplication={props.files?.editorApplication}
+          />
+        </div>
+      </section>
+    );
+  }
+
   return (
     <section
       className="thread-view thread-search"
@@ -1012,19 +1053,10 @@ export function ThreadSearchPanel(props: ThreadSearchPanelProps) {
         }
       }}
     >
-      <ThreadPlaceholderHeader
-        desktopApi={props.desktopApi}
-        title="Search"
-        onOpenMessagingActivity={props.onOpenMessagingActivity}
-        onOpenMessagingSettings={props.onOpenMessagingSettings}
-        layout={
-          props.layout ? { ...props.layout, railToggleDisabled: true } : undefined
-        }
-        masthead={props.masthead}
-        history={props.history}
-      />
+      {header}
 
       <div className="thread-search__body" ref={bodyRef}>
+        {subjectSwitch}
         {props.allMachines ? (
           <div className="thread-search__all-machines-badge">
             <AllMachinesTag />

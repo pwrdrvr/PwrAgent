@@ -18,6 +18,7 @@ const chromiumTraceUtility = "src/main/shell/diagnostics/chromium-trace-utility.
 const sharedMainWorkerEntries = [
   "src/main/scripts/script-executor.ts",
   "src/main/file-outline/file-outline-worker.ts",
+  "src/main/project-search/project-search-worker.ts",
   "src/main/storage/automation-savings-worker.ts",
   "src/main/state/storage-maintenance-worker.ts",
   "src/main/claude/claude-session-reader-worker.ts",
@@ -165,6 +166,7 @@ it("covers every configured production entry, inline worker, and audio worklet",
   expect(nodeWorkerLaunchers.sort()).toEqual([
     path.join(desktop, "src/main/agent-tools/file-outline-tool.ts"),
     path.join(desktop, "src/main/automation-savings/summary.ts"),
+    path.join(desktop, "src/main/project-search/project-search-service.ts"),
     path.join(desktop, "src/main/scripts/script-runner.ts"),
     path.join(desktop, chromiumTraceUtility),
   ].sort());
