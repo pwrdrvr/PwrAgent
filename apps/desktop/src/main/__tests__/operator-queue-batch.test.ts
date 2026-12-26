@@ -142,7 +142,7 @@ it("accounts once per shared capture and distinguishes routed fallback from ackn
   });
   checkCoverage(await refresh(), threads);
   expect(sent).toHaveLength(5);
-  const metrics = exporter.buildMetricsPayload().resourceMetrics[0].scopeMetrics[0].metrics;
+  const metrics = (await exporter.collectMetricsPayload()).resourceMetrics[0].scopeMetrics[0].metrics;
   function summary(suffix: string) {
     const metric = metrics.find(item => item.name === "pwragent.operator.queue." + suffix);
     if (!metric || !("sum" in metric)) throw new Error("Missing queue counters");
@@ -200,7 +200,7 @@ it("preserves both scopes and records batch mode for preview viewers that still 
   const pending = await rpc.request<unknown[]>({ method: "operatorRequests.listPending", params });
   expect(pending).toHaveLength(2);
   await Promise.all(requests);
-  const counters = exporter.buildMetricsPayload().resourceMetrics[0].scopeMetrics[0].metrics
+  const counters = (await exporter.collectMetricsPayload()).resourceMetrics[0].scopeMetrics[0].metrics
     .find(metric => metric.name === "pwragent.federation.requests");
   if (!counters || !("sum" in counters)) throw new Error("Missing request counters");
   expect(counters.sum.dataPoints).toHaveLength(2);

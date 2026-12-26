@@ -10,7 +10,12 @@ Federation restarts but not app quit. The tool reports the winner as `otlpSource
 (`runtime`, `env`, `settings` or `disabled`). This is local export to the operator's
 own collector, not usage analytics or diagnostic sharing.
 Keep the existing HTTP JSON transport and its loopback check, timeout and backoff.
-One collector routes /v1/metrics, /v1/traces and /v1/logs. No SDK or local trace file.
+One collector routes /v1/metrics, /v1/traces and /v1/logs via the minimal
+OpenTelemetry JavaScript SDK (`@opentelemetry/sdk-metrics`, `@opentelemetry/sdk-trace`,
+`@opentelemetry/sdk-logs`, `@opentelemetry/otlp-exporter-base`, and
+`@opentelemetry/otlp-transformer`) with PwrAgent's own loopback-enforced fetch
+transport (ignoring `OTEL_*` and proxy environment overrides) and no automatic
+HTTP instrumentation or local trace file.
 The private refusal journal remains independent of export.
 
 Use service.name pwragent.desktop or pwragent.headless. Main exports renderer
@@ -72,8 +77,11 @@ for totals. Disabling the exporter removes sampling timers and the recording sin
 
 ## Cost check
 
-On Node 24.22.1 on the development Mac, bundling the exporter alone with esbuild
-(minified Node target, logger stubbed identically) grew from 11,730 to 13,083
-bytes. Median warm module evaluation plus exporter construction over 301 runs
-went from 39 to 45 microseconds. This isolates the transport change and does
-not measure whole Electron startup. Disabled sessions skip exporter construction.
+On Node 24.22.1 on the development Mac, warm `Pwf3OtlpExporter` construction
+(including SDK `MeterProvider`, `TracerProvider`, `LoggerProvider`, and all 29
+instruments) measured 42.6 microseconds median over 101 runs. Federation frame
+recording measured 0.017 microseconds/frame with export disabled (zero SDK
+construction) and 2.5 microseconds/frame (~400,000 frames/second) with export
+enabled across 5 counters and 1 histogram per frame; full OTLP/HTTP JSON
+metrics collection and serialization measured ~2 ms per flush. Disabled
+sessions skip exporter construction.

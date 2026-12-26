@@ -367,7 +367,7 @@ describe("DesktopFederationRuntime", () => {
     const fields = (item: { attributes: { key: string; value: { stringValue: string } }[] }) =>
       Object.fromEntries(item.attributes.map(({ key, value }) => [key, value.stringValue]));
     expect(points).toHaveLength(4);
-    expect(points.map((point: { asInt: string }) => point.asInt)).toEqual(["1", "1", "1", "2"]);
+    expect(points.map((point: { asInt: number }) => point.asInt)).toEqual([1, 1, 1, 2]);
     expect(JSON.stringify(metrics)).not.toMatch(/navigation\.(query|trigger|reply|metadata)/);
     const [local, relay, rejected] = points.map(fields);
     expect(local).toMatchObject({ peer: expect.stringMatching(/^peer-/), origin: expect.stringMatching(/^peer-/),

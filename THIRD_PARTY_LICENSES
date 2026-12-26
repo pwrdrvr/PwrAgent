@@ -1053,6 +1053,15 @@ Apache-2.0
 - @discordjs/util@1.2.0 | https://github.com/discordjs/discord.js
 - @discordjs/ws@1.2.3 | https://github.com/discordjs/discord.js
 - @line/bot-sdk@11.5.0 | https://github.com/line/line-bot-sdk-nodejs
+- @opentelemetry/api@1.10.0 | open-telemetry/opentelemetry-js
+- @opentelemetry/core@3.2.0 | open-telemetry/opentelemetry-js
+- @opentelemetry/otlp-exporter-base@0.303.0 | open-telemetry/opentelemetry-js
+- @opentelemetry/otlp-transformer@0.303.0 | open-telemetry/opentelemetry-js
+- @opentelemetry/resources@3.2.0 | open-telemetry/opentelemetry-js
+- @opentelemetry/sdk-logs@3.2.0 | https://github.com/open-telemetry/opentelemetry-js
+- @opentelemetry/sdk-metrics@3.2.0 | open-telemetry/opentelemetry-js
+- @opentelemetry/sdk-trace@3.2.0 | open-telemetry/opentelemetry-js
+- @opentelemetry/semantic-conventions@1.45.0 | open-telemetry/opentelemetry-js
 - @sigstore/bundle@5.0.0 | https://github.com/sigstore/sigstore-js
 - @sigstore/core@4.0.1 | https://github.com/sigstore/sigstore-js
 - @sigstore/protobuf-specs@0.5.1 | https://github.com/sigstore/protobuf-specs
@@ -2305,6 +2314,15 @@ SOFTWARE.
 
 Applies to:
 - @chevrotain/types@11.1.2 (Apache-2.0)
+- @opentelemetry/api@1.10.0 (Apache-2.0)
+- @opentelemetry/core@3.2.0 (Apache-2.0)
+- @opentelemetry/otlp-exporter-base@0.303.0 (Apache-2.0)
+- @opentelemetry/otlp-transformer@0.303.0 (Apache-2.0)
+- @opentelemetry/resources@3.2.0 (Apache-2.0)
+- @opentelemetry/sdk-logs@3.2.0 (Apache-2.0)
+- @opentelemetry/sdk-metrics@3.2.0 (Apache-2.0)
+- @opentelemetry/sdk-trace@3.2.0 (Apache-2.0)
+- @opentelemetry/semantic-conventions@1.45.0 (Apache-2.0)
 - b4a@1.9.0 (Apache-2.0)
 - bare-events@2.9.2 (Apache-2.0)
 - bare-fs@4.8.1 (Apache-2.0)
