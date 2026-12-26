@@ -50,10 +50,10 @@ import { listingDiagnostics } from "../diagnostics/listing-diagnostics";
 import { getMainLogger } from "../log";
 import { withCodexRequestActivity } from "../codex-app-server/request-activity";
 import { PR_METADATA_PRIORITY, SharedPrMetadataRead, type PrMetadataDemand } from "../pr-status/pr-metadata-process";
-import { getDesktopStackReader, StackReadObservation } from "../stacks/stack-reader";
+import { getDesktopStackReader, stackMemberships, StackReadObservation } from "../stacks/stack-reader";
 import type { StackCheckoutSource } from "../diagnostics/git-subprocess-diagnostics";
 import {
-  compactStackMembership, MAX_COMPACT_STACK_MEMBERSHIPS, STACK_DETAIL_REUSE_MS,
+  indexStackMembershipsByPosition, MAX_COMPACT_STACK_MEMBERSHIPS, STACK_DETAIL_REUSE_MS,
   type CompactStackMembership, type SelectedStackLayer, type StackSummary,
 } from "@pwragent/shared/stacks/stack-status";
 import { resolveLifecycleState, selectLeadPullRequest } from "@pwragent/shared/pull-request-rollup";
@@ -200,6 +200,7 @@ function stackInputEpoch(registry: DesktopBackendRegistry): { value: number } | 
 }
 
 type StackProjectionRecord = {
+  displayStackKeys?: NavigationQueryIndex["displayStackKeys"];
   stacks: StackSummary[];
   settledThreads: ReadonlySet<string>;
   prScope?: StackPrRelevanceScope;
@@ -597,6 +598,7 @@ function stripSidebarStackFields(index: NavigationQueryIndex): NavigationQueryIn
     ? createNavigationQuerySnapshot({
         ...index,
         stacks: undefined,
+        displayStackKeys: undefined,
         threads: index.threads.map((row) => {
           if (row.stackMemberships === undefined && row.stackLeadPrKey === undefined) return row;
           const { stackMemberships: _members, stackLeadPrKey: _lead, ...rest } = row;
@@ -970,6 +972,7 @@ async function readNavigationQueryIndex(
         const combined = createNavigationQuerySnapshot({
           ...viewerLocal,
           stacks: nativeStacks.stacks,
+          displayStackKeys: nativeStacks.displayStackKeys,
           threads,
         }, undefined, share ? nativeStacks : viewerLocal, previous());
         if (stackPrScope) stackPrScopes.set(combined, stackPrScope);
@@ -994,6 +997,7 @@ async function readNavigationQueryIndex(
       // a newer one must not replace it.
       if (!selectedStackDetail && epoch !== undefined && !((latestStackProjections.get(registry)?.epoch ?? -1) > epoch)) {
         latestStackProjections.set(registry, {
+          displayStackKeys: projected.displayStackKeys,
           stacks: projected.stacks ?? [], prScope, overlayStore, epoch, version: sourceVersion, completedAt: Date.now(),
           settledThreads: navigationSettledThreadKeys(local),
         });
@@ -1179,6 +1183,7 @@ function refreshSidebarStacks(read: SidebarStackRead, registry: DesktopBackendRe
       if (!isCurrent()) return;
       if (backend === "all" && startedEpoch !== undefined && owner.coverage?.state === "complete" && live.isCurrent(owner)) {
         latestStackProjections.set(registry, {
+          displayStackKeys: projection?.displayStackKeys,
           stacks: projection?.stacks ?? [], prScope, overlayStore: overlay, epoch: startedEpoch, version, completedAt: Date.now(),
           settledThreads: navigationSettledThreadKeys(owner),
         });
@@ -1376,7 +1381,7 @@ export function getNavigationDirectorySetAnnouncer(): NavigationDirectorySetAnno
 }
 
 type NavigationStackProjection = {
-  projection: Pick<NavigationQueryIndex, "threads" | "stacks"> | undefined;
+  projection: Pick<NavigationQueryIndex, "threads" | "stacks" | "displayStackKeys"> | undefined;
   prScope: StackPrRelevanceScope | undefined;
 };
 const activeStackReads = new Map<string, {
@@ -1512,21 +1517,22 @@ async function projectNavigationStacks(
   for (const row of rows) {
     for (const pr of row.prs) recordPr(pr);
   }
-  const validated = new Map<string, readonly PrSummary[]>(rows.map((row) => [
-    buildThreadIdentityKey(row.source, row.id), row.prs,
-  ]));
   // The successor can reuse witnessed Git results even if the row changed.
   // Keep this read alive once StackReader can start producing that evidence.
   onCheckoutStart?.();
-  const { stacks, catalogs } = await stackReader.read(rows, [], undefined,
+  const { stacks, catalogs, verifiedAttachments } = await stackReader.read(rows, [], undefined,
     (key) => registry.readStackThreadActivity?.(key) ?? Promise.resolve({}),
     new StackReadObservation({ ...demand, checkGitDemand: sidebar?.checkGitDemand, checkoutWaitChanged: sidebar?.checkoutWaitChanged },
-      { source, backend: sidebar?.backend }), async (row, attachmentDemand) => {
-      const prs = await registry.canonicalizeNavigationPullRequests(row.prs, attachmentDemand);
-      validated.set(buildThreadIdentityKey(row.source, row.id), prs);
-      return prs;
-    });
+      { source, backend: sidebar?.backend }), (row, attachmentDemand) =>
+      registry.canonicalizeNavigationPullRequests(row.prs, attachmentDemand));
   signal.throwIfAborted();
+  // Discovery candidates can include stale worktrees. Only explicit links
+  // survive without validation by the checkout that supplied this projection.
+  const validated = new Map<string, readonly PrSummary[]>();
+  for (const row of rows) {
+    const key = buildThreadIdentityKey(row.source, row.id);
+    validated.set(key, verifiedAttachments?.get(key) ?? row.prs.filter((pr) => pr.explicitlyAttached));
+  }
   let incompleteCatalog = false;
   for (const catalog of catalogs) {
     if (catalog.status === "unavailable") {
@@ -1552,30 +1558,35 @@ export function projectBoundNavigationStacks(
   threads: readonly NavigationThreadSummary[],
   stacks: readonly StackSummary[],
   prsByThread?: ReadonlyMap<string, readonly PrSummary[]>,
-): Pick<NavigationQueryIndex, "threads" | "stacks"> | undefined {
-  const localKeys = new Set(threads.filter((thread) => !thread.federation)
-    .map((thread) => buildThreadIdentityKey(thread.source, thread.id)));
-  const memberships = new Map<string, CompactStackMembership[]>();
-  const boundStacks: StackSummary[] = [];
-  for (const stack of stacks) {
-    if (!stack.layers.some((layer) => layer.thread && localKeys.has(layer.thread.key))) continue;
-    boundStacks.push(stack);
-    const detailRevision = stackRevision(stack);
-    const hasOpenPr = stack.layers.some((layer) => layer.pullRequest?.lifecycleState === "open");
-    for (const [offset, layer] of stack.layers.entries()) {
-      if (!layer.thread || !localKeys.has(layer.thread.key)) continue;
-      const entries = memberships.get(layer.thread.key) ?? [];
-      entries.push({ ...compactStackMembership(stack, offset + 1, hasOpenPr)!, detailRevision });
-      memberships.set(layer.thread.key, entries);
-    }
-  }
-  return memberships.size ? { stacks: boundStacks, threads: threads.map((thread) => {
+): Pick<NavigationQueryIndex, "threads" | "stacks" | "displayStackKeys"> | undefined {
+  const local = threads.filter((thread) => !thread.federation);
+  const attachments = prsByThread ?? new Map(local.map((thread) =>
+    [buildThreadIdentityKey(thread.source, thread.id), thread.prs ?? []]));
+  const memberships = stackMemberships(stacks, attachments);
+  const visible = new Map<StackSummary, CompactStackMembership[]>();
+  const displayStackKeys: Record<string, string[]> = {};
+  const rows = threads.map((thread) => {
     if (thread.federation) return thread;
     const key = buildThreadIdentityKey(thread.source, thread.id);
     const entries = memberships.get(key);
-    const preview = entries && previewStackMemberships(entries, prsByThread?.get(key) ?? thread.prs);
-    return preview ? { ...thread, ...preview } : thread;
-  }) } : undefined;
+    if (!entries) return thread;
+    const shared = new Set<string>();
+    const members = entries.map(({ stack, position }) => {
+      if (stack.layers[position - 1]?.thread?.key !== key) shared.add(stack.key);
+      let positions = visible.get(stack);
+      if (!positions) {
+        positions = indexStackMembershipsByPosition(stack);
+        visible.set(stack, positions);
+      }
+      return { ...positions[position - 1]!, detailRevision: stackRevision(stack) };
+    });
+    if (shared.size) displayStackKeys[key] = [...shared];
+    return { ...thread, ...previewStackMemberships(members, attachments.get(key) ?? thread.prs) };
+  });
+  return visible.size ? {
+    stacks: stacks.filter((stack) => visible.has(stack)), threads: rows,
+    ...(Object.keys(displayStackKeys).length ? { displayStackKeys } : {}),
+  } : undefined;
 }
 
 function previewStackMemberships(members: CompactStackMembership[], prs?: readonly PrSummary[]) {
@@ -1626,7 +1637,7 @@ export async function readNavigationStackLayers(ref: NavigationIdentity, signal?
   const registry = getDesktopBackendRegistry();
   const current = currentStackProjection(registry);
   if (current && !current.settledThreads.has(buildThreadIdentityKey(ref.backend, ref.threadId))) {
-    return projectSelectedStackLayers({ threads: [], directories: [], stacks: current.stacks }, ref);
+    return projectSelectedStackLayers({ threads: [], directories: [], stacks: current.stacks, displayStackKeys: current.displayStackKeys }, ref);
   }
   const index = await loadLocalNavigationQueryIndex({
     callerReason: "selected-stack-detail", archiveDisplay: true, includeStacks: true, stackDetailRef: ref, signal,
@@ -1636,7 +1647,8 @@ export async function readNavigationStackLayers(ref: NavigationIdentity, signal?
 
 export function projectSelectedStackLayers(index: NavigationQueryIndex, ref: NavigationIdentity) {
   const key = buildThreadIdentityKey(ref.backend, ref.threadId);
-  const stacks = (index.stacks ?? []).filter((stack) => stack.layers.some((layer) => layer.thread?.key === key));
+  const keys = new Set(index.displayStackKeys?.[key]);
+  const stacks = (index.stacks ?? []).filter((stack) => keys.has(stack.key) || stack.layers.some((layer) => layer.thread?.key === key));
   const revisions = stacks.map(stackRevision);
   return {
     count: stacks.reduce((total, stack) => total + stack.layers.length, 0),

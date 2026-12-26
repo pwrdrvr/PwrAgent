@@ -52,6 +52,24 @@ confirms the same mergeability for a new base commit, the registry persists
 the new baseline. A base-only update publishes a status event for an open
 GitHub stack member, whose stack projection uses the exact base commit.
 
+A complete GitHub stack response supplies the bottom-first position of every
+member, keyed by repository and PR number. The owner updates existing registry
+entries without advancing their freshness. Later observations and newly
+attached PRs use the same in-memory index. A missing GraphQL stack field
+cannot displace that list. A replacement list can reorder or remove members.
+Polling and transcript reads share an in-flight request. Merge preflight
+still verifies the live list independently. The cache orders observations by
+request start, including the original registration when a tool needs a
+readback. A late answer cannot replace a newer observation of the same stack.
+
+Multiple threads can show a PR's position through verified automatic or
+explicit attachments. Renames use the canonical repository key. A layer
+without a unique repair owner still appears in the full detail collection
+even beyond the compact preview. Displaying a position neither attaches
+other PRs to the thread nor authorizes an operation on the stack. When this
+owner does not monitor the PR, it invalidates the stack view without
+broadcasting its local checks or lifecycle over a monitoring peer's status.
+
 **Every path that serves PR chips to a client MUST canonicalize the
 overlay rows through the status registry.** The seam is the injected
 `ThreadPullRequestCanonicalizer` (`setThreadPullRequestCanonicalizer`,

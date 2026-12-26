@@ -32,6 +32,8 @@ function readOwnerRows(value: unknown): readonly NavigationIdentity[] | undefine
 
 // A known thread's point summary may have changed without a membership change.
 export const NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD = "navigation/threadSummary/updated";
+/** Stack projections changed without a locally authoritative PR status. */
+export const NAVIGATION_STACK_MEMBERSHIP_UPDATED_METHOD = "navigation/stackMembership/updated";
 // The owner has already published the new observation. Viewers still need to refetch.
 export const NAVIGATION_LIVE_INDEX_RECONCILED_METHOD = "navigation/liveIndex/reconciled";
 
@@ -201,6 +203,7 @@ export function navigationPullRequestKeysMayMatch(left: string, right: string): 
 // Never list one that can move a thread to another worktree: a worktree notice
 // reads only the batches whose held rows show its path.
 const THREAD_ROW_ONLY_METHODS = new Set([
+  NAVIGATION_STACK_MEMBERSHIP_UPDATED_METHOD,
   NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD,
   NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD,
   "thread/dependencies/updated", "thread/scheduledAction/updated", "thread/operatorRequests/changed",
@@ -234,6 +237,7 @@ export function navigationInvalidationMayChangeMembership(sourceMethod: unknown)
 // Row-only notices that name a worktree, repository or pull request. Any number
 // of threads can show it, so a thread id beside it does not bound the change.
 const SHARED_ROW_RESOURCE_METHODS = new Set([
+  NAVIGATION_STACK_MEMBERSHIP_UPDATED_METHOD,
   NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD,
   "navigation/threadGitWorkingState/updated", "navigation/directoryGitStatus/updated", "pullRequest/status/updated",
 ]);

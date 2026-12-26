@@ -1,4 +1,4 @@
-import type { PrSummary } from "@pwragent/shared/contracts/navigation";
+import type { PrGithubStack, PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { GhStack } from "@pwragent/shared/stacks/catalog";
 import type { StackLayerHealth } from "@pwragent/shared/stacks/stack-status";
 import type { ForgeRepository } from "../pr-status/forge-tool-contract";
@@ -58,6 +58,19 @@ const MIN_READ_INTERVAL_MS = 60_000;
 const REFRESH_OPEN_STACK_MS = 10 * 60_000;
 
 const stacks = new Map<string, GithubForgeStack>();
+let observationOrder = 0;
+const observations = new WeakMap<GithubForgeStack, { at: number; hasOpen: boolean; order: number }>();
+
+// Membership belongs to the whole REST answer. A PR poll can omit stackEntry,
+// and the first status for a member may arrive after this answer.
+const places = new Map<string, PrGithubStack>();
+type StackListener = (stack: GithubForgeStack, previous?: GithubForgeStack) => void;
+const listeners = new Set<StackListener>();
+
+export function onGithubForgeStackRecorded(listener: StackListener): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
 
 const stackKey = (repository: string, number: number) => `${repository}#${number}`;
 
@@ -78,12 +91,14 @@ export function parseGithubForgeStack(
   const body = value && typeof value === "object" ? value as { base?: { ref?: unknown } | null; pull_requests?: unknown } : undefined;
   const trunk = typeof body?.base?.ref === "string" && body.base.ref ? body.base.ref : undefined;
   if (!trunk || !Array.isArray(body?.pull_requests) || !body.pull_requests.length) return undefined;
+  const seen = new Set<number>();
   const layers: GithubForgeStackLayer[] = [];
   for (const raw of body.pull_requests as RawLayer[]) {
     const layerNumber = raw?.number;
     const branch = raw?.head?.ref;
     if (typeof layerNumber !== "number" || !Number.isSafeInteger(layerNumber) || layerNumber < 1
-      || typeof branch !== "string" || !branch) return undefined;
+      || typeof branch !== "string" || !branch || seen.has(layerNumber)) return undefined;
+    seen.add(layerNumber);
     const merged = typeof raw.merged_at === "string" && raw.merged_at.length > 0;
     layers.push({
       number: layerNumber, branch,
@@ -96,11 +111,55 @@ export function parseGithubForgeStack(
   return { repository: githubForgeStackRepository(repository), number, trunk, layers };
 }
 
-export function recordGithubForgeStack(stack: GithubForgeStack): void {
+function removeStack(stack: GithubForgeStack): void {
+  stacks.delete(stackKey(stack.repository, stack.number));
+  for (const layer of stack.layers) {
+    const key = stackKey(stack.repository, layer.number);
+    if (places.get(key)?.number === stack.number) places.delete(key);
+  }
+}
+
+/**
+ * Take the order before dispatch, including for tool requests whose stack
+ * number is only known from the response. Merge checks use their own live
+ * answer even when a newer observation already owns the display cache.
+ */
+export function beginGithubForgeStackRead() {
+  const order = ++observationOrder;
+  return (stack: GithubForgeStack, at = Date.now()) => storeGithubForgeStack(stack, at, order);
+}
+
+export function recordGithubForgeStack(stack: GithubForgeStack, at = Date.now()): void {
+  storeGithubForgeStack(stack, at, ++observationOrder);
+}
+
+function storeGithubForgeStack(stack: GithubForgeStack, at: number, order: number): boolean {
   const key = stackKey(stack.repository, stack.number);
-  stacks.delete(key);
+  const previous = stacks.get(key);
+  if (previous && observations.get(previous)!.order >= order) return false;
+  if (previous) removeStack(previous);
   stacks.set(key, stack);
-  if (stacks.size > MAX_STACKS) stacks.delete(stacks.keys().next().value!);
+  observations.set(stack, { at, order, hasOpen: stack.layers.some((layer) => layer.open) });
+  stack.layers.forEach((layer, index) => {
+    places.set(stackKey(stack.repository, layer.number), { number: stack.number, position: index + 1, size: stack.layers.length });
+  });
+  if (stacks.size > MAX_STACKS) removeStack(stacks.values().next().value!);
+  for (const listener of listeners) listener(stack, previous);
+  return true;
+}
+
+export function githubForgeStackPlace(repository: string, number: number): PrGithubStack | undefined {
+  return places.get(stackKey(repository.toLowerCase(), number));
+}
+
+/** A complete list supersedes partial status fields, including after a removal. */
+export function withGithubForgeStack(pr: PrSummary): PrSummary {
+  const repository = githubForgeStackRepository({ host: pr.provider, owner: pr.org, repo: pr.repo });
+  const place = githubForgeStackPlace(repository, pr.number);
+  if (place) return pr.githubStack === place ? pr : { ...pr, githubStack: place };
+  if (!pr.githubStack || !readGithubForgeStack(repository, pr.githubStack.number)) return pr;
+  const { githubStack: _removed, ...rest } = pr;
+  return rest;
 }
 
 export function readGithubForgeStack(repository: string, number: number): GithubForgeStack | undefined {
@@ -115,6 +174,7 @@ export function githubForgeStacksIn(repository: string): GithubForgeStack[] {
 /** For tests: start from a process that has read no stack. */
 export function forgetGithubForgeStacks(): void {
   stacks.clear();
+  places.clear();
 }
 
 /**
@@ -155,8 +215,8 @@ export function githubForgeStackReadReason(pr: PrSummary, known: GithubForgeStac
   if (!place) return undefined;
   if (!known) return "first seen";
   if (known.layers.length !== place.size) return "size changed";
-  const layer = known.layers.find((candidate) => candidate.number === pr.number);
-  if (!layer) return "member missing";
+  const layer = known.layers[place.position - 1];
+  if (layer?.number !== pr.number) return "member missing";
   if (layer.open !== (pr.lifecycleState === "open")) return "member state changed";
   if (pr.baseRefName && layer.base && pr.baseRefName !== layer.base) return "member retargeted";
   return undefined;
@@ -167,46 +227,58 @@ export function githubForgeStackReadReason(pr: PrSummary, known: GithubForgeStac
  * read per stack at a time, at most one a minute per stack.
  */
 export class GithubForgeStackDiscovery {
-  private readonly inFlight = new Set<string>();
+  private readonly inFlight = new Map<string, Promise<unknown>>();
   private readonly lastRead = new Map<string, number>();
 
   constructor(private readonly options: {
     read: (repository: ForgeRepository, path: string) => Promise<unknown>;
-    learned: (stack: GithubForgeStack) => void;
+    learned?: (stack: GithubForgeStack) => void;
     now?: () => number;
   }) {}
 
+  /** Transcript and poll reads share a request. Merge preflight must always read live. */
+  readMembers(repository: ForgeRepository, number: number): Promise<unknown> {
+    const key = stackKey(githubForgeStackRepository(repository), number);
+    const pending = this.inFlight.get(key);
+    if (pending) return pending;
+    const record = beginGithubForgeStackRead();
+    this.lastRead.delete(key);
+    this.lastRead.set(key, (this.options.now ?? Date.now)());
+    if (this.lastRead.size > MAX_STACKS) this.lastRead.delete(this.lastRead.keys().next().value!);
+    const path = `repos/${encodeURIComponent(repository.owner)}/${encodeURIComponent(repository.repo)}/stacks/${number}`;
+    const work = this.options.read(repository, path).then((value) => {
+      const stack = parseGithubForgeStack(repository, number, value);
+      if (stack) {
+        if (!record(stack, (this.options.now ?? Date.now)())) return undefined;
+        this.options.learned?.(stack);
+      }
+      return value;
+    }).finally(() => this.inFlight.delete(key));
+    this.inFlight.set(key, work);
+    return work;
+  }
+
   observe(prs: readonly PrSummary[]): void {
-    for (const pr of prs) {
+    const now = (this.options.now ?? Date.now)();
+    for (const observed of prs) {
+      const pr = observed.githubStack ? observed : withGithubForgeStack(observed);
       const place = pr.githubStack;
       if (!place || !pr.org || !pr.repo) continue;
       const repository: ForgeRepository = { provider: "github", host: pr.provider, owner: pr.org, repo: pr.repo };
       const key = stackKey(githubForgeStackRepository(repository), place.number);
-      const known = stacks.get(key);
-      const now = (this.options.now ?? Date.now)();
+      if (this.inFlight.has(key)) continue;
       const since = now - (this.lastRead.get(key) ?? -Infinity);
+      if (since >= 0 && since < MIN_READ_INTERVAL_MS) continue;
+      const known = stacks.get(key);
+      const observation = known && observations.get(known);
+      const age = observation ? now - observation.at : 0;
       const reason = githubForgeStackReadReason(pr, known)
-        ?? (known?.layers.some((layer) => layer.open) && since >= REFRESH_OPEN_STACK_MS ? "open layers unread" : undefined);
-      if (!reason || this.inFlight.has(key)) continue;
-      if (since < MIN_READ_INTERVAL_MS) continue;
-      this.lastRead.set(key, now);
-      if (this.lastRead.size > MAX_STACKS) this.lastRead.delete(this.lastRead.keys().next().value!);
-      this.inFlight.add(key);
-      const path = `repos/${encodeURIComponent(pr.org)}/${encodeURIComponent(pr.repo)}/stacks/${place.number}`;
-      void this.options.read(repository, path)
-        .then((value) => {
-          const stack = parseGithubForgeStack(repository, place.number, value);
-          if (!stack) {
-            log.debug("GitHub stack read returned no usable members", { stack: key, reason });
-            return;
-          }
-          recordGithubForgeStack(stack);
-          this.options.learned(stack);
-        })
+        ?? (observation?.hasOpen && (age < 0 || age >= REFRESH_OPEN_STACK_MS) ? "open layers unread" : undefined);
+      if (!reason) continue;
+      void this.readMembers(repository, place.number)
         .catch((error: unknown) => log.debug("GitHub stack read failed", {
           stack: key, reason, error: error instanceof Error ? error.message : String(error),
-        }))
-        .finally(() => this.inFlight.delete(key));
+        }));
     }
   }
 }

@@ -252,9 +252,8 @@ import { prGitSubprocessCaller, type StackCheckoutSource } from "../diagnostics/
 import { getDesktopStackReader, StackReadObservation, stackMemberships, type StackReader, type StackThreadActivity } from "../stacks/stack-reader";
 import {
   GithubForgeStackDiscovery,
-  githubForgeStackRepository,
-  parseGithubForgeStack,
-  recordGithubForgeStack,
+  onGithubForgeStackRecorded,
+  withGithubForgeStack,
   type GithubForgeStack,
 } from "../stacks/github-forge-stacks";
 import type {
@@ -787,6 +786,7 @@ import { PrPollingScheduler } from "../pr-status/pr-polling-scheduler";
 import { TranscriptPrSubscriptions } from "../pr-status/transcript-pr-subscriptions";
 import { TranscriptForgeReferences } from "../pr-status/transcript-forge-references";
 import { createForgeReferenceFetchers } from "../pr-status/forge-reference-fetchers";
+import { NAVIGATION_STACK_MEMBERSHIP_UPDATED_METHOD } from "@pwragent/shared/navigation-query-events";
 import { PrThreadIndex } from "../pr-status/pr-thread-index";
 import type { PrPollTarget } from "../pr-status/pr-polling-scheduler";
 import { PrPollingFocusTracker } from "../pr-status/pr-polling-focus";
@@ -1779,20 +1779,16 @@ class DesktopAppServerService {
   /** Reads a GitHub stack's members when the poll shows they may have changed; see the module. */
   private readonly githubForgeStackDiscovery = new GithubForgeStackDiscovery({
     read: async (repository, path) => await this.getForgeCiClient().requestGithub(repository, { path }),
-    learned: (stack) => this.publishGithubForgeStackLearned(stack),
   });
+  private readonly stopStackUpdates = onGithubForgeStackRecorded((stack, previous) =>
+    this.publishGithubForgeStackLearned(stack, previous));
   /** Issue and stack chips' status; PR links stay with `transcriptPrSubscriptions`. */
   private readonly transcriptForgeReferences = new TranscriptForgeReferences({
     fetchers: createForgeReferenceFetchers({
       requestGithub: async (repository, request) => await this.getForgeCiClient().requestGithub(repository, request),
       readGitlab: async (repository, endpoint) => await this.getForgeCiClient().readGitlab(repository, endpoint),
       isAllowed: (identity) => getForgeHostRegistry().isTranscriptHostAllowed(identity.forge, identity.host),
-      onGithubStack: (identity, raw) => {
-        const stack = parseGithubForgeStack(identity, identity.number, raw);
-        if (!stack) return;
-        recordGithubForgeStack(stack);
-        this.publishGithubForgeStackLearned(stack);
-      },
+      readStackMembers: (repository, number) => this.githubForgeStackDiscovery.readMembers(repository, number),
     }),
     // A number learned to be an issue or a stack leaves the PR poll at once.
     onKindsLearned: (identities) => {
@@ -1927,6 +1923,8 @@ class DesktopAppServerService {
   private autoFixEligibilityChanged = false;
   private readonly autoFixPlacementNotifications = new Set<string>();
   private readonly primaryPrThreadsByKey = new PrThreadIndex();
+  /** Includes secondary and settled attachments for display, never for polling authority. */
+  private readonly attachedThreadsByPrKey = new PrThreadIndex();
   // Explicit attachments are candidates for status ownership only. They
   // must never confer primary auto-dispatch or merge eligibility.
   private readonly explicitGithubThreadsByKey = new PrThreadIndex();
@@ -3197,7 +3195,8 @@ class DesktopAppServerService {
     const { stacks } = await this.stackReader.read(threadsWithWorkingState.filter(isActive), this.knownStackPullRequests(), undefined,
       (key) => this.stackThreadActivity(key), new StackReadObservation({}, { source: "owner-navigation" }));
     if (replaceThreadPrAttachments) this.publishedStacks = stacks;
-    const memberships = stackMemberships(stacks);
+    const memberships = stackMemberships(stacks, new Map(threadsWithWorkingState.filter(isActive)
+      .map((thread) => [buildThreadIdentityKey(thread.source, thread.id), thread.prs ?? []])));
     const threadsWithStacks = threadsWithWorkingState.map((thread) => {
       const stacks = memberships.get(buildThreadIdentityKey(thread.source, thread.id));
       return stacks ? { ...thread, stacks } : thread;
@@ -3574,11 +3573,13 @@ class DesktopAppServerService {
     const identity = parseThreadIdentityKey(threadKey);
     // An in-flight lookup can finish after archive removed the subscription.
     if (attachment && identity && getDesktopBackendRegistry().getThreadInfo(identity)?.archived === true) attachment = undefined;
+    const statusKey = (pr: PrSummary) => this.prRepositoryAliases.canonicalizeKey(getPrStatusKey(pr));
+    this.attachedThreadsByPrKey.set(threadKey, (attachment?.prs ?? []).map(statusKey));
     this.primaryPrThreadsByKey.set(threadKey, (this.settledNavigationThreadKeys.has(threadKey) ? [] : attachment?.prs ?? [])
       .filter((pr) => this.matchesPrimaryRepository(pr, attachment?.primaryRepoKey))
-      .map((pr) => getPrStatusKey(this.prRepositoryAliases.canonicalize(pr))));
+      .map(statusKey));
     this.explicitGithubThreadsByKey.set(threadKey, (attachment?.prs ?? [])
-      .filter(isExplicitGithubAttachment).map(getPrStatusKey));
+      .filter(isExplicitGithubAttachment).map(statusKey));
     if (attachment) this.attachedPrsByThreadKey.set(threadKey, attachment);
     else this.attachedPrsByThreadKey.delete(threadKey);
   }
@@ -3978,22 +3979,27 @@ class DesktopAppServerService {
     return prs.some((pr) => getPrStatusKey(pr) === this.prRepositoryAliases.canonicalizeKey(params.prKey));
   }
 
-  private applyPrStatusToAttachments(pr: PrSummary): void {
-    const prKey = getPrStatusKey(pr);
-    for (const [threadKey, attachment] of this.attachedPrsByThreadKey) {
-      let changed = false;
-      const prs = attachment.prs.map((candidate) => {
-        if (getPrStatusKey(candidate) !== prKey) return candidate;
-        changed = true;
-        return normalizePrSummary({
+  private applyPrStatusesToAttachments(prs: readonly PrSummary[]): void {
+    const updates = new Map<string, PrSummary>();
+    const threads = new Set<string>();
+    for (const pr of prs) {
+      const key = this.prRepositoryAliases.canonicalizeKey(getPrStatusKey(pr));
+      const status = this.prStatusRegistry.get(key)?.pr ?? this.prRepositoryAliases.canonicalize(pr);
+      updates.set(key, status);
+      for (const thread of this.attachedThreadsByPrKey.get(key) ?? []) threads.add(thread);
+    }
+    for (const thread of threads) {
+      const attachment = this.attachedPrsByThreadKey.get(thread);
+      if (!attachment) continue;
+      const rows = attachment.prs.map((candidate) => {
+        const pr = updates.get(this.prRepositoryAliases.canonicalizeKey(getPrStatusKey(candidate)));
+        return pr ? normalizePrSummary({
           ...pr,
           linkedDirectoryPaths: candidate.linkedDirectoryPaths,
           ...pullRequestAttachmentIntent(candidate),
-        });
+        }) : candidate;
       });
-      if (changed) {
-        this.attachedPrsByThreadKey.set(threadKey, { ...attachment, prs });
-      }
+      this.attachedPrsByThreadKey.set(thread, { ...attachment, prs: rows });
     }
   }
 
@@ -11561,6 +11567,7 @@ class DesktopAppServerService {
     } = {},
   ): PrStatusObservations {
     const accepted: PrSummary[] = [];
+    const stackObservations: PrSummary[] = [];
     const changed: PrSummary[] = [];
     const cacheChanged: PrSummary[] = [];
     const stackBaseChanged: PrSummary[] = [];
@@ -11578,7 +11585,10 @@ class DesktopAppServerService {
         staleKeys.push(key);
         continue;
       }
-      const pr = stabilizeGithubPrMergeState(current?.pr, normalized);
+      // Inspect the original hint for changes in size or order even while
+      // serving the last complete list. Rejected stale polls cannot refresh it.
+      stackObservations.push(normalized);
+      const pr = withGithubForgeStack(stabilizeGithubPrMergeState(current?.pr, normalized));
       const summaryChanged = !current || !prSummariesEqual([current.pr], [pr]);
       if (summaryChanged || pr.baseSha !== current.pr.baseSha) {
         const transition = computePrStatusTransition(current?.pr, pr);
@@ -11617,9 +11627,9 @@ class DesktopAppServerService {
         pr,
         fetchedAt: prFetchedAt,
       });
-      this.applyPrStatusToAttachments(pr);
       accepted.push(pr);
     }
+    this.applyPrStatusesToAttachments(accepted);
     if (terminal) {
       void this.threadDependencyCoordinator?.handleTerminalPrObservations(terminal)
         .catch((error: unknown) => appServerLog.warn("thread dependency evaluation failed", { error: String(error) }));
@@ -11629,7 +11639,7 @@ class DesktopAppServerService {
     if (!options.deferTerminalTodoDismissal) {
       this.dismissTerminalPullRequestTodos(transcriptPrs);
     }
-    this.githubForgeStackDiscovery.observe(prs);
+    this.githubForgeStackDiscovery.observe(stackObservations);
     if (staleKeys.length > 0) {
       // Losing to a newer registry entry is ordinary bookkeeping: cache loads
       // and overlay seeds observe at timestamp 0, so every known PR reports one.
@@ -11800,7 +11810,7 @@ class DesktopAppServerService {
   private matchingPrStatus(pr: PrSummary): PrStatusRegistryEntry | undefined {
     const key = this.prRepositoryAliases.canonicalizeKey(getPrStatusKey(pr));
     const current = this.prStatusRegistry.get(key);
-    return current && prSummariesEqual([current.pr], [stripPrLinkedDirectoryPaths(pr)]) ? current : undefined;
+    return current && prSummariesEqual([current.pr], [withGithubForgeStack(stripPrLinkedDirectoryPaths(pr))]) ? current : undefined;
   }
 
   private async writePrStatusesToCache(
@@ -11841,7 +11851,7 @@ class DesktopAppServerService {
             linkedDirectoryPaths: normalized.linkedDirectoryPaths,
             ...pullRequestAttachmentIntent(normalized),
           })
-        : normalized;
+        : withGithubForgeStack(normalized);
       const existingIndex = indexes.get(key);
       if (existingIndex === undefined) {
         indexes.set(key, merged.length);
@@ -12174,19 +12184,52 @@ class DesktopAppServerService {
    * A GitHub stack's member list arrived. Its members' rows project the stack
    * from it, so tell the windows showing them to read their stacks again.
    */
-  private publishGithubForgeStackLearned(stack: GithubForgeStack): void {
+  private publishGithubForgeStackLearned(stack: GithubForgeStack, previous?: GithubForgeStack): void {
+    // Stack keys use host:owner/repo, status keys use host/owner/repo.
+    const separator = stack.repository.lastIndexOf(":");
+    const repository = stack.repository.slice(0, separator) + "/" + stack.repository.slice(separator + 1);
     const members = new Set(stack.layers.map((layer) => layer.number));
+    for (const layer of previous?.layers ?? []) members.add(layer.number);
     const byBackend = new Map<AppServerBackendKind, PrSummary[]>();
-    for (const pr of this.knownStackPullRequests()) {
-      if (!members.has(pr.number)
-        || githubForgeStackRepository({ host: pr.provider, owner: pr.org, repo: pr.repo }) !== stack.repository) continue;
-      for (const threadKey of this.findThreadKeysForPrKey(getPrStatusKey(pr))) {
-        const backend = parseThreadIdentityKey(threadKey)?.backend;
-        if (!backend) continue;
+    const invalidate = new Set<AppServerBackendKind>();
+    const updates: PrSummary[] = [];
+    for (const number of members) {
+      const key = `${repository}#${number}`;
+      const entry = this.prStatusRegistry.get(key);
+      if (!entry) continue;
+      const pr = withGithubForgeStack(entry.pr);
+      // Membership is independent of checks, freshness and lifecycle. Install
+      // every position before any subscriber can read the registry.
+      if (pr !== entry.pr) {
+        this.prStatusRegistry.set(key, { ...entry, pr });
+        updates.push(pr);
+      }
+      const backends = new Set<AppServerBackendKind>();
+      for (const threadKey of this.attachedThreadsByPrKey.get(key) ?? []) {
+        const backend = this.attachedPrsByThreadKey.get(threadKey)?.backend;
+        if (backend) backends.add(backend);
+      }
+      const monitored = this.isPullRequestLocallyMonitored(key);
+      for (const backend of backends) {
+        if (!monitored) {
+          invalidate.add(backend);
+          continue;
+        }
         const prs = byBackend.get(backend) ?? [];
-        if (!prs.includes(pr)) prs.push(pr);
+        prs.push(pr);
         byBackend.set(backend, prs);
       }
+    }
+    this.applyPrStatusesToAttachments(updates);
+    // A status event replaces matching peer chips too. Invalidate only the
+    // stack projection when the peer owns status, once per affected backend.
+    for (const backend of invalidate) {
+      void getDesktopBackendRegistry().publishLocalEvent({
+        backend,
+        notification: { method: "navigation/invalidated", params: { sourceMethod: NAVIGATION_STACK_MEMBERSHIP_UPDATED_METHOD } },
+      }).catch((error: unknown) => appServerLog.warn("could not invalidate stack membership", {
+        stack: stack.number, error: String(error),
+      }));
     }
     for (const [backend, prs] of byBackend) {
       void this.publishPullRequestStatusUpdates({ backend, prs }).catch((error: unknown) =>
@@ -16108,6 +16151,7 @@ class DesktopAppServerService {
   }
 
   async close(): Promise<void> {
+    this.stopStackUpdates();
     this.preparePrPollingShutdown();
     this.workflows?.stop();
     if (this.workflows) getDesktopBackendRegistry().assignedAgents?.stop();
@@ -16178,6 +16222,7 @@ class DesktopAppServerService {
     this.autoFixPlacementNotifications.clear();
     this.prDiscoveryAccessByThreadKey.clear();
     this.primaryPrThreadsByKey.clear();
+    this.attachedThreadsByPrKey.clear();
     this.explicitGithubThreadsByKey.clear();
     this.secondaryMergeWaits = undefined;
     this.publishedPrimaryGitRepositoriesByThreadKey.clear();

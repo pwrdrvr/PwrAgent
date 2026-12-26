@@ -125,6 +125,8 @@ export type NavigationQueryMaterialization = {
 export type NavigationQueryIndex = {
   /** Exact stack detail, stored once per owner inventory. */
   stacks?: StackSummary[];
+  /** Extra stacks visible through attached PRs without layer ownership, before preview limits. */
+  displayStackKeys?: Record<string, string[]>;
   localInstanceId?: string;
   coverage?: NavigationQueryCoverage;
   directories: NavigationDirectorySummary[];

@@ -15207,6 +15207,105 @@ describe("app server ipc", () => {
     });
   });
 
+  it.each(["secondary", "settled"])("invalidates stack display without publishing a %s PR over peer status", async (kind) => {
+    const { appServerService: service } = await import("../shell/ipc/app-server");
+    const { forgetGithubForgeStacks, recordGithubForgeStack } = await import("../stacks/github-forge-stacks");
+    const pr = githubPr({ org: "fixture", repo: "peer-only", number: 17, state: "pending",
+      url: "https://github.com/fixture/peer-only/pull/17", explicitlyAttached: true });
+    const key = "codex:peer-only";
+    const prKey = buildPullRequestStatusKey(pr);
+    try {
+      if (kind === "settled") service["settledNavigationThreadKeys"].add(key);
+      service["setThreadPrAttachment"](key, {
+        backend: "codex", primaryRepoKey: kind === "settled" ? "github.com/fixture/peer-only" : "github.com/fixture/other", prs: [pr],
+      });
+      service["rememberPrStatuses"]([pr], 1, "seed");
+      expect(service.isPullRequestLocallyMonitored(prKey)).toBe(false);
+      publishLocalEvent.mockClear();
+      recordGithubForgeStack({ repository: "github.com:fixture/peer-only", number: 20, trunk: "main",
+        layers: [17, 18].map((number) => ({ number, branch: String(number), open: true, merged: false })) });
+      expect(service.getCachedPrStatus(prKey)?.pr.githubStack?.position).toBe(1);
+      expect(publishLocalEvent.mock.calls.map(([event]) => (event as AgentEvent).notification.method))
+        .toEqual(["navigation/invalidated"]);
+    } finally {
+      service["settledNavigationThreadKeys"].delete(key);
+      service["setThreadPrAttachment"](key, undefined);
+      service["prStatusRegistry"].delete(prKey);
+      forgetGithubForgeStacks();
+    }
+  });
+
+  it("updates an old-name attachment when the canonical repository reports its stack", async () => {
+    const { appServerService: service } = await import("../shell/ipc/app-server");
+    const { forgetGithubForgeStacks, recordGithubForgeStack } = await import("../stacks/github-forge-stacks");
+    const old = githubPr({ org: "fixture", repo: "old-stack", number: 17, state: "pending",
+      url: "https://github.com/fixture/old-stack/pull/17", explicitlyAttached: true, linkedDirectoryPaths: ["/repo"] });
+    const current = githubPr({ org: "fixture", repo: "new-stack", number: 17, state: "passing",
+      url: "https://github.com/fixture/new-stack/pull/17" });
+    const key = "codex:old-stack";
+    try {
+      service["setThreadPrAttachment"](key, { backend: "codex", primaryRepoKey: "github.com/fixture/old-stack", prs: [old] });
+      service["learnPullRequestRepository"](old.url, current);
+      service["rememberPrStatuses"]([current], 1, "poll");
+      publishLocalEvent.mockClear();
+      recordGithubForgeStack({ repository: "github.com:fixture/new-stack", number: 20, trunk: "main",
+        layers: [17, 18].map((number) => ({ number, branch: String(number), open: true, merged: false })) });
+      expect(service["attachedPrsByThreadKey"].get(key)?.prs).toMatchObject([{
+        url: current.url, state: "passing", githubStack: { position: 1 }, explicitlyAttached: true, linkedDirectoryPaths: ["/repo"],
+      }]);
+      expect(publishLocalEvent).toHaveBeenCalledWith(expect.objectContaining({
+        navigationPullRequestKeyAliases: [buildPullRequestStatusKey(old)],
+        notification: expect.objectContaining({ method: "pullRequest/status/updated" }),
+      }));
+    } finally {
+      service["setThreadPrAttachment"](key, undefined);
+      service["prStatusRegistry"].delete(buildPullRequestStatusKey(current));
+      forgetGithubForgeStacks();
+    }
+  });
+
+  it("one stack read updates all registered members and survives late and missing PR fields", async () => {
+    const { appServerService: service } = await import("../shell/ipc/app-server");
+    const { forgetGithubForgeStacks, parseGithubForgeStack, recordGithubForgeStack } = await import("../stacks/github-forge-stacks");
+    const repo = "stack-observation";
+    const prs = [253, 254, 256, 257, 258].map((number) => githubPr({
+      org: "fixture", repo, number, state: "passing", url: `https://github.com/fixture/${repo}/pull/${number}`,
+    }));
+    const places = prs.map((_, index) => ({ number: 255, position: index + 1, size: prs.length }));
+    const observe = (rows: PrSummary[], timestamp: number) => service["rememberPrStatuses"](rows, timestamp, "poll");
+    const positions = () => service["canonicalizePrs"](prs).map((pr) => pr.githubStack);
+    const discovery = vi.spyOn(service["githubForgeStackDiscovery"], "observe").mockReturnValue(undefined);
+    const record = (members: PrSummary[]) => recordGithubForgeStack(parseGithubForgeStack(
+      { host: "github.com", owner: "fixture", repo }, 255, {
+        base: { ref: "main" }, pull_requests: members.map(({ number }) => ({ number, state: "open", head: { ref: String(number) } })),
+      })!);
+    try {
+      for (const pr of prs) {
+        service["setThreadPrAttachment"](`codex:${pr.number}`, { backend: "codex", primaryRepoKey: `github.com/fixture/${repo}`, prs: [pr] });
+      }
+      observe(prs.slice(0, 4), 10);
+      publishLocalEvent.mockClear();
+      record(prs);
+      expect(positions()).toEqual(places);
+      expect(service["prStatusRegistry"].get(buildPullRequestStatusKey(prs[1]!))?.fetchedAt).toBe(10);
+      expect(publishLocalEvent.mock.calls.flatMap(([event]) => {
+        const notification = (event as AgentEvent).notification;
+        return notification.method === "pullRequest/status/updated" ? [(notification.params.pr as PrSummary).githubStack] : [];
+      })).toEqual(places.slice(0, 4));
+      observe(prs, 20);
+      expect(positions()).toEqual(places);
+      record(prs.slice(1));
+      expect(positions()).toEqual([undefined, ...places.slice(1).map((place, index) => ({ ...place, size: 4, position: index + 1 }))]);
+    } finally {
+      for (const pr of prs) {
+        service["setThreadPrAttachment"](`codex:${pr.number}`, undefined);
+        service["prStatusRegistry"].delete(buildPullRequestStatusKey(pr));
+      }
+      discovery.mockRestore();
+      forgetGithubForgeStacks();
+    }
+  });
+
   it("publishes a base-only update for an open native stack PR once", async () => {
     const { appServerService: service } = await import("../shell/ipc/app-server");
     const { measureSqliteWrites } = await import("../state/sqlite-write-metrics");

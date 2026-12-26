@@ -123,6 +123,26 @@ export function compactStackMembership(
   position: number,
   hasOpenPr = stack.layers.some((layer) => layer.pullRequest?.lifecycleState === "open"),
 ): CompactStackMembership | undefined {
+  return buildStackMembership(stack, position, hasOpenPr, stack.githubStack === undefined ? [] :
+    stack.layers.slice(0, position - 1).flatMap((layer) =>
+      layer.pullRequest?.lifecycleState === "open" ? [layer.pullRequest.number] : []));
+}
+
+/** Compute lower-layer merge information once for all rows of this stack. */
+export function indexStackMembershipsByPosition(stack: StackSummary): CompactStackMembership[] {
+  const hasOpenPr = stack.layers.some((layer) => layer.pullRequest?.lifecycleState === "open");
+  const open: number[] = [];
+  return stack.layers.map((layer, index) => {
+    const member = buildStackMembership(stack, index + 1, hasOpenPr, open)!;
+    if (stack.githubStack !== undefined && open.length <= MAX_GITHUB_STACK_OPEN_BELOW
+      && layer.pullRequest?.lifecycleState === "open") open.push(layer.pullRequest.number);
+    return member;
+  });
+}
+
+function buildStackMembership(
+  stack: StackSummary, position: number, hasOpenPr: boolean, openBelow: readonly number[],
+): CompactStackMembership | undefined {
   const layer = stack.layers[position - 1];
   if (!layer) return undefined;
   const parent = stack.layers[position - 2];
@@ -147,18 +167,8 @@ export function compactStackMembership(
     ...(layer.thread && layer.thread.key.length <= 512 ? { threadKey: layer.thread.key } : {}),
     ...(parent?.thread && parent.thread.key.length <= 512 ? { parentThreadKey: parent.thread.key } : {}),
     ...(parent?.pullRequest?.lifecycleState === "merged" ? { parentMerged: true } : {}),
-    ...githubStackPlace(stack, position),
-  };
-}
-
-/** A GitHub stack's number and the open PRs below `position`, which GitHub's merge of that layer lands too. */
-function githubStackPlace(stack: StackSummary, position: number): Pick<CompactStackMembership, "githubStack" | "openBelow"> {
-  if (stack.githubStack === undefined) return {};
-  const openBelow = stack.layers.slice(0, position - 1).flatMap((layer) =>
-    layer.pullRequest && layer.pullRequest.lifecycleState === "open" ? [layer.pullRequest.number] : []);
-  return {
-    githubStack: stack.githubStack,
-    ...(openBelow.length && openBelow.length <= MAX_GITHUB_STACK_OPEN_BELOW ? { openBelow } : {}),
+    ...(stack.githubStack !== undefined ? { githubStack: stack.githubStack } : {}),
+    ...(openBelow.length && openBelow.length <= MAX_GITHUB_STACK_OPEN_BELOW ? { openBelow: [...openBelow] } : {}),
   };
 }
 
@@ -178,17 +188,40 @@ export function stackLayerBinding(input: {
   threads: readonly StackThread[];
   lead?: StackThread;
 }): StackLayerBinding {
-  const paths = new Set(input.worktrees.filter((tree) => tree.branch === input.branch).map((tree) => tree.path));
-  const attached = input.threads.filter((thread) => input.pullRequest !== undefined && thread.attached.includes(input.pullRequest));
-  const checkedOut = input.threads.filter((thread) => thread.paths.some((path) => paths.has(path)));
-  if (paths.size > 1 || checkedOut.length > 1 || attached.length > 1) return { role: "ambiguous" };
-  if (checkedOut[0]) {
-    const thread = checkedOut[0];
-    return { role: thread.remote ? "remote" : "layer", thread };
+  return indexStackLayerBindings(input.worktrees, input.threads)(input.branch, input.pullRequest, input.lead);
+}
+
+/** Each branch and PR is looked up once per layer, regardless of clone size. */
+export function indexStackLayerBindings(worktrees: readonly StackWorktree[], threads: readonly StackThread[]) {
+  const paths = new Map<string, Set<string>>();
+  const byPath = new Map<string, StackThread[]>();
+  const byPr = new Map<number, StackThread[]>();
+  for (const tree of worktrees) {
+    const entries = paths.get(tree.branch) ?? new Set<string>();
+    entries.add(tree.path);
+    paths.set(tree.branch, entries);
   }
-  const thread = paths.size === 0 ? attached[0] ?? input.lead : undefined;
-  if (!thread) return { role: "unbound" };
-  return { role: thread.remote ? "remote" : "holder", thread };
+  function index<K>(map: Map<K, StackThread[]>, keys: readonly K[], thread: StackThread) {
+    for (const key of new Set(keys)) {
+      const entries = map.get(key) ?? [];
+      entries.push(thread);
+      map.set(key, entries);
+    }
+  }
+  for (const thread of threads) {
+    index(byPath, thread.paths, thread);
+    index(byPr, thread.attached, thread);
+  }
+  return (branch: string, pullRequest?: number, lead?: StackThread): StackLayerBinding => {
+    const checkouts = paths.get(branch);
+    if (checkouts && checkouts.size > 1) return { role: "ambiguous" };
+    const attached = pullRequest === undefined ? undefined : byPr.get(pullRequest);
+    const checkedOut = checkouts && byPath.get(checkouts.values().next().value!);
+    if ((checkedOut?.length ?? 0) > 1 || (attached?.length ?? 0) > 1) return { role: "ambiguous" };
+    const thread = checkouts ? checkedOut?.[0] : attached?.[0] ?? lead;
+    if (!thread) return { role: "unbound" };
+    return { role: thread.remote ? "remote" : checkouts ? "layer" : "holder", thread };
+  };
 }
 
 export function stackLayerHealth(input: {
