@@ -763,16 +763,32 @@ then every 2 min. GitHub reads the latest check runs
 (up to 300) and the combined commit statuses; GitLab reads the pipelines for
 the commit on the target branch, one check each.
 
+GitHub can finish a workflow without starting or concluding some of its
+jobs. Once the settlement window has elapsed, if only GitHub Actions checks
+remain queued and nothing is running, the owner reads one page of up to 100
+workflow runs for the observed SHA. It shares this read across checks,
+watches and report enrichment through the merge-build cache. The current
+attempt must own the check suite on that SHA. Run and attempt IDs in job
+links must agree. An active attempt keeps the wait open.
+
+A completed workflow replaces its stale queued checks with one workflow
+result. The notice links to the run and preserves any actual failed jobs.
+A queued job alone provides no evidence of a failed step or a runner problem.
+Other workflows and pending commit statuses still block settlement. A missing
+or ambiguous owner, an unrecognized terminal result or an unavailable Actions
+listing uses the existing unreadable-check retry window. A day of continuous
+read failures reports a diagnostic. Time alone never resolves a queued job
+as a success or failure.
+
 The checks decide the outcome once none is queued or running:
 
 - Any failed check (failure, timed out, startup failure, action required,
   error, or an unknown conclusion) fails the wait. The notice groups linked
   failed checks by GitHub Actions run when identified and lists checks whose
-  workflow is unknown. A settled failure can read one page of workflow runs
-  for that SHA through the shared read cache to add names and trigger events.
-  This lookup runs outside the serial polling loop and has 750 ms to enrich
-  the report before it uses the available job and run links. The commit checks
-  decide the outcome.
+  workflow is unknown. A settled failure can read the same page of workflow
+  runs to add names and trigger events. This optional lookup runs outside the
+  serial polling loop and has 750 ms to enrich the report before it uses the
+  available job and run links.
 - The wake asks the agent to verify aggregate checks against their linked job
   evidence and report what failed in each run. If the PR head passed, the
   agent compares the relevant workflow on the head, the observed target-branch
