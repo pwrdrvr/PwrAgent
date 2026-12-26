@@ -290,6 +290,7 @@ export type DesktopSettingsConfig = {
   general?: {
     confirmQuitWithInProgressThreads?: boolean;
     attentionPromoteOnTurnEnd?: boolean;
+    operatorRequestNotices?: boolean;
     pinnedThreadsOnTop?: boolean;
     autoFixReviews?: boolean;
     passSetupVariablesToAgents?: boolean;
@@ -1268,6 +1269,12 @@ export function desktopSettingsPatchToEdits(
     set(
       ["general", "attention_promote_on_turn_end"],
       patch.general.attentionPromoteOnTurnEnd,
+    );
+  }
+  if (patch.general?.operatorRequestNotices !== undefined) {
+    set(
+      ["general", "operator_request_notices"],
+      patch.general.operatorRequestNotices,
     );
   }
   if (patch.general?.pinnedThreadsOnTop !== undefined) {
@@ -3167,6 +3174,7 @@ function normalizeDesktopConfig(
       attentionPromoteOnTurnEnd: readBoolean(
         general?.attention_promote_on_turn_end,
       ),
+      operatorRequestNotices: readBoolean(general?.operator_request_notices),
       pinnedThreadsOnTop: readBoolean(general?.pinned_threads_on_top),
       autoFixReviews: readBoolean(general?.auto_fix_reviews),
       passSetupVariablesToAgents: readBoolean(
@@ -3988,6 +3996,7 @@ const GENERAL_CONFIG_PRUNERS: FieldPruner<
 > = {
   confirmQuitWithInProgressThreads: keepDefined,
   attentionPromoteOnTurnEnd: keepDefined,
+  operatorRequestNotices: keepDefined,
   pinnedThreadsOnTop: keepDefined,
   autoFixReviews: keepDefined,
   passSetupVariablesToAgents: keepDefined,

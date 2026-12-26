@@ -235,6 +235,9 @@ export type UpdateThreadTodoInput = {
   action?: ThreadTodoActionPatch;
 };
 
+/** The result of a Waiting on you card PwrAgent took down itself; the operator's Dismiss records none. */
+const HOLD_CARD_WITHDRAWN = "No longer waiting on you.";
+
 const START_THREAD_PATCH_FIELDS = [
   "prompt",
   "title",
@@ -782,7 +785,8 @@ export class ThreadTodoService {
   /**
    * Makes one wait's "Waiting on you" cards current. Each desired card names
    * one hold in its `dependencyId`, so it is raised unless a card for that
-   * exact hold exists, even one the operator dismissed. Every other open card
+   * exact hold exists, even one the operator dismissed. One withdrawn here is
+   * opened again: the thread that showed the request no longer can. Every other open card
    * under `dependencyPrefix` on the thread is withdrawn, except one whose
    * action is running, which finishes on its own. One commit when anything
    * changes; nothing is written when the cards are already current.
@@ -805,14 +809,21 @@ export class ThreadTodoService {
     const stale = this.store.list({ status: "open", backend: params.backend, threadId: params.threadId })
       .filter((todo) => todo.dependencyId?.startsWith(params.dependencyPrefix) && !wanted.has(todo.dependencyId)
         && !this.running.has(todo.id));
-    const missing = params.desired.filter((card) => !this.store.findByDependency(card.dependencyId));
-    if (stale.length === 0 && missing.length === 0) return;
+    const missing: typeof params.desired[number][] = [];
+    const withdrawn: ThreadTodo[] = [];
+    for (const card of params.desired) {
+      const existing = this.store.findByDependency(card.dependencyId);
+      if (!existing) missing.push(card);
+      else if (existing.status === "dismissed" && existing.result === HOLD_CARD_WITHDRAWN) withdrawn.push(existing);
+    }
+    if (stale.length === 0 && missing.length === 0 && withdrawn.length === 0) return;
     const now = this.now();
     const changed = this.store.transaction(() => [
       ...stale.flatMap((todo) => {
-        const next = this.store.setStatus({ id: todo.id, status: "dismissed", now, result: { result: "No longer waiting on you." } });
+        const next = this.store.setStatus({ id: todo.id, status: "dismissed", now, result: { result: HOLD_CARD_WITHDRAWN } });
         return next ? [next] : [];
       }),
+      ...withdrawn.map((todo) => this.store.setStatus({ id: todo.id, status: "open", now })),
       ...missing.map((card) => this.raiseForDependency({
         backend: params.backend, threadId: params.threadId, dependencyId: card.dependencyId, key: card.key,
         title: card.title, detail: card.detail, action: card.action,

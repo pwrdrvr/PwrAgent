@@ -6,6 +6,7 @@ import {
   THREAD_DEPENDENCIES_FEDERATION_CAPABILITY,
   THREAD_DEPENDENCY_HOLDS_FEDERATION_CAPABILITY,
   parseThreadDependencyMarkDoneCaller,
+  groupThreadDependencyOperatorRequests,
   threadDependencyOperatorHeldIndexes,
   type ThreadDependency,
   type ThreadDependencyCondition,
@@ -192,11 +193,12 @@ describe("manage_thread_dependencies mark_done and hold selection", () => {
       heldBy: "agent:claude:claude-child-2",
     });
     expect(threadDependencyOperatorHeldIndexes(held)).toEqual([2]);
-    expect(dependencyHoldCards(held)).toEqual([
+    expect(groupThreadDependencyOperatorRequests([{ dependency: held }])).toEqual([
       expect.objectContaining({
-        action: { type: "mark_dependency_done", dependencyId: wait!.id, conditionIndex: 2 },
+        threadId: "claude-child-2", waits: [expect.objectContaining({ dependencyId: wait!.id, conditionIndex: 2 })],
       }),
     ]);
+    expect(dependencyHoldCards(held)).toEqual([]);
   });
 
   it("refuses a retry from an already-satisfied child instead of satisfying the last remaining open child", async () => {

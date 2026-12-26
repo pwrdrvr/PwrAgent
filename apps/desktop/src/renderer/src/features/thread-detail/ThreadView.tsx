@@ -2354,6 +2354,7 @@ export function ThreadView(props: ThreadViewProps) {
     handleAnswerAsyncQuestions,
     transcriptQuestionProps,
     todoReviewRequest,
+    openReviewSetup,
     startTodoReview,
     runReviewAgain,
     todoReviewSetup,
@@ -4090,7 +4091,7 @@ export function ThreadView(props: ThreadViewProps) {
                 icon={threadView ? celestialWatermarkIcon : launchpadWatermarkIcon}
               />
               {threadLinks.notice}
-              {selectedThread ? <ContinueAfterStatus thread={selectedThread} api={props.desktopApi} /> : null}
+              {selectedThread ? <ContinueAfterStatus thread={selectedThread} api={props.desktopApi} onReview={threadLock ? undefined : openReviewSetup} /> : null}
               {primaryContent}
               {selectedThread ? (
                 <ThreadSetup
@@ -5352,6 +5353,17 @@ function useThreadQuestionReplies(
         : {}),
     });
   });
+  // The panel alone, with no card behind it: a request that another thread
+  // waits on ends when this thread says so, not when a review starts.
+  const openReviewSetup = useEventCallback(() => {
+    if (!selectedThread || selectedThread.lock) return;
+    setTodoReviewRequest({
+      id: ++todoReviewRequestId.current,
+      threadId: selectedThread.id,
+      backend: selectedThread.source,
+      federationTarget: selectedThread.federation?.ref.target,
+    });
+  });
   // A review that could not run, run again from the transcript, is replaced
   // by the new review the way its To-do card's Run again replaces it.
   const runReviewAgain = useEventCallback((review: ThreadReview) => {
@@ -5547,6 +5559,7 @@ function useThreadQuestionReplies(
       planReview: planReviewHandlers,
     },
     todoReviewRequest,
+    openReviewSetup,
     startTodoReview,
     runReviewAgain,
     todoReviewSetup,

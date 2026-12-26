@@ -132,7 +132,6 @@ import { useThreadMaintenanceSession } from "./features/maintenance/thread-maint
 import { threadMaintenanceAccess, useThreadMaintenanceArchiveSettled } from "./features/maintenance/useArchiveSettledRun";
 import {
   ThreadDependencyIndicatorsContext,
-  useThreadDependencyIndicators,
   useThreadDependencyIndicatorsValue,
 } from "./features/thread-dependencies/useThreadDependencyIndicators";
 import {
@@ -294,7 +293,6 @@ import type {
 } from "./features/thread-todos/thread-todos-view";
 import {
   OperatorWaitsContext,
-  useOperatorRequests,
 } from "./features/operator-requests/useOperatorRequests";
 import { useOffscreenQuestionAnswers } from "./features/operator-requests/useOffscreenQuestionAnswers";
 import { useApprovalNotices } from "./features/operator-requests/approval-notices";
@@ -309,6 +307,7 @@ import {
 } from "./features/notifications/CodexLaunchNotice";
 import { turnFailureAcknowledgements, turnFailureNoticeId, turnFailureScopeKey } from "./features/notifications/turn-failure-acknowledgements";
 import { AppNoticeStack } from "./features/notifications/AppNoticeStack";
+import { useOperatorQueue, useOperatorQueueNotices } from "./features/thread-dependencies/useContinueAfterRequests";
 import { useJobMonitorWakeNotices } from "./features/notifications/useJobMonitorWakeNotices";
 import { useAgentNotificationsSurface } from "./features/agent-notifications/useAgentNotificationsSurface";
 import { useClaudeSignIn } from "./features/notifications/useClaudeSignIn";
@@ -3048,7 +3047,7 @@ function DesktopAppShell(props: {
     !readRendererFederationTarget() && selectedTodoThread && selectedTodoTarget?.scope === "remote"
       ? { backend: selectedTodoThread.source, threadId: selectedTodoThread.id, federationTarget: selectedTodoTarget }
       : undefined);
-  const operatorRequests = useOperatorRequests(desktopApi);
+  const operatorRequests = useOperatorQueue(desktopApi, windowFederationTarget, liveFederationHealth);
   // Providers with threads, from the directory index that counts them all.
   // Keyed by the joined list so a refreshed page keeps one array identity.
   // Each row names a Codex model provider from its owner's catalog.
@@ -3162,10 +3161,11 @@ function DesktopAppShell(props: {
     ...(submitServerRequest ? { respond: respondToOperatorWait } : {}),
   });
   const monitorWakeNotices = useJobMonitorWakeNotices(desktopApi, showAppNotice);
-  // The durable notice stack: approvals, agent notices, then the rest.
+  // The durable notice stack: approvals and requests, agent notices, then the rest.
   const agentNotices = useAgentNotificationsSurface(
     desktopApi, localThreadTitles, showThreadFromLink, showAppNotice,
-    approvalNotices, monitorWakeNotices, appNotices.durable,
+    useOperatorQueueNotices(approvalNotices, operatorRequests, props.settings, waitThreadTitle, reviewApprovalNotice),
+    monitorWakeNotices, appNotices.durable,
   );
   const listThreadTodos = desktopApi?.listThreadTodos;
   const listThreadTodoProjects = desktopApi?.listThreadTodoProjects;
@@ -3803,11 +3803,10 @@ function DesktopAppShell(props: {
   useEffect(() => {
     if (automaticArchiveRetiredNotice) showAppNotice(automaticArchiveRetiredNotice);
   }, [automaticArchiveRetiredNotice, showAppNotice]);
-  const threadDependencyIndicators = useThreadDependencyIndicators(desktopApi);
   // A peer's thread is managed on its owner, from any window.
   const canContinueAfter = Boolean(desktopApi?.manageThreadDependencies);
   const threadDependencyContext = useThreadDependencyIndicatorsValue(
-    threadDependencyIndicators, canContinueAfter ? setContinueAfter : undefined,
+    operatorRequests.dependencyIndicators, canContinueAfter ? setContinueAfter : undefined,
   );
   // PR watches that wake threads. A federation window lists none of this
   // instance's. A peer's thread is stopped and armed on its owner, where

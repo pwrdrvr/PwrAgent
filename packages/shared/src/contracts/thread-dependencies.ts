@@ -223,6 +223,14 @@ export const THREAD_DEPENDENCY_NOTICES_FEDERATION_CAPABILITY = "thread_dependenc
  */
 export const THREAD_DEPENDENCY_HOLDS_FEDERATION_CAPABILITY = "thread_dependency_holds_v1" satisfies FederationCapability;
 
+/**
+ * Advertised by owners that show a hold on the operator on the prerequisite
+ * thread itself: its row, its request and Attention. The waiting owner hints
+ * such an owner when a hold on its thread changes, and keeps the request on
+ * the waiting thread for every other owner, so it is never shown nowhere.
+ */
+export const THREAD_DEPENDENCY_REQUESTS_FEDERATION_CAPABILITY = "thread_dependency_requests_v1" satisfies FederationCapability;
+
 /** Reminder steps one registration may carry, and the length of each. */
 export const THREAD_DEPENDENCY_MAX_STEPS = 12;
 export const THREAD_DEPENDENCY_STEP_MAX_LENGTH = 200;
@@ -603,9 +611,8 @@ export function isChildReportOrTerminalPrWait({ mode, conditions }: Pick<ThreadD
 
 /**
  * A waiting wait's open `marked_done` prerequisites whose latest hold says
- * only the operator can unblock them, by condition index. The owner raises
- * a Waiting on you card for each, and marks the thread's row
- * `dependencyBlocked` while there is one.
+ * only the operator can unblock them, by condition index. Every surface that
+ * shows such a request reads it here (see `groupThreadDependencyOperatorRequests`).
  */
 export function threadDependencyOperatorHeldIndexes(
   dependency: Pick<ThreadDependency, "status" | "conditions" | "evidence">,
@@ -626,6 +633,114 @@ export function threadDependencyOperatorHeldIndexes(
     const evidence = byCondition.get(JSON.stringify(condition));
     return evidence?.state === "waiting" && evidence.hold?.blockedOn === "operator" ? [index] : [];
   });
+}
+
+/** One held prerequisite of one wait, as `threadDependencyOperatorHeldIndexes` finds it. */
+export type ThreadDependencyOperatorHold = {
+  conditionIndex: number;
+  condition: ThreadDependencyCondition;
+  hold: ThreadDependencyHold;
+};
+
+export function threadDependencyOperatorHolds(
+  dependency: Pick<ThreadDependency, "status" | "conditions" | "evidence">,
+): ThreadDependencyOperatorHold[] {
+  return threadDependencyOperatorHeldIndexes(dependency).flatMap((conditionIndex) => {
+    const condition = dependency.conditions[conditionIndex]!;
+    const key = JSON.stringify(condition);
+    const hold = dependency.evidence.find((entry) => JSON.stringify(entry.condition) === key)?.hold;
+    return hold ? [{ conditionIndex, condition, hold }] : [];
+  });
+}
+
+/** A wait one request blocks. `instanceId` is its owner; absent for the reader's own instance. */
+export type ThreadDependencyBlockedWait = {
+  backend: AppServerBackendKind;
+  threadId: string;
+  instanceId?: string;
+  dependencyId: string;
+  conditionIndex: number;
+  heldAt: number;
+};
+
+/**
+ * What one prerequisite thread asks the operator for, whichever waits it
+ * blocks. Derived from the waits' holds on every read, never stored: the
+ * wait on its owner stays the only record, so a request ends exactly when
+ * its last hold does.
+ */
+export type ThreadDependencyOperatorRequest = {
+  /** The prerequisite thread, where the operator acts. */
+  backend: AppServerBackendKind;
+  threadId: string;
+  instanceId?: string;
+  title?: string;
+  note: string;
+  /** When the first standing hold with this note was recorded. */
+  heldAt: number;
+  /** Oldest hold first. */
+  waits: ThreadDependencyBlockedWait[];
+};
+
+/**
+ * Groups holds on the operator by prerequisite thread and note, so one
+ * request that blocks several waits is one request. A prerequisite that is
+ * no thread ("Something else") has no thread to act in and is left out.
+ *
+ * `readerInstanceId` is the instance the unqualified entries belong to. A
+ * peer's wait names this instance's threads by it.
+ */
+export function groupThreadDependencyOperatorRequests(
+  entries: readonly { dependency: ThreadDependency; instanceId?: string }[],
+  readerInstanceId?: string,
+): ThreadDependencyOperatorRequest[] {
+  const own = (instanceId: string | undefined) => instanceId === readerInstanceId ? undefined : instanceId;
+  const requests = new Map<string, ThreadDependencyOperatorRequest>();
+  const listed = new Set<string>();
+  for (const { dependency, instanceId } of entries) {
+    const waitOwner = own(instanceId);
+    for (const { conditionIndex, condition, hold } of threadDependencyOperatorHolds(dependency)) {
+      if (!isThreadDependencyThreadCondition(condition)) continue;
+      const threadOwner = condition.target ? own(condition.target.instanceId) : waitOwner;
+      const wait: ThreadDependencyBlockedWait = {
+        backend: dependency.backend, threadId: dependency.threadId, ...(waitOwner ? { instanceId: waitOwner } : {}),
+        dependencyId: dependency.id, conditionIndex, heldAt: hold.heldAt,
+      };
+      const key = JSON.stringify([threadOwner ?? null, condition.backend, condition.threadId, hold.note]);
+      // A retained copy and a live one can list the same wait twice.
+      const waitKey = JSON.stringify([key, waitOwner ?? null, dependency.id, conditionIndex]);
+      if (listed.has(waitKey)) continue;
+      listed.add(waitKey);
+      const request = requests.get(key);
+      if (!request) {
+        requests.set(key, {
+          backend: condition.backend, threadId: condition.threadId, ...(threadOwner ? { instanceId: threadOwner } : {}),
+          ...(condition.title ? { title: condition.title } : {}), note: hold.note, heldAt: hold.heldAt, waits: [wait],
+        });
+        continue;
+      }
+      request.waits.push(wait);
+      request.heldAt = Math.min(request.heldAt, hold.heldAt);
+      request.title ??= condition.title;
+    }
+  }
+  for (const request of requests.values()) {
+    request.waits.sort((left, right) => left.heldAt - right.heldAt || (left.dependencyId < right.dependencyId ? -1 : 1));
+  }
+  return [...requests.values()].sort((left, right) => left.heldAt - right.heldAt);
+}
+
+/**
+ * Whether the prerequisite's own thread shows its request, given whether a
+ * peer shows requests on its threads. False leaves the request on the
+ * waiting thread: something that is no thread, or a thread on a machine that
+ * predates requests or that this owner has not reached since it started.
+ */
+export function threadDependencyRequestShownOnPrerequisite(
+  condition: Pick<ThreadDependencyCondition, "subject" | "target" | "ciRun" | "localFile" | "resourceCheckout">,
+  shownByPeer: (instanceId: string) => boolean,
+): boolean {
+  return isThreadDependencyThreadCondition(condition) && (!condition.target || shownByPeer(condition.target.instanceId));
 }
 
 export type ThreadDependencyMarkDoneCaller =

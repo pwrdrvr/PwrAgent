@@ -940,8 +940,8 @@ function primaryDispatchAction(
     case "mark_dependency_done":
       return {
         id: "todo:dispatch:mark_dependency_done",
-        label: "Mark done",
-        fallbackText: "mark done",
+        label: "Release wait",
+        fallbackText: "release wait",
       };
   }
 }

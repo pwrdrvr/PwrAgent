@@ -1271,6 +1271,11 @@ function SettingsSectionBody(props: {
             general: { attentionPromoteOnTurnEnd },
           });
         }}
+        onOperatorRequestNoticesChange={async (operatorRequestNotices: boolean) => {
+          await props.settings.writeConfig({
+            general: { operatorRequestNotices },
+          });
+        }}
         onAutoFixReviewsChange={async (autoFixReviews: boolean) => {
           await props.settings.writeConfig({
             general: { autoFixReviews },
