@@ -424,6 +424,35 @@ it.each(["threads", "transcript"])("mounts each distinct row once while paging %
   observer.disconnect();
 });
 
+it("preserves paged history across a moving live window and retries the failed page", async () => {
+  let advanced = false, fail = true;
+  const { main, detail, tick, invalidate, reads } = await phone({ history(cursor, _limit, rows) {
+    if (!cursor && advanced) {
+      rows.shift();
+      rows.push(tuple("3", "assistant", "new", "message", 0));
+    }
+    if (cursor === 2 && fail) {
+      fail = false;
+      throw new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED);
+    }
+  } });
+  main.querySelector(".thread").click();
+  await tick();
+  const keys = () => [...detail.querySelectorAll("[data-key]")].map(row => row.dataset.key);
+  detail.firstElementChild.click();
+  await tick();
+  advanced = true;
+  invalidate();
+  await tick(401);
+  expect(keys()).toEqual(["-2", "-1", "0", "1", "2", "3"]);
+  detail.firstElementChild.click();
+  await tick();
+  document.getElementById("refresh").click();
+  await tick();
+  expect(reads.slice(-2)).toEqual([["thread.history", 2], ["thread.history", 2]]);
+  expect(keys()).toEqual(["-4", "-3", "-2", "-1", "0", "1", "2", "3"]);
+});
+
 it.each(["fits", "oversized", "denied"])("shrinks an oversized history page at most once (%s)", async outcome => {
   const attempts = [];
   const { main, detail, tick } = await phone({ history(cursor, limit) {
@@ -1191,6 +1220,64 @@ it.each([
   if (!retries) document.getElementById("refresh").click();
   await tick(32000);
   expect(detail.textContent).toContain("From remote-a");
+});
+
+it("keeps an unpaged live window bounded and makes progress on the first Earlier tap", async () => {
+  let newest = 10;
+  const range = end => Array.from({ length: 10 }, (_, index) => String(end - 9 + index));
+  const { thread, tick, detail, invalidateThread } = await remotePhone({ answer(_method, _owner, params) {
+    const end = params.has(3) ? Number(params.get(3)) - 1 : newest;
+    const ids = range(end);
+    return tuple(ids.map(id => tuple(id, [tuple(id, "user", id, "message", 0)])), ids[0], undefined, tuple(1, 0));
+  } });
+  thread("Task A").click();
+  await tick();
+  const visible = () => [...detail.querySelectorAll("article")].map(node => node.dataset.key);
+  for (let step = 0; step < 10; step++) {
+    newest++;
+    invalidateThread();
+    await tick(401);
+    expect(visible()).toEqual(range(newest));
+  }
+  detail.firstElementChild.click();
+  await tick();
+  expect(visible()).toEqual([...range(10), ...range(20)]);
+});
+
+it.each([true, false])("only shows an empty transcript after the final page (older text %s)", async hasText => {
+  const { thread, tick, detail } = await remotePhone({ answer(_method, _owner, params) {
+    const earlier = params.has(3);
+    const turns = earlier && hasText ? [tuple("m", [tuple("m", "user", "Earlier text", "message", 0)])] : [];
+    return tuple(turns, earlier ? undefined : "tool-only", undefined, tuple(1, 0));
+  } });
+  thread("Task A").click();
+  await tick();
+  expect(detail.querySelector(".empty-transcript")).toBeNull();
+  detail.firstElementChild.click();
+  await tick();
+  expect(detail.querySelectorAll(".empty-transcript")).toHaveLength(hasText ? 0 : 1);
+  expect(detail.querySelectorAll("article")).toHaveLength(hasText ? 1 : 0);
+});
+
+it("demotes a retained latest answer when a new head supplies another one", async () => {
+  let advanced = false;
+  const { thread, tick, detail, invalidateThread } = await remotePhone({ answer(_method, _owner, params) {
+    const earlier = params.has(3);
+    const ids = earlier ? ["older"] : advanced ? ["user", "B"] : ["A", "user"];
+    const turns = ids.map(id => tuple(id, [tuple(id, id === "user" ? "user" : "assistant", id, "message", 0)]));
+    return tuple(turns, earlier ? undefined : ids[0], undefined, tuple(1, 0));
+  } });
+  thread("Task A").click();
+  await tick();
+  detail.firstElementChild.click();
+  await tick();
+  const latest = () => [...detail.querySelectorAll(".latest-answer")].map(node => node.dataset.key);
+  expect(latest()).toEqual(["A"]);
+  advanced = true;
+  invalidateThread();
+  await tick(401);
+  expect([...detail.querySelectorAll("article")].map(node => node.dataset.key)).toEqual(["older", "A", "user", "B"]);
+  expect(latest()).toEqual(["B"]);
 });
 
 it("keeps loaded pages when an earlier page of another computer's thread fails", async () => {

@@ -2978,7 +2978,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   let awayRetry: ReturnType<typeof setTimeout> | undefined;
   type MessageEntry = { streaming?: boolean; role: string; origin: unknown; text: string; images?: number; answer: boolean; node: HTMLElement };
   const displayed = new Map<string, MessageEntry>();
+  let latestAnswer: MessageEntry | undefined;
   let more: HTMLButtonElement | undefined;
+  let oldest: Cursor | undefined, retryPage: Cursor | undefined;
+  let paged = false;
   const draftKey = (thread: Thread) => route(host, thread);
   const shots = selected && imagesOf(host, draftKey(selected));
   let refusedImages: string | undefined, asked = 0;
@@ -3664,9 +3667,18 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   function settle() {
     for (const [key, entry] of displayed) if (entry.streaming) render(key, entry);
   }
+  // Both snapshots and live appends can supersede an answer that is
+  // still visible in a previously loaded page.
+  function setLatestAnswer(entry: MessageEntry) {
+    if (latestAnswer && latestAnswer !== entry) {
+      latestAnswer.answer = false;
+      render(latestAnswer.node.dataset.key!, latestAnswer);
+    }
+    latestAnswer = entry;
+  }
   // Apply one pushed change in place. Returning false asks the viewer to
   // stop this binding and recover with a single coalesced snapshot read.
-  function applyLive(change: LiveChange, latestAnswer: MessageEntry | undefined, answered: (entry: MessageEntry) => void) {
+  function applyLive(change: LiveChange) {
     const follow = stick;
     if (change.kind === "turn") {
       // Turn boundaries complete every streamed message: render Markdown.
@@ -3679,10 +3691,6 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (entry) return false;
       // Match the snapshot rule for the latest answer exactly.
       const answer = role === "assistant" && origin !== "automation";
-      if (answer && latestAnswer) {
-        latestAnswer.answer = false;
-        render(latestAnswer.node.dataset.key!, latestAnswer);
-      }
       detailContent.querySelector(":scope > .empty-transcript")?.remove();
       const node = messageArticle(role, origin, text, answer, openReview);
       node.dataset.key = id;
@@ -3692,7 +3700,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       entry = { role, origin, text, answer, node, streaming };
       displayed.set(id, entry);
       detailContent.append(node);
-      if (answer) answered(entry);
+      if (answer) setLatestAnswer(entry);
     } else {
       if (!entry || entry.role !== role || entry.origin !== origin) return false;
       if (!text) return true;
@@ -3717,6 +3725,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   function clearPage() {
     dismissReview();
     displayed.clear();
+    latestAnswer = undefined;
+    oldest = retryPage = undefined;
+    paged = false;
     more = undefined;
     detailContent.replaceChildren();
   }
@@ -3766,6 +3777,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     const version = ++revision;
     const thread = selected;
     const session = viewer;
+    let received = false;
     // Promise.all reports only the first rejection. A later refusal from
     // either read still revokes this snapshot, even after a transient error.
     function handleRefusal(error: unknown): never {
@@ -3797,6 +3809,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       away = false;
       awayAttempts = 0;
       const rows = transcriptItems(page.get(1));
+      received = true;
+      retryPage = undefined;
       const lastAnswer = cursor ? -1 : rows.findLastIndex(row =>
         row.get(2) === "assistant" && row.get(4) !== "automation");
       const incoming = new Map<string, MessageEntry>();
@@ -3840,8 +3854,15 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       }
       const added = cursor || wasBottom ? 0 : [...incoming.keys()].filter(key => !displayed.has(key)).length;
       const next = page.get(2) as Cursor | undefined;
-      if (next) {
-        const earlier = () => void load(next);
+      // A refreshed head supersedes its suffix (including rewound rows).
+      // Keep a contiguous older prefix and its own continuation when the
+      // windows overlap. Never splice unrelated snapshots across a gap.
+      const first = rows.length ? displayed.get(String(rows[0].get(1)))?.node : undefined;
+      const keep = paged && !cursor && next && first && first.previousElementSibling?.hasAttribute("data-key");
+      if (!keep) oldest = next;
+      paged = !!cursor || !!keep;
+      if (oldest) {
+        const earlier = () => void load(oldest);
         if (more) more.onclick = earlier;
         else {
           more = button("Earlier messages", earlier);
@@ -3851,25 +3872,36 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         more?.remove();
         more = undefined;
       }
-      if (!cursor) {
-        for (const [key, old] of displayed) {
-          if (incoming.get(key) !== old) old.node.remove();
-        }
-        displayed.clear();
-        detailContent.querySelector(":scope > .empty-transcript")?.remove();
-      }
+      detailContent.querySelector(":scope > .empty-transcript")?.remove();
       let anchor = more ? more.nextSibling : detailContent.firstChild;
+      if (!cursor) {
+        if (keep) anchor = first;
+        for (let node = anchor; node;) {
+          const after = node.nextSibling;
+          const key = (node as HTMLElement).dataset?.key;
+          if (key !== undefined) {
+            displayed.delete(key);
+            if (incoming.get(key)?.node !== node) {
+              if (node === anchor) anchor = after;
+              node.remove();
+            }
+          }
+          node = after;
+        }
+        if (latestAnswer && !displayed.has(latestAnswer.node.dataset.key!)) latestAnswer = undefined;
+        if (!anchor?.isConnected) anchor = null;
+      }
       for (const [key, entry] of incoming) {
         displayed.set(key, entry);
         if (entry.node === anchor) anchor = anchor.nextSibling;
         else detailContent.insertBefore(entry.node, anchor);
       }
-      if (!displayed.size && !cursor) detailContent.append(element("p", "No messages yet.", "empty-transcript"));
+      if (!displayed.size && !oldest) detailContent.append(element("p", "No messages yet.", "empty-transcript"));
+      if (lastAnswer >= 0) setLatestAnswer(incoming.get(String(rows[lastAnswer].get(1)))!);
       if (!cursor && !dirty) {
-        let latestAnswer = lastAnswer < 0 ? undefined : incoming.get(String(rows[lastAnswer].get(1)));
         session.followThread(page, change =>
           !signal.aborted && session === viewer && selected === thread && !denied
-          && applyLive(change, latestAnswer, next => { latestAnswer = next; }));
+          && applyLive(change));
       }
       if (cursor) detailContent.scrollTop = top + detailContent.scrollHeight - height;
       else if (wasBottom) toBottom();
@@ -3900,8 +3932,19 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     } catch (error) {
       // A failed read never blocks a reply. The status says what failed.
       if (!signal.aborted && version === revision) {
-        detailStatus.textContent = "Couldn’t load these messages · Try again";
-        if (remote && error instanceof ReadError) {
+        const code = error instanceof ReadError ? error.code : undefined;
+        const expired = code === WireErrorCode.ERR_CURSOR_EXPIRED;
+        retryPage = expired ? undefined : cursor;
+        if (expired && cursor) {
+          paged = false;
+          if (more) more.onclick = () => void load();
+        }
+        detailStatus.textContent = received ? "Couldn’t update the title · Try again"
+          : expired ? "History changed · Refresh to continue"
+          : code === WireErrorCode.ERR_ITEM_TOO_LARGE ? "Message too large · Update the owning computer"
+          : code === WireErrorCode.ERR_DEADLINE_EXCEEDED ? "History timed out · Try again"
+          : "Couldn’t load these messages · Try again";
+        if (!received && remote && error instanceof ReadError) {
           const offline = error.code === WireErrorCode.ERR_PEER_OFFLINE;
           // Reread only the newest page, and only after a passing failure. A
           // failed earlier page keeps what the reader already loaded.
@@ -3932,7 +3975,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   }
   // The pill only scrolls. It never gates or triggers a read.
   latest.onclick = toBottom;
-  refresh.onclick = () => void load();
+  refresh.onclick = () => void load(retryPage);
   function denyRead(threadOnly = false) {
     if (denied || signal.aborted) return;
     denied = true;
