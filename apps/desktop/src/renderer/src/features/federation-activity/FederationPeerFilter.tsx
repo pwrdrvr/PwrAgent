@@ -1,5 +1,4 @@
 import type { FederationActivitySeries, FederationHealthStatus } from "@pwragent/shared/contracts/federation";
-import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import {
   FederationChipFace,
   federationChipName,
@@ -7,6 +6,7 @@ import {
   federationInstanceChips,
   type FederationInstanceChipModel,
 } from "./FederationInstanceChips";
+import { useLiveTooltip } from "./useLiveTooltip";
 
 type PeerSeries = { peerId: string; series: FederationActivitySeries };
 
@@ -34,7 +34,7 @@ export function FederationPeerFilter(props: {
   allowAll: boolean;
   onSelect: (peerId: string) => void;
 }) {
-  const tooltip = useViewportTooltip({ className: "viewport-tooltip" });
+  const tooltip = useLiveTooltip();
   return <div className="federation-chips federation-activity__peers" role="group" aria-label="Peer">
     {props.allowAll ? <button type="button" className="federation-chip federation-chip--all"
       aria-pressed={props.selected === ""} onClick={() => props.onSelect("")}>
@@ -46,11 +46,7 @@ export function FederationPeerFilter(props: {
       return <button type="button" key={chip.instanceId}
         className={`federation-chip${chip.online ? "" : " federation-chip--offline"}`}
         aria-label={federationChipName(chip)} aria-pressed={props.selected === chip.instanceId}
-        aria-describedby={tooltip.visible ? tooltip.tooltipId : undefined}
-        onMouseEnter={(event) => tooltip.show(event.currentTarget, text)}
-        onFocus={(event) => tooltip.show(event.currentTarget, text)}
-        onMouseLeave={tooltip.hide}
-        onBlur={tooltip.hide}
+        {...tooltip.triggerProps(chip.instanceId, text)}
         onClick={() => props.onSelect(chip.instanceId)}>
         <FederationChipFace chip={chip} />
       </button>;

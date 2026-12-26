@@ -96,10 +96,19 @@ const shown = ({ path }: FederationActiveConnection): Carrier =>
 async function replay(commands: Command[]) {
   const { runtime, links, lost, stored } = world();
   const settle = () => { for (const run of lost.splice(0)) run(); };
+  /** The registry holds one session per peer: the last to register. */
+  const latest = new Map<string, Fake>();
+  const register = (link: Fake, way: Direction) => {
+    latest.set(link.session.peer!, link);
+    runtime.liveSessions.open(link.session, way);
+  };
   const check = async (step: number | string) => {
     const { activeConnections = [], peers } = await runtime.health();
     const rows = activeConnections.map(c => `${c.direction}:${c.peerId}`);
     expect(new Set(rows).size, `${step}: one row per link`).toBe(rows.length);
+    // An incoming session that lost its registry entry to a later one is about to close.
+    const owed = [...links].filter(([key, link]) => key.startsWith("outgoing:") || latest.get(link.session.peer!) === link);
+    expect(owed.map(([key]) => key).filter(key => !rows.includes(key)), `${step}: links without a row`).toEqual([]);
     for (const [index, connection] of activeConnections.entries()) {
       const link = links.get(rows[index]!);
       // A lost outgoing session keeps its row until the runtime hears of it.
@@ -136,7 +145,7 @@ async function replay(commands: Command[]) {
         stored.set(id, row(id, "disconnected"));
         const next = fake(id, command.carrier, command.direction);
         links.set(key, next);
-        runtime.liveSessions.open(next.session, command.direction);
+        register(next, command.direction);
         runtime.remotePeerRoutes.delete(id);
         if (command.direction === "outgoing") {
           Object.assign(runtime, { pwf3Session: next.session, client: { wireVersion: 3 }, gatewayUrl: "pwrdrvr-connect://gateway" });
@@ -145,7 +154,7 @@ async function replay(commands: Command[]) {
         const next = fake(id, command.carrier, command.direction);
         // The registry has the successor at once; the runtime adopts it next.
         if (command.direction === "incoming") links.set(key, next);
-        runtime.liveSessions.open(next.session, command.direction);
+        register(next, command.direction);
         await check(`${step}: both sessions open`);
         links.set(key, next);
         if (command.direction === "outgoing") Object.assign(runtime, { pwf3Session: next.session });

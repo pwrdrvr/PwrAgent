@@ -10,6 +10,7 @@ import type {
 import type { DesktopApi } from "../../lib/desktop-api";
 import { FederationConnections } from "./FederationConnections";
 import { federationInstanceChips } from "./FederationInstanceChips";
+import { FederationPeerFilter } from "./FederationPeerFilter";
 import { FederationStarMapPreview } from "./FederationStarMapPreview";
 import { FederationStatusControl } from "./FederationStatusControl";
 import { FederationActivityScreen } from "./FederationActivityWindow";
@@ -640,21 +641,30 @@ describe("Activity report controls", () => {
     ].join("\n")));
   });
 
-  it.each(["body", "machine chip"])("keeps the open tooltip of a %s current when its link moves to native QUIC", (trigger) => {
-    const preview = (link: Partial<FederationActiveConnection>) => <FederationStarMapPreview
-      chips={federationInstanceChips({
+  // federation-sky.spec.ts checks the machine chip: its badge changes width, and jsdom draws no boxes.
+  it.each(["Star Map body", "Activity peer chip"])("keeps the open tooltip of the %s current when its link moves to native QUIC", (trigger) => {
+    const surface = (link: Partial<FederationActiveConnection>) => {
+      const chips = federationInstanceChips({
         enabled: true, role: "gateway", status: "connected", instanceId: "local",
-        peers: [{ id: "laptop", label: "Laptop", role: "client", status: "connected", capabilities: [] }],
+        peers: ["Laptop", "Mini"].map((label) =>
+          ({ id: label.toLowerCase(), label, role: "client", status: "connected", capabilities: [] })),
         activeConnections: [{ peerId: "laptop", direction: "incoming", ...link }],
-      })} onOpen={vi.fn()} onOpenInstance={vi.fn()} />;
-    const { rerender } = render(preview({ carrier: "websocket", remoteAddress: "192.168.1.30:54321" }));
-    if (trigger === "body") fireEvent.focus(screen.getByRole("button", { name: /^Open Laptop / }));
-    else fireEvent.mouseEnter(screen.getByRole("group", { name: "Machines" }).children[0]);
+      });
+      return trigger === "Star Map body"
+        ? <FederationStarMapPreview chips={chips} onOpen={vi.fn()} onOpenInstance={vi.fn()} />
+        : <FederationPeerFilter chips={chips} peers={[]} selected="" allowAll={false} onSelect={vi.fn()} />;
+    };
+    const { rerender } = render(surface({ carrier: "websocket", remoteAddress: "192.168.1.30:54321" }));
+    const peer = (name: string) => screen.getByRole("button", { name: new RegExp(`^(Open )?${name} `) });
+    fireEvent.focus(peer("Laptop"));
     const heading = () => screen.getByRole("tooltip").textContent?.split("\n")[0];
     expect(heading()).toBe("Laptop · Direct LAN · WebSocket · incoming");
-    // The next poll, with the pointer or focus still in place.
-    rerender(preview({ carrier: "quic", path: { kind: "direct-lan", rttMs: 7 } }));
+    // The next poll, with focus still in place.
+    rerender(surface({ carrier: "quic", path: { kind: "direct-lan", rttMs: 7 } }));
     expect(heading()).toBe("Laptop · Direct LAN · QUIC · 7 ms · incoming");
+    // The one tooltip describes its own trigger, not every other peer too.
+    expect(peer("Laptop")).toHaveAttribute("aria-describedby", screen.getByRole("tooltip").id);
+    expect(peer("Mini")).not.toHaveAttribute("aria-describedby");
   });
 
   it("keeps the profile apart from the host, draws only direct connections solid, and spreads a small federation", async () => {

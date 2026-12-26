@@ -103,6 +103,24 @@ test.describe("Federation popover Star Map preview", () => {
     });
   }
 
+  // The badge narrows with its carrier, and a tooltip closes when its anchor changes size.
+  for (const [trigger, selector] of [["body", ".federation-sky__body"], ["machine chip", ".federation-sky__chip:has(.federation-route)"]] as const) {
+    test(`keeps the open tooltip of a ${trigger} current when its link moves to native QUIC`, async ({ page }) => {
+      const draw = (carrier: "websocket" | "quic") => page.evaluate((list) => { window.renderSky(list); }, [{
+        instanceId: "laptop", label: "Laptop", host: "Laptop", online: true, transport: "Direct LAN" as const,
+        connection: { peerId: "laptop", direction: "incoming" as const, carrier },
+      }]);
+      await draw("websocket");
+      await page.locator(selector).first().hover();
+      const tooltip = page.getByRole("tooltip");
+      await expect(tooltip).toContainText("Laptop · Direct LAN · WebSocket · incoming");
+      await draw("quic");
+      // Two frames: the anchor's observers have reported the new size by then.
+      await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+      expect(await tooltip.allTextContents()).toEqual([expect.stringContaining("Laptop · Direct LAN · QUIC · incoming")]);
+    });
+  }
+
   test("keeps the layout rules for every count the sky draws", async ({ page }) => {
     for (let count = 1; count <= 9; count += 1) {
       const list = Array.from({ length: count }, (_, index) => ({
