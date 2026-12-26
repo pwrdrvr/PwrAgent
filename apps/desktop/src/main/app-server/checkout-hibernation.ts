@@ -1,3 +1,4 @@
+import { stat } from "node:fs/promises";
 import path from "node:path";
 import {
   CHECKOUT_HIBERNATION_CLAUDE_MAX_IDLE_DAYS,
@@ -12,6 +13,7 @@ import {
   CLAUDE_CHECKOUT_KEEP_REASON,
   type ThreadArchiveCandidate,
 } from "./thread-archive-sweeper";
+import { canonicalWorktreePaths } from "./archive-worktree-references";
 import { primaryThreadWorktree } from "./missing-thread-workspace";
 
 const DAY_MS = 86_400_000;
@@ -79,6 +81,10 @@ function samePath(left: string, right: string): boolean {
   return path.resolve(left) === path.resolve(right);
 }
 
+function snapshotTime(snapshot: WorktreeSnapshotSummary): number {
+  return snapshot.hibernatedAt ?? snapshot.archivedAt ?? snapshot.restoredAt ?? snapshot.createdAt;
+}
+
 /** The newest snapshot record for a checkout path. Snapshot ids are per path. */
 export function snapshotForPath(
   snapshots: readonly WorktreeSnapshotSummary[] | undefined,
@@ -86,8 +92,45 @@ export function snapshotForPath(
 ): WorktreeSnapshotSummary | undefined {
   return [...snapshots ?? []]
     .filter((snapshot) => samePath(snapshot.worktreePath, worktreePath))
-    .sort((left, right) => (right.hibernatedAt ?? right.archivedAt ?? right.restoredAt ?? right.createdAt)
-      - (left.hibernatedAt ?? left.archivedAt ?? left.restoredAt ?? left.createdAt))[0];
+    .sort((left, right) => snapshotTime(right) - snapshotTime(left))[0];
+}
+
+/** Providers can report a subdirectory or an alias. After removal, only
+ * surviving parents can tell us which checkout the working directory was in. */
+export async function findHibernatedSnapshotForCwd(
+  snapshots: readonly WorktreeSnapshotSummary[],
+  cwd: string,
+  hasHandoff: boolean,
+  canonical = canonicalWorktreePaths(),
+): Promise<WorktreeSnapshotSummary | undefined> {
+  const exact = snapshotForPath(snapshots, cwd);
+  if (exact) return exact.state === "hibernated" ? exact : undefined;
+  if (!snapshots.some((snapshot) => snapshot.state === "hibernated")) return undefined;
+
+  const workspacePath = await canonical(cwd).catch(() => undefined);
+  if (!workspacePath) return undefined;
+  const byPath = new Map<string, WorktreeSnapshotSummary>();
+  for (const snapshot of snapshots) {
+    const root = await canonical(snapshot.worktreePath).catch(() => undefined);
+    if (!root) continue;
+    const prior = byPath.get(root);
+    if (!prior || snapshotTime(snapshot) > snapshotTime(prior)) byPath.set(root, snapshot);
+  }
+  const match = byPath.get(workspacePath);
+  // A committed handoff already identifies its root, even if it is missing.
+  if (match || hasHandoff) return match?.state === "hibernated" ? match : undefined;
+  for (let parent = path.dirname(workspacePath); parent !== path.dirname(parent); parent = path.dirname(parent)) {
+    const snapshot = byPath.get(parent);
+    if (!snapshot) continue;
+    if (snapshot.state !== "hibernated") return undefined;
+    try {
+      await stat(parent);
+      return undefined;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ENOENT" ? snapshot : undefined;
+    }
+  }
+  return undefined;
 }
 
 /** The hibernated snapshot of the thread's working checkout, if any. */

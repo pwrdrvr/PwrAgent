@@ -80,7 +80,9 @@ export async function inspectHibernationWorkspace(
   if (workspace.kind === "inPlace") return { keep: HIBERNATION_WORKSPACE_KEEP_REASONS.primary };
   if (workspace.kind === "overLimit") return { keep: HIBERNATION_WORKSPACE_KEEP_REASONS.overLimit };
 
-  const git = async (args: string[]) => (await runGitCommand(cwd, args, { signal: options.signal, timeout: 15_000 })).stdout;
+  const git = async (args: string[]) => (await runGitCommand(cwd, args, {
+    signal: options.signal, timeout: 15_000, metadataRead: { signal: options.signal },
+  })).stdout;
   // A submodule with untracked or modified content reports no path to the
   // superproject's diff. Porcelain v2 names it with an S field, and `--branch
   // --show-stash` also reports the current HEAD, branch name and stash count.

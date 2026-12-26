@@ -9440,10 +9440,6 @@ export class DesktopBackendRegistry {
     return this.threadArchiveCoordinator.listAutoArchiveCandidates(onProgress);
   }
 
-  resolveAutoArchiveProject({ thread, overlay }: ThreadArchiveCandidate): Promise<string | undefined> {
-    return this.threadArchiveCoordinator.resolveAutoArchiveProject({ thread, overlay });
-  }
-
   withThreadLifecycleMutation<T>(
     identity: { backend?: AppServerBackendKind; threadId: string; sourcePath?: string; targetPath?: string; repositoryPath?: string; worktreePath?: string },
     work: (finishMutation: () => void) => Promise<T>,
@@ -26208,8 +26204,8 @@ export class DesktopBackendRegistry {
     return this.threadArchiveCoordinator.removeArchivedCheckouts(selection, options);
   }
 
-  approveReviewedSnapshotLimit(backend: AppServerBackendKind, threadId: string, bytes: number): void {
-    return this.threadArchiveCoordinator.approveReviewedSnapshotLimit(backend, threadId, bytes);
+  approveReviewedSnapshotLimit(backend: AppServerBackendKind, threadId: string, limit: { worktreePath: string; bytes: number }): void {
+    return this.threadArchiveCoordinator.approveReviewedSnapshotLimit(backend, threadId, limit);
   }
 
   clearReviewedSnapshotLimit(backend: AppServerBackendKind, threadId: string): void {

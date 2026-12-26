@@ -51,7 +51,12 @@ import {
   subthreadsFirst,
   type ThreadArchiveCandidate,
 } from "./thread-archive-sweeper";
-import { inspectMaintenanceWorkspace, type MaintenanceWorkspaceInspection } from "./thread-maintenance-workspace";
+import {
+  createMaintenanceProjectResolver,
+  inspectMaintenanceWorkspace,
+  inspectMaintenanceWorkspaceWithGit,
+  type MaintenanceWorkspaceWithGitInspection,
+} from "./thread-maintenance-workspace";
 import { HIBERNATION_WORKSPACE_KEEP_REASONS, inspectHibernationWorkspace, type HibernationWorkspaceInspection } from "./checkout-hibernation-workspace";
 import { HIBERNATION_KEEP_REASONS, hibernatedSnapshotFor, checkoutHibernationLastActivity } from "./checkout-hibernation";
 import { CheckoutPathOwners, eventLoopPacer } from "./checkout-path-owners";
@@ -61,6 +66,7 @@ import type { MaintenanceDiscoveryProgress } from "./unreferenced-worktrees";
 import type { CargoBuildOutputCandidate, scanCargoBuildOutputs, removeCargoBuildOutput } from "./maintenance-cargo-output";
 import { MaintenanceCheckoutOwners, maintenanceKeptThread } from "./maintenance-checkout-owners";
 import { CheckoutDirectoryOwners, candidateCheckoutDirectories } from "./thread-owned-checkouts";
+import { resolveThreadWorkspaceCwd, withRetainedWorktrees } from "./linked-directory-identity";
 import { runMaintenanceItems } from "./maintenance-runner";
 
 /** Failures kept on a scan or run; the rest are counted, not listed. */
@@ -115,7 +121,7 @@ export type ThreadMaintenanceDeps = {
   listCandidates: (onProgress?: (progress: MaintenanceDiscoveryProgress) => void) => Promise<ThreadArchiveCandidate[]>;
   /** This machine's threads' sub-threads on peers, by parent identity key. */
   listPeerSubthreads?: () => Promise<ReadonlyMap<string, readonly string[]>>;
-  resolveProject: (candidate: ThreadArchiveCandidate) => Promise<string | undefined>;
+  resolveProject?: ReturnType<typeof createMaintenanceProjectResolver>;
   refreshCandidate: (candidate: ThreadArchiveCandidate, options?: { deferOwnership?: boolean }) => Promise<ThreadArchiveCandidate>;
   isBusy: (candidate: ThreadArchiveCandidate) => boolean;
   /** Read-only discovery of archived threads' checkouts still on disk. */
@@ -130,7 +136,7 @@ export type ThreadMaintenanceDeps = {
   archiveFamily: (family: ThreadArchiveCandidate[], options: {
     preserveWorktrees: boolean;
     /** A one-run approval to snapshot past the normal limit. */
-    snapshotLimitBytes?: number;
+    snapshotLimit?: { worktreePath: string; bytes: number };
   }) => Promise<boolean | { lockedWorktrees: WorktreeLockedKept[] }>;
   /** Remove only the listed archived checkouts, plus empty folders when asked. */
   removeArchivedCheckouts: (selection: { worktreePaths: string[]; emptyFolders: boolean;
@@ -192,6 +198,15 @@ export function checkoutHibernationReviewDeps(host: () => CheckoutHibernationRev
   };
 }
 
+type OwnedBuildOutput = CargoBuildOutputCandidate & { owners: ThreadArchiveCandidate[] };
+
+type ReviewedFamily = {
+  family: ThreadArchiveCandidate[];
+  row: ThreadMaintenanceIdleThread;
+  project: string;
+  gitDirectories?: Map<string, string>;
+};
+
 type RetainedScan = {
   scan: ThreadMaintenanceScan;
   /** Every thread the scan read, for the hibernation step. */
@@ -204,11 +219,14 @@ type RetainedScan = {
   hibernatePolicy?: DesktopCheckoutHibernationPolicy;
   /** Direct, non-archived sub-threads per parent key, at scan time. */
   subthreads: Map<string, string[]>;
-  families: Map<string, { family: ThreadArchiveCandidate[]; row: ThreadMaintenanceIdleThread }>;
+  families: Map<string, ReviewedFamily>;
   checkouts: Map<string, ThreadMaintenanceArchivedCheckout>;
   orphanIdentities: Map<string, { directoryId: string; gitDirectory: string }>;
-  buildOutputs: Map<string, CargoBuildOutputCandidate & { owners: ThreadArchiveCandidate[] }>;
-  outputClassification: Map<string, Promise<NonNullable<ThreadMaintenanceSpace["rebuildableOutput"]>>>;
+  buildOutputs: Map<string, OwnedBuildOutput>;
+  outputClassification: Map<string, Promise<{
+    totals: NonNullable<ThreadMaintenanceSpace["rebuildableOutput"]>;
+    outputs: OwnedBuildOutput[];
+  }>>;
   allocation: Map<string, Promise<ThreadMaintenanceSpace | undefined>>;
 };
 
@@ -455,8 +473,10 @@ export class ThreadMaintenanceService {
       ]),
     );
     const roots = candidates.filter((candidate) => !candidate.thread.codexNativeSubAgent);
-    type Evaluated = { root: ThreadArchiveCandidate; family: ThreadArchiveCandidate[]; project?: string;
-      settledAt?: number; reason?: string; workspace?: ThreadMaintenanceWorkspace; worktreePath?: string };
+    type Evaluated = { gitDirectories?: Map<string, string>; root: ThreadArchiveCandidate; family: ThreadArchiveCandidate[]; project?: string;
+      settledAt?: number; reason?: string; workspace?: ThreadMaintenanceWorkspace; worktreePath?: string; branch?: string };
+    const resolveProject = this.deps.resolveProject ?? createMaintenanceProjectResolver(this.abort.signal);
+    const inspections = new Map<string, Promise<MaintenanceWorkspaceWithGitInspection>>();
     progress.check("threads", roots.length);
     const evaluated = await mapLimit(roots, INSPECT_CONCURRENCY, progress.track((root) => root.thread.title, async (root, lane): Promise<Evaluated | undefined> => {
       if (this.abort.signal.aborted) return undefined;
@@ -464,7 +484,7 @@ export class ThreadMaintenanceService {
       let project: string | undefined;
       try {
         lane({ detail: "Finding its project" });
-        project = await this.deps.resolveProject(root) ?? undefined;
+        project = await resolveProject(root);
         retained.projects.set(buildThreadIdentityKey(root.thread.source, root.thread.id), project);
       } catch (error) {
         fail("threads", error, { threadId: root.thread.id });
@@ -475,16 +495,16 @@ export class ThreadMaintenanceService {
       if (listed) return { root, family, project, reason: listed };
       try {
         lane({ detail: "Reading Git status" });
-        const inspection = await this.inspectFamily(family, rules);
+        const inspection = await this.inspectFamily(family, rules, { inspections });
         if (inspection.keep !== undefined) return { root, family, project, reason: inspection.keep };
         const settledAt = effectiveCandidateSettledAt(root, candidateByKey);
-        return { root, family, project, ...(settledAt !== undefined ? { settledAt } : {}), workspace: inspection.workspace, worktreePath: inspection.worktreePath };
+        return { root, family, project, settledAt, ...inspection };
       } catch (error) {
         fail("threads", error, { threadId: root.thread.id });
         return undefined;
       }
     }));
-    const eligible = new Map<string, Evaluated[]>();
+    const eligible = new Map<string, (Evaluated & { lastActivityAt: number })[]>();
     for (const item of evaluated) {
       if (!item) continue;
       result.checked += 1;
@@ -494,47 +514,56 @@ export class ThreadMaintenanceService {
       }
       const project = projectFor(item.project);
       if (item.reason) keep(project, item.reason);
-      else eligible.set(item.project, [...eligible.get(item.project) ?? [], item]);
+      else {
+        let group = eligible.get(item.project);
+        if (!group) eligible.set(item.project, group = []);
+        group.push({ ...item, lastActivityAt: archiveCandidateLastActivity(item.root) });
+      }
     }
     for (const [key, group] of eligible) {
       const project = projectFor(key);
       // Offer settled threads ahead of unsettled threads when slicing to keepPerProject.
       group.sort((a, b) => compareMaintenanceKeepPriority(
-        { settledAt: a.settledAt, lastActivityAt: archiveCandidateLastActivity(a.root), threadId: a.root.thread.id },
-        { settledAt: b.settledAt, lastActivityAt: archiveCandidateLastActivity(b.root), threadId: b.root.thread.id },
+        { settledAt: a.settledAt, lastActivityAt: a.lastActivityAt, threadId: a.root.thread.id },
+        { settledAt: b.settledAt, lastActivityAt: b.lastActivityAt, threadId: b.root.thread.id },
       ));
       const idle = rules.mode === "count" ? group.slice(rules.keepPerProject) : group;
       if (rules.mode === "count") {
         for (let index = 0; index < Math.min(group.length, rules.keepPerProject); index++) keep(project, "Within the per-project limit");
       }
       for (const item of idle) {
-        const directory = item.root.thread.linkedDirectories[0];
         const row: ThreadMaintenanceIdleThread = {
           backend: item.root.thread.source,
           threadId: item.root.thread.id,
           title: item.root.thread.title,
-          ...(directory?.gitBranch ? { branch: directory.gitBranch } : {}),
+          ...(item.branch ? { branch: item.branch } : {}),
           ...(item.worktreePath ? { worktreePath: item.worktreePath } : {}),
-          lastActivityAt: archiveCandidateLastActivity(item.root),
+          lastActivityAt: item.lastActivityAt,
           ...(item.settledAt !== undefined ? { settledAt: item.settledAt } : {}),
           subThreads: item.family.length - 1,
           workspace: item.workspace!,
         };
         project.idle.push(row);
-        retained.families.set(buildThreadIdentityKey(row.backend as AppServerBackendKind, row.threadId), { family: item.family, row });
+        retained.families.set(buildThreadIdentityKey(row.backend as AppServerBackendKind, row.threadId), {
+          family: item.family, row, project: key, gitDirectories: item.gitDirectories,
+        });
       }
     }
     // A parent stays when archiving it would scatter 3 or more sub-threads.
     // Its idle children are still offered; archiving them keeps their place.
     const idleKeys = new Set(retained.families.keys());
+    const keptParents = new Set<ThreadMaintenanceIdleThread>();
     for (const key of keepSubthreadParents(idleKeys, retained.subthreads)) {
-      const entry = retained.families.get(key)!;
+      keptParents.add(retained.families.get(key)!.row);
       retained.families.delete(key);
+    }
+    if (keptParents.size) {
       for (const project of projects.values()) {
-        const index = project.idle.indexOf(entry.row);
-        if (index < 0) continue;
-        project.idle.splice(index, 1);
-        keep(project, SUBTHREAD_PARENT_KEEP_REASON);
+        project.idle = project.idle.filter((row) => {
+          if (!keptParents.has(row)) return true;
+          keep(project, SUBTHREAD_PARENT_KEEP_REASON);
+          return false;
+        });
       }
     }
     result.projects = [...projects.values()]
@@ -610,6 +639,7 @@ export class ThreadMaintenanceService {
     progress.list("hibernate");
     let found = 0;
     type OnDisk = { candidate: ThreadArchiveCandidate; target: string; reason?: string };
+    const resolveProject = this.deps.resolveProject ?? createMaintenanceProjectResolver(this.abort.signal);
     const listedRoots = await mapLimit(roots, INSPECT_CONCURRENCY, async (candidate): Promise<OnDisk | undefined> => {
       if (this.abort.signal.aborted) return undefined;
       await pace();
@@ -622,7 +652,7 @@ export class ThreadMaintenanceService {
         // The project read can reach Git, so only an eligible thread pays for it.
         if (projectFilter) {
           const key = buildThreadIdentityKey(candidate.thread.source, candidate.thread.id);
-          const project = retained.projects.has(key) ? retained.projects.get(key) : await this.deps.resolveProject(candidate);
+          const project = retained.projects.has(key) ? retained.projects.get(key) : await resolveProject(candidate);
           if (!project || path.resolve(project) !== path.resolve(projectFilter)) return undefined;
         }
         progress.discovery({ detail: "Finding idle checkouts on disk", found: ++found });
@@ -633,11 +663,17 @@ export class ThreadMaintenanceService {
       }
     });
     const onDisk = listedRoots.filter((item) => item !== undefined);
+    const checkoutSpaces = new Map<string, Promise<ThreadMaintenanceSpace | undefined>>();
     progress.check("hibernate", onDisk.length);
     const evaluated = await mapLimit(onDisk, INSPECT_CONCURRENCY, progress.track(({ candidate }) => candidate.thread.title, async ({ candidate, target, reason }, lane) => {
       if (this.abort.signal.aborted) return undefined;
       try {
-        const space = await this.ownedCheckoutSpace(target, checkoutOwners.owners(target), retained, lane);
+        let pending = checkoutSpaces.get(target);
+        if (!pending) {
+          pending = this.ownedCheckoutSpace(target, checkoutOwners.owners(target), retained, lane);
+          checkoutSpaces.set(target, pending);
+        }
+        const space = await pending;
         measuredPaths.set(target, space);
         if (reason) { exclude(reason, target); return { keep: reason }; }
         lane({ detail: "Reading changes to save" });
@@ -693,25 +729,54 @@ export class ThreadMaintenanceService {
   private async inspectFamily(
     family: ThreadArchiveCandidate[],
     rules: ThreadMaintenanceRules,
-  ): Promise<{ keep: string } | { keep?: undefined; workspace: ThreadMaintenanceWorkspace; worktreePath?: string }> {
-    const paths = [...new Set(family.flatMap(({ thread, overlay }) =>
-      [...thread.linkedDirectories, ...overlay?.extraLinkedDirectories ?? []]
-        .map((directory) => directory.worktreePath ?? directory.path)))];
-    if (paths.some((cwd) => !cwd.trim())) return { keep: "Workspace unknown" };
-    if (!paths.length) return { workspace: { kind: "notGit" } };
-    const inspect = this.deps.inspectWorkspace ?? inspectMaintenanceWorkspace;
+    options: { inspections: Map<string, Promise<MaintenanceWorkspaceWithGitInspection>> } | { reviewed: ReviewedFamily },
+  ): Promise<{ keep: string } | { keep?: undefined; workspace: ThreadMaintenanceWorkspace; worktreePath?: string;
+    branch?: string; gitDirectories?: Map<string, string> }> {
+    const paths = new Map<string, string | undefined>();
+    for (const member of family) {
+      for (const directory of archiveDirectories(member)) {
+        const cwd = directory.worktreePath ?? directory.path;
+        if (!cwd.trim()) return { keep: "Workspace unknown" };
+        if (!paths.has(cwd)) paths.set(cwd, directory.gitBranch);
+      }
+    }
+    if (!paths.size) return { workspace: { kind: "notGit" } };
+    const inspect = this.deps.inspectWorkspace ?? inspectMaintenanceWorkspaceWithGit;
+    const inspections = "inspections" in options ? options.inspections : undefined;
+    let gitDirectories: Map<string, string> | undefined;
     let worst: { workspace: ThreadMaintenanceWorkspace; worktreePath: string } | undefined;
-    for (const cwd of paths) {
-      const inspection: MaintenanceWorkspaceInspection = await inspect(cwd, {
-        signal: this.abort.signal, limitBytes: this.deps.snapshotLimitBytes,
-        rebuildableOutputIsClean: rules.rebuildableOutputIsClean,
-      });
+    for (const cwd of paths.keys()) {
+      // Only discovery shares reads. Apply rechecks each family immediately before archive.
+      let pending = inspections?.get(cwd);
+      if (!pending) {
+        pending = inspect(cwd, {
+          signal: this.abort.signal, limitBytes: this.deps.snapshotLimitBytes,
+          rebuildableOutputIsClean: rules.rebuildableOutputIsClean,
+        });
+        inspections?.set(cwd, pending);
+      }
+      const inspection = await pending;
       if (inspection.keep !== undefined) return { keep: inspection.keep };
+      // The project covers the active checkout. Retained and child checkouts
+      // can belong to other repositories, so retain their own Git evidence.
+      const key = path.normalize(cwd);
+      const gitDirectory = inspection.git && path.normalize(inspection.git.gitDirectory);
+      if ("reviewed" in options) {
+        const { reviewed } = options;
+        if (gitDirectory !== reviewed.gitDirectories?.get(key)) return { keep: "Workspace changed since the scan" };
+        // Only one checkout appears in the review, even when several are over.
+        if (inspection.workspace.kind === "overLimit" && reviewed.row.workspace.kind === "overLimit"
+          && (!reviewed.row.worktreePath || key !== path.normalize(reviewed.row.worktreePath))) {
+          return { keep: "Another checkout is over the snapshot limit" };
+        }
+      } else if (gitDirectory) {
+        (gitDirectories ??= new Map()).set(key, gitDirectory);
+      }
       if (!worst || workspaceRank(inspection.workspace) > workspaceRank(worst.workspace)) {
         worst = { workspace: inspection.workspace, worktreePath: cwd };
       }
     }
-    return { workspace: worst!.workspace, worktreePath: worst!.worktreePath };
+    return { ...worst!, branch: paths.get(worst!.worktreePath), gitDirectories };
   }
 
   private async scanCheckouts(
@@ -804,9 +869,11 @@ export class ThreadMaintenanceService {
     for (const target of paths) {
       if (offered.has(target)) continue;
       const reason = excludedReasons.get(target) ?? "Protected, referenced, recent or not safe to snapshot";
-      excluded.set(reason, [...excluded.get(reason) ?? [], target]);
+      const group = excluded.get(reason);
+      if (group) group.push(target);
+      else excluded.set(reason, [target]);
     }
-    const buildOutputs = [...retained.buildOutputs.values()].filter((item) => paths.includes(item.row.checkoutPath)).map((item) => item.row);
+    const buildOutputs = [...retained.buildOutputs.values()].filter((item) => measuredPaths.has(item.row.checkoutPath)).map((item) => item.row);
     const owners = new MaintenanceCheckoutOwners();
     for (const row of audit.inventory?.owners ?? []) for (const thread of row.threads) owners.add(row.path, thread);
     return { items: result, kept, emptyFolders: audit.emptyFolders, ...(buildOutputs ? { buildOutputs } : {}),
@@ -825,6 +892,7 @@ export class ThreadMaintenanceService {
     let classification = retained.outputClassification.get(target);
     if (!classification) {
       classification = (async () => {
+        const classified: OwnedBuildOutput[] = [];
         const totals = new Map<"cargo", { kind: "cargo"; allocatedBytes?: number; lowerBound?: boolean }>();
         try {
           const outputs = await this.deps.buildOutputs!.scan([target], this.abort.signal, lane);
@@ -833,8 +901,9 @@ export class ThreadMaintenanceService {
           for (const item of outputs.items) {
             if (path.resolve(item.row.checkoutPath) !== path.resolve(target) || seen.has(item.row.outputPath)) continue;
             seen.add(item.row.outputPath);
-            item.row.threads = owners.map((owner) => maintenanceKeptThread(owner, checkoutHibernationLastActivity(owner)));
-            retained.buildOutputs.set(item.row.outputPath, { ...item, owners });
+            const output: OwnedBuildOutput = { ...item, owners: [] };
+            classified.push(output);
+            retained.buildOutputs.set(item.row.outputPath, output);
             let total = totals.get(item.row.kind);
             if (!total) totals.set(item.row.kind, total = { kind: item.row.kind });
             if (item.row.space?.allocatedBytes !== undefined) total.allocatedBytes = (total.allocatedBytes ?? 0) + item.row.space.allocatedBytes;
@@ -843,15 +912,14 @@ export class ThreadMaintenanceService {
         } catch (error) {
           this.deps.onError?.(error, { operation: "classify-owned-checkout-output", path: target });
         }
-        return [...totals.values()];
+        return { totals: [...totals.values()], outputs: classified };
       })();
       retained.outputClassification.set(target, classification);
     }
-    const rebuildableOutput = await classification;
+    const { totals: rebuildableOutput, outputs } = await classification;
     // Later steps can identify more owners of a shared checkout. Reuse the
     // read-only classification without losing their identity or display data.
-    for (const output of retained.buildOutputs.values()) {
-      if (output.row.checkoutPath !== target) continue;
+    for (const output of outputs) {
       output.owners = [...new Map([...output.owners, ...owners].map((owner) =>
         [buildThreadIdentityKey(owner.thread.source, owner.thread.id), owner])).values()];
       output.row.threads = output.owners.map((owner) => maintenanceKeptThread(owner, checkoutHibernationLastActivity(owner)));
@@ -859,7 +927,7 @@ export class ThreadMaintenanceService {
     return rebuildableOutput.length ? { ...allocation, rebuildableOutput } : allocation;
   }
 
-  private async stillOwnsBuildOutput(candidate: CargoBuildOutputCandidate & { owners: ThreadArchiveCandidate[] }): Promise<boolean> {
+  private async stillOwnsBuildOutput(candidate: OwnedBuildOutput): Promise<boolean> {
     const canonical = async (value: string) => {
       const target = await realpath(value).catch(() => path.resolve(value));
       return process.platform === "win32" ? target.toLowerCase() : target;
@@ -1291,7 +1359,7 @@ export class ThreadMaintenanceService {
   /** When archived, the worktrees it kept locked; else the reason the thread
    * was kept. Throws on failure. */
   private async archiveReviewed(
-    entry: { family: ThreadArchiveCandidate[]; row: ThreadMaintenanceIdleThread },
+    entry: ReviewedFamily,
     overLimit: ThreadMaintenanceApplyRequest["archive"][number]["overLimit"],
     rules: ThreadMaintenanceRules,
     onArchive: () => void,
@@ -1301,20 +1369,26 @@ export class ThreadMaintenanceService {
     const policy = { ...this.deps.getPolicy(), mode: "age" as const, inactivityDays: 0 };
     const reason = familyKeepReason(refreshed, this.now(), policy, this.deps.isBusy);
     if (reason) return reason;
-    const inspection = await this.inspectFamily(refreshed, rules);
+    if (refreshed.some((candidate, index) => archiveWorkspaceChanged(entry.family[index]!, candidate))) {
+      return "Workspace changed since the scan";
+    }
+    const resolveProject = this.deps.resolveProject ?? createMaintenanceProjectResolver(this.abort.signal);
+    if (await resolveProject(refreshed[0]!) !== entry.project) return "Repository changed since the scan";
+    const inspection = await this.inspectFamily(refreshed, rules, { reviewed: entry });
     if (inspection.keep !== undefined) return inspection.keep;
     const workspace = inspection.workspace;
+    let snapshotLimit: { worktreePath: string; bytes: number } | undefined;
     if (workspace.kind === "overLimit") {
       if (!overLimit) return "Changes are over the snapshot limit";
-      if (entry.row.workspace.kind !== "overLimit" || workspace.bytes > reviewedSnapshotCap(entry.row.workspace.bytes)) {
-        return "Changes grew after the review";
-      }
+      if (entry.row.workspace.kind !== "overLimit" || !entry.row.worktreePath) return "Changes grew after the review";
+      const bytes = reviewedSnapshotCap(entry.row.workspace.bytes);
+      if (workspace.bytes > bytes) return "Changes grew after the review";
+      if (overLimit === "snapshotAll") snapshotLimit = { worktreePath: entry.row.worktreePath, bytes };
     }
     onArchive();
     const archived = await this.deps.archiveFamily(refreshed, {
       preserveWorktrees: workspace.kind === "overLimit" && overLimit === "keepCheckout",
-      ...(workspace.kind === "overLimit" && overLimit === "snapshotAll"
-        ? { snapshotLimitBytes: reviewedSnapshotCap(workspace.bytes) } : {}),
+      ...(snapshotLimit ? { snapshotLimit } : {}),
     });
     if (archived === false) return "Archive cancelled";
     return { lockedWorktrees: archived === true ? [] : archived.lockedWorktrees };
@@ -1358,6 +1432,22 @@ function familyKeepReason(
     if (reason) return reason;
   }
   return family.some(isBusy) ? "Busy" : undefined;
+}
+
+/** Archive checkpoints a worktree left by a fresh-start handoff too, even
+ * when the checkout the thread currently uses is hibernated. */
+function archiveDirectories({ thread, overlay }: ThreadArchiveCandidate) {
+  return withRetainedWorktrees([...thread.linkedDirectories, ...overlay?.extraLinkedDirectories ?? []], overlay);
+}
+
+function archiveWorkspaceChanged(reviewed: ThreadArchiveCandidate, fresh: ThreadArchiveCandidate): boolean {
+  const cwd = ({ thread, overlay }: ThreadArchiveCandidate) => {
+    const value = resolveThreadWorkspaceCwd(thread, overlay?.extraLinkedDirectories);
+    return value && path.normalize(value);
+  };
+  if (cwd(reviewed) !== cwd(fresh)) return true;
+  const paths = new Set(archiveDirectories(reviewed).map((directory) => path.normalize(directory.worktreePath ?? directory.path)));
+  return archiveDirectories(fresh).some((directory) => !paths.has(path.normalize(directory.worktreePath ?? directory.path)));
 }
 
 function workspaceRank(workspace: ThreadMaintenanceWorkspace): number {
