@@ -174,7 +174,9 @@ submission errors are conservatively uncertain, including errors that might
 actually precede acceptance. Queue terminal proof survives an ACK race.
 
 An entry the queue is handing to the provider is neither waiting nor lost. Its
-receipt stays `accepted` until the provider takes it or the entry waits again.
+receipt stays `accepted` until the provider takes it or the entry waits again. If
+the provider fails instead, the queue holds the entry and its receipt becomes
+`uncertain`. Retrying it on the owner, or cancelling it, settles the receipt.
 
 The existing desktop turn queue is in memory. If a queued receipt's entry is
 missing after restart/ownership change, it becomes uncertain: it could have

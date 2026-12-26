@@ -309,7 +309,7 @@ export class DurableTurnRequestService {
     turnId?: string;
     terminalStatus?: string;
   }): void {
-    if (!["started", "terminal", "failed", "cancelled"].includes(event.status)) return;
+    if (!["started", "terminal", "failed", "blocked", "cancelled"].includes(event.status)) return;
     // Queue availability (idle/notLoaded/unknown) is not a turn outcome.
     const outcome = event.status === "cancelled" || event.terminalStatus === "turn/cancelled" ? "cancelled"
       : event.terminalStatus === "turn/failed" ? "failed"
@@ -328,8 +328,9 @@ export class DurableTurnRequestService {
         this.write(row.scope, { ...receipt, state: "dispatched", updatedAt: this.now(), result: {
           backend: event.backend, threadId: event.threadId, queueEntryId: event.queueEntryId, turnId: event.turnId, queueStatus: "started",
         } });
-      } else if (event.status === "failed") {
-        // A submission failure is not proof that the provider rejected it.
+      } else if (event.status === "failed" || event.status === "blocked") {
+        // A submission failure is not proof that the provider rejected it. A
+        // blocked entry failed too, but stays queued until someone retries it.
         if (receipt.state !== "dispatched" && receipt.state !== "uncertain") {
           this.write(row.scope, { ...receipt, state: "uncertain", updatedAt: this.now() });
         }
