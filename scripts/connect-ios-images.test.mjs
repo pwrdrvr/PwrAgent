@@ -1129,6 +1129,70 @@ it("requires a new choice when the original computer refuses its implicit model"
   await soon(() => expect(net.studio.created.map(ran)).toMatchObject([{ model: "plain" }]));
 });
 
+it("reads no recents while the picker is closed, as on every keystroke in the message", async () => {
+  await launch(await network());
+  const { ModelPicker } = await import("../apps/ios/model-picker");
+  const picker = new ModelPicker({ model() {}, recent() {}, setting() {} }, new window.AbortController().signal);
+  let reads = 0;
+  const recents = [{ get backend() { reads++; return "codex"; }, at: 1 }];
+  const view = { backends: [{ id: "codex", label: "Codex" }], backend: "codex", recents, computer: "Studio" };
+  for (let i = 0; i < 10; i++) picker.show(view);
+  expect(reads).toBe(0);
+  picker.node.click();
+  expect(reads).toBeGreaterThan(0);
+  expect(picker.sheet.querySelector(".model-row .name").textContent).toBe("Codex");
+});
+
+// The computer refuses Fast one on High, and by now opens on Plain one and Default Access.
+it.each([
+  ["a level", page => page.pick("Reasoning", "low"), { Model: "Fast one", Reasoning: "Low", Speed: "Fast", Access: "Auto" }],
+  ["a speed", page => page.pick("Speed", "standard"), { Model: "Choose reasoning", Speed: undefined, Access: "Auto" }],
+  ["the model on show", page => page.pick("Model", modelValue("codex", "fast")), { Model: "Choose reasoning", Access: "Auto" }],
+  ["another model", page => page.pick("Model", modelValue("codex", "plain")), { Model: "Plain one", Reasoning: "Low", Speed: undefined, Access: "Auto" }],
+])("changes nothing but %s after a refused Start", async (_name, pick, shows) => {
+  const net = await network();
+  net.studio.defaults = { model: "fast", reasoningEffort: "high", fastMode: true, executionMode: "auto" };
+  const { page } = await launchSheet(net);
+  expect(sheetShows(page)).toMatchObject({ Model: "Fast one", Reasoning: "High", Speed: "Fast", Access: "Auto" });
+  const [fast, plain] = catalog[0].models;
+  net.studio.backends = [{ ...catalog[0], defaultModel: "plain", models: [{ ...fast, reasoningEfforts: ["low", "medium"] }, plain] }];
+  net.studio.defaults = undefined;
+  start(page).click();
+  await soon(() => expect(page.shown("Model")).toBe("Choose reasoning"));
+  await pick(page);
+  expect(sheetShows(page)).toMatchObject(shows);
+});
+
+it("keeps the level a chosen model started on when its Start is refused for the speed", async () => {
+  const net = await network();
+  const { page } = await launchSheet(net);
+  await page.pick("Speed", "fast");
+  const [fast, plain] = catalog[0].models;
+  net.studio.backends = [{ ...catalog[0], models: [{ ...fast, supportsFast: false, defaultReasoningEffort: "low" }, plain] }];
+  start(page).click();
+  const reset = await soon(() => {
+    const reset = page.$$(form + " button").find(node => node.textContent === "Reset unavailable settings");
+    expect(reset.hidden).toBe(false);
+    return reset;
+  });
+  reset.click();
+  expect(sheetShows(page)).toMatchObject({ Model: "Fast one", Reasoning: "Medium", Speed: undefined });
+});
+
+it("offers no models of the last computer for one whose connection is gone", async () => {
+  const net = await network();
+  const { page } = await launchSheet(net);
+  net.unreachable = true;
+  page.drop();
+  await pass(200);
+  await page.pick("Computer", boxId);
+  await pass(200);
+  expect(page.$(".model-pill").disabled).toBe(true);
+  expect(page.shown("Model")).toBe("—");
+  expect(page.$(form + " .new-thread-error").hidden).toBe(false);
+  expect(start(page).disabled).toBe(true);
+});
+
 it("offers a reset when the destination model has no reasoning or speed controls", async () => {
   const net = await network();
   const { page } = await launchSheet(net);
@@ -1202,7 +1266,7 @@ it("offers what threads started with as recents, on every computer that has it a
   expect(net.box.created.map(ran)).toMatchObject([{ model: "fast", reasoningEffort: "high", fastMode: true, executionMode: "default" }]);
 });
 
-it.each(["recent", "model"])("carries a tapped %s to another computer although it was already on show", async kind => {
+it.each(["recent", "model", "level"])("carries a tapped %s to another computer although it was already on show", async kind => {
   const net = await network();
   const { page: first } = await launchSheet(net);
   start(first).click();
@@ -1212,10 +1276,10 @@ it.each(["recent", "model"])("carries a tapped %s to another computer although i
   const page = await launch(net);
   await page.newThread();
   await page.picker();
-  if (kind === "model") page.tab("Codex");
+  if (kind !== "recent") page.tab("Codex");
   const row = page.$(".model-row");
   expect([row.querySelector(".name").textContent, row.getAttribute("aria-pressed")]).toEqual(["Fast one", "true"]);
-  row.click();
+  (kind === "level" ? page.$('.model-foot input[value="medium"]') : row).click();
   expect(sheetShows(page)).toMatchObject({ Model: "Fast one", Reasoning: "Medium", Speed: undefined });
   if (page.$(".model-sheet").open) page.$(".model-sheet .sheet-done").click();
   await page.pick("Computer", boxId);

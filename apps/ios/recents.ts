@@ -36,13 +36,17 @@ export function rememberRecent(recents: readonly Recent[], recent: Recent): Rece
  */
 export function recentRows(recents: readonly Recent[], backends: readonly ConnectBackendOption[]): RecentRow[] {
   const rows = new Map<string, RecentRow>();
+  // Read each list of models once, however many recents name its provider.
+  const offered = new Map(backends.map(backend => [backend.id, backend]));
+  const listed = new Map<string, Map<string, ConnectLaunchModel>>();
   for (const recent of [...recents].sort((a, b) => b.at - a.at)) {
     if (rows.size === recentsShown) break;
-    const backend = backends.find(({ id }) => id === recent.backend);
+    const backend = offered.get(recent.backend);
     if (!backend) continue;
-    const models = backend.launch?.models ?? [];
-    const model = models.find(({ id }) => id === recent.model);
-    if (!model && (recent.model !== undefined || models.length)) continue;
+    let models = listed.get(backend.id);
+    if (!models) listed.set(backend.id, models = new Map(backend.launch?.models.map(model => [model.id, model])));
+    const model = models.get(recent.model ?? "");
+    if (!model && (recent.model !== undefined || models.size)) continue;
     if (recent.effort !== undefined && !model?.efforts.includes(recent.effort)) continue;
     const effort = recent.effort ?? model?.effort;
     const speed = recent.speed && model?.speeds.includes(recent.speed) ? recent.speed : "standard";

@@ -130,7 +130,6 @@ export class ModelPicker {
 
   show(view: ModelPickerView) {
     this.shown = view;
-    this.rows = recentRows(view.recents, view.backends);
     const { backends, backend, state, text, lost } = view, { model, effort, speed, gone = [] } = state ?? {};
     const provider = backends.find(({ id }) => id === backend);
     // A model without the setting leaves nothing to choose here. The composer offers to reset it.
@@ -149,7 +148,11 @@ export class ModelPicker {
     }
     this.node.hidden = !name;
     this.node.disabled = !backends.length;
-    if (this.sheet.open) this.draw();
+    // The composer shows this again on every keystroke. Only an open sheet needs its rows.
+    if (this.sheet.open) {
+      this.rows = recentRows(view.recents, backends);
+      this.draw();
+    }
   }
 
   /** Words in place of a model while there is no list to choose from. */
@@ -157,6 +160,7 @@ export class ModelPicker {
 
   private open() {
     if (this.node.disabled || this.sheet.open) return;
+    this.rows = recentRows(this.shown.recents, this.shown.backends);
     this.tab = this.rows.length ? RECENT : this.shown.backend;
     this.search.value = "";
     this.draw();
@@ -344,7 +348,8 @@ export class ModelPicker {
       input.name = this.id + "-" + style;
       input.value = value;
       input.setAttribute("aria-label", full(value));
-      input.onchange = () => { if (input.checked) pick(value); };
+      // Not `change`: a tap on the one that is lit makes the computer's default a choice.
+      input.onclick = () => pick(value);
       if (style === "effort" && value !== MODEL_DEFAULT_EFFORT) {
         const bar = node("i");
         bar.style.height = heights.shift() + "px";

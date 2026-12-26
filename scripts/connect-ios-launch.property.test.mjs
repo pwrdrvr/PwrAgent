@@ -105,6 +105,14 @@ it("property: every recent on show starts as it reads, newest first, and nothing
   }), { numRuns: 100 });
 });
 
+it("reads each list of models once, however many recents it no longer offers", () => {
+  let reads = 0;
+  const models = Array.from({ length: 100 }, (_, i) => ({ efforts: [], speeds: [], get id() { reads++; return "m" + i; } }));
+  const gone = Array.from({ length: 640 }, (_, at) => ({ backend: "codex", model: "gone" + at, at }));
+  expect(recentRows(gone, [{ id: "codex", label: "Codex", launch: { models, access: [] } }])).toEqual([]);
+  expect(reads).toBeLessThanOrEqual(models.length);
+});
+
 it("property: storage that another build wrote never breaks the picker", () => {
   fc.assert(fc.property(fc.oneof(fc.jsonValue(), fc.array(fc.oneof(fc.jsonValue(), recent.map(item => ({ ...item, at: 1 })),
     fc.record({ backend: fc.jsonValue(), model: fc.jsonValue(), effort: fc.jsonValue(), speed: fc.jsonValue(), at: fc.jsonValue() })))), value => {

@@ -1139,7 +1139,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     const setting = (picks: LaunchPicks) => {
       userPickedBackend = true;
       Object.assign(draft, { owner: selected.id, backend });
-      choose(pickSetting(provider()!.launch!, picksOf(), picks));
+      choose(pickSetting(provider()!.launch!, "access" in picks ? picksOf() : modelPicks(), picks));
       draw();
     };
     const run = (on: string, picks: (options: ConnectLaunchOptions) => LaunchPicks) => {
@@ -1154,10 +1154,19 @@ function openDashboard(returnTo?: ReviewReturn) {
       model: (on, id) => {
         // The model on show keeps its level and speed. It only becomes a choice, if it was the computer's default.
         const same = on === backend && settings()?.model?.id === id;
-        run(on, options => id === undefined ? picksOf() : same ? { ...picksOf(), model: id } : pickModel(options, picksOf(), id));
+        run(on, options => {
+          if (id === undefined) return picksOf();
+          if (same) return { ...modelPicks(), model: id };
+          const picks = pickModel(options, modelPicks(), id);
+          anotherModel();
+          return picks;
+        });
       },
       // Access is not part of a recent. It stays as it is for the provider.
-      recent: (on, picks) => run(on, () => ({ ...picks, access: picksOf().access })),
+      recent: (on, picks) => run(on, () => {
+        anotherModel();
+        return { ...picks, access: picksOf().access };
+      }),
       setting,
     }, shownSheet.signal);
     const controls = new LaunchControls({
@@ -1228,12 +1237,23 @@ function openDashboard(returnTo?: ReviewReturn) {
     const provider = () => cachedTargets?.backends.find(({ id }) => id === backend);
     const refusedDefaults = () => draft.refused?.owner === selected.id && draft.refused.backend === backend
       ? draft.refused.defaults : undefined;
+    // After a refusal the sheet keeps showing what was asked for, whatever the
+    // computer opens on by now. One choice must not swap the others.
+    const shownPicks = (): LaunchPicks => {
+      const defaults = refusedDefaults(), picks = picksOf();
+      return defaults ? { model: picks.model ?? defaults.model, effort: picks.effort ?? defaults.effort,
+        speed: picks.speed ?? defaults.speed, access: picks.access ?? defaults.access } : picks;
+    };
+    /** Another model leaves only the access of a refused Start on show. */
+    const anotherModel = () => {
+      const defaults = refusedDefaults();
+      if (defaults) draft.refused!.defaults = { access: defaults.access };
+    };
+    /** The picks that a model, a level or a speed adds to. Access becomes a choice only by itself. */
+    const modelPicks = (): LaunchPicks => ({ ...shownPicks(), access: picksOf().access });
     const settings = (retry?: LaunchPicks & LaunchPlace) => {
       const options = provider()?.launch;
-      const defaults = refusedDefaults(), picks = picksOf();
-      // Changing access alone must not substitute a different model.
-      const local = defaults && !picks.model ? { ...defaults, ...picks, model: defaults.model } : picks;
-      return options && launchState(options, retry ?? local,
+      return options && launchState(options, retry ?? shownPicks(),
         cachedTargets!.projects.find(({ key }) => key === projectSelect.value), retry ?? placeOf());
     };
     promptInput.oninput = typed;
@@ -1361,11 +1381,6 @@ function openDashboard(returnTo?: ReviewReturn) {
       const viewer = owner.viewer;
       const gen = ++targetLoadGen;
       const current = () => !signal.aborted && !shownSheet.signal.aborted && newThreadSheet.open && gen === targetLoadGen;
-      if (!viewer) {
-        cachedTargets = undefined;
-        draw();
-        return;
-      }
       if (!keepProblem) errorNode.hidden = true;
       const cached = keepProblem ? undefined : owner.targets?.get(remote ?? "");
       if (cached) {
@@ -1377,6 +1392,8 @@ function openDashboard(returnTo?: ReviewReturn) {
         draw();
       }
       try {
+        // Without a session, the last computer's list must not stay to choose from.
+        if (!viewer) throw new ReadError(WireErrorCode.ERR_PEER_DISCONNECTED);
         const page = await projectTargets(viewer, remote, !launchNeedsUpdate(target));
         if (!current()) return;
         const decoded = decodeLaunchTargets(page);
