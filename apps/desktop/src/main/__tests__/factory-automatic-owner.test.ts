@@ -107,7 +107,7 @@ async function linkedOwner(root: string) {
   git(linked, "add", "work");
   git(linked, "commit", "-m", "Work");
   const fixture = automaticFixture("auto_ready", `directory:${repo}`);
-  const { ports, events, setup, identity, library } = fixture;
+  const { ports, setup, identity, library } = fixture;
   const key = setup.projectKey;
   const config = { tracking: { [key]: true }, projectPolicies: { [key]: setup.localPolicy }, workflowLibrary: library };
   const thread = {
@@ -257,7 +257,10 @@ it("starts without a Factory window and rechecks a real linked checkout and the 
     // Restart may recover a claim, but it cannot use an idle thread as
     // permission for effects after a newer unsuccessful or unknown turn.
     events.length = 0;
+    state.latestTurnId = "newer";
     for (state.status of ["failed", "cancelled", ""]) {
+      // An open breaker would refuse this for the wrong reason.
+      gitLaunchCircuitBreaker.reset();
       await appServerService.requestFactoryLaunch();
       expect(events).toEqual([]);
       expect(ports.store.get(identity.backend, identity.threadId)).toEqual(interrupted);
@@ -333,6 +336,15 @@ it("says why it waits after the operator stops a turn, and starts nothing until 
     await appServerService.requestFactoryLaunch();
     expect(events).toEqual([]);
     expect((await rows())[0]!.disposition.stoppedTurn?.turnId).toBe("mine-later");
+    // The turn they did see is settled by that Retry, so the later steps don't ask about it.
+    ports.store.compareAndSet(read(), { ...reviewing, running: undefined,
+      failed: { stepId: "review", headOid, baseOid, policyKey: row.policyKey!, reason: "Review stopped.", at: 3 } });
+    const retry = launchApproval((await rows())[0]!)!;
+    expect(retry.label).toContain("Retry");
+    await appServerService.approveFactoryLaunch({ projectKey: key, ...identity, ...retry.request });
+    await appServerService.requestFactoryLaunch();
+    expect(events.map((input) => input.step.id)).toEqual(["review", "rebase", "verify"]);
+    events.length = 0;
     // Accepting a stopped turn of Factory's own starts the step. It doesn't report that turn as a new failure.
     state.latestTurnId = "factory-1";
     state.status = "interrupted";
