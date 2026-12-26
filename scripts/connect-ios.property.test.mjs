@@ -1432,3 +1432,36 @@ it("property: live reorders, renames, opaque metadata, and retargeted taps never
     }
   }), { numRuns: Number(process.env.MBT_RUNS ?? 6) });
 });
+
+// A thread link shows its title and leads to its thread wherever Markdown
+// allows a link. Emphasis once put its content into the page as plain text,
+// and a title with brackets was not read as a link at all.
+it("shows any thread link as its title, inside any emphasis or block", async () => {
+  dom?.window.close();
+  dom = new JSDOM("");
+  vi.stubGlobal("window", dom.window);
+  vi.stubGlobal("document", window.document);
+  const { messageArticle } = await import("../apps/ios/transcript");
+  const { buildThreadMarkdownLink, parseThreadUrl } = await import("../packages/shared/src/contracts/thread-link");
+  const { buildThreadCorrespondenceHeading } = await import("../packages/shared/src/contracts/thread-system-messages");
+  const wraps = [
+    ["", link => "See " + link + "."], ["*", link => "**" + link + "**"], ["*", link => "*to " + link + "*"],
+    ["*", link => "***" + link + "***"], ["_", link => "__to " + link + "__"], ["_", link => "_" + link + "_"],
+    ["~", link => "~~" + link + "~~"], ["*_", link => "**to _" + link + "_**"], ["", link => "- " + link],
+    ["", link => "## " + link], ["", link => "> " + link], ["", link => buildThreadCorrespondenceHeading(link, "started") + "\n\nBody"],
+  ];
+  const title = fc.string({ unit: fc.constantFrom(..."ab [](*_~`)\\.!"), minLength: 1, maxLength: 16 })
+    .map(text => text.trim().replace(/\s+/g, " ")).filter(Boolean);
+  fc.assert(fc.property(title, fc.constantFrom(...wraps), fc.uuid(), fc.boolean(), (text, [delimiters, wrap], threadId, message) => {
+    // Emphasis ends at its own delimiter, also inside a title.
+    const name = [...text].filter(char => !delimiters.includes(char)).join("").trim() || "a";
+    const ref = { threadId, backend: "codex", messageId: message ? "user:" + threadId : undefined };
+    const article = messageArticle("assistant", "pwragent", wrap(buildThreadMarkdownLink({ ...ref, title: name })), false, () => {});
+    const chips = [...article.querySelectorAll("button.thread-ref")];
+    expect(chips.map(chip => chip.textContent)).toEqual([name.replace(/\s+/g, " ")]);
+    expect(parseThreadUrl(chips[0].dataset.thread)).toMatchObject({ threadId, backend: "codex" });
+    expect(article.textContent).not.toContain("pwragent://");
+    expect(article.querySelector("a")).toBeNull();
+  }), { numRuns: 100, examples: [["Rust async scheduler without work stealing", wraps[11], "01a2b338-deaf-7c03-8619-a27bc5b96349", true],
+    ["a [b] * c", wraps[11], "01a2b338-deaf-7c03-8619-a27bc5b96349", false]] });
+});

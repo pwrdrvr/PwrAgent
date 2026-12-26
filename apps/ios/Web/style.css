@@ -208,7 +208,7 @@ article details:not([open]) summary { overflow: hidden; text-overflow: ellipsis;
 }
 .message-body .md-issue-title { font-weight: 650; font-size: .95rem; color: #f7f3eb; }
 .message-body .md-issue-meta { display: flex; flex-wrap: wrap; gap: 5px; margin: 0 0 8px; }
-.message-body .md-issue-tag, .message-body .thread-ref, .message-body .file-chip {
+.message-body .md-issue-tag, .message-body .file-chip {
   display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px;
   font-size: .78rem; line-height: 1.4; background: var(--panel); border: 1px solid var(--line);
   color: var(--bright); white-space: normal; max-width: 100%; overflow-wrap: anywhere;
@@ -292,6 +292,17 @@ footer.read-only #read-only {
 }
 #latest::after { content: ""; position: absolute; inset: -4px -2px; }
 #latest svg { width: 16px; height: 16px; }
+#turn-state { display: flex; align-items: center; gap: 7px; margin: 0; padding: 6px 16px; font-size: .85rem; line-height: 1.3; color: var(--muted); }
+#turn-state strong { font-weight: 600; }
+#turn-state strong:empty, #turn-state span:empty { display: none; }
+#turn-state.working { color: #9fc8ff; }
+#turn-state.waiting { color: var(--bright); }
+#turn-state.failed { color: #ffb0a1; }
+#turn-state span { color: var(--muted); }
+#turn-state.working::before {
+  content: ""; flex: none; width: 8px; height: 8px; border-radius: 50%; background: currentColor;
+  animation: writing 1s ease-in-out infinite alternate;
+}
 article.streaming > small::after { content: " · Writing…"; }
 article.streaming > .message-body::after {
   content: ""; display: inline-block; width: 8px; height: 8px; margin-inline-start: 5px; border-radius: 50%;
@@ -299,7 +310,7 @@ article.streaming > .message-body::after {
 }
 @keyframes writing { to { opacity: .25; } }
 @media (prefers-reduced-motion: reduce) {
-  #send[aria-busy=true] svg, .start[aria-busy=true] svg, article.streaming > .message-body::after, #receipt.pulse { animation: none; }
+  #send[aria-busy=true] svg, .start[aria-busy=true] svg, article.streaming > .message-body::after, #turn-state.working::before, #receipt.pulse { animation: none; }
 }
 #dock {
   flex: none; gap: 0; padding: 0 0 env(safe-area-inset-bottom, 0px);
@@ -440,6 +451,19 @@ article.streaming > .message-body::after {
   color: var(--bright); background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
   overflow-wrap: anywhere; text-align: start;
 }
+/* A hold opens the thread, so it must not select the title or raise a callout. */
+.message-body .thread-ref {
+  display: inline-flex; align-items: center; vertical-align: middle; max-width: 100%; min-height: 44px;
+  padding: 6px 10px; font-size: .95em; font-weight: 600; line-height: 1.3; text-align: start;
+  color: var(--bright); background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+  overflow-wrap: anywhere; white-space: normal; touch-action: manipulation;
+  -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+}
+.message-body button.thread-ref:active { background: var(--soft); }
+/* Chips read as words in a line. The room a finger gets around one is its own
+   margin, so on stacked lines it never reaches into the next chip. */
+.message-body :is(button.thread-ref, .forge-chip) { position: relative; min-height: 0; margin-block: 4px; padding-block: 1px; line-height: 1.3; }
+.message-body :is(button.thread-ref, .forge-chip)::after { content: ""; position: absolute; inset: -5px -1px; }
 .message-body .localhost-link {
   display: inline; min-height: 0; padding: 0; font: inherit; color: var(--bright); text-align: start;
   text-decoration: underline; text-underline-offset: .18em; overflow-wrap: anywhere; border-radius: 4px;
@@ -453,6 +477,9 @@ article.streaming > .message-body::after {
 .forge-sheet .row { position: sticky; top: 0; background: var(--panel); padding: 6px 0; }
 .forge-sheet .row h2 { font: 550 .87rem ui-monospace, monospace; text-transform: none; margin: 0; }
 .forge-sheet h1 { font-size: 1.35rem; }
+.forge-sheet .facts { margin: 12px 0; }
+.forge-sheet .facts span { white-space: pre-line; }
+.forge-sheet > .primary { width: 100%; min-height: 48px; }
 .forge-sheet a { display: flex; align-items: center; min-height: 44px; color: var(--bright); }
 
 @media (prefers-reduced-motion: reduce) {
@@ -544,3 +571,42 @@ article.streaming > .message-body::after {
 .image-count { display: inline-flex; align-items: center; gap: 6px; font-size: .86rem; color: var(--bright); }
 .image-count svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; }
 @media (prefers-reduced-motion: reduce) { .shot.waiting::after { animation: none; } }
+/* The images of a message. A tile has its size before its picture arrives. */
+.pictures { margin-top: 8px; }
+.pictures:first-child { margin-top: 0; }
+.picture {
+  position: relative; display: block; overflow: hidden; padding: 0; border-radius: 12px; background: #1c1814;
+  width: min(100%, 320px * var(--ratio, 1.5), max(44px, var(--w, 9999) * 1px)); min-width: 44px; min-height: 44px;
+  aspect-ratio: var(--ratio, 1.5); -webkit-touch-callout: none;
+}
+.pictures.many { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.many .picture { width: 100%; aspect-ratio: 1; }
+.message-body p .picture { margin: 6px 0; }
+.picture img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: top left; }
+.picture span:not(:empty) {
+  position: absolute; inset: 0; display: grid; place-items: center; padding: 8px; font-size: .85rem; color: var(--secondary);
+}
+.picture[data-state=waiting] { animation: picture-waiting 1.1s ease-in-out infinite alternate; }
+@keyframes picture-waiting { to { background: #302a23; } }
+.picture-viewer {
+  width: 100%; max-width: none; height: 100dvh; max-height: none; margin: 0; padding: 0; border: 0; border-radius: 0;
+  background: #000; overflow: hidden;
+}
+.picture-viewer[open] { display: block; }
+.picture-stage { position: absolute; inset: 0; overflow: auto; overscroll-behavior: contain; }
+.picture-stage:focus-visible { outline: none; }
+.picture-stage img {
+  display: block; object-fit: contain; -webkit-touch-callout: none;
+  width: calc(100vw * var(--zoom, 1)); height: calc(100dvh * var(--zoom, 1));
+}
+.picture-viewer > button {
+  position: absolute; top: calc(8px + env(safe-area-inset-top, 0px)); right: 12px; min-height: 44px; padding: 0 16px;
+  border-radius: 22px; background: rgb(28 24 20 / 88%); color: #f7f3eb; font-weight: 600;
+}
+.picture-viewer > p {
+  position: absolute; left: 50%; bottom: calc(16px + env(safe-area-inset-bottom, 0px)); transform: translateX(-50%); margin: 0;
+  max-width: calc(100% - 32px); padding: 7px 14px; border-radius: 16px; background: rgb(28 24 20 / 88%); font-size: .85rem; color: var(--secondary);
+  pointer-events: none;
+}
+.picture-viewer > p:empty { display: none; }
+@media (prefers-reduced-motion: reduce) { .picture[data-state=waiting] { animation: none; } }

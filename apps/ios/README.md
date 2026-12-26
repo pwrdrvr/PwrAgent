@@ -120,6 +120,13 @@ action once. After any failure, trying again repeats the same request.
 To-dos of each computer refresh when one of its own threads changes, after an
 action and when Attention opens, with at least five seconds between reads.
 
+A link to another thread shows that thread’s title. Tap it for a card with the
+thread’s state, project, computer, summary and reviews. Hold it, or tap **Open
+thread** on the card, to open the thread at the message the link names if that is
+among the newest messages. **Back** returns to where you were reading. A link that
+names no computer means the computer that wrote it. When this iPhone cannot reach
+the thread, the card says why.
+
 On CONNECT v8, tap a `localhost` or `127.0.0.1` link in a thread to open the page
 from the computer that runs the thread. This needs **Read and send**, and **Allow
 port forwarding** on that computer. The thread must show the link or run the
@@ -156,7 +163,13 @@ button. Nothing leaves the iPhone until you send. The phone turns each image
 upright, removes its metadata, and makes it at most as large as a provider reads.
 The result is a PNG or a JPEG of up to 5 MB. A model that cannot read images is refused before a
 thread starts or a message goes out, and the draft stays. Closing the sheet keeps an unsent new
-thread until the app quits, and **Clear** empties it. A sent message shows how many images it has.
+thread until the app quits, and **Clear** empties it.
+
+On CONNECT v11 the images of a message show in the thread, and an image that an
+answer embeds shows in its place in the text. Each one loads shortly before it
+scrolls into view, as a smaller copy where that saves enough. Tap it for the full
+size, then tap or pinch to zoom. Reading the thread is enough to see them. A
+computer on an older build still shows how many images a message has.
 
 When a computer connects or disconnects, only its rows come and go. The rest
 of the list stays on screen. This needs CONNECT v6 on both the phone and the
@@ -190,6 +203,12 @@ PR with confirmation, Approve GitHub Actions deployment gates, Start thread
 with Full Access confirmation, Send message, checklist steps, and Dismiss)
 in Attention and inside each thread. Read-only phones can inspect open to-dos
 without executing actions.
+
+A line above the composer says whether the open thread is working, idle, waiting
+for you or failed, and when it was last updated. It comes from the thread's row
+in the live list, so it disappears while that list, or the computer that owns the
+thread, is not current. A snoozed or settled thread shows only the time, because
+its row does not say whether a turn still runs.
 
 The active screen refreshes on owner
 invalidations, including renames and rewinds. A scrolled transcript requires
@@ -327,6 +346,9 @@ against the saved identities and its expiration time.
   has the limits. The page reads the clipboard only from your own Paste. WebKit
   hands over no HEIC image, so during that Paste the page asks Swift whether the
   clipboard holds more images, and takes JPEGs of them all if it does.
+  It also reads the images of a message, by a name that only their computer can
+  make. The phone never sends a path. Their bytes stay in the page's memory until
+  you leave the thread.
 * Upgrade the owner and phone together. The shared endpoint uses the saved
   device pins and Access identity. An older phone requires an app update.
   There is no protocol downgrade.

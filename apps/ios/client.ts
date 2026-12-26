@@ -10,24 +10,28 @@ import {
   sanitizeUserVisibleErrorText,
 } from "../../packages/shared/src/connect-display-labels";
 import {
-  ReadError, createThreadDispatch, createThreadLookup, imageRefusal, inventory, openViewer, projectTargets, readHistory, selectedReview, selectedRow,
+  ReadError, createThreadDispatch, createThreadLookup, imageRefusal, inventory, openViewer, projectTargets, readHistory, readPicture, selectedReview, selectedRow,
   sendImage, threadTodos, transcriptItems, turnDispatch, tuple, type LiveChange, type PhoneIdentity, type ViewerSocket,
 } from "../../packages/federation/relay/viewer";
 import { maxConnectImages } from "../../packages/shared/src/contracts/pwf3-registry";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
-import { connectImageVersion, connectLaunchVersion, createdSetupFailureField } from "../../packages/federation/src/pwf3-transport/connect-route";
+import { connectImageVersion, connectLaunchVersion, connectPictureVersion, createdSetupFailureField } from "../../packages/federation/src/pwf3-transport/connect-route";
 import type { OpenReview, ReviewLink } from "./forge-links";
 import { LinkPage, loopbackLink, type LoopbackLink } from "./links";
+import { bindThreadLinks } from "./thread-links";
+import { parseThreadUrl, type ThreadLinkRef } from "../../packages/shared/src/contracts/thread-link";
 import { messageArticle } from "./transcript";
+import { Pictures, pictures, type Picture } from "./pictures";
 import { composerCap, grow, pillLabel, receiptLine, SEND_ARC, SEND_ARROW, sendBlocker, type Icon, type Tone } from "./composer";
 import { counted, DraftImages, drawImages, icon, imageBytes, imageCount, insertText, pasted, photosButton, type ImageStore, type StoredImage, type Strip } from "./images";
 import { connectKey, hostId } from "../../packages/federation/src/connect";
 import { bindBack, bindSheetDismiss, listControls, openModalDialog, reducedMotion } from "./list-controls";
 import { DashboardSupervisor, RetrySchedule } from "./connection-supervisor";
 import { DashboardState, type Tab } from "./dashboard-state";
+import { turnState } from "./turn-state";
 import { gatewaySession, type GatewayWindow, type RemoteOwner } from "./gateway";
 import { age, groups, route, work, type Computer, type Review, type Thread, type Work } from "./dashboard";
-import { belongs, combine, pairedWith, serves, through } from "./combined";
+import { belongs, combine, linked, pairedWith, serves, through } from "./combined";
 import { TodoReads } from "./todo-reads";
 import { followStart, LaunchControls, launchState, launchValues, lostAnswer, lostMisses, modelItems, modelValue, parseModelValue, Pick, pickModel, pickSetting, type LaunchPicks, type LaunchPlace } from "./launch";
 import { decodeLaunchTargets, decodeTodos, refusalText, renderTodoCard, type ConnectLaunchTargets, type ConnectTodo } from "./todos";
@@ -169,6 +173,7 @@ const fitComposer = () => {
 window.visualViewport?.addEventListener("resize", fitComposer);
 fitComposer();
 const receipt = byId("receipt");
+const turnLine = byId("turn-state");
 const computersSheet = byId("computers-sheet") as HTMLDialogElement;
 const computersList = byId("computers-list");
 const newThreadSheet = byId("new-thread-sheet") as HTMLDialogElement;
@@ -210,10 +215,16 @@ type ActiveDashboard = {
   machineName(host: Computer, id: string): string;
   /** The listed row for an open thread, with its attached reviews. */
   row(host: Computer, threadKey: string): Work | undefined;
+  /** That row, only while its owner keeps it current. */
+  currentRow(host: Computer, threadKey: string): Work | undefined;
+  /** Where a link in a thread of host, or of remote behind it, leads. */
+  linked(host: Computer, remote: string | undefined, ref: ThreadLinkRef): ReturnType<typeof linked>;
 };
 let activeDashboard: ActiveDashboard | undefined;
 // The open thread follows access changes that the list learns first.
 let remoteAccessChanged: ((host: Computer) => void) | undefined;
+// The list also learns first that the open thread started or finished a turn.
+let listChanged: (() => void) | undefined;
 const drafts = new Map<string, string>();
 // Images belong to a draft as its text does, under the same key. Their bytes
 // are files on this iPhone until the message is answered for.
@@ -530,6 +541,7 @@ function clearDetailControls() {
   send.setAttribute("aria-disabled", "true");
   receipt.replaceChildren();
   receipt.className = "";
+  turnLine.hidden = true;
   detailTodos.hidden = true;
   detailTodos.replaceChildren();
   editor.value = "";
@@ -737,6 +749,14 @@ type ReviewReturn = {
   reviewKey: string;
   label: string;
   scroll: number;
+};
+
+/** Where a transcript opens. Without one it opens at the newest message. */
+type Place = {
+  /** Go back to the thread whose link opened this one. */
+  back?: () => void;
+  /** A message, and how far below the top of the view it was. */
+  at?: { key: string; offset: number };
 };
 
 function home() {
@@ -1820,6 +1840,13 @@ function openDashboard(returnTo?: ReviewReturn) {
       return resolveRemoteLabels(owners, through(owners)).get(id) ?? nameOf(host, id);
     },
     row: (host, threadKey) => byHost.get(host)?.items.get(threadKey),
+    currentRow: (host, threadKey) => {
+      const owner = byHost.get(host);
+      if (owner?.state !== "Live" || owner.issue) return undefined;
+      const item = owner.items.get(threadKey);
+      return !item?.remote || owner.window?.owners.get(item.remote)?.state === "included" ? item : undefined;
+    },
+    linked: (host, remote, ref) => linked(owners, { host, remote }, ref),
   };
 
   let recovery: HTMLElement | undefined;
@@ -1898,6 +1925,7 @@ function openDashboard(returnTo?: ReviewReturn) {
 
   function render(force = false) {
     if (signal.aborted) return;
+    listChanged?.();
     if (force) {
       clearPressState(false);
     } else if (pressedRowKey !== undefined || releaseClearTimer !== undefined) {
@@ -2391,7 +2419,7 @@ function checkedAt(observed?: number) {
 
 type Verification = "checking" | "checked" | "failed" | "reading" | "unavailable" | "unknown";
 
-function reviewFacts(pr: Review) {
+function factList() {
   const summary = element("section", "", "facts");
   const add = (label: string, value: string | undefined, mono = false) => {
     if (!value) return;
@@ -2399,6 +2427,23 @@ function reviewFacts(pr: Review) {
     field.append(element("small", label), element(mono ? "code" : "span", value));
     summary.append(field);
   };
+  return { summary, add };
+}
+
+function threadFacts(item: Work, machine: string) {
+  const { summary, add } = factList();
+  add("State", [item.state, item.unread ? "Unread" : ""].filter(Boolean).join(" · "));
+  add("Project", item.project);
+  add("Computer", machine);
+  add("Updated", item.updated ? new Date(item.updated).toLocaleString() : "");
+  add("Summary", item.summary);
+  add(item.reviews.length > 1 ? "Reviews" : "Review", item.reviews.map(pr =>
+    (pr.kind === "gitlab" ? "!" : "#") + pr.number + " " + pr.title + (pr.lifecycle ? " · " + pr.lifecycle : "")).join("\n"));
+  return summary;
+}
+
+function reviewFacts(pr: Review) {
+  const { summary, add } = factList();
   add("State", [pr.lifecycle, pr.review.replaceAll("_", " ")].filter(Boolean).join(" · "));
   add(pr.kind === "gitlab" ? "Pipeline" : "Checks", checks(pr));
   add("Changes", pr.changes);
@@ -3010,14 +3055,18 @@ function reviewLink(link: string, initial = false) {
 }
 
 function connect(host: Computer, selected?: Thread, invite?: { expires: number; nonce: string; code: string },
-  returnTo?: ReviewReturn, initialPrompt?: string, problem?: string) {
+  returnTo?: ReviewReturn, initialPrompt?: string, problem?: string, place: Place = {}) {
   const onBack = () => {
-    if (activeDashboard && !activeDashboard.signal.aborted) {
+    if (place.back) {
+      // This replaces the open thread, so a finished back swipe pops nothing.
+      skipNextPopAnim = false;
+      place.back();
+    } else if (activeDashboard && !activeDashboard.signal.aborted) {
       popView(returnTo ? () => activeDashboard?.reopenReview(returnTo) : undefined);
     } else if (returnTo) openDashboard(returnTo);
     else home();
   };
-  const backLabel = selected ? "‹ " + (returnTo?.label ?? tab) : "Back";
+  const backLabel = place.back ? "‹ Back" : selected ? "‹ " + (returnTo?.label ?? tab) : "Back";
   const signal = pushView(selected?.title ?? displayName(host), onBack, backLabel);
   let viewer: Viewer | undefined;
   let revision = 0, attempts = 0, loading = false, dirty = false, submitting = false;
@@ -3052,7 +3101,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   const remoteActions = () => !!remote && !refused && !!viewer?.actions && serves(activeDashboard?.remote(host, remote));
   let refused = false, away = false, awayAttempts = 0;
   let awayRetry: ReturnType<typeof setTimeout> | undefined;
-  type MessageEntry = { streaming?: boolean; role: string; origin: unknown; text: string; images?: number; answer: boolean; node: HTMLElement };
+  // An owner before CONNECT v11 only counts them.
+  type MessageImages = number | Picture[];
+  type MessageEntry = { streaming?: boolean; role: string; origin: unknown; text: string; images?: MessageImages; answer: boolean; node: HTMLElement };
   const displayed = new Map<string, MessageEntry>();
   let latestAnswer: MessageEntry | undefined;
   let more: HTMLButtonElement | undefined;
@@ -3106,7 +3157,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   const hadDashboard = !!activeDashboard;
   rejoin = () => {
     if (hadDashboard) openDashboard();
-    connect(host, selected, pairing, returnTo);
+    connect(host, selected, pairing, returnTo, undefined, undefined, { back: place.back });
   };
   // The gateway reads what it carries for another owner, so name it too.
   const online = () => {
@@ -3207,6 +3258,30 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (reason === "offline") deriveLine("mute", "offline", "Offline · reconnecting. Your draft stays on this iPhone.");
     else if (reason === "too-long") deriveLine("fail", "alert", "Too long to send · 16 KiB max");
     else if (derived) uncover();
+    paintTurn();
+  }
+  // Say whether the thread is working. A connection that is down cannot know.
+  function paintTurn() {
+    if (signal.aborted) return;
+    const state = selected && viewer && !denied && !away && !pairing
+      ? turnState(activeDashboard?.currentRow(host, draftKey(selected))) : undefined;
+    const label = turnLine.querySelector("strong")!, when = turnLine.querySelector("span")!;
+    const was = turnLine.hidden, pinned = was === !!state && nearBottom();
+    turnLine.hidden = !state;
+    turnLine.className = state?.tone ?? "";
+    // Only a new label is announced, never the passing minutes.
+    if (label.textContent !== (state?.label ?? "")) label.textContent = state?.label ?? "";
+    if (when.textContent !== (state?.when ?? "")) when.textContent = state?.when ?? "";
+    // The line takes its height from the transcript.
+    if (pinned) detailContent.scrollTop = detailContent.scrollHeight;
+  }
+  if (selected) {
+    const minutes = setInterval(paintTurn, 30000);
+    listChanged = paintTurn;
+    signal.addEventListener("abort", () => {
+      clearInterval(minutes);
+      if (listChanged === paintTurn) listChanged = undefined;
+    }, { once: true });
   }
   function pulse() {
     receipt.classList.remove("pulse");
@@ -3753,9 +3828,127 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     void read();
   };
 
+  let threadSheet: HTMLDialogElement | undefined;
+  const leadsTo = (chip: HTMLElement) => {
+    const ref = parseThreadUrl(chip.dataset.thread!);
+    return ref && activeDashboard?.linked(host, remote, ref);
+  };
+  // What keeps this iPhone from opening a linked thread, if anything does.
+  function threadBlocked(found: ReturnType<typeof leadsTo>, machine: string) {
+    if (!found) return "This iPhone is not connected to the computer that has this thread.";
+    if (!found.backend) return "This thread is not in the list from " + machine + ".";
+    if (found.remote && !activeDashboard?.remote(found.host, found.remote)?.access) {
+      return "Update PwrAgent on " + machine + " and " + displayName(found.host) + " to open this thread here.";
+    }
+  }
+  const machineOf = (found: ReturnType<typeof leadsTo>) => !found ? "" : found.remote
+    ? activeDashboard!.machineName(found.host, found.remote) : displayName(found.host);
+  const namedBy = (chip: HTMLElement, row: Work | undefined) => row?.title ?? chip.textContent!;
+
+  function openLinked(chip: HTMLElement) {
+    if (!selected || signal.aborted) return;
+    const found = leadsTo(chip);
+    const machine = machineOf(found);
+    // The card says why a thread cannot open.
+    if (!found?.backend || threadBlocked(found, machine)) return openCard(chip);
+    const { threadId: id, messageId } = parseThreadUrl(chip.dataset.thread!)!;
+    const thread: Thread = { id, backend: found.backend, title: namedBy(chip, found.row),
+      ...(found.remote && { remote: found.remote, machine }) };
+    const message = chip.closest<HTMLElement>("article");
+    const top = detailContent.getBoundingClientRect().top;
+    threadSheet?.close();
+    if (route(found.host, thread) === expectedKey) {
+      const node = messageId === undefined ? undefined : displayed.get(messageId)?.node;
+      if (node) detailContent.scrollTop += node.getBoundingClientRect().top - top;
+      return;
+    }
+    const at = message?.dataset.key === undefined ? undefined
+      : { key: message.dataset.key, offset: message.getBoundingClientRect().top - top };
+    connect(found.host, thread, undefined, undefined, undefined, undefined, {
+      back: () => connect(host, selected, undefined, returnTo, undefined, undefined, { back: place.back, at }),
+      at: messageId === undefined ? undefined : { key: messageId, offset: 0 },
+    });
+  }
+
+  function openCard(chip: HTMLElement) {
+    if (!selected || threadSheet || signal.aborted) return;
+    const found = leadsTo(chip);
+    const machine = machineOf(found);
+    const blocked = threadBlocked(found, machine);
+    const sheet = threadSheet = element("dialog", "", "forge-sheet");
+    sheet.tabIndex = -1;
+    sheet.setAttribute("aria-labelledby", "thread-card-title");
+    const grabber = element("div", "", "sheet-grabber");
+    grabber.setAttribute("aria-hidden", "true");
+    const header = element("div", "", "row");
+    header.append(element("h2", "Thread"), button("Done", () => sheet.close(), "sheet-done"));
+    const heading = element("h1", namedBy(chip, found?.row));
+    heading.id = "thread-card-title";
+    const state = element("p", blocked ?? "");
+    state.setAttribute("role", "status");
+    const body = element("section", "");
+    const show = (row: Work) => {
+      heading.textContent = row.title;
+      body.replaceChildren(threadFacts(row, machine));
+    };
+    if (found?.row) show(found.row);
+    else if (found) {
+      const { summary, add } = factList();
+      add("Computer", machine);
+      body.append(summary);
+    }
+    sheet.append(grabber, header, heading, state, body);
+    if (!blocked) sheet.append(button("Open thread", () => openLinked(chip), "primary"));
+    bindSheetDismiss(sheet, { signal });
+    sheet.onclose = () => {
+      if (threadSheet === sheet) threadSheet = undefined;
+      sheet.remove();
+      if (!signal.aborted && chip.isConnected) chip.focus({ preventScroll: true });
+    };
+    document.body.append(sheet);
+    openModalDialog(sheet);
+    // Only a paired computer reads one exact row. Another owner's facts are
+    // those of its listed row.
+    const session = found && !found.remote ? found.host === host ? viewer : activeDashboard?.viewer(found.host) : undefined;
+    if (blocked || !found?.backend || found.remote) return;
+    if (!session) {
+      state.textContent = machine + " is not connected.";
+      return;
+    }
+    const { threadId: id } = parseThreadUrl(chip.dataset.thread!)!;
+    state.textContent = "Checking with " + machine + "…";
+    selectedRow(session, { id, backend: found.backend }, "summary").then(row => {
+      if (threadSheet !== sheet) return;
+      state.textContent = "";
+      show(work(found.host, row));
+    }, () => {
+      // The thread may still open. Its own view reports a lasting refusal.
+      if (threadSheet === sheet) state.textContent = "Couldn’t check this thread with " + machine + ".";
+    });
+  }
+  bindThreadLinks(detailContent, signal, openCard, openLinked);
+  signal.addEventListener("abort", () => threadSheet?.close(), { once: true });
+
+  // An author can paste a link without a title. Use the listed one.
+  function article(role: string, origin: unknown, text: string, answer: boolean, images?: MessageImages) {
+    return messageArticle(role, origin, text, answer, openReview, body => {
+      for (const chip of body.querySelectorAll<HTMLElement>("[data-unnamed]")) {
+        chip.textContent = namedBy(chip, leadsTo(chip)?.row);
+      }
+      if (Array.isArray(images)) gallery.place(body, images);
+      else if (images && role === "user") body.append(imageCount(images));
+    });
+  }
+  const gallery = new Pictures((picture, size, stop, progress) => {
+    if (!viewer || !selected) throw new Error("Disconnected");
+    return readPicture(viewer, selected, picture, size, stop, progress);
+  }, detailContent, signal);
+  const sameImages = (a?: MessageImages, b?: MessageImages) => a === b || Array.isArray(a) && Array.isArray(b)
+    && a.length === b.length && a.every((picture, i) => picture.key === b[i]!.key);
+
   // Render a live entry exactly as a snapshot would render the same row.
   function render(key: string, entry: MessageEntry) {
-    const node = messageArticle(entry.role, entry.origin, entry.text, entry.answer, openReview, entry.images);
+    const node = article(entry.role, entry.origin, entry.text, entry.answer, entry.images);
     node.dataset.key = key;
     entry.node.replaceWith(node);
     entry.node = node;
@@ -3791,7 +3984,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       // Match the snapshot rule for the latest answer exactly.
       const answer = role === "assistant" && origin !== "automation";
       detailContent.querySelector(":scope > .empty-transcript")?.remove();
-      const node = messageArticle(role, origin, text, answer, openReview);
+      const node = article(role, origin, text, answer);
       node.dataset.key = id;
       // A pushed answer arrives as its first streamed bytes.
       const streaming = role === "assistant" && !!node.querySelector(":scope > .message-body");
@@ -3823,6 +4016,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
 
   function clearPage() {
     dismissReview();
+    threadSheet?.close();
     displayed.clear();
     latestAnswer = undefined;
     oldest = retryPage = undefined;
@@ -3904,8 +4098,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       title?.catch(() => {});
       // Render and bind the page as soon as it arrives. Its feed batches can
       // follow the reply before a slower title read finishes.
-      const counts = session.images && (!remote || (behind()?.version ?? 0) >= connectImageVersion);
-      const page = await readHistory(session, thread, cursor, counts).catch(handleRefusal);
+      const carries = remote ? behind()?.version ?? 0 : connectPictureVersion;
+      const images = session.pictures && carries >= connectPictureVersion ? "name"
+        : session.images && carries >= connectImageVersion ? "count" : undefined;
+      const page = await readHistory(session, thread, cursor, images).catch(handleRefusal);
       if (signal.aborted || revision !== version) return;
       away = false;
       awayAttempts = 0;
@@ -3922,13 +4118,14 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         // with an earlier snapshot or walk the previously loaded history.
         if ((cursor && previous) || incoming.has(key)) continue;
         const role = String(row.get(2)), origin = row.get(4), text = String(row.get(3));
-        const images = row.get(6) as number | undefined;
+        const listed = row.get(6);
+        const images = Array.isArray(listed) ? pictures(key, listed) : listed as number | undefined;
         const answer = index === lastAnswer;
         if (previous && !previous.streaming && previous.role === role && previous.origin === origin
-          && previous.text === text && previous.images === images && previous.answer === answer) {
+          && previous.text === text && sameImages(previous.images, images) && previous.answer === answer) {
           incoming.set(key, previous);
         } else {
-          const node = messageArticle(role, origin, text, answer, openReview, images);
+          const node = article(role, origin, text, answer, images);
           node.dataset.key = key;
           incoming.set(key, { role, origin, text, images, answer, node });
         }
@@ -4004,8 +4201,14 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
           !signal.aborted && session === viewer && selected === thread && !denied
           && applyLive(change));
       }
+      const landing = cursor ? undefined : place.at;
+      if (landing) place.at = undefined;
+      const landed = landing && displayed.get(landing.key)?.node;
       if (cursor) detailContent.scrollTop = top + detailContent.scrollHeight - height;
-      else if (wasBottom) toBottom();
+      else if (landed) {
+        detailContent.scrollTop += landed.getBoundingClientRect().top - frame - landing.offset;
+        onScroll();
+      } else if (wasBottom) toBottom();
       else {
         const anchor = anchorKey === undefined ? undefined : displayed.get(anchorKey)?.node;
         detailContent.scrollTop = top + (anchor?.isConnected ? anchor.getBoundingClientRect().top - frame - anchorAt : 0);

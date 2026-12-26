@@ -1,3 +1,4 @@
+import type { ThreadLinkRef } from "../../packages/shared/src/contracts/thread-link";
 import type { Computer, Work } from "./dashboard";
 import type { GatewayWindow, RemoteOwner } from "./gateway";
 
@@ -74,6 +75,28 @@ export function through<T extends View>(views: readonly T[]) {
 /** The pairing that is this computer, if the phone has one. */
 export function pairedWith<T extends View>(views: readonly T[], id: string) {
   return views.find(view => view.window?.local === id);
+}
+
+/**
+ * Where a thread link leads from this phone, or undefined when no pairing
+ * reaches that computer. A link that names no computer means the one that
+ * wrote it. The link never grants anything: the owner authorizes every read.
+ */
+export function linked<T extends View>(views: readonly T[], from: { host: Computer; remote?: string }, ref: ThreadLinkRef) {
+  const own = views.find(view => view.host === from.host);
+  const owner = ref.instanceId ?? from.remote;
+  let view = own, remote: string | undefined;
+  if (owner && owner !== own?.window?.local) {
+    view = pairedWith(views, owner);
+    if (!view) {
+      remote = owner;
+      view = owner === from.remote ? own : through(views).get(owner)?.view;
+    }
+  }
+  if (!view) return;
+  const row = [...view.items.values()].find(item => item.id === ref.threadId && item.remote === remote
+    && (!ref.backend || item.backend === ref.backend));
+  return { host: view.host, remote, row, backend: ref.backend ?? row?.backend };
 }
 
 /** Whether a row came from the computer that this filter names. */

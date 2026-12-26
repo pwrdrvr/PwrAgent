@@ -1,11 +1,14 @@
 import { parseCodexAsyncQuestionReply } from "../../packages/shared/src/codex-async-questions";
 import { stripCodexGitActionDirectives } from "../../packages/shared/src/codex-git-action-directives";
+import { parseThreadUrl } from "../../packages/shared/src/contracts/thread-link";
 import { parseLinearPaste, type LinearPasteLayout } from "../../packages/shared/src/linear-paste";
 import { connectAuthor, connectOrigin } from "../../packages/federation/src/connect";
 
-import { imageCount } from "./images";
 import { forgeLink, type OpenReview } from "./forge-links";
 import { loopbackLink } from "./links";
+
+/** An absolute, home or relative file, but no address with a scheme or a host. */
+const FILE_ADDRESS = /^(?:file:\/\/\/|~?\/(?!\/)|\.{1,2}\/|[a-z]:[\\/]|[\w.@-][^\\:?#]*\.\w+(?:[:#][\w-]+)*$)/i;
 
 type Alignment = "left" | "center" | "right";
 
@@ -216,15 +219,19 @@ function summarizeDependencyResume(text: string): string | undefined {
   return (summary ? `Resumed · ${summary}` : "Resumed by dependency").slice(0, 110);
 }
 
-function parseCorrespondence(text: string): { summary: string; body: string } | undefined {
+/** Markdown's escapes, which a thread title with brackets needs in a link. */
+function unescapeLabel(label: string): string {
+  return label.replace(/\\([!-/:-@[-`{-~])/g, "$1");
+}
+
+function correspondenceSummary(text: string): string | undefined {
   const nl = text.indexOf("\n");
   const first = nl < 0 ? text : text.slice(0, nl);
   const match = CORRESPONDENCE_HEADING.exec(first);
   if (!match) return undefined;
-  const title = match[1]!.replace(/\\(.)/g, "$1").trim() || "thread";
+  const title = unescapeLabel(match[1]!).trim() || "thread";
   const state = match[3]!.trim();
-  const body = nl < 0 ? "" : text.slice(nl + 1).replace(/^\n+/, "");
-  return { summary: `Message to ${title} · ${state}`.slice(0, 120), body };
+  return `Message to ${title} · ${state}`.slice(0, 120);
 }
 
 // Split a GFM table row into cells while respecting escaped pipes and inline
@@ -307,6 +314,55 @@ function matchFenceOpen(line: string): { char: string; length: number; lang: str
 
 // Single O(n) pass matching balanced `<details>` and `<handoff-summary>` lines
 // outside fenced code blocks so unmatched openers never degrade to O(n²).
+const LIST_ITEM = /^(\s*)(?:[-+*]|(\d{1,9})[.)])\s+(.+)/;
+/** A line that starts something other than more of the paragraph above it. */
+const BLOCK_START = /^ {0,3}(?:#{1,6}\s|>|<\/?(?:details|summary|handoff-summary)\b)/i;
+
+/** How far in a line starts, with tab stops every four columns. */
+function indentOf(line: string): number {
+  let column = 0;
+  for (const character of line) {
+    if (character === "\t") column += 4 - column % 4;
+    else if (character === " ") column++;
+    else break;
+  }
+  return column;
+}
+
+function outdent(line: string, columns: number): string {
+  const indent = indentOf(line);
+  return columns ? " ".repeat(Math.max(0, indent - columns)) + line.trimStart() : line;
+}
+
+/** The line after the last one that belongs to the list item at `start`. */
+function itemEnd(lines: readonly string[], start: number, indent: number): number {
+  let fence: ReturnType<typeof matchFenceOpen>;
+  let end = start + 1;
+  // Whether the line above is text that the next one may continue.
+  let open = true;
+  for (let i = start + 1; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (fence) {
+      // Its code may start at the margin. Only its own end closes it.
+      if (new RegExp("^\\s*" + fence.char + "{" + fence.length + ",}\\s*$").test(line)) fence = undefined;
+      end = i + 1;
+      open = false;
+      continue;
+    }
+    if (!line.trim()) {
+      open = false;
+      continue;
+    }
+    const inside = indentOf(line) > indent + 1;
+    const opens = matchFenceOpen(line.trimStart());
+    if (!inside && (!open || opens || LIST_ITEM.test(line) || BLOCK_START.test(line) || isHorizontalRule(line))) break;
+    if (inside) fence = opens;
+    open = !fence && !line.includes("|") && !BLOCK_START.test(line.trimStart());
+    end = i + 1;
+  }
+  return end;
+}
+
 function indexFoldBlocks(sourceLines: readonly string[]): {
   details: Map<number, number>;
   handoff: Map<number, number>;
@@ -377,14 +433,26 @@ function markdown(text: string, openReview: OpenReview, budget: { remaining: num
     parent.append(value);
   }
 
-  function link(parent: HTMLElement, raw: string, label: string | undefined, source: string) {
-    // Render PwrAgent thread links as non-navigating chips so raw pwragent://
-    // identifiers never clutter transcripts while keeping href strictly https://.
-    if (/^pwragent:\/\/thread\/[^\s]+$/i.test(raw) && label?.trim()) {
-      const chip = append(parent, "span", label.trim());
-      chip.className = "thread-ref";
-      return;
+  function link(parent: HTMLElement, raw: string, written: string | undefined, source: string) {
+    // A thread link is a button, never an href: the thread view decides where
+    // it leads. Raw pwragent:// identifiers never clutter the transcript.
+    if (/^pwragent:\/\/thread\/[^\s]+$/i.test(raw)) {
+      const name = written?.trim();
+      const opens = parseThreadUrl(raw);
+      if (opens || name) {
+        const chip = append(parent, opens ? "button" : "span", name || "Thread");
+        chip.className = "thread-ref";
+        if (opens) {
+          chip.dataset.thread = raw;
+          chip.setAttribute("aria-haspopup", "dialog");
+          // The thread view knows the title of a listed thread.
+          if (!name) chip.dataset.unnamed = "";
+        }
+        return;
+      }
     }
+    // Any other link shows its words. Marks inside them would print as typed.
+    const label = written?.replace(/`+([^`]+)`+/g, "$1").replace(/(\*\*|__)(?=\S)(.+?)\1/g, "$2");
     // A localhost link names a port on the computer that runs this thread.
     // The thread view opens it, or says why it cannot.
     const loopback = loopbackLink(raw);
@@ -419,27 +487,52 @@ function markdown(text: string, openReview: OpenReview, budget: { remaining: num
         return;
       }
     }
+    // A file is on the computer that runs the thread. Name it, not its address.
+    if (label?.trim() && FILE_ADDRESS.test(raw)) {
+      append(parent, "code", label).className = "file-ref";
+      return;
+    }
     literal(parent, source);
   }
 
   function inline(parent: HTMLElement, line: string) {
+    // A title may hold any character, so a delivery heading's link cannot be
+    // found by its bold delimiters.
+    const sent = CORRESPONDENCE_HEADING.exec(line);
+    if (sent) {
+      const heading = append(parent, "strong", "Message to ");
+      link(heading, sent[2]!, unescapeLabel(sent[1]!), sent[1]!);
+      literal(parent, " · " + sent[3]!);
+      return;
+    }
     // Single-line delimiters with bounded lookahead. Unfinished input remains
-    // literal until the owner's next snapshot closes the delimiter.
-    const token = /``([^`]+(?:`[^`]+)*)``|`([^`]+)`|(!?)\[([^[\]]{0,512})\]\(([^\s()]{1,2048})\)|\*\*\*([^*]+)\*\*\*|\*\*([^*]+)\*\*|__([^_]+)__|~~([^~]+)~~|\*([^*]+)\*|\b_([^_]+)_\b|\bhttps:\/\/[^\s<>"'`]+|\bhttp:\/\/(?:[\w.-]*localhost|127\.0\.0\.1|\[::1\])(?![\w.-])[^\s<>"'`]*/gi;
+    // literal until the owner's next snapshot closes the delimiter. Emphasis
+    // excludes its own delimiter, so nesting ends after one level of each kind.
+    const token = /\\([!-/:-@[-`{-~])|``([^`]+(?:`[^`]+)*)``|`([^`]+)`|(!?)\[((?:\\.|[^[\]\\]){0,512})\]\((?:<([^<>\n]{1,2048})>|((?:[^\s()<>]|\([^\s()<>]*\)){1,2048}))(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'))?\)|\*\*\*(?=\S)([^*]+)(?<=\S)\*\*\*|\*\*(?=\S)((?:[^*]|\*(?!\*))+)(?<=\S)\*\*|(?<!\w)__(?=\S)([^_]+(?:_[^_]+)*)(?<=\S)__(?!\w)|~~(?=\S)([^~]+)(?<=\S)~~|\*(?=\S)([^*]+)(?<=\S)\*|\b_(?=\S)([^_]+)(?<=\S)_\b|(<br ?\/?>)|\bpwragent:\/\/thread\/[^\s()<>[\]"'`]+|\bhttps:\/\/[^\s<>"'`]+|\bhttp:\/\/(?:[\w.-]*localhost|127\.0\.0\.1|\[::1\])(?![\w.-])[^\s<>"'`]*/gi;
     let start = 0;
     for (const match of line.matchAll(token)) {
-      const [source, code2, code1, image, label, target, strongEm, strong, bold, strike, emphasis, italic] = match;
+      const [source, character, code2, code1, image, escaped, spaced, plain, strongEm, strong, bold, strike, emphasis, italic, lineBreak] = match;
+      const target = spaced ?? plain;
       if (match.index > start) literal(parent, line.slice(start, match.index));
       const code = code2 ?? code1;
-      if (code !== undefined) append(parent, "code", code);
-      else if (image) append(parent, "span", (label || "Image") + " · Preview unavailable").className = "image-fallback";
+      const label = escaped && unescapeLabel(escaped);
+      if (character) literal(parent, character);
+      else if (lineBreak) append(parent, "br");
+      else if (code !== undefined) append(parent, "code", code);
+      else if (image) {
+        const mark = append(parent, "span", (label || "Image") + " · Preview unavailable");
+        mark.className = "image-fallback";
+        // The thread view shows the picture here when its owner offers it.
+        mark.dataset.image = target;
+        mark.dataset.alt = label ?? "";
+      }
       else if (target) link(parent, target, label, source);
       else if (strongEm) {
         const em = append(append(parent, "strong"), "em");
-        literal(em, strongEm);
-      } else if (strong || bold) append(parent, "strong", strong || bold);
-      else if (strike) append(parent, "del", strike);
-      else if (emphasis || italic) append(parent, "em", emphasis || italic);
+        inline(em, strongEm);
+      } else if (strong || bold) inline(append(parent, "strong"), (strong || bold)!);
+      else if (strike) inline(append(parent, "del"), strike);
+      else if (emphasis || italic) inline(append(parent, "em"), (emphasis || italic)!);
       else {
         let end = source.length;
         while (end && ".,;:!?])".includes(source[end - 1]!)) end--;
@@ -452,10 +545,10 @@ function markdown(text: string, openReview: OpenReview, budget: { remaining: num
     if (start < line.length) literal(parent, line.slice(start));
   }
 
-  function renderBlocks(container: HTMLElement, sourceLines: string[], depth: number) {
-    type ListFrame = { indent: number; kind: "ul" | "ol"; node: HTMLOListElement | HTMLUListElement; lastItem?: HTMLLIElement };
-    const listStack: ListFrame[] = [];
-    let paragraph: HTMLParagraphElement | undefined;
+  // `lead` takes the first paragraph itself, as a list item takes its words.
+  function renderBlocks(container: HTMLElement, sourceLines: string[], depth: number, lead?: HTMLElement) {
+    let list: { indent: number; node: HTMLOListElement | HTMLUListElement } | undefined;
+    let paragraph = lead;
     let fence: { char: string; length: number; lang: string } | undefined;
     let fenceLines: string[] = [];
 
@@ -474,7 +567,7 @@ function markdown(text: string, openReview: OpenReview, budget: { remaining: num
     }
 
     function clearLists() {
-      listStack.length = 0;
+      list = undefined;
     }
 
     const folds = depth < 4 && sourceLines.some(l => l.includes("<details") || l.includes("<handoff-summary"))
@@ -503,7 +596,7 @@ function markdown(text: string, openReview: OpenReview, budget: { remaining: num
       }
 
       if (!line.trim()) {
-        clearLists();
+        // A blank line spaces a list's items. Only other text ends the list.
         paragraph = undefined;
         continue;
       }
@@ -632,34 +725,25 @@ function markdown(text: string, openReview: OpenReview, budget: { remaining: num
         continue;
       }
 
-      const item = /^( *)(?:[-+*]|(\d{1,9})[.)])\s+(.+)/.exec(line);
-      if (item) {
+      const item = depth < 12 ? LIST_ITEM.exec(line) : null;
+      // A year or a count can start a paragraph's next line. Only 1 starts a list there.
+      const starts = !item?.[2] || Number(item[2]) === 1 || !paragraph || paragraph === lead && !lead.hasChildNodes();
+      if (item && starts) {
         paragraph = undefined;
-        const indent = Math.min(item[1]!.length, 12);
+        const indent = indentOf(line);
         const kind: "ol" | "ul" = item[2] ? "ol" : "ul";
-        const startNum = item[2] ? Number(item[2]) : 1;
-        while (listStack.length > 1 && indent < listStack[listStack.length - 1]!.indent) {
-          listStack.pop();
+        if (list?.node.localName !== kind) {
+          list = { indent, node: append(container, kind) };
+          if (item[2] && Number(item[2]) !== 1) (list.node as HTMLOListElement).start = Number(item[2]);
         }
-        const top = listStack[listStack.length - 1];
-        if (!top) {
-          const node = append(container, kind);
-          if (kind === "ol" && startNum !== 1) (node as HTMLOListElement).start = startNum;
-          listStack.push({ indent, kind, node });
-        } else if (indent >= top.indent + 2 && top.lastItem && listStack.length < 4) {
-          const node = append(top.lastItem, kind);
-          if (kind === "ol" && startNum !== 1) (node as HTMLOListElement).start = startNum;
-          listStack.push({ indent, kind, node });
-        } else if (top.kind !== kind) {
-          const parent = listStack.length > 1 ? listStack[listStack.length - 2]!.lastItem! : container;
-          listStack.pop();
-          const node = append(parent, kind);
-          if (kind === "ol" && startNum !== 1) (node as HTMLOListElement).start = startNum;
-          listStack.push({ indent, kind, node });
-        }
-        const active = listStack[listStack.length - 1]!;
-        const li = append(active.node, "li");
-        active.lastItem = li;
+        const li = append(list.node, "li");
+        const end = itemEnd(sourceLines, i, indent);
+        const content = indentOf(line) + item[0]!.trimStart().length - item[3]!.length;
+        const rest = sourceLines.slice(i + 1, end);
+        // Agents nest under a number by two spaces as often as by three.
+        const first = rest.find(next => next.trim() && indentOf(next) > indent + 1);
+        const strip = Math.min(content, first ? indentOf(first) : content);
+        const lines = [item[3]!, ...rest.map(next => outdent(next, strip))];
         const task = /^\[([ xX])\]\s+(.*)/.exec(item[3]!);
         if (task && kind === "ul") {
           const checked = task[1]!.toLowerCase() === "x";
@@ -667,15 +751,15 @@ function markdown(text: string, openReview: OpenReview, budget: { remaining: num
           const box = append(li, "span", checked ? "☑" : "☐");
           box.className = "task-box";
           box.setAttribute("aria-label", checked ? "Completed" : "Not completed");
-          inline(li, task[2]!);
-        } else {
-          inline(li, item[3]!);
+          lines[0] = task[2]!;
         }
+        renderBlocks(li, lines, depth + 1, li);
+        i = end - 1;
         continue;
       }
 
       clearLists();
-      if (paragraph) append(paragraph, "br");
+      if (paragraph) { if (paragraph.hasChildNodes() && i) append(paragraph, "br"); }
       else paragraph = append(container, "p");
       inline(paragraph, line);
     }
@@ -827,32 +911,38 @@ function renderCollapsed(article: HTMLElement, author: HTMLElement, summaryText:
   article.append(details);
 }
 
-export function messageArticle(role: string, origin: unknown, text: string, latest: boolean, openReview: OpenReview, images = 0) {
+export function messageArticle(role: string, origin: unknown, text: string, latest: boolean, openReview: OpenReview,
+  dress: (body: HTMLElement) => void = () => {}) {
+  // Whatever builds a body, now or when it is unfolded, its links and
+  // images belong to the thread view.
+  const dressed = (body: HTMLElement) => {
+    dress(body);
+    return body;
+  };
   const article = document.createElement("article");
   const author = document.createElement("small");
   author.textContent = (latest ? "Latest answer · " : "") + connectAuthor(role, origin);
   article.classList.toggle("latest-answer", latest);
   const kind = connectOrigin(origin);
   if (kind === "automation") {
-    renderCollapsed(article, author, text.trim().split("\n", 1)[0]!.slice(0, 100), () => markdown(text, openReview));
+    renderCollapsed(article, author, text.trim().split("\n", 1)[0]!.slice(0, 100), () => dressed(markdown(text, openReview)));
     return article;
   }
   if (role === "user") {
     const { text: cleaned, attachments } = extractUserEnvelopes(text);
     const dependencySummary = summarizeDependencyResume(cleaned);
     if (dependencySummary) {
-      renderCollapsed(article, author, dependencySummary, () => markdown(cleaned, openReview));
+      renderCollapsed(article, author, dependencySummary, () => dressed(markdown(cleaned, openReview)));
       return article;
     }
-    const correspondence = parseCorrespondence(cleaned);
+    const correspondence = correspondenceSummary(cleaned);
     if (correspondence) {
-      renderCollapsed(article, author, correspondence.summary, () => markdown(correspondence.body || cleaned, openReview));
+      // Keep the heading: its link opens the thread that got the message.
+      renderCollapsed(article, author, correspondence, () => dressed(markdown(cleaned, openReview)));
       return article;
     }
     article.classList.add("user");
-    const body = renderStructuredUserMessage(cleaned, attachments, openReview);
-    if (images) body.append(imageCount(images));
-    article.append(author, body);
+    article.append(author, dressed(renderStructuredUserMessage(cleaned, attachments, openReview)));
     return article;
   }
   const browserTitle = parseBrowserComplete(text);
@@ -863,9 +953,9 @@ export function messageArticle(role: string, origin: unknown, text: string, late
     callout.className = "md-callout";
     callout.textContent = `Browser · ${browserTitle}`;
     body.append(callout);
-    article.append(author, body);
+    article.append(author, dressed(body));
     return article;
   }
-  article.append(author, markdown(stripCodexGitActionDirectives(text), openReview));
+  article.append(author, dressed(markdown(stripCodexGitActionDirectives(text), openReview)));
   return article;
 }

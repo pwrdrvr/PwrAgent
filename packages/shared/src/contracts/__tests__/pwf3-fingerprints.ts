@@ -344,6 +344,6 @@ const optionalSuffixes = new Map([
   ["thread.describe", ["headCommit/19", "mergeProtectionBlocked/36", "viewerCanMergeAsAdmin/37"]],
   ["search.threads", ["headCommit/19", "mergeProtectionBlocked/36", "viewerCanMergeAsAdmin/37"]],
   ["resource.prepare", ["preview/5", "offset/6", "maxBytes/7", "media/3"]],
-  ["thread.history", ["desktop/5", "images/6"]],
+  ["thread.history", ["desktop/5", "images/6", "pictures/7"]],
   ["collection.read/2", ["launch/2"]],
 ]);

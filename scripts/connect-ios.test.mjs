@@ -5814,3 +5814,252 @@ it("scaling: single-row live dashboard updates mutate O(1) DOM row nodes indepen
     expect(main.querySelector(`button.thread[data-key='${key.replace(/'/g, "\\'")}']`)).toBe(node);
   }
 });
+
+const threadUrl = (id, query = "backend=codex") => "pwragent://thread/" + id + "?" + query;
+const card = () => document.querySelector("dialog.forge-sheet");
+function touch(node, type, at = {}) {
+  node.dispatchEvent(Object.assign(new window.Event(type, { bubbles: true }), { isPrimary: true, button: 0, clientX: 200, clientY: 200, ...at }));
+}
+
+/** An open thread "0" whose messages hold thread links. */
+async function linkedThread(texts, options = {}) {
+  const view = await phone({ history(_cursor, _limit, rows) {
+    for (const [i, text] of texts.entries()) rows[i].set(3, text);
+  }, ...options });
+  view.main.querySelector(".thread").click();
+  await view.tick();
+  const histories = () => view.calls.filter(([, method]) => method === "thread.history").map(([, , id]) => id);
+  return { ...view, histories, chips: () => [...view.detail.querySelectorAll("button.thread-ref")] };
+}
+
+it("opens a thread link's card on a tap, and the thread from that card", async () => {
+  const url = threadUrl("1", "backend=codex&messageId=user%3Aabc");
+  const { chips, detail, detailTitle, tick, histories, calls } = await linkedThread([
+    "**Message to [Rust \\[async\\] * scheduler](" + url + ")** · Receiving thread started work\n\nBody",
+  ]);
+  expect(detail.textContent).not.toContain("pwragent://");
+  expect(detail.querySelector("p").textContent).toBe("Message to Rust [async] * scheduler · Receiving thread started work");
+  touch(chips()[0], "pointerdown");
+  await tick(100);
+  touch(chips()[0], "pointerup");
+  chips()[0].click();
+  expect(card().querySelector("h1").textContent).toBe("Thread 1");
+  await tick(1000);
+  expect(card().querySelector(".facts").textContent).toContain("Owner");
+  expect(card().querySelector("[role=status]").textContent).toBe("");
+  expect(histories()).toEqual(["0"]);
+  card().querySelector(".primary").click();
+  await tick();
+  expect(card()).toBeNull();
+  expect(detailTitle.textContent).toBe("Thread 1");
+  expect(histories()).toEqual(["0", "1"]);
+  expect(calls.some(([, method]) => method === "command.dispatch")).toBe(false);
+  // Back leads to the thread that held the link, then to the list.
+  back();
+  await tick();
+  expect(detailTitle.textContent).toBe("Thread 0");
+  expect(document.getElementById("back").textContent).toBe("‹ Threads");
+  back();
+  expect(document.getElementById("detail").hidden).toBe(true);
+});
+
+it("opens the thread when a link is held, and nothing else when the finger lifts", async () => {
+  const { chips, detailTitle, tick, histories } = await linkedThread(["See [Other](" + threadUrl("2") + ")"]);
+  const chip = chips()[0];
+  touch(chip, "pointerdown");
+  await tick(499);
+  expect(histories()).toEqual(["0"]);
+  await tick(1);
+  expect(detailTitle.textContent).toBe("Thread 2");
+  touch(chip, "pointerup");
+  chip.click();
+  await tick();
+  expect(card()).toBeNull();
+  expect(histories()).toEqual(["0", "2"]);
+});
+
+it.each([
+  ["scrolls", node => touch(node, "pointercancel")],
+  ["moves", node => touch(node, "pointermove", { clientY: 215 })],
+  ["leaves the thread", () => back()],
+])("does not open a held thread when the finger %s first", async (_, stop) => {
+  const { chips, tick, histories } = await linkedThread(["See [Other](" + threadUrl("2") + ")"]);
+  const chip = chips()[0];
+  touch(chip, "pointerdown");
+  await tick(300);
+  stop(chip);
+  await tick(1000);
+  expect(histories()).toEqual(["0"]);
+  expect(card()).toBeNull();
+});
+
+it("names a link without a title from the list and says when no thread can open", async () => {
+  const { chips, tick, histories } = await linkedThread([
+    threadUrl("1") + ".", "[Gone](pwragent://thread/unlisted) [Elsewhere](" + threadUrl("1", "backend=codex&instanceId=pwr_far-away") + ")",
+  ]);
+  const [bare, gone, far] = chips();
+  expect(bare.textContent).toBe("Thread 1");
+  for (const [chip, reason] of [[gone, "not in the list from Owner"], [far, "not connected to the computer"]]) {
+    touch(chip, "pointerdown");
+    await tick(500);
+    chip.click();
+    expect(card().querySelector("[role=status]").textContent).toContain(reason);
+    expect(card().querySelector(".primary")).toBeNull();
+    card().querySelector(".sheet-done").click();
+  }
+  expect(histories()).toEqual(["0"]);
+});
+
+it("still offers a thread that its computer could not describe", async () => {
+  const { chips, tick, detailTitle } = await linkedThread(["[Archived](" + threadUrl("archived") + ")"]);
+  chips()[0].click();
+  await tick();
+  expect(card().querySelector("h1").textContent).toBe("Archived");
+  expect(card().querySelector("[role=status]").textContent).toContain("Couldn’t check this thread");
+  card().querySelector(".primary").click();
+  await tick();
+  expect(detailTitle.textContent).toBe("Thread archived");
+});
+
+it("reads a link in another computer's thread as that computer's own", async () => {
+  const { thread, tick, routed, detail, detailTitle } = await remotePhone({ answer: (method, owner) => method === "thread.history"
+    && tuple([tuple("m", [tuple("m", "assistant", "[Mine](" + threadUrl("next") + ") [Office](" + threadUrl("same", "instanceId=remote-b") + ")",
+      "message", 0)])], undefined, undefined, tuple(1, 0)) });
+  thread("Task A").click();
+  await tick();
+  const reads = () => routed.filter(([method]) => method === "thread.history").map(([, owner, params]) => [owner, params.get(1).get(1)]);
+  touch(detail.querySelectorAll(".thread-ref")[1], "pointerdown");
+  await tick(500);
+  // The link names no provider. The listed row has it, with the title.
+  expect(detailTitle.textContent).toBe("Task B");
+  touch(detail.querySelectorAll(".thread-ref")[0], "pointerdown");
+  await tick(500);
+  expect(detailTitle.textContent).toBe("Mine");
+  expect(reads()).toEqual([["remote-a", "same"], ["remote-b", "same"], ["remote-b", "next"]]);
+});
+
+it("opens a link at the message it names, and comes back to the message that held it", async () => {
+  const link = "[Other](" + threadUrl("2", "backend=codex&messageId=3") + ")";
+  const { main, detail, tick } = await phone({ width: 9, history(_cursor, _limit, rows) { rows[4].set(3, link); } });
+  const view = layout(detail);
+  // Rows are 100 high, under a header of 60.
+  vi.spyOn(window.HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function() {
+    const index = [...detail.querySelectorAll("article")].indexOf(this);
+    const top = index < 0 ? 60 : 60 + index * 100 - detail.scrollTop;
+    return { top, bottom: top + 100, left: 0, right: 300, height: 100, width: 300 };
+  });
+  main.querySelector(".thread").click();
+  await tick();
+  expect(detail.scrollTop).toBe(400);
+  view.scroll(130);
+  touch(detail.querySelector(".thread-ref"), "pointerdown");
+  await tick(500);
+  expect(document.getElementById("detail-title").textContent).toBe("Thread 2");
+  expect(detail.scrollTop).toBe(300);
+  back();
+  await tick();
+  expect(document.getElementById("detail-title").textContent).toBe("Thread 0");
+  expect(detail.scrollTop).toBe(130);
+});
+
+/** One thread on a computer behind the gateway, whose row and owner a test changes. */
+async function listedThread(reads = []) {
+  const owner = "remote-a";
+  const now = { state: "review", owner: "included", updated: 0 };
+  let revision = 0;
+  const follow = vi.fn((_cursor, listener) => listener.ready());
+  const view = await phone({
+    page: () => tuple(3, new Uint8Array(32).fill(revision % 256), tuple(9, revision), undefined, undefined,
+      [tuple(owner, tuple("same", undefined, undefined, "Task A", undefined, 1, undefined, now.updated)
+        .set(17, "codex").set(18, now.state).set(19, false))])
+      .set(10, tuple([tuple("local", "included"), tuple(owner, now.owner, 7, "Laptop", 7)], 90, "local", "Studio")),
+    followDashboard: follow,
+    configureViewer(viewer) {
+      viewer.routing = true;
+      const read = viewer.read;
+      viewer.read = async (method, params, target) => {
+        if (!target) return read(method, params);
+        if (method === "thread.history") reads.push(params);
+        return tuple([tuple("m", [tuple("m", "assistant", "Hello", "message", 0)])], undefined, undefined, tuple(1, 0));
+      };
+    },
+  });
+  now.updated = Date.now();
+  const line = document.getElementById("turn-state");
+  return { ...view, now, line,
+    shown: () => line.hidden ? undefined : [line.className, line.querySelector("strong").textContent, line.querySelector("span").textContent],
+    async list() {
+      revision++;
+      follow.mock.calls.at(-1)[1].reset(new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED));
+      await view.tick(1000);
+    },
+    async open() {
+      view.main.querySelector(".thread").click();
+      await view.tick();
+    } };
+}
+
+it("says when the open thread starts and finishes a turn, without rereading its messages", async () => {
+  const reads = [];
+  const { now, shown, list, open, line, tick } = await listedThread(reads);
+  await list();
+  expect(line.hidden).toBe(true);
+  await open();
+  const opened = reads.length;
+  expect(shown()).toEqual(["idle", "Idle", "Updated just now"]);
+  now.state = "running";
+  await list();
+  expect(shown()).toEqual(["working", "Working", ""]);
+  now.state = "approval";
+  await list();
+  expect(shown().slice(0, 2)).toEqual(["waiting", "Approval needed"]);
+  now.state = "review";
+  now.updated = Date.now();
+  await list();
+  // The age is redrawn every 30 seconds.
+  await tick(3.5 * 60_000);
+  expect(shown()).toEqual(["idle", "Idle", "Updated 3m ago"]);
+  expect(opened).toBeGreaterThan(0);
+  expect(reads).toHaveLength(opened);
+  // Only the label is announced. The minutes change in silence.
+  expect(line.querySelector("strong").getAttribute("role")).toBe("status");
+  expect(line.querySelector("span").closest("[role=status]")).toBeNull();
+  back();
+  expect(line.hidden).toBe(true);
+});
+
+const listedStates = ["running", "review", "recent", "approval", "input", "question", "failed", "held", "blocked", "a-later-state"];
+it("never says a thread works, or rests, unless its owner says so now", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(fc.oneof(
+    fc.record({ state: fc.constantFrom(...listedStates) }),
+    fc.record({ owner: fc.constantFrom("included", "not-responding", "needs-update") }),
+    fc.constant({ drop: true }),
+  ), { minLength: 1, maxLength: 8 }), async steps => {
+    vi.resetModules();
+    resetPage();
+    const view = await listedThread();
+    await view.list();
+    await view.open();
+    for (const step of steps) {
+      if (step.drop) {
+        view.disconnect(ownerId);
+        await view.tick();
+        expect(view.shown()).toBeUndefined();
+        await view.tick(60_000);
+      } else {
+        Object.assign(view.now, step);
+        await view.list();
+      }
+      const shown = view.shown();
+      const known = view.now.owner === "included";
+      expect(shown?.[1] === "Working").toBe(known && view.now.state === "running");
+      // "recent" can hide a snoozed thread that still runs.
+      expect(shown?.[1] === "Idle").toBe(known && view.now.state === "review");
+      if (!known) expect(shown).toBeUndefined();
+    }
+  }), { numRuns: 15, examples: [
+    [[{ state: "running" }, { owner: "not-responding" }]],
+    [[{ state: "running" }, { drop: true }]],
+    [[{ state: "recent" }]],
+  ] });
+}, 60_000);

@@ -16,6 +16,9 @@ export const connectImageVersion = 9;
 // in the launch targets, and the choices in the request. It changes no older
 // call, so an owner without it still starts threads on its defaults.
 export const connectLaunchVersion = 10;
+// v11 lets a phone see the pictures of a message. It names them in a thread's
+// history instead of counting them, and reads each one from its owner.
+export const connectPictureVersion = 11;
 /** The input fields of a new thread that carry a choice. Anything up to the title is older. */
 export const launchFields = {
   executionMode: 5, serviceTier: 6, reasoningEffort: 7, fastMode: 8, workMode: 14, environment: 22,
@@ -24,7 +27,7 @@ export const launchFields = {
 export const createdSetupFailureField = 7;
 export const lastPlainLaunchField = 4;
 /** Where a turn's input names its images, and a history read asks for them. */
-export const turnImagesField = 23, historyImagesField = 6;
+export const turnImagesField = 23, historyImagesField = 6, historyPicturesField = 7;
 // The phone projections these reads use. A desktop link negotiates an older
 // NAVIGATION profile for its own reads, so CONNECT v7 implies this contract.
 export const connectNavigationVersion = 5;
@@ -38,8 +41,11 @@ const actions = new Set<DetCbor | undefined>([
 
 /** The CONNECT version that lets a phone send this call to another owner. */
 export function connectCallVersion(method: unknown, params: DetCbor | undefined) {
-  if (method === "thread.history") return params instanceof Map && params.has(historyImagesField) ? connectImageVersion : 5;
-  if (method === "connect.image") return connectImageVersion;
+  if (method === "thread.history") {
+    return !(params instanceof Map) ? 5 : params.has(historyPicturesField) ? connectPictureVersion
+      : params.has(historyImagesField) ? connectImageVersion : 5;
+  }
+  if (method === "connect.image") return params instanceof Map && params.get(1) === "get" ? connectPictureVersion : connectImageVersion;
   if (!(params instanceof Map)) return;
   const tag = params.get(1);
   if (method === "command.dispatch" || method === "command.receipt") {
