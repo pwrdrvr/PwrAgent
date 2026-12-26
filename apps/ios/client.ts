@@ -3312,10 +3312,15 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     }, 4000);
   }
 
+  // Live transcript pushes bypass load(). A turn boundary is a reason to
+  // ask about the exact queued request, never proof that it was accepted.
+  let queued: Pending | undefined, boundaryDuringCheck = false;
   async function checkDelivery(submit = false) {
     const item = pending;
     if (!item || !same(item.thread) || submitting || resolving || !viewer || !replyable() || signal.aborted) return;
     submitting = true;
+    queued = undefined;
+    boundaryDuringCheck = false;
     line(undefined, "clock", submit ? "Sending…" : "Checking delivery…");
     updateSend();
     try {
@@ -3362,7 +3367,11 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       } else if (state === "dispatched" || state === "completed") {
         await finish(item, sent);
       } else if (state === "accepted" && result.has(8)) {
-        line(undefined, "clock", "Queued on " + named(), button("Check delivery", () => void checkDelivery()));
+        queued = item;
+        const text = item.text.trim().replace(/\s+/g, " ");
+        const preview = text.length > 48 ? text.slice(0, 47) + "…" : text;
+        const label = ["Queued on " + named(), preview, item.images && counted(item.images.length)].filter(Boolean).join(" · ");
+        line(undefined, "clock", label, button("Check delivery", () => void checkDelivery()));
       } else showPending();
     } catch (error) {
       // The other owner no longer accepts replies. Keep the receipt: a
@@ -3376,6 +3385,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     } finally {
       submitting = false;
       updateSend();
+      if (boundaryDuringCheck && queued === item && pending === item) void checkDelivery();
     }
   }
 
@@ -3713,6 +3723,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (change.kind === "turn") {
       // Turn boundaries complete every streamed message: render Markdown.
       settle();
+      if (submitting && pending) boundaryDuringCheck = true;
+      else if (queued && pending === queued) void checkDelivery();
       return true;
     }
     const { id, role, origin, text } = change;

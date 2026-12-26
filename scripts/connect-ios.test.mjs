@@ -1128,6 +1128,29 @@ it("keeps the draft while another computer is away, and never sends a reply twic
   expect(document.getElementById("receipt").textContent).toContain("Sent");
 });
 
+it("keeps a legacy single receipt through another machine's queued reply and clears only the confirmed one", async () => {
+  const old = { id: "original", created: 1, text: "Older", device: phoneKey, host: ownerId,
+    thread: { id: "same", backend: "codex", title: "Task A", remote: "remote-a", state: "running", group: "Running" } };
+  const { thread, tick, receipt, routed } = await remotePhone({ pending: old, durableVault: true,
+    answer(method, owner, params) {
+      if (owner === "remote-b" && method.startsWith("command.")) return tuple(params.get(3), owner, undefined, "accepted",
+        undefined, undefined, undefined, "queue");
+    } });
+  thread("Task B").click();
+  await tick();
+  expect(type("Newer")).toBe(false);
+  document.getElementById("send").click();
+  await tick();
+  expect(receipt()).toEqual([old, expect.objectContaining({ text: "Newer" })]);
+  back();
+  await tick();
+  thread("Task A").click();
+  await tick();
+  expect(receipt().text).toBe("Newer");
+  expect(commands(routed)).toEqual([["turn.start", "remote-b", "remote-b"]]);
+  expect(routed.filter(([method]) => method === "command.receipt").map(([, , p]) => p.get(3))).toEqual([old.id]);
+});
+
 it("isolates unresolved replies with identical thread ids on two machines, including manual recovery", async () => {
   const { thread, tick, routed, receipt } = await remotePhone({ durableVault: true,
     answer(method) {
@@ -1161,6 +1184,39 @@ it("isolates unresolved replies with identical thread ids on two machines, inclu
   }
   expect(receipt()).toBeUndefined();
   expect(commands(routed)).toHaveLength(2);
+});
+
+it.each([16, 32, 64])("rechecks only the queued command at turn boundaries across %i deltas", async deltas => {
+  const queued = id => tuple(id, "remote-a", undefined, "accepted", undefined, undefined, undefined, "waiting");
+  let started = false;
+  const { thread, tick, push, receipt, routed } = await remotePhone({ durableVault: true,
+    answer(method, owner, params) {
+      if (method === "command.dispatch" || (method === "command.receipt" && !started)) return queued(params.get(3));
+    } });
+  thread("Task A").click();
+  await tick();
+  type("Later request");
+  document.getElementById("send").click();
+  await tick();
+  const original = receipt().id;
+  const line = document.getElementById("receipt");
+  const checks = () => routed.filter(([method]) => method === "command.receipt")
+    .map(([, owner, params]) => [owner, params.get(2), params.get(3), params.get(4)]);
+  const expected = ["remote-a", "remote-a", original, tuple("same", "codex")];
+  push(answer("older", "Reply to an earlier request", true));
+  for (let i = 0; i < deltas; i++) push(answer("older", " more", false));
+  push({ kind: "turn", turnId: "older", fresh: false });
+  await tick();
+  expect(checks()).toEqual([expected]);
+  expect(receipt()?.id).toBe(original);
+  expect(line.textContent).toContain("Later request");
+  started = true;
+  push({ kind: "turn", turnId: "next", fresh: true });
+  await tick();
+  expect(checks()).toEqual([expected, expected]);
+  expect(receipt()).toBeUndefined();
+  expect(line.textContent).toBe("Sent");
+  expect(commands(routed)).toHaveLength(1);
 });
 
 it("never settles a reply with another owner's receipt for the same request id", async () => {
