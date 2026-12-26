@@ -38,7 +38,7 @@ function publicText(text: string, roots: string[]): string {
     (_, quote: string, path: string) => quote + (publicLocation(path, roots) || "[local path]") + quote,
   );
   return unquoted.replace(
-    /(^|[\s`"'(<[=*]|:(?!\/\/))((?:file:\/\/|[a-z]:[\\/]|\\\\|~?\/)[^\s`"'<>)\]*]+)/giu,
+    /(^|[\s`"'(<[=*,;|—{]|:(?!\/\/))((?:file:\/\/|[a-z]:[\\/]|\\\\|~?\/)[^\s`"'<>)\]*,;|—{}]+)/giu,
     (_, prefix: string, path: string) => prefix + (publicLocation(path, roots) || "[local path]"),
   );
 }

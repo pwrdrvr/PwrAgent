@@ -594,6 +594,7 @@ export function attachReviewEntryMetadata(params: {
 }): AppServerThreadReplay {
   const metadataByTurnId = new Map<string, {
     context?: AppServerReviewContext;
+    reportedModel?: string;
     reviewer: NonNullable<AppServerThreadReviewEntry["reviewer"]>;
   }>();
   for (const subAgent of params.subAgents ?? []) {
@@ -607,6 +608,7 @@ export function attachReviewEntryMetadata(params: {
     if (!reviewer) continue;
     metadataByTurnId.set(subAgent.monitorTurnId, {
       ...(subAgent.reviewContext ? { context: subAgent.reviewContext } : {}),
+      reportedModel: subAgent.monitorUsage?.model,
       reviewer,
     });
   }
@@ -624,7 +626,9 @@ export function attachReviewEntryMetadata(params: {
     if (!metadata) {
       return entry;
     }
-    const model = entry.reviewer?.model ?? metadata.reviewer.model;
+    // A managed result can have been saved with the configured alias before
+    // usage arrived. Prefer a reported model, never a pricing fallback.
+    const model = metadata.reportedModel ?? entry.reviewer?.model ?? metadata.reviewer.model;
     const reasoningEffort =
       entry.reviewer?.reasoningEffort ?? metadata.reviewer.reasoningEffort;
     const reviewer = {

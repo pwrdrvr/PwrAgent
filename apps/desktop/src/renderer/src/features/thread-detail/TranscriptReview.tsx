@@ -44,6 +44,7 @@ import { renderMarkdownToClipboardHtml } from "./markdown-clipboard-html";
 import { matchReviewFindingItems } from "./review-finding-items";
 import { ReviewProvenance } from "./ReviewProvenance";
 import { buildReviewArtifact } from "./review-artifact";
+import { transcriptDirectories } from "./transcript-directories";
 import {
   formatFindingProvenance,
   formatReviewFindingForClipboard,
@@ -391,10 +392,16 @@ export function TranscriptReview(props: TranscriptReviewProps) {
     | { status: "error"; message: string }
   >({ status: "idle" });
   const publishSeqRef = useRef(0);
+  // Provider item IDs can repeat across turns and threads on the same PR.
+  // Scope both the pending response and the user's opt-in to this review.
+  const publishScope = JSON.stringify([
+    props.parentThreadBackend, props.parentThreadId, props.fileViewerContext?.key,
+    props.entry.turn?.id, props.entry.id, publishableGithubPr?.artifactsTabUrl,
+  ]);
   useEffect(() => {
     publishSeqRef.current += 1;
     setPublishState({ status: "idle" });
-  }, [props.entry.id, publishableGithubPr?.artifactsTabUrl]);
+  }, [publishScope]);
   // Offered only with evidence that the review ran here: a thread this machine
   // owns, still linked to the workspace the review names. A thread handed over
   // from a peer can hold reviews that ran on that peer.
@@ -402,16 +409,17 @@ export function TranscriptReview(props: TranscriptReviewProps) {
   const offeredMachineName = publishableGithubPr
     && props.fileViewerContext
     && context
-    && props.directoryPaths?.includes(context.workspacePath)
+    && localShortName
+    && transcriptDirectories(props.directoryPaths, props.fileViewerContext).linked.has(context.workspacePath)
     ? localShortName
     : undefined;
   // Consent covers one name on one review, so a rename asks again.
-  const [machineNameConsent, setMachineNameConsent] = useState<{ entryId: string; name: string }>();
+  const [machineNameConsent, setMachineNameConsent] = useState<{ scope: string; name: string }>();
   useEffect(() => {
     setMachineNameConsent(undefined);
-  }, [props.entry.id, publishableGithubPr?.artifactsTabUrl, offeredMachineName]);
+  }, [publishScope, offeredMachineName]);
   const optionalMachineName = offeredMachineName !== undefined
-    && machineNameConsent?.entryId === props.entry.id
+    && machineNameConsent?.scope === publishScope
     && machineNameConsent.name === offeredMachineName
     ? offeredMachineName
     : undefined;
@@ -574,7 +582,7 @@ export function TranscriptReview(props: TranscriptReviewProps) {
                 type="checkbox"
                 onChange={(event) => setMachineNameConsent(
                   event.currentTarget.checked
-                    ? { entryId: props.entry.id, name: offeredMachineName }
+                    ? { scope: publishScope, name: offeredMachineName }
                     : undefined,
                 )}
               />

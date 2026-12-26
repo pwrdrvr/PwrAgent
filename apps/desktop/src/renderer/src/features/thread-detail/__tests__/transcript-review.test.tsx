@@ -1028,6 +1028,43 @@ describe("TranscriptReview PR Artifact publishing", () => {
 
     beforeEach(() => publish.mockClear());
 
+    it("keeps consent and a delayed publish response with their original thread even if item IDs repeat", async () => {
+      const response = Promise.withResolvers<typeof published>();
+      publish.mockImplementationOnce(() => response.promise);
+      const { rerender } = render(card("Studio", { parentThreadId: "first" }));
+      fireEvent.click(option()!);
+      fireEvent.click(screen.getByRole("button", { name: "Publish to #5489 Artifacts" }));
+      expect(publish.mock.lastCall![0].markdownBody).toContain("Studio");
+      rerender(card("Studio", { parentThreadId: "second" }));
+      await act(async () => response.resolve(published));
+      expect({
+        consent: option()?.matches(":checked"),
+        staleStatus: screen.queryByRole("status")?.textContent,
+      }).toEqual({ consent: false, staleStatus: undefined });
+      expect(await publishedBody("Publish to #5489 Artifacts")).not.toContain("Studio");
+    });
+
+    it("checks linked workspaces once across cards sharing a transcript directory list", () => {
+      const reviews = 4;
+      const directories = 4;
+      let reads = 0;
+      const paths = Array.from({ length: directories }, (_, index) => `/other/${index}`);
+      paths[directories - 1] = "/repo/PwrAgent";
+      const directoryPaths = new Proxy(paths, {
+        get(target, key, receiver) {
+          if (typeof key === "string" && /^\d+$/.test(key)) reads++;
+          return Reflect.get(target, key, receiver);
+        },
+      });
+      const view = render(<>{Array.from({ length: reviews }, (_, index) => (
+        <div key={index}>{card("Studio", { directoryPaths })}</div>
+      ))}</>);
+      expect(view.container.querySelectorAll("input[type=checkbox]")).toHaveLength(reviews);
+      view.unmount();
+      // Each Markdown body also reads the first directory for relative images.
+      expect(reads).toBeLessThanOrEqual(directories + reviews);
+    });
+
     it("publishes in one click without the name, and includes only the shown name once chosen", async () => {
       render(card("Studio"));
       expect(option()).not.toBeChecked();

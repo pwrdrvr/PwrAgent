@@ -19,6 +19,12 @@ const model: ReviewClipboardModel = {
 };
 
 describe("published review Markdown", () => {
+  it.each([",", ";", "|", "—", "{"])("hides a checkout path after the separator %s", (separator) => {
+    const body = `Changed src/a.ts${separator}/private/work/src/b.ts`;
+    const artifact = buildReviewArtifact({ ...model, body }, pr, "native");
+    expect(artifact.markdownBody).toContain(`Changed src/a.ts${separator}src/b.ts`);
+  });
+
   it("links the exact reviewed merge base and head once, even when the PR base tip moved", () => {
     const headCommit = "a".repeat(40);
     const mergeBaseCommit = "b".repeat(40);
