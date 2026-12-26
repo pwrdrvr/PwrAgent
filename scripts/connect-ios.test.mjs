@@ -4220,17 +4220,19 @@ it("rebinds Attention to-do cards to the new live Viewer after reconnect and pre
   await tick();
   await vi.waitFor(() => expect(gateSecondTargets).toBeTypeOf("function"));
   const projSelect = sheet.querySelector('select[aria-label="Project"]');
-  const backendSelect = sheet.querySelector('select[aria-label="Model"]');
+  const pill = sheet.querySelector(".model-pill");
   const submit = sheet.querySelector("button.start");
   projSelect.value = "proj:abc";
   projSelect.dispatchEvent(new window.Event("change"));
-  backendSelect.value = '["claude"]';
-  backendSelect.dispatchEvent(new window.Event("change"));
+  pill.click();
+  document.querySelector('.model-tabs [data-tab="claude"]').click();
+  document.querySelector(".model-row").click();
+  const chosen = pill.textContent;
   gateSecondTargets();
   await tick();
   // User selections must survive the refresh resolution.
   expect(projSelect.value).toBe("proj:abc");
-  expect(backendSelect.value).toBe('["claude"]');
+  expect(pill.textContent).toBe(chosen);
   expect(submit.disabled).toBe(false);
   submit.click();
   await tick();
@@ -5759,6 +5761,17 @@ it("disambiguates colliding remote computer names across paired gateways and avo
   expect(afterDropTexts.join(" ")).not.toMatch(rawLeak);
   const afterDropFolded = afterDropTexts.map(t => t.toLowerCase());
   expect(new Set(afterDropFolded).size).toBe(afterDropFolded.length);
+
+  // A computer that never had a usable name leaves nothing to retain. It still gets words of its own.
+  picker.value = unnamedOnA;
+  picker.onchange();
+  await tick();
+  const lastRows = [droppedRowsA[0]];
+  follow.mock.calls[0][1].batch(tuple(1, 1, 2, [tuple(new Uint8Array(32).fill(3),
+    lastRows.map(r => tuple(r.get(1), "codex", r.get(2).get(1))), lastRows,
+    tuple([tuple(localA, "included")], 90, localA, "Studio Mini"))], undefined, 9));
+  await tick();
+  expect(picker.selectedOptions[0].text).toBe("Unknown computer");
 });
 
 it("scaling: single-row live dashboard updates mutate O(1) DOM row nodes independent of list size", async () => {
