@@ -68,9 +68,42 @@ const m4Expired: SetupProposal = { ...m4Base, status: "expired", ownerNow: m4V2C
 const m4Refreshed: SetupProposal = {
   ...m4Base, version: 2, status: "pending", createdAt: m4V2Created, expiresAt: m4V2Expires, ownerNow: m4V2Created,
 };
+/** Every step of the workflow in one request, with a paid decision model and unconfirmed coding costs. */
+const machineUsd = params.get("machine");
+const grouped: SetupProposal = {
+  ...waiting, id: "setup-grouped", version: 1, agent: null, applied: undefined,
+  plan: {
+    ...waiting.plan, requiredGrants: ["track_project", "pr_late", "route_jev", "open_ready_pr", "repair_push", "semi_auto", "model_plan"],
+    codingPlan: { digest: "fixture", requiresConfirmation: true },
+    changes: [
+      { grant: "track_project", setting: "tracked", before: false, after: true },
+      { grant: "pr_late", setting: "workflowId", before: "manual", after: "pr-late" },
+      { grant: "open_ready_pr", setting: "openPrAuthority", before: "ask", after: "auto_ready" },
+      { grant: "repair_push", setting: "repairAuthority", before: "ask", after: "auto_push" },
+      { grant: "semi_auto", setting: "autopilotMode", before: "observe", after: "semi_auto" },
+      { grant: "semi_auto", setting: "automationMode", before: "shadow", after: "live" },
+      { grant: "model_plan", setting: "modelPlan", before: "Investigate: none", after: "Investigate: example-large · Review: example-small" },
+      { grant: "route_jev", setting: "decisionModel", before: null, after: "jev-example" },
+    ],
+    optIns: [
+      { grant: "daily_spend", setting: "dailySpendUsd", before: 0, after: 5 },
+      { grant: "decision_calls", setting: "decisionCallsApproved", before: false, after: true },
+      { grant: "coding_turns", setting: "turnMaxUsd", before: null, after: null },
+    ],
+    spending: {
+      period: "utc_day", scope: "project", currentDailyUsd: 0, offeredDailyUsd: 5, holds: [],
+      limits: [{ source: "repository", usd: 60 }, ...machineUsd ? [{ source: "machine" as const, usd: Number(machineUsd) }] : []],
+      decision: { provider: "jev", model: "jev-example", account: "a1b2c3d4", bound: "operator", enabled: false, requiresRoute: true },
+      codingTurns: { confirmed: false },
+      requestCeilings: { threadsPerProjectDay: 24, turnsPerThreadDay: 8, decisionsPerThreadDay: 8 },
+    },
+  },
+};
+const decisions: unknown[] = [];
 const remoteScenario = scenario === "m4-v1-pending" || scenario === "m4-v1-expired" || scenario === "m4-v2-refreshed";
 const scenarioProposals: SetupProposal[] =
   scenario === "pending" ? [waiting]
+    : scenario === "grouped" ? [grouped]
     : scenario === "m4-v1-pending" ? [m4Base]
       : scenario === "m4-v1-expired" ? [m4Expired]
         : scenario === "m4-v2-refreshed" ? [m4Refreshed]
@@ -97,7 +130,10 @@ const tasks: PersonaTaskSummary[] = scenario === "delegations" ? [
 Object.assign(window, {
   pwragent: {
     listSetupProposals: async () => scenarioProposals,
-    decideSetupProposal: async () => scenarioProposals[0],
+    decideSetupProposal: async (input: unknown) => {
+      decisions.push(input);
+      return scenarioProposals[0];
+    },
     onSetupProposalsChanged: () => () => undefined,
     readPersonaDirectory: async () => ({
       instanceId: "fixture", machine: "Fixture", defaults: {}, backends: [], queueDepth: {}, presets: [], roles: [],
@@ -141,7 +177,7 @@ createRoot(root).render(<>
   </aside> : null}
 </>);
 
-Object.assign(window, { measureReceipts() {
+Object.assign(window, { setupDecisions: decisions, measureReceipts() {
   const column = root.querySelector(".thread-view__primary")!;
   const surface = "Thread receipts";
   return { bounds: checkNoHorizontalOverflow(column, { surface }), hits: checkInteractiveHitTests(column, { surface }) };

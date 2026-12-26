@@ -1,4 +1,4 @@
-import { FACTORY_LAUNCH_REQUEST_CEILINGS } from "@pwragent/shared/factory-workflow";
+import { FACTORY_LAUNCH_REQUEST_CEILINGS, FactoryDailyLimitReached } from "@pwragent/shared/factory-workflow";
 import type { StateDb } from "./state-db";
 
 /** One indexed total per project and UTC day. Claims outlive midnight so
@@ -21,6 +21,8 @@ export class SqliteFactoryLaunchSpendStore {
     reserved: number; limit: number;
   }) {
     const { project, day, claim, plan, thread, kind, reserved, limit } = input;
+    const refused = (message: string, dollars?: "spent" | "turn") =>
+      new FactoryDailyLimitReached(message, (day + 1) * 86_400_000, dollars);
     this.write(() => {
       if (this.read(project, claim)) throw new Error("Factory charge already claimed");
       // Looking up by project alone scans every past charge before the first overrun.
@@ -28,18 +30,19 @@ export class SqliteFactoryLaunchSpendStore {
         .get(project, plan);
       if (excess) throw new Error("This provider plan exceeded its bound. Review its cost guarantee before using a new plan.");
       const total = this.used(project, day) + reserved;
-      if (total > limit) throw new Error("Factory daily budget exceeded");
+      if (reserved > limit) throw refused("One turn can cost more than the daily limit", "turn");
+      if (total > limit) throw refused("Factory daily budget exceeded", "spent");
       const prior = this.state.raw.prepare("SELECT turns, decisions FROM factory_launch_threads WHERE project = ? AND day = ? AND thread = ?")
         .get(project, day, thread) as { turns: number; decisions: number } | undefined;
       if (!prior) {
         const count = this.state.raw.prepare("SELECT count(*) FROM factory_launch_threads WHERE project = ? AND day = ?")
           .pluck().get(project, day) as number;
-        if (count >= FACTORY_LAUNCH_REQUEST_CEILINGS.threadsPerProjectDay) throw new Error("Factory daily thread limit reached");
+        if (count >= FACTORY_LAUNCH_REQUEST_CEILINGS.threadsPerProjectDay) throw refused("Factory daily thread limit reached");
       }
       const turns = (prior?.turns ?? 0) + Number(kind !== "decision");
       const decisions = (prior?.decisions ?? 0) + Number(kind === "decision");
-      if (turns > FACTORY_LAUNCH_REQUEST_CEILINGS.turnsPerThreadDay) throw new Error("Factory daily turn limit reached for this thread");
-      if (decisions > FACTORY_LAUNCH_REQUEST_CEILINGS.decisionsPerThreadDay) throw new Error("Factory daily decision limit reached for this thread");
+      if (turns > FACTORY_LAUNCH_REQUEST_CEILINGS.turnsPerThreadDay) throw refused("Factory daily turn limit reached for this thread");
+      if (decisions > FACTORY_LAUNCH_REQUEST_CEILINGS.decisionsPerThreadDay) throw refused("Factory daily decision limit reached for this thread");
       this.state.raw.prepare(`INSERT INTO factory_launch_threads(project, day, thread, turns, decisions) VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(project, day, thread) DO UPDATE SET turns = excluded.turns, decisions = excluded.decisions`)
         .run(project, day, thread, turns, decisions);

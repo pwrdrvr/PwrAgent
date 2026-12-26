@@ -1,5 +1,5 @@
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
-import type { FactoryWorkflowCompletedStep } from "@pwragent/shared/factory-workflow";
+import { FactoryDailyLimitReached, type FactoryWorkflowCompletedStep } from "@pwragent/shared/factory-workflow";
 import { FactoryLaunchHeld, type FactoryLaunchInput, type FactoryLaunchResult } from "../factory-automatic-scheduler";
 import { FactoryDispatchRefused, factoryReasoningEffort } from "../app-server/factory-turn-pin";
 import { capableCodingModel } from "./factory-selection-policy";
@@ -87,10 +87,22 @@ async function dispatch(
   const id = journal.reserve(input, round);
   // A provider turn has no reliable final marginal charge on every backend.
   // Keep the full reservation unless a charge can be proven.
-  const settle = await ports.reserveSpend({
-    projectKey: input.ownerProjectKey, threadRef: input.item.threadRef,
-    claimId: id, planDigest: input.planDigest, maxUsd, kind: role,
-  });
+  let settle: Awaited<ReturnType<LaunchReviewPorts["reserveSpend"]>>;
+  try {
+    settle = await ports.reserveSpend({
+      projectKey: input.ownerProjectKey, threadRef: input.item.threadRef,
+      claimId: journal.charge(input, round), planDigest: input.planDigest, maxUsd, kind: role,
+    });
+  } catch (error) {
+    if (!(error instanceof FactoryDailyLimitReached)) throw error;
+    // The ledger refused inside its own transaction, so this step was never charged or sent.
+    journal.release(input, round);
+    return {
+      status: "deferred", until: error.until,
+      reason: error.message + "." + (error.dollars === "turn" ? "" : " Continues after 00:00 UTC.")
+        + (error.dollars ? ` ${error.dollars === "turn" ? "R" : "To continue sooner, r"}aise the daily limit in Project setup, then resume this thread.` : ""),
+    };
+  }
   const reasoningEffort = target?.reasoningEffort ?? factoryReasoningEffort(model);
   const base = { id, claimId: input.claimId, headOid: input.headOid, round, role, model, reasoningEffort, maxUsd };
   let submitting = false;
@@ -120,7 +132,11 @@ async function dispatch(
     if (!submitting || error instanceof FactoryDispatchRefused) {
       await settle(0);
       const cause = error instanceof FactoryDispatchRefused ? error.cause : error;
-      if (!input.resume && cause instanceof FactoryLaunchHeld) return { status: "deferred", reason: cause.message };
+      // A pause can offer the same claim again. A denial stays denied.
+      if (cause instanceof FactoryLaunchHeld) {
+        journal.release(input, round, true);
+        return { status: "deferred", reason: cause.message };
+      }
     }
     throw error;
   }
@@ -224,17 +240,23 @@ async function finishReview(
 }
 
 // A stale claim cannot authorize any work. Only positive evidence that its last
-// provider turn ended lets the scheduler retire it and plan a new investigation.
+// provider turn ended, or never started, lets the scheduler retire it and plan a
+// new investigation. Without either, and with nothing active, a person decides.
 async function reconcileOnly(ports: LaunchReviewPorts, journal: Journal, input: FactoryLaunchInput): Promise<Result> {
   const uncertain: Result = { status: "running", detail: "Confirm the previous Factory turn before changing the review range." };
   const run = input.item.run;
   const claim = run?.running?.claim;
   if (!input.resume || !claim || claim.claimId !== input.claimId || run?.running?.stepId !== input.step.id
     || run.backend !== input.backend || run.threadId !== input.threadId || claim.projectKey !== input.ownerProjectKey) return uncertain;
+  const original = { ...input, ...claim };
+  const unconfirmed: Result = {
+    status: "blocked", askPerson: true,
+    reason: "Factory can't confirm how its last turn ended, and the branch, base or settings changed since. Check the thread, then retry.",
+  };
+  let last: LaunchAttempt | undefined;
   try {
-    const original = { ...input, ...claim };
-    let last = journal.attempt(original, 0);
-    if (!last || last.headOid !== claim.headOid) return uncertain;
+    last = journal.attempt(original, 0);
+    if (!last) return blocked("Factory never started this step.");
     // Check even a reserved but unacknowledged repair. Its predecessor's
     // terminal callback cannot establish that the new turn has finished.
     for (let round = 1; round <= 3; round++) {
@@ -242,6 +264,11 @@ async function reconcileOnly(ports: LaunchReviewPorts, journal: Journal, input: 
       if (!repair) break;
       last = repair;
     }
+  } catch {
+    // The dispatch was claimed, but its turn was never recorded.
+    return unconfirmed;
+  }
+  try {
     const terminal = journal.terminal(original, last);
     const ended = terminal || (last.role === "review"
       ? await ports.reviewEnded?.(original, last) && "completed"
@@ -249,6 +276,7 @@ async function reconcileOnly(ports: LaunchReviewPorts, journal: Journal, input: 
     if (ended && ["completed", "interrupted", "failed", "cancelled", "canceled"].includes(ended)) {
       return blocked(`Factory turn ${last.turnId} ended on a superseded range. Investigate the current branch and base.`);
     }
+    if (ports.active?.(original, last) === false) return unconfirmed;
   } catch {
     // An unreadable receipt or transport failure is not a terminal event.
   }
@@ -269,9 +297,10 @@ export function createFactoryLaunchReview(ports: LaunchReviewPorts, journal = la
         return blocked("Factory needs an authorized local investigation or review with a daily budget.");
       }
       const initial = journal.attempt(input, 0);
-      if (input.resume && !initial) return blocked("Missing owner dispatch receipt. Check the original turn before retrying.");
       if (input.item.agentRunning) return initial ? running(initial) : blocked("Wait for the implementing turn to finish.");
       const mergeBase = await ports.inspect(input);
+      // The journal records a dispatch before it is paid for or sent. A claim without
+      // one never started, and the ledger refuses the same charge if the file was lost.
       if (!initial) return await dispatch(ports, journal, input, input.step.kind === "review" ? "review" : "investigation");
       if (input.step.kind === "review") return await finishReview(ports, journal, input, initial, mergeBase);
       const proof = await readProof(ports, journal, input, initial);
@@ -279,6 +308,8 @@ export function createFactoryLaunchReview(ports: LaunchReviewPorts, journal = la
       await input.authorize();
       return { status: "completed", evidence: evidence(input, initial, proof.detail), detail: proof.detail };
     } catch (error) {
+      // A pause or a saved setting never discards a finished turn. Record it on a later pass.
+      if (error instanceof FactoryLaunchHeld) return { status: "deferred", reason: error.message };
       return blocked(error instanceof Error ? error.message : "Factory could not verify the owner turn.");
     } finally {
       active.delete(input.claimId);

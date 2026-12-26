@@ -435,7 +435,8 @@ it("sends only stated amounts above zero and shows the narrower limit", () => {
   expect(screen.getByLabelText("Most one call can cost (USD)")).toHaveValue("");
   expect(approve).toBeDisabled();
   enter("Most one call can cost (USD)", "4");
-  expect(screen.getByText("The per-call maximum is above the daily limit.")).toBeInTheDocument();
+  expect(screen.getByLabelText("Most one call can cost (USD)")).toHaveAccessibleDescription(
+    "$4.00 per decision call exceeds $3.00 per day (set by this machine). Enter $3.00 or less.");
   enter("Most one call can cost (USD)", "0.50");
   fireEvent.click(approve);
   expect(decide).toHaveBeenCalledExactlyOnceWith({
@@ -616,6 +617,82 @@ it("shows requested amounts without granting them or opting into a merge", () =>
     grants: ["semi_auto", "daily_spend", "decision_calls", "coding_turns"],
     spending: { dailyUsd: 5, decisionMaxUsd: 0.03, turnMaxUsd: 0.4 },
   });
+});
+
+it("marks each wrong amount, keeps what was typed and never sends it", () => {
+  const decide = vi.fn();
+  const plan: SetupProposal["plan"] = {
+    ...spendingProposal.plan, requiredGrants: ["semi_auto", "model_plan"],
+    changes: [
+      { grant: "semi_auto", setting: "automationMode", before: "observe", after: "live" },
+      { grant: "model_plan", setting: "modelPlan", before: "Original", after: "Updated" },
+    ],
+    codingPlan: { digest: "verified", requiresConfirmation: true },
+    optIns: [...spendingProposal.plan.optIns!, { grant: "coding_turns", setting: "turnMaxUsd", before: null, after: null }],
+    spending: { ...spendingProposal.plan.spending!, limits: [] },
+  };
+  render(<SetupProposalCard proposal={{ ...spendingProposal, plan }} busy={false} decide={decide} />);
+  const approve = screen.getByRole("button", { name: "Approve" });
+  const enter = (label: RegExp, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+  for (const label of [/Set a daily limit/, /Allow decision calls/, /Confirm coding costs/]) fireEvent.click(screen.getByLabelText(label));
+  enter(/Most one call/, "8");
+  enter(/Most one turn/, "35");
+  const turn = screen.getByLabelText(/Most one turn/);
+  expect(turn).toHaveAttribute("aria-invalid", "true");
+  expect(turn).toHaveAccessibleDescription("$35.00 per coding turn exceeds $5.00 per day. Enter $1.25 or less to finish a branch in a day.");
+  // Both are marked. Approve states the one nearest the top.
+  expect(screen.getByLabelText(/Most one call/)).toHaveAttribute("aria-invalid", "true");
+  expect(approve).toHaveAccessibleDescription("$8.00 per decision call exceeds $5.00 per day. Enter $5.00 or less.");
+  fireEvent.click(screen.getByRole("button", { name: "Go to decision calls" }));
+  expect(screen.getByLabelText(/Most one call/)).toHaveFocus();
+  enter(/Most one call/, "0.03");
+  enter(/Most one turn/, "$0.35");
+  expect(approve).toHaveAccessibleDescription("“$0.35” isn’t an amount. Use only digits and a decimal point, like 0.35.");
+  enter(/Most one turn/, "35");
+  // Turning the choice off and on again keeps the text, and only the operator's own edit makes it valid.
+  fireEvent.click(screen.getByLabelText(/Confirm coding costs/));
+  expect(approve).toHaveAccessibleDescription("Confirm coding costs before enabling automation.");
+  fireEvent.click(screen.getByRole("button", { name: "Go to coding costs" }));
+  expect(screen.getByLabelText(/Confirm coding costs/)).toHaveFocus();
+  fireEvent.click(screen.getByLabelText(/Confirm coding costs/));
+  expect(screen.getByLabelText(/Most one turn/)).toHaveValue("35");
+  expect(screen.getByLabelText("Daily limit (USD)")).toHaveValue("5");
+  fireEvent.click(approve);
+  expect(decide).not.toHaveBeenCalled();
+  // Allowed, but Factory would stop partway through its first branch.
+  enter(/Most one turn/, "5");
+  expect(approve).toBeEnabled();
+  expect(approve).toHaveAccessibleDescription("After one decision call, $5.00 per day covers 0 coding turns at $5.00. "
+    + "One branch can take 4, so Factory would stop partway until 00:00 UTC. Enter $1.24 or less to finish a branch in a day.");
+  // Four turns fit the limit alone, but not beside the decision call.
+  enter(/Most one turn/, "1.25");
+  expect(approve).toHaveAccessibleDescription(expect.stringContaining("covers 3 coding turns at $1.25."));
+  enter(/Most one turn/, "0.35");
+  expect(approve).toHaveAccessibleDescription("");
+  expect(screen.getByLabelText(/Most one turn/)).toHaveAccessibleDescription("Up to $0.35 per coding turn · Covers 14 turns a day");
+  fireEvent.click(approve);
+  expect(decide).toHaveBeenCalledExactlyOnceWith({
+    id: proposal.id, version: proposal.version, action: "approve",
+    grants: ["semi_auto", "model_plan", "daily_spend", "decision_calls", "coding_turns"],
+    spending: { dailyUsd: 5, decisionMaxUsd: 0.03, turnMaxUsd: 0.35 },
+  });
+});
+
+it("moves Review each to its first choice and says why nothing can be approved", () => {
+  render(<SetupProposalCard proposal={proposal} busy={false} decide={vi.fn()} />);
+  const review = screen.getByRole("button", { name: "Review each" });
+  fireEvent.click(review);
+  expect(review).toHaveAttribute("aria-expanded", "true");
+  expect(screen.getByLabelText("tracking")).toHaveFocus();
+  // The blocked change can't be selected, so it isn't counted.
+  expect(screen.getByRole("region", { name: "Changes" })).toHaveTextContent("3 of 3 selected");
+  fireEvent.click(screen.getByLabelText("tracking"));
+  fireEvent.click(screen.getByLabelText("publish"));
+  fireEvent.click(review);
+  expect(screen.getAllByText("Not selected")).toHaveLength(3);
+  expect(screen.getByRole("button", { name: "Approve" })).toHaveAccessibleDescription("Select at least one change to approve.");
+  fireEvent.click(screen.getByRole("button", { name: "Go to changes" }));
+  expect(screen.getByLabelText("tracking")).toHaveFocus();
 });
 
 it("validates an optional merge against the coding costs before submitting", () => {

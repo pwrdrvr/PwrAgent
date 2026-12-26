@@ -286,7 +286,7 @@ test("offer a daily limit and decision calls without selecting either", async ()
     await expect(perCall).toHaveValue("");
     await expect(approve).toBeDisabled();
     await perCall.fill("4");
-    await expect(card).toContainText("The per-call maximum is above the daily limit.");
+    await expect(card).toContainText("$4.00 per decision call exceeds $3.00 per day (set by this machine). Enter $3.00 or less.");
     await expect(approve).toBeDisabled();
     await perCall.fill("0.25");
     await expect(approve).toBeEnabled();

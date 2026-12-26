@@ -27,6 +27,8 @@ it("admits at most one investigation through duplicate delivery, owner restart a
           reserved = true;
           return "attempt";
         },
+        charge: () => "attempt",
+        release() { reserved = false; },
         accept(_input, attempt) { accepted = attempt; },
         attempt: () => accepted,
         terminal: () => callback,

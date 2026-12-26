@@ -224,6 +224,22 @@ it("starts without a Factory window and rechecks a real linked checkout and the 
         expect(events).toEqual([]);
       }
     }
+    const [investigating] = claims;
+    status = "interrupted";
+    latestTurnId = "investigation";
+    const attempt = { role: "investigation" as const, turnId: latestTurnId, model: "gpt-6", reservedUsd: 1 };
+    // The base moved after the turn stopped, so the failure recorded for the old range no longer shows.
+    const moved: FactoryWorkflowRun = { ...investigating!, running: undefined, done: [], failed: undefined,
+      log: [{ stepId: "investigate", stepLabel: "Investigate", event: "note", headOid, at: 1, attempt }] };
+    expect(ports.store.compareAndSet(read(), moved)).toBe(true);
+    await appServerService.requestFactoryLaunch();
+    expect(events).toEqual([]);
+    expect(read()!.failed).toMatchObject({ stepId: "investigate", headOid, baseOid, policyKey, reason: "Factory turn investigation interrupted." });
+    // Only the operator's Retry may follow it.
+    await expect(appServerService.approveFactoryLaunch({
+      projectKey: key, ...identity, stepId: "investigate", approval: { headOid, baseOid, policyKey },
+    })).resolves.toEqual({ ok: true, action: "step_started" });
+    expect(events.map((input) => input.step.id)).toEqual(["investigate"]);
     checkout.mockRestore();
     expect(ports.store.compareAndSet(read(), interrupted)).toBe(true);
     // Restart may recover a claim, but it cannot use an idle thread as

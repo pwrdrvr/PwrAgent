@@ -1,5 +1,6 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
+import type { FactoryWorkflowRun } from "@pwragent/shared/factory-workflow";
 import { createFactoryAutomaticScheduler, type FactoryLaunchInput } from "../factory-automatic-scheduler";
 import { factoryLaunchStages } from "../factory-launch-owner";
 import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
@@ -376,7 +377,7 @@ it.each(["base", "policy"])("reconciles an obsolete review after a %s change wit
   expect(ids(events)).toEqual(["investigate", ...sequence]);
 });
 
-it.each(["verify", "open_pr"])("only a pinned operator retry restarts a known failed %s", async (stepId) => {
+it.each(sequence)("only a pinned operator retry restarts a known failed %s", async (stepId) => {
   const { ports, item, identity, projectKey, events } = automaticFixture();
   const complete = ports.owner.advance;
   ports.owner.advance = async (input) => input.step.id === stepId ? { status: "blocked", reason: "Transient" } : complete(input);
@@ -391,9 +392,27 @@ it.each(["verify", "open_pr"])("only a pinned operator retry restarts a known fa
   await owner.drain();
   expect(item().run?.failed?.stepId).toBe(stepId);
   await expect(owner.approve({ ...request, approval: { ...approval, baseOid: "other" } })).rejects.toThrow("stale");
-  await owner.approve(request);
+  await expect(owner.approve(request)).resolves.toMatchObject({
+    action: stepId === "open_pr" ? "opened_pr" : stepId === "verify" ? "verified_locally" : "step_started",
+  });
+  owner.request();
   await owner.drain();
   expect(ids(events)).toEqual(sequence);
+  expect(item().run?.failed).toBeUndefined();
+});
+
+it("holds a retry at the daily limit and reports why instead of reporting success", async () => {
+  const { ports, item, identity, projectKey } = automaticFixture();
+  ports.owner.advance = async () => ({ status: "blocked", reason: "Transient" });
+  const owner = createFactoryAutomaticScheduler(ports);
+  owner.request();
+  await owner.drain();
+  const current = item();
+  const approval = { policyKey: current.policyKey!, headOid: current.headOid!, baseOid: current.git.baseTipCommit! };
+  ports.owner.advance = async () => ({ status: "deferred", reason: "Daily limit", until: 999 });
+  await expect(owner.approve({ ...identity, projectKey, approval, stepId: "investigate" })).rejects.toThrow("Daily limit");
+  expect(item().run).toMatchObject({ heldUntil: 999 });
+  expect(item().run?.running).toBeUndefined();
   expect(item().run?.failed).toBeUndefined();
 });
 
@@ -573,4 +592,38 @@ it("preserves the prefix of required evidence through restart and duplicate wake
     fc.tuple(fc.constant(step), fc.constantFrom(...sequence.slice(0, sequence.indexOf(step)))));
   await fc.assert(fc.asyncProperty(pair, fc.integer({ min: 1, max: 32 }),
     ([step, missing], duplicates) => replayInterruptedStep(step, missing, duplicates)), { numRuns: dstRunCount(5) });
+});
+
+it.each([10, 20, 40])("spends nothing on %i branches that wait for the daily limit until it resets", async (count) => {
+  const { ports, item, setup } = automaticFixture();
+  const DAY = 86_400_000;
+  let now = 100;
+  ports.now = () => now;
+  const rows = new Map<string, FactoryWorkflowRun>();
+  const work = { setups: 0, checks: 0, offers: 0, writes: 0 };
+  const threads = Array.from({ length: count }, (_, index) => ({ threadId: "t" + index, threadRef: "ref" + index, key: `thread:codex:t${index}` as const }));
+  setup.eligibleThreadRefs = threads.map((thread) => thread.threadRef);
+  ports.discover = async () => threads.map((thread) => {
+    const run = rows.get(thread.threadId);
+    return { ...item(), ...thread, run: structuredClone(run) };
+  });
+  ports.store = {
+    get: (_backend, threadId) => structuredClone(rows.get(threadId)),
+    compareAndSet: (_expected, next) => { work.writes++; rows.set(next.threadId, structuredClone(next)); return true; },
+  };
+  const readSetup = ports.owner.readSetup;
+  ports.owner.readSetup = async (project) => { work.setups++; return readSetup(project); };
+  ports.confirm = async () => { work.checks++; };
+  ports.owner.advance = async () => { work.offers++; return { status: "deferred", reason: "Daily limit", until: DAY }; };
+  const owner = createFactoryAutomaticScheduler(ports);
+  const sweep = async () => { owner.request(); await owner.drain(); };
+  await sweep();
+  // One refused offer each: claim it, then record why it waits.
+  const once = { setups: count, checks: count, offers: count, writes: 2 * count };
+  expect(work).toEqual(once);
+  for (let minute = 0; minute < 60; minute++) await sweep();
+  expect(work).toEqual(once);
+  now = DAY;
+  await sweep();
+  expect(work.offers).toBe(2 * count);
 });

@@ -149,6 +149,24 @@ export const FACTORY_LAUNCH_REQUEST_CEILINGS = {
   threadsPerProjectDay: 24, turnsPerThreadDay: 8, decisionsPerThreadDay: 8,
 } as const;
 
+/** Why Factory itself paused a held thread. An operator's own pause has no reason to repeat. */
+export function factoryHoldReason(run?: Pick<FactoryWorkflowRun, "log">): string | undefined {
+  const note = run?.log?.findLast((entry) => entry.event === "note");
+  return note?.stepLabel === "Autopilot" ? undefined : note?.detail;
+}
+
+/** Nothing was charged or sent. The same request can be admitted once `until` starts a new UTC day. */
+export class FactoryDailyLimitReached extends Error {
+  readonly until: number;
+  /** A higher daily limit admits the request today. `turn` alone exceeds the whole limit, so waiting never helps. */
+  readonly dollars?: "spent" | "turn";
+  constructor(message: string, until: number, dollars?: "spent" | "turn") {
+    super(message);
+    this.until = until;
+    this.dollars = dollars;
+  }
+}
+
 /** Why a selected coding model cannot dispatch now, and which advertised models could.
  * Explanation only. It never grants authority or changes an approved model. */
 export interface FactoryDispatchHold {
@@ -1697,12 +1715,14 @@ export function disposeLocalThread(params: {
 
   // 5. Waiting on operator.
   const pill = decisionPillForStep(nextStep.step);
+  // Without its reason, a waiting branch looks like one Factory ignored.
+  const holdReason = isHeld ? factoryHoldReason(run) : undefined;
   return {
     lane: "needs_you",
     reasonRank: 2,
     pill,
     pillKind: "decision",
-    reasonLine: nextStep.subLabel ? `${nextStep.step.label} · ${nextStep.subLabel}` : `Next: ${nextStep.step.label}`,
+    reasonLine: holdReason ? `${nextStep.step.label} · ${holdReason}` : nextStep.subLabel ? `${nextStep.step.label} · ${nextStep.subLabel}` : `Next: ${nextStep.step.label}`,
     auto: false,
     nextStep,
   };

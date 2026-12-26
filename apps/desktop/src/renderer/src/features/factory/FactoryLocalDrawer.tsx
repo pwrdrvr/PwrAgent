@@ -1,6 +1,7 @@
 import { useId, useMemo, useRef, useState, type RefObject } from "react";
 import type { FactoryContinuationControlAction } from "@pwragent/shared/factory-continuation";
 import {
+  factoryHoldReason,
   inspectOpenPrNowOverride,
   resolveStepPromptText,
   type FactoryAdvanceLocalStepOverrideKind,
@@ -696,7 +697,7 @@ function FactoryLocalDrawerSheet(props: {
           <div className="factory-decision-card__autopilot">
             {protectedLate ? (
               <>
-                <span>{isHeld ? "This thread is paused." : "Manage eligibility and permissions on the owning machine."}</span>
+                <span>{isHeld ? factoryHoldReason(item.run) ?? "This thread is paused." : "Manage eligibility and permissions on the owning machine."}</span>
                 {isHeld && !item.peer && <button type="button" className="factory-link-btn" disabled={busy}
                   onClick={() => onAdvanceStep({ stepId: nextStep?.step.id ?? "commit", override: "release_hold" })}>
                   Resume for this thread

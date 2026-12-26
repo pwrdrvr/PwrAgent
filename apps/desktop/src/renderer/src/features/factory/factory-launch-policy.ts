@@ -154,12 +154,13 @@ export function launchApproval(item: FactoryLocalItem) {
     };
   }
 
-  if (next.stale) return;
   const stepId = next.step.id;
   const retry = next.status === "blocked" && run?.failed?.stepId === stepId && matches(run.failed);
-  if (retry && next.step.kind === "verify") {
-    return { label: "Retry Verify at " + short, request: { stepId, approval } };
+  if (retry && next.step.kind !== "open_pr") {
+    return { label: `Retry ${next.step.label} at ${short}`, request: { stepId, approval } };
   }
+  // An older receipt marks the step stale. It can't hide a failure at this exact range.
+  if (next.stale) return;
   if (next.step.kind !== "open_pr" || next.step.draft || next.step.gate === "auto_draft"
     || run?.done.some((row) => row.stepId === stepId && matches(row))) return;
   if (!retry && (next.status !== "current" || next.step.gate !== "ask" || run?.failed?.stepId === stepId)) return;

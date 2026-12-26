@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isPendingTurnId } from "@pwragent/shared/turn-placeholder";
 import type { FactoryLaunchInput } from "../factory-automatic-scheduler";
@@ -55,6 +55,20 @@ export function launchJournal(evidenceDir: string) {
         throw new Error("Factory dispatch is already claimed. Check the existing turn before retrying.");
       }
       return id;
+    },
+    /** The ledger never admits one charge twice, so each refunded offer of a round moves on to a new one. */
+    charge(input: FactoryLaunchInput, round: number) {
+      const id = key(input, round);
+      let refunds = 0;
+      while (existsSync(file(`${id}.unsent-${refunds}`))) refunds++;
+      return refunds ? `${id}/${refunds}` : id;
+    },
+    /** Only for the caller that just reserved, with proof that nothing was sent. */
+    release(input: FactoryLaunchInput, round: number, refunded = false) {
+      const id = key(input, round);
+      let refunds = 0;
+      while (refunded && !record(`${id}.unsent-${refunds}`, true)) refunds++;
+      rmSync(file(id));
     },
     accept(input: FactoryLaunchInput, attempt: LaunchAttempt) {
       if (!attempt.turnId || isPendingTurnId(input.threadId, attempt.turnId)
