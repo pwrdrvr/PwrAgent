@@ -1222,6 +1222,64 @@ it.each([
   expect(detail.textContent).toContain("From remote-a");
 });
 
+it("keeps an unpaged live window bounded and makes progress on the first Earlier tap", async () => {
+  let newest = 10;
+  const range = end => Array.from({ length: 10 }, (_, index) => String(end - 9 + index));
+  const { thread, tick, detail, invalidateThread } = await remotePhone({ answer(_method, _owner, params) {
+    const end = params.has(3) ? Number(params.get(3)) - 1 : newest;
+    const ids = range(end);
+    return tuple(ids.map(id => tuple(id, [tuple(id, "user", id, "message", 0)])), ids[0], undefined, tuple(1, 0));
+  } });
+  thread("Task A").click();
+  await tick();
+  const visible = () => [...detail.querySelectorAll("article")].map(node => node.dataset.key);
+  for (let step = 0; step < 10; step++) {
+    newest++;
+    invalidateThread();
+    await tick(401);
+    expect(visible()).toEqual(range(newest));
+  }
+  detail.firstElementChild.click();
+  await tick();
+  expect(visible()).toEqual([...range(10), ...range(20)]);
+});
+
+it.each([true, false])("only shows an empty transcript after the final page (older text %s)", async hasText => {
+  const { thread, tick, detail } = await remotePhone({ answer(_method, _owner, params) {
+    const earlier = params.has(3);
+    const turns = earlier && hasText ? [tuple("m", [tuple("m", "user", "Earlier text", "message", 0)])] : [];
+    return tuple(turns, earlier ? undefined : "tool-only", undefined, tuple(1, 0));
+  } });
+  thread("Task A").click();
+  await tick();
+  expect(detail.querySelector(".empty-transcript")).toBeNull();
+  detail.firstElementChild.click();
+  await tick();
+  expect(detail.querySelectorAll(".empty-transcript")).toHaveLength(hasText ? 0 : 1);
+  expect(detail.querySelectorAll("article")).toHaveLength(hasText ? 1 : 0);
+});
+
+it("demotes a retained latest answer when a new head supplies another one", async () => {
+  let advanced = false;
+  const { thread, tick, detail, invalidateThread } = await remotePhone({ answer(_method, _owner, params) {
+    const earlier = params.has(3);
+    const ids = earlier ? ["older"] : advanced ? ["user", "B"] : ["A", "user"];
+    const turns = ids.map(id => tuple(id, [tuple(id, id === "user" ? "user" : "assistant", id, "message", 0)]));
+    return tuple(turns, earlier ? undefined : ids[0], undefined, tuple(1, 0));
+  } });
+  thread("Task A").click();
+  await tick();
+  detail.firstElementChild.click();
+  await tick();
+  const latest = () => [...detail.querySelectorAll(".latest-answer")].map(node => node.dataset.key);
+  expect(latest()).toEqual(["A"]);
+  advanced = true;
+  invalidateThread();
+  await tick(401);
+  expect([...detail.querySelectorAll("article")].map(node => node.dataset.key)).toEqual(["older", "A", "user", "B"]);
+  expect(latest()).toEqual(["B"]);
+});
+
 it("keeps loaded pages when an earlier page of another computer's thread fails", async () => {
   const { thread, routed, tick, detail, detailStatus } = await remotePhone({ answer(_method, owner, params) {
     const before = params.get(3);

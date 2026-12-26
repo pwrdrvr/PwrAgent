@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { connectOrigin } from "@pwragent/federation/connect";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import type { AppServerThreadMessage, AppServerThreadReplay } from "@pwragent/shared/contracts/normalized-app-server";
+import type { ReplayCursor } from "@pwragent/shared/contracts/pwf3-registry";
 import { boundedText } from "./connect-inventory";
 
 type Message = Pick<AppServerThreadMessage, "id" | "role" | "text"> & {
@@ -11,6 +12,7 @@ type Message = Pick<AppServerThreadMessage, "id" | "role" | "text"> & {
 
 type Seek = { index: number; id: string; end: number };
 type Window = {
+  cursor: ReplayCursor;
   // Newest first. Continue by index, without copying the remaining prefix.
   messages: Message[];
   next?: HistoryPosition;
@@ -49,7 +51,8 @@ function partId(id: string, start: number) {
 
 // Only keep portable fields. Copy a short slice of a giant string so that
 // a retained substring cannot keep the entire provider response alive.
-function snapshot(replay: AppServerThreadReplay, position: HistoryPosition | undefined, limit: number): Window | undefined {
+function snapshot(replay: AppServerThreadReplay, position: HistoryPosition | undefined, limit: number,
+  capture: ReplayCursor): Window | undefined {
   const cursor = previous(replay);
   if (replay.pagination.hasPreviousPage && (!cursor || cursor === position?.before || Buffer.byteLength(cursor) > 16384)) return;
   const { messages } = replay;
@@ -69,7 +72,7 @@ function snapshot(replay: AppServerThreadReplay, position: HistoryPosition | und
     const id = partId(message.id, start);
     remaining -= end - start + id.length;
     if (remaining < 0 || rows.length >= 2048) {
-      return { messages: rows, next: {
+      return { cursor: capture, messages: rows, next: {
         before: position?.before,
         within: { limit: within?.limit ?? limit, seek: { index, id: partId(message.id, 0), end } },
       } };
@@ -83,7 +86,7 @@ function snapshot(replay: AppServerThreadReplay, position: HistoryPosition | und
     if (start) end = start;
     else end = messages[--index]?.text.length ?? 0;
   }
-  return { messages: rows, next: cursor ? { before: cursor } : undefined };
+  return { cursor: capture, messages: rows, next: cursor ? { before: cursor } : undefined };
 }
 
 function turn(message: Message, counted: boolean) {
@@ -103,8 +106,8 @@ function turn(message: Message, counted: boolean) {
 }
 
 export function historyPage(replay: AppServerThreadReplay | undefined, position: HistoryPosition | undefined,
-  limit: number, counted: boolean) {
-  const window = position?.cache?.window ?? (replay && snapshot(replay, position, limit));
+  limit: number, counted: boolean, capture: ReplayCursor) {
+  const window = position?.cache?.window ?? (replay && snapshot(replay, position, limit, capture));
   if (!window) return;
   let index = position?.cache?.index ?? 0;
   const turns = [];
@@ -121,5 +124,5 @@ export function historyPage(replay: AppServerThreadReplay | undefined, position:
   // A provider page containing only tool activity can still lead to text.
   const anchor = window.messages[index - 1]?.id
     ?? (window.next?.before ? createHash("sha256").update(window.next.before).digest("hex") : undefined);
-  return { turns, next, anchor };
+  return { turns, next, anchor, cursor: window.cursor };
 }

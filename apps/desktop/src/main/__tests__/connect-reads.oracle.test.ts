@@ -259,6 +259,28 @@ it("retains the native payload digest on lookup through a fresh service", async 
   }
 });
 
+it("returns the capture cursor for cached history after the feed rotates", async () => {
+  const messages = Array.from({ length: 3 }, (_, i) => ({ id: "m" + i, role: "user" as const, text: String(i) }));
+  const read = vi.fn(async () => ({ replay: { ...empty.replay, messages } }));
+  const f = await fixture(read);
+  try {
+    const page = async (before?: string) => {
+      const reply = await f.call("thread.history", tuple(target, 1, before));
+      expect(reply.frameType).toBe(2);
+      return record(body(reply.payload).get(1));
+    };
+    const first = await page();
+    f.invalidate([JSON.stringify(["codex", "a"])]);
+    const second = await page("m2");
+    const third = await page("m1");
+    const fresh = await page();
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(fresh.get(4)).not.toEqual(first.get(4));
+    expect(second.get(4)).toEqual(first.get(4));
+    expect(third.get(4)).toEqual(first.get(4));
+  } finally { f.close(); }
+});
+
 it("walks stable older rows through overlapping head refreshes and a provider boundary", async () => {
   const messages = Array.from({ length: 35 }, (_, i) => ({ id: "m" + i, role: "assistant" as const, text: String(i) }));
   const reads: Array<string | undefined> = [];

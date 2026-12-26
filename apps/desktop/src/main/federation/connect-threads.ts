@@ -83,7 +83,7 @@ export async function readConnectHistory(owner: ConnectThreadOwner, args: Fields
   if (args.has(3) && !position) throw refusal(E.ERR_CURSOR_EXPIRED);
   const thread = findLocalNavigationThread(await inventory(owner, signal), source, id);
   if (!thread) throw refusal(E.ERR_SCOPE_DENIED);
-  const { epoch, seq } = feed.select({ threadId: id, backend: source });
+  const capture = feed.select({ threadId: id, backend: source });
   const limit = Math.min(10, Number(args.get(2)));
   const cached = position?.cache;
   const { replay } = cached ? {} : await owner.read({
@@ -94,10 +94,10 @@ export async function readConnectHistory(owner: ConnectThreadOwner, args: Fields
   signal.throwIfAborted();
   const latest = await inventory(owner, signal);
   if (!caller.allows(3n) || !findLocalNavigationThread(latest, source, id) || signal.aborted) throw refusal(E.ERR_SCOPE_DENIED);
-  const page = historyPage(replay, position, limit, args.has(historyImagesField));
+  const page = historyPage(replay, position, limit, args.has(historyImagesField), capture);
   if (!page) throw refusal(E.ERR_CURSOR_EXPIRED);
   feed.sendPage(key, !!position, page.anchor, page.next,
-    anchor => send(tuple(page.turns, anchor, undefined, tuple(epoch, seq))));
+    anchor => send(tuple(page.turns, anchor, undefined, tuple(page.cursor.epoch, page.cursor.seq))));
 }
 
 /** Submit or look up one turn: its text, and images this phone already sent. */
