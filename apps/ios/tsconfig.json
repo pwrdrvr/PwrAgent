@@ -1,0 +1,10 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ESNext", "DOM", "DOM.Iterable"],
+    "types": ["node"],
+    "incremental": true,
+    "tsBuildInfoFile": "../../node_modules/.cache/pwragent-typecheck/ios.tsbuildinfo"
+  },
+  "include": ["*.ts"]
+}

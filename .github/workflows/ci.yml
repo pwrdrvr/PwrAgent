@@ -522,12 +522,13 @@ jobs:
       - uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
         with:
           node-version: "^24.24.0"
-      - name: Lint the app and test scripts when workspace Lint is skipped
+      - name: Lint and typecheck when workspace Lint is skipped
         if: needs.changes.outputs.code_impacting == 'false'
         run: |
           pnpm lint:oxlint
           pnpm lint:property-budget
           pnpm lint:codex-storage
+          node node_modules/typescript-native/bin/tsc --project apps/ios
       - name: Test the iOS client and signing settings
         run: pnpm exec vitest run --config vitest.workspace.mts scripts/connect-ios.test.mjs scripts/connect-ios.property.test.mjs scripts/connect-ios-launch.property.test.mjs scripts/connect-ios-images.test.mjs scripts/connect-ios-draft-images.dst.property.test.mjs
       - name: Bundle the standalone simulator fixtures
