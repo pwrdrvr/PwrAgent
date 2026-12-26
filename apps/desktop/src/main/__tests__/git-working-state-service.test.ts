@@ -182,6 +182,129 @@ describe("probeWorktreeWorkingState", () => {
     expect(started).toBe(8);
   });
 
+  it("keeps missing PR comparisons warm on unrelated worktree invalidations", async () => {
+    let attempts = 0;
+    const service = new GitWorkingStateService({
+      cacheTtlMs: 0,
+      runGit: async (_cwd, args) => {
+        if (args.includes("--left-right")) return ++attempts === 1 ? "" : "1\t2";
+        return "";
+      },
+    });
+    const openPrBaseHints = [{
+      repositoryKey: "github.com/acme/orbit", headRefName: "feat/change",
+      baseRefName: "main", baseSha: "a".repeat(40), headSha: "b".repeat(40),
+    }];
+    const read = () => service.readWorkingState("/repo/wt", { openPrBaseHints });
+    await read();
+    service.invalidate("/repo/wt-other");
+    await read();
+    expect(attempts).toBe(1);
+    service.invalidate("/repo/wt");
+    expect((await read())?.prBaseDrifts).toMatchObject([{ behind: 1, ahead: 2 }]);
+    expect(attempts).toBe(2);
+  });
+
+  it("retries in the updated checkout when an older PR comparison misses after invalidation", async () => {
+    let started!: () => void;
+    const comparing = new Promise<void>((resolve) => { started = resolve; });
+    let release!: (output: string) => void;
+    const first = new Promise<string>((resolve) => { release = resolve; });
+    let attempts = 0;
+    const service = new GitWorkingStateService({
+      runGit: async (_cwd, args) => {
+        if (!args.includes("--left-right")) return "";
+        if (++attempts > 1) return "1\t2";
+        started();
+        return first;
+      },
+    });
+    const openPrBaseHints = [{
+      repositoryKey: "github.com/acme/orbit", headRefName: "feat/change",
+      baseRefName: "main", baseSha: "a".repeat(40), headSha: "b".repeat(40),
+    }];
+    const read = () => service.readWorkingState("/repo/wt", { openPrBaseHints });
+    const old = read();
+    await comparing;
+    service.invalidate("/repo/wt");
+    const fresh = read();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    release("");
+    await old;
+    expect((await fresh)?.prBaseDrifts).toMatchObject([{ behind: 1, ahead: 2 }]);
+    expect(await read()).toBe(await fresh);
+    expect(attempts).toBe(2);
+  });
+
+  it("uses a second checkout's objects when the first cannot resolve a PR pair", async () => {
+    const service = new GitWorkingStateService({
+      cacheTtlMs: 0,
+      runGit: async (cwd, args) => cwd === "/complete" && args.includes("--left-right") ? "1\t2" : "",
+    });
+    const openPrBaseHints = [{
+      repositoryKey: "github.com/acme/orbit", headRefName: "feat/change",
+      baseRefName: "main", baseSha: "a".repeat(40), headSha: "b".repeat(40),
+    }];
+    const read = (cwd: string) => service.readWorkingState(cwd, { openPrBaseHints });
+    expect((await read("/shallow"))?.prBaseDrifts).toBeUndefined();
+    expect((await read("/complete"))?.prBaseDrifts).toMatchObject([{ behind: 1, ahead: 2 }]);
+    expect((await read("/shallow"))?.prBaseDrifts).toMatchObject([{ behind: 1, ahead: 2 }]);
+  });
+
+  it("lets a concurrent checkout retry a shared miss with its own objects", async () => {
+    const service = new GitWorkingStateService({
+      runGit: async (cwd, args) => cwd === "/complete" && args.includes("--left-right") ? "1\t2" : "",
+    });
+    const openPrBaseHints = [{
+      repositoryKey: "github.com/acme/orbit", headRefName: "feat/change",
+      baseRefName: "main", baseSha: "a".repeat(40), headSha: "b".repeat(40),
+    }];
+    const [, complete] = await Promise.all(["/shallow", "/complete"].map((cwd) =>
+      service.readWorkingState(cwd, { openPrBaseHints })));
+    expect(complete?.prBaseDrifts).toMatchObject([{ behind: 1, ahead: 2 }]);
+  });
+
+  it("retains a successful PR retry when a third checkout overlaps it and lacks the objects", async () => {
+    const first = Promise.withResolvers<string>();
+    const retry = Promise.withResolvers<string>();
+    const third = Promise.withResolvers<string>();
+    const retryStarted = Promise.withResolvers<void>();
+    const probes: string[] = [];
+    const service = new GitWorkingStateService({
+      cacheTtlMs: 0,
+      runGit: async (cwd, args) => {
+        if (!args.includes("--left-right")) return "";
+        probes.push(cwd);
+        if (cwd === "/first") return first.promise;
+        if (cwd === "/retry") {
+          retryStarted.resolve();
+          return retry.promise;
+        }
+        return third.promise;
+      },
+    });
+    const openPrBaseHints = [{
+      repositoryKey: "github.com/acme/orbit", headRefName: "feat/change",
+      baseRefName: "main", baseSha: "a".repeat(40), headSha: "b".repeat(40),
+    }];
+    const read = (cwd: string) => service.readWorkingState(cwd, { openPrBaseHints });
+    const a = read("/first");
+    const b = read("/retry");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    first.resolve("");
+    await retryStarted.promise;
+    const c = read("/third");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    retry.resolve("1\t2");
+    await b;
+    third.resolve("");
+    await Promise.all([a, c]);
+    // Once any checkout resolved the immutable pair, even a checkout
+    // with a cached miss can use that result immediately.
+    expect((await read("/first"))?.prBaseDrifts).toMatchObject([{ behind: 1, ahead: 2 }]);
+    expect(probes).toEqual(["/first", "/retry"]);
+  });
+
   it("caches a missing PR commit briefly and retries after Git invalidation", async () => {
     let comparisons = 0;
     const runGit = async (_cwd: string, args: string[]): Promise<string> => {
@@ -433,26 +556,15 @@ describe("probeWorktreeWorkingState", () => {
         ].join("\n");
       }
       if (args.includes("merge-base")) {
-        const target = args[args.length - 1]?.replace(/refs\/(heads|remotes)\//g, "");
-        if (target === "origin/main" || target === "main") return `${mainBase}\n`;
-        if (target === "releases/4.3" || target === "origin/releases/4.3") {
-          return `${releaseBase}\n`;
-        }
+        if (args.at(-1) === mainTip) return `${mainBase}\n`;
+        if (args.at(-1) === releaseTip) return `${releaseBase}\n`;
       }
       if (args.includes("rev-list") && args.includes("--count")) {
-        const range = args[args.length - 1]?.replace(/refs\/(heads|remotes)\//g, "");
-        if (range === "HEAD") return "0\n";
-        if (range === `${mainBase}..origin/main` || range === `${mainBase}..main`) {
-          return "7\n";
-        }
-        if (range === `${mainBase}..HEAD`) return "30\n";
-        if (
-          range === `${releaseBase}..releases/4.3` ||
-          range === `${releaseBase}..origin/releases/4.3`
-        ) {
-          return "2\n";
-        }
-        if (range === `${releaseBase}..HEAD`) return "5\n";
+        const range = args.at(-1);
+        if (range === `${mainBase}..${mainTip}`) return "7\n";
+        if (range === `${mainBase}..${headCommit}`) return "30\n";
+        if (range === `${releaseBase}..${releaseTip}`) return "2\n";
+        if (range === `${releaseBase}..${headCommit}`) return "5\n";
       }
       return undefined;
     });
@@ -708,10 +820,44 @@ describe("probeWorktreeWorkingState", () => {
     }
   });
 
+  it("honors a same-name fork base but ignores the topic's own tracking ref", async () => {
+    const root = await mkdtemp(makeTempPrefix());
+    try {
+      await git(root, "init", "-b", "main");
+      await git(root, "config", "user.name", "PwrAgent Test");
+      await git(root, "config", "user.email", "test@example.com");
+      await git(root, "commit", "--allow-empty", "-m", "main");
+      await git(root, "checkout", "-b", "feat/topic");
+      await git(root, "remote", "add", "origin", "https://github.com/parent/app.git");
+      await git(root, "remote", "add", "fork", "https://github.com/contributor/app.git");
+      await writeFile(path.join(root, "file.txt"), "parent\n");
+      await git(root, "add", ".");
+      await git(root, "commit", "-m", "parent topic");
+      await git(root, "update-ref", "refs/remotes/origin/feat/topic", "HEAD");
+      await writeFile(path.join(root, "file.txt"), "parent\nchange\n");
+      await git(root, "commit", "-am", "fork change");
+      await git(root, "update-ref", "refs/remotes/fork/feat/topic", "HEAD");
+      await git(root, "branch", "--set-upstream-to=fork/feat/topic");
+      const read = () => probeWorktreeWorkingState(root, {
+        runGit: async (_cwd, args) => git(root, ...args),
+      });
+      await git(root, "config", "branch.feat/topic.vscode-merge-base", "origin/feat/topic");
+      expect(await read()).toMatchObject({
+        baseRepository: "github.com/parent/app",
+        baseTipCommit: (await git(root, "rev-parse", "origin/feat/topic")).trim(),
+        baseAheadCommitCount: 1, baseDiffAdditions: 1,
+      });
+      await git(root, "config", "branch.feat/topic.vscode-merge-base", "fork/feat/topic");
+      expect(await read()).toMatchObject({ baseBranch: "main", baseAheadCommitCount: 2, baseDiffAdditions: 2 });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   // Oracle: the committed diff a pull request from this branch would show is
   // Git's three-dot diff against the base. A branch with everything committed
   // and no PR yet must still report it; uncommitted work is not part of it.
-  it("reports the branch's committed diff against its base like a pull request would", async () => {
+  it("reports two unpushed maintenance commits against main like a pull request would", async () => {
     const root = await mkdtemp(makeTempPrefix());
     try {
       await git(root, "init", "-b", "main");
@@ -725,7 +871,7 @@ describe("probeWorktreeWorkingState", () => {
       await git(root, "add", ".");
       await git(root, "commit", "-m", "base");
 
-      await git(root, "checkout", "-b", "feat/branch-lines");
+      await git(root, "checkout", "-b", "maintenance/recover-stale-pack-pins");
       await writeFile(path.join(root, "kept.txt"), "one\nTWO\nthree\nfour\n");
       await git(root, "mv", "moved.txt", "renamed.txt");
       await git(root, "rm", "-q", "gone.txt");
@@ -741,7 +887,11 @@ describe("probeWorktreeWorkingState", () => {
       await writeFile(path.join(root, "main-only.txt"), "m1\nm2\n");
       await git(root, "add", ".");
       await git(root, "commit", "-m", "main moves");
-      await git(root, "checkout", "-q", "feat/branch-lines");
+      await git(root, "checkout", "-q", "maintenance/recover-stale-pack-pins");
+
+      await git(root, "remote", "add", "origin", root);
+      await git(root, "update-ref", "refs/remotes/origin/main", "main");
+      await git(root, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
 
       // Uncommitted work stays in the dirty totals only.
       await writeFile(path.join(root, "kept.txt"), "one\nTWO\nthree\nfour\nfive\n");
@@ -764,6 +914,7 @@ describe("probeWorktreeWorkingState", () => {
         baseBranch: "main",
         baseAheadCommitCount: 2,
         baseBehindCommitCount: 1,
+        unpushedCommits: 2,
         baseDiffFiles: oracle.length,
         baseDiffAdditions: sum(0),
         baseDiffDeletions: sum(1),
@@ -941,6 +1092,35 @@ describe("GitWorkingStateService", () => {
     service.invalidate("/repo/wt");
     await service.readWorkingState("/repo/wt");
     expect(responder).toHaveBeenCalledTimes(10); // re-probed
+  });
+
+  it("invalidates only the changed worktree's variants without scanning other paths", async () => {
+    const service = new GitWorkingStateService({
+      cacheTtlMs: 60_000,
+      runGit: async (_cwd, args) => args.includes("--numstat") ? "1\t0\tfile" : "",
+    });
+    const paths = Array.from({ length: 32 }, (_, i) => `/repo/${i}`);
+    const read = (path: string) => Promise.all([
+      service.readWorkingState(path),
+      service.readWorkingState(path, { acceptedPushedCommitShas: ["a".repeat(40)] }),
+    ]);
+    const before = await Promise.all(paths.map(read));
+    const startsWith = vi.spyOn(String.prototype, "startsWith");
+    try {
+      service.invalidate("/repo/1");
+      service.invalidate("/repo/missing");
+      const visits = startsWith.mock.calls.filter(([prefix]) => prefix === "/repo/1\0" || prefix === "/repo/missing\0");
+      expect(visits.length).toBeLessThanOrEqual(4);
+    } finally {
+      startsWith.mockRestore();
+    }
+    for (const [i, path] of paths.entries()) {
+      const after = await read(path);
+      for (const [variant, state] of after.entries()) {
+        expect(state?.dirtyAdditions).toBe(1);
+        expect(state === before[i][variant]).toBe(i !== 1);
+      }
+    }
   });
 
   it("streams entries for many worktrees", async () => {
