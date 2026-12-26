@@ -1,5 +1,5 @@
 import { createPublicKey, generateKeyPairSync, randomBytes, sign } from "node:crypto";
-import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CoreFeature, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { decodeHello, encodeHello, initiateExporter, respondExporter } from "../../pwf3-crypto/exporter-auth";
@@ -165,6 +165,39 @@ it("answers an RPC while bulk data is lost", async () => {
   expect(replies).toEqual([id]);
   client.close();
   server.close();
+});
+
+it("serves RPC and terminal input while an entire negotiated bulk window waits for disk", async () => {
+  const features = base().features | Pwf3CoreFeature.CORE_BULK_WINDOW;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const seen: number[] = [];
+  const { network, client, server } = await established({
+    host: { features, handle: async (frame, _signal, session) => {
+      if (frame.lane === 5) return gate;
+      if (frame.lane === 4) seen.push(4);
+      if (frame.lane === 2) session.send({ lane: 2, frameType: 2, streamId: frame.streamId, flags: 0, payload: fields(1) });
+    } },
+    viewer: { features, handle: async frame => { if (frame.lane === 2) seen.push(2); } },
+  });
+  try {
+    for (let i = 0; i < 32; i++) {
+      await client.sendStream({ lane: 5, frameType: 2, streamId: 5, flags: 0, payload: Buffer.alloc(262144 - 16, i) });
+    }
+    await network.drain();
+    expect(client["mux"].credit.bulkAvailable).toBe(0);
+    client.request(client.allocateRpcId(), "navigation.read", 60000, chunk, client.signal);
+    client.send({ lane: 4, frameType: 1, streamId: 1, flags: 0, payload: Buffer.alloc(9) });
+    await network.drain();
+    expect(seen.sort()).toEqual([2, 4]);
+    release();
+    await network.drain();
+    expect(client["mux"].credit.bulkAvailable).toBe(8 * 1024 * 1024);
+  } finally {
+    release();
+    client.close();
+    server.close();
+  }
 });
 
 it("applies a grant change after the data sent under the old grant", async () => {

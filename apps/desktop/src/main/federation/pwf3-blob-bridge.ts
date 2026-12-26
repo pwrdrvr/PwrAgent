@@ -150,12 +150,14 @@ export class BlobBridge {
 }
 
 // Lane 2 has already authenticated the metadata and selected the offset.
-// A relay waits for exactly one downstream ACK before returning upstream credit.
+// Relays forward data on local write credit and propagate only verified
+// downstream ACKs. The final barrier follows the last data ACK.
 interface RawOptions {
   start: bigint;
   length: bigint;
   routed?: boolean;
   check(): void;
+  relay?: RawBinding;
   consume?(frame: Pwf3Frame, next: bigint): Promise<void>;
   progress?(offset: bigint, barrier: boolean): void;
   ended?(error?: Error): void;
@@ -163,8 +165,15 @@ interface RawOptions {
 
 export class RemoteResourceAbort extends Error {}
 
+// At most 6 MiB in submitted data per transfer. Leave headroom in the
+// 8 MiB connection window for competing transfers and reverse ACKs.
+const windowFrames = 24;
+
 export class RawBinding {
-  private pending?: { next: bigint; barrier: boolean; resolve(): void };
+  private readonly pending: { next: bigint; barrier: boolean }[] = [];
+  private wake?: () => void;
+  private interruptWrite?: (error: Error) => void;
+  private failure?: Error;
   private offset: bigint;
   private timer: ReturnType<typeof setTimeout>;
   private readonly completion = Promise.withResolvers<void>();
@@ -183,6 +192,9 @@ export class RawBinding {
   private finish(error?: Error) {
     if (this.closed) return;
     this.closed = true;
+    this.failure = error;
+    if (error) this.interruptWrite?.(error);
+    this.wake?.();
     clearTimeout(this.timer);
     this.grant.removeEventListener("abort", this.abort);
     this.release();
@@ -198,7 +210,7 @@ export class RawBinding {
   };
 
   private check() {
-    if (this.closed) throw new Error("Resource stream closed");
+    if (this.closed) throw this.failure ?? new Error("Resource stream closed");
     this.grant.throwIfAborted();
     this.options.check();
   }
@@ -210,61 +222,98 @@ export class RawBinding {
       if (frameType === 5) return this.finish(new RemoteResourceAbort("Resource aborted by peer"));
       const data = Buffer.from(payload.buffer, payload.byteOffset, payload.length);
       if (frameType === 3) {
-        const pending = this.pending;
+        const pending = this.pending.shift();
         if (!pending || data.length !== 8 || data.readBigUInt64BE() !== pending.next) return this.abort();
-        this.pending = undefined;
         this.timer.refresh();
         this.options.progress?.(pending.next, pending.barrier);
         if (pending.barrier) this.finish();
-        pending.resolve();
+        this.wake?.();
         return;
       }
-      if (!this.options.consume) return this.abort();
+      if (!this.options.consume && !this.options.relay) return this.abort();
       let next = this.offset;
       if (frameType === 2) {
         if (data.length <= 8 || data.readBigUInt64BE() !== next) return this.abort();
         next += BigInt(data.length - 8);
         if (next > this.options.length) return this.abort();
       } else if (frameType !== 4 || data.length || next !== this.options.length) return this.abort();
-      await this.options.consume(frame, next);
-      this.check();
       this.offset = next;
-      const ack = Buffer.alloc(8);
-      ack.writeBigUInt64BE(next);
-      this.timer.refresh();
-      this.session.send(blobFrame(this.id, 3, ack));
-      if (frameType === 4) this.finish();
+      if (this.options.relay) {
+        const downstream = this.options.relay;
+        await downstream.credit(frameType === 4);
+        await downstream.send(frame, next);
+      } else {
+        await this.options.consume!(frame, next);
+        this.acknowledge(next, frameType === 4);
+      }
     } catch {
       this.abort();
     }
   }
 
-  async send(frame: Pwf3Frame, next: bigint) {
+  acknowledge(next: bigint, barrier: boolean) {
     this.check();
-    if (this.pending || this.options.consume) throw new Error("Invalid bulk sender");
-    const ack = Promise.withResolvers<void>();
-    this.pending = { next, barrier: frame.frameType === 4, resolve: ack.resolve };
-    void this.session.sendStream({ ...frame, streamId: this.id }).catch(this.abort);
-    await Promise.race([ack.promise, this.done]);
+    const ack = Buffer.alloc(8);
+    ack.writeBigUInt64BE(next);
+    this.timer.refresh();
+    this.session.send(blobFrame(this.id, 3, ack));
+    if (barrier) this.finish();
   }
 
-  async push(bytes: Uint8Array) {
-    try {
-      // Keep the entire encoded frame within one stream credit window.
-      const chunkSize = 256 * 1024 - 16 - 8;
-      while (this.offset < bytes.length) {
-        const start = Number(this.offset);
-        const chunk = bytes.subarray(start, start + chunkSize);
-        const payload = Buffer.allocUnsafe(8 + chunk.length);
-        payload.writeBigUInt64BE(this.offset);
-        payload.set(chunk, 8);
-        this.offset += BigInt(chunk.length);
-        await this.send(blobFrame(this.id, 2, payload), this.offset);
-      }
-      await this.send(blobFrame(this.id, 4), this.offset);
-    } catch (error) {
-      this.abort();
-      throw error;
+  // One producer per binding. A single waiter avoids retaining a promise
+  // reaction on done for every chunk of a long-lived transfer.
+  private async credit(barrier: boolean) {
+    while (this.pending.length >= (barrier ? 1 : windowFrames)) {
+      if (this.closed) throw this.failure ?? new Error("Resource stream closed");
+      await new Promise<void>(resolve => { this.wake = resolve; });
+      this.wake = undefined;
     }
   }
+
+  private async send(frame: Pwf3Frame, next: bigint) {
+    const barrier = frame.frameType === 4;
+    this.check();
+    this.pending.push({ next, barrier });
+    // A carrier can retain its current write after binding cancellation.
+    // Only the current producer waits on it. No per-chunk listeners on done.
+    const write = Promise.withResolvers<void>();
+    this.interruptWrite = write.reject;
+    try {
+      // Compression is negotiated independently on each leg.
+      const outgoing = blobFrame(this.id, frame.frameType, frame.payload);
+      void this.session.sendStream(outgoing).then(write.resolve, write.reject);
+      await write.promise;
+    } finally {
+      this.interruptWrite = undefined;
+    }
+  }
+
+  async push(bytes: Uint8Array | BulkSource) {
+    try {
+      const chunkSize = 256 * 1024 - 16 - 8;
+      while (this.offset < bytes.length) {
+        await this.credit(false);
+        this.check();
+        const start = Number(this.offset);
+        const size = Math.min(chunkSize, bytes.length - start);
+        const payload = Buffer.allocUnsafe(8 + size);
+        payload.writeBigUInt64BE(this.offset);
+        if (bytes instanceof Uint8Array) payload.set(bytes.subarray(start, start + size), 8);
+        else await bytes.read(payload.subarray(8), start);
+        this.offset += BigInt(size);
+        await this.send(blobFrame(this.id, 2, payload), this.offset);
+      }
+      await this.credit(true);
+      await this.send(blobFrame(this.id, 4), this.offset);
+      await this.done;
+    } catch (error) {
+      this.abort();
+      throw this.failure instanceof RemoteResourceAbort ? this.failure : error;
+    }
+  }
+}
+
+export interface BulkSource {
+  length: number;
+  read(target: Buffer, offset: number): Promise<void>;
 }

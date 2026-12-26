@@ -355,6 +355,8 @@ Carrier B carries the **exact same `PWF3` 16-byte frames and lanes** over QUIC v
 4. **Heartbeat.** Both endpoints send Control `PING` every 20 seconds on established links, including busy links. The receiver MUST echo the monotonic timestamp in `PONG`. An unanswered ping at the next tick closes the session.
 5. **Relative Hop Deadlines & End-to-End Cancellation (Fixing P1-3):** `RPC_REQ` carries `remaining_budget_ms: u32` (NEVER sender wall-clock epoch `deadlineAt`!). Each forwarding hop decrements elapsed monotonic milliseconds and rejects if `<= 0`. When a caller aborts an `AbortSignal`, the client MUST transmit `0x04 RPC_CANCEL { 1: reason_code }` on `StreamId` (or QUIC `STOP_SENDING`), forwarded end-to-end to cancel remote SQLite/Git work immediately.
 
+**Negotiated bulk credit.** When both peers select `CORE_BULK_WINDOW`, each direction on either carrier has an independent 8 MiB window shared by all Lane 5 streams. Debit each bulk frame by the maximum of 4096 bytes, its encoded size and 16 bytes plus the decoded payload length. Return that same charge through `WINDOW_UPDATE` after consumption. Exclude these frames from the ordinary stream and connection budgets and socket pause thresholds. The separate window bounds expanded data and the number of tiny frames queued behind a slow consumer. Other lanes keep their original limits. Without bit 10 the original limits also apply to Lane 5.
+
 ### 4.4 Normative 1-Indexed Deterministic CBOR Key Registry
 
 Every CBOR-encoded `PWF3` frame payload MUST use **1-indexed positive integer map keys** encoded under RFC 8949 §4.2 Deterministic CBOR (keys sorted ascending, minimal length prefixes, no duplicate keys, no indefinite-length items):
@@ -519,7 +521,8 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | `7` | `CORE_STREAM_RELAY` | Lane 4 relay setup, PTY reset and snapshot rebinding (§11.3) |
 | `8` | `CORE_NATIVE` | Required for all methods, topics, frames and roles after negotiation |
 | `9` | `CORE_CARRIER_UPGRADE` | Move the session to native QUIC (§3.3) |
-| `10..63` | Reserved | Send zero and ignore unknown offers during intersection |
+| `10` | `CORE_BULK_WINDOW` | Independent Lane 5 credit (§4.3) and large file delivery receipts (§8.7) |
+| `11..63` | Reserved | Send zero and ignore unknown offers during intersection |
 
 **Grant scopes** (`u64`, bit positions)
 
@@ -547,10 +550,10 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | Offer | Core features | Profiles | Scope ceiling |
 |---|---|---|---:|
 | Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
-| Current desktop | `0x1ed` | `{1:2,2:14,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:3,12:1,13:10}` | 8191 |
+| Current desktop | `0x5ed` | `{1:2,2:14,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:3,12:1,13:10}` | 8191 |
 | Verified phone | `0x120` | `{1:5,2:1,3:1,13:10}` | 15 |
 
-- *Desktop.* Clear bit 0 when compression is disabled (`0x1ec`). Set bit 9 only while a native QUIC link is available (`0x3ed` with compression).
+- *Desktop.* Clear bit 0 when compression is disabled (`0x5ec`). Set bit 9 only while a native QUIC link is available (`0x7ed` with compression).
 - *Verified phone.* The iPhone and the gateway's phone ingress each make this offer. The gateway includes profile 13 only after it verifies Cloudflare Access (§11.3.2), and the phone omits it while pairing. The device pin grants read (3) or read and send (15).
 - *One protocol.* The phone offer is a subset of the profiles and features above, at the versions listed. It uses the same endpoint, handshake, frames, deterministic CBOR, §6.3 registry, typed errors and intersection rules as a desktop. It is not a separate protocol or method table. With neither `CORE_STREAM_RELAY` nor profiles 10 and 11, it has no Lane 4 stream (§8.8).
 
@@ -1015,6 +1018,10 @@ Purpose is explicit. Never classify by `thread-file:`, synthetic MIME, extension
 | `resource.abort` | Ref → final status. Discard uncommitted staging and release bindings. Never destroy committed content on late abort. |
 
 Lane 5 BLOB_CHUNK contains only `u64_be(offset) || raw bytes`. Enforce ordered offsets, credit, bounded staging and backpressure. BLOB_ACK records hop progress. STREAM_BARRIER must traverse the downstream chain before success. Recover interrupted commit by status, never infer success from a fragment ACK. Reject foreign, corrupt, mismatched or expired refs. A turn references only committed resources. The owner verifies inbox files, sanitizes names and generates the manifest locally from actual paths, sizes and digests. Ignore peer-supplied manifests. Only the same authorized steer and its immediate, definitively safe fallback may reuse the prepared files. An uncertain steer requires receipt recovery first.
+
+**Pipelined resources.** Desktop senders keep up to 24 data chunks outstanding per binding, each carrying at most 262,120 data bytes. Each chunk requires one ordered `BLOB_ACK` containing its exact ending offset as a big-endian u64. A gateway may forward more chunks as downstream writes complete. It returns each upstream ACK only after validating the corresponding downstream ACK. The sender drains all data ACKs before sending the barrier, whose ACK repeats the final offset. Transport credit alone cannot advance a resume checkpoint.
+
+**File delivery.** For `filePush`, the desktop hashes an open source file before preparation and streams from that handle. The owner reserves disk capacity and stages the data on the destination volume. An ACK covers only contiguous written bytes. A reconnect can rewind to a proven prefix under the same authenticated caller and reference. After digest verification, `resource.commit` seals the stage for one authorized `file.push` claim. Publication must be atomic and preserve existing destinations. Abort, release of an unclaimed stage, grant loss and expiry clean up private files. Results carry an exact nonnegative integer byte count through `2^53 - 1`. Transfers above `2^32 - 1` bytes require bit 10 on every hop at preparation because earlier implementations validate receipts as u32.
 
 **One exception: images in a phone message.** The verified phone offer stops at THREADS_CORE v1, which has no `resource.*` methods (§6.1). With CONNECT ≥9 the phone sends these images in bounded `connect.image` Lane 2 calls instead, including to another owner through its gateway (§11.3.2). The exception covers no other file and no other device.
 

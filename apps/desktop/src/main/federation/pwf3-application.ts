@@ -748,7 +748,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   const directionalStreams = carrier.directionalStreams;
   carrier.directionalStreams = true;
   const features = carrier.features;
-  if (features !== undefined) carrier.features |= Pwf3CoreFeature.CORE_BULK_RESUME;
+  if (features !== undefined) carrier.features |= Pwf3CoreFeature.CORE_BULK_RESUME | Pwf3CoreFeature.CORE_BULK_WINDOW;
   const supportsNative = carrier.supportsNative;
   const routedNavigation = carrier.routedNavigation;
   carrier.supportsNative = method => method === "thread.describe" || method === "collection.read"

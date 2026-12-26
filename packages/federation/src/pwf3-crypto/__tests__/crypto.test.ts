@@ -1,4 +1,5 @@
 import { createPrivateKey, createPublicKey, generateKeyPairSync, sign, type KeyObject } from "node:crypto";
+import { Pwf3CoreFeature } from "@pwragent/shared/contracts/pwf3";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import * as crypto from "../index";
@@ -478,12 +479,16 @@ it("binds both native KEM flights within the pre-auth budget and rejects any dow
 
 it("ignores future offers but never selects reserved bits, unknown profiles or version zero", () => {
   const profiles = new Map([[1, 1], [12, 1], [13, 1], [14, 1]]);
-  const client = crypto.initiate(viewer, { ...offer, profiles, features: 0x501n }, host);
+  const base = Pwf3CoreFeature.CORE_NATIVE | Pwf3CoreFeature.CORE_ZSTD;
+  const bulk = base | Pwf3CoreFeature.CORE_BULK_WINDOW;
+  const reserved = 1n << 63n;
+  const client = crypto.initiate(viewer, { ...offer, profiles, features: bulk | reserved }, host);
   try {
-    const allowed = { ...selection, profiles: new Map([[12, 1], [13, 1]]), features: 0x101n };
+    const allowed = { ...selection, profiles: new Map([[12, 1], [13, 1]]), features: base };
     crypto.respond(host, client.init, allowed).cancel();
+    crypto.respond(host, client.init, { ...allowed, features: bulk }).cancel();
     for (const change of [
-      { features: 0x501n }, { profiles: new Map([[14, 1]]) }, { profiles: new Map([[1, 0]]) },
+      { features: bulk | reserved }, { profiles: new Map([[14, 1]]) }, { profiles: new Map([[1, 0]]) },
     ]) expect(() => crypto.respond(host, client.init, { ...allowed, ...change })).toThrow();
   } finally {
     client.cancel();

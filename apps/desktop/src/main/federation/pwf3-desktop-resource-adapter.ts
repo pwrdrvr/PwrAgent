@@ -1,6 +1,6 @@
 import { replayImages } from "./pwf3-history-entry";
 import { createHash, randomUUID } from "node:crypto";
-import { constants, copyFile, link, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { link, mkdtemp, realpath, rename, rmdir } from "node:fs/promises";
 import path from "node:path";
 import { resolveReadableLocalFilePath } from "@pwragent/agent-tools/local-file-access";
 import { fields } from "@pwragent/federation/pwf3-transport/session";
@@ -15,7 +15,8 @@ import { threadInboxRoot, THREAD_FILE_MIME } from "../app-server/thread-file-del
 import { MAX_TURN_INPUT_ATTACHMENT_BYTES as maxBytes, sanitizeTurnAttachmentName } from "../app-server/turn-input-attachment-files";
 import { checkHostFilePathSafety, readSafeRegularFileBounded, resolveCanonicalPwragentRoots } from "../host-path-safety";
 import { parseSupportedImageDataUrl, readTranscriptImageProtocolRequest, toTranscriptImageProtocolUrl } from "../transcript-images";
-import { FILE_PUSH_MAX_BYTES, type FilePushResult } from "@pwragent/federation/federation-file-push";
+import { filePushLifetime, filePushQuota, sourceDigest, type UploadSource } from "./pwf3-file-stage";
+import type { FilePushResult } from "@pwragent/federation/federation-file-push";
 import { reconnectUpload, type ResourceHost, type ResourceRpc, type UploadProgress } from "./pwf3-resource-rpc";
 
 type Resources = NonNullable<ResourceHost["resources"]>;
@@ -37,6 +38,7 @@ type Access = {
     ReturnType<NonNullable<Resources["download"]>>;
   inbox?: string;
   filePushEnabled?: Resources["filePushEnabled"];
+  filePushDirectory?: Resources["filePushDirectory"];
 };
 
 function fail(code: E = E.ERR_SCOPE_DENIED): never {
@@ -124,6 +126,7 @@ export function createDesktopResourceAdapter(options: Access): Resources {
   return {
     inbox: options.inbox ?? threadInboxRoot(),
     filePushEnabled: options.filePushEnabled,
+    filePushDirectory: options.filePushDirectory,
     async download({ purpose, target, selector }, caller) {
       if (target.kind === "owner" && purpose === "transcriptMedia" && "url" in selector) {
         if (!options.ownerMedia) fail(E.ERR_PROFILE_UNSUPPORTED);
@@ -190,9 +193,9 @@ function messagingTarget(destination: Destination) {
   return { kind: "project" as const, projectKey: "messaging:" + hash(key).toString("hex") };
 }
 
-async function verifiedCommit(client: Client, ref: ResourceRef, bytes: Uint8Array, signal?: AbortSignal, report?: UploadProgress) {
+async function verifiedCommit(client: Client, ref: ResourceRef, bytes: UploadSource, signal?: AbortSignal, report?: UploadProgress) {
   signal?.throwIfAborted();
-  if (BigInt(bytes.length) !== ref.length || !hash(bytes).equals(ref.digest)) fail(E.ERR_CONFLICT);
+  if (BigInt(bytes.length) !== ref.length || !sourceDigest(bytes).equals(ref.digest)) fail(E.ERR_CONFLICT);
   const committed = await client.commit(ref, signal).catch(async error => {
     // A reply can be lost after the owner crossed the commit barrier. Check
     // the exact reference without replaying a potentially durable publish.
@@ -222,14 +225,15 @@ export function desktopTransfers(client: Client, owner: string) {
   }
 
   async function upload(request: Pick<Upload, "purpose" | "target" | "name" | "mediaType">,
-    bytes: Uint8Array, signal?: AbortSignal, report?: import("./pwf3-resource-rpc").UploadProgress) {
+    bytes: UploadSource, signal?: AbortSignal, report?: import("./pwf3-resource-rpc").UploadProgress) {
     signal?.throwIfAborted();
-    if (bytes.length > (request.purpose === "filePush" ? FILE_PUSH_MAX_BYTES : maxBytes)) fail(E.ERR_ITEM_TOO_LARGE);
+    if (bytes.length > (request.purpose === "filePush" ? filePushQuota : maxBytes)) fail(E.ERR_ITEM_TOO_LARGE);
     if (request.purpose === "threadFile" && request.target.kind !== "thread") fail();
     if (request.purpose === "turnInput" && request.target.kind === "owner") fail();
     const name = request.purpose === "filePush" ? pushName(request.name) : sanitizeTurnAttachmentName(request.name);
     const { ref } = await client.prepare(owner, {
-      ...request, name, direction: "upload", requestedLifetime: 600000n, digest: hash(bytes), length: BigInt(bytes.length),
+      ...request, name, direction: "upload", requestedLifetime: request.purpose === "filePush" ? BigInt(filePushLifetime) : 600000n,
+      digest: sourceDigest(bytes), length: BigInt(bytes.length),
     }, signal);
     try {
       if (ref.owner !== owner || ref.purpose !== request.purpose || ref.name !== name || ref.mediaType !== request.mediaType) {
@@ -280,7 +284,7 @@ export function desktopTransfers(client: Client, owner: string) {
     transcriptUrl(thread: ThreadKey, selector: Extract<Download["selector"], { url: string }>, signal?: AbortSignal) {
       return download({ purpose: "transcriptMedia", target: { kind: "thread", thread }, selector }, signal);
     },
-    filePush(name: string, bytes: Uint8Array, signal?: AbortSignal, report?: import("./pwf3-resource-rpc").UploadProgress) {
+    filePush(name: string, bytes: UploadSource, signal?: AbortSignal, report?: import("./pwf3-resource-rpc").UploadProgress) {
       return upload({ purpose: "filePush", target: { kind: "owner", owner }, name, mediaType: "application/octet-stream" }, bytes, signal, report);
     },
     turnInput(thread: ThreadKey, name: string, mediaType: string, bytes: Uint8Array, signal?: AbortSignal, report?: import("./pwf3-resource-rpc").UploadProgress) {
@@ -318,44 +322,48 @@ export function desktopFilePush(resources: Pick<ResourceRpc, "deliverFilePush">,
     const name = pushName(ref.name);
     const directory = options.directory();
     if (!path.isAbsolute(directory)) fail(E.ERR_STORAGE_IO);
-    return resources.deliverFilePush(session, viewer, ref, async (bytes, authorize) => {
-      await mkdir(directory, { recursive: true });
+    return resources.deliverFilePush(session, viewer, ref, async (stage, authorize) => {
       const root = await realpath(directory);
-      const staging = await mkdtemp(path.join(root, ".pwragent-transfer-"));
-      try {
-        const source = path.join(staging, "data");
-        await writeFile(source, bytes, { flag: "wx", mode: 0o600 });
-        const ext = path.extname(name);
-        const stem = name.slice(0, name.length - ext.length);
-        // Keep the first numbered copy familiar. After that, avoid probing
-        // every previous download, even when several writers race.
-        for (let i = 0; i < 6; i++) {
-          const suffix = i < 2 ? i : randomUUID();
-          const destination = path.join(root, suffix ? `${stem} (${suffix})${ext}` : name);
-          if (Buffer.byteLength(destination) > 4096 || options.directory() !== directory) fail(E.ERR_STORAGE_IO);
+      if (root !== stage.root) fail(E.ERR_STORAGE_IO);
+      const source = stage.path;
+      const ext = path.extname(name);
+      const stem = name.slice(0, name.length - ext.length);
+      // Keep the first numbered copy familiar. After that, avoid probing
+      // every previous download, even when several writers race.
+      for (let i = 0; i < 6; i++) {
+        const suffix = i < 2 ? i : randomUUID();
+        let destination = path.join(root, suffix ? `${stem} (${suffix})${ext}` : name);
+        if (Buffer.byteLength(destination) > 4096 || options.directory() !== directory) fail(E.ERR_STORAGE_IO);
+        try {
+          authorize();
           try {
-            authorize();
-            try {
-              await link(source, destination);
-            } catch (error) {
-              const code = (error as NodeJS.ErrnoException).code;
-              if (!["EPERM", "EACCES", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "ENOSYS"].includes(code ?? "")) throw error;
-              if (options.directory() !== directory) fail(E.ERR_STORAGE_IO);
-              authorize();
-              await copyFile(source, destination, constants.COPYFILE_EXCL);
-            }
+            await link(source, destination);
           } catch (error) {
-            if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
-            throw error;
+            const code = (error as NodeJS.ErrnoException).code;
+            if (!["EPERM", "EACCES", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "ENOSYS"].includes(code ?? "")) throw error;
+            // Without hard links there is no portable no-replace rename.
+            // Claim a fresh directory so rename is atomic and cannot clobber
+            // another download. Never copy into a visible partial file.
+            const folder = await mkdtemp(path.join(root, "PwrAgent-"));
+            try {
+              destination = path.join(folder, name);
+              if (Buffer.byteLength(destination) > 4096 || options.directory() !== directory) fail(E.ERR_STORAGE_IO);
+              authorize();
+              await rename(source, destination);
+            } catch (failure) {
+              await rmdir(folder);
+              throw failure;
+            }
           }
-          const result = { path: destination, sizeBytes: bytes.length, sha256: Buffer.from(ref.digest).toString("hex") };
-          options.onCompleted(viewer, result);
-          return result;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
+          throw error;
         }
-        fail(E.ERR_STORAGE_IO);
-      } finally {
-        await rm(staging, { recursive: true, force: true });
+        const result = { path: destination, sizeBytes: stage.length, sha256: Buffer.from(ref.digest).toString("hex") };
+        options.onCompleted(viewer, result);
+        return result;
       }
+      fail(E.ERR_STORAGE_IO);
     });
   };
 }

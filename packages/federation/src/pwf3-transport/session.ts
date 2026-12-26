@@ -298,6 +298,7 @@ export class Session {
   private writing = false;
   private flushScheduled = false;
   private pending = 0;
+  private pendingBulk = 0;
   private pendingRelay = 0;
   private paused = false;
   private closed?: E;
@@ -382,7 +383,7 @@ export class Session {
 
   // A resource.open grant covers chunks and acknowledgements in both
   // directions, including downloads on a read-only link.
-  private readonly bulk = new Map<number, { scope: bigint; reverse: boolean; signal: AbortSignal; routed?: boolean }>();
+  private readonly bulk = new Map<number, { scope: bigint; reverse: boolean; signal: AbortSignal; writes: AbortController; routed?: boolean }>();
 
   allocateBulkId() {
     // Keep native bindings clear of the compatibility stream allocator
@@ -397,8 +398,12 @@ export class Session {
       || (scope & ~(incoming ? this.localGrant : this.remoteGrant))) throw new Error("Bulk binding unavailable");
     const reverse = incoming === this.initiator;
     const signal = this.dataSignal(scope, reverse);
-    this.bulk.set(streamId, { scope, reverse, signal, ...(routed ? { routed: true } : {}) });
-    return { signal, release: () => this.bulk.delete(streamId) };
+    const writes = new AbortController();
+    this.bulk.set(streamId, { scope, reverse, signal, writes, ...(routed ? { routed: true } : {}) });
+    return { signal, release: () => {
+      this.bulk.delete(streamId);
+      writes.abort();
+    } };
   }
 
   // Grants can only narrow. Retain only bindings live at revocation, keyed
@@ -605,6 +610,10 @@ export class Session {
   }
 
   private start(renew: boolean) {
+    if (this.selected & Pwf3CoreFeature.CORE_BULK_WINDOW) {
+      this.mux.credit.enableBulkWindow();
+      this.inbound.enableBulkWindow();
+    }
     if (this.selected & Pwf3CoreFeature.CORE_STREAM_RELAY) this.mux.enableRelays();
     this.codec.zstd = (this.selected & Pwf3CoreFeature.CORE_ZSTD) !== 0n;
     this.mux.push(control(Pwf3FrameType.Control.SESSION_ROLE, this.role, this.localGrant), this.options.now());
@@ -819,6 +828,9 @@ export class Session {
       const bulk = frame.lane === 5 && this.bulk.get(frame.streamId);
       if (bulk) {
         if (bulk.signal.aborted) return complete?.(false);
+        // Remove a credit-blocked producer on cancellation. ACKs and
+        // aborts must still drain after the binding is released.
+        if (complete) lifetime = bulk.writes.signal;
         required = bulk.reverse ? bulk.scope << reverseMaskShift : bulk.scope;
         if (bulk.routed) routed = true;
       }
@@ -943,7 +955,7 @@ export class Session {
         ...(routed ? { routed: true } : {}),
       };
     }
-    if (frame.lane !== 1) this.mux.credit.change(frame.lane, frame.streamId, bytes.length);
+    if (frame.lane !== 1) this.mux.credit.change(frame.lane, frame.streamId, this.mux.credit.cost(frame, bytes.length));
     if (frame.lane === 4 && !this.retiredRelays.has(frame.streamId)) {
       const queue = this.realtimeCredit.get(frame.streamId) ?? new Set();
       queue.add({ remaining: bytes.length, done: item.consumed });
@@ -1174,6 +1186,7 @@ export class Session {
 
   private deliver(frame: Pwf3Frame, size: number) {
     // The peer's credit also bounds what a frozen session can hold.
+    size = this.inbound.cost(frame, size);
     this.inbound.change(frame.lane, frame.streamId, size);
     if (this.frozen) this.held.push(() => this.accept(frame, size));
     else this.accept(frame, size);
@@ -1182,11 +1195,15 @@ export class Session {
   private accept(frame: Pwf3Frame, size: number) {
     if (this.closed) return;
     const { lane, streamId } = frame;
+    // Bulk has its own bounded window. A slow disk must never pause the
+    // QUIC streams carrying RPCs, publications or realtime traffic.
     const retained = Math.max(size, frame.payload.length);
+    const separateBulk = lane === 5 && this.inbound.bulkAvailable !== undefined;
+    if (separateBulk) this.pendingBulk += retained;
     const relay = lane === 4 && streamId >= 0x40000000;
     if (relay) this.pendingRelay += retained;
     this.pending += retained;
-    if (!this.paused && this.pending >= receivePauseBytes) {
+    if (!this.paused && this.pending - this.pendingBulk >= receivePauseBytes) {
       this.paused = true;
       this.port.pause();
     }
@@ -1215,12 +1232,14 @@ export class Session {
         this.consumed.consume(lane, streamId, size, flush);
       }
       this.pending -= retained;
+      if (separateBulk) this.pendingBulk -= retained;
       if (relay) this.pendingRelay -= retained;
       this.flushCredit();
       // A stalled relay can only drain after reading its cancellation.
       // Keep the aggregate high watermark, but apply hysteresis to the
       // remaining traffic independently of the credit-bounded relay window.
-      if (this.paused && this.pending < receivePauseBytes && this.pending - this.pendingRelay < 512 * 1024) {
+      const interactive = this.pending - this.pendingBulk;
+      if (this.paused && interactive < receivePauseBytes && interactive - this.pendingRelay < 512 * 1024) {
         this.paused = false;
         this.port.resume();
       }

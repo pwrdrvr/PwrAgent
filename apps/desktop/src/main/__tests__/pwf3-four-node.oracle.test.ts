@@ -436,8 +436,9 @@ topologyTest("relays binary traffic on every PWF3 route and retains terminals ac
     const name = `payload-${viewer}-${owner}.bin`;
     const source = join(work(viewer), name);
     const disconnectAtCheckpoint = viewer === "B" && owner === "A";
-    // Cross a frame boundary on every route. Only the resume case needs
-    // multiple 1 MiB checkpoints before the final partial chunk.
+    // The driver disconnects on the first data ACK. A full frame includes
+    // the 16-byte header and 8-byte offset before the acknowledged data.
+    const firstAck = 256 * 1024 - 16 - 8;
     const bytes = Buffer.alloc(disconnectAtCheckpoint ? 2_300_000 : 300_000, 0xa5);
     writeFileSync(source, bytes);
     const listenersBefore = (await state(viewer)).peerStatusListeners;
@@ -445,7 +446,7 @@ topologyTest("relays binary traffic on every PWF3 route and retains terminals ac
       id, source, name, disconnectAtCheckpoint,
     });
     expect(transfer).toMatchObject({ sha256: createHash("sha256").update(bytes).digest("hex"), sizeBytes: bytes.length });
-    if (disconnectAtCheckpoint) expect(transfer).toMatchObject({ dropped: true, resumedFromBytes: 1024 * 1024 });
+    if (disconnectAtCheckpoint) expect(transfer).toMatchObject({ dropped: true, resumedFromBytes: firstAck });
     expect((await state(viewer)).peerStatusListeners).toBe(listenersBefore);
     expect(readFileSync(transfer.path).equals(bytes)).toBe(true);
     const { turnId } = await backend<{ turnId: string }>(viewer, owner, "startTurn", { ...ref,

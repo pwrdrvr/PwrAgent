@@ -30,6 +30,11 @@ export function fingerprints(operations: readonly Operation[], portable = false)
       })) {
         return { ...value, variants: value.variants.slice(0, -tail.length) };
       }
+      // Keep the published u32 arm of file.push receipts, including nested events.
+      if ((key === "command.dispatch/file.push" || key === "command.receipt/file.push" || key === "events.subscribe/command")
+        && value?.kind === "union" && value.variants.length === 2
+        && value.variants[1].kind === "integer" && value.variants[1].min === 2 ** 32
+        && value.variants[1].max === Number.MAX_SAFE_INTEGER) return value.variants[0];
       // Checkout v2 adds a disjoint second result for the authority's
       // queued, rejected and granted outcomes. Pin the entire original arm.
       if (value?.kind === "union" && value.variants.length === 2
@@ -69,6 +74,8 @@ export function fingerprints(operations: readonly Operation[], portable = false)
 // Filtering fields, never renumbering them, also catches insertions that
 // displaced existing keys. The unfiltered signature pins each new type.
 const optionalSuffixes = new Map([
+  ["command.dispatch/file.push", []],
+  ["command.receipt/file.push", []],
   ["collection.read/12", ["dependencySelection/3"]],
   ["command.dispatch/admin.peerPolicy", ["assignedRole/4", "sequence/5"]],
   ["command.dispatch/admin.membership", ["declaredRole/3", "assignedRole/2"]],
