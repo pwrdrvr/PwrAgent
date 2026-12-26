@@ -110,9 +110,13 @@ export function factoryRecoveryAssignment(
 
 /**
  * Why Factory keeps a new failure in this project from starting any repair, or
- * undefined when ordinary Auto-fix or PR Late recovery may take it. Scheduling,
- * PR activity and thread status all read this, so none can promise what another
- * refuses. It only explains a refusal and never grants repair authority.
+ * undefined when ordinary Auto-fix or PR Late recovery may take it. It only
+ * explains a refusal and never grants repair authority.
+ *
+ * This reads saved settings alone. The app server service's `recoveryHold` adds
+ * what only the owner's live setup knows, such as an unconfirmed model plan.
+ * Scheduling, PR activity and thread status read that one, so none can promise
+ * what another refuses.
  */
 export function factoryRecoveryHold(
   projectKey: string, config: FactoryRecoveryConfig | undefined, threadRef: string,

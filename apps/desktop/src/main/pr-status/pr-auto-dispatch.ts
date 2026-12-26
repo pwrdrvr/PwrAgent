@@ -953,6 +953,8 @@ export class PrAutoDispatchCoordinator {
     }
 
     if (submission.status === "busy") {
+      // Recovery reads the owner's live setup, which can refuse what the saved policy allowed.
+      if (recovery && currentPr) admissionHandsOff ??= this.options.handsOff?.(identity, currentPr);
       if (admissionHandsOff) {
         await this.cancelForProject(identity, record.pending, this.now(), `Cancelled: ${admissionHandsOff}`, "dispatching");
         return;

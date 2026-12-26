@@ -152,8 +152,9 @@ them.
 PR. It does not say that a failure will be repaired. When the project's Factory
 policy starts no repair, `prAutomation.autoFixHold` gives the reason, and
 `guidance`, PR activity, the PR chip, the Pull requests panel, Waiting for and
-Forge Automation's routing summary repeat it. All of them and the scheduler read `factoryRecoveryHold`, so change
-the rule there:
+Forge Automation's routing summary repeat it. All of them and the scheduler
+read the app server service's `recoveryHold`. It starts with the saved policy,
+in `factoryRecoveryHold`:
 
 | Saved Factory policy | A new CI failure or merge conflict |
 |---|---|
@@ -162,7 +163,26 @@ the rule there:
 | Tracked, PR Late, no saved automation | Held. Automation defaults to observe |
 | Saved automation: observe, paused or excluding the thread | Held, tracked or not |
 | Saved automation: live, but untracked or without Semi-auto | Held |
-| Saved automation: live, tracked, Semi-auto on | PR Late recovery |
+| Saved automation: live, tracked, Semi-auto on | PR Late recovery, unless the owner's live setup refuses it |
+
+A policy that allows recovery is not enough. Recovery also needs what only the
+owner's live setup knows:
+
+| Owner's live setup | A new CI failure or merge conflict |
+|---|---|
+| Model plan or costs unconfirmed, or a model or account unavailable | Held |
+| Thread ownership incomplete, or an offline peer holds the thread | Held |
+| The thread's active workspace is not the project's checkout | Held |
+| The repository's own policy requires observation | Held |
+| Another PwrAgent process owns Factory | Refunded and retried every 30 seconds, because it can change at any time |
+
+`readAutomation` and `readRecoveryHolds` in `factory-launch-authority.ts` apply
+the same rules, so a refusal always has a reason. A setup read lists every
+thread, model and account and asks connected peers, so one read answers for the
+whole project for a minute (`factory-recovery-admission.ts`). Saved Factory
+settings and a refusal at dispatch both force a new read. The remembered answer
+only explains and holds. Recovery still takes its own fresh reading before it
+claims a head.
 
 Turning tracking off leaves `workflow = "pr-late"` in `config.toml`. That
 preference alone never takes a project away from ordinary Auto-fix. A head PR
