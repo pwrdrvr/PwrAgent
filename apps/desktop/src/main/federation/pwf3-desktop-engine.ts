@@ -3030,11 +3030,12 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const [{ directoryKey, launchpad, input, federationTarget: _target, collaborationMode, ...settings }, options] = args;
     // Refuse before uploading the draft's images.
     client.assertAccessSupported(launchpad?.executionMode);
-    const intake = options?.messageOrigin?.kind === "pwragent";
+    const origin = options?.messageOrigin;
+    const intake = origin?.kind === "pwragent";
     if (intake) {
       // Only the plain intake origin fits this marker. Never discard contact
       // provenance or other system attribution to send a launch.
-      if (Object.keys(options.messageOrigin).some(key => key !== "kind")) throw new CommandError(E.ERR_SCOPE_DENIED);
+      if (Object.keys(origin).some(key => key !== "kind")) throw new CommandError(E.ERR_SCOPE_DENIED);
       if (client.threadsVersion < PWF3_LAUNCH_ORIGIN_VERSION) {
         throw new CommandError(E.ERR_PROFILE_UNSUPPORTED, "Update PwrAgent on the destination and any gateway to start a thread from Star Map.");
       }
@@ -3069,7 +3070,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     }
     const { messageOrigin, collaborationMode: mode, clearDeveloperInstructions } = composerSettings(client, {
       backend: launchpad?.backend ?? "codex", threadId: directoryKey, input: [], collaborationMode,
-      messageOrigin: contact || intake ? undefined : options?.messageOrigin,
+      messageOrigin: contact || intake ? undefined : origin,
     });
     const typedInput = omitUndefinedFields({
       ...settings, messageOrigin, collaborationMode: mode, clearDeveloperInstructions, input: staged?.input,

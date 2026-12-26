@@ -75,11 +75,13 @@ function placement(peerCount: number, step: (label: string) => Promise<void> = a
 
 it.each(["fullAccess", "active"] as const)("rechecks %s after file staging and upload", async field => {
   for (const boundary of ["files", "upload"]) {
+    let revoke = true;
     const model = placement(1, async label => {
-      if (label === boundary) model.state[field] = false;
+      if (revoke && label === boundary) model.state[field] = false;
     });
     expect(await model.launch()).toMatchObject({ ok: false, error: { code: "forbidden" } });
     expect(model.admissions).toHaveLength(0);
+    revoke = false;
     model.state[field] = true;
     expect(await model.launch()).toMatchObject({ ok: true });
   }
