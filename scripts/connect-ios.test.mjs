@@ -4891,8 +4891,7 @@ async function replaySeams(commands, scheduler) {
   // text, and its transcript shows a later failure.
   const kept = text => editor.value === text || holds(text)
     || [...sent].some(([id, value]) => value === text && (delivered.has(id) || ["dispatched", "queued"].includes(owner.get(id))));
-  const failed = text => [...sent].some(([id, value]) => value === text && owner.get(id) === "failed");
-  // Tapped text a failed turn put back in the composer, in the operator's view.
+  // Tapped text the page put back in the composer, in the operator's view.
   const tapped = new Set(), restored = new Set();
   const check = command => {
     expect(dispatches(calls)).toBeLessThanOrEqual(taps);
@@ -4930,7 +4929,7 @@ async function replaySeams(commands, scheduler) {
       if (scheduler.count()) await scheduler.waitOne();
     } else await tick(command.ms);
     await tick();
-    if (command.op !== "type" && editor.value !== shown && tapped.has(editor.value) && failed(editor.value)) restored.add(editor.value);
+    if (command.op !== "type" && editor.value !== shown && tapped.has(editor.value)) restored.add(editor.value);
     if (down && historyReads(reads) > link) down = false;
     check(command);
   }
@@ -5125,12 +5124,12 @@ async function replayViews(commands, scheduler) {
   await drain();
   // Tapped text and the thread it was tapped in.
   const tapped = new Map();
-  // Tapped text a failed turn put back in this view's composer.
+  // Tapped text that the page put back in this composer: after a failed turn,
+  // a send it stopped, or Restore draft.
   const restored = new Set();
   const kept = text => (view !== undefined && editor.value === text) || receipts().some(item => item.text === text)
     || saved().some(([, value]) => value === text)
     || [...sent].some(([id, value]) => value === text && (delivered.has(id) || ["dispatched", "queued"].includes(owner.get(id))));
-  const failed = text => [...sent].some(([id, value]) => value === text && owner.get(id) === "failed");
   const check = command => {
     // checkDelivery catches transport failures. Assert on the captured wire
     // request here so even a rejected call must match its durable route.
@@ -5214,8 +5213,8 @@ async function replayViews(commands, scheduler) {
     else await tick(command.ms);
     await tick();
     if (view === undefined || view !== from) restored.clear();
-    // A reopened thread also loads its saved draft, which no failure restored.
-    else if (!typing && editor.value !== shown && tapped.get(editor.value) === view && failed(editor.value)) restored.add(editor.value);
+    // A reopened thread also loads its saved draft, which was not put back.
+    else if (!typing && editor.value !== shown && tapped.get(editor.value) === view) restored.add(editor.value);
     check(command);
   }
   await drain();
@@ -5399,6 +5398,97 @@ it("takes another reply after a receipt from an older app version, once its owne
   // One receipt goes back to the form every version reads.
   expect(held().map(({ text }) => text)).toEqual(["Newer"]);
   expect(sent().map(({ text }) => text)).toEqual(["Newer"]);
+});
+
+it("checks again on Back when the owner's change arrived while Resolve was open", async () => {
+  const { thread, tick, send, held, set, invalidateThread, line, click } = await queueingPhone();
+  thread("Task A").click();
+  await tick();
+  await send("First", "queue", "lost");
+  const [first] = held();
+  click("Resolve");
+  set(first, "dispatched");
+  invalidateThread();
+  await tick(500);
+  expect(held()).toEqual([first]);
+  click("Back");
+  await tick();
+  expect({ held: held(), line: line.textContent }).toEqual({ held: [], line: "Sent" });
+});
+
+// The receipt is stored before the reply leaves. These stop it in between.
+async function stopBeforeDispatch(meanwhile, after) {
+  // The draft is saved after the receipt and before the dispatch.
+  let gate, stored = false;
+  const phone = await queueingPhone({ write(action, data) {
+    if (action === "write") stored = data.includes("Second");
+    if (action === "writeLocal" && stored) return gate?.promise;
+  } });
+  phone.thread("Task A").click();
+  await phone.tick();
+  await phone.send("First", "queue");
+  gate = Promise.withResolvers();
+  await phone.send("Second", "queue");
+  expect(phone.held().map(({ text }) => text)).toEqual(["First", "Second"]);
+  await meanwhile(phone);
+  gate.resolve();
+  gate = undefined;
+  await phone.tick();
+  await after?.();
+  await phone.tick(500);
+  expect(phone.sent().map(({ text }) => text)).toEqual(["First"]);
+  return phone;
+}
+it("says that a stopped reply was not sent when a newer draft keeps it from going back", async () => {
+  const { line, held, click, tick } = await stopBeforeDispatch(async ({ setAccess }) => {
+    type("Newer");
+    await setAccess([3, 7]);
+    await setAccess([7, 7]);
+  });
+  expect(document.querySelector("footer textarea").value).toBe("Newer");
+  expect(held().map(({ text }) => text)).toEqual(["First", "Second"]);
+  expect(line.textContent).toContain("Not sent");
+  click("Resolve");
+  expect(line.textContent).toContain("This reply was not sent.");
+  expect(line.textContent).not.toContain("may have arrived");
+  click("Clear local receipt");
+  await tick();
+  expect(held().map(({ text }) => text)).toEqual(["First"]);
+  expect(sendBlocked()).toBe(false);
+});
+
+it("keeps one copy of a reply when the operator leaves just before it goes out", async () => {
+  const digest = Promise.withResolvers();
+  const { sent, held, thread, tick } = await stopBeforeDispatch(async ({ tick }) => {
+    // The dispatch hashes its request last. Leave during that.
+    vi.spyOn(crypto.subtle, "digest").mockImplementation(async (_, bytes) => {
+      await digest.promise;
+      return Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer;
+    });
+    await tick();
+  }, async () => {
+    back();
+    digest.resolve();
+  });
+  thread("Task A").click();
+  await tick(500);
+  const copies = [document.querySelector("footer textarea").value, ...held().map(({ text }) => text)].filter(text => text === "Second");
+  expect({ copies, sent: sent().length }).toEqual({ copies: ["Second"], sent: 1 });
+});
+
+it("keeps checking after the iPhone's clock is set back", async () => {
+  const { thread, tick, send, held, set, invalidateThread } = await queueingPhone();
+  thread("Task A").click();
+  await tick();
+  await send("First", "queue");
+  await send("Second", "queue");
+  invalidateThread();
+  await tick(400);
+  vi.setSystemTime(Date.now() - 600_000);
+  for (const item of held()) set(item, "dispatched");
+  invalidateThread();
+  await tick(1200);
+  expect(held()).toEqual([]);
 });
 
 it("lists one dashboard notice for a thread with several held replies", async () => {
@@ -5777,6 +5867,15 @@ it.each([1, 4, 8].flatMap(replies => [20, 40].map(refreshes => [replies, refresh
     await tick(400 * (replies + 1));
     expect(held()).toEqual([]);
   });
+
+// Found at 300 runs: Restore draft puts the text back, and the operator types
+// over it while its receipt is still being cleared. That is their choice.
+it("lets the operator replace a draft they restored before its receipt clears", async () => {
+  await replayViews([
+    { op: "reply", text: "Reply", now: "dispatched", later: "dispatched" }, { op: "step" }, { op: "open", index: 0 }, { op: "settle" },
+    { op: "resolve" }, { op: "type", text: "λ😀 two" }, { op: "settle" },
+  ], inOrder());
+});
 
 // The iOS keyboard shrinks the visual viewport, not the window. Both the
 // composer's cap and the reader's bottom pin must follow it.
