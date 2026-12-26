@@ -4227,6 +4227,11 @@ class DesktopAppServerService {
     return this.directoryGitStatus.writeDirectoryGitStatusEntry(params);
   }
 
+  /** The local folder of a project PwrAgent lists, by its navigation key. */
+  projectDirectory(directoryKey: string): string | undefined {
+    return this.lastDirectoriesByKey.get(directoryKey)?.path;
+  }
+
   forgetDirectoryGitStatus(directoryKey: string): void {
     this.directoryGitStatus.forgetDirectoryStatus(directoryKey);
     this.lastDirectoriesByKey.delete(directoryKey);

@@ -402,6 +402,7 @@ import {
   ThreadSearchPanel,
   useThreadSearchPanelState,
 } from "./features/thread-search/ThreadSearchPanel";
+import { projectSearchFiles } from "./features/thread-search/project-search-files";
 import { planSearchResultOpen } from "./features/thread-search/search-result-open";
 
 const SETTINGS_SECTIONS = new Set<SettingsSection>([
@@ -5407,6 +5408,7 @@ function DesktopAppShell(props: {
                 remotePeerOffline={remotePeerOffline}
                 state={threadSearchState}
                 threads={windowThreads}
+                files={projectSearchFiles(windowFederationTarget, navigation.selectedThread, applications)}
                 {...allMachinesShell.searchExtras}
                 onClose={() => {
                   // Esc pops the search screen off the history stack (same as the

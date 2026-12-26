@@ -168,10 +168,7 @@ async function grammarSpans(language: keyof typeof grammars, source: string): Pr
 
 export type OutlinePage = { offset: number; text: string };
 
-export async function outlinePages(
-  file: string, bytes: Uint8Array, query = "", offset = 0,
-  { maxPages = 64, digest }: { maxPages?: number; digest?: string } = {},
-): Promise<OutlinePage[]> {
+async function parseOutline(file: string, bytes: Uint8Array) {
   const language = outlineLanguage(file);
   let source: string;
   try {
@@ -185,12 +182,10 @@ export async function outlinePages(
     const encoding = cookie.exec(first) ?? (/^[ \t\f]*(?:#|$)/.test(first) && second ? cookie.exec(second) : null);
     if (encoding && !/^utf[-_]?8(?:[-_]sig)?$/i.test(encoding[1])) throw new Error("File outlines require UTF-8 source text.");
   }
-  const filter = query.toLowerCase();
   // Lezer grammars consume LF input. Keep the digest over the original file.
   const parsedSource = language === "typescript" ? source : source.replace(/\r\n?/g, "\n");
   const spans = (language === "typescript" ? await typescriptSpans(file, source) : await grammarSpans(language, parsedSource))
-    .filter(({ name }) => name.toLowerCase().includes(filter)).sort((a, b) => a.start - b.start);
-  if (!Number.isSafeInteger(offset) || offset < 0 || (offset > 0 && offset >= spans.length)) throw new Error("Offset exceeds the matching span count.");
+    .sort((a, b) => a.start - b.start);
   const starts = [0];
   for (const newline of parsedSource.matchAll(/\r\n|[\r\n]/g)) starts.push(newline.index + newline[0].length);
   function lineAt(position: number): number {
@@ -203,15 +198,36 @@ export async function outlinePages(
     }
     return low + 1;
   }
+  return {
+    spans: spans.map(({ start, end, kind, name }) => ({
+      startLine: lineAt(start), endLine: lineAt(Math.max(start, end - 1)), kind, name,
+    })),
+    lineCount: parsedSource.length ? lineAt(parsedSource.length - 1) : 0,
+  };
+}
+
+/** Every declaration in the file, with inclusive line numbers starting at 1. */
+export async function outlineSpans(file: string, bytes: Uint8Array) {
+  return (await parseOutline(file, bytes)).spans;
+}
+
+export async function outlinePages(
+  file: string, bytes: Uint8Array, query = "", offset = 0,
+  { maxPages = 64, digest }: { maxPages?: number; digest?: string } = {},
+): Promise<OutlinePage[]> {
+  const outline = await parseOutline(file, bytes);
+  const filter = query.toLowerCase();
+  const spans = outline.spans.filter(({ name }) => name.toLowerCase().includes(filter));
+  if (!Number.isSafeInteger(offset) || offset < 0 || (offset > 0 && offset >= spans.length)) throw new Error("Offset exceeds the matching span count.");
   const revision = (digest ?? createHash("sha256").update(bytes).digest("hex")).slice(0, 12);
-  const header = `${parsedSource.length ? lineAt(parsedSource.length - 1) : 0} lines | ${spans.length} matching spans | sha256 ${revision}\n`;
+  const header = `${outline.lineCount} lines | ${spans.length} matching spans | sha256 ${revision}\n`;
   const pages: OutlinePage[] = [];
   let output = header;
   let pageBytes = Buffer.byteLength(header);
   let pageStart = offset;
   for (let index = offset; index < spans.length; index++) {
-    const { start, end, kind, name } = spans[index];
-    const row = `${lineAt(start)}-${lineAt(Math.max(start, end - 1))} ${kind} ${name}`.replace(/\s+/g, " ");
+    const { startLine, endLine, kind, name } = spans[index];
+    const row = `${startLine}-${endLine} ${kind} ${name}`.replace(/\s+/g, " ");
     let label = row;
     if (row.length > 200) {
       let cut = 199;
