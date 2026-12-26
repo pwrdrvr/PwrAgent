@@ -50,4 +50,9 @@ it("reports a finished turn's usage row once, when it is stored", async () => {
 
   expect(await appServerService.persistThreadUsageActivity({ ...thread, activity })).toMatchObject({ persisted: false });
   expect(journal.earlierRevision(thread)).toEqual(stored);
+
+  // The row is safe once it is stored, whatever happens to its event.
+  vi.mocked(getDesktopBackendRegistry).mockImplementation(() => { throw new Error("shutting down"); });
+  await expect(appServerService.persistThreadUsageActivity({ ...thread, activity: { ...activity, id: "live-turn-usage-next" } }))
+    .resolves.toMatchObject({ persisted: true });
 });

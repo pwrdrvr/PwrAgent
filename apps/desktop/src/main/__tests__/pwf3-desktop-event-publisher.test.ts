@@ -388,6 +388,8 @@ it.each([0, 1, 2, 3])("sends all the text of a turn whose start is reported afte
 it.each([
   ["a tool row", { id: "call", type: "mcpToolCall", status: "completed" }, "turn/completed", 1],
   ["a tool row, then another turn", { id: "call", type: "mcpToolCall", status: "completed" }, "turn/started", 1],
+  ["a delivery receipt", { id: "correspondence:1", type: "agentMessage", text: "Failed to send",
+    origin: { kind: "pwragent", systemReason: "thread-correspondence" } }, "turn/completed", 1],
   ["text", { id: "answer", type: "agentMessage", text: "late" }, "turn/completed", 0],
 ] as const)("resets during the running turn when an earlier turn completes %s", async (_, item, method, resets) => {
   const { publisher, watch, signal } = fixture();

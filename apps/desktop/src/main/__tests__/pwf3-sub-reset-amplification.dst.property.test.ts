@@ -588,6 +588,17 @@ describe("Incremental readNativeThread differential oracle MBT", () => {
     expect(harness.counters().turnsTransferred).toBe(1);
   });
 
+  it("drops its pages when the connection closes, though its signal is still held", async () => {
+    const turns: TurnSpec[] = [makeTurn(0, "completed", 1), makeTurn(1, "in_progress")];
+    const journal = makeJournal(turns);
+    const harness = makeNativeReadClient(() => turns, journal.snapshot, journal.earlierRevision);
+    await harness.backend.readThread({ ...THREAD, limit: 10 });
+    harness.sessionAbort.abort();
+    harness.resetCounters();
+    await harness.backend.readThread({ ...THREAD, limit: 10 });
+    expect(harness.counters().turnsTransferred).toBe(2);
+  });
+
   // A sidebar row follows Git, pull requests and goals throughout a turn.
   it.each([3, 6, 12])("sends one turn per read while the thread's sidebar row changes (K = %i)", async (reads) => {
     const turns: TurnSpec[] = [...Array.from({ length: 19 }, (_, index) => makeTurn(index, "completed", 1)), makeTurn(19, "in_progress")];
