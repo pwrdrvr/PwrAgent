@@ -13,7 +13,7 @@ import {
 } from "../pwf3-schema";
 import {
   authorizePwf3Operation, checkNegotiation, collections, commands, compactRow, CORE_NATIVE,
-  getPwf3Operation, history, PeerRole, ProfileId, pwf3Operations, queries, replayDecision,
+  getPwf3Operation, history, latestHistoryWindow, PeerRole, ProfileId, pwf3Operations, queries, replayDecision,
   selectTranscript, sessionRole, validatePwf3Request, validatePwf3Response, validatePwf3StreamItem, wireError,
 } from "../pwf3-registry";
 import { goldenJson, hex, vectors } from "../pwf3-vectors";
@@ -778,6 +778,25 @@ it("requires THREADS_CORE v15 for a PwrAgent launch and rejects competing origin
   expect(authorize(14, { pwragentOrigin: true })).toBe(E.ERR_PROFILE_UNSUPPORTED);
   expect(authorize(15, { pwragentOrigin: true })).toBeUndefined();
   expect(authorize(15, { pwragentOrigin: true, messageOrigin: { kind: "agent" } })).toBe(E.ERR_INVALID_REQUEST);
+});
+
+it("answers an earlier-turn revision only for a latest desktop page on THREADS_CORE v16", () => {
+  const operation = getPwf3Operation("thread.history")!;
+  const thread = { backend: "claude", threadId: "t" };
+  const encode = (fields: object) => encodeValue(operation.requestSchema, { thread, limit: 1, ...fields });
+  const authorize = (version: number, fields: object) => authorizePwf3Operation(PeerRole.client,
+    { coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map([[2, version]]) }, 8191n, "thread.history", encode(fields));
+  const asked = { desktop: true, earlierRevision: true };
+  expect(authorize(15, { desktop: true })).toBeUndefined();
+  expect(authorize(15, asked)).toBe(E.ERR_PROFILE_UNSUPPORTED);
+  expect(authorize(16, asked)).toBeUndefined();
+  for (const fields of [{ earlierRevision: true }, { ...asked, beforeTurnId: "a" }, { ...asked, gapCursor: new Uint8Array(24) }]) {
+    expect(() => encode(fields)).toThrow();
+  }
+  const snapshot = { epoch: 1n, seq: 4n };
+  const answer = encodeValue(latestHistoryWindow, { turns: [], snapshot, earlierRevision: { epoch: 1n, seq: 2n } });
+  expect(validatePwf3Response("thread.history", encode(asked), answer)).toMatchObject({ earlierRevision: { epoch: 1n, seq: 2n } });
+  expect(() => validatePwf3Response("thread.history", encode({ desktop: true }), answer)).toThrow();
 });
 
 it("gates queued contact refusal reasons on THREADS_CORE v10 and messaging scope", () => {

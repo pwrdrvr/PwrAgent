@@ -18,6 +18,8 @@ interface Options {
   // The owner journal must advance on every transcript change, including
   // resets. Capture both sides of asynchronous provider pagination.
   cursor(thread: ThreadKey): ReplayCursor;
+  // Moves only together with `cursor`.
+  earlierRevision?(thread: ThreadKey): ReplayCursor;
   visible(viewer: string, thread: ThreadKey, projectKey?: string): boolean;
   projectThreads?(viewer: string, projectKey: string, signal: AbortSignal): AsyncIterable<ThreadKey>;
   // Allow callers that coordinate their own live feed epoch (such as
@@ -413,7 +415,7 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
       bytes += edgeLimit - spare;
       const snapshotId = digest.digest("hex");
       const view: HistorySnapshot = {
-        snapshot, snapshotId, length: turns.length, previousCursor: before, hasEarlier: discarded || edge.length > 0,
+        snapshot, earlierRevision: options.earlierRevision?.(thread), snapshotId, length: turns.length, previousCursor: before, hasEarlier: discarded || edge.length > 0,
         indexOf: (turnId: string) => positions.get(turnId) ?? -1,
         at: (index: number) => turns[index]!,
       };
