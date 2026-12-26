@@ -1690,6 +1690,10 @@ export class DesktopSettingsService {
           value: config.ui?.launchpadConnectionsDock ?? "launchpad",
           source: config.ui?.launchpadConnectionsDock === undefined ? "default" : "config",
         },
+        threadPortsDock: {
+          value: config.ui?.threadPortsDock ?? "header",
+          source: config.ui?.threadPortsDock === undefined ? "default" : "config",
+        },
       },
       federation: {
         ...this.resolveFederationSettings(config.federation),

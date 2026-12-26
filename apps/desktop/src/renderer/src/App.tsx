@@ -185,14 +185,17 @@ import {
   DEFAULT_CONTEXT_TAB,
   DEFAULT_ACTION_RUNS_DOCK,
   DEFAULT_EDITED_FILES_DOCK,
+  DEFAULT_THREAD_PORTS_DOCK,
   isActionRunsDock,
   isContextTabId,
   isEditedFilesDock,
   isLaunchpadConnectionsDock,
+  isThreadPortsDock,
   type ActionRunsDock,
   type ContextTabId,
   type EditedFilesDock,
   type LaunchpadConnectionsDock,
+  type ThreadPortsDock,
 } from "./features/thread-detail/context-panels/context-tab";
 import type { ProviderStatusHostContext } from "./features/thread-detail/context-panels/ProviderStatusPanel";
 import { ThreadPlaceholderHeader } from "./features/thread-detail/ThreadPlaceholderHeader";
@@ -1095,6 +1098,7 @@ function DesktopAppShell(props: {
     activeContextTab,
     editedFilesDock,
     actionRunsDock,
+    threadPortsDock,
     launchpadConnectionsDock,
     launchpadConnectionsDockExplicit,
     threadJump,
@@ -1108,6 +1112,7 @@ function DesktopAppShell(props: {
     setActiveContextTabPersisted,
     setEditedFilesDockPersisted,
     setActionRunsDockPersisted,
+    setThreadPortsDockPersisted,
     setLaunchpadConnectionsDockPersisted,
     resizeSidebar,
     startSidebarResize,
@@ -4789,6 +4794,8 @@ function DesktopAppShell(props: {
         onEditedFilesDockChange: setEditedFilesDockPersisted,
         actionRunsDock,
         onActionRunsDockChange: setActionRunsDockPersisted,
+        threadPortsDock,
+        onThreadPortsDockChange: setThreadPortsDockPersisted,
         ...postOnboardingLaunchpad.threadViewProps,
         onLaunchpadConnectionsDockChange: setLaunchpadConnectionsDockPersisted,
         sidebarHidden,
@@ -6183,6 +6190,9 @@ function useShellLayout(settings: DesktopSettingsState, actions: {
   const [actionRunsDock, setActionRunsDock] = useState<ActionRunsDock>(
     DEFAULT_ACTION_RUNS_DOCK,
   );
+  const [threadPortsDock, setThreadPortsDock] = useState<ThreadPortsDock>(
+    DEFAULT_THREAD_PORTS_DOCK,
+  );
   // "pending" until the snapshot says where the cards live, so cards the
   // operator moved to the rail never flash on the launchpad at launch.
   const [launchpadConnectionsDock, setLaunchpadConnectionsDock] =
@@ -6275,6 +6285,14 @@ function useShellLayout(settings: DesktopSettingsState, actions: {
     },
     [writeConfig],
   );
+  const setThreadPortsDockPersisted = useCallback(
+    (dock: ThreadPortsDock) => {
+      layoutPrefsChosenRef.current.add("threadPortsDock");
+      setThreadPortsDock(dock);
+      void writeConfig({ ui: { threadPortsDock: dock } });
+    },
+    [writeConfig],
+  );
   const setLaunchpadConnectionsDockPersisted = useCallback(
     (dock: LaunchpadConnectionsDock) => {
       layoutPrefsChosenRef.current.add("launchpadConnectionsDock");
@@ -6336,6 +6354,13 @@ function useShellLayout(settings: DesktopSettingsState, actions: {
       && isActionRunsDock(actionRunsDockPref)
     ) {
       setActionRunsDock(actionRunsDockPref);
+    }
+    const threadPortsDockPref = uiPrefs.threadPortsDock?.value;
+    if (
+      !chosen.has("threadPortsDock")
+      && isThreadPortsDock(threadPortsDockPref)
+    ) {
+      setThreadPortsDock(threadPortsDockPref);
     }
     if (!chosen.has("launchpadConnectionsDock")) {
       const connectionsDockPref = uiPrefs.launchpadConnectionsDock?.value;
@@ -6431,6 +6456,7 @@ function useShellLayout(settings: DesktopSettingsState, actions: {
     activeContextTab,
     editedFilesDock,
     actionRunsDock,
+    threadPortsDock,
     launchpadConnectionsDock,
     launchpadConnectionsDockExplicit,
     threadJump,
@@ -6444,6 +6470,7 @@ function useShellLayout(settings: DesktopSettingsState, actions: {
     setActiveContextTabPersisted,
     setEditedFilesDockPersisted,
     setActionRunsDockPersisted,
+    setThreadPortsDockPersisted,
     setLaunchpadConnectionsDockPersisted,
     resizeSidebar,
     startSidebarResize,

@@ -1,7 +1,8 @@
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import {
-  marksIn, owningMarks, parseLsof, parseProcNetTcp, parsePs, parseWindowsServers, ThreadServers, windowsProbe,
+  linuxStartedAt, macStartedAt, marksIn, owningMarks, parseLsof, parsePortRange, parseProcNetTcp, parsePs, parseWindowsServers,
+  SHORT_LIVED_MS, ThreadServers, windowsProbe, windowsStartedAt,
   type Listener, type ProcessRow, type ServerProbe,
 } from "../federation/thread-servers";
 import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
@@ -154,6 +155,64 @@ function fake(input: { listeners: Listener[]; rows: ProcessRow[]; clock?: { now:
 const running = () => fake({
   listeners: [{ pid: 200, port: 3000, command: "node" }, { pid: 300, port: 4000, command: "ruby" }],
   rows: [row(200, APP, 200, ["codex:thread-a"]), row(300, APP, 300, ["claude:thread-b"])],
+});
+
+describe("short-lived servers", () => {
+  it("reads each system's start time, and none from text that holds no time", () => {
+    const at = new Date(2026, 11, 3, 9, 1, 2).getTime();
+    expect(macStartedAt("Thu Dec 3 09:01:02 2026")).toBe(at);
+    expect(linuxStartedAt("12345", at)).toBe(at + 123_450);
+    expect(windowsStartedAt(String((BigInt(at) + 11_644_473_600_000n) * 10_000n))).toBe(at);
+    for (const read of [windowsStartedAt, (text: string) => linuxStartedAt(text, at)]) expect(read("start-1")).toBeUndefined();
+    expect(macStartedAt("")).toBeUndefined();
+  });
+
+  it("reads the Linux port range, and keeps the usual one when there is none", () => {
+    expect(parsePortRange("32768\t60999\n")).toEqual([32_768, 60_999]);
+    expect(parsePortRange("")).toEqual([49_152, 65_535]);
+  });
+
+  // The rule: marked exactly while the process is under a minute old and the
+  // port is one the system hands out. It may not depend on when anyone looked.
+  it("marks a server by its age and port alone, whoever looks and whenever", async () => {
+    const serverArb = fc.record({
+      port: fc.oneof(fc.integer({ min: 1024, max: 65_535 }), fc.constantFrom(49_151, 49_152, 32_767, 32_768, 60_999, 61_000, 65_535)),
+      startedAt: fc.integer({ min: 0, max: 300_000 }),
+    });
+    await fc.assert(fc.asyncProperty(
+      fc.uniqueArray(serverArb, { selector: ({ port }) => port, minLength: 1, maxLength: 6 }),
+      fc.array(fc.integer({ min: 0, max: 70_000 }), { minLength: 1, maxLength: 12 }),
+      fc.constantFrom<readonly [number, number] | undefined>(undefined, [32_768, 60_999]),
+      async (machine, waits, range) => {
+        const clock = { now: 0 };
+        const up = () => machine.map((server, index) => ({ ...server, pid: 200 + index })).filter(({ startedAt }) => startedAt <= clock.now);
+        const servers = new ThreadServers({
+          self: APP, now: () => clock.now,
+          probe: {
+            listeners: async () => up().map(({ pid, port }) => ({ pid, port, command: "node" })),
+            processes: async () => table(row(APP, 1, APP),
+              ...up().map(({ pid, startedAt }) => row(pid, APP, pid, ["codex:thread-a"], String(startedAt)))),
+            startedAt: Number,
+            ...(range && { dynamicPorts: async () => range }),
+          },
+        });
+        const [first, last] = range ?? [49_152, 65_535];
+        const started = new Map(machine.map(({ port, startedAt }) => [port, startedAt]));
+        for (const wait of waits) {
+          clock.now += wait;
+          for (const { port, shortLived } of await servers.list(thread)) {
+            expect(shortLived ?? false).toBe(port >= first && port <= last && clock.now - started.get(port)! < SHORT_LIVED_MS);
+          }
+        }
+      },
+    ), { numRuns: 60 });
+  });
+
+  it("lists a server plainly where its age is unknown", async () => {
+    const { servers, state } = running();
+    state.listeners = [{ pid: 200, port: 50_000, command: "node" }];
+    await expect(servers.list(thread)).resolves.toEqual([{ serverId: "200:start-200", port: 50_000, command: "node" }]);
+  });
 });
 
 describe("ThreadServers", () => {

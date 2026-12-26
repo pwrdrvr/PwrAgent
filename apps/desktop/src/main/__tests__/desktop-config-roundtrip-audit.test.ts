@@ -223,6 +223,7 @@ const ISOLATED_FIELD_CASES: IsolatedCase[] = [
   { name: "ui.editedFilesDock=bottom", patch: { ui: { editedFilesDock: "bottom" } }, read: (c) => c.ui?.editedFilesDock, expected: "bottom" },
   { name: "ui.actionRunsDock=bottom", patch: { ui: { actionRunsDock: "bottom" } }, read: (c) => c.ui?.actionRunsDock, expected: "bottom" },
   { name: "ui.launchpadConnectionsDock=bottom", patch: { ui: { launchpadConnectionsDock: "bottom" } }, read: (c) => c.ui?.launchpadConnectionsDock, expected: "bottom" },
+  { name: "ui.threadPortsDock=bottom", patch: { ui: { threadPortsDock: "bottom" } }, read: (c) => c.ui?.threadPortsDock, expected: "bottom" },
   { name: "ui.logs.wrap=false", patch: { ui: { logs: { wrap: false } } }, read: (c) => c.ui?.logs?.wrap, expected: false },
   { name: "ui.logs.searchMode=highlight", patch: { ui: { logs: { searchMode: "highlight" } } }, read: (c) => c.ui?.logs?.searchMode, expected: "highlight" },
   { name: "ui.logs.contextLines=5", patch: { ui: { logs: { contextLines: 5 } } }, read: (c) => c.ui?.logs?.contextLines, expected: 5 },

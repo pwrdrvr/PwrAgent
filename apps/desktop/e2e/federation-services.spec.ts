@@ -37,30 +37,27 @@ test("remote thread services explicitly connect real HTTP and WS and release on 
     const remote = await opened;
     await remote.waitForLoadState("domcontentloaded");
     await remote.getByRole("button", { name: "Preview development app", exact: true }).click();
-    const services = remote.getByRole("region", { name: "Thread ports" });
+    const ports = remote.getByRole("button", { name: /Ports$/ });
+    const services = remote.getByRole("dialog", { name: "Ports", exact: true });
     const rail = remote.locator(".context-rail");
     await expect(rail).toBeVisible();
     const railBefore = await rail.boundingBox();
     expect(railBefore).not.toBeNull();
-    await services.getByRole("button", { name: "Ports (1)", exact: true }).click();
+    await ports.click();
     await expect(services.getByText("Development preview", { exact: true })).toBeVisible();
     const railAfter = await rail.boundingBox();
-    const servicesBox = await services.boundingBox();
     expect(railAfter).not.toBeNull();
-    expect(servicesBox).not.toBeNull();
-    // Expanding services must neither move the rail nor put controls beneath it.
+    // The popover opens over the thread. It must not move the rail.
     expect(railAfter!.y).toBeCloseTo(railBefore!.y, 0);
-    expect(servicesBox!.x + servicesBox!.width).toBeLessThanOrEqual(railAfter!.x + 1);
-    await expect(services.getByRole("button", { name: "Open in Browser", exact: true })).toHaveCount(0);
+    const choose = async (name: string) => {
+      await services.getByRole("button", { name: "More actions for Development preview", exact: true }).click();
+      await remote.getByRole("menuitem", { name }).click();
+    };
     await remote.screenshot({ path: testInfo.outputPath("services-available.png") });
-    await services.getByRole("button", { name: "Forward Port", exact: true }).click();
-    await expect(services.getByRole("button", { name: "Stop Forwarding", exact: true })).toBeVisible();
-    // The collapsed bar's Open button names the live local address. Read the
-    // port from its accessible name, not from the row's flex layout text.
-    const openLabel = await services
-      .getByRole("button", { name: /^Open 127\.0\.0\.1:\d+ in Browser$/ })
-      .getAttribute("aria-label");
-    const localPort = Number(openLabel?.match(/127\.0\.0\.1:(\d+)/)?.[1]);
+    await choose("Forward Port");
+    const forwarded = services.getByText(/^Forwarded to 127\.0\.0\.1:\d+$/);
+    await expect(forwarded).toBeVisible();
+    const localPort = Number((await forwarded.textContent())?.match(/:(\d+)$/)?.[1]);
     expect(localPort).toBeGreaterThan(0);
     expect(localPort).not.toBe(ownerPort);
     const url = `http://127.0.0.1:${localPort}/`;
@@ -72,12 +69,20 @@ test("remote thread services explicitly connect real HTTP and WS and release on 
     expect(String((await message)[0])).toBe("reload:fixture-change");
     await remote.screenshot({ path: testInfo.outputPath("services-connected.png") });
     const closed = once(browserSocket, "close");
-    await services.getByRole("button", { name: "Stop Forwarding", exact: true }).click();
+    await choose("Stop Forwarding");
     await closed;
-    await expect(services.getByRole("button", { name: "Forward Port", exact: true })).toBeVisible();
+    await expect(forwarded).toHaveCount(0);
     await expect(fetch(url)).rejects.toThrow();
-    await services.getByRole("button", { name: "Remove Advertisement", exact: true }).click();
-    await expect(services).toHaveCount(0);
+    // The list keeps its state when it moves to the rail, and is in one place only.
+    await services.getByRole("button", { name: "Move to sidebar", exact: true }).click();
+    await expect(ports).toHaveCount(0);
+    await expect(rail.getByRole("heading", { name: /^Ports on / })).toBeVisible();
+    await expect(rail.getByText("Development preview", { exact: true })).toBeVisible();
+    await remote.screenshot({ path: testInfo.outputPath("services-sidebar.png") });
+    await rail.getByRole("button", { name: "Show in header", exact: true }).click();
+    await ports.click();
+    await choose("Remove Advertisement");
+    await expect(services.getByText("No servers running.", { exact: true })).toBeVisible();
   } finally {
     browserSocket?.terminate();
     await app?.close();
@@ -119,10 +124,11 @@ test("a localhost link in a remote thread opens through a forward the agent neve
     const remote = await opened;
     await remote.waitForLoadState("domcontentloaded");
     await remote.getByRole("button", { name: "Check device sign-in", exact: true }).click();
-    const services = remote.getByRole("region", { name: "Thread ports" });
+    const ports = remote.getByRole("button", { name: /Ports$/ });
+    const services = remote.getByRole("dialog", { name: "Ports", exact: true });
     const pageLink = remote.getByRole("link", { name: "open the test page" });
     await expect(pageLink).toBeVisible();
-    await expect(services).toHaveCount(0);
+    await expect(ports).toHaveCount(0);
 
     await pageLink.click();
     await expect.poll(async () => (await openedUrls()).length).toBe(1);
@@ -131,12 +137,13 @@ test("a localhost link in a remote thread opens through a forward the agent neve
     expect(forwarded).not.toBe(link);
     expect(new URL(forwarded!).pathname + new URL(forwarded!).search).toBe("/connect?device=a");
     expect(await (await fetch(forwarded!)).text()).toBe("Invented page at /connect?device=a");
-    await expect(services.getByRole("button", { name: "Ports (1)", exact: true })).toBeVisible();
+    await expect(ports).toBeVisible();
     await remote.screenshot({ path: testInfo.outputPath("link-forwarded.png") });
 
-    await services.getByRole("button", { name: "Ports (1)", exact: true }).click();
-    await services.getByRole("button", { name: "Remove Advertisement", exact: true }).click();
-    await expect(services).toHaveCount(0);
+    await ports.click();
+    await services.getByRole("button", { name: /^More actions for / }).click();
+    await remote.getByRole("menuitem", { name: "Remove Advertisement" }).click();
+    await expect(services.getByText("No servers running.", { exact: true })).toBeVisible();
     http.closeAllConnections();
     await new Promise<void>((resolve) => http.close(() => resolve()));
     await pageLink.click();

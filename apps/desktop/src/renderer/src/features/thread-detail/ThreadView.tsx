@@ -37,7 +37,7 @@ import { threadTodoThreadKey } from "@pwragent/shared/contracts/thread-todos";
 import { StartupTiming } from "../composer/StartupTiming";
 import { ThreadStartupSteps } from "./ThreadStartupSteps";
 import { LaunchpadFirstTurnError, LaunchpadStartupCancelledError } from "../../lib/launchpad-creation-client";
-import { ThreadServices } from "../federation/ThreadServices";
+import { useThreadPortsDock } from "../federation/useThreadPortsDock";
 import { OpenThreadLinkProvider, useThreadLinks } from "../federation/thread-links";
 import { useThreadLinks as useAppThreadLinks } from "../../lib/thread-links";
 import type { BackgroundTerminalsViewProps } from "./BackgroundTerminalsView";
@@ -195,9 +195,11 @@ import { ArrowRightToLineIcon } from "../../icons/ArrowRightToLineIcon";
 import {
   DEFAULT_CONTEXT_TAB,
   DEFAULT_ACTION_RUNS_DOCK,
+  DEFAULT_THREAD_PORTS_DOCK,
   DEFAULT_EDITED_FILES_DOCK,
   DEFAULT_LAUNCHPAD_CONNECTIONS_DOCK,
   type ActionRunsDock,
+  type ThreadPortsDock,
   type ChangesReveal,
   type ChangesRevealSection,
   type ContextTabId,
@@ -1048,6 +1050,9 @@ export type ThreadViewProps = {
   onEditedFilesDockChange?: (dock: EditedFilesDock) => void;
   actionRunsDock?: ActionRunsDock;
   onActionRunsDockChange?: (dock: ActionRunsDock) => void;
+  /** Where the thread's servers are listed: behind a header button, or in the rail. */
+  threadPortsDock?: ThreadPortsDock;
+  onThreadPortsDockChange?: (dock: ThreadPortsDock) => void;
   /**
    * Where the new-thread connection cards render: the launchpad (default)
    * or the context rail's Connections tab. "pending" until App has read the
@@ -3554,6 +3559,21 @@ export function ThreadView(props: ThreadViewProps) {
     </div>
   ) : null;
 
+  const serviceTarget = selectedThread?.federation?.ref.target ?? props.activeFederationTarget;
+  const serviceInstanceId = serviceTarget?.scope === "remote" ? serviceTarget.instanceId : undefined;
+  const threadOwnerLabel = selectedThread?.federation?.instanceLabel ?? props.activeFederationOwnerLabel;
+  const ports = useThreadPortsDock({
+    api: props.desktopApi?.threadServices,
+    backend: selectedThread?.source,
+    threadId: selectedThread?.id,
+    instanceId: serviceInstanceId,
+    dock: props.threadPortsDock ?? DEFAULT_THREAD_PORTS_DOCK,
+    onDockChange: props.onThreadPortsDockChange ?? noop,
+    onOpenTab: () => onActiveContextTabChange("ports"),
+    ownerLabel: threadOwnerLabel,
+    desktopApi: props.desktopApi,
+    onOpenFederationSettings: props.starMap?.onOpenFederationSettings,
+  });
   const header = renderThreadViewHeader({
     props,
     selectedThread,
@@ -3570,6 +3590,7 @@ export function ThreadView(props: ThreadViewProps) {
         ?? (hasRewindableMessages ? undefined : "No prompts to rewind to yet"),
       onOpen: openLastPromptRewind,
     } : undefined,
+    ports: ports.header,
   });
   const hasRegisteredProjects = useMemo(
     () => hasRegisteredProjectDirectory(props.directories ?? []),
@@ -4020,14 +4041,12 @@ export function ThreadView(props: ThreadViewProps) {
         }
       : {};
 
-  const serviceTarget = selectedThread?.federation?.ref.target ?? props.activeFederationTarget;
-  const serviceInstanceId = serviceTarget?.scope === "remote" ? serviceTarget.instanceId : undefined;
   const threadLinks = useThreadLinks({
     api: props.desktopApi?.threadServices,
     backend: selectedThread?.source,
     threadId: selectedThread?.id,
     instanceId: serviceInstanceId,
-    ownerLabel: selectedThread?.federation?.instanceLabel ?? props.activeFederationOwnerLabel,
+    ownerLabel: threadOwnerLabel,
   });
   // Compile JSX separately from setup so both functions stay optimizable by V8.
   function renderThreadLayout() {
@@ -4091,17 +4110,6 @@ export function ThreadView(props: ThreadViewProps) {
               <CelestialWatermark
                 icon={threadView ? celestialWatermarkIcon : launchpadWatermarkIcon}
               />
-              {/* These siblings are keyed by thread, so each key names its component too.
-                  Two equal keys make React keep the first one mounted after a switch. */}
-              {selectedThread && props.desktopApi?.threadServices ? <ThreadServices
-                key={`ports:${serviceInstanceId ?? "local"}:${selectedThread.source}:${selectedThread.id}`}
-                api={props.desktopApi.threadServices}
-                backend={selectedThread.source}
-                threadId={selectedThread.id}
-                instanceId={serviceInstanceId}
-                ownerLabel={props.activeFederationOwnerLabel}
-                onOpenFederationSettings={props.starMap?.onOpenFederationSettings}
-              /> : null}
               {threadLinks.notice}
               {selectedThread ? <ContinueAfterStatus thread={selectedThread} api={props.desktopApi} /> : null}
               {primaryContent}
@@ -4202,6 +4210,7 @@ export function ThreadView(props: ThreadViewProps) {
                     }
                   : undefined
               }
+              ports={ports.sidebar}
               {...contextPanelThreadProps}
             />
           </div>
@@ -4491,6 +4500,7 @@ function renderThreadViewHeader({
   onContextRailPinnedChange,
   setLaunchpadMachineSlot,
   rewind,
+  ports,
 }: {
   props: ThreadViewProps;
   selectedThread: NavigationThreadSummary | undefined;
@@ -4503,6 +4513,7 @@ function renderThreadViewHeader({
   onContextRailPinnedChange: (pinned: boolean) => void;
   setLaunchpadMachineSlot: (element: HTMLSpanElement | null) => void;
   rewind: ComponentProps<typeof ThreadHeader>["rewind"];
+  ports: ReactNode;
 }) {
   const headerChrome = {
     desktopApi: props.localDesktopApi ?? props.desktopApi,
@@ -4623,6 +4634,7 @@ function renderThreadViewHeader({
       titleRename={props.titleRename}
       rewind={rewind}
       openInOwnerWindow={props.openInOwnerWindow}
+      ports={ports}
     />
   );
 }

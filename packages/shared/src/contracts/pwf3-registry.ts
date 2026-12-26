@@ -1139,7 +1139,8 @@ function buildQueries() {
       })),
     })),
     "pty.snapshot": query(10, 64n)(row({ sessionId: id, lease: id, lastOutputSeq: u64 }), snapshot),
-    "tcp.servers": query(11, 128n)(threadKey, row({ servers: array(row({ ...serverIdentity, command: text(1024) }), 64) })),
+    "tcp.servers": query(11, 128n)(row({ threadId: id, backend: id, shortLived: opt(lit(true)) }),
+      row({ servers: array(row({ ...serverIdentity, command: text(1024), shortLived: opt(lit(true)) }), 64) })),
     "tcp.services": query(11, 128n)(row({ ...page, thread: opt(threadKey), declarations: opt(lit(true)) }),
       row({ items: array(row({ serviceId: id, name: id, port: positive }), 200), nextCursor: opt(cursor),
         declarations: opt(array(threadService, 200)) })),
@@ -2297,9 +2298,10 @@ function buildRegistry() {
       continue;
     }
     if (tag === "tcp.servers") {
+      // THREADS_CORE v12. Only a viewer that asks can read the mark on a row.
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, {
         variant: tag, profileVersion: 3, additionalProfiles: [[2, 5]],
-      });
+      }, ({ selector }) => selector.shortLived ? { additionalProfiles: [[2, PWF3_LENS_RANGE_VERSION]] } : {});
       continue;
     }
     if (tag === "tools.history" || tag === "tcp.services" || tag === "usage.pricing") {

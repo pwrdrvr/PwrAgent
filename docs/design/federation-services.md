@@ -91,9 +91,16 @@ all interfaces, which would hide the operator's own server.
 ## Discovered servers
 
 A thread also shows the servers it runs without a link or a declaration. The
-rows sit with its services under **Ports**. **Open in Browser** opens one like a
+rows sit with its services under **Ports**. A click on a row's port opens it like a
 link, through a forward when the thread runs elsewhere, and **Stop Server** ends it
-(`thread-servers.ts`, `ThreadServices.tsx`).
+(`thread-servers.ts`, `ThreadPorts.tsx`).
+
+**Short-lived servers.** Tests and helpers listen for a moment on whatever port the
+system picks. The owner marks a server `shortLived` while its process is under a
+minute old and its port is in the system's dynamic range: 49152 and up on macOS and
+Windows, `ip_local_port_range` on Linux. Marked servers fold under **Short-lived**,
+do not count, and never make Ports appear. A declared or linked port is never
+folded. Older owners send no mark, and all of their servers are listed.
 
 **Attribution.** A listener belongs to a thread only when its process says so.
 Nothing is guessed from working directories or port numbers.
@@ -296,7 +303,7 @@ only while the page comes from that listener, and any other site by its host.
 
 The UI uses **Ports**, **Forward Port**, **Stop Forwarding**, and **Open in Browser**,
 following the terminology of the [VS Code Ports workflow](https://code.visualstudio.com/docs/remote/ssh#_forwarding-a-port-creating-ssh-tunnel).
-The local-to-owner address mapping stays visible. An advertisement is a separate
+A forwarded row names its local address. An advertisement is a separate
 step and opens no listener; the agent tool names retain that distinction.
 This is terminology and workflow alignment, not VS Code protocol interoperability.
 Unlike VS Code’s optional restored forwards and configurable local port, v1 always
@@ -367,29 +374,31 @@ thread to call the normal tool:
 That is `advertise_service` input. `list_services` takes `{}`;
 `remove_service` takes `{"serviceId":"<returned-id>"}`. From a compatible
 remote desktop, first enable **Allow port forwarding** on the owner. Select the
-thread, expand **Ports**, click **Forward Port**, then **Open in Browser**.
-**Stop Forwarding** closes only this viewer’s forward. **Remove** (accessible
-name Remove Advertisement) withdraws the declaration for every viewer. A local
-owner shows declarations and Remove; it does not create a redundant local tunnel.
+thread, open **Ports**, and click the port to forward and open it, or choose
+**Forward Port** in the row's menu to forward it alone. **Stop Forwarding** closes
+only this viewer’s forward. **Remove Advertisement** withdraws the declaration for
+every viewer. A local owner opens the port as it is, without a redundant tunnel.
 Open is available only for HTTP(S). Closing the window disconnects its forwards. Removal revokes all viewers.
 
-The **Ports** bar appears only when the thread has an advertisement or a live
-forward. Its collapsed status shows the state without expanding:
-**Not forwarded**, **Forwarding** with the local address and an **Open** link,
-or **Forwarding is off on** the owner. A live forward tints the bar and shows an
-accent dot. The inventory response carries the owner permission (`forwarding`),
-so a blocked owner disables Forward Port with its reason before a click. On the
-owner, the response also names peers that hold a lease (`inbound`, from in-memory
-lease state), so the bar reads **Forwarded to** the peer and the row reads
-**In use by** it. Otherwise it reads **Peers can forward** or **Forwarding is off
-on this machine**, with a link to Federation settings. A thread without services
-returns before permissions or peers are read.
+**Ports** is a button in the thread header, or a tab in the sidebar once the
+operator chooses **Move to sidebar** (`[ui] thread_ports_dock`). It is never in both,
+and never on a new thread. It appears when the thread has a declaration or a server
+that is not short-lived, and stays until the operator leaves the thread. The badge
+counts servers, not ports: a process with two ports is one row. A live forward, in
+either direction, fills the badge.
+
+The inventory response carries the owner permission (`forwarding`), so a blocked
+owner's rows are read-only under one notice. On the owner, the response also names
+peers that hold a lease (`inbound`, from in-memory lease state), and the row reads
+**In use by** them. When this machine blocks forwarding, a notice links to
+Federation settings. A thread without services returns before permissions or peers
+are read.
 
 Use these repository-root verification commands with disposable fixture state:
 
 ```sh
 pnpm test apps/desktop/src/main/__tests__/federation-services.test.ts apps/desktop/src/main/__tests__/federation-services-transport.test.ts
-pnpm test apps/desktop/src/renderer/src/features/federation/__tests__/ThreadServices.test.tsx
+pnpm test apps/desktop/src/renderer/src/features/federation/__tests__/ThreadPorts.test.tsx
 pnpm test:desktop-e2e e2e/federation-services.spec.ts
 ```
 

@@ -985,10 +985,12 @@ function bindTcp(tcp: NonNullable<DesktopDomainOptions["tcp"]>, reads: Partial<O
   }
   // Discovery includes undeclared listeners. The owner verifies process
   // ownership independently of the advertised service index.
-  reads.tcpServers = async (target, { signal }) => {
+  reads.tcpServers = async (selector, { signal }) => {
     signal.throwIfAborted();
-    const servers = await services.listServers?.(local(target)) ?? unsupported();
-    return { servers: servers.slice(0, 64).map(({ serverId, port, command }) => ({ serverId, port, command })) };
+    const servers = await services.listServers?.(local(selector)) ?? unsupported();
+    return { servers: servers.slice(0, 64).map(({ serverId, port, command, shortLived }) => ({
+      serverId, port, command, ...(selector.shortLived && shortLived && { shortLived }),
+    })) };
   };
   writes.tcpStopServer = async (target, { serverId, port }, caller) => {
     if (!services.stopServer) return unsupported();

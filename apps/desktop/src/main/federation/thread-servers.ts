@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { readdir, readFile, readlink } from "node:fs/promises";
+import { uptime } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { ServiceThread, ThreadServer } from "@pwragent/shared/contracts/federation-services";
@@ -18,6 +19,17 @@ const PROBE_TIMEOUT_MS = 5000;
 const PROBE_MAX_BYTES = 32 * 1024 * 1024;
 const STOP_WAIT_MS = 5000;
 const MAX_ANCESTORS = 32;
+/** A test or a helper is gone by now. What still runs is worth listing. */
+export const SHORT_LIVED_MS = 60_000;
+/** The ports macOS and Windows pick from when a process asks for any free one. */
+const DYNAMIC_PORTS: PortRange = [49_152, 65_535];
+/** Linux counts a process's start in ticks of this rate, on every architecture we ship. */
+const LINUX_TICKS_PER_SECOND = 100;
+/** Windows counts 100 ns steps from 1601. */
+const WINDOWS_EPOCH_MS = 11_644_473_600_000;
+
+/** First and last port, both included. */
+export type PortRange = readonly [first: number, last: number];
 
 /** `started` is set where the list of listeners already tells it: Windows. */
 export type Listener = { pid: number; port: number; command: string; started?: string };
@@ -32,6 +44,10 @@ export type ServerProbe = {
    * signal goes to whatever holds the ID just after the scan that proved it.
    */
   end?(pid: number, started: string): Promise<void>;
+  /** When `started` was, on this machine's clock. */
+  startedAt?(started: string): number | undefined;
+  /** The ports this machine hands out, where they differ from `DYNAMIC_PORTS`. */
+  dynamicPorts?(): Promise<PortRange>;
 };
 type FoundServer = ThreadServer & { pid: number; started: string; marks: readonly string[] };
 
@@ -101,7 +117,21 @@ export function parsePs(output: string): Map<number, ProcessRow> {
   return rows;
 }
 
+const time = (value: number): number | undefined => Number.isFinite(value) ? value : undefined;
+/** `lstart` in the C locale, such as `Wed Dec 23 09:01:02 2026`, in local time. */
+export const macStartedAt = (started: string): number | undefined => time(Date.parse(started));
+export const linuxStartedAt = (started: string, bootedAt: number): number | undefined =>
+  time(bootedAt + Number(started) / LINUX_TICKS_PER_SECOND * 1000);
+export const windowsStartedAt = (started: string): number | undefined => time(Number(started) / 10_000 - WINDOWS_EPOCH_MS);
+
+/** `/proc/sys/net/ipv4/ip_local_port_range`, which an administrator may change. */
+export function parsePortRange(output: string): PortRange {
+  const [first, last] = output.trim().split(/\s+/u).map(Number);
+  return first && last && first <= last ? [first, last] : DYNAMIC_PORTS;
+}
+
 const macProbe: ServerProbe = {
+  startedAt: macStartedAt,
   async listeners() {
     // Node raises the descriptor limit, and lsof closes each possible one first.
     const { stdout } = await run("/bin/sh", ["-c", "ulimit -n 256; exec /usr/sbin/lsof -nP -iTCP -sTCP:LISTEN -Fpcn"],
@@ -152,6 +182,8 @@ function linuxProbe(): ServerProbe {
   }
   return {
     processes,
+    startedAt: (started) => linuxStartedAt(started, Date.now() - uptime() * 1000),
+    dynamicPorts: async () => parsePortRange(await text("/proc/sys/net/ipv4/ip_local_port_range")),
     async listeners() {
       const [v4, v6, rows] = await Promise.all([text("/proc/net/tcp"), text("/proc/net/tcp6"), processes()]);
       const ports = new Map([...parseProcNetTcp(v4), ...parseProcNetTcp(v6)]);
@@ -206,6 +238,7 @@ export function windowsProbe(helper: (...args: string[]) => Promise<string>): Se
   return {
     listeners: async () => (latest = parseWindowsServers(await helper("--thread-servers", ...WINDOWS_VARIABLES))).listeners,
     processes: async () => latest?.processes ?? new Map<number, ProcessRow>(),
+    startedAt: windowsStartedAt,
     end: async (pid, started) => {
       await helper("--end-process", String(pid), started).catch((cause: unknown) => {
         throw new Error("Windows did not let PwrAgent stop this server. Stop it in its terminal, or ask the agent.", { cause });
@@ -243,6 +276,7 @@ export class ThreadServers {
   private proof?: Promise<FoundServer[]>;
   /** Owners of the processes listening now, so a repeated scan needs no process table. */
   private known = new Map<number, { started: string; marks: readonly string[] }>();
+  private dynamicPorts?: PortRange;
 
   constructor(private readonly options: {
     probe?: ServerProbe;
@@ -261,7 +295,10 @@ export class ThreadServers {
     const now = this.now();
     const servers = scanned && scanned.at <= now && now - scanned.at < THREAD_SERVER_SCAN_MS ? scanned.servers
       : await this.scan() ?? this.scanned?.servers ?? [];
-    return this.owned(servers, thread).map(({ serverId, port, command }) => ({ serverId, port, command }));
+    // Judged per answer, not per scan, so a server that stays up loses the mark on time.
+    return this.owned(servers, thread).map((server) => ({
+      serverId: server.serverId, port: server.port, command: server.command, ...(this.shortLived(server) && { shortLived: true as const }),
+    }));
   }
 
   /** Whether the thread runs a server on `port` now. */
@@ -302,6 +339,14 @@ export class ThreadServers {
     return servers.filter((server) => server.marks.includes(mark) && !blocked.includes(server.port));
   }
 
+  /** Tests and helpers take whatever port is free. A server someone will open names its own, or stays up. */
+  private shortLived({ port, started }: FoundServer): boolean {
+    const [first, last] = this.dynamicPorts ?? DYNAMIC_PORTS;
+    const startedAt = this.probe?.startedAt?.(started);
+    // A start in the future is a clock that moved, which says nothing about age.
+    return port >= first && port <= last && startedAt !== undefined && Math.abs(this.now() - startedAt) < SHORT_LIVED_MS;
+  }
+
   private scan(verify = false): Promise<FoundServer[] | undefined> {
     return this.pending ??= this.read(verify).finally(() => { this.pending = undefined; });
   }
@@ -327,6 +372,7 @@ export class ThreadServers {
     if (!probe) return [];
     try {
       const listeners = (await probe.listeners()).filter(({ port }) => port >= SERVICE_MIN_PORT);
+      this.dynamicPorts ??= await probe.dynamicPorts?.();
       const known = new Map<number, { started: string; marks: readonly string[] }>();
       // Windows soon gives a free process ID to another process.
       const unfamiliar = ({ pid, started }: Listener) =>

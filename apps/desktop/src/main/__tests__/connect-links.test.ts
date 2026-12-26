@@ -451,14 +451,14 @@ describe("a page behind an iPhone's localhost link", () => {
 async function nativeOwner(routed: boolean, version?: number, tcpVersion?: number) {
   const fixture = await setup();
   const { runtime } = fixture;
-  const state = { started: "first", running: true };
+  const state: { started: string; running: boolean; startedAt?: number } = { started: "first", running: true };
   const signal = vi.fn(() => { state.running = false; });
   const listeners = vi.fn(async () => state.running ? [{ pid: 42, port: 4000, command: "node" }] : []);
   const servers = new ThreadServers({
     self: 1, alive: () => state.running, signal,
     probe: { listeners, processes: async () => new Map([[42, {
       pid: 42, pgid: 42, ppid: 1, started: state.started, marks: ["codex:t"],
-    }]]) },
+    }]]), startedAt: () => state.startedAt },
   });
   const trace: string[] = [];
   const net = await network(routed, false, undefined, (to, from, frame) => {
@@ -508,6 +508,17 @@ it.each([false, true])("discovers and stops only the owner's verified server ove
   expect(h.rpcFor).not.toHaveBeenCalled();
   expect(h.legacy).not.toHaveBeenCalled();
 });
+
+it.each([false, true].flatMap(routed => [{ routed, version: undefined }, { routed, version: 11 }]))(
+  "carries the short-lived mark only from an owner that knows it ($version, routed $routed)", async ({ routed, version }) => {
+    const h = await nativeOwner(routed, version);
+    h.process.startedAt = Date.now();
+    h.listeners.mockResolvedValue([{ pid: 42, port: 50_000, command: "node" }, { pid: 42, port: 4000, command: "node" }]);
+    expect((await h.watch()).servers).toEqual([
+      { serverId: "42:first", port: 4000, command: "node" },
+      { serverId: "42:first", port: 50_000, command: "node", ...(version === undefined && { shortLived: true }) },
+    ]);
+  });
 
 it.each([false, true])("never sends a remote stop to this machine on a native session (routed %s)", async routed => {
   const h = await nativeOwner(routed);
