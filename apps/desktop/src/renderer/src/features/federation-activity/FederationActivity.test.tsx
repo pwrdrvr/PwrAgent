@@ -9,6 +9,8 @@ import type {
 } from "@pwragent/shared/contracts/federation";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { FederationConnections } from "./FederationConnections";
+import { federationInstanceChips } from "./FederationInstanceChips";
+import { FederationStarMapPreview } from "./FederationStarMapPreview";
 import { FederationStatusControl } from "./FederationStatusControl";
 import { FederationActivityScreen } from "./FederationActivityWindow";
 
@@ -636,6 +638,23 @@ describe("Activity report controls", () => {
       "192.168.1.30:54321 → 192.168.1.10:47830",
       "Click to open on the Star Map",
     ].join("\n")));
+  });
+
+  it.each(["body", "machine chip"])("keeps the open tooltip of a %s current when its link moves to native QUIC", (trigger) => {
+    const preview = (link: Partial<FederationActiveConnection>) => <FederationStarMapPreview
+      chips={federationInstanceChips({
+        enabled: true, role: "gateway", status: "connected", instanceId: "local",
+        peers: [{ id: "laptop", label: "Laptop", role: "client", status: "connected", capabilities: [] }],
+        activeConnections: [{ peerId: "laptop", direction: "incoming", ...link }],
+      })} onOpen={vi.fn()} onOpenInstance={vi.fn()} />;
+    const { rerender } = render(preview({ carrier: "websocket", remoteAddress: "192.168.1.30:54321" }));
+    if (trigger === "body") fireEvent.focus(screen.getByRole("button", { name: /^Open Laptop / }));
+    else fireEvent.mouseEnter(screen.getByRole("group", { name: "Machines" }).children[0]);
+    const heading = () => screen.getByRole("tooltip").textContent?.split("\n")[0];
+    expect(heading()).toBe("Laptop · Direct LAN · WebSocket · incoming");
+    // The next poll, with the pointer or focus still in place.
+    rerender(preview({ carrier: "quic", path: { kind: "direct-lan", rttMs: 7 } }));
+    expect(heading()).toBe("Laptop · Direct LAN · QUIC · 7 ms · incoming");
   });
 
   it("keeps the profile apart from the host, draws only direct connections solid, and spreads a small federation", async () => {
