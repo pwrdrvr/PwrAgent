@@ -219,9 +219,6 @@ export function createDesktopEventPublisher({
     let ended: string | undefined;
     let lastMidTurnRotateAt: number | undefined;
     let pendingMidTurnRotate = false;
-    // A row of an earlier turn changed. Viewers keep earlier turns while a
-    // turn runs, so only a reset at its end makes them reread that row.
-    let earlierTurnChanged = false;
     let pendingMidTurnTimer: ReturnType<typeof setTimeout> | undefined;
     let closed = false;
     const admitted = "pending:" + scope.threadId;
@@ -265,9 +262,8 @@ export function createDesktopEventPublisher({
       }
     }
     function start(turnId: string) {
-      const rotate = pendingMidTurnRotate || earlierTurnChanged;
+      const rotate = pendingMidTurnRotate;
       clearPendingMidTurnRotate();
-      earlierTurnChanged = false;
       lastMidTurnRotateAt = undefined;
       active = turnId;
       window.clear(true);
@@ -290,7 +286,6 @@ export function createDesktopEventPublisher({
     }
     function reset() {
       clearPendingMidTurnRotate();
-      earlierTurnChanged = false;
       lastMidTurnRotateAt = undefined;
       window.clear();
       active = undefined;
@@ -340,7 +335,9 @@ export function createDesktopEventPublisher({
           const { item, turnId } = notification.params;
           arrived(turnId ?? undefined);
           if (active && turnId && turnId !== active) {
-            if (!item || typeof item !== "object" || !("type" in item) || item.type !== "agentMessage") earlierTurnChanged = true;
+            // A row of an earlier turn changed, so followers reread it. Repeated
+            // text of a turn that is over changes nothing.
+            if (!item || typeof item !== "object" || !("type" in item) || item.type !== "agentMessage") rotateMidTurn();
             return;
           }
           // A full item can establish a missing prefix even while the
@@ -390,7 +387,7 @@ export function createDesktopEventPublisher({
           } else if (status !== "interrupted" && status !== "failed" && status !== "completed") return reset();
           // Flush any coalesced mid-turn tool/metadata completions at turn end
           // so the viewer never misses completed tool rows.
-          if (pendingMidTurnRotate || earlierTurnChanged) return reset();
+          if (pendingMidTurnRotate) return reset();
           clearPendingMidTurnRotate();
           lastMidTurnRotateAt = undefined;
           window.clear();

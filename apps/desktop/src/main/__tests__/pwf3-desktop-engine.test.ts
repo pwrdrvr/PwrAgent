@@ -1,5 +1,6 @@
 import { declareNativeThreadService, leaseNativeThreadService, listNativeThreadServices } from "../federation/pwf3-desktop-remote-services";
 import { entrySegments, installImages } from "../federation/pwf3-history-entry";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { AppServerReadThreadResponse } from "@pwragent/shared/contracts/normalized-app-server";
 import { localEngine, ownerCapabilities } from "../app-server/owner-capabilities";
 import { readThreadForPeer } from "../federation/federation-owner-thread-reads";
@@ -14,7 +15,7 @@ import fc from "fast-check";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
 import * as navigation from "../app-server/navigation-query-source";
-import { Pwf3GrantScope, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_EARLIER_TURNS_VERSION, Pwf3GrantScope, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import { measureSqliteWrites } from "@pwragent/sqlite-storage/sqlite-write-metrics";
 import { canonicalDurableSteerRequest, canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
@@ -1790,6 +1791,62 @@ it.each([[0], [3], [1, 1], [1], [1, 2]].map(offsets => ({ offsets })))(
     }
   },
 );
+
+// The owner, its journal and the wire are real here, and each read makes its
+// own backend and client, as the runtime does.
+it.each([
+  { routed: false, version: undefined }, { routed: true, version: undefined }, { routed: false, version: 15 }, { routed: true, version: 15 },
+])("rereads one turn mid-turn and still shows a late edit to a settled one (gateway $routed, owner version $version)", async ({ routed, version }) => {
+  const { openBackend, owner, client } = await network(routed, false, undefined, undefined, version);
+  expect(client.threadsVersion).toBe(version ?? PWF3_EARLIER_TURNS_VERSION);
+  const row = (turnId: string, id: string, label: string, status: "completed" | "in_progress") => ({
+    type: "activity", id, summary: "work", status: "completed", turn: { id: turnId, status },
+    details: [{ kind: "command", id, label, status: "completed" }],
+  });
+  const completed = (turnId: string) => {
+    for (const listener of owner.listeners) {
+      listener({ backend: "codex", notification: { method: "item/completed",
+        params: { threadId: "t", turnId, item: { id: turnId, type: "commandExecution" } } } } as AgentEvent);
+    }
+  };
+  // The owner reads one turn more than it sends, to find the boundary.
+  const snapshot = vi.spyOn(ownerCapabilities(owner.desktop.registry).history, "snapshot");
+  const read = async () => {
+    snapshot.mockClear();
+    const { replay } = await openBackend().readThread({ ...thread, limit: 20 });
+    return { labels: replay.entries.flatMap(entry => entry.type === "activity" ? entry.details.map(detail => detail.label) : []),
+      turns: snapshot.mock.calls.map(([{ limit }]) => limit! - 1) };
+  };
+  owner.entries.splice(0, owner.entries.length, row("one", "a", "first", "completed"), row("active", "b", "tool 1", "in_progress"));
+  expect(await read()).toEqual({ labels: ["first", "tool 1"], turns: [20] });
+
+  owner.entries.push(row("active", "c", "tool 2", "in_progress"));
+  completed("active");
+  expect(await read()).toEqual({ labels: ["first", "tool 1", "tool 2"], turns: [version ? 20 : 1] });
+
+  owner.entries[0] = row("one", "a", "first, with files", "completed");
+  completed("one");
+  expect(await read()).toEqual({ labels: ["first, with files", "tool 1", "tool 2"], turns: version ? [20] : [1, 20] });
+  completed("active");
+  expect(await read()).toEqual({ labels: ["first, with files", "tool 1", "tool 2"], turns: [version ? 20 : 1] });
+});
+
+// A read can move to a route through an older gateway after the client was made.
+it("rereads the page without a revision when the route refuses one", async () => {
+  const { backend, owner, client } = await network(false);
+  owner.entries.splice(0, owner.entries.length,
+    { type: "message", id: "a", role: "assistant", text: "done", turn: { id: "one", status: "completed" } },
+    { type: "message", id: "b", role: "user", text: "go", turn: { id: "active", status: "in_progress" } });
+  const send = client.history.read;
+  const read = vi.spyOn(client.history, "read").mockImplementation(async (request, ...rest) => request.earlierRevision
+    ? { ok: false, error: { code: E.ERR_PROFILE_UNSUPPORTED } } as Awaited<ReturnType<typeof send>> : send(request, ...rest));
+  const fallback = new DesktopRemoteBackend(() => client, () => [], new FederationRpcEndpoint({
+    localInstanceId: "viewer", remoteInstanceId: "owner", sendEnvelope: vi.fn(),
+  }));
+  expect((await fallback.readThread(thread)).replay.entries.map(entry => entry.id)).toEqual(["a", "b"]);
+  expect(read).toHaveBeenCalledTimes(2);
+  expect((await backend.readThread(thread)).replay.entries).toHaveLength(2);
+});
 
 it("downloads each image of a turn once when that turn ends", async () => {
   const { client, legacy } = await network(false);
