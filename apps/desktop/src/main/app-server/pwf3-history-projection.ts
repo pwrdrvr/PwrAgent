@@ -2,12 +2,12 @@ import { randomBytes } from "node:crypto";
 import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
 import { WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import {
-  history, historyWindow, resourceRef, type ReplayCursor, type ThreadKey,
+  history, resourceRef, type latestHistoryWindow, type ReplayCursor, type ThreadKey,
 } from "@pwragent/shared/contracts/pwf3-registry";
 import { encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 
 export type HistoryRequest = Infer<typeof history>;
-export type HistoryWindow = Infer<typeof historyWindow>;
+export type HistoryWindow = Infer<typeof latestHistoryWindow>;
 type Turn = HistoryWindow["turns"][number];
 export type HistorySegment = Turn["items"][number];
 export interface ReplyRequest {
@@ -28,6 +28,8 @@ export interface HistorySnapshot {
   readonly length: number;
   readonly previousCursor?: string;
   readonly hasEarlier?: boolean;
+  // Where the journal last recorded a change outside the running turn.
+  readonly earlierRevision?: ReplayCursor;
   indexOf(turnId: string): number;
   at(index: number): { turnId: string; items: IndexedSegments; revision?: string; size?: number };
 }
@@ -145,7 +147,9 @@ export class HistoryProjection {
     if (signal.aborted) return failure(E.ERR_CANCELLED);
     if (!view) return failure(gap ? E.ERR_CURSOR_EXPIRED : E.ERR_RESOURCE_NOT_FOUND);
     const snapshot = { ...view.snapshot };
-    const window: HistoryWindow = { turns: [], snapshot };
+    const window: HistoryWindow = {
+      turns: [], snapshot, ...(request.earlierRevision && view.earlierRevision && { earlierRevision: { ...view.earlierRevision } }),
+    };
     const matches = (position: Position) => position.thread.threadId === thread.threadId
       && position.thread.backend === thread.backend && position.snapshotId === view.snapshotId
       && position.snapshot.epoch === snapshot.epoch && position.snapshot.seq === snapshot.seq

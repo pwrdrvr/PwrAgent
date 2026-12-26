@@ -17,7 +17,7 @@ import { CELESTIAL_ICON_IDS } from "./celestial";
 import { fleetConfiguration, fleetConfigured, fleetDispatch, fleetDispatched, fleetRequest, fleetStatus } from "./pwf3-factory-fleet";
 import {
   Pwf3CollectionId as Id, Pwf3CoreFeature as Feature, Pwf3GrantScope, PWF3_CORE_FEATURE_MASK, PWF3_LENS_RANGE_VERSION,
-  PWF3_LAUNCH_ORIGIN_VERSION, PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, PWF3_SHORT_LIVED_SERVERS_VERSION,
+  PWF3_EARLIER_TURNS_VERSION, PWF3_LAUNCH_ORIGIN_VERSION, PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, PWF3_SHORT_LIVED_SERVERS_VERSION,
   WireErrorCode as E, wireRetryable,
   type DetCbor,
 } from "./pwf3";
@@ -736,7 +736,10 @@ export const history = refine(row({
   thread: threadKey, limit, beforeTurnId: opt(id), gapCursor: opt(cursor), desktop: opt(lit(true)),
   // CONNECT v9. Count the images of each message for a phone that asks.
   images: opt(lit(true)),
-}), "one history continuation", v => (v.beforeTurnId === undefined || v.gapCursor === undefined) && !(v.desktop && v.images));
+  // THREADS_CORE v16. Ask when the turns before the running one last changed.
+  earlierRevision: opt(lit(true)),
+}), "one history continuation", v => (v.beforeTurnId === undefined || v.gapCursor === undefined) && !(v.desktop && v.images)
+  && (!v.earlierRevision || (!!v.desktop && v.beforeTurnId === undefined && v.gapCursor === undefined)));
 const segment = {
   itemId: id, role: one("user", "assistant", "tool", "system", "developer"),
   content: union(body, resourceRef), origin: id, offset: u32,
@@ -755,9 +758,14 @@ const imageHistory = row({
   turns: array(row({ ...turnFields, items: array(row({ ...segment, images: opt(integer(1, 255)) }), 512) }), 200),
   earlierTurnId: opt(id), gapCursor: opt(cursor), snapshot: replayCursor,
 });
-export const historyWindow = row({
+const historyWindowFields = {
   turns: array(desktopTurn, 200), earlierTurnId: opt(id), gapCursor: opt(cursor), snapshot: replayCursor,
-});
+};
+export const historyWindow = row(historyWindowFields);
+// Only a reader that sets `earlierRevision` can receive key 5. The value is
+// opaque. Two equal values prove that no change was reported outside the
+// running turn between the two reads.
+export const latestHistoryWindow = row({ ...historyWindowFields, earlierRevision: opt(replayCursor) });
 
 // §8.9. Each key is a native discriminator. The migration inventory lives
 // exclusively in tests. Keep selector and result together for each query.
@@ -2160,7 +2168,8 @@ function buildRegistry() {
   register("thread.describe", 2, 1n, describe, detail, {}, request => ({ responseSchema: descriptionFor(request) }));
   register("thread.history", 2, 3n, history, portableHistory, {}, request =>
     request.images ? { additionalProfiles: [[ProfileId.CONNECT, 9]], responseSchema: imageHistory }
-      : request.desktop ? { profileVersion: 4, responseSchema: historyWindow } : {});
+      : request.earlierRevision ? { profileVersion: PWF3_EARLIER_TURNS_VERSION, responseSchema: latestHistoryWindow }
+        : request.desktop ? { profileVersion: 4, responseSchema: historyWindow } : {});
   register("search.threads", 1, 3n, ownerSearchRequest, ownerSearchSummary, {
     profileVersion: 2, additionalProfiles: [[2, 5]], streaming: "server_stream", coreFeatureBits: Feature.CORE_RPC_CANCEL, streamItemSchema: ownerSearchHit,
   });

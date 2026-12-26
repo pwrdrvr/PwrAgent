@@ -7,7 +7,7 @@ import { eventFields, eventFrame, openParams, subscriptionMethod } from "@pwrage
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { FederationInstanceId } from "@pwragent/shared/contracts/federation";
 import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
-import { Pwf3FrameType } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_EARLIER_TURNS_VERSION, Pwf3FrameType } from "@pwragent/shared/contracts/pwf3";
 import { PeerRole, validatePwf3StreamItem, type ReplayCursor } from "@pwragent/shared/contracts/pwf3-registry";
 import { navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
 import type { HistoryWindow } from "../app-server/pwf3-history-projection";
@@ -16,6 +16,7 @@ import { DesktopRemoteBackend, type DesktopNativeClient } from "../federation/pw
 import { createDesktopEventPublisher } from "../federation/pwf3-desktop-event-publisher";
 import { NativeEventSubscriptionManager } from "../federation/pwf3-desktop-remote-services";
 import { entrySegments } from "../federation/pwf3-history-entry";
+import { createHistoryJournal } from "../federation/pwf3-history-journal";
 import { dstRunCount } from "./helpers/dst-kit";
 
 const { SUB_OPEN, SUB_RESET, EVENT_BATCH } = Pwf3FrameType.EventStream;
@@ -73,7 +74,43 @@ interface TurnSpec {
   entries: AppServerThreadEntry[];
 }
 
-function makeNativeReadClient(turnsSource: () => readonly TurnSpec[], snapshotSource: () => ReplayCursor) {
+// The owner's real journal, fed the events its backend reports.
+function makeJournal(turns: readonly TurnSpec[]) {
+  const running = () => {
+    const latest = turns.at(-1);
+    return latest?.entries.some((entry) => entry.turn?.status === "in_progress") ? latest.turnId : undefined;
+  };
+  const journal = createHistoryJournal(running);
+  const report = (method: string, params: object = {}) => journal.record(
+    THREAD.backend,
+    { method, params: { threadId: THREAD.threadId, ...params } } as AgentEvent["notification"],
+  );
+  return {
+    running,
+    report,
+    snapshot: () => journal.cursor(THREAD),
+    earlierRevision: () => journal.earlierRevision(THREAD),
+  };
+}
+
+/** What Claude does when a finished task's files arrive after the row settled. */
+function addLateFiles(turn: TurnSpec, uri: string) {
+  turn.entries = turn.entries.map((entry) => entry.type === "activity"
+    ? {
+        ...entry,
+        details: entry.details.map((detail) => ({
+          ...detail,
+          outputFiles: [{ kind: "resource" as const, server: "reports", name: "Summary", uri }],
+        })),
+      }
+    : entry);
+}
+
+function makeNativeReadClient(
+  turnsSource: () => readonly TurnSpec[],
+  snapshotSource: () => ReplayCursor,
+  earlierRevision?: () => ReplayCursor,
+) {
   let historyReadCalls = 0;
   let turnsTransferred = 0;
   const sessionAbort = new AbortController();
@@ -85,11 +122,14 @@ function makeNativeReadClient(turnsSource: () => readonly TurnSpec[], snapshotSo
   const client = {
     peer: "owner",
     desktopHistory: true,
+    threadsVersion: earlierRevision ? PWF3_EARLIER_TURNS_VERSION : PWF3_EARLIER_TURNS_VERSION - 1,
     sessionSignal: sessionAbort.signal,
     shareRead: <T>(_request: unknown, run: () => Promise<T>) => run(),
     history: {
-      async read(request: { limit: number; beforeTurnId?: string; desktop?: boolean }) {
+      async read(request: { limit: number; beforeTurnId?: string; desktop?: boolean; earlierRevision?: true }) {
         historyReadCalls += 1;
+        // An older owner refuses a field it does not know.
+        if (request.earlierRevision && !earlierRevision) throw new Error("Unexpected revision request");
         const all = turnsSource();
         const end = request.beforeTurnId
           ? all.findIndex((turn) => turn.turnId === request.beforeTurnId)
@@ -105,6 +145,7 @@ function makeNativeReadClient(turnsSource: () => readonly TurnSpec[], snapshotSo
             items: turn.entries.flatMap((entry) => entrySegments(entry)),
           })),
           ...(start > 0 ? { earlierTurnId: slice[0]?.turnId } : {}),
+          ...(request.earlierRevision && { earlierRevision: earlierRevision?.() }),
         };
         return { ok: true as const, value: page };
       },
@@ -251,16 +292,16 @@ describe("PWFv3 SUB_RESET amplification controlled scaling probes (K = 5, 10, 20
     }
   });
 
-  it("transfers O(K + page_size) turns instead of O(K * page_size) across K = 5, 10, 20 spaced mid-turn refreshes on a 20-turn thread", async () => {
+  it.each([false, true])("transfers O(K + page_size) turns instead of O(K * page_size) when the owner confirms earlier turns, across K = 5, 10, 20 spaced mid-turn refreshes on a 20-turn thread (confirms %s)", async (confirms) => {
     const pageSize = 20;
     const transferredByK: number[] = [];
 
     for (const toolCount of [5, 10, 20]) {
-      let epoch = 1n;
       const turns: TurnSpec[] = Array.from({ length: pageSize - 1 }, (_, i) => makeTurn(i, "completed"));
       turns.push(makeTurn(pageSize - 1, "in_progress", 0));
 
-      const harness = makeNativeReadClient(() => turns, () => ({ epoch, seq: 0n }));
+      const journal = makeJournal(turns);
+      const harness = makeNativeReadClient(() => turns, journal.snapshot, confirms ? journal.earlierRevision : undefined);
       // Initial cold hydration loads the 20-turn page.
       const initial = await harness.backend.readThread({ ...THREAD, limit: pageSize });
       expect(initial.replay.entries).toHaveLength((pageSize - 1) * 2 + 1);
@@ -269,28 +310,28 @@ describe("PWFv3 SUB_RESET amplification controlled scaling probes (K = 5, 10, 20
 
       // Simulate K spaced tool-call refreshes (every refresh hits readThread(limit: 20)).
       for (let tool = 1; tool <= toolCount; tool += 1) {
-        epoch += 1n;
         turns[turns.length - 1] = makeTurn(pageSize - 1, "in_progress", tool);
+        journal.report("item/completed", { turnId: `turn-${pageSize - 1}` });
+        journal.report("thread/status/changed");
         const refreshed = await harness.backend.readThread({ ...THREAD, limit: pageSize });
         expect(refreshed.threadStatus).toBe("active");
         expect(refreshed.replay.entries.at(-1)?.id).toBe(`tool:turn-${pageSize - 1}:${tool - 1}`);
       }
-      expect(harness.counters().turnsTransferred).toBe(toolCount);
+      expect(harness.counters().turnsTransferred).toBe(confirms ? toolCount : toolCount * pageSize);
       // The turn-completion refresh probes once, then rereads the full page.
-      epoch += 1n;
       turns[turns.length - 1] = makeTurn(pageSize - 1, "completed", toolCount);
+      journal.report("turn/completed", { turnId: `turn-${pageSize - 1}` });
       const completed = await harness.backend.readThread({ ...THREAD, limit: pageSize });
       expect(completed.threadStatus).toBe("idle");
       expect(completed.replay.entries.at(-1)?.id).toBe(`assistant:turn-${pageSize - 1}`);
 
-      const { turnsTransferred } = harness.counters();
-      transferredByK.push(turnsTransferred);
-      // Exactly 1 turn per mid-turn refresh, plus one probe and one page for
-      // completion, eliminating the * page_size (20x) multiplier.
-      expect(turnsTransferred).toBe(toolCount + 1 + pageSize);
+      transferredByK.push(harness.counters().turnsTransferred);
     }
 
-    expect(transferredByK).toEqual([26, 31, 41]);
+    // Exactly 1 turn per mid-turn refresh, plus one probe and one page for
+    // completion, eliminating the * page_size (20x) multiplier. An older owner
+    // cannot confirm the earlier turns, so its viewer rereads each page.
+    expect(transferredByK).toEqual(confirms ? [26, 31, 41] : [120, 220, 420]);
   });
 
   it("scopes NativeEventSubscriptionManager resets to the reset thread without triggering peer-wide navigation or cross-thread invalidations", () => {
@@ -360,6 +401,7 @@ describe("Incremental readNativeThread differential oracle MBT", () => {
     | { kind: "finishTurn"; status: "completed" | "failed" | "cancelled" }
     | { kind: "rewind"; dropCount: number }
     | { kind: "completeEarlierTask" }
+    | { kind: "lateFiles"; turn: number }
     | { kind: "read"; limit: number };
 
   const historyOpArb: fc.Arbitrary<HistoryOp> = fc.oneof(
@@ -371,22 +413,24 @@ describe("Incremental readNativeThread differential oracle MBT", () => {
     }),
     fc.record({ kind: fc.constant("rewind" as const), dropCount: fc.integer({ min: 1, max: 3 }) }),
     fc.constant({ kind: "completeEarlierTask" as const }),
+    fc.record({ kind: fc.constant("lateFiles" as const), turn: fc.nat({ max: 5 }) }),
     fc.record({ kind: fc.constant("read" as const), limit: fc.constantFrom(1, 2, 4, 10) }),
   );
 
-  it("always matches a fresh uncached readNativeThread across tool appends, completions, new turns, rewinds, and outliving tasks", async () => {
+  it("always matches a fresh uncached readNativeThread across tool appends, completions, new turns, rewinds, outliving tasks, and late edits to settled turns", async () => {
     await fc.assert(
       fc.asyncProperty(
         fc.array(historyOpArb, { minLength: 4, maxLength: 24, size: "max" }),
-        async (ops) => {
+        fc.boolean(),
+        async (ops, confirms) => {
           let turnCounter = 0;
           let toolCounter = 0;
-          let epoch = 1n;
-          const turns: TurnSpec[] = [makeTurn(turnCounter++, "completed")];
-          const cachedHarness = makeNativeReadClient(() => turns, () => ({ epoch, seq: 0n }));
+          let fileCounter = 0;
+          const turns: TurnSpec[] = [makeTurn(turnCounter++, "completed", 1)];
+          const journal = makeJournal(turns);
+          const cachedHarness = makeNativeReadClient(() => turns, journal.snapshot, confirms ? journal.earlierRevision : undefined);
 
           for (const op of ops) {
-            epoch += 1n;
             if (op.kind === "startTurn") {
               const latest = turns.at(-1);
               if (latest && latest.entries.some((e) => e.turn?.status === "in_progress")) continue;
@@ -404,6 +448,7 @@ describe("Incremental readNativeThread differential oracle MBT", () => {
                 });
               }
               turns.push(newTurn);
+              journal.report("turn/started", { turn: { id: newTurn.turnId } });
             } else if (op.kind === "appendTool") {
               const latest = turns.at(-1);
               if (!latest || !latest.entries.some((e) => e.turn?.status === "in_progress")) continue;
@@ -417,6 +462,7 @@ describe("Incremental readNativeThread differential oracle MBT", () => {
                 details: [{ id: `tool:${latest.turnId}:${toolCounter}`, kind: "command", label: `cmd ${toolCounter}`, status: "completed" }],
                 turn: latest.entries[0]?.turn,
               });
+              journal.report("item/completed", { turnId: latest.turnId });
             } else if (op.kind === "finishTurn") {
               const latest = turns.at(-1);
               if (!latest || !latest.entries.some((e) => e.turn?.status === "in_progress")) continue;
@@ -435,10 +481,12 @@ describe("Incremental readNativeThread differential oracle MBT", () => {
                 createdAt: 3_000,
                 turn: settled,
               });
+              journal.report("turn/completed", { turnId: latest.turnId });
             } else if (op.kind === "rewind") {
               if (turns.length <= 1) continue;
               const keep = Math.max(1, turns.length - op.dropCount);
               turns.splice(keep);
+              journal.report("thread/rewound");
             } else if (op.kind === "completeEarlierTask") {
               for (const turn of turns.slice(0, -1)) {
                 turn.entries = turn.entries.map((entry) =>
@@ -450,10 +498,17 @@ describe("Incremental readNativeThread differential oracle MBT", () => {
                       }
                     : entry,
                 );
+                journal.report("item/completed", { turnId: turn.turnId });
               }
+            } else if (op.kind === "lateFiles") {
+              const turn = turns[op.turn];
+              if (!turn || turn.turnId === journal.running()) continue;
+              fileCounter += 1;
+              addLateFiles(turn, `reports:${fileCounter}`);
+              journal.report("item/completed", { turnId: turn.turnId });
             } else {
               const actual = await cachedHarness.backend.readThread({ ...THREAD, limit: op.limit });
-              const oracleHarness = makeNativeReadClient(() => turns, () => ({ epoch, seq: 0n }));
+              const oracleHarness = makeNativeReadClient(() => turns, journal.snapshot);
               const expected = await oracleHarness.backend.readThread({ ...THREAD, limit: op.limit });
               expect(actual.threadStatus).toBe(expected.threadStatus);
               expect(actual.replay.threadStatus).toBe(expected.replay.threadStatus);
@@ -476,47 +531,71 @@ describe("Incremental readNativeThread differential oracle MBT", () => {
             { kind: "startTurn", inProgressTaskInEarlier: true },
             { kind: "rewind", dropCount: 1 },
             { kind: "read", limit: 4 },
-          ]],
+          ], true],
+          // A settled turn gains files while a later turn runs.
+          [[
+            { kind: "startTurn", inProgressTaskInEarlier: false },
+            { kind: "read", limit: 4 },
+            { kind: "lateFiles", turn: 0 },
+            { kind: "read", limit: 4 },
+          ], true],
         ],
       },
     );
   });
 
   it("shows a late edit to a settled turn once the running turn ends", async () => {
-    let epoch = 1n;
     const turns: TurnSpec[] = [makeTurn(0, "completed", 1), makeTurn(1, "in_progress")];
-    const cachedHarness = makeNativeReadClient(() => turns, () => ({ epoch, seq: 0n }));
+    const journal = makeJournal(turns);
+    const cachedHarness = makeNativeReadClient(() => turns, journal.snapshot, journal.earlierRevision);
     await cachedHarness.backend.readThread({ ...THREAD, limit: 10 });
 
     // Claude adds a finished task's files to the completed row that started
     // it, which can belong to an earlier turn than the running one.
-    epoch += 1n;
-    turns[0]!.entries = turns[0]!.entries.map((entry) => entry.type === "activity"
-      ? {
-          ...entry,
-          details: entry.details.map((detail) => ({
-            ...detail,
-            outputFiles: [{ kind: "resource" as const, server: "reports", name: "Summary", uri: "reports:1" }],
-          })),
-        }
-      : entry);
+    addLateFiles(turns[0]!, "reports:1");
+    journal.report("item/completed", { turnId: "turn-0" });
     turns[1] = makeTurn(1, "completed");
+    journal.report("turn/completed", { turnId: "turn-1" });
 
     const completed = await cachedHarness.backend.readThread({ ...THREAD, limit: 10 });
-    const fresh = await makeNativeReadClient(() => turns, () => ({ epoch, seq: 0n }))
+    const fresh = await makeNativeReadClient(() => turns, journal.snapshot)
       .backend.readThread({ ...THREAD, limit: 10 });
     expect(JSON.stringify(fresh.replay.entries)).toContain("reports:1");
     expect(completed.replay.entries).toEqual(fresh.replay.entries);
   });
 
+  it("shows a late edit to a settled turn while a later turn still runs", async () => {
+    const turns: TurnSpec[] = [makeTurn(0, "completed", 1), makeTurn(1, "in_progress")];
+    const journal = makeJournal(turns);
+    const harness = makeNativeReadClient(() => turns, journal.snapshot, journal.earlierRevision);
+    await harness.backend.readThread({ ...THREAD, limit: 10 });
+
+    addLateFiles(turns[0]!, "reports:1");
+    journal.report("item/completed", { turnId: "turn-0" });
+    turns[1] = makeTurn(1, "in_progress", 1);
+    journal.report("item/completed", { turnId: "turn-1" });
+
+    harness.resetCounters();
+    const edited = await harness.backend.readThread({ ...THREAD, limit: 10 });
+    const fresh = await makeNativeReadClient(() => turns, journal.snapshot).backend.readThread({ ...THREAD, limit: 10 });
+    expect(edited.threadStatus).toBe("active");
+    expect(JSON.stringify(fresh.replay.entries)).toContain("reports:1");
+    expect(edited.replay.entries).toEqual(fresh.replay.entries);
+    // One probe, then the page. The next refresh is back to one turn.
+    expect(harness.counters().turnsTransferred).toBe(3);
+    harness.resetCounters();
+    await harness.backend.readThread({ ...THREAD, limit: 10 });
+    expect(harness.counters().turnsTransferred).toBe(1);
+  });
+
   it("recovers cleanly on rewind without duplicating the preceding turn (MBT counterexample)", async () => {
-    let epoch = 1n;
     const turns: TurnSpec[] = [
       makeTurn(0, "completed"),
       makeTurn(1, "completed"),
       makeTurn(2, "in_progress", 0),
     ];
-    const cachedHarness = makeNativeReadClient(() => turns, () => ({ epoch, seq: 0n }));
+    const journal = makeJournal(turns);
+    const cachedHarness = makeNativeReadClient(() => turns, journal.snapshot, journal.earlierRevision);
 
     const initial = await cachedHarness.backend.readThread({ ...THREAD, limit: 10 });
     expect(initial.threadStatus).toBe("active");
@@ -530,11 +609,11 @@ describe("Incremental readNativeThread differential oracle MBT", () => {
 
     // Rewind drops the active trailing turn. The next read must miss the
     // cached active-turn prefix and match a fresh uncached read.
-    epoch += 1n;
     turns.pop();
+    journal.report("thread/rewound");
 
     const afterRewind = await cachedHarness.backend.readThread({ ...THREAD, limit: 10 });
-    const oracleHarness = makeNativeReadClient(() => turns, () => ({ epoch, seq: 0n }));
+    const oracleHarness = makeNativeReadClient(() => turns, journal.snapshot);
     const expected = await oracleHarness.backend.readThread({ ...THREAD, limit: 10 });
 
     expect(afterRewind.threadStatus).toBe("idle");
@@ -551,7 +630,7 @@ describe("Incremental readNativeThread differential oracle MBT", () => {
     ];
     // Advance snapshot.seq on every history.read RPC to simulate an active
     // streaming turn changing state between RTT 1 (probe) and RTT 2 (fallback).
-    const cachedHarness = makeNativeReadClient(() => turns, () => ({ epoch: 1n, seq: seq++ }));
+    const cachedHarness = makeNativeReadClient(() => turns, () => ({ epoch: 1n, seq: seq++ }), () => ({ epoch: 1n, seq: 0n }));
 
     const initial = await cachedHarness.backend.readThread({ ...THREAD, limit: 10 });
     expect(initial.threadStatus).toBe("active");
@@ -591,7 +670,7 @@ describe("Incremental readNativeThread differential oracle MBT", () => {
       },
       makeTurn(1, "in_progress", 0),
     ];
-    const cachedHarness = makeNativeReadClient(() => turns, () => ({ epoch, seq: 0n }));
+    const cachedHarness = makeNativeReadClient(() => turns, () => ({ epoch, seq: 0n }), () => ({ epoch: 1n, seq: 0n }));
 
     const initial = await cachedHarness.backend.readThread({ ...THREAD, limit: 10 });
     expect(initial.threadStatus).toBe("active");

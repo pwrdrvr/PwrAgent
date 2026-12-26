@@ -1,5 +1,5 @@
 import type { FederationCapability, FederationPeerRole, FederationReceiverPermissions } from "@pwragent/shared/contracts/federation";
-import { PWF3_LAUNCH_ORIGIN_VERSION, Pwf3CoreFeature, Pwf3GrantScope, Pwf3PeerRole, Pwf3ProfileId } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_EARLIER_TURNS_VERSION, Pwf3CoreFeature, Pwf3GrantScope, Pwf3PeerRole, Pwf3ProfileId } from "@pwragent/shared/contracts/pwf3";
 import { createHash, createPublicKey, randomUUID } from "node:crypto";
 import { renameSync, linkSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -227,7 +227,7 @@ export class ProductionPolicy {
       features: 168n | Pwf3CoreFeature.CORE_NATIVE | Pwf3CoreFeature.CORE_COLLECTION_DELTA
         | (options?.compressionEnabled !== false ? Pwf3CoreFeature.CORE_ZSTD : 0n),
       profiles: new Map(Object.values(Pwf3ProfileId).map(profile => [
-        profile, profile === Pwf3ProfileId.CONNECT ? 10 : profile === Pwf3ProfileId.THREADS_CORE ? PWF3_LAUNCH_ORIGIN_VERSION
+        profile, profile === Pwf3ProfileId.CONNECT ? 10 : profile === Pwf3ProfileId.THREADS_CORE ? PWF3_EARLIER_TURNS_VERSION
           : profile === Pwf3ProfileId.MESSAGING ? 3 : profile === Pwf3ProfileId.NAVIGATION ? 2 : profile === Pwf3ProfileId.REALTIME_TCP ? 3 : 1,
       ])),
       supportsNative: method => method === "relay.pty" || method === "relay.tcp",

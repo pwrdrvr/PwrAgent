@@ -1,0 +1,33 @@
+import { expect, it } from "vitest";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import { createHistoryJournal } from "../federation/pwf3-history-journal";
+
+const thread = { backend: "claude", threadId: "t" } as const;
+
+// A viewer keeps its earlier turns while the revision stands still, so only an
+// event that can change nothing but the running turn may leave it there.
+it.each([
+  ["a row of the running turn", "item/completed", { turnId: "running" }, true, false],
+  ["a row of an earlier turn", "item/completed", { turnId: "settled" }, true, true],
+  ["a row that names no turn", "item/completed", {}, true, true],
+  ["a stored notice", "warning", {}, true, true],
+  ["a rewind", "thread/rewound", {}, true, true],
+  ["the turn's start", "turn/started", { turn: { id: "running" } }, true, true],
+  ["the turn's end", "turn/completed", { turnId: "running" }, true, true],
+  ["a status change", "thread/status/changed", {}, true, false],
+  ["streamed text", "item/agentMessage/delta", { turnId: "running" }, false, false],
+  ["a started row while a turn runs", "item/started", { turnId: "running" }, false, false],
+] as const)("records %s", (_, method, params, moves, earlier) => {
+  const journal = createHistoryJournal(() => "running");
+  const [cursor, revision] = [journal.cursor(thread), journal.earlierRevision(thread)];
+  journal.record("claude", { method, params: { threadId: "t", ...params } } as AgentEvent["notification"]);
+  expect(journal.cursor(thread)).toEqual({ epoch: cursor.epoch, seq: cursor.seq + (moves ? 1n : 0n) });
+  expect(journal.earlierRevision(thread)).toEqual(earlier ? journal.cursor(thread) : revision);
+});
+
+it("gives an evicted thread a new epoch, so its old revision never matches", () => {
+  const journal = createHistoryJournal(() => undefined);
+  const before = journal.earlierRevision(thread);
+  for (let i = 0; i < 512; i++) journal.cursor({ ...thread, threadId: String(i) });
+  expect(journal.earlierRevision(thread).epoch).not.toBe(before.epoch);
+});
