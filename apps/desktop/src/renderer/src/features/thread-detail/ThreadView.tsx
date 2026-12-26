@@ -4091,8 +4091,10 @@ export function ThreadView(props: ThreadViewProps) {
               <CelestialWatermark
                 icon={threadView ? celestialWatermarkIcon : launchpadWatermarkIcon}
               />
+              {/* These siblings are keyed by thread, so each key names its component too.
+                  Two equal keys make React keep the first one mounted after a switch. */}
               {selectedThread && props.desktopApi?.threadServices ? <ThreadServices
-                key={`${serviceInstanceId ?? "local"}:${selectedThread.source}:${selectedThread.id}`}
+                key={`ports:${serviceInstanceId ?? "local"}:${selectedThread.source}:${selectedThread.id}`}
                 api={props.desktopApi.threadServices}
                 backend={selectedThread.source}
                 threadId={selectedThread.id}
@@ -4105,7 +4107,7 @@ export function ThreadView(props: ThreadViewProps) {
               {primaryContent}
               {selectedThread ? (
                 <ThreadSetup
-                  key={`${threadOwnerTarget?.scope === "remote" ? threadOwnerTarget.instanceId : "local"}:${selectedThread.source}:${selectedThread.id}`}
+                  key={`setup:${threadOwnerTarget?.scope === "remote" ? threadOwnerTarget.instanceId : "local"}:${selectedThread.source}:${selectedThread.id}`}
                   origin={{ backend: selectedThread.source, threadId: selectedThread.id }}
                   ownerTarget={threadOwnerTarget?.scope === "remote" ? threadOwnerTarget : undefined}
                   onOpenSettings={threadOwnerTarget?.scope === "remote" ? undefined : props.onOpenSetupSettings}
