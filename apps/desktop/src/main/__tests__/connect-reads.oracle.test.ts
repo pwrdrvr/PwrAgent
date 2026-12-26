@@ -259,6 +259,42 @@ it("retains the native payload digest on lookup through a fresh service", async 
   }
 });
 
+it("walks stable older rows through overlapping head refreshes and a provider boundary", async () => {
+  const messages = Array.from({ length: 35 }, (_, i) => ({ id: "m" + i, role: "assistant" as const, text: String(i) }));
+  const reads: Array<string | undefined> = [];
+  const f = await fixture(async request => {
+    reads.push(request.before);
+    return { replay: { ...empty.replay,
+      messages: request.before ? [{ id: "start", role: "user" as const, text: "start" }] : [...messages],
+      pagination: { supportsPagination: true, hasPreviousPage: !request.before, previousCursor: request.before ? undefined : "opaque" },
+    } };
+  });
+  try {
+    const fetch = async (before?: string) => {
+      const reply = await f.call("thread.history", tuple(target, 10, before));
+      expect(reply.frameType).toBe(2);
+      const page = record(body(reply.payload).get(1));
+      const rows = page.get(1);
+      if (!Array.isArray(rows)) throw new Error("missing history");
+      return { ids: rows.map(row => record(row).get(1)), next: page.get(2) as string | undefined };
+    };
+    const expected = ["start", ...messages.map(row => row.id)];
+    let { ids, next } = await fetch();
+    for (let page = 0; page < 4; page++) {
+      expect(next).toBe(ids[0]);
+      const earlier = await fetch(next);
+      ids.unshift(...earlier.ids);
+      next = earlier.next;
+      messages.push({ id: "live" + page, role: "assistant", text: "update" });
+      expect((await fetch()).ids).toEqual(messages.slice(-10).map(message => message.id));
+    }
+    expect(next).toBeUndefined();
+    expect(ids).toEqual(expected);
+    expect(reads.filter(Boolean)).toEqual(["opaque"]);
+    expect(reads).toHaveLength(6);
+  } finally { f.close(); }
+});
+
 it("round trips long provider continuations through a bounded thread history anchor", async () => {
   const previousCursor = "a".repeat(1024);
   const read = vi.fn(async (request: AppServerReadThreadRequest) => request.before ? empty : {
@@ -391,12 +427,15 @@ it("never admits a stale, malformed or unbounded grant", () => {
   expect(() => allowedPins(Array(65).fill({ key, until: now + 1 }), now)).toThrow();
 });
 
-it("refuses an oversized transcript page and continues serving bounded pages", async () => {
+it("serves a bounded suffix of an oversized transcript and keeps the session", async () => {
   const f = await fixture(async request => request.limit === 1 ? empty : {
     replay: { ...empty.replay, messages: [{ id: "m", role: "user", text: "x".repeat(262145) }] },
   });
   try {
-    expect(code(await f.call("thread.history", tuple(target, 10)))).toBe(E.ERR_ITEM_TOO_LARGE);
+    const first = await f.call("thread.history", tuple(target, 10));
+    expect(first.frameType).toBe(2);
+    expect(first.payload.length).toBeLessThan(65536);
+    expect(record(body(first.payload).get(1)).get(2)).toBeTruthy();
     expect((await f.call("thread.history", tuple(target, 1))).frameType).toBe(2);
   } finally { f.close(); }
 });
@@ -578,7 +617,7 @@ it("replaces unpaired surrogates in dashboard text without losing the inventory"
   } finally { f.close(); }
 });
 
-it("keeps the last delivered history anchor when a multi-message page exceeds the frame budget", async () => {
+it("pages through a large provider window before advancing to its next turn", async () => {
   const f = await fixture(async request => {
     const large = request.before && request.limit !== 1;
     const messages = Array.from({ length: large ? 2 : 1 }, (_, i) => ({
@@ -591,10 +630,14 @@ it("keeps the last delivered history anchor when a multi-message page exceeds th
     const page = await f.call("thread.history", tuple(target, 10));
     const anchor = record(body(page.payload).get(1)).get(2);
     expect(anchor).toBe("latest");
-    expect(code(await f.call("thread.history", tuple(target, 10, anchor)))).toBe(E.ERR_ITEM_TOO_LARGE);
-    const retry = await f.call("thread.history", tuple(target, 1, anchor));
-    expect(retry.frameType).toBe(2);
-    expect(record(body(retry.payload).get(1)).get(2)).toBe("older-0");
+    let next = anchor;
+    for (let part = 0; part < 18; part++) {
+      const reply = await f.call("thread.history", tuple(target, 10, next));
+      expect(reply.frameType).toBe(2);
+      expect(reply.payload.length).toBeLessThan(65536);
+      next = record(body(reply.payload).get(1)).get(2);
+    }
+    expect(next).toBe("older-0");
     expect(code(await f.call("thread.history", tuple(target, 1, anchor)))).toBe(E.ERR_CURSOR_EXPIRED);
   } finally { f.close(); }
 });
