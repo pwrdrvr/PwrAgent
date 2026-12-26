@@ -701,6 +701,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         if (request.tag.startsWith("schedule.") && context.callerNamespace) return false;
         if (request.tag === "schedule.upsert" && "typedInput" in request) {
           const write = request.typedInput.scheduleWrite;
+          if (write?.operation === "create" && write.origin === "agent") return false;
           const turn = write?.turn;
           if (turn && (turn.sandbox !== undefined || turn.approvalPolicy !== undefined || turn.steerFallbackInputSource)) return false;
           if (write?.operation === "create" && write.origin === "messaging" && write.review?.todo
@@ -1904,7 +1905,7 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
         throw error;
       }
     },
-    async command(input: Dispatch, signal?: AbortSignal) {
+    async command(input: Dispatch, signal?: AbortSignal, beforeDispatch?: () => Promise<void>) {
       const long = ["handoff.import", "handoff.send", "thread.create", "thread.fork", "thread.hibernate",
         "launchpad.materialize"].includes(input.tag)
         || input.tag === "todo.change" && (input.typedInput.kind === "runAction" || input.typedInput.kind === "reviewCiDeployment")
@@ -1927,6 +1928,7 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
       // bytes at the owner. Transient resource handles never enter identity.
       const payloadHash = request.tag === "turn.start" && request.target.durableFiles && request.typedInput.durableFiles
         ? request.payloadHash : await commandHash(request, encodeCbor);
+      if (beforeDispatch) await beforeDispatch();
       if (!domains()) throw new CommandError(E.ERR_PEER_DISCONNECTED);
       const abortCode = () => active.reason?.name === "TimeoutError" ? E.ERR_DEADLINE_EXCEEDED : E.ERR_CANCELLED;
       if (active.aborted) throw new CommandError(abortCode());
@@ -3076,12 +3078,44 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         ? { ...settings.reviewTarget, title: settings.reviewTarget.title ?? undefined } : settings.reviewTarget,
       launchpad: launchpad && project(launchpad),
     });
-    const resources = staged?.fingerprints.length ? await staged.upload(client.resources, client.peer, directoryKey) : undefined;
+    const base = {
+      ...admission(client, settings.operationId), tag: "launchpad.materialize" as const, target: { dirId: directoryKey },
+    };
+    const { owner, tag, target, requestId } = base;
+    const lookup = { owner, tag, target, requestId };
+    // Agent calls recreate their draft at redelivery. Only the two local clock
+    // fields and temporary transfer handles may differ for the same call.
+    const agentCall = settings.operationId?.startsWith("create-instance-thread:");
+    const record = agentCall ? client.digests.key(lookup) : undefined;
+    const hash = record && digest([{
+      ...typedInput,
+      launchpad: typedInput.launchpad && { ...typedInput.launchpad, createdAt: undefined, updatedAt: undefined },
+    }, staged?.fingerprints ?? []]);
+    const upload = async () => staged?.fingerprints.length
+      ? staged.upload(client.resources, client.peer, directoryKey) : undefined;
+    let resources: Awaited<ReturnType<typeof upload>>;
+    const send = async () => {
+      if (record && hash) {
+        const saved = await client.digests.read(record);
+        if (saved) {
+          if (saved.hash !== hash) throw new CommandError(E.ERR_CONFLICT);
+          const result = await client.domain.receipt(lookup, 5000, signal);
+          if (result.ok || result.error.code !== E.ERR_RESOURCE_NOT_FOUND) {
+            const prior = unwrap(result);
+            if (prior.tag !== tag || saved.native !== Buffer.from(prior.payloadHash).toString("hex")) {
+              throw new CommandError(E.ERR_CONFLICT);
+            }
+            return prior;
+          }
+        }
+      }
+      resources = await upload();
+      const command = { ...base, typedInput: { ...typedInput, ...(resources && { resources }) } };
+      if (record && hash) await client.digests.save(record, hash, command);
+      return client.command(command, signal, options?.beforeDispatch);
+    };
     try {
-      const receipt = await client.command({
-        ...admission(client, settings.operationId), tag: "launchpad.materialize", target: { dirId: directoryKey },
-        typedInput: { ...typedInput, ...(resources && { resources }) },
-      }, signal);
+      const receipt = record && hash ? await client.digests.run(record, hash, send) : await send();
       if (receipt.tag !== "launchpad.materialize" || receipt.outcome !== "completed" || !receipt.result) {
         throw unconfirmedCreation("Launchpad creation was not confirmed.", receipt);
       }

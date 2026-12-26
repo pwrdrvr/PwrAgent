@@ -2,8 +2,13 @@ import { Pwf3GrantScope, WireErrorCode as E } from "@pwragent/shared/contracts/p
 import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
 import type { Dispatch } from "@pwragent/shared/contracts/pwf3-registry";
 import { THREAD_EXECUTION_MODES_BY_ACCESS as modes } from "@pwragent/shared/thread-execution-mode";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { allowsRequestedAccess, ownerAccess, wireAccess } from "../federation/pwf3-full-access";
+import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { ScheduledThreadActionService } from "../scheduled-actions/scheduled-thread-action-service";
+import { ScheduledThreadActionStore } from "../storage/scheduled-thread-action-store";
 import { legacyClient, network } from "./helpers/pwf3-desktop-network";
 
 const thread = { backend: "codex", threadId: "t" } as const;
@@ -143,6 +148,63 @@ it.each([false, true])("matches PWF2 for a Full Access agent launching a remote 
   expect(graph.legacy).not.toHaveBeenCalled();
 });
 
+function agentLaunch(root: string, file: boolean, now: number) {
+  const attachment = { type: "localFile", path: join(root, "example.txt"), name: "example.txt", mimeType: "text/plain" } as const;
+  return {
+    directoryKey: "dir", operationId: "create-instance-thread:retry", input: file ? [...input, attachment] : input,
+    launchpad: { backend: "codex", directoryKey: "dir", directoryKind: "directory", directoryLabel: "repo", prompt: "go",
+      createdAt: now, updatedAt: now, workMode: "worktree", executionMode: "full-access" } as const,
+  };
+}
+
+it("revalidates after a suspended file upload and releases the committed resource on denial", async () => {
+  const graph = await network(false);
+  const { seen } = operations(graph);
+  const { client, root, backend } = graph;
+  writeFileSync(join(root, "example.txt"), "original");
+  const commit = vi.spyOn(client.resources, "commit");
+  const upload = client.resources.upload.bind(client.resources);
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  vi.spyOn(client.resources, "upload").mockImplementationOnce(async (...args) => {
+    started.resolve();
+    await resume.promise;
+    return upload(...args);
+  });
+  let active = true;
+  const result = backend.materializeDirectoryLaunchpad(agentLaunch(root, true, 1), {
+    messageOrigin: agent,
+    beforeDispatch: async () => {
+      if (!active) throw new Error("Turn ended");
+    },
+  });
+  await started.promise;
+  active = false;
+  resume.resolve();
+  await expect(result).rejects.toThrow("Turn ended");
+  expect(commit).toHaveBeenCalledOnce();
+  expect(await client.resources.status(commit.mock.calls[0][0])).toMatchObject({ state: "aborted" });
+  expect(seen).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("recovers a redelivered launch across backend recreation (file %s)", async file => {
+  const graph = await network(false);
+  const { seen } = operations(graph);
+  const { client, root, backend } = graph;
+  writeFileSync(join(root, "example.txt"), "original");
+  const commit = vi.spyOn(client.resources, "commit");
+  const options = { messageOrigin: agent };
+  const first = await backend.materializeDirectoryLaunchpad(agentLaunch(root, file, 1), options);
+  const retry = graph.openBackend();
+  const request = agentLaunch(root, file, 900);
+  await expect(retry.materializeDirectoryLaunchpad(request, options)).resolves.toEqual(first);
+  if (file) writeFileSync(join(root, "example.txt"), "replacement");
+  else request.input = [{ type: "text", text: "changed" }];
+  await expect(retry.materializeDirectoryLaunchpad(request, options)).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+  expect(commit).toHaveBeenCalledTimes(file ? 1 : 0);
+  expect(seen).toHaveBeenCalledOnce();
+});
+
 it.each([false, true])("preserves Star Map intake attribution and project access like PWF2 (gateway %s)", async routed => {
   const graph = await network(routed);
   operations(graph);
@@ -189,12 +251,26 @@ it("never converts a system message with additional attribution into a plain int
 it.each([false, true])("preserves an agent's explicit access on sends and scheduled turns (gateway %s)", async routed => {
   const graph = await network(routed);
   const { seen } = operations(graph);
+  const store = new ScheduledThreadActionStore(graph.db);
+  const scheduler = new ScheduledThreadActionService({
+    registry: { publishLocalEvent: vi.fn() } as unknown as DesktopBackendRegistry,
+    store, now: () => 100, ownerId: "owner",
+  });
+  const create = vi.fn((request: Parameters<typeof scheduler.create>[0]) => scheduler.create(request, { id: "id" }));
+  Object.assign(graph.owner.desktop.backend, { createScheduledThreadAction: create });
   const turn = { input, executionMode: "full-access", messageOrigin: agent } as const;
   await graph.backend.startTurn({ ...thread, ...turn });
   await graph.backend.createScheduledThreadAction({
-    ...thread, kind: "turn", origin: "agent", scheduledFor: 400, displayText: "go", turn,
+    ...thread, kind: "turn", origin: "desktop", scheduledFor: 400, displayText: "go", turn,
   });
-  expect(seen.mock.calls).toEqual([["send", "full-access"], ["schedule", "full-access"]]);
+  expect(seen.mock.calls).toEqual([["send", "full-access"]]);
+  expect(store.get("id")).toMatchObject({
+    origin: "desktop", turn: { executionMode: "full-access", messageOrigin: { kind: "agent" } },
+  });
+  await expect(graph.backend.createScheduledThreadAction({
+    ...thread, kind: "turn", origin: "agent", scheduledFor: 400, displayText: "go", turn,
+  })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(create).toHaveBeenCalledOnce();
 });
 
 it.each([false, true])("forwards agent turn permissions unchanged like PWF2 (gateway %s)", async routed => {

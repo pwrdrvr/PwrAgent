@@ -724,10 +724,31 @@ it("binds file.push to blob-write admission and replays the completed delivery w
   expect(filePush).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ authenticatedOrigin: "viewer", grants: 512n }), request.typedInput.ref);
 });
 
+it.each(["queue", "reject"] as const)("checks the agent target before reserving a %s turn", async policy => {
+  const check = vi.fn().mockRejectedValue(new Error("Above target access"));
+  const submit = vi.fn().mockResolvedValue({ status: "started", turnId: "turn" });
+  const owner = profile()({ allowExecutionOverrides: () => true, registry: {
+    submitTurn: submit, submitTurnIfIdle: submit, assertAgentMessageWithinThreadAccess: check, onEvent: () => vi.fn(),
+  } as unknown as Registry });
+  const request = await start(policy);
+  if (request.tag !== "turn.start") throw new Error();
+  Object.assign(request.typedInput, {
+    executionMode: "full-access", messageOrigin: { kind: "agent", sourceThread: { backend: "codex", threadId: "source" } },
+  });
+  request.payloadHash = await commandHash(request, encodeCbor);
+  await expect(owner.dispatch(request, context)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(submit).not.toHaveBeenCalled();
+  check.mockResolvedValue(undefined);
+  await expect(owner.dispatch(request, context)).resolves.toMatchObject({ state: "dispatched" });
+  expect(submit).toHaveBeenCalledOnce();
+});
+
 it("rechecks execution overrides and stamps attributed submissions with the authenticated peer", async () => {
   const submitTurn = vi.fn().mockResolvedValue({ status: "started", turnId: "turn" });
   const allowExecutionOverrides = vi.fn(() => false);
-  const owner = profile()({ allowExecutionOverrides, registry: { submitTurn, onEvent: () => vi.fn() } as unknown as Registry });
+  const owner = profile()({ allowExecutionOverrides, registry: {
+    submitTurn, assertAgentMessageWithinThreadAccess: vi.fn(), onEvent: () => vi.fn(),
+  } as unknown as Registry });
   const request = await start("queue");
   if (request.tag !== "turn.start") throw new Error();
   const sourceThread = { backend: "claude" as const, threadId: "source", turnId: "invoker" };

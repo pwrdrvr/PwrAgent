@@ -1423,6 +1423,8 @@ export type MaterializedDirectoryLaunchpadThread = {
 };
 
 export type MaterializeDirectoryLaunchpadOptions = {
+  /** Sender only. Revalidate the caller after staging remote input, immediately before sending. */
+  beforeDispatch?: () => Promise<void>;
   /** Local host hook for the effective parent, after resolving the draft and before preparing a workspace. */
   authorizeParent?: (backend: AppServerBackendKind, threadId: ThreadIdentifier) => void;
   /** Owner-side attachment preparation runs only after startup registration. */
