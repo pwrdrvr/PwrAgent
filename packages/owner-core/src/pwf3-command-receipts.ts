@@ -98,6 +98,18 @@ export function hasTransientResult(tag: Receipt["tag"]) {
 }
 
 type Command = Dispatch | Lookup;
+export function matchCommand(encode: Encode, request: Command, prior: Receipt, hash?: Uint8Array) {
+  const target = commandSchemas(request.tag).lookup;
+  const bytes = (value: Command | Receipt) => encode(encodeValue(target, {
+    tag: request.tag, owner: value.owner, requestId: value.requestId, target: value.target,
+  }));
+  if (prior.tag !== request.tag || !equal(bytes(request), bytes(prior))
+    || (hash && !equal(hash, prior.payloadHash))
+    || ("payloadHash" in request && !equal(request.payloadHash, prior.payloadHash))) {
+    throw new CommandError(E.ERR_CONFLICT);
+  }
+}
+
 const staleDispatchMs = 5n * 60_000n;
 
 /**
@@ -157,25 +169,13 @@ export class CommandReceipts {
     return { scope, key: JSON.stringify([this.owner, scope, request.requestId]) };
   }
 
-  private match(request: Command, prior: Receipt) {
-    const target = commandSchemas(request.tag).lookup;
-    const bytes = (value: Command | Receipt) => this.encode(encodeValue(target, {
-      tag: request.tag, owner: value.owner, requestId: value.requestId, target: value.target,
-    }));
-    if (prior.tag !== request.tag || !equal(bytes(request), bytes(prior))
-      || ("payloadHash" in request && !equal(request.payloadHash, prior.payloadHash))) {
-      throw new CommandError(E.ERR_CONFLICT);
-    }
-  }
-
   private existing(key: string, scope: string, request: Command, now: bigint, grants: bigint, hash?: Uint8Array) {
     const saved = this.store.read(key);
     if (saved && saved.receipt.expiresAtMs > now) {
       // A Lookup has no typedInput. Recover additional grants (for example
       // attachments) from admission without persisting sensitive inputs.
       if (saved.requiredGrants & ~grants) throw new CommandError(E.ERR_SCOPE_DENIED);
-      this.match(request, saved.receipt);
-      if (hash && !equal(hash, saved.receipt.payloadHash)) throw new CommandError(E.ERR_CONFLICT);
+      matchCommand(this.encode, request, saved.receipt, hash);
       const prior = saved.receipt;
       if (prior.state === "dispatching" && now - prior.updatedAtMs >= staleDispatchMs
         && !(prior.tag === "todo.action" && this.pending.has(saved.workId))) {
@@ -198,7 +198,7 @@ export class CommandReceipts {
       // prove the submitted native body. Only a Lookup may read this row.
       if (hash) throw new CommandError(E.ERR_CONFLICT);
       const receipt = legacyReceipt(row, this.store.snapshot(key, row));
-      this.match(request, receipt);
+      matchCommand(this.encode, request, receipt);
       if (row.state === "dispatching" && now - BigInt(row.updatedAt) >= staleDispatchMs) {
         const stale = { ...row, state: "uncertain" as const, updatedAt: Number(now) };
         const event = legacyReceipt(stale, this.store.advance(key));

@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import type { ConnectAdmissionWindow, ConnectReceiptStore } from "@pwragent/owner-core/connect-action-receipts";
 import type { DurableRequestReceipt } from "@pwragent/owner-core/durable-turn-request-storage";
 import {
   hasTransientResult, legacyReceipt, type CommandReceiptStore, type StoredCommand,
@@ -51,7 +52,7 @@ function newEpoch() {
   return randomBytes(8).readBigUInt64BE();
 }
 
-export class SqliteCommandReceiptStore implements CommandReceiptStore {
+export class SqliteCommandReceiptStore implements CommandReceiptStore, ConnectReceiptStore {
   private readonly legacy: SqliteDurableTurnRequestStore;
   private reservation?: { key: string; cursor: ReplayCursor };
 
@@ -156,17 +157,34 @@ export class SqliteCommandReceiptStore implements CommandReceiptStore {
     this.reservation = undefined;
   }
 
+  connectWindow(): ConnectAdmissionWindow {
+    const json = this.stateDb.getMeta("pwf3_connect_admissions");
+    return json ? JSON.parse(json) : { hour: -1, count: 0, prunedThrough: 0 };
+  }
+
+  saveConnectWindow(window: ConnectAdmissionWindow) {
+    this.stateDb.setMeta("pwf3_connect_admissions", JSON.stringify(window));
+  }
+
   pruneExpired(nowMs: bigint): bigint | undefined {
     const db = this.stateDb.raw;
     // Start and steer share a replay key but have independent lifetimes.
     // Retire their replay log as a unit at the first gap. The authoritative
     // unexpired legacy receipts remain readable from durable_turn_requests.
     // Native claims must always survive until their own expiry.
-    db.prepare(`
+    const removed = db.prepare(`
       DELETE FROM pwf3_command_events
       WHERE command_key IN (SELECT command_key FROM pwf3_command_events WHERE expires_at <= ?)
         AND (work_id IS NULL OR expires_at <= ?)
     `).run(nowMs, nowMs);
+    // A native command can sweep Connect receipts too. Fence a later wall
+    // clock rollback in the same transaction that removes their evidence.
+    if (removed.changes) {
+      const window = this.connectWindow();
+      if (window.hour >= 0 && window.prunedThrough < nowMs) {
+        this.saveConnectWindow({ ...window, prunedThrough: Number(nowMs) });
+      }
+    }
     const row = db.prepare("SELECT min(expires_at) AS earliest FROM pwf3_command_events")
       .safeIntegers().get() as { earliest: bigint | null };
     return row.earliest ?? undefined;
