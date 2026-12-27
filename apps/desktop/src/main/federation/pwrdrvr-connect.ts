@@ -304,7 +304,8 @@ export class PwrDrvrConnect {
 
   /** Whether this route can be tried. */
   get available() {
-    return this.active !== undefined;
+    const state = this.active?.presence.state;
+    return state === "connecting" || state === "online" || state === "waiting";
   }
 
   /** For links that start over a direct WebSocket. Contacts Cloudflare only while signed in. */
@@ -340,8 +341,8 @@ export class PwrDrvrConnect {
 
 /** Waits while the first connection is under way, but not through an outage. */
 async function online(presence: ConnectPresence, signal: AbortSignal) {
-  const until = Date.now() + onlineMs;
-  while (presence.state === "connecting" && Date.now() < until) {
+  const until = performance.now() + onlineMs;
+  while (presence.state === "connecting" && performance.now() < until) {
     signal.throwIfAborted();
     await new Promise(resolve => setTimeout(resolve, 100));
   }

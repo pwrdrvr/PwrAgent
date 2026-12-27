@@ -55,7 +55,8 @@ import { gatewayPin, pairingAuthorities, ProductionPolicy, trustedPeerPin } from
 import { resolveActiveProfileName, resolveActiveProfilePath } from "../profile";
 import { prepareCarrier, type CarrierConfig } from "./pwf3-carrier-host";
 import { observeQuicUpgrade, Pwf3QuicUpgrader } from "./pwf3-quic-upgrade";
-import { openRelay, type RelayLink } from "@pwragent/federation/pwf3-transport/shared-relay";
+import { openRelay, RelayError, type RelayLink } from "@pwragent/federation/pwf3-transport/shared-relay";
+import { ConnectError } from "@pwragent/federation/pwr-connect/errors";
 import { identityKeyOf } from "@pwragent/federation/pwr-connect/key";
 import { DormerLinkFinder } from "./dormer-link";
 import { PWRDRVR_CONNECT_ENDPOINT, PWRDRVR_CONNECT_ORIGIN, PwrDrvrConnect } from "./pwrdrvr-connect";
@@ -750,6 +751,20 @@ import { FederationConnectionFailureLog } from "./federation-connection-failure-
 import { federationLocalNetworkFailureHint, federationLocalNetworkNotice } from "./federation-local-network";
 
 const log = getMainLogger("pwragent:federation-runtime");
+
+// Keep the Access notice actionable without losing the independent reason
+// the alternate route failed. Never copy raw socket errors or join URLs.
+class ConnectAndAccessFailure extends Error {
+  constructor(readonly access: Error, connect: string) {
+    super(`${connect}. ${access.message}`);
+  }
+}
+
+function connectDiagnostic(error: unknown) {
+  if (error instanceof ConnectError && /^[a-z_]{1,64}$/.test(error.code)) return `PwrDrvr Connect: ${error.code}`;
+  if (error instanceof RelayError) return `PwrDrvr Connect relay: ${error.reason}`;
+  return "PwrDrvr Connect could not establish a session";
+}
 
 // Unlike an expired grant, a rejected access token can refresh on the next dial.
 class CloudflareAccessTokenRejectedError extends Error {
@@ -2044,7 +2059,14 @@ export class DesktopFederationRuntime {
         trusted: identity => this.pinnedIdentities(answers, false).has(identity),
         paired: () => this.pinnedIdentities(answers, upstream),
         answer: async (join, signal) => openRelay(join, { ...carrier, identity: await carrier.keys.loadOrCreate() }, signal),
-        online: () => { if (!this.client) this.expediteReconnect(); },
+        online: () => {
+          if (this.client || this.stopping) return;
+          // Signing in can add a route after a Cloudflare-only walk parked.
+          if (this.parked && this.connectGatewayRoute()) {
+            this.parked = false;
+            this.scheduleReconnect(true);
+          } else this.expediteReconnect();
+        },
       });
     } catch {
       // Key-store and account errors can include sensitive material.
@@ -2052,19 +2074,21 @@ export class DesktopFederationRuntime {
     }
   }
 
-  /**
-   * The routes of one walk. PwrDrvr Connect needs a finished PWF3 migration: its
-   * relay cannot carry the legacy protocol, and it must not be used to pair.
-   */
+  // The relay cannot carry legacy traffic or pair a new member. Use the
+  // same eligibility for dialing and deciding whether a retry can help.
+  private connectGatewayRoute() {
+    if (!this.pwrdrvrConnect.available || !this.gatewayAutomatic
+      || !this.productionCarrier?.adaptClient || this.productionCarrier !== this.activeCarrier()
+      || desktopFederationState.read("pendingInviteToken") || !desktopFederationState.read("gatewayPwf3Migration")) return;
+    const { directConnections, pwrdrvrConnectRoute } = getDesktopSettingsService().readFederationConfig();
+    return directConnections ? pwrdrvrConnectRoute ?? "fallback" : undefined;
+  }
+
   private gatewayAttempts() {
     const attempts = orderFederationEndpointAttempts(this.configuredEndpoints);
-    if (this.pwrdrvrConnect.available && this.gatewayAutomatic
-      && this.productionCarrier?.adaptClient && this.productionCarrier === this.activeCarrier()
-      && !desktopFederationState.read("pendingInviteToken") && desktopFederationState.read("gatewayPwf3Migration")) {
-      const { directConnections, pwrdrvrConnectRoute } = getDesktopSettingsService().readFederationConfig();
-      if (directConnections && pwrdrvrConnectRoute === "first") attempts.unshift(PWRDRVR_CONNECT_ENDPOINT);
-      else if (directConnections) attempts.push(PWRDRVR_CONNECT_ENDPOINT);
-    }
+    const route = this.connectGatewayRoute();
+    if (route === "first") attempts.unshift(PWRDRVR_CONNECT_ENDPOINT);
+    else if (route) attempts.push(PWRDRVR_CONNECT_ENDPOINT);
     const prepared = this.quicRoute;
     this.quicRoute = undefined;
     return prepared && attempts.includes(prepared)
@@ -2260,6 +2284,9 @@ export class DesktopFederationRuntime {
   }
 
   private readonly rpcByPeer = new Map<FederationInstanceId, FederationRpcEndpoint>();
+  // A dual host can keep many downstream RPCs throughout an upstream outage.
+  // After the first sweep only endpoints opened since then need another check.
+  private readonly rpcsOpenedDuringOutage = new Set<FederationInstanceId>();
   // Windows resolve independent adapters. Only share pending compatibility
   // reads within one endpoint lifetime, including the origin hydration await.
   private readonly pendingReadsByRpc = new WeakMap<FederationRpcEndpoint, Map<string, Promise<AppServerReadThreadResponse>>>();
@@ -2479,9 +2506,8 @@ export class DesktopFederationRuntime {
   private signInExpiryTimer?: ReturnType<typeof setTimeout>;
   /**
    * Dialing stopped on a failure no retry can fix: a lapsed Cloudflare sign-in
-   * or a credential Cloudflare refused, on the only configured endpoint.
-   * Signing in, importing a setup file, or changing settings restarts the
-   * runtime, which dials again.
+   * or a credential Cloudflare refused, on the only eligible route.
+   * A runtime restart or a newly available Connect route resumes dialing.
    */
   private parked = false;
   // The dial promise owns this token. Its finally cannot clear a newer dial.
@@ -2496,7 +2522,7 @@ export class DesktopFederationRuntime {
   private stopping = true;
   private blobLifetime = new AbortController();
   private lastConnectionError?: string;
-  private lastConnectionFailureKind?: "auth" | "replaced" | "transport";
+  private lastConnectionFailureKind?: "auth" | "access" | "replaced" | "transport";
   private readonly cloudflareJwtVerifier = new CloudflareAccessJwtVerifier();
   private readonly cloudflareVerificationTargetCache =
     new CloudflareAccessVerificationTargetCache({ warn: message => log.warn(message) });
@@ -3131,6 +3157,7 @@ export class DesktopFederationRuntime {
     this.configuredEndpoints = [];
     this.endpointStatuses.clear();
     this.rpcByPeer.clear();
+    this.rpcsOpenedDuringOutage.clear();
     this.connectedDefaultLabels = undefined;
     this.remotePeerDirectory.clear();
     this.remotePeerDirectoriesBySource.clear();
@@ -3328,7 +3355,7 @@ export class DesktopFederationRuntime {
     const endpointError = [...this.endpointStatuses].find(([url]) => host(url) === target)?.[1].lastError;
     return {
       endpoint,
-      state: this.lastConnectionFailureKind === "auth"
+      state: this.lastConnectionFailureKind === "auth" || this.lastConnectionFailureKind === "access"
         ? "rejected"
         : this.reconnectTimer || this.connectionAttempt ? "connecting" : "disconnected",
       gateway,
@@ -5793,6 +5820,7 @@ export class DesktopFederationRuntime {
         sendOneWay: (envelope) => this.sendServiceFrame(target.instanceId, envelope),
       });
       this.rpcByPeer.set(target.instanceId, rpc);
+      if (!this.client && this.lastConnectionError) this.rpcsOpenedDuringOutage.add(target.instanceId);
     }
     return rpc;
   }
@@ -7678,6 +7706,10 @@ export class DesktopFederationRuntime {
     this.parked = false;
     try {
       await this.walkGatewayEndpoints();
+    } catch (error) {
+      // A restart can win even after the last endpoint rejected but before
+      // this continuation runs. Only the current walk may report a failure.
+      if (!this.stopping && this.connectionAttempt === attempt) throw error;
     } finally {
       // A stopped or superseded attempt must not clear a newer dial's state.
       if (this.connectionAttempt === attempt) this.connectionAttempt = undefined;
@@ -7694,14 +7726,18 @@ export class DesktopFederationRuntime {
     // here because connectClient bumps it per attempt; this epoch changes only
     // when the runtime is torn down.
     const walkEpoch = this.walkEpoch;
+    const attempt = this.connectionAttempt;
+    const superseded = () => this.stopping || this.walkEpoch !== walkEpoch || this.connectionAttempt !== attempt;
     const failures: string[] = [];
     let cloudflareRefusal: Error | undefined;
+    let connectFailure: string | undefined;
     for (const endpoint of attempts) {
-      if (this.stopping || this.walkEpoch !== walkEpoch) return;
+      if (superseded()) return;
       try {
         await this.connectClient(endpoint);
         return;
       } catch (error) {
+        if (superseded()) return;
         const rawMessage =
           error instanceof Error ? error.message : String(error);
         // Identify the path without exposing URL credentials or query tokens.
@@ -7712,15 +7748,16 @@ export class DesktopFederationRuntime {
         } catch {
           // Diagnostic formatting must not interrupt fallback for a bad URL.
         }
-        // PwrDrvr Connect has no address to show, and its errors name it.
-        failures.push(
-          (endpoint === PWRDRVR_CONNECT_ENDPOINT ? "" : `${endpointLabel}: `)
-          + redactFederationDiagnostic(rawMessage),
-        );
+        const diagnostic = endpoint === PWRDRVR_CONNECT_ENDPOINT
+          ? connectDiagnostic(error) : redactFederationDiagnostic(rawMessage);
+        if (endpoint === PWRDRVR_CONNECT_ENDPOINT) {
+          connectFailure = diagnostic;
+          failures.push(diagnostic);
+        } else failures.push(`${endpointLabel}: ${diagnostic}`);
         this.endpointStatuses.set(endpoint, {
           ...this.endpointStatuses.get(endpoint),
           state: "failed",
-          lastError: redactFederationDiagnostic(rawMessage),
+          lastError: diagnostic,
         });
         // Every endpoint authenticates against the SAME pinned gateway
         // identity, so an auth-class failure is a property of the pairing,
@@ -7745,6 +7782,7 @@ export class DesktopFederationRuntime {
         }
       }
     }
+    if (cloudflareRefusal && connectFailure) throw new ConnectAndAccessFailure(cloudflareRefusal, connectFailure);
     if (cloudflareRefusal) throw cloudflareRefusal;
     throw new Error(
       "Federation gateway is unreachable on every configured endpoint. "
@@ -8411,6 +8449,7 @@ export class DesktopFederationRuntime {
   // Track the active connection without changing configured endpoint priority.
   private markEndpointConnected(gatewayUrl: string): void {
     this.connectionFailureLog.reset();
+    this.rpcsOpenedDuringOutage.clear();
     this.endpointStatuses.set(gatewayUrl, {
       ...this.endpointStatuses.get(gatewayUrl),
       state: "active",
@@ -8510,16 +8549,28 @@ export class DesktopFederationRuntime {
 
   private handleClientConnectionFailure(error: unknown): void {
     if (this.stopping) return;
+    const previousError = this.lastConnectionError;
+    const hadClient = !!this.client;
     this.client = undefined;
     const rawMessage = error instanceof Error ? error.message : String(error);
-    this.lastConnectionFailureKind = classifyFederationClientFailure(rawMessage);
+    const access = error instanceof ConnectAndAccessFailure ? error.access : error;
+    const needsAccess = access instanceof CloudflareSignInRequiredError || access instanceof CloudflareAccessRefusedError;
+    const retryConnect = needsAccess && !!this.connectGatewayRoute();
+    // Access rejected one route. The gateway itself hasn't rejected this peer.
+    this.lastConnectionFailureKind = retryConnect ? "access" : classifyFederationClientFailure(rawMessage);
     this.lastConnectionError = redactFederationDiagnostic(rawMessage)
       + federationLocalNetworkFailureHint(rawMessage);
-    if (error instanceof CloudflareSignInRequiredError) {
+    if (access instanceof CloudflareSignInRequiredError) {
       this.setCloudflareSignInRequired(this.readRuntimeConfig().cloudflareEndpoint || undefined);
     }
-    const { published } = this.disconnectAdvertisedPeers(this.lastConnectionError);
-    if (this.gatewayInstanceId && !published.has(this.gatewayInstanceId)) {
+    // A repeated failed dial owns no new relay rows. Avoid tearing down the
+    // same directory on every retry, but still retire new routes and RPCs.
+    const repeat = !hadClient && previousError === this.lastConnectionError
+      && !this.syntheticPeerDirectorySources.size
+      && !(this.gatewayInstanceId && this.remotePeerDirectoriesBySource.has(this.gatewayInstanceId));
+    if (repeat) this.disconnectUnreachableRpcs(this.lastConnectionError, this.rpcsOpenedDuringOutage);
+    const published = repeat ? undefined : this.disconnectAdvertisedPeers(this.lastConnectionError).published;
+    if (this.gatewayInstanceId && !published?.has(this.gatewayInstanceId)) {
       this.publishPeerStatus(
         this.gatewayInstanceId,
         "disconnected",
@@ -8534,10 +8585,7 @@ export class DesktopFederationRuntime {
     });
     // Nothing a retry changes, and no other path to try: stop instead of
     // logging the same local failure every minute, indefinitely.
-    if (
-      (error instanceof CloudflareSignInRequiredError || error instanceof CloudflareAccessRefusedError)
-      && this.configuredEndpoints.length === 1
-    ) {
+    if (needsAccess && this.configuredEndpoints.length === 1 && !retryConnect) {
       this.parked = true;
       log.warn("federation client connection failed", {
         endpoints: this.configuredEndpoints.length,
@@ -8639,7 +8687,7 @@ export class DesktopFederationRuntime {
       this.remotePeerDirectory.delete(connection.peerId);
     }
     this.rpcByPeer.get(connection.peerId)?.rejectAll(this.peerUnavailable(connection.peerId));
-    this.rpcByPeer.delete(connection.peerId);
+    this.forgetPeerRpc(connection.peerId);
     const hadSourceEntry = replacingPeer && this.remotePeerDirectoriesBySource.delete(connection.peerId);
     if (hadSourceEntry) {
       this.reconcileRemotePeerDirectory({
@@ -8784,7 +8832,7 @@ export class DesktopFederationRuntime {
     this.ptyService?.notifyPeerDisconnected(peerId);
     const peerUnavailable = this.peerUnavailable(peerId);
     this.rpcByPeer.get(peerId)?.rejectAll(peerUnavailable);
-    this.rpcByPeer.delete(peerId);
+    this.forgetPeerRpc(peerId);
     getDesktopNavigationQueryPool().cancelOwner({ scope: "remote", instanceId: peerId }, peerUnavailable);
     if (!options?.skipDirectoryReconcile && this.remotePeerDirectoriesBySource.delete(peerId)) {
       this.reconcileRemotePeerDirectory({
@@ -8860,8 +8908,32 @@ export class DesktopFederationRuntime {
       ? new FederationPeerUnavailableError(peerId, reason)
       : this.peerUnavailable(peerId);
     this.rpcByPeer.get(peerId)?.rejectAll(error);
-    this.rpcByPeer.delete(peerId);
+    this.forgetPeerRpc(peerId);
     getDesktopNavigationQueryPool().cancelOwner({ scope: "remote", instanceId: peerId }, error);
+  }
+
+  private forgetPeerRpc(peerId: FederationInstanceId) {
+    this.rpcByPeer.delete(peerId);
+    // A parked gateway may never retry, so don't retain departed peer IDs.
+    this.rpcsOpenedDuringOutage.delete(peerId);
+  }
+
+  private disconnectUnreachableRpcs(reason: string, peers: Iterable<FederationInstanceId> = this.rpcByPeer.keys()) {
+    const gatewayId = this.gatewayInstanceId;
+    for (const peerId of peers) {
+      const rpc = this.rpcByPeer.get(peerId);
+      if (!rpc || this.router?.getConnection(peerId)) continue;
+      const route = this.remotePeerRoutes.get(peerId);
+      if (route && route !== gatewayId && this.router?.getConnection(route)) continue;
+      const error = new FederationPeerUnavailableError(peerId, reason);
+      rpc.rejectAll(error);
+      this.forgetPeerRpc(peerId);
+      this.services?.disconnect(peerId);
+      this.serviceForwarder.disconnectPeer(peerId);
+      getDesktopNavigationQueryPool().cancelOwner({ scope: "remote", instanceId: peerId }, error);
+      void this.filePushReceiver?.disconnect(peerId).catch((err) => log.warn("Unable to suspend incoming blobs", { error: err }));
+    }
+    this.rpcsOpenedDuringOutage.clear();
   }
 
   private disconnectAdvertisedPeers(reason: string): {
@@ -8991,18 +9063,7 @@ export class DesktopFederationRuntime {
         for (const id of rerouted) this.retireRelayedRoute(id);
       }
     });
-    for (const [peerId, rpc] of this.rpcByPeer) {
-      if (this.router?.getConnection(peerId)) continue;
-      const route = this.remotePeerRoutes.get(peerId);
-      if (route && route !== gatewayId && this.router?.getConnection(route)) continue;
-      const error = new FederationPeerUnavailableError(peerId, reason);
-      rpc.rejectAll(error);
-      this.rpcByPeer.delete(peerId);
-      this.services?.disconnect(peerId);
-      this.serviceForwarder.disconnectPeer(peerId);
-      getDesktopNavigationQueryPool().cancelOwner({ scope: "remote", instanceId: peerId }, error);
-      void this.filePushReceiver?.disconnect(peerId).catch((err) => log.warn("Unable to suspend incoming blobs", { error: err }));
-    }
+    this.disconnectUnreachableRpcs(reason);
     if (directoryChanged) {
       this.restoreSubscriptions(rerouted);
     }
@@ -12191,7 +12252,7 @@ export class DesktopFederationRuntime {
       this.services?.disconnect(instanceId);
       this.serviceForwarder.disconnectPeer(instanceId);
       this.rpcByPeer.get(instanceId)?.rejectAll(new FederationPeerUnavailableError(instanceId, unavailableReason));
-      this.rpcByPeer.delete(instanceId);
+      this.forgetPeerRpc(instanceId);
       void this.filePushReceiver?.disconnect(instanceId).catch((error) => log.warn("Unable to suspend incoming blobs", { error }));
     }
     const identity = this.peerDisplayIdentity(instanceId);
