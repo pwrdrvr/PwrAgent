@@ -24,10 +24,12 @@ function fixture(status: AppServerThreadStatus) {
   }));
   const legacy = vi.fn(() => { throw new Error("Unexpected legacy request"); });
   let controller = new AbortController();
+  const other = new AbortController();
   const owners = new Set(["owner"]);
+  const otherRead = Promise.withResolvers<void>();
   const link = { deliver: async (reply: unknown) => reply };
   const native = (peer: string) => ({
-    peer, desktopHistory: true, threadsVersion: 15, sessionSignal: controller.signal,
+    peer, desktopHistory: true, threadsVersion: 15, sessionSignal: peer === "owner" ? controller.signal : other.signal,
     history: { read: () => { counters.frames++; throw new Error("Unexpected history frame"); } },
     navigation: { describe: async (request: { selection: { inspection?: boolean } }) => {
       if (request.selection.inspection) counters.metadata++;
@@ -47,6 +49,14 @@ function fixture(status: AppServerThreadStatus) {
       const backend = new DesktopRemoteBackend(() => native(instanceId), () => [], new FederationRpcEndpoint({
         localInstanceId: "viewer", remoteInstanceId: instanceId, sendEnvelope: legacy,
       }));
+      if (instanceId === "other1") {
+        const metadata = backend.readThreadMetadata.bind(backend);
+        backend.readThreadMetadata = async (...args) => {
+          const value = await metadata(...args);
+          otherRead.resolve();
+          return value;
+        };
+      }
       const read = backend.readThread.bind(backend);
       backend.readThread = request => { counters.history++; return read(request); };
       return backend;
@@ -57,7 +67,7 @@ function fixture(status: AppServerThreadStatus) {
     },
   } as unknown as ThreadToolsOwner;
   return {
-    inspect: toolsFor(runtime), counters, legacy, owners, link, peersList,
+    inspect: toolsFor(runtime), otherRead: otherRead.promise, disconnectOther: () => other.abort(), counters, legacy, owners, link, peersList,
     setStatus(value: AppServerThreadStatus) { state = summary(value); },
     reconnect() { controller.abort(); controller = new AbortController(); },
   };
@@ -123,6 +133,23 @@ it("rejects a late idle completion after session replacement", async () => {
   const { inspect, reconnect, link } = fixture("idle");
   link.deliver = async reply => { reconnect(); return reply; };
   expect(await inspect("owner")).toMatchObject({ ok: false, error: { code: "peer_unavailable" } });
+});
+
+it("rejects a stale negative observation before accepting another owner", async () => {
+  const { inspect, link, disconnectOther, otherRead, owners } = fixture("idle");
+  const positive = Promise.withResolvers<void>();
+  link.deliver = async reply => {
+    if ((reply as { value: { header: { selection: { identity: string } } } }).value.header.selection.identity === "present") {
+      await positive.promise;
+    }
+    return reply;
+  };
+  const pending = inspect();
+  await otherRead;
+  disconnectOther();
+  owners.add("other1");
+  positive.resolve();
+  expect(await pending).toMatchObject({ ok: false, error: { code: "peer_unavailable" } });
 });
 
 const step = fc.record({

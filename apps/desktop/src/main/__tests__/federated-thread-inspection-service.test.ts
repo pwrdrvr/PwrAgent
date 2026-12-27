@@ -56,7 +56,7 @@ function buildRuntime(params: {
       const readThreadMetadata = vi.fn(async () => peer.ownsThread ? {
         thread: { ...thread, titleSource: "explicit", inbox: { inInbox: false } }, pending: false, archived: false,
         assertCurrent: () => {},
-      } : undefined);
+      } : { thread: undefined, assertCurrent: () => {} });
       return [peer.instanceId, { listThreads, readThread, resolveThread, readThreadMetadata }] as const;
     }),
   );

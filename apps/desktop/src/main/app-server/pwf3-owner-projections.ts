@@ -30,7 +30,7 @@ import {
   readRetainedProjection, readRetainedRanks, retainProjection, retainRanks, type Pwf3CollectionProjection,
 } from "./pwf3-collection-service";
 import { getDesktopNavigationDetailService, orderWorkspaceDirectories } from "./navigation-detail-service";
-import { getDesktopBackendRegistry } from "./backend-registry";
+import { getDesktopBackendRegistry, ThreadInspectionUnavailable } from "./backend-registry";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
 import { NavigationQueryError } from "./navigation-query-store";
 import { workspaceFields, OwnerOperationError, type DetailSource, type OwnerNavigationService, type SidebarContext } from "@pwragent/owner-core/owner-capabilities";
@@ -409,7 +409,7 @@ async function describeSelection(owner: AuthorizedInventory, request: DescribeRe
   const git = owner.gitAllowed?.() ?? true;
   const service = owner.sidebar?.service ?? ownerNavigation;
   const context = owner.sidebar?.context ?? localSidebarContext("local");
-  let inspected: NavigationThreadSummary | undefined;
+  let failure: ReturnType<typeof latestRecordedFailure>;
   let pending = false;
   let response: NavigationSelectedDetailResponse;
   try {
@@ -445,25 +445,34 @@ async function describeSelection(owner: AuthorizedInventory, request: DescribeRe
         // A cold owner must not enumerate every thread for this point read.
         const exact = row ? undefined : await getDesktopBackendRegistry().inspectOwnedThread({ backend, threadId });
         signal.throwIfAborted();
-        inspected = row ?? exact?.thread;
+        const inspected: NavigationThreadSummary | undefined = row ?? exact?.thread;
         if (!inspected) return { ...base, readiness: "ready", identity: "deleted" };
         if (inspected.federation || inspected.source !== backend || inspected.id !== threadId) return unavailable();
         pending = exact?.pending ?? index.inputRequestThreadKeys?.has(key) ?? false;
-        const { id, source, title, titleSource, threadStatus, createdAt, updatedAt, archivedAt, agent } = inspected;
+        failure = row?.lastTurnFailedAt !== undefined
+          ? await getDesktopBackendRegistry().readOwnedThreadFailure({ backend, threadId })
+          : latestRecordedFailure(inspected.turnFailureLog);
+        signal.throwIfAborted();
+        const { id, source, title, titleSource, threadStatus, createdAt, updatedAt, archivedAt, agent, summary,
+          projectKey, executionMode, model, reasoningEffort, serviceTier, fastMode, gitWorkingState, reactions,
+          linkedDirectories, handoffOrigin, prs, messagingBindings } = inspected;
         return {
           ...base, readiness: "ready", identity: (exact?.archived ?? archivedAt !== undefined) ? "archived" : "present",
-          thread: { id, source, title, titleSource, threadStatus, createdAt, updatedAt, archivedAt, agent,
-            linkedDirectories: [], inbox: { inInbox: false } },
+          thread: { id, source, title, titleSource, threadStatus, createdAt, updatedAt, archivedAt, agent, summary,
+            projectKey, executionMode, model, reasoningEffort, serviceTier, fastMode, gitWorkingState, reactions,
+            linkedDirectories, handoffOrigin, prs, messagingBindings, inbox: { inInbox: false } },
         };
       } : owner.selected, peer: true, scopedRevision: true,
     });
   } catch (error) {
+    if (error instanceof ThreadInspectionUnavailable) {
+      throw Object.assign(error, { code: WireErrorCode.ERR_BACKEND_UNAVAILABLE });
+    }
     if (error instanceof OwnerOperationError) return unavailable();
     throw error;
   }
   const { thread, identity, readiness, collections, collectionPage, unchanged } = response;
   if (git && owner.gitAllowed?.() === false) return unavailable();
-  const failure = options.inspection && latestRecordedFailure(inspected?.turnFailureLog ?? thread?.turnFailureLog);
   const error = failure && recordedTurnError(failure);
   const projected = projectReply("thread.selection", selection, defined({
     inspection: options.inspection && thread ? {

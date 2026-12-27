@@ -191,7 +191,7 @@ function makeFleet(options: { roomiest: string; shareHolders?: boolean }) {
         readThreadMetadata: async ({ threadId }: { threadId: string }) => {
           if (!linked(id, other)) throw lost();
           const thread = liveThread(threadId);
-          if (!thread) return undefined;
+          if (!thread) return { thread: undefined, assertCurrent() {} };
           return { thread: { threadStatus: thread.busy ? "active" : "idle" }, pending: false, assertCurrent() {} };
         },
       }) as never,

@@ -69,12 +69,18 @@ export async function resolveFederatedThreadTarget<B extends Lookup>(params: {
   remember?: boolean;
   /** An exact read can establish ownership and supply the requested facts in one operation. */
   inspect?: (peer: ResolvedFederatedThreadTarget["peer"], options: FederationRpcRequestOptions) =>
-    Promise<ResolvedFederatedThreadTarget<B> | undefined>;
+    Promise<{ assertCurrent(): void; match?: ResolvedFederatedThreadTarget<B> }>;
 }): Promise<ResolvedFederatedThreadTarget<B> | undefined> {
   const { request, runtime, targetStore } = params;
   const rpcOptions = { deadlineAt: Date.now() + 10_000 };
-  const resolve = (peer: ResolvedFederatedThreadTarget["peer"]) => params.inspect
-    ? params.inspect(peer, rpcOptions) : resolveThreadOnPeer(runtime, peer, request, rpcOptions);
+  const checks: Array<() => void> = [];
+  const resolve = async (peer: ResolvedFederatedThreadTarget["peer"]) => {
+    if (!params.inspect) return resolveThreadOnPeer(runtime, peer, request, rpcOptions);
+    const result = await params.inspect(peer, rpcOptions);
+    // A negative result also contributes to the proof of unique ownership.
+    checks.push(result.assertCurrent);
+    return result.match;
+  };
   const connectedPeers = runtime.connectedPeerTargets();
   const rememberedTargets = request.instanceId
     || request.resolutionMode === "discover_only"
@@ -112,6 +118,7 @@ export async function resolveFederatedThreadTarget<B extends Lookup>(params: {
       );
     }
     const match = await resolve(peer);
+    for (const check of checks) check();
     if (!match) {
       if (
         rememberedTargets.length > 0
@@ -123,7 +130,6 @@ export async function resolveFederatedThreadTarget<B extends Lookup>(params: {
       }
       return undefined;
     }
-    match.inspection?.assertCurrent();
     if (params.remember !== false) await rememberTarget(targetStore, match, request);
     return match;
   }
@@ -166,6 +172,7 @@ export async function resolveFederatedThreadTarget<B extends Lookup>(params: {
   // A failed inspection cannot exclude another owner. Preserve the typed
   // refusal instead of remembering a possibly ambiguous success.
   if (params.inspect && failures.length) throw failures[0]!.error;
+  for (const check of checks) check();
   const match = matches[0];
   if (!match) {
     if (failures.length > 0) {
@@ -177,8 +184,8 @@ export async function resolveFederatedThreadTarget<B extends Lookup>(params: {
     }
     return undefined;
   }
-  match.inspection?.assertCurrent();
   if (params.remember !== false) await rememberTarget(targetStore, match, request);
+  for (const check of checks) check();
   return match;
 }
 

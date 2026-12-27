@@ -43,8 +43,10 @@ export function createFederatedThreadInspectionHandler(
           const backend = activeRuntime.remoteBackend(peer.target);
           const instanceId = peer.target.instanceId;
           const result = await backend.readThreadMetadata({ backend: request.backend, threadId: request.threadId, instanceId }, options);
-          if (!result) return undefined;
-          return { backend, peer, thread: result.thread, archived: result.archived, inspection: result };
+          return {
+            assertCurrent: result.assertCurrent,
+            match: result.thread ? { backend, peer, thread: result.thread, archived: result.archived, inspection: result } : undefined,
+          };
         } : undefined,
       });
       if (request.kind === "metadata") {

@@ -4,7 +4,7 @@ import { threadTurnError } from "@pwragent/shared/turn-error";
 import type { DesktopDomainClient } from "./federation-backend-bridge";
 import type { FederationRpcRequestOptions } from "./federation-rpc";
 
-export type NativeThreadMetadata = NonNullable<Awaited<ReturnType<typeof readNativeThreadMetadata>>>;
+export type NativeThreadMetadata = Extract<Awaited<ReturnType<typeof readNativeThreadMetadata>>, { thread: object }>;
 
 function fail(code: E, message: string): never {
   throw Object.assign(new Error(message), { code });
@@ -47,7 +47,7 @@ export async function readNativeThreadMetadata(
   }
   if (detail.identity === "denied") fail(E.ERR_SCOPE_DENIED, "Owner refused thread inspection.");
   if (detail.readiness !== "ready") fail(E.ERR_BACKEND_UNAVAILABLE, "Thread owner could not verify the thread.");
-  if (detail.identity === "deleted") return undefined;
+  if (detail.identity === "deleted") return { assertCurrent, thread: undefined };
   if (detail.identity === "unresolved") fail(E.ERR_BACKEND_UNAVAILABLE, "Owner could not resolve the requested identity.");
   const { configuration, inspection } = detail;
   if (!configuration || !inspection || typeof inspection.pending !== "boolean"

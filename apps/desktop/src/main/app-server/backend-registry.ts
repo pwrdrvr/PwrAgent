@@ -1319,6 +1319,8 @@ type QueuedExecutionMode = {
   flushAttempts: number;
 };
 
+export class ThreadInspectionUnavailable extends Error {}
+
 export class DesktopBackendRegistry {
   private readonly factoryTurnPins = new Map<string, FactoryTurnPin>();
   /** Immediate admissions only. This authority is never restored from a receipt. */
@@ -5563,14 +5565,24 @@ export class DesktopBackendRegistry {
       // thread/read also returns archived threads and does not say so.
       const archive = await client.readArchivedThreadMembership(new Set([threadId]), { callerReason: "owned-thread" }, inspection);
       if (!archive?.isCurrent() || (archive.coveredThreadIds && !archive.coveredThreadIds.has(threadId))) {
+        if (inspection) throw new ThreadInspectionUnavailable("The archived thread lookup was not complete.");
         throw new Error("The archived thread lookup was not complete.");
       }
       return { thread, archived: archive.threadIds.has(threadId), failure };
     };
     if (!inspection) return this.withCodexThreadClient(threadId, read, undefined, false);
     this.assertOrdinaryThread(backend, threadId);
-    if (!this.codexClient.hasAppServerProcess?.()) throw new Error("Thread owner is not running.");
+    if (!this.codexClient.hasAppServerProcess?.()) throw new ThreadInspectionUnavailable("Thread owner is not running.");
     return withCodexRequestActivity({ countsAsActivity: false }, () => read(this.codexClient));
+  }
+
+  async readOwnedThreadFailure(ref: { backend: AppServerBackendKind; threadId: string }) {
+    const overlay = await this.overlayStore.getThreadOverlayState(ref);
+    return latestRecordedFailure(this.withUnsavedTurnFailures(ref.backend, ref.threadId, overlay?.turnFailureLog));
+  }
+
+  hasNavigationInputRequest(ref: { backend: AppServerBackendKind; threadId: string }) {
+    return this.setupApprovalKeys.has(buildThreadIdentityKey(ref.backend, ref.threadId)) || !!this.getPendingRequestForThread(ref);
   }
 
   async inspectOwnedThread(ref: { backend: AppServerBackendKind; threadId: string }) {
@@ -5578,7 +5590,7 @@ export class DesktopBackendRegistry {
     if (!result) return undefined;
     const { thread, archived, failure } = result;
     return {
-      archived, pending: !!this.getPendingRequestForThread(ref),
+      archived, pending: this.hasNavigationInputRequest(ref),
       thread: { ...thread, threadStatus: this.navigationThreadStatus(thread),
         inbox: { inInbox: false }, turnFailureLog: failure ? [failure] : undefined },
     };
