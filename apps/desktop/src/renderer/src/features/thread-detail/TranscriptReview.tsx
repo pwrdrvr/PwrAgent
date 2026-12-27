@@ -17,6 +17,7 @@ import {
   sanitizePullRequestArtifactUrl,
 } from "@pwragent/shared/contracts/pull-request-artifacts";
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { flushSync } from "react-dom";
 import { ArtifactPageIcon, CheckIcon, PopoutIcon } from "../../icons";
 import { useLocalFederationShortName } from "../../lib/federation-display-label";
 import { readRendererFederationTarget } from "../../lib/federation-window";
@@ -416,9 +417,19 @@ export function TranscriptReview(props: TranscriptReviewProps) {
     : undefined;
   // Consent covers one name on one review, so a rename asks again.
   const [machineNameConsent, setMachineNameConsent] = useState<{ scope: string; name: string }>();
+  // The card shows only its publish button. Pressing it asks about the name,
+  // and only when there is one to offer; otherwise it publishes at once.
+  const [choosingScope, setChoosingScope] = useState<string>();
   useEffect(() => {
     setMachineNameConsent(undefined);
+    setChoosingScope(undefined);
   }, [publishScope, offeredMachineName]);
+  const choosing = offeredMachineName !== undefined && choosingScope === publishScope;
+  const publishOpenerRef = useRef<HTMLButtonElement>(null);
+  const publishConfirmRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (choosing) publishConfirmRef.current?.focus({ preventScroll: true });
+  }, [choosing]);
   const optionalMachineName = offeredMachineName !== undefined
     && machineNameConsent?.scope === publishScope
     && machineNameConsent.name === offeredMachineName
@@ -459,6 +470,21 @@ export function TranscriptReview(props: TranscriptReviewProps) {
       });
     }
   }, [clipboardModel, optionalMachineName, props.desktopApi, props.entry.id, publishableGithubPr]);
+  const startPublish = (): void => {
+    if (offeredMachineName !== undefined) setChoosingScope(publishScope);
+    else void handlePublishReviewArtifact();
+  };
+  const confirmPublish = (): void => {
+    setChoosingScope(undefined);
+    void handlePublishReviewArtifact();
+  };
+  const cancelPublish = (): void => {
+    flushSync(() => {
+      setChoosingScope(undefined);
+      setMachineNameConsent(undefined);
+    });
+    publishOpenerRef.current?.focus({ preventScroll: true });
+  };
 
   return (
     <aside className="transcript-review" role="group" aria-label="Code review">
@@ -531,7 +557,48 @@ export function TranscriptReview(props: TranscriptReviewProps) {
       {publishableGithubPr ? (
         <div className="transcript-review__artifact-publish">
           <div className="transcript-review__artifact-row">
-            {publishState.status === "published" ? (
+            {choosing ? (
+              <div
+                aria-label="Publish options"
+                className="transcript-review__artifact-actions"
+                role="group"
+                onKeyDown={(event) => {
+                  if (event.key !== "Escape") return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  cancelPublish();
+                }}
+              >
+                <button
+                  ref={publishConfirmRef}
+                  type="button"
+                  className="transcript-review__artifact-button transcript-review__artifact-button--confirm"
+                  onClick={confirmPublish}
+                >
+                  <ArtifactPageIcon aria-hidden="true" size={12} />
+                  <span>Publish now</span>
+                </button>
+                <label className="composer__checkbox transcript-review__artifact-option">
+                  <input
+                    checked={optionalMachineName !== undefined}
+                    type="checkbox"
+                    onChange={(event) => setMachineNameConsent(
+                      event.currentTarget.checked
+                        ? { scope: publishScope, name: offeredMachineName }
+                        : undefined,
+                    )}
+                  />
+                  <span>Include machine name: <strong>{offeredMachineName}</strong></span>
+                </label>
+                <button
+                  type="button"
+                  className="transcript-review__artifact-button transcript-review__artifact-button--quiet"
+                  onClick={cancelPublish}
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : publishState.status === "published" ? (
               <>
                 <span className="transcript-review__artifact-status" role="status">
                   <CheckIcon aria-hidden="true" size={12} />
@@ -551,9 +618,10 @@ export function TranscriptReview(props: TranscriptReviewProps) {
                     <PopoutIcon aria-hidden="true" size={11} />
                   </button>
                   <button
+                    ref={publishOpenerRef}
                     type="button"
                     className="transcript-review__artifact-button transcript-review__artifact-button--quiet"
-                    onClick={() => void handlePublishReviewArtifact()}
+                    onClick={startPublish}
                   >
                     Republish
                   </button>
@@ -561,10 +629,11 @@ export function TranscriptReview(props: TranscriptReviewProps) {
               </>
             ) : (
               <button
+                ref={publishOpenerRef}
                 type="button"
                 className="transcript-review__artifact-button"
                 disabled={publishState.status === "publishing"}
-                onClick={() => void handlePublishReviewArtifact()}
+                onClick={startPublish}
               >
                 <ArtifactPageIcon aria-hidden="true" size={12} />
                 <span>
@@ -575,22 +644,7 @@ export function TranscriptReview(props: TranscriptReviewProps) {
               </button>
             )}
           </div>
-          {offeredMachineName ? (
-            <label className="composer__checkbox transcript-review__artifact-option">
-              <input
-                checked={optionalMachineName !== undefined}
-                disabled={publishState.status === "publishing"}
-                type="checkbox"
-                onChange={(event) => setMachineNameConsent(
-                  event.currentTarget.checked
-                    ? { scope: publishScope, name: offeredMachineName }
-                    : undefined,
-                )}
-              />
-              <span>Include machine name: <strong>{offeredMachineName}</strong></span>
-            </label>
-          ) : null}
-          {publishState.status === "error" ? (
+          {publishState.status === "error" && !choosing ? (
             <p className="transcript-review__artifact-error" role="alert">
               {publishState.message}
             </p>

@@ -31,7 +31,12 @@ test.describe("GitHub Pull Request Artifacts UI geometric & accessibility invari
         await page.setViewportSize({ width: viewport.width, height: viewport.height });
         await page.evaluate(
           (cfg) => window.prArtifactsFixture!.mount(cfg),
-          { theme: viewport.theme, listOutcome: "ok" as const, publishOutcome: "ok" as const },
+          {
+            theme: viewport.theme,
+            listOutcome: "ok" as const,
+            publishOutcome: "ok" as const,
+            machineName: "Studio Max",
+          },
         );
 
         // Expand PR artifacts on demand and publish review artifact.
@@ -39,7 +44,14 @@ test.describe("GitHub Pull Request Artifacts UI geometric & accessibility invari
         await expect(page.getByRole("button", { name: "Artifacts (2)", exact: true })).toBeVisible();
         await expect(page.locator("iframe")).toHaveCount(0);
 
+        await expect(page.getByRole("checkbox")).toHaveCount(0);
         await page.getByRole("button", { name: "Publish to #412 Artifacts", exact: true }).click();
+        await expect(page.getByRole("checkbox", { name: "Include machine name: Studio Max" })).not.toBeChecked();
+        const choosingResult = await page.evaluate(() =>
+          window.prArtifactsFixture!.checkInvariants(".pr-artifacts-workbench__review"),
+        );
+        expect(choosingResult.violations).toEqual([]);
+        await page.getByRole("button", { name: "Publish now", exact: true }).click();
         await expect(page.getByRole("status")).toContainText("Published to #412 Artifacts");
 
         // Clicking an artifact link hands the validated GitHub URL to window.open.
@@ -108,7 +120,21 @@ test.describe("GitHub Pull Request Artifacts UI geometric & accessibility invari
       }
       await runAxe();
 
-      // State 2: Error states (Feature preview disabled / API failure).
+      // State 2: Publishing asks about this machine's name.
+      await page.evaluate(
+        (cfg) => window.prArtifactsFixture!.mount(cfg),
+        { theme, machineName: "Studio Max" },
+      );
+      await page.getByRole("button", { name: "Publish to #412 Artifacts", exact: true }).click();
+      await expect(page.getByRole("checkbox", { name: "Include machine name: Studio Max" })).toBeVisible();
+      if (CAPTURE_DIR) {
+        await page.locator(".transcript-review").screenshot({
+          path: path.join(CAPTURE_DIR, `pr-artifacts-machine-name-${theme}.png`),
+        });
+      }
+      await runAxe();
+
+      // State 3: Error states (Feature preview disabled / API failure).
       await page.evaluate(
         (cfg) => window.prArtifactsFixture!.mount(cfg),
         { theme, listOutcome: "error" as const, publishOutcome: "error" as const },

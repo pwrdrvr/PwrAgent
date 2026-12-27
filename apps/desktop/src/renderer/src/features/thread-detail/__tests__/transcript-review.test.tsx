@@ -1019,10 +1019,9 @@ describe("TranscriptReview PR Artifact publishing", () => {
       </FederationDisplayLabelsProvider>
     );
     const option = () => screen.queryByRole("checkbox", { name: /Include machine name/ });
+    const press = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
     const publishedBody = async (button: string): Promise<string> => {
-      await act(async () => {
-        fireEvent.click(screen.getByRole("button", { name: button }));
-      });
+      await act(async () => press(button));
       return publish.mock.lastCall![0].markdownBody;
     };
 
@@ -1044,16 +1043,16 @@ describe("TranscriptReview PR Artifact publishing", () => {
       const response = Promise.withResolvers<typeof published>();
       publish.mockImplementationOnce(() => response.promise);
       const { rerender } = render(card("Studio", { parentThreadId: "first" }));
+      press("Publish to #5489 Artifacts");
       fireEvent.click(option()!);
-      fireEvent.click(screen.getByRole("button", { name: "Publish to #5489 Artifacts" }));
+      press("Publish now");
       expect(publish.mock.lastCall![0].markdownBody).toContain("Studio");
       rerender(card("Studio", { parentThreadId: "second" }));
       await act(async () => response.resolve(published));
-      expect({
-        consent: option()?.matches(":checked"),
-        staleStatus: screen.queryByRole("status")?.textContent,
-      }).toEqual({ consent: false, staleStatus: undefined });
-      expect(await publishedBody("Publish to #5489 Artifacts")).not.toContain("Studio");
+      expect(screen.queryByRole("status")).toBeNull();
+      press("Publish to #5489 Artifacts");
+      expect(option()).not.toBeChecked();
+      expect(await publishedBody("Publish now")).not.toContain("Studio");
     });
 
     it("checks linked workspaces once across cards sharing a transcript directory list", () => {
@@ -1071,41 +1070,74 @@ describe("TranscriptReview PR Artifact publishing", () => {
       const view = render(<>{Array.from({ length: reviews }, (_, index) => (
         <div key={index}>{card("Studio", { directoryPaths })}</div>
       ))}</>);
+      const openers = screen.getAllByRole("button", { name: "Publish to #5489 Artifacts" });
+      openers.forEach((button) => fireEvent.click(button));
       expect(view.container.querySelectorAll("input[type=checkbox]")).toHaveLength(reviews);
       view.unmount();
       // Each Markdown body also reads the first directory for relative images.
       expect(reads).toBeLessThanOrEqual(directories + reviews);
     });
 
-    it("publishes in one click without the name, and includes only the shown name once chosen", async () => {
+    it("asks about the name only once publish is pressed, and includes it only when chosen", async () => {
       render(card("Studio"));
+      expect(option()).toBeNull();
+      expect(screen.queryByText(/Studio/)).toBeNull();
+
+      press("Publish to #5489 Artifacts");
+      expect(publish).not.toHaveBeenCalled();
       expect(option()).not.toBeChecked();
       expect(option()).toHaveAccessibleName("Include machine name: Studio");
-      expect(await publishedBody("Publish to #5489 Artifacts")).not.toContain("Studio");
+      expect(screen.getByRole("button", { name: "Publish now" })).toHaveFocus();
+      expect(await publishedBody("Publish now")).not.toContain("Studio");
+      expect(option()).toBeNull();
 
+      press("Republish");
+      expect(publish).toHaveBeenCalledTimes(1);
       fireEvent.click(option()!);
-      const body = await publishedBody("Republish");
+      const body = await publishedBody("Publish now");
       expect(body).toContain("Studio");
       expect(body).not.toMatch(/Full-Host-Name|pwr_local-id|Viewer|\/ dev/);
-
-      fireEvent.click(option()!);
-      expect(await publishedBody("Republish")).not.toContain("Studio");
+      expect(option()).toBeNull();
     });
 
-    it("clears the choice for another review and for a renamed machine", async () => {
+    it.each(["Cancel", "Escape"])("backs out with %s, publishing nothing and forgetting the choice", (exit) => {
+      const onWindowKeyDown = vi.fn();
+      window.addEventListener("keydown", onWindowKeyDown);
+      try {
+        render(card("Studio"));
+        press("Publish to #5489 Artifacts");
+        fireEvent.click(option()!);
+        if (exit === "Cancel") press("Cancel");
+        else fireEvent.keyDown(option()!, { key: "Escape" });
+        expect(onWindowKeyDown).not.toHaveBeenCalled();
+      } finally {
+        window.removeEventListener("keydown", onWindowKeyDown);
+      }
+      expect(publish).not.toHaveBeenCalled();
+      expect(option()).toBeNull();
+      expect(screen.getByRole("button", { name: "Publish to #5489 Artifacts" })).toHaveFocus();
+      press("Publish to #5489 Artifacts");
+      expect(option()).not.toBeChecked();
+    });
+
+    it("closes the question for another review and for a renamed machine", async () => {
       const { rerender } = render(card("Studio"));
+      press("Publish to #5489 Artifacts");
       fireEvent.click(option()!);
-      expect(option()).toBeChecked();
 
       rerender(card("Studio", { entry: { ...githubReviewEntry, id: "review-gh-2" } }));
-      expect(option()).not.toBeChecked();
+      expect(option()).toBeNull();
       rerender(card("Studio"));
-      expect(option()).not.toBeChecked();
+      expect(option()).toBeNull();
 
+      press("Publish to #5489 Artifacts");
       fireEvent.click(option()!);
       rerender(card("Laptop"));
+      expect(option()).toBeNull();
+      press("Publish to #5489 Artifacts");
+      expect(option()).toHaveAccessibleName("Include machine name: Laptop");
       expect(option()).not.toBeChecked();
-      expect(await publishedBody("Publish to #5489 Artifacts")).not.toMatch(/Studio|Laptop/);
+      expect(await publishedBody("Publish now")).not.toMatch(/Studio|Laptop/);
     });
 
     it.each([
@@ -1113,7 +1145,7 @@ describe("TranscriptReview PR Artifact publishing", () => {
       ["no known thread owner", "Studio", { fileViewerContext: undefined }],
       ["a workspace this thread does not link", "Studio", { directoryPaths: ["/elsewhere/PwrAgent"] }],
       ["no linked workspaces", "Studio", { directoryPaths: undefined }],
-    ] as const)("offers no name with %s, and still publishes", async (_case, shortName, overrides) => {
+    ] as const)("offers no name with %s, and publishes in one click", async (_case, shortName, overrides) => {
       render(card(shortName, overrides as Partial<ComponentProps<typeof TranscriptReview>>));
       expect(option()).toBeNull();
       expect(await publishedBody("Publish to #5489 Artifacts")).not.toMatch(/Studio|Full-Host-Name/);
@@ -1126,7 +1158,7 @@ describe("TranscriptReview PR Artifact publishing", () => {
           federationTarget: { scope: "remote", instanceId: "peer-1" },
         },
       }));
-      expect(option()).toBeNull();
+      expect(screen.queryByRole("button", { name: /Publish to/ })).toBeNull();
     });
   });
 });
