@@ -290,8 +290,14 @@ export function createProviderRuntimeClient(
     let owner: string | undefined;
     if (typeof threadId === "string") {
       if (!owners.has(threadId) && !forksFromPath) {
-        await primary.readThreadSummary(threadId);
-        owners.set(threadId, primary.modelProviderForThread(threadId));
+        // A passive inspection must never wake the primary to discover the
+        // owner, or repeat that same metadata read when it owns the result.
+        const passive = method === "readThreadSummary" && record(args[1])?.ifRunning === true;
+        const summary = passive ? await primary.readThreadSummary(threadId, { ifRunning: true })
+          : await primary.readThreadSummary(threadId);
+        const discovered = primary.modelProviderForThread(threadId);
+        owners.set(threadId, discovered);
+        if (passive && generation === startedAtGeneration && (!discovered || !runtimes.has(discovered))) return summary;
       }
       owner = providerForThread(threadId);
     }

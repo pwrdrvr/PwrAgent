@@ -5525,6 +5525,11 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind;
     threadId: string;
   }): Promise<AppServerThreadSummary | "archived" | "missing"> {
+    const result = await this.readOwnedSummary(ref);
+    return !result ? "missing" : result.archived ? "archived" : result.thread;
+  }
+
+  private async readOwnedSummary(ref: { backend: AppServerBackendKind; threadId: string }, inspection = false) {
     const { backend, threadId } = ref;
     await this.subAgentStartupReconciliation;
     this.assertNotBootstrap("readOwnedThread");
@@ -5532,35 +5537,51 @@ export class DesktopBackendRegistry {
       throw new Error("Thread discovery is unavailable during startup or shutdown.");
     }
     const overlay = await this.overlayStore.getThreadOverlayState(ref);
-    if (overlay?.archiveTombstonedAt !== undefined) return "missing";
+    if (overlay?.archiveTombstonedAt !== undefined) return undefined;
+    const failure = inspection ? latestRecordedFailure(this.withUnsavedTurnFailures(backend, threadId, overlay?.turnFailureLog)) : undefined;
     // Cached rows and archive flags miss what another instance does to the thread.
     if (backend === "claude") {
       const thread = await this.claudeBackend.readThreadSummary(threadId, { requireComplete: true });
-      return !thread ? "missing" : thread.archivedAt === undefined ? thread : "archived";
+      return thread && { thread, archived: thread.archivedAt !== undefined, failure };
     }
     if (isAcpBackendId(backend)) {
       const session = this.acpBackend.getSession(backend, threadId);
-      if (!session) return "missing";
-      return session.archivedAt === undefined ? this.acpBackend.sessionToThreadSummary(session) : "archived";
+      if (!session || (inspection && session.hidden)) return undefined;
+      return { thread: this.acpBackend.sessionToThreadSummary(session), archived: session.archivedAt !== undefined, failure };
     }
-    return await this.withCodexThreadClient(threadId, async (client) => {
+    const read = async (client: BackendClient) => {
       if (!client.readThreadSummary || !client.readArchivedThreadMembership) throw new Error("Exact thread reads are unavailable.");
       let thread: AppServerThreadSummary;
       try {
-        thread = await client.readThreadSummary(threadId);
+        thread = await client.readThreadSummary(threadId, inspection ? { ifRunning: true } : undefined);
       } catch (error) {
         // Codex's explicit absence response. Any other failure proves nothing.
-        if (error instanceof Error && error.message === `json-rpc error (-32600): thread not loaded: ${threadId}`) return "missing";
+        if (error instanceof Error && error.message === `json-rpc error (-32600): thread not loaded: ${threadId}`) return undefined;
         throw error;
       }
       if (thread.id !== threadId) throw new Error("Codex returned another thread.");
       // thread/read also returns archived threads and does not say so.
-      const archive = await client.readArchivedThreadMembership(new Set([threadId]), { callerReason: "owned-thread" });
+      const archive = await client.readArchivedThreadMembership(new Set([threadId]), { callerReason: "owned-thread" }, inspection);
       if (!archive?.isCurrent() || (archive.coveredThreadIds && !archive.coveredThreadIds.has(threadId))) {
         throw new Error("The archived thread lookup was not complete.");
       }
-      return archive.threadIds.has(threadId) ? "archived" : thread;
-    }, undefined, false);
+      return { thread, archived: archive.threadIds.has(threadId), failure };
+    };
+    if (!inspection) return this.withCodexThreadClient(threadId, read, undefined, false);
+    this.assertOrdinaryThread(backend, threadId);
+    if (!this.codexClient.hasAppServerProcess?.()) throw new Error("Thread owner is not running.");
+    return withCodexRequestActivity({ countsAsActivity: false }, () => read(this.codexClient));
+  }
+
+  async inspectOwnedThread(ref: { backend: AppServerBackendKind; threadId: string }) {
+    const result = await this.readOwnedSummary(ref, true);
+    if (!result) return undefined;
+    const { thread, archived, failure } = result;
+    return {
+      archived, pending: !!this.getPendingRequestForThread(ref),
+      thread: { ...thread, threadStatus: this.navigationThreadStatus(thread),
+        inbox: { inInbox: false }, turnFailureLog: failure ? [failure] : undefined },
+    };
   }
 
   /** The plain screens of the thread's own terminals, for checking what they printed. */
