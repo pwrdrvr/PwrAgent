@@ -227,7 +227,7 @@ it.each([16, 32, 64, 227, "long"] as const)("pages %s messages from one provider
     const ids = new Set<string>();
     let before: string | undefined;
     do {
-      const page = await readHistory(active.viewer, { ...thread, remote: owner.id }, before, size !== 16);
+      const page = await readHistory(active.viewer, { ...thread, remote: owner.id }, before, size !== 16 ? "count" : undefined);
       const rows = transcriptItems(page.get(1));
       const bytes = [forwarded, delivered].map(spy => spy.mock.calls
         .filter(([frame]) => frame.lane === 2).map(([frame]) => frame.payload.length));

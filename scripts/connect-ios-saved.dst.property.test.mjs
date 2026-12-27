@@ -9,6 +9,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { WireErrorCode } from "../packages/shared/src/contracts/pwf3";
 import { historyWorkingField, workingField } from "../packages/federation/src/pwf3-transport/connect-route";
 import { openViewer, ReadError, tuple } from "../packages/federation/relay/viewer";
+import { timeMarks } from "../apps/ios/times";
 import { savedStore } from "./ios-saved-fixture.mjs";
 
 vi.mock("../packages/federation/relay/viewer", async importOriginal => ({
@@ -47,7 +48,10 @@ class Computer {
   text(item) { return "m" + item.n + "v" + item.version + "x".repeat(item.grown); }
   add(id) {
     const item = { n: ++this.made, version: 0, grown: 0, role: this.made % 3 ? "assistant" : "user" };
+    // It says when each was sent. Some have steps before them.
+    item.at = 1_700_000_000_000 + item.n * 7 * 60_000;
     this.threads[id].items.push(item);
+    this.threads[id].thought = undefined;
     this.tell(id, { kind: "item", turnId: "live", id: String(item.n), role: item.role, origin: "message", text: this.text(item), fresh: true });
   }
   grow(id) {
@@ -56,8 +60,19 @@ class Computer {
     item.grown++;
     this.tell(id, { kind: "item", turnId: "live", id: String(item.n), role: item.role, origin: "message", text: "x", fresh: false });
   }
+  /** The model thinks. Whatever it does next ends that. */
+  think(id) {
+    const thread = this.threads[id], fresh = !thread.thought;
+    thread.thought ??= { id: "thinking " + ++this.made, text: "" };
+    thread.thought.text += "Hm";
+    this.tell(id, { kind: "item", turnId: "live", id: thread.thought.id, role: "tool", origin: "thinking", text: "Hm", fresh });
+  }
   turn(id, fresh) {
     this.threads[id].working = fresh;
+    if (!fresh && this.threads[id].thought) {
+      this.threads[id].thought = undefined;
+      return this.tell(id);
+    }
     this.tell(id, { kind: "turn", fresh });
   }
   edit(id, at) {
@@ -83,7 +98,7 @@ class Session {
   constructor(world, page, signal, invalidate, offline, grantReduced) {
     Object.assign(this, { world, page, invalidate, offline });
     signal.addEventListener("abort", () => this.end(), { once: true });
-    this.viewer = { scopes: 7, navigation: 3, steer: true, todos: 0, dashboard: false, closeDashboard() {},
+    this.viewer = { scopes: 7, navigation: 3, steer: true, activity: true, todos: 0, dashboard: false, closeDashboard() {},
       // A connection that died while iOS had the app stopped looks open until this asks.
       checkLiveness: () => setTimeout(() => { if (!this.live && !page.dead && !signal.aborted) offline(); }, 3000),
       close: () => this.end(), read: (method, args) => this.read(method, args),
@@ -123,7 +138,7 @@ class Session {
         .map(id => tuple(id, undefined, undefined, "Thread " + id).set(17, "codex").set(18, "recent"))]]);
     }
     expect(method).toBe("thread.history");
-    const id = args.get(1).get(1), before = args.get(3), { items, working } = computer.threads[id];
+    const id = args.get(1).get(1), before = args.get(3), { items, working, thought } = computer.threads[id];
     if (before === undefined) this.bound = undefined;
     if (before !== undefined) {
       this.world.older++;
@@ -136,7 +151,8 @@ class Session {
     this.feed = before === undefined ? { id, head: next, earlier: next && this.feed.id === id ? this.feed.earlier : undefined }
       : { id, earlier: next };
     const page = tuple(items.slice(start, end).map(item => tuple(String(item.n),
-      [tuple(String(item.n), item.role, computer.text(item), "message", 0)])), next, undefined, tuple(1, 0));
+      [tuple(String(item.n), item.role, computer.text(item), "message", 0, undefined, BigInt(item.at), item.n % 5 ? undefined : tuple(item.n))]))
+      .concat(thought && before === undefined ? [tuple(thought.id, [tuple(thought.id, "tool", thought.text, "thinking", 0)])] : []), next, undefined, tuple(1, 0));
     if (args.get(historyWorkingField)) page.set(workingField, working);
     return Object.assign(page, { thread: id, revision: this.revision(id) });
   }
@@ -216,8 +232,9 @@ function layout(pane) {
 }
 
 const pane = () => document.getElementById("detail-main");
-const articles = () => [...pane().querySelectorAll(":scope > article")].map(node => /m\d+v\d+x*/.exec(node.textContent)?.[0]);
+const articles = () => [...pane().querySelectorAll(":scope > article:not(.thinking)")].map(node => /m\d+v\d+x*/.exec(node.textContent)?.[0]);
 const opened = () => !document.getElementById("detail").hidden && /^Thread ([ab])$/.exec(document.getElementById("detail-title").textContent)?.[1];
+const thinking = () => !!pane().querySelector(":scope > .thinking");
 const status = () => document.getElementById("detail-status").textContent;
 const number = text => Number(/m(\d+)/.exec(text)[1]);
 /** What the person is reading: the message at the top of the view, and how far in. */
@@ -226,7 +243,7 @@ const reading = () => {
   const node = [...pane().children].find(child => child.tagName === "ARTICLE" && child.getBoundingClientRect().bottom > 0);
   return node && /m\d+/.exec(node.textContent)[0] + "@" + node.getBoundingClientRect().top;
 };
-const seen = () => ({ thread: opened(), articles: articles(), reading: reading(), draft: document.querySelector("footer textarea").value });
+const seen = () => ({ thread: opened(), articles: articles(), reading: reading(), draft: document.querySelector("footer textarea").value, thought: thinking() });
 
 const thread = fc.constantFrom("a", "b");
 const step = fc.oneof(
@@ -237,6 +254,7 @@ const step = fc.oneof(
   { weight: 2, arbitrary: fc.record({ op: fc.constant("type"), text: fc.constantFrom("one", "two", "") }) },
   { weight: 4, arbitrary: fc.record({ op: fc.constant("add"), thread, count: fc.integer({ min: 1, max: 25 }) }) },
   { weight: 3, arbitrary: fc.record({ op: fc.constant("grow"), thread }) },
+  { weight: 2, arbitrary: fc.record({ op: fc.constant("think"), thread }) },
   { weight: 2, arbitrary: fc.record({ op: fc.constant("turn"), thread, fresh: fc.boolean() }) },
   { weight: 2, arbitrary: fc.record({ op: fc.constantFrom("edit", "remove"), thread, at: fc.nat(60) }) },
   { weight: 3, arbitrary: fc.record({ op: fc.constantFrom("offline", "online", "drop") }) },
@@ -268,7 +286,8 @@ async function replay(steps, delays) {
     expect(after.thread, name + " keeps the screen").toBe(before.thread);
     if (!before.thread) return;
     expect(after.articles.map(number), name + " keeps every message").toEqual(before.articles.map(number));
-    expect(after.reading, name + " keeps the place").toBe(before.reading);
+    // Thinking ends below the messages. Without it, the place can be the end.
+    if (!before.thought || after.reading !== "bottom") expect(after.reading, name + " keeps the place").toBe(before.reading);
     expect(after.draft, name + " keeps the draft").toBe(before.draft);
   };
   const check = name => {
@@ -280,6 +299,7 @@ async function replay(steps, delays) {
     const places = shown.map(number);
     expect(new Set(places).size, name + ": one row for each message").toBe(places.length);
     if (!pane().querySelector(":scope > .gap")) expect(places, name + ": in order").toEqual([...places].sort((a, b) => a - b));
+    if (/Saved copy/.test(status())) expect(thinking(), name + ": a saved copy never thinks").toBe(false);
     // Only a connection can vouch for it, and only the computer can say it works.
     if (/^(Up to date|Working now)/.test(status())) expect(computer.sessions.size, name + ": " + status()).toBeGreaterThan(0);
     if (/^Working now/.test(status())) expect([...computer.sessions].some(session => session.bound?.id !== id)
@@ -308,6 +328,7 @@ async function replay(steps, delays) {
       editor.dispatchEvent(new window.Event("input"));
     } else if (now.op === "add") for (let i = 0; i < now.count; i++) computer.add(now.thread);
     else if (now.op === "grow") computer.grow(now.thread);
+    else if (now.op === "think") computer.think(now.thread);
     else if (now.op === "turn") computer.turn(now.thread, now.fresh);
     else if (now.op === "edit" || now.op === "remove") computer[now.op](now.thread, now.at);
     else if (now.op === "online") world.online = true;
@@ -395,6 +416,11 @@ async function replay(steps, delays) {
     const { items, working } = computer.threads[id];
     expect(articles()).toEqual(items.map(item => computer.text(item)));
     expect(pane().querySelector(":scope > .gap")).toBeNull();
+    // The times and steps around them are the ones a phone without a copy draws.
+    const nodes = [...pane().querySelectorAll(":scope > article:not(.thinking)")], marks = timeMarks(items);
+    expect(nodes.map(node => [node.querySelector(".day")?.textContent, node.querySelector(".worked button")?.textContent, node.querySelector("time")?.textContent]))
+      .toEqual(items.map(({ n }, i) => [marks[i].above, n % 5 ? undefined : n + " steps", marks[i].below]));
+    expect(thinking()).toBe(!!computer.threads[id].thought);
     expect(status()).toBe((working ? "Working now" : "Up to date") + " · Encrypted · Studio");
     await tick(10000);
     const copy = [...store.copies.values()].find(({ key }) => key.includes('"' + id + '"'));
@@ -419,6 +445,10 @@ it.each([
   ["iOS ending the page while it is hidden", [{ op: "kill", ms: 8000, returned: true }]],
 ])("keeps the thread, the place and the draft through %s", (_, steps) =>
   replay([...read, ...steps, { op: "add", thread: "a", count: 30 }, { op: "tick", ms: 3000 }], [5]));
+
+it.each(["offline", "away", "kill"])("ends the thinking, and nothing else, when the connection goes: %s", op =>
+  replay([...read, { op: "scroll", to: 10 }, { op: "turn", thread: "a", fresh: true }, { op: "think", thread: "a" }, { op: "tick", ms: 6000 },
+    { op, ms: 8000, runs: true, returned: true }, { op: "tick", ms: 40000 }, { op: "online" }, { op: "think", thread: "a" }], [5]));
 
 it("saves older messages that arrive as the app is put away", () =>
   replay([{ op: "open", thread: "a" }, { op: "tick", ms: 500 }, { op: "earlier" }, { op: "kill", ms: 300, returned: false }], [1]));

@@ -13,7 +13,8 @@ import { actionRefusal, ConnectActions, isConnectAction, type ConnectActionsPort
 import { ConnectFeed } from "./connect-feed";
 import { ConnectImages, ImageRefusal } from "./connect-images";
 import { ConnectInbox, InboxRefusal } from "./connect-inbox";
-import { imageDestination, readConnectHistory, refusal, refusalCode, replyConnect, type ConnectCaller, type ConnectThreadOwner } from "./connect-threads";
+import { ConnectPictures } from "./connect-pictures";
+import { imageDestination, readConnectHistory, readConnectPicture, refusal, refusalCode, replyConnect, type ConnectCaller, type ConnectThreadOwner } from "./connect-threads";
 import { deviceCallerNamespace } from "./pwf3-thread-authority";
 
 type Route = Infer<typeof routeSchema>;
@@ -47,7 +48,9 @@ export class ConnectDelegation {
   private active = 0;
   private readonly actions: ConnectActions;
   private readonly images?: ConnectImages;
+  private readonly pictures?: ConnectPictures;
   private readonly inbox?: ConnectInbox;
+  private readonly stopLive?: () => void;
   private readonly rpc = new CollectionRpc(() => { throw new Error("Owner cannot initiate phone requests"); });
 
   constructor(private readonly port: {
@@ -58,9 +61,20 @@ export class ConnectDelegation {
     decides(session: Session): boolean;
   }) {
     this.actions = new ConnectActions(port.threads, (...thread) => this.invalidate(...thread));
+    this.stopLive = port.threads.live?.follow({
+      interested: thread => [...this.open()].some(feed => feed.thread === thread),
+      deliver: (thread, piece) => {
+        for (const feed of this.open()) if (feed.thread === thread) feed.push(piece);
+      },
+    });
     if (port.threads.images) this.images = new ConnectImages(port.threads.images);
+    if (port.threads.pictures) this.pictures = new ConnectPictures(port.threads.pictures);
     const { inbox, todos } = port.threads;
     if (inbox && todos) this.inbox = new ConnectInbox(inbox, todos, signal => port.threads.index(signal));
+  }
+
+  private *open() {
+    for (const feeds of this.feeds.values()) yield* feeds.values();
   }
 
   private admit(session: Session, route: Route) {
@@ -110,7 +124,7 @@ export class ConnectDelegation {
 
   /** Returns false only for frames that name no phone origin. */
   async handle(frame: Pwf3Frame, signal: AbortSignal, session: Session) {
-    if (frame.lane === 3) return this.open(frame, signal, session);
+    if (frame.lane === 3) return this.subscribe(frame, signal, session);
     if (frame.lane !== 2 || frame.frameType !== 1) return false;
     const envelope = body(frame.payload);
     if (!originates(envelope.get(5))) return false;
@@ -138,8 +152,10 @@ export class ConnectDelegation {
       };
       if (method === "collection.read") return await this.read(frame, envelope, signal, session, caller);
       if (method === "connect.image") {
-        if (!this.images) throw refusal(E.ERR_SCOPE_DENIED);
-        reply(2, fields(await this.images.call(envelope.get(3)!, caller, imageDestination(this.port.threads, signal))));
+        const params = envelope.get(3)!, reads = record(params).get(1) === "get";
+        if (reads ? !this.pictures : !this.images) throw refusal(E.ERR_SCOPE_DENIED);
+        reply(2, fields(reads ? await readConnectPicture(this.port.threads, this.pictures!, params, caller, signal)
+          : await this.images!.call(params, caller, imageDestination(this.port.threads, signal))));
         return true;
       }
       if (method === "connect.inbox") {
@@ -153,7 +169,7 @@ export class ConnectDelegation {
         if (!caller.allows(3n)) throw refusal(E.ERR_SCOPE_DENIED);
         const target = record(args.get(1));
         const feed = this.feed(session, principal.caller, [String(target.get(2)), String(target.get(1))]);
-        await readConnectHistory(this.port.threads, args, feed, caller, signal, page => reply(2, fields(page)));
+        await readConnectHistory(this.port.threads, args, feed, caller, signal, page => reply(2, fields(page)), this.pictures);
       } else if (isConnectAction(tag)) {
         try {
           reply(2, fields(await this.actions.command(tag, method === "command.dispatch", args, caller)));
@@ -192,7 +208,7 @@ export class ConnectDelegation {
     });
   }
 
-  private async open(frame: Pwf3Frame, signal: AbortSignal, session: Session) {
+  private async subscribe(frame: Pwf3Frame, signal: AbortSignal, session: Session) {
     if (frame.frameType !== Pwf3FrameType.EventStream.SUB_OPEN) return false;
     const params = eventFields(frame);
     if (!originates(params.get(5))) return false;
@@ -243,7 +259,9 @@ export class ConnectDelegation {
 
   dispose() {
     clearTimeout(this.pending);
+    this.stopLive?.();
     this.images?.dispose();
+    this.pictures?.dispose();
     for (const feeds of this.feeds.values()) for (const feed of feeds.values()) feed.close();
     this.feeds.clear();
   }

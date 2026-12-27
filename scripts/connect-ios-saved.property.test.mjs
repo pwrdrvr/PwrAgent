@@ -1,6 +1,6 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { ThreadCopy } from "../apps/ios/thread-copy";
+import { storable, ThreadCopy } from "../apps/ios/thread-copy";
 import { Saved } from "../apps/ios/saved";
 import { savedStore } from "./ios-saved-fixture.mjs";
 
@@ -17,8 +17,16 @@ const change = fc.oneof(
   { weight: 3, arbitrary: fc.record({ op: fc.constant("head") }) },
   { weight: 5, arbitrary: fc.record({ op: fc.constant("older") }) },
   { weight: 2, arbitrary: fc.record({ op: fc.constant("disconnect") }) },
+  { weight: 3, arbitrary: fc.record({ op: fc.constantFrom("think", "say") }) },
   fc.record({ op: fc.constant("restart") }),
 );
+
+/** What a page says of a message: when it was sent, the steps before it, and its images. */
+function message(row) {
+  const n = Number(row.key);
+  return { ...row, at: n * 1000, ...(n % 3 === 0 && { steps: { count: n, failed: 0 } }),
+    ...(n % 4 === 0 && { images: [{ message: row.key, ref: new Uint8Array([n]), key: "picture " + n }] }) };
+}
 
 function play(steps, size = 3) {
   let owner = [], id = 0, version = 0;
@@ -36,7 +44,10 @@ function play(steps, size = 3) {
   const index = key => owner.findIndex(row => row.key === key);
   // Every message this phone was ever sent, so nothing shown can be invented.
   const check = step => {
-    const keys = copy.rows.map(row => row.key);
+    // Thinking is the newest thing there is, and never part of a saved copy.
+    const thinking = copy.rows.findIndex(row => row.origin === "thinking");
+    if (thinking >= 0) expect([thinking, copy.fresh <= thinking]).toEqual([copy.rows.length - 1, true]);
+    const keys = copy.lasting().map(row => row.key);
     expect(new Set(keys).size, "one row for each message").toBe(keys.length);
     // Rows keep the owner's order. This owner never moves a message. Only
     // below a marked gap can a row that the owner deleted be out of place.
@@ -63,7 +74,7 @@ function play(steps, size = 3) {
     }
   };
   for (const step of steps) {
-    if (step.op === "add") for (let i = 0; i < step.count; i++) owner.push({ key: String(++id), role: "user", text: "m" + id });
+    if (step.op === "add") for (let i = 0; i < step.count; i++) owner.push(message({ key: String(++id), role: "user", text: "m" + id }));
     else if (step.op === "edit" && owner.length) {
       const at = step.at % owner.length;
       owner = owner.with(at, { ...owner[at], text: "edit " + ++version });
@@ -81,13 +92,20 @@ function play(steps, size = 3) {
       const at = index(copy.next);
       if (at < 0) copy.expire();
       else copy.older(...page(at, true));
+    } else if (step.op === "think") copy.append({ key: "thinking " + ++version, role: "tool", origin: "thinking", text: "Hm" });
+    else if (step.op === "say") {
+      // Pushed to a phone that shows the newest messages. Its time comes with a page.
+      const row = { key: String(++id), role: "user", text: "m" + id };
+      const newest = copy.fresh < copy.rows.length && copy.lasting().at(-1)?.key === owner.at(-1)?.key;
+      owner.push(message(row));
+      if (newest) copy.append(row);
     } else if (step.op === "disconnect") {
-      const before = copy.rows;
+      const before = copy.lasting();
       copy.disconnect();
       feed = {};
       expect(copy.rows).toBe(before);
     } else if (step.op === "restart") {
-      const rows = structuredClone(copy.rows), { earlier } = copy;
+      const rows = structuredClone(copy.lasting().map(storable)), { earlier } = copy;
       copy.restore(rows, earlier);
       feed = {};
       expect(copy.rows).toEqual(rows);
@@ -106,6 +124,15 @@ it("ends equal to the owner, in the owner's order at every step, from any saved 
 
 it("never moves a saved row that the owner deleted", () =>
   play([{ op: "add", count: 10 }, { op: "head" }, { op: "add", count: 20 }, { op: "remove", at: 7 }]));
+
+it("drops thinking with the connection, and writes a message with images once", () => {
+  play([{ op: "add", count: 2 }, { op: "head" }, { op: "think" }, { op: "disconnect" }, { op: "head" }]);
+  // Nothing of the old page is in the new one, so all of it stays above.
+  play([{ op: "add", count: 3 }, { op: "head" }, { op: "think" }, { op: "add", count: 9 }, { op: "head" }]);
+  const row = message({ key: "4", role: "user", text: "m4" });
+  expect(storable(row)).toEqual({ ...row, images: 1 });
+  expect(storable(row)).toBe(storable(row));
+});
 
 it("says there is a gap exactly when messages are missing", () => {
   const rows = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => ({ key: String(from + i), role: "user", text: "m" }));

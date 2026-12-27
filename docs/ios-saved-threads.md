@@ -15,7 +15,9 @@ the reasons for them.
 | Offline · Saved copy from 2:14 PM · Reconnecting… | There is no connection. The time is when the computer last confirmed the text. |
 | Connecting… or Loading messages… | Nothing was saved for this thread yet. |
 
-A saved copy never says that a thread works now. Only the computer knows that.
+A saved copy never says that a thread works now. Only the computer knows that. The line
+above the message box follows the thread list, and is hidden while the row for this thread is
+only a saved one.
 
 A lost connection, another app, a locked iPhone, a page that iOS ended and a new
 start of the app all come back to the same screen, thread, message and draft. A tab
@@ -64,7 +66,11 @@ never written to disk.
   copy. The thread that was open longest ago goes first. One thread keeps its newest
   500 messages or 2 MB of text. A list keeps its newest 200 rows.
 * Images, open Inbox items and answers, and to-do cards are not saved. A message still says how
-  many images it has.
+  many images it has, when it was sent, and how many steps came before it. The steps are
+  read from the computer when the person opens them.
+* Thinking that is still being written is not saved, and leaves the screen with the
+  connection. The same goes for the latest steps of a running turn. Only the computer
+  knows what a turn does now.
 
 ### What deletes a copy
 

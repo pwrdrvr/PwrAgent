@@ -12,6 +12,7 @@ import { Session } from "../packages/federation/src/pwf3-transport/session";
 import { savedStore } from "./ios-saved-fixture.mjs";
 import { ConnectImages, ImageRefusal } from "../apps/desktop/src/main/federation/connect-images";
 import { connectOwnerPort } from "../apps/desktop/src/main/federation/connect-owner";
+import { ConnectLive } from "../apps/desktop/src/main/federation/connect-live";
 import { phoneIdentity } from "../apps/desktop/src/main/__tests__/helpers/connect-phone";
 import { gatewayId, link, topology } from "../apps/desktop/src/main/__tests__/helpers/connect-topology";
 
@@ -58,7 +59,7 @@ const jpeg = (seed, width = 300, height = 200, bytes) => file("image.jpeg", "ima
 
 /** One computer: its threads, and what its provider was given. */
 function desk(id) {
-  const desk = { id, threads: ["same"], turns: [], git: { worktreeCreationAvailable: true }, created: [], remembered: [], stored: [], asked: [], models: new Map(), blind: new Set(), messages: new Map(), receipts: new Map(), changed() {},
+  const desk = { id, threads: ["same"], turns: [], git: { worktreeCreationAvailable: true }, created: [], remembered: [], stored: [], shown: [], pictures: new Map(), asked: [], models: new Map(), blind: new Set(), messages: new Map(), before: new Map(), receipts: new Map(), changed() {},
     backends: [{ id: "codex", label: "Codex", defaultModel: "sees" }, { id: "claude", label: "Claude", defaultModel: "blind" }],
     async create(request) {
       const threadId = "new-" + (desk.created.push(request));
@@ -79,14 +80,20 @@ function desk(id) {
     startThread: request => desk.create(request),
     renameThread: async () => {},
   }, {});
+  desk.live = new ConnectLive(listener => { desk.emit = (method, params) => listener({ backend: "codex", notification: { method, params: { threadId: "same", ...params } } }); return () => {}; });
   desk.port = {
+    live: desk.live,
     index: async () => ({ directories: desk.directories ?? [{ key: "/work", label: "App", path: "/work", kind: "directory", gitStatus: desk.git }],
       threads: desk.threads.map(thread => ({ id: thread, source: "codex", title: thread + " on " + id, model: desk.models.get(thread) ?? "sees", updatedAt: 1,
+        threadStatus: desk.running ? "active" : "idle",
         linkedDirectories: [], inbox: { inInbox: false } })) }),
     backends: owner.backends, launch: owner.launch, environments: owner.environments, createThread: owner.createThread,
     read: async ({ threadId }) => {
+      desk.reads = (desk.reads ?? 0) + 1;
       if (desk.history) await desk.history;
-      return { replay: { messages: desk.messages.get(threadId) ?? [], pagination: { hasPreviousPage: false } } };
+      const messages = desk.messages.get(threadId) ?? [];
+      const entries = messages.flatMap(message => [...desk.before.get(message.id) ?? [], { ...message, type: "message" }]);
+      return { replay: { messages, entries: [...entries, ...desk.after ?? []], pagination: { hasPreviousPage: false } } };
     },
     images: {
       async refusal({ backend, model }) {
@@ -96,6 +103,15 @@ function desk(id) {
       async stage(bytes) {
         desk.stored.push(Buffer.from(bytes));
         return { type: "localImage", path: "/staged/" + createHash("sha256").update(bytes).digest("hex") };
+      },
+    },
+    pictures: {
+      describe: async (_thread, messages) => messages,
+      async read(_thread, url, preview) {
+        desk.shown.push([url, preview]);
+        const picture = desk.pictures.get(url);
+        if (picture) return preview ? { ...picture, ...picture.small && { bytes: picture.small, reduced: true } } : picture;
+        return { mediaType: "image/png", bytes: desk.stored.find(bytes => "image:" + seed(bytes) === url) ?? Buffer.alloc(0) };
       },
     },
     replies: {
@@ -109,7 +125,7 @@ function desk(id) {
         const text = request.input.filter(item => item.type === "text").map(item => item.text).join("");
         desk.turns.push({ thread: request.threadId, text, images: seeds });
         desk.messages.set(request.threadId, [...desk.messages.get(request.threadId) ?? [],
-          { id: clientRequest.id, role: "user", text, parts: seeds.map(() => ({ type: "image", url: "file:///staged" })) }]);
+          { id: clientRequest.id, role: "user", text, parts: seeds.map(seed => ({ type: "image", url: "image:" + seed, width: 300, height: 200 })) }]);
         const receipt = { version: 1, id: clientRequest.id, ownerInstanceId: id, backend: request.backend, threadId: request.threadId,
           payloadHash: clientRequest.payloadHash, nativePayloadHash: digest, state: "dispatched",
           acceptedAt: 1, updatedAt: 2, expiresAt: 3, result: { turnId: "turn" } };
@@ -123,7 +139,7 @@ function desk(id) {
   return desk;
 }
 
-async function network({ box = 10 } = {}) {
+async function network({ box = 14 } = {}) {
   const desks = { [gatewayId]: desk(gatewayId), [boxId]: desk(boxId) };
   const t = await topology(gatewayId, [boxId], id => desks[id].port);
   desks[gatewayId].changed = () => t.reads.invalidate();
@@ -160,10 +176,11 @@ async function launch(net, { frame, version } = {}) {
     // As in a browser, after whatever closed it has run on.
     setImmediate(() => this.dispatchEvent(new window.Event("close")));
   };
-  const urls = new Set();
-  vi.spyOn(URL, "createObjectURL").mockImplementation(() => {
+  const urls = new Set(), blobs = new Map();
+  vi.spyOn(URL, "createObjectURL").mockImplementation(blob => {
     const url = "blob:" + (urls.size + 1) + "-" + Math.random();
     urls.add(url);
+    blobs.set(url, blob);
     return url;
   });
   vi.spyOn(URL, "revokeObjectURL").mockImplementation(url => { urls.delete(url); });
@@ -267,7 +284,7 @@ async function launch(net, { frame, version } = {}) {
   const $ = selector => window.document.querySelector(selector);
   const $$ = selector => [...window.document.querySelectorAll(selector)];
   const page = {
-    $, $$, posted, urls, window,
+    $, $$, posted, urls, blobs, window,
     drop: () => { for (const socket of sockets.values()) socket.session.close(); },
     /** What WebKit dispatches: one file per clipboard item, then its text. */
     paste(target, { files = [], text = "", uri = "" }) {
@@ -410,7 +427,7 @@ it("starts a new thread with the pasted images and the text, once and in order",
   await vi.waitFor(() => expect(page.$("#receipt").textContent).toBe("Sent"), 3000);
   expect(net.studio.turns).toEqual([{ thread: "new-1", text: "Match these screens.", images: [1, 2, 3] }]);
   expect(net.studio.created).toHaveLength(1);
-  await vi.waitFor(() => expect(page.$("#detail-main article.user")?.textContent).toContain("3 images"), 3000);
+  await vi.waitFor(() => expect(page.$("#detail-main article.user")?.querySelectorAll(".picture img").length).toBe(3), 3000);
 });
 
 it("adds every image of one paste, and of the next paste, to an existing thread’s reply", async () => {
@@ -2007,3 +2024,258 @@ it.each(composers)("does not open the picker for %s on a computer that takes no 
   await vi.waitFor(() => expect(note(page, box)).toBe("Update PwrAgent on Studio to send images."));
   expect(net.photos).not.toHaveBeenCalled();
 });
+
+const noise = (length, seed) => Buffer.from(Array.from({ length }, (_, i) => (i * 31 + seed * 7 + (i >> 8)) & 255));
+const pictured = async (page, count) => vi.waitFor(() => {
+  const images = page.$$("#detail-main .picture[data-state=ready] img");
+  expect(images).toHaveLength(count);
+  return images;
+}, 5000);
+const bytesOf = async (page, image) => Buffer.from(await page.blobs.get(image.getAttribute("src")).arrayBuffer());
+/** Two pictures in one thread: one a person sent, one an answer embeds. */
+function illustrate(desk) {
+  const sent = { mediaType: "image/jpeg", bytes: noise(200_000, 1), small: noise(70_000, 2) };
+  const embedded = { mediaType: "image/png", bytes: noise(900, 3) };
+  desk.pictures.set("image:sent", sent).set("image:embedded", embedded);
+  desk.messages.set("same", [
+    { id: "ask", role: "user", text: "Why is this empty?", parts: [{ type: "image", url: "image:sent", width: 1206, height: 2622 }] },
+    { id: "answer", role: "assistant", text: "Here it is now:\n\n![The new page](</work/shots/after one.png>)\n\nAnything else?",
+      parts: [{ type: "image", url: "image:embedded", width: 400, height: 300, sourceUrl: "file:///work/shots/after%20one.png" }] },
+  ]);
+  return { sent, embedded };
+}
+
+it.each([["the paired computer", gatewayId], ["a computer behind it", boxId]])("shows the pictures of a thread on %s where they belong", async (_name, id) => {
+  const net = await network(), desk = id === boxId ? net.box : net.studio;
+  const { sent, embedded } = illustrate(desk);
+  // Reading a message is enough to see its pictures.
+  net.scopes = 3n;
+  if (id === boxId) net.owners[0].grants.set(gatewayId, 3);
+  const page = await launch(net);
+  (await vi.waitFor(() => {
+    const row = page.$$("#main button.thread").find(row => row.textContent.includes("same on " + id));
+    expect(row).toBeTruthy();
+    return row;
+  }, 5000)).click();
+  const [first, second] = await pictured(page, 2);
+  expect((await bytesOf(page, first)).equals(sent.small)).toBe(true);
+  expect((await bytesOf(page, second)).equals(embedded.bytes)).toBe(true);
+  expect(first.closest("article.user")).toBeTruthy();
+  // The embedded one stands between the words around it, under its own name.
+  const answer = second.closest(".message-body");
+  expect([...answer.children].map(node => node.querySelector(".picture") ? "picture" : node.textContent)).toEqual(["Here it is now:", "picture", "Anything else?"]);
+  expect(second.alt).toBe("The new page");
+  expect(page.$("#detail-main").textContent).not.toMatch(/Preview unavailable|1 image/);
+  // Its place is kept before the bytes arrive. A tall one is cropped, not a sliver.
+  expect(first.parentElement.style.getPropertyValue("--ratio")).toBe("0.5");
+
+  // A tap opens the original, which only then crosses the network.
+  expect(desk.shown.filter(([, preview]) => !preview)).toEqual([]);
+  first.parentElement.click();
+  const large = page.$(".picture-viewer img");
+  expect(large.getAttribute("src")).toBe(first.getAttribute("src"));
+  await vi.waitFor(() => expect(large.getAttribute("src")).not.toBe(first.getAttribute("src")), 5000);
+  expect((await bytesOf(page, large)).equals(sent.bytes)).toBe(true);
+  const full = large.getAttribute("src");
+  // A pinch reaches the page as WebKit's own events. It never zooms the page.
+  const pinch = (type, scale) => {
+    const event = Object.assign(new page.window.Event(type, { bubbles: true, cancelable: true }), { scale, clientX: 10, clientY: 10 });
+    large.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+    return large.style.getPropertyValue("--zoom");
+  };
+  pinch("gesturestart", 1);
+  expect([pinch("gesturechange", 3), pinch("gesturechange", 40), pinch("gesturechange", 0.2)]).toEqual(["3", "8", "1"]);
+  page.$(".picture-viewer > button").click();
+  await vi.waitFor(() => expect(page.$(".picture-viewer")).toBeNull());
+  expect(page.urls.has(full)).toBe(false);
+  // The preview of a small picture is the picture. Nothing more is read.
+  second.parentElement.click();
+  await settled();
+  expect(page.$(".picture-viewer p").textContent).toBe("");
+  expect(desk.shown.filter(([, preview]) => !preview)).toEqual([["image:sent", false]]);
+  page.$(".picture-viewer > button").click();
+
+  page.$("#detail nav button").click();
+  await vi.waitFor(() => expect(page.urls.size).toBe(0), 3000);
+}, 20_000);
+
+it("reads a picture again after a failure, and never shows the reason’s details", async () => {
+  const net = await network(), page = await launch(net);
+  illustrate(net.studio);
+  net.studio.pictures.set("image:sent", { mediaType: "image/png", bytes: Buffer.alloc(0) });
+  await page.thread("same on " + gatewayId);
+  const failed = await vi.waitFor(() => {
+    const tile = page.$(".picture[data-state=failed]");
+    expect(tile).toBeTruthy();
+    return tile;
+  }, 5000);
+  expect(failed.textContent).toBe("Couldn’t load · Try again");
+  net.studio.pictures.set("image:sent", { mediaType: "image/png", bytes: noise(500, 4) });
+  failed.click();
+  await pictured(page, 2);
+  expect(page.$(".picture-viewer")).toBeNull();
+}, 20_000);
+
+it("keeps its pictures through a lost connection, and reads the missing one when it is back", async () => {
+  const net = await network(), page = await launch(net);
+  illustrate(net.studio);
+  net.studio.pictures.set("image:sent", { mediaType: "image/png", bytes: Buffer.alloc(0) });
+  await page.thread("same on " + gatewayId);
+  await vi.waitFor(() => expect(page.$(".picture[data-state=failed]")).toBeTruthy(), 5000);
+  const [shown] = await pictured(page, 1);
+  net.studio.pictures.set("image:sent", { mediaType: "image/png", bytes: noise(500, 4) });
+  net.unreachable = true;
+  page.drop();
+  await vi.waitFor(() => expect(page.$("#detail-status").textContent).toMatch(/^Offline/), 5000);
+  expect(await pictured(page, 1)).toEqual([shown]);
+  expect(page.$(".picture[data-state=failed]")).toBeTruthy();
+  net.unreachable = false;
+  // Nobody taps it.
+  await vi.waitFor(() => expect(page.$$("#detail-main .picture[data-state=ready] img")).toHaveLength(2), 15_000);
+  expect(page.$$("#detail-main .picture[data-state=ready] img")).toContain(shown);
+}, 25_000);
+
+it("keeps a picture and its place when the thread changes around it", async () => {
+  const net = await network(), page = await launch(net);
+  illustrate(net.studio);
+  await page.thread("same on " + gatewayId);
+  const [first] = await pictured(page, 2);
+  const reads = net.studio.shown.length;
+  net.studio.messages.get("same").push({ id: "more", role: "assistant", text: "One more thing." });
+  net.studio.changed();
+  await vi.waitFor(() => expect(page.$("#detail-main").textContent).toContain("One more thing."), 8000);
+  expect(await pictured(page, 2)).toContain(first);
+  // The former latest answer is drawn again, from the bytes this view holds.
+  expect(net.studio.shown).toHaveLength(reads);
+}, 20_000);
+
+// One read asks for both, and neither may cost the other.
+it.each([["the paired computer", gatewayId], ["a computer behind it", boxId]])("shows the pictures of a running thread on %s, and offers to steer it", async (_name, id) => {
+  const net = await network(), desk = id === boxId ? net.box : net.studio;
+  illustrate(desk);
+  desk.running = true;
+  const page = await launch(net);
+  await page.thread("same on " + id);
+  await pictured(page, 2);
+  await vi.waitFor(() => expect(page.$("#delivery").hidden).toBe(false), 5000);
+}, 20_000);
+
+it.each([["an older computer behind the gateway", { box: 12 }, {}, boxId], ["an older paired computer", {}, { version: 12 }, gatewayId]])(
+  "still counts the images of a message on %s", async (_name, versions, options, id) => {
+    const net = await network(versions);
+    const desk = id === boxId ? net.box : net.studio;
+    illustrate(desk);
+    desk.running = true;
+    const page = await launch(net, options);
+    await page.thread("same on " + id);
+    await vi.waitFor(() => expect(page.$("article.user")?.textContent).toContain("1 image"), 5000);
+    expect(page.$(".picture")).toBeNull();
+    expect(page.$("#detail-main").textContent).toContain("The new page · Preview unavailable");
+    // It can still take a steer, which it learned to do one version earlier.
+    await vi.waitFor(() => expect(page.$("#delivery").hidden).toBe(false), 5000);
+  }, 20_000);
+
+/** A turn that has thought, run two tools and answered, and now goes on. */
+function atWork(desk) {
+  const at = Date.now() - 90_000;
+  desk.running = true;
+  desk.messages.set("same", [
+    { id: "old", role: "user", text: "Morning", createdAt: at - 26 * 3600_000 },
+    { id: "ask", role: "user", text: "Fix the build", createdAt: at },
+    { id: "answer", role: "assistant", text: "The lock file is stale.", createdAt: at + 60_000, completedAtMs: at + 60_000, turn: { id: "turn", status: "in_progress", startedAt: at } },
+  ]);
+  desk.before.set("answer", [
+    { type: "reasoning", id: "why", summary: ["Look at the log first"], content: [], startedAtMs: at, completedAtMs: at + 5000 },
+    { type: "activity", id: "did", summary: "Ran", details: [
+      { id: "one", kind: "command", label: "pnpm build", status: "failed", startedAtMs: at + 5000, completedAtMs: at + 50_000, command: { displayCommand: "pnpm build", output: "ERR_PNPM_OUTDATED_LOCKFILE" } },
+      { id: "two", kind: "read", label: "Read pnpm-lock.yaml", status: "completed", startedAtMs: at + 50_000, completedAtMs: at + 51_000 },
+    ] },
+  ]);
+}
+
+it.each([["the paired computer", gatewayId], ["a computer behind it", boxId]])("shows when a thread on %s was written to, what its turn did, and its text as it is written", async (_name, id) => {
+  const net = await network(), desk = id === boxId ? net.box : net.studio;
+  atWork(desk);
+  const page = await launch(net);
+  await page.thread("same on " + id);
+  await vi.waitFor(() => expect(page.$("#detail-main .worked button")).toBeTruthy(), 5000);
+  const articles = () => page.$$("#detail-main article");
+  expect(articles().map(node => node.querySelector(".day")?.textContent.split(" ")[0])).toEqual([expect.stringMatching(/^(Yesterday|\w+day)$/), "Today", undefined]);
+  expect(articles().every(node => node.querySelector("time"))).toBe(true);
+  // One line until a person asks, and then what each step was.
+  const worked = page.$("#detail-main .worked button");
+  expect(worked.closest("article")).toBe(articles()[2]);
+  expect(worked.textContent).toBe("Worked 51s · 3 steps · 1 failed");
+  expect(page.$("#detail-main").textContent).not.toContain("OUTDATED");
+  worked.click();
+  await vi.waitFor(() => expect(page.$$("#detail-main .worked .steps > li")).toHaveLength(3), 5000);
+  expect(page.$("#detail-main .worked").textContent).toContain("ERR_PNPM_OUTDATED_LOCKFILE");
+  expect(page.$("#detail-main .worked").textContent).toContain("Look at the log first");
+  // Pushed text arrives without reading the thread again.
+  const reads = desk.reads;
+  desk.emit("turn/started", { turn: { id: "turn" } });
+  desk.emit("item/reasoning/textDelta", { itemId: "hm", delta: "Maybe the lock", contentIndex: 0 });
+  await vi.waitFor(() => expect(page.$("article.thinking")?.textContent).toContain("Maybe the lock"), 5000);
+  desk.emit("item/reasoning/textDelta", { itemId: "hm", delta: " is old", contentIndex: 0 });
+  await vi.waitFor(() => expect(page.$("article.thinking").textContent).toContain("Maybe the lock is old"), 5000);
+  desk.emit("item/completed", { item: { id: "hm", type: "reasoning" } });
+  for (const delta of ["I will ", "write ", "it again."]) {
+    desk.emit("item/agentMessage/delta", { itemId: "next", delta });
+    await vi.waitFor(() => expect(articles().at(-1).textContent).toContain(delta.trim()), 5000);
+  }
+  expect(articles().at(-1).textContent).toContain("I will write it again.");
+  expect(page.$("article.thinking")).toBeNull();
+  expect(desk.reads).toBe(reads);
+  // A tool call that starts is a change, and the next page shows it.
+  desk.emit("item/started", { item: { id: "run", type: "commandExecution", command: "pnpm install" } });
+  desk.emit("item/completed", { item: { id: "next", type: "agentMessage" } });
+  desk.messages.get("same").push({ id: "next", role: "assistant", text: "I will write it again." });
+  net.studio.changed();
+  net.box.changed();
+  await vi.waitFor(() => expect(page.$("#detail-main .recent")?.textContent).toContain("pnpm install"), 8000);
+  expect(page.$("#detail-main .recent").textContent).toContain("Running");
+  expect(articles().filter(node => node.textContent.includes("I will write it again."))).toHaveLength(1);
+}, 30_000);
+
+it("follows a message that began before this phone opened its thread", async () => {
+  const net = await network();
+  atWork(net.studio);
+  // The phone is on another thread while the turn starts to answer.
+  net.studio.emit("turn/started", { turn: { id: "turn" } });
+  net.studio.emit("item/agentMessage/delta", { itemId: "next", delta: "The first half" });
+  const page = await launch(net);
+  await page.thread("same on " + gatewayId);
+  await vi.waitFor(() => expect(page.$("#detail-main").textContent).toContain("The first half"), 5000);
+  // Text keeps coming while the page loads again. It may neither stop nor repeat.
+  let sent = "The first half";
+  const reads = net.studio.reads;
+  for (let i = 0; i < 25; i++) {
+    const delta = " " + i;
+    sent += delta;
+    net.studio.emit("item/agentMessage/delta", { itemId: "next", delta });
+    // The provider answers slowly, and pushes arrive before it does.
+    if (i === 5) {
+      net.studio.history = new Promise(done => { setTimeout(done, 700); });
+      net.studio.changed();
+    }
+    // So does a person who refreshes, and there the old feed stays open.
+    if (i === 15) {
+      net.studio.history = new Promise(done => { setTimeout(done, 700); });
+      page.$("#refresh").click();
+    }
+    await pass(60);
+  }
+  await vi.waitFor(() => expect(page.$$("#detail-main article").at(-1).querySelector(".message-body").textContent).toBe(sent), 5000);
+  expect(net.studio.reads - reads).toBe(2);
+}, 30_000);
+
+it.each([["an older computer behind the gateway", { box: 13 }, {}, boxId], ["an older paired computer", {}, { version: 13 }, gatewayId]])(
+  "shows the messages of %s without times or steps", async (_name, versions, options, id) => {
+    const net = await network(versions), desk = id === boxId ? net.box : net.studio;
+    atWork(desk);
+    const page = await launch(net, options);
+    await page.thread("same on " + id);
+    await vi.waitFor(() => expect(page.$("#detail-main").textContent).toContain("The lock file is stale."), 5000);
+    expect(page.$("#detail-main :is(.day, time, .worked, .recent)")).toBeNull();
+  }, 20_000);

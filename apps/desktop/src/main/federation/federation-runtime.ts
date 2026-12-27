@@ -285,6 +285,7 @@ import { federationTrafficCaptureUntil, setFederationTrafficCapture, saveFederat
 import type { CloudflareClientConnection, ConnectOmission } from "@pwragent/shared/contracts/federation-cloudflare";
 import type { NavigationAttentionViewReleaseRequest } from "@pwragent/shared/contracts/navigation";
 import { cloudflareConnector } from "./cloudflare-connector";
+import { startsStep } from "./connect-live";
 import { connectOwnerPort } from "./connect-owner";
 import { CloudflareGateway } from "./cloudflare-gateway";
 import { CloudflareTokenExpiryWatch } from "./cloudflare-token-expiry";
@@ -7275,7 +7276,7 @@ export class DesktopFederationRuntime {
                 const stopEvents = getDesktopBackendRegistry().onEvent(event => {
                   if (event.federationLocalOnly || event.federationTarget?.scope === "remote") return;
                   const { method, params } = event.notification;
-                  if (method !== "item/completed" && !navigationQueryEventRequiresRefresh(method, params)) return;
+                  if (method !== "item/completed" && !startsStep(event.notification) && !navigationQueryEventRequiresRefresh(method, params)) return;
                   const id = (params as { threadId?: unknown } | undefined)?.threadId;
                   if (method !== "navigation/invalidated") {
                     listener(typeof id === "string" ? event.backend : undefined, typeof id === "string" ? id : undefined);
