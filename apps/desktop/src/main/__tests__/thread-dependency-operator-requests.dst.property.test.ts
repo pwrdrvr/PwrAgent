@@ -443,4 +443,50 @@ describe("calls to one peer", () => {
     expect(await forgotten.retry()).toBeUndefined();
     expect([answered.made(), away.made(), forgotten.made()]).toEqual([2, 1, 1]);
   });
+
+  it("end with the owner, whatever is still out or waiting", async () => {
+    const step = fc.oneof(
+      { weight: 3, arbitrary: fc.record({ kind: fc.constant("request" as const), peer: fc.constantFrom("rail", "tank") }) },
+      { weight: 3, arbitrary: fc.record({ kind: fc.constant("answer" as const), answered: fc.boolean() }) },
+      { weight: 2, arbitrary: fc.record({ kind: fc.constant("timer" as const) }) },
+    );
+    await fc.assert(fc.asyncProperty(fc.array(step, { maxLength: 12 }), fc.array(step, { maxLength: 12 }), async (before, after) => {
+      let running = true;
+      let made = 0;
+      const out: Array<(answered: boolean) => void> = [];
+      const timers = new Set<{ ms: number; task: () => void }>();
+      const rejections: unknown[] = [];
+      const requests: Promise<unknown>[] = [];
+      const calls = new PeerCalls({
+        call: () => { made += 1; return new Promise((resolve) => { out.push(resolve); }); },
+        // As `getDesktopFederationRuntime` does once the owner disposed of it.
+        connected: () => { if (!running) throw new Error("The runtime is gone"); return true; },
+        later: (ms, task) => {
+          const timer = { ms, task };
+          timers.add(timer);
+          return () => { timers.delete(timer); };
+        },
+      });
+      const take = async (each: (typeof before)[number]) => {
+        if (each.kind === "request") requests.push(calls.request(each.peer).catch((error: unknown) => rejections.push(error)));
+        else if (each.kind === "answer") out.shift()?.(each.answered);
+        else for (const timer of [...timers].slice(0, 1)) { timers.delete(timer); timer.task(); }
+        await new Promise<void>((resolve) => { setImmediate(resolve); });
+      };
+      for (const each of before) await take(each);
+      const standing = made;
+      calls.stop();
+      running = false;
+      for (const each of after) await take(each);
+      while (out.length) await take({ kind: "answer", answered: false });
+      expect([...timers].filter(({ ms }) => ms !== PEER_CALL_GAP_MS), "no retry outlives the owner").toEqual([]);
+      while (timers.size) await take({ kind: "timer" });
+      await Promise.all(requests);
+      expect(rejections).toEqual([]);
+      expect(made, "no call starts after the owner").toBe(standing);
+    }), { numRuns: 100, examples: [
+      // The crash: a read is out when the runtime goes away, and its peer never answers.
+      [[{ kind: "request", peer: "rail" }], [{ kind: "answer", answered: false }]],
+    ] });
+  });
 });

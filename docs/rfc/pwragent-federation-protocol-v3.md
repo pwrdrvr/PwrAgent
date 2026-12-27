@@ -550,7 +550,7 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | Offer | Core features | Profiles | Scope ceiling |
 |---|---|---|---:|
 | Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
-| Current desktop | `0x5ed` | `{1:2,2:16,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:3,12:1,13:12}` | 8191 |
+| Current desktop | `0x5ed` | `{1:2,2:17,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:3,12:1,13:12}` | 8191 |
 | Verified phone | `0x120` | `{1:5,2:1,3:1,13:12}` | 15 |
 
 - *Desktop.* Clear bit 0 when compression is disabled (`0x5ec`). Set bit 9 only while a native QUIC link is available (`0x7ed` with compression).
@@ -933,7 +933,7 @@ Instead of `O(P²)`/`O(P³)` full peer-directory replacement broadcasts on every
 | `terminal` (attached lease) | `domain.read` terminal state and exit, independent of Lane 4 byte sequencing | Snapshot result key 2 |
 | `research` (run) | `domain.read` run snapshot | Snapshot result key 2 |
 | `shutdown` or `update` (host) | `domain.read` corresponding host lifecycle state | Snapshot result key 2 |
-| `owner` (`owner` + `interest`: `scheduled_actions`, `agent_notifications`, `todo_feed`, `shutdown`, `identity`, `setup_proposals` on THREADS_CORE v5; `thread_dependencies` on THREADS_CORE v9) | `domain.read` `owner.watch` | Snapshot result key 2 |
+| `owner` (`owner` + `interest`: `scheduled_actions`, `agent_notifications`, `todo_feed`, `shutdown`, `identity`, `setup_proposals` on THREADS_CORE v5; `thread_dependencies` on THREADS_CORE v9; `thread_list`, `sub_agent_activity`, `directory_set`, `star_map` on THREADS_CORE v17) | `domain.read` `owner.watch` | Snapshot result key 2 |
 
 For each topic backed by `domain.read`, its registered snapshot result is `{1: typedState, 2: snapshot (ReplayCursor)}` inside RPC_OK result key 1. A missing or failed snapshot yields no usable cursor. No subscriber may infer a cursor from a timestamp, transport ACK or unrelated projection.
 
@@ -975,6 +975,20 @@ For this variant alone, Dispatch and Receipt carry the V1 canonical SHA-256 dige
 **MCP authorization failures (THREADS_CORE v13).** When every hop supports v13, a viewer may request `mcpAuthorizationFailures: true` (selector key 5) alongside `mcpDetails: true` (key 4) on `mcp.describe`. The owner omits `authorizationFailures` (`mcpReport` key 7) unless the viewer opts in. The existing details request still requires only v5.
 
 **Star Map intake (THREADS_CORE v15).** A viewer sends `pwragentOrigin: true` on `launchpad.materialize` for a plain PwrAgent intake launch. It requires v15 at every hop. Reject the launch if the route cannot preserve its origin or if the request also carries `messageOrigin`.
+
+**Thread-list changes (THREADS_CORE v17).** The `thread_list` interest of the `owner` topic announces changes to any thread row, directory or pin of the owner. It needs v17 at every hop, `event_subscriptions` and `thread_navigation`, as the `navigation` class of a legacy subscription does. One marker serves every viewer. The owner sends the first change at once and then at most one marker per 250 ms.
+
+A marker holds up to 64 `changes`. Each names the backend, the source method and the identities needed to limit a read, and never holds thread content. A marker without `changes`, or with `partial: true`, means that any row can have changed. The snapshot that opens the watch is such a marker. On overflow the owner drops row changes, sets `partial` and keeps `settled` changes, which also end the viewer's messaging bindings.
+
+A change with source method `backend/acpRuntimeCapabilities/updated` names a provider whose catalog changed. The viewer reads that provider again and keeps its thread lists. The owner also sends it for a status change of Antigravity. It survives an overflow.
+
+A viewer may treat its cached rows as current only while the owner has acknowledged this watch and it has not failed. A route below v17 announces no thread rows, so its cached rows must expire.
+
+**Other owner updates (THREADS_CORE v17).** Three more interests of the `owner` topic need v17 at every hop, `event_subscriptions` and `thread_navigation`. These are the grants of the legacy event classes that they replace.
+
+- `sub_agent_activity` carries what each running sub-agent does. A marker lists up to 64 threads, each with the newest line of its changed cards (`activities`) and the cards that ended (`cleared`). The owner keeps only the newest line per card and sends at most one marker per second. What does not fit waits for the next marker. The snapshot is empty.
+- `directory_set` announces that the owner's set of directories changed. The marker holds no other field. An index that a viewer read after the owner acknowledged the watch is current until the next marker. The owner closes the feed when its last follower leaves.
+- `star_map` carries moved cards in `entries`, up to 100 per marker with offsets in whole pixels, and the progress of an intake in `intake`. The snapshot is the first page of the stored arrangement. While a page has `next`, the viewer reads `owner.watch` again with that value in `after`. Only this interest accepts `after`. The newest `updatedAt` of a card wins, so pages and markers can arrive in any order.
 
 IDs and tags are nonempty text, times u64. Target is a ThreadKey or registered owner, project, service or allocation selector. `command.dispatch` takes Dispatch and returns Receipt. `command.receipt` takes Lookup and returns the same record under the same grants. Both responses include key 13 captured atomically with the returned receipt state in the command topic's log (§8.5). This read metadata is excluded from the payload hash. Bind the outer idempotency key to requestId. Hash the canonical map of keys 1, 2, 6 and 7 with SHA-256 (32 bytes), including preconditions and committed refs. Keep the original payload hash and lookup semantics for retained pre-cutover receipts.
 

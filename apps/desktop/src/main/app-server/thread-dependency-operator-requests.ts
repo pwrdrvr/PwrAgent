@@ -153,6 +153,7 @@ type PeerCall = {
  */
 export class PeerCalls {
   private readonly peers = new Map<string, PeerCall>();
+  private stopped = false;
 
   constructor(private readonly options: {
     /** False when the peer did not answer. `wanted` turns false once the peer is forgotten. */
@@ -163,6 +164,7 @@ export class PeerCalls {
 
   /** Resolves when a call that covers this request has ended, without waiting for a retry. Never rejects. */
   request(instanceId: string): Promise<void> {
+    if (this.stopped) return Promise.resolve();
     const peer = this.peers.get(instanceId) ?? { again: false, failures: 0 };
     this.peers.set(instanceId, peer);
     peer.failures = 0;
@@ -172,6 +174,15 @@ export class PeerCalls {
   forget(instanceId: string): void {
     this.peers.get(instanceId)?.cancelRetry?.();
     this.peers.delete(instanceId);
+  }
+
+  /**
+   * The owner is closing its links. A call that is still out ends without
+   * asking whether its peer is connected, and nothing calls a peer again.
+   */
+  stop(): void {
+    this.stopped = true;
+    for (const instanceId of [...this.peers.keys()]) this.forget(instanceId);
   }
 
   private start(instanceId: string, peer: PeerCall): Promise<void> {
@@ -257,6 +268,11 @@ export class PeerOperatorRequests {
   /** Reads one peer again, as `PeerCalls` does. */
   refresh(instanceId: string): Promise<void> {
     return this.reads.request(instanceId);
+  }
+
+  /** Ends the reads. What each peer asked for last stays readable. */
+  stop(): void {
+    this.reads.stop();
   }
 
   /** A peer this owner no longer trusts keeps nothing here. */

@@ -586,6 +586,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
             // delivery needs federation to hydrate and route those events.
             disposeOwnerRendererEvents();
             await disposeManagedConnect();
+            appServerService?.stopPeerOperatorRequests();
             await disposeDesktopFederationRuntime();
             // Release the profile lease only after the listener is down: a
             // replacement that acquired while the old socket was still bound

@@ -52,10 +52,11 @@ import { federationReadThreadDedupKey } from "./federation-thread-read";
 import { unconfirmedCreation } from "./pwf3-command-outcome";
 import { pickFederatedForkThreadIngress, pickFederatedStartThreadIngress, pickFederatedStartTurnIngress } from "./federation-turn-ingress";
 import { prepareDesktopTurnInput, prepareDurableFiles } from "./federation-turn-input-attachments";
-import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
+import { getNavigationDirectorySetAnnouncer, loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { createPwf3CommandReceiptStore } from "../storage/desktop-federation-storage";
 import { bindApplication } from "./pwf3-application";
 import { createDesktopDomainDispatcher, local, omitUndefinedFields, revision, page as desktopPage } from "./pwf3-desktop-domain-adapter";
+import { REPLACEMENT_MAX_PAGES } from "@pwragent/federation/federation-replacement-receiver";
 import { createDesktopEventPublisher } from "./pwf3-desktop-event-publisher";
 import { readImageDimensions } from "../image-dimensions";
 import { parseSupportedImageDataUrl } from "../transcript-images";
@@ -1115,6 +1116,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   });
   const publisher = createDesktopEventPublisher({
     owner, transcripts: ownerCapabilities(registry).transcripts,
+    interestWatched(interest, watched) {
+      if (interest === "directory_set") getNavigationDirectorySetAnnouncer().setWatched(watched, desktop);
+    },
     server: {
       register(viewer, target, source) {
         const unregister = app.subscriptions.register(viewer, target, {
@@ -1186,7 +1190,10 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
             && caps.includes("thread_detail") && caps.includes("pending_request_control");
           if (interest === "thread_dependencies") return caps.includes("thread_detail")
             && caps.includes("thread_dependencies_v1") && caps.includes("turn_control");
-          return caps.includes(interest);
+          // Like the legacy `navigation`, `directory_set` and `star_map`
+          // classes, these need no grant beyond the two checked above.
+          return interest === "thread_list" || interest === "directory_set" || interest === "sub_agent_activity"
+            || interest === "star_map" || caps.includes(interest);
         }
         case "thread": return sessions.get(viewer) === ingress(viewer) && caps.includes("thread_detail")
           && isAppServerBackendKind(target.scope.backend) && !!target.scope.threadId;
@@ -1687,10 +1694,20 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
         owner: peer, topic: "owner", scope, failed, acknowledged,
         async read(signal) {
           const current = app.domain(peer) ?? unsupported();
-          const result = unwrap(await current.read({ tag: "owner.watch", selector: scope }, 30000, signal));
-          signal.throwIfAborted();
-          install(result.typedState);
-          return { cursor: result.snapshot, state: null };
+          const page = async (after?: string) => {
+            const result = unwrap(await current.read({ tag: "owner.watch", selector: { ...scope, ...(after && { after }) } }, 30000, signal));
+            signal.throwIfAborted();
+            install(result.typedState);
+            return result;
+          };
+          const first = await page();
+          let state = first.typedState;
+          // A card that moves during these reads arrives on the stream that
+          // follows the first page, and the newest move wins in any order.
+          for (let pages = 1; state.interest === "star_map" && state.next && pages < REPLACEMENT_MAX_PAGES; pages++) {
+            state = (await page(state.next)).typedState;
+          }
+          return { cursor: first.snapshot, state: null };
         },
         apply(_state, batch) {
           for (const value of batch.events) install(value);

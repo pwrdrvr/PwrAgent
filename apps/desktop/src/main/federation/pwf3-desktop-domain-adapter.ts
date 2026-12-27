@@ -495,7 +495,7 @@ function registryReads(registry: Registry, { admissionState: admission, listProv
   };
 }
 
-function truncateUtf8(value: string, maxBytes: number): string {
+export function truncateUtf8(value: string, maxBytes: number): string {
   if (Buffer.byteLength(value, "utf8") <= maxBytes) return value;
   let bytes = 0;
   let end = 0;
