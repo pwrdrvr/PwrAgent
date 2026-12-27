@@ -336,9 +336,7 @@ footer.read-only #read-only {
   border-radius: 50%; border: 1.5px solid currentColor; color: var(--muted);
 }
 #detail-status[data-tone=live]::before { background: currentColor; color: var(--ready); }
-#detail-status[data-tone=working] { color: #9fc8ff; }
-#detail-status[data-tone=working]::before { background: currentColor; color: inherit; }
-#detail-status:is([data-tone=working], [data-tone=busy])::before { animation: writing 1s ease-in-out infinite alternate; }
+#detail-status[data-tone=busy]::before { animation: writing 1s ease-in-out infinite alternate; }
 .gap { display: flex; align-items: center; gap: 10px; margin: 14px 0; color: var(--muted); font-size: .85rem; line-height: 1.35; text-align: center; }
 .gap::before, .gap::after { content: ""; flex: 1 1 12px; min-width: 12px; border-top: 1px dashed #4a453e; }
 .gap > * { flex: 0 1 auto; min-width: 0; }

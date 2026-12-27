@@ -10,14 +10,19 @@ the reasons for them.
 | The line under the title | What it means |
 | --- | --- |
 | Up to date · Encrypted · Studio | The computer answered on this connection, and the phone follows its changes. |
-| Working now · Encrypted · Studio | The same, and the computer says that a turn is running. |
 | Saved copy from 2:14 PM · Catching up… | The phone shows what it saved while it connects and reads. |
 | Offline · Saved copy from 2:14 PM · Reconnecting… | There is no connection. The time is when the computer last confirmed the text. |
 | Connecting… or Loading messages… | Nothing was saved for this thread yet. |
 
-A saved copy never says that a thread works now. Only the computer knows that. The line
-above the message box follows the thread list, and is hidden while the row for this thread is
-only a saved one.
+This line is about the text on screen, never about what the thread does. The line above
+the message box says that, in [turn-state.ts](../apps/ios/turn-state.ts), and it is the only
+one that does. It says **Working** when the open thread or its row in the thread list says
+so. The thread knows of a turn first. The row also counts sub-agents and background tasks. A
+turn that waits for an approval or an answer says that instead.
+
+A saved copy never says that a thread works, or rests. Only the computer knows that, so the
+line is hidden until the computer has answered on this connection. A row that is only a saved
+one does not count either.
 
 A lost connection, another app, a locked iPhone, a page that iOS ended and a new
 start of the app all come back to the same screen, thread, message and draft. A tab

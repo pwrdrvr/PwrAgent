@@ -3830,9 +3830,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (signal.aborted || denied) return;
     // The gateway reads what it carries for another owner, so name it too.
     const { tone, text } = copyState({ link, at: selected && confirmed, machine: named(),
-      through: remote && displayName(host), readOnly: !!viewer && !replyable(), working });
+      through: remote && displayName(host), readOnly: !!viewer && !replyable() });
     if (detailStatus.textContent !== text) detailStatus.textContent = text;
     detailStatus.dataset.tone = tone;
+    paintTurn();
   }
   const say = (text: string) => {
     detailStatus.textContent = text;
@@ -3988,11 +3989,12 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     else if (derived) uncover();
     paintTurn();
   }
-  // Say whether the thread is working. A connection that is down cannot know.
+  // Say whether the thread is working. Only an owner that answered on this
+  // connection knows. A saved copy does not, and nor does a list alone.
   function paintTurn() {
     if (signal.aborted) return;
-    const state = selected && viewer && !denied && !away && !pairing
-      ? turnState(activeDashboard?.currentRow(host, draftKey(selected)), since) : undefined;
+    const state = selected && viewer && link === "live" && !denied && !away && !pairing
+      ? turnState(activeDashboard?.currentRow(host, draftKey(selected)), working, since) : undefined;
     const label = turnLine.querySelector("strong")!, when = turnLine.querySelector("span")!;
     const was = turnLine.hidden, pinned = was === !!state && nearBottom();
     turnLine.hidden = !state;
@@ -4931,6 +4933,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       // never proof that the owner took them.
       if (queued.size || submitting) void checkDelivery();
       working = change.fresh;
+      // It was the start of the turn before this one.
+      since = undefined;
       confirmed = Date.now();
       paintLink();
       drawDelivery();
@@ -5281,7 +5285,6 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
           if (latest.length) recent.node.append(stepList(latest, done.count - latest.length));
           else recent.node.append(element("p", stepSummary(done), "steps-note"));
         }
-        paintTurn();
       }
       if (!cursor && !dirty) {
         session.followThread(page, change =>

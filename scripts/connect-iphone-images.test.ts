@@ -59,7 +59,11 @@ test("a native Paste reaches a new thread and a reply, and a draft survives a re
       return { backend: "codex", threadId: "new", executionMode: "default" };
     },
     todos: { list: () => [] },
-    read: async () => ({ replay: { messages, pagination: { hasPreviousPage: false } } }),
+    read: async () => ({ replay: { messages, entries: messages.map(message => ({ ...message, type: "message" })), pagination: { hasPreviousPage: false } } }),
+    pictures: {
+      describe: async (_thread: unknown, list: unknown) => list,
+      read: async (_thread: unknown, path: string) => ({ mediaType: path.endsWith(".png") ? "image/png" : "image/jpeg", bytes: readFileSync(path) }),
+    },
     images: {
       refusal: async ({ model }: { model?: string }) => model === "blind" ? "Text only can’t read images." : undefined,
       stage: async (bytes: Buffer, type: string) => {
@@ -75,7 +79,7 @@ test("a native Paste reaches a new thread and a reply, and a draft survives a re
         const paths = request.input.flatMap(item => item.type === "localImage" ? item.path! : []);
         const text = request.input.find(item => item.type === "text")?.text ?? "";
         turns.push({ thread: request.threadId, text, images: paths });
-        messages.push({ id: clientRequest.id, role: "user", text, parts: paths.map(() => ({ type: "image" })) },
+        messages.push({ id: clientRequest.id, role: "user", text, parts: paths.map(url => ({ type: "image", url })) },
           { id: clientRequest.id + "-answer", role: "assistant", text: "The header is 8 pt taller in the second screen." });
         const receipt = { version: 1, id: clientRequest.id, ownerInstanceId: id, backend: "codex", threadId: request.threadId,
           payloadHash: clientRequest.payloadHash, nativePayloadHash: digest, state: "dispatched", acceptedAt: 1, updatedAt: 2,
@@ -352,7 +356,7 @@ enum TestPicture {
         await until("ready again", () => !q(form + " .start").disabled);
         await shot("chosen");
         q(form + " .start").click();
-        await until("the sent message", () => q("#detail-main article.user")?.textContent.includes("3 images") && q("#receipt").textContent === "Sent");
+        await until("the sent message", () => all("#detail-main article.user .pictures img").filter(image => image.naturalWidth).length === 3 && q("#receipt").textContent === "Sent");
         await shot("sent");
         const editor = q("#composer textarea");
         editor.focus();

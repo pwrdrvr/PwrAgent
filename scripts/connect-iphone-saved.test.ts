@@ -23,7 +23,7 @@ const tool = (cmd: string, ...args: string[]) => execFileSync(cmd, args, { encod
 const sim = (...args: string[]) => tool("xcrun", "simctl", ...args);
 const sleep = (ms: number) => new Promise(done => setTimeout(done, ms));
 type Owner = ConstructorParameters<typeof ConnectReads>[0];
-type State = { title: string; status: string; tone: string; draft: string; keys: string[]; top: string; offset: number;
+type State = { title: string; status: string; tone: string; doing: string; draft: string; keys: string[]; top: string; offset: number;
   lists: number; gap: boolean; paused: number; read: number; returned: number };
 
 // Another build of the app to time, such as the one before a change. It has
@@ -71,7 +71,8 @@ test("a thread stays through suspension, a lost web process, the end of the app 
     read: async ({ threadId, before, limit = 10 }: { threadId: string; before?: string; limit?: number }) => {
       const all = threadId === "a" ? messages : messages.slice(0, 3);
       const end = before ? all.findIndex(message => message.id === before) : all.length, start = Math.max(0, end - limit);
-      return { replay: { messages: all.slice(start, end), pagination: { supportsPagination: true, hasPreviousPage: start > 0,
+      const page = all.slice(start, end);
+      return { replay: { messages: page, entries: page.map(message => ({ ...message, type: "message" })), pagination: { supportsPagination: true, hasPreviousPage: start > 0,
         ...(start > 0 && { previousCursor: all[start]!.id }) } } };
     },
     replies: { ownerId: () => id },
@@ -79,7 +80,7 @@ test("a thread stays through suspension, a lost web process, the end of the app 
   t.after(() => reads.dispose());
   const changed = () => reads.invalidate(new Set([JSON.stringify(["codex", "a"])]));
 
-  let key: Buffer | undefined, online = true, removed = false, dials = 0;
+  let key: Buffer | undefined, online = true, removed = false;
   let page: WebSocket | undefined, arrive = Promise.withResolvers<void>();
   const answers = new Map<number, (answer: { ok?: unknown; error?: string }) => void>();
   const life = new AbortController();
@@ -103,7 +104,6 @@ test("a thread stays through suspension, a lost web process, the end of the app 
       });
       return;
     }
-    dials++;
     if (!online) return socket.close(1013);
     wires.add(socket);
     socket.on("close", () => wires.delete(socket));
@@ -252,11 +252,13 @@ test("a thread stays through suspension, a lost web process, the end of the app 
         for (let i = 0; i < 1000; i++) { const value = test(); if (value) return value; await sleep(10); }
         throw Error("Waited for " + what + ". " + document.body.innerText.slice(0, 400));
       }
+      // The line above the composer. Old builds have none.
+      const doing = () => q("#turn-state")?.hidden === false ? q("#turn-state").textContent : "";
       function state() {
         const y = pane.getBoundingClientRect().top;
         const top = articles().find(node => node.getBoundingClientRect().bottom > y);
         const status = q("#detail-status");
-        return { title: q("#detail").hidden ? "" : q("#detail-title").textContent, status: status.textContent, tone: status.dataset.tone, draft: q("footer textarea").value,
+        return { title: q("#detail").hidden ? "" : q("#detail-title").textContent, status: status.textContent, tone: status.dataset.tone, doing: doing(), draft: q("footer textarea").value,
           keys: articles().map(keyOf), top: top ? keyOf(top) : "", offset: top ? Math.round(top.getBoundingClientRect().top - y) : 0,
           lists: all("#main .thread").length, gap: !!q("#detail-main > .gap"), paused, read, returned };
       }
@@ -271,8 +273,9 @@ test("a thread stays through suspension, a lost web process, the end of the app 
           return performance.now() - from;
         },
         async back() { q("#back").click(); await until("the list", () => q("#detail").hidden); return state(); },
-        async until({ status, last, quiet }) {
-          await until(status ?? last ?? quiet, () => (!status || new RegExp(status).test(q("#detail-status").textContent))
+        async until({ status, doing: line, last, quiet }) {
+          await until([status, line, last, quiet].filter(Boolean).join(), () => (!status || new RegExp(status).test(q("#detail-status").textContent))
+            && (!line || new RegExp(line).test(doing()))
             && (!last || state().keys.at(-1) === last) && (!quiet || !articles().length));
           return state();
         },
@@ -372,7 +375,7 @@ test("a thread stays through suspension, a lost web process, the end of the app 
   working = true;
   changed();
   resume();
-  let after = await ask("until", { status: "^Working now", last: "41" });
+  let after = await ask("until", { status: "^Up to date", doing: "^Working", last: "41" });
   assert.ok(after.paused > 6000, "the page stood still for " + after.paused + " ms");
   same(after, before, "back from another app");
   assert.ok(new Set(after.keys).size === after.keys.length && after.keys.join() === after.keys.map(Number).sort((a, b) => a - b).join());
@@ -381,7 +384,7 @@ test("a thread stays through suspension, a lost web process, the end of the app 
   console.log("Returned:", after.status);
   working = false;
   changed();
-  before = await ask("until", { status: "^Up to date" });
+  before = await ask("until", { status: "^Up to date", doing: "^(?!Working)" });
 
   // iOS ends the page's process while the app is hidden, and nothing answers.
   const web = Number(await ask<string>("pid"));
@@ -394,6 +397,7 @@ test("a thread stays through suspension, a lost web process, the end of the app 
   await sleep(1000);
   back();
   after = await ask("until", { status: "Saved copy from .+Reconnecting", last: "41" });
+  assert.equal(after.doing, "", "a saved copy says nothing about what the thread does");
   same(after, before, "after iOS ended the page");
   assert.equal(after.lists, 2);
   shot("offline");
@@ -403,7 +407,6 @@ test("a thread stays through suspension, a lost web process, the end of the app 
   await sleep(1000);
   sim("terminate", device, bundle);
   say(30);
-  dials = 0;
   start();
   after = await ask("until", { status: "Saved copy from .+Reconnecting", last: "41" });
   same(after, before, "after iOS ended the app");
