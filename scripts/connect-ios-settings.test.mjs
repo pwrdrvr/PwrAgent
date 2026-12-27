@@ -57,11 +57,12 @@ async function phone({ hosts = [studio], preferences, grants = new Map(hosts.map
         return JSON.stringify({ signedIn: false });
       case "status": return JSON.stringify(truth.account ?? { signedIn: false });
       case "relay":
+        if (action === "next") return new Promise(resolve => { truth.say = resolve; });
         if (action !== "open") return "";
         if (!truth.account) throw new Error("access:connect-sign-in");
         if (truth.relay !== "ready") throw new Error(truth.relay);
         truth.carriers.set(slot, "connect");
-        return "ready";
+        return truth.path ? "ready:direct" : "ready";
     }
     if (message.saved) {
       if (truth.locked) throw new Error("protected-data-unavailable");
@@ -107,6 +108,7 @@ async function phone({ hosts = [studio], preferences, grants = new Map(hosts.map
     };
     const session = { drop: close, reduce(next) { viewer.scopes = truth.scopes = next; reduced(next); } };
     truth.sessions.set(host.id, session);
+    if (truth.path) socket.send(new Uint8Array(1));
     socket.addEventListener("close", () => close());
     signal.addEventListener("abort", () => { if (truth.sessions.get(host.id) === session) truth.sessions.delete(host.id); });
     const viewer = {
@@ -152,7 +154,8 @@ async function phone({ hosts = [studio], preferences, grants = new Map(hosts.map
 const states = ["Connecting", "Catching up", "Live", "Offline", "Sign in", "Identity changed", "Storage unavailable", "Access removed"];
 const connection = fc.record({
   state: fc.constantFrom(...states),
-  session: fc.option(fc.record({ since: fc.nat(), scopes: fc.constantFrom(3, 7, 15), connect: fc.integer({ min: 0, max: 14 }), navigation: fc.integer({ min: 2, max: 5 }) }), { nil: undefined }),
+  session: fc.option(fc.record({ since: fc.nat(), scopes: fc.constantFrom(3, 7, 15), connect: fc.integer({ min: 0, max: 14 }), navigation: fc.integer({ min: 2, max: 5 }),
+    way: fc.constantFrom("cloudflare", "relay", "direct-lan", "direct-wan") }), { nil: undefined }),
   until: fc.option(fc.nat(), { nil: undefined }),
   signIn: fc.constantFrom(undefined, null, { saved: false }, { saved: true }, { saved: true, since: 5 }),
 });
@@ -230,7 +233,8 @@ it("shows since when it is connected, the address, the team and what the phone m
   await page.settings();
   expect(page.note("Studio")).toBe("Connected · Read and send");
   await page.tap("Studio");
-  expect(page.$(".set-hero").textContent).toMatch(/^StudioConnectedThrough PwrAgent Connect since 2:00.PM\.$/);
+  expect(page.$(".set-hero").textContent).toMatch(/^StudioConnectedOver Cloudflare since 2:00.PM\.$/);
+  expect(page.value("Route")).toBe("Cloudflare");
   expect(page.value("Address")).toBe("studio.example.com");
   expect(page.value("Team")).toBe("example.cloudflareaccess.com");
   expect(page.value("Sign-in")).toBe("Signed in");
@@ -238,6 +242,28 @@ it("shows since when it is connected, the address, the team and what the phone m
   expect(page.detail.textContent).toContain("Cloudflare decides when you sign in again and does not tell this iPhone.");
   expect(page.value("Start threads and act on to-dos")).toBe("Allowed");
   expect(page.detail.textContent).toContain("open Settings → Federation → PwrAgent Connect on Studio. Choose Revoke Phone123, then pair again");
+});
+
+// What the page says has to follow the session, which can move without a new connection.
+it("names the route in use, also when the session moves to a direct link", async () => {
+  const page = await phone({ grants: new Map() });
+  page.truth.account = { signedIn: true, workspace: "Home", since: 0 };
+  page.truth.path = true;
+  // Away long enough for the page to try every way again.
+  page.visible(false);
+  await page.tick(6000);
+  page.visible(true);
+  await page.tick(1000);
+  await page.open();
+  expect(page.value("Route")).toBe("Connect relay");
+  expect(page.note("Route")).toBe("PwrDrvr Connect passes on data that it cannot read.");
+  expect(page.$(".set-hero").textContent).toContain("Over the Connect relay since");
+  for (const [path, note] of [["direct-lan", "Straight to Studio on the same network."], ["direct-wan", "Straight to Studio over the internet."]]) {
+    page.truth.say("direct:" + path);
+    await page.tick();
+    expect(page.value("Route")).toBe("Direct QUIC");
+    expect(page.note("Route")).toBe(note);
+  }
 });
 
 it("says a grant is read only, and that an update is needed, on an older computer", async () => {
@@ -324,7 +350,7 @@ it("saves nothing more for a computer that is being forgotten", async () => {
 it("asks only for what is on the page when the list redraws, however many computers there are", async () => {
   const page = await phone(), behind = vi.fn(() => []), readSignIn = vi.fn(async () => ({ saved: true }));
   const computers = Array.from({ length: 32 }, (_, i) => ({ id: id(i), name: "Computer " + i, hostname: "c.example.com", team: "t", phone: "p", key: "k",
-    connection: { state: "Live", session: { since: 0, scopes: 15, connect: 12, navigation: 5 } } }));
+    connection: { state: "Live", session: { since: 0, way: "cloudflare", scopes: 15, connect: 12, navigation: 5 } } }));
   const { SettingsScreen } = await import("../apps/ios/settings"), { appFacts } = await import("../apps/ios/build"), { PreferenceStore } = await import("../apps/ios/preferences");
   const screen = new SettingsScreen({ computers: () => computers, others: behind, savedSize: async () => ({ threads: 0, bytes: 0 }), readSignIn, launchable: () => [], behind: () => "Threads", target: page.detail,
     account: async () => ({ signedIn: false }), push: () => new AbortController().signal, preferences: new PreferenceStore("{}", async () => {}), app: appFacts(undefined) });
@@ -621,7 +647,7 @@ it("explains every reason without a dead end", () => {
 });
 
 it("blames the computer that is too old, and not the ones behind it", () => {
-  const session = { since: 0, scopes: 15, connect: 9, navigation: 5 };
+  const session = { since: 0, way: "cloudflare", scopes: 15, connect: 9, navigation: 5 };
   expect(missing(session)).toEqual(["choosing a model for a new thread", "approvals and questions in Inbox", "steering a running turn"]);
   // The gateway caps the version of every call, so this owner may be current.
   expect(remote({ state: "included", access: 7, version: 9 }, session, "Studio")).toEqual({ value: "Reachable", note: "Read and send.", tone: "ok" });

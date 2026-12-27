@@ -218,6 +218,7 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
         self.lastPath = path
         guard let previous, previous != path, path.status == .satisfied else { return }
         self.view?.evaluateJavaScript("window.dispatchEvent(new Event('pwragent-network-change'))")
+        self.connect.networkChanged()
       }
     }
     paths.start(queue: .main)
