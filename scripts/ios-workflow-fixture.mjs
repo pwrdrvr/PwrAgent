@@ -28,7 +28,7 @@ export function workflowFleet(machines, options = {}) {
   for (const machine of machines) Object.assign(machine, { commands: [], created: [], sent: [], receipts: new Map(), ...machine });
   async function answer(machine, method, params, fleet) {
     const command = method === "command.dispatch", tag = command ? params.get(1) : method === "collection.read" ? method + "/" + params.get(1) : method;
-    if (method === "connect.inbox") return;
+    if (method === "connect.inbox") return void (machine.slow?.[method] && await pause(machine.slow[method]));
     if (command) machine.commands.push({ tag, id: params.get(3), input: params.get(7) });
     const wait = machine.slow?.[tag] ?? machine.slow?.any ?? 0;
     if (wait) await pause(wait);
@@ -129,6 +129,7 @@ export function workflowFleet(machines, options = {}) {
   fleet.touch = (machine, thread) => {
     if (thread) thread.updatedAt = Date.now();
     fleet.change(machine);
+    for (const tell of fleet.readers ?? []) tell(thread);
   };
   return fleet;
 }

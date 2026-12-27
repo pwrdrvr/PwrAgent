@@ -145,7 +145,7 @@ class Session {
 function newWorld(delays = [1]) {
   let at = 0;
   const computer = new Computer(), store = savedStore(), local = new Map();
-  return { computer, store, local, online: true, refusing: false, older: 0, page: undefined,
+  return { computer, store, local, online: true, refusing: false, older: 0, measured: 0, page: undefined,
     /** An answer for a page that iOS ended never arrives. */
     wait: page => new Promise(done => setTimeout(() => { if (!page.dead) done(); }, delays[at++ % delays.length])) };
 }
@@ -209,6 +209,7 @@ function layout(pane) {
   const plain = window.HTMLElement.prototype.getBoundingClientRect;
   window.HTMLElement.prototype.getBoundingClientRect = function() {
     if (this.parentElement !== pane) return plain.call(this);
+    world.measured++;
     const y = [...pane.children].indexOf(this) * rowHeight - pane.scrollTop;
     return { top: y, bottom: y + rowHeight, left: 0, right: 300, x: 0, y, width: 300, height: rowHeight };
   };
@@ -419,6 +420,9 @@ it.each([
 ])("keeps the thread, the place and the draft through %s", (_, steps) =>
   replay([...read, ...steps, { op: "add", thread: "a", count: 30 }, { op: "tick", ms: 3000 }], [5]));
 
+it("saves older messages that arrive as the app is put away", () =>
+  replay([{ op: "open", thread: "a" }, { op: "tick", ms: 500 }, { op: "earlier" }, { op: "kill", ms: 300, returned: false }], [1]));
+
 it("deletes what it saved when the computer removed this iPhone while it was away", () =>
   replay([...read, { op: "kill", ms: 300, returned: false }, { op: "offline" }, { op: "revoke" }, { op: "online" }], [5]));
 
@@ -448,4 +452,88 @@ it("does not repeat a failed read of older messages by itself", async () => {
   document.getElementById("refresh").click();
   await tick(5000);
   expect(status()).toBe("Up to date · Encrypted · Studio");
+});
+
+/** Open thread a with this many messages, all of them read. */
+async function openLong(count) {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  world = newWorld([5]);
+  for (let i = 12; i < count; i++) world.computer.add("a");
+  await openPage();
+  await tick(500);
+  [...document.querySelectorAll("#main .thread")].find(node => node.textContent.includes("Thread a")).click();
+  await tick(500);
+  for (let next; next = [...pane().querySelectorAll(":scope > button")].find(node => !node.disabled);) {
+    next.click();
+    await tick(100);
+  }
+  expect(articles()).toHaveLength(count);
+}
+const scrollTo = top => {
+  pane().scrollTop = top;
+  pane().dispatchEvent(new window.Event("scroll"));
+};
+
+it("measures a few messages, not each, while text streams and while the person scrolls", async () => {
+  await openLong(60);
+  const { computer } = world;
+  while (computer.threads.a.items.at(-1).role !== "assistant") computer.add("a");
+  await tick(6000);
+  scrollTo(pane().scrollHeight / 2);
+  await tick(6000);
+  world.measured = 0;
+  for (let i = 0; i < 40; i++) computer.grow("a");
+  // It was every message for every piece.
+  expect(world.measured).toBe(0);
+  scrollTo(pane().scrollHeight);
+  // The rows above the newest page are a saved copy again, and scrolling to one reads it again.
+  for (const session of [...computer.sessions]) session.drop();
+  await tick(3000);
+  world.measured = 0;
+  for (let i = 0; i < 20; i++) scrollTo(pane().scrollHeight - viewHeight - 100 - i);
+  expect(world.measured).toBeLessThanOrEqual(20 * 9);
+});
+
+it("reads ten pages into a gap by itself, however much news arrives, and more only when asked", async () => {
+  await openLong(12);
+  const { computer } = world;
+  world.online = false;
+  for (const session of [...computer.sessions]) session.drop();
+  for (let i = 0; i < 160; i++) computer.add("a");
+  Object.assign(world, { online: true, older: 0 });
+  await tick(35000);
+  expect(world.older).toBe(10);
+  for (let i = 0; i < 3; i++) {
+    computer.edit("a", computer.threads.a.items.length - 1);
+    await tick(1000);
+  }
+  expect(world.older).toBe(10);
+  pane().querySelector(".gap button").click();
+  await tick(2000);
+  expect(pane().querySelector(".gap")).toBeNull();
+  expect(articles()).toHaveLength(172);
+});
+
+it.each([["at the end", undefined], ["further up", 60]])("draws a long saved thread first where the person was, %s", async (_, place) => {
+  await openLong(120);
+  if (place !== undefined) scrollTo(place * rowHeight + 30);
+  await tick(3000);
+  const last = seen();
+  visible(false);
+  await tick(10);
+  endPage();
+  for (const session of [...world.computer.sessions]) session.end();
+  world.online = false;
+  const steps = [];
+  await openPage();
+  new window.MutationObserver(() => {
+    const count = articles().length;
+    if (count && count !== steps.at(-1)?.count) steps.push({ count, reading: reading() });
+  }).observe(pane(), { childList: true });
+  await tick(200);
+  // From the first step on, the person sees what they left.
+  expect(steps[0].count).toBeLessThanOrEqual(place === undefined ? 30 : 120 - place + 10);
+  expect(steps.length).toBeGreaterThan(1);
+  expect(steps.every(step => step.reading === last.reading)).toBe(true);
+  expect(seen()).toEqual(last);
 });

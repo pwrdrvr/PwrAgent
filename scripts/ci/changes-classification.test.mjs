@@ -117,6 +117,7 @@ const paths = [
   { path: "scripts/connect-iphone-saved.test.ts", product: false, ios: true },
   { path: "scripts/connect-ios-saved.property.test.mjs", product: false, ios: true },
   { path: "scripts/connect-ios-saved.dst.property.test.mjs", product: false, ios: true },
+  { path: "scripts/connect-ios-screens.dst.property.test.mjs", product: false, ios: true },
   { path: "scripts/ios-saved.test.mjs", product: false, ios: true },
   { path: "scripts/ios-saved-fixture.mjs", product: false, ios: true },
   { path: "scripts/fixtures/ios-saved-main.swift", product: false, ios: true },

@@ -34,7 +34,7 @@ import { awayLimit, belongs, combine, pairedWith, serves, through } from "./comb
 import { copyState, savedAt, type CopyState } from "./copy-state";
 import { Saved } from "./saved";
 import { listContent, listed } from "./saved-list";
-import { gapPages, mostRows, newest, same as sameRow, ThreadCopy, type Row } from "./thread-copy";
+import { firstRows, gapPages, moreRows, mostRows, newest, same as sameRow, ThreadCopy, type Row } from "./thread-copy";
 import { TodoReads } from "./todo-reads";
 import { InboxScreen, type InboxReturn } from "./inbox";
 import { InboxReads, type InboxRoute } from "./inbox-reads";
@@ -3561,13 +3561,15 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   let displayed = new Map<string, MessageEntry>();
   let latestAnswer: MessageEntry | undefined;
   const copy = new ThreadCopy();
+  // The first message that is drawn, while those above it are still to come.
+  let undrawn: string | undefined;
   // When the owner last confirmed what is on screen.
   let confirmed: number | undefined;
   let link: CopyState["link"] = "connecting";
   let retryPage: Cursor | undefined;
   // Pages to read without being asked, to close a gap or check what is in
   // view, and whether the person asked for what is above the first message.
-  let closing = 0, climbing = false;
+  let closing = gapPages, climbing = false;
   // An older page failed. The same read again would most likely fail as well,
   // so it waits for the person, or for something else to succeed.
   let stalled = false;
@@ -3661,17 +3663,20 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   // The first message in view, and how far its top is from the top of the view.
   let place: { key: string; offset: number } | undefined;
   let placed: ReturnType<typeof setTimeout> | undefined;
-  const inView = () => {
-    const top = detailContent.getBoundingClientRect().top;
-    const rows: { key: string; offset: number }[] = [];
-    for (const node of detailContent.children) {
-      const key = (node as HTMLElement).dataset.key;
-      if (key === undefined || displayed.get(key)?.node !== node) continue;
-      const box = node.getBoundingClientRect();
-      if (rows.length || box.bottom > top) rows.push({ key, offset: box.top - top });
+  // Scrolling asks this all the time, so it measures a few nodes and not each.
+  function inView(among: { has(key: string): boolean } = displayed) {
+    const { top } = detailContent.getBoundingClientRect(), nodes = detailContent.children;
+    let at = 0;
+    for (let end = nodes.length; at < end;) {
+      const middle = (at + end) >> 1;
+      if (nodes[middle]!.getBoundingClientRect().bottom > top) end = middle;
+      else at = middle + 1;
     }
-    return rows;
-  };
+    for (; at < nodes.length; at++) {
+      const node = nodes[at] as HTMLElement, { key } = node.dataset;
+      if (key !== undefined && displayed.get(key)?.node === node && among.has(key)) return { key, offset: node.getBoundingClientRect().top - top };
+    }
+  }
   const onScroll = () => {
     stick = nearBottom();
     updatePill();
@@ -3682,9 +3687,12 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   /** Save what is on screen, and where the person is in it. */
   function keepCopy(wait: number) {
     if (!store || denied || confirmed === undefined || signal.aborted) return;
-    // Measured now: the view can be gone when this is written.
-    if (!detailPane.hidden) place = stick ? undefined : inView()[0];
+    // The view can be gone when this is written, so a view that closes measures
+    // now. Streamed text would measure again for every piece.
+    const measure = () => { if (!detailPane.hidden && !signal.aborted) place = stick ? undefined : inView(); };
+    if (!wait) measure();
     store.keep(() => {
+      measure();
       const { rows, more: cut } = newest(copy.rows);
       return { items: rows.map(row => ({ id: row.key, value: row })), meta: { at: confirmed!, title: selected!.title,
         earlier: copy.earlier || cut, replies: replyScope, ...(place && { place }) } };
@@ -4603,7 +4611,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     settle();
     copy.disconnect();
     retryPage = undefined;
-    closing = 0;
+    // The next connection may close a gap that this one left.
+    closing = gapPages;
     climbing = false;
     draw();
   }
@@ -4612,7 +4621,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   function clearPage() {
     dismissReview();
     copy.restore([], false);
-    confirmed = undefined;
+    confirmed = undrawn = undefined;
     displayed.clear();
     latestAnswer = undefined;
     retryPage = undefined;
@@ -4636,14 +4645,17 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
    * message in view stays where it is unless the person is at the bottom.
    */
   function draw(head = false) {
-    const visible = stick ? [] : inView();
+    const anchor = stick ? undefined : inView(new Set(copy.rows.map(({ key }) => key)));
     const { scrollTop: top, scrollHeight: height } = detailContent;
-    const first = displayed.size ? copy.rows[0]?.key : undefined, grown = !!first && !displayed.has(first);
+    // Until all of a saved copy is drawn, this starts at its first drawn message.
+    const from = Math.max(0, undrawn === undefined ? 0 : copy.rows.findIndex(({ key }) => key === undrawn));
+    const first = displayed.size ? copy.rows[from]?.key : undefined, grown = !!first && !displayed.has(first);
     const last = copy.rows.findLastIndex(isAnswer);
     const nodes: HTMLElement[] = [], next = new Map<string, MessageEntry>();
-    if (copy.earlier) nodes.push(more);
+    if (copy.earlier && !from) nodes.push(more);
     more.disabled = !viewer || away;
     for (const [i, row] of copy.rows.entries()) {
+      if (i < from) continue;
       if (row.gap) nodes.push(gapNote());
       const answer = i === last;
       let entry = displayed.get(row.key);
@@ -4665,7 +4677,6 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       else detailContent.insertBefore(node, at);
     }
     if (stick) return toBottom();
-    const anchor = visible.find(({ key }) => displayed.has(key));
     if (anchor) putAt(anchor);
     else detailContent.scrollTop = top + (grown ? detailContent.scrollHeight - height : 0);
     updatePill();
@@ -4697,11 +4708,21 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   function readInView() {
     if (loading || stalled || !viewer || away || copy.next === undefined || signal.aborted) return;
     const gap = closing > 0 && copy.rows.some(row => row.gap);
-    const top = copy.fresh > 0 ? inView()[0] : undefined;
+    const top = copy.fresh > 0 ? inView() : undefined;
     const unchecked = top && copy.rows.findIndex(row => row.key === top.key) < copy.fresh;
     if (!gap && !unchecked && !climbing) return;
     closing--;
     void load(copy.next);
+  }
+
+  /** Draw a saved copy from one message down, and then what is above it in steps. */
+  function drawFrom(at: number) {
+    undrawn = at > 0 ? copy.rows[at]!.key : undefined;
+    draw();
+    if (undrawn !== undefined) setTimeout(() => {
+      if (signal.aborted || undrawn === undefined) return;
+      drawFrom(copy.rows.findIndex(({ key }) => key === undrawn) - moreRows);
+    }, 0);
   }
 
   /** Show what this iPhone saved, before and without any connection. */
@@ -4715,7 +4736,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     place = meta.place as typeof place;
     stick = !place;
     // Its composer waits for this iPhone's own drafts, not for the owner.
-    draw();
+    // What the person looks at comes first, however long the thread is.
+    const seen = place && copy.rows.findIndex(({ key }) => key === place!.key);
+    drawFrom(Math.min(seen === undefined || seen < 0 ? Infinity : seen - 10, copy.rows.length - firstRows));
     if (place) {
       putAt(place);
       updatePill();
@@ -4828,9 +4851,11 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       const shown = new Set(displayed.keys()), above = copy.fresh;
       if (cursor) copy.older(fresh, next);
       else {
+        const gaps = new Set(copy.rows.filter(({ gap }) => gap).map(({ key }) => key));
         copy.head(fresh, next, stick ? mostRows : undefined);
-        // Follow a gap to where the saved copy ends, within reason.
-        if (copy.rows.some(row => row.gap)) closing = gapPages;
+        // Follow a new gap to where the saved copy ends, within reason. A busy
+        // thread must not start over at one that the person was asked about.
+        if (copy.rows.some(({ key, gap }) => gap && !gaps.has(key))) closing = gapPages;
       }
       // The person asked for older messages. Saved ones above them come first.
       if (cursor && !above && fresh.some(({ key }) => !shown.has(key)) || copy.next === undefined) climbing = false;
@@ -4845,7 +4870,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       }
       paintLink("live");
       draw(!cursor);
-      keepCopy(cursor ? 5000 : 0);
+      // iOS can end a hidden app before a later write.
+      keepCopy(cursor && !document.hidden ? 5000 : 0);
       updateSend();
       if (replyable() && held().length) checkRefreshed();
       else if (replyable() && !dirty && !submitting && pendingInitialPrompt !== undefined) {

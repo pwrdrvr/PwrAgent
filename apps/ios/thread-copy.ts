@@ -115,6 +115,9 @@ const mostText = 2 * 1024 * 1024;
 /** Pages to read by itself to reach the saved copy. After that the person asks. */
 export const gapPages = 10;
 
+/** How many messages of a saved copy to draw at once, before and after the first paint. */
+export const firstRows = 30, moreRows = 40;
+
 /** The newest rows that fit, and whether there were more. */
 export function newest(rows: readonly Row[]) {
   let at = rows.length, size = 0;

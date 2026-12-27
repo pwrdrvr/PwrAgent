@@ -105,6 +105,14 @@ that it lets them go and connects again on return. The first try is immediate. i
 stop the page between any two steps, so everything that matters is written when the
 app is hidden, not later.
 
+Older messages that arrive after the app was hidden are written at once. The five
+second wait is only for an app on screen.
+
+A long thread is drawn in steps: first the last 30 messages, or from just above the
+place the person left, then 40 at a time. With 500 messages that shows the first one
+after about 0.17 seconds in the Simulator, where drawing all of them took 0.27 to
+0.46 seconds.
+
 Whatever has its own socket, such as a voice call, is not part of this. Nothing here
 closes every connection of a computer.
 
@@ -123,6 +131,13 @@ They are saved like any others, and never count as complete.
 * `scripts/connect-ios-saved.dst.property.test.mjs` runs the real page against a
   computer, a network and an iOS that do things in any order. The transcript ends equal
   to the computer's, and no absence takes a message off the screen.
+* The same file counts work: how many messages are measured while text streams or the
+  person scrolls, and how many pages are read into a gap. Neither may grow with the
+  thread or with how busy it is.
+* `scripts/connect-ios-screens.dst.property.test.mjs` moves through every list, thread,
+  review and request on two computers, with drafts and replies, while the app is hidden,
+  locked or ended and the network comes and goes. The screen, the list and the draft
+  stay. Each reply arrives once at most, and is on the phone if it did not arrive.
 * `scripts/connect-ios-saved.property.test.mjs` covers joining pages, and writes that fail.
 * `scripts/ios-saved.test.mjs` compares Saved.swift with the model that those tests use.
 * `scripts/connect-iphone-saved.test.ts` is the proof in the Simulator, with the real
