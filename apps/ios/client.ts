@@ -11,7 +11,7 @@ import {
 } from "../../packages/shared/src/connect-display-labels";
 import {
   ReadError, createThreadDispatch, createThreadLookup, imageRefusal, inventory, openViewer, projectTargets, readHistory, selectedReview, selectedRow,
-  sendImage, threadTodos, transcriptItems, turnDispatch, tuple, type LiveChange, type PhoneIdentity, type ViewerSocket,
+  lookupTurn, prepareTurn, sendImage, threadTodos, transcriptItems, tuple, type LiveChange, type PhoneIdentity, type ViewerSocket,
 } from "../../packages/federation/relay/viewer";
 import { maxConnectImages } from "../../packages/shared/src/contracts/pwf3-registry";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
@@ -499,21 +499,33 @@ function imagesOf(host: Computer, key: string) {
   return images;
 }
 
+function pendingTurn(host: Computer, { thread, id }: Pending) {
+  return {
+    owner: thread.remote ?? host.id, requestId: id,
+    target: { threadId: thread.id, backend: thread.backend },
+  };
+}
+
+function prepareReply(host: Computer, item: Pending) {
+  return prepareTurn({
+    ...pendingTurn(host, item), created: item.created, text: item.text, steer: item.steer,
+    images: item.images?.map(({ digest, type }) => ({ digest: imageBytes(digest), type })),
+  });
+}
+
 /**
  * Send a held reply whose screen is gone, on the dashboard's own link. Leaving
  * a thread right after Send must not leave the reply behind. It keeps its ID,
  * so whatever asks about it later finds the same one.
  */
 async function carry(host: Computer, item: Pending) {
-  const { thread } = item, session = activeDashboard?.viewer(host), owner = thread.remote ?? host.id;
+  const { thread } = item, session = activeDashboard?.viewer(host);
   const action = { label: "Open", run: () => connect(host, thread) };
   try {
     check(!!session && (session.scopes & 7) === 7);
-    const result = await session!.read("command.dispatch", await turnDispatch(owner, tuple(thread.id, thread.backend), item.id, item.created, item.text,
-      item.images?.map(({ digest, type }) => ({ digest: imageBytes(digest), type })), item.steer), thread.remote);
-    check(result.get(1) === item.id && result.get(2) === owner);
-    const state = result.get(4), outcome = result.get(10);
-    if (state === "accepted" && result.has(8)) return toast("Queued · " + thread.title, { action });
+    const send = await prepareReply(host, item);
+    const { state, outcome, queueEntryId } = await send(session, thread.remote);
+    if (state === "accepted" && queueEntryId !== undefined) return toast("Queued · " + thread.title, { action });
     check(state === "dispatched" || state === "completed" && outcome !== "failed" && outcome !== "cancelled");
     // Its own screen can be back, and have settled it first.
     if (replies(host).has(item)) await replies(host).change(item, "release").catch(() => {});
@@ -4161,12 +4173,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   /** Send one reply, or look up its receipt. Undefined: this view stopped asking. */
   async function ask(session: Viewer, item: Pending, submit: boolean): Promise<Answer | undefined> {
     const stale = () => signal.aborted || viewer !== session || (session.scopes & 7) !== 7;
-    const target = tuple(item.thread.id, item.thread.backend);
-    const owner = item.thread.remote ?? host.id;
     try {
-      const params = submit ? await turnDispatch(owner, target, item.id, item.created, item.text,
-        item.images?.map(({ digest, type }) => ({ digest: imageBytes(digest), type })), item.steer)
-        : tuple("turn.start", owner, item.id, target);
+      const call = submit ? await prepareReply(host, item) : lookupTurn(pendingTurn(host, item));
       if (signal.aborted) {
         if (submit) void carry(host, item);
         return;
@@ -4175,13 +4183,11 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (submit && (stale() || !replyable() || held().some(({ id }) => id !== item.id && !queued.has(id)))) return "unsent";
       if (stale()) return;
       const asked = era;
-      const result = await session.read(submit ? "command.dispatch" : "command.receipt", params, item.thread.remote);
+      const { state, outcome, queueEntryId } = await call(session, item.thread.remote);
       if (stale()) return;
-      check(result.get(1) === item.id && result.get(2) === owner);
-      const state = result.get(4), outcome = result.get(10);
       if (state === "completed" && (outcome === "failed" || outcome === "cancelled")) return outcome;
       if (state === "dispatched" || state === "completed") return "sent";
-      if (state !== "accepted" || !result.has(8)) return "unknown";
+      if (state !== "accepted" || queueEntryId === undefined) return "unknown";
       if (asked === era) return "queued";
       askAgain = true;
       return "unknown";

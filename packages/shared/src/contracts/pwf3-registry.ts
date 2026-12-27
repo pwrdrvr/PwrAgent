@@ -1382,8 +1382,8 @@ export const ptyStreamAck = row({ sessionId: id, lease: id, streamId: bindingId,
 export const maxConnectImages = 8;
 export const maxConnectImageBytes = 5 * 1024 * 1024;
 export const connectImagePiece = 60 * 1024;
-const imageType = one("image/png", "image/jpeg");
-export type ConnectImageType = Infer<typeof imageType>;
+export const connectImageType = one("image/png", "image/jpeg");
+export type ConnectImageType = Infer<typeof connectImageType>;
 
 function buildCommands() {
   const place = command(1, 8n);
@@ -1442,7 +1442,7 @@ function buildCommands() {
       displayNames: opt(array(text(1024, 1), 8, 1)),
     })),
     // CONNECT v9. Images a phone already sent ahead of this turn, in order.
-    connectImages: opt(array(row({ digest, mediaType: imageType }), maxConnectImages, 1)),
+    connectImages: opt(array(row({ digest, mediaType: connectImageType }), maxConnectImages, 1)),
     messagingOrigin: opt(messagingOrigin),
     // CONNECT v12. Join the running turn, or start one when none runs.
     connectSteer: opt(lit(true)),
@@ -1915,11 +1915,12 @@ export type Dispatch = CommandValue<"dispatch">;
 export type Lookup = CommandValue<"lookup">;
 export type Receipt = CommandValue<"receipt">;
 
-export function dispatchHashInput(dispatch: Dispatch): DetCbor {
+type HashInput<D> = D extends Dispatch ? Pick<D, "tag" | "owner" | "target" | "typedInput"> : never;
+export function dispatchHashInput(dispatch: HashInput<Dispatch>): DetCbor {
   const spec = commands[dispatch.tag];
   return encodeValue(row({
     tag: lit(dispatch.tag), owner: peer, target: spec.target, typedInput: spec.input,
-  }, { tag: 1, owner: 2, target: 6, typedInput: 7 }), {
+  }, dispatchKeys), {
     tag: dispatch.tag, owner: dispatch.owner, target: dispatch.target, typedInput: dispatch.typedInput,
   });
 }
@@ -1997,7 +1998,7 @@ const imageCalls = {
     tag: lit("check"), thread: opt(threadKey), launch: opt(row({ backend: id, model: opt(id) })),
   }), "one destination", v => !v.thread !== !v.launch), row({ refusal: opt(text(240, 1)) })],
   put: [refine(row({
-    tag: lit("put"), digest, mediaType: imageType, length: integer(1, maxConnectImageBytes),
+    tag: lit("put"), digest, mediaType: connectImageType, length: integer(1, maxConnectImageBytes),
     offset: integer(0, maxConnectImageBytes), data: bytes(connectImagePiece, 1),
   }), "one aligned piece", v => v.offset % connectImagePiece === 0
     && v.data.length === Math.min(connectImagePiece, v.length - v.offset)), row({ complete: bool })],
@@ -2159,8 +2160,9 @@ export interface Operation extends Gate {
   resolve: (request: DetCbor, navigationVersion?: number) => Operation;
 }
 export const turnCommand = /* @__PURE__ */ commandSchemas("turn.start");
-export const dispatchKeys = /* @__PURE__ */ recordKeys(turnCommand.dispatch, "tag", "owner", "requestId", "payloadHash", "target", "typedInput");
-const lookupKeys = /* @__PURE__ */ recordKeys(turnCommand.lookup, "target");
+export const dispatchKeys = /* @__PURE__ */ recordKeys(turnCommand.dispatch,
+  "tag", "owner", "requestId", "createdAtMs", "payloadHash", "target", "typedInput");
+export const lookupKeys = /* @__PURE__ */ recordKeys(turnCommand.lookup, "tag", "owner", "requestId", "target");
 const receiptKeys = /* @__PURE__ */ recordKeys(turnCommand.receipt, "requestId", "owner", "payloadHash", "target");
 export const turnKeys = /* @__PURE__ */ recordKeys(commands["turn.start"].input, "connectImages", "connectSteer");
 export const historyKeys = /* @__PURE__ */ recordKeys(history, "images", "working");
@@ -2944,6 +2946,24 @@ function allOperations(): readonly Operation[] {
 
 export const pwf3Operations = /* @__PURE__ */ allOperations();
 
+/** JSON-safe application ABI. Pass op.resolve(params, navigationVersion) for
+ * a payload-specific gate and negotiated reply. Field identity is the path of
+ * record names inside this method, variant and direction, independent of key. */
+export function describePwf3Operation(op: Operation) {
+  return {
+    method: op.method, variant: op.variant, lane: op.lane, streaming: op.streaming,
+    request: op.requestSchema.describe(), response: op.responseSchema.describe(),
+    stream: op.streamItemSchema?.describe(), errors: op.errorCodes,
+    admission: {
+      profile: op.profileId, minimum: op.profileVersion, additional: op.additionalProfiles,
+      features: String(op.coreFeatureBits), grants: String(op.requiredGrantScopes),
+      from: op.allowedCallerRoles, to: op.allowedResponderRoles,
+      connectIngress: !!op.requiresConnectIngress, connectOwner: !!op.requiresConnectOwner,
+      conditional: !!op.conditional, phone: op.phoneRoute,
+    },
+  };
+}
+
 export function getPwf3Operation(method: string, variant: string | number): Operation | undefined;
 export function getPwf3Operation(method: string): {
   method: string; variants: Operation[]; requestSchema: Schema;
@@ -2954,7 +2974,7 @@ export function getPwf3Operation(method: string, variant?: string | number) {
   if (!family) return undefined;
   if (variant !== undefined) return family.get(variant);
   const entries = [...family.values()];
-  const key = method === "events.subscribe" || method === "thread.subscribe" ? 2 : 1;
+  const key = variantKey(method);
   const name = key === 2 ? "topic" : method === "collection.read" ? "collectionId" : "tag";
   return {
     method, variants: entries,
@@ -2964,8 +2984,13 @@ export function getPwf3Operation(method: string, variant?: string | number) {
   };
 }
 
+function variantKey(method: string) {
+  if (method === "events.subscribe" || method === "thread.subscribe") return 2;
+  return method === "command.dispatch" ? dispatchKeys.tag : method === "command.receipt" ? lookupKeys.tag : 1;
+}
+
 function findOperation(method: string, request: DetCbor) {
-  const key = method === "events.subscribe" || method === "thread.subscribe" ? 2 : 1;
+  const key = variantKey(method);
   const tag = request instanceof Map ? request.get(key) : undefined;
   const family = variants.get(method);
   return family?.get(undefined) ?? (typeof tag === "string" || typeof tag === "number" ? family?.get(tag) : undefined);
@@ -2980,15 +3005,17 @@ export function connectCallVersion(method: unknown, params: DetCbor | undefined)
   for (const rule of route.cases) {
     if (rule.equals?.some(([key, expected]) => value.get(key) !== expected)) continue;
     if (rule.has !== undefined && !value.has(rule.has)) continue;
-    if (rule.after !== undefined && !Array.from(value.keys()).some(key => Number(key) > rule.after!)) continue;
+    if (rule.after !== undefined) {
+      for (const key of value.keys()) if (key > rule.after) return rule.version;
+      continue;
+    }
     return rule.version;
   }
 }
 
 function operationFor(method: string, request: DetCbor) {
-  const key = method === "events.subscribe" || method === "thread.subscribe" ? 2 : 1;
   const op = findOperation(method, request);
-  if (!op) throw new SchemaError("tag", [method, key], "registered method and variant");
+  if (!op) throw new SchemaError("tag", [method, variantKey(method)], "registered method and variant");
   return op;
 }
 
@@ -3032,9 +3059,10 @@ export function validatePwf3Response(method: string, request: DetCbor, response:
   if (request instanceof Map && response instanceof Map) {
     if (method === "command.dispatch" || method === "command.receipt") {
       const dispatch = method === "command.dispatch";
-      if (response.get(receiptKeys.requestId) !== request.get(dispatchKeys.requestId)
-        || response.get(receiptKeys.owner) !== request.get(dispatchKeys.owner)
-        || !sameValue(response.get(receiptKeys.target), request.get(dispatch ? dispatchKeys.target : lookupKeys.target))
+      const keys = dispatch ? dispatchKeys : lookupKeys;
+      if (response.get(receiptKeys.requestId) !== request.get(keys.requestId)
+        || response.get(receiptKeys.owner) !== request.get(keys.owner)
+        || !sameValue(response.get(receiptKeys.target), request.get(keys.target))
         || (dispatch && !sameValue(response.get(receiptKeys.payloadHash), request.get(dispatchKeys.payloadHash)))) {
         throw new SchemaError("constraint", [method], "matching command identity");
       }

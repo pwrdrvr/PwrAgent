@@ -1,11 +1,11 @@
 import {
   PWF3_CONNECT_NAVIGATION_VERSION, Pwf3ConnectVersion, Pwf3PeerRole, Pwf3ProfileId as Profile, type DetCbor,
 } from "@pwragent/shared/contracts/pwf3";
-import { connectCallVersion, historyKeys, turnKeys } from "@pwragent/shared/contracts/pwf3-registry";
-export { createdSetupFailureField, lastPlainLaunchField, launchFields, workingField } from "@pwragent/shared/contracts/pwf3-registry";
-import type { NativeRoute } from "./native-rpc";
+import { connectCallVersion, historyKeys, route as routeSchema, turnKeys } from "@pwragent/shared/contracts/pwf3-registry";
+import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import type { Session } from "./session";
 
+export { createdSetupFailureField, lastPlainLaunchField, launchFields, workingField } from "@pwragent/shared/contracts/pwf3-registry";
 export { connectCallVersion };
 export const {
   actions: connectActionsVersion, link: connectLinkVersion, images: connectImageVersion,
@@ -45,12 +45,13 @@ export function connectLinkScopes(required: bigint) {
  * Resolve one leg of a phone's routed call from v7 on. Returns nothing for any other
  * route, which then follows the ordinary §11.3 rules.
  */
-export function connectLeg(session: Session, incoming: boolean, method: string, params: DetCbor, route: NativeRoute) {
+export function connectLeg(session: Session, incoming: boolean, method: string, params: DetCbor, wireRoute: DetCbor) {
   const { profiles, role, peerRole, peer, localId } = session;
-  const [device, sender] = route.path;
   const version = connectCallVersion(method, params) ?? 0;
-  if (version < connectActionsVersion || (profiles?.get(Profile.CONNECT) ?? 0) < version
-    || !device || !connectDevice.test(device)) return;
+  if (version < connectActionsVersion || (profiles?.get(Profile.CONNECT) ?? 0) < version) return;
+  const route = decodeValue(routeSchema, wireRoute);
+  const [device, sender] = route.path;
+  if (!device || !connectDevice.test(device)) return;
   if (route.path.length === 1) {
     // The phone names itself on its own verified socket, and nobody else.
     if (!incoming || !session.authenticatedConnectIngress || device !== peer || peerRole !== Pwf3PeerRole.client

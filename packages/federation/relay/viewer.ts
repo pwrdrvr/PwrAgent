@@ -3,12 +3,19 @@ import {
   PWF3_MAGIC, PWF3_PRE_AUTH_BYTES, PWF3_REKEY_RECORDS, Pwf3CoreFeature, Pwf3FrameType, Pwf3PeerRole, WireErrorCode,
   type DetCbor,
 } from "@pwragent/shared/contracts/pwf3";
-import { connectImagePiece, replayCursor, replayDecision, reset, sessionRole, type ReplayCursor, validatePwf3Request, validatePwf3Response, validatePwf3StreamItem } from "@pwragent/shared/contracts/pwf3-registry";
-import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import {
+  commands, connectImagePiece, connectImageType, dispatchHashInput, dispatchKeys, lookupKeys,
+  replayCursor, replayDecision, reset, sessionRole,
+  turnCommand, validatePwf3Request, validatePwf3Response, validatePwf3StreamItem, type ConnectImageType, type ReplayCursor,
+} from "@pwragent/shared/contracts/pwf3-registry";
+import { decodeValue, encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import { codexSpeedSettings, type CodexSpeed } from "@pwragent/shared/codex-speed";
 import { check, decodeCbor, encodeBytes } from "../src/pwf3/cbor-values";
 import { connectKey, hostId } from "../src/connect";
-import { connectActionsVersion, connectCallVersion, connectImageVersion, connectInboxVersion, connectLaunchVersion, connectLinkVersion, connectNavigationVersion, connectSteerVersion, historyImagesField, historyWorkingField, launchFields, turnImagesField, turnSteerField } from "../src/pwf3-transport/connect-route";
+import {
+  connectActionsVersion, connectCallVersion, connectImageVersion, connectInboxVersion, connectLaunchVersion,
+  connectLinkVersion, connectNavigationVersion, connectSteerVersion, historyImagesField, historyWorkingField, launchFields,
+} from "../src/pwf3-transport/connect-route";
 
 export interface Machine {
   id: string;
@@ -136,13 +143,60 @@ export function transcriptItems(turns: DetCbor | undefined) {
 /** An image ready to send, named by its SHA-256. */
 export interface WireImage { digest: Uint8Array; type: string }
 
+type TurnDispatch = Infer<typeof turnCommand.dispatch>;
+type TurnIdentity = Pick<Infer<typeof turnCommand.lookup>, "owner" | "requestId"> & {
+  target: Pick<TurnDispatch["target"], "threadId" | "backend">;
+};
+type PhoneTurn = TurnIdentity & {
+  created: number;
+  text: string;
+  images?: readonly { digest: Uint8Array; type: ConnectImageType }[];
+  steer?: boolean;
+};
+type TurnMethod = "command.dispatch" | "command.receipt";
+type TurnReader = { read(method: TurnMethod, params: Fields, remote?: string): Promise<Fields> };
+export type TurnReceipt = Infer<typeof turnCommand.receipt>;
+
+async function encodeTurn({ owner, target, requestId, created, text, images, steer }: PhoneTurn) {
+  check(Number.isSafeInteger(created));
+  const typedInput: TurnDispatch["typedInput"] = {
+    input: text, queuePolicy: "queue",
+    ...(images?.length && { connectImages: images.map(({ digest, type }) => ({ digest, mediaType: type })) }),
+    ...(steer && { connectSteer: true }),
+  };
+  const payload = { tag: "turn.start" as const, owner, target, typedInput };
+  const payloadHash = await digest(encodeBytes(dispatchHashInput(payload)));
+  return fields(encodeValue(turnCommand.dispatch, { ...payload, requestId, createdAtMs: BigInt(created), payloadHash }));
+}
+
+// A prepared call holds its exact request across the transport await. Validate
+// identity, hash (dispatch only), target and lifecycle before exposing a result.
+function bindTurn(method: TurnMethod, params: Fields) {
+  return async (viewer: TurnReader, remote?: string): Promise<TurnReceipt> => {
+    const response = await viewer.read(method, params, remote);
+    const receipt = validatePwf3Response(method, params, response);
+    check(receipt.tag === "turn.start");
+    return receipt;
+  };
+}
+
+/** Keep the send separate so a viewer can recheck its session after hashing. */
+export async function prepareTurn(input: PhoneTurn) {
+  return bindTurn("command.dispatch", await encodeTurn(input));
+}
+
+export function lookupTurn({ owner, requestId, target }: TurnIdentity) {
+  return bindTurn("command.receipt", fields(encodeValue(turnCommand.lookup, { tag: "turn.start", owner, requestId, target })));
+}
+
+/** Wire fixtures also exercise the expanded form a CBOR reader hands to the owner. */
 export async function turnDispatch(owner: string, target: Fields, id: string, created: number, text: string,
   images: readonly WireImage[] = [], steer = false) {
-  const input = tuple(text, undefined, "queue");
-  if (images.length) input.set(turnImagesField, images.map(({ digest, type }) => tuple(digest, type)));
-  if (steer) input.set(turnSteerField, true);
-  const hash = await digest(encodeBytes(tuple("turn.start", owner, undefined, undefined, undefined, target, input)));
-  return tuple("turn.start", owner, id, created, hash, target, input);
+  const params = await encodeTurn({
+    owner, target: decodeValue(commands["turn.start"].target, target), requestId: id, created, text, steer,
+    images: images.map(({ digest, type }) => ({ digest, type: decodeValue(connectImageType, type) })),
+  });
+  return params.set(dispatchKeys.createdAtMs, created);
 }
 
 /** Where a new thread can start, with what it can run on if that computer says (CONNECT v10). */
@@ -896,13 +950,14 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         const id = ++stream;
         const dispatch = method === "command.dispatch";
         const command = dispatch || method === "command.receipt";
+        const tag = command ? params.get(dispatch ? dispatchKeys.tag : lookupKeys.tag) : undefined;
         // Opening a link searches the thread for its port on the owner. A pull
         // may wait there for 8 seconds, then send 128 KB over a slow network.
         const inbox = method === "connect.inbox";
         const deadline = (dispatch && "sign" in pair) || link || image || inbox ? 30000 : 10000;
         // Another owner can stall on any call. That never ends this session.
         const phoneRpc = "sign" in pair && (method === "collection.read" || method === "thread.history" || dispatch || link || image || inbox || !!owner
-          || (command && params.get(1) === "thread.create"));
+          || tag === "thread.create");
         // Session can abort a read or command silently at its deadline. Allow an error
         // to cross the wire, then cancel just this RPC and probe liveness
         // separately. Concurrent timeouts share one outstanding PING.
@@ -943,8 +998,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
             resolve(reply);
           } catch (cause) { reject(cause); close(); }
         });
-        try { send(2, 1, id, tuple(method, deadline, params, method === "command.dispatch" ? params.get(3) : undefined,
-          via(image ? 7 : inbox ? 15 : !command ? 3 : params.get(1) === "turn.start" ? 7 : 15))); } catch { close(); }
+        try { send(2, 1, id, tuple(method, deadline, params, dispatch ? params.get(dispatchKeys.requestId) : undefined,
+          via(image ? 7 : inbox ? 15 : !command ? 3 : tag === "turn.start" ? 7 : 15))); } catch { close(); }
       });
     },
   };

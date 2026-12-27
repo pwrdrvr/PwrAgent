@@ -216,7 +216,13 @@ it("accepts image names on a turn only from a phone, on a current link, within t
   const turn = (count: number) => turnDispatch("owner", tuple("thread", "codex"), "request", 1, "Look",
     Array.from({ length: count }, (_, i) => named(png(100, i))));
   expect(authorize("command.dispatch", await turn(maxConnectImages))).toBeUndefined();
-  expect(authorize("command.dispatch", await turn(maxConnectImages + 1))).toBe(E.ERR_INVALID_REQUEST);
+  await expect(turn(maxConnectImages + 1)).rejects.toThrow();
+  // The typed sender refuses overlong input. A peer can still send those bytes.
+  const overlong = await turn(maxConnectImages);
+  const input = overlong.get(7) as Map<number, DetCbor>;
+  const images = input.get(23) as DetCbor[];
+  input.set(23, [...images, images[0]!]);
+  expect(authorize("command.dispatch", overlong)).toBe(E.ERR_INVALID_REQUEST);
   expect(authorize("command.dispatch", await turn(1), { phone: false })).toBe(E.ERR_SCOPE_DENIED);
   expect(authorize("command.dispatch", await turn(1), { role: PeerRole.gateway })).toBe(E.ERR_SCOPE_DENIED);
   expect(authorize("command.dispatch", await turn(1), { version: 8 })).toBe(E.ERR_PROFILE_UNSUPPORTED);

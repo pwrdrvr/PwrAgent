@@ -100,10 +100,7 @@ export function authorizeNative(session: Session, direction: Direction, method: 
 // The owner leg is authorized by CONNECT, with scopes the link can grant.
 function decodeConnect(session: Session, direction: Direction, method: string, params: DetCbor,
   wireRoute: DetCbor): Pwf3IpcResult<NativeCall> | undefined {
-  // Decode a route once, and only for a method a phone could route.
-  if (method !== "collection.read" && method !== "command.dispatch" && method !== "command.receipt"
-    && method !== "connect.image" && method !== "connect.inbox") return;
-  const leg = connectLeg(session, direction === "incoming", method, params, decodeValue(routeSchema, wireRoute));
+  const leg = connectLeg(session, direction === "incoming", method, params, wireRoute);
   if (!leg) return;
   const { kind: connect, grants, version } = leg;
   const navigationVersion = connectNavigationVersion;
