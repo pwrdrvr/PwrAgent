@@ -12,7 +12,7 @@ const owner = "owner";
 
 function dispatch(tag: "thread.create", id: string, target: DetCbor, input: DetCbor) {
   const hash = createHash("sha256").update(encodeCbor(tuple(tag, owner, undefined, undefined, undefined, target, input))).digest();
-  return record(tuple(tag, owner, id, 1, hash, target, input));
+  return record(tuple(tag, owner, id, Date.now(), hash, target, input));
 }
 const create = (id: string, title = "0") =>
   dispatch("thread.create", id, tuple(owner), tuple("codex", "scratch", undefined, title));
@@ -100,7 +100,11 @@ it("starts one thread per request in every order of retries, failures and access
     { numRuns: dstRunCount(20) });
 });
 
-it("keeps a phone's receipts however busy another phone is", async () => {
+it.each([
+  { pressure: "same phone", count: 128, source: () => callers[0]! },
+  { pressure: "another phone", count: 200, source: () => callers[2]! },
+  { pressure: "many phones", count: 65, source: (i: number) => "phone:other-" + i },
+])("keeps the first live receipt under pressure from $pressure", async ({ count, source }) => {
   let started = 0;
   const actions = new ConnectActions({
     index: async () => ({ threads: [], directories: [] }), canonicalReview: async () => undefined,
@@ -109,9 +113,10 @@ it("keeps a phone's receipts however busy another phone is", async () => {
   } as unknown as ConnectActionsPort, () => {});
   const from = (receipts: string): ConnectCaller => ({ owner, receipts, allows: () => true });
   const id = randomUUID();
-  const first = await actions.command("thread.create", true, create(id), from(callers[0]!));
-  for (let i = 0; i < 200; i++) await actions.command("thread.create", true, create(randomUUID()), from(callers[2]!));
-  const again = await actions.command("thread.create", true, create(id), from(callers[0]!));
+  const request = create(id);
+  const first = await actions.command("thread.create", true, request, from(callers[0]!));
+  for (let i = 0; i < count; i++) await actions.command("thread.create", true, create(randomUUID()), from(source(i)));
+  const again = await actions.command("thread.create", true, request, from(callers[0]!));
   expect(record(again.get(9)).get(1)).toBe(record(first.get(9)).get(1));
-  expect(started).toBe(201);
+  expect(started).toBe(count + 1);
 });
