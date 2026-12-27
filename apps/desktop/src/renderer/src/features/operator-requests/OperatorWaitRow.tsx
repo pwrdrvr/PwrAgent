@@ -114,7 +114,7 @@ export function OperatorWaitRow(props: OperatorWaitRowProps) {
       <span className="thread-todo-card__kind" aria-hidden="true">
         <KindIcon size={13} />
       </span>
-      <span className="thread-todos-panel__row-title">{wait.title}</span>
+      <span className="thread-todos-panel__row-title">{wait.title}</span>{" "}
       <span className="thread-todo-card__age">{age}</span>
       {question ? (
         <span className="thread-todos-panel__row-jump" aria-hidden="true">
@@ -123,9 +123,10 @@ export function OperatorWaitRow(props: OperatorWaitRowProps) {
       ) : null}
     </>
   );
+  // The age follows the title, as painted, so the name holds the visible text.
   const mainLabel = props.current
-    ? `Show question in thread: ${wait.title}${props.unread ? ", unread" : ""}`
-    : `Open thread: ${operatorWaitLabel(wait)}, ${wait.title}${
+    ? `Show question in thread: ${wait.title}, ${age}${props.unread ? ", unread" : ""}`
+    : `Open thread: ${operatorWaitLabel(wait)}, ${wait.title}, ${age}${
       props.threadName ? `, in ${props.threadName}` : ""
     }${props.unread ? ", unread" : ""}`;
 

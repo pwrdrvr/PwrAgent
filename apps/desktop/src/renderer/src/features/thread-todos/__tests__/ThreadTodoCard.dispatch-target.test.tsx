@@ -197,7 +197,7 @@ describe("to-do dispatch target", () => {
     expect(onRun).not.toHaveBeenCalled();
     expect(api.getNavigationQueryPage).toHaveBeenCalledWith(
       expect.objectContaining({ inventory: "owner", query: { kind: "search", text: "42" } }), expect.any(String));
-    fireEvent.click(screen.getByRole("button", { name: "Show the whole proposed prompt" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show prompt in full" }));
     expect(screen.getByRole("region", { name: "Proposed prompt" }).textContent).toContain("Run the focused suite");
     fireEvent.click(screen.getByRole("button", { name: "Send request" }));
     expect(onRun).toHaveBeenCalledWith(card, { messageTarget: {

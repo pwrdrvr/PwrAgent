@@ -631,9 +631,10 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
             {scopes.map((entry) => (
               <button
                 aria-controls={`${controlId}-panel`}
-                aria-label={`${entry.label}, ${lensCounts[entry.id].open} open${
-                  lensCounts[entry.id].unread > 0 ? `, ${lensCounts[entry.id].unread} unread` : ""
-                }`}
+                // The painted count comes first, so the name holds the visible text.
+                aria-label={`${entry.label}, ${
+                  lensCounts[entry.id].unread > 0 ? `${lensCounts[entry.id].unread} unread, ` : ""
+                }${lensCounts[entry.id].open} open`}
                 aria-selected={activeScope === entry.id}
                 className="subagent-lens-switch__button"
                 id={`${controlId}-${entry.id}`}
@@ -643,7 +644,7 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
                 type="button"
                 onClick={() => setScope(entry.id)}
               >
-                <span>{entry.label}</span>
+                <span>{entry.label}</span>{" "}
                 {/* Filled when something is unread, plain otherwise, as on the
                     rail tab: the rail is too narrow for both counts. */}
                 {lensCounts[entry.id].unread > 0 ? (
@@ -716,6 +717,18 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
                   (item.type === "wait" || item.todo.status === "open") && !seenKeys.has(item.key)).length
                 : 0;
               const count = group.items.length;
+              const here = activeScope !== "all" && group.key === threadKey;
+              // The painted text comes first and unbroken, then what its
+              // numbers count. A count painted last takes its noun in place.
+              const groupLabel = [
+                group.title,
+                here ? "This thread" : "",
+                ...(unread > 0 || group.paused
+                  ? [`${count}`, unread > 0 ? `${unread}` : "", group.paused ? "turn paused" : ""]
+                  : []),
+                `${count} ${count === 1 ? "item" : "items"}`,
+                unread > 0 ? `${unread} unread` : "",
+              ].filter(Boolean).join(", ");
               const groupCards = folded ? [] : threadOpenCards(group.items, threadKey);
               return (
                 <section
@@ -729,23 +742,21 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
                       className="thread-todos-panel__group-toggle"
                       aria-expanded={!folded}
                       aria-controls={folded ? undefined : listId}
-                      aria-label={`${group.title}, ${count} ${count === 1 ? "item" : "items"}${
-                        unread > 0 ? `, ${unread} unread` : ""
-                      }${group.paused ? ", turn paused" : ""}`}
+                      aria-label={groupLabel}
                       onClick={(event) => toggleGroup(event, group)}
                       onContextMenu={openGroupMenu}
                     >
                       <span className="live-work-rail__chevron" aria-hidden="true" />
-                      <span className="thread-todos-panel__group-name">{group.title}</span>
-                      {activeScope !== "all" && group.key === threadKey ? (
-                        <span className="thread-todos-panel__thread-here">This thread</span>
+                      <span className="thread-todos-panel__group-name">{group.title}</span>{" "}
+                      {here ? (
+                        <><span className="thread-todos-panel__thread-here">This thread</span>{" "}</>
                       ) : null}
                       <span className="thread-todos-panel__group-count">{count}</span>
                       {unread > 0 ? (
-                        <span className="thread-todos-panel__unread-count">{unread}</span>
+                        <>{" "}<span className="thread-todos-panel__unread-count">{unread}</span></>
                       ) : null}
                       {group.paused ? (
-                        <span className="thread-todos-panel__group-paused">turn paused</span>
+                        <>{" "}<span className="thread-todos-panel__group-paused">turn paused</span></>
                       ) : null}
                     </button>
                   </h4>
@@ -920,20 +931,26 @@ function TodoRow(props: {
     ? undefined
     : threadTodoItemProgress(todo);
   const openReview = todo.reviewId ? view.openReview : undefined;
+  const age = formatTodoAge(todo.resolvedAt ?? todo.createdAt);
+  // The painted text comes first and unbroken, so a name holds what its row
+  // shows. What "1 of 4" counts follows it.
+  const mainLabel = `${openReview ? "Show review" : "Open thread"}: ${title}${
+    progress ? `, ${progress.checked} of ${progress.total}` : ""
+  }, ${age}, in ${view.threadTitle(todo)}${
+    progress ? `, ${progress.checked} of ${progress.total} ${progress.noun} checked` : ""
+  }${props.unread ? ", unread" : ""}`;
   const main = (
     <>
       <span className="thread-todo-card__kind" aria-hidden="true">
         {KindIcon ? <KindIcon size={13} /> : <span className="thread-todo-card__ring" />}
       </span>
-      <span className="thread-todos-panel__row-title">{title}</span>
+      <span className="thread-todos-panel__row-title">{title}</span>{" "}
       {progress ? (
         <span className="thread-todo-card__progress">
           {progress.checked} of {progress.total}
         </span>
-      ) : null}
-      <span className="thread-todo-card__age">
-        {formatTodoAge(todo.resolvedAt ?? todo.createdAt)}
-      </span>
+      ) : null}{" "}
+      <span className="thread-todo-card__age">{age}</span>
     </>
   );
   const meta = route;
@@ -950,9 +967,7 @@ function TodoRow(props: {
         <button
           type="button"
           className="thread-todos-panel__row-main"
-          aria-label={`${openReview ? "Show review" : "Open thread"}: ${title}, in ${view.threadTitle(todo)}${
-            progress ? `, ${progress.checked} of ${progress.total} ${progress.noun} checked` : ""
-          }${props.unread ? ", unread" : ""}`}
+          aria-label={mainLabel}
           onClick={() => (openReview ? openReview(todo) : view.openThread(todo))}
         >
           {main}

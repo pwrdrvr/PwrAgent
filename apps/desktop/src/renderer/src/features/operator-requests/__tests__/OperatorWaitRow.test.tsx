@@ -68,7 +68,7 @@ describe("OperatorWaitRow questions", () => {
   it("opens the card of a question in the thread on screen", () => {
     const wait = questionWait([{ title: "Which bucket?", options: null }]);
     const { openWait } = renderRow(wait);
-    fireEvent.click(screen.getByRole("button", { name: "Show question in thread: Which bucket?" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Show question in thread: Which bucket\?, / }));
     expect(openWait).toHaveBeenCalledWith(wait);
     // Without a composer to answer through, the row offers no Answer.
     expect(screen.queryByRole("button", { name: "Answer" })).toBeNull();
@@ -141,7 +141,7 @@ describe("OperatorWaitRow questions", () => {
     fireEvent.change(screen.getByLabelText("Your answer"), { target: { value: "staging" } });
     fireEvent.click(within(screen.getByRole("group")).getByRole("button", { name: "Answer" }));
     await waitFor(() => expect(document.activeElement).toBe(
-      screen.getByRole("button", { name: "Show question in thread: Which bucket?" }),
+      screen.getByRole("button", { name: /^Show question in thread: Which bucket\?, / }),
     ));
   });
 
