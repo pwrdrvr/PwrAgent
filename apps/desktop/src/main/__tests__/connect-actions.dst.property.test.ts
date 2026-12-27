@@ -5,7 +5,8 @@ import { record, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { ConnectActions, type ConnectActionsPort } from "../federation/connect-actions";
+import { ThreadTodoError } from "../thread-todos/thread-todo-service";
+import { actionRefusal, ConnectActions, type ConnectActionsPort } from "../federation/connect-actions";
 import type { ConnectCaller } from "../federation/connect-threads";
 import { createSimulatedClock, drainSchedulerUntil, dstRunCount, SimulatedEnvelopeQueue } from "./helpers/dst-kit";
 
@@ -157,6 +158,28 @@ function cards(runAction: (args: { id: string }) => Promise<{ updatedAt: number 
   } as unknown as ConnectActionsPort;
   return { ...memory, open: (monotonic?: () => number) => new ConnectActions(port, () => {}, monotonic) };
 }
+
+it.each([
+  ["conflict", E.ERR_CONFLICT],
+  ["not_found", E.ERR_RESOURCE_NOT_FOUND],
+  ["invalid_arguments", E.ERR_INVALID_REQUEST],
+] as const)("replays the terminal %s refusal after settlement and restart without the original text", async (reason, code) => {
+  let effects = 0;
+  const { open, counts, records } = cards(async () => {
+    effects++;
+    throw new ThreadTodoError(reason, "Card already updated");
+  });
+  const caller = { owner, receipts: callers[0]!, allows: () => true };
+  const request = action("card");
+  const dispatch = (handler: ConnectActions) => handler.command("todo.action", true, request, caller).catch(actionRefusal);
+  const live = open();
+  expect(await dispatch(live)).toEqual({ code, message: "Card already updated" });
+  expect(await dispatch(live)).toEqual({ code });
+  expect(await open().command("todo.action", false, lookup(), caller).catch(actionRefusal)).toEqual({ code });
+  expect(await dispatch(open())).toEqual({ code });
+  expect([...records.values()][0]?.receipt).toMatchObject({ state: "completed", outcome: "failed" });
+  expect({ effects, writes: counts.writes }).toEqual({ effects: 1, writes: 2 });
+});
 
 it("keeps the claim between an effect and its lost completion, and after restart", async () => {
   let effects = 0;
