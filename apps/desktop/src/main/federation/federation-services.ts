@@ -34,6 +34,16 @@ import {
   SERVICE_STREAM_FRAME_BYTES, SERVICE_STREAM_MAX_FRAME_BYTES, SERVICE_STREAM_MAX_WINDOW_BYTES,
 } from "./federation-service-stream";
 
+const forwardingDisabled = "Port forwarding is disabled on the owning machine. Enable Allow port forwarding in its Federation settings.";
+
+/** Only decisions made before the first probe can supply a native refusal reason. */
+export class ServiceLinkRefusal extends Error {
+  constructor(readonly reason: "port_unmentioned" | "forwarding_disabled", port: number) {
+    super(reason === "forwarding_disabled" ? forwardingDisabled
+      : `This thread has not mentioned port ${port}. Ask its agent to advertise the port, then use Ports.`);
+  }
+}
+
 export const SERVICE_METHOD_CAPABILITIES = {
   ...Object.fromEntries(Object.values(FEDERATION_SERVICE_METHODS).map((method) => [method, FEDERATION_SERVICE_CAPABILITY])),
   ...Object.fromEntries(Object.values(FEDERATION_SERVICE_V2_METHODS).map((method) => [method, FEDERATION_SERVICE_V2_CAPABILITY])),
@@ -223,7 +233,10 @@ export class FederationServices {
    * its thread named the port, before a probe could reveal what listens here.
    */
   async declareLink(input: ServiceLinkDeclaration, recheck?: () => void): Promise<ThreadService> {
-    this.assertForwardingAllowed();
+    if (!this.options.allowForwarding()) {
+      this.revokeForwards();
+      throw new ServiceLinkRefusal("forwarding_disabled", input.port);
+    }
     const thread = serviceThread(input);
     const { port, protocol, host } = input;
     if (!Number.isInteger(port) || port < SERVICE_MIN_PORT || port > 65535
@@ -234,7 +247,7 @@ export class FederationServices {
     this.assertThread(await this.options.threadExists(thread));
     const existing = serviceForLink({ host, port }, await this.list(thread));
     if (!existing && !await this.options.threadNamesPort?.(thread, port)) {
-      throw new Error(`This thread has not mentioned port ${port}. Ask its agent to advertise the port, then use Ports.`);
+      throw new ServiceLinkRefusal("port_unmentioned", port);
     }
     // A declared port may have stopped, or moved to the other family, since.
     const candidates = new Set<ThreadService["address"]>(existing ? [existing.address] : []);
@@ -623,7 +636,7 @@ export class FederationServices {
   private assertForwardingAllowed(): void {
     if (this.options.allowForwarding()) return;
     this.revokeForwards();
-    throw new Error("Port forwarding is disabled on the owning machine. Enable Allow port forwarding in its Federation settings.");
+    throw new Error(forwardingDisabled);
   }
   private liveLease(peerId: string, leaseId: string): Lease | undefined {
     const lease = this.leases.get(id(leaseId));

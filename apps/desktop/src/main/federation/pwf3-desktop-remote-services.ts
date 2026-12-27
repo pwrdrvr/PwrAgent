@@ -7,7 +7,8 @@ import { randomUUID } from "node:crypto";
 import type { FederationInstanceId, FederationThreadSelection, ReadOutpostHostPolicyResponse } from "@pwragent/shared/contracts/federation";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { ThreadEvent } from "@pwragent/shared/contracts/pwf3-registry";
-import { PWF3_SHORT_LIVED_SERVERS_VERSION, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { ServiceLinkRefusal } from "./federation-services";
+import { PWF3_LINK_REFUSAL_VERSION, PWF3_SHORT_LIVED_SERVERS_VERSION, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { type Dispatch, type DomainRead, type Lookup, type Receipt, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
@@ -433,23 +434,38 @@ export async function stopNativeThreadServer(client: NativeClient, thread: Servi
   }
 }
 
-export async function declareNativeThreadService(client: NativeClient, input: ServiceLinkDeclaration, timeoutMs: number) {
+export async function declareNativeThreadService(client: NativeClient & { tcpVersion(): number }, input: ServiceLinkDeclaration, timeoutMs: number) {
   const { backend, threadId, host, protocol, port } = input;
+  const reasons = client.threadsVersion >= 5 && client.tcpVersion() >= PWF3_LINK_REFUSAL_VERSION;
+  const target = { backend, threadId, ...(reasons && { refusalReason: true as const }) };
+  const command = { ...admission(client.peer), tag: "tcp.declareLink" as const, target, typedInput: { host, protocol, port } };
   let receipt: Receipt;
   try {
-    receipt = await client.command({
-      ...admission(client.peer), tag: "tcp.declareLink", target: { backend, threadId }, typedInput: { host, protocol, port },
-    }, AbortSignal.timeout(timeoutMs));
+    receipt = await client.command(command, AbortSignal.timeout(timeoutMs));
   } catch (error) {
     // TCP v2 knows the thread but its portable listing omits the address
     // family. Only localhost can use either family. A denial stays final.
-    if (host !== "localhost" || (error as { code?: unknown })?.code !== E.ERR_PROFILE_UNSUPPORTED) throw error;
-    const services = await listNativeThreadServices(client, { backend, threadId });
+    const failure = error as { code?: E; uncertain?: boolean } | undefined;
+    if (target.refusalReason || failure?.uncertain || failure?.code !== E.ERR_PROFILE_UNSUPPORTED || host !== "localhost") {
+      // Wire errors can contain arbitrary owner text. Only translate a typed receipt below.
+      throw new CommandError(failure?.code ?? E.ERR_INTERNAL, "The owner could not confirm opening this link.");
+    }
+    const services = await listNativeThreadServices(client, { backend, threadId }).catch(() => {
+      throw new CommandError(E.ERR_PROFILE_UNSUPPORTED);
+    });
     const declared = services.find(service => service.port === port);
-    if (!declared) throw error;
+    if (!declared) throw new CommandError(E.ERR_PROFILE_UNSUPPORTED);
     return declared;
   }
-  if (receipt.tag !== "tcp.declareLink" || receipt.outcome !== "completed" || !receipt.result
+  if (receipt.tag !== command.tag || receipt.owner !== command.owner || receipt.requestId !== command.requestId
+    || receipt.target.backend !== backend || receipt.target.threadId !== threadId
+    || receipt.target.refusalReason !== target.refusalReason) throw new CommandError(E.ERR_SCOPE_DENIED);
+  if (receipt.state === "completed" && receipt.outcome === "failed" && target.refusalReason
+    && receipt.result && "refusalReason" in receipt.result) {
+    throw new ServiceLinkRefusal(receipt.result.refusalReason, port);
+  }
+  if (receipt.state !== "completed") throw new Error("The owner could not confirm opening this link.");
+  if (receipt.outcome !== "completed" || !receipt.result || "refusalReason" in receipt.result
     || receipt.result.ownerInstanceId !== client.peer || receipt.result.threadId !== threadId
     || receipt.result.backend !== backend || receipt.result.port !== port
     || (host !== "localhost" && host !== receipt.result.address)) throw new CommandError(E.ERR_SCOPE_DENIED);

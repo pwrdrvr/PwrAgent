@@ -25,7 +25,7 @@ import { THREAD_FILE_MIME } from "../app-server/thread-file-delivery";
 import type { DescribeRequest } from "../../shared/pwf3-navigation";
 import { dial as dialPwf3, Pwf3CarrierUnavailableError } from "@pwragent/federation/pwf3-transport/client-dialer";
 import type { Session as Pwf3Session } from "@pwragent/federation/pwf3-transport/session";
-import { PWF3_VERSION, Pwf3PeerRole, Pwf3CoreFeature, Pwf3GrantScope, WireErrorCode, wireRetryable, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_VERSION, Pwf3ProfileId, Pwf3PeerRole, Pwf3CoreFeature, Pwf3GrantScope, WireErrorCode, wireRetryable, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
 import type {
   ConfigureFederationObservabilityResult,
   ConfigureFederationObservabilityToolArgs,
@@ -7305,11 +7305,8 @@ export class DesktopFederationRuntime {
                 };
               },
             },
-            routedThreadsVersion: peer => {
-              const source = this.remotePeerSources.get(peer);
-              const row = source && this.remotePeerDirectoriesBySource.get(source)?.get(peer);
-              return row ? this.advertisedSupport.get(row)?.domainProfiles.get(2) : undefined;
-            },
+            routedThreadsVersion: peer => this.routedProfileVersion(peer, Pwf3ProfileId.THREADS_CORE),
+            routedTcpVersion: (peer, via) => this.routedProfileVersion(peer, Pwf3ProfileId.REALTIME_TCP, via),
             routing: {
               local: localInstanceId,
               revoked: id => this.isPeerLocallyRevoked(id),
@@ -9869,6 +9866,13 @@ export class DesktopFederationRuntime {
     return localMemberRole() !== "contained" || containedFederationNotificationAllowed(method);
   }
 
+  private routedProfileVersion(peer: string, profile: number, via?: string) {
+    const source = this.remotePeerSources.get(peer);
+    if (via && source !== via) return;
+    const row = source && this.remotePeerDirectoriesBySource.get(source)?.get(peer);
+    return row ? this.advertisedSupport.get(row)?.domainProfiles.get(profile) : undefined;
+  }
+
   private *directoryRows(only?: ReadonlySet<string>): IterableIterator<DirectoryRow> {
     const local = this.ensureLocalInstanceId();
     const clientOnly = !this.server && !!this.gatewayInstanceId;
@@ -9888,6 +9892,18 @@ export class DesktopFederationRuntime {
       const advertised = source && this.remotePeerDirectoriesBySource.get(source)?.get(peer.id);
       const remote = advertised && peer.status === "connected" ? this.advertisedSupport.get(advertised) : undefined;
       const support = direct?.wireVersion === 3 ? this.application?.directorySupport(peer.id) : undefined;
+      // Never advertise a downstream TCP version through a relay that cannot carry it.
+      let profiles = support?.profiles ?? remote?.domainProfiles ?? new Map<number, number>();
+      const tcp = Pwf3ProfileId.REALTIME_TCP;
+      if (remote && profiles.has(tcp)) {
+        const version = via && via === source ? this.application?.directorySupport(via)?.profiles?.get(tcp) : undefined;
+        if (!version || version < profiles.get(tcp)!) {
+          const bounded = new Map(profiles);
+          if (version) bounded.set(tcp, version);
+          else bounded.delete(tcp);
+          profiles = bounded;
+        }
+      }
       // An upstream reconnect inside one coalescing window can leave
       // every label and route id identical while replacing all bindings.
       const link = via && this.router?.getConnection(via);
@@ -9902,7 +9918,7 @@ export class DesktopFederationRuntime {
       yield {
         peer, via, source, routeRevision, carrier: link ? link.wireVersion : undefined,
         features: support?.features ?? remote?.coreFeatures ?? 0n,
-        profiles: support?.profiles ?? remote?.domainProfiles ?? new Map(),
+        profiles,
       };
     }
     for (const id of stale) this.routeRevisions.delete(id);
