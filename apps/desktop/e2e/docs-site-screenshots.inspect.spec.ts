@@ -1033,14 +1033,15 @@ test("desktop-recents — Recents lens populated", async () => {
   try {
     await expect(
       app.window.getByRole("button", {
-        name: /Migrate auth from JWT to session cookies/i,
+        name: "Migrate auth from JWT to session cookies",
+        exact: true,
       }),
     ).toBeVisible();
     await app.window
       .getByRole("button", {
-        name: /Migrate auth from JWT to session cookies/i,
+        name: "Migrate auth from JWT to session cookies",
+        exact: true,
       })
-      .first()
       .click();
     await expect(
       app.window.getByRole("heading", {

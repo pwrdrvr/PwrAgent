@@ -144,6 +144,8 @@ test("a localhost link in a remote thread opens through a forward the agent neve
     await services.getByRole("button", { name: /^More actions for / }).click();
     await remote.getByRole("menuitem", { name: "Remove Advertisement" }).click();
     await expect(services.getByText("No servers running.", { exact: true })).toBeVisible();
+    await remote.getByRole("button", { name: "Ports, no servers running", exact: true }).click();
+    await expect(services).toBeHidden();
     http.closeAllConnections();
     await new Promise<void>((resolve) => http.close(() => resolve()));
     await pageLink.click();
