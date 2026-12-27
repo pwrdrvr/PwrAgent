@@ -30,6 +30,7 @@ import { projectChildSummary, projectWorkspaceFullRow, queueRow, scheduledRow } 
 import { checkHostFilePathSafety, resolveCanonicalPwragentRoots } from "../host-path-safety";
 import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
 import { federationTurnInputSource, type FederationBackendOperations } from "./federation-backend-bridge";
+import { FederationNavigationPageDeltas } from "./federation-navigation-page-deltas";
 import type { FederationFilePullReader } from "./federation-file-pull";
 import type { FederationServices } from "./federation-services";
 import { local, omitUndefinedFields, revision, type DesktopServices } from "./pwf3-desktop-domain-adapter";
@@ -1060,6 +1061,7 @@ function bindHostPorts(desktop: DesktopEngineServices, owner: string): DesktopPl
 
 export function buildDesktopPlatformServices(params: {
   owner: string;
+  workspaceSession?: (viewer: string) => AbortSignal | undefined;
   desktop: DesktopEngineServices;
   services: FederationServices;
   isThreadServices: (s: FederationServices) => s is import("./pwf3-desktop-engine").DesktopThreadServices;
@@ -1071,6 +1073,7 @@ export function buildDesktopPlatformServices(params: {
   const { owner, desktop, services, isThreadServices, pty, leaseTarget, input, upload } = params;
   const { registry, backend } = desktop;
   const git = bindGitPorts(desktop);
+  const pinPages = new FederationNavigationPageDeltas({ shiftedPinContinuations: true });
   const handoff = (automated?: boolean) => {
     if (automated) assertDesktopProviderAutomationAllowed({ provider: "codex", callerOrigin: "federated_agent" });
     const svc = desktop.handoff();
@@ -1084,7 +1087,7 @@ export function buildDesktopPlatformServices(params: {
     input,
     workspacePage: desktop.workspacePage ?? (backend.getNavigationQueryPage
       ? async (selector, caller) => {
-        const result = await backend.getNavigationQueryPage!({
+        const request = {
           protocol: 2,
           consumer: selector.consumer,
           query: selector.query,
@@ -1096,12 +1099,31 @@ export function buildDesktopPlatformServices(params: {
             ? { kind: "directory", key: selector.anchor.key } : { kind: "thread", ref: local(selector.anchor) } }),
           ...(selector.retainedRange && { retainedRange: selector.retainedRange }),
           ...(selector.completeBaselineRevision && { completeBaselineRevision: selector.completeBaselineRevision }),
-        } as unknown as Parameters<NonNullable<FederationBackendOperations["getNavigationQueryPage"]>>[0], { signal: caller.signal });
+        } as unknown as Parameters<NonNullable<FederationBackendOperations["getNavigationQueryPage"]>>[0];
+        const session = selector.ownerPageBase !== undefined ? params.workspaceSession?.(caller.authenticatedOrigin) : undefined;
+        const result = await backend.getNavigationQueryPage!(request, { signal: caller.signal });
         const limit = selector.pageSize ?? 100;
         if (result.entries.length + (result.directories?.length ?? 0) + (result.modelGroups?.length ?? 0) > limit) {
           throw new CommandError(E.ERR_ITEM_TOO_LARGE);
         }
-        const threads = result.entries.map(entry => projectWorkspaceFullRow(entry.row, {
+        // Fingerprint only the authorized page. An unchanged answer covers
+        // the whole group and must leave the previous page tokens intact.
+        const offered = session && !session.aborted && !result.unchanged && result.entries.length
+          ? pinPages.encode(caller.authenticatedOrigin, session, { ...request, ownerPageBase: selector.ownerPageBase }, result)
+          : undefined;
+        const patch = offered?.ownerPagePatch;
+        const ownerPagePatch: QueryResult<"navigation.workspace">["ownerPagePatch"] = patch && {
+          token: patch.token,
+          ...(patch.base && { delta: {
+            base: patch.base,
+            slots: result.entries.map((_, i): number | [number, string] => {
+              const prior = patch.slots?.[i] ?? i;
+              const order = patch.orderKeys?.[i];
+              return order === undefined ? prior : [prior, order];
+            }),
+          } }),
+        };
+        const threads = (offered ?? result).entries.map(entry => projectWorkspaceFullRow(entry.row, {
           orderKey: entry.orderKey,
           siblingOrder: entry.siblingOrder,
           attentionRank: entry.attentionRank,
@@ -1155,6 +1177,7 @@ export function buildDesktopPlatformServices(params: {
           modelGroups,
           rangeUnchanged: result.rangeUnchanged,
           rangeStart: result.rangeStart,
+          ownerPagePatch,
         });
       } : undefined),
     launchpadConfig: desktop.launchpadConfig ?? (backend.getNavigationLaunchpadConfig

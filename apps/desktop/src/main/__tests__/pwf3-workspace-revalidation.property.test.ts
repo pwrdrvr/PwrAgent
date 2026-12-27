@@ -64,6 +64,18 @@ const shown = (page: NavigationQueryPage) => ({
   complete: page.complete,
 });
 
+it("does not inflate a mounted page with placement or ranking fields the owner omitted", async () => {
+  const { graph, replies } = await remoteWindow(true);
+  const page = await graph.backend.getNavigationQueryPage({
+    protocol: 2, consumer: "main-sidebar", readReason: "pins", pageSize: 100, ownerPageBase: "",
+    query: { kind: "group-members", roots: [{ backend: "codex", threadId: "0" }] },
+  });
+  const entries = replies[0]!.entries;
+  expect(entries).toHaveLength(1);
+  expect(page.entries).toEqual(entries);
+  expect(Buffer.byteLength(JSON.stringify(page.entries))).toBe(Buffer.byteLength(JSON.stringify(entries)));
+});
+
 it.each([false, true])("reloads a remote thread list the owner reports as unchanged (gateway %s)", async routed => {
   const { graph, read, replies } = await remoteWindow(routed);
   for (const query of queries) {
