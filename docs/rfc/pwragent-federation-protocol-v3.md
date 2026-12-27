@@ -551,7 +551,7 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 |---|---|---|---:|
 | Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
 | Current desktop | `0x5ed` | `{1:2,2:17,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:3,12:1,13:14}` | 8191 |
-| Verified phone | `0x120` | `{1:5,2:1,3:1,13:14}` | 15 |
+| Verified phone | `0x120` | `{1:5,2:1,3:1,13:15}` | 15 |
 
 - *Desktop.* Clear bit 0 when compression is disabled (`0x5ec`). Set bit 9 only while a native QUIC link is available (`0x7ed` with compression).
 - *Verified phone.* The iPhone and the gateway's phone ingress each make this offer. The gateway includes profile 13 only after it verifies Cloudflare Access (§11.3.2), and the phone omits it while pairing. The device pin grants read (3) or read and send (15).
@@ -646,7 +646,7 @@ T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demons
 | 10 REALTIME_PTY | 7 for relay or rebind | 64 | Q, D, `relay.pty` | R→O via optional G | §8.8 terminal control and Lane 4 |
 | 11 REALTIME_TCP | 7 for relay | 128 | Q, D, `relay.tcp` | R→O via optional G | §8.8 service lease and Lane 4 |
 | 12 RESOURCE_CHECKOUTS | — | 1024 | Q, D | R→O | authority v2 state / allocation and generation |
-| 13 CONNECT | — | 3, 7 or 15 within current grants | v2 Lanes 2–3, v3 conditional owner head reads, v5 routed thread access, v6 removal of one owner’s dashboard rows (phone ingress only), v7 routed actions, v8 localhost pages (phone ingress only), v9 message images, v10 new-thread settings, v11 action inbox, v12 steering, v13 transcript pictures, v14 turn activity | client↔gateway↔owner | trusted dashboard and thread access (§11.3.2) |
+| 13 CONNECT | — | 3, 7 or 15 within current grants | v2 Lanes 2–3, v3 conditional owner head reads, v5 routed thread access, v6 removal of one owner’s dashboard rows (phone ingress only), v7 routed actions, v8 localhost pages (phone ingress only), v9 message images, v10 new-thread settings, v11 action inbox, v12 steering, v13 transcript pictures, v14 turn activity, v15 live voice (phone ingress only) | client↔gateway↔owner | trusted dashboard and thread access (§11.3.2) |
 | 1 NAVIGATION + admin policy | — | 4096 | Q, D | R→O/G | host, peer and Outpost administration, including shutdown and update snapshots |
 
 Every collection additionally requires profile 1. Bit 2 gates RangeUnchanged and Delta for all collections. Without it return Page or Unchanged. Require bit 5 for cancellable operations and propagate RPC_CANCEL with the original route. Composite operations require the union of prerequisites, e.g. Git write for a Factory PR, profile 2 v2 and blob-write for attached files, transcript access for transcript media. Preserve stricter operation-specific policy. The table assigns **new** native semantics to existing numbers. No grant is inferred from a legacy capability.
@@ -1443,6 +1443,24 @@ A stream change is `{stream: u32, data?: bstr 1–32768, end?, reset?, hold?}`. 
 * *Lifetime.* A link belongs to one session and is never resumed. It ends on `close`, when the session ends, or after 45 seconds without a call. A phone may hold two.
 * *Versions.* Desktop links never carry `connect.link`, whichever version they negotiate. A gateway on v8 opens pages from any owner that can forward a port to it. The gateway terminates phone calls locally. On a native owner leg it uses profile 11 controls and Lane 4 data, including through a relay. Only the standalone legacy transport uses service RPC envelopes.
 
+**Live voice (CONNECT ≥15, verified phone ingress).** A phone holds a voice call with the gateway it is paired with. Audio never crosses PWF3: it travels between the phone and the realtime service over WebRTC. `connect.voice` (mask 3, Lane 2, gateway-terminated like `connect.link`) carries the rest.
+
+| Tag | Params | Result |
+|---|---|---|
+| `status` | — | `ready`, `busy`, `old-codex` or `signed-out`, whether this pairing may act, and a sentence for the person |
+| `start` | call ID, SDP offer, whether the person allows spoken approvals | Empty. The SDP answer arrives as an event |
+| `pull` | call ID, connection number, last sequence number that the phone holds | Up to 64 events. The gateway holds an empty pull for 8 s |
+| `push` | call ID, connection number and exactly one change: speaker, microphone, mute, screen, thread on screen, typed text, a dismissed question, or the switch for spoken approvals | Empty |
+| `end` | call ID | Empty |
+
+* *Events.* `answer`, `live`, `said`, `thinking`, `tool`, `threads`, `open`, `ask` and `ended`. They are numbered from one. A `pull` acknowledges every event up to its `after`, and an event that may have been delivered never changes. A phone that reconnects therefore misses none and applies none twice.
+* *One call.* The gateway has one voice session, shared by its own windows, dictation and every phone. A call belongs to the phone's device key, not to a connection. The same key replaces its own call. A repeated `start` with the same ID starts nothing.
+* *Order.* The phone counts its connections in a call from one. The gateway refuses a `pull` or `push` from a lower number than it has seen, because a broken connection can still deliver what it held.
+* *Loss.* While no connection speaks for the phone, the call holds no rights. After 20 s without a phone it ends. The gateway stops the service session on every end, and repeats a stop that failed.
+* *Rights.* A tool acts with the live pairing grant on the named computer. Another computer's rows are passed on only while that computer itself answers this phone's summary read. Approvals and to-do actions on another computer are the phone's own `connect.inbox` and `command.dispatch` calls, so that computer's checks apply unchanged.
+* *Consent.* The voice cannot approve. It can only have one request read out. [Phone voice](../native-live-voice.md#phone-voice) gives the rules for the spoken yes.
+* *Versions.* Desktop links stay on v14 and never carry `connect.voice`. A phone on v15 that finds an older gateway says that PwrAgent on the computer needs an update.
+
 **Images in a message (CONNECT ≥9, verified phone ingress).** A phone sends the images of one message ahead of it, then names them in the turn. This is the only exception to the Lane 5 rule in §8.7. `connect.image` (mask 7, routed like the CONNECT v7 calls) has two variants:
 
 | Tag | Params | Result |
@@ -1552,6 +1570,7 @@ Connect a phone client C to G1 with owners A and B. Add G2, a G1–G2 link and p
 | Clients | Swift and Python application vectors. The phone's TypeScript client over serialized sessions. | An installed app, a physical phone and a live Cloudflare route |
 | CONNECT v9 (message images), v10 (new-thread settings), v13 (transcript pictures) and v14 (turn activity, §11.3.2) | Neither document covers them. Their own tests run the phone page over encrypted sessions, to the gateway and to one owner behind it. Images are refused with a v7 owner or a v8 gateway, and text still sends. With v9 on either, a thread starts on the owner's defaults. With v12 on either, a transcript counts its images. The provider, turn receipts and thread list are fakes. | A dated record. A real provider, a published build on either end, a physical phone and a live Cloudflare route. A Simulator test covers v9 and v10 over a local socket, but CI only bundles it. |
 | CONNECT v11 (action inbox, §11.3.2) | Neither document covers it. Its own tests list, open and answer items over encrypted sessions, at the gateway and at one owner behind it, and refuse a v10 owner and a link without `pending_request_control`. The registry that takes the answers is a fake. | A dated record. A real provider, a published build on either end, a physical phone and a live Cloudflare route |
+| CONNECT v15 (live voice, §11.3.2) | Neither document covers it. Its own tests run whole calls over encrypted sessions, with approvals at the gateway and at one owner behind it. The realtime service is a fake there |
 
 **Tier 1 — before wire freeze and before default auto**
 

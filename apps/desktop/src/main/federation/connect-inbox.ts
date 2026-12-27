@@ -82,7 +82,7 @@ function sha256(...parts: (string | Uint8Array)[]) {
 }
 
 /** What the wire can carry: no unset field, and U+FFFD for an agent's lone surrogate. */
-function wellFormed<T>(value: T): T {
+export function wellFormed<T>(value: T): T {
   if (typeof value === "string") return value.replace(/[\uD800-\uDFFF]/gu, "\uFFFD") as T;
   if (Array.isArray(value)) return value.map(wellFormed) as T;
   if (!value || typeof value !== "object" || value instanceof Uint8Array) return value;

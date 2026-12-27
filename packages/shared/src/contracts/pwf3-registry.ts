@@ -2147,6 +2147,75 @@ const pictureCall = [
 export type PictureCall = Infer<(typeof pictureCall)[0]>;
 export type PicturePiece = Infer<(typeof pictureCall)[1]>;
 export type ImageCall = Infer<(typeof imageCalls)["check"][0]> | Infer<(typeof imageCalls)["put"][0]>;
+
+// CONNECT v15: one live voice call between a phone and the computer it is
+// paired with. Only the offer, the answer, words and events go here. Audio
+// goes straight between the phone and the voice service.
+const voiceCallId = text(64, 8), voiceSdp = text(32768, 1);
+const voiceThread = row({
+  // Absent for the gateway's own threads.
+  owner: opt(peer), computer: units(100), backend: id, threadId: id, title: units(200),
+  running: opt(lit(true)), unread: opt(lit(true)), waiting: opt(lit(true)),
+});
+const voiceAsk = row({
+  // Names one read-back. The same request asked again has another number.
+  ask: u32, owner: opt(peer), computer: units(100), backend: id, threadId: id, title: units(200),
+  key: inboxKey, question: units(2000),
+  // `reading` and `listening` can end in a spoken yes. `tap` never does.
+  state: one("reading", "listening", "tap", "deciding", "allowed", "declined", "closed"), note: opt(units(240)),
+});
+export const voiceEndReasons = ["ended", "replaced", "lost-phone", "access", "service", "backend", "muted", "gateway"] as const;
+const voiceEvent = tagged("kind", 1, [
+  ["answer", row({ kind: lit("answer"), sdp: voiceSdp })],
+  ["live", row({ kind: lit("live") })],
+  ["said", row({ kind: lit("said"), role: one("user", "assistant"), text: units(4000), done: opt(lit(true)) })],
+  ["thinking", row({ kind: lit("thinking"), active: bool })],
+  ["tool", row({
+    kind: lit("tool"), use: u32, tool: units(80), state: one("running", "done", "failed"), target: opt(units(160)), computer: opt(units(100)),
+  })],
+  ["threads", row({ kind: lit("threads"), title: units(80), threads: array(voiceThread, 50), more: opt(lit(true)) })],
+  ["open", row({ kind: lit("open"), thread: voiceThread })],
+  ["ask", row({ kind: lit("ask"), ask: voiceAsk })],
+  ["ended", row({ kind: lit("ended"), reason: one(...voiceEndReasons), detail: opt(units(240)) })],
+] as const);
+export type VoiceEvent = Infer<typeof voiceEvent>;
+export type VoiceThread = Infer<typeof voiceThread>;
+export type VoiceAsk = Infer<typeof voiceAsk>;
+const voiceCalls = {
+  // Asked before the microphone. A reason other than `ready` names what to fix.
+  status: [row({ tag: lit("status") }), row({
+    state: one("ready", "busy", "old-codex", "signed-out", "unavailable"), acts: opt(lit(true)), detail: opt(units(240)),
+  })],
+  // Repeating a start is harmless. A new call ends this phone's previous one.
+  start: [row({ tag: lit("start"), call: voiceCallId, sdp: voiceSdp, approvals: opt(lit(true)) }), empty],
+  // `line` counts the phone's connections in this call. What a broken one still
+  // delivers must not undo what a later one said.
+  // `after` is the last event the phone handled. Anything later comes again.
+  pull: [row({ tag: lit("pull"), call: voiceCallId, line: u32, after: u32 }), row({
+    events: array(row({ seq: integer(1, 0xffffffff), event: voiceEvent }), 64),
+  })],
+  // What only the phone knows, in the order it happened there.
+  push: [refine(row({
+    tag: lit("push"), call: voiceCallId, line: u32, speaking: opt(bool), hearing: opt(bool), muted: opt(bool), visible: opt(bool),
+    viewing: opt(row({ owner: opt(peer), thread: opt(threadKey) })), text: opt(text(8000, 1)), dismiss: opt(u32),
+    // The person can turn spoken approvals on or off during a call.
+    approvals: opt(bool),
+  }), "one change", v => ["speaking", "hearing", "muted", "visible", "viewing", "text", "dismiss", "approvals"]
+    .filter(name => (v as Record<string, unknown>)[name] !== undefined).length === 1), empty],
+  end: [row({ tag: lit("end"), call: voiceCallId }), empty],
+} as const;
+type VoiceCalls = typeof voiceCalls;
+export type VoiceCall<K extends keyof VoiceCalls = keyof VoiceCalls> = { [T in K]: Infer<VoiceCalls[T][0]> }[K];
+export type VoiceReply<K extends keyof VoiceCalls> = Infer<VoiceCalls[K][1]>;
+export function encodeVoiceCall(value: VoiceCall): DetCbor {
+  return encodeValue(voiceCalls[value.tag][0] as unknown as Schema<VoiceCall>, value);
+}
+export function encodeVoiceReply<K extends keyof VoiceCalls>(tag: K, value: VoiceReply<K>): DetCbor {
+  return encodeValue(voiceCalls[tag][1] as unknown as Schema<VoiceReply<K>>, value);
+}
+export function decodeVoiceReply<K extends keyof VoiceCalls>(tag: K, value: DetCbor): VoiceReply<K> {
+  return decodeValue(voiceCalls[tag][1] as unknown as Schema<VoiceReply<K>>, value);
+}
 export const reset = row({ subId: u32, current: replayCursor, reasonCode: u16 });
 export const close = row({ subId: u32, reasonCode: opt(u16) });
 export function eventBatch<T>(event: Schema<T>) {
@@ -2858,6 +2927,13 @@ function buildRegistry() {
   register<unknown>("connect.image", ProfileId.CONNECT, 3n, ...pictureCall, {
     variant: "get", profileVersion: 13, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
   });
+  // Direct only, like connect.link. A phone that can only read may still talk.
+  // The gateway checks this phone's grant again for everything the voice does.
+  for (const [tag, [request, response]] of Object.entries(voiceCalls)) {
+    register<unknown>("connect.voice", ProfileId.CONNECT, 3n, request, response, {
+      variant: tag, profileVersion: 15, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
+    });
+  }
   register("events.subscribe", ProfileId.CONNECT, 3n,
     refine(subscription("dashboard", dashboardScope), "direct dashboard", v => !v.route), ack, {
       variant: "dashboard", lane: 3, streaming: "server_stream", profileVersion: 2, requiresConnectIngress: true,

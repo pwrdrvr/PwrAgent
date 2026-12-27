@@ -13,6 +13,8 @@ import { ConnectInbox, InboxRefusal } from "./connect-inbox";
 import { ConnectPictures } from "./connect-pictures";
 import { ConnectLinks, type ConnectLinksPort } from "./connect-links";
 import { ConnectRelay } from "./connect-relay";
+import { ConnectVoice, type ConnectVoicePort } from "./connect-voice";
+import { phoneReach } from "./connect-voice-reach";
 import { imageDestination, readConnectHistory, readConnectPicture, refusalCode, replyConnect, type ConnectCaller, type ConnectThreadOwner } from "./connect-threads";
 import { body, record, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { connectInboxVersion } from "@pwragent/federation/pwf3-transport/connect-route";
@@ -24,6 +26,7 @@ interface Owner extends ConnectThreadOwner, ConnectActionsPort {
   ownerName?(): string;
   gateway?: DashboardGateway;
   links?: ConnectLinksPort;
+  voice?: ConnectVoicePort;
 }
 
 export class ConnectReads {
@@ -42,6 +45,7 @@ export class ConnectReads {
   private readonly pictures?: ConnectPictures;
   private readonly inbox?: ConnectInbox;
   private readonly stopLive?: () => void;
+  private readonly voice?: ConnectVoice;
 
   constructor(private readonly owner: Owner) {
     const { gateway } = owner;
@@ -63,6 +67,12 @@ export class ConnectReads {
     if (owner.pictures) this.pictures = new ConnectPictures(owner.pictures);
     if (owner.inbox && owner.todos) this.inbox = new ConnectInbox(owner.inbox, owner.todos, signal => this.inventory(signal));
     if (owner.links) this.links = new ConnectLinks(owner.links);
+    const { inbox, relay } = this;
+    if (owner.voice && gateway && inbox && relay) {
+      this.voice = new ConnectVoice(owner.voice, session => phoneReach({
+        session, gateway, inbox, relay, actions: this.actions, caller: this.caller, name: () => owner.ownerName?.() ?? "This computer",
+      }));
+    }
     if (owner.gateway) this.aggregate = new DashboardStreams(new ConnectDashboard(owner.gateway, async (session, cursor, signal, knownRev) => {
       const index = await this.inventory(signal);
       return this.collections.read("local:" + session.peer, {
@@ -80,6 +90,14 @@ export class ConnectReads {
     signal.throwIfAborted();
     return index;
   }
+
+  private readonly caller = (session: Session): ConnectCaller => ({
+    owner: session.localId, receipts: `phone:${session.peer}`,
+    allows(mask) {
+      session.refresh();
+      return !!session.peer && (session.scopes & mask) === mask;
+    },
+  });
 
   private dashboard(index: Inventory, session: Session) {
     let value = this.projections.get(index);
@@ -123,6 +141,7 @@ export class ConnectReads {
     this.aggregate?.dispose();
     this.links?.dispose();
     this.stopLive?.();
+    this.voice?.dispose();
     this.images?.dispose();
     this.pictures?.dispose();
   }
@@ -162,6 +181,7 @@ export class ConnectReads {
     const method = envelope.get(1);
     // A page keeps one call waiting. It must not use up a slot for reads.
     if (method === "connect.link" && this.links) return this.links.handle(frame, signal, session);
+    if (method === "connect.voice" && this.voice) return this.voice.handle(frame, signal, session);
     if (method !== "collection.read" && method !== "thread.history"
       && method !== "command.dispatch" && method !== "command.receipt"
       && !(method === "connect.image" && (this.images || this.pictures))
@@ -169,13 +189,7 @@ export class ConnectReads {
     if (this.busy >= 8) return refuse(E.ERR_OVERLOADED_BUSY);
     this.busy++;
     try {
-      const caller: ConnectCaller = {
-        owner: session.localId, receipts: `phone:${session.peer}`,
-        allows(mask) {
-          session.refresh();
-          return !!session.peer && (session.scopes & mask) === mask;
-        },
-      };
+      const caller = this.caller(session);
       if (await this.rpc.handle(session, frame, signal, async (request, abort, page) => {
         const scope = request.scope_params;
 

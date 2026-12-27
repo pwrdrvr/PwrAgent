@@ -28,7 +28,7 @@ import type {
   ThreadGoalGetParams,
   ThreadGoalSetParams,
 } from "@pwrdrvr/codex-app-server-protocol/v2";
-import type { ThreadRealtimeStartParams, ThreadRealtimeAppendTextParams } from "@pwrdrvr/codex-app-server-protocol/v2";
+import type { ThreadRealtimeStartParams, ThreadRealtimeAppendSpeechParams, ThreadRealtimeAppendTextParams } from "@pwrdrvr/codex-app-server-protocol/v2";
 import type {
   ListBackgroundTerminalsResponse,
   CodexBackgroundTerminal,
@@ -9002,6 +9002,11 @@ type NativeVoiceCatalogProof = {
   defaultModeRequestUserInput?: boolean;
 };
 
+/** Codex did not confirm that a tools-only voice worker has no access to this machine. */
+export class DirectorWorkerIsolationError extends Error {
+  constructor() { super("Update Codex on this computer. This version can’t limit a voice call to PwrAgent’s own tools."); }
+}
+
 type DirectorWorkerHandlers = {
   notify: (notification: AppServerNotification) => void;
   request: (request: AppServerPendingRequestNotification) => Promise<unknown>;
@@ -10844,7 +10849,10 @@ export class CodexAppServerClient {
     params: Pick<Parameters<CodexAppServerClient["startThread"]>[0],
       "cwd" | "model" | "reasoningEffort" | "serviceTier"
       | "approvalPolicy" | "approvalsReviewer" | "sandbox" | "dynamicTools"
-      | "defaultModeRequestUserInput" | "developerInstructions">,
+      | "defaultModeRequestUserInput" | "developerInstructions"> & {
+        /** No shell, files or web: the worker can only call `dynamicTools`. */
+        toolsOnly?: boolean;
+      },
     handlers: DirectorWorkerHandlers,
   ) {
     await this.ensureInitialized();
@@ -10855,19 +10863,23 @@ export class CodexAppServerClient {
     const servers = await this.readConfiguredMcpServerNames({ cwd: params.cwd });
     if (!connected()) throw new Error("Voice backend disconnected.");
     const worker = { ...handlers, unloaded: false };
+    const { toolsOnly, ...startParams } = params;
     const result = await this.startHelperThread({
       client: this.connection,
       methods: ["thread/start"],
       payloads: [buildThreadStartPayload({
-        ...params,
+        ...startParams,
+        ...(toolsOnly ? { environments: [] } : {}),
         ephemeral: true,
         config: buildCodexHelperConfig({
           thread_unload_delay_secs: 0,
           project_doc_max_bytes: 0,
+          ...(toolsOnly ? { web_search: "disabled" } : {}),
           ...(params.reasoningEffort ? { model_reasoning_effort: params.reasoningEffort } : {}),
           features: {
             multi_agent: false, multi_agent_v2: false, enable_fanout: false,
             apps: false, plugins: false, memories: false,
+            ...(toolsOnly ? { image_generation: false, standalone_web_search: false } : {}),
           },
         }, servers),
       }, this.getProtocolCompatibility())],
@@ -10929,6 +10941,11 @@ export class CodexAppServerClient {
       await retire();
       throw new Error("Codex did not confirm an ephemeral Director voice worker.");
     }
+    // An older Codex ignores the empty list and gives the worker this machine.
+    if (toolsOnly && !(Array.isArray(thread.environments) && thread.environments.length === 0)) {
+      await retire();
+      throw new DirectorWorkerIsolationError();
+    }
     return {
       threadId,
       start: async (params: ThreadRealtimeStartParams) => {
@@ -10944,6 +10961,10 @@ export class CodexAppServerClient {
       },
       text: async (_threadId: string, text: string, role: ThreadRealtimeAppendTextParams["role"] = "user") => {
         await request("thread/realtime/appendText", { threadId, text, role } satisfies ThreadRealtimeAppendTextParams, 10_000);
+      },
+      /** Asks the live voice to say this. It may use other words, so read its transcript. */
+      speak: async (text: string) => {
+        await request("thread/realtime/appendSpeech", { threadId, text } satisfies ThreadRealtimeAppendSpeechParams, 10_000);
       },
       onEvent: (listener: (event: NativeVoiceNotification) => void) => this.onRealtimeEvent(listener, threadId),
       onDisconnect: (listener: () => void) => {
