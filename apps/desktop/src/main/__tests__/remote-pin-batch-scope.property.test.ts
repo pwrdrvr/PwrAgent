@@ -324,6 +324,29 @@ it("keeps the owner's rows through mounts, membership changes, failed reads and 
 // Unpinning a root pruned its row even though its pinned parent still lists it.
 it("keeps an unpinned child under its pinned parent", () => replay({ flat: true }, [[{ kind: "unpin", threadId: "r102" }, 0]]));
 
+it("never publishes a mix of owner processes when the owner restarts between root batches", async () => {
+  const link = createLink({ flat: true, deltas: true });
+  try {
+    link.edit("r102", { parentThreadId: undefined, parentThreadBackend: undefined });
+    await link.mount();
+    link.reconnect();
+    // The first batch has returned, the second is still on its way to the owner.
+    await link.clock.advance(2 * LINK_MS);
+    expect(link.heads).toEqual([1, 1]);
+    link.restartOwner();
+    for (const id of ["r000", "r100"]) link.edit(id, { title: "new process" });
+    await link.clock.advance(5_000);
+    const rows = link.cache.cachedRemoteThreads().filter(row => row.id === "r000" || row.id === "r100");
+    expect(rows).toHaveLength(2);
+    expect(rows.filter(row => row.title === "new process")).toHaveLength(0);
+    link.view();
+    await link.clock.advance(5_000);
+    await link.expectOwnerRows();
+  } finally {
+    link.cache.dispose();
+  }
+});
+
 it("keeps a settled child under its pinned parent once its own pin retires", async () => {
   const link = createLink({ flat: true });
   try {

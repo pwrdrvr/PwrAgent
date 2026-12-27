@@ -208,6 +208,7 @@ export const PWF3_SHORT_LIVED_SERVERS_VERSION = 14;
 export const PWF3_LAUNCH_ORIGIN_VERSION = 15;
 export const PWF3_EARLIER_TURNS_VERSION = 16;
 export const PWF3_THREAD_LIST_WATCH_VERSION = 17;
+export const PWF3_PIN_PAGE_VERSION = 18;
 
 export interface CollectionRead {
   collection_id: Pwf3CollectionId;

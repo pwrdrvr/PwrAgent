@@ -19,7 +19,7 @@ import { fleetConfiguration, fleetConfigured, fleetDispatch, fleetDispatched, fl
 import {
   Pwf3CollectionId as Id, Pwf3CoreFeature as Feature, Pwf3GrantScope, PWF3_CORE_FEATURE_MASK, PWF3_LENS_RANGE_VERSION,
   PWF3_EARLIER_TURNS_VERSION, PWF3_LAUNCH_ORIGIN_VERSION, PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, PWF3_SHORT_LIVED_SERVERS_VERSION,
-  PWF3_THREAD_LIST_WATCH_VERSION, WireErrorCode as E, wireRetryable,
+  PWF3_PIN_PAGE_VERSION, PWF3_THREAD_LIST_WATCH_VERSION, WireErrorCode as E, wireRetryable,
   type DetCbor,
 } from "./pwf3";
 import {
@@ -1322,8 +1322,12 @@ function buildQueries() {
       query: workspaceQuery, consumer: id, backend: opt(id), readReason: opt(id), pageSize: opt(integer(1, 100)),
       cursor: opt(text(4096, 1)), anchor: opt(union(threadKey, row({ key: id }))), completeBaselineRevision: opt(id),
       retainedRange: opt(row({ revision: id, ownerEpoch: id, ...interval })), pageIdentity: opt(lit(true)),
+      ownerPageBase: opt(text(128)),
     }), "single continuation", s => !(s.anchor && (s.cursor || s.completeBaselineRevision))
-      && !(s.retainedRange && (s.cursor || s.completeBaselineRevision))), row({
+      && !(s.retainedRange && (s.cursor || s.completeBaselineRevision))
+      && (s.ownerPageBase === undefined || (s.pageIdentity === true && s.consumer === "main-sidebar"
+        && s.readReason === "pins" && s.query.kind === "group-members" && !s.query.membershipOnly
+        && !s.anchor && !s.retainedRange && !(s.cursor && s.completeBaselineRevision)))), row({
       revision: id, ownerEpoch: id, nextCursor: opt(text(4096, 1)), unchanged: opt(bool), metadata: opt(workspaceMetadata),
       threads: array(fullRow, 100), directories: array(workspaceDirectory, 100),
       modelGroups: opt(array(modelGroup, 100)), rangeUnchanged: opt(row(interval)), rangeStart: opt(u32),
@@ -1331,6 +1335,11 @@ function buildQueries() {
         selectionDirectory: opt(selectionDirectory), facets: opt(starMapFacets),
         metadataDependencies: opt(pageDependencies), childRowDependencies: opt(pageDependencies),
         directoryGitProof: opt(row({ version: lit(1), directories: array(pair(text(4096), id), 4096) })) })),
+      // One slot per output row. -1 consumes a transmitted thread, a pair
+      // moves a retained entry and supplies its new order key.
+      ownerPagePatch: opt(row({ token: text(128, 1), delta: opt(row({
+        base: text(128, 1), slots: array(union(integer(-1, 99), pair(integer(0, 99), text(4096))), 100),
+      })) })),
     })),
     "navigation.launchpad": nav(row({ directoryKey: opt(id), knownRevision: opt(id), configuration: opt(lit(true)) }), row({
       revision: id, unchanged: opt(bool), directoryKey: opt(id), defaults: opt(launchSettings),
@@ -1384,6 +1393,23 @@ export function workspacePageError(selector: Infer<Workspace["selector"]>, page:
   const size = page.threads.length + page.directories.length + (page.modelGroups?.length ?? 0);
   if (size > (selector.pageSize ?? 100)) return E.ERR_ITEM_TOO_LARGE;
   if (page.modelGroups?.length && selector.query.kind !== "model-inventory") return E.ERR_SCOPE_DENIED;
+  if (page.ownerPagePatch) {
+    if (selector.ownerPageBase === undefined || !page.identity || page.unchanged || page.rangeUnchanged
+      || page.directories.length || page.modelGroups) return E.ERR_SCOPE_DENIED;
+    const { delta } = page.ownerPagePatch;
+    if (delta) {
+      if (delta.slots.length > (selector.pageSize ?? 100)) return E.ERR_ITEM_TOO_LARGE;
+      const used = new Set<number>();
+      let inserts = 0;
+      for (const slot of delta.slots) {
+        const prior = typeof slot === "number" ? slot : slot[0];
+        if (prior === -1) inserts++;
+        else if (used.has(prior)) return E.ERR_SCOPE_DENIED;
+        else used.add(prior);
+      }
+      if (delta.base !== selector.ownerPageBase || inserts !== page.threads.length) return E.ERR_SCOPE_DENIED;
+    }
+  }
   // An acknowledgement names the content the viewer already holds. A page's
   // own revision can be a snapshot ID that is new on every owner read.
   const content = page.identity?.countsRevision ?? page.revision;
@@ -2641,7 +2667,7 @@ function buildRegistry() {
     }
     if (tag === "navigation.workspace") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) => ({
-        ...(selector.pageIdentity && { additionalProfiles: [[2, 5] as const] }),
+        ...(selector.pageIdentity && { additionalProfiles: [[2, selector.ownerPageBase === undefined ? 5 : PWF3_PIN_PAGE_VERSION] as const] }),
         responseSchema: refine(queries[tag].result, "matching workspace page", page => !workspacePageError(selector, page)),
       }));
       continue;

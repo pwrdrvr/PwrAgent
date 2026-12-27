@@ -192,7 +192,7 @@ const optionalSuffixes = new Map([
   ["domain.read/admin.hostPolicy", ["facts/1", "facts/3"]],
   ["domain.read/tcp.services", ["thread/3", "declarations/4", "declarations/3"]],
   ["domain.read/thread.admission", ["ownerAdmission/3", "admissionState/4"]],
-  ["domain.read/navigation.workspace", ["states/3", "git/4", "threadGitStates/16", "pageIdentity/10", "identity/11", "directoryFields/9", "backends/17", "providers/18", "headCommit/19", "mergeProtectionBlocked/36", "viewerCanMergeAsAdmin/37"]],
+  ["domain.read/navigation.workspace", ["states/3", "git/4", "threadGitStates/16", "pageIdentity/10", "identity/11", "directoryFields/9", "backends/17", "providers/18", "headCommit/19", "mergeProtectionBlocked/36", "viewerCanMergeAsAdmin/37", "ownerPageBase/11", "ownerPagePatch/12"]],
   ["domain.read/search.metadata", ["threadFilter/8", "jump/9", "rankedMetadata/10", "jumpResults/4", "matches/5", "headCommit/19", "mergeProtectionBlocked/36", "viewerCanMergeAsAdmin/37"]],
   ["command.dispatch/directory.remove", ["placementInput/2", "placementResult/2"]],
   ["command.receipt/directory.remove", ["placementResult/2"]],
