@@ -7387,6 +7387,8 @@ class DesktopAppServerService {
       },
       isArchived: (identity) => registry?.getThreadInfo(identity)?.archived === true,
       hasActiveTurn: (identity) => registry?.getActiveTurnForThread(identity) !== undefined,
+      isObserver: (prKey, key) => this.isFactoryPrObserver(prKey, key, registry),
+      repairActive: async (identity) => await registry?.stackRepairActive?.(identity) ?? true,
       liveReviews: () => {
         if (!registry) return [];
         const live: FactoryLiveReviewRef[] = [];
@@ -7510,31 +7512,46 @@ class DesktopAppServerService {
     });
   }
 
-  /**
-   * The PR's attached threads, so Factory and the PR offer coordinator ask
-   * about the same turns under the same cache key. The cursor changes when
-   * one of them finishes a turn, so a model verdict is re-asked only after
-   * new post-review turns.
-   */
+  // A merge watch can explicitly attach a PR to a coordinator on a
+  // different branch. Keep branch-discovered links, possible authors and
+  // unknown placements conservative. A card alone says nothing about work.
+  private isFactoryPrObserver(
+    prKey: string,
+    key: string,
+    registry: ReturnType<typeof getDesktopBackendRegistry> | undefined,
+  ): boolean {
+    const canonical = this.prRepositoryAliases.canonicalizeKey(prKey);
+    if (!this.explicitGithubThreadsByKey.get(canonical)?.has(key)) return false;
+    const pr = this.prStatusRegistry.get(canonical)?.pr;
+    const identity = parseThreadIdentityKey(key);
+    const thread = identity && registry?.getCachedThreadSummary(identity);
+    const branch = thread?.observedGitBranch?.trim();
+    if (!branch || !pr?.headRefName || branch === "HEAD") return false;
+    return branch !== pr.headRefName && thread?.gitBranch !== pr.headRefName
+      && (!pr.headSha || thread?.gitWorkingState?.headCommit !== pr.headSha)
+      && !thread?.gitWorkingState?.upstreamBranch?.endsWith("/" + pr.headRefName);
+  }
+
+  /** All readers use the same writer list. Timestamps only refresh the read. */
   private reviewCoverageThreads(
     prKey: string,
     fallback: ReadonlyArray<{ backend: AppServerBackendKind; threadId: string }>,
   ): { threads: Array<{ backend: AppServerBackendKind; threadId: string }>; turnCursor?: string } {
     const keys = [...(this.primaryPrThreadsByKey.get(this.prRepositoryAliases.canonicalizeKey(prKey)) ?? [])].sort();
-    const linked = keys.slice(0, 8).flatMap((key) => {
-      const identity = parseThreadIdentityKey(key);
-      return identity ? [{ backend: identity.backend, threadId: identity.threadId }] : [];
-    });
-    const threads = linked.length ? linked : [...fallback];
     let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
     try {
       registry = getDesktopBackendRegistry();
     } catch {
       registry = undefined;
     }
-    let cursor = 0;
-    for (const thread of threads) cursor = Math.max(cursor, registry?.getCachedThreadSummary(thread)?.updatedAt ?? 0);
-    return { threads, ...(cursor > 0 ? { turnCursor: String(cursor) } : {}) };
+    const linked = keys.filter((key) => !this.isFactoryPrObserver(prKey, key, registry)).slice(0, 4).flatMap((key) => {
+      const identity = parseThreadIdentityKey(key);
+      return identity ? [{ backend: identity.backend, threadId: identity.threadId }] : [];
+    });
+    const threads = keys.length ? linked : fallback.slice(0, 4);
+    // A max timestamp misses a turn on any less recently updated thread.
+    const cursors = threads.map((thread) => registry?.getCachedThreadSummary(thread)?.updatedAt ?? 0);
+    return { threads, turnCursor: JSON.stringify(cursors) };
   }
 
   /**
@@ -7572,7 +7589,9 @@ class DesktopAppServerService {
             backend: thread.backend,
             threadId: thread.threadId,
             includeTurns: true,
-            limit,
+            // Leave room for status exchanges before selecting the last
+            // bounded set of substantive turns.
+            limit: limit * 2,
             viewOnly: true,
             countsAsActivity: false,
             allowProviderWake: false,
