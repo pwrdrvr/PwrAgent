@@ -465,7 +465,7 @@ async function describeSelection(owner: AuthorizedInventory, request: DescribeRe
       } : owner.selected, peer: true, scopedRevision: true,
     });
   } catch (error) {
-    if (error instanceof ThreadInspectionUnavailable) {
+    if (options.inspection && error instanceof ThreadInspectionUnavailable) {
       throw Object.assign(error, { code: WireErrorCode.ERR_BACKEND_UNAVAILABLE });
     }
     if (error instanceof OwnerOperationError) return unavailable();

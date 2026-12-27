@@ -69,7 +69,7 @@ export async function resolveFederatedThreadTarget<B extends Lookup>(params: {
   remember?: boolean;
   /** An exact read can establish ownership and supply the requested facts in one operation. */
   inspect?: (peer: ResolvedFederatedThreadTarget["peer"], options: FederationRpcRequestOptions) =>
-    Promise<{ assertCurrent(): void; match?: ResolvedFederatedThreadTarget<B> }>;
+    Promise<{ assertCurrent: () => void; match?: ResolvedFederatedThreadTarget<B> }>;
 }): Promise<ResolvedFederatedThreadTarget<B> | undefined> {
   const { request, runtime, targetStore } = params;
   const rpcOptions = { deadlineAt: Date.now() + 10_000 };
