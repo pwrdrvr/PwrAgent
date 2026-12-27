@@ -7,7 +7,7 @@ import { decodeNativeRequest, decodeNativeResponse } from "@pwragent/federation/
 import { NativeSubscriptionServer } from "@pwragent/federation/pwf3-transport/native-subscriptions-server";
 import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
 import { WireErrorCode as E, wireRetryable, type DetCbor, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
-import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { route as routeSchema } from "@pwragent/shared/contracts/pwf3-registry";
 import { deviceCallerNamespace } from "./pwf3-thread-authority";
 
@@ -43,6 +43,14 @@ export class ConnectRelay {
     if (signal.aborted) return;
     phone.send({ lane: 2, flags: 0, streamId, frameType: result.ok ? 2 : 3,
       payload: result.ok ? fields(result.value) : encodeWireError({ ...result.error, retryable: wireRetryable[result.error.code] }) });
+  }
+
+  /** One call for this phone that starts here, such as from its voice call. It passes every check of a call the phone sent. */
+  request(phone: Session, owner: string, method: string, params: DetCbor, signal: AbortSignal, budget: number) {
+    const required = method === "command.dispatch" || (params instanceof Map && params.get(1) === "decide") ? 15n : 3n;
+    if (!phone.peer) return Promise.resolve(failure(E.ERR_SCOPE_DENIED));
+    const route = encodeValue(routeSchema, { destination: owner, path: [phone.peer], effectiveScopeMask: required });
+    return this.forward(new Map<number, DetCbor>([[1, method], [2, budget], [3, params], [5, route]]), signal, phone, performance.now());
   }
 
   private async forward(envelope: ReturnType<typeof body>, signal: AbortSignal, phone: Session,

@@ -37,6 +37,7 @@ import {
 import { threadTurnError, turnFailureEntry } from "@pwragent/shared/turn-error";
 import { registryModules } from "../app-server/backend-registry-wiring";
 import { PWRAGENT_TOOL_SEARCH, VOICE_MANAGER_EAGER_TOOLS } from "../agent-tools/pwragent-tool-search";
+import { PHONE_VOICE_LABEL, phoneDirectorInstructions, phoneDirectorSpec, phoneDirectorTools } from "../native-voice/phone-director";
 import fc from "fast-check";
 import { FEDERATION_BACKEND_METHODS, FEDERATION_BACKEND_METHOD_CAPABILITIES, registerFederationBackendHandlers, type FederationBackendOperations } from "../federation/federation-backend-bridge";
 import { FederationRouter } from "../federation/federation-router";
@@ -1354,7 +1355,7 @@ describe("DesktopBackendRegistry", () => {
       receive = handlers;
       return {
         threadId, retire,
-        start: async () => {}, stop: async () => {}, text: async () => {},
+        start: async () => {}, stop: async () => {}, text: async () => {}, speak: async () => {},
         onEvent: () => () => {}, onDisconnect: () => () => {},
       };
     });
@@ -1413,6 +1414,53 @@ describe("DesktopBackendRegistry", () => {
       await second.retire();
       second.release();
       expect(client.startTurnCalls).toHaveLength(0);
+    } finally { await registry.close(); }
+  });
+
+  it("gives a phone’s Director only its own tools, ordinary access and no approval of its own", async () => {
+    let receive!: Parameters<CodexAppServerClient["startDirectorWorker"]>[1];
+    const threadId = "phone-director";
+    const startDirectorWorker = vi.fn(async (
+      _settings: Parameters<CodexAppServerClient["startDirectorWorker"]>[0],
+      handlers: Parameters<CodexAppServerClient["startDirectorWorker"]>[1],
+    ) => {
+      receive = handlers;
+      return { threadId, retire: async () => {}, start: async () => {}, stop: async () => {}, text: async () => {}, speak: async () => {},
+        onEvent: () => () => {}, onDisconnect: () => () => {} };
+    });
+    const overlay = createOverlayStoreMock();
+    const registry = createDesktopBackendRegistry({ codexClient: Object.assign(voiceClient(), { startDirectorWorker }), overlayStore: {
+      ...overlay, getLaunchpadDefaults: async () => ({ ...await overlay.getLaunchpadDefaults(), executionMode: "full-access" as const }),
+    } });
+    const events = vi.fn(), emit = vi.fn();
+    registry.onEvent(events);
+    const call = vi.fn(async () => ({ success: true, contentItems: [] }));
+    try {
+      const voice = await registry.acquireDirectorVoiceBackend(emit, {
+        instructions: phoneDirectorInstructions(true), tools: phoneDirectorTools(true), spec: phoneDirectorSpec(true), label: PHONE_VOICE_LABEL, call,
+      });
+      const settings = startDirectorWorker.mock.calls[0]![0];
+      // This computer starts threads with Full Access. A phone's voice does not.
+      expect(settings).toMatchObject({ toolsOnly: true, sandbox: "workspace-write", defaultModeRequestUserInput: false });
+      expect(pwragentDynamicTools(settings.dynamicTools).map(({ name }) => name).sort()).toEqual([...phoneDirectorTools(true)].sort());
+      expect(settings.dynamicTools?.at(-1)).toMatchObject({ name: "phone" });
+      const turnId = "turn";
+      const tool = (namespace: string, name: string, turn = turnId) => receive.request({ method: "item/tool/call",
+        params: { threadId, turnId: turn, requestId: "call", callId: "call", namespace, tool: name, arguments: {} } });
+      receive.notify({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
+      await expect(tool("phone", "list_waiting")).resolves.toMatchObject({ success: true });
+      expect(call).toHaveBeenCalledExactlyOnceWith({ own: true, tool: "list_waiting", arguments: {} }, expect.any(Function));
+      for (const [namespace, name, turn] of [["pwragent", "merge_pull_request"], ["pwragent", "stop_thread"], ["other", "list_waiting"], ["phone", "list_waiting", "earlier"]] as const) {
+        await expect(tool(namespace, name, turn)).resolves.toMatchObject({ success: false });
+      }
+      expect(call).toHaveBeenCalledOnce();
+      emit.mockClear();
+      await expect(receive.request({ method: "item/commandExecution/requestApproval", params: { threadId, turnId, requestId: "approval", command: "pwd" } }))
+        .resolves.toMatchObject({ decision: "cancel" });
+      expect(emit).not.toHaveBeenCalled();
+      expect(events).not.toHaveBeenCalled();
+      await voice.retire();
+      voice.release();
     } finally { await registry.close(); }
   });
 
