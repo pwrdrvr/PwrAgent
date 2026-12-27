@@ -14,8 +14,11 @@ import { Pwf3QuicUpgrader } from "../federation/pwf3-quic-upgrade";
 import { PWRDRVR_CONNECT_ENDPOINT, PwrDrvrConnect } from "../federation/pwrdrvr-connect";
 import { createFileKeyEncryption } from "../headless/file-key-encryption";
 import { DbBackedSafeStorageSecretStore } from "../state/secret-store-sqlite";
+import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import { StateDb } from "../state/state-db";
 import { FederationStore } from "../storage/federation-store";
 import { fakePwrDrvrConnect } from "./fake-pwrdrvr-connect";
+import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
 
 // Two real runtimes, a real gateway socket and a real link process per side.
@@ -70,6 +73,7 @@ type Runtime = {
   listenUrl: string;
   gatewayUrl?: string;
   lastConnectionError?: string;
+  handleClientConnectionFailure(error: unknown): void;
   pwf3Session?: Session;
   pwrdrvrConnect: PwrDrvrConnect;
   rpcFor(target: object): { request(input: object): Promise<unknown> };
@@ -144,13 +148,13 @@ function signedIn(service: Service) {
 }
 
 async function pair(
-  quic: { gateway?: string; client?: string },
+  quic: { gateway?: string; client?: string; viewerDbPath?: string },
   service?: Service,
   vpnPreference?: { gateway?: "avoid" | "prefer"; client?: "avoid" | "prefer" },
   beforeClientStart?: (gateway: Runtime) => void | (() => void),
 ) {
   const db = openInMemoryStateDb();
-  const viewer = openInMemoryStateDb();
+  const viewer = quic.viewerDbPath ? StateDb.open(quic.viewerDbPath) : openInMemoryStateDb();
   const gatewayKeys = generateFederationIdentityKeyPair();
   const viewerKeys = generateFederationIdentityKeyPair();
   const noise = generateFederationNoiseStaticKeyPair();
@@ -465,6 +469,31 @@ describe.skipIf(process.platform === "win32")("PwrDrvr Connect between two paire
     await client.stop();
     await vi.waitFor(() => expect(shared.rooms.every(room => room.state === "ended")).toBe(true), waiting);
     await vi.waitFor(() => expect([...a.alive(), ...b.alive()]).toEqual([]), waiting);
+  }, testMs);
+
+  it("budgets one recurring gateway retry with expired Access", async () => {
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    cleanup.push(() => { vi.unstubAllEnvs(); });
+    const shared = await service();
+    const { client, restart } = await pair({ viewerDbPath: join(mocks.profile, "viewer.db") }, shared);
+    const cloudflareEndpoint = "wss://gateway.example.test";
+    const dial = vi.spyOn(client.pwrdrvrConnect, "dial").mockRejectedValue(new ConnectError("expired"));
+    await restart({
+      gatewayEndpoints: [cloudflareEndpoint], cloudflareEndpoint, cloudflareAccessOAuthEnabled: true,
+      pwrdrvrConnectRoute: "first",
+    });
+    expect(client.lastConnectionError).toContain("Cloudflare Access sign-in is required");
+    expect(dial).toHaveBeenCalledOnce();
+    // The initial walk seeded both audit rows. Measure the next timer-driven
+    // failure, including any UPDATEs that collapse repeated diagnostics.
+    const failed = vi.spyOn(client, "handleClientConnectionFailure");
+    const { writes } = await measureSqliteWrites(() => vi.waitFor(() => expect(failed).toHaveBeenCalledOnce(), waiting));
+    expect(dial).toHaveBeenCalledTimes(2);
+    expectSqliteWriteBudget({
+      scenario: "federation-gateway-retry",
+      writes,
+      note: "One repeated Connect failure with Access expired, including attempt and error audits.",
+    });
   }, testMs);
 
   it("reports both failed routes and restores reads after a QUIC gateway stops answering with Access expired", async () => {

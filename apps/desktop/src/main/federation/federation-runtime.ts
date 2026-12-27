@@ -2284,6 +2284,9 @@ export class DesktopFederationRuntime {
   }
 
   private readonly rpcByPeer = new Map<FederationInstanceId, FederationRpcEndpoint>();
+  // A dual host can keep many downstream RPCs throughout an upstream outage.
+  // After the first sweep only endpoints opened since then need another check.
+  private readonly rpcsOpenedDuringOutage = new Set<FederationInstanceId>();
   // Windows resolve independent adapters. Only share pending compatibility
   // reads within one endpoint lifetime, including the origin hydration await.
   private readonly pendingReadsByRpc = new WeakMap<FederationRpcEndpoint, Map<string, Promise<AppServerReadThreadResponse>>>();
@@ -3154,6 +3157,7 @@ export class DesktopFederationRuntime {
     this.configuredEndpoints = [];
     this.endpointStatuses.clear();
     this.rpcByPeer.clear();
+    this.rpcsOpenedDuringOutage.clear();
     this.connectedDefaultLabels = undefined;
     this.remotePeerDirectory.clear();
     this.remotePeerDirectoriesBySource.clear();
@@ -5816,6 +5820,7 @@ export class DesktopFederationRuntime {
         sendOneWay: (envelope) => this.sendServiceFrame(target.instanceId, envelope),
       });
       this.rpcByPeer.set(target.instanceId, rpc);
+      if (!this.client && this.lastConnectionError) this.rpcsOpenedDuringOutage.add(target.instanceId);
     }
     return rpc;
   }
@@ -7701,6 +7706,10 @@ export class DesktopFederationRuntime {
     this.parked = false;
     try {
       await this.walkGatewayEndpoints();
+    } catch (error) {
+      // A restart can win even after the last endpoint rejected but before
+      // this continuation runs. Only the current walk may report a failure.
+      if (!this.stopping && this.connectionAttempt === attempt) throw error;
     } finally {
       // A stopped or superseded attempt must not clear a newer dial's state.
       if (this.connectionAttempt === attempt) this.connectionAttempt = undefined;
@@ -7717,15 +7726,18 @@ export class DesktopFederationRuntime {
     // here because connectClient bumps it per attempt; this epoch changes only
     // when the runtime is torn down.
     const walkEpoch = this.walkEpoch;
+    const attempt = this.connectionAttempt;
+    const superseded = () => this.stopping || this.walkEpoch !== walkEpoch || this.connectionAttempt !== attempt;
     const failures: string[] = [];
     let cloudflareRefusal: Error | undefined;
     let connectFailure: string | undefined;
     for (const endpoint of attempts) {
-      if (this.stopping || this.walkEpoch !== walkEpoch) return;
+      if (superseded()) return;
       try {
         await this.connectClient(endpoint);
         return;
       } catch (error) {
+        if (superseded()) return;
         const rawMessage =
           error instanceof Error ? error.message : String(error);
         // Identify the path without exposing URL credentials or query tokens.
@@ -8437,6 +8449,7 @@ export class DesktopFederationRuntime {
   // Track the active connection without changing configured endpoint priority.
   private markEndpointConnected(gatewayUrl: string): void {
     this.connectionFailureLog.reset();
+    this.rpcsOpenedDuringOutage.clear();
     this.endpointStatuses.set(gatewayUrl, {
       ...this.endpointStatuses.get(gatewayUrl),
       state: "active",
@@ -8536,6 +8549,8 @@ export class DesktopFederationRuntime {
 
   private handleClientConnectionFailure(error: unknown): void {
     if (this.stopping) return;
+    const previousError = this.lastConnectionError;
+    const hadClient = !!this.client;
     this.client = undefined;
     const rawMessage = error instanceof Error ? error.message : String(error);
     const access = error instanceof ConnectAndAccessFailure ? error.access : error;
@@ -8548,8 +8563,14 @@ export class DesktopFederationRuntime {
     if (access instanceof CloudflareSignInRequiredError) {
       this.setCloudflareSignInRequired(this.readRuntimeConfig().cloudflareEndpoint || undefined);
     }
-    const { published } = this.disconnectAdvertisedPeers(this.lastConnectionError);
-    if (this.gatewayInstanceId && !published.has(this.gatewayInstanceId)) {
+    // A repeated failed dial owns no new relay rows. Avoid tearing down the
+    // same directory on every retry, but still retire new routes and RPCs.
+    const repeat = !hadClient && previousError === this.lastConnectionError
+      && !this.syntheticPeerDirectorySources.size
+      && !(this.gatewayInstanceId && this.remotePeerDirectoriesBySource.has(this.gatewayInstanceId));
+    if (repeat) this.disconnectUnreachableRpcs(this.lastConnectionError, this.rpcsOpenedDuringOutage);
+    const published = repeat ? undefined : this.disconnectAdvertisedPeers(this.lastConnectionError).published;
+    if (this.gatewayInstanceId && !published?.has(this.gatewayInstanceId)) {
       this.publishPeerStatus(
         this.gatewayInstanceId,
         "disconnected",
@@ -8666,7 +8687,7 @@ export class DesktopFederationRuntime {
       this.remotePeerDirectory.delete(connection.peerId);
     }
     this.rpcByPeer.get(connection.peerId)?.rejectAll(this.peerUnavailable(connection.peerId));
-    this.rpcByPeer.delete(connection.peerId);
+    this.forgetPeerRpc(connection.peerId);
     const hadSourceEntry = replacingPeer && this.remotePeerDirectoriesBySource.delete(connection.peerId);
     if (hadSourceEntry) {
       this.reconcileRemotePeerDirectory({
@@ -8811,7 +8832,7 @@ export class DesktopFederationRuntime {
     this.ptyService?.notifyPeerDisconnected(peerId);
     const peerUnavailable = this.peerUnavailable(peerId);
     this.rpcByPeer.get(peerId)?.rejectAll(peerUnavailable);
-    this.rpcByPeer.delete(peerId);
+    this.forgetPeerRpc(peerId);
     getDesktopNavigationQueryPool().cancelOwner({ scope: "remote", instanceId: peerId }, peerUnavailable);
     if (!options?.skipDirectoryReconcile && this.remotePeerDirectoriesBySource.delete(peerId)) {
       this.reconcileRemotePeerDirectory({
@@ -8887,8 +8908,32 @@ export class DesktopFederationRuntime {
       ? new FederationPeerUnavailableError(peerId, reason)
       : this.peerUnavailable(peerId);
     this.rpcByPeer.get(peerId)?.rejectAll(error);
-    this.rpcByPeer.delete(peerId);
+    this.forgetPeerRpc(peerId);
     getDesktopNavigationQueryPool().cancelOwner({ scope: "remote", instanceId: peerId }, error);
+  }
+
+  private forgetPeerRpc(peerId: FederationInstanceId) {
+    this.rpcByPeer.delete(peerId);
+    // A parked gateway may never retry, so don't retain departed peer IDs.
+    this.rpcsOpenedDuringOutage.delete(peerId);
+  }
+
+  private disconnectUnreachableRpcs(reason: string, peers: Iterable<FederationInstanceId> = this.rpcByPeer.keys()) {
+    const gatewayId = this.gatewayInstanceId;
+    for (const peerId of peers) {
+      const rpc = this.rpcByPeer.get(peerId);
+      if (!rpc || this.router?.getConnection(peerId)) continue;
+      const route = this.remotePeerRoutes.get(peerId);
+      if (route && route !== gatewayId && this.router?.getConnection(route)) continue;
+      const error = new FederationPeerUnavailableError(peerId, reason);
+      rpc.rejectAll(error);
+      this.forgetPeerRpc(peerId);
+      this.services?.disconnect(peerId);
+      this.serviceForwarder.disconnectPeer(peerId);
+      getDesktopNavigationQueryPool().cancelOwner({ scope: "remote", instanceId: peerId }, error);
+      void this.filePushReceiver?.disconnect(peerId).catch((err) => log.warn("Unable to suspend incoming blobs", { error: err }));
+    }
+    this.rpcsOpenedDuringOutage.clear();
   }
 
   private disconnectAdvertisedPeers(reason: string): {
@@ -9018,18 +9063,7 @@ export class DesktopFederationRuntime {
         for (const id of rerouted) this.retireRelayedRoute(id);
       }
     });
-    for (const [peerId, rpc] of this.rpcByPeer) {
-      if (this.router?.getConnection(peerId)) continue;
-      const route = this.remotePeerRoutes.get(peerId);
-      if (route && route !== gatewayId && this.router?.getConnection(route)) continue;
-      const error = new FederationPeerUnavailableError(peerId, reason);
-      rpc.rejectAll(error);
-      this.rpcByPeer.delete(peerId);
-      this.services?.disconnect(peerId);
-      this.serviceForwarder.disconnectPeer(peerId);
-      getDesktopNavigationQueryPool().cancelOwner({ scope: "remote", instanceId: peerId }, error);
-      void this.filePushReceiver?.disconnect(peerId).catch((err) => log.warn("Unable to suspend incoming blobs", { error: err }));
-    }
+    this.disconnectUnreachableRpcs(reason);
     if (directoryChanged) {
       this.restoreSubscriptions(rerouted);
     }
@@ -12218,7 +12252,7 @@ export class DesktopFederationRuntime {
       this.services?.disconnect(instanceId);
       this.serviceForwarder.disconnectPeer(instanceId);
       this.rpcByPeer.get(instanceId)?.rejectAll(new FederationPeerUnavailableError(instanceId, unavailableReason));
-      this.rpcByPeer.delete(instanceId);
+      this.forgetPeerRpc(instanceId);
       void this.filePushReceiver?.disconnect(instanceId).catch((error) => log.warn("Unable to suspend incoming blobs", { error }));
     }
     const identity = this.peerDisplayIdentity(instanceId);
