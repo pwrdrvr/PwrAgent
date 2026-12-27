@@ -38,7 +38,9 @@ const forwardingDisabled = "Port forwarding is disabled on the owning machine. E
 
 /** Only decisions made before the first probe can supply a native refusal reason. */
 export class ServiceLinkRefusal extends Error {
-  constructor(readonly reason: "port_unmentioned" | "forwarding_disabled", port: number) {
+  constructor(reason: "forwarding_disabled");
+  constructor(reason: "port_unmentioned" | "forwarding_disabled", port: number);
+  constructor(readonly reason: "port_unmentioned" | "forwarding_disabled", port?: number) {
     super(reason === "forwarding_disabled" ? forwardingDisabled
       : `This thread has not mentioned port ${port}. Ask its agent to advertise the port, then use Ports.`);
   }
@@ -235,7 +237,7 @@ export class FederationServices {
   async declareLink(input: ServiceLinkDeclaration, recheck?: () => void): Promise<ThreadService> {
     if (!this.options.allowForwarding()) {
       this.revokeForwards();
-      throw new ServiceLinkRefusal("forwarding_disabled", input.port);
+      throw new ServiceLinkRefusal("forwarding_disabled");
     }
     const thread = serviceThread(input);
     const { port, protocol, host } = input;

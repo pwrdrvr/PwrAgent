@@ -29,7 +29,7 @@ type Host = Parameters<typeof bindDesktopEngine>[2];
 const thread = { backend: "codex", threadId: "t" } as const;
 export async function network(routed: boolean, queued = false, factoryGrant?: boolean,
   observe?: (receiver: string, sender: string, frame: Pwf3Frame) => void, ownerThreadsVersion?: number, peerAdmin = false, gitWrite = false,
-  published?: { side: "viewer" | "owner"; connect: 1 | 3 } | { side: "viewer" | "gateway"; tcp: number },
+  published?: { side: "viewer" | "owner"; connect: 1 | 3 } | { side: "viewer" | "gateway" | "backup"; tcp: number },
   servers?: Pick<import("../../federation/thread-servers").ThreadServers, "list" | "stop">, ownerTcpVersion?: number) {
   const root = mkdtempSync(join(tmpdir(), "pwf3-engine-"));
   const db = StateDb.open(join(root, "db"));
@@ -335,6 +335,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     const last = await link(relay, owner);
     const first = await link(from, relay);
     function select() {
+      if (from === viewer) routedTcpVersion = () => relay.engine.directorySupport("owner")?.profiles?.get(11);
       from.routes.set("owner", id);
       if (from !== viewer) relay.routes.set("viewer", from.identity.id);
       owner.routes.set("viewer", id);

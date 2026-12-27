@@ -1891,7 +1891,7 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
         throw error;
       }
     },
-    async command(input: Dispatch, signal?: AbortSignal, beforeDispatch?: () => Promise<void>) {
+    async command(input: Dispatch, signal?: AbortSignal, beforeDispatch?: () => Promise<void> | void) {
       const long = ["handoff.import", "handoff.send", "thread.create", "thread.fork", "thread.hibernate",
         "launchpad.materialize"].includes(input.tag)
         || input.tag === "todo.change" && (input.typedInput.kind === "runAction" || input.typedInput.kind === "reviewCiDeployment")
@@ -1914,7 +1914,9 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
       // bytes at the owner. Transient resource handles never enter identity.
       const payloadHash = request.tag === "turn.start" && request.target.durableFiles && request.typedInput.durableFiles
         ? request.payloadHash : await commandHash(request, encodeCbor);
-      if (beforeDispatch) await beforeDispatch();
+      // A synchronous route check must not yield again before selecting the dispatch path.
+      const preparation = beforeDispatch?.();
+      if (preparation) await preparation;
       if (!domains()) throw new CommandError(E.ERR_PEER_DISCONNECTED);
       const abortCode = () => active.reason?.name === "TimeoutError" ? E.ERR_DEADLINE_EXCEEDED : E.ERR_CANCELLED;
       if (active.aborted) throw new CommandError(abortCode());

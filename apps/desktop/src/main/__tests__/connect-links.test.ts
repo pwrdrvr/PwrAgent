@@ -26,6 +26,7 @@ import { Pwf3IdentityKeyStore } from "../federation/pwf3-identity-key-store";
 import { generateFederationIdentityKeyPair } from "@pwragent/federation/federation-identity";
 import { network } from "./helpers/pwf3-desktop-network";
 import { ThreadServers } from "../federation/thread-servers";
+import { declareNativeThreadService } from "../federation/pwf3-desktop-remote-services";
 import { connectPhone } from "./helpers/connect-phone";
 
 vi.mock("electron", () => ({}));
@@ -458,7 +459,7 @@ describe("a page behind an iPhone's localhost link", () => {
   }, Number(process.env.MBT_RUNS ?? 0) ? 120_000 : undefined);
 });
 
-async function nativeOwner(routed: boolean, version?: number, tcpVersion?: number, older?: "viewer" | "gateway") {
+async function nativeOwner(routed: boolean, version?: number, tcpVersion?: number, older?: "viewer" | "gateway" | "backup") {
   const fixture = await setup({ scopes: 7n });
   const { runtime } = fixture;
   const state: { started: string; running: boolean; startedAt?: number } = { started: "first", running: true };
@@ -492,7 +493,7 @@ async function nativeOwner(routed: boolean, version?: number, tcpVersion?: numbe
   }
   const local = { list: vi.fn(async () => []), stop: vi.fn(async () => {}) };
   const rpcFor = vi.fn(() => { throw new Error("Unexpected legacy RPC"); });
-  const peer = { id: "owner", status: "connected", capabilities };
+  const peer = { id: "owner", status: "connected", capabilities, receiverPermissions: net.owner.permissions };
   Object.assign(runtime, {
     application: net.viewer.engine, localInstanceId: "viewer", threadServers: local, rpcFor,
     visiblePeers: () => [peer], viewerCapabilitiesFor: () => capabilities,
@@ -501,7 +502,7 @@ async function nativeOwner(routed: boolean, version?: number, tcpVersion?: numbe
   const watch = () => runtime.threadServiceAction(5, { ...target, action: "watch", discover: true });
   const stop = (serverId: string) => runtime.threadServiceAction(5, { ...target, action: "stop_server", serverId, port: 4000 });
   const open = async (port: number) => (await fixture.call(tuple("open", tuple("t", "codex"), "http", "localhost", port, "owner"))).get(1) as number;
-  return { ...fixture, ...net, local, rpcFor, listeners, signal, watch, stop, open, target, trace, declarations, process: state };
+  return { ...fixture, ...net, peer, local, rpcFor, listeners, signal, watch, stop, open, target, trace, declarations, process: state };
 }
 
 it.each([false, true])("discovers and stops only the owner's verified server over native RPC (routed %s)", async routed => {
@@ -548,6 +549,60 @@ function declarationKey({ tag, target, owner, requestId }: Extract<Dispatch, { t
   return { tag, target, owner, requestId };
 }
 
+it.each([false, true])("reports advertised forwarding policy before native admission (routed %s)", async routed => {
+  const h = await nativeOwner(routed);
+  const connected = vi.fn();
+  const port = await listen(createHttpServer().on("connection", connected));
+  const declare = vi.spyOn(h.owner.services, "declareLink");
+  // Production derives both the TCP grant and service permission from the same setting.
+  h.owner.permissions.portForwarding = false;
+  await expect(h.open(port)).rejects.toMatchObject({
+    code: E.ERR_SCOPE_DENIED, retryable: false,
+    message: "Port forwarding is disabled on the owning machine. Enable Allow port forwarding in its Federation settings.",
+  });
+  expect(h.declarations).toEqual([]);
+  expect(h.trace).toEqual([]);
+  expect(declare).not.toHaveBeenCalled();
+  expect(h.owner.threadNamesPort).not.toHaveBeenCalled();
+  expect(await h.owner.services.list(h.target)).toEqual([]);
+  expect(connected).not.toHaveBeenCalled();
+  expect(h.rpcFor).not.toHaveBeenCalled();
+  expect(h.legacy).not.toHaveBeenCalled();
+});
+
+it.each(["during hashing", "after dispatch"])("dispatches a native link once when the relay changes %s", async timing => {
+  const h = await nativeOwner(true, undefined, undefined, "backup");
+  const backup = await h.alternate("backup");
+  backup.relay.caps.push("service_forward_v1", "service_forward_v2");
+  backup.relay.permissions.portForwarding = true;
+  const port = await listen(createHttpServer());
+  expect(h.client.tcpVersion()).toBe(4);
+  const held = timing === "after dispatch" ? h.first.holdReply() : undefined;
+  const pending = declareNativeThreadService(h.client, { ...h.target, protocol: "http", host: "localhost", port }, 5000);
+  // Switch at the hash await, or hold the real response until the v4 route has closed.
+  const deliver = held && await held;
+  backup.select();
+  expect(h.client.tcpVersion()).toBe(3);
+  if (deliver) {
+    h.first.disconnect();
+    await expect(pending).rejects.toThrow("could not confirm");
+    deliver();
+    expect(h.declarations[0]!.target.refusalReason).toBe(true);
+  } else {
+    const service = await pending;
+    const [command] = h.declarations;
+    expect(command!.target).toEqual({ backend: "codex", threadId: "t" });
+    expect(await h.client.receipt(declarationKey(command!))).toMatchObject({ outcome: "completed", result: service });
+  }
+  const via = deliver ? "gateway" : "backup";
+  expect(h.declarations).toHaveLength(1);
+  expect(h.trace.filter(row => row.includes("/command.dispatch/tcp.declareLink"))).toEqual([
+    `viewer/${via}/command.dispatch/tcp.declareLink`, `${via}/owner/command.dispatch/tcp.declareLink`,
+  ]);
+  expect(h.owner.threadNamesPort).toHaveBeenCalledOnce();
+  expect(h.legacy).not.toHaveBeenCalled();
+});
+
 it.each([false, true])("recovers native refusals but leaves an identical error after publication uncertain (routed %s)", async routed => {
   const h = await nativeOwner(routed);
   const connected = vi.fn();
@@ -559,7 +614,7 @@ it.each([false, true])("recovers native refusals but leaves an identical error a
     ["port_unmentioned", unmentioned],
     ["forwarding_disabled", "Port forwarding is disabled on the owning machine. Enable Allow port forwarding in its Federation settings."],
   ] as const;
-  // Neither denial may reach a socket, publish a service or trigger fallback.
+  // Isolate service decisions after admission. Directory policy is checked separately above.
   for (const [reason, message] of decisions) {
     h.owner.threadNamesPort.mockResolvedValue(reason !== "port_unmentioned");
     h.owner.allowForwarding.mockReturnValue(reason !== "forwarding_disabled");
@@ -614,6 +669,8 @@ it.each([false, true])("withholds a late native refusal after the phone loses se
   deliver();
   await expect(opening).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED, message: "PWF3 read refused" });
   h.state.sends = true;
+  // With stale directory data, a bare scope denial cannot identify the reason.
+  h.peer.receiverPermissions = { ...h.owner.permissions };
   h.owner.permissions.portForwarding = false;
   await expect(h.open(4500)).rejects.toMatchObject({ message: "The owner could not confirm opening this link." });
   await expect(h.client.receipt(declarationKey(h.declarations[0]!))).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });

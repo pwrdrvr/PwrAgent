@@ -24,7 +24,7 @@ type NativeClient = {
   peer: string;
   threadsVersion: number;
   read<Q extends DomainRead>(query: Q, signal?: AbortSignal): Promise<import("../app-server/pwf3-domain-dispatch").QueryResult<Q["tag"]>>;
-  command(input: Dispatch, signal?: AbortSignal): Promise<Receipt>;
+  command(input: Dispatch, signal?: AbortSignal, beforeDispatch?: () => void): Promise<Receipt>;
   receipt(lookup: Lookup, signal?: AbortSignal): Promise<Receipt>;
   navigation: Pick<import("./pwf3-navigation-bridge").Pwf3NavigationBridge, "read" | "describe">;
 };
@@ -439,9 +439,19 @@ export async function declareNativeThreadService(client: NativeClient & { tcpVer
   const reasons = client.threadsVersion >= 5 && client.tcpVersion() >= PWF3_LINK_REFUSAL_VERSION;
   const target = { backend, threadId, ...(reasons && { refusalReason: true as const }) };
   const command = { ...admission(client.peer), tag: "tcp.declareLink" as const, target, typedInput: { host, protocol, port } };
+  const signal = AbortSignal.timeout(timeoutMs);
+  // A relay can change during hashing. Only this local, pre-dispatch signal
+  // permits rebuilding the command. A wire error can never trigger a resend.
+  const routeChanged = new Error("Link profile changed before dispatch.");
   let receipt: Receipt;
   try {
-    receipt = await client.command(command, AbortSignal.timeout(timeoutMs));
+    receipt = await client.command(command, signal, () => {
+      if (target.refusalReason && client.tcpVersion() < PWF3_LINK_REFUSAL_VERSION) throw routeChanged;
+    }).catch(error => {
+      if (error !== routeChanged) throw error;
+      delete target.refusalReason;
+      return client.command(command, signal);
+    });
   } catch (error) {
     // TCP v2 knows the thread but its portable listing omits the address
     // family. Only localhost can use either family. A denial stays final.

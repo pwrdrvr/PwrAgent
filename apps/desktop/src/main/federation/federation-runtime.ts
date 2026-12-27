@@ -231,7 +231,7 @@ import {
   FEDERATION_SERVICE_CAPABILITY,
   FEDERATION_SERVICE_V2_CAPABILITY,
 } from "@pwragent/shared/contracts/federation-services";
-import { FederationServices, registerFederationServices, SERVICE_METHOD_CAPABILITIES, serviceThread } from "./federation-services";
+import { FederationServices, registerFederationServices, SERVICE_METHOD_CAPABILITIES, ServiceLinkRefusal, serviceThread } from "./federation-services";
 import {
   forwardedLinkUrl, parseServiceLink, SERVICE_MIN_PORT, serviceForLink, threadNamesLoopbackPort, type ServiceLink,
 } from "./federation-service-links";
@@ -5459,7 +5459,7 @@ export class DesktopFederationRuntime {
 
   private assertPeerForwards(peer: FederationPeerSummary | undefined): void {
     if (peer?.receiverPermissions?.portForwarding !== false) return;
-    throw new Error("Port forwarding is disabled on the owning machine. Enable Allow port forwarding in its Federation settings.");
+    throw new ServiceLinkRefusal("forwarding_disabled");
   }
 
   private connectService(
