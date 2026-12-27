@@ -1,7 +1,7 @@
 import { age, type Work } from "./dashboard";
 import { duration } from "./times";
 
-/** What an open thread is doing, as its owner last listed it. */
+/** What an open thread is doing, as its owner says now. */
 export type TurnState = { tone: "working" | "waiting" | "failed" | "idle"; label: string; when: string };
 
 /** What a running turn itself waits for. Every other state can be older than the turn. */
