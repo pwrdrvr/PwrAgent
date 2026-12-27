@@ -2,6 +2,7 @@ import { getEventListeners } from "node:events";
 import type fc from "fast-check";
 import { expect, onTestFinished, vi } from "vitest";
 import type { Pwf3Frame } from "@pwragent/federation/pwf3/codec";
+import { body } from "@pwragent/federation/pwf3-navigation/wire";
 import { Pwf3PeerRole } from "@pwragent/shared/contracts/pwf3";
 import { ConnectReads } from "../../federation/connect-reads";
 import type { ConnectLinksPort } from "../../federation/connect-links";
@@ -16,29 +17,37 @@ export const requestId = (n: number) => "10000000-0000-4000-8000-" + String(n).p
  * record order; independent owner completions and replacement streams can race. */
 class PhoneWire implements PhoneTransport {
   readonly held = new SimulatedEnvelopeQueue<() => void>();
+  readonly received: Pwf3Frame[] = [];
+  readonly records: { frame: Pwf3Frame; held: boolean; delivered: boolean }[] = [];
   readonly bytes = { up: 0, down: 0 };
   hold = false;
+  writing?: Pwf3Frame;
+  private pending = 0;
   private tails = { up: Promise.resolve(), down: Promise.resolve() };
+  get idle() { return this.pending === 0; }
   constructor(private readonly scheduler: () => fc.Scheduler, readonly now: () => number) {}
   deliver(direction: "up" | "down", bytes: Uint8Array, receive: (bytes: Uint8Array) => void) {
     const copy = Uint8Array.from(bytes);
     this.bytes[direction] += copy.length;
-    const deliver = () => receive(copy);
+    const record = direction === "down" && this.writing
+      ? { frame: this.writing, held: this.hold, delivered: false } : undefined;
+    if (record) this.records.push(record);
+    const deliver = () => { receive(copy); if (record) record.delivered = true; };
     if (direction === "down" && this.hold) {
       this.held.enqueue(deliver);
       return;
     }
+    this.pending++;
     this.tails[direction] = this.tails[direction]
       .then(() => this.scheduler().schedule(Promise.resolve(), "phone wire " + direction))
-      .then(deliver);
+      .then(deliver).finally(() => { this.pending--; });
   }
 }
 
 /** Real viewer, phoneOptions, encrypted Sessions, gateway handlers and owner
- * adapters. Only provider effects/receipt storage and the outer Access result
- * are controlled. No desktop client, live provider, UI or device is simulated. */
+ * adapters. Provider effects/receipt storage, the outer Access result and the
+ * preview handoff port are controlled. No UI or physical device is exercised. */
 export async function phoneGraph(scheduler: fc.Scheduler, owners = 2) {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const clock = createSimulatedClock();
   const t = await topology(gatewayId, Array.from({ length: owners }, (_, n) => ownerId(n)));
   t.reads.dispose();
@@ -57,8 +66,8 @@ export async function phoneGraph(scheduler: fc.Scheduler, owners = 2) {
       signal.throwIfAborted();
       openedLinks.push(device);
       openedRequests.push(request);
-      // Only the outer socket effect is isolated. ConnectLinks owns grants,
-      // routing, stream bookkeeping and cleanup. No refusal is synthesized.
+      // This is a gateway handoff probe only: the runtime's owner forwarding
+      // policy and socket effect are not exercised by this controlled port.
       return { check() {}, async connect() { throw new Error("No socket requested by this fixture"); },
         close() { closedLinks.push(device); } };
     },
@@ -137,6 +146,22 @@ export async function phoneGraph(scheduler: fc.Scheduler, owners = 2) {
     // createConnectRoute does this on WebSocket close, outside phoneOptions.
     phone.session.signal.addEventListener("abort", () => gatewayReads.closed(phone.session), { once: true });
     trace("phone", phone.session);
+    const options = phone.session["options"];
+    const handle = options.handle;
+    const handleSpy = vi.spyOn(options, "handle").mockImplementation((frame, ...args) => {
+      wire.received.push(frame);
+      return handle(frame, ...args);
+    });
+    // Observe the frame selected for encoding, not send()'s queued intent.
+    // Session writes its encrypted records synchronously after mux.take().
+    const mux = phone.session["mux"];
+    const take = mux.take.bind(mux);
+    const takeSpy = vi.spyOn(mux, "take").mockImplementation((...args) => {
+      const item = take(...args);
+      if (item) wire.writing = item.frame;
+      return item;
+    });
+    stops.push(() => { handleSpy.mockRestore(); takeSpy.mockRestore(); });
     expect(phone.session.peerRole).toBe(Pwf3PeerRole.client);
     expect(phone.session.peer).toBe(user.id);
     expect(phone.session.authenticatedConnectIngress).toBe(verified);
@@ -153,13 +178,31 @@ export async function phoneGraph(scheduler: fc.Scheduler, owners = 2) {
     stopPolicy();
     for (const stop of stops) stop();
     clock.restore();
-    vi.useRealTimers();
   }
   onTestFinished(close);
   const phone = await dial();
   return {
     ...t, phone, phones, links, frames, traffic, reads, clock, settle, until, dial, close, openedLinks, openedRequests, closedLinks,
     scheduleWith(next: fc.Scheduler) { scheduler = next; },
+    async subscribed(active: Phone, owner: string, after = 0) {
+      let id = 0;
+      await until(() => active.wire.received.some(frame => {
+        if (frame.lane !== 3 || frame.frameType !== 2) return false;
+        const request = body(frame.payload);
+        const route = request.get(5);
+        if (request.get(2) !== "thread" || !(route instanceof Map) || route.get(1) !== owner) return false;
+        id = Number(request.get(1));
+        return id > after && active.wire.records.some(record => record.delivered && record.frame.lane === 3
+          && record.frame.frameType === 3 && body(record.frame.payload).get(1) === id);
+      }));
+      await until(() => active.session.idle && active.wire.idle && scheduler.count() === 0);
+      return id;
+    },
+    async drained() {
+      await settle(Promise.resolve());
+      await until(() => phones.every(active => active.wire.idle) && scheduler.count() === 0
+        && (gatewayReads["relay"]?.["active"].size ?? 0) === 0);
+    },
     refresh() { t.refresh(); gatewayReads.refreshDashboard(); },
     async switchOwner() {
       links[0]!.close();

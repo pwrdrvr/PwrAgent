@@ -1,5 +1,7 @@
 import fc from "fast-check";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { body } from "@pwragent/federation/pwf3-navigation/wire";
+import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { getPwf3Operation, validatePwf3Request } from "@pwragent/shared/contracts/pwf3-registry";
 import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
@@ -22,7 +24,7 @@ vi.mock("../app-server/navigation-query-source", () => ({
 }));
 
 describe("shipping phone graph (separate from full graph contract client)", () => {
-  it("keeps one capability matrix for unsupported routes, missing grants and UI availability", async () => {
+  it("separates route refusals, missing grants and UI inventory from the preview gateway handoff", async () => {
     const g = await phoneGraph(fc.schedulerFor(Array.from({ length: 1000 }, (_, n) => n + 1)));
     const owner = g.owners[0]!.id;
     const command = (tag: string, target: unknown, typedInput: unknown) => ({
@@ -52,13 +54,14 @@ describe("shipping phone graph (separate from full graph contract client)", () =
       // unsupported phone route. Refusal comes from the production viewer.
       validatePwf3Request(row.method, params);
       const before = g.phone.wire.bytes.up;
-      const error = await g.settle(g.phone.viewer.read(row.method, params, owner)).catch(error => error);
+      const error = await g.settle(g.phone.viewer.read(row.method, params, owner).catch(error => error));
       expect(error, row.name + ": " + row.ui).toBeInstanceOf(Error);
       expect(error, row.name).not.toBeInstanceOf(ReadError);
       expect(g.phone.wire.bytes.up, row.name + ": " + row.route).toBe(before);
     }
-    // Localhost preview has a UI and a real gateway handler. Its owner is a
-    // field of connect.link, not an invented generic TCP route.
+    // Localhost preview has a UI and a real gateway handler. This observes
+    // decoding, grant enforcement and handoff only: openedLinks is a controlled
+    // port, not proof of owner forwarding permission or a usable preview.
     const preview = tuple("open", tuple(thread.id, thread.backend), "http", "localhost", 8080, owner);
     expect(g.phone.viewer.links).toBe(true);
     const opened = await g.settle(g.phone.viewer.read("connect.link", preview));
@@ -79,11 +82,17 @@ describe("shipping phone graph (separate from full graph contract client)", () =
     readOnly.close();
     const unverified = await g.dial(7n, false);
     const before = unverified.wire.bytes.up;
-    await expect(g.settle(readHistory(unverified.viewer, { ...thread, remote: owner }))).rejects.toBeInstanceOf(Error);
+    const unverifiedError = await g.settle(readHistory(unverified.viewer, { ...thread, remote: owner }).catch(error => error));
+    expect(unverifiedError).toBeInstanceOf(Error);
+    expect(unverifiedError).not.toBeInstanceOf(ReadError);
     expect(unverified.wire.bytes.up).toBe(before);
   });
 
   it("recovers a withheld delegated reply on a replacement route and ignores the old answer", async () => {
+    // Only this named dashboard debounce example uses fake timers. Generated
+    // ordering cases do not advance time with frozen production deadlines.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    onTestFinished(() => { vi.useRealTimers(); });
     const g = await phoneGraph(fc.schedulerFor(Array.from({ length: 1000 }, (_, n) => n + 1)));
     const [owner, unrelated] = g.owners;
     const active = g.phone;
@@ -97,16 +106,22 @@ describe("shipping phone graph (separate from full graph contract client)", () =
     await g.until(() => shown?.items.size === 3);
     expect(shown!.owners.size).toBe(2);
     active.viewer.closeDashboard();
+    vi.useRealTimers();
     const page = await g.settle(readHistory(active.viewer, { ...thread, remote: owner!.id }));
     expect(transcriptItems(page.get(1)).map(row => row.get(3))).toEqual([owner!.state.text]);
-    await g.until(() => active.session.idle && g.frames.some(({ source, frame }) => source === "phone"
-      && frame.lane === 3 && frame.frameType === 3));
+    await g.subscribed(active, owner!.id);
     const params = await turnDispatch(owner!.id, tuple(thread.id, thread.backend), requestId(1), 1, "one effect");
-    const answers = () => g.frames.filter(item => item.source === "phone" && item.frame.lane === 2 && item.frame.frameType === 2).length;
-    const before = answers();
     active.wire.hold = true;
     const pending = active.viewer.read("command.dispatch", params, owner!.id).catch(error => error);
-    await g.until(() => owner!.submitted.length === 1 && answers() > before && active.wire.held.size > 0);
+    await g.until(() => owner!.submitted.length === 1 && active.wire.records.some(record => record.held
+      && record.frame.lane === 2 && record.frame.frameType === 2));
+    const dispatch = active.wire.received.find(frame => frame.lane === 2 && frame.frameType === 1
+      && body(frame.payload).get(1) === "command.dispatch")!;
+    expect(encodeCbor(body(dispatch.payload).get(3)!)).toEqual(encodeCbor(params));
+    const withheld = active.wire.records.filter(record => record.held);
+    expect(withheld).toHaveLength(1);
+    expect(withheld[0]!.frame.streamId).toBe(dispatch.streamId);
+    expect(withheld[0]!.delivered).toBe(false);
     // The unrelated owner is active, but this phone requested no content from it.
     for (let n = 0; n < 8; n++) {
       unrelated!.state.text = "private unrelated output " + n;
@@ -122,6 +137,7 @@ describe("shipping phone graph (separate from full graph contract client)", () =
       tuple("turn.start", owner!.id, requestId(1), tuple(thread.id, thread.backend)), owner!.id));
     const replay = await g.settle(replacement.viewer.read("command.dispatch", params, owner!.id));
     expect(replay).toEqual(receipt);
+    expect(withheld[0]!.frame.payload).toEqual(encodeCbor(tuple(receipt)));
     owner!.state.text = "current owner view";
     const current = await g.settle(readHistory(replacement.viewer, { ...thread, remote: owner!.id }));
     // Deliver and replay ciphertext from the retired stream after replacement.
@@ -148,11 +164,29 @@ describe("shipping phone graph (separate from full graph contract client)", () =
 
   it("detaches every socket listener when the shipping viewer closes", async () => {
     const g = await phoneGraph(fc.schedulerFor(Array.from({ length: 1000 }, (_, n) => n + 1)));
-    await g.settle(readHistory(g.phone.viewer, { ...thread, remote: g.owners[0]!.id }));
+    const owner = g.owners[0]!;
+    await g.settle(readHistory(g.phone.viewer, { ...thread, remote: owner.id }));
+    await g.subscribed(g.phone, owner.id);
+    expect(g.bindings().relays).toBe(1);
+    const gate = Promise.withResolvers<void>();
+    onTestFinished(() => gate.resolve());
+    const original = vi.mocked(owner.owner.read).getMockImplementation()!;
+    let entered = false;
+    vi.spyOn(owner.owner, "read").mockImplementation(async (...args) => {
+      entered = true;
+      await gate.promise;
+      return original(...args);
+    });
+    const pending = readHistory(g.phone.viewer, { ...thread, remote: owner.id }).catch(error => error);
+    await g.until(() => entered);
+    expect(g.bindings()).toMatchObject({ relays: 1, pending: 1 });
     g.phone.close();
     expect(g.listeners(g.phone)).toEqual([0, 0, 0, 0]);
-    await g.until(() => g.bindings().pending === 0);
+    expect(await g.settle(pending)).toBeInstanceOf(Error);
+    await g.drained();
     expect(g.bindings()).toEqual({ feeds: 0, relays: 0, pending: 0 });
+    gate.resolve();
+    await g.until(() => g.links.every(hop => hop.client.idle && hop.server.idle));
   });
 
   it("rejects a delegated read when the owner loses eligibility while its provider read waits", async () => {
