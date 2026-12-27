@@ -97,9 +97,7 @@ export class DraftImages {
   /** Redraws whatever shows this draft now. */
   changed = () => {};
 
-  constructor(private store?: ImageStore, stored: readonly StoredImage[] = []) {
-    this.shots = stored.map(image => ({ id: image.id, stored: image }));
-  }
+  constructor(private store?: ImageStore) {}
 
   get count() { return this.shots.length; }
   /** Whether the person has put anything here, even if it has not arrived yet. */
@@ -185,6 +183,17 @@ export class DraftImages {
     for (const { url } of this.shots.splice(0)) if (url) URL.revokeObjectURL(url);
     this.problem = "";
     this.update();
+  }
+
+  /**
+   * Take what an earlier run of the app saved, before anything added since. A
+   * composer can hold this draft already. This saves nothing: the other drafts
+   * may not be read yet, and saving now would leave them out.
+   */
+  reopen(images: readonly StoredImage[]) {
+    const known = new Set(this.ids);
+    this.shots.unshift(...images.filter(({ id }) => !known.has(id)).map(image => ({ id: image.id, stored: image })));
+    this.update(false);
   }
 
   /** Bring back an unsent message's images. Their files are still here. */
