@@ -51,7 +51,7 @@ import { InboxReads, type InboxRoute } from "./inbox-reads";
 import { ThreadStrip } from "./thread-strip";
 import { hideToast, toast } from "./toast";
 import { mergeState, renderTodoCard, reviewFor } from "./todo-card";
-import type { UndoPort } from "./todo-undo";
+import { forgetOffers, type UndoPort } from "./todo-undo";
 import { followStart, LaunchControls, launchState, launchValues, lostAnswer, lostMisses, Pick, pickModel, pickSetting, type LaunchPicks, type LaunchPlace } from "./launch";
 import { ModelPicker } from "./model-picker";
 import { recentRows, rememberRecent, storedRecents, type Recent } from "./recents";
@@ -3453,6 +3453,7 @@ async function forgetComputer(host: Computer) {
   dirtyLocal.delete(host);
   dashboard.forget(host);
   voice.leave(host);
+  forgetOffers(host.id);
   retainedRemoteNames.delete(host);
   for (const key of watched) if (JSON.parse(key)[0] === host.id) watched.delete(key);
   for (const key of drafts.keys()) if (JSON.parse(key)[0] === host.id) drafts.delete(key);
@@ -4092,7 +4093,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   replyCarried = carried;
   signal.addEventListener("abort", () => { if (replyCarried === carried) replyCarried = undefined; }, { once: true });
   const reopened = (todo: ConnectTodo) => {
-    if (viewer && todo.host === host && todo.remote === remote && todo.threadId === selected?.id) void refreshDetailTodos(viewer);
+    if (viewer && todo.host === host && todo.remote === remote && todo.threadId === selected?.id && todo.backend === selected.backend) void refreshDetailTodos(viewer);
   };
   todoReopened = reopened;
   signal.addEventListener("abort", () => { if (todoReopened === reopened) todoReopened = undefined; }, { once: true });

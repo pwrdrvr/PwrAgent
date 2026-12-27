@@ -266,7 +266,7 @@ stands. What an action did shows at the bottom of whatever screen you are on.
 **Undo** is there for six seconds after a Dismiss, with a bar for what is left. The
 bar stops while VoiceOver or a finger is on it, under a sheet and while the app is
 away, and moves in four steps with Reduce Motion. A second Dismiss goes on top, says
-how many wait, and the earlier Undo comes back for four seconds after it. The
+how many wait, and the earlier Undo comes back for at least four seconds after it. The
 computer takes back only that dismissal, and says why if it cannot. This needs
 CONNECT v16 on the paired computer and on the one with the to-do. Without it there is
 no Undo.

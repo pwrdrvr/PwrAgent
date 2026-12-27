@@ -586,6 +586,40 @@ it.each(places)("opens a to-do on %s again on the inbox screen that it was close
   expect([...detail.querySelectorAll("button")].filter(({ disabled }) => !disabled).map(({ textContent }) => textContent)).toContain("Dismiss");
 });
 
+it("leaves the inbox screen of a closed to-do alone when its Undo is refused for good", async () => {
+  const fleet = computers();
+  const listed = { id: "merge", backend: "codex", threadId: "a", title: merge.title, kind: "note", updatedAtMs: 1000n };
+  fleet.machines[0].items.push({ item: { key: "todo:merge", kind: "todo", label: "To-do", title: merge.title, openedAtMs: minutes(1), backend: "codex", threadId: "a", threadTitle: "Checkout" },
+    todo: { todo: listed, sections: [] } });
+  const { tick, tab, open, press, detail, said, $ } = await phone(fleet);
+  await tab("Inbox");
+  await tick(500);
+  await open(merge.title, "button");
+  await press("Dismiss", detail);
+  await tick(100);
+  const closed = [...detail.querySelectorAll("p")].find(({ textContent }) => textContent.includes("This to-do is closed."));
+  fleet.machines[0].fail = { "todo.resolve": { before: refused("ERR_SCOPE_DENIED") } };
+  undo($).click();
+  await tick(200);
+  expect(said()).toContain("Not undone");
+  expect(closed.isConnected).toBe(true);
+});
+
+it("takes the Undo of a computer away with the computer", async () => {
+  const { tick, tab, card, press, $, said } = await phone();
+  await tab("Attention");
+  await press("Dismiss", card("Merge the checkout fix", "Studio"));
+  $("#settings").click();
+  await tick(50);
+  for (const label of ["Studio", "Forget this computer…", "Forget Studio"]) {
+    expect(said()).toContain("Dismissed");
+    [...document.querySelectorAll("#detail-main .set-row")].find(row => (row.querySelector(".set-label") ?? row).textContent === label).click();
+    await tick(50);
+  }
+  await tick(50);
+  expect(said()).not.toContain("Dismissed");
+});
+
 it("offers no Undo that an older computer or gateway would refuse", async () => {
   const older = computers();
   older.machines[1].version = 15;

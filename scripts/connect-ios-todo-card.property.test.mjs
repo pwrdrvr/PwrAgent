@@ -6,7 +6,7 @@ import { ReadError, todoRevision, tuple } from "../packages/federation/relay/vie
 import { WireErrorCode } from "../packages/shared/src/contracts/pwf3";
 import { hideToast, toast } from "../apps/ios/toast";
 import { renderTodoCard } from "../apps/ios/todo-card";
-import { offerUndo } from "../apps/ios/todo-undo";
+import { forgetOffers, offerUndo } from "../apps/ios/todo-undo";
 
 // A to-do card is drawn again whenever any card or thread changes, on more than
 // one screen, while its command and the computer's own changes are on the way.
@@ -329,6 +329,40 @@ it("gives VoiceOver the Undo when it was on Dismiss, and leaves a finger's focus
   // Someone who went on to something else is not called back.
   offers.offer("card-2", true);
   expect(document.activeElement.id).toBe("other");
-  await vi.advanceTimersByTimeAsync(undoMs + revealMs);
+  await vi.advanceTimersByTimeAsync(undoMs * 2);
+  expect(offers.line).toBeNull();
+});
+
+it("gives a covered line the time it still had, and at least enough to be seen", () =>
+  fc.assert(fc.asyncProperty(fc.integer({ min: 100, max: 9900 }), async read => {
+    document.body.innerHTML = "<div id=said role=status></div>";
+    const offers = new Offers();
+    offers.offer("card-1");
+    offers.button.click();
+    await settle();
+    await offers.answer("no");
+    await vi.advanceTimersByTimeAsync(read);
+    offers.offer("card-2");
+    await vi.advanceTimersByTimeAsync(undoMs);
+    expect(offers.top).toBe("card-1");
+    await vi.advanceTimersByTimeAsync(Math.max(10_000 - read, revealMs) - 50);
+    expect(offers.top).toBe("card-1");
+    await vi.advanceTimersByTimeAsync(100);
+    expect(offers.line).toBeNull();
+  }), { numRuns: 40 }));
+
+it("takes away every offer of a computer that was removed, and no other", async () => {
+  document.body.innerHTML = "<div id=said role=status></div>";
+  const offers = new Offers();
+  offers.offer("card-1");
+  offers.offer("card-2");
+  offers.button.click();
+  await settle();
+  forgetOffers("mini");
+  expect([offers.top, offers.waiting]).toEqual(["card-2", 1]);
+  forgetOffers("studio");
+  expect(offers.line).toBeNull();
+  // The answer comes too late to say anything.
+  await offers.answer("lost");
   expect(offers.line).toBeNull();
 });

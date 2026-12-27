@@ -73,6 +73,11 @@ export function hideToast() {
   if (news) drop(news);
 }
 
+/** Take away what is about something that is gone. */
+export function dropToasts(about: (key: string) => boolean) {
+  for (const line of lines.filter(({ key }) => key !== undefined && about(key))) drop(line);
+}
+
 function put(line: Line, focus = false) {
   pause();
   const news = lines.findIndex(({ key }) => key === undefined);
@@ -87,9 +92,9 @@ function drop(line: Line) {
   if (at < 0) return;
   if (line === shown) pause();
   lines.splice(at, 1);
-  // Its time stopped when it was covered. Give it enough to be seen again.
+  // Its time stopped when it was covered. Give it at least enough to be seen again.
   const next = lines[0];
-  if (next && next !== shown && next.ms !== undefined) next.ms = next.total = revealMs;
+  if (next && next !== shown && next.ms !== undefined && next.ms < revealMs) next.ms = next.total = revealMs;
   draw();
 }
 

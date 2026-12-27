@@ -1,6 +1,6 @@
 import { ReadError, todoReopenDispatch, type openViewer } from "../../packages/federation/relay/viewer";
 import { wireRetryable } from "../../packages/shared/src/contracts/pwf3";
-import { keepToast } from "./toast";
+import { dropToasts, keepToast } from "./toast";
 import { failureText, outdated } from "./todo-actions";
 import type { ConnectTodo } from "./todos";
 
@@ -40,7 +40,10 @@ export function offerUndo(todo: ConnectTodo, made: number, hostLabel: string, po
         request.id, request.created, id, made), remote);
       line.end("Back in your to-dos · " + title);
     } catch (error) {
-      failed(failureText(error, hostLabel), !(error instanceof ReadError) || (!outdated(error) && !!(wireRetryable as Record<number, boolean>)[error.code]));
+      const stale = outdated(error), again = !(error instanceof ReadError) || (!stale && !!(wireRetryable as Record<number, boolean>)[error.code]);
+      failed(failureText(error, hostLabel), again);
+      // It said no, and nothing about the card is different.
+      if (!again && !stale) return;
     } finally {
       busy = false;
     }
@@ -57,3 +60,6 @@ export function offerUndo(todo: ConnectTodo, made: number, hostLabel: string, po
     key: JSON.stringify([host.id, remote, id]), ms: undoMs, focus, action: { label: "Undo", run },
   });
 }
+
+/** Nothing on a computer that this phone no longer knows can be taken back. */
+export const forgetOffers = (host: string) => dropToasts(key => JSON.parse(key)[0] === host);
