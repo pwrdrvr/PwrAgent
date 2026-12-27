@@ -3594,6 +3594,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     updateSend();
   }
   const same = (thread: Thread) => selected && draftKey(thread) === draftKey(selected);
+  let openWatch: (() => void) | undefined;
   if (selected) {
     const key = draftKey(selected);
     const updateWatch = () => {
@@ -3601,8 +3602,15 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       watchButton.setAttribute("aria-pressed", String(watched.has(key)));
     };
     watchButton.hidden = false;
-    watchButton.disabled = false;
+    // Saving a star before the drafts and other stars are read would lose them.
+    watchButton.disabled = true;
+    openWatch = () => {
+      openWatch = undefined;
+      watchButton.disabled = false;
+      updateWatch();
+    };
     updateWatch();
+    if (localReady.has(host)) openWatch();
     watchButton.onclick = async () => {
       if (signal.aborted) return;
       watchButton.disabled = true;
@@ -4744,9 +4752,16 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       updatePill();
     }
     paintLink();
+    await openDraft();
+  }
+  /** Open what this iPhone saved for the person. Each connection attempt tries again. */
+  async function openDraft() {
     await loadLocal(host).catch(() => {});
     // An empty composer over drafts that could not be read would save over them.
-    if (signal.aborted || denied || connected || !localReady.has(host)) return;
+    if (signal.aborted || denied || !localReady.has(host)) return;
+    openWatch?.();
+    // Without a saved copy, the composer comes with the connection.
+    if (connected || confirmed === undefined) return;
     connected = true;
     editor.value = drafts.get(draftKey(selected!)) ?? "";
     updateSend();
@@ -5126,6 +5141,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       const key = await vault("public", host.id);
       check(token(key) === host.device);
       if (own.signal.aborted) return;
+      if (selected) void openDraft();
       if (confirmed === undefined) say("Connecting through Cloudflare Access…");
       else paintLink("connecting");
       if (interactive) signingIn = own.signal;

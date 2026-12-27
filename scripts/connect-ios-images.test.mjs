@@ -750,7 +750,7 @@ it("keeps a draft’s images across a restart of the app, for its own thread onl
 });
 
 /** The app ends in a thread with text and two images unsent, and starts there again. */
-async function reopened(net) {
+async function reopened(net, before) {
   net.studio.threads.push("other");
   net.saved = savedStore();
   let page = await launch(net);
@@ -762,6 +762,7 @@ async function reopened(net) {
   page.paste(editor, { files: [png(1), jpeg(2)] });
   await page.ready(composer, 2);
   page.type(editor, "Later");
+  before?.(page);
   Object.defineProperty(page.window.document, "hidden", { configurable: true, value: true });
   page.window.document.dispatchEvent(new page.window.Event("visibilitychange"));
   await vi.waitFor(() => expect(net.keychain.get("local." + gatewayId)).toContain("Later"));
@@ -794,11 +795,25 @@ it("does not open a composer over drafts that it could not read", async () => {
   await vi.waitFor(() => expect(page.$("#detail-title").textContent).toBe("same on " + gatewayId));
   await vi.advanceTimersByTimeAsync(1000);
   expect(page.$("footer").hidden).toBe(true);
-  net.unreachable = false;
+  // Its star would save over them as well.
+  expect(page.$("#watch").disabled).toBe(true);
+  // Storage opens again. The computer is still out of reach.
   net.refuses = undefined;
   await vi.waitFor(() => expect(page.$("footer").hidden).toBe(false), 5000);
   expect(page.$("footer textarea").value).toBe("Later");
   await page.ready(composer, 2);
+  expect(page.$("#watch").disabled).toBe(false);
+});
+
+it("shows a thread’s star when the app starts again in it", async () => {
+  const net = await network(), start = await reopened(net, page => page.$("#watch").click());
+  const page = await start(), star = page.$("#watch");
+  await vi.waitFor(() => expect(star.getAttribute("aria-pressed")).toBe("true"));
+  star.click();
+  await vi.waitFor(() => expect(JSON.parse(net.keychain.get("local." + gatewayId)).watched).toEqual([]));
+  expect(star.getAttribute("aria-pressed")).toBe("false");
+  // The drafts are still there.
+  expect(JSON.parse(net.keychain.get("local." + gatewayId)).images).toHaveLength(2);
 });
 
 it.each([

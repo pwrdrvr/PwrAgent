@@ -187,6 +187,15 @@ it.each([
     [paste, wait(3), { kind: "start", failures: 1 }, wait(1), { kind: "send", refused: true }]],
 ])("keeps an image that %s", (_, steps) => replay(steps, inOrder()));
 
+it("puts saved images before those added since, once each, and does not save", () => {
+  const save = vi.fn(), draft = new DraftImages({ write: vi.fn(), read: vi.fn(), save });
+  const image = id => ({ id, type: "image/png", size: 1, digest: "" });
+  draft.reopen([image("c")]);
+  draft.reopen([image("a"), image("b"), image("c")]);
+  expect(draft.ids).toEqual(["a", "b", "c"]);
+  expect(save).not.toHaveBeenCalled();
+});
+
 it("keeps every image a person pasted until they remove or send it", async () => {
   await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 2, maxLength: 16, size: "max" }), fc.scheduler(), replay), { numRuns: dstRunCount(5) });
 });
