@@ -543,6 +543,10 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     currentPage = appendText = feed = undefined;
     keys = undefined;
     signal.removeEventListener("abort", close);
+    ws.removeEventListener("open", open);
+    ws.removeEventListener("message", message);
+    ws.removeEventListener("close", close);
+    ws.removeEventListener("error", close);
     clearTimeout(timer);
     clearTimeout(probe?.timeout);
     clearTimeout(dashboard?.timeout);
@@ -789,11 +793,12 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     if (ws.protocol !== "pwragent-fed.v3") return close();
     ws.send(handshake.init);
   };
-  ws.addEventListener("message", event => {
+  function message(event: Event) {
     const data = (event as MessageEvent).data;
     if (!(data instanceof ArrayBuffer) || data.byteLength > 65559 || ++waiting > 32) return close();
     receiving = receiving.then(() => receive(new Uint8Array(data))).then(() => { waiting--; }).catch(close);
-  });
+  }
+  ws.addEventListener("message", message);
   if ("sign" in pair) open();
   else ws.addEventListener("open", open);
   await ready.promise;
