@@ -1073,7 +1073,7 @@ export function buildDesktopPlatformServices(params: {
   const { owner, desktop, services, isThreadServices, pty, leaseTarget, input, upload } = params;
   const { registry, backend } = desktop;
   const git = bindGitPorts(desktop);
-  const pinPages = new FederationNavigationPageDeltas();
+  const pinPages = new FederationNavigationPageDeltas({ shiftedPinContinuations: true });
   const handoff = (automated?: boolean) => {
     if (automated) assertDesktopProviderAutomationAllowed({ provider: "codex", callerOrigin: "federated_agent" });
     const svc = desktop.handoff();

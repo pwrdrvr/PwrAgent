@@ -125,15 +125,24 @@ export async function readFederationPinnedSnapshot(
         let batched: FederationNavigationRangePage[] = [];
         let head: NavigationQueryPage | undefined;
         const offer = pageDeltas && state !== undefined;
-        const ranged = offer && rangeRevalidation && baseline?.patchBases
+        const continuations = offer && baseline?.patchBases
           ? [...baseline.patchBases].filter(([start]) => start > 0).sort(([a], [b]) => a - b)
-            .slice(0, NAVIGATION_RANGE_REVALIDATION_MAX_PAGES).map(([, held]) => held)
+            .map(([start, base]) => ({ start, base }))
           : [];
+        const ranged = rangeRevalidation
+          ? continuations.slice(0, NAVIGATION_RANGE_REVALIDATION_MAX_PAGES).map(({ base }) => base) : [];
+        let continuationIndex = 0;
         let bases = [baseline?.patchBases?.get(0)];
         do {
-          // Follow only this generation's cursor. A previous complete read can
-          // supply rows for the same offset, never a cursor or a partial group.
-          const base = baseline?.patchBases?.get(batchThreads.length);
+          // Follow only this generation's cursor. If the byte limit moved a
+          // page boundary, the corresponding old continuation can still
+          // supply rows. The new page must start at the current offset.
+          const offset = batchThreads.length;
+          const prior = cursor ? continuations[continuationIndex++] : undefined;
+          const overlaps = prior && prior.start < offset + NAVIGATION_QUERY_MAX_PAGE_ROWS
+            && prior.start + prior.base.page.entries.length > offset;
+          const base = baseline?.patchBases?.get(offset)
+            ?? (overlaps ? { ...prior.base, pinStart: offset } : undefined);
           const request: FederationNavigationPageRequest = {
             protocol: 2, consumer: "main-sidebar", inventory: "owner", readReason: "pins",
             query: { kind: "group-members", roots: batch },
@@ -203,15 +212,14 @@ export async function readFederationPinnedSnapshot(
             break;
           }
           if (page.protocol !== 2 || page.rangeUnchanged
-            || page.entries.length > NAVIGATION_QUERY_MAX_PAGE_ROWS || (revision !== undefined && revision !== pageRevision)
+            || (page.rangeStart ?? 0) !== offset || page.entries.length > NAVIGATION_QUERY_MAX_PAGE_ROWS
+            || (revision !== undefined && revision !== pageRevision)
             || (!page.complete && (!page.nextCursor || cursors.has(page.nextCursor)))
             || (page.complete && page.nextCursor !== undefined)) {
             throw new Error("Pinned navigation returned an oversized, incomplete or inconsistent collection.");
           }
           revision = pageRevision;
-          if (wire.ownerPagePatch && (page.rangeStart ?? 0) === batchThreads.length) {
-            patchBases.set(batchThreads.length, { token: wire.ownerPagePatch.token, page });
-          }
+          if (wire.ownerPagePatch) patchBases.set(offset, { token: wire.ownerPagePatch.token, page });
           if (state && !batchProof) batchProof = readDirectoryGitProof(page.directoryGitProof);
           batchThreads.push(...page.entries.map(({ row }) => row));
           batchRevision = page.countsRevision;

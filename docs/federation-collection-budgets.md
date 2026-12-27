@@ -209,6 +209,24 @@ The initial full reply grew from 32,814 to 32,850 bytes with its page token.
 Frame sizes can vary with generated identifiers and compression. These
 measurements exclude QUIC, encryption and network overhead.
 
+The 252 KiB result limit can move a page boundary when one row grows.
+Another comparison grew the directory metadata of one child on the first
+page. With an exact-offset lookup, every later page missed its base. Offering
+the overlapping continuation kept the same number of requests and sent the
+changed child plus one displaced row per boundary. The table counts the
+whole refresh on a direct link. Encoded sizes are rounded to 100 bytes.
+
+| Total rows | Requests | Rows sent with exact offsets | Rows sent with overlap | Encoded bytes with exact offsets | Encoded bytes with overlap |
+|---:|---:|---:|---:|---:|---:|
+| 163 | 3 | 88 | 3 | 9,500 | 3,000 |
+| 323 | 5 | 248 | 5 | 22,600 | 5,200 |
+| 643 | 9 | 568 | 9 | 48,900 | 9,600 |
+
+The routed 163-row test budgets three requests, three transmitted rows
+and less than 4 KiB. All reads follow fresh cursors. A gap in a repair
+reply or an owner restart between batches leaves the previous complete
+snapshot in place.
+
 ### Main-window paged state
 
 `NavigationWindowQueries` drives the main and remote renderer paged state. It schedules every explicitly demanded resource with four concurrent reads,

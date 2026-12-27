@@ -124,8 +124,13 @@ it.each([false, true])("sends only changed mounted rows across a PWF3 workspace 
   }
 });
 
-it.each([false, true])("keeps complete revalidation and full changes on a v17 owner (gateway %s)", async routed => {
-  const { received, refresh } = await mounted(routed, 6, 17);
+it.each([
+  { version: 11, routed: true }, // 1.6.41
+  { version: 15, routed: false }, // 1.6.43 and 1.6.44
+  { version: 17, routed: false },
+  { version: 17, routed: true },
+])("keeps complete revalidation and full changes on a v$version owner (gateway $routed)", async ({ version, routed }) => {
+  const { received, refresh } = await mounted(routed, 6, version);
   await refresh();
   expect(received).toEqual([0]);
   await refresh(5);
@@ -144,6 +149,35 @@ it("revalidates a changed continuation without retransmitting a stable head or l
   expect(received).toEqual([0, 1]);
   await refresh(3);
   expect(received).toEqual([1, 0]);
+});
+
+it("keeps the unchanged tail when an edit moves the first page's byte boundary", async () => {
+  const { rows, received, frames, refresh } = await mounted(true, 3);
+  const directory = { id: "dir", kind: "local" as const, label: "project", path: "/" + "directory/".repeat(241) };
+  rows.splice(3, 0, ...Array.from({ length: 160 }, (_, i) => ({
+    ...rows[0]!, id: "child-" + i, parentThreadId: "0", title: rows[i % 3]!.title + i,
+    linkedDirectories: [directory],
+  })));
+  await refresh();
+  const first = received[0]!;
+  expect(first).toBeLessThan(100);
+  expect(received).toHaveLength(4); // Three pages, then the expanded subscription's check.
+  const initial = rows[3]!;
+  rows[3] = { ...initial, linkedDirectories: [directory, { ...directory, id: "two" }, { ...directory, id: "three" }] };
+  await refresh(3);
+  // The page got shorter. Only the changed row and the row displaced
+  // across each boundary may travel again, without extra round trips.
+  expect(received[0]).toBe(1);
+  expect(received[1]).toBeGreaterThan(0);
+  expect(received.reduce((sum, count) => sum + count, 0)).toBeLessThanOrEqual(3);
+  expect(received).toHaveLength(3);
+  expect(frames.reduce((sum, frame) => sum + frame.bytes, 0)).toBeLessThan(4_096);
+  await refresh(3);
+  expect(received).toEqual([1, 0, 0]);
+  rows[3] = initial;
+  await refresh(3);
+  expect(received).toHaveLength(3);
+  expect(received.reduce((sum, count) => sum + count, 0)).toBeLessThanOrEqual(3);
 });
 
 it("publishes the latest watched title after a burst inside a single mounted refresh window", async () => {

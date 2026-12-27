@@ -1638,9 +1638,9 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
       options?: Parameters<Backend["getNavigationQueryPage"]>[1],
     ) {
       const signal = fleetSignal(options, 30000);
-      const base = threadsVersion >= PWF3_PIN_PAGE_VERSION && request.consumer === "main-sidebar"
-        && request.readReason === "pins" && request.query.kind === "group-members" && !request.query.membershipOnly
-        ? request.ownerPageBase : undefined;
+      const mounted = request.consumer === "main-sidebar" && request.readReason === "pins"
+        && request.query.kind === "group-members" && !request.query.membershipOnly;
+      const base = mounted && threadsVersion >= PWF3_PIN_PAGE_VERSION ? request.ownerPageBase : undefined;
       const load = (completeBaselineRevision?: string, ownerPageBase?: string) => read({
         tag: "navigation.workspace",
         selector: queries["navigation.workspace"].selector.parse(omitUndefinedFields({
@@ -1701,7 +1701,7 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
         // A patch with no inserts still describes thread entries. The wire
         // requires an empty directories array even for a thread-only page.
         ownerPagePatch,
-        directories: patch ? undefined : result.directories.map(({ git: _, threadCount: _count, directoryFields, ...row }) =>
+        directories: mounted && !result.directories.length ? undefined : result.directories.map(({ git: _, threadCount: _count, directoryFields, ...row }) =>
           ({ ...row, ...(directoryFields ?? unsupported()) })),
         nextCursor: result.nextCursor,
         ...(result.unchanged && { unchanged: true }),
@@ -2861,10 +2861,12 @@ function decodeFullRowEntry(item: Infer<typeof fullRow>) {
     row,
     orderKey: nav?.orderKey ?? "",
     siblingOrder: nav?.siblingOrder,
-    attentionRank: nav?.attentionRank ?? Number(item.attentionRank),
+    // Preserve an unranked entry and absent ancestry on desktop pages.
+    // Adding defaults per row can push a valid page over the byte limit.
+    attentionRank: nav ? nav.attentionRank : Number(item.attentionRank),
     placement: nav?.parent
       ? { kind: "child" as const, parent: nav.parent }
-      : { kind: "root" as const, directoryAncestors: nav?.directoryAncestors ?? [] },
+      : { kind: "root" as const, directoryAncestors: nav ? nav.directoryAncestors : [] },
   };
 }
 

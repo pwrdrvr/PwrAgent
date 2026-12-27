@@ -9,7 +9,7 @@ import { registerNavigationBackendHandlers } from "../federation/federation-navi
 import { FederationRouter } from "../federation/federation-router";
 import { FederationRpcEndpoint } from "../federation/federation-rpc";
 import { navigationRequestForOwner } from "../federation/federation-navigation-query";
-import { FederationNavigationPageDeltas } from "../federation/federation-navigation-page-deltas";
+import { expandOwnerPage, FederationNavigationPageDeltas } from "../federation/federation-navigation-page-deltas";
 import { RemoteNavigationPageBaselines } from "../federation/remote-navigation-page-baselines";
 import { NavigationWindowPageDeltas } from "../app-server/navigation-window-page-deltas";
 import { expandNavigationRemoteOwner } from "@pwragent/shared/navigation-remote-owner";
@@ -509,6 +509,56 @@ it("sends only a changed child across a complete multi-page pin refresh", async 
   const refreshed = await group.read();
   expect(refreshed.threads.find(row => row.id === last)?.title).toBe("tail");
   expect(group.results.slice(-2).map(page => page.entries.length)).toEqual([0, 1]);
+});
+
+it("uses a moved continuation only for its authenticated group, session, owner epoch and page limit", async () => {
+  const f = fixture(4);
+  const query: FederationNavigationPageRequest = {
+    protocol: 2, consumer: "main-sidebar", readReason: "pins", pageSize: 4,
+    query: { kind: "group-members", roots: f.threads.map(row => ({ backend: row.source, threadId: row.id })) },
+  };
+  const page = await f.fresh(query);
+  expect(page.entries).toHaveLength(4);
+  const prior = { ...page, rangeStart: 1, entries: page.entries.slice(1) };
+  const next = { ...page, rangeStart: 2, entries: page.entries.slice(2) };
+  const encoder = new FederationNavigationPageDeltas({ shiftedPinContinuations: true });
+  const session = {};
+  const first = encoder.encode("viewer", session, { ...query, cursor: "before", ownerPageBase: "" }, prior);
+  const token = first.ownerPagePatch!.token;
+  const offered = { ...query, cursor: "current", ownerPageBase: token };
+  const patched = encoder.encode("viewer", session, offered, next);
+  expect(patched.entries).toHaveLength(0);
+  expect(expandOwnerPage(patched, { token, page: prior, pinStart: 2 })).toEqual(next);
+  expect(expandOwnerPage(patched, { token, page: prior })).toBeUndefined();
+  expect(expandOwnerPage(patched, { token, page: prior, pinStart: 3 })).toBeUndefined();
+  for (const full of [
+    encoder.encode("other", session, offered, next),
+    encoder.encode("viewer", {}, offered, next),
+    encoder.encode("viewer", session, { ...offered, pageSize: 3 }, next),
+    encoder.encode("viewer", session, offered, { ...next, queryKey: "another group" }),
+    encoder.encode("viewer", session, offered, { ...next, ownerEpoch: "restarted" }),
+    encoder.encode("viewer", session, { ...offered, ownerPageBase: token + "expired" }, next),
+  ]) {
+    expect(full.ownerPagePatch?.base).toBeUndefined();
+    expect(full.entries).toEqual(next.entries);
+  }
+});
+
+it("rejects a continuation repair that skips a row and keeps the prior complete group", async () => {
+  const group = mountedGroup(104);
+  const first = await group.read();
+  group.edit("new title");
+  let continuations = 0;
+  await expect(group.read({ getNavigationQueryPage: async request => {
+    const page = await group.backend.getNavigationQueryPage(request);
+    if (!request.cursor) return page;
+    continuations++;
+    return { ...page, rangeStart: page.rangeStart! + 1, entries: page.entries.slice(1) };
+  } })).rejects.toThrow(/inconsistent|invalid page patch/);
+  expect(continuations).toBe(2);
+  const recovered = await group.read();
+  expect(recovered.threads).toEqual(first.threads.map(row =>
+    row.id === "1" ? expect.objectContaining({ id: "1", title: "new title" }) : row));
 });
 
 it("keeps the last complete pin group after a lost continuation and rebaselines on reconnect", async () => {
