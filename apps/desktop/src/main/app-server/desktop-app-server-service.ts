@@ -2325,6 +2325,21 @@ class DesktopAppServerService {
       threadId: request.threadId,
       activity: request.activity,
     });
+    if (response.persisted) {
+      const turnId = request.activity.turn?.id;
+      try {
+        await getDesktopBackendRegistry().publishLocalEvent({
+          backend: request.backend,
+          federationLocalOnly: true,
+          notification: { method: "thread/usageActivity/recorded", params: { threadId: request.threadId, ...(turnId && { turnId }) } },
+        });
+      } catch (error) {
+        // The row is stored, so the caller must not see a failed write.
+        appServerLog.warn("could not report a stored usage activity", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
     return {
       backend: request.backend,
       threadId: request.threadId,
