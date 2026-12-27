@@ -2044,7 +2044,14 @@ export class DesktopFederationRuntime {
         trusted: identity => this.pinnedIdentities(answers, false).has(identity),
         paired: () => this.pinnedIdentities(answers, upstream),
         answer: async (join, signal) => openRelay(join, { ...carrier, identity: await carrier.keys.loadOrCreate() }, signal),
-        online: () => { if (!this.client) this.expediteReconnect(); },
+        online: () => {
+          if (this.client || this.stopping) return;
+          // Signing in can add a route after a Cloudflare-only walk parked.
+          if (this.parked && this.connectGatewayRoute()) {
+            this.parked = false;
+            this.scheduleReconnect(true);
+          } else this.expediteReconnect();
+        },
       });
     } catch {
       // Key-store and account errors can include sensitive material.
@@ -2052,19 +2059,21 @@ export class DesktopFederationRuntime {
     }
   }
 
-  /**
-   * The routes of one walk. PwrDrvr Connect needs a finished PWF3 migration: its
-   * relay cannot carry the legacy protocol, and it must not be used to pair.
-   */
+  // The relay cannot carry legacy traffic or pair a new member. Use the
+  // same eligibility for dialing and deciding whether a retry can help.
+  private connectGatewayRoute() {
+    if (!this.pwrdrvrConnect.available || !this.gatewayAutomatic
+      || !this.productionCarrier?.adaptClient || this.productionCarrier !== this.activeCarrier()
+      || desktopFederationState.read("pendingInviteToken") || !desktopFederationState.read("gatewayPwf3Migration")) return;
+    const { directConnections, pwrdrvrConnectRoute } = getDesktopSettingsService().readFederationConfig();
+    return directConnections ? pwrdrvrConnectRoute ?? "fallback" : undefined;
+  }
+
   private gatewayAttempts() {
     const attempts = orderFederationEndpointAttempts(this.configuredEndpoints);
-    if (this.pwrdrvrConnect.available && this.gatewayAutomatic
-      && this.productionCarrier?.adaptClient && this.productionCarrier === this.activeCarrier()
-      && !desktopFederationState.read("pendingInviteToken") && desktopFederationState.read("gatewayPwf3Migration")) {
-      const { directConnections, pwrdrvrConnectRoute } = getDesktopSettingsService().readFederationConfig();
-      if (directConnections && pwrdrvrConnectRoute === "first") attempts.unshift(PWRDRVR_CONNECT_ENDPOINT);
-      else if (directConnections) attempts.push(PWRDRVR_CONNECT_ENDPOINT);
-    }
+    const route = this.connectGatewayRoute();
+    if (route === "first") attempts.unshift(PWRDRVR_CONNECT_ENDPOINT);
+    else if (route) attempts.push(PWRDRVR_CONNECT_ENDPOINT);
     const prepared = this.quicRoute;
     this.quicRoute = undefined;
     return prepared && attempts.includes(prepared)
@@ -2479,9 +2488,8 @@ export class DesktopFederationRuntime {
   private signInExpiryTimer?: ReturnType<typeof setTimeout>;
   /**
    * Dialing stopped on a failure no retry can fix: a lapsed Cloudflare sign-in
-   * or a credential Cloudflare refused, on the only configured endpoint.
-   * Signing in, importing a setup file, or changing settings restarts the
-   * runtime, which dials again.
+   * or a credential Cloudflare refused, on the only eligible route.
+   * A runtime restart or a newly available Connect route resumes dialing.
    */
   private parked = false;
   // The dial promise owns this token. Its finally cannot clear a newer dial.
@@ -8537,6 +8545,7 @@ export class DesktopFederationRuntime {
     if (
       (error instanceof CloudflareSignInRequiredError || error instanceof CloudflareAccessRefusedError)
       && this.configuredEndpoints.length === 1
+      && !this.connectGatewayRoute()
     ) {
       this.parked = true;
       log.warn("federation client connection failed", {
