@@ -1,17 +1,16 @@
-import { generateKeyPairSync, sign } from "node:crypto";
+import { sign } from "node:crypto";
 import { afterEach, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import { ConnectClient } from "@pwragent/federation/pwr-connect/client";
 import { identityMessage, type Join } from "@pwragent/federation/pwr-connect/contract";
 import { DeviceKey } from "@pwragent/federation/pwr-connect/key";
 import { phoneGatewayTag, phoneOffer } from "@pwragent/federation/pwr-connect/phone";
-import { PhoneRelay } from "@pwragent/federation/pwf3-transport/phone-relay";
-import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { openViewer } from "../../../../../packages/federation/relay/viewer";
 import type { PwrDrvrConnectAccount } from "../federation/cloudflare-setup-storage";
 import { generateFederationIdentityKeyPair } from "../federation/federation-identity";
 import { PwrDrvrConnect, type PhoneIngress, type PwrDrvrConnectHost } from "../federation/pwrdrvr-connect";
 import { fakePwrDrvrConnect } from "./fake-pwrdrvr-connect";
+import { computerId, keyPair, phoneGateway } from "./helpers/phone-gateway";
 
 const cleanup: (() => unknown)[] = [];
 afterEach(async () => { for (const step of cleanup.splice(0).reverse()) await step(); });
@@ -146,35 +145,6 @@ it("never sends a login to another service", async () => {
   expect(await connect.status()).toMatchObject({ account: "signed_out", origin: other.origin });
   expect(other.requests).toEqual([]);
 }, 15000);
-
-const computerId = "00000000-0000-4000-8000-000000000001";
-const keyPair = () => {
-  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
-  return { privateKey, raw: publicKey.export({ format: "der", type: "spki" }).subarray(-32) };
-};
-
-/** PwrAgent Connect's side: one computer key and the phones approved for it. */
-function phoneGateway() {
-  const computer = keyPair();
-  const approved: Buffer[] = [];
-  const refreshers = new Set<() => void>();
-  const sessions: Session[] = [];
-  const stopping = new AbortController();
-  const relay = new PhoneRelay({
-    identity: { id: computerId, key: computer.raw, sign: data => sign(null, data, computer.privateKey) },
-    origin: "null", dashboard: true, signal: stopping.signal, async handle() {}, connected: session => { sessions.push(session); },
-    local: {
-      pins: () => approved.map(key => ({ id: "device-" + key.toString("base64url"), key, scopes: 15n })),
-      pairing: () => false, observe() {},
-      subscribe(refresh) { refreshers.add(refresh); return () => { refreshers.delete(refresh); }; },
-    },
-  });
-  const ingress: PhoneIngress = {
-    tag: phoneGatewayTag(computer.raw), keys: () => approved.map(key => key.toString("base64url")),
-    answer: (key, join, signal) => relay.answer(key, join, signal),
-  };
-  return { computer, approved, ingress, sessions, refresh: () => { for (const run of [...refreshers]) run(); } };
-}
 
 /** An iPhone's steps, with the shipped page client on the relay. */
 async function phoneClient(origin: string) {

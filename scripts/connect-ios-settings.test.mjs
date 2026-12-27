@@ -42,10 +42,27 @@ async function phone({ hosts = [studio], preferences, grants = new Map(hosts.map
   window.HTMLDialogElement.prototype.showModal ??= function() { this.open = true; };
   window.HTMLDialogElement.prototype.close ??= function() { this.open = false; this.dispatchEvent(new window.Event("close")); };
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"], now: new Date(2026, 11, 26, 14, 0) });
-  const truth = { grants, sessions: new Map(), scopes, connect, navigation, fail, signIn: "ready", saved: preferences, kept, locked: false, calls: [], clipboard: undefined, local, answer, saving: true, hosts: JSON.stringify(hosts) };
+  const truth = { grants, sessions: new Map(), scopes, connect, navigation, fail, signIn: "ready", saved: preferences, kept, locked: false, calls: [], clipboard: undefined, local, answer, saving: true, account: undefined, browser: "ready", relay: "ready", carriers: new Map(), hosts: JSON.stringify(hosts) };
   const native = message => {
     const { action, slot, data } = message;
     truth.calls.push(message);
+    switch (message.connect) {
+      case "signIn":
+        if (truth.browser !== "ready") throw new Error(truth.browser);
+        truth.account = { signedIn: true, workspace: "Home", since: Date.now() };
+        return JSON.stringify(truth.account);
+      case "signOut":
+        truth.account = undefined;
+        for (const [slot, carrier] of [...truth.carriers]) if (carrier === "connect") truth.sessions.get(slot)?.drop();
+        return JSON.stringify({ signedIn: false });
+      case "status": return JSON.stringify(truth.account ?? { signedIn: false });
+      case "relay":
+        if (action !== "open") return "";
+        if (!truth.account) throw new Error("access:connect-sign-in");
+        if (truth.relay !== "ready") throw new Error(truth.relay);
+        truth.carriers.set(slot, "connect");
+        return "ready";
+    }
     if (message.saved) {
       if (truth.locked) throw new Error("protected-data-unavailable");
       if (message.saved === "clear") truth.kept = { threads: 0, bytes: 24576 };
@@ -68,6 +85,7 @@ async function phone({ hosts = [studio], preferences, grants = new Map(hosts.map
           grants.set(slot, { since: Date.now() });
         }
         if (truth.fail) throw new Error(truth.fail);
+        truth.carriers.set(slot, "cloudflare");
         return "ready";
       case "accessStatus":
         if (statusFails) throw new Error("storage-error");
@@ -309,7 +327,7 @@ it("asks only for what is on the page when the list redraws, however many comput
     connection: { state: "Live", session: { since: 0, scopes: 15, connect: 12, navigation: 5 } } }));
   const { SettingsScreen } = await import("../apps/ios/settings"), { appFacts } = await import("../apps/ios/build"), { PreferenceStore } = await import("../apps/ios/preferences");
   const screen = new SettingsScreen({ computers: () => computers, others: behind, savedSize: async () => ({ threads: 0, bytes: 0 }), readSignIn, launchable: () => [], behind: () => "Threads", target: page.detail,
-    push: () => new AbortController().signal, preferences: new PreferenceStore("{}", async () => {}), app: appFacts(undefined) });
+    account: async () => ({ signedIn: false }), push: () => new AbortController().signal, preferences: new PreferenceStore("{}", async () => {}), app: appFacts(undefined) });
   screen.show();
   await page.tick();
   for (let i = 0; i < 10; i++) screen.update();
@@ -785,4 +803,49 @@ it.each([["line", false], ["send", true]])("Return in a message: %s", async (ent
   expect(click).not.toHaveBeenCalled();
   expect(press({})).toBe(sends);
   expect(click).toHaveBeenCalledTimes(sends ? 1 : 0);
+});
+
+it("reaches the computers through Connect once the person signs in there, with Cloudflare Access signed out", async () => {
+  const page = await phone({ grants: new Map() });
+  await page.settings();
+  expect(page.note("Studio")).toBe("Sign-in required");
+  expect(page.value("Sign-in")).toBe("Not signed in");
+  await page.tap("Sign in to PwrDrvr Connect");
+  await page.tick(100);
+  expect(page.value("Sign-in")).toBe("Signed in");
+  expect(page.note("Sign-in")).toMatch(/^Workspace Home, since /);
+  expect(page.note("Studio")).toBe("Connected · Read and send");
+  expect(page.truth.carriers.get(studio.id)).toBe("connect");
+  // Nothing asked Cloudflare to sign in, and the page never saw more than that it worked.
+  expect(page.truth.calls.filter(({ interactive }) => interactive === "yes")).toEqual([]);
+  await page.tap("Sign out of PwrDrvr Connect");
+  await page.tick(5000);
+  expect(page.value("Sign-in")).toBe("Not signed in");
+  expect(page.note("Studio")).toBe("Sign-in required");
+});
+
+it("says why signing in to Connect did not work, and lets the person try again", async () => {
+  const page = await phone({ grants: new Map() });
+  page.truth.browser = "access:cancelled";
+  await page.settings();
+  await page.tap("Sign in to PwrDrvr Connect");
+  expect(page.detail.textContent).toContain("The sign-in was not finished.");
+  page.truth.browser = "ready";
+  await page.tap("Sign in to PwrDrvr Connect");
+  await page.tick(100);
+  expect(page.detail.textContent).not.toContain("The sign-in was not finished.");
+  expect(page.value("Sign-in")).toBe("Signed in");
+});
+
+it("still offers the Cloudflare sign-in where the computer lets no iPhone in through Connect", async () => {
+  const page = await phone({ grants: new Map() });
+  page.truth.account = { signedIn: true, workspace: "Home", since: 0 };
+  page.truth.relay = "access:connect-unlisted";
+  await page.settings();
+  await page.tap("Sign out of PwrDrvr Connect");
+  await page.tap("Sign in to PwrDrvr Connect");
+  await page.tick(60000);
+  expect(page.note("Studio")).toBe("Sign-in required");
+  // It asked once for this sign-in, and not again and again.
+  expect(page.truth.calls.filter(({ connect, action }) => connect === "relay" && action === "open").length).toBeLessThanOrEqual(3);
 });

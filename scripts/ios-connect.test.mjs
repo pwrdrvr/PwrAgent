@@ -1,0 +1,316 @@
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { sign } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import fc from "fast-check";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { openViewer } from "../packages/federation/relay/viewer";
+import { RelayPace } from "../packages/federation/src/pwf3-transport/shared-relay";
+import { phoneGatewayTag } from "../packages/federation/src/pwr-connect/phone";
+import { fakePwrDrvrConnect } from "../apps/desktop/src/main/__tests__/fake-pwrdrvr-connect";
+import { computerId, keyPair, phoneGateway } from "../apps/desktop/src/main/__tests__/helpers/phone-gateway";
+import { generateFederationIdentityKeyPair } from "../apps/desktop/src/main/federation/federation-identity";
+import { PwrDrvrConnect } from "../apps/desktop/src/main/federation/pwrdrvr-connect";
+
+const path = file => fileURLToPath(new URL(file, import.meta.url));
+const seed = privateKey => privateKey.export({ format: "der", type: "pkcs8" }).subarray(-32).toString("base64");
+
+/**
+ * With PWRAPPS_CHECKOUT, a PwrApps checkout with its dependencies, the real
+ * service answers, started by `pnpm run connect:dev` on this origin.
+ */
+const checkout = process.env.PWRAPPS_CHECKOUT, realOrigin = "http://127.0.0.1:8790";
+async function real() {
+  const answer = async url => (await promisify(execFile)("pnpm", ["run", "--silent", "connect:dev", "approve", url, "alice"], { cwd: checkout })).stdout.trim();
+  return { origin: realOrigin, stop() {}, callback: answer, approve: async url => { await fetch(await answer(url)); } };
+}
+
+// The phone's own Connect client, built for this Mac.
+describe.skipIf(process.platform !== "darwin")("Connect.swift", () => {
+  let root, program;
+  const cleanup = [];
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), "ios-connect-"));
+    mkdirSync(root, { recursive: true });
+    program = join(root, "connect");
+    // swiftc takes top-level code only from a file with this name.
+    writeFileSync(join(root, "main.swift"), readFileSync(path("fixtures/ios-connect-main.swift")));
+    execFileSync("swiftc", [path("../apps/ios/Connect.swift"), join(root, "main.swift"), "-o", program]);
+  }, 120000);
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+  afterEach(async () => { for (const step of cleanup.splice(0).reverse()) await step(); });
+
+  /** One run of the app. A call answers with its result, or fails with the word that the page would get. */
+  function app(origin) {
+    const child = spawn(program, [origin], { stdio: ["pipe", "pipe", "inherit"] });
+    const waiting = new Map();
+    let n = 0;
+    createInterface({ input: child.stdout }).on("line", line => {
+      const { n, ok, error } = JSON.parse(line), { resolve, reject } = waiting.get(n);
+      waiting.delete(n);
+      if (error === undefined) resolve(ok); else reject(new Error(error));
+    });
+    // A page can still say goodbye to an app that the test has ended.
+    child.stdin.on("error", () => {});
+    cleanup.push(() => child.kill());
+    const call = (what, extra) => {
+      const id = String(++n), done = Promise.withResolvers();
+      waiting.set(id, done);
+      child.stdin.write(JSON.stringify({ n: id, do: what, ...extra }) + "\n");
+      return done.promise;
+    };
+    return { call, child, status: async () => JSON.parse(await call("status")) };
+  }
+
+  async function signedIn(service) {
+    const phone = app(service.origin);
+    expect(await phone.status()).toEqual({ signedIn: false });
+    expect(await phone.call("finish", { url: await service.callback(await phone.call("begin")) })).toBe("done");
+    return phone;
+  }
+
+  /** The computer: the shipped Connect client and phone route, with one approved phone. */
+  async function computer(service) {
+    const gateway = phoneGateway(), key = keyPair();
+    gateway.approved.push(key.raw);
+    let account;
+    const connect = new PwrDrvrConnect({
+      load: async () => account, save: async next => { account = next; }, openExternal: service.approve, origin: () => service.origin, log() {},
+    });
+    cleanup.push(() => connect.detach());
+    await connect.attach({
+      name: "Studio", roles: ["host", "viewer"], identityPrivateKeyPem: generateFederationIdentityKeyPair().privateKeyPem,
+      trusted: () => false, paired: () => new Set(), answer: () => Promise.reject(new Error("unused")), online() {}, phones: () => gateway.ingress,
+    });
+    await connect.signIn();
+    await vi.waitFor(async () => expect((await connect.status()).presence).toBe("online"), { timeout: 5000 });
+    return { ...gateway, key, connect };
+  }
+
+  /** The page's side: the shipped viewer over the app's bridge. */
+  function page(phone, gateway, key = gateway.key) {
+    const id = crypto.randomUUID(), closed = Promise.withResolvers();
+    const carrier = Object.assign(new EventTarget(), {
+      protocol: "pwragent-fed.v3", bufferedAmount: 0,
+      close() { void phone.call("close", { id }); carrier.dispatchEvent(new Event("close")); },
+      send(bytes) {
+        sending = sending.then(() => phone.call("send", { id, data: Buffer.from(bytes).toString("base64") }));
+        sending.catch(() => {});
+      },
+    });
+    let sending = Promise.resolve();
+    async function read() {
+      try {
+        for (;;) {
+          const bytes = Buffer.from(await phone.call("next", { id }), "base64");
+          carrier.dispatchEvent(new MessageEvent("message", { data: Uint8Array.from(bytes).buffer }));
+        }
+      } catch (error) {
+        closed.resolve(error.message);
+        carrier.dispatchEvent(new Event("close"));
+      }
+    }
+    return {
+      id, closed: closed.promise,
+      open: () => phone.call("open", { id, key: gateway.computer.raw.toString("base64url"), phone: seed(key.privateKey) }),
+      close: () => phone.call("close", { id }),
+      view() {
+        void read();
+        return openViewer({ id: computerId, label: "Studio", key: gateway.computer.raw.toString("base64url"), hostname: "studio.example.com", protocol: 3, provisioned: true },
+          { socket: carrier, key: key.raw, sign: async data => sign(null, data, key.privateKey) }, new AbortController().signal, () => {}, () => {});
+      },
+    };
+  }
+
+  async function start() {
+    if (checkout) return real();
+    const service = await fakePwrDrvrConnect();
+    cleanup.push(() => service.stop());
+    return service;
+  }
+
+  it("signs in, reaches the computer through the relay, and is refused at once when it is no longer approved", async () => {
+    const service = await start();
+    const [phone, gateway] = await Promise.all([signedIn(service), computer(service)]);
+    expect(await phone.status()).toMatchObject({ signedIn: true, workspace: expect.any(String), since: expect.any(Number) });
+    const first = page(phone, gateway);
+    await vi.waitFor(async () => expect(await first.open()).toBe("ready"), { timeout: 5000 });
+    const viewer = await first.view();
+    expect(viewer.scopes).toBe(15);
+    expect(viewer.dashboard).toBe(true);
+    expect(gateway.sessions[0].authenticatedConnectIngress).toBe(true);
+
+    // Another phone of the same account, which this computer never approved.
+    await expect(page(phone, gateway, keyPair()).open()).rejects.toThrow("access:connect-declined");
+
+    gateway.approved.length = 0;
+    gateway.refresh();
+    expect(await first.closed).toBe("access-removed");
+    await expect(page(phone, gateway).open()).rejects.toThrow("access:connect-declined");
+  }, 60000);
+
+  it("ends its connections when it signs out, and stays signed in over a restart", async () => {
+    const service = await start();
+    const [phone, gateway] = await Promise.all([signedIn(service), computer(service)]);
+    const again = app(service.origin);
+    await again.call("restore", { data: await phone.call("store") });
+    expect(await again.status()).toMatchObject({ signedIn: true });
+    const one = page(again, gateway);
+    await vi.waitFor(async () => expect(await one.open()).toBe("ready"), { timeout: 5000 });
+    await one.view();
+    await again.call("signOut");
+    expect(await one.closed).toBe("access:cancelled");
+    expect(await again.status()).toEqual({ signedIn: false });
+    await expect(page(again, gateway).open()).rejects.toThrow("access:connect-sign-in");
+    await vi.waitFor(() => expect(gateway.sessions[0].signal.aborted).toBe(true), { timeout: 5000 });
+  }, 60000);
+
+  it("names a computer by the same tag, and paces like the desktop", async () => {
+    const phone = app("http://127.0.0.1:1");
+    const { raw } = keyPair();
+    expect(await phone.call("tag", { data: raw.toString("base64") })).toBe(phoneGatewayTag(raw));
+    await fc.assert(fc.asyncProperty(fc.integer({ min: 20000, max: 4_000_000 }),
+      fc.array(fc.tuple(fc.integer({ min: 1, max: 65559 }), fc.integer({ min: 0, max: 400 })), { minLength: 1, maxLength: 60, size: "max" }), async (rate, steps) => {
+        let now = 0;
+        const pace = new RelayPace(rate, () => now);
+        const expected = steps.map(([size, ms]) => { now += ms; return pace.take(size); });
+        const waits = JSON.parse(await phone.call("pace", { id: String(rate), data: JSON.stringify(steps) }));
+        waits.forEach((wait, i) => expect(wait).toBeCloseTo(expected[i], 3));
+      }), { numRuns: 5 });
+  });
+
+  describe.skipIf(checkout)("with a service that fails", () => {
+    const event = fc.record({ after: fc.constantFrom(0, 0, 1, 5, 40, 200), what: fc.oneof(
+      { weight: 5, arbitrary: fc.constant("open") }, { weight: 3, arbitrary: fc.constant("close") },
+      fc.constantFrom("sign out", "sign in", "remove", "approve", "end")) });
+
+    it("leaves nothing open, and lets nothing through after a removal or a sign-out, in any order", async () => {
+      const service = await start(), phone = await signedIn(service), gateway = await computer(service);
+      await vi.waitFor(async () => { const one = page(phone, gateway); await one.open(); await one.close(); }, { timeout: 5000 });
+      await fc.assert(fc.asyncProperty(fc.array(event, { minLength: 3, maxLength: 14, size: "max" }), async events => {
+        const pages = [], opened = [];
+        for (const { after, what } of events) {
+          await new Promise(done => setTimeout(done, after));
+          if (what === "open") {
+            const one = page(phone, gateway);
+            pages.push(one);
+            opened.push(one.open().then(async () => { await one.view(); }).catch(() => {}));
+          } else if (what === "close") void pages.shift()?.close();
+          else if (what === "sign out") await phone.call("signOut");
+          else if (what === "sign in") await phone.call("finish", { url: await service.callback(await phone.call("begin")) });
+          else if (what === "end") service.end("closed");
+          else {
+            gateway.approved.splice(0, 1, ...(what === "approve" ? [gateway.key.raw] : []));
+            gateway.refresh();
+            // At once, and not when the phone next says something.
+            if (what === "remove") expect(gateway.sessions.every(({ signal }) => signal.aborted)).toBe(true);
+          }
+        }
+        await phone.call("signOut");
+        await Promise.all(opened);
+        await vi.waitFor(() => {
+          expect(gateway.sessions.every(({ signal }) => signal.aborted)).toBe(true);
+          expect(service.rooms.filter(({ state }) => state !== "ended")).toEqual([]);
+          expect(service.rooms.every(({ sockets }) => sockets.size === 0)).toBe(true);
+        }, { timeout: 5000 });
+        // It is as good as new afterwards.
+        gateway.approved.splice(0, 1, gateway.key.raw);
+        await phone.call("finish", { url: await service.callback(await phone.call("begin")) });
+        const last = page(phone, gateway);
+        expect(await last.open()).toBe("ready");
+        expect((await last.view()).scopes).toBe(15);
+        await last.close();
+      }), { numRuns: 5 });
+    }, 60000);
+
+    it("takes only its own sign-in's answer", async () => {
+      const service = await start(), phone = app(service.origin);
+      const good = new URL(await service.callback(await phone.call("begin")));
+      const change = (name, value) => {
+        const url = new URL(good);
+        if (value === undefined) url.searchParams.delete(name); else url.searchParams.set(name, value);
+        return url.href;
+      };
+      const wrong = [change("state", "other"), change("state"), change("iss", "https://other.example.com"), change("iss"), change("code"),
+        good.href + "&state=" + good.searchParams.get("state"), good.href.replace("com.pwrdrvr.pwragent.mobile", "com.example")];
+      for (const url of wrong) await expect(phone.call("finish", { url })).rejects.toThrow("access:connect-failed");
+      await expect(phone.call("finish", { url: change("error", "access_denied") })).rejects.toThrow("access:connect-denied");
+      expect(service.requests).toEqual([]);
+      expect(await phone.status()).toEqual({ signedIn: false });
+    });
+
+    it("gets a new key after someone removed this iPhone from the account", async () => {
+      const service = await start(), phone = app(service.origin);
+      const url = await service.callback(await phone.call("begin"));
+      const { "connect.key": first } = JSON.parse(await phone.call("store"));
+      service.refusals.push("device_revoked");
+      expect(await phone.call("finish", { url })).toBe("again");
+      expect(await phone.call("finish", { url: await service.callback(await phone.call("begin")) })).toBe("done");
+      expect(JSON.parse(await phone.call("store"))["connect.key"]).not.toBe(first);
+    });
+
+    it("keeps the sign-in through outages, a wrong clock and a lost answer, and drops it only when the service says so", async () => {
+      const service = await start(), phone = await signedIn(service), gateway = await computer(service);
+      const open = async () => {
+        const one = page(phone, gateway);
+        await one.open();
+        await one.close();
+      };
+      await vi.waitFor(open, { timeout: 5000 });
+      const { device } = JSON.parse(Buffer.from(JSON.parse(await phone.call("store"))["connect.login"], "base64").toString());
+      // The ticket is for the service itself.
+      service.relayAt = service.origin.replace("127.0.0.1", "localhost");
+      await expect(open()).rejects.toThrow("access:connect-failed");
+      service.relayAt = undefined;
+      service.clockOffset = 3_600_000;
+      service.dropTokens(device);
+      await open();
+      for (const refusal of ["temporarily_unavailable", "server_error"]) {
+        service.dropTokens(device);
+        service.refusals.push(refusal);
+        await expect(open()).rejects.toThrow("access:connect-failed");
+        expect(await phone.status()).toMatchObject({ signedIn: true });
+        await open();
+      }
+      // Locked is not signed out.
+      await phone.call("lock", { data: "yes" });
+      await expect(phone.call("status")).rejects.toThrow("Locked");
+      await expect(open()).rejects.toThrow("Locked");
+      await phone.call("lock", { data: "no" });
+      await open();
+      service.dropTokens(device);
+      service.refusals.push("invalid_grant");
+      await expect(open()).rejects.toThrow("access:connect-sign-in");
+      expect(await phone.status()).toEqual({ signedIn: false });
+    }, 30000);
+
+    it("says which computer cannot be reached, and leaves no session behind when it gives up", async () => {
+      const service = await start(), phone = await signedIn(service);
+      const gateway = phoneGateway(), key = keyPair();
+      await expect(page(phone, gateway, key).open()).rejects.toThrow("access:connect-unlisted");
+      const here = await computer(service);
+      await vi.waitFor(async () => { const one = page(phone, here); await one.open(); await one.close(); }, { timeout: 5000 });
+      await vi.waitFor(() => expect(service.rooms.every(room => room.state === "ended")).toBe(true));
+      // The computer never answers this offer.
+      here.connect.detach();
+      await vi.waitFor(() => expect(service.online).toBe(0));
+      await expect(page(phone, here).open()).rejects.toThrow("access:connect-offline");
+      service.keepOnline = true;
+      const slow = page(phone, here), opening = slow.open();
+      opening.catch(() => {});
+      await vi.waitFor(() => expect(service.rooms.at(-1).state).toBe("pending"));
+      await slow.close();
+      await expect(opening).rejects.toThrow("access:cancelled");
+      await vi.waitFor(() => expect(service.rooms.at(-1).state).toBe("ended"));
+      service.failures.set("POST /v1/sessions", [{ status: 429, error: "rate_limited" }]);
+      await expect(page(phone, here).open()).rejects.toThrow("access:connect-limit");
+      const asked = service.requests.length;
+      await expect(page(phone, here).open()).rejects.toThrow("access:connect-limit");
+      expect(service.requests).toHaveLength(asked);
+    }, 30000);
+  });
+});

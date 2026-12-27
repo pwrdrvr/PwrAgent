@@ -12,7 +12,7 @@ import {
 } from "../../packages/shared/src/connect-display-labels";
 import {
   ReadError, createThreadDispatch, createThreadLookup, imageRefusal, inventory, openViewer, projectTargets, readHistory, readPicture, readSteps, selectedReview, selectedRow,
-  sendImage, threadTodos, transcriptItems, turnDispatch, tuple, type LiveChange, type PhoneIdentity, type ViewerSocket,
+  sendImage, threadTodos, transcriptItems, turnDispatch, tuple, type LiveChange, type PhoneIdentity,
 } from "../../packages/federation/relay/viewer";
 import { maxConnectImages } from "../../packages/shared/src/contracts/pwf3-registry";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
@@ -55,10 +55,11 @@ import { followStart, LaunchControls, launchState, launchValues, lostAnswer, los
 import { ModelPicker } from "./model-picker";
 import { recentRows, rememberRecent, storedRecents, type Recent } from "./recents";
 import { appFacts, type PhoneApp } from "./build";
-import { failure, type ConnectionState, type Problem, type SavedSignIn } from "./connection-facts";
+import { failure, type ConnectAccount, type ConnectionState, type Problem, type SavedSignIn } from "./connection-facts";
 import { applyTextSize, openingPicks, PreferenceStore, voiceApprovals } from "./preferences";
 import { SettingsScreen, type SettingsPage, type SettingsPort } from "./settings";
 import { decodeLaunchTargets, decodeTodos, refusalText, type ConnectLaunchOptions, type ConnectLaunchTargets, type ConnectTodo } from "./todos";
+import { from64, PhoneSocket, refusals, to64 } from "./phone-socket";
 import { keychainItemBytes, PendingReplies, PendingRepliesFull, type Pending } from "./pending-replies";
 
 type Viewer = Awaited<ReturnType<typeof openViewer>>;
@@ -88,13 +89,6 @@ const preferences = new PreferenceStore(window.phoneApp?.preferences,
   json => window.webkit.messageHandlers.phone.postMessage({ action: "writePreferences", data: json }));
 applyTextSize(preferences.current.text);
 
-const from64 = (data: string) => Uint8Array.from(atob(data), character => character.charCodeAt(0));
-const to64 = (bytes: Uint8Array) => {
-  // A photograph has more bytes than one call can take as arguments.
-  let text = "";
-  for (let at = 0; at < bytes.length; at += 32768) text += String.fromCharCode(...bytes.subarray(at, at + 32768));
-  return btoa(text);
-};
 // The one page open behind a localhost link. Swift numbers its connections
 // and shows it over this client, which carries their bytes.
 let localhost: { id: string; page: LinkPage } | undefined;
@@ -118,70 +112,6 @@ function closeLocalhost() {
   localhost = undefined;
   page.close();
   void localhostPage("close", id).catch(() => {});
-}
-
-// Only Swift can open the protected WebSocket. PWF3 records cross this
-// bridge in order, with one outstanding receive and a bounded send queue.
-class PhoneSocket extends EventTarget implements ViewerSocket {
-  readonly protocol = "pwragent-fed.v3";
-  private readonly id = crypto.randomUUID();
-  private sending = Promise.resolve();
-  private closed = false;
-  private sent = 0;
-  bufferedAmount = 0;
-  /** The computer proved who it is and then closed because it removed this iPhone. */
-  removed = false;
-
-  constructor(private readonly host: Computer, private readonly signal: AbortSignal) {
-    super();
-    signal.addEventListener("abort", this.close, { once: true });
-  }
-
-  private call(action: string, extra: Record<string, string> = {}) {
-    return window.webkit.messageHandlers.phone.postMessage({ slot: this.host.id, id: this.id, action, ...extra });
-  }
-
-  async open(interactive: boolean) {
-    const state = await this.call("open", {
-      host: this.host.hostname, team: this.host.team, interactive: interactive ? "yes" : "no",
-    });
-    return state === "ready" && !this.closed;
-  }
-
-  close = () => {
-    if (this.closed) return;
-    this.closed = true;
-    this.signal.removeEventListener("abort", this.close);
-    void this.call("close").catch(() => {});
-    this.dispatchEvent(new Event("close"));
-  };
-
-  send(bytes: Uint8Array) {
-    if (this.closed || bytes.length > 65559 || this.bufferedAmount + bytes.length > 262144) return this.close();
-    this.sent++;
-    this.bufferedAmount += bytes.length;
-    this.sending = this.sending.then(async () => {
-      if (!this.closed) await this.call("send", { data: to64(bytes) });
-      this.bufferedAmount -= bytes.length;
-    }).catch(this.close);
-    if (!this.reading) void this.receive();
-  }
-
-  private reading = false;
-  private async receive() {
-    this.reading = true;
-    try {
-      while (!this.closed) {
-        const data = from64(await this.call("next")).buffer;
-        if (!this.closed) this.dispatchEvent(new MessageEvent("message", { data }));
-      }
-    } catch (error) {
-      // The second message goes out only once the computer's pinned key has
-      // signed this handshake. Before that, anyone could be answering.
-      this.removed = this.sent > 1 && String(error instanceof Error ? error.message : error).includes("access-removed");
-      this.close();
-    }
-  }
 }
 
 const token = (base64: string) => base64.replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
@@ -283,6 +213,8 @@ type ActiveDashboard = {
   dismissControls(): void;
   /** Its clock stood still while the app was away. */
   refreshAges(): void;
+  /** Dial every computer that waits, also one that asked for a sign-in. */
+  retry(): void;
   place(): LastPlace;
   currentTab(): Exclude<Tab, "Settings">;
   /** Current access to an owner behind host, or undefined before its list loads. */
@@ -2269,6 +2201,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     openSettings,
     dismissControls: () => controls.dismiss(),
     refreshAges,
+    retry() { for (const owner of owners) owner.retry?.(); },
     place: () => ({ tab, scope, filter, project: controls.viewFilter(tab).project, scroll: content.scrollTop }),
     currentTab: () => tab,
     remote: (host, id) => byHost.get(host)?.window?.owners.get(id),
@@ -3461,6 +3394,19 @@ const settingsPort = {
   clearSaved: () => saved.clear(),
   copy: (text: string) => window.webkit.messageHandlers.phone.postMessage({ action: "copy", data: text }),
   storageFailed: storageFailure,
+  async account(action: "status" | "signIn" | "signOut") {
+    // The system's sign-in sheet hides this page, as it does for Cloudflare Access.
+    const sheet = new AbortController();
+    if (action === "signIn") signingIn = sheet.signal;
+    try {
+      const account = JSON.parse(await window.webkit.messageHandlers.phone.postMessage({ connect: action })) as ConnectAccount;
+      if (action === "signIn") {
+        refusals.clear();
+        activeDashboard?.retry();
+      }
+      return account;
+    } finally { sheet.abort(); }
+  },
 } satisfies Partial<SettingsPort>;
 
 /** Settings before any computer is paired. */
@@ -5591,7 +5537,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (confirmed === undefined) say("Connecting through Cloudflare Access…");
       else paintLink("connecting");
       if (interactive) signingIn = own.signal;
-      const ready = await socket.open(interactive).finally(() => {
+      const ready = await socket.open(interactive, !!pairing).finally(() => {
         if (signingIn === own.signal) signingIn = undefined;
       });
       if (own.signal.aborted) return;
@@ -5743,7 +5689,11 @@ document.addEventListener("visibilitychange", () => {
     const elapsed = Date.now() - away.at;
     clearTimeout(away.timer);
     away = undefined;
-    if (elapsed < 0 || elapsed >= hiddenGrace) openView?.suspend?.();
+    if (elapsed < 0 || elapsed >= hiddenGrace) {
+      openView?.suspend?.();
+      // The person may have turned the other way on meanwhile.
+      refusals.clear();
+    }
     openView?.resume?.();
     // Storage was closed while the iPhone was locked.
     void saved.flush();

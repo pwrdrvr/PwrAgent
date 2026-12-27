@@ -204,6 +204,7 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
   private let photos = PhotoPicker()
   private let saved = Saved(folder: URL.applicationSupportDirectory.appendingPathComponent("Saved", isDirectory: true))
   private let voice = VoiceAudio()
+  private let connect = ConnectBridge()
   private var page: URL { Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "Web")! }
 
   override init() {
@@ -297,6 +298,7 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
   func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
     connections.values.forEach { $0.dispose() }
     connections.removeAll()
+    connect.close()
     linkPage?.close()
     photos.cancel()
     voice.end()
@@ -436,6 +438,7 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
     if input["action"] == "signOut", let slot = input["slot"] { connections.removeValue(forKey: slot)?.dispose() }
     if input["action"] == "forget", let slot = input["slot"] {
       connections.removeValue(forKey: slot)?.dispose()
+      connect.close(slot)
       // What this computer sent goes first. Without its keys, nothing on
       // this iPhone would still name the pairing that the rows belong to.
       Task { @MainActor in
@@ -448,6 +451,13 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
           replyHandler(done, nil)
         } catch Vault.Failure.protectedDataUnavailable { replyHandler(nil, "protected-data-unavailable") }
         catch { replyHandler(nil, "storage-error") }
+      }
+      return
+    }
+    if input["connect"] != nil, let window = view?.window {
+      Task { @MainActor in
+        do { replyHandler(try await self.connect.handle(input, window: window), nil) }
+        catch { replyHandler(nil, accessFailure(error)) }
       }
       return
     }

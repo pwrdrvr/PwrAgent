@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, createPublicKey, randomBytes, verify } from "node:crypto";
 import { createServer, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
 import { closeCodeFor, type Device, type DeviceEvent, type DeviceInput, type EndReason, type Session } from "@pwragent/federation/pwr-connect/contract";
@@ -22,7 +22,9 @@ const named = (names: string[] = []) => names.length <= 16 && new Set(names).siz
   && names.every(name => /^[a-z][a-z0-9._-]{0,31}$/.test(name));
 const workspace = { id: "0123456789abcdef0123456789abcdef", name: "Home" };
 
-/** A loopback Connect service with one workspace. It does not check proofs. */
+const proofSkewMs = 120_000;
+
+/** A loopback Connect service with one workspace. It checks proofs and tokens as the real one does. */
 export async function fakePwrDrvrConnect() {
   const devices = new Map<string, Omit<Device, "self" | "online">>();
   const online = new Map<string, WebSocket>();
@@ -30,10 +32,19 @@ export async function fakePwrDrvrConnect() {
   const requests: string[] = [];
   /** Errors to answer the next token requests with. */
   const refusals: string[] = [];
+  /** Errors to answer other requests with, by method and path. */
+  const failures = new Map<string, { status: number; error: string }[]>();
+  /** Access and refresh tokens, by the device they were given to. */
+  const tokens = new Map<string, string>();
+  const proofs = new Set<string>();
+  let clockOffsetMs = 0;
+  let accessSeconds = 900;
+  let keepOnline = false;
+  let relayAt: string | undefined;
   const web = createServer();
   const sockets = new WebSocketServer({ noServer: true, perMessageDeflate: false });
 
-  const view = (id: string, self: string): Device => ({ ...devices.get(id)!, self: id === self, online: online.has(id) });
+  const view = (id: string, self: string): Device => ({ ...devices.get(id)!, self: id === self, online: keepOnline || online.has(id) });
   const session = (room: Room, self: string): Session => ({
     id: room.id, product: "pwragent", role: self === room.host ? "host" : "viewer", state: room.state,
     requested: room.requested, granted: room.granted, peer: view(self === room.host ? room.viewer : room.host, self),
@@ -52,16 +63,29 @@ export async function fakePwrDrvrConnect() {
       socket.close(closeCodeFor(reason));
     }
   }
-  /** The device that a request's proof names. */
+  /** The device that a request's proof names. `undefined` refuses the proof. */
   function caller(request: IncomingMessage) {
-    const [header] = String(request.headers.dpop).split(".");
-    const { jwk } = JSON.parse(Buffer.from(header, "base64url").toString()) as { jwk: { x: string } };
-    return { id: deviceId(jwk.x), publicKey: jwk.x };
+    const proof = String(request.headers.dpop);
+    const [header, claims, signature] = proof.split(".");
+    const read = (part: string) => JSON.parse(Buffer.from(part, "base64url").toString()) as Record<string, unknown>;
+    const { typ, alg, jwk } = read(header) as { typ: string; alg: string; jwk: { kty: string; crv: string; x: string } };
+    const { htm, htu, iat, jti, ath } = read(claims) as { htm: string; htu: string; iat: number; jti: string; ath?: string };
+    const token = request.headers.authorization?.replace(/^DPoP /, "");
+    const good = typ === "dpop+jwt" && alg === "EdDSA" && Object.keys(jwk).sort().join() === "crv,kty,x"
+      && verify(null, Buffer.from(header + "." + claims), createPublicKey({ key: jwk, format: "jwk" }), Buffer.from(signature, "base64url"))
+      && htm === request.method && htu === origin + request.url && /^[\x21-\x7e]{16,128}$/.test(jti) && !proofs.has(jti)
+      && Math.abs(iat * 1000 - Date.now() - clockOffsetMs) <= proofSkewMs
+      && ath === (token && createHash("sha256").update(token).digest("base64url"));
+    if (!good) return undefined;
+    proofs.add(jti);
+    return { id: deviceId(jwk.x), publicKey: jwk.x, token };
   }
 
   function answer(method: string, path: string, self: { id: string; publicKey: string }, body: string): unknown {
     if (path === "/oauth/token") {
-      return { access_token: "access-" + randomBytes(8).toString("hex"), token_type: "DPoP", expires_in: 900, product: "pwragent",
+      const access = "access-" + randomBytes(8).toString("hex");
+      tokens.set(access, self.id);
+      return { access_token: access, token_type: "DPoP", expires_in: accessSeconds, product: "pwragent",
         refresh_token: "refresh-" + self.id, workspace, principal: "principal" };
     }
     if (path === "/v1/device") {
@@ -76,6 +100,7 @@ export async function fakePwrDrvrConnect() {
     if (path === "/v1/sessions") {
       const { targetDeviceId, capabilities } = JSON.parse(body) as { targetDeviceId: string; capabilities: string[] };
       if (!named(capabilities)) return undefined;
+      if (!view(targetDeviceId, self.id).online) return { refused: { status: 409, error: "device_offline" } };
       const room: Room = { id: randomBytes(16).toString("hex"), viewer: self.id, host: targetDeviceId, state: "pending",
         requested: capabilities, granted: [], createdAt: Date.now(), endedReason: null, sockets: new Map() };
       rooms.set(room.id, room);
@@ -92,7 +117,7 @@ export async function fakePwrDrvrConnect() {
       room.granted = (JSON.parse(body) as { capabilities: string[] }).capabilities;
       tell(room.viewer, { type: "accepted", session: session(room, room.viewer) });
     } else if (action === "join") {
-      return { url: `${origin.replace("http", "ws")}/relay/${room.id}`, ticket: self.id, ticketExpiresAt: Date.now() + 60_000,
+      return { url: `${((self.id === room.viewer ? relayAt : undefined) ?? origin).replace("http", "ws")}/relay/${room.id}`, ticket: self.id, ticketExpiresAt: Date.now() + 60_000,
         expiresAt: room.createdAt + 3_600_000, iceServers: [], iceExpiresAt: null,
         relay: { maxFrameBytes: 131_072, bytesPerSecond: 4_000_000 } };
     }
@@ -114,8 +139,19 @@ export async function fakePwrDrvrConnect() {
       }
       const refusal = url === "/oauth/token" ? refusals.shift() : undefined;
       if (refusal) return reply(400, { error: refusal });
-      if (url === "/oauth/revoke") return reply(200, {});
-      const result = answer(method, url, caller(request), body);
+      if (url === "/oauth/revoke") {
+        const id = new URLSearchParams(body).get("token")?.replace(/^refresh-/, "");
+        for (const [token, device] of tokens) if (device === id) tokens.delete(token);
+        for (const room of rooms.values()) if (room.viewer === id || room.host === id) end(room, "revoked");
+        return reply(200, {});
+      }
+      const self = caller(request);
+      if (!self) return reply(401, { error: "invalid_dpop_proof", serverTime: Date.now() + clockOffsetMs });
+      if (url !== "/oauth/token" && tokens.get(self.token ?? "") !== self.id) return reply(401, { error: "invalid_token" });
+      const failure = failures.get(`${method} ${url}`)?.shift();
+      if (failure) return reply(failure.status, { error: failure.error });
+      const result = answer(method, url, self, body) as { refused?: { status: number; error: string } } | undefined;
+      if (result?.refused) return reply(result.refused.status, { error: result.refused.error });
       reply(result ? 200 : 404, result ?? { error: "not_found" });
     });
   });
@@ -124,7 +160,7 @@ export async function fakePwrDrvrConnect() {
     sockets.handleUpgrade(request, socket, head, connection => {
       connection.on("error", () => {});
       if (!url.startsWith("/relay/")) {
-        const { id } = caller(request);
+        const { id } = caller(request)!;
         online.set(id, connection);
         connection.on("close", () => { if (online.get(id) === connection) online.delete(id); });
         connection.on("message", () => connection.send("pong"));
@@ -150,16 +186,28 @@ export async function fakePwrDrvrConnect() {
   await new Promise<void>(resolve => web.listen(0, "127.0.0.1", resolve));
   const origin = `http://127.0.0.1:${(web.address() as AddressInfo).port}`;
 
+  /** Where the browser goes when the person has said yes. */
+  const callback = (authorizeUrl: string) => {
+    const { redirect_uri, state } = Object.fromEntries(new URL(authorizeUrl).searchParams);
+    return `${redirect_uri}?${new URLSearchParams({ state, iss: origin, code: "code" })}`;
+  };
+
   return {
-    origin, requests, refusals, workspace,
+    origin, requests, refusals, failures, workspace,
+    /** How far this service's clock is ahead of this computer's. */
+    set clockOffset(ms: number) { clockOffsetMs = ms; },
+    set accessSeconds(seconds: number) { accessSeconds = seconds; },
+    /** Reports every device as online, also one that just lost its connection. */
+    set keepOnline(on: boolean) { keepOnline = on; },
+    /** Names the asking side a relay at another address, as a service that turned bad could. */
+    set relayAt(address: string | undefined) { relayAt = address; },
+    /** Forgets the access tokens of one device. */
+    dropTokens: (id: string) => { for (const [token, device] of tokens) if (device === id) tokens.delete(token); },
     get online() { return online.size; },
     get rooms() { return [...rooms.values()]; },
     /** Finishes a sign-in as the operator's browser would. */
-    approve: async (authorizeUrl: string) => {
-      const { redirect_uri, state } = Object.fromEntries(new URL(authorizeUrl).searchParams);
-      const page = await fetch(`${redirect_uri}?${new URLSearchParams({ state, iss: origin, code: "code" })}`, { redirect: "manual" });
-      return page.status;
-    },
+    approve: async (authorizeUrl: string) => (await fetch(callback(authorizeUrl), { redirect: "manual" })).status,
+    callback,
     /** What the service does when someone removes a device or a session. */
     end: (reason: EndReason) => { for (const room of rooms.values()) end(room, reason); },
     async stop() {
