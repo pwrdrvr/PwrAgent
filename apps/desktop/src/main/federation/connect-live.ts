@@ -137,10 +137,13 @@ export class ConnectLive {
         }
         return writer;
       }
-      if (!turn && writers.size === 1) return writers.values().next().value!;
-      if (!turn && writers.size > 1) {
-        // Nobody can claim the prefix. The last surviving turn must not
-        // publish a later suffix just because it is now the only candidate.
+      if (!turn && writers.size) {
+        // An untagged provider can start its next item between texts. An
+        // unmatched item cannot replace one already announced or streaming:
+        // another turn may have started before we attached.
+        const only = writers.size === 1 ? writers.values().next().value : undefined;
+        if (only && !only.live && (!only.begun || only.closed.has(only.begun))) return only;
+        // A later suffix must still wait for history when the other items end.
         for (const writer of writers.values()) this.remember(writer, item);
         return;
       }
@@ -193,6 +196,7 @@ export class ConnectLive {
         const label = item.command?.trim().split("\n", 1)[0] || item.toolName;
         const state = this.open(key);
         if (!label) {
+          if (item.type !== "agentMessage" && item.type !== "reasoning") return;
           const writer = this.writer(state, turnId, item.id);
           if (writer) writer.begun = item.id;
         } else if (state.running.size < maxItems) {

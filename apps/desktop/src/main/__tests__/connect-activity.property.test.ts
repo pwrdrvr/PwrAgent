@@ -126,6 +126,115 @@ function replayItems(feed: ConnectFeed, cursor: ConnectFeed["log"]["current"]) {
       .map(({ itemId, content, offset }) => [itemId, content, offset]));
 }
 
+// B was already writing before the owner attached. Only A's beginning is known.
+it("keeps byte 11 for A when a different active producer sends an untagged tail", async () => {
+  const o = owner(() => ({ entries: [] }));
+  try {
+    o.notify("turn/started", { turnId: "A" });
+    o.notify("item/started", { turnId: "A", item: { id: "a", type: "agentMessage" } });
+    o.notify("item/agentMessage/delta", { turnId: "A", itemId: "a", delta: "Alpha 🎯 " });
+    expect(pageText((await o.read()).page)).toEqual({ a: "Alpha 🎯 " });
+    const cursor = o.feed.log.current;
+    o.notify("item/agentMessage/delta", { itemId: "b", delta: "tail" });
+    o.notify("item/agentMessage/delta", { turnId: "A", itemId: "a", delta: "Omega" });
+    expect([pageText((await o.read()).page), replayItems(o.feed, cursor)])
+      .toEqual([{ a: "Alpha 🎯 Omega" }, [["a", "Omega", 11]]]);
+  } finally {
+    o.stop();
+  }
+});
+
+it("never lets an unrelated untagged start replace a known item's beginning", async () => {
+  const o = owner(() => ({ entries: [] }));
+  try {
+    o.notify("turn/started", { turnId: "A" });
+    o.notify("item/started", { turnId: "A", item: { id: "a", type: "agentMessage" } });
+    await o.read();
+    const cursor = o.feed.log.current;
+    o.notify("item/started", { item: { id: "b", type: "agentMessage" } });
+    o.notify("item/agentMessage/delta", { itemId: "b", delta: "other" });
+    o.notify("item/agentMessage/delta", { itemId: "a", delta: "one" });
+    o.notify("item/completed", { item: { id: "b", type: "agentMessage" } });
+    o.notify("item/agentMessage/delta", { itemId: "a", delta: "two" });
+    expect(pageText((await o.read()).page)).toEqual({ a: "onetwo" });
+    expect(replayItems(o.feed, cursor)).toEqual([["a", "onetwo", 0]]);
+  } finally {
+    o.stop();
+  }
+});
+
+// Producers keep their identity even if the observer missed their starts or
+// the transport omitted turnId. B's last delta can trail its terminal events.
+it("delivers only A's continuation while a sibling's unobserved prefix waits for history", async () => {
+  const scenario = fc.record({
+    lifecycle: fc.constantFrom("active", "completed", "cancelled"),
+    listed: fc.boolean(), taggedA: fc.boolean(), taggedB: fc.boolean(),
+    completion: fc.constantFrom("before", "after", "none"),
+    extra: fc.array(fc.constantFrom("Ω", "語", "🎯"), { minLength: 1, maxLength: 5 }),
+  });
+  await fc.assert(fc.asyncProperty(scenario, async ({ lifecycle, listed, taggedA, taggedB, completion, extra }) => {
+    vi.useFakeTimers();
+    let reads = 0;
+    const o = owner(() => {
+      reads++;
+      return { entries: listed ? [said("b", "assistant", "Earlier tail")] : [] };
+    });
+    const delta = (producer: "A" | "B", tagged: boolean, text: string) =>
+      o.notify("item/agentMessage/delta", { turnId: tagged ? producer : undefined, itemId: producer.toLowerCase(), delta: text });
+    const finish = () => o.notify("item/completed", { item: { id: "b", type: "agentMessage" } });
+    try {
+      o.notify("turn/started", { turnId: "A" });
+      delta("A", true, "🎯");
+      if (lifecycle !== "active") {
+        o.notify("turn/started", { turnId: "B" });
+        delta("B", true, "Earlier ");
+        o.notify("turn/" + lifecycle, { turnId: "B" });
+      }
+      await o.read();
+      const cursor = o.feed.log.current;
+      if (completion === "before") finish();
+      delta("B", taggedB, "tail");
+      if (completion === "after") finish();
+      let answer = "🎯";
+      const expected = extra.map(text => {
+        delta("A", taggedA, text);
+        vi.advanceTimersByTime(125);
+        const offset = Buffer.byteLength(answer);
+        answer += text;
+        return ["a", text, offset];
+      });
+      expect(replayItems(o.feed, cursor)).toEqual(expected);
+      expect(pageText((await o.read()).page)).toEqual(listed ? { a: answer, b: "Earlier tail" } : { a: answer });
+      expect(reads).toBe(2);
+    } finally {
+      o.stop();
+      vi.useRealTimers();
+    }
+  }), { numRuns: dstRunCount(5) });
+});
+
+it("streams successive untagged items after their own starts and completions", async () => {
+  const o = owner(() => ({ entries: [] }));
+  try {
+    o.notify("turn/started", { turnId: "A" });
+    await o.read();
+    const cursor = o.feed.log.current;
+    const prompt = { id: "prompt", type: "userMessage" };
+    o.notify("item/started", { turnId: "A", item: prompt });
+    o.notify("item/completed", { turnId: "A", item: prompt });
+    for (const id of ["a", "next"]) {
+      const item = { id, type: "agentMessage" };
+      o.notify("item/started", { item });
+      o.notify("item/agentMessage/delta", { itemId: id, delta: "語" });
+      o.notify("item/agentMessage/delta", { itemId: id, delta: "!" });
+      o.notify("item/completed", { item });
+    }
+    expect(replayItems(o.feed, cursor)).toEqual([["a", "語!", 0], ["next", "語!", 0]]);
+  } finally {
+    o.stop();
+  }
+});
+
 it("does not use a stale pending start to publish another turn's suffix", async () => {
   const o = owner(() => ({ entries: [said("b", "assistant", "Whole answer")] }));
   try {

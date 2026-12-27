@@ -13,6 +13,7 @@ vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: ()
 vi.mock("../storage/desktop-overlay-store", () => ({ getDesktopOverlayStore: () => ({}) }));
 
 type Op = { kind: "write"; what: "message" | "thinking"; text: string }
+  | { kind: "sibling"; named: boolean; producer: "active" | "cancelled" | "completed" }
   | { kind: "reviewItem"; type: "agentMessage" | "reasoning"; text?: string }
   | { kind: "finish" | "tool" | "steer" | "refresh" | "change" | "answer" | "end" | "review" | "reviewed" | "cancelReview" } | { kind: "wait"; ms: number };
 /** `listed`: how much of a message being written the provider's history holds. */
@@ -21,6 +22,8 @@ type Scenario = [setup: { routed: boolean; listed: 0 | 0.5 | 1; missed: boolean 
 const op: fc.Arbitrary<Op> = fc.oneof(
   { weight: 6, arbitrary: fc.record({ kind: fc.constant("write" as const), what: fc.constantFrom("message" as const, "message" as const, "thinking" as const),
     text: fc.constantFrom("a", " word", "語", "😀", "x".repeat(900)) }) },
+  { weight: 2, arbitrary: fc.record({ kind: fc.constant("sibling" as const), named: fc.boolean(),
+    producer: fc.constantFrom("active" as const, "cancelled" as const, "completed" as const) }) },
   { weight: 2, arbitrary: fc.record({ kind: fc.constant("reviewItem" as const), type: fc.constantFrom("reasoning" as const, "agentMessage" as const),
     text: fc.constantFrom(undefined, "評🎯") }) },
   { weight: 7, arbitrary: fc.record({ kind: fc.constantFrom("finish" as const, "tool" as const, "steer" as const, "refresh" as const, "change" as const, "answer" as const, "answer" as const, "end" as const, "review" as const, "reviewed" as const, "cancelReview" as const) }) },
@@ -48,7 +51,7 @@ async function follow([{ routed, listed, missed }, ops]: Scenario) {
   let emit: (method: string, params: object) => void = () => {};
   const waiting: (() => void)[] = [];
   let reads = 0, disruptions = 0;
-  let review: string | undefined, reviews = 0, notes = 0;
+  let review: string | undefined, reviews = 0, notes = 0, siblings = 0;
   const provider: Partial<ConnectThreadOwner> = {
     // Its answer says what was true when the read began.
     async read() {
@@ -171,6 +174,19 @@ async function follow([{ routed, listed, missed }, ops]: Scenario) {
       } else if (op.kind === "refresh") {
         disruptions++;
         void load();
+      } else if (op.kind === "sibling") {
+        if (!working || !current || current.missed) continue;
+        // Producer truth includes a prefix. The observer either joined late or
+        // receives a queued delta after the producer finished. History still lags.
+        const id = siblings++ ? "sibling-" + siblings : "sibling";
+        const turnId = "writer-" + id;
+        texts.set(id, "Unseen. tail");
+        if (op.producer !== "active") {
+          emit("turn/started", { turnId });
+          emit("item/agentMessage/delta", { turnId, itemId: id, delta: "Unseen. " });
+          emit("turn/" + op.producer, { turnId });
+        }
+        emit("item/agentMessage/delta", { turnId: op.named ? turnId : undefined, itemId: id, delta: "tail" });
       } else if (op.kind === "review") {
         if (review) continue;
         review = reviews++ ? "review-" + reviews : "review";
@@ -277,4 +293,12 @@ it.each([
     { kind: "review" }, { kind: "reviewItem", type }, { kind: "reviewed" },
     { kind: "write", what: "message", text: "Omega" }, { kind: "wait", ms: 600 },
     { kind: "answer" }, { kind: "refresh" }, { kind: "answer" },
+  ]]));
+
+it("keeps the answer on the phone when a missed sibling sends an untagged tail", () =>
+  follow([{ routed: true, listed: 0.5, missed: false }, [
+    { kind: "write", what: "message", text: "Alpha 🎯 " }, { kind: "answer" }, { kind: "wait", ms: 600 },
+    { kind: "sibling", producer: "active", named: false },
+    { kind: "write", what: "message", text: "Omega" }, { kind: "wait", ms: 600 },
+    { kind: "refresh" }, { kind: "answer" },
   ]]));
