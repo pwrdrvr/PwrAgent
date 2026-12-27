@@ -30,7 +30,7 @@ function reader(graph: Graph, client: DesktopNativeClient) {
   }));
 }
 
-async function holdPage(graph: Graph, limit?: number) {
+async function holdPage(graph: Graph, limit?: number, before?: string) {
   const client = graph.viewer.engine.client("owner")!;
   const received = Promise.withResolvers<void>();
   const delivery = Promise.withResolvers<void>();
@@ -41,7 +41,7 @@ async function holdPage(graph: Graph, limit?: number) {
     await delivery.promise;
     return reply;
   };
-  const late = reader(graph, client).readThread({ ...thread, limit });
+  const late = reader(graph, client).readThread({ ...thread, limit, before });
   await received.promise;
   return { late, deliver: delivery.resolve };
 }
@@ -342,30 +342,125 @@ it.each(["rewind", "delta"])("fences the full page when resume replays a %s", as
   }
 });
 
-it.each([undefined, 15])("preserves a second approval decision inside a coalesced reset (version %s)", async version => {
+async function decisions(version?: number, older = false) {
   const graph = await network(false, false, undefined, undefined, version);
   const { owner } = graph;
+  owner.entries.splice(0, owner.entries.length, ...(older ? [row("first")] : []), approval("denied"), row("active", true));
+  const read = (limit: number, before?: string) => graph.openBackend().readThread({ ...thread, limit, before });
+  await read(2);
+  const decide = (decision: "approved" | "denied") => {
+    owner.entries[older ? 1 : 0] = approval(decision);
+    emit(owner, "item/completed", { turnId: "prior", item: { type: "commandExecution", id: "check" } });
+  };
+  decide("approved");
+  graph.viewer.engine.retireReads("owner");
+  const cursor = (await read(1)).replay.pagination.previousCursor;
+  expect(cursor).toBeDefined();
+  return { graph, decide, read, cursor };
+}
+
+// Both replies can have the same feed cursor. Only a latest-page read
+// from a current peer carries the separate revision for earlier rows.
+it.each([undefined, 15].flatMap(version => [
+  { version, from: "before", to: "latest" },
+  { version, from: "latest", to: "before" },
+  { version, from: "before", to: "before" },
+  { version, from: "latest", to: "latest" },
+]))("expires a late $from page after a $to page shows the new approval (version $version)", async ({ version, from, to }) => {
   const clock = createSimulatedClock(Date.now());
   try {
-    owner.entries.splice(0, owner.entries.length, approval("denied"), row("active", true));
-    await graph.openBackend().readThread(thread);
-    const decide = (decision: "approved" | "denied") => {
-      owner.entries[0] = approval(decision);
-      emit(owner, "item/completed", { turnId: "prior", item: { type: "commandExecution", id: "check" } });
-    };
-    decide("approved");
-    graph.viewer.engine.retireReads("owner");
-    const { late, deliver } = await holdPage(graph, 3);
+    const { graph, decide, read, cursor } = await decisions(version);
+    const { late, deliver } = from === "before" ? await holdPage(graph, 1, cursor) : await holdPage(graph, 3);
     decide("denied");
-    const fresh = await graph.openBackend().readThread({ ...thread, limit: 2 });
-    expect(fresh.replay.entries).toEqual([approval("denied"), row("active", true)]);
-    // A status-only read cannot erase evidence about the prefix.
-    expect((await graph.openBackend().readThread({ ...thread, limit: 1 })).replay.entries).toEqual([row("active", true)]);
+    const fresh = await read(2, to === "before" ? cursor : undefined);
+    expect(fresh.replay.entries).toEqual(to === "before" ? [approval("denied")] : [approval("denied"), row("active", true)]);
+    expect((await read(1)).replay.entries).toEqual([row("active", true)]);
     deliver();
     await expect(late).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
   } finally {
     clock.restore();
   }
+});
+
+it("retains an updated shared suffix when a shorter latest page arrives on v15", async () => {
+  const clock = createSimulatedClock(Date.now());
+  try {
+    const { graph, read, decide } = await decisions(15, true);
+    const { late, deliver } = await holdPage(graph, 4);
+    expect((await read(3)).replay.entries).toEqual([row("first"), approval("approved"), row("active", true)]);
+    decide("denied");
+    expect((await read(2)).replay.entries).toEqual([approval("denied"), row("active", true)]);
+    deliver();
+    await expect(late).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  } finally {
+    clock.restore();
+  }
+});
+
+it.each([undefined, 15])("keeps a disjoint older page while the active answer streams (version %s)", async version => {
+  const { graph, cursor, read } = await decisions(version);
+  const { late, deliver } = await holdPage(graph, 1, cursor);
+  for (const delta of ["a", "b"]) {
+    emit(graph.owner, "item/agentMessage/delta", { turnId: "active", itemId: "m", delta });
+    ownerCapabilities(graph.owner.desktop.registry).transcripts.stream.flush();
+    expect((await read(1)).replay.lastAssistantMessage).toBe(delta === "a" ? "a" : "ab");
+  }
+  deliver();
+  expect((await late).replay.entries).toEqual([approval("approved")]);
+});
+
+it("does not join a pre-edit read after a subscription installs the same cursor", async () => {
+  const clock = createSimulatedClock(Date.now());
+  try {
+    const { graph, read, decide } = await decisions(15);
+    const slow = await holdPage(graph, 4);
+    await read(3);
+    const held = await holdPage(graph, 2);
+    decide("denied");
+    const installed = vi.fn();
+    const sub = graph.client.subscribeThread(thread, vi.fn(), vi.fn(), installed);
+    try {
+      await sub.resume();
+      expect(installed).toHaveBeenCalledOnce();
+      const fresh = read(2);
+      held.deliver();
+      slow.deliver();
+      const results = await Promise.allSettled([fresh, held.late, slow.late]);
+      expect(results[0]).toMatchObject({ status: "fulfilled", value: { replay: { entries: [approval("denied"), row("active", true)] } } });
+      for (const result of results.slice(1)) expect(result).toMatchObject({ status: "rejected", reason: { code: E.ERR_CURSOR_EXPIRED } });
+    } finally {
+      sub.suspend();
+    }
+  } finally {
+    clock.restore();
+  }
+});
+
+it("does not repopulate the active page cache from a retired read", async () => {
+  const graph = await network(false);
+  graph.owner.entries.splice(0, graph.owner.entries.length, row("first"), row("active", true));
+  const { late, deliver } = await holdPage(graph, 4);
+  graph.viewer.engine.retireReads("owner");
+  deliver();
+  await expect(late).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  const send = vi.spyOn(graph.client.history, "read");
+  await reader(graph, graph.client).readThread({ ...thread, limit: 4 });
+  expect(send.mock.calls.map(([request]) => request.limit)).toEqual([4]);
+});
+
+it("restarts a disconnected history RPC on the replacement gateway", async () => {
+  const graph = await network(true);
+  const replacement = await graph.alternate("other");
+  const gate = Promise.withResolvers<void>();
+  graph.owner.reads.set("t", gate.promise);
+  const reading = graph.openBackend().readThread(thread);
+  await setImmediate();
+  graph.owner.reads.delete("t");
+  replacement.select();
+  graph.viewer.engine.refreshNative();
+  gate.resolve();
+  expect((await reading).replay.entries).toEqual(graph.owner.entries);
+  expect(graph.legacy).not.toHaveBeenCalled();
 });
 
 it("keeps identical thread and turn IDs separate across two owners on a gateway session", async () => {

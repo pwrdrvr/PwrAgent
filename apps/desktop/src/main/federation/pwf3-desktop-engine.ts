@@ -1470,7 +1470,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     },
     refreshNative() {
       const retired = (peer: string, link: Session) => ingress(peer) !== link || !capabilities(peer).includes("thread_detail");
-      reads.retire(retired);
+      // Re-evaluate sharing on every grant refresh, even if thread
+      // detail remains available through the very same gateway.
+      reads.retire(retired, "all");
       for (const { session } of links.values()) {
         const pages = nativeLatestPages.get(session.signal);
         if (pages) for (const [id, page] of pages) if (retired(page.peer, session)) pages.delete(id);
@@ -1542,38 +1544,91 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
 }
 
 type ThreadRead = ReturnType<Backend["readThread"]>;
-type HistoryCut = { snapshot: ReplayCursor; earlier?: ReplayCursor; turns?: DecodedNativeTurn[] };
+type HistoryCut = { snapshot: ReplayCursor; earlier?: ReplayCursor; turns: DecodedNativeTurn[] };
 type CommitRead = (cut: HistoryCut) => void;
 type HistoryReads = {
   shareRead: (request: Input<"readThread">, load: (commit?: CommitRead) => ThreadRead) => ThreadRead;
-  observed(thread: ThreadKey, snapshot: ReplayCursor): void;
+  observed(thread: ThreadKey, snapshot: ReplayCursor, source: "install" | "batch"): void;
 };
 
-// A reset changes epoch, and epochs have no ordering. Tool edits can
-// also share a cursor until the next coalesced reset. In that case check
-// just the intersection of the two latest pages, never an absent prefix.
-function compatibleHistoryCut(last: HistoryCut, cut: HistoryCut) {
-  if (cut.snapshot.epoch !== last.snapshot.epoch || cut.snapshot.seq < last.snapshot.seq) return false;
-  if (cut.earlier && last.earlier) {
-    if (cut.earlier.epoch !== last.earlier.epoch || cut.earlier.seq < last.earlier.seq) return false;
-    if (cut.earlier.seq > last.earlier.seq) return true;
+// Before pages carry no earlierRevision. Two reads may even have the
+// same replay cursor during a coalesced reset. Keep the last observation
+// of each turn until outstanding readers have finished, so a shorter page
+// updates its own rows without losing evidence about the rest.
+type ObservedTurn = {
+  generation: number;
+  seq: bigint;
+  earlier?: ReplayCursor;
+  turn: DecodedNativeTurn;
+};
+
+function historyWatermark() {
+  const rows = new Map<string, ObservedTurn>();
+  let bytes = 0;
+  let generation = 0;
+  let invalidated = 0;
+  let observed = 0;
+  let latest: ReplayCursor | undefined;
+  function invalidate() {
+    invalidated = generation;
+    rows.clear();
+    bytes = 0;
   }
-  if (cut.snapshot.seq === last.snapshot.seq && cut.turns && last.turns) {
-    const count = Math.min(cut.turns.length, last.turns.length);
-    for (let i = 1; i <= count; i++) {
-      const a = cut.turns.at(-i)!;
-      const b = last.turns.at(-i)!;
-      if (a.turnId !== b.turnId || !isDeepStrictEqual(a.entries, b.entries)) return false;
-    }
-  }
-  return true;
+  return {
+    get generation() { return generation; },
+    // Other page completions supply evidence at commit. Only a stream
+    // notification or invalidation requires starting a new request.
+    canJoin(baseline: number) { return baseline >= observed && baseline >= invalidated; },
+    observed(snapshot: ReplayCursor, source: "install" | "batch") {
+      if (latest && latest.epoch === snapshot.epoch
+        && (latest.seq > snapshot.seq || (source === "batch" && latest.seq === snapshot.seq))) return;
+      observed = ++generation;
+      // A reinstallation invalidates the view even when its cursor was
+      // coalesced. It is a one-turn signal, not a full transcript.
+      if (source === "install" || (latest && latest.epoch !== snapshot.epoch)) invalidate();
+      latest = snapshot;
+    },
+    commit(baseline: number, { snapshot, earlier, turns }: HistoryCut, anchored: boolean, remember: boolean) {
+      if (baseline < invalidated) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+      if (latest && generation !== baseline) {
+        // A stream delta advances the live edge but need not affect an
+        // older page. Only compare rows the two requests have in common.
+        if (snapshot.epoch !== latest.epoch || (!anchored && snapshot.seq < latest.seq)) {
+          throw new CommandError(E.ERR_CURSOR_EXPIRED);
+        }
+        for (const turn of turns) {
+          const prior = rows.get(turn.turnId);
+          if (!prior || prior.generation <= baseline) continue;
+          if (earlier && prior.earlier) {
+            if (earlier.epoch !== prior.earlier.epoch || earlier.seq < prior.earlier.seq) {
+              throw new CommandError(E.ERR_CURSOR_EXPIRED);
+            }
+            if (earlier.seq > prior.earlier.seq) continue;
+          }
+          if (snapshot.seq <= prior.seq && !isDeepStrictEqual(turn.entries, prior.turn.entries)) {
+            throw new CommandError(E.ERR_CURSOR_EXPIRED);
+          }
+        }
+      }
+      generation++;
+      if (!remember) return;
+      if (latest && latest.epoch !== snapshot.epoch) invalidate();
+      if (!latest || latest.epoch !== snapshot.epoch || latest.seq < snapshot.seq) latest = snapshot;
+      for (const turn of turns) {
+        bytes += turn.bytes - (rows.get(turn.turnId)?.turn.bytes ?? 0);
+        rows.set(turn.turnId, { generation, seq: snapshot.seq, earlier, turn });
+      }
+      // One slow reader must not pin every page of a long scroll.
+      if (bytes > NATIVE_LATEST_CACHE_MAX_BYTES || rows.size > 200 * NATIVE_LATEST_CACHE_MAX_THREADS) invalidate();
+    },
+  };
 }
 
 // Different limits, accounting and media can finish out of order. Keep a
 // watermark only while reads overlap, shared across ephemeral backend objects.
 // A retired read can already have its reply and be waiting on the viewer.
 function nativeHistoryReads(ingress: (peer: string) => Session | undefined) {
-  type Group = { peer: string; link: Session; users: number; generation: number; latest?: HistoryCut };
+  type Group = { peer: string; link: Session; users: number; watermark: ReturnType<typeof historyWatermark> };
   const groups = new Map<string, Group>();
   const pending = new Map<string, { group: Group; baseline: number; read: ThreadRead }>();
   function forPeer(peer: string, link?: Session): HistoryReads {
@@ -1584,28 +1639,18 @@ function nativeHistoryReads(ingress: (peer: string) => Session | undefined) {
       const id = JSON.stringify([peer, federationReadThreadDedupKey(request)]);
       let group = groups.get(key);
       if (!group || group.link !== link) {
-        group = { peer, link, users: 0, generation: 0 };
+        group = { peer, link, users: 0, watermark: historyWatermark() };
         groups.set(key, group);
       }
       const prior = pending.get(id);
-      if (prior?.group === group && prior.baseline === group.generation) return prior.read;
-      const baseline = group.generation;
+      if (prior?.group === group && group.watermark.canJoin(prior.baseline)) return prior.read;
+      const baseline = group.watermark.generation;
       group.users++;
       const commit: CommitRead = cut => {
-        if (link.signal.aborted || ingress(peer) !== link) throw new CommandError(E.ERR_PEER_DISCONNECTED);
-        const last = group.latest;
-        if (groups.get(key) !== group || (last && baseline !== group.generation && !compatibleHistoryCut(last, cut))) {
+        if (link.signal.aborted || ingress(peer) !== link || groups.get(key) !== group) {
           throw new CommandError(E.ERR_CURSOR_EXPIRED);
         }
-        if (!request.before) {
-          group.generation++;
-          // A smaller status read at the same cut proves nothing about
-          // the prefix already seen by another window.
-          if (last?.turns && cut.turns && last.turns.length > cut.turns.length
-            && last.snapshot.epoch === cut.snapshot.epoch && last.snapshot.seq === cut.snapshot.seq
-            && last.earlier?.epoch === cut.earlier?.epoch && last.earlier?.seq === cut.earlier?.seq) return;
-          group.latest = cut;
-        }
+        group.watermark.commit(baseline, cut, !!request.before, group.users > 1);
       };
       const entry = { group, baseline, read: load(commit) };
       if (pending.size < 32) pending.set(id, entry);
@@ -1617,23 +1662,17 @@ function nativeHistoryReads(ingress: (peer: string) => Session | undefined) {
     };
     return {
       shareRead,
-      // Stop joining a read begun before this snapshot or replay batch.
-      // The original caller can still use it if its cut includes the batch.
-      observed(thread: ThreadKey, snapshot: ReplayCursor) {
+      observed(thread, snapshot, source) {
         const group = groups.get(threadKey(thread));
-        if (!group || group.link !== link) return;
-        const last = group.latest?.snapshot;
-        if (last && last.epoch === snapshot.epoch && last.seq >= snapshot.seq) return;
-        group.generation++;
-        group.latest = { snapshot };
+        if (group && group.link === link) group.watermark.observed(snapshot, source);
       },
     };
   }
   return {
     forPeer,
-    retire(retired: (peer: string, link: Session) => boolean) {
+    retire(retired: (peer: string, link: Session) => boolean, unshare: "retired" | "all" = "retired") {
       for (const [key, group] of groups) if (retired(group.peer, group.link)) groups.delete(key);
-      for (const [id, { group }] of pending) if (retired(group.peer, group.link)) pending.delete(id);
+      for (const [id, { group }] of pending) if (unshare === "all" || retired(group.peer, group.link)) pending.delete(id);
     },
   };
 }
@@ -1683,7 +1722,11 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
   };
   const history: typeof past = {
     ...past,
-    read: (request, budget, signal) => acrossRoutes(past, histories, signal, via => via.read(request, budget, signal)),
+    // A desktop page belongs to a session's cache and may span multiple
+    // RPCs. Retry the whole read in nativeHistory on a new session.
+    read: (request, budget, signal) => request.desktop
+      ? past.read(request, budget, signal)
+      : acrossRoutes(past, histories, signal, via => via.read(request, budget, signal)),
     readTurnAssistantReply: (request, budget, signal) =>
       acrossRoutes(past, histories, signal, via => via.readTurnAssistantReply(request, budget, signal)),
   };
@@ -1892,12 +1935,12 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
           if (!current) throw new CommandError(E.ERR_PEER_DISCONNECTED);
           const page = unwrap(await current.read({ thread, limit: 1 }, 5000, signal));
           signal.throwIfAborted();
-          reads.observed(thread, page.snapshot);
+          reads.observed(thread, page.snapshot, "install");
           install?.(structuredClone(page));
           return { cursor: page.snapshot, state: null };
         },
         apply(_state, batch) {
-          reads.observed(thread, { epoch: batch.epoch, seq: batch.newSeq });
+          reads.observed(thread, { epoch: batch.epoch, seq: batch.newSeq }, "batch");
           for (const turn of batch.events) changed(turn);
           return null;
         },
@@ -3259,17 +3302,30 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       if (request.limit !== undefined && (!Number.isInteger(request.limit) || request.limit < 1 || request.limit > 200)) {
         throw new CommandError(E.ERR_INVALID_REQUEST);
       }
-      return client.shareRead(request, commit => this.readNativeThread(client, request, commit));
+      const startedAt = performance.now();
+      let current = client;
+      for (let moves = 0; ; moves++) {
+        try {
+          return await current.shareRead(request, commit => this.readNativeThread(current, request, startedAt, commit));
+        } catch (error) {
+          // A successful old-session reply fails commit with CURSOR_EXPIRED.
+          // Only a transport disconnect can restart on a replacement link.
+          if (moves >= 2 || !(error instanceof Error && "code" in error && error.code === E.ERR_PEER_DISCONNECTED)) throw error;
+          const next = this.native();
+          if (!next?.desktopHistory || next.peer !== current.peer || next.sessionSignal === current.sessionSignal) throw error;
+          current = next;
+        }
+      }
     };
   }
 
-  private async readNativeThread(client: Client, request: Input<"readThread">, commit?: CommitRead): ThreadRead {
+  private async readNativeThread(client: Client, request: Input<"readThread">, startedAt: number, commit?: CommitRead): ThreadRead {
     const backend = request.backend ?? "codex";
     const thread = { threadId: request.threadId, backend };
-    const budgetMs = 30000;
-    const startedAt = performance.now();
-    const signal = AbortSignal.timeout(budgetMs);
-    const remainingBudgetMs = () => budgetMs - Math.floor(performance.now() - startedAt);
+    const remainingBudgetMs = () => 30000 - Math.floor(performance.now() - startedAt);
+    const remaining = remainingBudgetMs();
+    if (remaining <= 0) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+    const signal = AbortSignal.timeout(remaining);
     const limit = request.limit ?? 20;
     const cacheKey = JSON.stringify([client.peer, backend, request.threadId]);
     const cache = !request.before && client.sessionSignal ? nativeLatestPages.get(client.sessionSignal) : undefined;
@@ -3434,7 +3490,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         pagination: { supportsPagination: true, hasPreviousPage: !!before, previousCursor: before && historyPrefix + before },
       },
     });
-    commit?.({ snapshot: snapshot!, earlier: earlierRevision, turns: request.before ? undefined : turns });
+    commit?.({ snapshot: snapshot!, earlier: earlierRevision, turns });
     if (!request.before) {
       const { sessionSignal } = client;
       if (threadStatus === "active" && turns.length >= 2 && earlierRevision && sessionSignal && !sessionSignal.aborted) {
