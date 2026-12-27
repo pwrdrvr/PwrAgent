@@ -77,7 +77,11 @@ export interface Options extends crypto.Negotiation {
   supportsNative?: (method: string) => boolean;
   /** Only a route-aware desktop handler may accept key 5 on navigation reads. */
   routedNavigation?: boolean;
-  /** Local evidence of a direct Access-verified Connect socket, never a peer declaration. */
+  /**
+   * Local evidence that this carrier may serve one of the gateway's phones: a
+   * direct Access-verified socket, or a PwrDrvr Connect session whose device an
+   * approved phone key vouched for. Never a peer declaration.
+   */
   verifiedConnectIngress?: boolean;
   /** Desktop direct streams use the same opener parity as relay bindings. */
   directionalStreams?: boolean;

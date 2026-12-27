@@ -74,10 +74,11 @@ export type ConnectHostOptions = {
   refreshMs?: number;
 };
 
-export function phoneOptions(options: ConnectHostOptions, pins: Options["pins"], verifiedAccess = false): Options {
+/** `verified`: this carrier passed the Access check, or the PwrDrvr Connect check in `phone-relay.ts`. */
+export function phoneOptions(options: ConnectHostOptions, pins: Options["pins"], verified = false): Options {
   const profiles = new Map([[1, options.local ? 5 : 3], [2, 1]]);
   if (options.local) profiles.set(3, 1);
-  const verifiedConnectIngress = verifiedAccess && !!options.local;
+  const verifiedConnectIngress = verified && !!options.local;
   const dashboard = verifiedConnectIngress && !!options.dashboard;
   if (dashboard) profiles.set(13, 15);
   return {

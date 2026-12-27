@@ -71,6 +71,7 @@ import {
 } from "../federation/federation-backend-bridge";
 import { FederationRouter } from "../federation/federation-router";
 import { FederationRpcEndpoint } from "../federation/federation-rpc";
+import { generateFederationIdentityKeyPair } from "../federation/federation-identity";
 
 // Keep the real Git runner by default. Replay verified observations at its
 // boundary so fixture budgets do not depend on platform-specific launchers.
@@ -5118,10 +5119,10 @@ describe("sqlite write metrics", () => {
     const connectGateway = vi.fn<() => object | undefined>();
     const mocks = [
       vi.spyOn(runtime, "getRuntimeLeaseManager").mockReturnValue(leases),
-      vi.spyOn(federation, "getDesktopFederationRuntime").mockReturnValue({ connectGateway } as unknown as ReturnType<typeof federation.getDesktopFederationRuntime>),
+      vi.spyOn(federation, "getDesktopFederationRuntime").mockReturnValue({ connectGateway, setPhoneIngress() {} } as unknown as ReturnType<typeof federation.getDesktopFederationRuntime>),
       vi.spyOn(storage, "requireSecureStorage").mockImplementation(() => {}),
       vi.spyOn(storage, "loadConnectRegistration").mockResolvedValue({
-        host: randomUUID(), hostname, gateway, devices: [], privateKeyPem: "unused",
+        host: randomUUID(), hostname, gateway, devices: [], privateKeyPem: generateFederationIdentityKeyPair().privateKeyPem,
       }),
       vi.spyOn(storage, "saveConnectRegistration").mockResolvedValue(undefined),
       vi.spyOn(storage, "loadCloudflareSetup").mockResolvedValue({

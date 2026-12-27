@@ -109,10 +109,11 @@ and the default service, `https://connect.pwrapps.dev`, is for testing only.
 | --- | --- |
 | `direct_connections` | Use `pwr-link` from an installed Dormer, and PwrDrvr Connect after a sign-in |
 | `pwrdrvr_connect_route` | `"fallback"` (default) tries PwrDrvr Connect after the configured endpoints. `"first"` tries it before them |
+| `pwrdrvr_connect_phones` | On a gateway, `true` also answers approved iPhones over PwrDrvr Connect. Off by default. See [iPhones](#iphones-without-cloudflare) |
 | `vpn_preference` | `"avoid"` (default) ranks split-tunnel VPN paths below direct WAN on native QUIC links. `"prefer"` ranks them above direct WAN. Full-tunnel VPNs keep full priority in both modes |
 | `pwrdrvr_connect_origin` | Another service address, such as a local test service. Only in the file |
 
-- It is one more route between computers that are already paired. It cannot
+- It is one more route between devices that are already paired. It cannot
   pair, and it needs a finished v3 migration because the relay cannot carry the
   legacy protocol.
 - The client looks for the directory entry whose Federation identity is its
@@ -134,6 +135,50 @@ direct** / **Prefer VPN**) are in **Settings → Experimental → Direct
 connections**. The section shows only where Dormer is installed, or while
 this computer is still signed in. It never changes the account when another
 PwrAgent process runs Federation for the profile.
+
+### iPhones without Cloudflare
+
+An iPhone paired in **PwrAgent Connect** normally enters through Cloudflare
+Access. With **iPhones without Cloudflare** on, the gateway also answers it over
+PwrDrvr Connect. The phone keeps its key, its approval and its limits. This
+route cannot pair a phone.
+
+**What changes for you.** Today a stranger must pass two locks: your Cloudflare
+sign-in and the iPhone's own key. On this route the first lock is a PwrDrvr
+Connect sign-in instead, and Cloudflare is not asked at all.
+
+- Your Cloudflare rules, such as allowed people, countries, session length and
+  its sign-in log, do not apply here. An expired or revoked Cloudflare session
+  no longer keeps an approved iPhone out. That is the purpose of the route.
+- If you lose an iPhone, remove it under **PwrAgent Connect** on this computer.
+  It is cut off at once, on every route. Removing the device at PwrDrvr Connect
+  also ends this route. Ending its Cloudflare session does not.
+- Someone who gets into your PwrDrvr Connect account cannot connect. They would
+  also need the key inside an iPhone you approved.
+- PwrDrvr Connect sees that the two devices talk, with their names, addresses,
+  times and sizes. It cannot read what they send, and it cannot let anyone in.
+  It can refuse to connect them.
+
+How the gateway decides:
+
+1. The offer asks for `phone` and carries a signature over the phone's Connect
+   device ID, made with the key that the operator approved. The signed bytes are
+   those of the service's `identity` field. The signature travels in five
+   capability names, because an iPhone has one key for each computer and the
+   service binds only one identity to a device.
+2. The gateway tries its approved keys and declines when none of them signed.
+   The service has issued nothing at that point.
+3. The PWF3 handshake must prove that same key against the local pin. Another
+   approved phone is refused in this session.
+4. Grants, dashboard, routing and revocation come from the code of the Access
+   route.
+
+The route stays open while Cloudflare is unreachable or its checks fail. It
+closes when the saved Access application changes or is removed, because the
+phones were approved for that one.
+
+The gateway names itself in the directory with a tag made from its phone key.
+The phone uses it to find the entry. The tag proves nothing.
 
 ### VPN preference and mixed peers
 

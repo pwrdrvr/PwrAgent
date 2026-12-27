@@ -301,19 +301,21 @@ describe("DesktopSettingsService", () => {
     fs.writeFileSync(configPath, '[federation]\nmode = "client"\n');
     const service = new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
     const read = async () => {
-      const { directConnections, pwrdrvrConnectRoute, vpnPreference } = (await service.readSettingsProjection()).federation;
-      return { directConnections, pwrdrvrConnectRoute, vpnPreference };
+      const { directConnections, pwrdrvrConnectPhones, pwrdrvrConnectRoute, vpnPreference } = (await service.readSettingsProjection()).federation;
+      return { directConnections, pwrdrvrConnectPhones, pwrdrvrConnectRoute, vpnPreference };
     };
     expect(await read()).toEqual({
       directConnections: { value: false, source: "default" },
+      pwrdrvrConnectPhones: { value: false, source: "default" },
       pwrdrvrConnectRoute: { value: "fallback", source: "default" },
       vpnPreference: { value: "avoid", source: "default" },
     });
     await service.writeConfigPatchTargeted({
-      federation: { directConnections: true, pwrdrvrConnectRoute: "first", vpnPreference: "prefer" },
+      federation: { directConnections: true, pwrdrvrConnectPhones: true, pwrdrvrConnectRoute: "first", vpnPreference: "prefer" },
     });
     expect(await read()).toEqual({
       directConnections: { value: true, source: "config" },
+      pwrdrvrConnectPhones: { value: true, source: "config" },
       pwrdrvrConnectRoute: { value: "first", source: "config" },
       vpnPreference: { value: "prefer", source: "config" },
     });
