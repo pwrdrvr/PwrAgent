@@ -101,12 +101,23 @@ struct RelayPace {
 /// in fixed hours and refuses everything after the last one, for up to an hour.
 /// A bad network or many short visits to the app would get there. So a burst is
 /// free, and after it a new connection waits a little: at most 60 + 50 in any hour.
+/// iOS ends the app at any time and the service goes on counting, so it is saved.
 struct OfferBudget {
+  private struct Saved: Codable {
+    let left: Double
+    let at: Date
+  }
   static let burst = 60.0, perHour = 50.0
   private var left = burst
   private var at: Double
 
-  init(now: Double) { at = now }
+  /// `now` starts again with the app. Only `date` can tell how long the app was gone.
+  init(now: Double, saved: Data?, date: Date) {
+    at = now
+    guard let saved, let last = try? JSONDecoder().decode(Saved.self, from: saved) else { return }
+    left = min(Self.burst, last.left + max(0, date.timeIntervalSince(last.at)) * Self.perHour / 3600)
+  }
+  func saved(date: Date) throws -> Data { try JSONEncoder().encode(Saved(left: left, at: date)) }
 
   mutating func ready(now: Double) -> Bool {
     left = min(Self.burst, left + max(0, now - at) * Self.perHour / 3600)
@@ -465,7 +476,7 @@ final class ConnectAccount {
   }
 
   static let client = "pwragent-ios", scheme = "com.pwrdrvr.pwragent.mobile", callback = scheme + ":/oauth/callback"
-  private static let keyName = "connect.key", loginName = "connect.login"
+  private static let keyName = "connect.key", loginName = "connect.login", offersName = "connect.offers"
   private static let early = 60.0, offerSeconds = 20.0, bodyLimit = 1 << 20
 
   let origin: String
@@ -480,7 +491,8 @@ final class ConnectAccount {
   private var quietUntil = clock.now
   private let started = clock.now
   /// One for all computers and views, and nothing resets it: the service counts them all.
-  private var offers = OfferBudget(now: 0)
+  /// Absent until the first offer, as the store can still be locked before that.
+  private var budget: OfferBudget?
   /// How to look for a direct link. Absent in a build without QUIC.
   var direct = Direct.start
   /// Told when a session of this account must not go on.
@@ -766,7 +778,7 @@ final class ConnectAccount {
   func open(gateway: String, phone: Curve25519.Signing.PrivateKey) async throws -> ConnectRelay {
     guard let pinned = bytes(base64url: gateway), pinned.count == 32 else { throw ConnectFailure.invalid }
     let tag = Self.tag(gateway: pinned)
-    guard mayOffer() else { throw ConnectFailure.waiting }
+    guard try mayOffer() else { throw ConnectFailure.waiting }
     if !(try credentials().0.enrolled) { try await enroll() }
     let session = try await offered(tag, phone)
     guard let id = session["id"] as? String, matches(id, "[A-Za-z0-9_-]{1,128}") else { throw ConnectFailure.invalid }
@@ -808,7 +820,26 @@ final class ConnectAccount {
     return (try? JSONSerialization.data(withJSONObject: urls.isEmpty ? [] : [["urls": urls]])) ?? Data("[]".utf8)
   }
 
-  private func mayOffer() -> Bool { offers.ready(now: (clock.now - started) / .seconds(1)) }
+  private func mayOffer() throws -> Bool {
+    let now = (clock.now - started) / .seconds(1)
+    if budget == nil { budget = OfferBudget(now: now, saved: try store.read(Self.offersName), date: .now) }
+    return budget!.ready(now: now)
+  }
+  /// Saved before the offer leaves, as the app can end while it waits for the answer.
+  private func spendOffer() throws {
+    budget?.spend()
+    do { try saveOffers() } catch {
+      budget?.restore()
+      throw error
+    }
+  }
+  private func restoreOffer() {
+    budget?.restore()
+    try? saveOffers()
+  }
+  private func saveOffers() throws {
+    if let budget { try store.write(Self.offersName, budget.saved(date: .now)) }
+  }
 
   private func offered(_ tag: String, _ phone: Curve25519.Signing.PrivateKey) async throws -> [String: Any] {
     var enrolled = false, known = places[tag]
@@ -816,8 +847,8 @@ final class ConnectAccount {
       let device: String
       if let place = known { device = place } else { device = try await find(tag) }
       let names = try offer(phone, try credentials().0)
-      guard mayOffer() else { throw ConnectFailure.waiting }
-      offers.spend()
+      guard try mayOffer() else { throw ConnectFailure.waiting }
+      try spendOffer()
       // Not cancelled half way: its answer names the session that has to end.
       let made = Task { @MainActor in try await call("POST", "/v1/sessions", ["targetDeviceId": device, "capabilities": names]) }
       do {
@@ -826,14 +857,14 @@ final class ConnectAccount {
         return session
       } catch let error as URLError {
         guard Self.unsent.contains(error.code) else { throw ConnectFailure.noAnswer }
-        offers.restore()
+        restoreOffer()
         throw error
       } catch ConnectFailure.refused(_, "device_required") where !enrolled {
-        offers.restore()
+        restoreOffer()
         enrolled = true
         try await enroll()
       } catch ConnectFailure.refused(_, let code) where ["not_found", "device_offline"].contains(code) {
-        offers.restore()
+        restoreOffer()
         places[tag] = nil
         // It can have moved: another installation of the same computer.
         guard known != nil else { throw ConnectFailure.noComputer }

@@ -209,13 +209,17 @@ describe.skipIf(process.platform !== "darwin")("Connect.swift", () => {
   });
 
   // The service counts offers in fixed hours, 120 in each, and then refuses for the rest of the hour.
-  it("stays below the service's offers in any hour, and never waits long for the next", async () => {
+  it("stays below the service's offers in any hour however often iOS ends the app, and never waits long for the next", async () => {
     const phone = app("http://127.0.0.1:1"), hour = 3_600_000;
     let dry = 0;
-    await fc.assert(fc.asyncProperty(fc.array(fc.tuple(fc.constantFrom(1, 500, 4000, 20_000, 60_000, 300_000), fc.integer({ min: 1, max: 80 })), { minLength: 1, maxLength: 12, size: "max" }), async runs => {
+    await fc.assert(fc.asyncProperty(fc.array(fc.tuple(fc.constantFrom(1, 500, 4000, 20_000, 60_000, 300_000), fc.integer({ min: 1, max: 80 }), fc.boolean()), { minLength: 1, maxLength: 12, size: "max" }), async runs => {
       let now = 0;
-      const times = runs.flatMap(([gap, count]) => Array.from({ length: count }, () => now += gap));
-      const answers = JSON.parse(await phone.call("budget", { data: JSON.stringify(times) }));
+      const ended = new Set();
+      const times = runs.flatMap(([gap, count, end]) => {
+        if (end) ended.add(now + gap);
+        return Array.from({ length: count }, () => now += gap);
+      });
+      const answers = JSON.parse(await phone.call("budget", { data: JSON.stringify(times.map(at => ended.has(at) ? -at : at)) }));
       const sent = times.filter((_, i) => answers[i]);
       for (const [i, from] of sent.entries()) expect(sent.slice(i).filter(at => at < from + hour).length).toBeLessThan(115);
       for (const [i, at] of times.entries()) {
@@ -272,6 +276,11 @@ describe.skipIf(process.platform !== "darwin")("Connect.swift", () => {
       await expect(page(phone, { ...gateway, computer: keyPair() }).open()).rejects.toThrow("access:connect-waiting");
       expect(spent()).toBe(before);
       expect(before).toBeLessThanOrEqual(61);
+      // iOS ended the app, and the person opened it again.
+      const again = app(service.origin);
+      await again.call("restore", { data: await phone.call("store") });
+      await expect(page(again, gateway).open()).rejects.toThrow("access:connect-waiting");
+      expect(spent()).toBe(before);
     }, 60000);
 
     const event = fc.record({ after: fc.constantFrom(0, 0, 1, 5, 40, 200), what: fc.oneof(

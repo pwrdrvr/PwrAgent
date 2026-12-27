@@ -350,8 +350,8 @@ until its phone gateway is open.
 The service allows 120 offers an hour and then refuses for the rest of that
 hour. Each connection is one offer, and the list and an open thread have one
 each. Swift keeps a budget for all computers and views: 60 at once, and one more
-every 72 seconds. Nothing resets it, so a bumpy ride costs short waits and not
-the rest of the hour. A session does not move from the relay to Cloudflare. It stays until it ends.
+every 72 seconds. Nothing resets it, and it is saved for when iOS ends the app, so
+a bumpy ride costs short waits and not the rest of the hour. A session does not move from the relay to Cloudflare. It stays until it ends.
 
 A reply that lost its answer is never sent again by the phone. It asks for that
 reply's receipt over whichever way is up, and holds the next one in the thread
