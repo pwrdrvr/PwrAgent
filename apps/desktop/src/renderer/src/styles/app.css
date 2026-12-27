@@ -48784,6 +48784,10 @@ div.composer-error-row__toggle {
   gap: 6px;
 }
 
+.transcript-review__artifact-actions--choosing {
+  gap: 8px 12px;
+}
+
 .transcript-review__artifact-status {
   display: inline-flex;
   align-items: center;
@@ -48815,15 +48819,16 @@ div.composer-error-row__toggle {
   background: transparent;
 }
 
-.transcript-review__artifact-button--confirm {
-  border-color: var(--accent-border);
-  color: var(--accent-bright);
-}
-
 .transcript-review__artifact-button:hover:not(:disabled) {
   border-color: var(--border-strong);
   background: var(--bg-panel-hover);
   color: var(--text-primary);
+}
+
+.transcript-review__artifact-button--confirm,
+.transcript-review__artifact-button--confirm:hover:not(:disabled) {
+  border-color: var(--accent-border);
+  color: var(--accent-bright);
 }
 
 .transcript-review__artifact-button:focus-visible {
@@ -48837,7 +48842,6 @@ div.composer-error-row__toggle {
 }
 
 .transcript-review__artifact-option.composer__checkbox {
-  margin: 0 4px 0 6px;
   font-size: 11px;
 }
 

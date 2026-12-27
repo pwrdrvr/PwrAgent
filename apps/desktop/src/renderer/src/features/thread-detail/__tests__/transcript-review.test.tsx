@@ -1098,6 +1098,42 @@ describe("TranscriptReview PR Artifact publishing", () => {
       expect(body).toContain("Studio");
       expect(body).not.toMatch(/Full-Host-Name|pwr_local-id|Viewer|\/ dev/);
       expect(option()).toBeNull();
+
+      press("Republish");
+      expect(option()).toBeChecked();
+      fireEvent.click(option()!);
+      expect(await publishedBody("Publish now")).not.toContain("Studio");
+    });
+
+    it("does not take the rest of the opening gesture as an answer", async () => {
+      render(card("Studio"));
+      const opener = screen.getByRole("button", { name: "Publish to #5489 Artifacts" });
+      fireEvent.click(opener, { detail: 1 });
+      fireEvent.click(option()!.closest("label")!, { detail: 2 });
+      expect(option()).not.toBeChecked();
+      const confirm = screen.getByRole("button", { name: "Publish now" });
+      fireEvent.click(confirm, { detail: 2 });
+      expect(fireEvent.keyDown(confirm, { key: "Enter", repeat: true })).toBe(false);
+      expect(publish).not.toHaveBeenCalled();
+
+      fireEvent.click(option()!.closest("label")!, { detail: 1 });
+      expect(option()).toBeChecked();
+      expect(await publishedBody("Publish now")).toContain("Studio");
+    });
+
+    it("returns focus to the card when publishing settles, unless it has moved on", async () => {
+      render(<>{card("Studio")}<input aria-label="Elsewhere" /></>);
+      press("Publish to #5489 Artifacts");
+      await publishedBody("Publish now");
+      expect(screen.getByRole("button", { name: "Republish" })).toHaveFocus();
+
+      const response = Promise.withResolvers<typeof published>();
+      publish.mockImplementationOnce(() => response.promise);
+      press("Republish");
+      press("Publish now");
+      screen.getByLabelText("Elsewhere").focus();
+      await act(async () => response.resolve(published));
+      expect(screen.getByLabelText("Elsewhere")).toHaveFocus();
     });
 
     it.each(["Cancel", "Escape"])("backs out with %s, publishing nothing and forgetting the choice", (exit) => {

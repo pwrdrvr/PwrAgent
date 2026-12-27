@@ -81,6 +81,37 @@ test.describe("GitHub Pull Request Artifacts UI geometric & accessibility invari
     }
   });
 
+  test("the gesture that opens the machine-name question never answers it", async ({ page }) => {
+    await page.setViewportSize({ width: 1200, height: 900 });
+    await page.goto("/pr-artifacts.html");
+    await page.waitForFunction(() => document.body.dataset.fixtureReady === "true");
+    const opener = page.getByRole("button", { name: "Publish to #412 Artifacts", exact: true });
+    const option = page.getByRole("checkbox", { name: "Include machine name: Studio Max" });
+    const mount = () => page.evaluate(
+      (cfg) => window.prArtifactsFixture!.mount(cfg),
+      { theme: "dark" as const, machineName: "Studio Max" },
+    );
+
+    for (const share of [0.2, 0.9]) {
+      await mount();
+      const box = (await opener.boundingBox())!;
+      await page.mouse.dblclick(box.x + box.width * share, box.y + box.height / 2);
+      await expect(option).not.toBeChecked();
+    }
+
+    await mount();
+    await opener.focus();
+    await page.keyboard.down("Enter");
+    await expect(option).toBeVisible();
+    await page.keyboard.down("Enter");
+    await page.keyboard.up("Enter");
+    await expect(option).not.toBeChecked();
+
+    // A separate press is an answer, and focus comes back to the card.
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("button", { name: "Republish", exact: true })).toBeFocused();
+  });
+
   for (const theme of ["dark", "light"] as const) {
     test(`WCAG 2.2 AA and label-content-name-mismatch pass in ${theme} theme across loaded, published, and error states`, async ({
       page,
@@ -127,6 +158,8 @@ test.describe("GitHub Pull Request Artifacts UI geometric & accessibility invari
       );
       await page.getByRole("button", { name: "Publish to #412 Artifacts", exact: true }).click();
       await expect(page.getByRole("checkbox", { name: "Include machine name: Studio Max" })).toBeVisible();
+      // The pointer still rests where it clicked; audit the unhovered colors.
+      await page.mouse.move(0, 0);
       if (CAPTURE_DIR) {
         await page.locator(".transcript-review").screenshot({
           path: path.join(CAPTURE_DIR, `pr-artifacts-machine-name-${theme}.png`),
