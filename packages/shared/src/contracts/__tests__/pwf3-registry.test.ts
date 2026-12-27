@@ -12,7 +12,7 @@ import { PWF3_CORE_FEATURE_MASK, Pwf3CoreFeature, WireErrorCode as E, type DetCb
 import {
   array, bytes, decodeCanonical, decodeValue, encodeCanonical, encodeValue, integer, optional,
   recursive, SchemaError, serializeSchema, struct, text, u32, u64, type CanonicalCodec,
-  type Descriptor, type Infer,
+  type Infer,
 } from "../pwf3-schema";
 import {
   authorizePwf3Operation, checkNegotiation, collections, commands, compactRow, CORE_NATIVE,
@@ -20,6 +20,7 @@ import {
   selectTranscript, sessionRole, validatePwf3Request, validatePwf3Response, validatePwf3StreamItem, wireError,
 } from "../pwf3-registry";
 import { goldenJson, hex, vectors } from "../pwf3-vectors";
+import { sample } from "./pwf3-minimal-request";
 import fixture from "../pwf3-golden-vectors.json";
 
 // Independent fixture oracle. Keep shared a leaf even in tests. This decoder
@@ -452,45 +453,6 @@ it("accounts for each backend name once, including four retired handlers", () =>
     expect(getPwf3Operation("backend." + name)).toBeUndefined();
   }
 });
-
-// Exercise every declared request through the same dispatch and authorization
-// path. Construct minimal values from descriptors, independently of the parser.
-function sample(d: Descriptor): DetCbor {
-  switch (d.kind) {
-    case "enum": return d.values[0];
-    case "integer": return d.min;
-    case "bigint": return BigInt(d.min);
-    case "text": return "x".repeat(d.min);
-    case "bytes": return new Uint8Array(d.min);
-    case "boolean": return false;
-    case "array": return Array.from({ length: d.min }, () => sample(d.item));
-    case "map": return new Map();
-    case "pair": return [sample(d.first), sample(d.second)];
-    case "union": return sample(d.variants[0]);
-    case "tagged": return sample(d.cases[0][1]);
-    case "ref":
-      if (d.name === "decimal") return "1";
-      throw new Error(d.name);
-    case "refine":
-      // Both destinations are optional fields, and exactly one is present.
-      if (d.name === "one destination" && d.type.kind === "record") {
-        return new Map([[1, sample(d.type.fields[0].type)], [2, sample(d.type.fields[1].type)]]);
-      }
-      // A push names its call and line, and carries one of the optional changes.
-      if (d.name === "one change" && d.type.kind === "record") {
-        return new Map(d.type.fields.slice(0, 4).map(field => [field.key, sample(field.type)]));
-      }
-      return d.name === "backend" ? "codex" : sample(d.type);
-    case "record": {
-      const entries = new Map<number, DetCbor>();
-      for (const field of d.fields) {
-        if (!field.optional) entries.set(field.key, sample(field.type));
-      }
-      return entries;
-    }
-    default: throw Error(d.kind);
-  }
-}
 
 it("keeps MCP details on THREADS_CORE v5 and requires v13 for authorization failures", () => {
   const operation = getPwf3Operation("domain.read", "mcp.describe")!;

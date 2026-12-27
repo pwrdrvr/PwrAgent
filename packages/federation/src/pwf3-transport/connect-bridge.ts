@@ -1,5 +1,5 @@
 import {
-  Pwf3CoreFeature, Pwf3PeerRole, Pwf3ProfileId, type DetCbor, type Pwf3IpcResult, type CollectionResponse,
+  Pwf3ConnectVersion, Pwf3CoreFeature, Pwf3PeerRole, Pwf3ProfileId, type DetCbor, type Pwf3IpcResult, type CollectionResponse,
 } from "@pwragent/shared/contracts/pwf3";
 import type { NativeRoute } from "./native-rpc";
 import { connectActionsVersion, connectGrants } from "./connect-route";
@@ -90,13 +90,13 @@ export class ConnectBridge {
   // What this phone may do on other owners. Pairing it with this gateway is
   // the operator's one approval, so its pairing grant applies to them too.
   private phoneGrant(phone: Session) {
-    if (!phone.authenticatedConnectIngress || (phone.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) < 5
+    if (!phone.authenticatedConnectIngress || (phone.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) < Pwf3ConnectVersion.threads
       || phone.signal.aborted || !this.phones.has(phone)) return 0;
     return Number(phone.receiveScopes & 15n);
   }
 
   private threadGrant(link: Link) {
-    if (!link.threads || !link.summaries || !supported(link, 5)) return 0;
+    if (!link.threads || !link.summaries || !supported(link, Pwf3ConnectVersion.threads)) return 0;
     const grant = link.grant();
     if (grant !== 7 && grant !== 3) return 0;
     return supported(link, connectActionsVersion) ? Number(connectGrants(BigInt(grant))) : grant;

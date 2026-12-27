@@ -5,6 +5,7 @@ import { JSDOM } from "jsdom";
 import { afterEach, expect, it, vi } from "vitest";
 import { openViewer, tuple } from "../packages/federation/relay/viewer";
 import { savedStore } from "./ios-saved-fixture.mjs";
+import { turnReceipt } from "./ios-turn-fixture.mjs";
 
 vi.mock("../packages/federation/relay/viewer", async importOriginal => ({
   ...await importOriginal(), openViewer: vi.fn(),
@@ -137,6 +138,8 @@ class World {
 
 /** The viewer's promises, without its encryption: deadlines, and a question after silence. */
 function viewerOver(world) {
+  // A different connection can recover the receipt after the first reply was lost.
+  const dispatches = new Map();
   return async (_host, identity, signal, _changed, disconnected) => {
     const { socket } = identity, calls = new Map();
     let count = 0, established = false, stopped = false, probe, quiet, refused;
@@ -196,13 +199,15 @@ function viewerOver(world) {
       followThread() {}, followText() {}, closeDashboard() {},
       async read(method, args) {
         if (method === "command.dispatch") {
-          const id = args.get(3), { state } = await call({ dispatch: id, text: world.texts(id) }, 35000);
-          return tuple(id, hostId, args.get(5), state);
+          const id = args.get(3);
+          dispatches.set(id, args);
+          const { state } = await call({ dispatch: id, text: world.texts(id) }, 35000);
+          return turnReceipt(args, hostId, state);
         }
         if (method === "command.receipt") {
           const id = args.get(3), { state } = await call({ receipt: id }, 35000);
           if (state === "none") throw new Error("Unknown receipt");
-          return tuple(id, hostId, undefined, state);
+          return turnReceipt(dispatches.get(id), hostId, state, id);
         }
         await call({ read: method }, 15000);
         if (method === "thread.history") return tuple([tuple("m", [tuple("m", "assistant", "Hello", "message", 0)])], undefined, undefined, tuple(1, 0));
