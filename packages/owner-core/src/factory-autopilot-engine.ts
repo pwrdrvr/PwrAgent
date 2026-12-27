@@ -27,7 +27,7 @@ import {
   deduplicateReviewFindings,
   type FactoryReviewFindingInput,
 } from "./factory-autopilot-review";
-import { factoryRunHasReportedCost, readFactoryCost } from "./factory-day-cost";
+import { readFactoryCost } from "./factory-day-cost";
 import { evaluateSeats, matchAlwaysHumanPaths } from "./factory-policy";
 import { invalidateReviewTriageOnHeadAdvance } from "./factory-review-triage";
 
@@ -3204,7 +3204,7 @@ export class FactoryAutopilotEngine {
 
 /**
  * True only when a persisted run is a passive `manual_pr` row with zero
- * PwrAgent thread ownership, no reported cost, and no active operator action.
+ * PwrAgent thread ownership, zero recorded spend, and no active operator action.
  * Never returns true for issue/red-main runs, explicitly imported PRs, thread-linked
  * runs, paused/taken-over runs, or runs armed in a merge queue / conditional merge gate.
  */
@@ -3221,7 +3221,7 @@ export function isPrunableOverbroadFactoryRun(run: FactoryRun): boolean {
   ) {
     return false;
   }
-  if (factoryRunHasReportedCost(run)) return false;
+  if (run.spendUsd > 0) return false;
   if (run.status === "paused" || run.status === "taken_over") return false;
   if (
     run.clientMergeQueue?.status === "waiting"

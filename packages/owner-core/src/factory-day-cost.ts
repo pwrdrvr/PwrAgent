@@ -85,10 +85,6 @@ function reportedCosts(run: FactoryRun): { at: number; micros: number; threadRef
   ];
 }
 
-export function factoryRunHasReportedCost(run: FactoryRun): boolean {
-  return reportedCosts(run).length > 0;
-}
-
 /**
  * What the launch ledger already holds for one thread's turns. A charge pays
  * only for turns that start after it: work that came first is not in its
