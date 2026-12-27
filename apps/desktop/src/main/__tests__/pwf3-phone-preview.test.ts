@@ -2,6 +2,7 @@ import { once } from "node:events";
 import { createServer as createHttpServer, get as httpGet, type IncomingMessage } from "node:http";
 import { createServer, type AddressInfo, type Server, type Socket } from "node:net";
 import fc from "fast-check";
+import { Pwf3ProfileId } from "@pwragent/shared/contracts/pwf3";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { LinkPage, type NativePage } from "../../../../../apps/ios/links";
 import { ReadError, tuple } from "../../../../../packages/federation/relay/viewer";
@@ -73,6 +74,11 @@ it.each(dimensions)("shipping preview fences policy and replaced pages with %i o
   onTestFinished(async () => { for (const close of cleanups.splice(0).reverse()) await close(); });
   const g = await phoneGraph(fc.schedulerFor(Array.from({ length: 10000 }, (_, n) => n + 1)), owners, true);
   const [owner, unrelated] = g.owners;
+  // Both peers run this checkout. This is not a mixed-version compatibility test.
+  const tcp = g.gateway.carrier.profiles.get(Pwf3ProfileId.REALTIME_TCP);
+  expect(tcp).toBeDefined();
+  expect(g.links[0]!.client.profiles?.get(Pwf3ProfileId.REALTIME_TCP)).toBe(tcp);
+  const distinctRefusals = tcp! >= 4;
   expect(g.phone.pin.scopes).toBe(7n);
   expect(g.links[0]!.client.receiveScopes).toBe(135n);
   expect(g.links[1]!.client.receiveScopes).toBe(7n);
@@ -85,16 +91,23 @@ it.each(dimensions)("shipping preview fences policy and replaced pages with %i o
   const params = () => tuple("open", tuple(thread.id, thread.backend), "http", "localhost", port, owner!.id);
   const call = (value: ReturnType<typeof tuple>) => g.phone.viewer.read("connect.link", value);
   const open = async () => Number((await call(params())).get(1));
-  // This base predates PWR-1058's distinct refusals. Do not import that fix.
-  await expect(g.settle(call(params()))).rejects.toMatchObject({ code: 1028 });
+  await expect(g.settle(call(params()))).rejects.toMatchObject(distinctRefusals ? {
+    code: 514,
+    detail: `This thread has not mentioned port ${port}. Ask its agent to advertise the port, then use Ports.`,
+  } : { code: 1028 });
   expect(await owner!.services!.list({ backend: "codex", threadId: thread.id })).toEqual([]);
   owner!.namedPorts.add(port);
   const declarations = declare.mock.calls.length;
   owner!.permissions.portForwarding = false;
-  await expect(g.settle(call(params()))).rejects.toMatchObject({ code: 1028 });
+  await expect(g.settle(call(params()))).rejects.toMatchObject(distinctRefusals ? {
+    code: 514,
+    detail: "Port forwarding is disabled on the owning machine. Enable Allow port forwarding in its Federation settings.",
+  } : { code: 1028 });
   const checks = owner!.namesPort.mock.calls.length;
   g.directory.stale = true;
-  await expect(g.settle(call(params()))).rejects.toMatchObject({ code: 1028 });
+  await expect(g.settle(call(params()))).rejects.toMatchObject(distinctRefusals ? {
+    code: 1028, detail: "The owner could not confirm opening this link.",
+  } : { code: 1028 });
   expect(owner!.namesPort).toHaveBeenCalledTimes(checks);
   expect(hits).toBe(0);
   expect(connections).toBe(0);
@@ -104,7 +117,9 @@ it.each(dimensions)("shipping preview fences policy and replaced pages with %i o
   await g.switchOwner();
   const first = await g.settle(page({ call, open }, port));
   const before = { ...g.phone.wire.bytes };
-  expect((await g.settle(fetchBody(first.port))).body).toEqual(payload);
+  const firstResponse = await g.settle(fetchBody(first.port));
+  expect(firstResponse.response.statusCode).toBe(200);
+  expect(firstResponse.body).toEqual(payload);
   expect(hits).toBe(1);
   const bytes = { up: g.phone.wire.bytes.up - before.up, down: g.phone.wire.bytes.down - before.down };
   expect(bytes.up + bytes.down).toBeLessThan(size + 12000);
@@ -114,9 +129,13 @@ it.each(dimensions)("shipping preview fences policy and replaced pages with %i o
   expect(session.signal.aborted).toBe(false);
   await expect(g.settle(call(tuple("push", first.link, [tuple(99, Uint8Array.from(Buffer.from("old")))])))).rejects.toBeInstanceOf(ReadError);
   const replacement = await g.settle(page({ call, open }, port));
-  expect((await g.settle(fetchBody(replacement.port))).body).toEqual(payload);
+  const replacementResponse = await g.settle(fetchBody(replacement.port));
+  expect(replacementResponse.response.statusCode).toBe(200);
+  expect(replacementResponse.body).toEqual(payload);
   await g.settle(call(tuple("close", first.link)));
-  expect((await g.settle(fetchBody(replacement.port))).body).toEqual(payload);
+  const retainedResponse = await g.settle(fetchBody(replacement.port));
+  expect(retainedResponse.response.statusCode).toBe(200);
+  expect(retainedResponse.body).toEqual(payload);
   expect(hits).toBe(3);
   await g.settle(call(tuple("close", replacement.link)));
   const readOnly = await g.dial(3n);

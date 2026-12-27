@@ -165,13 +165,23 @@ and opens a replacement page. Closing the old handle late does not damage the
 new page: three HTTP reads complete, exactly three owner HTTP hits. An unnamed
 port and disabled permission (both directory-visible and stale-directory cases)
 open zero sockets; stale authority never reaches the service declaration.
-The actual base reports 1028 for these preview refusals. PWR-1058 / PR #5919's
-distinct refusal outcomes are deliberately not imported.
+The fixture asserts that the gateway TCP profile exists and matches the
+selected link's negotiated profile. In this same-version fixture, profile 3/3
+pins 1028 for all three refusals. Profile 4/4 requires 514 with the exact
+unnamed-port or disabled-setting message, and 1028 with "The owner could not
+confirm opening this link." for stale authority. Read-only remains 514.
+This accommodates either merge order with PR #5919 without importing its
+production changes or claiming mixed-version coverage. Every successful fetch
+must return HTTP 200 and the exact body.
 
 After closing pages there are zero lease holders, unrelated owner port checks,
 legacy RPCs, pending relay calls and residual phone socket listeners. The first
-HTTP exchange, excluding page-open setup, used 583 phone bytes up and 49,634
-down. A local `PWR_PHONE_PREVIEW_SCALING=1` sweep varies owner count 2/4/8 and
+HTTP exchange, excluding page-open setup, sampled 583 phone bytes up and 49,634
+down. These are sample observations, not invariant totals: asynchronous record
+boundaries may add traffic (the coordinator observed an extra 69-byte upward
+record with unchanged push/pull work). The checked work bound remains response
+size plus 12,000 record bytes. A local `PWR_PHONE_PREVIEW_SCALING=1` sweep varies
+owner count 2/4/8 and
 HTTP body size 12,288/24,576/49,152 independently and together; CI keeps one
 2-owner, 49,152-byte case. The existing 500-case ordering oracle and seven
 owner/burst notification measurements remain separate results.
@@ -180,11 +190,20 @@ The coordinator's three additional lost-answer/step schedules across receipt
 and iOS branches are integration evidence recorded in PWR-1047. They are not
 checked-in coverage here and do not require stacking those unrelated PRs.
 
-Across 2/4/8 owners, a 12,288-byte body cost 465 bytes up and 12,670 down.
+In one sample sweep across 2/4/8 owners, a 12,288-byte body cost 465 bytes up
+and 12,670 down.
 Bodies of 24,576 and 49,152 bytes cost 465/24,958 and 583/49,634 up/down,
-respectively; scaling both dimensions produced the same body-dependent counts.
+respectively; these sampled counts also matched when both dimensions scaled.
 Deleting only the production `threadNamesPort` eligibility condition made the
 unnamed-port assertion fail (open resolved instead of refusing). Restoring the
 exact source restored the passing test. Full verification passed 165 tests,
 500 oracle cases, both seven-row scaling sweeps, typecheck, both lint passes,
 property-budget and dependency-boundary checks.
+
+The tests/docs-only merge-order follow-up passed 58 focused tests across five
+files and all seven preview scaling cases on this branch, plus full typecheck,
+both Oxlint passes, property-budget and boundary checks. The repeated 12,288-byte
+samples used 416 or 465 bytes up and 12,670 down; all work bounds held. The
+coordinator separately verified the version-aware assertions on both the
+original branch and the combined PR #5919 branch (14/14 cases). This worktree
+does not import that branch or claim locally repeated mixed-branch verification.
