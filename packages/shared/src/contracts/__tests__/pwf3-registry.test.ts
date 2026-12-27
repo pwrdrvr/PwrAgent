@@ -100,7 +100,7 @@ const examples = vectors(codec, sha256);
 const fromHex = (s: string) => Uint8Array.from(Buffer.from(s, "hex"));
 const support = {
   coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map(Object.values(ProfileId).map(k =>
-    [k, k === ProfileId.NAVIGATION ? 4 : k === ProfileId.CONNECT ? 12 : k === ProfileId.THREADS_CORE ? 11 : k === ProfileId.REALTIME_TCP || k === ProfileId.MESSAGING ? 3 : 2])),
+    [k, k === ProfileId.NAVIGATION ? 4 : k === ProfileId.CONNECT ? 15 : k === ProfileId.THREADS_CORE ? 11 : k === ProfileId.REALTIME_TCP || k === ProfileId.MESSAGING ? 3 : 2])),
 };
 const client = PeerRole.client;
 
@@ -475,6 +475,10 @@ function sample(d: Descriptor): DetCbor {
       // Both destinations are optional fields, and exactly one is present.
       if (d.name === "one destination" && d.type.kind === "record") {
         return new Map([[1, sample(d.type.fields[0].type)], [2, sample(d.type.fields[1].type)]]);
+      }
+      // A push names its call and line, and carries one of the optional changes.
+      if (d.name === "one change" && d.type.kind === "record") {
+        return new Map(d.type.fields.slice(0, 4).map(field => [field.key, sample(field.type)]));
       }
       return d.name === "backend" ? "codex" : sample(d.type);
     case "record": {

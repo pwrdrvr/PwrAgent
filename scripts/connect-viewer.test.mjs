@@ -58,7 +58,7 @@ async function handshake(grantReduced, navigation = 4) {
   expect(init.profiles.get(3)).toBe(1);
   // Every view of a paired computer offers CONNECT. A thread view that did not
   // told the reader to update a current computer to open its localhost links.
-  expect(init.profiles.get(13)).toBe(12);
+  expect(init.profiles.get(13)).toBe(15);
   expect(init.pq).toBeUndefined();
   const server = respond(host, init, { ...init, profiles: new Map([[1, navigation], [2, 1]]) });
   deliver(encodeServerAccept(server.reply));
@@ -579,6 +579,8 @@ const unit = fc.oneof(
   fc.record({ kind: fc.constant("boundary") }),
   fc.record({ kind: fc.constant("item"), role: fc.constantFrom("user", "assistant", "tool"), text: fc.constantFrom("a", "λ", "😀", " ok") }),
   fc.record({ kind: fc.constant("more"), text: fc.constantFrom("b", "é", "😀") }),
+  // A steer can join the page before the answer beside it is complete.
+  fc.record({ kind: fc.constant("earlier"), text: fc.constantFrom("c", "語"), pick: fc.nat() }),
 );
 const stream = fc.record({
   units: fc.array(unit, { minLength: 1, maxLength: 16 }),
@@ -590,11 +592,11 @@ async function replayFeed({ units, sizes, fault }) {
   const bytes = text => new TextEncoder().encode(text).length;
   // The owner's stream as feed events and the changes each one implies.
   const events = [], expected = [];
-  let turn, turns = 0, items = 0, lengths = new Map(), last;
+  let turn, turns = 0, items = 0, last;
+  const lengths = new Map(), shown = [];
   for (const step of units) {
     if (step.kind === "turn" || !turn) {
       turn = "t" + ++turns;
-      lengths = new Map();
       last = undefined;
       events.push({ event: tuple(turn, []), change: [turn, true] });
       if (step.kind === "turn") continue;
@@ -603,13 +605,15 @@ async function replayFeed({ units, sizes, fault }) {
       events.push({ event: tuple(turn, []), change: [turn, false] });
     } else if (step.kind === "item" || !last) {
       const id = "i" + ++items, role = step.role ?? "assistant", text = step.text;
-      last = { id, role };
+      last = { id, role, turn };
+      shown.push(last);
       lengths.set(id, bytes(text));
       events.push({ event: tuple(turn, [tuple(id, role, text, "message", 0)]), change: [id, role, text, true] });
     } else {
-      const offset = lengths.get(last.id);
-      lengths.set(last.id, offset + bytes(step.text));
-      events.push({ event: tuple(turn, [tuple(last.id, last.role, step.text, "message", offset)]), change: [last.id, last.role, step.text, false] });
+      const grown = step.kind === "earlier" ? shown[step.pick % shown.length] : last;
+      const offset = lengths.get(grown.id);
+      lengths.set(grown.id, offset + bytes(step.text));
+      events.push({ event: tuple(grown.turn, [tuple(grown.id, grown.role, step.text, "message", offset)]), change: [grown.id, grown.role, step.text, false] });
     }
   }
   // An older turn, gap or resend follows the valid stream, keeping it
@@ -660,6 +664,12 @@ async function replayFeed({ units, sizes, fault }) {
       .toEqual({ cancels: Number(failed), changed: Number(failed) });
   } finally { peer.close(); }
 }
+
+it("lets a message grow after a later one joined the page", () => replayFeed({
+  units: [{ kind: "item", role: "assistant", text: "a" }, { kind: "turn" }, { kind: "item", role: "user", text: "a" },
+    { kind: "earlier", text: "語", pick: 0 }, { kind: "more", text: "b" }],
+  sizes: Array(16).fill(1), fault: undefined,
+}));
 
 it("applies exactly the owner's stream up to the first fault and retires the binding once", async () => {
   await fc.assert(fc.asyncProperty(stream, replayFeed), { numRuns: Number(process.env.MBT_RUNS ?? 5) });

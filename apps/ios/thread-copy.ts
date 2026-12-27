@@ -1,14 +1,23 @@
+import type { Picture } from "./pictures";
+import type { StepCount } from "./steps";
+
 /** One message as its owner sent it. Never changed in place: an edit is a new Row. */
 export type Row = {
   readonly key: string;
   readonly role: string;
   readonly origin?: string;
   readonly text: string;
-  readonly images?: number;
+  /** A saved copy, and an owner before CONNECT v13, only count them. */
+  readonly images?: number | readonly Picture[];
+  /** When it was sent, and what the turn did before it. */
+  readonly at?: number;
+  readonly steps?: StepCount;
   /** Messages can be missing between the row above and this one. */
   readonly gap?: true;
 };
 type Cursor = string | Uint8Array;
+/** Thinking is shown only while it is written. The step that it becomes holds it. */
+const lasts = ({ origin }: Row) => origin !== "thinking";
 
 /**
  * What this iPhone holds of one thread, oldest first. Rows from `fresh` down
@@ -37,6 +46,7 @@ export class ThreadCopy {
 
   /** What was exact a moment ago is a saved copy now. Every row stays. */
   disconnect() {
+    this.rows = this.lasting();
     this.fresh = this.rows.length;
     this.next = undefined;
     this.paged = false;
@@ -47,7 +57,7 @@ export class ThreadCopy {
    * Keeps about `most` rows above it, for a thread that stays open for days.
    */
   head(page: readonly Row[], next: Cursor | undefined, most = Infinity) {
-    const { rows, fresh } = this;
+    const { fresh } = this, rows = this.lasting();
     if (!next) return this.set(page.map(plain), 0, undefined, false);
     // The thread has only unshown activity here. Older pages hold the text.
     if (!page.length) return this.set(rows, rows.length, next, true);
@@ -84,7 +94,10 @@ export class ThreadCopy {
   /** The continuation expired. Rows above the newest page need another read. */
   expire() { this.next = undefined; }
 
-  append(row: Row) { this.rows = [...this.rows, row]; }
+  append(row: Row) { this.rows = [...this.lasting(), row]; }
+
+  /** The messages that stay. Thinking is always the newest row, so `fresh` holds without it. */
+  lasting() { return this.rows.every(lasts) ? this.rows : this.rows.filter(lasts); }
 
   /** Add text to a message. Returns the changed row. */
   grow(key: string, text: string) {
@@ -144,7 +157,27 @@ function mark([first, ...rest]: readonly Row[], gap: boolean): Row[] {
   return first ? [gap ? { ...first, gap: true } : plain(first), ...rest] : [];
 }
 
-export function same(a: Row, b: Row) {
-  return a.key === b.key && a.role === b.role && a.origin === b.origin && a.text === b.text
-    && a.images === b.images && a.gap === b.gap;
+/** Whether two rows show the same message. Its time and steps are drawn around it. */
+export function sameMessage(a: Row, b: Row) {
+  return a.key === b.key && a.role === b.role && a.origin === b.origin && a.text === b.text && sameImages(a.images, b.images);
+}
+
+function same(a: Row, b: Row) {
+  return sameMessage(a, b) && a.gap === b.gap && a.at === b.at
+    && (a.steps === b.steps || !!a.steps && !!b.steps && a.steps.count === b.steps.count && a.steps.failed === b.steps.failed
+      && a.steps.start === b.steps.start && a.steps.end === b.steps.end);
+}
+
+function sameImages(a: Row["images"], b: Row["images"]) {
+  return a === b || typeof a === "object" && typeof b === "object"
+    && a.length === b.length && a.every((picture, i) => picture.key === b[i]!.key);
+}
+
+const stored = new WeakMap<Row, Row>();
+/** A row as SQLite keeps it. The same row gives the same object, which is then not written again. */
+export function storable(row: Row): Row {
+  if (typeof row.images !== "object") return row;
+  let copy = stored.get(row);
+  if (!copy) stored.set(row, copy = { ...row, images: row.images.length });
+  return copy;
 }

@@ -2,7 +2,7 @@ import fc from "fast-check";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { body } from "@pwragent/federation/pwf3-navigation/wire";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
-import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3ProfileId, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { getPwf3Operation, validatePwf3Request } from "@pwragent/shared/contracts/pwf3-registry";
 import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import {
@@ -88,14 +88,22 @@ describe("shipping phone graph (separate from full graph contract client)", () =
     expect(unverified.wire.bytes.up).toBe(before);
   });
 
-  it("recovers a withheld delegated reply on a replacement route and ignores the old answer", async () => {
+  it.each([12, 14])("recovers a withheld delegated reply with CONNECT 15 to owner %i and ignores the old answer", async ownerVersion => {
     // Only this named dashboard debounce example uses fake timers. Generated
     // ordering cases do not advance time with frozen production deadlines.
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     onTestFinished(() => { vi.useRealTimers(); });
-    const g = await phoneGraph(fc.schedulerFor(Array.from({ length: 1000 }, (_, n) => n + 1)));
+    const g = await phoneGraph(fc.schedulerFor(Array.from({ length: 1000 }, (_, n) => n + 1)), 2, false, ownerVersion);
     const [owner, unrelated] = g.owners;
     const active = g.phone;
+    const versions = (phone: typeof active) => {
+      expect(phone.session.profiles?.get(Pwf3ProfileId.CONNECT)).toBe(15);
+      expect(g.links[0]!.client.profiles?.get(Pwf3ProfileId.CONNECT)).toBe(ownerVersion);
+      expect(g.links[0]!.server.profiles?.get(Pwf3ProfileId.CONNECT)).toBe(ownerVersion);
+      expect(phone.pin.scopes).toBe(7n);
+      expect(g.links[0]!.client.receiveScopes).toBe(7n);
+    };
+    versions(active);
     let shown: GatewayWindow | undefined;
     const dashboard = gatewaySession({ id: g.gateway.id } as Computer, active.viewer, {
       active: () => !active.session.signal.aborted, retained: () => shown,
@@ -133,6 +141,7 @@ describe("shipping phone graph (separate from full graph contract client)", () =
     g.clock.advance(50);
     g.clock.jump(-1000);
     const replacement = await g.dial();
+    versions(replacement);
     const receipt = await g.settle(replacement.viewer.read("command.receipt",
       tuple("turn.start", owner!.id, requestId(1), tuple(thread.id, thread.backend)), owner!.id));
     const replay = await g.settle(replacement.viewer.read("command.dispatch", params, owner!.id));

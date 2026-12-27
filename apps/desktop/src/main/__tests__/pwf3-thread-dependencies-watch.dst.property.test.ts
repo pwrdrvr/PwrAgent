@@ -106,7 +106,7 @@ describe("PWFv3 thread_dependencies watch DST & scaling audit", () => {
     });
   });
 
-  it("bounds retries when ERR_CURSOR_EXPIRED persists so it never loops infinitely", async () => {
+  it("caps immediate cursor-expiry retries, backs off, and stops on last detach", async () => {
     const runtime = new DesktopFederationRuntime();
     const target = { scope: "remote", instanceId: "owner_m2" } as const;
     vi.spyOn(runtime, "connectedPeerTargets").mockReturnValue([
@@ -133,11 +133,27 @@ describe("PWFv3 thread_dependencies watch DST & scaling audit", () => {
       ensureLocalInstanceId: () => "viewer_m5",
     });
 
-    runtime.setRemoteWindowEventSubscription(10, "owner_m2", FULL_DEPS_CAPS);
-    for (let i = 0; i < 10; i++) await flush();
-
-    // 1 initial attempt + at most 3 bounded retries = 4 total attempts.
-    expect(attempts).toBe(4);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      runtime.setRemoteWindowEventSubscription(10, "owner_m2", FULL_DEPS_CAPS);
+      await flush();
+      // The initial open and three immediate retries share one delayed retry.
+      expect(attempts).toBe(4);
+      for (const [delay, before] of [[500, 4], [1_000, 5], [2_000, 6]] as const) {
+        expect(vi.getTimerCount()).toBe(1);
+        await vi.advanceTimersByTimeAsync(delay - 1);
+        expect(attempts).toBe(before);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(attempts).toBe(before + 1);
+      }
+      runtime.clearRendererEventSubscriptions(10, "remote-window");
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(attempts).toBe(7);
+    } finally {
+      runtime.clearRendererEventSubscriptions(10, "remote-window");
+      vi.useRealTimers();
+    }
   });
 
   it("survives a ReplayLog overflow (>64 burst updates) over real PWFv3 transport and delivers subsequent updates", async () => {

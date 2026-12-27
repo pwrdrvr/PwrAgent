@@ -48,9 +48,9 @@ class PhoneWire implements PhoneTransport {
 /** Real viewer, phoneOptions, encrypted Sessions, gateway handlers and owner
  * adapters. Provider effects/receipt storage, the outer Access result and the
  * preview handoff port are controlled. No UI or physical device is exercised. */
-export async function phoneGraph(scheduler: fc.Scheduler, owners = 2, preview = false) {
+export async function phoneGraph(scheduler: fc.Scheduler, owners = 2, preview = false, ownerVersion = 12) {
   const clock = createSimulatedClock();
-  const t = await topology(gatewayId, Array.from({ length: owners }, (_, n) => ownerId(n)), undefined, preview);
+  const t = await topology(gatewayId, Array.from({ length: owners }, (_, n) => ownerId(n)), undefined, undefined, undefined, preview);
   t.reads.dispose();
   const bridge = t.gateway.connectBridge;
   const runtime = preview ? new DesktopFederationRuntime() : undefined;
@@ -147,7 +147,7 @@ export async function phoneGraph(scheduler: fc.Scheduler, owners = 2, preview = 
       await scheduler.schedule(Promise.resolve(), "owner answer " + owner.id);
       return result;
     });
-    const hop = await link(t.gateway, owner, 12);
+    const hop = await link(t.gateway, owner, ownerVersion);
     links.push(hop);
     trace(owner.id, hop.server);
   }
@@ -220,7 +220,7 @@ export async function phoneGraph(scheduler: fc.Scheduler, owners = 2, preview = 
     refresh() { t.refresh(); gatewayReads.refreshDashboard(); },
     async switchOwner() {
       links[0]!.close();
-      const hop = await link(t.gateway, t.owners[0]!, 12);
+      const hop = await link(t.gateway, t.owners[0]!, ownerVersion);
       links[0] = hop;
       trace(t.owners[0]!.id, hop.server);
       t.refresh();

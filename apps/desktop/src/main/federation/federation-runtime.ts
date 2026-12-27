@@ -1069,6 +1069,13 @@ type IncomingEventSubscription = {
 
 /** An owner feed this viewer holds open on a native link. */
 type NativeWatchTopic = OwnerEvent["interest"] | "operator";
+type NativeWatch = {
+  signal?: AbortSignal;
+  route?: string;
+  hasBase: boolean;
+  acknowledged: boolean;
+  suspend(): void;
+};
 
 type DesiredEventSubscription = {
   eventClasses: Set<FederationEventClass>;
@@ -2628,8 +2635,9 @@ export class DesktopFederationRuntime {
       this.directorySetWatches.set(instanceId, watch);
       this.sendDirectorySetSubscriptions();
     }
-    const native = this.nativeWatches.get(instanceId)?.get("directory_set")?.acknowledged;
-    return watch.live || native ? { generation: watch.generation } : undefined;
+    const native = this.nativeWatches.get(instanceId)?.get("directory_set");
+    const current = native ? native.hasBase && native.acknowledged && !native.signal?.aborted : watch.live;
+    return current ? { generation: watch.generation } : undefined;
   }
 
   /** What was read before this point may miss a change. */
@@ -2665,7 +2673,7 @@ export class DesktopFederationRuntime {
     consumerId: string,
     subscriptions: readonly FederationEventSubscription[],
   ): FederationEventSubscription[] {
-    const previous = this.aggregateDesiredEventSubscriptions();
+    const priorConsumer = this.desiredEventSubscriptions.get(consumerId);
     const normalized = new Map<
       FederationInstanceId,
       DesiredEventSubscription
@@ -2681,17 +2689,25 @@ export class DesktopFederationRuntime {
         eventClassSelections: normalizeEventClassSelections(eventClasses, subscription.eventClassSelections),
       }));
     }
+    const affected = new Set([...(priorConsumer?.keys() ?? []), ...normalized.keys()]);
+    const previous = this.aggregateDesiredEventSubscriptions(affected);
     if (normalized.size > 0) {
       this.desiredEventSubscriptions.set(consumerId, normalized);
     } else {
       this.desiredEventSubscriptions.delete(consumerId);
     }
-    const next = this.aggregateDesiredEventSubscriptions();
-    const sourceIds = new Set([...previous.keys(), ...next.keys()]);
-    for (const sourceInstanceId of sourceIds) {
+    const next = this.aggregateDesiredEventSubscriptions(affected);
+    for (const sourceInstanceId of affected) {
       if (
         equalEventSubscriptions(previous.get(sourceInstanceId), next.get(sourceInstanceId))
       ) {
+        // A renderer can already cover this chat's entire selection. Its
+        // marker subscription carries no approval bodies for the chat.
+        if (!consumerId.startsWith("renderer:")
+          && (priorConsumer?.get(sourceInstanceId)?.eventClasses.has("pending_requests")
+            || normalized.get(sourceInstanceId)?.eventClasses.has("pending_requests"))) {
+          this.nativePendingRequests.followedChanged(sourceInstanceId);
+        }
         continue;
       }
       this.sendDesiredEventSubscription(
@@ -4747,8 +4763,8 @@ export class DesktopFederationRuntime {
 
   /**
    * The owner serves `threadTodos.snapshot` and sends this viewer its deltas.
-   * Over a direct connection both ends read that connection's capabilities.
-   * Through a gateway, the owner's `todo_feed` acknowledgement is the proof:
+   * A native feed needs its own current ACK, even on a direct link.
+   * A legacy direct connection uses capabilities. Through a legacy gateway,
    * a relay that predates the class drops it, so the acknowledgement arrives
    * only when every hop relays deltas, and the owner sends deltas exactly to
    * subscriptions that carry the class. Until it arrives, and after the
@@ -4757,11 +4773,17 @@ export class DesktopFederationRuntime {
   remotePeerSupportsTodoFeed(target: FederationRemoteTarget): boolean {
     const instanceId = target.instanceId;
     if (this.todoQueueUnavailableInstance(target, "thread_todos") !== undefined) return false;
-    if (this.router?.getConnection(instanceId)) {
-      return this.directPeerAdvertises(instanceId, instanceId, "thread_todo_feed");
+    const direct = this.router?.getConnection(instanceId);
+    const hop = direct ? instanceId : this.nextHopPeerId(instanceId);
+    const native = this.nativeWatches.get(instanceId)?.get("todo_feed");
+    const connection = direct ?? (hop ? this.router?.getConnection(hop) : undefined);
+    if (native || connection?.wireVersion === 3) {
+      return !!native?.acknowledged && native.hasBase && !native.signal?.aborted && hop !== undefined && native.route === hop
+        && (!direct || direct.capabilities.includes("thread_todo_feed"));
     }
+    if (direct) return this.directPeerAdvertises(instanceId, instanceId, "thread_todo_feed");
     const route = this.todoFeedWatches.get(instanceId)?.route;
-    return route !== undefined && route === this.nextHopPeerId(instanceId);
+    return route !== undefined && route === hop;
   }
 
   /**
@@ -11289,7 +11311,9 @@ export class DesktopFederationRuntime {
     >();
     for (const subscriptions of this.desiredEventSubscriptions.values()) {
       // A single route change only needs the subscriptions for that route.
-      for (const sourceInstanceId of owners ?? subscriptions.keys()) {
+      const keys = owners && owners.size < subscriptions.size ? owners : subscriptions.keys();
+      for (const sourceInstanceId of keys) {
+        if (owners && !owners.has(sourceInstanceId)) continue;
         const subscription = subscriptions.get(sourceInstanceId);
         if (!subscription) continue;
         const current = aggregated.get(sourceInstanceId);
@@ -11347,20 +11371,24 @@ export class DesktopFederationRuntime {
     // Require a successful send and a connected, capable owner; sequenced
     // streams must additionally have recovered any detected gap. A native owner
     // acknowledges its thread-list watch, or announces no rows at all.
-    const native = Boolean(this.nativeWatches.get(instanceId)?.get("thread_list")?.acknowledged);
-    return (native || this.sentNavigationSubscriptions.has(instanceId))
-      && Boolean(this.desiredEventSubscriptions.get(REMOTE_THREAD_SUMMARY_EVENT_CONSUMER_ID)
-        ?.get(instanceId)?.eventClasses.has("navigation"))
+    const watch = this.nativeWatches.get(instanceId)?.get("thread_list");
+    if (!this.desiredEventSubscriptions.get(REMOTE_THREAD_SUMMARY_EVENT_CONSUMER_ID)
+      ?.get(instanceId)?.eventClasses.has("navigation")) return false;
+    if (watch) {
+      if (!watch.hasBase || !watch.acknowledged || watch.signal?.aborted) return false;
+      // Mounted rows ask once per owner. Avoid rebuilding the directory for each one.
+      const supports = (capability: FederationCapability) => connectedPeer
+        ? connectedPeer.target.instanceId === instanceId && connectedPeer.capabilities.includes(capability)
+        : this.remoteTargetSupportsCapability({ scope: "remote", instanceId }, capability);
+      return supports("event_subscriptions") && supports("thread_navigation");
+    }
+    return this.sentNavigationSubscriptions.has(instanceId)
       && (connectedPeer ? [connectedPeer] : this.connectedPeerTargets()).some((peer) => peer.target.instanceId === instanceId
         && peer.capabilities.includes("event_subscriptions"))
-      && (native || !this.desiredEventStreams.has(instanceId) || this.receivedEventStreams.has(instanceId));
+      && (!this.desiredEventStreams.has(instanceId) || this.receivedEventStreams.has(instanceId));
   }
 
-  private readonly nativeWatches = new Map<string, Map<NativeWatchTopic, {
-    signal?: AbortSignal;
-    acknowledged?: boolean;
-    suspend(): void;
-  }>>();
+  private readonly nativeWatches = new Map<string, Map<NativeWatchTopic, NativeWatch>>();
 
   private clearNativeWatches(peer: string) {
     this.nativeEventSubscriptions.clear(peer);
@@ -11383,7 +11411,7 @@ export class DesktopFederationRuntime {
       return [...threads.values()];
     },
     read: (instanceId, query) => this.requestOperatorQuestionOperation({ scope: "remote", instanceId }, "listPending", query),
-    connected: owner => Boolean(this.nativeWatches.get(owner)?.get("operator")),
+    connected: owner => Boolean(this.nativeWatches.get(owner)?.get("operator")?.hasBase),
     emit: (instanceId, { backend, notification }) => this.notifyRemoteBackendEventListeners({
       backend, federationTarget: { scope: "remote", instanceId },
       notification: sanitizeFederatedNotificationImageContent(notification, instanceId),
@@ -11428,12 +11456,11 @@ export class DesktopFederationRuntime {
         throw error;
       }
     }
-    if (!client || client.threadsVersion < 5 || client.sessionSignal?.aborted) return;
-    const watches = this.nativeWatches.get(peer) ?? new Map<NativeWatchTopic, {
-      signal?: AbortSignal;
-      acknowledged?: boolean;
-      suspend(): void;
-    }>();
+    if (!client || client.threadsVersion < 5 || client.sessionSignal?.aborted) {
+      this.clearNativeWatches(peer);
+      return;
+    }
+    const watches = this.nativeWatches.get(peer) ?? new Map<NativeWatchTopic, NativeWatch>();
     this.nativeWatches.set(peer, watches);
     const topics: NativeWatchTopic[] = control
       ? ["identity", "shutdown"]
@@ -11444,7 +11471,7 @@ export class DesktopFederationRuntime {
       // Navigation subscribers learn from a legacy peer that a thread began or
       // stopped waiting. A native peer reports it on this feed.
       if (topic === "operator") {
-        return wanted.has("navigation")
+        return (wanted.has("navigation") || wanted.has("pending_requests"))
           && this.remoteTargetSupportsCapability(target, "event_subscriptions")
           && this.remoteTargetSupportsCapability(target, "thread_detail")
           && this.remoteTargetSupportsCapability(target, "operator_requests")
@@ -11475,28 +11502,16 @@ export class DesktopFederationRuntime {
     for (const topic of topics) {
       const existing = watches.get(topic);
       const want = wantsTopic(topic);
-      if (existing && want && existing.signal === client.sessionSignal) {
-        if (topic === "todo_feed" && existing.acknowledged) {
-          const watch = this.todoFeedWatches.get(peer);
-          const route = this.nextHopPeerId(peer);
-          if (watch && route !== undefined && watch.route !== route) {
-            watch.route = route;
-            this.notifyRemoteBackendEventListeners({
-              backend: "codex",
-              federationTarget: { scope: "remote", instanceId: peer },
-              notification: { method: THREAD_TODO_FEED_ACKNOWLEDGED_METHOD, params: { reason: "subscribed" } },
-            });
-          }
-        }
-        continue;
-      }
+      const route = want && topic === "todo_feed" && this.router
+        ? this.router.getConnection(peer) ? peer : this.nextHopPeerId(peer)
+        : undefined;
+      if (existing && want && existing.signal === client.sessionSignal && existing.route === route) continue;
       watches.delete(topic);
       existing?.suspend();
       if (!want) continue;
       let suspended = false;
       let retryAttempt = 0;
       let cursorRetries = 0;
-      let retryPending = false;
       let retryTimer: ReturnType<typeof setTimeout> | undefined;
       let stream: ReturnType<DesktopNativeClient["watchOwner"]> | undefined;
       const clearRetry = () => {
@@ -11514,9 +11529,12 @@ export class DesktopFederationRuntime {
       };
       const handle = {
         signal: client.sessionSignal,
+        route,
+        hasBase: false,
         acknowledged: false,
         suspend: () => {
           suspended = true;
+          if (topic === "operator") this.nativePendingRequests.disconnected(peer);
           clearRetry();
           client.sessionSignal?.removeEventListener("abort", onAbort);
           stream?.suspend();
@@ -11527,47 +11545,26 @@ export class DesktopFederationRuntime {
         && !client.sessionSignal?.aborted;
       const start = () => {
         if (!current()) return;
-        let activeStream: ReturnType<DesktopNativeClient["watchOwner"]> | undefined;
         const failed = (error?: unknown) => {
           if (stream !== activeStream || !current()) return;
+          handle.hasBase = false;
           handle.acknowledged = false;
           const code = errorCodeOf(error);
-          if (topic === "thread_dependencies") {
-            if (code === WireErrorCode.ERR_CURSOR_EXPIRED && cursorRetries < MAX_CURSOR_EXPIRED_RETRIES) {
-              if (retryPending) return;
-              retryPending = true;
-              cursorRetries += 1;
-              queueMicrotask(() => {
-                retryPending = false;
-                if (stream === activeStream && current()) void activeStream?.resume().catch(failed);
-              });
-              return;
-            }
-            stream = undefined;
-            client.sessionSignal?.removeEventListener("abort", onAbort);
-            if (code !== undefined && wireRetryable[code as WireErrorCode] === false) {
-              activeStream?.suspend();
-              watches.set(topic, { signal: client.sessionSignal, acknowledged: false, suspend() {} });
-              return;
-            }
-            watches.delete(topic);
-            if (!watches.size && this.nativeWatches.get(peer) === watches) this.nativeWatches.delete(peer);
-            return;
-          }
           stream = undefined;
+          activeStream.suspend();
+          if (topic === "operator") this.nativePendingRequests.disconnected(peer);
           if (topic === "shutdown") this.shutdown.disconnected(peer);
-          if (code !== undefined && wireRetryable[code as WireErrorCode] === false) {
-            activeStream?.suspend();
-            client.sessionSignal?.removeEventListener("abort", onAbort);
-            watches.set(topic, { signal: client.sessionSignal, acknowledged: false, suspend() {} });
+          // Keep the handle (and its abort listener) as a denial for this
+          // session. Replaying unchanged demand cannot reopen it.
+          if (code !== undefined && wireRetryable[code as WireErrorCode] === false) return;
+          if (topic === "thread_dependencies" && code === WireErrorCode.ERR_CURSOR_EXPIRED
+            && cursorRetries < MAX_CURSOR_EXPIRED_RETRIES) {
+            cursorRetries++;
+            queueMicrotask(start);
             return;
           }
-          if (code === WireErrorCode.ERR_PEER_DISCONNECTED || code === WireErrorCode.ERR_PEER_OFFLINE) {
-            client.sessionSignal?.removeEventListener("abort", onAbort);
-            watches.delete(topic);
-            if (!watches.size && this.nativeWatches.get(peer) === watches) this.nativeWatches.delete(peer);
-            return;
-          }
+          // A routed owner can go offline without losing the gateway link.
+          // Keep one retry owner until the route or last consumer goes away.
           const delayMs = Math.min(15_000, 500 * (2 ** Math.min(retryAttempt, 5)));
           retryAttempt += 1;
           clearRetry();
@@ -11579,19 +11576,21 @@ export class DesktopFederationRuntime {
         };
         const received = <T>(deliver: (event: T) => void) => (event: T) => {
           if (stream !== activeStream || !current()) return;
-          cursorRetries = 0;
-          retryAttempt = 0;
+          // The initial read also lands here, before the subscription can
+          // be refused. Only an ACK proves progress for the retry budget.
+          handle.hasBase = true;
           deliver(event);
         };
+        let recovering = false;
         const acknowledged = () => {
           if (stream !== activeStream || !current()) return;
+          if (handle.acknowledged) return;
+          recovering = false;
           handle.acknowledged = true;
           cursorRetries = 0;
           const recovered = retryAttempt > 0;
           retryAttempt = 0;
           if (topic !== "todo_feed") return;
-          const watch = this.todoFeedWatches.get(peer);
-          if (watch) watch.route = this.nextHopPeerId(peer);
           this.notifyRemoteBackendEventListeners({
             backend: "codex", federationTarget: { scope: "remote", instanceId: peer },
             notification: { method: THREAD_TODO_FEED_ACKNOWLEDGED_METHOD, params: { reason: "subscribed" } },
@@ -11603,14 +11602,31 @@ export class DesktopFederationRuntime {
             });
           }
         };
-        activeStream = topic === "operator"
+        const activeStream: ReturnType<DesktopNativeClient["watchOwner"]> = topic === "operator"
           ? client.subscribeChanges({ topic }, () => {
             // Whatever changed before this snapshot was not announced.
-            if (stream === activeStream && current()) this.receiveNativeOperatorChange(peer, { reason: "requests" });
+            if (stream !== activeStream || !current()) return;
+            handle.hasBase = true;
+            this.receiveNativeOperatorChange(peer, { reason: "requests" });
           }, received(({ kind, thread }) =>
             this.receiveNativeOperatorChange(peer, { reason: kind, ...thread })), failed)
           : client.watchOwner(topic, received(event => this.receiveNativeOwnerEvent(peer, event)), failed, acknowledged);
         stream = activeStream;
+        activeStream.observeWatch?.({
+          // watchOwner already accepts an ACK callback. subscribeChanges only
+          // reports the operator snapshot, which can precede a refused open.
+          acknowledged: topic === "operator" ? acknowledged : undefined,
+          reset: () => {
+            if (stream !== activeStream || !current()) return;
+            // Give a reset one immediate replacement. A second reset before
+            // the ACK must return to the same backoff as a failed open.
+            if (recovering) throw new CommandError(WireErrorCode.ERR_CURSOR_EXPIRED);
+            recovering = true;
+            handle.acknowledged = false;
+            handle.hasBase = false;
+            if (topic === "operator") this.nativePendingRequests.disconnected(peer);
+          },
+        });
         void activeStream.resume().catch(failed);
       };
       watches.set(topic, handle);

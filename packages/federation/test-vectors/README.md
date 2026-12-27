@@ -31,6 +31,11 @@ CONNECT v11 adds the `connect.inbox` family, and an optional `inbox` field to th
 
 CONNECT v12 adds no operation. It adds the optional `connectSteer` field to `turn.start` and the optional `working` field to `thread.history`. Both suffixes are removed for the historical comparison. [The steering test](../../../apps/desktop/src/main/__tests__/connect-steer.property.test.ts) runs the phone's request through the owner's inbox and queue, and [the page tests](../../../scripts/connect-ios.test.mjs) check that neither field reaches a computer on v11.
 
+CONNECT v13 adds the `get` variant of `connect.image` and the optional `pictures` field of `thread.history`. The compatibility test removes that field and finds the published signatures.
+
+CONNECT v14 adds no operation. It adds the optional `activity` and `steps` fields to `thread.history`, which the same test removes. [The activity test](../../../apps/desktop/src/main/__tests__/connect-activity.property.test.ts) interleaves reads, pushed text and a provider whose history lags.
+CONNECT v15 adds the `connect.voice` family: `status`, `start`, `pull`, `push` and `end`. Its five signatures are pinned with the extensions. Only a phone and its verified ingress offer v15, so desktop links keep selecting v14.
+
 ## Executable examples
 
 The [application JSON](../../shared/src/contracts/pwf3-golden-vectors.json) holds 39 valid and 13 invalid or denied examples. Vitest checks the production TypeScript encoder, the shared schema codec, the desktop history projection and two Python producers. The application Python script constructs integer maps and expected errors from fixed inputs, including dispatch hash inputs, independently of JSON field order and the live registry. Swift decodes the same bytes, maps the expected names to explicit positions and checks the negative rules against their positive controls. Run Swift separately on a Swift host. The iOS application uses a TypeScript client behind a Swift shell. The standalone reader does not exercise that app.

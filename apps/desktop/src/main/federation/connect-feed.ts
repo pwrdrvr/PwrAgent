@@ -1,4 +1,6 @@
+import { liveAuthor } from "./connect-activity";
 import type { HistoryPosition } from "./connect-history";
+import type { LivePiece } from "./connect-live";
 import { NativeSubscriptionServer } from "@pwragent/federation/pwf3-transport/native-subscriptions-server";
 import { ReplayLog } from "@pwragent/federation/pwf3-transport/replay-log";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
@@ -10,8 +12,14 @@ import { Pwf3CollectionId } from "@pwragent/shared/contracts/pwf3";
 // even when the change raced the initial read and SUB_OPEN.
 export class ConnectFeed {
   readonly server: NativeSubscriptionServer;
-  readonly log = new ReplayLog<unknown, unknown>(null, () => null, 1);
+  readonly log = new ReplayLog<unknown, unknown>(null, () => null, 64);
   thread?: string;
+  /** Set once a page has shown this phone what a turn does. */
+  private live = false;
+  /** A live row that the page could not hold. The next page brings its text. */
+  private missing?: string;
+  // Which provider page held the steps before each message it showed.
+  private readonly steps = new Map<string, { before?: string; limit: number }>();
   private remove?: ReturnType<NativeSubscriptionServer["register"]>;
   // Retain the reader's older anchor across live refreshes of the head.
   private head?: { anchor: string; cursor: HistoryPosition };
@@ -42,6 +50,33 @@ export class ConnectFeed {
     return this.earlier?.anchor === anchor ? this.earlier.cursor : undefined;
   }
 
+  /** The newest page now shows a running turn as far as `missing` allows. */
+  follow(missing: string | undefined) {
+    this.live = true;
+    this.missing = missing;
+  }
+
+  push({ id, kind, offset, added }: LivePiece) {
+    if (!this.live || id === this.missing) return;
+    const { role, origin } = liveAuthor[kind];
+    this.log.append({ turnId: id, items: [{ itemId: id, role, origin, content: added, offset }] });
+  }
+
+  /** Ask a phone that shows the steps of this thread to read them again. */
+  stepped() {
+    if (this.live) this.log.rotate();
+  }
+
+  listSteps(ids: Iterable<string>, page: { before?: string; limit: number }) {
+    for (const id of ids) {
+      this.steps.delete(id);
+      this.steps.set(id, page);
+      if (this.steps.size > 4096) this.steps.delete(this.steps.keys().next().value!);
+    }
+  }
+
+  stepsPage(key: string, id: string) { return key === this.thread ? this.steps.get(id) : undefined; }
+
   // A direct phone owns its session. A routed phone shares a gateway link,
   // so its feed is bound to the caller that link attested instead.
   constructor(private readonly session: Session, private readonly routed?: {
@@ -60,6 +95,13 @@ export class ConnectFeed {
     this.remove = undefined;
     this.head = undefined;
     this.earlier = undefined;
+    this.forget();
+  }
+
+  private forget() {
+    this.live = false;
+    this.missing = undefined;
+    this.steps.clear();
   }
 
   select(thread?: { threadId: string; backend: string }) {
@@ -69,6 +111,7 @@ export class ConnectFeed {
       this.thread = key;
       this.head = undefined;
       this.earlier = undefined;
+      this.forget();
       this.log.rotate();
       this.remove = this.server.register(this.routed?.caller ?? this.session.peer!, {
         owner: this.session.localId, topic: thread ? "thread" : "collection",

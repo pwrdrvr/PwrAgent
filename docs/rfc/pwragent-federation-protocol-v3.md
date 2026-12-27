@@ -550,8 +550,8 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | Offer | Core features | Profiles | Scope ceiling |
 |---|---|---|---:|
 | Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
-| Current desktop | `0x5ed` | `{1:2,2:17,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:3,12:1,13:12}` | 8191 |
-| Verified phone | `0x120` | `{1:5,2:1,3:1,13:12}` | 15 |
+| Current desktop | `0x5ed` | `{1:2,2:17,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:3,12:1,13:14}` | 8191 |
+| Verified phone | `0x120` | `{1:5,2:1,3:1,13:15}` | 15 |
 
 - *Desktop.* Clear bit 0 when compression is disabled (`0x5ec`). Set bit 9 only while a native QUIC link is available (`0x7ed` with compression).
 - *Verified phone.* The iPhone and the gateway's phone ingress each make this offer. The gateway includes profile 13 only after it verifies Cloudflare Access (§11.3.2), and the phone omits it while pairing. The device pin grants read (3) or read and send (15).
@@ -646,7 +646,7 @@ T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demons
 | 10 REALTIME_PTY | 7 for relay or rebind | 64 | Q, D, `relay.pty` | R→O via optional G | §8.8 terminal control and Lane 4 |
 | 11 REALTIME_TCP | 7 for relay | 128 | Q, D, `relay.tcp` | R→O via optional G | §8.8 service lease and Lane 4 |
 | 12 RESOURCE_CHECKOUTS | — | 1024 | Q, D | R→O | authority v2 state / allocation and generation |
-| 13 CONNECT | — | 3, 7 or 15 within current grants | v2 Lanes 2–3, v3 conditional owner head reads, v5 routed thread access, v6 removal of one owner’s dashboard rows (phone ingress only), v7 routed actions, v8 localhost pages (phone ingress only), v9 message images, v10 new-thread settings, v11 action inbox, v12 steering | client↔gateway↔owner | trusted dashboard and thread access (§11.3.2) |
+| 13 CONNECT | — | 3, 7 or 15 within current grants | v2 Lanes 2–3, v3 conditional owner head reads, v5 routed thread access, v6 removal of one owner’s dashboard rows (phone ingress only), v7 routed actions, v8 localhost pages (phone ingress only), v9 message images, v10 new-thread settings, v11 action inbox, v12 steering, v13 transcript pictures, v14 turn activity, v15 live voice (phone ingress only) | client↔gateway↔owner | trusted dashboard and thread access (§11.3.2) |
 | 1 NAVIGATION + admin policy | — | 4096 | Q, D | R→O/G | host, peer and Outpost administration, including shutdown and update snapshots |
 
 Every collection additionally requires profile 1. Bit 2 gates RangeUnchanged and Delta for all collections. Without it return Page or Unchanged. Require bit 5 for cancellable operations and propagate RPC_CANCEL with the original route. Composite operations require the union of prerequisites, e.g. Git write for a Factory PR, profile 2 v2 and blob-write for attached files, transcript access for transcript media. Preserve stricter operation-specific policy. The table assigns **new** native semantics to existing numbers. No grant is inferred from a legacy capability.
@@ -1043,7 +1043,7 @@ Lane 5 BLOB_CHUNK contains only `u64_be(offset) || raw bytes`. Enforce ordered o
 
 **File delivery.** For `filePush`, the desktop hashes an open source file before preparation and streams from that handle. The owner reserves disk capacity and stages the data on the destination volume. An ACK covers only contiguous written bytes. A reconnect can rewind to a proven prefix under the same authenticated caller and reference. After digest verification, `resource.commit` seals the stage for one authorized `file.push` claim. Publication must be atomic and preserve existing destinations. Abort, release of an unclaimed stage, grant loss and expiry clean up private files. Results carry an exact nonnegative integer byte count through `2^53 - 1`. Transfers above `2^32 - 1` bytes require bit 10 on every hop at preparation because earlier implementations validate receipts as u32.
 
-**One exception: images in a phone message.** The verified phone offer stops at THREADS_CORE v1, which has no `resource.*` methods (§6.1). With CONNECT ≥9 the phone sends these images in bounded `connect.image` Lane 2 calls instead, including to another owner through its gateway (§11.3.2). The exception covers no other file and no other device.
+**One exception: images in a phone message.** The verified phone offer stops at THREADS_CORE v1, which has no `resource.*` methods (§6.1). With CONNECT ≥9 the phone sends these images in bounded `connect.image` Lane 2 calls instead, and with CONNECT ≥11 it reads the pictures of a message the same way, including to another owner through its gateway (§11.3.2). The exception covers no other file and no other device.
 
 ### 8.8 Terminal and service streams
 
@@ -1443,6 +1443,24 @@ A stream change is `{stream: u32, data?: bstr 1–32768, end?, reset?, hold?}`. 
 * *Lifetime.* A link belongs to one session and is never resumed. It ends on `close`, when the session ends, or after 45 seconds without a call. A phone may hold two.
 * *Versions.* Desktop links never carry `connect.link`, whichever version they negotiate. A gateway on v8 opens pages from any owner that can forward a port to it. The gateway terminates phone calls locally. On a native owner leg it uses profile 11 controls and Lane 4 data, including through a relay. Only the standalone legacy transport uses service RPC envelopes.
 
+**Live voice (CONNECT ≥15, verified phone ingress).** A phone holds a voice call with the gateway it is paired with. Audio never crosses PWF3: it travels between the phone and the realtime service over WebRTC. `connect.voice` (mask 3, Lane 2, gateway-terminated like `connect.link`) carries the rest.
+
+| Tag | Params | Result |
+|---|---|---|
+| `status` | — | `ready`, `busy`, `old-codex` or `signed-out`, whether this pairing may act, and a sentence for the person |
+| `start` | call ID, SDP offer, whether the person allows spoken approvals | Empty. The SDP answer arrives as an event |
+| `pull` | call ID, connection number, last sequence number that the phone holds | Up to 64 events. The gateway holds an empty pull for 8 s |
+| `push` | call ID, connection number and exactly one change: speaker, microphone, mute, screen, thread on screen, typed text, a dismissed question, or the switch for spoken approvals | Empty |
+| `end` | call ID | Empty |
+
+* *Events.* `answer`, `live`, `said`, `thinking`, `tool`, `threads`, `open`, `ask` and `ended`. They are numbered from one. A `pull` acknowledges every event up to its `after`, and an event that may have been delivered never changes. A phone that reconnects therefore misses none and applies none twice.
+* *One call.* The gateway has one voice session, shared by its own windows, dictation and every phone. A call belongs to the phone's device key, not to a connection. The same key replaces its own call. A repeated `start` with the same ID starts nothing.
+* *Order.* The phone counts its connections in a call from one. The gateway refuses a `pull` or `push` from a lower number than it has seen, because a broken connection can still deliver what it held.
+* *Loss.* While no connection speaks for the phone, the call holds no rights. After 20 s without a phone it ends. The gateway stops the service session on every end, and repeats a stop that failed.
+* *Rights.* A tool acts with the live pairing grant on the named computer. Another computer's rows are passed on only while that computer itself answers this phone's summary read. Approvals and to-do actions on another computer are the phone's own `connect.inbox` and `command.dispatch` calls, so that computer's checks apply unchanged.
+* *Consent.* The voice cannot approve. It can only have one request read out. [Phone voice](../native-live-voice.md#phone-voice) gives the rules for the spoken yes.
+* *Versions.* Desktop links stay on v14 and never carry `connect.voice`. A phone on v15 that finds an older gateway says that PwrAgent on the computer needs an update.
+
 **Images in a message (CONNECT ≥9, verified phone ingress).** A phone sends the images of one message ahead of it, then names them in the turn. This is the only exception to the Lane 5 rule in §8.7. `connect.image` (mask 7, routed like the CONNECT v7 calls) has two variants:
 
 | Tag | Params | Result |
@@ -1450,13 +1468,33 @@ A stream change is `{stream: u32, data?: bstr 1–32768, end?, reset?, hold?}`. 
 | `check` | a thread, or a backend and optional model for a new one | `{refusal?: text}`, a sentence for the person |
 | `put` | SHA-256 of the image, `image/png` or `image/jpeg`, length up to 5 MiB, offset, up to 60 KiB of bytes | `{complete: bool}` |
 
-Offsets are multiples of 60 KiB, and only the last piece is shorter. `turn.start` then adds input field 23, `connectImages`: up to eight `{digest, mediaType}` rows in order. The command hash covers them, so a turn is bound to exact bytes. The text may be empty when images are present. `thread.history` accepts field 6, `images: true`, and then adds to a message the number of images it has. The pictures themselves are not returned.
+Offsets are multiples of 60 KiB, and only the last piece is shorter. `turn.start` then adds input field 23, `connectImages`: up to eight `{digest, mediaType}` rows in order. The command hash covers them, so a turn is bound to exact bytes. The text may be empty when images are present. `thread.history` accepts field 6, `images: true`, and then adds to a message the number of images it has. CONNECT v11 names them instead.
 
 * *Repeats.* A piece is stored by content, so sending it again changes nothing, and the first piece reports an image that the owner already holds. The owner looks up the durable receipt before the images. A repeated `turn.start` returns its receipt after the images are gone, and a different payload under that ID is a conflict.
 * *Authority.* The owner of the thread checks grant 7 on every call and again after each wait, and it checks the model when the turn arrives as well as on `check`. A phone can only name images that it sent. It never sends a path, a name or a URL.
 * *Storage.* Pieces stay in the owner's memory: 40 MiB and 32 images per phone, 120 MiB in all, dropped after ten idle minutes. An accepted turn does not drop its images, because the phone may have been told that one is `complete` for another message. An owner that is full drops used images first, then the same phone's oldest, or answers busy. An authorized turn checks each digest, file signature and pixel count, then decodes the image and stores it like any other attachment.
 * *Refusals.* A refusal of a turn for its images has a message and proves that the turn was not accepted. Any other failure is ambiguous, and the phone looks up the receipt.
 * *Versions.* Links between computers offer v9. A caller never sends these fields on a lower version. The phone says which computer needs an update and still sends text there.
+
+**Pictures in a transcript (CONNECT ≥13, verified phone ingress).** `thread.history` accepts field 9, `pictures: true`, in place of field 6. Each message with images then has field 6 as an array of up to 255 rows `{1: ref, 2?: width, 3?: height, 4?: source, 5?: alt}`. `ref` is 16 bytes that only its owner can make: a truncated SHA-256 over the thread, the message and the picture's address there. `source` is the absolute address of a picture that the message's own text embeds, so the phone can put it in that place. When an owner splits a long message into parts, its first part has the rows. Rows count toward the size of a page. A row whose `source` or `alt` would take a message's rows past 12 KiB goes without it. The variant `get` of `connect.image` reads one, with mask 3 and the routing of the other two:
+
+| Tag | Params | Result |
+| --- | --- | --- |
+| `get` | the thread, the message ID, `ref`, `preview` or `full`, offset | `{digest, mediaType, length, data, reduced?: true}`, up to 60 KiB of bytes |
+
+* *Authority.* Reading a picture takes what reading its message takes. The owner checks the thread and the grant on every call and again after it reads the file. A phone never sends a path, a name or a URL, and a `ref` from another thread or message finds nothing. The owner serves only what its own transcript shows, from the folders that its desktop window may read for that thread.
+* *Consistency.* Every piece carries the digest and length of the whole file. The phone drops a picture whose pieces disagree. The owner keeps a file that is being read in memory, 64 MiB in all, for about a minute after its last piece.
+* *Size.* A `preview` is scaled for an inline frame when that saves enough. `reduced` says so. Without it the preview is the original, and the phone does not read it twice.
+* *Restart.* An owner that no longer knows a `ref` looks for it on the thread's newest page, then answers `ERR_RESOURCE_NOT_FOUND`.
+* *Versions.* A caller never sends field 9 or `get` below v13. The phone asks a v9 to v12 owner for the count and shows that.
+
+**What a turn did (CONNECT ≥14, verified phone ingress).** `thread.history` accepts field 10, `activity: true`, with fields 7 and 9. It adds no operation.
+
+* *Messages.* A message then has field 7, the time in milliseconds when it was sent or finished, and field 8, `{1: count, 2?: failed, 3?: start, 4?: end}`, for the steps between it and the message before it. A step is one tool call or one stretch of thinking. An unknown time is absent.
+* *Newest page.* Field 6 is `{1?: since, 2?: steps, 3?: latest}`: when the running turn started, the count of the steps after the newest message, and up to 8 of the latest steps while the thread works. Rows are `{1: kind, 2: label, 3?: status, 4?: start, 5?: end, 6?: text}`, without text here. They use only the room that the messages leave.
+* *Steps on demand.* Field 11, `steps: true`, with `beforeTurnId` set to a message ID, returns no turns and field 7, `{1: rows, 2?: omitted}`: the steps before that message, with up to 2,000 UTF-16 units of text each. The reply holds at most 200 rows and 48 KiB, and the newest rows win. The owner reads its provider again and checks access before and after. Its page cache holds counts and times, never a label, a path or output.
+* *Text of a running turn.* The owner appends text to the thread feed as its provider writes it. An answer uses its message ID. Thinking uses role `tool` and origin `thinking`, in rows of up to 2,000 units, of which only the latest matters. The newest page contains all text sent up to its cursor, so a later append always continues it, also when a later message such as a steer follows that text. The page keeps the newest finished message of a turn that the provider's history does not list yet. A tool call that starts resets only the feeds that asked with field 10, once per 300 ms, and never a list or dashboard. An owner that did not see the start of a message sends nothing until its history has the message. A message over 16,000 units also waits for that.
+* *Versions.* A caller never sends field 10 or 11 below v14, and the owner appends text only for a phone that asked with field 10.
 
 **What a new thread runs with (CONNECT ≥10, verified phone ingress).** A phone can choose the model, reasoning effort, speed, access, workspace and environment of a thread it starts. It adds no operation.
 
@@ -1494,7 +1532,7 @@ Offsets are multiples of 60 KiB, and only the last piece is shorter. `turn.start
 * *Request.* `turn.start` adds input field 25, `connectSteer: true`. The command hash covers it, and `queuePolicy` stays `queue`. The receipt, its lookup and its retention are those of any other `turn.start`.
 * *Meaning.* The reply enters the thread's queue in order. At the head it joins the running turn, or starts one if none runs. It therefore needs no expected turn, and a turn that ends on the way cannot lose it. Where the provider cannot steer, or while the turn compacts, it waits like a queued reply.
 * *Answer.* The owner waits up to 2 seconds for the running turn to take the reply. The receipt is then `dispatched` and names that turn. Otherwise it is `accepted` and names the queue entry.
-* *Versions.* Links between computers offer v12. A caller never sends either field on a lower version, and the phone then queues every reply.
+* *Versions.* Links between computers offer v12 or later. A caller never sends either field on a lower version, and the phone then queues every reply.
 
 ### 11.4 Graph acceptance gate
 
@@ -1511,7 +1549,7 @@ Connect a phone client C to G1 with owners A and B. Add G2, a G1–G2 link and p
 - The [Tier 2 verification record](../pwf3-tier2-verification.md) (2026-12-23) holds the commits, commands, results and limits. It stops at CONNECT v8.
 - The [owner evidence map](../pwf3-tier2-owner-evidence.md) (2026-12-24, at `f130a3c729`) sorts 86 queries and 165 commands by whether a production owner or only a bound port was behind the test. In seven families (to-do, review, schedule, dependency, notification, queue and checkout) it runs one command each through the failure cases below and reads the result from the owner's own state.
 
-**Changes since the map.** At `d80840ba56` (2026-12-25) the registry has 87 queries and 167 commands. It added `setup.proposals`, `setup.decide` (#5824) and `messaging.unbind` (#5735), and removed none. The current desktop offer (§6.1) rose from THREADS_CORE v5, MESSAGING v2 and CONNECT v9 to v11, v3 and v10. The dispatch tests read the live registry, so they include the three additions. The map does not. Later work, such as chunked `domain.read` replies (#5825) and pull request merge methods (#5831), has its own tests. The map records no real effect for any Git or forge write. The #5831 tests run the owner's merge rules against a stubbed forge, so they add none.
+**Changes since the map.** At `d80840ba56` (2026-12-25) the registry has 87 queries and 167 commands. It added `setup.proposals`, `setup.decide` (#5824) and `messaging.unbind` (#5735), and removed none. The desktop offer (§6.1) rose from THREADS_CORE v5, MESSAGING v2 and CONNECT v9 to v11, v3 and v10. CONNECT has since reached v11 (transcript pictures, §11.3.2). The dispatch tests read the live registry, so they include the three additions. The map does not. Later work, such as chunked `domain.read` replies (#5825) and pull request merge methods (#5831), has its own tests. The map records no real effect for any Git or forge write. The #5831 tests run the owner's merge rules against a stubbed forge, so they add none.
 
 **Separate results.** Two signed commits from 2026-12-25 began on their own local branches from `d80840ba56`, and their tests ran separately. Both have since merged, the Git commit in #5851 and the to-do commit in #5853. The map, the counts above and the table below do not include either.
 
@@ -1530,8 +1568,9 @@ Connect a phone client C to G1 with owners A and B. Add G2, a G1–G2 link and p
 | Legacy removal | Source, registry and decoded-frame checks that run in CI | Standalone listener removal in 1.7.0 |
 | Graph gate (§11.4) | Four-node runs with isolated owner processes, including gateway loss and concurrent PTY and file load | Matched timings on the merged code. PTY and file latency parity is not established. |
 | Clients | Swift and Python application vectors. The phone's TypeScript client over serialized sessions. | An installed app, a physical phone and a live Cloudflare route |
-| CONNECT v9 (message images) and v10 (new-thread settings, §11.3.2) | Neither document covers them. Their own tests run the phone page over encrypted sessions, to the gateway and to one owner behind it. Images are refused with a v7 owner or a v8 gateway, and text still sends. With v9 on either, a thread starts on the owner's defaults. The provider, turn receipts and thread list are fakes. | A dated record. A real provider, a published build on either end, a physical phone and a live Cloudflare route. A Simulator test covers both versions over a local socket, but CI only bundles it. |
+| CONNECT v9 (message images), v10 (new-thread settings), v13 (transcript pictures) and v14 (turn activity, §11.3.2) | Neither document covers them. Their own tests run the phone page over encrypted sessions, to the gateway and to one owner behind it. Images are refused with a v7 owner or a v8 gateway, and text still sends. With v9 on either, a thread starts on the owner's defaults. With v12 on either, a transcript counts its images. The provider, turn receipts and thread list are fakes. | A dated record. A real provider, a published build on either end, a physical phone and a live Cloudflare route. A Simulator test covers v9 and v10 over a local socket, but CI only bundles it. |
 | CONNECT v11 (action inbox, §11.3.2) | Neither document covers it. Its own tests list, open and answer items over encrypted sessions, at the gateway and at one owner behind it, and refuse a v10 owner and a link without `pending_request_control`. The registry that takes the answers is a fake. | A dated record. A real provider, a published build on either end, a physical phone and a live Cloudflare route |
+| CONNECT v15 (live voice, §11.3.2) | Neither document covers it. Its own tests run whole calls over encrypted sessions, with approvals at the gateway and at one owner behind it. The realtime service is a fake there |
 
 **Tier 1 — before wire freeze and before default auto**
 

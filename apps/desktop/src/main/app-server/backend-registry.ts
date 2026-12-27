@@ -177,6 +177,7 @@ import {
 } from "./restart-continuation-gate";
 import { supportsNativeVoice, type NativeVoiceBackend, type NativeVoiceToolCall } from "../codex-app-server/native-voice-protocol";
 import type { DirectorVoiceBackend, NativeVoiceEventPayload } from "../codex-app-server/native-voice-session";
+import type { PhoneDirector } from "../native-voice/phone-director";
 import { DirectorVoiceTurn, retireLegacyVoiceManager, VOICE_MANAGER_AGENT_INSTRUCTIONS } from "../native-voice/voice-manager-thread";
 import type { NativeVoiceCapability } from "../../shared/native-voice";
 import { analyzeUsageActivity, usageAnalysisModelBackend } from "./usage-activity-analysis";
@@ -25714,6 +25715,8 @@ export class DesktopBackendRegistry {
     turn: DirectorVoiceTurn;
     mode: ThreadExecutionMode;
     dynamicTools: CodexDynamicToolSpec[];
+    /** How this worker's messages name their sender. */
+    label?: string;
   };
 
   isPrivateDirectorWorker(backend: AppServerBackendKind, threadId: string): boolean {
@@ -25733,7 +25736,7 @@ export class DesktopBackendRegistry {
       && worker.turn.ownsTurn(caller.turnId);
   }
 
-  async acquireDirectorVoiceBackend(emit: (event: NativeVoiceEventPayload) => void): Promise<DirectorVoiceBackend> {
+  async acquireDirectorVoiceBackend(emit: (event: NativeVoiceEventPayload) => void, phone?: PhoneDirector): Promise<DirectorVoiceBackend> {
     if (this.codexRuntimeSupervisor.runtimeRestartPending || this.codexRuntimeSupervisor.runtimeRestartPromise) {
       await this.codexRuntimeSupervisor.maybeRestartCodexForManagedRuntimeChange();
     }
@@ -25749,26 +25752,29 @@ export class DesktopBackendRegistry {
       if (!client.startDirectorWorker) throw new Error("This backend does not support Director voice.");
       await this.migrateLegacyVoiceManager();
       const defaults = await this.overlayStore.getLaunchpadDefaults();
-      const mode = defaults.executionMode ?? "default";
+      // A phone's voice starts work with ordinary access, whatever this computer's default is.
+      const mode = phone ? "default" : defaults.executionMode ?? "default";
       const settings = await this.resolveModelSettings("codex", defaults.backend === "codex" ? defaults : {});
       const cwd = resolveActiveProfilePath("director-voice");
       await mkdir(cwd, { recursive: true });
-      const allowed = [...VOICE_MANAGER_EAGER_TOOLS, PWRAGENT_TOOL_SEARCH,
+      const allowed = phone ? phone.tools.map((tool) => `${PWRAGENT_TOOL_NAMESPACE}/${tool}`) : [...VOICE_MANAGER_EAGER_TOOLS, PWRAGENT_TOOL_SEARCH,
         "read_factory_project_setup", "configure_factory_project_workflow", "attach_thread_pull_request", "mutate_thread", "add_todo",
       ].map((tool) => `${PWRAGENT_TOOL_NAMESPACE}/${tool}`);
       const dynamicTools = filterAdvertisedAgentTools(allowed, await this.buildCodexParentDynamicTools(false, {
-        eagerTools: VOICE_MANAGER_EAGER_TOOLS,
+        eagerTools: phone ? new Set(phone.tools) : VOICE_MANAGER_EAGER_TOOLS,
         jobMonitorCreationEnabled: false,
         tokenMiserOverride: false,
       }));
+      if (phone) dynamicTools.push(phone.spec);
       const turn = new DirectorVoiceTurn(emit);
       const handle = await client.startDirectorWorker({
         ...settings,
         ...executionModeSettings(mode),
         cwd,
-        developerInstructions: VOICE_MANAGER_AGENT_INSTRUCTIONS,
-        defaultModeRequestUserInput: this.resolveCodexDefaultModeRequestUserInputFn(),
+        developerInstructions: phone?.instructions ?? VOICE_MANAGER_AGENT_INSTRUCTIONS,
+        defaultModeRequestUserInput: phone ? false : this.resolveCodexDefaultModeRequestUserInputFn(),
         dynamicTools,
+        ...(phone ? { toolsOnly: true } : {}),
       }, {
         notify: (notification: AppServerNotification) => {
           const ended = turn.observe(notification);
@@ -25781,6 +25787,20 @@ export class DesktopBackendRegistry {
           for (const turnId of turn.reconcileIdle()) this.clearAcceptedToolCallsForEndedTurn("codex", worker.threadId, turnId);
         },
         request: async (request: AppServerPendingRequestNotification) => {
+          if (request.method === "item/tool/call" && phone) {
+            const { threadId, turnId, namespace, tool } = request.params;
+            const own = () => this.canDirectorOpenThread({ backend: "codex", threadId, turnId: turnId ?? undefined });
+            if (!own() || typeof tool !== "string"
+              || !(namespace === phone.spec.name || isAgentToolCallAllowed(allowed, { namespace, tool }))) {
+              return toDynamicToolResponse({ ok: false, code: "forbidden", message: "This tool is unavailable to a phone’s voice call." });
+            }
+            return await phone.call({ own: namespace === phone.spec.name, tool, arguments: request.params.arguments },
+              async (args) => await this.handleServerRequest("codex", { ...request, params: { ...request.params, arguments: args } }));
+          }
+          // Nothing a phone’s worker asks for reaches the person: it has no
+          // tool that needs approval, and an approval must never look like one
+          // of the threads’ own requests.
+          if (phone) return buildHeadlessAutomationRequestCancelResponse(request);
           if (request.method !== "item/tool/call") {
             return await turn.request(withoutMcpProjectToolApprovalOffer(this.restoreCodexCommandApprovalDisplay(request)));
           }
@@ -25791,7 +25811,7 @@ export class DesktopBackendRegistry {
           return await this.handleServerRequest("codex", request);
         },
       });
-      const worker = { threadId: handle.threadId, turn, mode, dynamicTools };
+      const worker = { threadId: handle.threadId, turn, mode, dynamicTools, label: phone?.label };
       this.directorWorker = worker;
       return {
         ...handle,
@@ -28427,7 +28447,8 @@ export class DesktopBackendRegistry {
   }, capturedCausality?: Pick<AppServerThreadMessageOrigin, "causalMessagingSource" | "causalMessagingAmbiguous">): Promise<AppServerThreadMessageOrigin> {
     const causalContext = capturedCausality ?? await this.readCausalMessagingContext(params);
     const sourceThread = await this.resolveThread(params).catch(() => undefined);
-    const sourceTitle = sourceThread?.title.trim();
+    const voiceLabel = this.isPrivateDirectorWorker(params.backend, params.threadId) ? this.directorWorker?.label : undefined;
+    const sourceTitle = voiceLabel ?? sourceThread?.title.trim();
     const ancestry = await this.readDelegatedTurnAncestry(params);
     return {
       kind: "agent",
@@ -28437,7 +28458,7 @@ export class DesktopBackendRegistry {
         threadId: params.threadId,
         ...(ancestry.parentTurnId ? { turnId: ancestry.parentTurnId } : {}),
         ...(ancestry.rootTurnId ? { rootTurnId: ancestry.rootTurnId } : {}),
-        ...(sourceTitle && sourceThread?.titleSource !== "fallback"
+        ...(sourceTitle && (voiceLabel || sourceThread?.titleSource !== "fallback")
           ? { title: sourceTitle }
           : {}),
       },

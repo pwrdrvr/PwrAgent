@@ -35,7 +35,8 @@ phone, Cloudflare path, or owner-process crash is exercised.
 `connect-phone.ts` supplies the existing production viewer fixture. Its new
 optional transport hook schedules actual records; existing callers retain
 their microtask transport. `phone-graph.ts` is separate from PWR-1044's creation
-and to-do fixtures in PR #5913. The base is `73017a8456`. PWR-1048 was in
+and to-do fixtures in PR #5913. The original base was `73017a8456`; the conflict
+repair integrates main through `5c79532422`. PWR-1048 was in
 progress without a published PR when the registry and CONNECT version calls
 were checked; this companion uses the current registry to validate its probes.
 
@@ -51,7 +52,10 @@ were checked; this companion uses the current registry to validate its probes.
   phone identity recovers the receipt and retries the request with one effect.
   Old records are delivered and duplicated after the new transcript is read.
   The replacement view and connection remain current. Narrowing the phone's
-  grant rejects another reply.
+  grant rejects another reply. This recovery case runs with CONNECT 15 on
+  the phone and both older CONNECT 12 and current CONNECT 14 owner links.
+  It asserts the actual negotiated phone and owner versions before and after
+  replacement, with the phone and owner grant masks still 7.
 - An owner losing eligibility while its provider read waits cannot deliver
   that read. Cleanup begins with an acknowledged live relay subscription and
   an additional blocked provider read (one pending call). Disconnect must
@@ -171,7 +175,7 @@ pins 1028 for all three refusals. Profile 4/4 requires 514 with the exact
 unnamed-port or disabled-setting message, and 1028 with "The owner could not
 confirm opening this link." for stale authority. Read-only remains 514.
 This accommodates either merge order with PR #5919 without importing its
-production changes or claiming mixed-version coverage. Every successful fetch
+production changes or claiming mixed-version TCP coverage. Every successful fetch
 must return HTTP 200 and the exact body.
 
 After closing pages there are zero lease holders, unrelated owner port checks,
@@ -207,3 +211,11 @@ samples used 416 or 465 bytes up and 12,670 down; all work bounds held. The
 coordinator separately verified the version-aware assertions on both the
 original branch and the combined PR #5919 branch (14/14 cases). This worktree
 does not import that branch or claim locally repeated mixed-branch verification.
+
+After reconciling the shared topology helper with main's `extra` and `names`
+arguments, 622 tests passed across 17 files, including Connect voice, the
+CONNECT 15→12 and 15→14 recovery cases, the original contract gate, and iOS
+viewer/controller regressions. The seven preview scaling cases, full workspace
+typecheck, both Oxlint passes, property-budget and boundary checks also passed.
+Only the fixture argument composition and version assertions changed in the
+conflict repair; the four prior signed commits remain intact.

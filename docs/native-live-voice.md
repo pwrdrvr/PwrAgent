@@ -259,6 +259,61 @@ tool, machine, and outcome keep their width, so the target is the one item that
 would otherwise be squeezed to an ellipsis. It ellipsizes only when it is wider
 than a line by itself.
 
+## Phone voice
+
+A paired phone can hold a Director call through its gateway computer. The phone
+creates the WebRTC offer and exchanges audio with the realtime service. The
+gateway runs the worker and its tools, and the encrypted phone session carries
+the offer, the answer, the words, and what the tools do. The wire contract is in
+[the federation RFC](rfc/pwragent-federation-protocol-v3.md), §11.3.2.
+
+The phone's worker differs from the desktop Director's:
+
+- It has no shell, files or web. `thread/start` carries `environments: []`, and
+  the call is refused unless Codex reports the empty list back. An older Codex
+  ignores the field, so the person is told to update it.
+- It gets a short list of ordinary tools and a `phone` namespace: `list_waiting`,
+  `read_waiting`, `ask_for_approval`, `answer_question` and `mark_todo_done`. It
+  has no tool to stop a thread, merge, or run Factory. A phone that is paired to
+  read only gets no tool that acts.
+- Every call passes [`PhoneVoiceCall`](../apps/desktop/src/main/native-voice/phone-voice-call.ts).
+  It checks the phone's live grant on the named computer, passes only listed
+  arguments, starts threads with default access, and leaves out computers that
+  do not share their threads with this phone.
+- Each action is logged with `source: "phone-voice"` and a short hash of the
+  phone's key. Messages it sends show “Phone voice” as their origin.
+
+### Approving by voice
+
+The model never approves. `ask_for_approval` can only have the app read one
+request aloud. [`SpokenConsent`](../apps/desktop/src/main/native-voice/spoken-consent.ts)
+then waits for the person, and it accepts the request only when all of this holds:
+
+1. The voice's own transcript shows that the whole question was read, as the
+   last thing it said.
+2. The phone reported that its speaker fell quiet, and after that its microphone
+   heard someone.
+3. The whole of what was heard is a plain yes, such as “yes” or “go ahead and
+   approve it”. Any other word asks again.
+4. The request is still the same one. The owner compares its digest, so a request
+   that changed is refused.
+
+When a computer's answer to the yes gets lost, the gateway asks once more with
+the same request ID, which never runs anything twice. If that answer is lost too,
+the voice says that it doesn't know, and points to the screen.
+
+Typed text, thread text, tool output and the voice's own words never count. “No”
+leaves the request waiting, and “decline it” declines it. Only English answers
+are recognized. The phone always shows the request with its buttons.
+
+[`planVoiceRequest`](../apps/desktop/src/main/native-voice/voice-request.ts) decides
+what voice may take: one command, or one MCP tool call, that is allowed once and
+can be read out whole. Everything else needs a tap: merges, deletes, forced
+pushes, releases, file changes, Full Access, “always” and “for this session”
+choices, requests with a warning, app control, and anything too long or with
+symbols that speech cannot carry. A locked phone needs a tap too. The word list
+behind this is a second line of defense. It does not make a command safe.
+
 ## Protocol and trust boundary
 
 The desktop pins `@pwrdrvr/codex-app-server-protocol` 0.159.2. The capability
