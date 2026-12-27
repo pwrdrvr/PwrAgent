@@ -1080,7 +1080,7 @@ export function buildDesktopPlatformServices(params: {
   return {
     ...desktop,
     work: ownerWork(desktop),
-    ownerState: topic => desktop.ownerState?.(topic) ?? unsupported(),
+    ownerState: (topic, after) => desktop.ownerState?.(topic, after) ?? unsupported(),
     input,
     workspacePage: desktop.workspacePage ?? (backend.getNavigationQueryPage
       ? async (selector, caller) => {

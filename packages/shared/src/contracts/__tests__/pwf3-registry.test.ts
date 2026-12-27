@@ -1,5 +1,8 @@
 /// <reference types="node" />
 
+import { NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS, NAVIGATION_SIDEBAR_ENRICHMENT_MAX_ROWS } from "../../navigation-query-events";
+import { THREAD_LIST_NOTICE_LIMITS } from "../pwf3-registry";
+import { SETTLE_DIRECTORY_UNPINNED_MAX_THREADS } from "../thread-settle";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { TextDecoder } from "node:util";
@@ -870,13 +873,18 @@ it("gates queued contact refusal reasons on THREADS_CORE v10 and messaging scope
   expect(() => validatePwf3Response("command.receipt", withoutOptInLookup, wireWithoutOptIn)).toThrow(SchemaError);
 });
 
-it("refuses thread_dependencies owner watch below THREADS_CORE v9 while preserving v5 interests", () => {
+it("refuses each later owner watch below its THREADS_CORE version while preserving v5 interests", () => {
   const watchRead = getPwf3Operation("domain.read", "owner.watch")!;
   const watchSub = getPwf3Operation("events.subscribe", "owner")!;
   for (const [version, interest, expected] of [
     [5, "scheduled_actions", undefined],
     [8, "thread_dependencies", E.ERR_PROFILE_UNSUPPORTED],
     [9, "thread_dependencies", undefined],
+    [16, "thread_list", E.ERR_PROFILE_UNSUPPORTED],
+    [17, "thread_list", undefined],
+    ...(["directory_set", "sub_agent_activity", "star_map"] as const).flatMap(interest => [
+      [16, interest, E.ERR_PROFILE_UNSUPPORTED], [17, interest, undefined],
+    ] as const),
   ] as const) {
     const negotiated = { coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map([[2, version]]) };
     const readReq = encodeValue(watchRead.requestSchema, { tag: "owner.watch", selector: { owner: "owner", interest } });
@@ -886,4 +894,10 @@ it("refuses thread_dependencies owner watch below THREADS_CORE v9 while preservi
     });
     expect(authorizePwf3Operation(PeerRole.client, negotiated, 8191n, "events.subscribe", subReq)).toBe(expected);
   }
+});
+
+it("bounds a thread-list notice as its producers do", () => {
+  expect(THREAD_LIST_NOTICE_LIMITS).toEqual({
+    directoryKeys: NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS, rows: NAVIGATION_SIDEBAR_ENRICHMENT_MAX_ROWS, threadIds: SETTLE_DIRECTORY_UNPINNED_MAX_THREADS,
+  });
 });

@@ -186,6 +186,17 @@ describe("NavigationDirectorySetAnnouncer", () => {
     } finally { harness.instance.dispose(); }
   });
 
+  it("runs while viewers of either link kind watch", async () => {
+    const { instance, unsubscribe } = announcer();
+    const native = {};
+    instance.setWatched(true, native);
+    instance.setWatched(true);
+    instance.setWatched(false);
+    expect(unsubscribe).not.toHaveBeenCalled();
+    instance.setWatched(false, native);
+    expect(unsubscribe).toHaveBeenCalledOnce();
+  });
+
   it("does nothing while unwatched", async () => {
     const harness = announcer();
     harness.instance.setWatched(true);

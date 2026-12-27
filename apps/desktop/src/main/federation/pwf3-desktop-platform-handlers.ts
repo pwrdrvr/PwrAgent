@@ -71,7 +71,8 @@ type Lifecycle = QueryResult<"admin.update">["typedState"];
 // and CommandReceipts records uncertainty. Never send a wire envelope to a
 // service or attach a requester's signal to admitted work.
 export interface DesktopPlatformServices extends DesktopServices {
-  ownerState?: (topic: "identity" | "shutdown") => QueryResult<"owner.watch">["typedState"];
+  ownerState?: (topic: "identity" | "shutdown" | "star_map", after?: string) =>
+    QueryResult<"owner.watch">["typedState"] | Promise<QueryResult<"owner.watch">["typedState"]>;
   work?: ReturnType<typeof import("./pwf3-owner-work").ownerWork>;
   // State ports return only local, viewer-authorized rows. The connection
   // lifetime outlives individual RPCs, and ends all of its replay producers.
@@ -871,8 +872,9 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
       const authorityReply = await d.checkout.authority.query(c.authenticatedOrigin, s.authorityQuery);
       return { items: [], authorityReply };
     },
-    ownerWatch: (scope, c) => capture({ topic: "owner", scope }, c, async () => {
-      const { interest } = scope;
+    ownerWatch: ({ owner, interest, after }, c) => capture({ topic: "owner", scope: { owner, interest } }, c, async () => {
+      if (interest === "star_map") return await d.ownerState?.(interest, after) ?? { interest };
+      if (after) reject();
       if (interest === "identity" || interest === "shutdown") {
         return d.ownerState?.(interest) ?? reject(E.ERR_PROFILE_UNSUPPORTED);
       }

@@ -92,6 +92,8 @@ export function canReuseLiveDirectorySet(event: AgentEvent, containsThread: (ref
 export class NavigationDirectorySetAnnouncer {
   private fingerprint: string | undefined;
   private watched = false;
+  /** Legacy and native links report their viewers apart. */
+  private readonly watchers = new Set<unknown>();
   private unsubscribeInputs: (() => void) | undefined;
   private settleTimer: ReturnType<typeof setTimeout> | undefined;
   private recheckTimer: ReturnType<typeof setInterval> | undefined;
@@ -117,7 +119,10 @@ export class NavigationDirectorySetAnnouncer {
     }
   }
 
-  setWatched(watched: boolean): void {
+  setWatched(wanted: boolean, watcher: unknown = "legacy"): void {
+    if (wanted) this.watchers.add(watcher);
+    else this.watchers.delete(watcher);
+    const watched = this.watchers.size > 0;
     if (watched === this.watched) {
       return;
     }
@@ -143,6 +148,7 @@ export class NavigationDirectorySetAnnouncer {
   }
 
   dispose(): void {
+    this.watchers.clear();
     this.setWatched(false);
   }
 

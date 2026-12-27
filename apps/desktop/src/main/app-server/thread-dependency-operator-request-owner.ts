@@ -133,6 +133,12 @@ export class OperatorRequestOwner {
     await this.rehome(instanceId);
   }
 
+  /** Before the runtime behind the calls goes away: ends them and their retries. */
+  stop(): void {
+    this.hintCalls.stop();
+    this.peerRequests.stop();
+  }
+
   /**
    * Once that peer starts or stops showing requests, this owner's waits on it
    * show theirs elsewhere. A peer that only came back changes nothing.

@@ -15433,6 +15433,11 @@ class DesktopAppServerService {
     if (getAppStateMode()) await this.operatorRequests.peerConnected(instanceId);
   }
 
+  /** Call before the federation runtime goes away; it ends before this service does. */
+  stopPeerOperatorRequests(): void {
+    this.operatorRequests.stop();
+  }
+
   async forgetPeerOperatorRequests(instanceId: string): Promise<void> {
     if (getAppStateMode()) await this.operatorRequests.peerRevoked(instanceId);
   }
@@ -16214,6 +16219,7 @@ class DesktopAppServerService {
   }
 
   async close(): Promise<void> {
+    this.stopPeerOperatorRequests();
     this.stopStackUpdates();
     this.preparePrPollingShutdown();
     this.workflows?.stop();
