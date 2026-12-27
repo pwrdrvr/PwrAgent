@@ -232,7 +232,9 @@ function layout(pane) {
 }
 
 const pane = () => document.getElementById("detail-main");
-const articles = () => [...pane().querySelectorAll(":scope > article:not(.thinking)")].map(node => /m\d+v\d+x*/.exec(node.textContent)?.[0]);
+/** What a message says, without the time that stands right after it. */
+const said = node => node.textContent.slice(0, node.textContent.length - (node.querySelector("time")?.textContent.length ?? 0));
+const articles = () => [...pane().querySelectorAll(":scope > article:not(.thinking)")].map(node => /m\d+v\d+x*/.exec(said(node))?.[0]);
 const opened = () => !document.getElementById("detail").hidden && /^Thread ([ab])$/.exec(document.getElementById("detail-title").textContent)?.[1];
 const thinking = () => !!pane().querySelector(":scope > .thinking");
 const status = () => document.getElementById("detail-status").textContent;

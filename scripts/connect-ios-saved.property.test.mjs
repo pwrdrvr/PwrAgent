@@ -103,7 +103,9 @@ function play(steps, size = 3) {
       const before = copy.lasting();
       copy.disconnect();
       feed = {};
-      expect(copy.rows).toBe(before);
+      // Each row is the same one, so its node and its saved copy are left alone.
+      expect(copy.rows.length).toBe(before.length);
+      expect(copy.rows.every((row, i) => row === before[i])).toBe(true);
     } else if (step.op === "restart") {
       const rows = structuredClone(copy.lasting().map(storable)), { earlier } = copy;
       copy.restore(rows, earlier);
