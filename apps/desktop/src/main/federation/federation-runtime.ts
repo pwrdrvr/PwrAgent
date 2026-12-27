@@ -55,7 +55,8 @@ import { gatewayPin, pairingAuthorities, ProductionPolicy, trustedPeerPin } from
 import { resolveActiveProfileName, resolveActiveProfilePath } from "../profile";
 import { prepareCarrier, type CarrierConfig } from "./pwf3-carrier-host";
 import { observeQuicUpgrade, Pwf3QuicUpgrader } from "./pwf3-quic-upgrade";
-import { openRelay, type RelayLink } from "@pwragent/federation/pwf3-transport/shared-relay";
+import { openRelay, RelayError, type RelayLink } from "@pwragent/federation/pwf3-transport/shared-relay";
+import { ConnectError } from "@pwragent/federation/pwr-connect/errors";
 import { identityKeyOf } from "@pwragent/federation/pwr-connect/key";
 import { DormerLinkFinder } from "./dormer-link";
 import { PWRDRVR_CONNECT_ENDPOINT, PWRDRVR_CONNECT_ORIGIN, PwrDrvrConnect } from "./pwrdrvr-connect";
@@ -750,6 +751,20 @@ import { FederationConnectionFailureLog } from "./federation-connection-failure-
 import { federationLocalNetworkFailureHint, federationLocalNetworkNotice } from "./federation-local-network";
 
 const log = getMainLogger("pwragent:federation-runtime");
+
+// Keep the Access notice actionable without losing the independent reason
+// the alternate route failed. Never copy raw socket errors or join URLs.
+class ConnectAndAccessFailure extends Error {
+  constructor(readonly access: Error, connect: string) {
+    super(`${connect}. ${access.message}`);
+  }
+}
+
+function connectDiagnostic(error: unknown) {
+  if (error instanceof ConnectError && /^[a-z_]{1,64}$/.test(error.code)) return `PwrDrvr Connect: ${error.code}`;
+  if (error instanceof RelayError) return `PwrDrvr Connect relay: ${error.reason}`;
+  return "PwrDrvr Connect could not establish a session";
+}
 
 // Unlike an expired grant, a rejected access token can refresh on the next dial.
 class CloudflareAccessTokenRejectedError extends Error {
@@ -2504,7 +2519,7 @@ export class DesktopFederationRuntime {
   private stopping = true;
   private blobLifetime = new AbortController();
   private lastConnectionError?: string;
-  private lastConnectionFailureKind?: "auth" | "replaced" | "transport";
+  private lastConnectionFailureKind?: "auth" | "access" | "replaced" | "transport";
   private readonly cloudflareJwtVerifier = new CloudflareAccessJwtVerifier();
   private readonly cloudflareVerificationTargetCache =
     new CloudflareAccessVerificationTargetCache({ warn: message => log.warn(message) });
@@ -3336,7 +3351,7 @@ export class DesktopFederationRuntime {
     const endpointError = [...this.endpointStatuses].find(([url]) => host(url) === target)?.[1].lastError;
     return {
       endpoint,
-      state: this.lastConnectionFailureKind === "auth"
+      state: this.lastConnectionFailureKind === "auth" || this.lastConnectionFailureKind === "access"
         ? "rejected"
         : this.reconnectTimer || this.connectionAttempt ? "connecting" : "disconnected",
       gateway,
@@ -7704,6 +7719,7 @@ export class DesktopFederationRuntime {
     const walkEpoch = this.walkEpoch;
     const failures: string[] = [];
     let cloudflareRefusal: Error | undefined;
+    let connectFailure: string | undefined;
     for (const endpoint of attempts) {
       if (this.stopping || this.walkEpoch !== walkEpoch) return;
       try {
@@ -7720,15 +7736,16 @@ export class DesktopFederationRuntime {
         } catch {
           // Diagnostic formatting must not interrupt fallback for a bad URL.
         }
-        // PwrDrvr Connect has no address to show, and its errors name it.
-        failures.push(
-          (endpoint === PWRDRVR_CONNECT_ENDPOINT ? "" : `${endpointLabel}: `)
-          + redactFederationDiagnostic(rawMessage),
-        );
+        const diagnostic = endpoint === PWRDRVR_CONNECT_ENDPOINT
+          ? connectDiagnostic(error) : redactFederationDiagnostic(rawMessage);
+        if (endpoint === PWRDRVR_CONNECT_ENDPOINT) {
+          connectFailure = diagnostic;
+          failures.push(diagnostic);
+        } else failures.push(`${endpointLabel}: ${diagnostic}`);
         this.endpointStatuses.set(endpoint, {
           ...this.endpointStatuses.get(endpoint),
           state: "failed",
-          lastError: redactFederationDiagnostic(rawMessage),
+          lastError: diagnostic,
         });
         // Every endpoint authenticates against the SAME pinned gateway
         // identity, so an auth-class failure is a property of the pairing,
@@ -7753,6 +7770,7 @@ export class DesktopFederationRuntime {
         }
       }
     }
+    if (cloudflareRefusal && connectFailure) throw new ConnectAndAccessFailure(cloudflareRefusal, connectFailure);
     if (cloudflareRefusal) throw cloudflareRefusal;
     throw new Error(
       "Federation gateway is unreachable on every configured endpoint. "
@@ -8520,10 +8538,14 @@ export class DesktopFederationRuntime {
     if (this.stopping) return;
     this.client = undefined;
     const rawMessage = error instanceof Error ? error.message : String(error);
-    this.lastConnectionFailureKind = classifyFederationClientFailure(rawMessage);
+    const access = error instanceof ConnectAndAccessFailure ? error.access : error;
+    const needsAccess = access instanceof CloudflareSignInRequiredError || access instanceof CloudflareAccessRefusedError;
+    const retryConnect = needsAccess && !!this.connectGatewayRoute();
+    // Access rejected one route. The gateway itself hasn't rejected this peer.
+    this.lastConnectionFailureKind = retryConnect ? "access" : classifyFederationClientFailure(rawMessage);
     this.lastConnectionError = redactFederationDiagnostic(rawMessage)
       + federationLocalNetworkFailureHint(rawMessage);
-    if (error instanceof CloudflareSignInRequiredError) {
+    if (access instanceof CloudflareSignInRequiredError) {
       this.setCloudflareSignInRequired(this.readRuntimeConfig().cloudflareEndpoint || undefined);
     }
     const { published } = this.disconnectAdvertisedPeers(this.lastConnectionError);
@@ -8542,11 +8564,7 @@ export class DesktopFederationRuntime {
     });
     // Nothing a retry changes, and no other path to try: stop instead of
     // logging the same local failure every minute, indefinitely.
-    if (
-      (error instanceof CloudflareSignInRequiredError || error instanceof CloudflareAccessRefusedError)
-      && this.configuredEndpoints.length === 1
-      && !this.connectGatewayRoute()
-    ) {
+    if (needsAccess && this.configuredEndpoints.length === 1 && !retryConnect) {
       this.parked = true;
       log.warn("federation client connection failed", {
         endpoints: this.configuredEndpoints.length,

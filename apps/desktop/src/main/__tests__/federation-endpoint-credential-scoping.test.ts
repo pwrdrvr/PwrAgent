@@ -320,7 +320,8 @@ describe("federation endpoint credential scoping", () => {
     ["fallback", "pending invite"],
   ] as const)("keeps a recoverable gateway dial alive with Connect %s and %s", async (route, state) => {
     direct.route = route;
-    const url = cloudflareEndpoint.value = "wss://federation.example.com";
+    const url = "wss://federation.example.com";
+    cloudflareEndpoint.value = url;
     metaStore.set("federation_gateway_pwf3_migration", "saved");
     if (state === "pending invite") metaStore.set("federation_pending_invite_token", "pending");
     const runtime = createHarness([url]) as CredentialHarness & {
@@ -330,6 +331,8 @@ describe("federation endpoint credential scoping", () => {
       attachPwrDrvrConnect(mode: string, label: string, answers: boolean): Promise<void>;
       connectToGateway(): Promise<void>;
       handleClientConnectionFailure(error: unknown): void;
+      lastConnectionError?: string;
+      cloudflareClientConnection: DesktopFederationRuntime["cloudflareClientConnection"];
       disconnectAdvertisedPeers(): { published: Set<string>; directoryChanged: boolean };
       parked: boolean;
       reconnectTimer?: ReturnType<typeof setTimeout>;
@@ -342,7 +345,7 @@ describe("federation endpoint credential scoping", () => {
     await runtime.attachPwrDrvrConnect("dual", "client", true);
     const dial = vi.fn(async (endpoint: string) => {
       if (endpoint === url) throw new CloudflareSignInRequiredError();
-      throw new Error("Connect timed out");
+      throw new Error("Connect timed out at wss://relay.example.test/session?ticket=private");
     });
     runtime.connectClient = dial;
     try {
@@ -351,6 +354,11 @@ describe("federation endpoint credential scoping", () => {
       expect(dial.mock.calls.flat()).toEqual(state !== "timeout" ? [url] : route === "first" ? routes.reverse() : routes);
       expect(runtime.parked).toBe(state !== "timeout");
       expect(Boolean(runtime.reconnectTimer)).toBe(state === "timeout");
+      if (state === "timeout") {
+        expect(runtime.cloudflareClientConnection(url).state).toBe("rejected");
+        expect(runtime.lastConnectionError).toContain("PwrDrvr Connect could not establish a session");
+        expect(runtime.lastConnectionError).not.toMatch(/relay\.example|ticket|private/);
+      }
       // Signing in to Connect can add a route without restarting Federation.
       runtime.pwrdrvrConnect.available = true;
       attach.mock.calls[0][0].online();

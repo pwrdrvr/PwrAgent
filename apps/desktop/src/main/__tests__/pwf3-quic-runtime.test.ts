@@ -2,11 +2,13 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
+import { ConnectError } from "@pwragent/federation/pwr-connect/errors";
 import { DeviceKey } from "@pwragent/federation/pwr-connect/key";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { generateFederationIdentityKeyPair } from "../federation/federation-identity";
 import { generateFederationNoiseStaticKeyPair } from "../federation/federation-noise";
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
+import { CloudflareSignInRequiredError } from "../federation/cloudflare-access-oauth";
 import { resolveFederationRuntimeConfig, type FederationRuntimeConfig } from "../federation/federation-runtime-config";
 import { Pwf3QuicUpgrader } from "../federation/pwf3-quic-upgrade";
 import { PWRDRVR_CONNECT_ENDPOINT, PwrDrvrConnect } from "../federation/pwrdrvr-connect";
@@ -32,6 +34,11 @@ vi.mock("../profile", async importOriginal => ({
 }));
 vi.mock("../log", () => ({ getMainLogger: () => ({ warn: vi.fn(), info: vi.fn(), debug: vi.fn(), error: vi.fn() }) }));
 vi.mock("../settings/desktop-settings-singleton", () => ({ getDesktopSettingsService: mocks.settings }));
+vi.mock("../federation/cloudflare-access-sign-in", () => ({
+  getCloudflareAccessSignIn: () => ({
+    accessToken: async () => { throw new CloudflareSignInRequiredError(); },
+  }),
+}));
 vi.mock("../state/app-state", () => ({ isAppStateInitialized: () => false, getAppStateDb: mocks.db }));
 vi.mock("../app-server/backend-registry", () => ({
   getDesktopBackendRegistry: () => ({
@@ -64,6 +71,7 @@ type Runtime = {
   gatewayUrl?: string;
   lastConnectionError?: string;
   pwf3Session?: Session;
+  pwrdrvrConnect: PwrDrvrConnect;
   rpcFor(target: object): { request(input: object): Promise<unknown> };
   router: { getConnection(peer: string): unknown; registerHandler(method: string, handler: () => Promise<unknown>): void };
   revokePeer: DesktopFederationRuntime["revokePeer"];
@@ -124,12 +132,15 @@ type Service = Awaited<ReturnType<typeof fakePwrDrvrConnect>>;
 /** A computer that already signed in to PwrDrvr Connect. */
 function signedIn(service: Service) {
   const key = DeviceKey.generate();
-  return new PwrDrvrConnect({
+  const account = new PwrDrvrConnect({
     load: async () => ({ origin: service.origin, privateKeyPem: key.toPem(), login: {
       origin: service.origin, deviceId: key.id, workspace: service.workspace, refreshToken: "refresh-" + key.id,
     } }),
     save: async () => {}, openExternal: async () => {}, origin: () => service.origin,
   });
+  // Both peers are local, even when the installed native link runs this test.
+  vi.spyOn(account, "iceServers", "get").mockReturnValue([]);
+  return account;
 }
 
 async function pair(
@@ -160,7 +171,14 @@ async function pair(
   }) as unknown as Runtime;
   const gateway = runtime("gateway_one", store);
   const client = runtime("client_one", new FederationStore(viewer));
-  const configure = (host: boolean, change: { gatewayEndpoints?: string[]; directConnections?: boolean; pwrdrvrConnectRoute?: "first"; vpnPreference?: "avoid" | "prefer" } = {}) => {
+  const configure = (host: boolean, change: {
+    gatewayEndpoints?: string[];
+    cloudflareEndpoint?: string;
+    cloudflareAccessOAuthEnabled?: boolean;
+    directConnections?: boolean;
+    pwrdrvrConnectRoute?: "first";
+    vpnPreference?: "avoid" | "prefer";
+  } = {}) => {
     const config = { allowPortForwarding: true, allowFilePush: true, allowRemoteShells: true, protocolMode: "auto" as const,
       listenHost: "127.0.0.1", listenPort: 0, mode: host ? "gateway" as const : "client" as const,
       gatewayEndpoints: host ? [] : [gateway.listenUrl], quicLinkPath: host ? quic.gateway : quic.client,
@@ -447,6 +465,34 @@ describe.skipIf(process.platform === "win32")("PwrDrvr Connect between two paire
     await client.stop();
     await vi.waitFor(() => expect(shared.rooms.every(room => room.state === "ended")).toBe(true), waiting);
     await vi.waitFor(() => expect([...a.alive(), ...b.alive()]).toEqual([]), waiting);
+  }, testMs);
+
+  it("reports both failed routes and restores reads after a QUIC gateway stops answering with Access expired", async () => {
+    const shared = await service();
+    const { client, read, onCarrier, restart } = await pair({
+      gateway: linkCommand("gateway-link").command, client: linkCommand("client-link").command,
+    }, shared);
+    const cloudflareEndpoint = "wss://gateway.example.test";
+    await restart({
+      gatewayEndpoints: [cloudflareEndpoint], cloudflareEndpoint, cloudflareAccessOAuthEnabled: true,
+      pwrdrvrConnectRoute: "first",
+    });
+    await onCarrier("quic");
+    const original = client.pwf3Session!;
+    // A suspended gateway may still be listed online when the next offer expires.
+    const dial = vi.spyOn(client.pwrdrvrConnect, "dial").mockRejectedValueOnce(new ConnectError("expired"));
+    shared.end("expired");
+    await vi.waitFor(() => expect(client.lastConnectionError).toContain("Cloudflare Access sign-in is required"), waiting);
+    const outage = await client.health();
+    expect(original.signal.aborted).toBe(true);
+    await connected(client);
+    await onCarrier("quic");
+    await expect(read()).resolves.toMatchObject({ threadId: thread.threadId });
+    expect(dial.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(outage.status).toBe("connecting");
+    expect(outage.unavailableReason).toContain("PwrDrvr Connect: expired");
+    expect(outage.cloudflareSignInRequired?.endpoint).toBe(cloudflareEndpoint);
+    expect((await client.health()).unavailableReason).toBeUndefined();
   }, testMs);
 
   it("works through the relay alone when neither side has a link program", async () => {
