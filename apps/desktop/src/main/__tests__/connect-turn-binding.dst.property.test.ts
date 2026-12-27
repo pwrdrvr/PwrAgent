@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { decodeCbor, encodeCbor } from "@pwragent/federation/pwf3/cbor";
@@ -136,4 +137,54 @@ it("rejects a late result from a different turn even across a structured clone",
         undefined, undefined, "completed", "turn.start", params.get(6), tuple(8, 9)));
     },
   })).rejects.toThrow("matching command identity");
+});
+
+it.each(["while hashing", "after preparation"] as const)("keeps the original turn when the caller edits its input %s", async when => {
+  const original = { backend: "codex", threadId: "first" };
+  const bytes = new Uint8Array(48).fill(17);
+  const input = {
+    owner: "owner", target: { ...original }, requestId: turn(1).requestId, created: 12345678, text: "hello",
+    images: [{ type: "image/png" as const, digest: bytes.subarray(8, 40) }],
+  };
+  const pending = prepareTurn(input);
+  if (when === "after preparation") await pending;
+  input.target.threadId = "second";
+  bytes.fill(66);
+  const send = await pending;
+
+  // Independent published wire projection of the original intent, including
+  // only the 32-byte view, not its backing store or the caller's later edits.
+  const digest = new Uint8Array(32).fill(17);
+  const message = tuple("hello", undefined, "queue").set(23, [tuple(digest, "image/png")]);
+  const key = tuple("first", "codex");
+  const hashInput = tuple("turn.start", "owner", undefined, undefined, undefined, key, message);
+  const payloadHash = new Uint8Array(createHash("sha256").update(encodeCbor(hashInput)).digest());
+  await send({
+    async read(_method, params) {
+      const request = validatePwf3Request("command.dispatch", params);
+      expect(request).toMatchObject({
+        target: original, payloadHash, typedInput: { input: "hello", connectImages: [{ digest, mediaType: "image/png" }] },
+      });
+      return tuple(input.requestId, "owner", payloadHash, "completed", 1, 2, 3,
+        undefined, undefined, "completed", "turn.start", key, tuple(8, 9));
+    },
+  });
+});
+
+it("keeps a retry independent of a reader's retained request bytes", async () => {
+  const send = await prepareTurn(turn(1));
+  let original: Uint8Array | undefined;
+  const reader: Parameters<typeof send>[0] = {
+    async read(_method, params) {
+      const wire = encodeCbor(params);
+      if (original) expect(wire).toEqual(original);
+      else original = wire;
+      const reply = structuredClone(tuple(turn(1).requestId, owner, params.get(5), "completed", 1, 2, 3,
+        undefined, undefined, "completed", "turn.start", params.get(6), tuple(8, 9)));
+      (params.get(5) as Uint8Array).fill(66);
+      return reply;
+    },
+  };
+  await send(reader);
+  await send(reader);
 });

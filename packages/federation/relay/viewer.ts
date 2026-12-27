@@ -159,12 +159,17 @@ export type TurnReceipt = Infer<typeof turnCommand.receipt>;
 
 async function encodeTurn({ owner, target, requestId, created, text, images, steer }: PhoneTurn) {
   check(Number.isSafeInteger(created));
+  // Own the target and each digest before hashing. A caller can reuse a
+  // backing buffer both during the digest await and before sending.
   const typedInput: TurnDispatch["typedInput"] = {
     input: text, queuePolicy: "queue",
-    ...(images?.length && { connectImages: images.map(({ digest, type }) => ({ digest, mediaType: type })) }),
+    ...(images?.length && { connectImages: images.map(({ digest, type }) => {
+      check(digest instanceof Uint8Array);
+      return { digest: new Uint8Array(digest), mediaType: type };
+    }) }),
     ...(steer && { connectSteer: true }),
   };
-  const payload = { tag: "turn.start" as const, owner, target, typedInput };
+  const payload = { tag: "turn.start" as const, owner, target: { ...target }, typedInput };
   const payloadHash = await digest(encodeBytes(dispatchHashInput(payload)));
   return fields(encodeValue(turnCommand.dispatch, { ...payload, requestId, createdAtMs: BigInt(created), payloadHash }));
 }
@@ -173,7 +178,7 @@ async function encodeTurn({ owner, target, requestId, created, text, images, ste
 // identity, hash (dispatch only), target and lifecycle before exposing a result.
 function bindTurn(method: TurnMethod, params: Fields) {
   return async (viewer: TurnReader, remote?: string): Promise<TurnReceipt> => {
-    const response = await viewer.read(method, params, remote);
+    const response = await viewer.read(method, structuredClone(params), remote);
     const receipt = validatePwf3Response(method, params, response);
     check(receipt.tag === "turn.start");
     return receipt;
