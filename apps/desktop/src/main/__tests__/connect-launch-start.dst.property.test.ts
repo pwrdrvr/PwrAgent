@@ -1,3 +1,4 @@
+import { memoryActionReceipts } from "./helpers/connect-receipts";
 import fc from "fast-check";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
@@ -33,14 +34,15 @@ type Op =
 type Start = { state: "running" | "done" | "failed"; thread?: string; runs: number };
 
 async function replay(ops: readonly Op[], s: fc.Scheduler) {
-  const requests = await Promise.all(ids.map(id => createThreadDispatch(owner, id, 1, "codex", undefined, undefined, id, { access: "full-access" })));
+  const requests = await Promise.all(ids.map(id => createThreadDispatch(owner, id, Date.now(), "codex", undefined, undefined, id, { access: "full-access" })));
   const starts = new Map<number, Start>();
   const setups: { id: number; settle: (ok: boolean) => void }[] = [];
   let made = 0;
   const port = {
     // Each start awaits this before it creates anything.
     backends: s.scheduleFunction(async () => [{ id: "codex", label: "Codex" }]),
-    createThread: ({ title }: { title: string }) => new Promise((resolve, reject) => {
+    actionReceipts: memoryActionReceipts().actionReceipts,
+    prepareThread: ({ title }: { title: string }) => new Promise((resolve, reject) => {
       const id = ids.indexOf(title);
       // Two at once would make two threads for one Start.
       expect(setups.some(setup => setup.id === id)).toBe(false);
@@ -49,7 +51,7 @@ async function replay(ops: readonly Op[], s: fc.Scheduler) {
       setups.push({ id, settle: ok => {
         setups.splice(setups.findIndex(setup => setup.id === id), 1);
         start.state = ok ? "done" : "failed";
-        if (ok) resolve({ backend: "codex", threadId: start.thread = "t" + ++made, executionMode: "full-access" });
+        if (ok) resolve(async () => ({ backend: "codex", threadId: start.thread = "t" + ++made, executionMode: "full-access" }));
         else reject(new Error("The disk is full."));
       } });
     }),
@@ -145,11 +147,12 @@ it("starts no more than eight threads at a time, and frees each place when it en
   const settle: ((ok: boolean) => void)[] = [];
   const actions = new ConnectActions({
     backends: async () => [{ id: "codex", label: "Codex" }],
-    createThread: () => new Promise((resolve, reject) => settle.push(ok =>
-      ok ? resolve({ backend: "codex", threadId: "t" + settle.length, executionMode: "default" }) : reject(new Error("No")))),
+    actionReceipts: memoryActionReceipts().actionReceipts,
+    prepareThread: () => new Promise((resolve, reject) => settle.push(ok =>
+      ok ? resolve(async () => ({ backend: "codex", threadId: "t" + settle.length, executionMode: "default" })) : reject(new Error("No")))),
   } as unknown as ConnectActionsPort, () => {});
   const start = async (n: number) => actions.command("thread.create", true, await createThreadDispatch(owner,
-    `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`, 1, "codex", undefined, undefined, undefined, { access: "default" }) as never,
+    `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`, Date.now(), "codex", undefined, undefined, undefined, { access: "default" }) as never,
     { owner, receipts: "phone-" + n, allows: () => true }).then(page => page.get(4), actionRefusal);
   // Each request is hashed first. A ninth sent before then would take a place.
   const reached = async (count: number) => {

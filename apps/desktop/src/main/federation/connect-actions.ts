@@ -5,6 +5,10 @@ import type { Read } from "@pwragent/federation/pwf3-navigation/rpc";
 import { createdSetupFailureField, lastPlainLaunchField, launchFields, todoReopenField } from "@pwragent/federation/pwf3-transport/connect-route";
 import { record, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { findLocalNavigationThread, type NavigationQueryIndex as Inventory } from "@pwragent/owner-core/navigation-query-projection";
+import { actionIdentity, connectActionTags, connectLifetimeMs, type ConnectActionReceipts, type ConnectActionRequest } from "@pwragent/owner-core/connect-action-receipts";
+import type { CommandWork } from "@pwragent/owner-core/pwf3-command-receipts";
+import { commandSchemas, type Receipt } from "@pwragent/shared/contracts/pwf3-registry";
+import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import type { CollectionSources } from "@pwragent/owner-core/pwf3-collection-service";
 import { isAppServerBackendKind, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { AppServerBackendKind, ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
@@ -128,7 +132,9 @@ export interface ConnectActionsPort {
   launch?(): Promise<ConnectLaunchTargets>;
   /** The environments of each project that has some. One that is slow to read is left out. */
   environments?(projects: readonly { key: string; path: string }[]): Promise<ReadonlyMap<string, ConnectProjectEnvironments>>;
-  createThread?(request: {
+  actionReceipts?(): ConnectActionReceipts;
+  /** Resolve settings without effects. Only the durable claimant invokes the returned start. */
+  prepareThread?(request: {
     backend: AppServerBackendKind;
     projectKey?: string;
     projectLabel?: string;
@@ -137,16 +143,15 @@ export interface ConnectActionsPort {
     title?: string;
     /** A v10 phone's settings. Absent, the thread starts on this computer's defaults. */
     choice?: ConnectLaunchChoice;
-  }): Promise<{ backend: AppServerBackendKind; threadId: string; executionMode: ThreadExecutionMode; setupFailure?: ConnectSetupFailure }>;
+  }): Promise<() => Promise<{ backend: AppServerBackendKind; threadId: string; executionMode: ThreadExecutionMode; setupFailure?: ConnectSetupFailure }>>;
   todos?: ConnectTodoPort;
   /** Requests, questions and cards that wait on the operator (CONNECT v11). */
   inbox?: ConnectInboxPort;
 }
 
-const actionTags = ["thread.create", "todo.action", "todo.resolve", "todo.check", "todo.deploy"] as const;
-export type ConnectActionTag = typeof actionTags[number];
+export type ConnectActionTag = typeof connectActionTags[number];
 export function isConnectAction(tag: unknown): tag is ConnectActionTag {
-  return (actionTags as readonly unknown[]).includes(tag);
+  return (connectActionTags as readonly unknown[]).includes(tag);
 }
 
 const launchInputs = new Set<number>(Object.values(launchFields));
@@ -172,23 +177,23 @@ function launchChoice(input: ReturnType<typeof record>): ConnectLaunchChoice | u
   };
 }
 
-const maxReceipts = 128;
-const maxReceiptCallers = 64;
 /** A start that takes longer is answered as still running. The phone then asks for its receipt. */
 export const startAnswerMs = 5_000;
 const maxStarting = 8;
 
-type CachedCommand = {
-  hash: Buffer;
-  snapshot: Map<number, DetCbor>;
-  refused?: undefined;
-} | {
-  /** A start that failed, for a phone that stopped waiting before it did. */
-  hash: Buffer;
-  refused: unknown;
-};
+function unconfirmed() {
+  return Object.assign(new Error("This computer couldn’t confirm the outcome. Check it before trying a new request."),
+    { wireCode: E.ERR_INTERNAL });
+}
+
+function recovered(receipt: Receipt) {
+  // The phone treats a successful to-do response as proof of completion.
+  if (receipt.state !== "completed" || !receipt.result) throw unconfirmed();
+  return record(encodeValue(commandSchemas(receipt.tag).receipt, receipt)) as Map<number, DetCbor>;
+}
 
 type RunningCommand = {
+  target: Buffer;
   hash: Buffer;
   promise: Promise<Map<number, DetCbor>>;
   /** What to answer while a new thread is still starting. */
@@ -371,30 +376,25 @@ function parseTodoRevisionMs(value: unknown): number | undefined {
   return Number.isSafeInteger(ms) && ms >= 0 ? ms : undefined;
 }
 
-function makeReceiptSnapshot(params: {
+function startingSnapshot(params: {
   requestId: string;
   localId: string;
   hash: Buffer;
   tag: string;
   target: ReadonlyMap<number, DetCbor>;
-  result?: Map<number, DetCbor>;
   acceptedAt: number;
-  updatedAt: number;
-  running?: boolean;
 }) {
-  // A clock can go back while a start runs.
-  const updatedAt = Math.max(params.acceptedAt, params.updatedAt);
   const snapshot = tuple(
     params.requestId,
     params.localId,
     params.hash,
-    params.running ? "dispatching" : "completed",
+    "dispatching",
     params.acceptedAt,
-    updatedAt,
-    updatedAt + 3600_000,
+    params.acceptedAt,
+    params.acceptedAt + connectLifetimeMs,
     undefined,
-    params.result,
-    params.running ? undefined : "completed",
+    undefined,
+    undefined,
     params.tag,
     params.target,
   );
@@ -412,14 +412,14 @@ type Collection = Parameters<Read>[0];
 export class ConnectActions {
   private readonly verifying = new Map<string, { pr: PrSummary; result: Promise<Observation | undefined> }>();
   private readonly collections = createCollectionService();
-  // Bounded per caller. A busy phone never evicts another one's receipts,
-  // which would let that phone's retry run a second time.
-  private readonly receipts = new Map<string, Map<string, CachedCommand>>();
+  // Only pre-admission diagnostics. Losing one cannot authorize a second effect.
+  private readonly refused = new Map<string, { hash: Buffer; error: unknown; expires: number }>();
   private readonly inFlight = new Map<string, RunningCommand>();
 
   /** An action reports the thread it changed, or nothing for the whole list. */
   constructor(private readonly port: ConnectActionsPort,
-    private readonly changed: (backend?: string, threadId?: string) => void) {}
+    private readonly changed: (backend?: string, threadId?: string) => void,
+    private readonly monotonic = () => performance.now()) {}
 
   private async inventory(signal: AbortSignal) {
     const index = await this.port.index(signal);
@@ -597,34 +597,28 @@ export class ConnectActions {
     }, page, true);
   }
 
-  private remember(caller: string, key: string, entry: CachedCommand) {
-    const receipts = this.receipts.get(caller) ?? new Map<string, CachedCommand>();
-    // Keep the callers in order of use, and drop the least recent one.
-    this.receipts.delete(caller);
-    this.receipts.set(caller, receipts);
-    receipts.set(key, entry);
-    if (receipts.size > maxReceipts) receipts.delete(receipts.keys().next().value!);
-    if (this.receipts.size > maxReceiptCallers) this.receipts.delete(this.receipts.keys().next().value!);
-  }
-
   /** Run one action at most once per request ID, or look up its receipt. */
   async command(tag: ConnectActionTag, dispatch: boolean, args: ReturnType<typeof record>, caller: ConnectCaller) {
-    if (!caller.allows(15n) || args.get(2) !== caller.owner || args.has(dispatch ? 8 : 5)
-      || (tag === "thread.create" ? !this.port.createThread || !this.port.backends : !this.port.todos)) {
+    if (!this.port.actionReceipts || !caller.allows(15n) || args.get(1) !== tag || args.get(2) !== caller.owner || args.has(dispatch ? 8 : 5)
+      || (tag === "thread.create" ? !this.port.prepareThread || !this.port.backends : !this.port.todos)) {
       throw refusal(E.ERR_SCOPE_DENIED);
     }
     const requestId = string(args.get(3));
     if (!hostId.test(requestId)) throw refusal(E.ERR_INVALID_REQUEST);
     const target = record(args.get(dispatch ? 6 : 4));
-    // The receipt namespace covers every authority that attested the phone.
-    const cacheKey = `${caller.receipts}:${tag}:${requestId}`;
-    const existing = this.receipts.get(caller.receipts)?.get(cacheKey);
+    const request = decodeValue(commandSchemas(tag).lookup, tuple(tag, caller.owner, requestId, target)) as ConnectActionRequest;
+    const cacheKey = actionIdentity(caller.receipts, request);
+    const receipts = this.port.actionReceipts();
     const pending = this.inFlight.get(cacheKey);
+    const targetBytes = Buffer.from(encodeCbor(target));
+    if (pending && !pending.target.equals(targetBytes)) throw refusal(E.ERR_CONFLICT);
+    const failed = this.refused.get(cacheKey);
     if (!dispatch) {
       if (pending?.running) return pending.running();
-      if (!existing) throw refusal(E.ERR_RESOURCE_NOT_FOUND);
-      if (!("snapshot" in existing)) throw existing.refused;
-      return existing.snapshot;
+      const existing = receipts.lookup(cacheKey, request);
+      if (existing) return recovered(existing);
+      if (failed && failed.expires > Date.now()) throw failed.error;
+      throw refusal(E.ERR_RESOURCE_NOT_FOUND);
     }
     const createdAt = args.get(4);
     const hash = args.get(5);
@@ -635,22 +629,33 @@ export class ConnectActions {
       || typeof createdAt !== "number" || !Number.isSafeInteger(createdAt)) {
       throw refusal(E.ERR_INVALID_REQUEST);
     }
-    const known = pending ?? existing;
-    if (known && !known.hash.equals(digest)) throw refusal(E.ERR_CONFLICT);
-    if (pending) return this.answer(pending);
-    // A start that failed made no thread, so the same request may try again.
-    if (existing && "snapshot" in existing) return existing.snapshot;
+    if (pending && !pending.hash.equals(digest)) throw refusal(E.ERR_CONFLICT);
+    if (pending) return this.answer(pending, caller);
+    const existing = receipts.lookup(cacheKey, request, digest);
+    if (existing) return recovered(existing);
+    if (failed && failed.expires > Date.now() && !failed.hash.equals(digest)) throw refusal(E.ERR_CONFLICT);
     // A phone that chooses its settings also follows a slow start's receipt.
     const follows = tag === "thread.create" && [...launchInputs].some(field => input.has(field));
-    if (follows && [...this.inFlight.values()].filter(({ running }) => running).length >= maxStarting) {
+    if (this.inFlight.size >= maxStarting) {
+      if (!follows) throw refusal(E.ERR_OVERLOADED_BUSY);
       throw Object.assign(new Error(`This computer is already starting ${maxStarting} threads. Try again when one is ready.`),
         { wireCode: E.ERR_OVERLOADED_BUSY });
     }
 
     // Decouple accepted in-flight mutation from the first stream's abort signal
     // so an idempotent retry coalesced onto `inFlight` still settles cleanly.
+    const deadline = this.monotonic() + 30_000;
     const opSignal = AbortSignal.timeout(30_000);
     const acceptedAt = Date.now();
+    let work: CommandWork | undefined;
+    const claim = () => {
+      if (opSignal.aborted || this.monotonic() >= deadline) throw refusal(E.ERR_DEADLINE_EXCEEDED);
+      if (!caller.allows(15n)) throw refusal(E.ERR_SCOPE_DENIED);
+      const admission = receipts.claim(cacheKey, request, digest, createdAt, acceptedAt);
+      if (admission.prior) return recovered(admission.prior);
+      work = admission.work;
+    };
+    const complete = (result: Map<number, DetCbor>) => recovered(receipts.complete(work!, result));
     const execute = async (): Promise<Map<number, DetCbor>> => {
       if (tag === "thread.create") {
         // Target must be this exact owner. Input may only specify backend,
@@ -696,7 +701,7 @@ export class ConnectActions {
         if (!caller.allows(15n)) {
           throw Object.assign(new Error("Send permission revoked"), { wireCode: E.ERR_SCOPE_DENIED });
         }
-        const created = await this.port.createThread!({
+        const start = await this.port.prepareThread!({
           backend: backendRaw,
           projectKey: project?.key,
           projectLabel: project?.label,
@@ -705,15 +710,16 @@ export class ConnectActions {
           title,
           ...(choice ? { choice } : {}),
         });
+        const prior = claim();
+        if (prior) return prior;
+        const created = await start();
         this.changed();
         const result = tuple(created.threadId, created.backend, created.executionMode);
         if (created.setupFailure) {
           const { message, phase, worktreeCleanupAvailable } = created.setupFailure;
           result.set(createdSetupFailureField, tuple(boundedText(message, 500) || "Setup failed.", phase, worktreeCleanupAvailable));
         }
-        return makeReceiptSnapshot({
-          requestId, localId: caller.owner, hash: digest, tag, target, result, acceptedAt, updatedAt: Date.now(),
-        });
+        return complete(result);
       }
 
       // All to-do commands must bind a verified local thread scope.
@@ -743,6 +749,8 @@ export class ConnectActions {
         if (reopen !== undefined && reopen !== true) {
           throw Object.assign(new Error("Invalid to-do change"), { wireCode: E.ERR_INVALID_REQUEST });
         }
+        const prior = claim();
+        if (prior) return prior;
         const res = await todos.resolve({ id: itemId, backend: backendRaw, threadId, revision, status: reopen ? "open" : "dismissed" });
         result = tuple(todoRevisionBytes(res.updatedAt));
       } else if (tag === "todo.check") {
@@ -753,10 +761,14 @@ export class ConnectActions {
         }
         const todoId = itemId.slice(0, sep);
         const stepId = itemId.slice(sep + 1);
+        const prior = claim();
+        if (prior) return prior;
         const res = await todos.check({ id: todoId, stepId, backend: backendRaw, threadId, revision, checked });
         result = tuple(todoRevisionBytes(res.updatedAt));
       } else if (tag === "todo.deploy") {
         const url = string(input.get(3));
+        const prior = claim();
+        if (prior) return prior;
         const res = await todos.approveCi({ id: itemId, backend: backendRaw, threadId, revision, url });
         result = tuple(todoRevisionBytes(res.updatedAt));
       } else {
@@ -782,6 +794,8 @@ export class ConnectActions {
             nativeAccessMode: startRec.has(5) ? string(startRec.get(5)) : "none",
           };
         }
+        const prior = claim();
+        if (prior) return prior;
         const res = await todos.runAction({ id: itemId, backend: backendRaw, threadId, revision, actionId, start });
         const started = res.startedThread ? tuple(
           res.startedThread.backend,
@@ -793,32 +807,39 @@ export class ConnectActions {
         result = tuple(todoRevisionBytes(res.updatedAt), started, res.result ? boundedText(res.result, 1000) : undefined);
       }
       this.changed(backendRaw, threadId);
-      return makeReceiptSnapshot({
-        requestId, localId: caller.owner, hash: digest, tag, target, result, acceptedAt, updatedAt: Date.now(),
-      });
+      return complete(result);
     };
 
-    // The outcome is kept here, not by whoever waits: the phone may be gone.
+    this.refused.delete(cacheKey);
     const job: RunningCommand = {
-      hash: digest,
-      promise: execute().then(snapshot => {
-        this.remember(caller.receipts, cacheKey, { hash: digest, snapshot });
-        return snapshot;
-      }, (refused: unknown) => {
-        if (follows) this.remember(caller.receipts, cacheKey, { hash: digest, refused });
-        throw refused;
+      hash: digest, target: targetBytes,
+      promise: execute().catch((error: unknown) => {
+        if (work && !(error instanceof ThreadTodoError)) throw unconfirmed();
+        if (follows && !work) {
+          this.refused.set(cacheKey, { hash: digest, error, expires: acceptedAt + connectLifetimeMs });
+          if (this.refused.size > 128) this.refused.delete(this.refused.keys().next().value!);
+        }
+        throw error;
       }).finally(() => this.inFlight.delete(cacheKey)),
-      ...(follows ? { running: () => makeReceiptSnapshot({
+      ...(follows ? { running: () => startingSnapshot({
         requestId, localId: caller.owner, hash: digest, tag, target, acceptedAt,
-        updatedAt: Date.now(), running: true,
       }) } : {}),
     };
     this.inFlight.set(cacheKey, job);
-    return this.answer(job);
+    return this.answer(job, caller);
   }
 
   /** The result, or for a new thread that takes a while, that it is still starting. */
-  private answer(job: RunningCommand): Promise<Map<number, DetCbor>> {
+  private async answer(job: RunningCommand, caller: ConnectCaller): Promise<Map<number, DetCbor>> {
+    const result = await this.wait(job).catch((error: unknown) => {
+      if (!caller.allows(15n)) throw refusal(E.ERR_SCOPE_DENIED);
+      throw error;
+    });
+    if (!caller.allows(15n)) throw unconfirmed();
+    return result;
+  }
+
+  private wait(job: RunningCommand): Promise<Map<number, DetCbor>> {
     const { promise, running } = job;
     if (!running) return promise;
     return new Promise((resolve, reject) => {
