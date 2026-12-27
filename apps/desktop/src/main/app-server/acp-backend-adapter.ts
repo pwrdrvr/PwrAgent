@@ -419,6 +419,7 @@ export type AcpRuntimeClient = Pick<
       | "listRewindPoints"
       | "isSessionCompacting"
       | "isSessionLoading"
+      | "readLastTurnError"
       | "offersThoughtLevel"
       | "ownsSession"
       | "readProviderStatus"
@@ -3256,6 +3257,13 @@ export class AcpBackendAdapter {
     });
     this.openCodeConfigResolve = { generation, promise };
     return promise;
+  }
+
+  /** Only a loaded, local session can supply this observation. Never start a client. */
+  readLastTurnError(backend: AcpBackendId, sessionId: string) {
+    const owner = this.findSessionOwner(backend, sessionId) ?? this.acpClients.get(backend);
+    if (!owner?.initialized || owner.disposalStarted || owner.client.isSessionLoading?.(sessionId)) return;
+    return owner.client.readLastTurnError?.(sessionId);
   }
 
   async readReplay(

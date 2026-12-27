@@ -9,6 +9,7 @@ export function unwrap<T>(result: Pwf3IpcResult<T>): T {
   return result.value;
 }
 
+const laneItemLimit = 4096;
 const streamLimit = 512 * 1024;
 const connectionLimit = 8 * streamLimit;
 const bulkLimit = 8 * 1024 * 1024;
@@ -285,6 +286,7 @@ export class Mux {
 
   private lanes = Array.from({ length: 6 }, () => new Lane());
   private cursor = 0;
+  private queuedCancels = 0;
   private reserve = 0;
   readonly credit = new Credit((lane, id) => this.refresh(lane, id));
 
@@ -327,6 +329,21 @@ export class Mux {
     return this.lanes[3]!.bytes + payloadBytes + PWF3_HEADER_BYTES <= connectionLimit - streamLimit;
   }
 
+  // On a bidirectional link either endpoint can fill the queue. Budget one
+  // slot per local call (request or cancel) and one per crossed call (chunk,
+  // result or terminal error). An unsent cancel outlives its pending call.
+  canStartRpc(pending: number, bidirectional: boolean) {
+    return pending + this.queuedCancels < (bidirectional ? laneItemLimit / 2 : laneItemLimit);
+  }
+
+  // Requests and concurrent read replies share the same writer.
+  // Leave a window for small siblings and errors, reserving the last
+  // half of that window for terminal errors even under small-read load.
+  canQueueRpcPayload(payloadBytes: number) {
+    const reserve = payloadBytes > 32 * 1024 ? streamLimit : streamLimit / 2;
+    return this.lanes[2]!.bytes + payloadBytes + PWF3_HEADER_BYTES <= connectionLimit - reserve;
+  }
+
   push(frame: Pwf3Frame, queued: number, required = 0n, complete?: Item["complete"], publication?: AbortSignal, consumed?: () => void, routed?: boolean) {
     if (publication?.aborted) return complete?.(false);
     const bytes = unwrap(Pwf3Codec.encode(frame, this.codec));
@@ -339,7 +356,7 @@ export class Mux {
     const retained = request
       ? Math.max(bytes.length, frame.payload.length + PWF3_HEADER_BYTES + (frame.route?.length ?? 0))
       : Math.max(bytes.length, frame.payload.length);
-    if (queue.bytes + retained > connectionLimit || queue.count >= 4096) throw flow;
+    if (queue.bytes + retained > connectionLimit || queue.count >= laneItemLimit) throw flow;
     if (complete && bytes.length > streamLimit) throw flow;
     // Pwf3Codec.encode already validated the frame and serialized immutable wire bytes.
     // Retain an isolated frame snapshot without re-decoding or decompressing outbound bytes.
@@ -360,6 +377,7 @@ export class Mux {
     queue.streams.set(streamId, stream);
     const link = stream.items.append(item);
     if (request) stream.request = link;
+    if (lane === 2 && frame.frameType === 4) this.queuedCancels++;
     // Lane 3 shares stream zero across publishers. Only unlink this
     // publication, even when a reverse feed uses the same subscription ID.
     if (publication) {
@@ -394,6 +412,7 @@ export class Mux {
     if (link === stream.items.first) queue.unlist(stream);
     stream.items.remove(link);
     if (stream.request === link) stream.request = undefined;
+    if (lane === 2 && link.value.frame.frameType === 4) this.queuedCancels--;
     queue.count--;
     queue.bytes -= link.value.retained;
     this.refresh(lane, streamId);

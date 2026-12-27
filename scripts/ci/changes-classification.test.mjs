@@ -141,6 +141,7 @@ const paths = [
   { path: "scripts/connect-ios-gateway.dst.property.test.mjs", product: false, ios: true },
   { path: "scripts/connect-ios-seams.dst.property.test.mjs", product: false, ios: true },
   { path: "scripts/ios-workflow-fixture.mjs", product: false, ios: true },
+  { path: "scripts/ios-turn-fixture.mjs", product: false, ios: true },
   { path: "scripts/connect-ios-voice.test.mjs", product: false, ios: true },
   { path: "scripts/connect-ios-voice.dst.property.test.mjs", product: false, ios: true },
   { path: "scripts/connect-voice-line.dst.property.test.mjs", product: false, ios: true },

@@ -25,7 +25,7 @@ import { THREAD_FILE_MIME } from "../app-server/thread-file-delivery";
 import type { DescribeRequest } from "../../shared/pwf3-navigation";
 import { dial as dialPwf3, Pwf3CarrierUnavailableError } from "@pwragent/federation/pwf3-transport/client-dialer";
 import type { Session as Pwf3Session } from "@pwragent/federation/pwf3-transport/session";
-import { PWF3_VERSION, Pwf3PeerRole, Pwf3CoreFeature, Pwf3GrantScope, WireErrorCode, wireRetryable, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_VERSION, Pwf3ProfileId, Pwf3PeerRole, Pwf3CoreFeature, Pwf3GrantScope, WireErrorCode, wireRetryable, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
 import type {
   ConfigureFederationObservabilityResult,
   ConfigureFederationObservabilityToolArgs,
@@ -231,7 +231,7 @@ import {
   FEDERATION_SERVICE_CAPABILITY,
   FEDERATION_SERVICE_V2_CAPABILITY,
 } from "@pwragent/shared/contracts/federation-services";
-import { FederationServices, registerFederationServices, SERVICE_METHOD_CAPABILITIES, serviceThread } from "./federation-services";
+import { FederationServices, registerFederationServices, SERVICE_METHOD_CAPABILITIES, ServiceLinkRefusal, serviceThread } from "./federation-services";
 import {
   forwardedLinkUrl, parseServiceLink, SERVICE_MIN_PORT, serviceForLink, threadNamesLoopbackPort, type ServiceLink,
 } from "./federation-service-links";
@@ -4944,6 +4944,12 @@ export class DesktopFederationRuntime {
       () => this.ensureLocalInstanceId(),
       this.preferredEngine && (() => this.preferredEngine?.(target)),
       pendingReads,
+      () => {
+        // A backend may outlive a route. Capture the owner's endpoint per read.
+        // retireRelayedRoute forgets it even when the gateway session survives.
+        const route = this.rpcFor(target);
+        return () => this.rpcByPeer.get(target.instanceId) === route;
+      },
     );
   }
 
@@ -5459,7 +5465,7 @@ export class DesktopFederationRuntime {
 
   private assertPeerForwards(peer: FederationPeerSummary | undefined): void {
     if (peer?.receiverPermissions?.portForwarding !== false) return;
-    throw new Error("Port forwarding is disabled on the owning machine. Enable Allow port forwarding in its Federation settings.");
+    throw new ServiceLinkRefusal("forwarding_disabled");
   }
 
   private connectService(
@@ -5468,6 +5474,7 @@ export class DesktopFederationRuntime {
     rpc: Parameters<FederationServiceForwarder["connect"]>[2],
     peer: FederationPeerSummary | undefined,
     fromLink = false,
+    checkRoute?: () => void,
   ): Promise<ServiceForward> {
     const instanceId = service.ownerInstanceId;
     // Windowed streams need both ends; an older gateway refuses the open and the forward falls back to v1.
@@ -5475,8 +5482,10 @@ export class DesktopFederationRuntime {
       .includes(FEDERATION_SERVICE_V2_CAPABILITY) ? 2 : 1;
     return this.serviceForwarder.connect(windowId, service, rpc, {
       streams, fromLink,
-      openTcp: streams === 2 ? async (lease, port, receive, closed, signal) =>
-        this.application?.tryTcp(instanceId, lease, port, receive, closed, signal) : undefined,
+      openTcp: streams === 2 ? async (lease, port, receive, closed, signal) => {
+        checkRoute?.();
+        return this.application?.tryTcp(instanceId, lease, port, receive, closed, signal);
+      } : undefined,
     });
   }
 
@@ -5504,7 +5513,10 @@ export class DesktopFederationRuntime {
   }
 
   /** Ask the owner to declare the port a link names, and forward it to `windowId`. */
-  private async forwardLink(windowId: number, thread: ServiceThread, instanceId: string, link: ServiceLink) {
+  private async forwardLink(
+    windowId: number, thread: ServiceThread, instanceId: string, link: ServiceLink,
+    phoneRoute?: { bind: () => void; check: () => void },
+  ) {
     const peer = this.visiblePeers().find((candidate) => candidate.id === instanceId);
     if (link.port < SERVICE_MIN_PORT) throw new Error(`Port ${link.port} cannot be forwarded. Ports start at ${SERVICE_MIN_PORT}.`);
     if (peer?.status !== "connected") throw new Error("The machine that runs this thread is not connected.");
@@ -5515,7 +5527,8 @@ export class DesktopFederationRuntime {
     const { native, rpc } = this.serviceTransport(instanceId);
     let service: ThreadService | undefined;
     if (native) {
-      service = await declareNativeThreadService(native, { ...thread, ...link }, SERVICE_LINK_TIMEOUT_MS);
+      service = await declareNativeThreadService(native, { ...thread, ...link }, SERVICE_LINK_TIMEOUT_MS, phoneRoute?.bind);
+      phoneRoute?.check();
     } else if (rpc) {
       try {
         service = await rpc.request<ThreadService>({
@@ -5538,8 +5551,10 @@ export class DesktopFederationRuntime {
       || service.threadId !== thread.threadId || service.port !== link.port) {
       throw new Error("Invalid service declaration from owner.");
     }
-    const forward = await this.connectService(windowId, service, native ? createNativeServiceRpc(native, service) : rpc!, peer, true);
-    return { service, forward, session: native?.sessionSignal };
+    const checkRoute = native && phoneRoute?.check;
+    const transport = native ? createNativeServiceRpc(native, service, checkRoute) : rpc!;
+    const forward = await this.connectService(windowId, service, transport, peer, true, checkRoute);
+    return { service, forward };
   }
 
   /** Phones have no window. Each page gets its own number, below any window's. */
@@ -5561,19 +5576,29 @@ export class DesktopFederationRuntime {
         ingress?.removeEventListener("abort", close);
         this.serviceForwarder.leave(windowId);
       };
+      const checkRoute = () => {
+        if (ingress && !this.application?.serviceRouteActive(owner, ingress)) {
+          throw new Error("The native service route changed.");
+        }
+      };
       try {
         signal.throwIfAborted();
-        const { forward, session } = await this.forwardLink(windowId, thread, owner, link);
+        const { forward } = await this.forwardLink(windowId, thread, owner, link, {
+          // Pin the live session after hashing, immediately before the only dispatch.
+          bind: () => {
+            ingress = this.application?.serviceRouteSignal(owner);
+            if (!ingress) throw new Error("The native service route changed.");
+            checkRoute();
+          },
+          check: checkRoute,
+        });
         signal.throwIfAborted();
-        ingress = session;
-        ingress?.throwIfAborted();
+        checkRoute();
         ingress?.addEventListener("abort", close, { once: true });
         return {
           close,
           check: () => {
-            if (ingress && !this.application?.serviceRouteActive(owner, ingress)) {
-              throw new Error("The native service route changed.");
-            }
+            checkRoute();
             if (!this.serviceForwarder.list(windowId, owner, thread).length) throw new Error("The computer that runs this thread stopped forwarding the port.");
           },
           connect: async () => {
@@ -7305,11 +7330,8 @@ export class DesktopFederationRuntime {
                 };
               },
             },
-            routedThreadsVersion: peer => {
-              const source = this.remotePeerSources.get(peer);
-              const row = source && this.remotePeerDirectoriesBySource.get(source)?.get(peer);
-              return row ? this.advertisedSupport.get(row)?.domainProfiles.get(2) : undefined;
-            },
+            routedThreadsVersion: peer => this.routedProfileVersion(peer, Pwf3ProfileId.THREADS_CORE),
+            routedTcpVersion: (peer, via) => this.routedProfileVersion(peer, Pwf3ProfileId.REALTIME_TCP, via),
             routing: {
               local: localInstanceId,
               revoked: id => this.isPeerLocallyRevoked(id),
@@ -9869,6 +9891,13 @@ export class DesktopFederationRuntime {
     return localMemberRole() !== "contained" || containedFederationNotificationAllowed(method);
   }
 
+  private routedProfileVersion(peer: string, profile: number, via?: string) {
+    const source = this.remotePeerSources.get(peer);
+    if (via && source !== via) return;
+    const row = source && this.remotePeerDirectoriesBySource.get(source)?.get(peer);
+    return row ? this.advertisedSupport.get(row)?.domainProfiles.get(profile) : undefined;
+  }
+
   private *directoryRows(only?: ReadonlySet<string>): IterableIterator<DirectoryRow> {
     const local = this.ensureLocalInstanceId();
     const clientOnly = !this.server && !!this.gatewayInstanceId;
@@ -9888,6 +9917,18 @@ export class DesktopFederationRuntime {
       const advertised = source && this.remotePeerDirectoriesBySource.get(source)?.get(peer.id);
       const remote = advertised && peer.status === "connected" ? this.advertisedSupport.get(advertised) : undefined;
       const support = direct?.wireVersion === 3 ? this.application?.directorySupport(peer.id) : undefined;
+      // Never advertise a downstream TCP version through a relay that cannot carry it.
+      let profiles = support?.profiles ?? remote?.domainProfiles ?? new Map<number, number>();
+      const tcp = Pwf3ProfileId.REALTIME_TCP;
+      if (remote && profiles.has(tcp)) {
+        const version = via && via === source ? this.application?.directorySupport(via)?.profiles?.get(tcp) : undefined;
+        if (!version || version < profiles.get(tcp)!) {
+          const bounded = new Map(profiles);
+          if (version) bounded.set(tcp, version);
+          else bounded.delete(tcp);
+          profiles = bounded;
+        }
+      }
       // An upstream reconnect inside one coalescing window can leave
       // every label and route id identical while replacing all bindings.
       const link = via && this.router?.getConnection(via);
@@ -9902,7 +9943,7 @@ export class DesktopFederationRuntime {
       yield {
         peer, via, source, routeRevision, carrier: link ? link.wireVersion : undefined,
         features: support?.features ?? remote?.coreFeatures ?? 0n,
-        profiles: support?.profiles ?? remote?.domainProfiles ?? new Map(),
+        profiles,
       };
     }
     for (const id of stale) this.routeRevisions.delete(id);

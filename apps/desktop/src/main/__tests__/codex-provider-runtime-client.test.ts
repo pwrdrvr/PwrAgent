@@ -235,6 +235,14 @@ describe("provider-specific Codex runtimes", () => {
     expect(primary.raw.retireReviewThread).not.toHaveBeenCalled();
   });
 
+  it("inspects cold metadata once without a provider discovery read that wakes the runtime", async () => {
+    const { primary, local, client } = setup();
+    primary.providers.set("persisted", "bonsai");
+    await client.readThreadSummary("persisted", { ifRunning: true });
+    expect(primary.raw.readThreadSummary).toHaveBeenCalledExactlyOnceWith("persisted", { ifRunning: true });
+    expect(local.raw.readThreadSummary).not.toHaveBeenCalled();
+  });
+
   it("resolves persisted thread ownership through App Server before a turn, including plain model IDs", async () => {
     const { primary, local, client } = setup();
     primary.providers.set("persisted", "bonsai");

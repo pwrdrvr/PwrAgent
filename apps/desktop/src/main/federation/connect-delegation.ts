@@ -175,7 +175,9 @@ export class ConnectDelegation {
         await readConnectHistory(this.port.threads, args, feed, caller, signal, page => reply(2, fields(page)), this.pictures);
       } else if (isConnectAction(tag)) {
         try {
-          reply(2, fields(await this.actions.command(tag, method === "command.dispatch", args, caller)));
+          const receipt = await this.actions.command(tag, method === "command.dispatch", args, caller);
+          if (!caller.allows(15n)) throw refusal(E.ERR_INTERNAL);
+          reply(2, fields(receipt));
         } catch (error) {
           const { code, message } = actionRefusal(error);
           reply(3, encodeWireError({ code, retryable: wireRetryable[code], ...(message && { message }) }));

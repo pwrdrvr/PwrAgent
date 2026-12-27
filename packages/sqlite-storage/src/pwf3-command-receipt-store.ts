@@ -1,8 +1,10 @@
 import { randomBytes } from "node:crypto";
+import type { ConnectAdmissionWindow, ConnectReceiptStore } from "@pwragent/owner-core/connect-action-receipts";
 import type { DurableRequestReceipt } from "@pwragent/owner-core/durable-turn-request-storage";
 import {
   hasTransientResult, legacyReceipt, type CommandReceiptStore, type StoredCommand,
 } from "@pwragent/owner-core/pwf3-command-receipts";
+import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { commandSchemas, type Receipt, type ReplayCursor } from "@pwragent/shared/contracts/pwf3-registry";
 import { legacyCommandKey, SqliteDurableTurnRequestStore } from "./durable-turn-request-store";
 import type { StateDb } from "./state-db";
@@ -29,8 +31,8 @@ function metadata(receipt: Receipt) {
 }
 
 // Preserve unsigned 64-bit values and binary digests.
-function serialize(receipt: Receipt) {
-  return JSON.stringify(metadata(receipt), function (key, item) {
+function serialize(receipt: Receipt, connectRefusal?: StoredCommand["connectRefusal"]) {
+  return JSON.stringify({ ...metadata(receipt), connectRefusal }, function (key, item) {
     if (typeof item === "bigint") return { $integer: String(item) };
     // Buffer.toJSON runs before the replacer.
     if (this[key] instanceof Uint8Array) return { $bytes: Buffer.from(this[key]).toString("base64") };
@@ -38,20 +40,24 @@ function serialize(receipt: Receipt) {
   });
 }
 
-function deserialize(json: string): Receipt {
-  const receipt = JSON.parse(json, (_, item) => {
+function deserialize(json: string): Pick<StoredCommand, "receipt" | "connectRefusal"> {
+  const { connectRefusal, ...receipt } = JSON.parse(json, (_, item) => {
     if (typeof item?.$integer === "string") return BigInt(item.$integer);
     if (typeof item?.$bytes === "string") return Uint8Array.from(Buffer.from(item.$bytes, "base64"));
     return item;
-  }) as Receipt;
-  return metadata(receipt) as Receipt;
+  }) as Receipt & { connectRefusal?: unknown };
+  if (connectRefusal !== undefined && connectRefusal !== E.ERR_CONFLICT
+    && connectRefusal !== E.ERR_RESOURCE_NOT_FOUND && connectRefusal !== E.ERR_INVALID_REQUEST) {
+    throw new Error("Invalid Connect refusal");
+  }
+  return { receipt: metadata(receipt) as Receipt, ...(connectRefusal !== undefined && { connectRefusal }) };
 }
 
 function newEpoch() {
   return randomBytes(8).readBigUInt64BE();
 }
 
-export class SqliteCommandReceiptStore implements CommandReceiptStore {
+export class SqliteCommandReceiptStore implements CommandReceiptStore, ConnectReceiptStore {
   private readonly legacy: SqliteDurableTurnRequestStore;
   private reservation?: { key: string; cursor: ReplayCursor };
 
@@ -80,7 +86,7 @@ export class SqliteCommandReceiptStore implements CommandReceiptStore {
     if (!row) return undefined;
     return {
       workId: row.work_id, requiredGrants: BigInt(row.required_grants),
-      queued: !!row.queued, receipt: deserialize(row.receipt_json),
+      queued: !!row.queued, ...deserialize(row.receipt_json),
     };
   }
 
@@ -152,8 +158,17 @@ export class SqliteCommandReceiptStore implements CommandReceiptStore {
         (command_key, seq, epoch, expires_at, work_id, required_grants, queued, receipt_json)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `).run(key, seq, String(epoch), receipt.expiresAtMs, record?.workId ?? null,
-      record ? String(record.requiredGrants) : null, record?.queued ? 1 : 0, serialize(receipt));
+      record ? String(record.requiredGrants) : null, record?.queued ? 1 : 0, serialize(receipt, record?.connectRefusal));
     this.reservation = undefined;
+  }
+
+  connectWindow(): ConnectAdmissionWindow {
+    const json = this.stateDb.getMeta("pwf3_connect_admissions");
+    return json ? JSON.parse(json) : { hour: -1, count: 0, prunedThrough: 0 };
+  }
+
+  saveConnectWindow(window: ConnectAdmissionWindow) {
+    this.stateDb.setMeta("pwf3_connect_admissions", JSON.stringify(window));
   }
 
   pruneExpired(nowMs: bigint): bigint | undefined {
@@ -162,11 +177,19 @@ export class SqliteCommandReceiptStore implements CommandReceiptStore {
     // Retire their replay log as a unit at the first gap. The authoritative
     // unexpired legacy receipts remain readable from durable_turn_requests.
     // Native claims must always survive until their own expiry.
-    db.prepare(`
+    const removed = db.prepare(`
       DELETE FROM pwf3_command_events
       WHERE command_key IN (SELECT command_key FROM pwf3_command_events WHERE expires_at <= ?)
         AND (work_id IS NULL OR expires_at <= ?)
     `).run(nowMs, nowMs);
+    // A native command can sweep Connect receipts too. Fence a later wall
+    // clock rollback in the same transaction that removes their evidence.
+    if (removed.changes) {
+      const window = this.connectWindow();
+      if (window.hour >= 0 && window.prunedThrough < nowMs) {
+        this.saveConnectWindow({ ...window, prunedThrough: Number(nowMs) });
+      }
+    }
     const row = db.prepare("SELECT min(expires_at) AS earliest FROM pwf3_command_events")
       .safeIntegers().get() as { earliest: bigint | null };
     return row.earliest ?? undefined;

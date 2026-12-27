@@ -635,7 +635,6 @@ export class Session {
     route?: NativeRoute, written?: (sent: boolean) => void) {
     signal.throwIfAborted();
     if (this.closed || !this.remoteRole || !uint(remaining) || uint(streamId) <= this.lastRequestId || streamId > 0x7fffffff) throw protocol;
-    if (this.pendingRpc.size >= 4096) throw flow;
     this.observer?.selected((methods.has(method) || registeredMethod(method)) ? method : "other", !!route);
     const envelope = new Map<number, DetCbor>([[1, method], [2, remaining], [3, params]]);
     if (route) envelope.set(5, encodeValue(routeSchema, route));
@@ -654,6 +653,11 @@ export class Session {
     const required = native?.operation.requiredGrantScopes ?? rule?.[0] ?? 0n;
     if (this.remoteRole === PeerRole.client || (required & ~this.remoteGrant)) {
       return this.dispatchError(streamId, E.ERR_SCOPE_DENIED);
+    }
+    if (!this.mux.canStartRpc(this.pendingRpc.size, this.role !== PeerRole.client)
+      || !this.mux.canQueueRpcPayload(payload.length)) {
+      written?.(false);
+      return this.dispatchError(streamId, E.ERR_OVERLOADED_BUSY);
     }
     const cancel = () => {
       const pending = this.pendingRpc.get(streamId);
@@ -820,6 +824,11 @@ export class Session {
         } else if (frame.frameType === 2 || frame.frameType === 5) {
           const rpc = this.running.get(frame.streamId);
           if (rpc?.task.signal.aborted) return complete?.(false);
+          if (rpc?.native?.method === "domain.read" && !this.mux.canQueueRpcPayload(frame.payload.length)) {
+            // Fail this read before Mux.push would close the whole link.
+            complete?.(false);
+            return this.abortReply(frame.streamId, E.ERR_OVERLOADED_BUSY);
+          }
           if (rpc?.native && !responseValid(rpc.native, frame, rpc)) {
             rpc.task.abort();
             complete?.(false);
@@ -1179,7 +1188,10 @@ export class Session {
 
   private dispatchError(streamId: number, code: E, remote = false, routed = false) {
     const error: Pwf3Frame = { lane: 2, streamId, frameType: 3, flags: 0,
-      payload: encodeWireError({ code, retryable: wireRetryable[code] }) };
+      payload: encodeWireError({
+        code, retryable: wireRetryable[code],
+        ...(code === E.ERR_OVERLOADED_BUSY && { retry_after_ms: 100 }),
+      }) };
     if (remote) this.send(error, undefined, routed);
     else {
       // A terminal notification must remain deliverable after the session signal aborts.

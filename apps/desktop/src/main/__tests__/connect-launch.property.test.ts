@@ -89,8 +89,9 @@ function owner(executionModes: LaunchProvider["executionModes"]) {
   const registry = { startThread, rememberPhoneLaunchSettings: vi.fn(),
     readLaunchpadEnvironments: async () => new Map(), listBackends: async () => ({ backends: [{ kind: "codex", label: "Codex",
     available: true, capabilities: { createThread: true }, executionModes, launchpadOptions: { models: [{ id: "m1" }] } }] }) };
-  return { startThread, create: connectOwnerPort(registry as unknown as Parameters<typeof connectOwnerPort>[0],
-    {} as Parameters<typeof connectOwnerPort>[1]).createThread! };
+  const prepare = connectOwnerPort(registry as unknown as Parameters<typeof connectOwnerPort>[0],
+    {} as Parameters<typeof connectOwnerPort>[1]).prepareThread!;
+  return { startThread, create: async (request: Parameters<typeof prepare>[0]) => (await prepare(request))() };
 }
 const available = modes.map(mode => ({ mode, label: mode, available: true }));
 

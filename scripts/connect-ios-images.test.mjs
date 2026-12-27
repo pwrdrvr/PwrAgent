@@ -13,6 +13,7 @@ import { savedStore } from "./ios-saved-fixture.mjs";
 import { ConnectImages, ImageRefusal } from "../apps/desktop/src/main/federation/connect-images";
 import { connectOwnerPort } from "../apps/desktop/src/main/federation/connect-owner";
 import { ConnectLive } from "../apps/desktop/src/main/federation/connect-live";
+import { memoryActionReceipts } from "../apps/desktop/src/main/__tests__/helpers/connect-receipts";
 import { phoneIdentity } from "../apps/desktop/src/main/__tests__/helpers/connect-phone";
 import { gatewayId, link, topology } from "../apps/desktop/src/main/__tests__/helpers/connect-topology";
 
@@ -81,13 +82,15 @@ function desk(id) {
     renameThread: async () => {},
   }, {});
   desk.live = new ConnectLive(listener => { desk.emit = (method, params) => listener({ backend: "codex", notification: { method, params: { threadId: "same", ...params } } }); return () => {}; });
+  desk.prepareThread = owner.prepareThread;
   desk.port = {
     live: desk.live,
     index: async () => ({ directories: desk.directories ?? [{ key: "/work", label: "App", path: "/work", kind: "directory", gitStatus: desk.git }],
       threads: desk.threads.map(thread => ({ id: thread, source: "codex", title: thread + " on " + id, model: desk.models.get(thread) ?? "sees", updatedAt: 1,
         threadStatus: desk.running ? "active" : "idle",
         linkedDirectories: [], inbox: { inInbox: false } })) }),
-    backends: owner.backends, launch: owner.launch, environments: owner.environments, createThread: owner.createThread,
+    backends: owner.backends, launch: owner.launch, environments: owner.environments,
+    actionReceipts: memoryActionReceipts().actionReceipts, prepareThread: request => desk.prepareThread(request),
     read: async ({ threadId }) => {
       desk.reads = (desk.reads ?? 0) + 1;
       if (desk.history) await desk.history;
@@ -990,9 +993,9 @@ it("starts one thread and sends once when the sheet is closed and opened during 
 
 it("says in the open sheet why a Start from the closed one failed", async () => {
   const net = await network();
-  const { create } = net.studio;
+  const { prepareThread } = net.studio;
   const held = Promise.withResolvers();
-  net.studio.create = async () => { await held.promise; throw new Error("No"); };
+  net.studio.prepareThread = async () => { await held.promise; throw new Error("No"); };
   const page = await launch(net);
   const message = await page.newThread();
   page.paste(message, { files: [png(1)] });
@@ -1005,7 +1008,8 @@ it("says in the open sheet why a Start from the closed one failed", async () => 
   await vi.waitFor(() => expect(page.$(form + " .new-thread-error").hidden).toBe(false), 3000);
   expect(start(page).getAttribute("aria-label")).toBe("Start thread");
   expect(start(page).disabled).toBe(false);
-  net.studio.create = create;
+  expect(net.studio.created).toHaveLength(0);
+  net.studio.prepareThread = prepareThread;
   start(page).click();
   await said(page, "Sent");
   expect(net.studio.turns).toEqual([{ thread: "new-1", text: "", images: [1] }]);
@@ -1842,7 +1846,7 @@ it("lets a person start another thread while one is being set up, and gives back
   // What is being written stays on the screen.
   expect(page.$("#first-message").value).toBe("Write the notes");
   page.$("#close-new-thread").click();
-  await soon(() => expect(page.$(form + " .new-thread-error")?.textContent).toContain("The disk is full."));
+  await soon(() => expect(page.$(form + " .new-thread-error")?.textContent).toContain("couldn’t confirm the outcome"));
   expect(page.$("#first-message").value).toBe("Fix the build");
   page.$(form + " [aria-label='Clear draft']").click();
   page.$("#close-new-thread").click();
@@ -1876,8 +1880,16 @@ it("brings back the message and the reason when a slow start fails after its she
   expect(page.$("#new-thread-sheet").open).toBe(false);
   setup.fail("The disk is full.");
   await soon(() => expect(page.$("#new-thread-sheet").open).toBe(true));
-  expect(page.$(form + " .new-thread-error").textContent).toContain("The disk is full.");
+  // This error came after the provider created a thread. Nothing proves
+  // that the start failed. A repeat must recover the same uncertainty.
+  const problem = () => page.$(form + " .new-thread-error").textContent;
+  expect(problem()).toContain("couldn’t confirm the outcome");
+  expect(problem()).not.toContain("The disk is full.");
   expect(page.$("#first-message").value).toBe("Fix the build");
+  start(page).click();
+  await soon(() => expect(start(page).disabled).toBe(false));
+  expect(problem()).toContain("couldn’t confirm the outcome");
+  expect(desk.created).toHaveLength(1);
   expect(desk.turns).toEqual([]);
 });
 
@@ -2215,21 +2227,22 @@ it.each([["the paired computer", gatewayId], ["a computer behind it", boxId]])("
   // Pushed text arrives without reading the thread again.
   const reads = desk.reads;
   desk.emit("turn/started", { turn: { id: "turn" } });
-  desk.emit("item/reasoning/textDelta", { itemId: "hm", delta: "Maybe the lock", contentIndex: 0 });
+  desk.emit("item/started", { turnId: "turn", item: { id: "hm", type: "reasoning", summary: [], content: [] } });
+  desk.emit("item/reasoning/textDelta", { turnId: "turn", itemId: "hm", delta: "Maybe the lock", contentIndex: 0 });
   await vi.waitFor(() => expect(page.$("article.thinking")?.textContent).toContain("Maybe the lock"), 5000);
-  desk.emit("item/reasoning/textDelta", { itemId: "hm", delta: " is old", contentIndex: 0 });
+  desk.emit("item/reasoning/textDelta", { turnId: "turn", itemId: "hm", delta: " is old", contentIndex: 0 });
   await vi.waitFor(() => expect(page.$("article.thinking").textContent).toContain("Maybe the lock is old"), 5000);
-  desk.emit("item/completed", { item: { id: "hm", type: "reasoning" } });
+  desk.emit("item/completed", { turnId: "turn", item: { id: "hm", type: "reasoning" } });
   for (const delta of ["I will ", "write ", "it again."]) {
-    desk.emit("item/agentMessage/delta", { itemId: "next", delta });
+    desk.emit("item/agentMessage/delta", { turnId: "turn", itemId: "next", delta });
     await vi.waitFor(() => expect(articles().at(-1).textContent).toContain(delta.trim()), 5000);
   }
   expect(articles().at(-1).textContent).toContain("I will write it again.");
   expect(page.$("article.thinking")).toBeNull();
   expect(desk.reads).toBe(reads);
   // A tool call that starts shows on its own, before history lists the message.
-  desk.emit("item/completed", { item: { id: "next", type: "agentMessage" } });
-  desk.emit("item/started", { item: { id: "run", type: "commandExecution", command: "pnpm install" } });
+  desk.emit("item/completed", { turnId: "turn", item: { id: "next", type: "agentMessage" } });
+  desk.emit("item/started", { turnId: "turn", item: { id: "run", type: "commandExecution", command: "pnpm install" } });
   await vi.waitFor(() => expect(page.$("#detail-main .recent")?.textContent).toContain("pnpm install"), 8000);
   expect(page.$("#detail-main .recent").textContent).toContain("Running");
   expect(articles().filter(node => node.textContent.includes("I will write it again."))).toHaveLength(1);
@@ -2239,7 +2252,7 @@ it("lets an answer grow in its place when a steer joins the thread after it", as
   const net = await network();
   atWork(net.studio);
   net.studio.emit("turn/started", { turn: { id: "turn" } });
-  net.studio.emit("item/agentMessage/delta", { itemId: "next", delta: "I will" });
+  net.studio.emit("item/agentMessage/delta", { turnId: "turn", itemId: "next", delta: "I will" });
   net.studio.messages.get("same").push({ id: "next", role: "assistant", text: "I" }, { id: "steer", role: "user", text: "Use pnpm" });
   const page = await launch(net);
   await page.thread("same on " + gatewayId);
@@ -2247,7 +2260,7 @@ it("lets an answer grow in its place when a steer joins the thread after it", as
   await vi.waitFor(() => expect(shown()).toEqual(["I will", expect.stringContaining("Use pnpm")]), 5000);
   const reads = net.studio.reads;
   for (const [delta, text] of [[" write", "I will write"], [" it again", "I will write it again"]]) {
-    net.studio.emit("item/agentMessage/delta", { itemId: "next", delta });
+    net.studio.emit("item/agentMessage/delta", { turnId: "turn", itemId: "next", delta });
     await vi.waitFor(() => expect(shown()).toEqual([text, expect.stringContaining("Use pnpm")]), 5000);
   }
   // Each push used to read the whole page again.
@@ -2260,6 +2273,8 @@ it("follows a message that began before this phone opened its thread", async () 
   atWork(net.studio);
   // The phone is on another thread while the turn starts to answer.
   net.studio.emit("turn/started", { turn: { id: "turn" } });
+  // Without a turn ID the owner still witnessed this item's beginning.
+  net.studio.emit("item/started", { item: { id: "next", type: "agentMessage" } });
   net.studio.emit("item/agentMessage/delta", { itemId: "next", delta: "The first half" });
   const page = await launch(net);
   await page.thread("same on " + gatewayId);
@@ -2286,6 +2301,42 @@ it("follows a message that began before this phone opened its thread", async () 
   await vi.waitFor(() => expect(page.$$("#detail-main article").at(-1).querySelector(".message-body").textContent).toBe(sent), 5000);
   expect(net.studio.reads - reads).toBe(2);
 }, 30_000);
+
+it.each([gatewayId, boxId])("waits for history for an unannounced answer on %s while another answer grows", async id => {
+  const net = await network(), desk = id === boxId ? net.box : net.studio;
+  atWork(desk);
+  desk.emit("turn/started", { turn: { id: "turn" } });
+  const page = await launch(net);
+  await page.thread("same on " + id);
+  const answers = () => page.$$("#detail-main .message-body").map(node => node.textContent);
+  await soon(() => expect(answers()).toContain("The lock file is stale."));
+  const before = answers(), reads = desk.reads;
+  // The other writer began before the owner attached. Neither fragment proves its prefix.
+  const tail = delta => desk.emit("item/agentMessage/delta", { itemId: "other", delta });
+  const write = delta => desk.emit("item/agentMessage/delta", { turnId: "turn", itemId: "next", delta });
+  tail("ta");
+  await pass(600);
+  expect(answers()).toEqual(before);
+  write("Alpha 🎯 ");
+  await pass(600);
+  expect(answers()).toEqual([...before, "Alpha 🎯 "]);
+  tail("il");
+  await pass(600);
+  expect(answers()).toEqual([...before, "Alpha 🎯 "]);
+  write("Omega");
+  await pass(600);
+  expect(answers()).toEqual([...before, "Alpha 🎯 Omega"]);
+  expect(desk.reads).toBe(reads);
+  // Connect invalidates the thread on item completion. Only history supplies the missing prefix.
+  desk.emit("item/completed", { item: { id: "other", type: "agentMessage" } });
+  desk.messages.get("same").push({ id: "other", role: "assistant", text: "Unseen. tail" });
+  desk.changed();
+  await soon(() => expect(answers()).toEqual([...before, "Unseen. tail", "Alpha 🎯 Omega"]));
+  write("!");
+  await pass(600);
+  expect(answers()).toEqual([...before, "Unseen. tail", "Alpha 🎯 Omega!"]);
+  expect(desk.reads).toBe(reads + 1);
+});
 
 it.each([["an older computer behind the gateway", { box: 13 }, {}, boxId], ["an older paired computer", {}, { version: 13 }, gatewayId]])(
   "shows the messages of %s without times or steps", async (_name, versions, options, id) => {

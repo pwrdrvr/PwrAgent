@@ -5,6 +5,7 @@ import { fields, type Session } from "@pwragent/federation/pwf3-transport/sessio
 import { WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { linkStreams, validatePwf3Request, type LinkOpen, type LinkStreams } from "@pwragent/shared/contracts/pwf3-registry";
 import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { ServiceLinkRefusal } from "./federation-services";
 import { boundedText } from "./connect-inventory";
 
 /** One opened port. Each `connect` is a new TCP connection to it. */
@@ -140,6 +141,12 @@ export class ConnectLinks {
         target.close();
         throw new LinkRefusal(E.ERR_SCOPE_DENIED);
       }
+      // A route or lease can expire while the open result is in flight.
+      try { target.check(); }
+      catch (error) {
+        target.close();
+        throw error;
+      }
       const id = this.next = this.next % 0xffffffff + 1;
       let links = this.links.get(session);
       if (!links) this.links.set(session, links = new Map());
@@ -148,6 +155,9 @@ export class ConnectLinks {
       links.set(id, { owner, target, streams: new Map(), slots: new Set(), onAbort, pulling: false, usedAt: Date.now(), last: 0 });
       this.timer ??= setInterval(() => this.reap(), 5000).unref();
       return id;
+    } catch (error) {
+      if (!(error instanceof ServiceLinkRefusal)) throw error;
+      throw new LinkRefusal(E.ERR_SCOPE_DENIED, this.port.allows(session, owner) ? error.message : "");
     } finally {
       const left = this.opening.get(session)! - 1;
       if (left) this.opening.set(session, left);

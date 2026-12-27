@@ -48,11 +48,13 @@ export type PwrAgentFederatedThreadInspectionRequest = {
   backend: AppServerBackendKind;
   threadId: string;
   instanceId?: FederationInstanceId;
+} & ({ kind: "metadata" } | {
+  kind?: "history";
   before?: string;
   limit: number;
   includeTurns: boolean;
   includeAccounting?: boolean;
-};
+});
 
 export type PwrAgentFederatedThreadInspectionResult = {
   instanceId: FederationInstanceId;
@@ -62,9 +64,11 @@ export type PwrAgentFederatedThreadInspectionResult = {
   archived?: boolean;
   /** Enriched owner navigation row when the thread is active and available. */
   summary?: NavigationThreadSummary;
-  read: AppServerReadThreadResponse;
   evaluation?: ThreadReadResult["evaluation"];
-};
+} & (
+  | { read: AppServerReadThreadResponse; metadata?: never }
+  | { read?: never; metadata: Pick<AppServerReadThreadResponse, "threadStatus" | "lastError"> }
+);
 
 export type PwrAgentFederatedThreadInspectionHandler = (
   request: PwrAgentFederatedThreadInspectionRequest,

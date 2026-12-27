@@ -282,6 +282,9 @@ export class DomainCommandRpc {
         admittedContext = context;
         const remaining = uint(envelope.get(2)) - Math.ceil(performance.now() - start);
         const response = await this.serve(server, call, route, context, remaining, signal);
+        // A reader may finish after cancellation. Skip projecting and validating
+        // its entire result once there is no caller left to receive it.
+        if (call.method === "domain.read" && signal.aborted) return true;
         ran = call.method === "command.dispatch";
         const current = this.admit(server, call, route);
         if (current.callerNamespace !== context.callerNamespace || current.role !== context.role) denied();

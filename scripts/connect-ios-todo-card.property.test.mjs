@@ -445,6 +445,26 @@ it.each([
 it("runs what was confirmed, once, in any order of taps, redraws, lost answers and changes", () =>
   fc.assert(fc.asyncProperty(fc.array(op, { maxLength: 24, size: "max" }), play), { numRuns: Number(process.env.MBT_RUNS) || 60 }));
 
+it("keeps a lost to-do request and its original creation time at expiry", async () => {
+  const screen = new Screen();
+  screen.todo = () => ({ ...Screen.prototype.todo.call(screen), action: { type: "start_review" }, items: [] });
+  const send = async () => {
+    screen.draw();
+    expect(screen.tap("main", "primary")).toBe(true);
+    await settle();
+    return screen.pending.shift();
+  };
+  const first = await send();
+  first.reject(new ReadError(WireErrorCode.ERR_PEER_DISCONNECTED, undefined, true));
+  await settle();
+  vi.advanceTimersByTime(3_600_000);
+  const retry = await send();
+  expect(retry.request).toEqual(first.request);
+  retry.reject(new ReadError(WireErrorCode.ERR_RESOURCE_NOT_FOUND, "Expired", false));
+  await settle();
+  expect((await send()).request).toEqual(first.request);
+});
+
 // --- Undo
 
 // The offers share one line at the bottom of the screen. The model counts the
@@ -456,11 +476,11 @@ it("runs what was confirmed, once, in any order of taps, redraws, lost answers a
 //   - news never takes the place of an offer for good.
 const undoMs = 6000, revealMs = 4000;
 class Offers {
-  sent = []; ids = new Map(); used = new Map(); back = new Set(); linked = true;
+  sent = []; requests = new Map(); used = new Map(); back = new Set(); linked = true;
   offer(name, focus = false) {
     const card = { host: { id: "studio" }, id: name, backend: "codex", threadId: "t", title: name };
     this.used.set(name, 0);
-    this.ids.delete(name);
+    this.requests.delete(name);
     this.back.delete(name);
     offerUndo(card, 7, "Studio", { link: () => this.linked ? this.viewer : undefined, changed() {} }, focus);
   }
@@ -476,8 +496,8 @@ class Offers {
     const name = next.request.get(7).get(1), id = next.request.get(3);
     expect(next.request.get(7).get(3)).toBe(true);
     expect(Number(new DataView(next.request.get(7).get(2).buffer).getBigUint64(0))).toBe(7);
-    if (this.ids.has(name)) expect(id).toBe(this.ids.get(name));
-    this.ids.set(name, id);
+    if (this.requests.has(name)) expect(next.request).toEqual(this.requests.get(name));
+    this.requests.set(name, next.request);
     if (how === "yes") { this.back.add(name); next.resolve(tuple(id).set(9, tuple(todoRevision(8)))); }
     else next.reject(new ReadError(how === "lost" ? WireErrorCode.ERR_PEER_DISCONNECTED : WireErrorCode.ERR_CONFLICT, how === "no" ? "Merged" : undefined, false));
     await settle();
@@ -573,6 +593,7 @@ async function playOffers(ops) {
 it.each([
   ["a second dismissal", [{ offer: "card-1" }, { wait: 5900 }, { offer: "card-2" }, { wait: 6000 }, { wait: 3000 }, { press: true }, { answer: "yes" }]],
   ["news over an offer", [{ offer: "card-1" }, { news: true }, { wait: 5000 }, { press: true }, { answer: "yes" }]],
+  ["a lost Undo retried later", [{ offer: "card-1" }, { press: true }, { answer: "lost" }, { wait: 2000 }, { press: true }, { answer: "yes" }]],
   ["a lost answer under another offer", [{ offer: "card-1" }, { press: true }, { offer: "card-2" }, { answer: "lost" }, { press: true }, { answer: "no" }, { wait: 8000 }]],
   ["the same card twice", [{ offer: "card-1" }, { wait: 5000 }, { offer: "card-1" }, { wait: 5000 }, { press: true }, { answer: "yes" }]],
 ])("keeps each Undo until it could be used: %s", (_name, ops) => playOffers(ops));
