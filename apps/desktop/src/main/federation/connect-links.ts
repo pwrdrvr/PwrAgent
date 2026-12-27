@@ -141,6 +141,12 @@ export class ConnectLinks {
         target.close();
         throw new LinkRefusal(E.ERR_SCOPE_DENIED);
       }
+      // A route or lease can expire while the open result is in flight.
+      try { target.check(); }
+      catch (error) {
+        target.close();
+        throw error;
+      }
       const id = this.next = this.next % 0xffffffff + 1;
       let links = this.links.get(session);
       if (!links) this.links.set(session, links = new Map());

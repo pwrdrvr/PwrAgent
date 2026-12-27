@@ -5468,6 +5468,7 @@ export class DesktopFederationRuntime {
     rpc: Parameters<FederationServiceForwarder["connect"]>[2],
     peer: FederationPeerSummary | undefined,
     fromLink = false,
+    checkRoute?: () => void,
   ): Promise<ServiceForward> {
     const instanceId = service.ownerInstanceId;
     // Windowed streams need both ends; an older gateway refuses the open and the forward falls back to v1.
@@ -5475,8 +5476,10 @@ export class DesktopFederationRuntime {
       .includes(FEDERATION_SERVICE_V2_CAPABILITY) ? 2 : 1;
     return this.serviceForwarder.connect(windowId, service, rpc, {
       streams, fromLink,
-      openTcp: streams === 2 ? async (lease, port, receive, closed, signal) =>
-        this.application?.tryTcp(instanceId, lease, port, receive, closed, signal) : undefined,
+      openTcp: streams === 2 ? async (lease, port, receive, closed, signal) => {
+        checkRoute?.();
+        return this.application?.tryTcp(instanceId, lease, port, receive, closed, signal);
+      } : undefined,
     });
   }
 
@@ -5504,7 +5507,10 @@ export class DesktopFederationRuntime {
   }
 
   /** Ask the owner to declare the port a link names, and forward it to `windowId`. */
-  private async forwardLink(windowId: number, thread: ServiceThread, instanceId: string, link: ServiceLink) {
+  private async forwardLink(
+    windowId: number, thread: ServiceThread, instanceId: string, link: ServiceLink,
+    phoneRoute?: { bind: () => void; check: () => void },
+  ) {
     const peer = this.visiblePeers().find((candidate) => candidate.id === instanceId);
     if (link.port < SERVICE_MIN_PORT) throw new Error(`Port ${link.port} cannot be forwarded. Ports start at ${SERVICE_MIN_PORT}.`);
     if (peer?.status !== "connected") throw new Error("The machine that runs this thread is not connected.");
@@ -5515,7 +5521,8 @@ export class DesktopFederationRuntime {
     const { native, rpc } = this.serviceTransport(instanceId);
     let service: ThreadService | undefined;
     if (native) {
-      service = await declareNativeThreadService(native, { ...thread, ...link }, SERVICE_LINK_TIMEOUT_MS);
+      service = await declareNativeThreadService(native, { ...thread, ...link }, SERVICE_LINK_TIMEOUT_MS, phoneRoute?.bind);
+      phoneRoute?.check();
     } else if (rpc) {
       try {
         service = await rpc.request<ThreadService>({
@@ -5538,8 +5545,10 @@ export class DesktopFederationRuntime {
       || service.threadId !== thread.threadId || service.port !== link.port) {
       throw new Error("Invalid service declaration from owner.");
     }
-    const forward = await this.connectService(windowId, service, native ? createNativeServiceRpc(native, service) : rpc!, peer, true);
-    return { service, forward, session: native?.sessionSignal };
+    const checkRoute = native && phoneRoute?.check;
+    const transport = native ? createNativeServiceRpc(native, service, checkRoute) : rpc!;
+    const forward = await this.connectService(windowId, service, transport, peer, true, checkRoute);
+    return { service, forward };
   }
 
   /** Phones have no window. Each page gets its own number, below any window's. */
@@ -5561,19 +5570,29 @@ export class DesktopFederationRuntime {
         ingress?.removeEventListener("abort", close);
         this.serviceForwarder.leave(windowId);
       };
+      const checkRoute = () => {
+        if (ingress && !this.application?.serviceRouteActive(owner, ingress)) {
+          throw new Error("The native service route changed.");
+        }
+      };
       try {
         signal.throwIfAborted();
-        const { forward, session } = await this.forwardLink(windowId, thread, owner, link);
+        const { forward } = await this.forwardLink(windowId, thread, owner, link, {
+          // Pin the live session after hashing, immediately before the only dispatch.
+          bind: () => {
+            ingress = this.application?.serviceRouteSignal(owner);
+            if (!ingress) throw new Error("The native service route changed.");
+            checkRoute();
+          },
+          check: checkRoute,
+        });
         signal.throwIfAborted();
-        ingress = session;
-        ingress?.throwIfAborted();
+        checkRoute();
         ingress?.addEventListener("abort", close, { once: true });
         return {
           close,
           check: () => {
-            if (ingress && !this.application?.serviceRouteActive(owner, ingress)) {
-              throw new Error("The native service route changed.");
-            }
+            checkRoute();
             if (!this.serviceForwarder.list(windowId, owner, thread).length) throw new Error("The computer that runs this thread stopped forwarding the port.");
           },
           connect: async () => {

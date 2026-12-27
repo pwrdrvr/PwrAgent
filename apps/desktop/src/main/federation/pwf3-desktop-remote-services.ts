@@ -434,7 +434,9 @@ export async function stopNativeThreadServer(client: NativeClient, thread: Servi
   }
 }
 
-export async function declareNativeThreadService(client: NativeClient & { tcpVersion(): number }, input: ServiceLinkDeclaration, timeoutMs: number) {
+export async function declareNativeThreadService(
+  client: NativeClient & { tcpVersion(): number }, input: ServiceLinkDeclaration, timeoutMs: number, bindRoute?: () => void,
+) {
   const { backend, threadId, host, protocol, port } = input;
   const reasons = client.threadsVersion >= 5 && client.tcpVersion() >= PWF3_LINK_REFUSAL_VERSION;
   const target = { backend, threadId, ...(reasons && { refusalReason: true as const }) };
@@ -447,10 +449,11 @@ export async function declareNativeThreadService(client: NativeClient & { tcpVer
   try {
     receipt = await client.command(command, signal, () => {
       if (target.refusalReason && client.tcpVersion() < PWF3_LINK_REFUSAL_VERSION) throw routeChanged;
+      bindRoute?.();
     }).catch(error => {
       if (error !== routeChanged) throw error;
       delete target.refusalReason;
-      return client.command(command, signal);
+      return client.command(command, signal, bindRoute);
     });
   } catch (error) {
     // TCP v2 knows the thread but its portable listing omits the address
@@ -523,12 +526,12 @@ export async function listNativeThreadServices(
   }));
 }
 
-export async function leaseNativeThreadService(client: NativeClient, serviceId: string, port: number) {
+export async function leaseNativeThreadService(client: NativeClient, serviceId: string, port: number, checkRoute?: () => void) {
   const createdAtMs = BigInt(Date.now());
   const receipt = await client.command({
     ...admission(client.peer), tag: "tcp.lease", target: { serviceId },
     typedInput: { port, requestedExpiry: createdAtMs + 60000n },
-  });
+  }, undefined, checkRoute);
   if (receipt.tag !== "tcp.lease" || receipt.outcome !== "completed" || !receipt.result) {
     throw new Error("Service lease was not confirmed.");
   }
@@ -538,11 +541,12 @@ export async function leaseNativeThreadService(client: NativeClient, serviceId: 
 export async function renewNativeThreadService(
   client: NativeClient,
   lease: { serviceId: string; lease: string; port: number; expiresAtMs: bigint },
+  checkRoute?: () => void,
 ) {
   const receipt = await client.command({
     ...admission(client.peer), tag: "tcp.renew", target: { serviceId: lease.serviceId },
     typedInput: lease,
-  });
+  }, undefined, checkRoute);
   if (receipt.tag !== "tcp.renew" || receipt.outcome !== "completed" || !receipt.result) {
     throw new Error("Service lease renewal was not confirmed.");
   }
@@ -575,19 +579,19 @@ export async function removeNativeThreadService(
   }
 }
 
-export function createNativeServiceRpc(client: NativeClient, service: ThreadService) {
+export function createNativeServiceRpc(client: NativeClient, service: ThreadService, checkRoute?: () => void) {
   const leases = new Map<string, { serviceId: string; lease: string; port: number; expiresAtMs: bigint }>();
   return {
     async request<T>(req: { method: string; params?: unknown }): Promise<T> {
       if (req.method === "services.v1.lease") {
-        const result = await leaseNativeThreadService(client, service.serviceId, service.port);
+        const result = await leaseNativeThreadService(client, service.serviceId, service.port, checkRoute);
         leases.set(result.lease, result);
         return { leaseId: result.lease } as T;
       }
       const leaseId = (req.params as { leaseId?: string } | undefined)?.leaseId;
       const entry = leaseId ? leases.get(leaseId) : undefined;
       if ((req.method === "services.v1.renew" || req.method === "services.v2.renew") && entry) {
-        const renewed = await renewNativeThreadService(client, entry);
+        const renewed = await renewNativeThreadService(client, entry, checkRoute);
         leases.set(renewed.lease, renewed);
         return { ok: true } as T;
       }

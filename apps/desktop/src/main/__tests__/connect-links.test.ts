@@ -603,6 +603,118 @@ it.each(["during hashing", "after dispatch"])("dispatches a native link once whe
   expect(h.legacy).not.toHaveBeenCalled();
 });
 
+type Move = "hash declaration" | "after declaration" | "hash lease" | "after lease" | "before publication";
+
+async function movingPhone(timing: Move, older?: "gateway" | "backup") {
+  const h = await nativeOwner(true, undefined, undefined, older);
+  const next = await h.alternate("backup");
+  next.relay.caps.push("service_forward_v1", "service_forward_v2");
+  next.relay.permissions.portForwarding = true;
+  const hits = vi.fn();
+  const port = await listen(createHttpServer((_request, response) => {
+    hits();
+    response.end("from the selected owner");
+  }));
+  if (timing === "before publication") {
+    const open = h.runtime.openPhoneLink.bind(h.runtime);
+    vi.spyOn(h.runtime, "openPhoneLink").mockImplementationOnce(async (...args) => {
+      const target = await open(...args);
+      next.select();
+      return target;
+    });
+    return { ...h, next, port, hits };
+  }
+  // Move one real command at its digest await or at delivery of its receipt.
+  const client = h.viewer.engine.client.bind(h.viewer.engine);
+  let moved = false;
+  vi.spyOn(h.viewer.engine, "client").mockImplementation(peer => {
+    const current = client(peer);
+    if (!current) return;
+    const command = current.command.bind(current);
+    vi.spyOn(current, "command").mockImplementation(async (...args) => {
+      const pending = command(...args);
+      const tag = timing.endsWith("lease") ? "tcp.lease" : "tcp.declareLink";
+      if (!moved && args[0].tag === tag) {
+        moved = true;
+        if (timing.startsWith("after")) await pending;
+        next.select();
+      }
+      return pending;
+    });
+    return current;
+  });
+  return { ...h, next, port, hits };
+}
+
+it.each([
+  [4, 4], [3, 4], [4, 3],
+] as const)("serves HTTP on the relay selected during declaration hashing (TCP v%s to v%s)", async (from, to) => {
+  const h = await movingPhone("hash declaration", from === 3 ? "gateway" : to === 3 ? "backup" : undefined);
+  const link = await h.open(h.port);
+  const [service] = await h.owner.services.list(h.target);
+  const holders = () => h.owner.services.leaseHolders(service!.serviceId);
+  expect(holders()).toEqual(["viewer"]);
+  expect(h.declarations).toHaveLength(1);
+  for (const tag of ["declareLink", "lease"]) {
+    expect(h.trace.filter(row => row.endsWith("/owner/command.dispatch/tcp." + tag)))
+      .toEqual(["backup/owner/command.dispatch/tcp." + tag]);
+  }
+  const get = Buffer.from("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  await h.call(tuple("push", link, [tuple(1, get)]));
+  const chunks: Uint8Array[] = [];
+  let ended = false;
+  while (!ended) {
+    const items = (await h.call(tuple("pull", link))).get(1) as Map<number, unknown>[];
+    for (const item of items) {
+      expect(item.get(4)).not.toBe(true);
+      if (item.has(2)) chunks.push(item.get(2) as Uint8Array);
+      if (item.get(3)) ended = true;
+    }
+  }
+  expect(Buffer.concat(chunks).toString()).toMatch(/^HTTP\/1.1 200 [\s\S]*from the selected owner$/);
+  expect(h.hits).toHaveBeenCalledOnce();
+  if (from === 4 && to === 4) {
+    // Both routes are still live. A delivered page cannot follow a second switch.
+    h.viewer.routes.set("owner", "gateway");
+    h.owner.routes.set("viewer", "gateway");
+    await expect(h.call(tuple("push", link, [tuple(2, get)]))).rejects.toThrow("route changed");
+  } else {
+    // Closing the obsolete ingress must not close the live lease.
+    h.first.disconnect();
+    await h.call(tuple("push", link, [tuple(1, undefined, true)]));
+    expect(holders()).toEqual(["viewer"]);
+  }
+  await h.call(tuple("close", link));
+  await vi.waitFor(() => expect(holders()).toEqual([]));
+  expect(h.trace.filter(row => row.endsWith("/owner/command.dispatch/tcp.release"))).toHaveLength(1);
+  expect(h.hits).toHaveBeenCalledOnce();
+  expect(h.legacy).not.toHaveBeenCalled();
+});
+
+it("does not borrow the original relay's permission when the replacement refuses TCP", async () => {
+  const h = await movingPhone("hash declaration");
+  h.next.relay.permissions.portForwarding = false;
+  await expect(h.open(h.port)).rejects.toThrow();
+  expect(h.owner.threadNamesPort).not.toHaveBeenCalled();
+  expect(await h.owner.services.list(h.target)).toEqual([]);
+  expect(h.hits).not.toHaveBeenCalled();
+  expect(h.legacy).not.toHaveBeenCalled();
+});
+
+it.each(["after declaration", "hash lease", "after lease", "before publication"] as const)(
+  "refuses a stale phone page before returning a handle (%s)", async timing => {
+    const h = await movingPhone(timing);
+    await expect(h.open(h.port)).rejects.toThrow();
+    const [service] = await h.owner.services.list(h.target);
+    expect(h.declarations).toHaveLength(1);
+    const leased = timing === "after lease" || timing === "before publication" ? 1 : 0;
+    expect(h.trace.filter(row => row.endsWith("/owner/command.dispatch/tcp.lease"))).toHaveLength(leased);
+    await vi.waitFor(() => expect(h.owner.services.leaseHolders(service!.serviceId)).toEqual([]));
+    expect(h.trace.filter(row => row.endsWith("/owner/command.dispatch/tcp.release"))).toHaveLength(leased);
+    expect(h.hits).not.toHaveBeenCalled();
+    expect(h.legacy).not.toHaveBeenCalled();
+  });
+
 it.each([false, true])("recovers native refusals but leaves an identical error after publication uncertain (routed %s)", async routed => {
   const h = await nativeOwner(routed);
   const connected = vi.fn();

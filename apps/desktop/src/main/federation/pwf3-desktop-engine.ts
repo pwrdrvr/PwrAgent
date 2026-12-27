@@ -1490,6 +1490,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       const pages = session && nativeLatestPages.get(session.signal);
       if (pages) for (const [id, page] of pages) if (page.peer === peer) pages.delete(id);
     },
+    serviceRouteSignal(peer: string) {
+      return ingress(peer)?.signal;
+    },
     serviceRouteActive(peer: string, signal: AbortSignal) {
       const session = ingress(peer);
       return !signal.aborted && session?.signal === signal
