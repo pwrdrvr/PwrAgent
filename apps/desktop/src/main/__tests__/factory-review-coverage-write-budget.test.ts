@@ -112,6 +112,51 @@ it("stores one Decision Model coverage verdict per (PR, head) and nothing for ca
   });
 });
 
+it("converges on one durable judgment across conflicting owners and late old-head completions", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "review-owners-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const store = new SqliteFactoryReviewCoverageStore(db);
+  const request = {
+    prKey: "example#1", projectDir: "/example", currentHead: "b".repeat(40),
+    anchor: { reviewId: "r", reviewedHead: "a".repeat(40), settled: true, openFindings: 0, createdAt: 1, findings: [] },
+    threads: [], waitForModel: true,
+  };
+  let now = 100;
+  const make = (answer: Promise<boolean>) => new FactoryReviewCoverageRuntime({
+    now: () => now,
+    verdicts: store,
+    operatorRequiresExactHead: () => false,
+    readDelta: async () => LOGIC,
+    readPostReviewTurns: async () => [],
+    resolveDecisionPort: async () => ({
+      label: "test",
+      ask: async () => ({
+        coverage: "covered", dominant_change: "review_finding_fix",
+        residual_risk: "medium", narrative_matches_diff: await answer,
+      }),
+    }),
+  });
+  const late = Promise.withResolvers<boolean>();
+  const old = Promise.withResolvers<boolean>();
+  const oldResult = make(old.promise).evaluate({ ...request, currentHead: "c".repeat(40) });
+  const racing = make(late.promise).evaluate(request);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  now++;
+  const winner = await make(Promise.resolve(true)).evaluate(request);
+  expect(winner.verdict).toBe("covered");
+  late.resolve(false);
+  expect.soft(await racing).toEqual(winner);
+  old.resolve(false);
+  expect((await oldResult).verdict).toBe("needs_review");
+  const restarted = make(Promise.resolve(false));
+  expect(await restarted.evaluate({ ...request, turnCursor: "later" })).toEqual(winner);
+  expect(restarted.modelCallCount).toBe(0);
+});
+
 it("batches Factory OpenAI Decisions coverage and triage usage writes instead of committing per call", async () => {
   const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
   process.env[SQLITE_WRITE_METRICS_ENV] = "1";

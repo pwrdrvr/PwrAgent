@@ -210,7 +210,7 @@ export interface ReviewCoverageCacheKeyInput {
   reviewedHead?: string;
   currentHead: string;
   mergeBase?: string;
-  turnCursor?: string;
+  evidenceHash?: string;
   evaluatorVersion: number;
   policyHash: string;
 }
@@ -230,7 +230,7 @@ export function reviewCoverageCacheKey(input: ReviewCoverageCacheKeyInput): stri
     part(input.fixedThrough),
     part(input.currentHead),
     part(input.mergeBase),
-    part(input.turnCursor),
+    part(input.evidenceHash),
     part(input.policyHash),
   ].join(":");
 }
