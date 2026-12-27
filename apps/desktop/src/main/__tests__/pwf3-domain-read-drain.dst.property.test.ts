@@ -42,8 +42,10 @@ it("keeps a cheap sibling alive when large replies fill the queue", async () => 
   const clock = createSimulatedClock();
   const value = analysisValue(262144);
   const single = analysisValue(262000);
+  const small = analysisValue(32000);
   const { server } = createOwnerServer({
     usageAnalysis: async selector => selector.threadId === "single" ? single
+      : selector.threadId === "small" ? small
       : selector.threadId === "overflow" ? analysisValue(262145) : value,
     turnActive: async () => ({ turnId: "sibling" }),
   });
@@ -64,6 +66,22 @@ it("keeps a cheap sibling alive when large replies fill the queue", async () => 
     const sibling = link.rpc.read(activeQuery, 30_000, signal);
     await drainSchedulerUntil(scheduler, () => !scheduler.count());
     expect(link.receiving.closeCode).toBeUndefined();
+    // Each small result is just under 32 KiB. Fill the remaining space past
+    // the large-read cutoff, then prove the last 256 KiB stays free for errors.
+    const lane = link.receiving["mux"]["lanes"][2]!;
+    const before = lane.bytes;
+    const readSmall = () => link.rpc.read({
+      ...analysisQuery, selector: { ...analysisQuery.selector, threadId: "small" },
+    }, 30_000, signal);
+    const firstSmall = readSmall();
+    await drainSchedulerUntil(scheduler, () => !scheduler.count());
+    const cost = lane.bytes - before;
+    expect(cost).toBeGreaterThan(32000);
+    const smallReads = [firstSmall, ...Array.from({ length: 16 }, readSmall)];
+    await drainSchedulerUntil(scheduler, () => !scheduler.count());
+    expect(lane.bytes).toBeGreaterThan(3584 * 1024);
+    const accepted = Math.floor((3840 * 1024 - before) / cost);
+    expect(accepted).toBeLessThan(smallReads.length);
     // Cancel the first group while the carrier is still stalled. The remaining
     // reads must keep both their queued results and their overload errors.
     cancel.abort();
@@ -71,12 +89,18 @@ it("keeps a cheap sibling alive when large replies fill the queue", async () => 
     link.pauseDelivery(false);
     await drainSchedulerUntil(scheduler, () => !scheduler.count() && !link.rpc["pending"].size);
     expect(await sibling).toEqual({ ok: true, value: { turnId: "sibling" } });
+    for (const [i, reply] of (await Promise.all(smallReads)).entries()) {
+      if (i < accepted) expect(reply).toEqual({ ok: true, value: small });
+      else expect(reply).toMatchObject({ ok: false, error: { code: E.ERR_OVERLOADED_BUSY } });
+    }
     for (const reply of await Promise.all(queued)) {
       expect(reply).toMatchObject({ ok: false, error: { code: E.ERR_CANCELLED } });
     }
     // A nested text field exceeds its own schema limit, before CBOR framing.
     expect(await overflow).toMatchObject({ ok: false, error: { code: E.ERR_INVALID_REQUEST } });
-    expect(await nearLimit).toMatchObject({ ok: false, error: { code: E.ERR_OVERLOADED_BUSY } });
+    expect(await nearLimit).toEqual({
+      ok: false, error: { code: E.ERR_OVERLOADED_BUSY, retryable: true, retry_after_ms: 100 },
+    });
     const replies = await Promise.all(reads);
     expect(replies.some(r => r.ok)).toBe(true);
     expect(replies.some(r => !r.ok)).toBe(true);
