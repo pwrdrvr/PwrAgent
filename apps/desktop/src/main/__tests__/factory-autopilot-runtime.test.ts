@@ -506,7 +506,7 @@ describe("createOwnerFactoryAutopilot", () => {
     expect(Object.keys(current.linkedThreadsByPrUrl ?? {})).toEqual([urls[1]]);
   });
 
-  it("handles semi-auto walkthrough commands: sibling thread snooze, close & settle, message/review dispatch, client auto-merge, and live spend hydration", async () => {
+  it("handles semi-auto walkthrough commands: sibling thread snooze, close & settle, message/review dispatch, client auto-merge, and linked thread estimates", async () => {
     const { store } = await createTempDb();
     let clock = 1_790_000_000_000;
     const projectKey = "directory:/example/aster";
@@ -521,7 +521,7 @@ describe("createOwnerFactoryAutopilot", () => {
     const dispatchThreadMessage = vi.fn(async () => ({ turnStatus: "started" as const, reviewStatus: "scheduled" as const }));
     let mode: "semi_auto" | "off" | "observe" = "semi_auto";
     const onClientMergeCandidate = vi.fn(async () => {});
-    const readRunSpendUsd = vi.fn(() => 2.75);
+    const readThreadEstimateUsd = vi.fn(() => 2.75);
 
     const runtime = createOwnerFactoryAutopilot({
       store,
@@ -565,7 +565,7 @@ describe("createOwnerFactoryAutopilot", () => {
       resolveLinkedThreadRefs: () => new Map([pr10Url, pr11Url].map((url) => [
         url.toLowerCase(), { backend: "codex", threadId: "thr-shared", threadRef: sharedThreadRef },
       ])),
-      readRunSpendUsd,
+      readThreadEstimateUsd,
       snoozeThread,
       closePrAndSettle,
       dispatchThreadMessage,
@@ -596,7 +596,8 @@ describe("createOwnerFactoryAutopilot", () => {
     expect(snoozeThread).toHaveBeenCalledWith({ threadRef: sharedThreadRef, snoozedUntil: snoozeUntil });
     expect(afterSnooze.runs.find((r) => r.prNumber === 10)?.snoozedUntil).toBe(snoozeUntil);
     expect(afterSnooze.runs.find((r) => r.prNumber === 11)?.snoozedUntil).toBe(snoozeUntil);
-    expect(afterSnooze.runs.find((r) => r.prNumber === 10)?.spendUsd).toBe(2.75);
+    expect(afterSnooze.runs.find((r) => r.prNumber === 10)).toMatchObject({ spendUsd: 0, linkedThreadEstimateUsd: 2.75 });
+    expect(afterSnooze.todaySpendUsd).toBe(0);
 
     // Queue & cancel client-side auto-merge.
     const pr10Run = afterSnooze.runs.find((r) => r.prNumber === 10)!;

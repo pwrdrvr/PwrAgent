@@ -1,4 +1,5 @@
 import { FACTORY_LAUNCH_REQUEST_CEILINGS, FactoryDailyLimitReached } from "@pwragent/shared/factory-workflow";
+import type { FactoryLaunchCharges } from "@pwragent/owner-core/factory-day-cost";
 import type { StateDb } from "./state-db";
 
 /** One indexed total per project and UTC day. Claims outlive midnight so
@@ -11,6 +12,29 @@ export class SqliteFactoryLaunchSpendStore {
       .pluck().get(project, day) as number | undefined ?? 0;
   }
 
+  /**
+   * Charges reserved on these UTC days, in the shape every cost view and cap
+   * reads. `turns` starts a day earlier, for turns that begin after midnight.
+   */
+  charges(project: string, fromDay: number, toDay: number): FactoryLaunchCharges {
+    const used = this.state.raw.prepare("SELECT COALESCE(SUM(micros), 0) FROM factory_launch_days WHERE project = ? AND day BETWEEN ? AND ?")
+      .pluck().get(project, fromDay, toDay) as number;
+    const rows = this.state.raw.prepare(`
+      SELECT thread, day, reserved_at AS at, actual, reserved, kind
+      FROM factory_launch_spend INDEXED BY factory_launch_spend_day
+      WHERE project = ? AND day BETWEEN ? AND ?
+    `).all(project, fromDay - 1, toDay) as {
+      thread: string; day: number; at: number | null; actual: number | null; reserved: number; kind: string;
+    }[];
+    return {
+      usedMicros: used,
+      heldMicros: rows.reduce((sum, row) => sum + (row.actual === null && row.day >= fromDay ? row.reserved : 0), 0),
+      turns: rows.filter((row) => row.kind !== "decision").map((row) => ({
+        threadRef: row.thread, day: row.day, micros: row.actual ?? row.reserved, ...(row.at === null ? {} : { at: row.at }),
+      })),
+    };
+  }
+
   read(project: string, claim: string) {
     return this.state.raw.prepare("SELECT day, reserved, actual FROM factory_launch_spend WHERE project = ? AND claim = ?")
       .get(project, claim) as { day: number; reserved: number; actual: number | null } | undefined;
@@ -19,10 +43,17 @@ export class SqliteFactoryLaunchSpendStore {
   reserve(input: {
     project: string; day: number; claim: string; plan: string; thread: string; kind: string;
     reserved: number; limit: number;
+    at?: number;
+    /**
+     * Everything Factory has used today, this ledger's charges included. It is
+     * read inside the transaction, so no other process can charge in between.
+     */
+    readUsed?: () => number;
+    limitNote?: string;
   }) {
-    const { project, day, claim, plan, thread, kind, reserved, limit } = input;
+    const { project, day, claim, plan, thread, kind, reserved, limit, at, readUsed, limitNote } = input;
     const refused = (message: string, dollars?: "spent" | "turn") =>
-      new FactoryDailyLimitReached(message, (day + 1) * 86_400_000, dollars);
+      new FactoryDailyLimitReached(message, (day + 1) * 86_400_000, dollars, dollars && limitNote);
     this.write(() => {
       if (this.read(project, claim)) throw new Error("Factory charge already claimed");
       // Looking up by project alone scans every past charge before the first overrun.
@@ -31,7 +62,7 @@ export class SqliteFactoryLaunchSpendStore {
       if (excess) throw new Error("This provider plan exceeded its bound. Review its cost guarantee before using a new plan.");
       const total = this.used(project, day) + reserved;
       if (reserved > limit) throw refused("One turn can cost more than the daily limit", "turn");
-      if (total > limit) throw refused("Factory daily budget exceeded", "spent");
+      if (Math.max(total, (readUsed?.() ?? 0) + reserved) > limit) throw refused("Factory daily budget exceeded", "spent");
       const prior = this.state.raw.prepare("SELECT turns, decisions FROM factory_launch_threads WHERE project = ? AND day = ? AND thread = ?")
         .get(project, day, thread) as { turns: number; decisions: number } | undefined;
       if (!prior) {
@@ -46,8 +77,8 @@ export class SqliteFactoryLaunchSpendStore {
       this.state.raw.prepare(`INSERT INTO factory_launch_threads(project, day, thread, turns, decisions) VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(project, day, thread) DO UPDATE SET turns = excluded.turns, decisions = excluded.decisions`)
         .run(project, day, thread, turns, decisions);
-      this.state.raw.prepare(`INSERT INTO factory_launch_spend(project, claim, plan, thread, kind, day, reserved)
-        VALUES (?, ?, ?, ?, ?, ?, ?)`).run(project, claim, plan, thread, kind, day, reserved);
+      this.state.raw.prepare(`INSERT INTO factory_launch_spend(project, claim, plan, thread, kind, day, reserved, reserved_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(project, claim, plan, thread, kind, day, reserved, at ?? null);
       this.state.raw.prepare(`INSERT INTO factory_launch_days(project, day, micros) VALUES (?, ?, ?)
         ON CONFLICT(project, day) DO UPDATE SET micros = excluded.micros`).run(project, day, total);
     });

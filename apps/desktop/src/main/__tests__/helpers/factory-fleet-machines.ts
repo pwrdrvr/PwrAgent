@@ -298,7 +298,7 @@ tracked = true
       } as never,
       config: { read: (section) => config.read(section) },
       settings: { writeConfigPatchTargeted: async ({ factory: patch }: { factory: Record<string, unknown> }) => { await write(patch); } } as never,
-      spend: { used: (key, day) => spendStore.used(key, day) },
+      usedTodayUsd: (key) => spendStore.used(key, Math.floor(now() / 86_400_000)) / 1_000_000,
       workHolders: new SqliteFactoryWorkHolderStore(db),
       placedWork: async (repositoryKeys) => await heldWork.placedWork(repositoryKeys),
       localLabel: () => spec.label,

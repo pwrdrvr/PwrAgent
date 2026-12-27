@@ -12,7 +12,6 @@ import { createFactoryLaunchRecovery, type FactoryRecoveryOwnerPorts } from "../
 import { createFactoryRecoveryAdmission, type FactoryThreadHold } from "../factory/factory-recovery-admission";
 import { createRecoveryCi } from "../factory-recovery-ci";
 import { recoveryWorktree } from "../factory-recovery-owner";
-import { createFactoryLaunchSpendStorage } from "../storage/factory-admission-storage";
 import { createFactoryRecoveryStorage } from "../storage/factory-recovery-storage";
 import { getResourceCheckoutService } from "../resource-checkouts/checkout-runtime";
 import { allowsForgeRepair, forgeObserverOrder, forgeProviderBlock, readForgeRouting } from "./forge-routing";
@@ -94,7 +93,7 @@ import {
   holdAbsentMemberBranches,
   isNonOwnedFactoryBranch,
 } from "../factory/factory-setup-inventory";
-import { factorySpentTodayUsd } from "../factory/factory-launch-spend";
+import { readOwnerFactoryCost } from "../factory/factory-cost";
 import { factoryFleetMembers } from "@pwragent/owner-core/factory-fleet";
 import { factoryProjectDispatchHolds } from "../factory/factory-dispatch-readiness";
 import { factorySetupModelCatalog, operatorProjectSetup, type FactorySetupEnvironment, type FactorySetupOrigin } from "../factory/factory-project-setup";
@@ -5178,7 +5177,7 @@ class DesktopAppServerService {
     return {
       ...env,
       githubEnabled: getDesktopSettingsService().isForgeEnabled("github"),
-      spentTodayUsd: factorySpentTodayUsd(createFactoryLaunchSpendStorage(), projectKey, Date.now()),
+      costToday: readOwnerFactoryCost(projectKey),
       recoveryEnabled: this.isPrAutoDispatchAvailable() && projectAllowsAutoFixKind(rules, "ci-failure")
         && projectAllowsAutoFixKind(rules, "merge-conflict")
         && !findHandsOffMatch(rules, { org: origin?.owner ?? "", repo: origin?.repo ?? "", labels: [] }),

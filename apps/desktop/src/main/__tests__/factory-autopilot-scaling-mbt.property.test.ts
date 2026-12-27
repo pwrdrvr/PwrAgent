@@ -59,6 +59,7 @@ function semiAutoPolicy() {
 function instrumentStore(inner: FactoryAutopilotStore) {
   const counters = {
     listRunsCalls: 0,
+    listRunsUpdatedSinceCalls: 0,
     listRunsRowsReturned: 0,
     readRunCalls: 0,
     readRunBySourceCalls: 0,
@@ -82,6 +83,10 @@ function instrumentStore(inner: FactoryAutopilotStore) {
     listRunsByPrNumber: inner.listRunsByPrNumber
       ? (prNumber, limit) => inner.listRunsByPrNumber!(prNumber, limit)
       : undefined,
+    listRunsUpdatedSince(projectKey, sinceMs) {
+      counters.listRunsUpdatedSinceCalls += 1;
+      return inner.listRunsUpdatedSince!(projectKey, sinceMs);
+    },
     saveRunAndObserveEntries(prev, next, entries) {
       counters.saveCalls += 1;
       inner.saveRunAndObserveEntries(prev, next, entries);
@@ -262,7 +267,7 @@ describe("Factory Autopilot scaling audit probes", () => {
     expect(afterSnooze.find((t) => t.threadId === "thr-0")?.snoozedUntil).toBe(1_795_000_000_000);
   });
 
-  it("does not double-call readProjectSnapshot in buildSnapshot when no run spend changed", async () => {
+  it("does not double-call readProjectSnapshot in buildSnapshot", async () => {
     const { db } = await openTempDb();
     const rawStore = new SqliteFactoryAutopilotStore(db);
     const { store, counters } = instrumentStore(rawStore);
@@ -273,7 +278,7 @@ describe("Factory Autopilot scaling audit probes", () => {
       leaseHeld: () => true,
       resolveProjectDir: async () => "/example/aster",
       policyReader: { readDefaultBranchPolicy: async () => ({ policy, warnings: [] }) },
-      readRunSpendUsd: () => 0,
+      readThreadEstimateUsd: () => 0,
       now: () => ++clock,
     });
 
@@ -290,13 +295,16 @@ describe("Factory Autopilot scaling audit probes", () => {
     });
 
     counters.listRunsCalls = 0;
+    counters.listRunsUpdatedSinceCalls = 0;
     await runtime.command({ action: "snapshot", projectKey: PROJECT_KEY, repository: REPO });
     expect(counters.listRunsCalls).toBe(1);
+    // One cost reading for today and one for the summary window, however many runs there are.
+    expect(counters.listRunsUpdatedSinceCalls).toBeLessThanOrEqual(2);
   });
 });
 
 describe("Factory Autopilot semi-auto model-based bug hunt", () => {
-  it("hydrates linkedThread BEFORE spend sync so operator-linked thread USD spend flows into run.spendUsd", async () => {
+  it("shows an operator-linked thread's list price beside the run and never as Factory spend", async () => {
     const { db } = await openTempDb();
     const store = new SqliteFactoryAutopilotStore(db);
     let clock = 1_790_000_000_000;
@@ -320,7 +328,7 @@ describe("Factory Autopilot semi-auto model-based bug hunt", () => {
           canCloseAndSettle: true,
         },
       }),
-      readRunSpendUsd: (run) => (run.linkedThread?.threadRef === threadRef ? 3.25 : 0),
+      readThreadEstimateUsd: ({ threadId }) => (threadId === "thr-op-501" ? 3.25 : 0),
       now: () => ++clock,
     });
 
@@ -343,8 +351,8 @@ describe("Factory Autopilot semi-auto model-based bug hunt", () => {
     }) as FactoryAutopilotProjectSnapshot;
 
     expect(snap.runs[0]?.linkedThread?.threadId).toBe("thr-op-501");
-    expect(snap.runs[0]?.spendUsd).toBe(3.25);
-    expect(snap.todaySpendUsd).toBe(3.25);
+    expect(snap.runs[0]).toMatchObject({ spendUsd: 0, linkedThreadEstimateUsd: 3.25 });
+    expect(snap.todaySpendUsd).toBe(0);
   });
 
   it("never squash-merges if client auto-merge is cancelled or PR head moves while readGuards is awaiting (TOCTOU race)", async () => {
