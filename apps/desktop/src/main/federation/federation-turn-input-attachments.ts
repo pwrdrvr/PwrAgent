@@ -828,7 +828,7 @@ function prepareBatch(files: { bytes: Buffer; purpose: "turnInput" | "threadFile
       owner: string, thread: import("@pwragent/shared/contracts/pwf3-registry").ThreadKey | string,
       options?: { reconnect?: (signal: AbortSignal) => Promise<void> }) {
       const refs = [];
-      let reconnected = false;
+      let lastRecovered = 0;
       try {
         // Keep every reservation abortable until the final upload succeeds.
         for (const { bytes, meta } of batch) {
@@ -850,9 +850,9 @@ function prepareBatch(files: { bytes: Buffer; purpose: "turnInput" | "threadFile
             let status = disconnected && options?.reconnect ? undefined : await rpc.status(ref, signal).catch(() => undefined);
             if (!status && disconnected && options?.reconnect) {
               status = await reconnectUpload(rpc, ref, { progress() {}, reconnect: options.reconnect }, signal);
-              reconnected = true;
             }
             if (status?.state !== "committed" || status.verifiedOffset !== ref.length) throw error;
+            lastRecovered = i;
             return ref;
           });
           if (saved.transferId !== ref.transferId || saved.owner !== ref.owner || saved.purpose !== ref.purpose
@@ -861,15 +861,16 @@ function prepareBatch(files: { bytes: Buffer; purpose: "turnInput" | "threadFile
             throw new Error("Attachment verification failed.");
           }
         }
-        // After a reconnect during commit recovery, rebind every earlier
-        // committed ref in the batch onto the live authenticated session.
-        if (reconnected) {
-          for (const ref of refs) {
-            signal.throwIfAborted();
-            const status = await rpc.status(ref, signal);
-            if (status.state !== "committed" || status.verifiedOffset !== ref.length) {
-              throw new Error("Attachment batch state lost across reconnect.");
-            }
+        // A gateway can replace its owner link without the viewer reconnecting.
+        // The recovered ref is already bound. Recheck earlier session-bound
+        // inputs once, even if several commit replies were lost.
+        for (let i = 0; i < lastRecovered; i++) {
+          const ref = refs[i]!;
+          if (ref.purpose !== "turnInput") continue;
+          signal.throwIfAborted();
+          const status = await rpc.status(ref, signal);
+          if (status.state !== "committed" || status.verifiedOffset !== ref.length) {
+            throw new Error("Attachment batch state lost across reconnect.");
           }
         }
         return refs;
