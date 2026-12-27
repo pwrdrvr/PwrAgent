@@ -55,6 +55,9 @@ class World {
   /** Frames that left the computer for a phone it had removed. */
   leaked = 0;
   latency = 40;
+  /** How many offers Swift may still make, where a test limits them. One comes back every 72 seconds. */
+  offers = Infinity;
+  offerAt = 0;
 
   async open(name, carrier) {
     this.opens.push({ at: Date.now(), carrier });
@@ -70,7 +73,14 @@ class World {
     this.links.set(name, link);
     await later(this.latency * 3);
     const now = state();
+    if (carrier === "connect" && this.offers !== Infinity) {
+      this.offers = Math.min(60, this.offers + (Date.now() - this.offerAt) / 72000);
+      this.offerAt = Date.now();
+      if (this.offers < 1) throw new Error("access:connect-waiting");
+      if (now !== "offline") this.offers--;
+    }
     if (now === "expired") return "sign-in";
+    if (now === "declined") throw new Error("access:connect-declined");
     if (now === "refused") throw new Error(carrier === "connect" ? "access:connect-failed" : "access:http-530");
     if (now === "offline") throw new Error("access:no-internet");
     if (now === "dead") {
@@ -285,7 +295,7 @@ const command = fc.oneof(
   { weight: 5, arbitrary: fc.constant({ op: "send" }) },
   { weight: 2, arbitrary: fc.record({ op: fc.constant("network"), up: fc.boolean(), quick: fc.boolean(), silent: fc.boolean(), told: fc.boolean() }) },
   { weight: 2, arbitrary: fc.record({ op: fc.constant("cloudflare"), state: fc.constantFrom("ok", "expired", "dead", "refused"), lose: fc.constantFrom("no", "silent", "closed") }) },
-  { weight: 2, arbitrary: fc.record({ op: fc.constant("relay"), state: fc.constantFrom("ok", "dead", "refused"), lose: fc.constantFrom("no", "silent", "closed") }) },
+  { weight: 2, arbitrary: fc.record({ op: fc.constant("relay"), state: fc.constantFrom("ok", "dead", "refused", "declined"), lose: fc.constantFrom("no", "silent", "closed") }) },
   { weight: 1, arbitrary: fc.record({ op: fc.constant("show"), show: fc.boolean() }) },
   { weight: 4, arbitrary: fc.record({ op: fc.constant("wait"), ms: fc.constantFrom(20, 60, 100, 700, 3000, 12000, 45000) }) },
 );
@@ -339,7 +349,9 @@ async function replay({ commands, revoke, heal, jitter = 0.5 }) {
   } else if (heal.told) changed();
   // Without a word from iOS: the silence, one failed race, and the longest rest.
   const asked = world.opens.length;
-  await tick(heal.told || heal.early ? 15000 : 200000);
+  // Only a computer that said no is left alone for longer, up to five minutes.
+  const declined = commands.some(({ op, state }) => op === "relay" && state === "declined");
+  await tick(declined ? 330000 : heal.told || heal.early ? 15000 : 200000);
   once("healed");
   if (revoke !== undefined && revoke < commands.length) {
     expect(world.leaked).toBe(0);
@@ -407,4 +419,56 @@ it("asks the relay at once on another network, whatever it said on the last one"
     { op: "relay", state: "refused", lose: "closed" }, { op: "cloudflare", state: "expired", lose: "closed" },
     ...Array(6).fill({ op: "wait", ms: 45000 }),
   ], heal: { way: "relay", silent: false, told: true, early: false } });
+});
+
+// Its Connect presence is back before its phone gateway is, and says no until
+// then. The list and the thread both asked for a sign-in, and never tried again.
+it("comes back to a computer that refused while it was starting, with nobody touching the app", async () => {
+  await replay({ commands: [
+    { op: "cloudflare", state: "expired", lose: "closed" }, { op: "relay", state: "declined", lose: "closed" }, { op: "wait", ms: 45000 },
+  ], heal: { way: "relay", silent: false, told: false, early: false } });
+});
+
+it("opens nothing after the person left the app, and one connection for each view on the return", async () => {
+  const { world, tick, show } = await start(0.5);
+  world.cloudflare = "expired";
+  world.lose(false);
+  await tick(5000);
+  const before = world.opens.length;
+  await show(false);
+  await tick(20000);
+  expect(world.opens.length).toBe(before);
+  await show(true);
+  await tick(10000);
+  expect(world.opens.slice(before).filter(({ carrier }) => carrier === "connect")).toHaveLength(2);
+});
+
+it("does not ask every second while nothing works", async () => {
+  const { world, tick } = await start(0.5);
+  world.up = false;
+  world.quick = true;
+  world.lose(false);
+  await tick(60000);
+  const before = world.opens.length;
+  await tick(600000);
+  // Two views, two ways, and at most a try and its second one in each half minute.
+  expect(world.opens.length - before).toBeLessThan(200);
+});
+
+// The service refuses everything for the rest of the hour after 120 offers.
+// Swift stops before that, and lets one out now and then.
+it("is back within minutes after a ride that used up the offers", async () => {
+  const { world, tick, changed } = await start(0.5);
+  world.cloudflare = "expired";
+  world.offers = 60;
+  world.offerAt = Date.now();
+  for (let n = 0; n < 60; n++) {
+    world.lose(true);
+    changed();
+    await tick(10000);
+  }
+  expect(world.offers).toBeLessThan(2);
+  await tick(180000);
+  expect([...world.links.values()].filter(one => one.open && !one.silent && one.sessions).length).toBeGreaterThanOrEqual(2);
+  expect(link()).toContain("Up to date");
 });

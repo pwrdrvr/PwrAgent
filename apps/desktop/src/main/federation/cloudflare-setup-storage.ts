@@ -25,6 +25,8 @@ export interface ConnectRegistration {
   // Absent on early direct-tunnel registrations. Never reconnect those.
   gateway?: { applicationId: string; audience: string; team: string };
   devices: { key: string; send: boolean }[];
+  /** Phones removed here, the last ones. They get nothing, but are told so when they come back. */
+  removed?: string[];
   privateKeyPem: string;
 }
 
@@ -39,7 +41,7 @@ export async function loadConnectRegistration(): Promise<ConnectRegistration | u
   if (saved.viaOnly) return undefined;
   const { host, hostname, gateway, privateKeyPem } = saved;
   return { host, hostname, ...(gateway && { gateway }), privateKeyPem,
-    devices: saved.devices.map(({ key, send }) => ({ key, send })) };
+    devices: saved.devices.map(({ key, send }) => ({ key, send })), ...(saved.removed && { removed: saved.removed }) };
 }
 
 export async function saveConnectRegistration(value?: ConnectRegistration) {

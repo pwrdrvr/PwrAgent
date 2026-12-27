@@ -135,6 +135,9 @@ async function protectedGateway(saved: Awaited<ReturnType<typeof savedGateway>>,
   return { gateway, active, hostname, version, policy };
 }
 
+/** How many removed phones a gateway remembers, so that each can still learn of it. */
+const rememberedRemovals = 16;
+
 /** Two saved registrations that approve the same phones for the same gateway. */
 const sameRegistration = (a: ConnectRegistration, b: ConnectRegistration) =>
   a.host === b.host && a.privateKeyPem === b.privateKeyPem && JSON.stringify(a.devices) === JSON.stringify(b.devices);
@@ -162,6 +165,8 @@ class ManagedConnect {
   private service?: Service;
   /** Phones removed in this run. An older copy of the approvals must not bring one back. */
   private readonly removed = new Set<string>();
+  /** Unlinks that have not run yet. A check queued before one must not let the phones back in. */
+  private unlinking = 0;
   private controller?: AbortController;
   private active?: () => boolean;
   private work = Promise.resolve();
@@ -199,12 +204,14 @@ class ManagedConnect {
     if (request.action === "connect-unlink") {
       this.cancel();
       this.withdraw();
+      this.unlinking++;
+      return this.enqueue(request, false).finally(() => { this.unlinking--; });
     }
     // A check of Cloudflare can hold the queue for a minute, and PwrDrvr Connect
     // stays open meanwhile. A removed phone goes now. Saving that takes its turn.
-    if (request.action === "connect-revoke" && "key" in request && this.registration) {
+    if (request.action === "connect-revoke" && "key" in request) {
       this.removed.add(request.key);
-      this.setRegistration(this.registration);
+      if (this.registration) this.setRegistration(this.registration);
       this.refreshPhones();
     }
     return this.enqueue(request, false);
@@ -243,6 +250,12 @@ class ManagedConnect {
       id: "device-" + key, key: Buffer.from(key, "base64url"), scopes: send ? 15n : 3n,
     }));
     this.registration = record;
+  }
+
+  /** Phones that were approved here and are not any more. */
+  private gone() {
+    const approved = new Set(this.pins.map(pin => pin.id));
+    return [...new Set([...this.registration?.removed ?? [], ...this.removed])].filter(key => !approved.has("device-" + key));
   }
 
   private refreshPhones() {
@@ -307,13 +320,16 @@ class ManagedConnect {
         devices.push({ key: request.key, send: request.send });
       } else if (devices.length === record.devices.length) return;
       else this.mismatches.delete("device-" + request.key);
-      const updated = { ...record, devices };
+      const others = (record.removed ?? []).filter(key => key !== request.key);
+      const removed = action === "connect-revoke" ? [...others, request.key].slice(-rememberedRemovals) : others;
+      const updated = { ...record, devices, removed };
       await saveConnectRegistration(updated);
       this.setRegistration(updated);
       this.refreshPhones();
       return;
     }
     if (action === "connect-status") return;
+    if (this.unlinking && action !== "connect-unlink") return;
     // A check queued behind the one that opened the route has nothing to do.
     if (automatic && this.state.state === "online" && this.active?.()) return;
     if (!automatic) this.failures = 0;
@@ -355,6 +371,7 @@ class ManagedConnect {
         if (!signal.aborted) this.withdraw();
         throw error;
       });
+      signal.throwIfAborted();
       if (record) this.serve(record, saved.version);
       const target = await protectedGateway(saved, signal, this.claim);
       if (!record) {
@@ -453,12 +470,14 @@ class ManagedConnect {
     getConnectOwner().setPhoneIngress({
       tag: phoneGatewayTag(identity.key),
       keys: () => open() ? this.pins.map(pin => pin.id.slice("device-".length)) : [],
+      removed: () => open() ? this.gone() : [],
       answer: (key, join, attempt, quic) => {
         relay ??= new PhoneRelay({
           ...options(), signal,
           observePipe: observePhonePipe,
           local: {
             pairing: () => false, observe: () => {}, subscribe: this.subscribe,
+            removed: phone => open() && this.gone().includes(phone),
             pins: () => {
               if (!open()) throw new Error("PwrAgent Connect is not active here");
               return this.pins;

@@ -8,13 +8,20 @@ type Open = (carrier: Carrier) => Promise<string>;
 
 /** Nobody is signed in to Connect on this iPhone. */
 const signedOut = "access:connect-sign-in";
-/** Why Connect cannot help here, whatever happens to the network. Asking again soon only spends the account's offers. */
+/** The computer does not let this iPhone in through Connect, whatever happens to the network. */
 const refused = ["access:connect-declined", "access:connect-unlisted"];
+/** Swift made no offer, to stay within what the service allows. Asking it again costs nothing. */
+const waiting = "access:connect-waiting";
+export const waitingMs = 15_000;
 /** There was no network to ask with. A moment later there can be one. */
 const unasked = ["access:no-internet", "access:no-address", "access:unreachable"];
 export const refusedMs = 300_000;
+/** After refusals in a row. A computer that starts refuses until its phone gateway is open. */
+const refusals = [15_000, 60_000, refusedMs];
 /** How long the first way is alone. A good network answers sooner, and a dead address can take 20 seconds to say so. */
 export const headstartMs = 2500;
+/** How long one race asks again. Two slow failures would otherwise keep each other going. */
+const raceMs = 20_000;
 /** How long a way that did not work goes second. */
 export const staleMs = 300_000;
 /** After failures of Connect in a row. It allows 120 offers an hour, and each reconnect would spend one. */
@@ -23,7 +30,8 @@ const rests = [0, 15_000, 30_000, 60_000, 120_000];
 const word = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 type Memory = {
-  refusedAt?: number;
+  refusal?: { at: number; ms: number };
+  refusals: number;
   /** When Cloudflare last failed, asked for a sign-in, or was too slow. */
   poorAt?: number;
   failures: number;
@@ -40,7 +48,7 @@ export class Ways {
 
   private of(computer: string) {
     let memory = this.known.get(computer);
-    if (!memory) this.known.set(computer, memory = { failures: 0 });
+    if (!memory) this.known.set(computer, memory = { failures: 0, refusals: 0 });
     return memory;
   }
 
@@ -51,7 +59,16 @@ export class Ways {
   }
 
   /** This computer does not let this iPhone in through Connect. */
-  refused(computer: string) { return this.within(this.of(computer).refusedAt, refusedMs); }
+  refused(computer: string) {
+    const { refusal } = this.of(computer);
+    return !!refusal && this.within(refusal.at, refusal.ms);
+  }
+
+  /** When to ask it again after a refusal, from now. Without one, only signing in to Cloudflare helps. */
+  askAgain(computer: string) {
+    const { refusal } = this.of(computer);
+    return refusal && (this.refused(computer) ? Math.max(1000, refusal.at + refusal.ms - this.now()) : 1000);
+  }
 
   /** Why Connect failed, while it is too early to ask it again. */
   resting(computer: string) {
@@ -69,15 +86,21 @@ export class Ways {
     const memory = this.of(computer);
     if (carrier === "cloudflare") memory.poorAt = undefined;
     else {
-      memory.failures = 0;
-      memory.rest = memory.refusedAt = undefined;
+      memory.failures = memory.refusals = 0;
+      memory.rest = memory.refusal = undefined;
     }
   }
 
   failed(computer: string, carrier: Carrier, error?: unknown) {
     const memory = this.of(computer), why = word(error);
-    if (carrier === "cloudflare") memory.poorAt = this.now();
-    else if (refused.includes(why)) memory.refusedAt = this.now();
+    if (carrier === "cloudflare") {
+      memory.poorAt = this.now();
+      return;
+    }
+    // The last answer is the one that counts.
+    memory.refusal = undefined;
+    if (refused.includes(why)) memory.refusal = { at: this.now(), ms: refusals[Math.min(memory.refusals++, refusals.length - 1)] };
+    else if (why === waiting) memory.rest = { at: this.now(), ms: waitingMs, why };
     // Only what the service itself said counts. Without a network it was not asked.
     else if (why.startsWith("access:connect-") && why !== signedOut) {
       memory.rest = { at: this.now(), ms: rests[Math.min(memory.failures++, rests.length - 1)], why };
@@ -123,6 +146,7 @@ export function openCarrier(open: Open, close: (carrier: Carrier) => void, { int
   const only = interactive || pairing;
   const resting = only ? undefined : ways.resting(computer);
   const left: Carrier[] = only ? ["cloudflare"] : ways.order(computer);
+  const from = Date.now();
   return new Promise((resolve, reject) => {
     const running = new Set<Carrier>();
     let done = false, again = false, timer: ReturnType<typeof setTimeout> | undefined;
@@ -166,6 +190,8 @@ export function openCarrier(open: Open, close: (carrier: Carrier) => void, { int
       if (!running.size) return finish();
       // The other can be a dead address, which says nothing for 20 seconds.
       if (only || again || !unasked.includes(word(error))) return;
+      const past = Date.now() - from;
+      if (past < 0 || past >= raceMs) return;
       again = true;
       left.push(carrier);
       timer = setTimeout(start, headstartMs);
@@ -178,7 +204,7 @@ export function openCarrier(open: Open, close: (carrier: Carrier) => void, { int
       if (carrier) return resolve(carrier);
       if (access) return reject(problem ?? new Error("access:cancelled"));
       // Trying again can help, and signing in to Cloudflare is not the only way.
-      if (second !== undefined && word(second) !== signedOut && !ways.refused(computer)) return reject(second);
+      if (second !== undefined && word(second) !== signedOut && !refused.includes(word(second)) && !ways.refused(computer)) return reject(second);
       resolve(undefined);
     };
     start();

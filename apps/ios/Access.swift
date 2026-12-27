@@ -459,7 +459,9 @@ final class Access {
     } catch AccessError.signIn {
       sockets.removeValue(forKey: id)?.cancel()
       guard generation == version else { throw AccessError.cancelled }
-      try Vault.delete("access." + slot)
+      // Another connection can have renewed it meanwhile. Only the refused one goes.
+      let name = "access." + slot
+      if let saved = try Vault.read(name), (try? JSONDecoder().decode(Grant.self, from: saved))?.access == grant.access { try Vault.delete(name) }
       return "sign-in"
     } catch {
       sockets.removeValue(forKey: id)?.cancel()

@@ -231,3 +231,61 @@ it("lets an approved iPhone in through the account, and no other device of it", 
   connect.phonesChanged();
   await vi.waitFor(async () => expect(await find(computer.raw)).toBeUndefined());
 }, 15000);
+
+const ingress: PhoneIngress = { tag: "phone.0123456789abcdef0123456789", keys: () => [], answer: () => Promise.reject(new Error("unused")) };
+/** Holds each enrollment until it is let go. */
+function holdEnrollments() {
+  const real = globalThis.fetch, told: string[][] = [], gates: (() => void)[] = [];
+  vi.stubGlobal("fetch", async (input: string, init: RequestInit) => {
+    if (String(input).endsWith("/v1/device")) {
+      told.push((JSON.parse(init.body as string) as { capabilities: string[] }).capabilities);
+      await new Promise<void>(resolve => gates.push(resolve));
+    }
+    return real(input, init);
+  });
+  cleanup.push(() => vi.unstubAllGlobals());
+  return { told, release: () => gates.shift()!() };
+}
+
+it.each(["opened", "closed"])("tells the service about a phone gateway that %s while it was being told", async change => {
+  const { create, connect, online } = await setup();
+  await connect.signIn();
+  let phones = change === "opened" ? undefined : ingress;
+  const next = create(), { told, release } = holdEnrollments();
+  cleanup.push(() => next.detach());
+  await next.attach({ ...host(), phones: () => phones });
+  await vi.waitFor(() => expect(told).toHaveLength(1));
+  phones = phones ? undefined : ingress;
+  next.phonesChanged();
+  release();
+  await vi.waitFor(() => expect(told).toHaveLength(2));
+  expect(told[1].includes(ingress.tag)).toBe(change === "opened");
+  release();
+  await online(next);
+}, 15000);
+
+it("leaves no try waiting after it was detached", async () => {
+  const { service, connect, online } = await setup();
+  let phones: PhoneIngress | undefined;
+  await connect.attach({ ...host(), phones: () => phones });
+  await connect.signIn();
+  await online();
+  const waits = new Map<unknown, number>(), { setTimeout: set, clearTimeout: clear } = globalThis;
+  vi.spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms: number) => {
+    const timer = set(run, ms);
+    waits.set(timer, ms);
+    return timer;
+  }) as typeof setTimeout);
+  vi.spyOn(globalThis, "clearTimeout").mockImplementation(timer => {
+    waits.delete(timer);
+    clear(timer);
+  });
+  cleanup.push(() => vi.restoreAllMocks());
+  const minute = () => [...waits.values()].filter(ms => ms === 60_000).length;
+  service.failures.set("PUT /v1/device", [{ status: 500, error: "server_error" }]);
+  phones = ingress;
+  connect.phonesChanged();
+  await vi.waitFor(() => expect(minute()).toBe(1));
+  connect.detach();
+  expect(minute()).toBe(0);
+}, 15000);

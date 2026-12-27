@@ -44,6 +44,7 @@ export async function fakePwrDrvrConnect() {
   let keepOnline = false;
   let relayAt: string | undefined;
   let relayLagMs = 0;
+  let lose: ((request: string, device: string) => boolean) | undefined;
   const web = createServer();
   const sockets = new WebSocketServer({ noServer: true, perMessageDeflate: false });
 
@@ -159,6 +160,7 @@ export async function fakePwrDrvrConnect() {
       if (failure) return reply(failure.status, { error: failure.error });
       const result = answer(method, url, self, body) as { refused?: { status: number; error: string } } | undefined;
       if (result?.refused) return reply(result.refused.status, { error: result.refused.error });
+      if (lose?.(`${method} ${url}`, self.id)) return void response.destroy();
       reply(result ? 200 : 404, result ?? { error: "not_found" });
     });
   });
@@ -219,6 +221,8 @@ export async function fakePwrDrvrConnect() {
     set relayAt(address: string | undefined) { relayAt = address; },
     /** Makes the relay slower than a direct link. */
     set relayLagMs(ms: number) { relayLagMs = ms; },
+    /** Drops the connection in place of an answer to these requests, which were carried out. */
+    set lose(when: ((request: string, device: string) => boolean) | undefined) { lose = when; },
     /** Forgets the access tokens of one device. */
     dropTokens: (id: string) => { for (const [token, device] of tokens) if (device === id) tokens.delete(token); },
     get online() { return online.size; },

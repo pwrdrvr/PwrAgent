@@ -208,7 +208,81 @@ describe.skipIf(process.platform !== "darwin")("Connect.swift", () => {
       }), { numRuns: 5 });
   });
 
+  // The service counts offers in fixed hours, 120 in each, and then refuses for the rest of the hour.
+  it("stays below the service's offers in any hour however often iOS ends the app, and never waits long for the next", async () => {
+    const phone = app("http://127.0.0.1:1"), hour = 3_600_000;
+    let dry = 0;
+    await fc.assert(fc.asyncProperty(fc.array(fc.tuple(fc.constantFrom(1, 500, 4000, 20_000, 60_000, 300_000), fc.integer({ min: 1, max: 80 }), fc.boolean()), { minLength: 1, maxLength: 12, size: "max" }), async runs => {
+      let now = 0;
+      const ended = new Set();
+      const times = runs.flatMap(([gap, count, end]) => {
+        if (end) ended.add(now + gap);
+        return Array.from({ length: count }, () => now += gap);
+      });
+      const answers = JSON.parse(await phone.call("budget", { data: JSON.stringify(times.map(at => ended.has(at) ? -at : at)) }));
+      const sent = times.filter((_, i) => answers[i]);
+      for (const [i, from] of sent.entries()) expect(sent.slice(i).filter(at => at < from + hour).length).toBeLessThan(115);
+      for (const [i, at] of times.entries()) {
+        if (answers[i]) continue;
+        dry++;
+        // A wait has an end: 72 seconds after the last one that went out.
+        expect(at - sent.findLast(one => one < at)).toBeLessThanOrEqual(72_000);
+      }
+      if (times.length <= 60) expect(sent).toHaveLength(times.length);
+    }), { numRuns: 5 });
+    expect(dry).toBeGreaterThan(0);
+  });
+
   describe.skipIf(checkout)("with a service that fails", () => {
+    it("tells an iPhone that was removed while it was away", async () => {
+      const service = await start(), phone = await signedIn(service), gateway = await computer(service);
+      gateway.removed.push(gateway.approved.pop());
+      const one = page(phone, gateway);
+      await vi.waitFor(async () => expect(await one.open()).toBe("ready"), { timeout: 5000 });
+      await expect(one.view()).rejects.toThrow();
+      expect(await one.closed).toBe("access-removed");
+      expect(gateway.sessions).toEqual([]);
+    }, 30000);
+
+    it("finds a computer that moved to another installation while the old one stays online", async () => {
+      const service = await start(), phone = await signedIn(service), old = await computer(service);
+      await vi.waitFor(async () => { const one = page(phone, old); await one.open(); await one.close(); }, { timeout: 5000 });
+      old.approved.length = 0;
+      const now = await computer(service, undefined, { ...phoneGateway(), computer: old.computer });
+      now.ingress.tag = old.ingress.tag;
+      const moved = { ...now, computer: old.computer };
+      old.ingress.tag = "phone.elsewhere";
+      old.connect.phonesChanged();
+      now.connect.phonesChanged();
+      await expect(page(phone, moved).open()).rejects.toThrow("access:connect-declined");
+      await vi.waitFor(async () => expect(await page(phone, moved).open()).toBe("ready"), { timeout: 5000 });
+    }, 30000);
+
+    it("spends no offers without end, and tells a spent one from a network that was not there", async () => {
+      const service = await start(), phone = await signedIn(service), gateway = await computer(service);
+      const spent = () => service.requests.filter(line => line === "POST /v1/sessions").length;
+      await vi.waitFor(async () => { const one = page(phone, gateway); await one.open(); await one.close(); }, { timeout: 5000 });
+      service.lose = line => line === "POST /v1/sessions";
+      await expect(page(phone, gateway).open()).rejects.toThrow("access:connect-no-answer");
+      const { device } = JSON.parse(Buffer.from(JSON.parse(await phone.call("store"))["connect.login"], "base64").toString());
+      service.lose = (line, from) => from === device && line.endsWith("/join");
+      await expect(page(phone, gateway).open()).rejects.toThrow("access:connect-ended");
+      service.lose = undefined;
+      gateway.approved.length = 0;
+      for (let n = 0; n < 57; n++) await expect(page(phone, gateway).open()).rejects.toThrow("access:connect-declined");
+      const before = spent();
+      await expect(page(phone, gateway).open()).rejects.toThrow("access:connect-waiting");
+      // A network change, another computer and a new view are no way around it.
+      await expect(page(phone, { ...gateway, computer: keyPair() }).open()).rejects.toThrow("access:connect-waiting");
+      expect(spent()).toBe(before);
+      expect(before).toBeLessThanOrEqual(61);
+      // iOS ended the app, and the person opened it again.
+      const again = app(service.origin);
+      await again.call("restore", { data: await phone.call("store") });
+      await expect(page(again, gateway).open()).rejects.toThrow("access:connect-waiting");
+      expect(spent()).toBe(before);
+    }, 60000);
+
     const event = fc.record({ after: fc.constantFrom(0, 0, 1, 5, 40, 200), what: fc.oneof(
       { weight: 5, arbitrary: fc.constant("open") }, { weight: 3, arbitrary: fc.constant("close") },
       fc.constantFrom("sign out", "sign in", "remove", "approve", "end")) });

@@ -953,7 +953,13 @@ it("removes a phone at once while a check of Cloudflare holds everything else up
   await removing;
   expect(state.saved!.devices).toEqual([{ key: phoneB, send: false }]);
   expect(service.status.devices).toEqual([{ key: phoneB, send: false }]);
-  await service.run({ action: "connect-unlink" });
+  // It was away. When it comes back, also after a restart here, it is told so, and has no approval.
+  expect(state.ingress!.removed!()).toEqual([phoneA]);
+  await disposeManagedConnect();
+  const restarted = getManagedConnect();
+  await restarted.run({ action: "restore" });
+  expect([state.ingress!.keys(), state.ingress!.removed!()]).toEqual([[phoneB], [phoneA]]);
+  await restarted.run({ action: "connect-unlink" });
   expect(state.ingress).toBeUndefined();
   expect(pins).toThrow("not active");
 });

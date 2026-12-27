@@ -1,12 +1,12 @@
 import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
-import { headstartMs, openCarrier, refusedMs, staleMs, Ways } from "../apps/ios/carriers";
+import { headstartMs, openCarrier, refusedMs, staleMs, waitingMs, Ways } from "../apps/ios/carriers";
 import { explain, failure } from "../apps/ios/connection-facts";
 import { PhoneSocket, to64, ways } from "../apps/ios/phone-socket";
 
 const computer = "00000000-0000-4000-8000-000000000001", other = "00000000-0000-4000-8000-000000000002";
 const permanent = ["access:connect-declined", "access:connect-unlisted"];
-const passing = ["access:connect-offline", "access:connect-no-answer", "access:connect-limit", "access:connect-failed", "access:no-internet", "access:timeout"];
+const passing = ["access:connect-offline", "access:connect-no-answer", "access:connect-limit", "access:connect-waiting", "access:connect-failed", "access:no-internet", "access:timeout"];
 const cloudflare = fc.constantFrom("ready", "sign-in", "access:http-530", "access:no-internet", "access:timeout", "access:storage");
 const connect = fc.constantFrom("ready", "access:connect-sign-in", ...permanent, ...passing);
 afterEach(() => vi.useRealTimers());
@@ -30,23 +30,28 @@ function phone(plan) {
 const after = fc.constantFrom(1, 40, 900, headstartMs - 1, headstartMs + 1, 9000, 20000);
 const plan = fc.record({ cloudflare: fc.record({ answer: cloudflare, after }), connect: fc.record({ answer: connect, after }) });
 const tryOnce = fc.record({ plan, kind: fc.constantFrom("usual", "usual", "usual", "usual", "interactive", "pairing"),
-  wait: fc.constantFrom(0, 1000, 14_999, 60_000, refusedMs, -3_600_000), network: fc.boolean(), stop: fc.option(fc.nat(25000), { freq: 5 }) });
+  wait: fc.constantFrom(0, 1000, 14_999, 15_000, 60_000, refusedMs, -3_600_000), network: fc.boolean(), stop: fc.option(fc.nat(25000), { freq: 5 }) });
 
 it("opens the first way that answers, waits for no dead one, and leaves nothing else open", async () => {
   vi.useFakeTimers();
   let raced = 0;
   await fc.assert(fc.asyncProperty(fc.array(tryOnce, { minLength: 1, maxLength: 10, size: "max" }), async tries => {
     const ways = new Ways();
-    let refusedAt;
+    // A refusal is asked again after 15 seconds, then a minute, then every five.
+    let refusedAt, refusals = 0;
+    const patience = () => [15_000, 60_000, refusedMs][Math.min(refusals, 3) - 1];
     for (const { plan, kind, wait, network, stop } of tries) {
       vi.setSystemTime(Date.now() + wait);
       if (network) ways.networkChanged();
       const { asked, up, open, close } = phone(plan), from = Date.now(), resting = ways.resting(computer);
-      const barred = refusedAt !== undefined && from - refusedAt >= 0 && from - refusedAt < refusedMs;
-      let stopped = false, took;
+      const barred = refusedAt !== undefined && from - refusedAt >= 0 && from - refusedAt < patience();
+      let stopped = false, took, said;
       const usual = kind === "usual";
       const result = openCarrier(open, close, { interactive: kind === "interactive", pairing: kind === "pairing", computer, ways, stopped: () => stopped })
-        .then(way => way ?? "sign-in", error => error.message).finally(() => { took = Date.now() - from; });
+        .then(way => way ?? "sign-in", error => error.message).finally(() => {
+          took = Date.now() - from;
+          said = ways.refused(computer);
+        });
       if (stop !== null) setTimeout(() => { stopped = true; up.clear(); }, stop);
       await vi.advanceTimersByTimeAsync(60000);
       const got = await result, order = asked.map(({ carrier }) => carrier);
@@ -58,7 +63,12 @@ it("opens the first way that answers, waits for no dead one, and leaves nothing 
       // A refusal counts when it was heard. In the same millisecond as another end, either order is right.
       const heard = order.includes("connect") && asked.find(({ carrier }) => carrier === "connect").at - from + plan.connect.after;
       const end = Math.min(took, stop ?? Infinity);
-      if (permanent.includes(plan.connect.answer) && heard !== false && (heard < end || (heard === end && ways.refused(computer)))) refusedAt = from + heard;
+      if (permanent.includes(plan.connect.answer) && heard !== false && (heard < end || (heard === end && said))) {
+        refusedAt = from + heard;
+        refusals++;
+      // Any later answer replaces it, also after the clock was set back.
+      } else if (heard !== false && (heard < end || (heard === end && !said))) refusedAt = undefined;
+      if (got === "connect") refusals = 0;
       // Nothing is left open but the way that is in use.
       expect([...up]).toEqual(stop === null && ["cloudflare", "connect"].includes(got) ? [got] : []);
       if (cut) continue;
@@ -127,6 +137,7 @@ it("keeps what one computer refused from the others, and forgets it when told to
   ways.failed(computer, "connect", new Error("access:connect-declined"));
   ways.networkChanged();
   expect([ways.refused(computer), ways.refused(other)]).toEqual([true, false]);
+  expect([ways.askAgain(computer), ways.askAgain(other)]).toEqual([expect.closeTo(15_000, -3), undefined]);
   ways.clear();
   expect(ways.refused(computer)).toBe(false);
   // Nobody asked the service, so there is nothing to spare it from.
@@ -235,4 +246,45 @@ it("tells a viewer that came too late that the link has ended", async () => {
     socket.send(new Uint8Array(1));
     expect(closed).toHaveBeenCalledOnce();
   } finally { vi.unstubAllGlobals(); }
+});
+
+it("asks Swift soon again when it only spares the account's offers", () => {
+  vi.useFakeTimers();
+  const ways = new Ways();
+  for (let n = 0; n < 8; n++) {
+    ways.failed(computer, "connect", new Error("access:connect-waiting"));
+    expect(ways.resting(computer)).toBe("access:connect-waiting");
+    vi.setSystemTime(Date.now() + waitingMs);
+    expect(ways.resting(computer)).toBeUndefined();
+  }
+});
+
+// A reply can meet the end of the link before the read that waits does.
+it("hears from a send, too, that the computer removed this iPhone", async () => {
+  const pending = [];
+  let sends = 0;
+  vi.stubGlobal("window", { webkit: { messageHandlers: { phone: { postMessage: async ({ action }) => {
+    if (action === "open") return "ready";
+    if (action === "next") return new Promise(resolve => pending.push(resolve));
+    if (action === "send" && ++sends === 2) throw new Error("access-removed");
+    return "";
+  } } } } });
+  try {
+    const socket = new PhoneSocket({ id: computer, key: "key", hostname: "studio.example.com", team: "team" }, new AbortController().signal);
+    await socket.open(false);
+    socket.send(new Uint8Array(1));
+    socket.send(new Uint8Array(1));
+    await vi.waitFor(() => expect(socket.removed).toBe(true));
+  } finally { vi.unstubAllGlobals(); }
+});
+
+// Found by the property above, which waited without end. Each way was asked
+// again while the other still ran, so neither was ever the last.
+it.each([[20000, 9000], [9000, 20000], [20000, 20000]])("gives up in time when both ways say slowly that there is no network (%i and %i ms)", async (cloudflare, connect) => {
+  vi.useFakeTimers();
+  const from = Date.now(), { open, close } = phone({ cloudflare: { answer: "access:no-internet", after: cloudflare }, connect: { answer: "access:no-internet", after: connect } });
+  let took;
+  openCarrier(open, close, { interactive: false, computer, ways: new Ways(), stopped: () => false }).catch(() => { took = Date.now() - from; });
+  await vi.advanceTimersByTimeAsync(120000);
+  expect(took).toBeLessThanOrEqual(42500);
 });

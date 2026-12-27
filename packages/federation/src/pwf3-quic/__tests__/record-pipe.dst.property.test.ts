@@ -1,8 +1,12 @@
 import { Duplex } from "node:stream";
 import { setImmediate as turn } from "node:timers/promises";
 import fc from "fast-check";
-import { expect, it } from "vitest";
-import { RecordPipe } from "../record-pipe";
+import { expect, it, vi } from "vitest";
+import type { Session } from "../../pwf3-transport/session";
+import { openLink } from "../link-process";
+import { acceptPipe, RecordPipe, type PipeOutcome } from "../record-pipe";
+
+vi.mock("../link-process", () => ({ openLink: vi.fn() }));
 
 // Two ends of one session, a relay and a link with every order of delivery
 // between them. A record here is its number, padded to at least the shortest
@@ -241,4 +245,32 @@ it.each([0, 24, 65560, 0xffffffff])("ends on a record length of %s from the link
   stream.push(head);
   await turn();
   expect(broken).toBe(1);
+});
+
+// The phone's half died, and only the relay could say so. The computer still
+// saw its own half up, and moved to it once a record that waited had left.
+it.each(["before", "while"])("stays on the relay when the peer gives the link up %s this side can move", async when => {
+  let end!: (reason: "local") => void, open!: () => void;
+  const closed = new Promise<"local">(resolve => { end = resolve; }), opened = new Promise<void>(resolve => { open = resolve; });
+  const close = vi.fn(() => end("local"));
+  const stream = new Duplex({ read() {}, write(_, __, done) { done(); } });
+  vi.mocked(openLink).mockImplementationOnce(async () => {
+    await opened;
+    return { streams: [stream], path: { kind: "direct-lan", rttMs: 1, mtu: 1200, changes: 0 }, closed, close } as unknown as Awaited<ReturnType<typeof openLink>>;
+  });
+  let signal!: (attempt: number, payload: Uint8Array) => void, broken = 0;
+  const session = { signal: new AbortController().signal, onCarrierSignal: (run: typeof signal) => { signal = run; }, sendCarrierSignal() {} };
+  const relay: Uint8Array[] = [], seen: PipeOutcome[] = [], done: (() => void)[] = [];
+  const pipe = new RecordPipe({ first: true, receive() {}, broken: () => { broken++; }, relay: (frame, sent) => { relay.push(frame); done.push(sent); } });
+  acceptPipe(session as unknown as Session, pipe, { command: ["unused"] }, new AbortController().signal, outcome => { seen.push(outcome); });
+  pipe.write(record(0), () => {});
+  signal(1, Buffer.of(1));
+  if (when === "before") signal(1, new Uint8Array());
+  open();
+  await vi.waitFor(() => expect(seen).toHaveLength(when === "before" ? 2 : 1));
+  if (when === "while") signal(1, new Uint8Array());
+  done.shift()!();
+  await vi.waitFor(() => expect(seen).toHaveLength(2));
+  expect(relay.map(({ length }) => length)).toEqual([record(0).length]);
+  expect([broken, close.mock.calls.length, pipe.free]).toEqual([0, 1, true]);
 });

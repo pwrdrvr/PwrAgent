@@ -223,8 +223,19 @@ export function acceptPipe(session: Session, pipe: RecordPipe, quic: QuicOptions
         pathPolicy: quic.pathPolicy ?? "direct",
       }, signal);
       observe?.({ path: link.path });
-      pipe.attach(link.streams[0]);
+      // The peer's own end can be gone while this one still looks alive. Moving
+      // to it then would end a session that the relay still carries.
+      const gone = () => {
+        pipe.lost();
+        link.close();
+      };
+      if (channel.cancelled.aborted) gone();
+      else {
+        channel.cancelled.addEventListener("abort", gone, { once: true });
+        pipe.attach(link.streams[0]);
+      }
       const reason = await link.closed;
+      channel.cancelled.removeEventListener("abort", gone);
       pipe.lost();
       observe?.({ closed: reason });
     } catch (error) {

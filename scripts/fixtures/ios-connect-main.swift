@@ -178,6 +178,22 @@ struct Locked: Error {}
         return pace.take(Int(step[0]), now: now) * 1000
       }
       return String(decoding: try JSONSerialization.data(withJSONObject: waits), as: UTF8.self)
+    case "budget":
+      // For each time in milliseconds, whether an offer may go out then. Below zero, iOS ended the app just before it.
+      let times = try JSONSerialization.jsonObject(with: Data(call["data"]!.utf8)) as! [Double]
+      var budget = OfferBudget(now: 0, saved: nil, date: Date(timeIntervalSince1970: 0)), saved: Data?, started = 0.0
+      let answers = try times.map { time in
+        let now = abs(time) / 1000, date = Date(timeIntervalSince1970: now)
+        if time < 0 {
+          started = now
+          budget = OfferBudget(now: 0, saved: saved, date: date)
+        }
+        guard budget.ready(now: now - started) else { return false }
+        budget.spend()
+        saved = try budget.saved(date: date)
+        return true
+      }
+      return String(decoding: try JSONSerialization.data(withJSONObject: answers), as: UTF8.self)
     default: throw Locked()
     }
   }

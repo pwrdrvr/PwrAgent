@@ -148,7 +148,7 @@ export class PhoneSocket extends EventTarget implements ViewerSocket {
     this.sending = this.sending.then(async () => {
       if (!this.closed) await this.call("send", { data: to64(bytes) });
       this.bufferedAmount -= bytes.length;
-    }).catch(this.close);
+    }).catch(this.failed);
     if (!this.reading) void this.receive();
   }
 
@@ -172,11 +172,15 @@ export class PhoneSocket extends EventTarget implements ViewerSocket {
           this.dispatchEvent(new MessageEvent("message", { data: from64(next).buffer }));
         }
       }
-    } catch (error) {
-      // The second message goes out only once the computer's pinned key has
-      // signed this handshake. Before that, anyone could be answering.
-      this.removed = this.sent > 1 && String(error instanceof Error ? error.message : error).includes("access-removed");
-      this.close();
-    }
+    } catch (error) { this.failed(error); }
   }
+
+  /** A send can hear why the link ended before the read that waits does. */
+  private failed = (error: unknown) => {
+    if (this.closed) return;
+    // The second message goes out only once the computer's pinned key has
+    // signed this handshake. Before that, anyone could be answering.
+    this.removed = this.sent > 1 && String(error instanceof Error ? error.message : error).includes("access-removed");
+    this.close();
+  };
 }

@@ -18,6 +18,8 @@ type Command =
   | { kind: "retry" }
   /** The operator removes the second phone. */
   | { kind: "remove" }
+  /** The operator stops and unlinks. */
+  | { kind: "unlink" }
   /** Settings finished an audit or a full check. */
   | { kind: "recheck" }
   /** Lets some of the checks in flight finish before the next command. */
@@ -28,7 +30,7 @@ const [kept, extra] = ["A".repeat(43), "B".repeat(43)] as [string, string];
 const world = vi.hoisted(() => ({
   condition: "ok" as string, evidence: "ok" as string, version: 1, leaseHeld: true, checks: 0,
   schedule: (async () => {}) as (label: string) => Promise<unknown>,
-  ingress: undefined as { keys(): readonly string[] } | undefined, ingressSet: (_next?: object) => {},
+  ingress: undefined as { keys(): readonly string[]; removed?(): readonly string[] } | undefined, ingressSet: (_next?: object) => {},
   saved: undefined as unknown, gateway: undefined as unknown, bridge: undefined as unknown,
 }));
 vi.mock("../federation/owner-access", () => ({ getConnectOwner: () => ({
@@ -38,7 +40,7 @@ vi.mock("../federation/owner-access", () => ({ getConnectOwner: () => ({
   phoneOmissions: () => [],
   onPeerLabelsChanged: () => () => {},
   onRemoteBackendEvent: () => () => {},
-  setPhoneIngress: (next?: { keys(): readonly string[] }) => { world.ingressSet(next); world.ingress = next; },
+  setPhoneIngress: (next?: { keys(): readonly string[]; removed?(): readonly string[] }) => { world.ingressSet(next); world.ingress = next; },
 }) }));
 vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: () => ({ onEvent: () => () => {} }) }));
 vi.mock("../app-server/navigation-query-source", () => ({ loadLocalNavigationQueryIndex: async () => ({ threads: [] }) }));
@@ -127,11 +129,14 @@ async function replay(scheduler: Pick<fc.Scheduler, "count" | "waitOne" | "sched
     if (next) servedAt = world.version;
     else if (!operator && servedAt === world.version) violations.push("a check of Cloudflare ended the PwrDrvr Connect route");
   };
+  let unlinked = false, refused = false;
   const look = () => {
-    const keys = world.ingress?.keys() ?? [];
+    const keys = world.ingress?.keys() ?? [], told = world.ingress?.removed?.() ?? [];
     if (removed && keys.includes(extra)) violations.push("a removed phone was admitted");
+    if (told.some(key => keys.includes(key)) || (!removed && told.length)) violations.push("an approved phone was told that it is removed");
+    if (unlinked && (keys.length || told.length || routes.size)) violations.push("a phone was admitted after the operator unlinked");
     if (keys.length && (!world.leaseHeld || servedAt !== world.version)) violations.push("phones admitted for a setup nobody checked");
-    if (!operator && world.leaseHeld && world.ingress && servedAt === world.version && !keys.includes(kept)) {
+    if (!unlinked && !operator && world.leaseHeld && world.ingress && servedAt === world.version && !keys.includes(kept)) {
       violations.push("an approved phone was refused");
     }
     const { state } = service.status;
@@ -171,6 +176,18 @@ async function replay(scheduler: Pick<fc.Scheduler, "count" | "waitOne" | "sched
         operator++;
         // Refused without its lease. The phone stays out all the same.
         clicked = Promise.all([clicked, service.run({ action: "connect-revoke", key: extra }).catch(() => {})]).then(() => { operator--; });
+      } else if (command.kind === "unlink") {
+        if (unlinked || !world.leaseHeld) continue;
+        unlinked = true;
+        operator++;
+        clicked = Promise.all([clicked, service.run({ action: "connect-unlink" })]).then(() => {
+          operator--;
+          // Another instance took the lease first, and Settings says that nothing was unlinked.
+          if (world.saved) {
+            unlinked = false;
+            refused = true;
+          }
+        });
       } else {
         operator++;
         explained = false;
@@ -185,6 +202,14 @@ async function replay(scheduler: Pick<fc.Scheduler, "count" | "waitOne" | "sched
     world.condition = "ok";
     world.leaseHeld = true;
     await wait(within);
+    if (refused) {
+      expect(violations).toEqual([]);
+      return;
+    }
+    if (unlinked) {
+      expect({ violations, routes: routes.size, ingress: world.ingress }).toEqual({ violations: [], routes: 0, ingress: undefined });
+      return;
+    }
     expect({ state: service.status.state, routes: routes.size, violations }).toEqual({ state: "online", routes: 1, violations: [] });
     expect(world.ingress?.keys()).toEqual(removed ? [kept] : [kept, extra]);
   } finally {
@@ -207,6 +232,7 @@ const scenario: fc.Arbitrary<Command[]> = fc.array(fc.oneof(
   fc.constant({ kind: "retry" as const }),
   fc.constant({ kind: "recheck" as const }),
   fc.constant({ kind: "remove" as const }),
+  fc.constant({ kind: "unlink" as const }),
   fc.record({ kind: fc.constant("run" as const), steps: fc.integer({ min: 1, max: 4 }) }),
 ), { minLength: 1, maxLength: 10, size: "max" });
 
@@ -228,6 +254,9 @@ const found: [string, Command[], within?: number][] = [
   // The click kept the one-minute pace of the outage before it.
   ["a click late in an outage", [
     { kind: "becomes", condition: "edge" }, { kind: "retry" }, ...Array<Command>(4).fill({ kind: "wait", seconds: 90 }), { kind: "retry" }], 4],
+  // The second check ran before the queued unlink, and let the phones back in from the saved copy.
+  ["an unlink during an outage with a second check queued", [
+    { kind: "becomes", condition: "edge" }, { kind: "retry" }, { kind: "recheck" }, { kind: "run", steps: 2 }, { kind: "recheck" }, { kind: "unlink" }, { kind: "run", steps: 4 }]],
   // Queued behind the click that opened the route, this check closed it again.
   ["a check queued behind the one that opened it", [{ kind: "retry" }, { kind: "recheck" }, { kind: "wait", seconds: 4 }], 4],
 ];

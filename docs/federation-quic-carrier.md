@@ -167,11 +167,15 @@ How the gateway decides:
    capability names, because an iPhone has one key for each computer and the
    service binds only one identity to a device.
 2. The gateway tries its approved keys and declines when none of them signed.
-   The service has issued nothing at that point.
+   The service has issued nothing at that point. It also tries the last 16 keys
+   that were removed here. Such a phone gets as far as the handshake, which ends
+   with the removal, so it learns of it and deletes its copies. It is granted nothing.
 3. The PWF3 handshake must prove that same key against the local pin. Another
    approved phone is refused in this session.
 4. Grants, dashboard, routing and revocation come from the code of the Access
    route.
+5. One phone holds at most 6 of the 16 places. Another connection of it ends its
+   oldest, which a lost network can have left behind.
 
 The route stays open while Cloudflare is unreachable or its checks fail. It
 closes when the saved Access application changes or is removed, because the
