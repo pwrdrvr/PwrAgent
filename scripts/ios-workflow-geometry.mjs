@@ -22,14 +22,33 @@ function measure() {
   const visible = node => { const box = node.getBoundingClientRect(); return box.width && box.height && getComputedStyle(node).visibility !== "hidden" ? box : undefined; };
   const dialog = [...document.querySelectorAll("dialog[open]")].at(-1);
   const root = dialog ?? document.getElementById(document.body.classList.contains("has-detail") ? "detail" : "base");
+  /** Where a thumb reaches this control. Its ::after can reach past its box, and starts inside its border. */
+  const reach = node => {
+    const box = node.getBoundingClientRect(), after = getComputedStyle(node, "::after");
+    const past = side => after.content !== "none" && after.position === "absolute"
+      ? Math.max(0, (-parseFloat(after[side]) || 0) - (parseFloat(getComputedStyle(node)[`border-${side}-width`]) || 0)) : 0;
+    return { left: box.left - past("left"), right: box.right + past("right"), top: box.top - past("top"), bottom: box.bottom + past("bottom") };
+  };
+  // A link in a sentence is as high as its line allows: 24px, and never over
+  // another control. One of 44px would push the lines of text apart.
+  const inText = node => node.matches(".message-body :is(.thread-ref, .forge-chip)");
   for (const node of root.querySelectorAll("button, select, summary, label.inbox-option, textarea, input:not([type=radio], [type=checkbox])")) {
     const box = visible(node);
     // While every computer is connected, the status is for VoiceOver only.
     if (!box || node.id === "status") continue;
     const name = (node.getAttribute("aria-label") || node.innerText || node.id || node.className).replace(/\s+/g, " ").slice(0, 40);
     const after = getComputedStyle(node, "::after"), extra = after.position === "absolute" ? Math.max(0, -parseFloat(after.top) || 0) * 2 : 0;
-    if (box.height + extra < 43.5) problems.push(`"${name}" is ${Math.round(box.height + extra)}px high`);
-    if (box.width < 43.5) problems.push(`"${name}" is ${Math.round(box.width)}px wide`);
+    const own = inText(node) && reach(node), least = own ? 24 : 43.5, height = own ? own.bottom - own.top : box.height + extra;
+    if (height < least) problems.push(`"${name}" is ${Math.round(height)}px high`);
+    if (box.width < least) problems.push(`"${name}" is ${Math.round(box.width)}px wide`);
+    if (own) {
+      for (const other of node.closest("article").querySelectorAll("button, summary, a[href]")) {
+        if (other === node || !visible(other)) continue;
+        const next = reach(other);
+        if (Math.min(own.right, next.right) - Math.max(own.left, next.left) > .5
+          && Math.min(own.bottom, next.bottom) - Math.max(own.top, next.top) > .5) problems.push(`"${name}" is over "${other.innerText.slice(0, 40)}"`);
+      }
+    }
     const words = document.createTreeWalker(node, NodeFilter.SHOW_TEXT), range = document.createRange();
     while (words.nextNode()) {
       // A long reference may break. A short word on a control may not.

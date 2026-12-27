@@ -1,3 +1,4 @@
+import type { DetCbor } from "../../packages/shared/src/contracts/pwf3";
 import { WireErrorCode, wireRetryable } from "../../packages/shared/src/contracts/pwf3";
 import {
   disambiguateMachineLabels,
@@ -10,31 +11,37 @@ import {
   sanitizeUserVisibleErrorText,
 } from "../../packages/shared/src/connect-display-labels";
 import {
-  ReadError, createThreadDispatch, createThreadLookup, imageRefusal, inventory, openViewer, projectTargets, readHistory, selectedReview, selectedRow,
+  ReadError, createThreadDispatch, createThreadLookup, imageRefusal, inventory, openViewer, projectTargets, readHistory, readPicture, readSteps, selectedReview, selectedRow,
   sendImage, threadTodos, transcriptItems, turnDispatch, tuple, type LiveChange, type PhoneIdentity, type ViewerSocket,
 } from "../../packages/federation/relay/viewer";
 import { maxConnectImages } from "../../packages/shared/src/contracts/pwf3-registry";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
 import {
-  connectImageVersion, connectInboxVersion, connectLaunchVersion, connectSteerVersion, createdSetupFailureField, workingField,
+  activityField, connectActivityVersion, connectImageVersion, connectInboxVersion, connectLaunchVersion, connectPictureVersion, connectSteerVersion, createdSetupFailureField, workingField,
 } from "../../packages/federation/src/pwf3-transport/connect-route";
 import type { OpenReview, ReviewLink } from "./forge-links";
 import { operatorTodoItemKey } from "../../packages/shared/src/contracts/operator-requests";
 import { LinkPage, loopbackLink, type LoopbackLink } from "./links";
+import { bindThreadLinks } from "./thread-links";
+import { parseThreadUrl, type ThreadLinkRef } from "../../packages/shared/src/contracts/thread-link";
 import { messageArticle } from "./transcript";
+import { Pictures, pictures } from "./pictures";
 import { composerCap, grow, pillLabel, receiptLine, SEND_ARC, SEND_ARROW, sendBlocker, type Icon, type Tone } from "./composer";
 import { counted, DraftImages, drawImages, icon, imageBytes, imageCount, insertText, pasted, photosButton, type ImageStore, type StoredImage, type Strip } from "./images";
 import { connectKey, hostId } from "../../packages/federation/src/connect";
 import { bindBack, bindSheetDismiss, chooseProject, listControls, openModalDialog, reducedMotion } from "./list-controls";
 import { DashboardSupervisor, hiddenGrace, RetrySchedule } from "./connection-supervisor";
 import { DashboardState, type Tab } from "./dashboard-state";
+import { stepCount, stepList, stepRows, stepsBefore, stepSummary } from "./steps";
+import { timeMarks } from "./times";
+import { turnState } from "./turn-state";
 import { gatewaySession, type GatewayWindow, type RemoteOwner } from "./gateway";
 import { age, groups, route, work, type Computer, type Review, type Thread, type Work } from "./dashboard";
-import { awayLimit, belongs, combine, pairedWith, serves, through } from "./combined";
+import { awayLimit, belongs, combine, linked, pairedWith, serves, through } from "./combined";
 import { copyState, savedAt, type CopyState } from "./copy-state";
 import { Saved } from "./saved";
 import { listContent, listed } from "./saved-list";
-import { firstRows, gapPages, moreRows, mostRows, newest, same as sameRow, ThreadCopy, type Row } from "./thread-copy";
+import { firstRows, gapPages, moreRows, mostRows, newest, sameMessage, storable, ThreadCopy, type Row } from "./thread-copy";
 import { TodoReads } from "./todo-reads";
 import { InboxScreen, type InboxReturn } from "./inbox";
 import { InboxReads, type InboxRoute } from "./inbox-reads";
@@ -202,6 +209,7 @@ const fitComposer = () => {
 window.visualViewport?.addEventListener("resize", fitComposer);
 fitComposer();
 const receipt = byId("receipt");
+const turnLine = byId("turn-state");
 const delivery = byId("delivery");
 const deliveryNote = byId("delivery-note");
 const computersSheet = byId("computers-sheet") as HTMLDialogElement;
@@ -278,6 +286,10 @@ type ActiveDashboard = {
   machineName(host: Computer, id: string): string;
   /** The listed row for an open thread, with its attached reviews. */
   row(host: Computer, threadKey: string): Work | undefined;
+  /** That row, only while its owner keeps it current. */
+  currentRow(host: Computer, threadKey: string): Work | undefined;
+  /** Where a link in a thread of host, or of remote behind it, leads. */
+  linked(host: Computer, remote: string | undefined, ref: ThreadLinkRef): ReturnType<typeof linked>;
 };
 type SavedReturn = Omit<ReviewReturn, "host"> & { host: string };
 const savedReturn = ({ host, ...rest }: ReviewReturn): SavedReturn => ({ ...rest, host: host.id });
@@ -288,6 +300,8 @@ let remoteAccessChanged: ((host: Computer) => void) | undefined;
 let inboxChanged: (() => void) | undefined;
 // It can be open again while a reply that it sent earlier is still on its way.
 let replyCarried: ((thread: Thread) => void) | undefined;
+// The list also learns first that the open thread started or finished a turn.
+let listChanged: (() => void) | undefined;
 const drafts = new Map<string, string>();
 // Images belong to a draft as its text does, under the same key. Their bytes
 // are files on this iPhone until the message is answered for.
@@ -696,6 +710,7 @@ function clearDetailControls() {
   send.setAttribute("aria-disabled", "true");
   receipt.replaceChildren();
   receipt.className = "";
+  turnLine.hidden = true;
   detailTodos.hidden = true;
   detailTodos.replaceChildren();
   editor.value = "";
@@ -930,6 +945,14 @@ type ReviewReturn = {
 };
 /** Where Back goes from a thread that another screen opened. */
 type ReturnTo = ReviewReturn | { label: string; inbox: InboxReturn };
+
+/** Where a transcript opens. Without one it opens at the newest message. */
+type Place = {
+  /** Go back to the thread whose link opened this one. */
+  back?: () => void;
+  /** A message, and how far below the top of the view it was. */
+  at?: { key: string; offset: number };
+};
 
 function home() {
   openDashboard();
@@ -2241,6 +2264,15 @@ function openDashboard(returnTo?: ReviewReturn) {
       return resolveRemoteLabels(owners, through(owners)).get(id) ?? nameOf(host, id);
     },
     row: (host, threadKey) => byHost.get(host)?.items.get(threadKey),
+    currentRow: (host, threadKey) => {
+      const owner = byHost.get(host);
+      if (owner?.state !== "Live" || owner.issue) return undefined;
+      const item = owner.items.get(threadKey);
+      // Below a changed head, a row can be as old as the copy on this iPhone.
+      if (owner.window?.behind && !owner.window.head.some(row => row.item === item)) return undefined;
+      return !item?.remote || owner.window?.owners.get(item.remote)?.state === "included" ? item : undefined;
+    },
+    linked: (host, remote, ref) => linked(owners, { host, remote }, ref),
   };
 
   const lookOlder = button("", () => {
@@ -2373,6 +2405,7 @@ function openDashboard(returnTo?: ReviewReturn) {
 
   function render(force = false) {
     if (signal.aborted) return;
+    listChanged?.();
     if (force) {
       clearPressState(false);
     } else if (pressedRowKey !== undefined || releaseClearTimer !== undefined) {
@@ -2902,7 +2935,7 @@ function checkedAt(observed?: number) {
 
 type Verification = "offline" | "checking" | "checked" | "failed" | "reading" | "unavailable" | "unknown";
 
-function reviewFacts(pr: Review) {
+function factList() {
   const summary = element("section", "", "facts");
   const add = (label: string, value: string | undefined, mono = false) => {
     if (!value) return;
@@ -2910,6 +2943,23 @@ function reviewFacts(pr: Review) {
     field.append(element("small", label), element(mono ? "code" : "span", value));
     summary.append(field);
   };
+  return { summary, add };
+}
+
+function threadFacts(item: Work, machine: string) {
+  const { summary, add } = factList();
+  add("State", [item.state, item.unread ? "Unread" : ""].filter(Boolean).join(" · "));
+  add("Project", item.project);
+  add("Computer", machine);
+  add("Updated", item.updated ? new Date(item.updated).toLocaleString() : "");
+  add("Summary", item.summary);
+  add(item.reviews.length > 1 ? "Reviews" : "Review", item.reviews.map(pr =>
+    (pr.kind === "gitlab" ? "!" : "#") + pr.number + " " + pr.title + (pr.lifecycle ? " · " + pr.lifecycle : "")).join("\n"));
+  return summary;
+}
+
+function reviewFacts(pr: Review) {
+  const { summary, add } = factList();
   add("State", [pr.lifecycle, pr.review.replaceAll("_", " ")].filter(Boolean).join(" · "));
   add(pr.kind === "gitlab" ? "Pipeline" : "Checks", checks(pr));
   add("Changes", pr.changes);
@@ -3623,14 +3673,19 @@ function reviewLink(link: string, initial = false) {
 }
 
 function connect(host: Computer, selected?: Thread, invite?: { expires: number; nonce: string; code: string },
-  returnTo?: ReturnTo, initialPrompt?: string, problem?: string) {
+  returnTo?: ReturnTo, initialPrompt?: string, problem?: string, opens: Place = {}) {
   const onBack = () => {
+    if (opens.back) {
+      // This replaces the open thread, so a finished back swipe pops nothing.
+      skipNextPopAnim = false;
+      return opens.back();
+    }
     const review = returnTo && "reviewKey" in returnTo ? returnTo : undefined;
     if (!activeDashboard || activeDashboard.signal.aborted) openDashboard(review);
     else if (!returnTo || review) return popView(review && (() => activeDashboard?.reopenReview(review)));
     if (returnTo && "inbox" in returnTo) activeDashboard?.openInbox(returnTo.inbox);
   };
-  const backLabel = selected ? "‹ " + (returnTo?.label ?? tab) : "Back";
+  const backLabel = opens.back ? "‹ Back" : selected ? "‹ " + (returnTo?.label ?? tab) : "Back";
   const signal = pushView(selected?.title ?? displayName(host), onBack, backLabel);
   let viewer: Viewer | undefined;
   let revision = 0, attempts = 0, loading = false, dirty = false, submitting = false;
@@ -3685,7 +3740,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   let refused = false, away = false, awayAttempts = 0;
   let awayRetry: ReturnType<typeof setTimeout> | undefined;
   // A message on screen, with the row it shows.
-  type MessageEntry = { streaming?: boolean; row: Row; answer: boolean; node: HTMLElement };
+  type MessageEntry = { streaming?: boolean; row: Row; answer: boolean; node: HTMLElement;
+    worked?: { of: string; node: HTMLElement } };
   let displayed = new Map<string, MessageEntry>();
   let latestAnswer: MessageEntry | undefined;
   const copy = new ThreadCopy();
@@ -3701,6 +3757,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   // An older page failed. The same read again would most likely fail as well,
   // so it waits for the person, or for something else to succeed.
   let stalled = false;
+  // When the running turn started, and what it did since the newest message.
+  // A message that arrives after those steps stands below them.
+  let since: number | undefined, recent: { node: HTMLElement; before?: string } | undefined;
   const draftKey = (thread: Thread) => route(host, thread);
   const store = selected && saved.thread(host, draftKey(selected), remote);
   const shots = selected && imagesOf(host, draftKey(selected));
@@ -3829,8 +3888,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (!wait) measure();
     store.keep(() => {
       measure();
-      const { rows, more: cut } = newest(copy.rows);
-      return { items: rows.map(row => ({ id: row.key, value: row })), meta: { at: confirmed!, title: selected!.title,
+      const { rows, more: cut } = newest(copy.lasting());
+      return { items: rows.map(row => ({ id: row.key, value: storable(row) })), meta: { at: confirmed!, title: selected!.title,
         earlier: copy.earlier || cut, replies: replyScope, ...(place && { place }) } };
     }, wait);
   }
@@ -3927,6 +3986,32 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (reason === "offline") deriveLine("mute", "offline", "Not connected. Your draft stays on this iPhone.");
     else if (reason === "too-long") deriveLine("fail", "alert", "Too long to send · 16 KiB max");
     else if (derived) uncover();
+    paintTurn();
+  }
+  // Say whether the thread is working. A connection that is down cannot know.
+  function paintTurn() {
+    if (signal.aborted) return;
+    const state = selected && viewer && !denied && !away && !pairing
+      ? turnState(activeDashboard?.currentRow(host, draftKey(selected)), since) : undefined;
+    const label = turnLine.querySelector("strong")!, when = turnLine.querySelector("span")!;
+    const was = turnLine.hidden, pinned = was === !!state && nearBottom();
+    turnLine.hidden = !state;
+    turnLine.className = state?.tone ?? "";
+    // Only a new label is announced, never the passing minutes.
+    if (label.textContent !== (state?.label ?? "")) label.textContent = state?.label ?? "";
+    if (when.textContent !== (state?.when ?? "")) when.textContent = state?.when ?? "";
+    // The line takes its height from the transcript.
+    if (pinned) detailContent.scrollTop = detailContent.scrollHeight;
+  }
+  if (selected) {
+    // A running turn counts seconds. Anything else ages by the minute.
+    let ticks = 0;
+    const minutes = setInterval(() => { if (++ticks % 30 === 0 || since !== undefined && !document.hidden) paintTurn(); }, 1000);
+    listChanged = paintTurn;
+    signal.addEventListener("abort", () => {
+      clearInterval(minutes);
+      if (listChanged === paintTurn) listChanged = undefined;
+    }, { once: true });
   }
   function pulse() {
     receipt.classList.remove("pulse");
@@ -4656,10 +4741,164 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     void read();
   };
 
+  let threadSheet: HTMLDialogElement | undefined;
+  const leadsTo = (chip: HTMLElement) => {
+    const ref = parseThreadUrl(chip.dataset.thread!);
+    return ref && activeDashboard?.linked(host, remote, ref);
+  };
+  // What keeps this iPhone from opening a linked thread, if anything does.
+  function threadBlocked(found: ReturnType<typeof leadsTo>, machine: string) {
+    if (!found) return "This iPhone is not connected to the computer that has this thread.";
+    if (!found.backend) return "This thread is not in the list from " + machine + ".";
+    if (found.remote && !activeDashboard?.remote(found.host, found.remote)?.access) {
+      return "Update PwrAgent on " + machine + " and " + displayName(found.host) + " to open this thread here.";
+    }
+  }
+  const machineOf = (found: ReturnType<typeof leadsTo>) => !found ? "" : found.remote
+    ? activeDashboard!.machineName(found.host, found.remote) : displayName(found.host);
+  const namedBy = (chip: HTMLElement, row: Work | undefined) => row?.title ?? chip.textContent!;
+
+  function openLinked(chip: HTMLElement) {
+    if (!selected || signal.aborted) return;
+    const found = leadsTo(chip);
+    const machine = machineOf(found);
+    // The card says why a thread cannot open.
+    if (!found?.backend || threadBlocked(found, machine)) return openCard(chip);
+    const { threadId: id, messageId } = parseThreadUrl(chip.dataset.thread!)!;
+    const thread: Thread = { id, backend: found.backend, title: namedBy(chip, found.row),
+      ...(found.remote && { remote: found.remote, machine }) };
+    const message = chip.closest<HTMLElement>("article");
+    const top = detailContent.getBoundingClientRect().top;
+    threadSheet?.close();
+    if (route(found.host, thread) === expectedKey) {
+      const node = messageId === undefined ? undefined : displayed.get(messageId)?.node;
+      if (node) detailContent.scrollTop += node.getBoundingClientRect().top - top;
+      return;
+    }
+    const at = message?.dataset.key === undefined ? undefined
+      : { key: message.dataset.key, offset: message.getBoundingClientRect().top - top };
+    connect(found.host, thread, undefined, undefined, undefined, undefined, {
+      back: () => connect(host, selected, undefined, returnTo, undefined, undefined, { back: opens.back, at }),
+      at: messageId === undefined ? undefined : { key: messageId, offset: 0 },
+    });
+  }
+
+  function openCard(chip: HTMLElement) {
+    if (!selected || threadSheet || signal.aborted) return;
+    const found = leadsTo(chip);
+    const machine = machineOf(found);
+    const blocked = threadBlocked(found, machine);
+    const sheet = threadSheet = element("dialog", "", "forge-sheet");
+    sheet.tabIndex = -1;
+    sheet.setAttribute("aria-labelledby", "thread-card-title");
+    const grabber = element("div", "", "sheet-grabber");
+    grabber.setAttribute("aria-hidden", "true");
+    const header = element("div", "", "row");
+    header.append(element("h2", "Thread"), button("Done", () => sheet.close(), "sheet-done"));
+    const heading = element("h1", namedBy(chip, found?.row));
+    heading.id = "thread-card-title";
+    const state = element("p", blocked ?? "");
+    state.setAttribute("role", "status");
+    const body = element("section", "");
+    const show = (row: Work) => {
+      heading.textContent = row.title;
+      body.replaceChildren(threadFacts(row, machine));
+    };
+    if (found?.row) show(found.row);
+    else if (found) {
+      const { summary, add } = factList();
+      add("Computer", machine);
+      body.append(summary);
+    }
+    sheet.append(grabber, header, heading, state, body);
+    if (!blocked) sheet.append(button("Open thread", () => openLinked(chip), "primary"));
+    bindSheetDismiss(sheet, { signal });
+    sheet.onclose = () => {
+      if (threadSheet === sheet) threadSheet = undefined;
+      sheet.remove();
+      if (!signal.aborted && chip.isConnected) chip.focus({ preventScroll: true });
+    };
+    document.body.append(sheet);
+    openModalDialog(sheet);
+    // Only a paired computer reads one exact row. Another owner's facts are
+    // those of its listed row.
+    const session = found && !found.remote ? found.host === host ? viewer : activeDashboard?.viewer(found.host) : undefined;
+    if (blocked || !found?.backend || found.remote) return;
+    if (!session) {
+      state.textContent = machine + " is not connected.";
+      return;
+    }
+    const { threadId: id } = parseThreadUrl(chip.dataset.thread!)!;
+    state.textContent = "Checking with " + machine + "…";
+    selectedRow(session, { id, backend: found.backend }, "summary").then(row => {
+      if (threadSheet !== sheet) return;
+      state.textContent = "";
+      show(work(found.host, row));
+    }, () => {
+      // The thread may still open. Its own view reports a lasting refusal.
+      if (threadSheet === sheet) state.textContent = "Couldn’t check this thread with " + machine + ".";
+    });
+  }
+  bindThreadLinks(detailContent, signal, openCard, openLinked);
+  signal.addEventListener("abort", () => threadSheet?.close(), { once: true });
+
+  // An author can paste a link without a title. Use the listed one.
   function article({ key, role, origin, text, images }: Row, answer: boolean) {
-    const node = messageArticle(role, origin, text, answer, openReview, images);
+    const node = messageArticle(role, origin, text, answer, openReview, body => {
+      for (const chip of body.querySelectorAll<HTMLElement>("[data-unnamed]")) {
+        chip.textContent = namedBy(chip, leadsTo(chip)?.row);
+      }
+      if (typeof images === "object") gallery.place(body, images);
+      else if (images && role === "user") body.append(imageCount(images));
+    });
     node.dataset.key = key;
     return node;
+  }
+  const gallery = new Pictures(async (picture, size, stop, progress) => {
+    if (!viewer || !selected) throw new Error("Disconnected");
+    return readPicture(viewer, selected, picture, size, stop, progress);
+  }, detailContent, signal);
+
+  // Times and steps belong to a message but depend on its neighbors, so one
+  // pass draws them after the messages themselves are in place.
+  function drawMarks() {
+    const rows: { key: string; entry: MessageEntry }[] = [];
+    for (const node of detailContent.children) {
+      const key = (node as HTMLElement).dataset.key, entry = key === undefined ? undefined : displayed.get(key);
+      if (entry?.node === node) rows.push({ key: key!, entry });
+    }
+    const marks = timeMarks(rows.map(({ entry }) => entry.row));
+    for (const [i, { key, entry }] of rows.entries()) {
+      const { node, row: { steps, at } } = entry, { above, below } = marks[i]!;
+      let day = node.querySelector<HTMLElement>(":scope > .day");
+      if (above && !day) node.prepend(day = element("p", "", "day"));
+      else if (!above) day?.remove();
+      if (above && day!.textContent !== above) day!.textContent = above;
+      const of = steps && stepSummary(steps);
+      if (entry.worked && entry.worked.of !== of) {
+        entry.worked.node.remove();
+        entry.worked = undefined;
+      }
+      if (steps && !entry.worked) {
+        entry.worked = { of: of!, node: stepsBefore(steps, async () => {
+          if (!viewer || !selected) throw new Error("Disconnected");
+          return readSteps(viewer, selected, key);
+        }) };
+      }
+      const worked = entry.worked?.node;
+      if (worked && worked.parentNode !== node) {
+        if (above) day!.after(worked);
+        else node.prepend(worked);
+      }
+      const holder = node.querySelector<HTMLElement>(":scope > .bubble") ?? node;
+      let time = holder.querySelector<HTMLElement>(":scope > time");
+      if (below && !time) holder.append(time = element("time", ""));
+      else if (!below) time?.remove();
+      if (below && time!.textContent !== below) {
+        time!.textContent = below;
+        time!.setAttribute("datetime", new Date(at!).toISOString());
+      }
+    }
   }
   // Render a live entry exactly as a snapshot would render the same row.
   function render(key: string, entry: MessageEntry) {
@@ -4687,6 +4926,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (change.kind === "turn") {
       // Turn boundaries complete every streamed message: render Markdown.
       settle();
+      drawMarks();
       // A turn boundary is a reason to ask about the exact queued requests,
       // never proof that the owner took them.
       if (queued.size || submitting) void checkDelivery();
@@ -4707,10 +4947,17 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       const row: Row = { key: id, role, origin, text };
       const answer = isAnswer(row);
       detailContent.querySelector(":scope > .empty-transcript")?.remove();
+      // Whatever comes next, the thinking before it is over.
+      for (const [key, old] of displayed) if (old.row.origin === "thinking") {
+        displayed.delete(key);
+        old.node.remove();
+        if (recent?.before === key) recent.before = undefined;
+      }
+      if (recent) recent.before ??= id;
       copy.append(row);
       const node = article(row, answer);
       // A pushed answer arrives as its first streamed bytes.
-      const streaming = role === "assistant" && !!node.querySelector(":scope > .message-body");
+      const streaming = role !== "user" && !!node.querySelector(":scope > .message-body");
       node.classList.toggle("streaming", streaming);
       entry = { row, answer, node, streaming };
       displayed.set(id, entry);
@@ -4721,13 +4968,14 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (!text) return true;
       entry.row = copy.grow(id, text)!;
       const body = entry.node.querySelector(":scope > .message-body");
-      if (role === "assistant" && body) {
+      if (role !== "user" && body) {
         // Append raw text while streaming. settle() renders the Markdown.
         entry.streaming = true;
         entry.node.classList.add("streaming");
         body.append(text);
       } else render(id, entry);
     }
+    if (change.fresh || !entry.streaming) drawMarks();
     if (follow) toBottom();
     else {
       if (change.fresh) arrived++;
@@ -4746,6 +4994,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     // A cursor that blinks in a saved message would say that it is still coming.
     settle();
     copy.disconnect();
+    // Only the computer knows what a turn does now.
+    since = recent = undefined;
     retryPage = undefined;
     // The next connection may close a gap that this one left.
     closing = gapPages;
@@ -4756,11 +5006,13 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   /** This iPhone may not read them any more. */
   function clearPage() {
     dismissReview();
+    threadSheet?.close();
     copy.restore([], false);
     confirmed = undrawn = undefined;
     displayed.clear();
     latestAnswer = undefined;
     retryPage = undefined;
+    since = recent = undefined;
     detailContent.replaceChildren();
   }
 
@@ -4795,13 +5047,15 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (row.gap) nodes.push(gapNote());
       const answer = i === last;
       let entry = displayed.get(row.key);
-      if (!entry || entry.answer !== answer || (head && entry.streaming) || !sameRow({ ...entry.row, gap: row.gap }, row)) {
-        entry = { row, answer, node: article(row, answer) };
+      if (!entry || entry.answer !== answer || (head && entry.streaming) || !sameMessage(entry.row, row)) {
+        entry = { row, answer, node: article(row, answer), worked: entry?.worked };
       } else entry.row = row;
+      if (recent && recent.before === row.key) nodes.push(recent.node);
       next.set(row.key, entry);
       nodes.push(entry.node);
     }
     if (!copy.rows.length && !copy.earlier && confirmed !== undefined) nodes.push(element("p", "No messages yet.", "empty-transcript"));
+    if (recent && !nodes.includes(recent.node)) nodes.push(recent.node);
     if (signInNote.isConnected) nodes.push(signInNote);
     displayed = next;
     latestAnswer = last < 0 ? undefined : next.get(copy.rows[last]!.key);
@@ -4812,6 +5066,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (at === node) at = at.nextElementSibling;
       else detailContent.insertBefore(node, at);
     }
+    drawMarks();
     if (stick) return toBottom();
     if (anchor) putAt(anchor);
     else detailContent.scrollTop = top + (grown ? detailContent.scrollHeight - height : 0);
@@ -4869,7 +5124,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     copy.restore(found.items as Row[], meta.earlier === true);
     confirmed = meta.at;
     replyScope = meta.replies === true;
-    place = meta.place as typeof place;
+    // A link can name the message to open at, and Back returns to one.
+    const at = copy.rows.some(({ key }) => key === opens.at?.key) ? opens.at : undefined;
+    place = at ?? (opens.at ? undefined : meta.place as typeof place);
+    if (at) opens.at = undefined;
     stick = !place;
     // Its composer waits for this iPhone's own drafts, not for the owner.
     // What the person looks at comes first, however long the thread is.
@@ -4972,8 +5230,11 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       title?.catch(() => {});
       // Render and bind the page as soon as it arrives. Its feed batches can
       // follow the reply before a slower title read finishes.
-      const counts = session.images && (!remote || (behind()?.version ?? 0) >= connectImageVersion);
-      const page = await readHistory(session, thread, cursor, counts, takesSteer(session)).catch(handleRefusal);
+      const carries = remote ? behind()?.version ?? 0 : connectActivityVersion;
+      const images = session.pictures && carries >= connectPictureVersion ? "name"
+        : session.images && carries >= connectImageVersion ? "count" : undefined;
+      const page = await readHistory(session, thread, cursor, images, takesSteer(session),
+        session.activity && carries >= connectActivityVersion).catch(handleRefusal);
       if (signal.aborted || revision !== version) return;
       if (!cursor) working = page.get(workingField) === true;
       away = false;
@@ -4986,11 +5247,13 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       retryPage = undefined;
       const seen = new Set<string>(), fresh: Row[] = [];
       for (const row of rows) {
-        const key = String(row.get(1)), origin = row.get(4), images = row.get(6);
+        const key = String(row.get(1)), origin = row.get(4), images = row.get(6), at = row.get(7), steps = stepCount(row.get(8));
         if (seen.has(key)) continue;
         seen.add(key);
         fresh.push({ key, role: String(row.get(2)), text: String(row.get(3)),
-          ...(typeof origin === "string" && { origin }), ...(typeof images === "number" && { images }) });
+          ...(typeof origin === "string" && { origin }),
+          ...(Array.isArray(images) ? { images: pictures(key, images) } : typeof images === "number" && { images }),
+          ...(at !== undefined && { at: Number(at) }), ...(steps && { steps }) });
       }
       const next = page.get(2) as Cursor | undefined;
       const shown = new Set(displayed.keys()), above = copy.fresh;
@@ -5008,13 +5271,41 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       // The operator can move or focus a link while the owner is reading.
       // draw() measures immediately before it commits the response.
       if (!cursor && !stick && shown.size) arrived += fresh.filter(({ key }) => !shown.has(key)).length;
+      if (!cursor) {
+        const activity = page.get(activityField) as ReadonlyMap<number, DetCbor> | undefined, done = stepCount(activity?.get(2));
+        const latest = stepRows(activity?.get(3)), started = activity?.get(1);
+        since = started === undefined ? undefined : Number(started);
+        recent = undefined;
+        if (done) {
+          recent = { node: element("div", "", "recent") };
+          if (latest.length) recent.node.append(stepList(latest, done.count - latest.length));
+          else recent.node.append(element("p", stepSummary(done), "steps-note"));
+        }
+        paintTurn();
+      }
       if (!cursor && !dirty) {
         session.followThread(page, change =>
           !signal.aborted && session === viewer && selected === thread && !denied
           && applyLive(change));
       }
+      const reconnected = link !== "live";
       paintLink("live");
+      // A link can name a message that this iPhone had not saved.
+      const landing = cursor ? undefined : opens.at;
+      if (landing) opens.at = undefined;
+      const lands = landing && stick && copy.rows.some(({ key }) => key === landing.key);
+      if (lands) {
+        stick = false;
+        undrawn = undefined;
+      }
       draw(!cursor);
+      if (lands) {
+        putAt(landing);
+        stick = nearBottom();
+        updatePill();
+      }
+      // An image that the lost connection cut off can load now.
+      if (reconnected) gallery.resume();
       // iOS can end a hidden app before a later write.
       keepCopy(cursor && !document.hidden ? 5000 : 0);
       updateSend();

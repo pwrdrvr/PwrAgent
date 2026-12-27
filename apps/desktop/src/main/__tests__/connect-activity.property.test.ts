@@ -1,0 +1,372 @@
+import fc from "fast-check";
+import { expect, it, vi } from "vitest";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import type {
+  AppServerThreadActivityDetail, AppServerThreadEntry, AppServerThreadMessage, AppServerThreadMessageEntry, AppServerThreadReplay,
+} from "@pwragent/shared/contracts/normalized-app-server";
+import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { validatePwf3Request, validatePwf3Response } from "@pwragent/shared/contracts/pwf3-registry";
+import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
+import { record, tuple } from "@pwragent/federation/pwf3-navigation/wire";
+import type { Session } from "@pwragent/federation/pwf3-transport/session";
+import { ConnectFeed } from "../federation/connect-feed";
+import type { HistoryPosition } from "../federation/connect-history";
+import { ConnectLive } from "../federation/connect-live";
+import { ConnectPictures } from "../federation/connect-pictures";
+import { readConnectHistory, type ConnectThreadOwner } from "../federation/connect-threads";
+
+const threadId = "one", backend = "codex";
+type Page = Map<number, DetCbor>;
+const list = (value: DetCbor | undefined) => (value ?? []) as Map<number, DetCbor>[];
+const steps = (id: string, details: Partial<AppServerThreadActivityDetail>[]): AppServerThreadEntry => ({
+  type: "activity", id, summary: "Ran tools", details: details.map((detail, i) => ({ id: id + i, kind: "command", label: "Run " + i, ...detail })),
+});
+const said = (id: string, role: "user" | "assistant", text: string, extra = {}): AppServerThreadMessageEntry => ({ type: "message", id, role, text, ...extra });
+
+/** One owner with one phone on one thread, through the shipped history read and feed. */
+function owner(replay: (request: { before?: string; limit?: number }) => Partial<AppServerThreadReplay> | Promise<Partial<AppServerThreadReplay>>) {
+  let emit: (event: AgentEvent) => void = () => {};
+  let grants = 3n;
+  const live = new ConnectLive(listener => { emit = listener; return () => { emit = () => {}; }; }, () => 5000);
+  const feed = new ConnectFeed({ localId: "owner", peer: "phone" } as Session);
+  const stop = live.follow({ interested: thread => feed.thread === thread, deliver: (_thread, piece) => feed.push(piece), stepped: () => feed.stepped() });
+  const port = {
+    live,
+    index: async () => ({ threads: [{ id: threadId, source: backend, threadStatus: "active" }], directories: [] }),
+    read: async (request: { before?: string; limit?: number }) => {
+      const answer = await replay(request), entries = answer.entries ?? [];
+      return { replay: { entries, messages: entries.filter(entry => entry.type === "message") as AppServerThreadMessage[],
+        pagination: { supportsPagination: true, hasPreviousPage: false }, ...answer } };
+    },
+  } as unknown as ConnectThreadOwner;
+  const pictures = new ConnectPictures({ describe: async (_thread, messages) => messages, read: async () => { throw new Error("none"); } });
+  const call = async (params: Page) => {
+    validatePwf3Request("thread.history", params);
+    let page: Page | undefined;
+    await readConnectHistory(port, record(params), feed, { owner: "owner", receipts: "phone", allows: mask => (grants & mask) === mask },
+      new AbortController().signal, sent => { page = sent; }, pictures);
+    const size = encodeCbor(page!).length;
+    validatePwf3Response("thread.history", params, page!);
+    return { page: page!, size };
+  };
+  const target = tuple(threadId, backend);
+  return {
+    feed, live, stop,
+    grant: (next: bigint) => { grants = next; },
+    notify: (method: string, params: object) => emit({ backend, notification: { method, params: { threadId, ...params } } } as AgentEvent),
+    read: (before?: string) => call(tuple(target, 10, before).set(7, true).set(9, true).set(10, true)),
+    steps: async (message: string) => (await call(tuple(target, 1, message).set(11, true))).page.get(7) as Page,
+  };
+}
+
+type Write = { kind: "write"; what: "message" | "thinking"; piece: string };
+type Command = Write | { kind: "wait" | "next" | "tool" | "toolDone" | "reviewed" } | { kind: "turn"; id: string }
+  | { kind: "read"; during: Write[]; lag: number };
+/** `joined`: when this owner began to follow the turn, which can be inside a text. `announces`: some providers never say that a text begins or ends. `late`: a finished message reaches history after the next one. */
+type Scenario = [provider: { joined: "start" | "inside" | "between"; announces: boolean; late: boolean }, commands: Command[]];
+
+async function replayTurn([{ joined, announces, late }, commands]: Scenario) {
+  vi.useFakeTimers();
+  let item = 0, tool = 0, current: { id: string; what: "message" | "thinking"; text: string; missed: boolean } | undefined;
+  let finished: { id: string; text: string; missed: boolean } | undefined;
+  const history: AppServerThreadEntry[] = [said("ask", "user", "Go", { createdAt: 1000 })];
+  let unlisted: AppServerThreadEntry | undefined;
+  let during: (() => void) | undefined, lag = 0;
+  const o = owner(async () => {
+    const entries = [...history];
+    if (current?.what === "message") entries.push(said(current.id, "assistant", current.text.slice(0, Math.floor(current.text.length * lag))));
+    during?.();
+    return { entries };
+  });
+  try {
+    if (joined === "start") o.notify("turn/started", { turn: { id: "turn" } });
+    let known = joined !== "inside";
+    const type = (what: "message" | "thinking") => what === "message" ? "agentMessage" : "reasoning";
+    const finish = () => {
+      if (!current) return;
+      const { id, what, text, missed } = current;
+      if (what === "message") {
+        if (unlisted) history.push(unlisted);
+        unlisted = said(id, "assistant", text);
+        if (!late) {
+          history.push(unlisted);
+          unlisted = undefined;
+        }
+        finished = { id, text, missed };
+      }
+      if (announces) o.notify("item/completed", { turnId: "turn", item: { id, type: type(what) } });
+      current = undefined;
+    };
+    const write = (what: "message" | "thinking", text: string) => {
+      if (current?.what !== what) {
+        finish();
+        // Between texts, only a provider that announces the next one says that it is whole.
+        current = { id: "item-" + ++item, what, text: known ? "" : "Unseen. ", missed: !known || joined === "between" && !announces && item === 1 };
+        if (known && announces) o.notify("item/started", { turnId: "turn", item: { id: current.id, type: type(what) } });
+      }
+      known = true;
+      current!.text += text;
+      o.notify(what === "message" ? "item/agentMessage/delta" : "item/reasoning/textDelta",
+        { turnId: "turn", itemId: current!.id, delta: text, contentIndex: 0 });
+    };
+    // Half of a pair at the end can still be on its way.
+    const complete = (text: string) => [text.toWellFormed(), text.replace(/[\ud800-\udbff]$/, "").toWellFormed()];
+    // What the phone holds: its page, then every pushed change after its cursor.
+    let held = new Map<string, string>(), cursor: { epoch: bigint; seq: bigint } | undefined;
+    const follow = () => {
+      if (!cursor) return;
+      const updates = o.feed.log.replay(cursor);
+      if (!updates.ok) return void (cursor = undefined);
+      for (const { event, epoch, seq } of updates.value) {
+        for (const row of (event as { items: { itemId: string; content: string; offset: number }[] }).items) {
+          const text = held.get(row.itemId) ?? "";
+          expect(row.offset, "a push continues the text before it").toBe(Buffer.byteLength(text));
+          held.set(row.itemId, text + row.content);
+        }
+        cursor = { epoch, seq };
+      }
+    };
+    for (const command of commands) {
+      if (command.kind === "write") write(command.what, command.piece);
+      else if (command.kind === "next") finish();
+      else if (command.kind === "wait") await vi.advanceTimersByTimeAsync(200);
+      // Tools run beside a text, and a review can start a turn of its own on this thread.
+      else if (command.kind === "tool") o.notify("item/started", { turnId: "turn", item: { id: "tool-" + ++tool, type: "commandExecution", command: "ls" } });
+      else if (command.kind === "toolDone") o.notify("item/completed", { turnId: "turn", item: { id: "tool-" + tool, type: "commandExecution", command: "ls" } });
+      // Its end says nothing of the turn beside it.
+      else if (command.kind === "reviewed") o.notify("turn/completed", { turnId: "review", turn: { id: "review", status: "completed" } });
+      else if (command.kind === "turn") {
+        // A turn starts before its text, so an owner that missed the start of one never hears it later.
+        if (command.id !== "review" && joined !== "start") continue;
+        o.notify("turn/started", { turn: { id: command.id } });
+      } else if (command.kind === "read") {
+        during = () => { for (const { what, piece } of command.during) write(what, piece); };
+        lag = command.lag;
+        const { page } = await o.read();
+        during = undefined;
+        held = new Map();
+        for (const turn of list(page.get(1))) for (const row of list(turn.get(2))) {
+          held.set(row.get(1) as string, (held.get(row.get(1) as string) ?? "") + String(row.get(3)));
+        }
+        const at = page.get(4) as Page;
+        cursor = { epoch: BigInt(at.get(1) as bigint), seq: BigInt(at.get(2) as bigint) };
+        // A finished message stays, though history does not list it yet. A page has room for both.
+        if (finished && !finished.missed && finished.text.length + (current?.text.length ?? 0) < 10000) {
+          expect(complete(finished.text), "a finished message").toContain(held.get(finished.id) ?? "");
+        }
+      }
+      follow();
+      // Never text without its beginning, or in another order.
+      const shown = current?.what === "message" && held.get(current.id)?.toWellFormed().replace(/\ufffd$/, "");
+      if (shown) expect(current!.text.toWellFormed().startsWith(shown)).toBe(true);
+    }
+    await vi.advanceTimersByTimeAsync(200);
+    follow();
+    if (cursor && current?.what === "message" && !current.missed && current.text.length <= 16000) {
+      expect(complete(current.text)).toContain(held.get(current.id) ?? "");
+    }
+    // Its end was pushed too, though the next text may have come at once.
+    const last = finished && held.get(finished.id);
+    if (cursor && last !== undefined && !finished!.missed && finished!.text.length <= 16000) {
+      expect(complete(finished!.text)).toContain(last);
+    }
+  } finally {
+    o.stop();
+    vi.useRealTimers();
+  }
+}
+
+const say = (piece: string): Write => ({ kind: "write", what: "message", piece });
+const think = (piece: string): Write => ({ kind: "write", what: "thinking", piece });
+const look = (during: Write[] = [], lag = 0): Command => ({ kind: "read", during, lag });
+it.each<[string, Scenario]>([
+  // Nothing was live, but text had been sent.
+  ["thinking fills a row and ends during a read", [{ joined: "inside", announces: true, late: false }, [
+    look([say("a")]), think("a"), { kind: "wait" }, look([think("a"), think("語".repeat(9000)), say("\ud83d")])]]],
+  // The tool made the thread known, but not the beginning of its message.
+  ["a tool starts beside a message whose beginning was missed", [{ joined: "inside", announces: true, late: false }, [
+    { kind: "tool" }, say("a"), look()]]],
+  ["this owner joins before a message begins", [{ joined: "between", announces: true, late: false }, [
+    { kind: "tool" }, say("a"), look()]]],
+  // Grok's own turn replaces the pending one, and a review starts beside a turn.
+  ["only a review starts beside a message whose beginning was missed", [{ joined: "inside", announces: false, late: false }, [
+    { kind: "turn", id: "review" }, say("a"), look()]]],
+  ["another turn starts in the middle of a message", [{ joined: "start", announces: true, late: false }, [
+    say("a"), { kind: "turn", id: "review" }, say("b"), look()]]],
+  ["a review beside it ends in the middle of a message", [{ joined: "start", announces: false, late: false }, [
+    { kind: "turn", id: "review" }, say("a"), { kind: "reviewed" }, say("b"), look()]]],
+  ["a message ends before history lists it", [{ joined: "start", announces: true, late: true }, [
+    say("a"), look(), { kind: "next" }, look()]]],
+  ["history lists a message, but not the finished one before it", [{ joined: "start", announces: false, late: true }, [
+    say("語".repeat(9000)), think("a"), say("語".repeat(9000)), look()]]],
+  ["thinking follows a message at once", [{ joined: "start", announces: false, late: false }, [
+    say("a"), look(), say("b"), think("c")]]],
+])("follows a running turn when %s", (_name, scenario) => replayTurn(scenario));
+
+// The provider writes while the owner reads, and its history lags by any amount.
+it("gives a phone exactly the text of a running turn, however reads, pushes and the provider interleave", async () => {
+  const piece = fc.constantFrom("a", "語", "😀", "\ud83d", "\ude00", "\n\n", "word ".repeat(30), "x".repeat(1500), "語".repeat(9000));
+  const write = fc.record({ kind: fc.constant("write" as const), what: fc.constantFrom("message" as const, "thinking" as const), piece });
+  const command: fc.Arbitrary<Command> = fc.oneof(
+    { weight: 6, arbitrary: write },
+    { weight: 3, arbitrary: fc.record({ kind: fc.constantFrom("wait" as const, "next" as const, "tool" as const, "toolDone" as const, "reviewed" as const) }) },
+    { weight: 1, arbitrary: fc.record({ kind: fc.constant("turn" as const), id: fc.constantFrom("turn", "pending:1", "review") }) },
+    { weight: 2, arbitrary: fc.record({ kind: fc.constant("read" as const), during: fc.array(write, { maxLength: 3 }), lag: fc.double({ min: 0, max: 1, noNaN: true }) }) },
+  );
+  await fc.assert(fc.asyncProperty(fc.tuple(
+    fc.record({ joined: fc.constantFrom("start" as const, "inside" as const, "between" as const), announces: fc.boolean(), late: fc.boolean() }), fc.array(command, { maxLength: 30 }),
+  ), replayTurn), { numRuns: Number(process.env.MBT_RUNS ?? 60) });
+});
+
+const status = fc.constantFrom("completed" as const, "failed" as const, "cancelled" as const);
+it("counts every step once, before the message that follows it, and gives back the same steps", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.array(fc.oneof(
+      fc.record({ kind: fc.constant("said" as const), size: fc.constantFrom(1, 40, 15000, 40000) }),
+      fc.record({ kind: fc.constant("did" as const), details: fc.array(fc.record({ status, output: fc.constantFrom(0, 10, 9000) }), { minLength: 1, maxLength: 60 }) }),
+      fc.record({ kind: fc.constant("thought" as const) }),
+      fc.record({ kind: fc.constant("noticed" as const) }),
+    ), { maxLength: 14 }),
+    async script => {
+      const entries: AppServerThreadEntry[] = [], expected = new Map<string, number>();
+      let waiting = 0, total = 0;
+      for (const [i, act] of script.entries()) {
+        const id = "e" + i;
+        if (act.kind === "said") {
+          entries.push(said(id, i % 2 ? "assistant" : "user", "語".repeat(act.size), { createdAt: 1000 + i }));
+          if (waiting) expected.set(id, waiting);
+          waiting = 0;
+        } else if (act.kind === "did") {
+          entries.push(steps(id, act.details.map(({ status, output }) => ({ status, label: "/private/secret " + "語".repeat(200),
+            command: { displayCommand: "run", output: "語".repeat(output) } } as Partial<AppServerThreadActivityDetail>))));
+          waiting += act.details.length;
+          total += act.details.length;
+        } else if (act.kind === "thought") {
+          entries.push({ type: "reasoning", id, summary: ["**Why**"], content: [] });
+          waiting++;
+          total++;
+        } else entries.push(steps(id, []));
+      }
+      const o = owner(() => ({ entries }));
+      const found = new Map<string, number>();
+      let before: string | undefined, tail = 0, pages = 0;
+      do {
+        const { page, size } = await o.read(before);
+        expect(size).toBeLessThan(65536 - 512);
+        for (const row of list(page.get(1)).flatMap(turn => list(turn.get(2)))) {
+          const counted = row.get(8) as Page | undefined;
+          if (counted) found.set(row.get(1) as string, Number(counted.get(1)));
+        }
+        const activity = page.get(6) as Page | undefined;
+        if (!before) tail = Number((activity?.get(2) as Page | undefined)?.get(1) ?? 0);
+        else expect(activity).toBeUndefined();
+        before = page.get(2) as string | undefined;
+        // A cached page keeps numbers. Labels and output are read again when asked for.
+        const kept = JSON.stringify((o.feed as unknown as { head?: HistoryPosition; earlier?: HistoryPosition }), (_key, value) =>
+          typeof value === "bigint" ? String(value) : value instanceof Map ? [...value] : value);
+        expect(kept).not.toContain("/private/");
+        expect(++pages).toBeLessThan(200);
+      } while (before);
+      expect(found).toEqual(expected);
+      expect([...found.values()].reduce((sum, n) => sum + n, tail)).toBe(total);
+      for (const [id, n] of expected) {
+        const reply = await o.steps(id);
+        expect(list(reply.get(1)).length + Number(reply.get(2) ?? 0)).toBe(n);
+        expect(encodeCbor(reply).length).toBeLessThan(65536 - 512);
+      }
+      o.stop();
+    }), { numRuns: 60 });
+});
+
+it("says when each message was written, when the turn began and what runs now", async () => {
+  const running = { turn: { id: "t", status: "in_progress" as const, startedAt: 2000 } };
+  const o = owner(() => ({ entries: [
+    said("ask", "user", "Go", { createdAt: 1000 }),
+    steps("did", [{ status: "completed", startedAtMs: 2100, completedAtMs: 2900 }, { status: "failed", startedAtMs: 2900, completedAtMs: 4000 }]),
+    said("note", "assistant", "Looking", { startedAtMs: 4000, completedAtMs: 4100, ...running }),
+  ] }));
+  o.notify("turn/started", { turn: { id: "t" } });
+  o.notify("item/started", { item: { id: "call", type: "commandExecution", command: "pnpm test\n--all" }, startedAtMs: 4500 });
+  const { page } = await o.read();
+  expect(list(page.get(1)).map(turn => { const [row] = list(turn.get(2)); return [row!.get(7), row!.get(8)]; }))
+    .toEqual([[1000, undefined], [4100, tuple(2, 1, 2100, 4000)]]);
+  expect(page.get(6)).toEqual(tuple(2000, tuple(1, undefined, 4500), [tuple("command", "pnpm test", "in_progress", 4500)]));
+  o.notify("item/completed", { item: { id: "call", type: "commandExecution" } });
+  expect((await o.read()).page.get(6)).toEqual(tuple(2000));
+  o.stop();
+});
+
+it("shows a call as running until its own turn ends", async () => {
+  const o = owner(() => ({ entries: [said("ask", "user", "Go")] }));
+  const running = async () => list(((await o.read()).page.get(6) as Page | undefined)?.get(3)).map(row => row.get(2));
+  const end = (id: string) => o.notify("turn/completed", { turnId: id, turn: { id, status: "completed" } });
+  o.notify("turn/started", { turn: { id: "turn" } });
+  o.notify("item/started", { turnId: "turn", item: { id: "call", type: "commandExecution", command: "pnpm test" } });
+  o.notify("turn/started", { turn: { id: "review" } });
+  end("review");
+  expect(await running()).toEqual(["pnpm test"]);
+  end("turn");
+  expect(await running()).toEqual([]);
+  o.stop();
+});
+
+it("refuses the steps of a message without access, or without a page that holds it", async () => {
+  const o = owner(() => ({ entries: [steps("did", [{}]), said("answer", "assistant", "Done")] }));
+  await o.read();
+  await expect(o.steps("elsewhere")).rejects.toMatchObject({ code: E.ERR_RESOURCE_NOT_FOUND });
+  o.grant(1n);
+  await expect(o.steps("answer")).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  o.stop();
+});
+
+it("counts the bytes of a long answer once, however many pushes carry it", async () => {
+  vi.useFakeTimers();
+  const o = owner(() => ({ entries: [said("ask", "user", "Go")] }));
+  try {
+    o.notify("turn/started", { turn: { id: "turn" } });
+    await o.read();
+    const counted = vi.spyOn(Buffer, "byteLength");
+    for (let i = 0; i < 160; i++) {
+      o.notify("item/agentMessage/delta", { itemId: "long", delta: "x".repeat(100) });
+      await vi.advanceTimersByTimeAsync(120);
+    }
+    const units = counted.mock.calls.reduce((sum, [text]) => sum + (text as string).length, 0);
+    counted.mockRestore();
+    expect(o.feed.log.current.seq).toBe(160n);
+    // Counting the text before each push came to 1.27 million.
+    expect(units).toBeLessThan(20_000);
+  } finally {
+    o.stop();
+    vi.useRealTimers();
+  }
+});
+
+it("asks for one new page per burst of tool calls, and for none that already ended", async () => {
+  vi.useFakeTimers();
+  const o = owner(() => ({ entries: [said("ask", "user", "Go")] }));
+  try {
+    const call = (id: number) => ({ item: { id: "call-" + id, type: "commandExecution", command: "ls" } });
+    const epoch = () => o.feed.log.current.epoch;
+    // A phone that never read what a turn does has nothing to refresh.
+    o.feed.select({ threadId, backend });
+    const unread = epoch();
+    o.notify("item/started", call(0));
+    await vi.advanceTimersByTimeAsync(300);
+    expect(epoch()).toBe(unread);
+    await o.read();
+    const first = epoch();
+    for (let i = 1; i <= 200; i++) o.notify("item/started", call(i));
+    await vi.advanceTimersByTimeAsync(300);
+    expect(epoch()).toBe(first + 1n);
+    for (let i = 0; i <= 200; i++) o.notify("item/completed", call(i));
+    for (let i = 201; i <= 400; i++) {
+      o.notify("item/started", call(i));
+      o.notify("item/completed", call(i));
+    }
+    await vi.advanceTimersByTimeAsync(300);
+    expect(epoch()).toBe(first + 1n);
+  } finally {
+    o.stop();
+    vi.useRealTimers();
+  }
+});

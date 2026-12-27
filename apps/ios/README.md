@@ -120,6 +120,13 @@ action once. After any failure, trying again repeats the same request.
 To-dos of each computer refresh when one of its own threads changes, after an
 action and when Attention opens, with at least five seconds between reads.
 
+A link to another thread shows that thread’s title. Tap it for a card with the
+thread’s state, project, computer, summary and reviews. Hold it, or tap **Open
+thread** on the card, to open the thread at the message the link names if that is
+among the newest messages. **Back** returns to where you were reading. A link that
+names no computer means the computer that wrote it. When this iPhone cannot reach
+the thread, the card says why.
+
 On CONNECT v8, tap a `localhost` or `127.0.0.1` link in a thread to open the page
 from the computer that runs the thread. This needs **Read and send**, and **Allow
 port forwarding** on that computer. The thread must show the link or run the
@@ -188,7 +195,13 @@ button. Nothing leaves the iPhone until you send. The phone turns each image
 upright, removes its metadata, and makes it at most as large as a provider reads.
 The result is a PNG or a JPEG of up to 5 MB. A model that cannot read images is refused before a
 thread starts or a message goes out, and the draft stays. Closing the sheet keeps an unsent new
-thread until the app quits, and **Clear** empties it. A sent message shows how many images it has.
+thread until the app quits, and **Clear** empties it.
+
+On CONNECT v13 the images of a message show in the thread, and an image that an
+answer embeds shows in its place in the text. Each one loads shortly before it
+scrolls into view, as a smaller copy where that saves enough. Tap it for the full
+size, then tap or pinch to zoom. Reading the thread is enough to see them. A
+computer on an older build still shows how many images a message has.
 
 When a computer connects or disconnects, only its rows come and go. The rest
 of the list stays on screen. This needs CONNECT v6 on both the phone and the
@@ -235,6 +248,12 @@ and a repeated command carries the same ID, so it runs at most once.
 Leaving a thread right after Send, or a new thread before its first message is
 out, still sends the message over the dashboard's connection. A thread with an
 unsent reply is marked **Draft** in the list.
+
+A line above the composer says whether the open thread is working, idle, waiting
+for you or failed, and when it was last updated. It comes from the thread's row
+in the live list, so it disappears while that list, or the computer that owns the
+thread, is not current. A snoozed or settled thread shows only the time, because
+its row does not say whether a turn still runs.
 
 The active screen refreshes on owner
 invalidations, including renames and rewinds. A scrolled transcript requires
@@ -300,6 +319,16 @@ behind it. If the turn ends first, or the provider
 cannot steer, a steered reply starts or waits for the next turn. Both choices
 need CONNECT v12 on the phone, the thread's computer and any gateway between
 them. Without it the phone queues every reply.
+
+A thread shows the day and time where a conversation resumes after an hour or
+on another day, and the time below each group of messages. While a turn runs,
+the line above the composer counts its time, the latest steps stand below the
+newest message, and thinking and answers appear as the computer writes them.
+Afterwards one line says how long the turn worked and how many steps it took.
+Tap it to load the steps with their commands and output. This needs CONNECT v14
+on the phone, the thread's computer and any gateway between them. With an older
+computer the thread shows its messages only.
+
 Unsubmitted drafts and watches stay in a separate per-computer entry in
 the unlocked-device-only Keychain. Forgetting the computer clears them.
 
@@ -431,6 +460,9 @@ against the saved identities and its expiration time.
   has the limits. The page reads the clipboard only from your own Paste. WebKit
   hands over no HEIC image, so during that Paste the page asks Swift whether the
   clipboard holds more images, and takes JPEGs of them all if it does.
+  It also reads the images of a message, by a name that only their computer can
+  make. The phone never sends a path. Their bytes stay in the page's memory until
+  you leave the thread.
 * Upgrade the owner and phone together. The shared endpoint uses the saved
   device pins and Access identity. An older phone requires an app update.
   There is no protocol downgrade.
