@@ -324,8 +324,9 @@ rl.on("line", (line) => {
         createdAt: 1, updatedAt: 1, executionMode: "default", status: "idle", hasConversationHistory: true });
     } finally { db.close(); }
   } });
+  const threadRow = app.window.getByRole("button", { name: "ACP archive fixture", exact: true });
   try {
-    await expect(app.window.getByRole("button", { name: /ACP archive fixture/i })).toBeVisible();
+    await expect(threadRow).toBeVisible();
     const archived = await app.window.evaluate(async (owner) => {
       const api = (window as Window & { pwragent?: DesktopApi }).pwragent!;
       if (!api.archiveThread) throw new Error("Desktop archive bridge is unavailable.");
@@ -344,7 +345,7 @@ rl.on("line", (line) => {
     const calls = (await readFile(callsPath, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
     expect(calls.some((call) => call.method === "session/load" && call.params.sessionId === "original-provider-id")).toBe(true);
     expect(calls.some((call) => call.method === "session/new")).toBe(false);
-    await expect(app.window.getByRole("button", { name: /ACP archive fixture/i })).toBeVisible();
+    await expect(threadRow).toBeVisible();
   } finally {
     await app.close();
     await fixture.cleanup();
