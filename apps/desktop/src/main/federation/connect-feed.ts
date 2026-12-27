@@ -56,12 +56,15 @@ export class ConnectFeed {
     this.missing = missing;
   }
 
-  push({ live, added }: LivePiece) {
-    if (!this.live || live.id === this.missing) return;
-    const { role, origin } = liveAuthor[live.kind];
-    this.log.append({ turnId: live.id, items: [{
-      itemId: live.id, role, origin, content: added, offset: Buffer.byteLength(live.text),
-    }] });
+  push({ id, kind, offset, added }: LivePiece) {
+    if (!this.live || id === this.missing) return;
+    const { role, origin } = liveAuthor[kind];
+    this.log.append({ turnId: id, items: [{ itemId: id, role, origin, content: added, offset }] });
+  }
+
+  /** Ask a phone that shows the steps of this thread to read them again. */
+  stepped() {
+    if (this.live) this.log.rotate();
   }
 
   listSteps(ids: Iterable<string>, page: { before?: string; limit: number }) {

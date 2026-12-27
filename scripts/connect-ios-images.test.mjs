@@ -2227,16 +2227,33 @@ it.each([["the paired computer", gatewayId], ["a computer behind it", boxId]])("
   expect(articles().at(-1).textContent).toContain("I will write it again.");
   expect(page.$("article.thinking")).toBeNull();
   expect(desk.reads).toBe(reads);
-  // A tool call that starts is a change, and the next page shows it.
-  desk.emit("item/started", { item: { id: "run", type: "commandExecution", command: "pnpm install" } });
+  // A tool call that starts shows on its own, before history lists the message.
   desk.emit("item/completed", { item: { id: "next", type: "agentMessage" } });
-  desk.messages.get("same").push({ id: "next", role: "assistant", text: "I will write it again." });
-  net.studio.changed();
-  net.box.changed();
+  desk.emit("item/started", { item: { id: "run", type: "commandExecution", command: "pnpm install" } });
   await vi.waitFor(() => expect(page.$("#detail-main .recent")?.textContent).toContain("pnpm install"), 8000);
   expect(page.$("#detail-main .recent").textContent).toContain("Running");
   expect(articles().filter(node => node.textContent.includes("I will write it again."))).toHaveLength(1);
 }, 30_000);
+
+it("lets an answer grow in its place when a steer joins the thread after it", async () => {
+  const net = await network();
+  atWork(net.studio);
+  net.studio.emit("turn/started", { turn: { id: "turn" } });
+  net.studio.emit("item/agentMessage/delta", { itemId: "next", delta: "I will" });
+  net.studio.messages.get("same").push({ id: "next", role: "assistant", text: "I" }, { id: "steer", role: "user", text: "Use pnpm" });
+  const page = await launch(net);
+  await page.thread("same on " + gatewayId);
+  const shown = () => page.$$("#detail-main article").slice(-2).map(node => (node.querySelector(".message-body") ?? node).textContent);
+  await vi.waitFor(() => expect(shown()).toEqual(["I will", expect.stringContaining("Use pnpm")]), 5000);
+  const reads = net.studio.reads;
+  for (const [delta, text] of [[" write", "I will write"], [" it again", "I will write it again"]]) {
+    net.studio.emit("item/agentMessage/delta", { itemId: "next", delta });
+    await vi.waitFor(() => expect(shown()).toEqual([text, expect.stringContaining("Use pnpm")]), 5000);
+  }
+  // Each push used to read the whole page again.
+  await pass(600);
+  expect(net.studio.reads).toBe(reads);
+}, 20_000);
 
 it("follows a message that began before this phone opened its thread", async () => {
   const net = await network();

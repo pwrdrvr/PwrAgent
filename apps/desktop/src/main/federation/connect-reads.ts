@@ -55,6 +55,9 @@ export class ConnectReads {
       deliver: (thread, piece) => {
         for (const feed of this.feeds.values()) if (feed.thread === thread) feed.push(piece);
       },
+      stepped: thread => {
+        for (const feed of this.feeds.values()) if (feed.thread === thread) feed.stepped();
+      },
     });
     if (owner.images) this.images = new ConnectImages(owner.images);
     if (owner.pictures) this.pictures = new ConnectPictures(owner.pictures);

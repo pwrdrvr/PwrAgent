@@ -5,24 +5,35 @@ import { firstPartId, historyUnits } from "./connect-history";
 export type LiveText = { item: string; id: string; kind: "message" | "thinking"; text: string };
 /** A tool call that started and has not ended, under the label its provider gave it. */
 export type LiveStep = { id: string; label: string; start: number };
-/** Exactly the text that follows what `text` held before. */
-export type LivePiece = { live: LiveText; added: string };
+/** The text that follows the first `offset` bytes of a row. */
+export type LivePiece = Pick<LiveText, "id" | "kind"> & { offset: number; added: string };
 
 export interface LiveSink {
   interested(thread: string): boolean;
   deliver(thread: string, piece: LivePiece): void;
+  /** A tool call began that an open thread shows as running. */
+  stepped(thread: string): void;
 }
 
-type ItemParams = { startedAtMs?: number; item: { id: string; command?: string; toolName?: string } };
-type DeltaParams = { itemId: string; delta: string; stream?: string; contentIndex?: number; summaryIndex?: number };
+type ItemParams = { startedAtMs?: number; turnId?: string; item: { id: string; type?: string; command?: string; toolName?: string } };
+type DeltaParams = { turnId?: string; itemId: string; delta: string; stream?: string; contentIndex?: number; summaryIndex?: number };
 
 type Thread = {
   live?: LiveText;
-  /** How much of `live.text` the sinks have. */
+  /** How much of `live.text` the sinks have, in UTF-16 units and in bytes. */
   sent: number;
+  bytes: number;
+  /** The newest finished message. A provider's history can list it later. */
+  ended?: LiveText;
+  /** This owner came in the middle of a turn, so the next text can lack its beginning. */
+  partial: boolean;
+  /** The turn that this owner saw start, unless its agent had not named it yet. */
+  turn?: string;
+  /** The newest text that this owner saw begin. */
+  begun?: string;
   /** Items whose beginning this owner missed, or whose text is complete. */
   closed: Set<string>;
-  running: Map<string, LiveStep>;
+  running: Map<string, LiveStep & { turn?: string }>;
   section?: string;
   /** How many thinking rows the current item has filled. */
   filled: number;
@@ -30,7 +41,7 @@ type Thread = {
 
 // Thinking can be long, and only its latest part is worth following. A new row
 // takes over from a full one.
-const maxThreads = 64, maxItems = 512, flushMs = 120, thinkingUnits = 2000;
+const maxThreads = 64, maxItems = 512, flushMs = 120, stepMs = 300, thinkingUnits = 2000;
 const liveThreadKey = (backend: string, threadId: string) => JSON.stringify([backend, threadId]);
 
 /** The wire refuses half of a pair. Its replacement has the same length in UTF-8. */
@@ -52,6 +63,8 @@ export class ConnectLive {
   private readonly due = new Set<string>();
   private stop?: () => void;
   private timer?: NodeJS.Timeout;
+  private readonly stepped = new Set<string>();
+  private stepTimer?: NodeJS.Timeout;
 
   constructor(private readonly onEvent: (listener: (event: AgentEvent) => void) => () => void,
     private readonly now = Date.now) {}
@@ -64,24 +77,36 @@ export class ConnectLive {
       this.stop?.();
       this.stop = undefined;
       clearTimeout(this.timer);
-      this.timer = undefined;
+      clearTimeout(this.stepTimer);
+      this.timer = this.stepTimer = undefined;
       this.threads.clear();
       this.due.clear();
+      this.stepped.clear();
     };
   }
 
   /** Publish what is pending, then say what the sinks now have. */
-  read(thread: string): { live?: LiveText; running: LiveStep[] } {
+  read(thread: string): { live?: LiveText; ended?: LiveText; running: LiveStep[] } {
     this.flush(thread);
-    const state = this.threads.get(thread);
-    return { live: state?.live && state.sent ? { ...state.live, text: whole(state.live.text.slice(0, state.sent)) } : undefined, running: [...state?.running.values() ?? []] };
+    const { live, sent = 0, ended, running } = this.threads.get(thread) ?? {};
+    return {
+      live: live && sent ? { ...live, text: whole(live.text.slice(0, sent)) } : undefined,
+      ended: ended && { ...ended, text: whole(ended.text) },
+      running: [...running?.values() ?? []],
+    };
   }
 
-  private open(key: string) {
-    let state = this.threads.get(key);
-    if (!state) {
-      this.threads.set(key, state = { sent: 0, filled: 0, closed: new Set(), running: new Map() });
-      if (this.threads.size > maxThreads) this.threads.delete(this.threads.keys().next().value!);
+  /** The state of a thread. Without `turn/started` its turn was already running. */
+  private open(key: string, partial = true) {
+    const state: Thread = this.threads.get(key)
+      ?? { sent: 0, bytes: 0, filled: 0, partial, closed: new Set(), running: new Map() };
+    // The least recently active thread goes first.
+    this.threads.delete(key);
+    this.threads.set(key, state);
+    if (this.threads.size > maxThreads) {
+      const oldest: string = this.threads.keys().next().value!;
+      this.threads.delete(oldest);
+      this.due.delete(oldest);
     }
     return state;
   }
@@ -93,10 +118,15 @@ export class ConnectLive {
     if (typeof threadId !== "string") return;
     const key = liveThreadKey(event.backend, threadId);
     switch (notification.method) {
-      case "turn/started":
-        this.threads.delete(key);
-        this.open(key);
+      case "turn/started": {
+        // An agent can replace a pending turn with its own, and a review can
+        // start one beside it. Neither interrupts the text being written.
+        const { turn, turnId = turn?.id } = notification.params as { turnId?: string; turn?: { id: string } };
+        const known = this.threads.has(key), state = this.open(key, false);
+        if (!known && !turnId?.startsWith("pending:")) state.turn = turnId;
+        for (const [id, step] of state.running) if (step.turn !== turnId) state.running.delete(id);
         return;
+      }
       case "turn/completed":
       case "turn/failed":
       case "turn/cancelled":
@@ -104,42 +134,57 @@ export class ConnectLive {
         this.due.delete(key);
         return;
       case "item/started": {
-        const { item, startedAtMs } = notification.params as ItemParams;
+        const { item, startedAtMs, turnId } = notification.params as ItemParams;
         const label = item.command?.trim().split("\n", 1)[0] || item.toolName;
-        const { running } = this.open(key);
-        if (label && running.size < maxItems) running.set(item.id, { id: item.id, label, start: startedAtMs ?? this.now() });
+        const state = this.open(key);
+        if (!label) state.begun = item.id;
+        else if (state.running.size < maxItems) {
+          state.running.set(item.id, { id: item.id, label, start: startedAtMs ?? this.now(), turn: turnId });
+          this.step(key);
+        }
         return;
       }
       case "item/completed": {
-        const state = this.open(key), { id } = (notification.params as ItemParams).item;
+        const { id, type } = (notification.params as ItemParams).item;
+        const text = type === "agentMessage" || type === "reasoning";
+        const state = text ? this.open(key) : this.threads.get(key);
+        if (!state) return;
         state.running.delete(id);
-        if (state.live?.item === id) this.close(key, state);
+        // Whatever text comes next, this owner sees it begin.
+        if (text) {
+          state.partial = false;
+          state.turn = undefined;
+        }
+        if (state.live?.item === id) this.end(key, state);
         return;
       }
       case "item/agentMessage/delta": {
-        const { itemId, delta, stream } = notification.params as DeltaParams;
-        if (!stream) this.write(key, "message", itemId, "", delta);
+        const params = notification.params as DeltaParams;
+        if (!params.stream) this.write(key, "message", "", params);
         return;
       }
       case "item/reasoning/textDelta":
       case "item/reasoning/summaryTextDelta": {
-        const { itemId, delta, contentIndex, summaryIndex } = notification.params as DeltaParams;
-        this.write(key, "thinking", itemId, contentIndex === undefined ? "summary " + summaryIndex : "text " + contentIndex, delta);
+        const params = notification.params as DeltaParams;
+        this.write(key, "thinking", params.contentIndex === undefined ? "summary " + params.summaryIndex : "text " + params.contentIndex, params);
         return;
       }
     }
   }
 
-  private write(key: string, kind: LiveText["kind"], id: string, section: string, delta: string) {
+  private write(key: string, kind: LiveText["kind"], section: string, { itemId: id, turnId, delta }: DeltaParams) {
     if (!delta) return;
+    const state = this.open(key);
     // The first sight of a thread can be the middle of an item. Nothing says
     // what came before, so that item waits for the provider's history.
-    if (!this.threads.has(key)) this.open(key).closed.add(id);
-    const state = this.open(key);
+    const missed = state.partial || state.turn !== undefined && turnId !== undefined && state.turn !== turnId;
+    state.partial = false;
+    state.turn = undefined;
+    if (missed && state.begun !== id) state.closed.add(id);
     if (state.closed.has(id)) return;
     if (state.live?.item !== id) {
-      if (state.live) this.close(key, state);
-      state.filled = state.sent = 0;
+      if (state.live) this.end(key, state);
+      state.filled = state.sent = state.bytes = 0;
       state.live = { item: id, kind, id: rowId(kind, id, 0), text: "" };
       state.section = section;
     } else if (state.section !== section) {
@@ -151,7 +196,7 @@ export class ConnectLive {
     if (kind === "thinking" && state.live.text.length + delta.length > thinkingUnits) {
       this.flush(key);
       state.live = { ...state.live, id: rowId(kind, id, ++state.filled), text: "" };
-      state.sent = 0;
+      state.sent = state.bytes = 0;
       delta = Buffer.from(delta.slice(-thinkingUnits), "utf16le").toString("utf16le").replace(/^[\uDC00-\uDFFF]/, "");
     }
     state.live.text += delta;
@@ -162,6 +207,27 @@ export class ConnectLive {
       this.timer = undefined;
       for (const thread of [...this.due]) this.flush(thread);
     }, flushMs).unref();
+  }
+
+  /** Refresh once for a burst of calls, and never for one that already ended. */
+  private step(key: string) {
+    this.stepped.add(key);
+    this.stepTimer ??= setTimeout(() => {
+      this.stepTimer = undefined;
+      const threads = [...this.stepped];
+      this.stepped.clear();
+      for (const thread of threads) {
+        if (!this.threads.get(thread)?.running.size) continue;
+        for (const sink of this.sinks) sink.stepped(thread);
+      }
+    }, stepMs).unref();
+  }
+
+  /** The provider wrote the end of this text. */
+  private end(key: string, state: Thread) {
+    this.flush(key);
+    if (state.live?.kind === "message") state.ended = state.live;
+    this.close(key, state);
   }
 
   private close(key: string, state: Thread) {
@@ -180,15 +246,10 @@ export class ConnectLive {
     const last = live.text.charCodeAt(live.text.length - 1);
     const end = live.text.length - Number(last >= 0xd800 && last <= 0xdbff);
     if (end <= state.sent) return;
-    const piece = { live: { ...live, text: live.text.slice(0, state.sent) }, added: whole(live.text.slice(state.sent, end)) };
+    const added = whole(live.text.slice(state.sent, end));
+    const piece = { id: live.id, kind: live.kind, offset: state.bytes, added };
     state.sent = end;
+    state.bytes += Buffer.byteLength(added);
     for (const sink of this.sinks) if (sink.interested(key)) sink.deliver(key, piece);
   }
-}
-
-/** Whether a step began that an open thread shows as running. Text has its own pushes. */
-export function startsStep(notification: AgentEvent["notification"]) {
-  if (notification.method !== "item/started") return false;
-  const { item } = notification.params as ItemParams;
-  return !!(item.command || item.toolName);
 }

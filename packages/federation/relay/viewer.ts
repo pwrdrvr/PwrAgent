@@ -876,8 +876,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     },
     // Apply every append-consistent feed event to the installed page: new
     // items at offset 0 in any role, contiguous UTF-8 appends, and turn
-    // boundaries. Any other shape (gap, resource, older turn, mismatched
-    // offset) returns false, and the caller recovers with one snapshot read.
+    // boundaries. Any other shape (gap, resource, new item in an older turn,
+    // mismatched offset) returns false, and the caller recovers with one snapshot read.
     followThread(page: Fields, apply: (change: LiveChange) => boolean) {
       if (!feed || currentPage !== page || stopped || page.has(3)) return;
       const turns = page.get(1);
@@ -887,7 +887,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       const last = turns.length ? fields(turns.at(-1)) : undefined;
       let turnId = last?.get(1);
       const offsets = new Map<string, number>();
-      for (const value of (last?.get(2) ?? []) as DetCbor[]) {
+      for (const value of turns.flatMap(turn => (fields(turn).get(2) ?? []) as DetCbor[])) {
         const item = fields(value);
         const id = String(item.get(1)), text = item.get(3), offset = Number(item.get(5));
         // A resource segment ends a text run. It cannot be extended here.
@@ -901,11 +901,14 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
           const turn = fields(value);
           const id = turn.get(1), items = turn.get(2);
           if (typeof id !== "string" || turn.has(3) || !Array.isArray(items)) return false;
-          if (id !== turnId) {
-            if (known.has(id)) return false;
+          // A message can grow after a later one, such as a steer, joined its
+          // page. Only text that the page already shows can grow there.
+          const older = id !== turnId && known.has(id);
+          if (older) {
+            if (!items.length || !items.every(raw => offsets.has(String(fields(raw).get(1))))) return false;
+          } else if (id !== turnId) {
             known.add(id);
             turnId = id;
-            offsets.clear();
             if (!apply({ kind: "turn", turnId: id, fresh: true })) return false;
           } else if (!items.length && !apply({ kind: "turn", turnId: id, fresh: false })) return false;
           for (const raw of items) {

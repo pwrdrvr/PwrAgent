@@ -91,15 +91,20 @@ function wireStep(step: Step, full: boolean) {
  * The newest page of a thread as its running turn has it now. The provider's
  * history can hold any part of the text that is still being written. The
  * phone gets the rest pushed, so the page must hold exactly what was sent.
+ * A message that history does not list goes before the text that follows it.
  */
-export function withLive(replay: AppServerThreadReplay, live: LiveText | undefined): AppServerThreadReplay {
+export function withLive(replay: AppServerThreadReplay, live: LiveText | undefined, before?: LiveText): AppServerThreadReplay {
   if (live?.kind !== "message") return replay;
   const known = replay.messages.findLastIndex(({ id }) => id === live.item);
   // A longer text means that the message is complete, and its end is on the way.
   if (known >= 0 && replay.messages[known]!.text.length > live.text.length) return replay;
   const message: AppServerThreadMessage = { ...replay.messages[known], id: live.item, role: "assistant", text: live.text };
   if (known >= 0) return { ...replay, messages: replay.messages.with(known, message) };
-  return { ...replay, messages: [...replay.messages, message], entries: [...replay.entries, { ...message, type: "message" }] };
+  const insert = <T extends { id: string }>(rows: readonly T[], row: T) => {
+    const next = before ? rows.findLastIndex(({ id }) => id === before.item) : -1;
+    return rows.toSpliced(next < 0 ? rows.length : next, 0, row);
+  };
+  return { ...replay, messages: insert(replay.messages, message), entries: insert(replay.entries, { ...message, type: "message" }) };
 }
 
 /** What a page says about its messages, and what follows the newest one. */

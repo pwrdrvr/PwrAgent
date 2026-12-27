@@ -127,9 +127,10 @@ export async function readConnectHistory(owner: ConnectThreadOwner, args: Fields
   const working = latest.threadStatus === "active";
   // From here to the reply nothing waits, so the page holds exactly the text
   // that was pushed up to its cursor.
-  const { live, running } = (active && !position && owner.live?.read(key)) || { live: undefined, running: [] };
+  const { live, ended, running } = (active && !position && owner.live?.read(key)) || { live: undefined, ended: undefined, running: [] };
   const now = feed.log.current;
-  const current = replay && withLive(replay, live);
+  const listed = replay && withLive(replay, ended, live);
+  const current = listed && withLive(listed, live);
   const activity = active && current ? threadActivity(current, live, running, working) : undefined;
   const thinking = live?.kind === "thinking" ? live.text : "";
   const shown = historyPage(current, position, limit, args.has(historyImagesField), active && !position && now.epoch === capture.epoch ? now : capture,
@@ -137,7 +138,7 @@ export async function readConnectHistory(owner: ConnectThreadOwner, args: Fields
   if (!shown) throw refusal(E.ERR_CURSOR_EXPIRED);
   let { left } = shown;
   let missing: string | undefined;
-  if (live?.kind === "message" && current === replay) missing = live.id;
+  if (live?.kind === "message" && current === listed) missing = live.id;
   if (thinking) {
     // The rest of the page took the room of an unusually long message.
     if (left < thinking.length + 512) missing = live!.id;

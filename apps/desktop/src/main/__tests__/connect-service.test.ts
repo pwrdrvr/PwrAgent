@@ -257,14 +257,14 @@ it("coalesces local navigation changes and invalidates the watched transcript on
   };
   emit("thread/rewound", "remote", { federationTarget: { scope: "remote" } });
   emit("item/agentMessage/delta", "stream");
-  // The start of an answer is no news. The start of a tool call is.
-  emit("item/started", "stream", {}, { item: { id: "answer", type: "agentMessage" } });
+  // Only a phone with the thread open shows a call that starts. ConnectLive
+  // tells it, without rereading every list and dashboard.
   emit("item/started", "tool", {}, { item: { id: "call", type: "commandExecution", command: "pnpm test" } });
   emit("thread/rewound", "a");
   emit("thread/name/updated", "b");
   emit("thread/archived", "c");
   await vi.advanceTimersByTimeAsync(300);
-  expect(changes).toEqual([new Set(["tool", "a", "b", "c"].map(id => JSON.stringify(["codex", id])))]);
+  expect(changes).toEqual([new Set(["a", "b", "c"].map(id => JSON.stringify(["codex", id])))]);
 });
 
 it("rejects an Access change while validation is in flight", async () => {

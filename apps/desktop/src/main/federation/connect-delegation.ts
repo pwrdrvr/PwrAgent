@@ -66,6 +66,9 @@ export class ConnectDelegation {
       deliver: (thread, piece) => {
         for (const feed of this.open()) if (feed.thread === thread) feed.push(piece);
       },
+      stepped: thread => {
+        for (const feed of this.open()) if (feed.thread === thread) feed.stepped();
+      },
     });
     if (port.threads.images) this.images = new ConnectImages(port.threads.images);
     if (port.threads.pictures) this.pictures = new ConnectPictures(port.threads.pictures);

@@ -20,7 +20,6 @@ import {
   getCloudflareSetupStorageVersion, loadCloudflareSetup, loadConnectRegistration, requireSecureStorage,
   saveConnectRegistration, type ConnectRegistration,
 } from "./cloudflare-setup-storage";
-import { startsStep } from "./connect-live";
 import { connectOwnerPort } from "./connect-owner";
 import { PhonePairing } from "./connect-pairing";
 import { connectCompatibilityDetail, connectGatewayReadiness, connectReadinessDetail } from "./connect-readiness";
@@ -434,7 +433,7 @@ class ManagedConnect {
     const unsubscribe = registry.onEvent(event => {
       if (event.federationLocalOnly || event.federationTarget?.scope === "remote") return;
       const { method, params } = event.notification;
-      if (method !== "item/completed" && !startsStep(event.notification) && !navigationQueryEventRequiresRefresh(method, params)) return;
+      if (method !== "item/completed" && !navigationQueryEventRequiresRefresh(method, params)) return;
       if (method !== "navigation/invalidated") {
         const id = (params as { threadId?: unknown } | undefined)?.threadId;
         scheduleInvalidation(typeof id === "string" ? event.backend : undefined, typeof id === "string" ? id : undefined);
