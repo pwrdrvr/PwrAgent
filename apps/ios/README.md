@@ -322,13 +322,18 @@ its own. It says only what the phone knows:
   an update for a phone feature. Computers do not tell the phone their app version.
 - **Forget** lists what it deletes before it does.
 
+**Saved threads** says how many threads are on the phone and how much space they take,
+or that it could not read them. **Delete saved threads** asks first. It deletes what
+is saved from every computer, and keeps pairings, sign-ins, drafts and stars. See
+[Saved threads](../../docs/ios-saved-threads.md).
+
 **Copy diagnostics** copies the states, addresses, versions and last problems.
 It never holds a key, a token, a message or a draft.
 
 Preferences are kept in the app’s user defaults, which updates keep. Without a
 saved choice, everything behaves as it did before Settings had them. They cover the
 computer, model and access that a new thread starts on, Steer or Queue, what Return
-does, the first tab, text size, and where web links open. Full Access is not
+does, a tab to open on instead of where you left off, text size, and where web links open. Full Access is not
 offered as a default.
 
 **Source commit** is written into the client by [bundle-client.sh](bundle-client.sh)
@@ -510,7 +515,7 @@ preferences, restarts the app and checks that they hold, reads the version from
 the installed app and the copied diagnostics from the clipboard, and signs out of a
 made-up sign-in in the real Keychain. It cannot cover a real Cloudflare sign-in.
 `node scripts/ios-settings-geometry.mjs`, also with `--webkit`, measures
-Settings in 19 states and saves screenshots.
+Settings in 22 states and saves screenshots.
 
 The owner storage test measured three
 commits and 24,752 WAL bytes for one submission, one retry and two lookups.

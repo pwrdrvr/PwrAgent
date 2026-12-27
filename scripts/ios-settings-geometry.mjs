@@ -58,6 +58,9 @@ const scenes = {
   root: { names: ["Studio", "Office"], others },
   "root-preferences": { names: ["Studio", "Office"], others, bottom: true, preferences: { model: "recent", links: "app", enter: "send" } },
   "root-small": { names: ["Studio", "Office"], others, width: 320, height: 568 },
+  "root-saved": { names: ["Studio", "Office"], others, to: "Saved threads" },
+  "root-saved-delete": { names: ["Studio", "Office"], others, clear: true, to: "Delete saved threads?" },
+  "root-saved-unknown": { names: long, unreadable: true, to: "Saved threads", width: 320, height: 568, preferences: { text: "largest" } },
   "root-long": { names: long, width: 320, height: 568 },
   "root-large-text": { names: ["Studio", "Office"], others, preferences: { text: "largest" }, width: 375, height: 667 },
   connected: { names: ["Studio"], others, open: "Studio" },
@@ -90,7 +93,8 @@ async function run(name, scene) {
     const signedAt = Date.now() - 2 * 86400000;
     window.phoneApp = { version: "0.1.0", build: "1", system: "26.2", preferences: JSON.stringify(scene.preferences ?? {}) };
     const waits = {};
-    window.webkit = { messageHandlers: { phone: { postMessage: async ({ action, slot, id }) => {
+    window.webkit = { messageHandlers: { phone: { postMessage: async ({ action, slot, id, saved }) => {
+      if (saved === "size" && !scene.unreadable) return JSON.stringify({ threads: 47, bytes: 6_240_000 });
       if (action === "read") return slot === "hosts" ? JSON.stringify(hosts) : "";
       if (action === "readLocal" && scene.forget) return JSON.stringify({ device: hosts[0].device, watched: [JSON.stringify([slot, "codex", "1"])], drafts: [[JSON.stringify([slot, "codex", "1"]), "x"], [JSON.stringify([slot, "codex", "2"]), "y"]] });
       if (action === "public") return hosts.find(host => host.id === slot).device;
@@ -111,6 +115,7 @@ async function run(name, scene) {
   else if (scene.names.length) await page.evaluate(() => document.getElementById("settings").click());
   if (scene.open) await page.locator(".set-link", { hasText: scene.open }).first().click();
   if (scene.pair) await page.locator(".set-link", { hasText: "Pair another" }).click();
+  if (scene.clear) await page.locator(".set-action.danger", { hasText: "Delete saved threads" }).click();
   if (scene.forget) await page.locator(".set-action.danger").click();
   await page.waitForTimeout(150);
   const target = page.locator(scene.names.length || scene.alone ? "#detail-main" : "#main");

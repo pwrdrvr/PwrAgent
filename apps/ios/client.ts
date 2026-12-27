@@ -3365,9 +3365,11 @@ async function forgetComputer(host: Computer) {
   for (const key of draftImages.keys()) if (JSON.parse(key)[0] === host.id) draftImages.delete(key);
   recents.delete(host.id);
   filter = "";
+  // Ask for this first, so that a page that opens now counts what is left.
+  const deleted = saved.forget(host);
   // First end its connection. A retry after the deletion would make a new key for it.
   activeDashboard?.forgotten(host);
-  await saved.forget(host);
+  await deleted;
   await vault("forget", host.id);
   if (preferences.current.computer?.id === host.id) await preferences.set({ computer: undefined });
 }
@@ -3389,6 +3391,8 @@ const settingsPort = {
     const host = computers.find(item => item.id === id)!;
     return JSON.parse(await vault("accessStatus", id, "", { host: host.hostname, team: host.team })) as SavedSignIn;
   },
+  savedSize: () => saved.size(),
+  clearSaved: () => saved.clear(),
   copy: (text: string) => window.webkit.messageHandlers.phone.postMessage({ action: "copy", data: text }),
   storageFailed: storageFailure,
 } satisfies Partial<SettingsPort>;

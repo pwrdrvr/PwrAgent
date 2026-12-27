@@ -34,7 +34,7 @@ const others = [["not-responding"], ["included", 7, 12], ["included", 3, 7], ["i
  * really so: which computers hold a sign-in, and which have an open session.
  */
 async function phone({ hosts = [studio], preferences, grants = new Map(hosts.map(host => [host.id, { since: 0 }])), scopes = 15, connect = 12, navigation = 5,
-  dashboard = false, local = new Map(), fail, answer, statusFails = false } = {}) {
+  dashboard = false, local = new Map(), place, kept = { threads: 0, bytes: 0 }, fail, answer, statusFails = false } = {}) {
   dom = new JSDOM(readFileSync(new URL("../apps/ios/Web/index.html", import.meta.url), "utf8"), { pretendToBeVisual: true });
   vi.stubGlobal("window", dom.window);
   vi.stubGlobal("document", window.document);
@@ -42,10 +42,18 @@ async function phone({ hosts = [studio], preferences, grants = new Map(hosts.map
   window.HTMLDialogElement.prototype.showModal ??= function() { this.open = true; };
   window.HTMLDialogElement.prototype.close ??= function() { this.open = false; this.dispatchEvent(new window.Event("close")); };
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"], now: new Date(2026, 11, 26, 14, 0) });
-  const truth = { grants, sessions: new Map(), scopes, connect, navigation, fail, signIn: "ready", saved: preferences, calls: [], clipboard: undefined, local, answer, saving: true, hosts: JSON.stringify(hosts) };
+  const truth = { grants, sessions: new Map(), scopes, connect, navigation, fail, signIn: "ready", saved: preferences, kept, locked: false, calls: [], clipboard: undefined, local, answer, saving: true, hosts: JSON.stringify(hosts) };
   const native = message => {
     const { action, slot, data } = message;
     truth.calls.push(message);
+    if (message.saved) {
+      if (truth.locked) throw new Error("protected-data-unavailable");
+      if (message.saved === "clear") truth.kept = { threads: 0, bytes: 24576 };
+      if (message.saved === "read" && message.pairing === "app" && place) {
+        return JSON.stringify({ rows: [], meta: JSON.stringify({ at: Date.now(), tab: "Attention", scope: "All", filter: "", project: "", scroll: 0, ...place }) });
+      }
+      return message.saved === "size" ? JSON.stringify(truth.kept) : "";
+    }
     switch (action) {
       case "read": return slot === "hosts" ? truth.hosts : "";
       case "write": if (slot === "hosts") truth.hosts = data; return "";
@@ -300,7 +308,7 @@ it("asks only for what is on the page when the list redraws, however many comput
   const computers = Array.from({ length: 32 }, (_, i) => ({ id: id(i), name: "Computer " + i, hostname: "c.example.com", team: "t", phone: "p", key: "k",
     connection: { state: "Live", session: { since: 0, scopes: 15, connect: 12, navigation: 5 } } }));
   const { SettingsScreen } = await import("../apps/ios/settings"), { appFacts } = await import("../apps/ios/build"), { PreferenceStore } = await import("../apps/ios/preferences");
-  const screen = new SettingsScreen({ computers: () => computers, others: behind, readSignIn, launchable: () => [], behind: () => "Threads", target: page.detail,
+  const screen = new SettingsScreen({ computers: () => computers, others: behind, savedSize: async () => ({ threads: 0, bytes: 0 }), readSignIn, launchable: () => [], behind: () => "Threads", target: page.detail,
     push: () => new AbortController().signal, preferences: new PreferenceStore("{}", async () => {}), app: appFacts(undefined) });
   screen.show();
   await page.tick();
@@ -380,6 +388,7 @@ it("says what Forget deletes before it deletes it, and stays in Settings", async
   expect(document.activeElement.textContent).toContain("• 2 unsent drafts, with any images.");
   expect(page.detail.textContent).toContain("• The star on 1 watched thread.");
   expect(page.detail.textContent).not.toContain("has not confirmed");
+  expect(page.detail.textContent).toContain("• Threads and lists saved here from Studio and the computers behind it.");
   expect(page.truth.calls.some(({ action }) => action === "forget")).toBe(false);
   await page.tap("Keep Studio");
   expect(page.row("Forget Studio")).toBeUndefined();
@@ -390,6 +399,72 @@ it("says what Forget deletes before it deletes it, and stays in Settings", async
   expect(page.$("#detail-title").textContent).toBe("Settings");
   expect(page.row("Studio")).toBeUndefined();
   expect(page.note("Mini")).toBe("Connected · Read and send");
+});
+
+it("says how much is saved here, and what it is again after a while", async () => {
+  const page = await phone({ kept: { threads: 12, bytes: 3_440_000 } });
+  await page.settings();
+  expect(page.value("On this iPhone")).toBe("12 threads · 3.4 MB");
+  page.truth.kept = { threads: 1, bytes: 90_100 };
+  await page.tick(6000);
+  await page.set("Text size", "large");
+  expect(page.value("On this iPhone")).toBe("1 thread · 91 KB");
+  // Drawing the page again soon does not ask again.
+  const asked = () => page.truth.calls.filter(({ saved }) => saved === "size").length, before = asked();
+  for (const size of ["small", "largest", "system"]) await page.set("Text size", size);
+  expect(asked()).toBe(before);
+});
+
+it("gives no number for saved threads it cannot read", async () => {
+  const page = await phone({ kept: { threads: 12, bytes: 3_440_000 } });
+  page.truth.locked = true;
+  await page.settings();
+  expect(page.value("On this iPhone")).toBe("Unknown");
+  expect(page.note("On this iPhone")).toBe("This iPhone could not read its saved threads.");
+  page.truth.locked = false;
+  await page.tick(6000);
+  await page.set("Text size", "large");
+  expect(page.value("On this iPhone")).toBe("12 threads · 3.4 MB");
+  expect(page.note("On this iPhone")).toBe("");
+});
+
+it("deletes the saved threads only once the person has read what goes, and nothing else", async () => {
+  const page = await phone({ kept: { threads: 12, bytes: 3_440_000 } });
+  await page.settings();
+  const cleared = () => page.truth.calls.filter(({ saved }) => saved === "clear").length;
+  await page.tap("Delete saved threads…");
+  expect(document.activeElement.textContent).toContain("for every computer");
+  await page.tap("Keep saved threads");
+  expect(cleared()).toBe(0);
+  expect(document.activeElement).toBe(page.row("Delete saved threads…"));
+  await page.tap("Delete saved threads…");
+  await page.tap("Delete saved threads");
+  expect(cleared()).toBe(1);
+  expect(page.value("On this iPhone")).toBe("No threads · 25 KB");
+  expect(page.$(".set-live").textContent).toBe("Saved threads deleted");
+  expect(document.activeElement).toBe(page.row("Delete saved threads…"));
+  expect(page.truth.calls.filter(({ action }) => ["forget", "signOut", "write"].includes(action))).toEqual([]);
+  expect(page.note("Studio")).toBe("Connected · Read and send");
+});
+
+it("says so when the saved threads could not be deleted, and what is still there", async () => {
+  const page = await phone({ kept: { threads: 12, bytes: 3_440_000 } });
+  await page.settings();
+  await page.tap("Delete saved threads…");
+  page.truth.locked = true;
+  await page.tap("Delete saved threads");
+  expect(page.$("#detail-status").textContent).toBe("Couldn’t access device storage. Try again.");
+  expect(page.$(".set-live").textContent).toBe("");
+  expect(page.value("On this iPhone")).toBe("Unknown");
+});
+
+it("opens where the person left off, unless they chose a lens", async () => {
+  for (const [opens, shown] of [["last", "Settings"], ["Inbox", ""]]) {
+    const page = await phone({ preferences: JSON.stringify({ opens }), place: { settings: { kind: "root" } } });
+    expect(page.$("#detail").hidden ? "" : page.$("#detail-title").textContent).toBe(shown);
+    expect(page.$("#title").textContent).toBe(opens === "last" ? "Attention" : "Inbox");
+    teardown();
+  }
 });
 
 it("has Settings before a computer is paired, and pairs from there", async () => {
@@ -623,7 +698,8 @@ async function openSheet(given) {
       await page.tick(6000);
       page.visible(true);
       await page.tick(3000);
-      fresh();
+      // A locked iPhone keeps the sheet as it was.
+      if (!page.$("#new-thread-sheet").open) fresh();
       await open();
     }
     if (kind === "computer") {
@@ -664,6 +740,7 @@ async function openSheet(given) {
   }
 }
 it("keeps the last used model on a sheet that is closed with text and opened again", () => openSheet([{ kind: "answer" }, { kind: "type" }, { kind: "reopen" }]));
+it("keeps the access a person picked while the iPhone is locked", () => openSheet([{ kind: "answer" }, { kind: "Default Access" }, { kind: "lock" }, { kind: "computer", to: studio.id }]));
 it("property: a new thread opens on the last used model where it is offered, until another is picked", async () => {
   await fc.assert(fc.asyncProperty(fc.array(sheetStep, { minLength: 1, maxLength: 12, size: "max" }), async given => {
     try { await openSheet(given); } finally { teardown(); vi.resetModules(); }

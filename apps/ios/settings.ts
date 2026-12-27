@@ -21,6 +21,9 @@ export type SettingsOthers = readonly { id: string; name: string; paired: boolea
 /** What forgetting a computer takes with it. */
 export type Kept = { drafts: number; replies: number; watched: number };
 
+/** The threads and lists this phone keeps to show without a connection. */
+export type SavedSize = { bytes: number; threads: number };
+
 export type SettingsPage = { kind: "root" } | { kind: "computer"; id: string } | { kind: "pair" };
 
 export interface SettingsPort {
@@ -47,6 +50,9 @@ export interface SettingsPort {
   signIn(id: string): void;
   signOut(id: string): Promise<void>;
   reconnect(id: string): void;
+  /** Fails while the iPhone cannot read what it saved. */
+  savedSize(): Promise<SavedSize>;
+  clearSaved(): Promise<void>;
   copy(text: string): Promise<unknown>;
   storageFailed(): void;
 }
@@ -192,7 +198,9 @@ class Groups {
     const nodes = sections.map(({ key, title, rows, foot }) => {
       let section = this.sections.get(key);
       if (!section) {
-        const node = el("section", "set-group"), heading = el("h2"), card = el("div", "set-card"), note = el("p", "set-foot");
+        const node = el("section", "set-group");
+        node.dataset.section = key;
+        const heading = el("h2"), card = el("div", "set-card"), note = el("p", "set-foot");
         node.append(heading, card, note);
         this.sections.set(key, section = { node, title: heading, card, foot: note, rows: new Map() });
       }
@@ -216,6 +224,12 @@ class Groups {
 
 const counted = (count: number, one: string, many = one + "s") => count + " " + (count === 1 ? one : many);
 
+/** Space as iOS counts it, by the thousand. */
+export function space(bytes: number) {
+  const kb = Math.ceil(bytes / 1000);
+  return kb < 1000 ? kb + " KB" : (bytes / 1e6).toFixed(bytes < 1e7 ? 1 : 0) + " MB";
+}
+
 /** What Forget deletes, said before it does. */
 export function forgets(name: string, { drafts, replies, watched }: Kept) {
   return [
@@ -224,6 +238,7 @@ export function forgets(name: string, { drafts, replies, watched }: Kept) {
     replies ? counted(replies, "reply", "replies") + " that " + name + " has not confirmed. They may still arrive there" : "",
     watched ? "The star on " + counted(watched, "watched thread") : "",
     "Recent model choices made for " + name,
+    "Threads and lists saved here from " + name + " and the computers behind it",
   ].filter(Boolean);
 }
 
@@ -258,8 +273,10 @@ export class SettingsScreen {
   private groups?: Groups;
   private lifetime?: AbortSignal;
   private hero?: { name: HTMLElement; state: HTMLElement; note: HTMLElement };
-  /** The computer whose Forget the person is confirming. */
-  private confirming?: string;
+  /** The section whose deletion the person is confirming. */
+  private confirming?: "forget" | "saved";
+  /** What the phone saved. The size is absent while it is first read, and null when it could not be. */
+  private saved: { size?: SavedSize | null; at: number; clearing?: boolean } = { at: -Infinity };
   private copied = "";
   /** Says to VoiceOver what a sighted person sees change. */
   private live?: HTMLElement;
@@ -280,6 +297,8 @@ export class SettingsScreen {
     this.page = page;
     this.lifetime = signal;
     this.confirming = undefined;
+    // Leaving the page can take long enough to make an old size wrong.
+    if (!this.saved.clearing) this.saved = { at: -Infinity };
     this.copied = "";
     this.hero = undefined;
     signal.addEventListener("abort", () => {
@@ -302,12 +321,12 @@ export class SettingsScreen {
     this.update();
   }
 
-  /** Ask before forgetting, or stop asking. The button that was tapped is gone, so its place takes the focus. */
-  private confirm(id: string | undefined) {
-    this.confirming = id;
+  /** Ask before deleting, or stop asking. The button that was tapped is gone, so its place takes the focus. */
+  private confirm(section: "forget" | "saved", asking = true) {
+    this.confirming = asking ? section : undefined;
     this.update();
-    const place = this.port.target.querySelector<HTMLElement>(id ? ".set-group:last-child .set-text" : ".set-group:last-child .danger");
-    if (id) place?.setAttribute("tabindex", "-1");
+    const place = this.port.target.querySelector<HTMLElement>("[data-section=" + section + "] " + (asking ? ".set-text" : ".danger"));
+    if (asking) place?.setAttribute("tabindex", "-1");
     place?.focus();
     place?.scrollIntoView?.({ block: "nearest" });
   }
@@ -337,6 +356,52 @@ export class SettingsScreen {
       });
     }
     return { ...computer, connection: { ...connection, signIn: entry.value } };
+  }
+
+  /** The list is saved as it changes, which is also when this page is drawn. Ask again then, but not each time. */
+  private readSaved() {
+    const { saved } = this, now = Date.now(), waited = now - saved.at;
+    if (saved.clearing || waited >= 0 && waited < 5000) return;
+    saved.at = now;
+    void this.port.savedSize().catch(() => null).then(size => {
+      // Leaving and deleting start a new record, so an answer from before them shows nowhere.
+      saved.size = size;
+      this.update();
+    });
+  }
+
+  private async clearSaved() {
+    const signal = this.lifetime;
+    this.saved = { ...this.saved, clearing: true };
+    this.confirm("saved", false);
+    const done = await this.port.clearSaved().then(() => true, () => false);
+    // What is there now is for the phone to say, whether or not that worked.
+    this.saved = { at: -Infinity };
+    this.update();
+    if (this.lifetime !== signal) return;
+    if (!done) this.port.storageFailed();
+    else if (this.live) this.live.textContent = "Saved threads deleted";
+  }
+
+  private savedThreads(): Section {
+    this.readSaved();
+    const { size, clearing } = this.saved, confirming = this.confirming === "saved";
+    return {
+      key: "saved", title: confirming ? "Delete saved threads?" : "Saved threads",
+      foot: confirming ? "Pairings, sign-ins, drafts and stars stay. Lists and threads are saved again as you use them."
+        : "Threads you opened, and your lists, show at once and without a connection. Up to 200 threads stay, for 30 days after this iPhone last read them.",
+      rows: confirming ? [
+        ["what", { kind: "text", text: "This deletes the threads and lists saved on this iPhone, for every computer. Nothing is deleted on your computers." }],
+        ["yes", { kind: "action", label: "Delete saved threads", danger: true, run: () => void this.clearSaved() }],
+        ["no", { kind: "action", label: "Keep saved threads", run: () => this.confirm("saved", false) }],
+      ] : [
+        ["size", { kind: "fact", label: "On this iPhone",
+          value: clearing ? "Deleting…" : size === undefined ? "Checking…" : !size ? "Unknown"
+            : (size.threads ? counted(size.threads, "thread") : "No threads") + " · " + space(size.bytes),
+          note: size === null && !clearing ? "This iPhone could not read its saved threads." : undefined }],
+        ["ask", { kind: "action", label: "Delete saved threads…", danger: true, disabled: clearing, run: () => this.confirm("saved") }],
+      ],
+    };
   }
 
   private choose(change: Partial<Preferences>) {
@@ -419,7 +484,7 @@ export class SettingsScreen {
       key: "voice", title: "Voice",
       rows: [["approve", { kind: "switch", label: "Approve by voice", on: current.voiceApproval === "voice",
         note: "Off: approvals always need a tap.", set: on => this.choose({ voiceApproval: on ? "voice" : "tap" }) }] as const],
-    } satisfies Section] : []), {
+    } satisfies Section] : []), ...(computers.length ? [this.savedThreads()] : []), {
       key: "phone", title: "This iPhone",
       foot: "Diagnostics name your computers and their addresses. They hold no keys, sign-in tokens, messages or drafts.",
       rows: [
@@ -442,7 +507,7 @@ export class SettingsScreen {
       put(hero.note, now.note);
     }
     const connecting = state === "Connecting";
-    const confirming = this.confirming === id;
+    const confirming = this.confirming === "forget";
     const protection: Section = {
       key: "access", title: "Cloudflare Access",
       foot: "Cloudflare decides when you sign in again and does not tell this iPhone."
@@ -505,8 +570,8 @@ export class SettingsScreen {
       rows: confirming ? [
         ["what", { kind: "text", text: ["This deletes from this iPhone:", ...forgets(name, port.kept(id)).map(text => "• " + text + ".")].join("\n") }],
         ["yes", { kind: "action", label: "Forget " + name, danger: true, run: () => void port.forget(id).catch(() => port.storageFailed()) }],
-        ["no", { kind: "action", label: "Keep " + name, run: () => this.confirm(undefined) }],
-      ] : [["ask", { kind: "action", label: "Forget this computer…", danger: true, run: () => this.confirm(id) }]],
+        ["no", { kind: "action", label: "Keep " + name, run: () => this.confirm("forget", false) }],
+      ] : [["ask", { kind: "action", label: "Forget this computer…", danger: true, run: () => this.confirm("forget") }]],
     }];
   }
 }

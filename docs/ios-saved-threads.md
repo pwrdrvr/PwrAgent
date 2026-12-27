@@ -76,6 +76,7 @@ never written to disk.
 | A computer behind the gateway no longer lets this iPhone read it | What came from that computer |
 | The phone lost read access, was removed, or the computer has another identity | Everything of that pairing |
 | **Forget** | Everything of that computer, before its keys |
+| **Settings → Delete saved threads** | Everything, for every computer. What is open is saved again as it changes |
 
 A computer tells a removed iPhone so when it next connects, after the phone proved who
 it is. The phone believes that only from the computer's pinned key. An older desktop

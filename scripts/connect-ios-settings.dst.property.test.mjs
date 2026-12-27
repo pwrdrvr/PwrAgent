@@ -4,6 +4,7 @@ import { JSDOM } from "jsdom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { dstRunCount } from "../apps/desktop/src/main/__tests__/helpers/dst-kit";
 import { tuple } from "../packages/federation/relay/viewer";
+import { savedStore } from "./ios-saved-fixture.mjs";
 
 // The real page over an iPhone and a network that answer in any order. Every
 // bridge call, sign-in, socket and handshake waits for the scheduler.
@@ -33,7 +34,14 @@ function iphone(scheduler) {
     items.set("access." + slot, "grant");
     items.set("local." + slot, JSON.stringify({ device, watched: [], drafts: [[JSON.stringify([slot, "codex", "1"]), "A draft"]] }));
   }
-  const world = { items, sockets: new Map(), generation: new Map(), sessions: new Map(), ended: new Set(), up: true, signIn: "ready", name: "Studio", preferences: "{}", busy: 0 };
+  // Two threads read on Studio itself, one through it, and one on Mini.
+  const store = savedStore();
+  for (const [host, through, key] of [[studio, "", "1"], [studio, "", "2"], [studio, "." + id(30), "3"], [mini, "", "4"]]) {
+    store.handle({ saved: "put", pairing: host.id + "." + host.device + through, key,
+      data: JSON.stringify({ meta: "{}", at: Date.now(), replace: true, remove: [], rows: [[0, "m", "{}"]] }) });
+  }
+  const threads = slot => [...store.copies.values()].filter(({ pairing, key }) => pairing.startsWith(slot) && key !== "list" && pairing !== "app").length;
+  const world = { store, threads, items, sockets: new Map(), generation: new Map(), sessions: new Map(), ended: new Set(), up: true, signIn: "ready", name: "Studio", preferences: "{}", busy: 0 };
   const wait = label => scheduler.schedule(Promise.resolve(), label);
   const kill = slot => {
     world.generation.set(slot, (world.generation.get(slot) ?? 0) + 1);
@@ -74,6 +82,7 @@ function iphone(scheduler) {
   }
   function run(message) {
     const { action, slot, data } = message;
+    if (message.saved) return store.handle(message);
     switch (action) {
       case "read": return items.get(slot) ?? "";
       case "write": items.set(slot, data); return "";
@@ -84,7 +93,7 @@ function iphone(scheduler) {
         return items.get("sign." + slot);
       case "accessStatus": return JSON.stringify({ saved: items.has("access." + slot) });
       case "signOut": kill(slot); items.delete("access." + slot); return "";
-      case "forget": kill(slot); for (const key of ["local.", "access.", "sign.", ""]) items.delete(key + slot); return "";
+      case "forget": kill(slot); store.handle({ saved: "forget", slot }); for (const key of ["local.", "access.", "sign.", ""]) items.delete(key + slot); return "";
       case "writePreferences": world.preferences = data; return "";
       case "close": { const socket = world.sockets.get(message.id); if (socket) end(socket); return ""; }
       case "open": return open(message);
@@ -181,7 +190,10 @@ async function replay(steps, scheduler) {
     if (shown() === "Settings") {
       const listed = computers.filter(({ label }) => listing(label)).map(({ id }) => id);
       if (String(listed) !== String(hosts)) found.push("lists " + listed.length + " of " + hosts.length);
+      const count = world.threads(""), says = value("On this iPhone");
+      if (says !== undefined && Number(/^(No|\d+) threads? · /.exec(says)?.[1].replace("No", "0")) !== count) found.push("keeps " + count + " threads and says " + says);
     }
+    for (const { id, label } of computers) if (!hosts.includes(id) && world.threads(id)) found.push("still keeps threads of " + label);
     expect({ label, found }).toEqual({ label, found: [] });
   }
 
@@ -193,7 +205,7 @@ async function replay(steps, scheduler) {
   for (const [index, { kind, n = 1 }] of steps.entries()) {
     const label = index + ": " + kind;
     // Nobody taps in an app that is not on the screen.
-    if (document.hidden && ["Sign in", "Sign out", "reconnect", "forget", "back", "page", "text"].includes(kind)) continue;
+    if (document.hidden && ["Sign in", "Sign out", "reconnect", "forget", "back", "page", "list", "text", "clear"].includes(kind)) continue;
     if (kind === "answer") for (let i = 0; i < n && scheduler.count(); i++) { await scheduler.waitOne(); await flush(); honest(label); }
     if (kind === "wait") await vi.advanceTimersByTimeAsync(n);
     if (kind === "settle") { await drain(label); agree(label); }
@@ -209,6 +221,8 @@ async function replay(steps, scheduler) {
     if (kind === "forget") { row("Forget this computer…")?.click(); rows().find(node => node.textContent.startsWith("Forget Studio"))?.click(); }
     if (kind === "back") $("#back").click();
     if (kind === "page") await page();
+    if (kind === "list") { if (![undefined, "Settings"].includes(shown())) $("#back").click(); await settings(); }
+    if (kind === "clear" && shown() === "Settings") { row("Delete saved threads…")?.click(); row("Delete saved threads")?.click(); }
     if (kind === "text" && shown() === "Settings") {
       const select = row("Text size").querySelector("select");
       select.value = ["small", "large", "largest"][index % 3];
@@ -263,17 +277,20 @@ it.each([
   ["loses the link while its keys are being deleted, and does not get a new key", steps("settle", "forget", "drop", answer(1), wait(6000), "settle")],
   ["signs in, and never reads Not signed in beside Connected", [...signedOut, ...steps("Sign in", "settle")]],
   ["signs in while the computer is out of reach", [...signedOut, ...steps("down", "Sign in", "settle", "up", wait(40000), "settle")]],
+  ["deletes the saved threads while their size is still being read", steps("settle", "list", "clear", "settle")],
+  ["counts what is left after a computer was forgotten", steps("settle", "forget", "settle")],
   ["signs out while it connects", steps("settle", "drop", "reconnect", answer(2), "Sign out", "settle")],
 ])("%s", (_name, given) => replay(given, inOrder()));
 
 const step = fc.oneof(
   { weight: 5, arbitrary: fc.record({ kind: fc.constant("answer"), n: fc.integer({ min: 1, max: 6 }) }) },
   { weight: 2, arbitrary: fc.record({ kind: fc.constant("wait"), n: fc.constantFrom(10, 700, 1500, 6000, 40000) }) },
-  { weight: 9, arbitrary: fc.record({ kind: fc.constantFrom("drop", "expire", "rename", "down", "up", "cancelled", "allowed", "Sign in", "Sign out", "reconnect", "back", "page", "text", "hide", "show", "settle") }) },
+  { weight: 9, arbitrary: fc.record({ kind: fc.constantFrom("drop", "expire", "rename", "down", "up", "cancelled", "allowed", "Sign in", "Sign out", "reconnect", "back", "page", "list", "text", "clear", "hide", "show", "settle") }) },
   { weight: 1, arbitrary: fc.record({ kind: fc.constant("forget") }) },
 ).map(one => [one]);
 // What rarely lines up by chance: a sign-in that ended, seen and acted on.
-const run = fc.constantFrom(signedOut, steps("down", "Sign in"), steps("cancelled", "Sign in"), steps("allowed", "Sign in"), steps("drop", "forget"));
+const run = fc.constantFrom(signedOut, steps("down", "Sign in"), steps("cancelled", "Sign in"), steps("allowed", "Sign in"), steps("drop", "forget"),
+  steps("list", "clear"), steps("list", answer(1), "clear", answer(1), "back", "list"));
 
 it("DST: Settings and the iPhone agree in any order of answers", async () => {
   const story = fc.array(fc.oneof({ weight: 5, arbitrary: step }, { weight: 1, arbitrary: run }), { minLength: 2, maxLength: 18, size: "max" });
