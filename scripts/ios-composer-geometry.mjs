@@ -31,6 +31,8 @@ mkdirSync(out, { recursive: true });
 const fake = join(out, "fake-viewer.ts");
 writeFileSync(fake, `export * from ${JSON.stringify(viewer)};
 import { tuple } from ${JSON.stringify(viewer)};
+import { turnReceipt } from ${JSON.stringify(join(root, "scripts/ios-turn-fixture.mjs"))};
+const turns = new Map();
 const texts = [
   ["user", "Can you check why the phone cannot send while the thread is busy?"],
   ["assistant", "The composer was gated on transcript freshness. **Send** now depends only on real blockers."],
@@ -44,10 +46,12 @@ export async function openViewer(host, identity, signal, changed, offline) {
     navigation: 3, todos: 0, scopes: globalThis.__scopes ?? 7, dashboard: false,
     steer: true, checkLiveness: noop, close: () => identity.socket.close(), followThread: noop, followText: noop,
     async read(method, params) {
-      if (method === "command.receipt" || (method === "command.dispatch" && globalThis.__queue === true)) {
-        return tuple(params.get(3), host.id, undefined, "accepted", undefined, undefined, undefined, "entry");
+      if (method === "command.dispatch") {
+        const receipt = turnReceipt(params, host.id, globalThis.__queue === true ? "queued" : "dispatched");
+        turns.set(params.get(3), receipt);
+        return receipt;
       }
-      if (method === "command.dispatch") return tuple(params.get(3), host.id, params.get(5), "dispatched");
+      if (method === "command.receipt") return turns.get(params.get(3));
       if (method === "thread.history") {
         return tuple(texts.map(([role, text], i) => tuple("t" + i, [tuple("m" + i, role, text, "message", 0)])), undefined, undefined, tuple(1, 0))
           .set(5, globalThis.__working === true);

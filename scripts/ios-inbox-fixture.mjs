@@ -1,6 +1,7 @@
 // The computers behind an iPhone in the action inbox tests and screenshots.
 // Everything they say goes through the registered codec, so a field the
 // protocol does not carry cannot appear here.
+import { turnReceipt } from "./ios-turn-fixture.mjs";
 import { ReadError, tuple } from "../packages/federation/relay/viewer";
 import { buildInboxRequestDetail, InboxDecisionError, resolveInboxDecision } from "../packages/shared/src/action-inbox-request";
 import { WireErrorCode } from "../packages/shared/src/contracts/pwf3";
@@ -92,7 +93,7 @@ export function inboxFleet(machines, { version = 11, scopes = 15, answer, steer 
       hold = gate.promise;
       return () => { hold = undefined; gate.resolve(); };
     },
-    async openViewer(host, identity, signal, changed, offline) {
+    async openViewer(_host, identity, signal, changed, offline) {
       identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
       let lost = false;
       const following = [];
@@ -130,7 +131,7 @@ export function inboxFleet(machines, { version = 11, scopes = 15, answer, steer 
           if (method === "connect.inbox") return inbox(machines.find(({ id }) => id === (remote ?? machines[0].id)), params);
           if (method === "command.dispatch") {
             calls.push({ machine: remote ?? machines[0].id, tag: "command", call: params });
-            return tuple(params.get(3), host.id, params.get(5), "dispatched");
+            return turnReceipt(params, owner.id, "dispatched");
           }
           if (method !== "collection.read") return tuple([], undefined, undefined, tuple(1, 0));
           const [selector, cursor] = [params.get(1), params.get(2)];
