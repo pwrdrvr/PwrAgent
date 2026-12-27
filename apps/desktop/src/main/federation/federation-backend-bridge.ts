@@ -2882,6 +2882,7 @@ export class FederationRemoteBackendClient extends BoundClient implements Federa
     private readonly desktop?: () => DesktopDomainClient | undefined,
     private readonly preferred?: EngineResolver,
     private readonly pendingThreadReads = new Map<string, Promise<AppServerReadThreadResponse>>(),
+    private readonly captureInspectionRoute?: () => () => boolean,
   ) {
     super(rpc);
   }
@@ -2923,7 +2924,7 @@ export class FederationRemoteBackendClient extends BoundClient implements Federa
 
   async readThreadMetadata(request: { backend: AppServerBackendKind; threadId: string; instanceId: string },
     options?: FederationRpcRequestOptions) {
-    return readNativeThreadMetadata(this.desktop, request, options);
+    return readNativeThreadMetadata(this.desktop, request, options, this.captureInspectionRoute?.());
   }
 
   async readDesktop<Q extends DomainRead>(query: Q, signal?: AbortSignal) {

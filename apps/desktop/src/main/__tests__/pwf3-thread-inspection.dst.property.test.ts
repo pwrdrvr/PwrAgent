@@ -25,6 +25,7 @@ function fixture(status: AppServerThreadStatus) {
   const legacy = vi.fn(() => { throw new Error("Unexpected legacy request"); });
   let controller = new AbortController();
   const other = new AbortController();
+  const routes = new Map(peersList.map(peer => [peer.target.instanceId, {}]));
   const owners = new Set(["owner"]);
   const otherRead = Promise.withResolvers<void>();
   const link = { deliver: async (reply: unknown) => reply };
@@ -48,7 +49,10 @@ function fixture(status: AppServerThreadStatus) {
       if (instanceId !== "owner") counters.other++;
       const backend = new DesktopRemoteBackend(() => native(instanceId), () => [], new FederationRpcEndpoint({
         localInstanceId: "viewer", remoteInstanceId: instanceId, sendEnvelope: legacy,
-      }));
+      }), undefined, undefined, undefined, undefined, undefined, () => {
+        const issued = routes.get(instanceId);
+        return () => issued === routes.get(instanceId);
+      });
       if (instanceId === "other1") {
         const metadata = backend.readThreadMetadata.bind(backend);
         backend.readThreadMetadata = async (...args) => {
@@ -69,7 +73,11 @@ function fixture(status: AppServerThreadStatus) {
   return {
     inspect: toolsFor(runtime), otherRead: otherRead.promise, disconnectOther: () => other.abort(), counters, legacy, owners, link, peersList,
     setStatus(value: AppServerThreadStatus) { state = summary(value); },
-    reconnect() { controller.abort(); controller = new AbortController(); },
+    reconnect(routed = false) {
+      if (routed) routes.set("owner", {});
+      else { controller.abort(); controller = new AbortController(); }
+    },
+    replaceOtherRoute() { routes.set("other1", {}); },
   };
 }
 
@@ -135,8 +143,8 @@ it("rejects a late idle completion after session replacement", async () => {
   expect(await inspect("owner")).toMatchObject({ ok: false, error: { code: "peer_unavailable" } });
 });
 
-it("rejects a stale negative observation before accepting another owner", async () => {
-  const { inspect, link, disconnectOther, otherRead, owners } = fixture("idle");
+it.each([false, true])("rejects a stale negative before accepting another owner (same gateway %s)", async routed => {
+  const { inspect, link, disconnectOther, replaceOtherRoute, otherRead, owners } = fixture("idle");
   const positive = Promise.withResolvers<void>();
   link.deliver = async reply => {
     if ((reply as { value: { header: { selection: { identity: string } } } }).value.header.selection.identity === "present") {
@@ -146,7 +154,8 @@ it("rejects a stale negative observation before accepting another owner", async 
   };
   const pending = inspect();
   await otherRead;
-  disconnectOther();
+  if (routed) replaceOtherRoute();
+  else disconnectOther();
   owners.add("other1");
   positive.resolve();
   expect(await pending).toMatchObject({ ok: false, error: { code: "peer_unavailable" } });
@@ -154,7 +163,7 @@ it("rejects a stale negative observation before accepting another owner", async 
 
 const step = fc.record({
   status: fc.constantFrom(...statuses), loss: fc.boolean(), duplicate: fc.boolean(),
-  replace: fc.boolean(), pick: fc.nat(9), advance: fc.constantFrom(1, 40, 10_001),
+  routed: fc.boolean(), replace: fc.boolean(), pick: fc.nat(9), advance: fc.constantFrom(1, 40, 10_001),
 });
 
 it("only accepts the status sampled for this call on the same uninterrupted session", async () => {
@@ -186,7 +195,7 @@ it("only accepts the status sampled for this call on the same uninterrupted sess
         for (const op of steps) {
           setStatus(op.status);
           calls.push(inspect("owner"));
-          if (op.replace) { generation++; reconnect(); }
+          if (op.replace) { generation++; reconnect(op.routed); }
         }
         expect(replies.size).toBe(steps.length);
         for (const op of steps) {
@@ -202,7 +211,7 @@ it("only accepts the status sampled for this call on the same uninterrupted sess
           };
           schedule(op.loss ? "deadline" : "reply", () => packet.send(op.loss));
           if (duplicate) schedule("duplicate", () => duplicate.send(false));
-          if (op.replace) schedule("disconnect and reconnect", () => { generation++; reconnect(); });
+          if (op.replace) schedule("disconnect and reconnect", () => { generation++; reconnect(op.routed); });
         }
         await drainSchedulerUntil(scheduler, () => done === completions.length);
         await Promise.all(completions);

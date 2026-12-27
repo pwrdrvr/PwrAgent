@@ -1,4 +1,4 @@
-import { latestRecordedFailure, recordedTurnError } from "@pwragent/shared/turn-error";
+import type { ThreadTurnError } from "@pwragent/shared/turn-error";
 import { dependency, dependencyMetadata, type dependencySelection } from "@pwragent/shared/contracts/pwf3-dependencies";
 import {
   desktopEntry, entryFields, lensMetadata, queueMetadata, queueOptions, selectedSummary, summaryFields,
@@ -30,6 +30,7 @@ import {
   readRetainedProjection, readRetainedRanks, retainProjection, retainRanks, type Pwf3CollectionProjection,
 } from "./pwf3-collection-service";
 import { getDesktopNavigationDetailService, orderWorkspaceDirectories } from "./navigation-detail-service";
+import { boundedText } from "../federation/connect-inventory";
 import { getDesktopBackendRegistry, ThreadInspectionUnavailable } from "./backend-registry";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
 import { NavigationQueryError } from "./navigation-query-store";
@@ -409,7 +410,7 @@ async function describeSelection(owner: AuthorizedInventory, request: DescribeRe
   const git = owner.gitAllowed?.() ?? true;
   const service = owner.sidebar?.service ?? ownerNavigation;
   const context = owner.sidebar?.context ?? localSidebarContext("local");
-  let failure: ReturnType<typeof latestRecordedFailure>;
+  let error: ThreadTurnError | undefined;
   let pending = false;
   let response: NavigationSelectedDetailResponse;
   try {
@@ -443,22 +444,23 @@ async function describeSelection(owner: AuthorizedInventory, request: DescribeRe
         const base = { protocol: 2 as const, ref: query.ref, revision: snapshot.seq.toString() };
         // A complete active inventory cannot prove absence from the archive.
         // A cold owner must not enumerate every thread for this point read.
-        const exact = row ? undefined : await getDesktopBackendRegistry().inspectOwnedThread({ backend, threadId });
+        const registry = getDesktopBackendRegistry();
+        const exact = row ? undefined : await registry.inspectOwnedThread({ backend, threadId }, git);
         signal.throwIfAborted();
         const inspected: NavigationThreadSummary | undefined = row ?? exact?.thread;
         if (!inspected) return { ...base, readiness: "ready", identity: "deleted" };
         if (inspected.federation || inspected.source !== backend || inspected.id !== threadId) return unavailable();
         pending = exact?.pending ?? index.inputRequestThreadKeys?.has(key) ?? false;
-        failure = row?.lastTurnFailedAt !== undefined
-          ? await getDesktopBackendRegistry().readOwnedThreadFailure({ backend, threadId })
-          : latestRecordedFailure(inspected.turnFailureLog);
+        error = await registry.readOwnedThreadError(inspected);
+        // A Codex restore can leave archivedAt on an active display row.
+        const archived = exact?.archived ?? (registry.getThreadInfo({ backend, threadId })?.archived === true);
         signal.throwIfAborted();
         const { id, source, title, titleSource, threadStatus, createdAt, updatedAt, archivedAt, agent, summary,
           projectKey, executionMode, model, reasoningEffort, serviceTier, fastMode, gitWorkingState, reactions,
           linkedDirectories, handoffOrigin, prs, messagingBindings } = inspected;
         return {
-          ...base, readiness: "ready", identity: (exact?.archived ?? archivedAt !== undefined) ? "archived" : "present",
-          thread: { id, source, title, titleSource, threadStatus, createdAt, updatedAt, archivedAt, agent, summary,
+          ...base, readiness: "ready", identity: archived ? "archived" : "present",
+          thread: { id, source, title, titleSource, threadStatus, createdAt, updatedAt, archivedAt: archived ? archivedAt : undefined, agent, summary,
             projectKey, executionMode, model, reasoningEffort, serviceTier, fastMode, gitWorkingState, reactions,
             linkedDirectories, handoffOrigin, prs, messagingBindings, inbox: { inInbox: false } },
         };
@@ -473,12 +475,11 @@ async function describeSelection(owner: AuthorizedInventory, request: DescribeRe
   }
   const { thread, identity, readiness, collections, collectionPage, unchanged } = response;
   if (git && owner.gitAllowed?.() === false) return unavailable();
-  const error = failure && recordedTurnError(failure);
   const projected = projectReply("thread.selection", selection, defined({
     inspection: options.inspection && thread ? {
       pending,
       lastError: error ? {
-        turnId: error.turnId, message: error.message.slice(0, 4096), occurredAt: error.occurredAt,
+        turnId: error.turnId, message: boundedText(error.message, 4096), occurredAt: error.occurredAt,
         errorCode: error.errorCode, codexErrorInfo: error.codexErrorInfo, httpStatusCode: error.httpStatusCode,
       } : undefined,
     } : undefined,

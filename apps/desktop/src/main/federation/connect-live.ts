@@ -284,6 +284,14 @@ export class ConnectLive {
       const writer = writers.get(turnId);
       if (writer) dirty.delete(writer);
       writers.delete(turnId);
+      // A late attach may see only unnamed items until the terminal event.
+      // Drop orphaned text when the last named turn drains, but a known
+      // sibling's completion cannot end an anonymous item still in flight.
+      const anonymous = writers.get(undefined);
+      if (anonymous && writers.size === 1 && (!writer || (!anonymous.live && !anonymous.begun))) {
+        dirty.delete(anonymous);
+        writers.delete(undefined);
+      }
       if (!dirty.size) this.due.delete(key);
       if (writers.size || running.size) return;
     }

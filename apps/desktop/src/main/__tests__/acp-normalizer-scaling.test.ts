@@ -72,6 +72,23 @@ function measure(history: number, chunks: number, instrument = true) {
 }
 
 describe("ACP normalizer history scaling", () => {
+  it("reads the last failed turn in one slot even after later prompts and rewind", () => {
+    const normalizer = new AcpSessionReplayNormalizer();
+    const sessionId = "synthetic";
+    normalizer.recordUserPrompt({ sessionId, prompt: "First", turnId: "a" });
+    normalizer.recordTurnFailed({ sessionId, turnId: "a", error: "First error" });
+    for (let i = 0; i < 32; i++) {
+      normalizer.recordUserPrompt({ sessionId, turnId: "next-" + i, prompt: "Continue" });
+    }
+    const reads = countHistoryReads(normalizer);
+    expect(normalizer.readLastTurnError()?.turnId).toBe("a");
+    expect(reads()).toBe(1);
+    normalizer.recordTurnFailed({ sessionId, turnId: "next-31", error: "Second error" });
+    expect(normalizer.readLastTurnError()?.turnId).toBe("next-31");
+    normalizer.rewindToPromptIndex(32);
+    expect(normalizer.readLastTurnError()?.turnId).toBe("a");
+  });
+
   it("keeps text, late tool progress, metadata and replay work independent of old history", () => {
     const small = measure(100, 100);
     const large = measure(1000, 100);

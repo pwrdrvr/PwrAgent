@@ -149,6 +149,59 @@ it.each(["agentMessage", "reasoning"])("rejects unseen %s tails before and betwe
   }
 });
 
+it.each(["completed", "cancelled", "failed"])("retires the anonymous item on a named turn/%s after late attach", async terminal => {
+  const o = owner(() => ({ entries: [] }));
+  const message = (id: string) => {
+    const item = { id, type: "agentMessage" };
+    o.notify("item/started", { item });
+    o.notify("item/agentMessage/delta", { itemId: id, delta: id });
+    o.notify("item/completed", { item });
+  };
+  try {
+    message("prior");
+    expect(pageText((await o.read()).page)).toEqual({ prior: "prior" });
+    o.notify("turn/" + terminal, { turnId: "A" });
+    const after = pageText((await o.read()).page);
+    const cursor = o.feed.log.current;
+    o.notify("turn/started", { turnId: "B" });
+    message("next");
+    expect([after, pageText((await o.read()).page), replayItems(o.feed, cursor)])
+      .toEqual([{}, { next: "next" }, [["next", "next", 0]]]);
+  } finally {
+    o.stop();
+  }
+});
+
+it("retires the finished anonymous writer when overlapping named turns drain", async () => {
+  const o = owner(() => ({ entries: [] }));
+  try {
+    const item = { id: "old", type: "agentMessage" };
+    o.notify("item/started", { item });
+    o.notify("item/agentMessage/delta", { itemId: item.id, delta: "Prior" });
+    o.notify("item/completed", { item });
+    o.notify("turn/started", { turnId: "review" });
+    o.notify("turn/completed", { turnId: "answer" });
+    o.notify("turn/completed", { turnId: "review" });
+    expect(pageText((await o.read()).page)).toEqual({});
+  } finally {
+    o.stop();
+  }
+});
+
+it("preserves an anonymous answer still streaming when its named sibling finishes", async () => {
+  const o = owner(() => ({ entries: [] }));
+  try {
+    o.notify("item/started", { item: { id: "answer", type: "agentMessage" } });
+    o.notify("item/agentMessage/delta", { itemId: "answer", delta: "Alpha" });
+    o.notify("turn/started", { turnId: "review" });
+    o.notify("turn/completed", { turnId: "review" });
+    o.notify("item/agentMessage/delta", { itemId: "answer", delta: " Omega" });
+    expect(pageText((await o.read()).page)).toEqual({ answer: "Alpha Omega" });
+  } finally {
+    o.stop();
+  }
+});
+
 it("accepts a real anonymous start after missed items evict the previous completion", async () => {
   const o = owner(() => ({ entries: [] }));
   try {

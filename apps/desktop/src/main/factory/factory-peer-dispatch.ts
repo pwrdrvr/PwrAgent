@@ -44,11 +44,13 @@ export function createFactoryRemoteDispatch(deps: FactoryRemoteDispatchDeps): Di
       reusedOwningThread: true,
     });
 
+    let assertReplacementCurrent: (() => void) | undefined;
     if (existing) {
       // Only an explicit owner answer can permit replacement. A failed native
       // read (even one whose diagnostic mentions a missing thread) is terminal.
       const read = await remote.readThreadMetadata({ ...existing, instanceId });
       if (!read.thread || read.archived) {
+        assertReplacementCurrent = read.assertCurrent;
         existing = undefined;
       } else try {
         if (read.thread.threadStatus === "active" || read.pending) {
@@ -91,6 +93,7 @@ export function createFactoryRemoteDispatch(deps: FactoryRemoteDispatchDeps): Di
     }
 
     const backend = existing?.backend ?? await deps.resolveNewBackend(localProjectKey);
+    assertReplacementCurrent?.();
     if (keyed) {
       deps.requireLease();
       input.beforeEffect();

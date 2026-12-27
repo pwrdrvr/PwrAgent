@@ -692,6 +692,7 @@ export class AcpSessionReplayNormalizer {
   private readonly entryIndexes = new Map<string, number>();
   private readonly typedEntryIndexes = new Map<string, number>();
   private readonly turnEntryIndexes = new Map<string, Set<number>>();
+  private lastErrorIndex?: number;
   private lastUserMessageIndex?: number;
   private lastAssistantMessageIndex?: number;
   private status: AppServerThreadStatus = "idle";
@@ -1481,6 +1482,11 @@ export class AcpSessionReplayNormalizer {
     }
 
     return this.replay();
+  }
+
+  /** Same last error as the ordered replay, without scanning it on every inspection. */
+  readLastTurnError() {
+    return this.lastErrorIndex === undefined ? undefined : this.entries[this.lastErrorIndex]?.turn?.error;
   }
 
   replay(): AppServerThreadReplay {
@@ -3273,6 +3279,7 @@ export class AcpSessionReplayNormalizer {
   }
 
   private indexEntry(entry: AppServerThreadEntry, index: number): void {
+    if (entry.turn?.error) this.lastErrorIndex = index;
     // Preserve find/findIndex's first-match semantics even if a provider reuses
     // an ID across message/activity/plan types.
     if (!this.entryIndexes.has(entry.id)) {
@@ -3290,6 +3297,7 @@ export class AcpSessionReplayNormalizer {
   private rebuildEntryIndexes(): void {
     this.entryIndexes.clear();
     this.typedEntryIndexes.clear();
+    this.lastErrorIndex = undefined;
     this.turnEntryIndexes.clear();
     this.entries.forEach((entry, index) => this.indexEntry(entry, index));
   }

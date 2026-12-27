@@ -16,6 +16,7 @@ export async function readNativeThreadMetadata(
   current: (() => DesktopDomainClient | undefined) | undefined,
   { backend, threadId, instanceId }: { backend: AppServerBackendKind; threadId: string; instanceId: string },
   options?: FederationRpcRequestOptions,
+  routeCurrent?: () => boolean,
 ) {
   const client = current?.();
   if (!client) fail(E.ERR_PEER_OFFLINE, "Thread owner is offline.");
@@ -29,7 +30,7 @@ export async function readNativeThreadMetadata(
   const signal = AbortSignal.any([sessionSignal, deadline, ...(options?.signal ? [options.signal] : [])]);
   const assertCurrent = () => {
     const live = current?.();
-    if (sessionSignal.aborted || live?.sessionSignal !== sessionSignal || live.peer !== instanceId) {
+    if (sessionSignal.aborted || live?.sessionSignal !== sessionSignal || live.peer !== instanceId || routeCurrent?.() === false) {
       fail(E.ERR_PEER_DISCONNECTED, "Thread owner session changed during inspection.");
     }
     if (deadline.aborted || performance.now() >= expires) fail(E.ERR_DEADLINE_EXCEEDED, "Thread inspection deadline expired.");

@@ -520,7 +520,7 @@ import {
   type EnsureDirectoryLaunchpadResponse,
 } from "@pwragent/shared/contracts/agent";
 import { classifyDirectory, navigationPathIdentity, orderByHomePreference } from "@pwragent/shared/directory-navigation";
-import { mergeThreadLinkedDirectories } from "@pwragent/shared/navigation-state";
+import { materializeNavigationThreads, mergeThreadLinkedDirectories } from "@pwragent/shared/navigation-state";
 import { isToolManagedWorktreePath } from "@pwragent/shared/worktree-paths";
 import { buildThreadMarkdownLink, buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
@@ -5541,16 +5541,15 @@ export class DesktopBackendRegistry {
     }
     const overlay = await this.overlayStore.getThreadOverlayState(ref);
     if (overlay?.archiveTombstonedAt !== undefined) return undefined;
-    const failure = inspection ? latestRecordedFailure(this.withUnsavedTurnFailures(backend, threadId, overlay?.turnFailureLog)) : undefined;
     // Cached rows and archive flags miss what another instance does to the thread.
     if (backend === "claude") {
       const thread = await this.claudeBackend.readThreadSummary(threadId, { requireComplete: true });
-      return thread && { thread, archived: thread.archivedAt !== undefined, failure };
+      return thread && { thread, archived: thread.archivedAt !== undefined, overlay };
     }
     if (isAcpBackendId(backend)) {
       const session = this.acpBackend.getSession(backend, threadId);
       if (!session || (inspection && session.hidden)) return undefined;
-      return { thread: this.acpBackend.sessionToThreadSummary(session), archived: session.archivedAt !== undefined, failure };
+      return { thread: this.acpBackend.sessionToThreadSummary(session), archived: session.archivedAt !== undefined, overlay };
     }
     const read = async (client: BackendClient) => {
       if (!client.readThreadSummary || !client.readArchivedThreadMembership) throw new Error("Exact thread reads are unavailable.");
@@ -5569,7 +5568,7 @@ export class DesktopBackendRegistry {
         if (inspection) throw new ThreadInspectionUnavailable("The archived thread lookup was not complete.");
         throw new Error("The archived thread lookup was not complete.");
       }
-      return { thread, archived: archive.threadIds.has(threadId), failure };
+      return { thread, archived: archive.threadIds.has(threadId), overlay };
     };
     if (!inspection) return this.withCodexThreadClient(threadId, read, undefined, false);
     this.assertOrdinaryThread(backend, threadId);
@@ -5577,24 +5576,37 @@ export class DesktopBackendRegistry {
     return withCodexRequestActivity({ countsAsActivity: false }, () => read(this.codexClient));
   }
 
-  async readOwnedThreadFailure(ref: { backend: AppServerBackendKind; threadId: string }) {
-    const overlay = await this.overlayStore.getThreadOverlayState(ref);
-    return latestRecordedFailure(this.withUnsavedTurnFailures(ref.backend, ref.threadId, overlay?.turnFailureLog));
+  async readOwnedThreadError(row: NavigationThreadSummary): Promise<ThreadTurnError | undefined> {
+    const { source: backend, id: threadId } = row;
+    if (isAcpBackendId(backend)) {
+      const error = this.acpBackend.readLastTurnError(backend, threadId);
+      if (error) return error;
+    }
+    // Compact rows only retain the marker. A failed write can leave no marker at all.
+    const recorded = row.turnFailureLog ?? (row.lastTurnFailedAt === undefined ? undefined
+      : (await this.overlayStore.getThreadOverlayState({ backend, threadId }))?.turnFailureLog);
+    const failure = latestRecordedFailure(this.withUnsavedTurnFailures(backend, threadId, recorded));
+    return failure && recordedTurnError(failure);
   }
 
   hasNavigationInputRequest(ref: { backend: AppServerBackendKind; threadId: string }) {
     return this.setupApprovalKeys.has(buildThreadIdentityKey(ref.backend, ref.threadId)) || !!this.getPendingRequestForThread(ref);
   }
 
-  async inspectOwnedThread(ref: { backend: AppServerBackendKind; threadId: string }) {
+  async inspectOwnedThread(ref: { backend: AppServerBackendKind; threadId: string }, git: boolean) {
     const result = await this.readOwnedSummary(ref, true);
     if (!result) return undefined;
-    const { thread, archived, failure } = result;
-    return {
-      archived, pending: this.hasNavigationInputRequest(ref),
-      thread: { ...thread, threadStatus: this.navigationThreadStatus(thread),
-        inbox: { inInbox: false }, turnFailureLog: failure ? [failure] : undefined },
-    };
+    const { thread, archived, overlay } = result;
+    const key = buildThreadIdentityKey(ref.backend, ref.threadId);
+    const row = materializeNavigationThreads({
+      firstSnapshot: false, previousKnownThreadKeys: [key], parentResolution: "immediate",
+      overlayByThreadKey: { [key]: overlay },
+      threads: [{ ...thread, ...projectOverlayThreadTitle(thread, overlay) }],
+    })[0]!;
+    // Membership belongs to this thread's overlay. Only status comes from the forge registry.
+    if (git && row.prs?.length) row.prs = await this.canonicalizeNavigationPullRequests(row.prs, undefined, false);
+    row.threadStatus = this.navigationThreadStatus(thread);
+    return { archived, pending: this.hasNavigationInputRequest(ref), thread: row };
   }
 
   /** The plain screens of the thread's own terminals, for checking what they printed. */

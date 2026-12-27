@@ -4944,6 +4944,12 @@ export class DesktopFederationRuntime {
       () => this.ensureLocalInstanceId(),
       this.preferredEngine && (() => this.preferredEngine?.(target)),
       pendingReads,
+      () => {
+        // A backend may outlive a route. Capture the owner's endpoint per read.
+        // retireRelayedRoute forgets it even when the gateway session survives.
+        const route = this.rpcFor(target);
+        return () => this.rpcByPeer.get(target.instanceId) === route;
+      },
     );
   }
 
