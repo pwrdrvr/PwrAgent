@@ -5258,7 +5258,7 @@ const ownerAnswer = (id, owner, state) => state === "queued" ? tuple(id, owner, 
 /** Owners that answer each request ID with the state set for it. */
 async function queueingPhone(options = {}) {
   const states = new Map(), next = ["queued"];
-  const fixture = await remotePhone({ versions: [11, 11], durableVault: true, ...options,
+  const fixture = await remotePhone({ versions: [12, 12], durableVault: true, ...options,
     async answer(method, owner, params) {
       const early = await options.answer?.(method, owner, params);
       if (early) return early;
@@ -5687,7 +5687,7 @@ async function replayFaults(steps, scheduler) {
   const known = id => heard.get(id)?.epoch === epoch && heard.get(id).state === "queued";
   // An answer to a dead connection never replaces what a newer one heard.
   const hear = (id, asked, state) => { if (asked >= (heard.get(id)?.epoch ?? 0)) heard.set(id, { epoch: asked, state }); };
-  const fixture = await remotePhone({ versions: [11, 11], durableVault: true,
+  const fixture = await remotePhone({ versions: [12, 12], durableVault: true,
     async write(action) {
       await scheduler.schedule(Promise.resolve(), action);
       if (action === "write" && broken) {
