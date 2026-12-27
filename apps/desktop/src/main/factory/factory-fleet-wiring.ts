@@ -33,7 +33,7 @@ export interface DesktopFactoryFleetDeps {
   federation: FactoryFleetFederation;
   config: Pick<DesktopConfigStore, "read">;
   settings: Pick<DesktopSettingsService, "writeConfigPatchTargeted">;
-  usedTodayUsd(projectKey: string): number;
+  usedTodayUsd: (projectKey: string) => number;
   workHolders: FactoryFleetOwnerPorts["workHolders"];
   placedWork: FactoryFleetOwnerPorts["placedWork"];
   localLabel(): string;
