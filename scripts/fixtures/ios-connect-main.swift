@@ -23,6 +23,11 @@ struct Locked: Error {}
     opening.values.forEach { $0.cancel() }
     relays.values.forEach { $0.close() }
   }
+  // The page can still send or listen after it closed, as ConnectBridge.swift expects.
+  @MainActor func relay(_ id: String) throws -> ConnectRelay {
+    guard let relay = relays[id] else { throw ConnectFailure.cancelled }
+    return relay
+  }
   @MainActor func handle(_ call: [String: String]) async throws -> String {
     let id = call["id"] ?? ""
     switch call["do"] {
@@ -51,9 +56,9 @@ struct Locked: Error {}
       relays[id] = try await task.value
       return "ready"
     case "send":
-      try await relays[id]!.send(Data(base64Encoded: call["data"]!)!)
+      try await relay(id).send(Data(base64Encoded: call["data"]!)!)
       return ""
-    case "next": return try await relays[id]!.next().base64EncodedString()
+    case "next": return try await relay(id).next().base64EncodedString()
     case "close":
       opening[id]?.cancel()
       relays.removeValue(forKey: id)?.close()

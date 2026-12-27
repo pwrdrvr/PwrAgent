@@ -196,8 +196,11 @@ final class ConnectRelay {
   private func finish(_ why: ConnectFailure) {
     guard over == nil else { return }
     over = why
-    pings?.cancel()
-    socket.cancel(with: .normalClosure, reason: nil)
+    // A close with a code that lands in the handshake can leave the connection open.
+    if let pings {
+      pings.cancel()
+      socket.cancel(with: .normalClosure, reason: nil)
+    } else { socket.cancel() }
     closed?()
     closed = nil
   }

@@ -157,6 +157,9 @@ export async function fakePwrDrvrConnect() {
   });
   web.on("upgrade", (request, socket, head) => {
     const { url = "" } = request;
+    // As the service does. A ticket ends with its session.
+    socket.on("error", () => {});
+    if (rooms.get(url.slice(7))?.state === "ended") return socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
     sockets.handleUpgrade(request, socket, head, connection => {
       connection.on("error", () => {});
       if (!url.startsWith("/relay/")) {
