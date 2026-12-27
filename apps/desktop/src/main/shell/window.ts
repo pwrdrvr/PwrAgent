@@ -934,7 +934,9 @@ export function createMainWindow(options?: {
 
     const rendererMonitor = new RendererHeapMonitor({
       target: {
-        debugger: webContents.debugger,
+        // The window can close while the main monitor starts. Defer native
+        // access so shutdown can still collect and stop both monitors.
+        get debugger() { return webContents.debugger; },
         isDestroyed: () => webContents.isDestroyed(),
         takeHeapSnapshot: takeRendererHeapSnapshot,
       },

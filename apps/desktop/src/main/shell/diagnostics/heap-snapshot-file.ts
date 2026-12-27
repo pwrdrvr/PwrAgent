@@ -31,6 +31,15 @@ export async function writeHeapSnapshotFile(
 // This conservative working-set guard is a heuristic, not a V8 heap limit.
 const RENDERER_WORKING_SET_LIMIT_KIB = 2 * 1024 * 1024;
 
+export class RendererHeapMemoryLimitError extends Error {
+  readonly workingSetKiB: number;
+
+  constructor(workingSetKiB: number) {
+    super(`skipped to avoid running out of memory (${Math.round(workingSetKiB / 1024)} MiB in use, 2 GiB limit)`);
+    this.workingSetKiB = workingSetKiB;
+  }
+}
+
 export async function writeRendererHeapSnapshot(contents: WebContents | undefined, filePath: string): Promise<number> {
   if (!contents || contents.isDestroyed() || contents.isCrashed()) {
     throw new Error("no live window to capture");
@@ -39,7 +48,7 @@ export async function writeRendererHeapSnapshot(contents: WebContents | undefine
   const metric = readAppMetrics().metrics.find((entry) => entry.pid === pid);
   const workingSetKiB = metric?.memory?.workingSetSize;
   if (workingSetKiB !== undefined && workingSetKiB >= RENDERER_WORKING_SET_LIMIT_KIB) {
-    throw new Error(`skipped to avoid running out of memory (${Math.round(workingSetKiB / 1024)} MiB in use, 2 GiB limit)`);
+    throw new RendererHeapMemoryLimitError(workingSetKiB);
   }
 
   return writeHeapSnapshotFile(filePath, (staging) => captureRenderer(contents, staging));

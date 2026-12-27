@@ -1092,6 +1092,31 @@ describe("createMainWindow", () => {
     expect(hotMainStop).toHaveBeenCalledOnce();
   });
 
+  it("stops the main heap monitor when its window closes during startup", async () => {
+    resolveHeapMonitorConfigMock.mockReturnValue({ enabled: true });
+    createHeapSessionMock.mockResolvedValue({ ok: true, session: { directoryPath: "/fixture/heap" } });
+    const starting = deferDiagnosticWork(undefined);
+    const finish = deferDiagnosticWork(undefined);
+    mainMonitorStartMock.mockImplementation(async () => {
+      starting.release();
+      await finish.promise;
+    });
+    const { createMainWindow, stopWindowDiagnostics } = await loadWindowModule();
+    const window = createMainWindow();
+    emitWebContentsEvent("did-finish-load");
+    await starting.promise;
+    const readDebugger = vi.fn(() => { throw new Error("Object has been destroyed"); });
+    Object.defineProperty(window.webContents, "debugger", { get: readDebugger });
+    vi.spyOn(window.webContents, "isDestroyed").mockReturnValue(true);
+    emitWindowEvent("closed");
+    finish.release();
+    await stopWindowDiagnostics("app-quit");
+
+    expect(mainMonitorStopMock).toHaveBeenCalledExactlyOnceWith("window-closed");
+    expect(readDebugger).not.toHaveBeenCalled();
+    expect(rendererMonitorStartMock).not.toHaveBeenCalled();
+  });
+
   it("guards both automatic renderer targets before starting a large native snapshot", async () => {
     resolveHotCpuProfileConfigMock.mockReturnValue({ enabled: true });
     resolveHeapMonitorConfigMock.mockReturnValue({ enabled: true });
