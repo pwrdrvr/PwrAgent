@@ -764,7 +764,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   const routedNavigation = carrier.routedNavigation;
   carrier.supportsNative = method => method === "thread.describe" || method === "collection.read"
     || supportsApplicationMethod(method) || resourceMethods.includes(method) || !!supportsNative?.(method)
-    || (method === "connect.image" && !!host.connectThreads?.threads.images)
+    || (method === "connect.image" && !!(host.connectThreads?.threads.images || host.connectThreads?.threads.pictures))
     || (method === "connect.inbox" && !!host.connectThreads?.threads.inbox);
   carrier.routedNavigation = true;
   carrier.adaptClient = (session, callbacks) => {

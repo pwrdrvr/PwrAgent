@@ -2,7 +2,7 @@
 export const scene = ({ review }) => {
   const id = n => "00000000-0000-4000-8000-00000000000" + n;
   const now = Date.now(), ago = m => now - m * 60000;
-  const long = n => Array.from({ length: n }, (_, i) => ({ id: "t" + i, items: [{ id: "u" + i, role: "user", text: "Question " + i + ": what about the cart totals?" }, { id: "a" + i, text: "Answer " + i + ". The totals round once at the end.\n\n- Read `cart.ts`\n- See https://github.com/acme/storefront/pull/412\n" }] }));
+  const long = n => Array.from({ length: n }, (_, i) => ({ id: "t" + i, items: [{ id: "u" + i, role: "user", text: "Question " + i + ": what about the cart totals?" }, { id: "a" + i, text: "Answer " + i + ". The totals round once at the end.\n\n- Read `cart.ts`\n- See https://github.com/acme/storefront/pull/412\n- Then https://github.com/acme/storefront/pull/415 and [Refunds](pwragent://thread/b?backend=codex), [Totals](pwragent://thread/c?backend=codex)\n" }] }));
   const hash = new Uint8Array(32).fill(9);
   const merge = { id: "merge", thread: "a", title: "Merge the checkout fix", detail: "CI is green and the review has no open findings.", action: ["merge_pull_request", "Squash & merge", "https://github.com/acme/storefront/pull/412", "squash"], result: "Merged #412 into main.", steps: [{ id: "s1", text: "Check the staging preview", required: true }] };
   const start = { id: "start", thread: "a", title: "Start the follow-up on refund rounding", action: ["start_thread", "Start thread", undefined, undefined, "Refunds round per line. Make them round once at the end, like the cart.", hash, "codex", "Round refunds once", "full-access", "none"], updatedAt: 1100 };
