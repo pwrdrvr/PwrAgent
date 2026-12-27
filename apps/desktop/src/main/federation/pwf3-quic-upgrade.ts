@@ -1,6 +1,7 @@
 import type { Pin } from "@pwragent/federation/pwf3-crypto/index";
 import { LinkError } from "@pwragent/federation/pwf3-quic/link-process";
 import { dialUpgrade, supportsUpgrade, type QuicOptions, type Upgraded } from "@pwragent/federation/pwf3-quic/upgrade";
+import type { PipeOutcome } from "@pwragent/federation/pwf3-quic/record-pipe";
 import type { GatewayOptions } from "@pwragent/federation/pwf3-transport/gateway";
 import type { Options, Session } from "@pwragent/federation/pwf3-transport/session";
 import { getMainLogger } from "../log";
@@ -28,6 +29,13 @@ const reasonOf = (error: unknown) => error instanceof LinkError ? error.reason :
 export const observeQuicUpgrade: NonNullable<GatewayOptions["observeQuic"]> = (outcome, link) => {
   if (outcome instanceof Error) log.info("federation peer stays on WebSocket. QUIC was not available.", { reason: reasonOf(outcome) });
   else log.info("federation peer moved to QUIC", { path: link?.path.kind });
+};
+
+/** Never given an address. */
+export const observePhonePipe = (outcome: PipeOutcome) => {
+  if ("path" in outcome) log.info("phone moved to a direct connection", { path: outcome.path.kind });
+  else if ("failed" in outcome) log.info("phone stays on the relay. A direct connection was not available.", { reason: reasonOf(outcome.failed) });
+  else log.info("a phone's direct connection ended", { reason: outcome.closed });
 };
 
 /**

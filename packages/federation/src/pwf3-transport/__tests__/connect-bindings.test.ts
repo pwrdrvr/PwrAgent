@@ -10,7 +10,7 @@ import { tuple } from "../../pwf3-navigation/wire";
 import {
   activityField, connectCallVersion, createdSetupFailureField, historyActivityField, historyImagesField,
   historyPicturesField, historyStepsField, historyWorkingField, lastPlainLaunchField, stepsField,
-  launchFields, turnImagesField, turnSteerField, workingField,
+  launchFields, todoReopenField, turnImagesField, turnSteerField, workingField,
 } from "../connect-route";
 
 it("never offers a phone route for an unregistered variant, even in a CONNECT family", () => {
@@ -21,10 +21,10 @@ it("never offers a phone route for an unregistered variant, even in a CONNECT fa
 
 it("preserves the published CONNECT keys even if two optional fields swap order", () => {
   expect({ historyPicturesField, historyActivityField, historyStepsField, activityField, stepsField,
-    historyImagesField, historyWorkingField, workingField, turnImagesField, turnSteerField,
+    historyImagesField, historyWorkingField, workingField, todoReopenField, turnImagesField, turnSteerField,
     lastPlainLaunchField, createdSetupFailureField, launchFields }).toEqual({
     historyPicturesField: 9, historyActivityField: 10, historyStepsField: 11, activityField: 6, stepsField: 7,
-    historyImagesField: 6, historyWorkingField: 7, workingField: 5, turnImagesField: 23, turnSteerField: 25,
+    historyImagesField: 6, historyWorkingField: 7, workingField: 5, todoReopenField: 3, turnImagesField: 23, turnSteerField: 25,
     lastPlainLaunchField: 4, createdSetupFailureField: 7,
     launchFields: { executionMode: 5, serviceTier: 6, reasoningEffort: 7, fastMode: 8, workMode: 14, environment: 22 },
   });
@@ -61,11 +61,34 @@ it("rejects an older history reply when the phone requested running state", () =
 
 it("advertises the implemented CONNECT floors separately for desktop and verified phone links", () => {
   const floors = pwf3Operations.flatMap(op => op.phoneRoute?.cases.map(rule => rule.version) ?? []);
-  expect(PWF3_CONNECT_DESKTOP_VERSION).toBe(14);
+  expect(PWF3_CONNECT_DESKTOP_VERSION).toBe(16);
   expect(Math.max(...floors)).toBe(PWF3_CONNECT_DESKTOP_VERSION);
   const direct = pwf3Operations.filter(op => op.profileId === ProfileId.CONNECT && op.requiresConnectIngress);
-  expect(PWF3_CONNECT_PHONE_VERSION).toBe(15);
-  expect(Math.max(...direct.map(op => op.profileVersion))).toBe(PWF3_CONNECT_PHONE_VERSION);
+  expect(PWF3_CONNECT_PHONE_VERSION).toBe(16);
+  expect(Math.max(...floors, ...direct.map(op => op.profileVersion))).toBe(PWF3_CONNECT_PHONE_VERSION);
+});
+
+it("only admits Undo from verified clients at CONNECT 16 and keeps dismissal at 7", () => {
+  const method = "command.dispatch";
+  const target = tuple("thread", tuple("task", "codex"));
+  const input = tuple("card", new Uint8Array(16).fill(33));
+  const request = tuple("todo.resolve", "owner", "request", 123, new Uint8Array(32), target, input);
+  const gate = (version: number, verified: boolean, caller: PeerRole = PeerRole.client, grants = 8n) =>
+    authorizePwf3Operation(caller, {
+      coreFeatureBits: PWF3_CORE_FEATURE_MASK, authenticatedConnectIngress: verified,
+      profiles: new Map([[ProfileId.THREAD_TODOS, 1], [ProfileId.CONNECT, version]]),
+    }, grants, method, request);
+  expect(connectCallVersion(method, request)).toBe(7);
+  expect(gate(15, false)).toBeUndefined();
+  input.set(3, true);
+  expect(connectCallVersion(method, request)).toBe(16);
+  expect(gate(15, true)).toBe(WireErrorCode.ERR_PROFILE_UNSUPPORTED);
+  expect(gate(16, false)).toBe(WireErrorCode.ERR_SCOPE_DENIED);
+  expect(gate(16, true, PeerRole.gateway)).toBe(WireErrorCode.ERR_SCOPE_DENIED);
+  expect(gate(16, true, PeerRole.client, 7n)).toBe(WireErrorCode.ERR_SCOPE_DENIED);
+  expect(gate(16, true)).toBeUndefined();
+  input.set(3, false);
+  expect(gate(16, true)).toBe(WireErrorCode.ERR_INVALID_REQUEST);
 });
 
 it.each(["status", "start", "pull", "push", "end"])("terminates voice %s only on verified v15 phone ingress", tag => {

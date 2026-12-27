@@ -1807,6 +1807,8 @@ export type DesktopFederationSettingsSnapshot = {
   directConnections: DesktopSettingsValue<boolean>;
   /** `[federation] pwrdrvr_connect_route`: when a client tries PwrDrvr Connect. */
   pwrdrvrConnectRoute: DesktopSettingsValue<DesktopPwrDrvrConnectRoute>;
+  /** `[federation] pwrdrvr_connect_phones`: approved iPhones may use PwrDrvr Connect, without Cloudflare. */
+  pwrdrvrConnectPhones: DesktopSettingsValue<boolean>;
   /** `[federation] vpn_preference`: whether native QUIC links rank split-tunnel VPN paths below (`avoid`) or above (`prefer`) direct WAN. */
   vpnPreference: DesktopSettingsValue<DesktopFederationVpnPreference>;
   /**
@@ -2615,6 +2617,7 @@ export type DesktopSettingsConfigPatch = {
     protocolMode?: DesktopFederationProtocolMode;
     directConnections?: boolean;
     pwrdrvrConnectRoute?: DesktopPwrDrvrConnectRoute;
+    pwrdrvrConnectPhones?: boolean;
     vpnPreference?: DesktopFederationVpnPreference;
     /** `full` is the default, so it deletes `member_role`. */
     memberRole?: FederationPeerRole;

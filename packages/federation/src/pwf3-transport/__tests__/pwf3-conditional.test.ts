@@ -38,7 +38,7 @@ function fingerprint(key: string, requests: string[]) {
 }
 
 it("pins conditional admission and selected reply and stream schemas at application revision 1", () => {
-  expect(Object.keys(baseline)).toHaveLength(187);
+  expect(Object.keys(baseline)).toHaveLength(188);
   for (const [key, [expected, ...requests]] of Object.entries(baseline)) {
     expect(fingerprint(key, requests), key).toBe(expected);
   }
@@ -58,7 +58,15 @@ function pinPage(base?: string) {
 // its minimum for comparison. Do not silently drop a published witness on
 // regeneration. Review changes alongside the application revision.
 function* candidates(op: (typeof pwf3Operations)[number]) {
-  yield* choices(op.requestSchema.describe());
+  if (op.method === "thread.describe") yield tuple(tuple("t", "codex"), true);
+  for (const value of choices(op.requestSchema.describe())) {
+    yield value;
+    // A selection can require a view-only description. Exercise every nested
+    // selection choice with that sibling enabled, including an empty selection.
+    if (op.method === "thread.describe" && value instanceof Map && value.has(3)) {
+      yield tuple(tuple("t", "codex"), true, value.get(3));
+    }
+  }
   if (op.method === "domain.read" && op.variant === "navigation.workspace") {
     yield pinPage();
     yield pinPage("");
@@ -110,8 +118,22 @@ function discover() {
 
 it.runIf(process.env.PWF3_ADMISSION_SWEEP === "1")("reproduces the conditional witness set from descriptors", () => {
   const { result, nonMinimal } = discover();
-  expect(nonMinimal).toBe(4324);
+  expect(nonMinimal).toBe(4333);
   expect(result).toEqual(baseline);
+});
+
+it("combines view-only reads with nested selection fields during discovery", () => {
+  const method = "thread.describe";
+  const generated = new Set(Array.from(candidates(getPwf3Operation(method)!), value =>
+    Buffer.from(encodeBytes(value)).toString("hex")));
+  for (const wire of [
+    "a201a20161740265636f64657802f5",         // view only
+    "a301a20161740265636f64657802f503a0",     // empty selection
+    "a301a20161740265636f64657802f503a101f5", // include workspace configuration
+  ]) {
+    expect(generated.has(wire), wire).toBe(true);
+    expect(resolve(method, Buffer.from(wire, "hex")).admission).toMatchObject({ features: "256", grants: "1" });
+  }
 });
 
 it.each([

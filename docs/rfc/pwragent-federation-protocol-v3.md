@@ -296,7 +296,7 @@ Carrier B carries the **exact same `PWF3` 16-byte frames and lanes** over QUIC v
   - Default mode (`peer-key`): Server presents a throwaway self-signed TLS 1.3 leaf (`SNI = pwragent.invalid` for privacy). Both peers export 32 bytes from `TLS-Exporter("EXPORTER-pwragent-fed-v3", "", 32)` (RFC 5705 / RFC 8446 §7.5) and exchange Ed25519 signatures on the Control stream. The client signs `"PWF3-quic-client-v3\0" || exporter_32 || client || offer || server`. The server signs `"PWF3-quic-server-v3\0" || exporter_32 || SHA-256(HELLO) || server || selection`. The exporter already commits to the TLS handshake transcript, so the raw TLS messages are not signed again.
   - Optional enterprise dual-anchor mode (`tls-and-peer-key`): Validates BOTH a WebPKI/private-CA X.509 certificate (exact DNS SAN, wildcards off by default) AND the exporter-bound Ed25519 peer proof. Never allow opportunistic TLS-to-TOFU downgrade!
 - **Stream Mapping:** Five bidirectional streams, one per lane. Each frame carries a short prefix with the cross-lane order it depends on. See [Federation over Native QUIC](../federation-quic-carrier.md#frames-on-quic).
-- **Upgrade:** A session on Carrier A moves to Carrier B through Control `0x0C CARRIER_SIGNAL` when both peers select `CORE_CARRIER_UPGRADE` (bit 9). A responder that accepts the move must not start new work on the first session unless the move fails. A session with `CORE_PQ_MLKEM768` must not move to a link without a hybrid key exchange.
+- **Upgrade:** A session on Carrier A moves to Carrier B through Control `0x0C CARRIER_SIGNAL` when both peers select `CORE_CARRIER_UPGRADE` (bit 9). A responder that accepts the move must not start new work on the first session unless the move fails. A session with `CORE_PQ_MLKEM768` must not move to a link without a hybrid key exchange. A phone on the shared relay keeps its session instead: the peers move its protected records to one QUIC stream, each direction after a one-byte marker on the relay ([details](../federation-quic-carrier.md#a-direct-link-below-the-phones-session)).
 - **Zero-Knowledge SNI Passthrough Relay (v3.1+):** Compatible verbatim with Dormer's `SniTicket` passthrough relay (`dormer relay`), terminating TLS 1.3 solely at the target peer (`1× E2EE`).
 
 ---
@@ -550,8 +550,8 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | Offer | Core features | Profiles | Scope ceiling |
 |---|---|---|---:|
 | Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
-| Current desktop | `0x5ed` | `{1:2,2:18,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:3,12:1,13:14}` | 8191 |
-| Verified phone | `0x120` | `{1:5,2:1,3:1,13:15}` | 15 |
+| Current desktop | `0x5ed` | `{1:2,2:18,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:3,12:1,13:16}` | 8191 |
+| Verified phone | `0x120` | `{1:5,2:1,3:1,13:16}` | 15 |
 
 - *Desktop.* Clear bit 0 when compression is disabled (`0x5ec`). Set bit 9 only while a native QUIC link is available (`0x7ed` with compression).
 - *Verified phone.* The iPhone and the gateway's phone ingress each make this offer. The gateway includes profile 13 only after it verifies Cloudflare Access (§11.3.2), and the phone omits it while pairing. The device pin grants read (3) or read and send (15).
@@ -646,7 +646,7 @@ T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demons
 | 10 REALTIME_PTY | 7 for relay or rebind | 64 | Q, D, `relay.pty` | R→O via optional G | §8.8 terminal control and Lane 4 |
 | 11 REALTIME_TCP | 7 for relay | 128 | Q, D, `relay.tcp` | R→O via optional G | §8.8 service lease and Lane 4 |
 | 12 RESOURCE_CHECKOUTS | — | 1024 | Q, D | R→O | authority v2 state / allocation and generation |
-| 13 CONNECT | — | 3, 7 or 15 within current grants | v2 Lanes 2–3, v3 conditional owner head reads, v5 routed thread access, v6 removal of one owner’s dashboard rows (phone ingress only), v7 routed actions, v8 localhost pages (phone ingress only), v9 message images, v10 new-thread settings, v11 action inbox, v12 steering, v13 transcript pictures, v14 turn activity, v15 live voice (phone ingress only) | client↔gateway↔owner | trusted dashboard and thread access (§11.3.2) |
+| 13 CONNECT | — | 3, 7 or 15 within current grants | v2 Lanes 2–3, v3 conditional owner head reads, v5 routed thread access, v6 removal of one owner’s dashboard rows (phone ingress only), v7 routed actions, v8 localhost pages (phone ingress only), v9 message images, v10 new-thread settings, v11 action inbox, v12 steering, v13 transcript pictures, v14 turn activity, v15 live voice (phone ingress only), v16 taking back a dismissed to-do | client↔gateway↔owner | trusted dashboard and thread access (§11.3.2) |
 | 1 NAVIGATION + admin policy | — | 4096 | Q, D | R→O/G | host, peer and Outpost administration, including shutdown and update snapshots |
 
 Every collection additionally requires profile 1. Bit 2 gates RangeUnchanged and Delta for all collections. Without it return Page or Unchanged. Require bit 5 for cancellable operations and propagate RPC_CANCEL with the original route. Composite operations require the union of prerequisites, e.g. Git write for a Factory PR, profile 2 v2 and blob-write for attached files, transcript access for transcript media. Preserve stricter operation-specific policy. The table assigns **new** native semantics to existing numbers. No grant is inferred from a legacy capability.
@@ -1465,7 +1465,7 @@ A stream change is `{stream: u32, data?: bstr 1–32768, end?, reset?, hold?}`. 
 * *Loss.* While no connection speaks for the phone, the call holds no rights. After 20 s without a phone it ends. The gateway stops the service session on every end, and repeats a stop that failed.
 * *Rights.* A tool acts with the live pairing grant on the named computer. Another computer's rows are passed on only while that computer itself answers this phone's summary read. Approvals and to-do actions on another computer are the phone's own `connect.inbox` and `command.dispatch` calls, so that computer's checks apply unchanged.
 * *Consent.* The voice cannot approve. It can only have one request read out. [Phone voice](../native-live-voice.md#phone-voice) gives the rules for the spoken yes.
-* *Versions.* Desktop links stay on v14 and never carry `connect.voice`. A phone on v15 that finds an older gateway says that PwrAgent on the computer needs an update.
+* *Versions.* Desktop links never carry `connect.voice`, whatever version they select. A phone on v15 that finds an older gateway says that PwrAgent on the computer needs an update.
 
 **Images in a message (CONNECT ≥9, verified phone ingress).** A phone sends the images of one message ahead of it, then names them in the turn. This is the only exception to the Lane 5 rule in §8.7. `connect.image` (mask 7, routed like the CONNECT v7 calls) has two variants:
 
@@ -1532,6 +1532,13 @@ Offsets are multiples of 60 KiB, and only the last piece is shorter. `turn.start
 * *Authority.* On top of mask 15, a request on another computer needs that link's `pending_request_control`, as it does from a desktop. The owner checks it again right before it answers. A to-do keeps its own v7 commands and confirmations.
 * *Versions.* An owner below v11 refuses the call with `ERR_SCOPE_DENIED`. The phone reads its Coverage version first, names the computer that needs an update and still offers its to-dos on v7.
 
+**Taking back a dismissed to-do (CONNECT ≥16, verified phone ingress).** A phone can open a to-do again that it just dismissed. It adds no operation.
+
+* *Request.* `todo.resolve` adds input field 3, `reopen: true`. `revision` is then the one in the receipt of the dismissal, not the one that the phone listed. The command hash covers both, and the call is routed like the CONNECT v7 actions.
+* *Meaning.* The owner opens the card only while it is dismissed at exactly that revision. It refuses a card that is open, done or changed since with `ERR_CONFLICT`. The refusals of the desktop's Undo also apply: a pull request that merged or closed, and a newer card with the same key. The error detail is a sentence for the person.
+* *Repeats.* A retry carries the same request ID and gets the first receipt, even if the card was dismissed again in between.
+* *Versions.* Links between computers offer v16. A caller never sends the field on a lower version, and the phone then offers no Undo. A computer cannot send it for itself.
+
 **Steering from a phone (CONNECT ≥12, verified phone ingress).** A reply can join the turn that is running. It adds no operation.
 
 * *Offer.* `thread.history` accepts field 7, `working: true`. The page then has field 5, a boolean that says whether a turn is running. Sub-agents and background tasks that outlive a turn do not count, because no turn is left to join.
@@ -1577,6 +1584,7 @@ Connect a phone client C to G1 with owners A and B. Add G2, a G1–G2 link and p
 | CONNECT v9 (message images), v10 (new-thread settings), v13 (transcript pictures) and v14 (turn activity, §11.3.2) | Neither document covers them. Their own tests run the phone page over encrypted sessions, to the gateway and to one owner behind it. Images are refused with a v7 owner or a v8 gateway, and text still sends. With v9 on either, a thread starts on the owner's defaults. With v12 on either, a transcript counts its images. The provider, turn receipts and thread list are fakes. | A dated record. A real provider, a published build on either end, a physical phone and a live Cloudflare route. A Simulator test covers v9 and v10 over a local socket, but CI only bundles it. |
 | CONNECT v11 (action inbox, §11.3.2) | Neither document covers it. Its own tests list, open and answer items over encrypted sessions, at the gateway and at one owner behind it, and refuse a v10 owner and a link without `pending_request_control`. The registry that takes the answers is a fake. | A dated record. A real provider, a published build on either end, a physical phone and a live Cloudflare route |
 | CONNECT v15 (live voice, §11.3.2) | Neither document covers it. Its own tests run whole calls over encrypted sessions, with approvals at the gateway and at one owner behind it. The realtime service is a fake there |
+| CONNECT v16 (taking back a dismissed to-do, §11.3.2) | Neither document covers it. Its own tests run the owner's to-do service and table over encrypted sessions, at the gateway and at one owner behind it, and refuse v15 on either. The thread list is a fake | A dated record. A published build on either end, a physical phone and a live Cloudflare route |
 
 **Tier 1 — before wire freeze and before default auto**
 

@@ -1,0 +1,5 @@
+module PwrAgentLink {
+  header "PwrAgentLink.h"
+  link "pwragent_link"
+  export *
+}

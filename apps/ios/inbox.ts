@@ -9,6 +9,7 @@ import { grow } from "./composer";
 import type { Said } from "./toast";
 import { decodeTodos, refusalText } from "./todos";
 import { renderTodoCard } from "./todo-card";
+import type { UndoPort } from "./todo-undo";
 
 type Viewer = Awaited<ReturnType<typeof openViewer>>;
 
@@ -33,6 +34,8 @@ export type InboxScreenPort = {
   /** What the search field narrows the loaded items to. */
   query(): string;
   viewer(host: Computer): Viewer | undefined;
+  /** Takes back the dismissal of a card on host, or on remote behind it. */
+  undo(host: Computer, remote?: string): UndoPort;
   /** `back` reopens this item from the thread. */
   openThread(host: Computer, thread: Thread, back?: InboxReturn, problem?: string): void;
   /** `again` opens the same item after the app was away. */
@@ -94,7 +97,7 @@ export class InboxScreen {
   /** Loaded items that the list does not show yet, and whether anything at all is left to show. */
   private held = false;
   private rest = false;
-  private opened?: { owner: string; key: string; changed(): void };
+  private opened?: { owner: string; key: string; changed(): void; reopened(): void };
 
   constructor(private readonly port: InboxScreenPort) {}
 
@@ -102,6 +105,11 @@ export class InboxScreen {
     if (!this.rest) return;
     this.limit += pageRows;
     void this.port.reads.more(this.port.only, this.held ? 0 : undefined);
+  }
+
+  /** A to-do that was closed from its own screen is open again. */
+  reopened(owner: string, key: string) {
+    if (this.opened?.owner === owner && this.opened.key === key) this.opened.reopened();
   }
 
   render(): HTMLElement[] {
@@ -303,6 +311,15 @@ class InboxDetail {
 
   get answered() { return this.done; }
 
+  /** Its to-do was closed from here, and is open again. */
+  reopened() {
+    if (!this.done || this.item.kind !== "todo" || this.lifetime.aborted) return;
+    this.done = false;
+    this.shown = undefined;
+    this.port.detail.replaceChildren(el("p", "Loading…", "todo-sub"));
+    void this.read();
+  }
+
   private leave() { (this.from.back?.run ?? this.port.pop)(); }
 
   private get route() { return this.port.reads.route(this.owner); }
@@ -453,6 +470,7 @@ class InboxDetail {
     if (card.action && todo!.prompt) Object.assign(card.action, { prompt: todo!.prompt, promptHash: todo!.promptHash });
     const node = renderTodoCard(card, {
       hostLabel: route.name, viewer: port.viewer(route.host), writable: route.writable && route.state === "live", showThreadLink: false,
+      undo: port.undo(route.host, route.remote),
       here: () => !this.lifetime.aborted,
       onOpenThread: (host, thread, problem) => {
         port.openThread(host, thread.remote ? { ...thread, machine: route.name } : thread, undefined, problem);

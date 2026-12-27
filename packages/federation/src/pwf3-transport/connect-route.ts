@@ -6,13 +6,13 @@ import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import type { Session } from "./session";
 
 export {
-  activityField, createdSetupFailureField, lastPlainLaunchField, launchFields, stepsField, workingField,
+  activityField, createdSetupFailureField, lastPlainLaunchField, launchFields, stepsField, todoReopenField, workingField,
 } from "@pwragent/shared/contracts/pwf3-registry";
 export { connectCallVersion };
 export const {
   actions: connectActionsVersion, link: connectLinkVersion, images: connectImageVersion,
   launch: connectLaunchVersion, inbox: connectInboxVersion, steer: connectSteerVersion,
-  pictures: connectPictureVersion, activity: connectActivityVersion, voice: connectVoiceVersion,
+  pictures: connectPictureVersion, activity: connectActivityVersion, voice: connectVoiceVersion, reopen: connectReopenVersion,
 } = Pwf3ConnectVersion;
 export const connectNavigationVersion = PWF3_CONNECT_NAVIGATION_VERSION;
 export const { connectSteer: turnSteerField, connectImages: turnImagesField } = turnKeys;

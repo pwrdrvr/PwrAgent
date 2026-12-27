@@ -97,12 +97,12 @@ export type Pwf3ProfileId = typeof Pwf3ProfileId[keyof typeof Pwf3ProfileId];
 // CONNECT v6 changed only the phone dashboard. The other revisions below
 // gate routed calls or a phone's direct link to the gateway.
 export const Pwf3ConnectVersion = {
-  threads: 5, actions: 7, link: 8, images: 9, launch: 10, inbox: 11, steer: 12, pictures: 13, activity: 14, voice: 15,
+  threads: 5, actions: 7, link: 8, images: 9, launch: 10, inbox: 11, steer: 12, pictures: 13, activity: 14, voice: 15, reopen: 16,
 } as const;
 // Voice terminates on the paired gateway. Desktop links only carry the
 // operations that a gateway may forward to another owner.
-export const PWF3_CONNECT_DESKTOP_VERSION = Pwf3ConnectVersion.activity;
-export const PWF3_CONNECT_PHONE_VERSION = Pwf3ConnectVersion.voice;
+export const PWF3_CONNECT_DESKTOP_VERSION = Pwf3ConnectVersion.reopen;
+export const PWF3_CONNECT_PHONE_VERSION = Pwf3ConnectVersion.reopen;
 export const PWF3_CONNECT_NAVIGATION_VERSION = 5;
 
 export const Pwf3GrantScope = {

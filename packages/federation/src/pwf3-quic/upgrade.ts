@@ -41,7 +41,7 @@ export function supportsUpgrade(session: Pick<Session, "features">) {
 }
 
 /** Setup messages for one attempt. ICE restarts continue on the new session. */
-class SessionSignals implements SignalChannel {
+export class SessionSignals implements SignalChannel {
   private readonly lost = new AbortController();
   private readonly stop = new AbortController();
   private receive?: (payload: Uint8Array) => void;

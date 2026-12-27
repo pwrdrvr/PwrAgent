@@ -1,0 +1,15 @@
+# IDs that ALLOWED_LICENSE_IDS in scripts/check-third-party-license-allowlist.mjs
+# has too. Adding one there is a legal decision, and so is adding one here.
+accepted = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT"]
+targets = ["aarch64-apple-ios"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+# Zlib is not on that list. PwrDrvr LLC has to approve it before a build with
+# PWRAGENT_DIRECT_QUIC goes to anyone. It is named here so that the notice is whole.
+[foldhash]
+accepted = ["Zlib"]
+
+# Part of the compiler's macros. Nothing of it is in the library.
+[unicode-ident]
+accepted = ["MIT", "Unicode-3.0"]

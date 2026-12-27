@@ -1852,7 +1852,8 @@ function buildCommands() {
       row({ dependencyMutation })), row({ revision, dependencyReply: opt(dependencyReply) })),
     "todo.write": todos(workScope, row({ ...todoAction, title: label, status: id })),
     "todo.review": todos(workScope, review),
-    "todo.resolve": phoneTodo(workScope, row(todoAction)),
+    // CONNECT v16. Take back the dismissal that made this revision.
+    "todo.resolve": phoneTodo(workScope, row({ ...todoAction, reopen: opt(lit(true)) })),
     "todo.batch": todos(workScope, row({ items: array(row(todoAction), 200, 1) })),
     "todo.check": phoneTodo(workScope, row({ ...todoAction, checked: bool })),
     "todo.project": todos(workScope, row({ ...todoAction, projectKey: id })),
@@ -2319,6 +2320,7 @@ export const dispatchKeys = /* @__PURE__ */ recordKeys(turnCommand.dispatch,
   "tag", "owner", "requestId", "createdAtMs", "payloadHash", "target", "typedInput");
 export const lookupKeys = /* @__PURE__ */ recordKeys(turnCommand.lookup, "tag", "owner", "requestId", "target");
 const receiptKeys = /* @__PURE__ */ recordKeys(turnCommand.receipt, "requestId", "owner", "payloadHash", "target");
+export const todoReopenField = /* @__PURE__ */ recordKeys(commands["todo.resolve"].input, "reopen").reopen;
 export const turnKeys = /* @__PURE__ */ recordKeys(commands["turn.start"].input, "connectImages", "connectSteer");
 export const historyKeys = /* @__PURE__ */ recordKeys(history, "images", "working", "pictures", "activity", "steps");
 export const activityField = /* @__PURE__ */ recordKeys(activityHistory, "activity").activity;
@@ -2889,6 +2891,12 @@ function buildRegistry() {
         return { additionalProfiles: [[ProfileId.CONNECT, "connectSteer" in v.typedInput ? Connect.steer : Connect.images]] as const,
           requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client] };
       }
+      // Only a phone asks this way. Another computer's request would dismiss
+      // the card again on an owner that did not read the field.
+      if (tag === "todo.resolve" && "reopen" in v.typedInput) {
+        return { additionalProfiles: [[ProfileId.CONNECT, Connect.reopen]] as const,
+          requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client] };
+      }
       if (tag === "turn.start") {
         if ("refusalReason" in v.target) {
           throw new SchemaError("constraint", ["target"], "contact refusal requires messagingOrigin");
@@ -2910,18 +2918,19 @@ function buildRegistry() {
         additionalProfiles: [...(gate?.additionalProfiles ?? additionalProfiles), [2, 2]],
       };
     };
+    const inputFloors: PhoneRoute["cases"] = tag === "turn.start" ? [
+      { has: turnKeys.connectSteer, version: Connect.steer },
+      { has: turnKeys.connectImages, version: Connect.images },
+    ] : tag === "thread.create" ? [
+      { after: lastPlainLaunchField, version: Connect.launch },
+    ] : tag === "todo.resolve" ? [
+      { has: todoReopenField, version: Connect.reopen },
+    ] : [];
     register("command.dispatch", profileId, mask, dispatch, receipt, {
       ...shared,
-      phoneRoute: phoneVersion && (tag === "turn.start" || tag === "thread.create") ? {
+      phoneRoute: phoneVersion && inputFloors.length ? {
         within: dispatchKeys.typedInput,
-        cases: tag === "turn.start" ? [
-          { has: turnKeys.connectSteer, version: Connect.steer },
-          { has: turnKeys.connectImages, version: Connect.images },
-          { version: phoneVersion },
-        ] : [
-          { after: lastPlainLaunchField, version: Connect.launch },
-          { version: phoneVersion },
-        ],
+        cases: [...inputFloors, { version: phoneVersion }],
       } : shared.phoneRoute,
     }, v => {
       const gate = dispatchGate(v);

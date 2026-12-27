@@ -91,6 +91,7 @@ const optionalSuffixes = new Map([
   ["collection.read/13", ["desktop/6"]],
   ["directory", ["desktop/6"]],
   ["command.dispatch/turn.start", ["durableFiles/4", "refusalReason/5", "durableFiles/22", "connectImages/23", "messagingOrigin/24", "connectSteer/25", "causalMessagingSource/4", "causalMessagingAmbiguous/5"]],
+  ["command.dispatch/todo.resolve", ["reopen/3"]],
   ["command.dispatch/turn.steer", ["messagingOrigin/9", "causalMessagingSource/4", "causalMessagingAmbiguous/5"]],
   ["command.dispatch/turn.queue", ["causalMessagingSource/4", "causalMessagingAmbiguous/5"]],
   ["command.dispatch/queue.edit", ["causalMessagingSource/4", "causalMessagingAmbiguous/5"]],

@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -136,7 +136,7 @@ test("a thread stays through suspension, a lost web process, the end of the app 
 
   const app = join(dir, "ios");
   mkdirSync(app);
-  for (const name of ["Web", "PwrAgent.swift", "Access.swift", "LinkPage.swift", "Photos.swift", "Saved.swift", "Info.plist", "PwrAgent.xcodeproj", "Signing.xcconfig", "bundle-client.sh"]) {
+  for (const name of ["Web", ...readdirSync(source).filter(name => name.endsWith(".swift")), "Info.plist", "PwrAgent.xcodeproj", "Signing.xcconfig", "bundle-client.sh"]) {
     if (existsSync(resolve(source, name))) cpSync(resolve(source, name), join(app, name), { recursive: true });
   }
   cpSync("apps/desktop/build/icon.icon", join(dir, "desktop/build/icon.icon"), { recursive: true });
@@ -156,40 +156,7 @@ test("a thread stays through suspension, a lost web process, the end of the app 
   buildSync({ entryPoints: [join(source, "client.ts")], bundle: true, platform: "browser", target: "safari17", outfile: join(app, "Web/client.js"),
     define: { "window.webkit.messageHandlers.phone": "testPhone" },
     banner: { js: `
-      Promise.withResolvers ??= () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
-      // WebKit before iOS 18 has no X25519, which the handshake needs. This is not constant time, and only for a test.
-      const curve = { name: "X25519" }, own = new WeakMap(), P = 2n ** 255n - 19n, mod = n => ((n % P) + P) % P;
-      const number = bytes => [...bytes].reduceRight((sum, byte) => sum << 8n | BigInt(byte), 0n);
-      const multiply = (secret, point) => {
-        const k = Uint8Array.from(secret), u = number(point) & (1n << 255n) - 1n;
-        k[0] &= 248; k[31] = k[31] & 127 | 64;
-        const scalar = number(k);
-        let [a, b, c, d] = [1n, 0n, u, 1n];
-        for (let i = 254n; i >= 0n; i--) {
-          const bit = scalar >> i & 1n;
-          if (bit) [a, b, c, d] = [c, d, a, b];
-          const e = mod(a + b), f = mod(a - b), g = e * e % P, h = f * f % P, x = mod((c - d) * e), y = mod((c + d) * f), z = mod(g - h);
-          [a, b, c, d] = [g * h % P, z * mod(g + 121665n * z) % P, mod((x + y) ** 2n), u * mod((x - y) ** 2n) % P];
-          if (bit) [a, b, c, d] = [c, d, a, b];
-        }
-        let inverse = 1n;
-        for (let base = b, power = P - 2n; power; power >>= 1n, base = base * base % P) if (power & 1n) inverse = inverse * base % P;
-        let out = a * inverse % P;
-        return Uint8Array.from({ length: 32 }, () => { const byte = Number(out & 255n); out >>= 8n; return byte; });
-      };
-      const isCurve = algorithm => (algorithm.name ?? algorithm) === "X25519";
-      const swap = (name, make) => { const old = crypto.subtle[name].bind(crypto.subtle); crypto.subtle[name] = async (...args) => make(...args) ?? old(...args); };
-      if (${old}) {
-        const token = (secret, point) => { const made = { type: secret ? "private" : "public", algorithm: curve }; own.set(made, { secret, point }); return made; };
-        swap("generateKey", algorithm => {
-          if (!isCurve(algorithm)) return;
-          const secret = crypto.getRandomValues(new Uint8Array(32)), point = multiply(secret, Uint8Array.of(9, ...new Uint8Array(31)));
-          return { privateKey: token(secret, point), publicKey: token(undefined, point) };
-        });
-        swap("importKey", (_, bytes, algorithm) => isCurve(algorithm) ? token(undefined, new Uint8Array(bytes.buffer ? bytes : new Uint8Array(bytes))) : undefined);
-        swap("exportKey", (_, key) => own.get(key)?.point.slice().buffer);
-        swap("deriveBits", (algorithm, key) => isCurve(algorithm) ? multiply(own.get(key).secret, own.get(algorithm.public).point).buffer : undefined);
-      }
+      ${old ? readFileSync("scripts/fixtures/ios17-webkit.js", "utf8") : ""}
       const native = message => window.webkit.messageHandlers.phone.postMessage(message);
       const sleep = ms => new Promise(done => setTimeout(done, ms));
       const url64 = text => text.replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");

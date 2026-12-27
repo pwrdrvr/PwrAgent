@@ -13,6 +13,9 @@ export type Problem = { at: number; reason: string };
 /** What the Keychain says of a saved sign-in. Only Swift can read it. */
 export type SavedSignIn = { saved: boolean; since?: number };
 
+/** This iPhone's account at PwrDrvr Connect. */
+export type ConnectAccount = { signedIn: false } | { signedIn: true; workspace: string; since: number };
+
 /** What this phone knows of one paired computer. Nothing here is a guess. */
 export type Connection = {
   state: ConnectionState;
@@ -70,6 +73,12 @@ export function explain(reason: string, name: string): { what: string; todo: str
         + " If it does, install matching PwrAgent versions on both." };
     case "sign-in": return { what: "Cloudflare Access asked for a new sign-in.", todo: "Sign in to reconnect." };
     case "cancelled": return { what: "The sign-in was not finished.", todo: "Choose Sign in to try again." };
+    case "connect-offline": return { what: name + " is not online at PwrDrvr Connect.", todo: awake };
+    case "connect-no-answer": return { what: name + " did not answer through PwrDrvr Connect in time.", todo: awake };
+    case "connect-limit": return { what: "PwrDrvr Connect allows no more connections for now.",
+      todo: "Sign in to Cloudflare Access, or wait a few minutes." };
+    case "connect-failed": return { what: "PwrDrvr Connect could not make the connection.",
+      todo: "PwrAgent tries again by itself. You can also sign in to Cloudflare Access." };
     case "failed": return { what: "The connection could not be made.", todo: awake };
     case "identity": return { what: "This iPhone’s key no longer matches the one " + name + " approved.",
       todo: "Forget " + name + " here, then pair it again." };
@@ -80,6 +89,17 @@ export function explain(reason: string, name: string): { what: string; todo: str
     case "wire-ERR_PEER_REVOKED": return { what: name + " refused this iPhone.",
       todo: "Forget " + name + " here, then pair it again if you still want access." };
     default: return { what: "The connection ended.", todo: "PwrAgent tries again by itself. " + awake };
+  }
+}
+
+/** Why signing in to PwrDrvr Connect, or out of it, did not work. */
+export function accountProblem(reason: string) {
+  switch (reason) {
+    case "cancelled": return "The sign-in was not finished.";
+    case "connect-denied": return "The sign-in was refused in the browser.";
+    case "storage": return "This iPhone could not read its saved sign-in. Unlock it and try again.";
+    case "no-internet": return "This iPhone is offline. Check Wi-Fi or cellular data.";
+    default: return "PwrDrvr Connect did not answer. Check your connection and try again.";
   }
 }
 
