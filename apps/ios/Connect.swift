@@ -130,6 +130,8 @@ final class ConnectRelay {
   private var heard = true
   private var over: Error?
   private var pings: Task<Void, Never>?
+  /// The link that carried records is gone, and the session with it.
+  private var leaving = false
   private let started = clock.now
 
   private var items: [Item] = []
@@ -192,7 +194,7 @@ final class ConnectRelay {
     if outbound == .direct {
       return try await withCheckedThrowingContinuation { done in
         sending = done
-        if link?.send(data) != true { finish(ConnectFailure.ended) }
+        if link?.send(data) != true { lost() }
       }
     }
     writing = true
@@ -307,7 +309,7 @@ final class ConnectRelay {
   }
 
   private func again() {
-    guard over == nil, let direct else { return }
+    guard over == nil, !leaving, let direct else { return }
     trying?.cancel()
     let wait = Self.waits[min(failures, Self.waits.count - 1)]
     trying = Task { [weak self] in
@@ -350,7 +352,18 @@ final class ConnectRelay {
     link?.stop()
     link = nil
     up = nil
-    if inbound != .relay || outbound != .relay { return finish(ConnectFailure.ended) }
+    if inbound != .relay || outbound != .relay {
+      guard !leaving else { return }
+      leaving = true
+      // A computer that removes this iPhone ends both, and says why on the relay
+      // alone. The page forgets what it has only when it hears that reason.
+      pull()
+      Task { [weak self] in
+        try? await Task.sleep(for: .seconds(1))
+        self?.finish(ConnectFailure.ended)
+      }
+      return
+    }
     failures += 1
     again()
   }

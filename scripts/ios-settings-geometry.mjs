@@ -28,6 +28,8 @@ export async function openViewer(host, identity, signal, changed, offline) {
   const scene = globalThis.__scene, noop = () => {};
   if (scene.revoked) throw (setTimeout(() => {}), new Error("Could not authenticate computer"));
   identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
+  // The socket only listens once it has sent something.
+  if (scene.way?.startsWith("direct")) identity.socket.send(new Uint8Array(1));
   if (scene.removed) setTimeout(() => offline(new ReadError(0x0203)), 60);
   return {
     navigation: 5, todos: 0, scopes: scene.scopes ?? 15, connect: scene.connect ?? 12, dashboard: !!scene.others, actions: true, routing: true, images: true, launch: true, steer: true,
@@ -68,6 +70,9 @@ const scenes = {
   "connect-problem": { names: ["Studio"], signedOut: true, joins: true, to: "PwrDrvr Connect" },
   connected: { names: ["Studio"], others, open: "Studio" },
   "connected-others": { names: ["Studio"], others, open: "Studio", to: "Other computers through Studio" },
+  relay: { names: ["Studio"], others, account: "Home", signedOut: true, way: "relay", open: "Studio" },
+  "direct-lan": { names: long, others: [], account: "Home", signedOut: true, way: "direct-lan", open: "Avery’s", width: 320, height: 568 },
+  "direct-wan": { names: ["Studio"], others, account: "Home", signedOut: true, way: "direct-wan", open: "Studio" },
   "sign-in": { names: ["Studio"], signedOut: true, open: "Studio" },
   offline: { names: ["Studio"], fail: "access:http-530", open: "Studio" },
   "no-internet": { names: ["Studio"], fail: "access:no-internet", open: "Studio", width: 320, height: 568 },
@@ -97,7 +102,12 @@ async function run(name, scene) {
     window.phoneApp = { version: "0.1.0", build: "1", system: "26.2", preferences: JSON.stringify(scene.preferences ?? {}) };
     const waits = {};
     window.webkit = { messageHandlers: { phone: { postMessage: async ({ action, slot, id, saved, connect }) => {
-      if (connect === "relay") throw new Error("access:connect-sign-in");
+      if (connect === "relay") {
+        if (!scene.way) throw new Error("access:connect-sign-in");
+        if (action === "open") return "ready:direct";
+        if (action !== "next") return "";
+        return !waits[id] && scene.way !== "relay" ? (waits[id] = true, "direct:" + scene.way) : new Promise(() => {});
+      }
       if (connect === "signIn") throw new Error("access:no-internet");
       if (connect) return JSON.stringify(scene.account ? { signedIn: true, workspace: scene.account, since: signedAt } : { signedIn: false });
       if (saved === "size" && !scene.unreadable) return JSON.stringify({ threads: 47, bytes: 6_240_000 });

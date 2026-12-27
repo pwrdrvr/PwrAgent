@@ -520,6 +520,9 @@ function browserSocket(hostname: string) {
   return socket;
 }
 
+// How long a phone waits without a word before it asks whether the link lives.
+const quietMs = 30000;
+
 // The viewer subscribes to one invalidation feed and has at most eight
 // bounded reads in flight. Serialize WebCrypto so counters cannot race.
 export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdentity, signal: AbortSignal,
@@ -556,6 +559,16 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   let probe: { timestamp: number; deadline: number; timeout: ReturnType<typeof setTimeout> } | undefined;
   const ready = Promise.withResolvers<void>();
   const timer = setTimeout(close, 15000);
+  // The computer sends something at least every 20 seconds. A phone's link can
+  // die in a dead zone without a word, so a longer silence is worth a question.
+  let heard = 0, silence: ReturnType<typeof setTimeout> | undefined;
+  function listen(wait = quietMs) {
+    silence = setTimeout(() => {
+      const left = heard + quietMs - performance.now();
+      if (left <= 0) checkLiveness(5000);
+      listen(left > 0 ? left : quietMs);
+    }, wait);
+  }
   function close() { stop(); }
   function stop(refusal?: ReadError) {
     if (stopped) return;
@@ -568,6 +581,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     ws.removeEventListener("close", close);
     ws.removeEventListener("error", close);
     clearTimeout(timer);
+    clearTimeout(silence);
     clearTimeout(probe?.timeout);
     clearTimeout(dashboard?.timeout);
     dashboard = undefined;
@@ -641,6 +655,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       return;
     }
     const rx = keys.rx;
+    heard = performance.now();
     check(bytes.length >= 25 && dataView(bytes).getBigUint64(0) === BigInt(rx.count));
     const plain = await crypto.subtle.decrypt(cipher(bytes.subarray(0, 8), rx.epoch), rx.aes, bytes.subarray(8));
     // Only a count boundary can interrupt a fragmented frame. Never sniff
@@ -660,6 +675,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       keys.scopes = Number(receiveScopes);
       established = true;
       clearTimeout(timer);
+      if ("sign" in pair) listen();
       ready.resolve();
       if (keys.direct) ws.direct!.ready((attempt, payload) => send(1, Pwf3FrameType.Control.CARRIER_SIGNAL, 0, tuple(attempt, payload)));
       return;
