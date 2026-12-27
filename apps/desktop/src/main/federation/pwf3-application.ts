@@ -801,7 +801,27 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     origins,
     history: native.history,
     domain: native.domain,
-    subscriptions: native.subscriptions,
+    subscriptions: {
+      ...native.subscriptions,
+      create<S, T>(view: Parameters<typeof native.subscriptions.create<S, T>>[0]):
+        ReturnType<typeof native.subscriptions.create<S, T>> & { onOwnerReset?(listener: () => void): void } {
+        if (view.topic !== "owner") return native.subscriptions.create(view);
+        // NativeSubscriptionClient handles a reset inside the same stream.
+        // Tell the desktop when the old cursor stops covering this interest,
+        // before the replacement snapshot read can block.
+        let reset: (() => void) | undefined;
+        let started = false;
+        const stream = native.subscriptions.create<S, T>({
+          ...view,
+          read(signal) {
+            if (started) reset?.();
+            started = true;
+            return view.read(signal);
+          },
+        });
+        return Object.assign(stream, { onOwnerReset(listener: () => void) { reset = listener; } });
+      },
+    },
     refreshNative() {
       native.refresh();
       delegation?.refresh();
