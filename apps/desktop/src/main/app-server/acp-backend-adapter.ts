@@ -1,4 +1,5 @@
 import { acpTurnError } from "../acp/acp-turn-error";
+import type { ScheduleSnapshot } from "../acp/antigravity-schedules";
 import { isGrokWakePrompt } from "../acp/grok-native-turn";
 import { readAcpClientInfo } from "../acp/acp-client-info";
 import { buildAgentToolStdioServer } from "../agent-tools/agent-tool-mcp-stdio";
@@ -1864,6 +1865,7 @@ export class AcpBackendAdapter {
   private readonly managedMcpGatewayAvailable: boolean;
   private readonly emit: (event: AgentEvent) => Promise<void>;
   private readonly handleServerRequest: AcpBackendAdapterOptions["handleServerRequest"];
+  private readonly schedules = new Map<string, { client: AcpRuntimeClient; snapshot: ScheduleSnapshot }>();
   private readonly awaitedGrokWakes = new Map<string, AcpRuntimeClient>();
   private readonly acpClients = new Map<AcpClientSlot, AcpClientEntry>();
   // Also records the target of an unconfirmed load. A failed load can have
@@ -3558,6 +3560,10 @@ export class AcpBackendAdapter {
       targetPromptIndex,
     });
     return { ...result, targetPromptIndex };
+  }
+
+  antigravitySchedules(sessionId: string): ScheduleSnapshot | undefined {
+    return this.schedules.get(sessionId)?.snapshot;
   }
 
   isGrokWakePending(sessionId: string): boolean {
@@ -5729,6 +5735,14 @@ export class AcpBackendAdapter {
       onTurnStarted: ({ sessionId, turnId, native }) => {
         if (native) this.options.onFollowUpTurnStarted?.({ backend: agent.backendId, threadId: sessionId, turnId });
         this.notifyAcpSessionTurnStarted(agent.backendId, sessionId, turnId, client);
+      },
+      onAntigravitySchedules: (threadId, snapshot) => {
+        if (snapshot.wakes.length) this.schedules.set(threadId, { client, snapshot });
+        else if (this.schedules.get(threadId)?.client === client) this.schedules.delete(threadId);
+        else return;
+        void this.emit({ backend: agent.backendId, notification: {
+          method: "thread/sessionWakes/updated", params: { threadId, wakes: snapshot.wakes, navigationChanged: true },
+        } }).catch((error: unknown) => acpBackendAdapterLog.warn("Could not publish Antigravity timers", { error: String(error) }));
       },
       onGrokWakePending: (sessionId, pending) => {
         if (pending) this.awaitedGrokWakes.set(sessionId, client);

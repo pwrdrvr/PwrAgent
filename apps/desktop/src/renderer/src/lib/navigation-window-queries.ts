@@ -55,7 +55,7 @@ const OWNER_ROW_CHANGES = new Set([
   "thread/pin/added", "thread/pin/removed", "thread/pin/reordered", "thread/subthreadsCollapsed/updated", "thread/subthreadOrder/updated",
   "thread/settled/updated", "thread/snooze/updated", "thread/operatorRequests/changed",
   "thread/status/changed", "thread/subAgents/updated", "thread/name/updated", "thread/modelSettings/updated",
-  "thread/backgroundTasks/updated", "thread/turnQueue/updated", "navigation/thread/seen", "federation/peerStatus/changed",
+  "thread/backgroundTasks/updated", "thread/sessionWakes/updated", "thread/turnQueue/updated", "navigation/thread/seen", "federation/peerStatus/changed",
   "turn/started", "turn/completed", "turn/failed", "turn/cancelled", "navigation/directoryGitStatus/updated",
   "navigation/threadDirectories/updated",
 ]);

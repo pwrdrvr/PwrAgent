@@ -4,7 +4,7 @@ import { incomingRoute, outgoingRoute, type CollectionRoute } from "@pwragent/fe
 import { failure } from "@pwragent/federation/pwf3/cbor";
 import { decodeWireError, encodeWireError, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
-import { WireErrorCode as E, wireRetryable, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_SCHEDULED_RETURN_VERSION, WireErrorCode as E, wireRetryable, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { describe, descriptionFor, detail, ProfileId } from "@pwragent/shared/contracts/pwf3-registry";
 import { withPullRequestThreadsVersion } from "@pwragent/shared/contracts/pwf3-navigation-fields";
 import { decodeValue, encodeValue, SchemaError } from "@pwragent/shared/contracts/pwf3-schema";
@@ -109,7 +109,7 @@ export class DescribeRpc {
     }
     if (!signal.aborted) {
       const threadsVersion = this.session.profiles?.get(ProfileId.THREADS_CORE) ?? 0;
-      const bytes = result.ok && threadsVersion >= 11 && admittedDescriptions.get(result.value);
+      const bytes = result.ok && threadsVersion >= PWF3_SCHEDULED_RETURN_VERSION && admittedDescriptions.get(result.value);
       this.session.send({ lane: 2, streamId: frame.streamId, flags: 0, frameType: result.ok ? 2 : 3,
         payload: !result.ok ? encodeWireError(result.error)
           : bytes ? Buffer.concat([Buffer.from([0xa1, 1]), bytes])

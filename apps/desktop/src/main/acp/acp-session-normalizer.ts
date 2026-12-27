@@ -1,3 +1,4 @@
+import { antigravityScheduleLabel } from "./antigravity-schedules";
 import { threadTurnError, turnFailureEntry } from "@pwragent/shared/turn-error";
 import { isGrokWakeFailure, isGrokWakePrompt } from "./grok-native-turn.js";
 import { createHash } from "node:crypto";
@@ -4174,6 +4175,7 @@ function toolActivity(
   const displayCommand = rawCommand ?? invocation;
   const titleText = unwrapAutomaticAcpTitle(readString(update.update, "title"));
   const titleCandidate =
+    (fileEditOptions?.antigravity ? antigravityScheduleLabel(update.update) : undefined) ??
     mcpToolLabel ??
     description ??
     titleText ??

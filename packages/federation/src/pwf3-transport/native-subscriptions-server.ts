@@ -1,4 +1,4 @@
-import { Pwf3FrameType, Pwf3ProfileId, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_SCHEDULED_RETURN_VERSION, Pwf3FrameType, Pwf3ProfileId, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import {
   PeerRole, resolvePwf3Stream, validatePwf3Request,
 } from "@pwragent/shared/contracts/pwf3-registry";
@@ -207,7 +207,7 @@ export class NativeSubscriptionServer {
     try {
       if (leg) {
         watchSubscription(leg.next, leg.outgoing, task.signal, (type, fields) => {
-          if (type === EVENT_BATCH && op.variant === "collection" && threadsVersion < 11 && op.streamItemSchema) {
+          if (type === EVENT_BATCH && op.variant === "collection" && threadsVersion < PWF3_SCHEDULED_RETURN_VERSION && op.streamItemSchema) {
             const decoded = decodeValue(op.streamItemSchema, fields) as Record<string, unknown>;
             return send(type, withPullRequestThreadsVersion(threadsVersion, () =>
               encodeValue(op.streamItemSchema!, { ...decoded, subId })));

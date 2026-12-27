@@ -5378,6 +5378,7 @@ class DesktopAppServerService {
           ...(thread.threadStatus === "active" ? { threadStatus: undefined } : {}),
           ...(thread.hasActiveSubAgent ? { hasActiveSubAgent: false } : {}),
           ...(thread.hasBackgroundTasks ? { hasBackgroundTasks: false } : {}),
+          ...(thread.scheduledReturn ? { scheduledReturn: undefined } : {}),
           federation: {
             ...thread.federation!,
             peerStatus: "disconnected" as const,

@@ -99,6 +99,7 @@ import {
   isSidebarResizing,
   subscribeSidebarResizing,
 } from "../../lib/sidebar-resize-signal";
+import { ScheduledReturn } from "./ScheduledReturn";
 import { ThinkingScanner } from "./ThinkingScanner";
 import { agentCommandPreview } from "./BackgroundTerminalsView";
 import type { AgentCommandsStatus, ThreadViewportState } from "../../lib/useThreadSessionState";
@@ -641,6 +642,12 @@ export function TranscriptList(props: TranscriptListProps) {
   const pendingAssistantPreview = usePendingMarkdownPreview(props.threadId, props.pendingAssistantMessage);
   const pendingPosition = usePendingMessagePosition(pendingAssistantPreview, props.parentThreadBackend, props.threadId);
   const skills = props.skills ?? EMPTY_SKILLS;
+  const scheduledReturn = props.prContextThread?.scheduledReturn;
+  const peerStatus = props.prContextThread?.federation?.peerStatus;
+  const waitingForTimer = scheduledReturn?.waiting && (!peerStatus || peerStatus === "connected")
+    && (!props.pendingStatusText || props.pendingStatusText === "Thinking")
+    && !props.pendingRequest && !props.pendingUserInput && !props.pendingMcpInteraction;
+  const showPendingLine = Boolean(waitingForTimer || props.pendingStatusText || props.runningTurnUsageText);
   const agentCommandsStatus = props.pendingStatusText
     ? undefined
     : props.agentCommandsStatus;
@@ -850,8 +857,7 @@ export function TranscriptList(props: TranscriptListProps) {
       props.pendingRequest ||
       props.pendingMcpInteraction ||
       props.pendingUserInput ||
-      props.pendingStatusText ||
-      props.runningTurnUsageText ||
+      showPendingLine ||
       agentCommandsStatus
   );
   const pendingRequestActions = useMemo(
@@ -1180,7 +1186,7 @@ export function TranscriptList(props: TranscriptListProps) {
   [pendingPosition, transcriptRenderItems]);
   const visibleItemCount =
     transcriptEntries.length +
-    (props.pendingStatusText || props.runningTurnUsageText ? 1 : 0) +
+    (showPendingLine ? 1 : 0) +
     (agentCommandsStatus ? 1 : 0) +
     (props.pendingRequest ? 1 : 0) +
     (props.pendingMcpInteraction ? 1 : 0) +
@@ -2191,6 +2197,7 @@ export function TranscriptList(props: TranscriptListProps) {
     props.pendingMcpInteraction,
     props.pendingUserInput,
     props.pendingStatusText,
+    waitingForTimer,
     props.prependAnchorId,
     props.runningTurnUsageText,
     props.restoredViewport,
@@ -2486,7 +2493,7 @@ export function TranscriptList(props: TranscriptListProps) {
           glued={isGluedToBottomRef}
           onWindowCommit={onWindowCommit}
         >
-          {props.pendingStatusText || props.runningTurnUsageText ? (
+          {showPendingLine ? (
             /*
               The thinking line is a live region (role="status"), and
               role="status" is not a permitted owned child of the
@@ -2532,8 +2539,12 @@ export function TranscriptList(props: TranscriptListProps) {
                   }`}
                   role="status"
                 >
-                  {props.pendingStatusText ? <ThinkingScanner /> : null}
-                  {props.pendingStatusText ? <span>{props.pendingStatusText}</span> : null}
+                  {waitingForTimer ? <ScheduledReturn schedule={scheduledReturn} /> : props.pendingStatusText ? (
+                    <>
+                      <ThinkingScanner />
+                      <span>{props.pendingStatusText}</span>
+                    </>
+                  ) : null}
                   {props.runningTurnUsageText ? (
                     <span className="transcript-list__pending-usage">
                       {props.runningTurnUsageText}

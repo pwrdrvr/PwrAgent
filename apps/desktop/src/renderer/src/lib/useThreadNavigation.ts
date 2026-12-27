@@ -1247,6 +1247,9 @@ function threadSummariesEqual(
     left.hasActiveSubAgent === right.hasActiveSubAgent &&
     left.hasBackgroundTasks === right.hasBackgroundTasks &&
     left.hasAgentCommands === right.hasAgentCommands &&
+    left.scheduledReturn?.at === right.scheduledReturn?.at &&
+    left.scheduledReturn?.recurring === right.scheduledReturn?.recurring &&
+    left.scheduledReturn?.waiting === right.scheduledReturn?.waiting &&
     left.gitBranch === right.gitBranch &&
     left.observedGitBranch === right.observedGitBranch &&
     left.primaryGitRepository === right.primaryGitRepository &&

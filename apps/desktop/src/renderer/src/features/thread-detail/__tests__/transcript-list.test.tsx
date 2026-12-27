@@ -2931,6 +2931,29 @@ Implementation notes remain in a readable bubble.`;
     );
   });
 
+  it("shows a timer only while waiting and restores Thinking when work resumes", () => {
+    const at = Date.now() + 960_000;
+    const view = (waiting: boolean) => (
+      <TranscriptList
+        entries={[{ type: "message", id: "start", role: "user", text: "Check the build" }]}
+        prContextThread={{
+          id: "timer", source: "acp:antigravity", title: "Build", titleSource: "explicit",
+          inbox: { inInbox: false }, linkedDirectories: [], scheduledReturn: { at, recurring: false, waiting },
+        }}
+        loading={false}
+        loadingMore={false}
+        pendingStatusText="Thinking"
+        threadId="timer"
+        onLoadOlder={async () => undefined}
+      />
+    );
+    const { rerender } = render(view(true));
+    expect(screen.getByRole("status")).toHaveTextContent("Coming back in about 16 min");
+    expect(screen.getByRole("status").querySelector(".thinking-scanner")).toBeNull();
+    rerender(view(false));
+    expect(screen.getByRole("status")).toHaveTextContent("Thinking");
+  });
+
   it("sweeps the pending line in neutral for a peer's turn", () => {
     // Same vocabulary as the thread row's mark and the Attention readouts:
     // the accent holds the app open, a peer's turn does not. The scanner

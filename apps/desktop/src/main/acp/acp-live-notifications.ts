@@ -1,3 +1,4 @@
+import { antigravityScheduleLabel } from "./antigravity-schedules";
 import { TOOL_DETAILS_UNAVAILABLE_LABEL } from "@pwragent/shared/tool-activity-burst";
 import {
   type AppServerNotification,
@@ -440,7 +441,8 @@ export function acpToolUpdateNotifications(params: {
     return [];
   }
 
-  const item = liveItemForAcpToolUpdate(params.update);
+  const schedule = params.backendId === "acp:antigravity" ? antigravityScheduleLabel(params.update) : undefined;
+  const item = liveItemForAcpToolUpdate(schedule ? { ...params.update, title: schedule } : params.update);
   if (!item) {
     return [];
   }

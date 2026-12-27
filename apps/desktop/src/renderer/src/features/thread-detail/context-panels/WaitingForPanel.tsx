@@ -493,6 +493,7 @@ function describeRowHold(wake: ThreadPendingWake, canSend: boolean): string | un
     if (wake.kind === "held_message") return "Held while this thread is locked; unlocking sends it.";
     // Claude's own task and wakes run on; the turn each would start waits.
     if (wake.kind === "backend_task") return "It keeps running. Claude's answer waits until the thread is unlocked.";
+    if (wake.kind === "backend_wake" && wake.wake.origin === "antigravity_schedule") return "This timer runs inside Antigravity.";
     if (wake.kind === "backend_wake") return "If it fires while this thread is locked, Claude's turn waits until it is unlocked.";
     return "Held while this thread is locked.";
   }
@@ -690,6 +691,7 @@ function describeWake(
     case "backend_wake": {
       const { lead, when } = describeBackendWakeTitle(wake, now);
       const prompt = describeBackendWakePrompt(wake);
+      const agent = wake.wake.origin === "antigravity_schedule" ? "Antigravity" : "Claude";
       return {
         icon: wake.wake.recurring ? <HistoryIcon size={12} /> : <ClockIcon size={12} />,
         title: when ? <>{lead}<span className="waiting-for-panel__when">{when}</span></> : lead,
@@ -697,10 +699,10 @@ function describeWake(
         sub: (
           <>
             <span className="waiting-for-panel__quote">{`“${clipText(prompt, 90)}” `}</span>
-            {"Claude scheduled this itself. Ask Claude to cancel it."}
+            {`${agent} scheduled this itself. Ask ${agent} to cancel it.`}
             {rowHold ? <span className="waiting-for-panel__held">{` ${rowHold}`}</span> : null}
             <span className="waiting-for-panel__transient">
-              {` Ends if ${ownerLabel ?? "PwrAgent"} quits or Claude restarts.`}
+              {` Ends if ${ownerLabel ?? "PwrAgent"} quits or ${agent} restarts.`}
             </span>
           </>
         ),
@@ -723,6 +725,13 @@ function describeWake(
 /** A wake-up by its time, a cron by its schedule. `when` is a time still ahead. */
 function describeBackendWakeTitle(wake: BackendWake, now: number): { lead: string; when?: string } {
   const { wake: scheduled } = wake;
+  if (scheduled.origin === "antigravity_schedule") {
+    if (scheduled.recurring) return { lead: `Antigravity repeats on ${scheduled.schedule}` };
+    if (wake.wakesAt === undefined) return { lead: "Antigravity check-in scheduled" };
+    return wake.wakesAt > now
+      ? { lead: "Antigravity check-in around ", when: formatWatchTime(wake.wakesAt, now) }
+      : { lead: "Antigravity check-in due" };
+  }
   if (scheduled.recurring) {
     const schedule = scheduled.humanSchedule?.trim();
     return { lead: schedule ? `Claude repeats ${lowerFirst(schedule)}` : `Claude repeats on ${scheduled.schedule || "a schedule"}` };

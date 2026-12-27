@@ -417,6 +417,7 @@ const NAVIGATION_THREAD_SUMMARY_ARBITRARY: SchemaArbitrary<NavigationThreadSumma
   hasActiveSubAgent: fc.boolean(),
   hasBackgroundTasks: fc.boolean(),
   hasAgentCommands: fc.boolean(),
+  scheduledReturn: fc.record({ at: fc.nat(), recurring: fc.boolean(), waiting: fc.boolean() }),
   inbox: fc.constant({ inInbox: true, reason: "updated-since-seen" as const, unreadCount: 2 }),
   primaryGitRepository: fc.constant("github.com/pwrdrvr/PwrAgent"),
   prAutoDispatchEnabled: fc.boolean(),

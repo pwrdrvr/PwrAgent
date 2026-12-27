@@ -15722,17 +15722,20 @@ export class DesktopBackendRegistry {
       const hasActiveSubAgent = activeOwners.has(key);
       const hasBackgroundTasks = backgroundTaskOwners.has(key);
       const hasAgentCommands = agentCommandOwners.has(key);
+      const scheduledReturn = this.getScheduledReturn(thread);
       if (
         thread.hasActiveSubAgent === hasActiveSubAgent
         && Boolean(thread.hasBackgroundTasks) === hasBackgroundTasks
         && Boolean(thread.hasAgentCommands) === hasAgentCommands
+        && thread.scheduledReturn === scheduledReturn
       ) return thread;
-      const { hasBackgroundTasks: _previous, hasAgentCommands: _previousCommands, ...rest } = thread;
+      const { hasBackgroundTasks: _previous, hasAgentCommands: _previousCommands, scheduledReturn: _previousReturn, ...rest } = thread;
       return {
         ...rest,
         hasActiveSubAgent,
         ...(hasBackgroundTasks ? { hasBackgroundTasks: true } : {}),
         ...(hasAgentCommands ? { hasAgentCommands: true } : {}),
+        ...(scheduledReturn ? { scheduledReturn } : {}),
       };
     });
   }
@@ -18175,11 +18178,13 @@ export class DesktopBackendRegistry {
     },
   });
 
-  /**
-   * Turns a backend scheduled in its own live process, from memory. Only
-   * Claude schedules them: its /loop wake-ups and session crons.
-   */
+  /** Compact timer state for list rows and independently loaded selected detail. */
+  getScheduledReturn(thread: Pick<NavigationThreadSummary, "source" | "id">): NavigationThreadSummary["scheduledReturn"] {
+    return thread.source === "acp:antigravity" ? this.acpBackend.antigravitySchedules(thread.id)?.summary : undefined;
+  }
+
   listBackendWakes(params: { backend: AppServerBackendKind; threadId: string }): AppServerBackendWake[] {
+    if (params.backend === "acp:antigravity") return this.acpBackend.antigravitySchedules(params.threadId)?.wakes ?? [];
     return params.backend === "claude" ? this.claudeBackend.listSessionWakes(params.threadId) : [];
   }
 

@@ -700,14 +700,14 @@ export type AppServerBackgroundTask = {
 
 /**
  * A turn a backend scheduled in its own session and will start by itself:
- * Claude Code's dynamic /loop wake-up (`ScheduleWakeup`) or a session cron
+ * Antigravity's schedule, Claude Code's dynamic /loop wake-up (`ScheduleWakeup`) or a session cron
  * (`CronCreate`). It lives in the backend's process and ends with it, and
  * only the backend's agent can cancel it.
  */
 export type AppServerBackendWake = {
   /** The backend's own id for the wake. */
   id: string;
-  origin: "loop_wakeup" | "cron";
+  origin: "loop_wakeup" | "cron" | "antigravity_schedule";
   /** 5-field cron in the owner's local time. Empty until the backend reports it. */
   schedule: string;
   /** The backend's own wording for a recurring schedule, such as `every 5 minutes`. */
@@ -3774,6 +3774,8 @@ export type AppServerNotification =
       params: {
         threadId: string;
         wakes: AppServerBackendWake[];
+        /** The owner's compact scheduled return also changed, including a clear. */
+        navigationChanged?: boolean;
       };
     }
   | {

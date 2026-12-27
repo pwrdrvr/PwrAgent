@@ -29,8 +29,14 @@ describe("navigation query events", () => {
     expect(navigationInvalidationMayChangeMembership("thread/backgroundTasks/updated")).toBe(false);
   });
 
+  it("refreshes a scheduled return on the row even when the last timer clears", () => {
+    expect(navigationQueryEventRequiresRefresh("thread/sessionWakes/updated", {
+      threadId: "thread", wakes: [], navigationChanged: true,
+    })).toBe(true);
+  });
+
   // Claude's own wake-ups change no row; only the thread's Waiting for list re-reads.
-  it("keeps a backend's scheduled wakes out of the thread list", () => {
+  it("keeps Claude's scheduled wakes out of the thread list", () => {
     expect(navigationQueryEventRequiresRefresh("thread/sessionWakes/updated", { threadId: "thread", wakes: [] })).toBe(false);
     expect(navigationInvalidationMayChangeMembership("thread/sessionWakes/updated")).toBe(false);
   });

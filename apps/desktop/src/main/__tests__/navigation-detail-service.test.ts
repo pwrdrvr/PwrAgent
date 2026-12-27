@@ -188,7 +188,8 @@ describe("NavigationDetailService", () => {
     vi.restoreAllMocks();
   });
 
-  async function selectedWithSubAgents({ gitStatus, backend = "codex", linkedDirectories, checkoutHibernation, codexEnvironmentRuntime }: {
+  async function selectedWithSubAgents({ gitStatus, scheduledReturn, backend = "codex", linkedDirectories, checkoutHibernation, codexEnvironmentRuntime }: {
+    scheduledReturn?: NavigationThreadSummary["scheduledReturn"];
     codexEnvironmentRuntime?: NavigationThreadSummary["codexEnvironmentRuntime"];
     gitStatus?: NavigationDirectoryGitStatus;
     backend?: AppServerBackendKind;
@@ -204,6 +205,7 @@ describe("NavigationDetailService", () => {
     const service = new NavigationDetailService({
       getThreadInfo: () => undefined,
       getCachedThreadSummary: () => selected,
+      getScheduledReturn: () => scheduledReturn,
       getQueuedExecutionModeForThread: () => undefined,
       canonicalizeNavigationThreadPullRequests: async (threads: NavigationThreadSummary[]) => threads,
       hydrateThreadGitWorkingStates: async (threads: NavigationThreadSummary[]) => threads,
@@ -219,6 +221,12 @@ describe("NavigationDetailService", () => {
     expect(Buffer.byteLength(JSON.stringify(detail))).toBeLessThanOrEqual(NAVIGATION_QUERY_MAX_RESULT_BYTES);
     return { service, detail, request };
   }
+
+  it("reads the live timer separately from the cached selected thread", async () => {
+    const scheduledReturn = { at: 960_000, recurring: false, waiting: true };
+    const { detail } = await selectedWithSubAgents({ backend: "acp:antigravity", scheduledReturn });
+    expect(detail.thread?.scheduledReturn).toEqual(scheduledReturn);
+  });
 
   it("preserves inline output for legacy viewers and explains when an upgrade is required", async () => {
     const run = { runId: "run", actionId: "dev", actionName: "Dev", command: "dev", startedAt: 1, status: "exited" as const, output: "done" };

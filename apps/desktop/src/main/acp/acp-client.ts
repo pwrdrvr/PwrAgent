@@ -1,5 +1,6 @@
 import { CompactTurnSteerDeferred } from "@pwragent/owner-core/thread-steer-submission-lifecycle";
 import { acpTurnError } from "./acp-turn-error.js";
+import { AntigravitySchedules, type ScheduleSnapshot } from "./antigravity-schedules.js";
 import { GrokSessionPrompts, GrokTurnTargetChanged, isGrokWakeFailure, isGrokWakePrompt } from "./grok-native-turn.js";
 import { ThreadTurnQueueDispatchBusy } from "@pwragent/owner-core/thread-turn-queue";
 import { createHash, randomUUID } from "node:crypto";
@@ -655,6 +656,7 @@ export type AcpAgentClientOptions = {
   now?: () => number;
   onUnknownModel?: () => void;
   onSessionStartError?: (error: unknown) => Promise<void>;
+  onAntigravitySchedules?: (sessionId: string, snapshot: ScheduleSnapshot) => void;
   onGrokWakePending?: (sessionId: string, pending: boolean) => void;
   onNativeTurnStarted?: (event: { sessionId: string; turnId: string; startedAt: number }) => Promise<void> | void;
   onTurnStarted?: (event: { sessionId: string; turnId: string; native?: boolean }) => void;
@@ -738,6 +740,7 @@ export class AcpAgentClient {
   private readonly jobMonitorCatalogs = new Map<string, AcpJobMonitorCatalog>();
   private readonly grokPrompts = new Map<string, GrokSessionPrompts>();
   private readonly grokBackgroundSessions = new Set<string>();
+  private readonly schedules = new Map<string, AntigravitySchedules>();
   private readonly antigravityBackgroundCommands = new Map<string, Set<string>>();
   private readonly activeTurns = new Map<string, AcpActiveTurn>();
   // Grok advertises commands before session/new tells us their protocol session ID.
@@ -911,6 +914,7 @@ export class AcpAgentClient {
   async initialize(): Promise<void> {
     this.replayKit = await loadAcpReplayKit();
     this.unsubscribeDisconnect = this.options.transport.onDisconnect?.(() => {
+      this.clearSchedules();
       this.failGrokWakes("Grok disconnected during a native turn");
       this.cancelGrokTrustRequests();
       this.wakeIdleOperationWaiter();
@@ -1943,6 +1947,8 @@ export class AcpAgentClient {
     if (this.grokPrompts.get(sessionId)?.awaited.size) this.options.onGrokWakePending?.(sessionId, false);
     this.grokPrompts.delete(sessionId);
     this.grokBackgroundSessions.delete(sessionId);
+    this.schedules.get(sessionId)?.cancel();
+    this.schedules.delete(sessionId);
     this.antigravityBackgroundCommands.delete(sessionId);
   }
 
@@ -2066,6 +2072,7 @@ export class AcpAgentClient {
     await this.mcpBridge?.disposeAll().catch(() => undefined);
     this.grokPrompts.clear();
     this.grokBackgroundSessions.clear();
+    this.clearSchedules();
     this.antigravityBackgroundCommands.clear();
     this.sessionAgentToolCatalogKeys.clear();
     this.sessionMcpServers.clear();
@@ -3426,6 +3433,7 @@ export class AcpAgentClient {
           receivedAt,
           waitingForAgent: true,
         });
+        this.schedules.get(params.sessionId)?.resume();
         this.options.onTurnStarted?.({ sessionId: params.sessionId, turnId });
         this.appendHistoryUpdate(params.sessionId, receivedAt, {
           kind: "pwragent_user_prompt",
@@ -3489,6 +3497,7 @@ export class AcpAgentClient {
           return;
         }
         const cancelled = promptWasCancelled(result);
+        if (cancelled) this.schedules.get(params.sessionId)?.cancel();
         if (activeTurn.pendingSteerHandoff) {
           const handoff = activeTurn.pendingSteerHandoff;
           if (!activeTurn.terminalResponseGraceStarted && isAntigravityPromptEndTurn(result)) {
@@ -3762,6 +3771,7 @@ export class AcpAgentClient {
       if (turn) turn.cancelDelivery = delivery;
       await delivery;
       if (turn) turn.cancelDelivered = true;
+      if (this.activeTurns.get(sessionId) === turn) this.schedules.get(sessionId)?.cancel();
     } catch (error) {
       if (turn && this.activeTurns.get(sessionId) === turn) {
         turn.cancelDelivery = undefined;
@@ -4446,7 +4456,7 @@ export class AcpAgentClient {
       // Publish the restored mode only after the restore reply confirms it.
       return;
     }
-    if (!fromSessionLoad) this.observeNativeBackgroundWork(sessionId, updateKind, update);
+    if (!fromSessionLoad) this.observeNativeBackgroundWork(sessionId, updateKind, update, receivedAt);
     // Only a live update ends the turn. A prompt for an idle-closed session
     // reloads it while the turn is tracked, and session/load replays the
     // earlier turns' terminal updates.
@@ -6666,14 +6676,20 @@ export class AcpAgentClient {
     }
   }
 
+  private clearSchedules(): void {
+    for (const schedules of this.schedules.values()) schedules.cancel();
+    this.schedules.clear();
+  }
+
   private hasNativeBackgroundWork(sessionId: string): boolean {
     const prompts = this.grokPrompts.get(sessionId);
     return Boolean(prompts?.awaited.size || prompts?.schedules.size)
+      || this.schedules.get(sessionId)?.pending === true
       || this.grokBackgroundSessions.has(sessionId) || this.antigravityBackgroundCommands.has(sessionId);
   }
 
   /** Closing either provider's session stops its native background work. */
-  private observeNativeBackgroundWork(sessionId: string, kind: string | undefined, update: Record<string, unknown>): void {
+  private observeNativeBackgroundWork(sessionId: string, kind: string | undefined, update: Record<string, unknown>, receivedAt: number): void {
     if (this.options.backendId === "acp:grok" && kind === "background_tasks" && Array.isArray(update.tasks)) {
       const active = update.tasks.some((task: unknown) => {
         const status = asRecord(task)?.status;
@@ -6682,7 +6698,17 @@ export class AcpAgentClient {
       if (active) this.grokBackgroundSessions.add(sessionId);
       else if (this.grokBackgroundSessions.delete(sessionId)) this.resolveReadyTransfer(sessionId);
     }
-    if (this.options.backendId !== "acp:antigravity" || (kind !== "tool_call" && kind !== "tool_call_update")
+    if (this.options.backendId !== "acp:antigravity") return;
+    let schedules = this.schedules.get(sessionId);
+    if (!schedules && (kind === "tool_call" || kind === "tool_call_update")) {
+      schedules = new AntigravitySchedules((snapshot) => {
+        this.options.onAntigravitySchedules?.(sessionId, snapshot);
+        if (!snapshot.wakes.length) this.resolveReadyTransfer(sessionId);
+      });
+      this.schedules.set(sessionId, schedules);
+    }
+    schedules?.observe(kind, update, receivedAt);
+    if ((kind !== "tool_call" && kind !== "tool_call_update")
       || typeof update.toolCallId !== "string") return;
     const active = this.antigravityBackgroundCommands.get(sessionId);
     if (update.name !== "run_command" && !active?.has(update.toolCallId)) return;

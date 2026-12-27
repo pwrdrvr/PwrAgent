@@ -7,7 +7,7 @@ import { Pwf3GrantScope, Pwf3ProfileId, WireErrorCode as E } from "@pwragent/sha
 import {
   desktopEntry,
   pullRequest,
-  stripV11PullRequestFromDesktopEntry,
+  compatibleDesktopEntry,
   withPullRequestThreadsVersion,
 } from "@pwragent/shared/contracts/pwf3-navigation-fields";
 import { PeerRole, type Dispatch, type DomainRead } from "@pwragent/shared/contracts/pwf3-registry";
@@ -304,14 +304,19 @@ describe("PWF3 git-write, PR merge, and viewer desktop peer ops (MBT, DST, scali
       orderKey: "a",
     });
     const entryV11 = makeEntry(prWithV11);
-    const downgraded = stripV11PullRequestFromDesktopEntry(entryV11);
+    const row = decodeValue(desktopEntry, entryV11);
+    const scheduledReturn = { at: 960_000, recurring: false, waiting: true };
+    const timed = encodeValue(desktopEntry, { ...row, fields: { ...row.fields, scheduledReturn } });
+    expect(decodeValue(desktopEntry, compatibleDesktopEntry(timed, 19)).fields.scheduledReturn).toEqual(scheduledReturn);
+    expect(compatibleDesktopEntry(timed, 18)).toEqual(entryV11);
+    const downgraded = compatibleDesktopEntry(entryV11, 10);
     expect(downgraded).not.toBe(entryV11);
     const decodedDowngraded = decodeValue(desktopEntry, downgraded);
     expect(decodedDowngraded.fields.prs?.[0]?.mergeProtectionBlocked).toBeUndefined();
     expect(decodedDowngraded.fields.prs?.[0]?.viewerCanMergeAsAdmin).toBeUndefined();
     const { mergeProtectionBlocked: _b, viewerCanMergeAsAdmin: _a, ...prWithoutV11 } = prWithV11;
     const entryV10 = makeEntry(prWithoutV11);
-    expect(stripV11PullRequestFromDesktopEntry(entryV10)).toBe(entryV10);
+    expect(compatibleDesktopEntry(entryV10, 10)).toBe(entryV10);
 
     // Live PWF3 v10 link strips keys 36-37 on git.pullRequests wire replies while v11 preserves them.
     const framesV10: Uint8Array[] = [];
