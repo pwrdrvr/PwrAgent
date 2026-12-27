@@ -1,4 +1,4 @@
-import type { OwnerEvent } from "@pwragent/shared/contracts/pwf3-registry";
+import { OWNER_INTEREST_VERSIONS, type OwnerEvent } from "@pwragent/shared/contracts/pwf3-registry";
 import { isDeepStrictEqual } from "node:util";
 import { OwnerDirectory, type DirectoryRow, type DirectorySink } from "@pwragent/owner-core/owner-directory";
 import { directorySummary } from "./pwf3-directory";
@@ -8,7 +8,12 @@ import type { LinkOpen } from "@pwragent/shared/contracts/pwf3-registry";
 import { TranscriptDelivery } from "./transcript-delivery";
 import { FederationCoordinator, type OwnerEngineProvider } from "./federation-coordinator";
 import { LegacyV2Engine } from "./legacy-thread-engine";
+import { NAVIGATION_EVENT_METHODS, navigationInvalidationForLocalEvent } from "./navigation-invalidation";
 import { Pwf3Engine } from "./pwf3-thread-engine";
+import { NativePendingRequests } from "./native-pending-requests";
+import { starMapEntryEvents, starMapWireEntries } from "./pwf3-star-map-feed";
+import { subAgentActivityNotice } from "./pwf3-sub-agent-activity-feed";
+import { threadListNotice, threadListRefreshNotice } from "./pwf3-thread-list-feed";
 import { admittedDetails, admittedQueues, detailReadKey, queueReadKey } from "../app-server/detail-admission";
 import { NAVIGATION_REMOTE_OWNER_MAX_BYTES } from "@pwragent/shared/navigation-remote-owner";
 import { localDetailContext, localEngine, localSidebarContext, ownerCapabilities } from "../app-server/owner-capabilities";
@@ -99,7 +104,6 @@ import type {
 import { CHECKOUT_FEDERATION_METHOD } from "../resource-checkouts/resource-checkout-service";
 import { recorder as appRecorder, type QueueMode } from "@pwragent/shared/app-observability";
 import { FACTORY_CPU_FEDERATION_METHOD, registerFactoryCpuFederationHandler } from "../resource-checkouts/factory-cpu-federation";
-import { readDirectoryGitRevisions } from "@pwragent/shared/navigation-metadata-dependencies";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
 import { FederationRoleDeniedError } from "@pwragent/federation/federation-router";
 import { REMOTE_PROJECT_MANAGEMENT_CAPABILITY, type RemoteProjectRequest, type RemoteProjectResult } from "@pwragent/shared/contracts/remote-projects";
@@ -272,7 +276,7 @@ import {
   FEDERATION_HEALTH_CHANGED_METHOD,
   FEDERATION_SHUTDOWN_CHANGED_METHOD,
 } from "@pwragent/shared/contracts/federation";
-import { NAVIGATION_DIRECTORY_SET_CHANGED_METHOD, NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD, NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD, readNavigationSidebarEnrichmentRows } from "@pwragent/shared/navigation-query-events";
+import { NAVIGATION_DIRECTORY_SET_CHANGED_METHOD } from "@pwragent/shared/navigation-query-events";
 import { THREAD_TODO_FEED_ACKNOWLEDGED_METHOD } from "@pwragent/shared/thread-todo-feed";
 import { mcpConnectionsForPeer } from "@pwragent/shared/contracts/mcp-connections";
 import { projectThreadDisplayEvent } from "../app-server/thread-display-events";
@@ -414,7 +418,6 @@ import {
   type FederationTarget,
 } from "@pwragent/shared/contracts/federation";
 import {
-  NAVIGATION_INVALIDATION_IDENTITY_MAX_LENGTH,
   navigationInvalidationMayChangeMembership,
   navigationQueryEventRequiresRefresh,
 } from "@pwragent/shared/navigation-query-events";
@@ -531,7 +534,7 @@ import {
 } from "@pwragent/shared/contracts/federation-short-names";
 import { getDesktopBackendRegistry } from "../app-server/backend-registry";
 import { markLocalThreadSeen } from "../app-server/mark-local-thread-seen";
-import { SETTLE_DIRECTORY_UNPINNED_MAX_THREADS, threadArchiveRefusalText } from "@pwragent/shared/contracts/thread-settle";
+import { threadArchiveRefusalText } from "@pwragent/shared/contracts/thread-settle";
 import { archiveLocalThreadUnlessBusy } from "../app-server/thread-archive-refusal";
 import {
   afterLocalThreadParentChanged,
@@ -1058,76 +1061,14 @@ type DesiredEventSubscription = {
   eventClassSelections?: FederationEventSubscription["eventClassSelections"];
 };
 
+export { navigationInvalidationForLocalEvent };
+
 type RelayedEventSubscription = IncomingEventSubscription & {
   eventStream?: { protocol: 1; subscriptionId: string; fileChangeDeltaParts?: true; planStepChanges?: true };
   starMapBootstrap?: FederationBootstrapCursor;
   sourceInstanceId: FederationInstanceId;
   subscriberInstanceId: FederationInstanceId;
 };
-
-const NAVIGATION_EVENT_METHODS = new Set<string>([
-  NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD,
-  "thread/rewound",
-  "thread/dependencies/updated",
-  "thread/scheduledAction/updated",
-  "automation/run/transcript/updated",
-  "automation/run/updated",
-  "directory/pin/added",
-  "directory/pin/removed",
-  "directory/pin/reordered",
-  "directory/threadsCollapsed/updated",
-  "directory/settledCollapsed/updated",
-  "directory/snoozedCollapsed/updated",
-  "directory/forgeAutomation/updated",
-  "navigation/directoryGitStatus/updated",
-  "navigation/threadDirectories/updated",
-  "navigation/threadGitWorkingState/updated",
-  "navigation/providerThreads/refreshed",
-  "navigation/thread/seen",
-  "navigation/directory/seen",
-  "navigation/directory/removed",
-  "pullRequest/status/updated",
-  "thread/acpRuntime/updated",
-  "thread/agent/updated",
-  "thread/archived",
-  "thread/automations/updated",
-  "thread/backgroundTasks/updated",
-  "thread/checkoutHibernation/updated",
-  "thread/codexEnvironment/updated",
-  "thread/codexInvalidIdRecovery/updated",
-  "thread/executionMode/queueCleared",
-  "thread/executionMode/queued",
-  "thread/executionMode/updated",
-  "thread/lock/updated",
-  "thread/modelSettings/updated",
-  "thread/name/updated",
-  "thread/parent/cleared",
-  "thread/parent/set",
-  "thread/pin/added",
-  "thread/pin/removed",
-  "thread/pin/reordered",
-  "thread/reactions/updated",
-  "thread/settled/updated",
-  "thread/snooze/updated",
-  "thread/prAutoDispatch/pendingUpdated",
-  "thread/prAutoDispatch/updated",
-  "thread/prWatches/updated",
-  "thread/pullRequests/updated",
-  "thread/sessionWakes/updated",
-  "thread/started",
-  "thread/status/changed",
-  "thread/subAgents/updated",
-  "thread/taskMonitorWakeGuard/updated",
-  "thread/subthreadOrder/updated",
-  "thread/subthreadsCollapsed/updated",
-  "thread/turnQueue/reordered",
-  "thread/turnQueue/updated",
-  "thread/unarchived",
-  "turn/cancelled",
-  "turn/completed",
-  "turn/failed",
-  "turn/started",
-]);
 
 export function federationEventClassForMethod(
   method: string,
@@ -1199,60 +1140,6 @@ export function unsequencedFederationEventPayload(event: AgentEvent): AgentEvent
     backend: event.backend,
     notification: event.notification,
     ...pickFederatedAgentEventFields(event),
-  };
-}
-
-/**
- * The `navigation/invalidated` a local event sends navigation subscribers,
- * if any. Never the source payload: turn output, queue input, agent
- * configuration and complete child orders belong to exact detail demand.
- * Identity fields are bounded independently of the provider's payload.
- */
-export function navigationInvalidationForLocalEvent(event: AgentEvent): AgentEvent | undefined {
-  if (!NAVIGATION_EVENT_METHODS.has(event.notification.method)
-    || (event.notification.method === "thread/subAgents/updated"
-      && !navigationQueryEventRequiresRefresh(event.notification.method, event.notification.params))) {
-    return undefined;
-  }
-  const params = event.notification.params as Record<string, unknown>;
-  const thread = params.thread as Record<string, unknown> | undefined;
-  const action = params.action as Record<string, unknown> | undefined;
-  const identity = (value: unknown): string | undefined =>
-    typeof value === "string" && value.length <= NAVIGATION_INVALIDATION_IDENTITY_MAX_LENGTH ? value : undefined;
-  return {
-    backend: event.backend,
-    ...(event.navigationDirectoryScope ? { navigationDirectoryScope: event.navigationDirectoryScope } : {}),
-    notification: {
-      method: "navigation/invalidated",
-      params: {
-        // Sparse pin consumers can exist without an owner sidebar. They still
-        // need a row hint on resume, even when nobody is watching a live index.
-        sourceMethod: event.notification.method === "thread/started" && params.navigationChanged === false
-          ? NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD : event.notification.method,
-        // Older viewers still receive the notice. Current viewers can refresh
-        // selected detail without marking collections stale.
-        ...(event.notification.method === "thread/prWatches/updated" && event.notification.params.ciWatchMarksChanged === false
-          ? { ciWatchMarksChanged: false as const } : {}),
-        ...(event.notification.method === "navigation/threadGitWorkingState/updated"
-          ? { worktreePath: identity(params.worktreePath) } : {}),
-        threadId: identity(params.threadId ?? thread?.id ?? action?.threadId),
-        // One Settle or Snooze commit can change many threads; each moves a page anchor.
-        ...((event.notification.method === "thread/settled/updated"
-          || event.notification.method === "thread/snooze/updated") && Array.isArray(params.threadIds)
-          ? { threadIds: params.threadIds.slice(0, SETTLE_DIRECTORY_UNPINNED_MAX_THREADS).map(identity).filter((id): id is string => Boolean(id)) } : {}),
-        ...(event.notification.method === "thread/settled/updated" && params.settledAt !== undefined
-          ? { settled: true } : {}),
-        ...(event.notification.method === "navigation/directoryGitStatus/updated"
-          || event.notification.method === "directory/forgeAutomation/updated"
-          ? { directoryKey: identity(params.directoryKey) } : {}),
-        ...(event.notification.method === "navigation/directoryGitStatus/updated"
-          ? { directoryGitRevisions: readDirectoryGitRevisions(params.directoryGitRevisions) } : {}),
-        ...(event.notification.method === NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD
-          ? { sidebarEnrichmentRows: readNavigationSidebarEnrichmentRows(params.sidebarEnrichmentRows) } : {}),
-        automationId: identity(params.automationId),
-        runId: identity(params.runId),
-      },
-    },
   };
 }
 
@@ -2715,7 +2602,14 @@ export class DesktopFederationRuntime {
       this.directorySetWatches.set(instanceId, watch);
       this.sendDirectorySetSubscriptions();
     }
-    return watch.live ? { generation: watch.generation } : undefined;
+    const native = this.nativeWatches.get(instanceId)?.get("directory_set")?.acknowledged;
+    return watch.live || native ? { generation: watch.generation } : undefined;
+  }
+
+  /** What was read before this point may miss a change. */
+  private moveDirectorySetWatch(instanceId: FederationInstanceId): void {
+    const watch = this.directorySetWatches.get(instanceId);
+    if (watch) watch.generation = ++this.directorySetGeneration;
   }
 
   private sendDirectorySetSubscriptions(): void {
@@ -7442,7 +7336,8 @@ export class DesktopFederationRuntime {
                   return this.shutdown.scheduleDrain(drainMs, authorized, () => app.quit());
                 },
               },
-              ownerState: topic => topic === "shutdown" ? this.shutdown.localNotice() : this.nativeIdentity(),
+              ownerState: (topic, after) => topic === "star_map" ? this.nativeStarMap(after)
+                : topic === "shutdown" ? this.shutdown.localNotice() : this.nativeIdentity(),
               adminHost: {
                 membership: async (input, viewer) => {
                   if (input.peerId !== viewer || !input.member || !input.declaredRole
@@ -10906,6 +10801,7 @@ export class DesktopFederationRuntime {
   ): void {
     if (entries.length) this.arrangementBootstrap.invalidate();
     if (!this.router || entries.length === 0) return;
+    for (const event of starMapEntryEvents(entries)) this.application?.publisher.ownerChanged(event);
     for (const [subscriberInstanceId, subscription] of
       this.incomingEventSubscriptions) {
       if (!subscription.eventClasses.has("star_map")) {
@@ -11005,6 +10901,20 @@ export class DesktopFederationRuntime {
           error: error instanceof Error ? error.message : String(error),
         });
       });
+  }
+
+  /** One page of the arrangement, for a native viewer that opens its map. */
+  private async nativeStarMap(after?: string): Promise<OwnerEvent> {
+    if (!isAppStateInitialized()) return { interest: "star_map" };
+    const { entries, nextKey } = await getDesktopOverlayStore().readStarMapArrangementPage(after);
+    return { interest: "star_map", entries: starMapWireEntries(entries), ...(nextKey && { next: nextKey }) };
+  }
+
+  private async mergeRemoteStarMapEntries(entries: StarMapArrangementEntry[]): Promise<void> {
+    const { accepted } = await getDesktopOverlayStore().mergeStarMapArrangement(entries);
+    if (accepted.length === 0) return;
+    this.arrangementBootstrap.invalidate();
+    this.publishStarMapArrangementChanged(accepted);
   }
 
   private applyStarMapArrangement(
@@ -11372,15 +11282,17 @@ export class DesktopFederationRuntime {
     instanceId: FederationInstanceId,
     connectedPeer?: { target: FederationRemoteTarget; capabilities: FederationCapability[] },
   ): boolean {
-    // Navigation-only subscriptions have no stream acknowledgement. Require a
-    // successful send and a connected, capable owner; sequenced streams must
-    // additionally have recovered any detected gap.
-    return this.sentNavigationSubscriptions.has(instanceId)
+    // Legacy navigation-only subscriptions have no stream acknowledgement.
+    // Require a successful send and a connected, capable owner; sequenced
+    // streams must additionally have recovered any detected gap. A native owner
+    // acknowledges its thread-list watch, or announces no rows at all.
+    const native = Boolean(this.nativeWatches.get(instanceId)?.get("thread_list")?.acknowledged);
+    return (native || this.sentNavigationSubscriptions.has(instanceId))
       && Boolean(this.desiredEventSubscriptions.get(REMOTE_THREAD_SUMMARY_EVENT_CONSUMER_ID)
         ?.get(instanceId)?.eventClasses.has("navigation"))
       && (connectedPeer ? [connectedPeer] : this.connectedPeerTargets()).some((peer) => peer.target.instanceId === instanceId
         && peer.capabilities.includes("event_subscriptions"))
-      && (!this.desiredEventStreams.has(instanceId) || this.receivedEventStreams.has(instanceId));
+      && (native || !this.desiredEventStreams.has(instanceId) || this.receivedEventStreams.has(instanceId));
   }
 
   private readonly nativeWatches = new Map<string, Map<NativeWatchTopic, {
@@ -11394,7 +11306,28 @@ export class DesktopFederationRuntime {
     const watches = this.nativeWatches.get(peer);
     this.nativeWatches.delete(peer);
     if (watches) for (const watch of watches.values()) watch.suspend();
+    this.nativePendingRequests.disconnected(peer);
   }
+
+  /** Chats show a remote thread's requests. Windows read their own from the marker. */
+  private readonly nativePendingRequests = new NativePendingRequests({
+    followed: owner => {
+      const threads = new Map<string, { backend: AppServerBackendKind; threadId: string }>();
+      for (const [consumer, subscriptions] of this.desiredEventSubscriptions) {
+        const subscription = subscriptions.get(owner);
+        if (consumer.startsWith("renderer:") || !subscription?.eventClasses.has("pending_requests")) continue;
+        const selection = selectionForEventClass(subscription, "pending_requests");
+        if (selection.kind === "threads") for (const thread of selection.threads) threads.set(JSON.stringify([thread.backend, thread.threadId]), thread);
+      }
+      return [...threads.values()];
+    },
+    read: (instanceId, query) => this.requestOperatorQuestionOperation({ scope: "remote", instanceId }, "listPending", query),
+    connected: owner => Boolean(this.nativeWatches.get(owner)?.get("operator")),
+    emit: (instanceId, { backend, notification }) => this.notifyRemoteBackendEventListeners({
+      backend, federationTarget: { scope: "remote", instanceId },
+      notification: sanitizeFederatedNotificationImageContent(notification, instanceId),
+    }),
+  });
 
   private syncNativeControl(peer: string) {
     this.clearNativeWatches(peer);
@@ -11443,7 +11376,8 @@ export class DesktopFederationRuntime {
     this.nativeWatches.set(peer, watches);
     const topics: NativeWatchTopic[] = control
       ? ["identity", "shutdown"]
-      : ["operator", "todo_feed", "agent_notifications", "scheduled_actions", "setup_proposals", "thread_dependencies"];
+      : ["operator", "todo_feed", "agent_notifications", "scheduled_actions", "setup_proposals", "thread_dependencies", "thread_list",
+        "sub_agent_activity", "directory_set", "star_map"];
     const target = { scope: "remote", instanceId: peer } as const;
     const wantsTopic = (topic: NativeWatchTopic): boolean => {
       // Navigation subscribers learn from a legacy peer that a thread began or
@@ -11455,9 +11389,14 @@ export class DesktopFederationRuntime {
           && this.remoteTargetSupportsCapability(target, "operator_requests")
           && this.remoteTargetSupportsCapability(target, "pending_request_control");
       }
+      if (client.threadsVersion < (OWNER_INTEREST_VERSIONS[topic] ?? 0)) return false;
+      if (topic === "thread_list" || topic === "sub_agent_activity" || topic === "directory_set" || topic === "star_map") {
+        return wanted.has(topic === "directory_set" || topic === "star_map" ? topic : "navigation")
+          && this.remoteTargetSupportsCapability(target, "event_subscriptions")
+          && this.remoteTargetSupportsCapability(target, "thread_navigation");
+      }
       if (topic !== "thread_dependencies") return wanted.has(topic);
       return wanted.has("navigation")
-        && client.threadsVersion >= 9
         && this.remoteTargetSupportsCapability(target, "event_subscriptions")
         && this.remoteTargetSupportsCapability(target, "thread_navigation")
         && this.remoteTargetSupportsCapability(target, "thread_detail")
@@ -11625,6 +11564,7 @@ export class DesktopFederationRuntime {
     const thread = backend && isAppServerBackendKind(backend) && threadId ? { backend, threadId } : undefined;
     this.publishReceivedBackendEvent({ backend: thread?.backend ?? "codex", federationTarget: { scope: "remote", instanceId: peer },
       notification: { method: "thread/operatorRequests/changed", params: { reason, ...thread } } });
+    if (reason === "requests") this.nativePendingRequests.changed(peer, thread);
   }
 
   private receiveNativeOwnerEvent(peer: string, event: OwnerEvent) {
@@ -11668,6 +11608,40 @@ export class DesktopFederationRuntime {
         this.publishReceivedBackendEvent(invalidation);
         return;
       }
+      case "thread_list": {
+        // The snapshot that opens the watch lists nothing, because rows that
+        // changed before it were not announced.
+        const notices = (event.changes ?? []).map(change => threadListNotice(peer, change));
+        if (event.partial || !notices.length || notices.includes(undefined)) notices.unshift(threadListRefreshNotice(peer));
+        for (const notice of notices) {
+          // The owner sends one marker to every viewer. This viewer may follow
+          // only some threads.
+          if (!notice || !this.wantsRemoteEvent(peer, "navigation", notice)) continue;
+          if (notice.notification.method === "navigation/invalidated") this.remoteThreadSummaryCache?.invalidate(peer, notice);
+          this.publishReceivedBackendEvent(notice);
+        }
+        return;
+      }
+      case "sub_agent_activity":
+        for (const thread of event.threads ?? []) {
+          const notice = subAgentActivityNotice(peer, thread);
+          if (notice && this.wantsRemoteEvent(peer, "navigation", notice)) this.publishReceivedBackendEvent(notice);
+        }
+        return;
+      case "directory_set":
+        this.moveDirectorySetWatch(peer);
+        return;
+      case "star_map":
+        if (event.intake) {
+          this.publishReceivedBackendEvent({ backend: "codex", federationTarget: target,
+            notification: { method: "starMap/intake/status", params: event.intake } });
+        }
+        if (event.entries?.length && isAppStateInitialized()) {
+          void this.mergeRemoteStarMapEntries(event.entries).catch((error: unknown) => {
+            log.warn("star map arrangement merge failed", { error: error instanceof Error ? error.message : String(error) });
+          });
+        }
+        return;
     }
   }
 
@@ -11677,8 +11651,10 @@ export class DesktopFederationRuntime {
   ): void {
     if (!this.canOriginateNotification(FEDERATION_EVENT_SUBSCRIPTION_METHOD)) return;
     if (sourceInstanceId === this.ensureLocalInstanceId()) return;
+    this.nativePendingRequests.followedChanged(sourceInstanceId);
     this.sentNavigationSubscriptions.delete(sourceInstanceId);
-    this.unacknowledgeDirectorySetWatch(sourceInstanceId);
+    // A native watch stays open while other demand for this owner changes.
+    if (!this.nativeWatches.get(sourceInstanceId)?.get("directory_set")?.acknowledged) this.unacknowledgeDirectorySetWatch(sourceInstanceId);
     if (subscription.eventClasses.size && this.awaitingAdvertisedRoute(sourceInstanceId)) return;
     const supportsSelection = this.remotePeerSupportsThreadSelection(sourceInstanceId);
     const eventClassSelections = eventClassSelectionsForWire(subscription, supportsSelection);
@@ -11708,7 +11684,6 @@ export class DesktopFederationRuntime {
         this.clearNativeWatches(sourceInstanceId);
         return;
       }
-      if (subscription.eventClasses.has("navigation")) this.sentNavigationSubscriptions.add(sourceInstanceId);
       const nativeInterests = new Set<string>(subscription.eventClasses);
       if (
         !nativeInterests.has("todo_feed")

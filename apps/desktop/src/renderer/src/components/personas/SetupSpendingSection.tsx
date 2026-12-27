@@ -144,7 +144,7 @@ export function SetupSpendingSection({ plan, state, editable, busy, approved, ob
         {decision?.maxUsd !== undefined && <div>Per-call maximum · {usd(decision.maxUsd)}</div>}
         {approved?.decisionMaxUsd !== undefined && <div>Approved per-call maximum · {usd(approved.decisionMaxUsd)}</div>}
         {decision?.bound === "operator" && <div>
-          Jev doesn’t report what a call costs, so each call counts at your maximum. If a call costs more, the daily limit can be exceeded.
+          Each call reserves your maximum before dispatch. When TypeSafe returns validated token usage for a priced Jev version, PwrAgent settles the reservation to the estimated cost; otherwise the full maximum stays reserved. If a call costs more, the daily limit can be exceeded.
         </div>}
         {decision && <div>A call that would pass the daily limit is held before it’s sent. No other provider is used instead.</div>}
         {decision && <div>Decision calls also assess risk for merges you’ve already approved. They don’t allow new merges.</div>}

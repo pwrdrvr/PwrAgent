@@ -495,7 +495,7 @@ function registryReads(registry: Registry, { admissionState: admission, listProv
   };
 }
 
-function truncateUtf8(value: string, maxBytes: number): string {
+export function truncateUtf8(value: string, maxBytes: number): string {
   if (Buffer.byteLength(value, "utf8") <= maxBytes) return value;
   let bytes = 0;
   let end = 0;
@@ -603,7 +603,7 @@ export function nativeTurnContext(owner: string, caller: OwnerContext,
   const principal = caller.authenticatedOrigin;
   return {
     owner, principal, route: caller.route ?? [principal], delegatedNamespace: caller.callerNamespace,
-    ...(!executing && { deadlineAt: caller.deadlineAt, signal: caller.signal }),
+    ...(!executing && { monotonicDeadline: caller.monotonicDeadline, signal: caller.signal }),
     current() {
       const live = caller.currentAccess?.();
       if (!live) return;
@@ -1189,7 +1189,7 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
       threads: context.threadAuthority, origin: options.origin,
       // A durable admission transfers completion to the owner. Revalidate
       // authority before the effect, but a disconnected waiter cannot undo it.
-      ...(!executing && { signal: context.signal, deadlineAt: context.deadlineAt }),
+      ...(!executing && { signal: context.signal, monotonicDeadline: context.monotonicDeadline }),
     };
     const thread = local(request.target);
     if (!executing) {

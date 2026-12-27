@@ -305,6 +305,19 @@ footer.read-only #read-only {
 }
 #latest::after { content: ""; position: absolute; inset: -4px -2px; }
 #latest svg { width: 16px; height: 16px; }
+/* Solid: the computer stands behind this. Hollow: a copy that this iPhone kept. */
+#detail-status[data-tone]::before {
+  content: ""; display: inline-block; box-sizing: border-box; width: 8px; height: 8px; margin-inline-end: 7px;
+  border-radius: 50%; border: 1.5px solid currentColor; color: var(--muted);
+}
+#detail-status[data-tone=live]::before { background: currentColor; color: var(--ready); }
+#detail-status[data-tone=working] { color: #9fc8ff; }
+#detail-status[data-tone=working]::before { background: currentColor; color: inherit; }
+#detail-status:is([data-tone=working], [data-tone=busy])::before { animation: writing 1s ease-in-out infinite alternate; }
+.gap { display: flex; align-items: center; gap: 10px; margin: 14px 0; color: var(--muted); font-size: .85rem; line-height: 1.35; text-align: center; }
+.gap::before, .gap::after { content: ""; flex: 1 1 12px; min-width: 12px; border-top: 1px dashed #4a453e; }
+.gap > * { flex: 0 1 auto; min-width: 0; }
+.gap button { min-height: 44px; }
 article.streaming > small::after { content: " · Writing…"; }
 article.streaming > .message-body::after {
   content: ""; display: inline-block; width: 8px; height: 8px; margin-inline-start: 5px; border-radius: 50%;
@@ -312,7 +325,8 @@ article.streaming > .message-body::after {
 }
 @keyframes writing { to { opacity: .25; } }
 @media (prefers-reduced-motion: reduce) {
-  #send[aria-busy=true] svg, .start[aria-busy=true] svg, article.streaming > .message-body::after, #receipt.pulse { animation: none; }
+  #send[aria-busy=true] svg, .start[aria-busy=true] svg, article.streaming > .message-body::after, #receipt.pulse,
+  #detail-status::before { animation: none !important; }
 }
 #dock {
   flex: none; gap: 0; padding: 0 0 env(safe-area-inset-bottom, 0px);
@@ -352,6 +366,8 @@ article.streaming > .message-body::after {
   border: 0; text-align: right;
 }
 #filter-sheet .row, #computers-sheet .row, #new-thread-sheet .row { position: sticky; top: 0; background: var(--panel); }
+.new-thread-away { margin: 0; padding: 7px 14px 0; font-size: .85rem; line-height: 1.35; color: var(--bright); }
+.new-thread-retry { min-height: 44px; padding: 0 14px; font-size: .88rem; }
 .new-thread-error { color: #ffb0a1; font-size: .85rem; line-height: 1.35; margin: 0; padding: 7px 14px 0; }
 #computers-list { padding: 4px 0 8px; }
 .computer-row {
@@ -369,6 +385,7 @@ article.streaming > .message-body::after {
 #drawer[open] { display: flex; flex-direction: column; }
 #drawer[open]:not(:modal) { z-index: 3; box-shadow: 0 0 0 100vmax rgb(0 0 0 / 45%); }
 #drawer .row, .drawer-footer { flex: none; }
+.drawer-footer button { white-space: nowrap; }
 .drawer-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; border-top: 1px solid var(--line); }
 #drawer .row { overflow: visible; position: relative; min-height: 44px; }
 #drawer.preview #close-drawer, #drawer.preview .project-new { display: none; }
@@ -399,10 +416,29 @@ article.streaming > .message-body::after {
 #project-list [aria-current], #project-list .highlight { background: var(--soft); color: var(--bright); }
 #settings, #drawer-new-thread { border-radius: 0; text-align: left; }
 
-#detail-todos {
-  flex: none; max-height: 36dvh; overflow-y: auto; padding: 8px 14px 4px;
-  border-bottom: 1px solid var(--line); background: #050505;
+#detail-todos { flex: none; border-bottom: 1px solid var(--line); background: #050505; }
+/* What a thread asks for is one line each, so the conversation keeps its room. */
+.thread-ask, .thread-todos {
+  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 44px; padding: 6px 14px;
+  border-radius: 0; text-align: left; font-size: .84rem;
 }
+.thread-ask { background: var(--soft); }
+.thread-ask + .thread-ask, .thread-asks:not([hidden]) + div > .thread-todos { border-top: 1px solid var(--line); }
+.thread-ask strong, .thread-todos strong { flex: none; max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.thread-ask span, .thread-todos span {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-weight: normal; color: var(--secondary);
+}
+.thread-ask::after, .thread-todos::after { content: "›"; flex: none; font-size: 1.15rem; line-height: 1; }
+.thread-todos::after { transform: rotate(90deg); }
+.thread-todos[aria-expanded=true]::after { transform: rotate(-90deg); }
+.thread-ask.answered { background: none; color: var(--secondary); }
+.thread-asks p { margin: 0; padding: 10px 14px; font-size: .82rem; color: var(--bright); }
+.thread-todo-cards {
+  max-height: 44dvh; overflow-y: auto; padding: 2px 14px 10px;
+  display: flex; flex-direction: column; gap: 8px;
+}
+.review-todo:not(:empty) { margin: 4px 0 12px; }
 .todo-section { padding: 6px 14px 4px; display: flex; flex-direction: column; gap: 8px; }
 .todo-card {
   background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
@@ -419,7 +455,7 @@ article.streaming > .message-body::after {
 .todo-meta { margin: 0; margin-inline-start: auto; color: var(--muted); font-size: .74rem; }
 .todo-title { font-size: .95rem; line-height: 1.3; }
 .todo-thread-link {
-  min-height: 36px; padding: 2px 0; text-align: left; font-size: .82rem; font-weight: 500;
+  min-height: 44px; padding: 2px 0; text-align: left; font-size: .82rem; font-weight: 500;
   color: var(--bright); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .todo-detail, .todo-prompt { margin: 0; font-size: .84rem; line-height: 1.4; color: var(--secondary); white-space: pre-wrap; }
@@ -427,6 +463,9 @@ article.streaming > .message-body::after {
 .todo-sub { margin: 0; color: var(--muted); font-size: .78rem; }
 .todo-error { margin: 0; color: #ffb0a1; font-size: .82rem; }
 .todo-feedback { margin: 0; color: var(--ready); font-size: .82rem; }
+.todo-review { align-self: flex-start; max-width: 100%; min-height: 44px; padding: 4px 0; border-radius: 0; text-align: left; font-size: .84rem; line-height: 1.35; overflow-wrap: anywhere; }
+.todo-review.warn, .todo-sub.warn { color: var(--bright); }
+.todo-needs { flex-basis: 100%; }
 .todo-steps { display: flex; flex-direction: column; gap: 2px; }
 .todo-step {
   display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;
@@ -434,12 +473,13 @@ article.streaming > .message-body::after {
 }
 .todo-step.checked { color: var(--muted); text-decoration: line-through; }
 .todo-box { color: var(--accent); flex: none; }
-.todo-req { margin: 0; margin-inline-start: auto; color: var(--bright); font-size: .72rem; }
+.todo-req { flex: none; margin: 0; margin-inline-start: auto; color: var(--bright); font-size: .72rem; }
 .todo-actions { display: flex; align-items: center; gap: 10px; margin-top: 2px; flex-wrap: wrap; }
 .todo-dismiss { color: var(--secondary); padding: 8px 10px; }
-.todo-confirm { padding: 8px 10px; border-radius: 10px; background: #18130d; border: 1px solid #593514; }
+.todo-confirm { -webkit-user-select: none; user-select: none; padding: 8px 10px; border-radius: 10px; background: #18130d; border: 1px solid #593514; }
 .todo-confirm-text { margin: 0 0 6px; font-size: .84rem; color: var(--bright); }
-.todo-confirm-row { display: flex; justify-content: flex-end; gap: 10px; }
+.todo-confirm-row { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
+.todo-confirm-row button { flex: none; max-width: 100%; }
 #watch { min-width: 44px; font-size: 1.4rem; }
 .star { color: var(--accent); }
 
@@ -672,3 +712,17 @@ article.streaming > .message-body::after {
 .inbox-more summary { min-height: 44px; padding: 12px 0 0; color: var(--secondary); font-size: .86rem; cursor: pointer; }
 .inbox-more button { display: block; width: 100%; text-align: left; padding: 10px 0; border-radius: 0; border-top: 1px solid var(--line); }
 #detail-main .todo-prompt { max-height: none; }
+.inbox-needs { margin: 0 0 8px; }
+
+/* One line that outlives the screen it is about. */
+#toast {
+  position: fixed; z-index: 40; bottom: calc(24px + env(safe-area-inset-bottom)); left: 14px; right: 14px; margin: 0 auto; max-width: 460px;
+  display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 6px 8px 6px 14px;
+  border: 1px solid #45413c; border-radius: 14px; background: #1c1a17; box-shadow: 0 8px 28px #000c;
+  font-size: .88rem; line-height: 1.35;
+}
+#toast svg { flex: none; width: 16px; height: 16px; stroke: var(--ready); stroke-width: 2; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+#toast.warn { border-color: #593514; }
+#toast.warn svg { stroke: var(--bright); }
+#toast span { flex: 1; min-width: 0; margin: 4px 0; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; }
+#toast button { flex: none; min-width: 44px; min-height: 44px; padding: 0 8px; }

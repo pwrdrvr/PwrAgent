@@ -102,7 +102,7 @@ async function mountPhone({ multiple = false, width = 6, page, waapi: enableWaap
       this.dispatchEvent(new dom.window.Event("close"));
     };
   }
-  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
 
   const host = {
     id: ownerId, hostname: "test.example.com", label: "Studio", key: "A".repeat(43),
@@ -903,6 +903,7 @@ it("property (Card 2): GFM Markdown renderer is strictly XSS-safe, protocol-safe
     }), { numRuns: 60 });
   } finally {
     globalThis.document = prevDoc;
+    vi.unstubAllGlobals();
   }
 });
 
@@ -948,6 +949,7 @@ it("property: structured Codex async question replies render cleanly without lea
     }), { numRuns: 50 });
   } finally {
     globalThis.document = prevDoc;
+    vi.unstubAllGlobals();
   }
 });
 
@@ -980,18 +982,28 @@ it("scaling: unmatched fold tags and multi-piece Linear pastes stay linear and w
     expect(ticksArticle.querySelectorAll("p").length).toBe(2);
   } finally {
     globalThis.document = prevDoc;
+    vi.unstubAllGlobals();
   }
 });
 
 // MBT & DST regressions for To-do scope gating, blocked prereqs, idempotent retries,
 // sheet scroll-vs-drag guard, and snapped drawer pull-back cancel.
 it("MBT: to-do cards enforce scope 15, preserve blocked prerequisites after failures, and keep requestId on retryable errors", async () => {
-  const { renderTodoCard } = await import("../apps/ios/todos");
+  const { renderTodoCard: render } = await import("../apps/ios/todo-card");
   const { ReadError } = await import("../packages/federation/relay/viewer");
   const { JSDOM } = await import("jsdom");
   const dom = new JSDOM("<!doctype html><html><body></body></html>");
   const prevDoc = globalThis.document;
   globalThis.document = dom.window.document;
+  // Only a card on screen follows its to-do. Each one here is another to-do.
+  let made = 0;
+  const renderTodoCard = (todo, handlers) => {
+    const card = render({ ...todo, id: "todo-" + ++made }, { here: () => true, ...handlers });
+    document.body.append(card);
+    return card;
+  };
+  vi.stubGlobal("CSS", { escape: value => value });
+  vi.stubGlobal("window", dom.window);
   try {
     const baseTodo = {
       host: { id: "00000000-0000-4000-8000-000000000001", name: "Studio", key: "k", hostname: "h", device: "d" },
@@ -1015,7 +1027,7 @@ it("MBT: to-do cards enforce scope 15, preserve blocked prerequisites after fail
       onRefresh: () => {},
     });
     expect(scope7Card.querySelector("button.primary")).toBeNull();
-    expect(scope7Card.textContent).toContain("Read-only");
+    expect(scope7Card.textContent).toContain("This iPhone can read this, but not change it.");
 
     // Scope 15: primary stays disabled after a failed Dismiss when required prereq is unchecked.
     const failingViewer = {
@@ -1029,11 +1041,16 @@ it("MBT: to-do cards enforce scope 15, preserve blocked prerequisites after fail
       onOpenThread: () => {},
       onRefresh: () => {},
     });
-    const primary = prereqCard.querySelector("button.primary");
-    expect(primary.disabled).toBe(true);
+    const primary = () => prereqCard.querySelector("button.primary");
+    expect(primary().disabled).toBe(true);
     prereqCard.querySelector("button.todo-dismiss").click();
-    await new Promise(r => setTimeout(r, 10));
-    expect(primary.disabled).toBe(true);
+    // Hashing the request takes as long as it takes. The buttons return when it failed.
+    await vi.waitFor(() => {
+      expect(failingViewer.read).toHaveBeenCalledOnce();
+      expect(prereqCard.querySelector("button.todo-dismiss").disabled).toBe(false);
+    });
+    expect(primary().disabled).toBe(true);
+    expect(prereqCard.textContent).toContain("Check the required steps first.");
 
     // Retryable failure preserves the same requestId across retries on confirmed primary action.
     const seenReqIds = [];
@@ -1054,11 +1071,13 @@ it("MBT: to-do cards enforce scope 15, preserve blocked prerequisites after fail
     });
     retryCard.querySelector("button.primary").click();
     retryCard.querySelector(".todo-confirm button.primary").click();
-    await new Promise(r => setTimeout(r, 10));
+    await vi.waitFor(() => {
+      expect(seenReqIds).toHaveLength(1);
+      expect(retryCard.querySelector("button.primary").disabled).toBe(false);
+    });
     retryCard.querySelector("button.primary").click();
     retryCard.querySelector(".todo-confirm button.primary").click();
-    await new Promise(r => setTimeout(r, 10));
-    expect(seenReqIds).toHaveLength(2);
+    await vi.waitFor(() => expect(seenReqIds).toHaveLength(2));
     expect(seenReqIds[0]).toBe(seenReqIds[1]);
 
     // Finding #2: truncated start_thread card (promptHash omitted) hides Start button and directs to desktop.
@@ -1074,10 +1093,11 @@ it("MBT: to-do cards enforce scope 15, preserve blocked prerequisites after fail
       onRefresh: () => {},
     });
     expect(truncatedStartCard.querySelector("button.primary")).toBeNull();
-    expect(truncatedStartCard.textContent).toContain("Open on desktop to review full prompt");
+    expect(truncatedStartCard.textContent).toContain("Open on a computer to read the whole prompt");
     expect(truncatedStartCard.querySelector("button.todo-dismiss")).not.toBeNull();
   } finally {
     globalThis.document = prevDoc;
+    vi.unstubAllGlobals();
   }
 });
 
@@ -1147,7 +1167,12 @@ it("property: any set of pairings shows each thread once, by the best route", as
     });
     const truth = (view, row) => row.remote ?? owner(unique[views.findIndex(({ host }) => host === row.host)].computer);
     const shown = combine(views);
-    const listed = new Set(views.flatMap(view => [...view.items.values()].map(row => truth(view, row) + row.id)));
+    // What an unreachable gateway last said about another computer counts only
+    // while nothing live can speak for that computer.
+    const spoken = new Set(views.filter(view => view.state === "Live" && view.window)
+      .flatMap(({ window }) => [window.local, ...window.owners.keys()]));
+    const listed = new Set(views.flatMap(view => [...view.items.values()]
+      .filter(row => !row.remote || view.state === "Live" || !spoken.has(row.remote)).map(row => truth(view, row) + row.id)));
     expect(shown.map(row => truth(undefined, row) + row.id).sort()).toEqual([...listed].sort());
     for (const row of shown) {
       if (!row.remote) continue;
@@ -1331,7 +1356,7 @@ it("property: live reorders, renames, opaque metadata, and retargeted taps never
       vi.stubGlobal("document", dom.window.document);
       dom.window.HTMLDialogElement.prototype.showModal ??= function () { this.open = true; };
       dom.window.HTMLDialogElement.prototype.close ??= function () { this.open = false; this.dispatchEvent(new dom.window.Event("close")); };
-      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+      vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
       const host = { id: ownerId, hostname: "mini.example.com", label: "Studio Mini", key: "A".repeat(43), team: "team.cloudflareaccess.com", device: phoneKey, protocol: 3, provisioned: true };
       dom.window.webkit = { messageHandlers: { phone: { postMessage: vi.fn(async ({ action, slot }) => {
         if (action === "read" && slot === "hosts") return JSON.stringify([host]);

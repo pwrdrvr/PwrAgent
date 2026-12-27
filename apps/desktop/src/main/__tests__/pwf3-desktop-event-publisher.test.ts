@@ -383,26 +383,29 @@ it.each([0, 1, 2, 3])("sends all the text of a turn whose start is reported afte
   publisher.dispose();
 });
 
-// Viewers keep earlier turns while a turn runs, so only a reset at its end
-// makes them reread a row that changed in one of those turns.
+// A follower rereads a row that changed in an earlier turn while the running
+// turn continues. The running turn then ends without a second reset.
 it.each([
   ["a tool row", { id: "call", type: "mcpToolCall", status: "completed" }, "turn/completed", 1],
   ["a tool row, then another turn", { id: "call", type: "mcpToolCall", status: "completed" }, "turn/started", 1],
+  ["a delivery receipt", { id: "correspondence:1", type: "agentMessage", text: "Failed to send",
+    origin: { kind: "pwragent", systemReason: "thread-correspondence" } }, "turn/completed", 1],
   ["text", { id: "answer", type: "agentMessage", text: "late" }, "turn/completed", 0],
-] as const)("waits for the running turn to end before a reset when an earlier turn completes %s", async (_, item, method, resets) => {
+] as const)("resets during the running turn when an earlier turn completes %s", async (_, item, method, resets) => {
   const { publisher, watch, signal } = fixture();
   const feed = publisher.thread("a", thread, signal);
   const { backend, threadId } = thread;
   const send = (notification: object) => publisher.agent("a", { backend, notification } as AgentEvent);
   send({ method: "turn/started", params: { threadId, turnId: "new", turn: { id: "new" } } });
-  const live = await watch("a", "thread", thread, feed.cursor());
+  const running = await watch("a", "thread", thread, feed.cursor());
   send({ method: "item/completed", params: { threadId, turnId: "old", item } });
   await new Promise(resolve => setImmediate(resolve));
-  expect(live.reasons()).toEqual([]);
+  expect(running.reasons()).toHaveLength(resets);
+  const ending = await watch("a", "thread", thread, feed.cursor());
   const id = method === "turn/started" ? "next" : "new";
   send({ method, params: { threadId, turnId: id, turn: { id, status: "completed" } } });
   await new Promise(resolve => setImmediate(resolve));
-  expect(live.reasons()).toHaveLength(resets);
+  expect(ending.reasons()).toEqual([]);
   publisher.dispose();
 });
 

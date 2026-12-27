@@ -1,4 +1,5 @@
 import { isAbsolute } from "node:path";
+import { factoryPolicyDailyLimits } from "@pwragent/owner-core/factory-day-cost";
 import { factoryFleetSpendLimit } from "@pwragent/owner-core/factory-fleet";
 import { parseFactoryPolicy, type ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
@@ -10,7 +11,7 @@ import {
 import {
   approvableSetupGrants, factorySetupGrants, offeredSetupGrants, setupSpendingError,
   type FactorySetupBlocker, type FactorySetupGrant, type FactorySetupOutcome, type FactorySetupPlan, type FactorySetupRemedy,
-  type FactorySetupSpending, type FactorySpendingApproval, type FactorySpendingGrant,
+  formatSpendUsd, type FactorySetupSpending, type FactorySpendingApproval, type FactorySpendingGrant,
 } from "@pwragent/shared/setup-proposal";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import type { getDesktopAppServerService } from "../app-server/desktop-app-server-service";
@@ -102,19 +103,10 @@ function describeSpending(
   const hold = (grant: FactorySpendingGrant, reason: string) => {
     if (!holds.some((entry) => entry.grant === grant)) holds.push({ grant, reason });
   };
-  // The resolved policy already merges both limits. Read the repository's own value without this machine's.
-  const { rawMarkdown } = policy.source;
-  const repositoryUsd = rawMarkdown === undefined ? Infinity
-    : parseFactoryPolicy(rawMarkdown, policy.source, { dailySpendUsd: Infinity }).policy.autopilot.dailySpendUsd;
-  const limits: FactorySetupSpending["limits"] = [
-    ...Number.isFinite(repositoryUsd) ? [{ source: "repository" as const, usd: repositoryUsd }] : [],
-    ...localPolicy?.dailySpendUsd !== undefined ? [{ source: "machine" as const, usd: localPolicy.dailySpendUsd }] : [],
-  ];
-  if (!limits.length) limits.push({ source: "default", usd: policy.autopilot.dailySpendUsd });
   const fleet = factoryFleetSpendLimit(env.config, {
     projectKey: snapshot.projectKey, repositoryKey: env.repositoryKey,
   }, snapshot.owner.instanceId);
-  if (fleet !== undefined) limits.push({ source: "fleet", usd: fleet });
+  const limits: FactorySetupSpending["limits"] = factoryPolicyDailyLimits(policy, localPolicy?.dailySpendUsd, fleet);
   for (const grant of ["daily_spend", "decision_calls"] as const) {
     if (ownershipHold) hold(grant, ownershipHold);
     if (!policyReadable) hold(grant, "Refresh the default branch policy.");
@@ -328,7 +320,11 @@ function describe(
   const observed = {
     ...current, models: automation.models, modelOptions: automation.modelOptions ?? {}, head, policyHead: source.commitOid, effectiveMode: snapshot.effectiveMode,
     effectiveWorkflow: snapshot.workflow.workflowId, effectiveOpenPrAuthority: snapshot.openPrAuthority,
-    effectiveSpendUsd: automation.spendUsd, spendPeriod: "UTC day", spendScope: "project", spentTodayUsd: env.spentTodayUsd ?? null,
+    effectiveSpendUsd: automation.spendUsd, spendPeriod: "UTC day", spendScope: "project",
+    // Same amounts as the Factory title bar. Reservations count until a final charge is confirmed.
+    usedTodayUsd: env.costToday?.usedUsd ?? null, spentTodayUsd: env.costToday?.spentUsd ?? null, heldTodayUsd: env.costToday?.heldUsd ?? null,
+    remainingTodayUsd: env.costToday ? Math.max(0, Math.round((automation.spendUsd - env.costToday.usedUsd) * 1_000_000) / 1_000_000) : null,
+    dailyLimitSources: snapshot.dailyLimits?.map(({ source, usd }) => source + " " + formatSpendUsd(usd)).join(", ") ?? null,
     unlimitedSpending: false, effectiveTurnMaxUsd: automation.turnMaxUsd ?? null,
     effectiveJevMaxUsd: automation.jevMaxUsd ?? null, effectiveDecisionProvider: "hold" in route ? null : route.provider,
     paused: automation.paused, excludedThreads: automation.excludedThreadRefs.length,

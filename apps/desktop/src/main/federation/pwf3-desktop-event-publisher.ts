@@ -21,6 +21,9 @@ import { historySegments, type HistorySnapshot, type HistoryWindow } from "../ap
 import { getMainLogger } from "../log";
 import type { OwnerQueueEvents } from "../owner-queue-services";
 import type { FederationPtyExitParams } from "./federation-pty-service";
+import { starMapIntakeEvent } from "./pwf3-star-map-feed";
+import { SubAgentActivityFeed } from "./pwf3-sub-agent-activity-feed";
+import { ThreadListFeed } from "./pwf3-thread-list-feed";
 
 type Collection = typeof Id.THREAD_LIST | typeof Id.PROJECT_DIRS | typeof Id.THREAD_TODOS;
 type CollectionScope<K extends Collection> = {
@@ -63,6 +66,8 @@ interface Options {
   authorized: (viewer: string, target: Target) => boolean;
   /** Coalescing window for non-terminal mid-turn SUB_RESET rotations (default 750ms; 0 disables). */
   midTurnRotateCoalesceMs?: number;
+  /** The first viewer opened this interest, or its last one left. */
+  interestWatched?: (interest: OwnerEvent["interest"], watched: boolean) => void;
 }
 
 function key(viewer: string, target: Target) {
@@ -78,7 +83,7 @@ function key(viewer: string, target: Target) {
 // threads or even other projections of the same collection on publication.
 export function createDesktopEventPublisher({
   owner, server, authorized, registry, queueEvents, transcripts = registry && new OwnerTranscripts(registry),
-  midTurnRotateCoalesceMs = 750,
+  midTurnRotateCoalesceMs = 750, interestWatched,
 }: Options) {
   type Capture = {
     lifetime: AbortSignal;
@@ -96,14 +101,19 @@ export function createDesktopEventPublisher({
   const interests = new Map<string, Map<string, Set<Feed>>>();
   function index(topic: string, viewer: string, feed: Feed) {
     let viewers = interests.get(topic);
-    if (!viewers) interests.set(topic, viewers = new Map());
+    if (!viewers) {
+      interests.set(topic, viewers = new Map());
+      if (topic.startsWith("owner:")) interestWatched?.(topic.slice(6) as OwnerEvent["interest"], true);
+    }
     let bucket = viewers.get(viewer);
     if (!bucket) viewers.set(viewer, bucket = new Set());
     bucket.add(feed);
     return () => {
       bucket.delete(feed);
       if (!bucket.size) viewers.delete(viewer);
-      if (!viewers.size) interests.delete(topic);
+      if (!viewers.size && interests.delete(topic) && topic.startsWith("owner:")) {
+        interestWatched?.(topic.slice(6) as OwnerEvent["interest"], false);
+      }
     };
   }
   function threadKey(domain: string, t: ThreadKey) {
@@ -145,7 +155,11 @@ export function createDesktopEventPublisher({
         const capture = feed.capture;
         if (capture && !abort.aborted) {
           capture.users++;
-          abort.addEventListener("abort", () => { capture.users--; }, { once: true });
+          abort.addEventListener("abort", () => {
+            // The owner rebuilds its index for this watch alone, so it ends
+            // with its last viewer instead of waiting for one to resume.
+            if (!--capture.users && target.topic === "owner" && target.scope.interest === "directory_set") close();
+          }, { once: true });
         }
         return source.follow(after, abort, ack, deliver, expired);
       },
@@ -219,9 +233,6 @@ export function createDesktopEventPublisher({
     let ended: string | undefined;
     let lastMidTurnRotateAt: number | undefined;
     let pendingMidTurnRotate = false;
-    // A row of an earlier turn changed. Viewers keep earlier turns while a
-    // turn runs, so only a reset at its end makes them reread that row.
-    let earlierTurnChanged = false;
     let pendingMidTurnTimer: ReturnType<typeof setTimeout> | undefined;
     let closed = false;
     const admitted = "pending:" + scope.threadId;
@@ -265,9 +276,8 @@ export function createDesktopEventPublisher({
       }
     }
     function start(turnId: string) {
-      const rotate = pendingMidTurnRotate || earlierTurnChanged;
+      const rotate = pendingMidTurnRotate;
       clearPendingMidTurnRotate();
-      earlierTurnChanged = false;
       lastMidTurnRotateAt = undefined;
       active = turnId;
       window.clear(true);
@@ -290,7 +300,6 @@ export function createDesktopEventPublisher({
     }
     function reset() {
       clearPendingMidTurnRotate();
-      earlierTurnChanged = false;
       lastMidTurnRotateAt = undefined;
       window.clear();
       active = undefined;
@@ -340,7 +349,11 @@ export function createDesktopEventPublisher({
           const { item, turnId } = notification.params;
           arrived(turnId ?? undefined);
           if (active && turnId && turnId !== active) {
-            if (!item || typeof item !== "object" || !("type" in item) || item.type !== "agentMessage") earlierTurnChanged = true;
+            // A row of an earlier turn changed, so followers reread it. Repeated
+            // text of a turn that is over changes nothing, but a row the owner
+            // wrote itself, such as a delivery receipt, has a new status.
+            if (!item || typeof item !== "object" || !("type" in item) || item.type !== "agentMessage"
+              || ("origin" in item && item.origin)) rotateMidTurn();
             return;
           }
           // A full item can establish a missing prefix even while the
@@ -390,7 +403,7 @@ export function createDesktopEventPublisher({
           } else if (status !== "interrupted" && status !== "failed" && status !== "completed") return reset();
           // Flush any coalesced mid-turn tool/metadata completions at turn end
           // so the viewer never misses completed tool rows.
-          if (pendingMidTurnRotate || earlierTurnChanged) return reset();
+          if (pendingMidTurnRotate) return reset();
           clearPendingMidTurnRotate();
           lastMidTurnRotateAt = undefined;
           window.clear();
@@ -562,8 +575,17 @@ export function createDesktopEventPublisher({
     publish(viewer, changeKey("checkout", resourceId), { owner, resourceId, kind });
   }
 
+  const threadList = new ThreadListFeed(marker => publish(undefined, "owner:thread_list", marker), () => interests.has("owner:thread_list"));
+
+  const subAgents = new SubAgentActivityFeed(marker => publish(undefined, "owner:sub_agent_activity", marker),
+    () => interests.has("owner:sub_agent_activity"));
+
   function agent(event: AgentEvent, viewer?: string) {
     if (event.federationLocalOnly || event.federationTarget) return;
+    threadList.push(event);
+    subAgents.push(event);
+    const intake = starMapIntakeEvent(event);
+    if (intake) return publish(viewer, "owner:star_map", intake);
     const { method, params } = event.notification;
     if (method === "thread/scheduledAction/updated"
       || method === "navigation/invalidated" && params.sourceMethod === "thread/scheduledAction/updated") {
@@ -601,6 +623,7 @@ export function createDesktopEventPublisher({
       return;
     }
     if (method === "navigation/directorySet/changed" || method === "navigation/directory/removed") {
+      if (method === "navigation/directorySet/changed") publish(viewer, "owner:directory_set", { interest: "directory_set" });
       notify("roots");
       return;
     }
@@ -761,6 +784,8 @@ export function createDesktopEventPublisher({
     dispose() {
       if (disposed) return;
       disposed = true;
+      threadList.dispose();
+      subAgents.dispose();
       queueEvents?.off("operatorRequestsChanged", queueChanged);
       unsubscribe?.();
       for (const feed of feeds.values()) feed.close();

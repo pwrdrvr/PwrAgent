@@ -163,7 +163,8 @@ function snapshotNegotiation({ features, scopes, profiles }: Negotiation) {
 
 export class NegotiationError extends Pwf3CryptoError {
   constructor(readonly code: E) {
-    super(code === E.ERR_UNSUPPORTED_VERSION ? "Unexpected federation auth response (CORE_NATIVE required)" : "invalid negotiation");
+    super(code === E.ERR_UNSUPPORTED_VERSION ? "Unexpected federation auth response (CORE_NATIVE required)"
+      : code === E.ERR_PEER_REVOKED ? "untrusted peer" : "invalid negotiation");
   }
 }
 
@@ -482,7 +483,12 @@ export function respond(identity: Identity, init: ClientInit, selection: Negotia
           observePairing(remote.peer);
           check(false, "pairing requires a new connection");
         }
-        const scopes = pinnedScopes(remote.peer, pins) & selected.scopes;
+        // This peer has proved which key it holds. Tell it that the key is
+        // not, or no longer, accepted, so it can drop what it kept.
+        let pinned: bigint;
+        try { pinned = pinnedScopes(remote.peer, pins); }
+        catch { throw new NegotiationError(E.ERR_PEER_REVOKED); }
+        const scopes = pinned & selected.scopes;
         return {
           ...state.establish(remote.peer, scopes, selected.profiles),
           grantRenewRequired: scopes !== selected.scopes,

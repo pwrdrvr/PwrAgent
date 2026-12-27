@@ -19,7 +19,22 @@ export const DECISION_LOCAL_DEFAULT_ENDPOINT = "http://127.0.0.1:8787";
 /** PwrSuiteLab's Clef runtime accepts this model id and rejects any other. */
 export const DECISION_LOCAL_DEFAULT_MODEL = "clef-flash";
 export const DECISION_JEV_ENDPOINT = "https://api.typesafe.ai";
+export const DECISION_JEV_US_ENDPOINT = "https://api.us.typesafe.ai";
 export const DECISION_JEV_DEFAULT_MODEL = "jev-latest";
+/** Usage-ledger provider for TypeSafe Jev. Never `openai` or `openai_decisions`. */
+export const TYPESAFE_JEV_PROVIDER = "typesafe_jev";
+/** Verified against docs.typesafe.ai/api/system-one, docs.typesafe.ai/models and help.typesafe.ai/articles/5187202169-how-much-does-jev-cost. */
+export const TYPESAFE_JEV_PRICING_CATALOG_ID = "typesafe-jev";
+export const TYPESAFE_JEV_PRICING_CATALOG_VERSION = "2026-12-26";
+export const JEV_116_PROMO_EFFECTIVE_FROM = Date.UTC(2026, 11, 16);
+export const JEV_116_PROMO_EFFECTIVE_TO = Date.UTC(2027, 0, 1);
+export const TYPESAFE_JEV_RATES_MICROS_PER_MILLION = {
+  standardGlobal: 42_000,
+  standardUs: 46_200,
+  promo116Global: 21_000,
+  promo116Us: 23_100,
+  output: 0,
+} as const;
 
 export type DecisionImageMimeType = "image/png" | "image/jpeg";
 
@@ -62,12 +77,11 @@ export function decisionImageCapabilities(
       return /^(?:cloudflare\/)?clef(?:-flash)?$/i.test(model ?? DECISION_LOCAL_DEFAULT_MODEL)
         ? { ...DECISION_IMAGE_LIMITS, supported: true, experimental: false }
         : { supported: false };
-    // https://docs.typesafe.ai/images documents Jev 1.13 and 1.14 with an
-    // experimental request header, PNG/JPEG, and 280–1568 px on each side.
-    // Its provider limits are 16 MiB per file and 32 MiB per request.
-    // https://docs.typesafe.ai/models#aliases lists latest and preview.
+    // https://docs.typesafe.ai/images and https://docs.typesafe.ai/models
+    // document Jev 1.13, 1.14, and 1.16 with PNG/JPEG images, 280–1568 px on
+    // each side, and aliases jev-latest and jev-preview.
     case "jev":
-      return /^jev-(?:latest|preview|1\.(?:13|14)(?:\.\d+)?)$/.test(model ?? DECISION_JEV_DEFAULT_MODEL)
+      return /^jev-(?:latest|preview|1\.(?:13|14|16)(?:\.\d+)?)$/.test(model ?? DECISION_JEV_DEFAULT_MODEL)
         ? { ...DECISION_IMAGE_LIMITS, supported: true, experimental: true, minSide: 280, maxSide: 1568 }
         : { supported: false };
   }
@@ -98,6 +112,7 @@ export const DECISION_KNOWN_MODELS: Record<DecisionProviderId, readonly Decision
   jev: [
     { id: DECISION_JEV_DEFAULT_MODEL, description: "The newest stable Jev" },
     { id: "jev-preview", description: "Jev's preview build, when there is one" },
+    { id: "jev-1.16.0", description: "Jev 1.16, LTSafe pinned" },
     { id: "jev-1.14.0", description: "Jev 1.14, pinned" },
     { id: "jev-1.13.0", description: "Jev 1.13, pinned" },
   ],
@@ -421,4 +436,312 @@ export function decisionRunProviderName(provider: DecisionRunProvider): string {
     case "jev": return "TypeSafe Jev";
     case "local": return "local Clef";
   }
+}
+
+// --- System One / TypeSafe Jev usage, pricing, and response model checks ---
+
+export type SystemOneDecisionUsage = {
+  inputTokens: number;
+  outputTokens: number;
+};
+
+export type SystemOneDecisionUsageParse =
+  | { status: "ok"; usage: SystemOneDecisionUsage }
+  | { status: "missing" }
+  | { status: "malformed" };
+
+const JEV_MODEL_ALIASES = new Set(["jev-latest", "jev-preview"]);
+const JEV_STANDARD_MODELS = new Set(["jev-1.14.0", "jev-1.13.0"]);
+const JEV_VERSIONED_MODEL_PATTERN = /^jev-(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
+
+function isSafeNonNegativeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+/**
+ * Validates TypeSafe System One response `usage` (`input_tokens` and
+ * `output_tokens`). Missing or malformed counts never become zero.
+ */
+export function readSystemOneDecisionUsage(raw: unknown): SystemOneDecisionUsageParse {
+  if (raw === undefined) return { status: "missing" };
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return { status: "malformed" };
+  const usage = raw as Record<string, unknown>;
+  const inputTokens = usage.input_tokens;
+  const outputTokens = usage.output_tokens;
+  if (!isSafeNonNegativeInt(inputTokens) || !isSafeNonNegativeInt(outputTokens)) {
+    return { status: "malformed" };
+  }
+  if (!Number.isSafeInteger(inputTokens + outputTokens)) {
+    return { status: "malformed" };
+  }
+  return { status: "ok", usage: { inputTokens, outputTokens } };
+}
+
+export type TypeSafeJevRegion = {
+  region: "global" | "us";
+  origin: typeof DECISION_JEV_ENDPOINT | typeof DECISION_JEV_US_ENDPOINT;
+};
+
+/**
+ * Recognizes only TypeSafe's documented hosted origins (`api.typesafe.ai` and
+ * `api.us.typesafe.ai` over HTTPS), with either no path or the documented
+ * `/v1/systemone` path. Any other host, scheme, port, query, or path fails safe.
+ */
+export function resolveTypeSafeJevRegion(endpoint: string | undefined): TypeSafeJevRegion | undefined {
+  if (typeof endpoint !== "string") return undefined;
+  const trimmed = endpoint.trim();
+  const match = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^/?#]*)([^?#]*)([?#].*)?$/.exec(trimmed);
+  if (!match) return undefined;
+  const scheme = match[1]!.toLowerCase();
+  if (scheme !== "https") return undefined;
+  const authority = match[2]!;
+  if (authority.includes("@")) return undefined;
+  const path = match[3] ?? "";
+  if (path !== "" && path !== "/" && path !== DECISION_SYSTEM_ONE_PATH && path !== `${DECISION_SYSTEM_ONE_PATH}/`) {
+    return undefined;
+  }
+  if (match[4]) return undefined;
+  const hostPort = /^([A-Za-z0-9.-]+)(?::(\d{1,5}))?$/.exec(authority);
+  if (!hostPort || (hostPort[2] !== undefined && hostPort[2] !== "443")) return undefined;
+  const host = hostPort[1]!.toLowerCase();
+  if (host === "api.typesafe.ai") return { region: "global", origin: DECISION_JEV_ENDPOINT };
+  if (host === "api.us.typesafe.ai") return { region: "us", origin: DECISION_JEV_US_ENDPOINT };
+  return undefined;
+}
+
+export type SystemOneDecisionPriceUnavailableReason =
+  | "local-model"
+  | "usage-missing"
+  | "usage-malformed"
+  | "missing-model"
+  | "ambiguous-alias"
+  | "unpriced-model"
+  | "unpriced-endpoint";
+
+export type SystemOneDecisionPrice =
+  | {
+      status: "priced";
+      provider: "jev";
+      model: string;
+      region: "global" | "us";
+      origin: typeof DECISION_JEV_ENDPOINT | typeof DECISION_JEV_US_ENDPOINT;
+      promotional: boolean;
+      rateId: string;
+      inputMicrosPerMillion: number;
+      inputCostPicodollars: bigint;
+      estimatedCostUsd: number;
+      uncachedInputCostMicros: number;
+      outputCostMicros: 0;
+      totalCostMicros: number;
+      pricingBasisText: string;
+    }
+  | {
+      status: "unpriced";
+      reason: SystemOneDecisionPriceUnavailableReason;
+      ledgerReason: "missing-model" | "missing-rate" | "insufficient-token-breakdown";
+      message: string;
+    };
+
+/** Converts exact picodollars (1 USD = 10^12 picodollars) to a JS number without float noise. */
+export function picodollarsToUsd(picodollars: bigint): number {
+  if (picodollars <= 0n) return 0;
+  const whole = picodollars / 1_000_000_000_000n;
+  const frac = (picodollars % 1_000_000_000_000n).toString().padStart(12, "0").replace(/0+$/, "");
+  return Number(frac ? `${whole}.${frac}` : `${whole}`);
+}
+
+/** Converts a finite non-negative USD number to integer picodollars without float overflow or binary64 toFixed noise. */
+export function usdToPicodollars(usd: number): bigint {
+  if (!Number.isFinite(usd) || usd <= 0) return 0n;
+  const text = String(usd);
+  const [mantissa, expText] = text.split(/[eE]/);
+  const [intPart = "0", fracPart = ""] = mantissa!.split(".");
+  const digits = `${intPart}${fracPart}`;
+  const shift = 12 + (expText ? Number.parseInt(expText, 10) : 0) - fracPart.length;
+  if (shift >= 0) {
+    return BigInt(digits) * (10n ** BigInt(shift));
+  }
+  const cut = digits.length + shift;
+  if (cut < 0) return 0n;
+  const truncated = cut === 0 ? 0n : BigInt(digits.slice(0, cut));
+  const roundDigit = digits.charCodeAt(cut) - 48;
+  return roundDigit >= 5 ? truncated + 1n : truncated;
+}
+
+/**
+ * Rounds exact picodollars to integer micros (1 micro = 10^6 picodollars)
+ * without rounding any strictly positive billable cost away to zero.
+ */
+export function picodollarsToNonZeroMicros(picodollars: bigint): number {
+  if (picodollars <= 0n) return 0;
+  const rounded = Number((picodollars + 500_000n) / 1_000_000n);
+  return Math.max(1, rounded);
+}
+
+/**
+ * Formats a non-negative USD amount as plain decimal currency without
+ * scientific notation or rounding small positive values down to `$0.00`.
+ */
+export function formatExactDecisionUsd(usd: number): string {
+  if (!Number.isFinite(usd) || usd < 0) return "Unavailable";
+  if (usd === 0) return "$0.00";
+  const cents = usd.toFixed(2);
+  if (usd >= 0.01 && Number(cents) === usd) return `$${cents}`;
+  const decimal = usd.toFixed(12).replace(/\.?0+$/, "");
+  if (decimal === "0") return "<$0.000000000001";
+  if (!decimal.includes(".")) return `$${decimal}.00`;
+  return /\.\d$/.test(decimal) ? `$${decimal}0` : `$${decimal}`;
+}
+
+/**
+ * Prices one measured System One response. Fails safe as unpriced when the
+ * provider is local, usage is missing or malformed, the response model is
+ * absent or an unresolved alias (`jev-latest` / `jev-preview`), the endpoint
+ * region is unknown, or the model/date has no published TypeSafe rate.
+ */
+export function priceSystemOneDecisionUsage(params: {
+  provider: DecisionProviderId;
+  model?: string;
+  endpoint?: string;
+  usage: SystemOneDecisionUsageParse;
+  at: number;
+}): SystemOneDecisionPrice {
+  if (params.provider === "local") {
+    return {
+      status: "unpriced",
+      reason: "local-model",
+      ledgerReason: "missing-rate",
+      message: "local decision model has no hosted billing",
+    };
+  }
+  if (params.usage.status === "missing") {
+    return {
+      status: "unpriced",
+      reason: "usage-missing",
+      ledgerReason: "insufficient-token-breakdown",
+      message: "usage missing",
+    };
+  }
+  if (params.usage.status === "malformed") {
+    return {
+      status: "unpriced",
+      reason: "usage-malformed",
+      ledgerReason: "insufficient-token-breakdown",
+      message: "malformed usage",
+    };
+  }
+  const model = typeof params.model === "string" ? params.model.trim() : "";
+  if (!model) {
+    return {
+      status: "unpriced",
+      reason: "missing-model",
+      ledgerReason: "missing-model",
+      message: "response model missing",
+    };
+  }
+  if (JEV_MODEL_ALIASES.has(model)) {
+    return {
+      status: "unpriced",
+      reason: "ambiguous-alias",
+      ledgerReason: "missing-model",
+      message: `ambiguous model alias (${model})`,
+    };
+  }
+  const regional = resolveTypeSafeJevRegion(params.endpoint);
+  if (!regional) {
+    return {
+      status: "unpriced",
+      reason: "unpriced-endpoint",
+      ledgerReason: "missing-rate",
+      message: "unpriced TypeSafe endpoint",
+    };
+  }
+  if (!Number.isFinite(params.at)) {
+    return {
+      status: "unpriced",
+      reason: "unpriced-model",
+      ledgerReason: "missing-rate",
+      message: "invalid timestamp for pricing",
+    };
+  }
+
+  let inputMicrosPerMillion: number;
+  let promotional = false;
+  let rateId: string;
+  if (model === "jev-1.16.0") {
+    if (params.at < JEV_116_PROMO_EFFECTIVE_FROM) {
+      return {
+        status: "unpriced",
+        reason: "unpriced-model",
+        ledgerReason: "missing-rate",
+        message: "jev-1.16.0 rate unavailable before launch",
+      };
+    }
+    promotional = params.at < JEV_116_PROMO_EFFECTIVE_TO;
+    inputMicrosPerMillion = promotional
+      ? regional.region === "us"
+        ? TYPESAFE_JEV_RATES_MICROS_PER_MILLION.promo116Us
+        : TYPESAFE_JEV_RATES_MICROS_PER_MILLION.promo116Global
+      : regional.region === "us"
+        ? TYPESAFE_JEV_RATES_MICROS_PER_MILLION.standardUs
+        : TYPESAFE_JEV_RATES_MICROS_PER_MILLION.standardGlobal;
+    rateId = `jev-1.16.0-${promotional ? "promo" : "standard"}-${regional.region}`;
+  } else if (JEV_STANDARD_MODELS.has(model)) {
+    inputMicrosPerMillion = regional.region === "us"
+      ? TYPESAFE_JEV_RATES_MICROS_PER_MILLION.standardUs
+      : TYPESAFE_JEV_RATES_MICROS_PER_MILLION.standardGlobal;
+    rateId = `${model}-standard-${regional.region}`;
+  } else {
+    return {
+      status: "unpriced",
+      reason: "unpriced-model",
+      ledgerReason: "missing-rate",
+      message: `unpriced Jev model (${model})`,
+    };
+  }
+
+  const inputCostPicodollars = BigInt(params.usage.usage.inputTokens) * BigInt(inputMicrosPerMillion);
+  const totalCostMicros = picodollarsToNonZeroMicros(inputCostPicodollars);
+  const regionText = regional.region === "us" ? "US-only 1.1x endpoint" : "global endpoint";
+  const tierText = promotional ? "promotional 50%-off rate through 2026-12-31 UTC" : "standard rate";
+  return {
+    status: "priced",
+    provider: "jev",
+    model,
+    region: regional.region,
+    origin: regional.origin,
+    promotional,
+    rateId,
+    inputMicrosPerMillion,
+    inputCostPicodollars,
+    estimatedCostUsd: picodollarsToUsd(inputCostPicodollars),
+    uncachedInputCostMicros: totalCostMicros,
+    outputCostMicros: 0,
+    totalCostMicros,
+    pricingBasisText: `TypeSafe Jev (${model}, ${regionText}, ${tierText}); output not charged.`,
+  };
+}
+
+/**
+ * Confirms that a response's reported model matches the authorized Factory
+ * decision plan without relaxing pinned-model or cross-provider authority.
+ *
+ * TypeSafe resolves `jev-latest` to a concrete stable versioned release ID
+ * (such as `jev-1.14.0` or `jev-1.16.0`) in the response's `model` field.
+ * Pinned models (`jev-1.14.0`, `jev-1.16.0`, `gpt-6-luna`) always require an
+ * exact match.
+ */
+export function decisionResponseModelMatchesAuthority(
+  provider: "openai" | "jev",
+  expectedModel: string,
+  responseModel: unknown,
+): boolean {
+  if (typeof responseModel !== "string" || responseModel.length === 0 || responseModel !== responseModel.trim()) {
+    return false;
+  }
+  if (provider === "openai") return responseModel === expectedModel;
+  if (expectedModel === DECISION_JEV_DEFAULT_MODEL) {
+    return responseModel === DECISION_JEV_DEFAULT_MODEL || JEV_VERSIONED_MODEL_PATTERN.test(responseModel);
+  }
+  return responseModel === expectedModel;
 }

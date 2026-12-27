@@ -943,7 +943,7 @@ it.each(["the default model", "nothing"])("finds the thread of an unanswered Sta
   if (changed !== "nothing") net.studio.backends = net.studio.backends.map(backend => ({ ...backend, defaultModel: "newer" }));
   page.$("#close-new-thread").click();
   // The longer it was away, the longer it waits before it connects again.
-  await soon(() => expect(page.$("#new-thread").hidden).toBe(false));
+  await soon(() => expect(page.$("#status").classList.contains("live")).toBe(true));
   await page.newThread();
   await page.ready(form, 1);
   await vi.waitFor(() => expect(start(page).disabled).toBe(false), 3000);
@@ -1043,6 +1043,22 @@ it("keeps a converted paste in its own draft after the person leaves the thread"
   page.$("#back").click();
   await page.thread("same on " + gatewayId);
   await page.ready(composer, 1);
+});
+
+it("sends a first message of photos alone from the offer that is made when its thread was left", async () => {
+  const net = await network();
+  const page = await launch(net);
+  const message = await page.newThread();
+  page.paste(message, { files: [png(1), png(2)] });
+  await page.ready(form, 2);
+  start(page).click();
+  await vi.waitFor(() => expect(page.$("#detail").hidden).toBe(false), { timeout: 5000, interval: 1 });
+  expect(net.studio.turns).toEqual([]);
+  page.$("#back").click();
+  await vi.waitFor(() => expect(page.$("#toast")?.textContent).toContain("wasn’t sent yet"), 5000);
+  page.$("#toast button").click();
+  await said(page, "Sent");
+  expect(net.studio.turns).toEqual([{ thread: "new-1", text: "", images: [1, 2] }]);
 });
 
 it("sends a new thread’s images only once this iPhone can give them back", async () => {
@@ -1268,7 +1284,7 @@ it("offers no models of the last computer for one whose connection is gone", asy
   await pass(200);
   expect(page.$(".model-pill").disabled).toBe(true);
   expect(page.shown("Model")).toBe("—");
-  expect(page.$(form + " .new-thread-error").hidden).toBe(false);
+  expect(page.$(form + " .new-thread-away").textContent).toContain("isn’t connected. Your draft is kept");
   expect(start(page).disabled).toBe(true);
 });
 
@@ -1810,7 +1826,7 @@ it("repeats an unanswered Start exactly, though the computer has dropped its mod
   net.studio.git = { worktreeCreationAvailable: false };
   page.$("#close-new-thread").click();
   // The longer it was away, the longer it waits before it connects again.
-  await soon(() => expect(page.$("#new-thread").hidden).toBe(false));
+  await soon(() => expect(page.$("#status").classList.contains("live")).toBe(true));
   await page.newThread();
   await page.picker();
   page.tab("Codex");

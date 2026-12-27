@@ -12,7 +12,7 @@ import type { ThreadTodosView } from "../src/renderer/src/features/thread-todos/
 
 // The To-dos panel's All list over made-up computers. `?theme=light`,
 // `?width=280`, `?scene=quiet` (nothing waits, some computers away),
-// `?text=long`.
+// `?text=long`, `?thread=l1` (the thread on screen).
 const params = new URLSearchParams(location.search);
 const html = document.documentElement;
 html.dataset.theme = params.get("theme") ?? "dark";
@@ -42,9 +42,10 @@ const local = {
     card("l1", "Ship the checkout redesign", "Start a thread to audit the receipt emails", 38, {
       sourceProject: project("storefront"), detail: "The redesign changed the totals block.",
       action: { type: "start_thread", prompt: "Audit every receipt email against the new totals block.\n\nList each template that still reads the old fields, then open one PR.", title: "Audit receipt emails" } }),
-    card("l2", "Orders retry storm", "Merge the retry fix once CI is green", 190, { kind: "reminder", sourceProject: project("orders") }),
+    card("l2", "Orders retry storm", "Merge the retry fix once CI is green", 190, { kind: "reminder", sourceProject: project("orders"),
+      items: [{ id: "s1", text: "Rebase", checked: true }, { id: "s2", text: "Wait for CI", checked: false }, { id: "s3", text: "Merge", checked: false }] }),
   ],
-  requests: quiet ? [] : [approval("l3", "Ship the checkout redesign", "pnpm db:migrate --env staging", 4)],
+  requests: quiet ? [] : [approval("l3", "Refresh the staging data", "pnpm db:migrate --env staging", 4)],
 };
 const remote: Record<string, { todos: ThreadTodo[]; requests: OperatorServerRequest[]; questions: ListOperatorRequestsResponse["questions"] }> = {
   mini: {
@@ -98,7 +99,7 @@ function Panel() {
       for (const listener of listeners) listener();
     },
     dismissQuestion: noopAsync, dismissedQuestionKeys: new Set(), openWait: () => undefined, answerQuestion: async () => true,
-    threadTitleForKey: (key, title) => title ?? (key === "codex:thread-l3" ? "Ship the checkout redesign" : "Untitled thread"),
+    threadTitleForKey: (key, title) => title ?? (key === "codex:thread-l3" ? "Refresh the staging data" : "Untitled thread"),
     threadProjectForKey: (key) => key === "codex:thread-l3" ? { key: "directory:/work/storefront", label: "storefront", repositoryKeys: ["github.com/acme/storefront"] } : undefined,
     fleet,
   }), [current]);
@@ -109,7 +110,7 @@ function Panel() {
     >
       <div className="context-panel">
         <div className="context-panel__inner" style={{ height: "100%" }}>
-          <ThreadTodosPanel view={view} threadKey="codex:elsewhere" projectKey="directory:/work/storefront" />
+          <ThreadTodosPanel view={view} threadKey={`codex:${params.has("thread") ? `thread-${params.get("thread")}` : "elsewhere"}`} projectKey="directory:/work/storefront" />
         </div>
       </div>
     </div>

@@ -1,5 +1,6 @@
 import type { FederationRemoteTarget } from "./contracts/federation";
 import type { AppServerBackendKind } from "./contracts/normalized-app-server";
+import { factoryDailyLimitSources } from "./factory-budget";
 
 export const factorySetupGrants = [
   "track_project", "pr_late", "route_jev", "observe_merge", "open_ready_pr", "repair_push", "semi_auto",
@@ -230,10 +231,16 @@ export function isSpendAmount(usd: unknown): usd is number {
   return typeof usd === "number" && usd > 0 && spendMicros(usd) !== undefined;
 }
 
-/** Whole cents, or every digit of a smaller amount. */
+/** Whole cents, or every digit of a smaller amount without scientific notation. */
 export function formatSpendUsd(usd: number) {
+  if (!Number.isFinite(usd)) return "$" + String(usd);
   const cents = usd.toFixed(2);
-  return "$" + (Number(cents) === usd ? cents : String(usd));
+  if (Number(cents) === usd) return "$" + cents;
+  const text = String(usd);
+  if (!/[eE]/.test(text)) return "$" + text;
+  const decimal = usd.toFixed(12).replace(/\.?0+$/, "");
+  if (usd > 0 && decimal === "0") return "<$0.000000000001";
+  return "$" + decimal;
 }
 
 export function offeredSetupGrants(plan: FactorySetupPlan): FactorySetupGrant[] {
@@ -251,10 +258,6 @@ export interface SetupSpendingIssue {
   /** Absent when the plan and the approval don't match, so no control on the card can fix it. */
   grant?: FactorySetupGrant;
 }
-
-const spendLimitSources: Record<FactorySetupSpending["limits"][number]["source"], string> = {
-  repository: "repository policy", machine: "this machine", fleet: "the fleet share", default: "PwrAgent’s default",
-};
 
 /** The ledger rounds a finer limit down. */
 const limitMicros = (usd: number) => spendMicros(usd) ?? Math.floor(usd * 1_000_000);
@@ -280,7 +283,7 @@ function overDailyLimit(
 ) {
   const source = spending.limits.find((entry) => entry.usd === limit)?.source;
   return (current ? "The current maximum of " : "") + formatSpendUsd(usd) + " per " + unit
-    + " exceeds " + formatSpendUsd(limit) + " per day" + (source ? " (set by " + spendLimitSources[source] + ")" : "") + "."
+    + " exceeds " + formatSpendUsd(limit) + " per day" + (source ? " (set by " + factoryDailyLimitSources[source] + ")" : "") + "."
     + (current ? "" : " Enter " + formatSpendUsd(enter) + " or less" + purpose + ".");
 }
 

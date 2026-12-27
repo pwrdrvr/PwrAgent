@@ -287,11 +287,12 @@ it("reuses decoded phone pins only for the current registration and active gatew
   expect(initial.map(pin => pin.scopes)).toEqual([15n, 3n]);
   // The digest cache keys by pin identity. Frame refreshes must reuse it.
   expect(pins()[0]).toBe(initial[0]);
-  expect(detached()).toEqual([]);
+  // Neither has revoked anyone, so neither may say that its list is empty.
+  expect(detached).toThrow("not active");
   await service.run({ action: "connect-revoke", key });
   expect(pins().map(pin => pin.id)).toEqual(["device-" + retained]);
   state.version++;
-  expect(pins()).toEqual([]);
+  expect(pins).toThrow("not active");
 });
 
 it("cannot migrate a phone grant to a different Access boundary on restart", async () => {

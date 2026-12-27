@@ -5,7 +5,9 @@ import { deriveFactoryEvidence } from "@pwragent/owner-core/factory-evidence";
 import { defaultFactoryPolicy, parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { createSetupProposalService } from "@pwragent/owner-core/setup-proposal-service";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
-import type { FactoryProjectWorkflowAssignment } from "@pwragent/shared/factory-workflow";
+import {
+  FactoryDailyLimitReached, factoryDailyLimitReason, type FactoryProjectWorkflowAssignment,
+} from "@pwragent/shared/factory-workflow";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import {
   effectiveDailyUsd, type FactorySetupGrant, type FactorySpendingApproval, type SetupProposal,
@@ -15,7 +17,7 @@ import { SetupProposalStore } from "@pwragent/sqlite-storage/setup-proposal-stor
 import type { GithubPrLiveSnapshot } from "../factory/factory-autopilot-live-pr";
 import { factoryDecisionAuthority } from "../factory/factory-decision-authority";
 import { factoryLaunchAuthority } from "../factory/factory-launch-authority";
-import { factorySpentTodayUsd } from "../factory/factory-launch-spend";
+import { readFactoryCost } from "@pwragent/owner-core/factory-day-cost";
 import {
   factoryModelPlan, operatorProjectSetup, projectSetupSnapshot, type FactorySetupEnvironment,
 } from "../factory/factory-project-setup";
@@ -136,9 +138,14 @@ async function harness(toml = jevModels() + accounts + project()) {
     // No coding provider is verified, so nothing here can satisfy the full cost confirmation.
     modelPlan: (choices) => factoryModelPlan(choices, [], decision(choices.decision)),
     jevModel: binding(false)?.model, decisionRevision: (model) => decision(model)?.accountRevision,
-    spentTodayUsd: spent(),
+    costToday: cost(),
   });
-  const spent = () => factorySpentTodayUsd(new SqliteFactoryLaunchSpendStore(db), key, Date.now());
+  const cost = () => readFactoryCost({
+    listRunsUpdatedSince: () => [],
+    readLaunchCharges: (project, from, to) => new SqliteFactoryLaunchSpendStore(db).charges(project, from, to),
+  }, key, Date.now());
+  /** Reservations count until a final charge is confirmed. */
+  const spent = () => cost().usedUsd;
   const engine = createFactorySetupReconciler({
     readRegisteredPolicy, environment, head: async () => head, skills: async () => [],
     async save({ assignment, revision, grants, decisionRevision, preserveTracking, fleetScope }) {
@@ -482,6 +489,15 @@ it("enforces a narrower machine limit and shows it before approval", async () =>
   expect(await h.decide(1)).toMatchObject({ status: "assessed" });
   expect(await h.decide(2)).toMatchObject({ status: "hold" });
   expect(h.wire).toHaveBeenCalledTimes(1);
+
+  // Raising Project setup's $5.00 would change nothing, so the refusal names the limit that stopped it.
+  const { planDigest } = (await h.authority().readRiskAutomation(key, threadRef))!;
+  const refused = await h.authority().reserveSpend({
+    projectKey: key, threadRef, claimId: "over", planDigest, maxUsd: 3, kind: "decision",
+  }).catch((error: unknown) => error);
+  expect(refused).toBeInstanceOf(FactoryDailyLimitReached);
+  expect(factoryDailyLimitReason(refused as FactoryDailyLimitReached)).toBe("Factory daily budget exceeded. Continues after 00:00 UTC. "
+    + "Project setup allows $5.00, but this machine stops at $3.00. Change this project’s daily_spend_usd in this machine’s config.toml to raise it.");
 });
 
 it("shows every limit that applies, from the source that set it", async () => {

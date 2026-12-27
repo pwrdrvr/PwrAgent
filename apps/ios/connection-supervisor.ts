@@ -22,8 +22,15 @@ type Route = {
   issue?: string;
   viewer?: { dashboard: boolean; checkLiveness(): void };
   reconnect?: () => void;
+  /** Dial again after a refusal. Only coming back to the app asks for that. */
+  retry?: () => void;
+  /** Give up the connection, and dial again only when told to. */
+  drop?: () => void;
   load?: () => Promise<void>;
 };
+
+/** How long a hidden app keeps its connections. Its content stays either way. */
+export const hiddenGrace = 5000;
 
 // One outstanding recheck per dashboard. A read returning a head is not
 // enough: the owner settles after the associated range and feed are ready.
@@ -110,7 +117,7 @@ export class DashboardSupervisor {
   }
 
   private drain() {
-    while (!this.signal.aborted && !document.hidden && this.running < 4 && this.pending.length) {
+    while (this.pending.length && this.running < 4 && !this.signal.aborted && !document.hidden) {
       const dial = this.pending.shift()!;
       this.running++;
       void dial().finally(() => {
@@ -162,30 +169,29 @@ export class DashboardSupervisor {
     return elapsed >= 0 && elapsed <= 4000;
   }
 
-  // Only an established, read-only dashboard can survive a short absence.
-  // Recheck elapsed time on return because WebKit may suspend JS timers.
-  hide(expire: () => void) {
-    if (this.hiddenAt !== undefined) return true;
-    const route = this.routes[0];
-    if (this.routes.length !== 1 || route?.state !== "Live" || !route.viewer?.dashboard) return false;
+  /** Keep every connection for a short absence. Then drop them and wait. */
+  hide() {
+    if (this.hiddenAt !== undefined) return;
     this.hiddenAt = Date.now();
-    this.suspend = setTimeout(expire, 5000);
-    return true;
+    this.suspend = setTimeout(this.drop, hiddenGrace);
   }
 
+  private drop = () => { for (const route of this.routes) route.drop?.(); };
+
+  // Recheck elapsed time on return because WebKit may suspend JS timers. A
+  // socket from before a longer absence can look open and be dead.
   resume() {
-    if (this.hiddenAt === undefined) {
-      // Interactive sign-in preserves the dashboard without arming hide().
-      // Retry timers can still have enqueued work while WebKit was hidden.
-      this.drain();
-      return;
+    if (this.hiddenAt !== undefined) {
+      const elapsed = Date.now() - this.hiddenAt;
+      clearTimeout(this.suspend);
+      if (elapsed < 0 || elapsed >= hiddenGrace) this.drop();
+      this.hiddenAt = undefined;
+      this.lastWake = -Infinity;
+      this.wake();
+      for (const route of this.routes) route.retry?.();
     }
-    const elapsed = Date.now() - this.hiddenAt;
-    clearTimeout(this.suspend);
-    if (elapsed < 0 || elapsed >= 5000) return false;
-    this.hiddenAt = undefined;
-    this.lastWake = -Infinity;
-    this.wake();
-    return true;
+    // Interactive sign-in hides the page without arming hide(). Retry timers
+    // can still have enqueued work while WebKit was hidden.
+    this.drain();
   }
 }

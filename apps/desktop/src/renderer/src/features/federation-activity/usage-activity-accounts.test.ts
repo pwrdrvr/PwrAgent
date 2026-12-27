@@ -74,3 +74,11 @@ it("names an account by provider and plan, adding machines, then key, only where
     "OpenAI Pro · Travel laptop": "",
   });
 });
+
+it("labels TypeSafe Jev and OpenAI Decisions accounts distinctly", () => {
+  const accounts = buildUsageAccounts([
+    { ...usageFixture(), accountKey: "jev-acct", line: { ...usageFixture().line, provider: "typesafe_jev", model: "jev-1.16.0" } },
+    { ...usageFixture(), accountKey: "dec-acct", line: { ...usageFixture().line, provider: "openai_decisions", model: "gpt-6-luna" } },
+  ], []);
+  expect(accounts.map((account) => account.label)).toEqual(["OpenAI Decisions", "TypeSafe Jev"]);
+});

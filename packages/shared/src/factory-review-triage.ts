@@ -190,9 +190,10 @@ export function resolveEffectiveReviewPolicy(input?: {
   };
 }
 
-/** Formats USD provider-usage estimates consistently to 3 decimal places. */
+/** Formats USD provider-usage estimates consistently without rounding small positive costs away. */
 export function formatReviewTriageUsd(value: number): string {
   const safe = Number.isFinite(value) && value > 0 ? value : 0;
+  if (safe > 0 && safe < 0.001) return "<$0.001";
   return `$${safe.toFixed(3)}`;
 }
 

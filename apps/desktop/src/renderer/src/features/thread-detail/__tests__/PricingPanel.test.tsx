@@ -896,3 +896,40 @@ it("shows the Antigravity partial exclusion note before any parent usage line co
   expect(view.container).toHaveTextContent("No usage pricing recorded yet.");
   expect(view.container).toHaveTextContent("Parent thread only — excludes 1 Antigravity sub-agent. Antigravity ACP does not report sub-agent token usage.");
 });
+
+it("labels TypeSafe Jev and OpenAI Decisions monitor rows and shows sub-millicent costs without rounding to zero", () => {
+  const jevLine = buildMonitorLine({
+    usageLineId: "jev-line-1",
+    provider: "typesafe_jev",
+    model: "jev-1.16.0",
+    source: "openai_decisions",
+    sourceItemId: "decisions:typesafe_jev:batch:0",
+    inputTokens: 120,
+    uncachedInputTokens: 120,
+    outputTokens: 12,
+    totalTokens: 132,
+    uncachedInputCostMicros: 3,
+    outputCostMicros: 0,
+    totalCostMicros: 3,
+  });
+  const openaiLine = buildMonitorLine({
+    usageLineId: "openai-dec-line-1",
+    provider: "openai_decisions",
+    model: "gpt-6-luna",
+    source: "openai_decisions",
+    sourceItemId: "decisions:openai_decisions:batch:0",
+    inputTokens: 10,
+    cachedInputTokens: 10,
+    uncachedInputTokens: 0,
+    outputTokens: 2,
+    totalTokens: 12,
+    cachedInputCostMicros: 1,
+    outputCostMicros: 0,
+    totalCostMicros: 1,
+  });
+  const view = render(<PricingPanel pricing={{ lines: [jevLine, openaiLine], summaries: [] }} />);
+  expect(view.container).toHaveTextContent("TypeSafe Jev");
+  expect(view.container).toHaveTextContent("OpenAI Decisions");
+  expect(view.container).toHaveTextContent("<$0.001");
+  expect(view.container).not.toHaveTextContent("$0.000");
+});

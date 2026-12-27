@@ -2,7 +2,9 @@ import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
 import { reasoningEffortsForModel } from "@pwragent/shared/model-defaults";
 import { capableCodingModel, factoryCodingAccountRef } from "./factory-selection-policy";
+import { factoryPolicyDailyLimits } from "@pwragent/owner-core/factory-day-cost";
 import { factoryFleetSpendLimit } from "@pwragent/owner-core/factory-fleet";
+import type { FactoryDailyLimit, FactoryDayCost } from "@pwragent/shared/factory-budget";
 import { getMainLogger } from "../log";
 import type { ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
@@ -37,7 +39,8 @@ export interface FactorySetupEnvironment {
   githubEnabled?: boolean;
   recoveryEnabled?: boolean;
   decisionRevision?(model?: string): string | undefined;
-  spentTodayUsd?: number;
+  /** Read from the same place as Autopilot's cap and the launch ledger's. */
+  costToday?: FactoryDayCost;
   owner: Setup["owner"];
   ownership: Setup["ownership"];
   localThreadRefs: string[];
@@ -277,10 +280,11 @@ export function projectSetupSnapshot(
   const profileWorkflow = resolveEffectiveProjectWorkflow(projectKey, effective, undefined, localOnly);
   const localPolicy = config.projectPolicies?.[projectKey];
   const automation = { ...resolveFactoryProjectAutomation(assignment) };
-  automation.spendUsd = Math.min(
-    automation.spendUsd, policy.autopilot.dailySpendUsd, localPolicy?.dailySpendUsd ?? Infinity,
-    factoryFleetSpendLimit(config, { projectKey, repositoryKey: env.repositoryKey }, owner.instanceId) ?? Infinity,
-  );
+  const policyLimits = factoryPolicyDailyLimits(policy, localPolicy?.dailySpendUsd,
+    factoryFleetSpendLimit(config, { projectKey, repositoryKey: env.repositoryKey }, owner.instanceId));
+  const dailyLimits: FactoryDailyLimit[] = [{ source: "setup", usd: automation.spendUsd }, ...policyLimits];
+  // The resolved policy also holds when its text can't be read again.
+  automation.spendUsd = Math.min(policy.autopilot.dailySpendUsd, ...dailyLimits.map((limit) => limit.usd));
   if (plan.holds.length || assignment.attestedPlanDigest !== plan.digest) {
     delete automation.jevMaxUsd;
     delete automation.turnMaxUsd;
@@ -322,7 +326,7 @@ export function projectSetupSnapshot(
   return { projectKey, owner, ownership, tracked, eligibleThreadRefs, localPolicy, effectiveMode, assignment,
     requestCeilings: FACTORY_LAUNCH_REQUEST_CEILINGS,
     ...(decisionCalls ? { decisionCalls } : {}),
-    automation, workflow, profileWorkflow, preview, plan, openPrAuthority, revision: setupRevision(projectKey, env, parsed) };
+    automation, dailyLimits, workflow, profileWorkflow, preview, plan, openPrAuthority, revision: setupRevision(projectKey, env, parsed) };
 }
 
 /** Readback alone explains dispatch. The authority never reads this field. */

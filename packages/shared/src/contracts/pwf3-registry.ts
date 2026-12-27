@@ -18,8 +18,8 @@ import { CELESTIAL_ICON_IDS } from "./celestial";
 import { fleetConfiguration, fleetConfigured, fleetDispatch, fleetDispatched, fleetRequest, fleetStatus } from "./pwf3-factory-fleet";
 import {
   Pwf3CollectionId as Id, Pwf3CoreFeature as Feature, Pwf3GrantScope, PWF3_CORE_FEATURE_MASK, PWF3_LENS_RANGE_VERSION,
-  PWF3_LAUNCH_ORIGIN_VERSION, PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, PWF3_SHORT_LIVED_SERVERS_VERSION,
-  WireErrorCode as E, wireRetryable,
+  PWF3_EARLIER_TURNS_VERSION, PWF3_LAUNCH_ORIGIN_VERSION, PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, PWF3_SHORT_LIVED_SERVERS_VERSION,
+  PWF3_THREAD_LIST_WATCH_VERSION, WireErrorCode as E, wireRetryable,
   type DetCbor,
 } from "./pwf3";
 import {
@@ -122,8 +122,44 @@ export type ThreadKey = Infer<typeof threadKey>;
 const project = row({ kind: lit("project"), projectKey: text(4106, 1) });
 const ownerTarget = row({ owner: peer });
 const viewerOwnerTarget = row({ owner: peer, viewer: opt(lit(true)) });
-const watchScope = row({
-  owner: peer, interest: one("scheduled_actions", "agent_notifications", "todo_feed", "shutdown", "identity", "setup_proposals", "thread_dependencies"),
+const watchFields = {
+  owner: peer, interest: one("scheduled_actions", "agent_notifications", "todo_feed", "shutdown", "identity", "setup_proposals", "thread_dependencies", "thread_list",
+    "directory_set", "sub_agent_activity", "star_map"),
+};
+const watchScope = row(watchFields);
+// A Star Map arrangement is read in pages. `after` is the `next` of the page before it.
+const watchSelector = row({ ...watchFields, after: opt(text(4096, 1)) });
+const noticeId = text(4096, 1);
+// The limits of `navigation-query-events` and `thread-settle`. A test compares
+// them. Importing those modules would add them to the iPhone bundle.
+export const THREAD_LIST_NOTICE_LIMITS = { directoryKeys: 100, rows: 32, threadIds: 1_000 } as const;
+const directoryKeys = array(noticeId, THREAD_LIST_NOTICE_LIMITS.directoryKeys);
+const gitRevisions = row({ version: lit(1), repository: text(43, 43), descriptor: text(43, 43) });
+const directoryGit = array(row({ key: noticeId, revisions: gitRevisions }), THREAD_LIST_NOTICE_LIMITS.directoryKeys);
+const noticeRows = array(threadKey, THREAD_LIST_NOTICE_LIMITS.rows);
+// The compact `navigation/invalidated` notice of one owner change. It names
+// what to read again and holds no thread content.
+export const threadListChange = row({
+  backend: id, sourceMethod: text(128, 1), threadId: opt(noticeId), threadIds: opt(array(noticeId, THREAD_LIST_NOTICE_LIMITS.threadIds)),
+  settled: opt(bool), worktreePath: opt(noticeId), directoryKey: opt(noticeId), directoryGitRevisions: opt(gitRevisions),
+  directoryKeys: opt(directoryKeys), sidebarEnrichmentRows: opt(noticeRows), ciWatchMarksChanged: opt(lit(false)),
+  automationId: opt(noticeId), runId: opt(noticeId), directoryGitBackend: opt(id), directoryGitChanges: opt(directoryGit),
+  reconciledRows: opt(row({ backend: id, rows: noticeRows, directoryGitChanges: opt(directoryGit) })),
+  reconciledDirectories: opt(row({ backend: id, directoryKeys, rows: opt(noticeRows), directoryGitChanges: opt(directoryGit) })),
+});
+export type ThreadListChange = Infer<typeof threadListChange>;
+export const THREAD_LIST_MAX_CHANGES = 64;
+// What running sub-agents do, by card. The newest line of each card, or its end.
+export const subAgentActivity = row({
+  backend: id, threadId: noticeId, activities: array(row({ monitorId: noticeId, activity: text(4096) }), 64), cleared: opt(array(noticeId, 64, 1)),
+});
+export type SubAgentActivity = Infer<typeof subAgentActivity>;
+const offset = union(integer(-Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER), nil);
+export const starMapEntry = row({ instanceId: id, threadKey: noticeId, dx: offset, dy: offset, updatedAt: u53, by: id });
+export const STAR_MAP_PAGE_ENTRIES = 100;
+export const starMapIntake = row({
+  requestId: id, phase: one("resolving", "creating", "needs_disambiguation", "done", "failed"),
+  message: opt(label), backend: opt(id), threadId: opt(noticeId), directoryLabel: opt(label),
 });
 const assignmentFields = { instanceId: peer, source: one("auto", "override"), updatedAt: u53, removed: opt(bool) };
 export const ownerEvent = tagged("interest", 1, [
@@ -140,8 +176,27 @@ export const ownerEvent = tagged("interest", 1, [
   })],
   ["setup_proposals", row({ interest: lit("setup_proposals") })],
   ["thread_dependencies", row({ interest: lit("thread_dependencies") })],
+  // Without `changes`, or with `partial`, any row can have changed.
+  ["thread_list", row({
+    interest: lit("thread_list"), changes: opt(array(threadListChange, THREAD_LIST_MAX_CHANGES, 1)), partial: opt(lit(true)),
+  })],
+  ["directory_set", row({ interest: lit("directory_set") })],
+  ["sub_agent_activity", row({ interest: lit("sub_agent_activity"), threads: opt(array(subAgentActivity, 64, 1)) })],
+  ["star_map", row({
+    interest: lit("star_map"), entries: opt(array(starMapEntry, STAR_MAP_PAGE_ENTRIES)), next: opt(text(4096, 1)), intake: opt(starMapIntake),
+  })],
 ]);
 export type OwnerEvent = Infer<typeof ownerEvent>;
+/** Interests a viewer may open only on a link and route of this THREADS_CORE version. */
+export const OWNER_INTEREST_VERSIONS: Partial<Record<OwnerEvent["interest"], number>> = {
+  thread_dependencies: 9,
+  thread_list: PWF3_THREAD_LIST_WATCH_VERSION, directory_set: PWF3_THREAD_LIST_WATCH_VERSION,
+  sub_agent_activity: PWF3_THREAD_LIST_WATCH_VERSION, star_map: PWF3_THREAD_LIST_WATCH_VERSION,
+};
+const ownerInterestGate = (interest: OwnerEvent["interest"]) => {
+  const profileVersion = OWNER_INTEREST_VERSIONS[interest];
+  return profileVersion ? { profileVersion } : {};
+};
 
 // Owner-authored change markers. Sensitive state stays behind the matching
 // authenticated read. A missing thread denotes a change to the owner inbox.
@@ -749,8 +804,11 @@ export const history = refine(row({
   images: opt(lit(true)),
   // CONNECT v12. Say whether a turn is running, for a phone that asks.
   working: opt(lit(true)),
+  // THREADS_CORE v16. Ask when the turns before the running one last changed.
+  earlierRevision: opt(lit(true)),
 }), "one history continuation", v => (v.beforeTurnId === undefined || v.gapCursor === undefined)
-  && !(v.desktop && (v.images || v.working)));
+  && !(v.desktop && (v.images || v.working))
+  && (!v.earlierRevision || (!!v.desktop && v.beforeTurnId === undefined && v.gapCursor === undefined)));
 const segment = {
   itemId: id, role: one("user", "assistant", "tool", "system", "developer"),
   content: union(body, resourceRef), origin: id, offset: u32,
@@ -773,9 +831,14 @@ const workingHistory = row({
   turns: array(row({ ...turnFields, items: array(row({ ...segment, images: opt(integer(1, 255)) }), 512) }), 200),
   earlierTurnId: opt(id), gapCursor: opt(cursor), snapshot: replayCursor, working: bool,
 });
-export const historyWindow = row({
+const historyWindowFields = {
   turns: array(desktopTurn, 200), earlierTurnId: opt(id), gapCursor: opt(cursor), snapshot: replayCursor,
-});
+};
+export const historyWindow = row(historyWindowFields);
+// Only a reader that sets `earlierRevision` can receive key 5. The value is
+// opaque. Two equal values prove that no change was reported outside the
+// running turn between the two reads.
+export const latestHistoryWindow = row({ ...historyWindowFields, earlierRevision: opt(replayCursor) });
 
 // §8.9. Each key is a native discriminator. The migration inventory lives
 // exclusively in tests. Keep selector and result together for each query.
@@ -1254,7 +1317,7 @@ function buildQueries() {
     "checkout.discovery": query(12, 1024n)(row({ ...page, authorityQuery: opt(checkoutQuery) }),
       row({ items: array(named, 200), nextCursor: opt(cursor), authorityReply: opt(checkoutReply) })),
     "checkout.status": query(12, 1024n)(allocation, state),
-    "owner.watch": metadata(watchScope, atomic(ownerEvent)),
+    "owner.watch": metadata(watchSelector, atomic(ownerEvent)),
     "todo.cards": query(3, 3n)(ownerWork.todoCardsRequest, ownerWork.todoCardsReply),
     "operator.queue": sensitive(ownerWork.operatorQueueRequest, ownerWork.operatorQueueReply),
     "research.records": research(ownerWork.researchRecordsRequest, ownerWork.researchRecordsReply),
@@ -2267,6 +2330,7 @@ function buildRegistry() {
   register("thread.history", 2, 3n, history, portableHistory, {}, request =>
     request.working ? { additionalProfiles: [[ProfileId.CONNECT, 12]], responseSchema: workingHistory }
       : request.images ? { additionalProfiles: [[ProfileId.CONNECT, 9]], responseSchema: imageHistory }
+      : request.earlierRevision ? { profileVersion: PWF3_EARLIER_TURNS_VERSION, responseSchema: latestHistoryWindow }
       : request.desktop ? { profileVersion: 4, responseSchema: historyWindow } : {});
   register("search.threads", 1, 3n, ownerSearchRequest, ownerSearchSummary, {
     profileVersion: 2, additionalProfiles: [[2, 5]], streaming: "server_stream", coreFeatureBits: Feature.CORE_RPC_CANCEL, streamItemSchema: ownerSearchHit,
@@ -2280,7 +2344,7 @@ function buildRegistry() {
     const q = queries[tag];
     if (tag === "owner.watch") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag, profileVersion: 5 },
-        ({ selector }) => selector.interest === "thread_dependencies" ? { profileVersion: 9 } : {});
+        ({ selector }) => ownerInterestGate(selector.interest));
       continue;
     }
     if (tag === "todo.cards" || tag === "operator.queue" || tag === "research.records"
@@ -2735,7 +2799,7 @@ function buildRegistry() {
   register("events.subscribe", 2, 1n, subscription("owner", watchScope), ack, {
     variant: "owner", profileVersion: 5, lane: 3, streaming: "server_stream", streamItemSchema: eventBatch(ownerEvent),
   }, request => ({
-    ...(request.scope.interest === "thread_dependencies" ? { profileVersion: 9 } : {}),
+    ...ownerInterestGate(request.scope.interest),
     streamItemSchema: eventBatch(refine(ownerEvent, "matching owner interest", event => event.interest === request.scope.interest)),
   }));
   subscribe("thread", 2, 3n, threadKey, threadEvent);

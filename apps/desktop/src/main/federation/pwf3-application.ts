@@ -327,9 +327,11 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     const { navigation } = get(session);
     if (await delegation?.handle(frame, signal, session) || await native.handle(frame, signal, session)) return;
     if (await resources.handle(session, frame, signal) || await realtime.handle(session, frame, signal)) return;
-    if (!await navigation.handle(frame, signal, relay(session, started), relayDescribe(session, started))) {
-      throw new Error("Unregistered federation RPC");
-    }
+    if (await navigation.handle(frame, signal, relay(session, started), relayDescribe(session, started))) return;
+    // Session drops a reply to a call it no longer knows. This one was known,
+    // but its caller left while the handlers above were asked in turn. A read
+    // given up at that moment must not end the link for everyone else.
+    if (frame.frameType === 1) throw new Error("Unregistered federation RPC");
   });
   const removeEvents = policy.registerPwf3LaneHandler(3, async (frame, signal, session) => {
     if (!await delegation?.handle(frame, signal, session) && !await native.events(frame, signal, session)) await get(session).navigation.handle(frame, signal);

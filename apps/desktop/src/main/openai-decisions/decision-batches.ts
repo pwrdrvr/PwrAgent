@@ -1,4 +1,9 @@
 import {
+  formatExactDecisionUsd,
+  picodollarsToUsd,
+  usdToPicodollars,
+} from "@pwragent/shared/decision-models";
+import {
   DECISIONS_OPERATOR_STOP_CODE,
   type DecisionsRailDefinition,
   type DecisionsRailDefinitionQuestion,
@@ -493,37 +498,60 @@ function compactAnswer(answer: unknown): unknown {
   }
 }
 
-/** Token and price totals across a batch's OpenAI items. */
+/** Token and price totals across a batch's items. */
 export function batchUsage(results: ReadonlyArray<DecisionBatchItem | undefined>) {
   const totals = { inputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0, outputTokens: 0, reasoningTokens: 0 };
-  let costUsd = 0;
+  let totalPicodollars = 0n;
   let promptCacheSavedMicros: number | undefined;
   let priced = 0;
   let unpriced = 0;
+  let hasCounts = false;
+  const unavailableReasons = new Set<string>();
   for (const result of results) {
     if (!result?.ok || !result.usage) continue;
     const usage = result.usage;
     for (const key of Object.keys(totals) as Array<keyof typeof totals>) {
-      if (typeof usage[key] === "number") totals[key] += usage[key] as number;
+      const value = usage[key];
+      if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+        totals[key] += value;
+        hasCounts = true;
+      }
     }
-    if (usage.priceStatus === "estimated" && typeof usage.estimatedCostUsd === "number") {
+    if (
+      usage.priceStatus === "estimated"
+      && typeof usage.estimatedCostUsd === "number"
+      && Number.isFinite(usage.estimatedCostUsd)
+      && usage.estimatedCostUsd >= 0
+    ) {
       priced += 1;
-      costUsd += usage.estimatedCostUsd;
+      totalPicodollars += usdToPicodollars(usage.estimatedCostUsd);
       const cache = usage.promptCacheSavedMicros;
       if (typeof cache === "number" && Number.isSafeInteger(cache) && cache >= 0) {
         promptCacheSavedMicros = (promptCacheSavedMicros ?? 0) + cache;
       }
     } else {
       unpriced += 1;
+      if (typeof usage.priceUnavailableReason === "string" && usage.priceUnavailableReason) {
+        unavailableReasons.add(usage.priceUnavailableReason);
+      }
     }
   }
-  if (priced === 0 && unpriced === 0) {
-    return { priceStatus: "unavailable", priceUnavailableReason: "the provider reports no token usage" };
+  if (priced === 0 && !hasCounts) {
+    return {
+      priceStatus: "unavailable",
+      priceUnavailableReason: unavailableReasons.size === 1
+        ? [...unavailableReasons][0]
+        : "the provider reports no token usage",
+    };
   }
+  const priceStatus = unpriced === 0 ? "estimated" : priced === 0 ? "unavailable" : "partial";
   return {
     ...totals,
-    priceStatus: unpriced === 0 ? "estimated" : priced === 0 ? "unavailable" : "partial",
-    estimatedCostUsd: Math.round(costUsd * 1_000_000) / 1_000_000,
+    priceStatus,
+    ...(priced > 0 ? { estimatedCostUsd: picodollarsToUsd(totalPicodollars) } : {}),
+    ...(priced === 0 && unavailableReasons.size === 1
+      ? { priceUnavailableReason: [...unavailableReasons][0] }
+      : {}),
     ...(promptCacheSavedMicros === undefined ? {} : { promptCacheSavedMicros }),
     pricedItems: priced,
     unpricedItems: unpriced,
@@ -554,8 +582,10 @@ export function batchWakeupText(record: DecisionBatchRecord): string {
     : record.state === "stopped"
       ? `stopped after ${record.stoppedBy?.code ?? "an error"}`
       : "was cancelled";
-  const cost = "estimatedCostUsd" in summary.usage
-    ? ` Estimated API cost $${summary.usage.estimatedCostUsd}.`
+  const cost = (summary.usage.priceStatus === "estimated" || summary.usage.priceStatus === "partial")
+    && "estimatedCostUsd" in summary.usage
+    && typeof summary.usage.estimatedCostUsd === "number"
+    ? ` Estimated API cost ${formatExactDecisionUsd(summary.usage.estimatedCostUsd)}.`
     : "";
   return [
     `PwrAgent: background decision batch ${record.batchId} (${record.name} v${record.version}) ${outcome}.`,

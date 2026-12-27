@@ -8,6 +8,7 @@ import {
   type FactoryProjectSetupSnapshot,
   type FactoryPromptSnippet,
 } from "@pwragent/shared/factory-workflow";
+import { factoryDailyLimitNote } from "@pwragent/shared/factory-budget";
 import { formatSpendUsd } from "@pwragent/shared/setup-proposal";
 import { Select } from "../../components/Select";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -231,6 +232,7 @@ function LaunchSummary({ snapshot }: { snapshot: Snapshot }) {
   const { automation, workflow, plan, localPolicy } = snapshot;
   const rows = new Map(snapshot.preview.map((row) => [row.stepId, row]));
   const current = snapshot.assignment.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID;
+  const limitNote = factoryDailyLimitNote(snapshot.dailyLimits ?? []);
   return (
     <section>
       <h3>{workflow.workflowName} · {automation.paused ? "Paused" : automation.mode === "live" ? "Live requested" : "Observation only"}</h3>
@@ -245,6 +247,7 @@ function LaunchSummary({ snapshot }: { snapshot: Snapshot }) {
             Repairs · {automation.repairAuthority === "auto_push" ? "Allow pushes" : "Ask"} ·
             Merge · {automation.mergeAuthority === "auto_low" ? "Low risk only" : "Observe"}</p>
           <p>Effective daily limit · {usd(automation.spendUsd)} · Turn guarantee · {usd(automation.turnMaxUsd)} · Jev guarantee · {usd(automation.jevMaxUsd)}</p>
+          {limitNote && <p>{limitNote}</p>}
           <ul>{Object.entries(launchRoles).map(([role, label]) => (
             <li key={role}>{label} · {automation.models[role as keyof typeof launchRoles] || "Unspecified"}</li>
           ))}</ul>

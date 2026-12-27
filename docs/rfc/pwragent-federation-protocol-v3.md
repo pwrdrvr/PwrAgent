@@ -550,7 +550,7 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | Offer | Core features | Profiles | Scope ceiling |
 |---|---|---|---:|
 | Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
-| Current desktop | `0x5ed` | `{1:2,2:15,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:3,12:1,13:12}` | 8191 |
+| Current desktop | `0x5ed` | `{1:2,2:17,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:3,12:1,13:12}` | 8191 |
 | Verified phone | `0x120` | `{1:5,2:1,3:1,13:12}` | 15 |
 
 - *Desktop.* Clear bit 0 when compression is disabled (`0x5ec`). Set bit 9 only while a native QUIC link is available (`0x7ed` with compression).
@@ -918,6 +918,8 @@ Instead of `O(P²)`/`O(P³)` full peer-directory replacement broadcasts on every
 - Reassemble a maximum of 16 MiB per entry record. A four-byte big-endian length precedes the deterministic CBOR header (at most 256 KiB). Use the closed [desktop entry schemas](../../packages/shared/src/contracts/pwf3-history-entry.ts) with consecutive positive keys in declaration order. In depth-first field order, represent each text value longer than 1,024 UTF-16 code units by a four-byte big-endian byte length in a CBOR byte string. If the header would exceed 256 KiB, rebuild it using that representation for every text value longer than four UTF-8 bytes. Append the extracted UTF-8 values after the header in the same field order. A reader uses the byte-string markers to identify extracted fields regardless of length. Reject malformed lengths, UTF-8, identities, tags, offsets and unconsumed bytes before applying the projection.
 - The message text field in the record is empty. Image URLs are zero-based decimal slot numbers for authorized ResourceRefs. Ordinary message parts or activity detail images come first, followed by the activity and detail browser screenshots. Never send a local image source URL. Record and text segments share the existing frame and gap rules. A viewer collecting a requested turn count across several frames must verify one snapshot throughout. A failed or oversized read cannot trigger a second protocol dispatch.
 
+**Earlier-turn revision (THREADS_CORE v16).** On a latest-page desktop request, a viewer may append optional true `earlierRevision` (key 8). Reject it without `desktop`, with either continuation or below v16 at any hop. The window then may carry key 5 `earlierRevision`, a `ReplayCursor` for the last change the owner recorded outside its running turn. The value is opaque: compare both fields for equality only. While the same turn is still the latest and still running, an equal value lets a viewer keep the earlier turns it already holds and fetch one turn. On any other value, or none, fetch the full window. The owner moves the value for a change that names another turn or no turn, for a turn that starts or ends and for a rewind. It may leave the value alone for a change that cannot alter a transcript row. An owner that adds a row to a finished turn itself, such as its usage, MUST move the value once the row is stored. It gives an evicted or restarted journal a new epoch. It answers from that journal and never reads the earlier turns to do so. A viewer whose route is below v16 fetches the full window each time.
+
 **Replay cursor.** `ReplayCursor = {1: epoch (u64), 2: seq (u64)}`. Bind the cursor and cached state to the authenticated owner, caller, topic and canonical scope. The owner assigns a non-repeating epoch per log incarnation and MUST change it before serving a restarted or replaced log without proven continuity. Within one epoch sequence numbers increase monotonically. Gateways MUST preserve the owner's cursor across route changes. Never compare sequences across epochs.
 
 **Snapshot first.** `events.subscribe` and `thread.subscribe` use Lane 3 SUB_OPEN. For a new view, fetch the matching bounded read below. The owner MUST capture the authorized projection and cursor at one logical point, reflecting exactly the updates through that sequence. Atomically install both before subscribing. On reconnect reuse the last applied cursor only with its matching projection. Preserve the read grant throughout. Retire backend.event, backend.eventStream and Lite invalidations.
@@ -931,7 +933,7 @@ Instead of `O(P²)`/`O(P³)` full peer-directory replacement broadcasts on every
 | `terminal` (attached lease) | `domain.read` terminal state and exit, independent of Lane 4 byte sequencing | Snapshot result key 2 |
 | `research` (run) | `domain.read` run snapshot | Snapshot result key 2 |
 | `shutdown` or `update` (host) | `domain.read` corresponding host lifecycle state | Snapshot result key 2 |
-| `owner` (`owner` + `interest`: `scheduled_actions`, `agent_notifications`, `todo_feed`, `shutdown`, `identity`, `setup_proposals` on THREADS_CORE v5; `thread_dependencies` on THREADS_CORE v9) | `domain.read` `owner.watch` | Snapshot result key 2 |
+| `owner` (`owner` + `interest`: `scheduled_actions`, `agent_notifications`, `todo_feed`, `shutdown`, `identity`, `setup_proposals` on THREADS_CORE v5; `thread_dependencies` on THREADS_CORE v9; `thread_list`, `sub_agent_activity`, `directory_set`, `star_map` on THREADS_CORE v17) | `domain.read` `owner.watch` | Snapshot result key 2 |
 
 For each topic backed by `domain.read`, its registered snapshot result is `{1: typedState, 2: snapshot (ReplayCursor)}` inside RPC_OK result key 1. A missing or failed snapshot yields no usable cursor. No subscriber may infer a cursor from a timestamp, transport ACK or unrelated projection.
 
@@ -973,6 +975,20 @@ For this variant alone, Dispatch and Receipt carry the V1 canonical SHA-256 dige
 **MCP authorization failures (THREADS_CORE v13).** When every hop supports v13, a viewer may request `mcpAuthorizationFailures: true` (selector key 5) alongside `mcpDetails: true` (key 4) on `mcp.describe`. The owner omits `authorizationFailures` (`mcpReport` key 7) unless the viewer opts in. The existing details request still requires only v5.
 
 **Star Map intake (THREADS_CORE v15).** A viewer sends `pwragentOrigin: true` on `launchpad.materialize` for a plain PwrAgent intake launch. It requires v15 at every hop. Reject the launch if the route cannot preserve its origin or if the request also carries `messageOrigin`.
+
+**Thread-list changes (THREADS_CORE v17).** The `thread_list` interest of the `owner` topic announces changes to any thread row, directory or pin of the owner. It needs v17 at every hop, `event_subscriptions` and `thread_navigation`, as the `navigation` class of a legacy subscription does. One marker serves every viewer. The owner sends the first change at once and then at most one marker per 250 ms.
+
+A marker holds up to 64 `changes`. Each names the backend, the source method and the identities needed to limit a read, and never holds thread content. A marker without `changes`, or with `partial: true`, means that any row can have changed. The snapshot that opens the watch is such a marker. On overflow the owner drops row changes, sets `partial` and keeps `settled` changes, which also end the viewer's messaging bindings.
+
+A change with source method `backend/acpRuntimeCapabilities/updated` names a provider whose catalog changed. The viewer reads that provider again and keeps its thread lists. The owner also sends it for a status change of Antigravity. It survives an overflow.
+
+A viewer may treat its cached rows as current only while the owner has acknowledged this watch and it has not failed. A route below v17 announces no thread rows, so its cached rows must expire.
+
+**Other owner updates (THREADS_CORE v17).** Three more interests of the `owner` topic need v17 at every hop, `event_subscriptions` and `thread_navigation`. These are the grants of the legacy event classes that they replace.
+
+- `sub_agent_activity` carries what each running sub-agent does. A marker lists up to 64 threads, each with the newest line of its changed cards (`activities`) and the cards that ended (`cleared`). The owner keeps only the newest line per card and sends at most one marker per second. What does not fit waits for the next marker. The snapshot is empty.
+- `directory_set` announces that the owner's set of directories changed. The marker holds no other field. An index that a viewer read after the owner acknowledged the watch is current until the next marker. The owner closes the feed when its last follower leaves.
+- `star_map` carries moved cards in `entries`, up to 100 per marker with offsets in whole pixels, and the progress of an intake in `intake`. The snapshot is the first page of the stored arrangement. While a page has `next`, the viewer reads `owner.watch` again with that value in `after`. Only this interest accepts `after`. The newest `updatedAt` of a card wins, so pages and markers can arrive in any order.
 
 IDs and tags are nonempty text, times u64. Target is a ThreadKey or registered owner, project, service or allocation selector. `command.dispatch` takes Dispatch and returns Receipt. `command.receipt` takes Lookup and returns the same record under the same grants. Both responses include key 13 captured atomically with the returned receipt state in the command topic's log (§8.5). This read metadata is excluded from the payload hash. Bind the outer idempotency key to requestId. Hash the canonical map of keys 1, 2, 6 and 7 with SHA-256 (32 bytes), including preconditions and committed refs. Keep the original payload hash and lookup semantics for retained pre-cutover receipts.
 

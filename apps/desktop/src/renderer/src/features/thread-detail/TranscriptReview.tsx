@@ -17,6 +17,7 @@ import {
   sanitizePullRequestArtifactUrl,
 } from "@pwragent/shared/contracts/pull-request-artifacts";
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { flushSync } from "react-dom";
 import { ArtifactPageIcon, CheckIcon, PopoutIcon } from "../../icons";
 import { useLocalFederationShortName } from "../../lib/federation-display-label";
 import { readRendererFederationTarget } from "../../lib/federation-window";
@@ -36,6 +37,7 @@ import {
 } from "../../../../shared/review-output";
 import { useTranscriptRunReviewAgain } from "./TranscriptReviewActionContext";
 import { formatBackendLabel } from "../../lib/backend-label";
+import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { isPendingEntryId } from "../../lib/pending-entry-id";
@@ -393,6 +395,8 @@ export function TranscriptReview(props: TranscriptReviewProps) {
     | { status: "error"; message: string }
   >({ status: "idle" });
   const publishSeqRef = useRef(0);
+  const publishRowRef = useRef<HTMLDivElement>(null);
+  const publishHeldFocusRef = useRef(false);
   // Provider item IDs can repeat across turns and threads on the same PR.
   // Scope both the pending response and the user's opt-in to this review.
   const publishScope = JSON.stringify([
@@ -401,6 +405,7 @@ export function TranscriptReview(props: TranscriptReviewProps) {
   ]);
   useEffect(() => {
     publishSeqRef.current += 1;
+    publishHeldFocusRef.current = false;
     setPublishState({ status: "idle" });
   }, [publishScope]);
   // Offered only with evidence that the review ran here: a thread this machine
@@ -416,9 +421,30 @@ export function TranscriptReview(props: TranscriptReviewProps) {
     : undefined;
   // Consent covers one name on one review, so a rename asks again.
   const [machineNameConsent, setMachineNameConsent] = useState<{ scope: string; name: string }>();
+  // The card shows only its publish button. Pressing it asks about the name,
+  // and only when there is one to offer; otherwise it publishes at once.
+  const [choosingScope, setChoosingScope] = useState<string>();
   useEffect(() => {
     setMachineNameConsent(undefined);
+    setChoosingScope(undefined);
   }, [publishScope, offeredMachineName]);
+  const choosing = offeredMachineName !== undefined && choosingScope === publishScope;
+  const publishOpenerRef = useRef<HTMLButtonElement>(null);
+  const publishConfirmRef = useRef<HTMLButtonElement>(null);
+  const publishChooserRef = useRef<HTMLDivElement>(null);
+  const openedByPointerRef = useRef(false);
+  useEffect(() => {
+    if (choosing) publishConfirmRef.current?.focus({ preventScroll: true });
+  }, [choosing]);
+  // Publishing disables or unmounts the button that held focus. Give focus back
+  // when the request settles, unless the operator has moved on.
+  useEffect(() => {
+    if (publishState.status === "publishing" || !publishHeldFocusRef.current) return;
+    publishHeldFocusRef.current = false;
+    if (document.activeElement === null || document.activeElement === document.body) {
+      publishOpenerRef.current?.focus({ preventScroll: true });
+    }
+  }, [publishState]);
   const optionalMachineName = offeredMachineName !== undefined
     && machineNameConsent?.scope === publishScope
     && machineNameConsent.name === offeredMachineName
@@ -427,6 +453,7 @@ export function TranscriptReview(props: TranscriptReviewProps) {
   const handlePublishReviewArtifact = useCallback(async () => {
     if (!publishableGithubPr || !props.desktopApi?.publishPullRequestReviewArtifact) return;
     const seq = ++publishSeqRef.current;
+    publishHeldFocusRef.current = publishRowRef.current?.contains(document.activeElement) ?? false;
     setPublishState({ status: "publishing" });
     try {
       const response = await props.desktopApi.publishPullRequestReviewArtifact({
@@ -459,6 +486,26 @@ export function TranscriptReview(props: TranscriptReviewProps) {
       });
     }
   }, [clipboardModel, optionalMachineName, props.desktopApi, props.entry.id, publishableGithubPr]);
+  const startPublish = (event: MouseEvent<HTMLButtonElement>): void => {
+    if (offeredMachineName === undefined) {
+      void handlePublishReviewArtifact();
+      return;
+    }
+    openedByPointerRef.current = event.detail > 0;
+    setChoosingScope(publishScope);
+  };
+  const confirmPublish = (): void => {
+    setChoosingScope(undefined);
+    void handlePublishReviewArtifact();
+  };
+  const cancelPublish = (): void => {
+    flushSync(() => {
+      setChoosingScope(undefined);
+      setMachineNameConsent(undefined);
+    });
+    publishOpenerRef.current?.focus({ preventScroll: true });
+  };
+  useDismissableLayer({ open: choosing, onDismiss: cancelPublish, surfaceRef: publishChooserRef });
 
   return (
     <aside className="transcript-review" role="group" aria-label="Code review">
@@ -530,8 +577,57 @@ export function TranscriptReview(props: TranscriptReviewProps) {
 
       {publishableGithubPr ? (
         <div className="transcript-review__artifact-publish">
-          <div className="transcript-review__artifact-row">
-            {publishState.status === "published" ? (
+          <div ref={publishRowRef} className="transcript-review__artifact-row">
+            {choosing ? (
+              <div
+                ref={publishChooserRef}
+                aria-label="Publish options"
+                className="transcript-review__artifact-actions transcript-review__artifact-actions--choosing"
+                role="group"
+                // These controls appear under the pointer that opened them. The
+                // rest of a double-click, or a held Enter, is not an answer.
+                onClickCapture={(event) => {
+                  if (event.detail <= 1) {
+                    openedByPointerRef.current = false;
+                  } else if (openedByPointerRef.current) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                  }
+                }}
+                onKeyDownCapture={(event) => {
+                  if (event.key === "Enter" && event.repeat) event.preventDefault();
+                }}
+              >
+                <button
+                  ref={publishConfirmRef}
+                  type="button"
+                  className="transcript-review__artifact-button transcript-review__artifact-button--confirm"
+                  onClick={confirmPublish}
+                >
+                  <ArtifactPageIcon aria-hidden="true" size={12} />
+                  <span>Publish now</span>
+                </button>
+                <label className="composer__checkbox transcript-review__artifact-option">
+                  <input
+                    checked={optionalMachineName !== undefined}
+                    type="checkbox"
+                    onChange={(event) => setMachineNameConsent(
+                      event.currentTarget.checked
+                        ? { scope: publishScope, name: offeredMachineName }
+                        : undefined,
+                    )}
+                  />
+                  <span>Include machine name: <strong>{offeredMachineName}</strong></span>
+                </label>
+                <button
+                  type="button"
+                  className="transcript-review__artifact-button transcript-review__artifact-button--quiet"
+                  onClick={cancelPublish}
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : publishState.status === "published" ? (
               <>
                 <span className="transcript-review__artifact-status" role="status">
                   <CheckIcon aria-hidden="true" size={12} />
@@ -551,9 +647,10 @@ export function TranscriptReview(props: TranscriptReviewProps) {
                     <PopoutIcon aria-hidden="true" size={11} />
                   </button>
                   <button
+                    ref={publishOpenerRef}
                     type="button"
                     className="transcript-review__artifact-button transcript-review__artifact-button--quiet"
-                    onClick={() => void handlePublishReviewArtifact()}
+                    onClick={startPublish}
                   >
                     Republish
                   </button>
@@ -561,10 +658,11 @@ export function TranscriptReview(props: TranscriptReviewProps) {
               </>
             ) : (
               <button
+                ref={publishOpenerRef}
                 type="button"
                 className="transcript-review__artifact-button"
                 disabled={publishState.status === "publishing"}
-                onClick={() => void handlePublishReviewArtifact()}
+                onClick={startPublish}
               >
                 <ArtifactPageIcon aria-hidden="true" size={12} />
                 <span>
@@ -575,22 +673,7 @@ export function TranscriptReview(props: TranscriptReviewProps) {
               </button>
             )}
           </div>
-          {offeredMachineName ? (
-            <label className="composer__checkbox transcript-review__artifact-option">
-              <input
-                checked={optionalMachineName !== undefined}
-                disabled={publishState.status === "publishing"}
-                type="checkbox"
-                onChange={(event) => setMachineNameConsent(
-                  event.currentTarget.checked
-                    ? { scope: publishScope, name: offeredMachineName }
-                    : undefined,
-                )}
-              />
-              <span>Include machine name: <strong>{offeredMachineName}</strong></span>
-            </label>
-          ) : null}
-          {publishState.status === "error" ? (
+          {publishState.status === "error" && !choosing ? (
             <p className="transcript-review__artifact-error" role="alert">
               {publishState.message}
             </p>

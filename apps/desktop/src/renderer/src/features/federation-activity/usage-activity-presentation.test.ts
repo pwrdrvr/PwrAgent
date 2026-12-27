@@ -113,6 +113,10 @@ it("reuses hoisted Intl.NumberFormat instances across usageMoney and usageCount 
   const numberFormatSpy = vi.spyOn(Intl, "NumberFormat");
   try {
     expect(usageMoney(0)).toBe("$0.00");
+    expect(usageMoney(1)).toBe("<$0.0001");
+    expect(usageMoney(2)).toBe("<$0.0001");
+    expect(usageMoney(99)).toBe("<$0.0001");
+    expect(usageMoney(100)).toBe("$0.0001");
     expect(usageMoney(5_000)).toBe("$0.005");
     expect(usageMoney(1_250_000)).toBe("$1.25");
     expect(usageCount(12_345)).toMatch(/12\.3K/i);

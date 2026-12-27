@@ -18,6 +18,7 @@ import {
   type FactoryTriageResult,
   type FactoryVerificationEvidence,
 } from "@pwragent/shared/factory-autopilot";
+import type { FactoryDayCost } from "@pwragent/shared/factory-budget";
 import { sensitiveKind } from "@pwragent/shared/factory-landing-risk";
 import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import type { FactoryReviewTriageSnapshot } from "@pwragent/shared/factory-review-triage";
@@ -26,6 +27,7 @@ import {
   deduplicateReviewFindings,
   type FactoryReviewFindingInput,
 } from "./factory-autopilot-review";
+import { readFactoryCost } from "./factory-day-cost";
 import { evaluateSeats, matchAlwaysHumanPaths } from "./factory-policy";
 import { invalidateReviewTriageOnHeadAdvance } from "./factory-review-triage";
 
@@ -60,6 +62,7 @@ export interface FactoryAutopilotStore {
   readRunBySource(projectKey: string, sourceKey: string): FactoryRun | undefined;
   listRuns(projectKey: string, limit?: number): FactoryRun[];
   listRunsByPrNumber?(prNumber: number, limit?: number, repository?: string): FactoryRun[];
+  listRunsUpdatedSince?(projectKey: string, sinceMs: number): FactoryRun[];
   listActiveConditionalMergeRuns?(limit?: number): FactoryRun[];
   iterateActiveConditionalMergeRuns?(): Iterable<FactoryRun>;
   saveRunAndObserveEntries(
@@ -77,7 +80,10 @@ export interface FactoryAutopilotStore {
 }
 
 export interface FactoryAutopilotGuardState {
+  /** Factory's cost for the project today, held launch reservations included. */
   todaySpendUsd: number;
+  /** The daily limit in force now. Without it, the limit saved when the run started applies. */
+  dailySpendCapUsd?: number;
   activeRunCount: number;
   handsOff?: boolean;
   mergeHeld?: boolean;
@@ -277,14 +283,12 @@ export type FactoryRunEvent =
     expectedGate?: Pick<FactoryConditionalMergeGate, "id" | "status" | "updatedAt" | "turnId"> | null;
     gate: FactoryConditionalMergeGate;
     at: number;
-  }
-  | {
-    kind: "spend_recorded";
-    totalSpendUsd: number;
-    at: number;
   };
 
 const MAX_TIMELINE_STEPS = 64;
+/** Far more role threads than one run starts in a day. */
+const MAX_REPLACED_THREADS = 256;
+const MAX_EARLIER_COSTS = 256;
 
 export function factoryRunSourceKey(source: FactoryRunSource): string {
   switch (source.kind) {
@@ -801,6 +805,12 @@ export function reduceFactoryRun(
   const isStopped = () => next.status === "paused" || next.status === "taken_over"
     || next.status === "completed" || next.status === "cancelled";
 
+  const keepCosts = (steps: readonly FactoryRunStep[]) => {
+    const costs = steps.flatMap(({ spendUsd, completedAt, startedAt, threadRef }) => spendUsd && spendUsd > 0
+      ? [{ at: completedAt ?? startedAt, usd: spendUsd, ...(threadRef ? { threadRef } : {}) }] : []);
+    if (costs.length) next.earlierCosts = [...next.earlierCosts ?? [], ...costs].slice(-MAX_EARLIER_COSTS);
+  };
+
   const pushStep = (step: FactoryRunStep) => {
     const existingIndex = next.steps.findIndex((entry) => entry.id === step.id);
     if (existingIndex >= 0) {
@@ -815,14 +825,16 @@ export function reduceFactoryRun(
         && prev.wouldHave === step.wouldHave
         && prev.evidenceRef === step.evidenceRef
         && prev.threadRef === step.threadRef
+        && (step.spendUsd ?? 0) === (prev.spendUsd ?? 0)
       ) {
         return;
       }
+      keepCosts([prev]);
       next.steps[existingIndex] = step;
     } else {
       next.steps.push(step);
       if (next.steps.length > MAX_TIMELINE_STEPS) {
-        next.steps.splice(0, next.steps.length - MAX_TIMELINE_STEPS);
+        keepCosts(next.steps.splice(0, next.steps.length - MAX_TIMELINE_STEPS));
       }
     }
   };
@@ -853,11 +865,12 @@ export function reduceFactoryRun(
   };
 
   const checkCapsBeforeAction = (at: number): boolean => {
-    if (guards.todaySpendUsd >= next.policy.autopilot.dailySpendUsd) {
+    const dailyCapUsd = guards.dailySpendCapUsd ?? next.policy.autopilot.dailySpendUsd;
+    if (guards.todaySpendUsd >= dailyCapUsd) {
       next.status = "needs_you";
       next.activeRole = undefined;
       next.blockerKind = "spend_cap";
-      next.blockerReason = `Daily spend cap reached ($${guards.todaySpendUsd.toFixed(2)} of $${next.policy.autopilot.dailySpendUsd.toFixed(2)})`;
+      next.blockerReason = `Daily spend cap reached ($${guards.todaySpendUsd.toFixed(2)} of $${dailyCapUsd.toFixed(2)})`;
       pushStep({
         id: `cap:spend:${next.headOid ?? next.stage}`,
         stage: next.stage,
@@ -2129,15 +2142,6 @@ export function reduceFactoryRun(
       recordConditionalMergeOutcome(next, event, pushStep);
       return finalize(current, next, effects, observeEntries, event.at);
     }
-
-    case "spend_recorded": {
-      const normalized = roundUsd(Math.max(0, event.totalSpendUsd));
-      if (normalized <= next.spendUsd) {
-        return { run: current, changed: false, effects: [], observeEntries: [] };
-      }
-      next.spendUsd = normalized;
-      return finalize(current, next, effects, observeEntries, event.at);
-    }
   }
 }
 
@@ -2603,6 +2607,11 @@ function finalize(
   observeEntries: FactoryObserveEntry[],
   at: number,
 ): FactoryAutopilotTransitionResult {
+  const replaced = Object.entries(before.threads)
+    .flatMap(([role, ref]) => ref && after.threads[role as keyof FactoryRun["threads"]] !== ref ? [ref] : []);
+  if (replaced.length) {
+    after.replacedThreadRefs = [...new Set([...after.replacedThreadRefs ?? [], ...replaced])].slice(-MAX_REPLACED_THREADS);
+  }
   const beforeComparable = { ...before, revision: 0, updatedAt: 0 };
   const afterComparable = { ...after, revision: 0, updatedAt: 0 };
   const changed = JSON.stringify(beforeComparable) !== JSON.stringify(afterComparable)
@@ -2617,25 +2626,6 @@ function finalize(
 
 function roundUsd(value: number): number {
   return Math.round(value * 10_000) / 10_000;
-}
-
-function computeSpendSince(runs: readonly FactoryRun[], sinceMs: number): number {
-  let total = 0;
-  for (const run of runs) {
-    let stepTotalAll = 0;
-    let stepTotalSince = 0;
-    for (const step of run.steps) {
-      if (!step.spendUsd || step.spendUsd <= 0) continue;
-      stepTotalAll += step.spendUsd;
-      const stamp = step.completedAt ?? step.startedAt;
-      if (stamp >= sinceMs) {
-        stepTotalSince += step.spendUsd;
-      }
-    }
-    const unattributed = Math.max(0, run.spendUsd - stepTotalAll);
-    total += stepTotalSince + (run.createdAt >= sinceMs ? unattributed : 0);
-  }
-  return roundUsd(total);
 }
 
 const OBSERVE_STEP_LABELS: ReadonlyArray<{ step: FactoryObserveStepKind; label: string }> = [
@@ -2697,13 +2687,27 @@ export function summarizeObserveLedger(
 export class FactoryAutopilotEngine {
   private readonly now: () => number;
   private readonly operatorLandingOnly: boolean;
+  private readonly readCost: (projectKey: string, now: number, days?: number) => FactoryDayCost;
+  private readonly dailySpendCapUsd: (projectKey: string, savedUsd: number) => number;
 
   constructor(
     private readonly store: FactoryAutopilotStore,
-    options?: { now?: () => number; operatorLandingOnly?: boolean },
+    options?: {
+      now?: () => number;
+      operatorLandingOnly?: boolean;
+      /** The owner's one cost reading. Without it, only costs that runs report are counted. */
+      readCost?: (projectKey: string, now: number, days?: number) => FactoryDayCost;
+      /** The limit in force now. `savedUsd` is the one saved with the run or read with its policy. */
+      dailySpendCapUsd?: (projectKey: string, savedUsd: number) => number;
+    },
   ) {
     this.now = options?.now ?? Date.now;
     this.operatorLandingOnly = options?.operatorLandingOnly ?? false;
+    this.dailySpendCapUsd = options?.dailySpendCapUsd ?? ((_projectKey, savedUsd) => savedUsd);
+    this.readCost = options?.readCost ?? ((projectKey, now, days) => readFactoryCost({
+      listRunsUpdatedSince: (key, sinceMs) => store.listRunsUpdatedSince?.(key, sinceMs)
+        ?? store.listRuns(key, Number.MAX_SAFE_INTEGER).filter((run) => run.updatedAt >= sinceMs),
+    }, projectKey, now, days));
   }
 
   readRun(projectKey: string, runId: string): FactoryRun | undefined {
@@ -2729,20 +2733,19 @@ export class FactoryAutopilotEngine {
     policy: FactoryPolicy;
     policyWarnings: string[];
     windowDays?: number;
-  }): FactoryAutopilotProjectSnapshot {
+  }): FactoryAutopilotProjectSnapshot & { cost: FactoryDayCost } {
     const now = this.now();
     const windowDays = input.windowDays ?? 9;
     const runs = this.store.listRuns(input.projectKey, 100);
-    const startOfDay = startOfUtcDayMs(now);
-    const todaySpendUsd = computeSpendSince(runs, startOfDay);
+    const cost = this.readCost(input.projectKey, now);
     const activeRunCount = runs.filter((run) => run.status === "active").length;
     const sinceMs = now - windowDays * 24 * 60 * 60 * 1000;
     const observeEntries = this.store.listObserveEntries(input.projectKey, sinceMs, 200);
-    const windowSpendUsd = computeSpendSince(runs, sinceMs);
+    const dailySpendCapUsd = this.dailySpendCapUsd(input.projectKey, input.policy.autopilot.dailySpendUsd);
     const observeSummary = summarizeObserveLedger(observeEntries, {
       windowDays,
-      spendUsd: windowSpendUsd,
-      dailyCapUsd: input.policy.autopilot.dailySpendUsd,
+      spendUsd: this.readCost(input.projectKey, now, windowDays).usedUsd,
+      dailyCapUsd: dailySpendCapUsd,
     });
     return {
       projectKey: input.projectKey,
@@ -2751,8 +2754,9 @@ export class FactoryAutopilotEngine {
       policyWarnings: input.policyWarnings,
       policySource: input.policy.policySource ?? (input.policy.source.found ? "repo" : "default"),
       repoPolicyFound: input.policy.source.found,
-      todaySpendUsd,
-      dailySpendCapUsd: input.policy.autopilot.dailySpendUsd,
+      todaySpendUsd: cost.usedUsd,
+      dailySpendCapUsd,
+      cost,
       activeRunCount,
       maxConcurrentRuns: input.policy.autopilot.maxConcurrentRuns,
       runs,
@@ -2791,7 +2795,7 @@ export class FactoryAutopilotEngine {
     let existing = this.store.readRunBySource(input.projectKey, sourceKey)
       ?? this.store.listRuns(input.projectKey, 200).find((run) => run.prNumber === input.prNumber
         && factoryRunMatchesRepository(run, input.repository, input.repositoryId));
-    const guards = this.computeGuards(input.projectKey, input.guards);
+    const guards = this.computeGuards(input.projectKey, input.policy, input.guards);
     if (!existing) {
       const created = createManualPrRun({
         projectKey: input.projectKey,
@@ -2900,8 +2904,9 @@ export class FactoryAutopilotEngine {
 
   /**
    * Batch-syncs a list of manual PRs in O(1) `listRuns` SQLite reads instead of
-   * scanning all runs per PR. Keeps spend and active-run counts updated
-   * incrementally as runs transition inside the batch.
+   * scanning all runs per PR. Keeps the active-run count updated as runs
+   * transition inside the batch. Observing a PR costs nothing, so one cost
+   * reading covers the batch.
    */
   syncManualPrBatch(input: {
     projectKey: string;
@@ -2938,8 +2943,8 @@ export class FactoryAutopilotEngine {
         byPrNumber.set(run.prNumber, run);
       }
     }
-    const startOfDay = startOfUtcDayMs(this.now());
-    let todaySpendUsd = computeSpendSince(existingRuns, startOfDay);
+    const { usedUsd: todaySpendUsd } = this.readCost(input.projectKey, this.now());
+    const dailySpendCapUsd = this.dailySpendCapUsd(input.projectKey, input.policy.autopilot.dailySpendUsd);
     let activeRunCount = existingRuns.filter((run) => run.status === "active").length;
 
     const results: FactoryAutopilotTransitionResult[] = [];
@@ -2949,6 +2954,7 @@ export class FactoryAutopilotEngine {
       const existing = bySourceKey.get(sourceKey) ?? byPrNumber.get(pr.prNumber);
       const guards: FactoryAutopilotGuardState = {
         todaySpendUsd,
+        dailySpendCapUsd,
         activeRunCount,
         handsOff: pr.guards?.handsOff,
         mergeHeld: pr.guards?.mergeHeld,
@@ -2999,13 +3005,11 @@ export class FactoryAutopilotEngine {
         bySourceKey.set(toPersist.sourceKey, toPersist);
         byPrNumber.set(pr.prNumber, toPersist);
         if (toPersist.status === "active") activeRunCount += 1;
-        todaySpendUsd = roundUsd(todaySpendUsd + computeSpendSince([toPersist], startOfDay));
         results.push({ run: toPersist, changed: true, effects: reduced.effects, observeEntries: reduced.observeEntries });
         continue;
       }
 
       const wasActive = existing.status === "active";
-      const prevSpendToday = computeSpendSince([existing], startOfDay);
       const reduced = this.applyEventWithGuards(existing, {
         kind: "pr_observed",
         repository: input.repository,
@@ -3032,10 +3036,6 @@ export class FactoryAutopilotEngine {
         byPrNumber.set(pr.prNumber, reduced.run);
         if (wasActive !== (reduced.run.status === "active")) {
           activeRunCount += reduced.run.status === "active" ? 1 : -1;
-        }
-        const nextSpendToday = computeSpendSince([reduced.run], startOfDay);
-        if (nextSpendToday !== prevSpendToday) {
-          todaySpendUsd = roundUsd(Math.max(0, todaySpendUsd - prevSpendToday + nextSpendToday));
         }
       }
       results.push(reduced);
@@ -3100,7 +3100,7 @@ export class FactoryAutopilotEngine {
       ? reduceFactoryRun(next, {
         kind: "client_merge_cancelled", at,
         reason: lifecycle === "closed" ? "PR closed" : "PR head moved. Re-arm client auto-merge after reviewing new commits.",
-      }, this.computeGuards(run.projectKey))
+      }, this.computeGuards(run.projectKey, run.policy))
       : finalize(run, next, [], [], at);
     if (result.changed) this.store.saveRunAndObserveEntries(run.revision, result.run, []);
   }
@@ -3113,7 +3113,7 @@ export class FactoryAutopilotEngine {
   ): FactoryAutopilotTransitionResult {
     const existing = this.store.readRun(projectKey, runId);
     if (!existing) throw new Error(`Factory run ${runId} was not found.`);
-    const guards = this.computeGuards(projectKey, extraGuards);
+    const guards = this.computeGuards(projectKey, existing.policy, extraGuards);
     const result = reduceFactoryRun(existing, event, guards);
     if (result.changed) {
       this.store.saveRunAndObserveEntries(existing.revision, result.run, result.observeEntries);
@@ -3185,15 +3185,14 @@ export class FactoryAutopilotEngine {
 
   private computeGuards(
     projectKey: string,
+    policy: FactoryPolicy,
     extra?: Partial<Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">>,
   ): FactoryAutopilotGuardState {
-    const now = this.now();
-    const startOfDay = startOfUtcDayMs(now);
     const runs = this.store.listRuns(projectKey, 100);
-    const todaySpendUsd = computeSpendSince(runs, startOfDay);
     const activeRunCount = runs.filter((run) => run.status === "active").length;
     return {
-      todaySpendUsd,
+      todaySpendUsd: this.readCost(projectKey, this.now()).usedUsd,
+      dailySpendCapUsd: this.dailySpendCapUsd(projectKey, policy.autopilot.dailySpendUsd),
       activeRunCount,
       handsOff: extra?.handsOff,
       mergeHeld: extra?.mergeHeld,
@@ -3233,9 +3232,4 @@ export function isPrunableOverbroadFactoryRun(run: FactoryRun): boolean {
     return false;
   }
   return true;
-}
-
-function startOfUtcDayMs(nowMs: number): number {
-  const date = new Date(nowMs);
-  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate());
 }

@@ -365,7 +365,9 @@ so a changed or ended hold withdraws the request everywhere.
   is revoked. Both calls go through `PeerCalls`: a burst of changes shares one
   call every 150 ms, since one listing covers them all, and a connected peer
   that does not answer is tried again for a few minutes, further apart each
-  time. The last reading stays in place meanwhile.
+  time. The last reading stays in place meanwhile. Shutdown ends these calls
+  and retries before it stops the Federation runtime, since a failed call reads
+  that runtime; peers read again on the next connection.
 - **When the prerequisite cannot show it**, the waiting thread does. This
   covers a prerequisite that names a `subject` instead of a thread, and one
   whose owner lacks the capability or has not connected since this owner
