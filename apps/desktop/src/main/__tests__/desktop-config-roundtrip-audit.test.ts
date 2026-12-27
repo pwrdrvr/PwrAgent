@@ -252,6 +252,7 @@ const ISOLATED_FIELD_CASES: IsolatedCase[] = [
   { name: "federation.advertisedEndpoints", patch: { federation: { advertisedEndpoints: ["wss://adv1.example.com"] } }, read: (c) => c.federation?.advertisedEndpoints, expected: ["wss://adv1.example.com"] },
   { name: "federation.directConnections=true", patch: { federation: { directConnections: true } }, read: (c) => c.federation?.directConnections, expected: true },
   { name: "federation.pwrdrvrConnectRoute=first", patch: { federation: { pwrdrvrConnectRoute: "first" } }, read: (c) => c.federation?.pwrdrvrConnectRoute, expected: "first" },
+  { name: "federation.pwrdrvrConnectPhones=true", patch: { federation: { pwrdrvrConnectPhones: true } }, read: (c) => c.federation?.pwrdrvrConnectPhones, expected: true },
   { name: "federation.vpnPreference=prefer", patch: { federation: { vpnPreference: "prefer" } }, read: (c) => c.federation?.vpnPreference, expected: "prefer" },
   { name: "federation.vpnPreference=avoid", patch: { federation: { vpnPreference: "avoid" } }, read: (c) => c.federation?.vpnPreference, expected: "avoid" },
   { name: "federation.cloudflareEndpoint", patch: { federation: { cloudflareEndpoint: "https://cf.example.com" } }, read: (c) => c.federation?.cloudflareEndpoint, expected: "https://cf.example.com" },

@@ -274,7 +274,8 @@ export const getMaintenanceOwner = (): MaintenanceOwner => getDesktopFederationR
 export type ConnectOwner = Port<
   "connectBridge" | "connectGateway" | "connectedPeerTargets" | "getDurableTurnRequest"
   | "localFederationDisplayName" | "localFederationInstanceId" | "onPeerLabelsChanged"
-  | "onRemoteBackendEvent" | "openPhoneLink" | "phoneOmissions" | "setEventSubscriptions" | "submitDurableTurnRequest"
+  | "onRemoteBackendEvent" | "openPhoneLink" | "phoneOmissions" | "setEventSubscriptions" | "setPhoneIngress"
+  | "submitDurableTurnRequest"
 >;
 export const getConnectOwner = (): ConnectOwner => getDesktopFederationRuntime();
 

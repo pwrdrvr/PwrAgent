@@ -16,15 +16,19 @@ type Command =
   | { kind: "lease"; held: boolean }
   | { kind: "wait"; seconds: number }
   | { kind: "retry" }
+  /** The operator removes the second phone. */
+  | { kind: "remove" }
   /** Settings finished an audit or a full check. */
   | { kind: "recheck" }
   /** Lets some of the checks in flight finish before the next command. */
   | { kind: "run"; steps: number };
 
 const hour = 3_600_000;
+const [kept, extra] = ["A".repeat(43), "B".repeat(43)] as [string, string];
 const world = vi.hoisted(() => ({
   condition: "ok" as string, evidence: "ok" as string, version: 1, leaseHeld: true, checks: 0,
   schedule: (async () => {}) as (label: string) => Promise<unknown>,
+  ingress: undefined as { keys(): readonly string[] } | undefined, ingressSet: (_next?: object) => {},
   saved: undefined as unknown, gateway: undefined as unknown, bridge: undefined as unknown,
 }));
 vi.mock("../federation/owner-access", () => ({ getConnectOwner: () => ({
@@ -34,6 +38,7 @@ vi.mock("../federation/owner-access", () => ({ getConnectOwner: () => ({
   phoneOmissions: () => [],
   onPeerLabelsChanged: () => () => {},
   onRemoteBackendEvent: () => () => {},
+  setPhoneIngress: (next?: { keys(): readonly string[] }) => { world.ingressSet(next); world.ingress = next; },
 }) }));
 vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: () => ({ onEvent: () => () => {} }) }));
 vi.mock("../app-server/navigation-query-source", () => ({ loadLocalNavigationQueryIndex: async () => ({ threads: [] }) }));
@@ -108,12 +113,27 @@ async function replay(scheduler: Pick<fc.Scheduler, "count" | "waitOne" | "sched
   world.gateway = gateway;
   world.saved = { host: "00000000-0000-4000-8000-000000000001", hostname: "gateway.example.com",
     gateway: { applicationId: "app", audience: "aud", team: "team.cloudflareaccess.com" },
-    privateKeyPem: generateFederationIdentityKeyPair().privateKeyPem, devices: [{ key: "A".repeat(43), send: true }],
+    privateKeyPem: generateFederationIdentityKeyPair().privateKeyPem,
+    devices: [{ key: kept, send: true }, { key: extra, send: true }],
   } satisfies ConnectRegistration;
   const turn = () => new Promise<void>(resolve => setImmediate(resolve));
   const service = getManagedConnect();
   let explained = false;
+  let removed = false;
+  // PwrDrvr Connect does not pass through Cloudflare, so no condition of it may
+  // end that route. Only a saved setup, whose approvals must be checked again, may.
+  let servedAt = world.version;
+  world.ingressSet = next => {
+    if (next) servedAt = world.version;
+    else if (!operator && servedAt === world.version) violations.push("a check of Cloudflare ended the PwrDrvr Connect route");
+  };
   const look = () => {
+    const keys = world.ingress?.keys() ?? [];
+    if (removed && keys.includes(extra)) violations.push("a removed phone was admitted");
+    if (keys.length && (!world.leaseHeld || servedAt !== world.version)) violations.push("phones admitted for a setup nobody checked");
+    if (!operator && world.leaseHeld && world.ingress && servedAt === world.version && !keys.includes(kept)) {
+      violations.push("an approved phone was refused");
+    }
     const { state } = service.status;
     if (state === "failed" || state === "reconnecting") explained = true;
     else if (state === "online") explained = false;
@@ -146,10 +166,15 @@ async function replay(scheduler: Pick<fc.Scheduler, "count" | "waitOne" | "sched
       else if (command.kind === "wait") await wait(command.seconds);
       else if (command.kind === "run") await step(command.steps);
       else if (command.kind === "recheck") service.recheck();
-      else {
+      else if (command.kind === "remove") {
+        removed = true;
+        operator++;
+        // Refused without its lease. The phone stays out all the same.
+        clicked = Promise.all([clicked, service.run({ action: "connect-revoke", key: extra }).catch(() => {})]).then(() => { operator--; });
+      } else {
         operator++;
         explained = false;
-        clicked = service.run({ action: "connect-retry" }).finally(() => { operator--; });
+        clicked = Promise.all([clicked, service.run({ action: "connect-retry" })]).then(() => { operator--; });
       }
       look();
     }
@@ -161,6 +186,7 @@ async function replay(scheduler: Pick<fc.Scheduler, "count" | "waitOne" | "sched
     world.leaseHeld = true;
     await wait(within);
     expect({ state: service.status.state, routes: routes.size, violations }).toEqual({ state: "online", routes: 1, violations: [] });
+    expect(world.ingress?.keys()).toEqual(removed ? [kept] : [kept, extra]);
   } finally {
     operator++;
     world.schedule = async () => {};
@@ -180,6 +206,7 @@ const scenario: fc.Arbitrary<Command[]> = fc.array(fc.oneof(
   fc.record({ kind: fc.constant("wait" as const), seconds: fc.constantFrom(2, 4, 30, 90) }),
   fc.constant({ kind: "retry" as const }),
   fc.constant({ kind: "recheck" as const }),
+  fc.constant({ kind: "remove" as const }),
   fc.record({ kind: fc.constant("run" as const), steps: fc.integer({ min: 1, max: 4 }) }),
 ), { minLength: 1, maxLength: 10, size: "max" });
 

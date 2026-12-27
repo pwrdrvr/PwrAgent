@@ -17,6 +17,9 @@ interface Room {
   sockets: Map<string, WebSocket>;
 }
 
+/** What the service refuses to carry. */
+const named = (names: string[] = []) => names.length <= 16 && new Set(names).size === names.length
+  && names.every(name => /^[a-z][a-z0-9._-]{0,31}$/.test(name));
 const workspace = { id: "0123456789abcdef0123456789abcdef", name: "Home" };
 
 /** A loopback Connect service with one workspace. It does not check proofs. */
@@ -64,6 +67,7 @@ export async function fakePwrDrvrConnect() {
     if (path === "/v1/device") {
       const input = JSON.parse(body) as DeviceInput;
       const { visibility = "private", capabilities = [], identity = null } = input;
+      if (!named(capabilities)) return undefined;
       devices.set(self.id, { ...input, visibility, capabilities, identity, deviceId: self.id, publicKey: self.publicKey,
         product: "pwragent", mine: true, lastSeenAt: Date.now() });
       return view(self.id, self.id);
@@ -71,6 +75,7 @@ export async function fakePwrDrvrConnect() {
     if (path === "/v1/devices") return { devices: [...devices.keys()].map(id => view(id, self.id)) };
     if (path === "/v1/sessions") {
       const { targetDeviceId, capabilities } = JSON.parse(body) as { targetDeviceId: string; capabilities: string[] };
+      if (!named(capabilities)) return undefined;
       const room: Room = { id: randomBytes(16).toString("hex"), viewer: self.id, host: targetDeviceId, state: "pending",
         requested: capabilities, granted: [], createdAt: Date.now(), endedReason: null, sockets: new Map() };
       rooms.set(room.id, room);
