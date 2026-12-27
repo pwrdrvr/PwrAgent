@@ -35,7 +35,10 @@ it("reopens completed starts and interrupted actions without replaying either ef
   const action = record(await todoActionDispatch(owner, target, id, Date.now(), "card", 10, "start_review"));
   const denied = record(await todoActionDispatch(owner, target, "00000000-0000-4000-8000-000000000002",
     Date.now(), "gone", 10, "start_review"));
-  let refusals = 0;
+  const successful = record(await todoActionDispatch(owner, target, "00000000-0000-4000-8000-000000000003",
+    Date.now(), "launch", 10, "start_thread"));
+  const diagnostic = "private " + "界".repeat(400);
+  let refusals = 0, launches = 0;
   function open() {
     db?.close();
     db = StateDb.open(join(directory, "state.db"));
@@ -53,6 +56,11 @@ it("reopens completed starts and interrupted actions without replaying either ef
           if (id === "gone") {
             refusals++;
             throw new ThreadTodoError("not_found", "private refusal detail");
+          }
+          if (id === "launch") {
+            launches++;
+            return { updatedAt: 42, result: "private result",
+              startedThread: { backend: "codex", threadId: "launched", setupFailure: diagnostic } };
           }
           actions++;
           throw new Error("Lost result after effect");
@@ -75,11 +83,26 @@ it("reopens completed starts and interrupted actions without replaying either ef
   expect(refusal.result).toEqual({ code: E.ERR_RESOURCE_NOT_FOUND, message: "private refusal detail" });
   expectSqliteWriteBudget({ scenario: "connect-action-refusal", writes: refusal.writes,
     note: "Phone to-do claim and terminal refusal code, without error text" });
+  const completed = await measureSqliteWrites(() => first.command("todo.action", true, successful, caller));
+  const live = record(completed.result.get(9));
+  const started = record(live.get(2));
+  expect(started.get(2)).toBe("launched");
+  expect(started.get(5)).toBe("private " + "界".repeat(338));
+  expect(live.get(3)).toBe("private result");
+  expectSqliteWriteBudget({ scenario: "connect-action-success", writes: completed.writes,
+    note: "Phone to-do start and completion with redacted output" });
   const reopened = open();
   const retry = await measureSqliteWrites(async () => {
     expect(await reopened.command("todo.action", true, denied, caller).catch(actionRefusal))
       .toEqual({ code: E.ERR_RESOURCE_NOT_FOUND });
     expect(refusals).toBe(1);
+    const replay = record((await reopened.command("todo.action", true, successful, caller)).get(9));
+    expect(Buffer.from(replay.get(1) as Uint8Array)).toEqual(live.get(1));
+    expect(Buffer.from(replay.get(1) as Uint8Array).readBigUInt64BE()).toBe(42n);
+    expect(record(replay.get(2)).get(2)).toBe("launched");
+    expect(record(replay.get(2)).get(5)).toBe("Setup failed.");
+    expect(replay.has(3)).toBe(false);
+    expect(launches).toBe(1);
     const result = await reopened.command("thread.create", true, start, caller);
     expect(record(result.get(9)).get(1)).toBe("created-1");
     expect(await reopened.command("thread.create", false, record(createThreadLookup(owner, id)), caller)).toEqual(result);
@@ -87,7 +110,7 @@ it("reopens completed starts and interrupted actions without replaying either ef
   });
   expect(retry.writes.commits).toBe(0);
   const rows = db!.raw.prepare("SELECT receipt_json FROM pwf3_command_events").pluck().all();
-  expect(rows).toHaveLength(5);
+  expect(rows).toHaveLength(7);
   expect(rows.join("")).not.toMatch(/private|typedInput|high|start_review/);
 
   // A different handler sweeps the shared log, then wall time rolls back.

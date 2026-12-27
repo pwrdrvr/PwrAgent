@@ -324,7 +324,7 @@ it("matches the owner ledger across packet loss, link replacement and reordered 
     { numRuns: dstRunCount(8) });
 });
 
-it("ignores late preparation after a replacement owner won the claim", async () => {
+it.each(["success", "failure"])("recovers the winning claim after late preparation %s", async outcome => {
   const waiting = Promise.withResolvers<void>();
   const reached = Promise.withResolvers<void>();
   const { actionReceipts } = memoryActionReceipts();
@@ -334,7 +334,10 @@ it("ignores late preparation after a replacement owner won the claim", async () 
     backends: () => [{ id: "codex", label: "Codex" }],
     prepareThread: async () => {
       reached.resolve();
-      if (slow) await waiting.promise;
+      if (slow) {
+        await waiting.promise;
+        if (outcome === "failure") throw new Error("Provider is no longer available");
+      }
       return async () => ({ backend: "codex", threadId: "thread-" + ++effects, executionMode: "default" });
     },
   } as unknown as ConnectActionsPort, () => {});
@@ -345,5 +348,30 @@ it("ignores late preparation after a replacement owner won the claim", async () 
   const replacement = await open(false).command("thread.create", true, request, caller);
   waiting.resolve();
   expect(encodeCbor(await late)).toEqual(encodeCbor(replacement));
+  expect(effects).toBe(1);
+});
+
+it("keeps receipt storage errors retryable without leaking diagnostics or repeating a start", async () => {
+  const { actionReceipts, store } = memoryActionReceipts();
+  let effects = 0;
+  const handler = new ConnectActions({
+    actionReceipts,
+    backends: () => [{ id: "codex", label: "Codex" }],
+    prepareThread: async () => async () => ({ backend: "codex", threadId: "t" + ++effects, executionMode: "default" }),
+  } as unknown as ConnectActionsPort, () => {});
+  const caller = { owner, receipts: callers[0]!, allows: () => true };
+  const start = () => handler.command("thread.create", true, create(requestId), caller).then(page => encodeCbor(page), actionRefusal);
+  const { read, transaction } = store;
+  const broken = () => { throw new Error("private SQLite failure"); };
+  store.transaction = broken;
+  expect(await start()).toEqual({ code: E.ERR_STORAGE_IO });
+  store.transaction = transaction;
+  const lost = await start();
+  store.read = broken;
+  expect(await start()).toEqual({ code: E.ERR_STORAGE_IO });
+  const query = record(tuple("thread.create", owner, requestId, tuple(owner)));
+  expect(await handler.command("thread.create", false, query, caller).catch(actionRefusal)).toEqual({ code: E.ERR_STORAGE_IO });
+  store.read = read;
+  expect(await start()).toEqual(lost);
   expect(effects).toBe(1);
 });

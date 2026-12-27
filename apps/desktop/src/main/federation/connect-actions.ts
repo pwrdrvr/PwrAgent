@@ -6,7 +6,7 @@ import { createdSetupFailureField, lastPlainLaunchField, launchFields, todoReope
 import { record, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { findLocalNavigationThread, type NavigationQueryIndex as Inventory } from "@pwragent/owner-core/navigation-query-projection";
 import { actionIdentity, connectActionTags, connectLifetimeMs, type ConnectActionReceipts, type ConnectActionRequest } from "@pwragent/owner-core/connect-action-receipts";
-import type { CommandWork, ConnectRefusal } from "@pwragent/owner-core/pwf3-command-receipts";
+import { CommandError, type CommandWork, type ConnectRefusal } from "@pwragent/owner-core/pwf3-command-receipts";
 import { commandSchemas, type Receipt } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import type { CollectionSources } from "@pwragent/owner-core/pwf3-collection-service";
@@ -179,7 +179,27 @@ function launchChoice(input: ReturnType<typeof record>): ConnectLaunchChoice | u
 
 /** A start that takes longer is answered as still running. The phone then asks for its receipt. */
 export const startAnswerMs = 5_000;
-const maxStarting = 8;
+const maxActions = 8;
+const preparationMs = 30_000;
+
+// Never let a storage failure become a validation refusal. The phone may
+// discard its request ID when a provider rejects the launch settings.
+function receiptOperation<T>(run: () => T): T {
+  try {
+    return run();
+  } catch (error) {
+    if (error instanceof CommandError) throw error;
+    throw refusal(E.ERR_STORAGE_IO);
+  }
+}
+
+// The to-do schema limits this label to 1024 bytes. Buffer.write stops
+// before a partial UTF-8 sequence, including for four-byte scalars.
+function setupLabel(message: string) {
+  const bytes = Buffer.alloc(1024);
+  const length = bytes.write(boundedText(message, 500));
+  return bytes.toString("utf8", 0, length);
+}
 
 function unconfirmed() {
   return Object.assign(new Error("This computer couldn’t confirm the outcome. Check it before trying a new request."),
@@ -418,6 +438,9 @@ export class ConnectActions {
   private readonly collections = createCollectionService();
   // Only pre-admission diagnostics. Losing one cannot authorize a second effect.
   private readonly refused = new Map<string, { hash: Buffer; error: unknown; expires: number }>();
+  // A phone following a slow start still needs its live diagnostic. Only
+  // the durable receipt can establish completion or authorize this lookup.
+  private readonly setupMessages = new Map<string, { threadId: string; message: string; expires: bigint }>();
   private readonly inFlight = new Map<string, RunningCommand>();
 
   /** An action reports the thread it changed, or nothing for the whole list. */
@@ -612,15 +635,25 @@ export class ConnectActions {
     const target = record(args.get(dispatch ? 6 : 4));
     const request = decodeValue(commandSchemas(tag).lookup, tuple(tag, caller.owner, requestId, target)) as ConnectActionRequest;
     const cacheKey = actionIdentity(caller.receipts, request);
-    const receipts = this.port.actionReceipts();
+    const receipts = receiptOperation(() => this.port.actionReceipts!());
     const pending = this.inFlight.get(cacheKey);
     const targetBytes = Buffer.from(encodeCbor(target));
     if (pending && !pending.target.equals(targetBytes)) throw refusal(E.ERR_CONFLICT);
     const failed = this.refused.get(cacheKey);
     if (!dispatch) {
       if (pending?.running) return pending.running();
-      const existing = receipts.lookup(cacheKey, request);
-      if (existing) return recovered(existing);
+      const existing = receiptOperation(() => receipts.lookup(cacheKey, request));
+      if (existing) {
+        const setup = this.setupMessages.get(cacheKey);
+        if (existing.tag === "thread.create" && existing.result?.codexEnvironmentStartupFailure && setup
+          && setup.expires === existing.expiresAtMs && setup.threadId === existing.result.threadId) {
+          const result = existing.result;
+          return recovered({ ...existing, result: { ...result,
+            codexEnvironmentStartupFailure: { ...existing.result.codexEnvironmentStartupFailure, message: setup.message },
+          } });
+        }
+        return recovered(existing);
+      }
       if (failed && failed.expires > Date.now()) throw failed.error;
       throw refusal(E.ERR_RESOURCE_NOT_FOUND);
     }
@@ -635,28 +668,42 @@ export class ConnectActions {
     }
     if (pending && !pending.hash.equals(digest)) throw refusal(E.ERR_CONFLICT);
     if (pending) return this.answer(pending, caller);
-    const existing = receipts.lookup(cacheKey, request, digest);
+    const lookup = () => receiptOperation(() => receipts.lookup(cacheKey, request, digest));
+    const existing = lookup();
     if (existing) return recovered(existing);
     if (failed && failed.expires > Date.now() && !failed.hash.equals(digest)) throw refusal(E.ERR_CONFLICT);
     // A phone that chooses its settings also follows a slow start's receipt.
     const follows = tag === "thread.create" && [...launchInputs].some(field => input.has(field));
-    if (this.inFlight.size >= maxStarting) {
+    if (this.inFlight.size >= maxActions) {
       if (!follows) throw refusal(E.ERR_OVERLOADED_BUSY);
-      throw Object.assign(new Error(`This computer is already starting ${maxStarting} threads. Try again when one is ready.`),
+      throw Object.assign(new Error("This computer is busy with other actions. Try again shortly."),
         { wireCode: E.ERR_OVERLOADED_BUSY });
     }
 
     // Decouple accepted in-flight mutation from the first stream's abort signal
     // so an idempotent retry coalesced onto `inFlight` still settles cleanly.
-    const deadline = this.monotonic() + 30_000;
-    const opSignal = AbortSignal.timeout(30_000);
+    const deadline = this.monotonic() + preparationMs;
+    const controller = new AbortController();
+    const opSignal = controller.signal;
+    const timeout = Promise.withResolvers<never>();
+    const timer = setTimeout(() => {
+      const error = refusal(E.ERR_DEADLINE_EXCEEDED);
+      timeout.reject(error);
+      controller.abort(error);
+    }, preparationMs);
     const acceptedAt = Date.now();
+    let following = false;
+    let attemptedClaim = false;
     let work: CommandWork | undefined;
     let terminalRefusal: ThreadTodoError | undefined;
     const claim = () => {
       if (opSignal.aborted || this.monotonic() >= deadline) throw refusal(E.ERR_DEADLINE_EXCEEDED);
       if (!caller.allows(15n)) throw refusal(E.ERR_SCOPE_DENIED);
-      const admission = receipts.claim(cacheKey, request, digest, createdAt, acceptedAt);
+      // From this point only the durable claim governs the effect. Its
+      // completion can take longer than the preparation deadline.
+      clearTimeout(timer);
+      attemptedClaim = true;
+      const admission = receiptOperation(() => receipts.claim(cacheKey, request, digest, createdAt, acceptedAt));
       if (admission.prior) return recovered(admission.prior);
       work = admission.work;
     };
@@ -722,7 +769,14 @@ export class ConnectActions {
         const result = tuple(created.threadId, created.backend, created.executionMode);
         if (created.setupFailure) {
           const { message, phase, worktreeCleanupAvailable } = created.setupFailure;
-          result.set(createdSetupFailureField, tuple(boundedText(message, 500) || "Setup failed.", phase, worktreeCleanupAvailable));
+          const detail = boundedText(message, 500) || "Setup failed.";
+          result.set(createdSetupFailureField, tuple(detail, phase, worktreeCleanupAvailable));
+          const receipt = receipts.complete(work!, { result });
+          if (following) {
+            this.setupMessages.set(cacheKey, { threadId: created.threadId, message: detail, expires: receipt.expiresAtMs });
+            if (this.setupMessages.size > 128) this.setupMessages.delete(this.setupMessages.keys().next().value!);
+          }
+          return recovered(receipt);
         }
         return complete(result);
       }
@@ -820,7 +874,7 @@ export class ConnectActions {
           res.startedThread.threadId,
           res.startedThread.instanceId,
           res.startedThread.instanceLabel ? boundedText(res.startedThread.instanceLabel, 120) : undefined,
-          res.startedThread.setupFailure ? boundedText(res.startedThread.setupFailure, 500) : undefined,
+          res.startedThread.setupFailure ? setupLabel(res.startedThread.setupFailure) : undefined,
         ) : undefined;
         result = tuple(todoRevisionBytes(res.updatedAt), started, res.result ? boundedText(res.result, 1000) : undefined);
       }
@@ -831,17 +885,27 @@ export class ConnectActions {
     this.refused.delete(cacheKey);
     const job: RunningCommand = {
       hash: digest, target: targetBytes,
-      promise: execute().catch((error: unknown) => {
+      promise: Promise.race([execute(), timeout.promise]).catch((error: unknown) => {
         if (work && (!terminalRefusal || error !== terminalRefusal)) throw unconfirmed();
+        if (!attemptedClaim) {
+          // A competing handler may have won while this one was preparing.
+          if (!caller.allows(15n)) throw refusal(E.ERR_SCOPE_DENIED);
+          const prior = lookup();
+          if (prior) return recovered(prior);
+        }
         if (follows && !work) {
           this.refused.set(cacheKey, { hash: digest, error, expires: acceptedAt + connectLifetimeMs });
           if (this.refused.size > 128) this.refused.delete(this.refused.keys().next().value!);
         }
         throw error;
-      }).finally(() => this.inFlight.delete(cacheKey)),
-      ...(follows ? { running: () => startingSnapshot({
-        requestId, localId: caller.owner, hash: digest, tag, target, acceptedAt,
-      }) } : {}),
+      }).finally(() => {
+        clearTimeout(timer);
+        this.inFlight.delete(cacheKey);
+      }),
+      ...(follows ? { running: () => {
+        following = true;
+        return startingSnapshot({ requestId, localId: caller.owner, hash: digest, tag, target, acceptedAt });
+      } } : {}),
     };
     this.inFlight.set(cacheKey, job);
     return this.answer(job, caller);

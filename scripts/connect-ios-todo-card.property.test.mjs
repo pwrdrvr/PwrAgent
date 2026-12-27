@@ -445,6 +445,26 @@ it.each([
 it("runs what was confirmed, once, in any order of taps, redraws, lost answers and changes", () =>
   fc.assert(fc.asyncProperty(fc.array(op, { maxLength: 24, size: "max" }), play), { numRuns: Number(process.env.MBT_RUNS) || 60 }));
 
+it("keeps a lost to-do request and its original creation time at expiry", async () => {
+  const screen = new Screen();
+  screen.todo = () => ({ ...Screen.prototype.todo.call(screen), action: { type: "start_review" }, items: [] });
+  const send = async () => {
+    screen.draw();
+    expect(screen.tap("main", "primary")).toBe(true);
+    await settle();
+    return screen.pending.shift();
+  };
+  const first = await send();
+  first.reject(new ReadError(WireErrorCode.ERR_PEER_DISCONNECTED, undefined, true));
+  await settle();
+  vi.advanceTimersByTime(3_600_000);
+  const retry = await send();
+  expect(retry.request).toEqual(first.request);
+  retry.reject(new ReadError(WireErrorCode.ERR_RESOURCE_NOT_FOUND, "Expired", false));
+  await settle();
+  expect((await send()).request).toEqual(first.request);
+});
+
 // --- Undo
 
 // The offers share one line at the bottom of the screen. The model counts the

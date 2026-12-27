@@ -13,6 +13,7 @@ import { savedStore } from "./ios-saved-fixture.mjs";
 import { ConnectImages, ImageRefusal } from "../apps/desktop/src/main/federation/connect-images";
 import { connectOwnerPort } from "../apps/desktop/src/main/federation/connect-owner";
 import { ConnectLive } from "../apps/desktop/src/main/federation/connect-live";
+import { memoryActionReceipts } from "../apps/desktop/src/main/__tests__/helpers/connect-receipts";
 import { phoneIdentity } from "../apps/desktop/src/main/__tests__/helpers/connect-phone";
 import { gatewayId, link, topology } from "../apps/desktop/src/main/__tests__/helpers/connect-topology";
 
@@ -81,13 +82,15 @@ function desk(id) {
     renameThread: async () => {},
   }, {});
   desk.live = new ConnectLive(listener => { desk.emit = (method, params) => listener({ backend: "codex", notification: { method, params: { threadId: "same", ...params } } }); return () => {}; });
+  desk.prepareThread = owner.prepareThread;
   desk.port = {
     live: desk.live,
     index: async () => ({ directories: desk.directories ?? [{ key: "/work", label: "App", path: "/work", kind: "directory", gitStatus: desk.git }],
       threads: desk.threads.map(thread => ({ id: thread, source: "codex", title: thread + " on " + id, model: desk.models.get(thread) ?? "sees", updatedAt: 1,
         threadStatus: desk.running ? "active" : "idle",
         linkedDirectories: [], inbox: { inInbox: false } })) }),
-    backends: owner.backends, launch: owner.launch, environments: owner.environments, createThread: owner.createThread,
+    backends: owner.backends, launch: owner.launch, environments: owner.environments,
+    actionReceipts: memoryActionReceipts().actionReceipts, prepareThread: request => desk.prepareThread(request),
     read: async ({ threadId }) => {
       desk.reads = (desk.reads ?? 0) + 1;
       if (desk.history) await desk.history;
@@ -990,9 +993,9 @@ it("starts one thread and sends once when the sheet is closed and opened during 
 
 it("says in the open sheet why a Start from the closed one failed", async () => {
   const net = await network();
-  const { create } = net.studio;
+  const { prepareThread } = net.studio;
   const held = Promise.withResolvers();
-  net.studio.create = async () => { await held.promise; throw new Error("No"); };
+  net.studio.prepareThread = async () => { await held.promise; throw new Error("No"); };
   const page = await launch(net);
   const message = await page.newThread();
   page.paste(message, { files: [png(1)] });
@@ -1005,7 +1008,8 @@ it("says in the open sheet why a Start from the closed one failed", async () => 
   await vi.waitFor(() => expect(page.$(form + " .new-thread-error").hidden).toBe(false), 3000);
   expect(start(page).getAttribute("aria-label")).toBe("Start thread");
   expect(start(page).disabled).toBe(false);
-  net.studio.create = create;
+  expect(net.studio.created).toHaveLength(0);
+  net.studio.prepareThread = prepareThread;
   start(page).click();
   await said(page, "Sent");
   expect(net.studio.turns).toEqual([{ thread: "new-1", text: "", images: [1] }]);
@@ -1842,7 +1846,7 @@ it("lets a person start another thread while one is being set up, and gives back
   // What is being written stays on the screen.
   expect(page.$("#first-message").value).toBe("Write the notes");
   page.$("#close-new-thread").click();
-  await soon(() => expect(page.$(form + " .new-thread-error")?.textContent).toContain("The disk is full."));
+  await soon(() => expect(page.$(form + " .new-thread-error")?.textContent).toContain("couldn’t confirm the outcome"));
   expect(page.$("#first-message").value).toBe("Fix the build");
   page.$(form + " [aria-label='Clear draft']").click();
   page.$("#close-new-thread").click();
@@ -1876,8 +1880,16 @@ it("brings back the message and the reason when a slow start fails after its she
   expect(page.$("#new-thread-sheet").open).toBe(false);
   setup.fail("The disk is full.");
   await soon(() => expect(page.$("#new-thread-sheet").open).toBe(true));
-  expect(page.$(form + " .new-thread-error").textContent).toContain("The disk is full.");
+  // This error came after the provider created a thread. Nothing proves
+  // that the start failed. A repeat must recover the same uncertainty.
+  const problem = () => page.$(form + " .new-thread-error").textContent;
+  expect(problem()).toContain("couldn’t confirm the outcome");
+  expect(problem()).not.toContain("The disk is full.");
   expect(page.$("#first-message").value).toBe("Fix the build");
+  start(page).click();
+  await soon(() => expect(start(page).disabled).toBe(false));
+  expect(problem()).toContain("couldn’t confirm the outcome");
+  expect(desk.created).toHaveLength(1);
   expect(desk.turns).toEqual([]);
 });
 
