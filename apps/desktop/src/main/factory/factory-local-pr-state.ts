@@ -57,6 +57,7 @@ export interface FactoryLocalPrStatePorts {
   hasActiveTurn: (identity: { backend: AppServerBackendKind; threadId: string }) => boolean;
   /** A watch can attach another branch's PR to an observing thread. */
   isObserver?: (prKey: string, threadKey: string) => boolean;
+  activeTurnId?: (identity: ReviewCoverageThreadRef) => string | undefined;
   repairActive?: (identity: ReviewCoverageThreadRef) => Promise<boolean>;
   /** Live managed reviews currently running in memory. */
   liveReviews: () => Iterable<FactoryLiveReviewRef>;
@@ -373,21 +374,22 @@ export async function collectFactoryLocalPrStates(
 
   // A coordinator can watch many PRs. Check its active repair origin once
   // per page and keep unknown activity blocking. Reviews still scan links.
-  const repairs = new Map<string, boolean>();
-  const candidates = new Map<string, ReviewCoverageThreadRef>();
-  if (ports.isObserver && ports.repairActive) {
+  const observingTurns = new Map<string, string>();
+  const candidates = new Map<string, { identity: ReviewCoverageThreadRef; turnId: string }>();
+  if (ports.isObserver && ports.repairActive && ports.activeTurnId) {
     for (const pr of pullRequests) {
       const prKey = keyFor(pr.number);
       for (const key of ports.linkedThreadKeys(prKey) ?? []) {
         if (candidates.has(key) || !ports.isObserver(prKey, key)) continue;
         const identity = parseThreadIdentityKey(key);
-        if (identity && !ports.isArchived(identity) && ports.hasActiveTurn(identity)) {
-          candidates.set(key, { backend: identity.backend, threadId: identity.threadId });
-        }
+        if (!identity || ports.isArchived(identity)) continue;
+        const turnId = ports.activeTurnId(identity);
+        if (turnId) candidates.set(key, { identity, turnId });
       }
     }
-    await mapBounded([...candidates], COVERAGE_CONCURRENCY, async ([key, identity]) => {
-      repairs.set(key, await ports.repairActive!(identity).catch(() => true));
+    await mapBounded([...candidates], COVERAGE_CONCURRENCY, async ([key, { identity, turnId }]) => {
+      if (ports.activeTurnId!(identity) !== turnId) return;
+      if (!await ports.repairActive!(identity).catch(() => true)) observingTurns.set(key, turnId);
     });
   }
 
@@ -406,7 +408,10 @@ export async function collectFactoryLocalPrStates(
       const identity = parseThreadIdentityKey(key);
       if (!identity || ports.isArchived(identity)) continue;
       const active = ports.hasActiveTurn(identity);
-      const observer = (!active || repairs.get(key) === false) && ports.isObserver?.(prKey, key);
+      // A repair can replace the watch while another origin is being read.
+      const checked = observingTurns.get(key);
+      const observer = (!active || (checked && checked === ports.activeTurnId?.(identity)))
+        && ports.isObserver?.(prKey, key) === true;
       const running = active && !observer;
       const entry: ScannedIdentity = { key, backend: identity.backend, threadId: identity.threadId, running };
       if (running || activity.unnamed.has(key)) {

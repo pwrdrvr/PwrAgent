@@ -112,7 +112,7 @@ it("stores one Decision Model coverage verdict per (PR, head) and nothing for ca
   });
 });
 
-it("converges on one durable judgment across conflicting owners and late old-head completions", async () => {
+it.each([true, false])("orders overlapping owners at the same millisecond (old finishes first: %s)", async (oldFirst) => {
   const dir = await mkdtemp(path.join(tmpdir(), "review-owners-"));
   const db = StateDb.open(path.join(dir, "state.db"));
   cleanups.push(async () => {
@@ -125,7 +125,7 @@ it("converges on one durable judgment across conflicting owners and late old-hea
     anchor: { reviewId: "r", reviewedHead: "a".repeat(40), settled: true, openFindings: 0, createdAt: 1, findings: [] },
     threads: [], waitForModel: true,
   };
-  let now = 100;
+  const now = 100;
   const make = (answer: Promise<boolean>) => new FactoryReviewCoverageRuntime({
     now: () => now,
     verdicts: store,
@@ -145,7 +145,10 @@ it("converges on one durable judgment across conflicting owners and late old-hea
   const oldResult = make(old.promise).evaluate({ ...request, currentHead: "c".repeat(40) });
   const racing = make(late.promise).evaluate(request);
   await new Promise<void>((resolve) => setImmediate(resolve));
-  now++;
+  if (oldFirst) {
+    old.resolve(false);
+    await oldResult;
+  }
   const winner = await make(Promise.resolve(true)).evaluate(request);
   expect(winner.verdict).toBe("covered");
   late.resolve(false);

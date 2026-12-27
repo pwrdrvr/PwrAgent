@@ -46,6 +46,17 @@ it("attributes workflow changes to the PR patch, never to target drift or missin
     expect((await delta(one)).files.map((file) => file.path)).toEqual(["app.ts"]);
     expect((await delta(two)).files.map((file) => file.path).sort()).toEqual(["app.test.ts", "app.ts"]);
     expect((await evaluate(real, baseSha)).reasonCode).toBe("policy_path");
+    const binary = commit({ "asset.bin": "\0first", "feature.ts": "unchanged" });
+    const replacement = commit({ "asset.bin": "\0second", "feature.ts": "unchanged" });
+    const changed = await analyzeFactoryReviewStaleness({
+      projectDir, reviewedHeadSha: binary, currentHeadSha: replacement, baseSha,
+    });
+    expect.soft(changed.changedFilesSinceReview.logicFiles).toEqual(["asset.bin"]);
+    const docs = commit({ "guide.md": "doc" });
+    const docsOnly = await readReviewCoverageDelta({
+      projectDir, anchorSha: replacement, currentHeadSha: docs, baseSha,
+    });
+    expect.soft(docsOnly.files.map((file) => file.path)).toEqual(["guide.md"]);
     const missing = "f".repeat(40);
     expect.soft((await evaluate(one, missing)).reasonCode).toBe("diff_unavailable");
     expect.soft((await analyzeFactoryReviewStaleness({

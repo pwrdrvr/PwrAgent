@@ -293,6 +293,7 @@ export function normalizeUnifiedDiffByFile(rawDiff: string): Map<string, string>
   const perFile = new Map<string, string[]>();
   let currentFile: string | undefined;
   let currentLines: string[] = [];
+  let blobIds: string | undefined;
 
   const flush = () => {
     if (currentFile !== undefined) {
@@ -300,16 +301,26 @@ export function normalizeUnifiedDiffByFile(rawDiff: string): Map<string, string>
     }
   };
 
-  for (const line of rawDiff.split(/\r?\n/)) {
+  // The final newline terminates a record and does not belong to whichever
+  // file happened to sort last in this patch.
+  for (const line of rawDiff.replace(/\r?\n$/, "").split(/\r?\n/)) {
     if (line.startsWith("diff --git ")) {
       flush();
       const match = /^diff --git a\/(.+) b\/(.+)$/.exec(line);
       currentFile = match ? match[2] : line.slice("diff --git ".length).trim();
       currentLines = [];
+      blobIds = undefined;
       continue;
     }
     if (currentFile === undefined) continue;
-    if (line.startsWith("index ") || line.startsWith("@@ ")) continue;
+    if (line.startsWith("index ")) {
+      blobIds = line;
+      continue;
+    }
+    if (line.startsWith("@@ ")) continue;
+    // A binary patch has no content lines. The full object IDs distinguish
+    // two replacements that print the same "Binary files ... differ".
+    if (line.startsWith("Binary files ") && blobIds) currentLines.push(blobIds);
     currentLines.push(line);
   }
   flush();
@@ -526,12 +537,12 @@ export async function readReviewCoverageDelta(params: {
   const [anchorPatch, currentPatch] = await Promise.all([
     gitSafe(
       projectDir,
-      ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=0", anchorBase, anchorSha],
+      ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--full-index", "--unified=0", anchorBase, anchorSha],
       REVIEW_COVERAGE_MAX_PATCH_BYTES,
     ),
     gitSafe(
       projectDir,
-      ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=0", currentBase, currentHeadSha],
+      ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--full-index", "--unified=0", currentBase, currentHeadSha],
       REVIEW_COVERAGE_MAX_PATCH_BYTES,
     ),
   ]);

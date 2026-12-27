@@ -99,6 +99,7 @@ it.each([4, 8, 16])("checks %i explicit observers once across a PR page and prot
       ...(key.endsWith("#2") ? ["codex:repair"] : [])]),
     isArchived: () => false,
     hasActiveTurn: ({ threadId }) => threadId !== "idle",
+    activeTurnId: ({ threadId }) => threadId === "idle" ? undefined : "active",
     isObserver: (_key: string, threadKey: string) => threadKey !== "codex:author" && threadKey !== "codex:idle",
     repairActive: async ({ threadId }: { threadId: string }) => {
       repairs++;
@@ -110,4 +111,23 @@ it.each([4, 8, 16])("checks %i explicit observers once across a PR page and prot
   });
   expect(prs.map(({ number }) => states.get(number)?.agentRunning)).toEqual(prs.map(({ number }) => number <= 2));
   expect(repairs).toBe(n + 1);
+});
+
+it("keeps a replacement repair active across an asynchronous watch check", async () => {
+  let turn = "watch";
+  const states = await collectFactoryLocalPrStates({ host: "github.com", owner: "example", name: "repo" }, [{ number: 1 }], 1, {
+    linkedThreadKeys: () => new Set(["codex:coordinator"]),
+    isArchived: () => false,
+    hasActiveTurn: () => true,
+    activeTurnId: () => turn,
+    isObserver: () => true,
+    repairActive: async () => {
+      turn = "repair";
+      return false;
+    },
+    readOverlays: async () => ({}),
+    liveReviews: () => [],
+    iterateThreadReviews: () => [],
+  });
+  expect(states.get(1)?.agentRunning).toBe(true);
 });

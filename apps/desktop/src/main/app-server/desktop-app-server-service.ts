@@ -133,6 +133,7 @@ import {
   selectReviewCoverageAnchor,
   summarizePostReviewTurns,
   type FactoryReviewCoverageEvaluationRequest,
+  type ReviewCoverageThreadRef,
 } from "../factory/factory-review-coverage-runtime";
 import { recordOpenAIDecisionsAttemptsUsage } from "../openai-decisions/openai-decisions-runtime";
 import {
@@ -7387,6 +7388,7 @@ class DesktopAppServerService {
       },
       isArchived: (identity) => registry?.getThreadInfo(identity)?.archived === true,
       hasActiveTurn: (identity) => registry?.getActiveTurnForThread(identity) !== undefined,
+      activeTurnId: (identity) => registry?.getActiveTurnForThread(identity)?.turnId,
       isObserver: (prKey, key) => this.isFactoryPrObserver(prKey, key, registry),
       repairActive: async (identity) => await registry?.stackRepairActive?.(identity) ?? true,
       liveReviews: () => {
@@ -7536,7 +7538,7 @@ class DesktopAppServerService {
   private reviewCoverageThreads(
     prKey: string,
     fallback: ReadonlyArray<{ backend: AppServerBackendKind; threadId: string }>,
-  ): { threads: Array<{ backend: AppServerBackendKind; threadId: string }>; turnCursor?: string } {
+  ): { threads: ReviewCoverageThreadRef[]; turnCursor?: string } {
     const keys = [...(this.primaryPrThreadsByKey.get(this.prRepositoryAliases.canonicalizeKey(prKey)) ?? [])].sort();
     let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
     try {
@@ -7544,11 +7546,22 @@ class DesktopAppServerService {
     } catch {
       registry = undefined;
     }
-    const linked = keys.filter((key) => !this.isFactoryPrObserver(prKey, key, registry)).slice(0, 4).flatMap((key) => {
+    // A watcher can also have repaired this PR. Prefer writers within the
+    // read budget, then include PR-specific automation from other branches.
+    const writers: ReviewCoverageThreadRef[] = [];
+    const watchers: ReviewCoverageThreadRef[] = [];
+    for (const key of keys) {
       const identity = parseThreadIdentityKey(key);
-      return identity ? [{ backend: identity.backend, threadId: identity.threadId }] : [];
-    });
-    const threads = keys.length ? linked : fallback.slice(0, 4);
+      if (!identity) continue;
+      const ref = { backend: identity.backend, threadId: identity.threadId };
+      if (this.isFactoryPrObserver(prKey, key, registry)) {
+        watchers.push({ ...ref, observerPrKey: prKey });
+      } else {
+        writers.push(ref);
+      }
+      if (writers.length === 4) break;
+    }
+    const threads = keys.length ? [...writers, ...watchers].slice(0, 4) : fallback.slice(0, 4);
     // A max timestamp misses a turn on any less recently updated thread.
     const cursors = threads.map((thread) => registry?.getCachedThreadSummary(thread)?.updatedAt ?? 0);
     return { threads, turnCursor: JSON.stringify(cursors) };
@@ -7582,21 +7595,36 @@ class DesktopAppServerService {
         settings: getDesktopSettingsService(),
         recordUsage: recordOpenAIDecisionsAttemptsUsage,
       }),
-      readPostReviewTurns: async ({ threads, since, limit }) => {
+      readPostReviewTurns: async ({ threads, reviewId, since, limit }) => {
         const registry = getDesktopBackendRegistry();
         const turns = await Promise.all(threads.slice(0, 4).map(async (thread) => {
-          const response = await registry.readThread({
-            backend: thread.backend,
-            threadId: thread.threadId,
-            includeTurns: true,
-            // Leave room for status exchanges before selecting the last
-            // bounded set of substantive turns.
-            limit: limit * 2,
-            viewOnly: true,
-            countsAsActivity: false,
-            allowProviderWake: false,
-          }).catch(() => undefined);
-          return response ? summarizePostReviewTurns(response.replay.messages, since, limit) : [];
+          const observer = thread.observerPrKey ? { prKey: thread.observerPrKey, reviewId } : undefined;
+          const history: ReturnType<typeof summarizePostReviewTurns> = [];
+          const seen = new Set<string>();
+          let before: string | undefined;
+          // A page of status messages must not evict a fix. Stop at the
+          // review boundary, the substantive limit or the protocol budget.
+          for (let page = 0; page < 4; page++) {
+            const { replay } = await registry.readThread({
+              backend: thread.backend,
+              threadId: thread.threadId,
+              includeTurns: true,
+              limit: limit * 2,
+              ...(before ? { before } : {}),
+              viewOnly: true,
+              countsAsActivity: false,
+              allowProviderWake: false,
+            });
+            history.unshift(...summarizePostReviewTurns(replay.messages, since, limit - history.length, observer));
+            if (history.length >= limit || !replay.pagination?.hasPreviousPage
+              || replay.messages.some((message) => message.createdAt !== undefined && message.createdAt < since)) {
+              return history;
+            }
+            before = replay.pagination.previousCursor;
+            if (!before || seen.has(before)) break;
+            seen.add(before);
+          }
+          throw new Error("Incomplete post-review history");
         }));
         return turns.flat().slice(-limit);
       },
@@ -16891,12 +16919,14 @@ class DesktopAppServerService {
       recordFixedThrough: (reviewId, commit, settledAt) => {
         reviews.recordFixedThrough(reviewId, commit, settledAt);
       },
-      substantialCoverage: async (thread, pr, review) => {
+      substantialCoverage: async (thread, pr, review, reviewedTreeMatches) => {
         const anchor = selectReviewCoverageAnchor([review]);
         if (!anchor || !pr.headSha) return false;
         const prKey = getPrStatusKey(pr);
         const projectDir = this.prReviewOfferDirectories(thread, pr)[0];
-        const coverage = await this.factoryReviewCoverage().evaluate({
+        const runtime = this.factoryReviewCoverage();
+        if (reviewedTreeMatches) return await runtime.coverageMode(projectDir) !== "exact_head";
+        const coverage = await runtime.evaluate({
           prKey,
           ...(projectDir ? { projectDir } : {}),
           currentHead: pr.headSha,

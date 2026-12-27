@@ -92,7 +92,12 @@ export type PrReviewOfferPorts = {
    * cards stay as they are, and the port re-evaluates the PR (`reevaluate`)
    * once the answer lands, so no reconcile ever waits on a model.
    */
-  substantialCoverage?(thread: PrReviewOfferThread, pr: PrSummary, review: ThreadReview): Promise<boolean | "pending">;
+  substantialCoverage?(
+    thread: PrReviewOfferThread,
+    pr: PrSummary,
+    review: ThreadReview,
+    reviewedTreeMatches: boolean,
+  ): Promise<boolean | "pending">;
   cards: PrOfferCardPort;
   identity: PrChangeIdentitySource;
   log?: (message: string, fields: Record<string, unknown>) => void;
@@ -649,7 +654,8 @@ export class PrReviewOfferCoordinator {
     let candidates = reviews;
     if (this.ports.substantialCoverage) {
       const eligible = reviews.filter((review) => review.status !== "dismissed");
-      const exact = eligible.filter((review) =>
+      // Dismissal settles a completed review on its exact commit only.
+      const exact = reviews.filter((review) =>
         review.context?.headCommit?.toLowerCase() === head || review.fixedThroughCommit?.toLowerCase() === head);
       const anchor = exact.find((review) => openFindingCount(review) > 0) ?? exact[0] ?? eligible[0];
       candidates = anchor ? [anchor] : [];
@@ -666,7 +672,8 @@ export class PrReviewOfferCoordinator {
         // mode. Only the uncommitted working tree needs separate identity.
         ...(this.ports.substantialCoverage ? [] : covered.map((sha) => ({ sha }))),
       ];
-      let coversHead = covered.includes(head);
+      const exactHead = covered.includes(head);
+      let coversHead = exactHead;
       if (!coversHead && subjects.length) {
         const current = await headChange();
         if (current) {
@@ -678,14 +685,14 @@ export class PrReviewOfferCoordinator {
           }
         }
       }
-      // Only the newest settled review is asked about substantial coverage.
+      // Even an identical working tree must pass the exact-head policy.
       if (
-        !coversHead
+        !exactHead
         && review.status === "handled"
         && openFindingCount(review) === 0
         && this.ports.substantialCoverage
       ) {
-        const substantial = await this.ports.substantialCoverage(thread, pr, review).catch(() => false);
+        const substantial = await this.ports.substantialCoverage(thread, pr, review, coversHead).catch(() => false);
         pending = substantial === "pending";
         coversHead = substantial === true;
       }

@@ -171,11 +171,32 @@ describe("Factory review-coverage pending verdict notifications", () => {
       });
       let branch: string | undefined = "main";
       let repair = false;
-      const readThread = vi.fn(async () => ({ replay: { messages: [] } }));
+      let updatedAt = 5_000;
+      let offline = false;
+      const readThread = vi.fn(async ({ threadId, before, limit }: { threadId: string; before?: string; limit: number }) => {
+        if (offline && threadId === "thread-1") throw new Error("offline");
+        const user = (text: string) => ({ role: "user", text, createdAt: 2_000 });
+        const reply = (text: string) => ({ role: "assistant", text, createdAt: 2_001 });
+        if (threadId === "watch") {
+          return { replay: { messages: [
+            user("Check unrelated projects"), reply("Other PRs are waiting"),
+            {
+              ...user("Generated watch notification"),
+              origin: { kind: "pwragent", prAutomation: { kind: "watch", prKey: PR_KEY, outcome: "success" } },
+            },
+            reply("Fixed a second guard after CI passed."),
+          ] } };
+        }
+        if (before === "older") return { replay: { messages: [user("Fix the bug"), reply("Fixed")] } };
+        return { replay: {
+          messages: Array.from({ length: limit }, () => [user("Check CI"), reply("CI passed")]).flat(),
+          pagination: { hasPreviousPage: true, previousCursor: "older" },
+        } };
+      });
       vi.mocked(getDesktopBackendRegistry).mockReturnValue({
         publishLocalEvent,
         getCachedThreadSummary: ({ threadId }: { threadId: string }) => ({
-          title: "Fix PR", model: "gpt-5", updatedAt: 5_000,
+          title: "Fix PR", model: "gpt-5", updatedAt,
           observedGitBranch: threadId === "watch" ? branch : "feature",
         }),
         getThreadInfo: () => ({ archived: false }),
@@ -217,7 +238,7 @@ describe("Factory review-coverage pending verdict notifications", () => {
       } as unknown as ReturnType<typeof createFactoryReviewCoverageStorage>);
 
       const modelAnswer = Promise.withResolvers<ReviewCoverageModelAnswer>();
-      const ask = vi.fn(async () => await modelAnswer.promise);
+      const ask = vi.fn(async (_input: unknown) => await modelAnswer.promise);
       const decisionPort: ReviewCoverageDecisionPort = { label: "test-model", ask };
       vi.mocked(resolveReviewCoverageDecisionPort).mockResolvedValue(decisionPort);
 
@@ -304,8 +325,20 @@ describe("Factory review-coverage pending verdict notifications", () => {
       expect(ask).toHaveBeenCalledTimes(1);
       expect(published).toHaveLength(1);
       expect(secondRead.pullRequests[0]?.localState?.agentRunning).toBe(false);
-      expect(readThread).toHaveBeenCalledTimes(1);
+      const input = ask.mock.calls[0]![0] as { postReviewTurns: Array<{ outcome: string }> };
+      const outcomes = input.postReviewTurns.map((turn) => turn.outcome);
+      expect.soft(outcomes).toContain("Fixed");
+      expect.soft(outcomes).toContain("Fixed a second guard after CI passed.");
+      expect.soft(outcomes).not.toContain("Other PRs are waiting");
+      expect.soft(readThread).toHaveBeenCalledTimes(3);
       expect(readThread).toHaveBeenCalledWith(expect.objectContaining({ threadId: "thread-1", allowProviderWake: false }));
+
+      offline = true;
+      updatedAt++;
+      const incomplete = await appServerService.readFactoryProject({ projectKey: PROJECT_KEY, repository: "Aster" });
+      expect.soft(incomplete.pullRequests[0]?.localState?.reviewCoverage?.verdict).toBe("needs_review");
+      expect(ask).toHaveBeenCalledTimes(1);
+      offline = false;
 
       const active = async () => (await appServerService.readFactoryProject({
         projectKey: PROJECT_KEY, repository: "Aster", waitForReviewCoverage: false,
