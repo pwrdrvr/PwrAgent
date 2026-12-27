@@ -333,7 +333,7 @@ describe("invoke", () => {
         outputTokens: 7,
         reasoningTokens: 7,
         priceStatus: "estimated",
-        estimatedCostUsd: 0.000067,
+        estimatedCostUsd: 0.0000665,
       },
     });
     expect((result as { response: object }).response).not.toHaveProperty("usage");

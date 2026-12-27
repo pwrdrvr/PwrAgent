@@ -17,7 +17,17 @@ import type {
 } from "@pwragent/shared/decisions-rail";
 import type { ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
 import { PWRAGENT_MCP_HTTP_MAX_REQUEST_BYTES } from "@pwragent/shared/contracts/agent-tools";
-import { decisionImageCapabilities } from "@pwragent/shared/decision-models";
+import {
+  TYPESAFE_JEV_PRICING_CATALOG_ID,
+  TYPESAFE_JEV_PRICING_CATALOG_VERSION,
+  TYPESAFE_JEV_PROVIDER,
+  decisionImageCapabilities,
+  priceSystemOneDecisionUsage,
+  readSystemOneDecisionUsage,
+  resolveTypeSafeJevRegion,
+  type SystemOneDecisionPrice,
+  type SystemOneDecisionUsageParse,
+} from "@pwragent/shared/decision-models";
 import {
   DECISION_IMAGE_SCHEMA_KEY,
   OPENAI_DECISIONS_ORIGIN,
@@ -1690,7 +1700,7 @@ export class OpenAIDecisionsService {
         if (input.images.length > 0 && !decisionImageCapabilities(provider, target.model).supported) {
           throw new OpenAIDecisionsError("images_unsupported", unsupportedImagesMessage(provider));
         }
-        return await this.postSystemOne(record, provider, target, input, signal, authority);
+        return await this.postSystemOne(caller, record, provider, target, input, signal, authority);
       };
     }
     const resolvedCredential = this.options.readApiKeyWithSource
@@ -2026,6 +2036,7 @@ export class OpenAIDecisionsService {
   }
 
   private async postSystemOne(
+    caller: OpenAIDecisionCaller,
     record: OpenAIDecisionVersionRecord,
     provider: "jev" | "local",
     target: SystemOneTarget,
@@ -2048,9 +2059,28 @@ export class OpenAIDecisionsService {
       ...(this.options.timeoutMs ? { timeoutMs: this.options.timeoutMs } : {}),
       ...(signal ? { signal } : {}),
     });
+    const now = this.now();
+    const parsedUsage = result.ok ? readSystemOneDecisionUsage(result.usage) : undefined;
+    const price = result.ok && parsedUsage
+      ? priceSystemOneDecisionUsage({
+          provider,
+          model: result.model,
+          endpoint: target.endpoint,
+          usage: parsedUsage,
+          at: now,
+        })
+      : undefined;
     this.options.log?.[result.ok ? "info" : "warn"]("decision request finished", {
       ...logFields(record),
-      ...(result.ok ? {} : { code: result.code, status: result.status }),
+      ...(result.ok
+        ? {
+            ...(result.requestId ? { requestId: result.requestId } : {}),
+            ...(parsedUsage?.status === "ok"
+              ? { inputTokens: parsedUsage.usage.inputTokens, outputTokens: parsedUsage.usage.outputTokens }
+              : {}),
+            ...(price ? { priceStatus: price.status } : {}),
+          }
+        : { code: result.code, status: result.status }),
     });
     if (!result.ok) {
       if (result.code === "credential_rejected") {
@@ -2068,15 +2098,35 @@ export class OpenAIDecisionsService {
         result.status ? { status: result.status } : undefined,
       );
     }
+    if (provider === "jev" && target.apiKey && parsedUsage?.status === "ok" && price) {
+      const origin = price.status === "priced"
+        ? price.origin
+        : resolveTypeSafeJevRegion(target.endpoint)?.origin ?? target.endpoint;
+      this.usage.add(
+        { decisionId: record.decisionId, version: record.version },
+        buildSystemOneDecisionUsageLine({
+          caller,
+          decisionId: record.decisionId,
+          version: record.version,
+          model: result.model,
+          requestId: result.requestId,
+          usage: parsedUsage.usage,
+          price,
+          accountKey: codexModelProviderAccountKey(origin, target.apiKey),
+          now,
+          fallbackId: randomUUID(),
+        }),
+      );
+    }
     return {
       decisionId: record.decisionId,
       name: record.name,
       version: record.version,
       provider,
       model: result.model ?? (authority ? undefined : target.model),
+      ...(result.requestId ? { requestId: result.requestId } : {}),
       answers: result.answers,
-      // System One reports no token usage, so PwrAgent records no spend line.
-      usage: { priceStatus: "unavailable", priceUnavailableReason: "the provider reports no token usage" },
+      usage: systemOneUsageSummary(parsedUsage!, price!),
     };
   }
 
@@ -2308,13 +2358,12 @@ function compactSingleResult(result: DecisionItemResult) {
 
 /** One batch item without the fields every item shares. */
 function batchItemData(result: DecisionItemResult) {
-  const usage = result.provider === "openai" ? result.usage : undefined;
   return {
     ...(result.model ? { model: result.model } : {}),
     ...(result.requestId ? { requestId: result.requestId } : {}),
     ...(result.response ? { response: result.response } : {}),
     ...(result.answers ? { answers: result.answers } : {}),
-    ...(usage ? { usage } : {}),
+    usage: result.usage,
   };
 }
 
@@ -2408,6 +2457,82 @@ export function buildOpenAIDecisionsUsageLine(params: {
   };
 }
 
+export function buildSystemOneDecisionUsageLine(params: {
+  caller: OpenAIDecisionCaller;
+  decisionId: string;
+  version: number;
+  model?: string;
+  requestId?: string;
+  usage: { inputTokens: number; outputTokens: number };
+  price: SystemOneDecisionPrice;
+  accountKey: string;
+  now: number;
+  fallbackId: string;
+}): ThreadUsageLineRecord {
+  const sourceItemId = `${params.decisionId}:${params.version}:${params.requestId ?? params.fallbackId}`;
+  const priced = params.price.status === "priced" ? params.price : undefined;
+  return {
+    usageLineId: `${TYPESAFE_JEV_PROVIDER}:${sourceItemId}`,
+    provider: TYPESAFE_JEV_PROVIDER,
+    accountKey: params.accountKey,
+    backend: params.caller.backend,
+    threadId: params.caller.threadId,
+    parentThreadId: params.caller.threadId,
+    source: "openai_decisions",
+    sourceItemId,
+    scope: "monitor",
+    status: "finalized",
+    createdAt: params.now,
+    completedAt: params.now,
+    ...(params.model ? { model: params.model } : {}),
+    inputTokens: params.usage.inputTokens,
+    cachedInputTokens: 0,
+    cacheWriteInputTokens: 0,
+    uncachedInputTokens: params.usage.inputTokens,
+    outputTokens: params.usage.outputTokens,
+    reasoningOutputTokens: 0,
+    totalTokens: params.usage.inputTokens + params.usage.outputTokens,
+    currency: "USD",
+    priceStatus: priced ? "priced" : "unpriced",
+    ...(params.price.status === "unpriced" ? { priceUnavailableReason: params.price.ledgerReason } : {}),
+    pricingCatalogId: TYPESAFE_JEV_PRICING_CATALOG_ID,
+    pricingCatalogVersion: TYPESAFE_JEV_PRICING_CATALOG_VERSION,
+    pricingBasis: "decisions-output-uncharged",
+    ...(priced ? { pricingRateId: priced.rateId } : {}),
+    uncachedInputCostMicros: priced?.uncachedInputCostMicros ?? 0,
+    cachedInputCostMicros: 0,
+    cacheWriteInputCostMicros: 0,
+    outputCostMicros: 0,
+    totalCostMicros: priced?.totalCostMicros ?? 0,
+  };
+}
+
+function systemOneUsageSummary(
+  parsed: SystemOneDecisionUsageParse,
+  price: SystemOneDecisionPrice,
+): Record<string, unknown> {
+  const counts = parsed.status === "ok"
+    ? { inputTokens: parsed.usage.inputTokens, outputTokens: parsed.usage.outputTokens }
+    : {};
+  if (price.status === "priced") {
+    return {
+      ...counts,
+      priceStatus: "estimated",
+      estimatedCostUsd: price.estimatedCostUsd,
+      pricingRateId: price.rateId,
+      region: price.region,
+      promotional: price.promotional,
+      pricingBasis: price.pricingBasisText,
+    };
+  }
+  return {
+    ...counts,
+    priceStatus: "unavailable",
+    priceUnavailableReason: price.message,
+    priceUnavailableCode: price.reason,
+  };
+}
+
 function usageSummary(usage: OpenAIDecisionsUsage | undefined, price: OpenAIDecisionsPrice) {
   return {
     ...(usage ?? {}),
@@ -2418,7 +2543,7 @@ function usageSummary(usage: OpenAIDecisionsUsage | undefined, price: OpenAIDeci
     priceStatus: price.status === "priced" ? "estimated" : "unavailable",
     ...(price.status === "priced"
       ? {
-          estimatedCostUsd: price.totalCostMicros / 1_000_000,
+          estimatedCostUsd: price.estimatedCostUsd,
           longContext: price.longContext,
         }
       : { priceUnavailableReason: usage ? "inconsistent usage" : "usage missing" }),

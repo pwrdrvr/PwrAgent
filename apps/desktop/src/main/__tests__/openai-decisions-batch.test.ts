@@ -322,7 +322,7 @@ describe("batches", () => {
       cachedTokens: 48_000,
       cacheWriteTokens: 12_000,
       priceStatus: "estimated",
-      estimatedCostUsd: 0.00804,
+      estimatedCostUsd: 0.00798,
       pricedItems: 120,
     });
     await service.flushUsage();

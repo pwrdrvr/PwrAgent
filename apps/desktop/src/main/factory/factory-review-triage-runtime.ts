@@ -32,7 +32,11 @@ import {
   type FactoryReviewTriageProvider,
   type FactoryReviewTriageSnapshot,
 } from "@pwragent/shared/factory-review-triage";
-import { resolveDecisionModelSettings } from "@pwragent/shared/decision-models";
+import {
+  priceSystemOneDecisionUsage,
+  readSystemOneDecisionUsage,
+  resolveDecisionModelSettings,
+} from "@pwragent/shared/decision-models";
 import {
   buildOpenAIDecisionsRequestBody,
   priceOpenAIDecisionsUsage,
@@ -348,8 +352,8 @@ export function createOpenAIDecisionsReviewPort(options: {
     }
     const usage = readOpenAIDecisionsUsage(result.body.usage);
     const price = priceOpenAIDecisionsUsage(usage);
-    if (price.status === "priced" && Number.isFinite(price.totalCostMicros) && price.totalCostMicros >= 0) {
-      lastObservedCallUsd = price.totalCostMicros / 1_000_000;
+    if (price.status === "priced" && Number.isFinite(price.estimatedCostUsd) && price.estimatedCostUsd >= 0) {
+      lastObservedCallUsd = price.estimatedCostUsd;
     }
     const rawAnswers = result.body.answers;
     return Array.isArray(rawAnswers)
@@ -415,7 +419,10 @@ export function createSystemOneReviewDecisionPort(options: {
   target: SystemOneTarget;
   estimateCallUsd: number;
   fetchImpl?: typeof globalThis.fetch;
+  now?: () => number;
 }): ReviewTriageDecisionPort {
+  let lastObservedCallUsd = options.estimateCallUsd;
+
   async function ask(state: unknown, questions: Record<string, unknown>): Promise<Record<string, unknown>> {
     const response = await postSystemOne(
       options.target,
@@ -426,6 +433,18 @@ export function createSystemOneReviewDecisionPort(options: {
       throw new Error(`${options.modelLabel} returned HTTP ${response.status}.`);
     }
     const body = await response.json() as Record<string, unknown>;
+    if (options.provider === "typesafe_jev") {
+      const price = priceSystemOneDecisionUsage({
+        provider: "jev",
+        model: typeof body.model === "string" ? body.model : undefined,
+        endpoint: options.target.endpoint,
+        usage: readSystemOneDecisionUsage(body.usage),
+        at: (options.now ?? Date.now)(),
+      });
+      if (price.status === "priced" && Number.isFinite(price.estimatedCostUsd) && price.estimatedCostUsd >= 0) {
+        lastObservedCallUsd = price.estimatedCostUsd;
+      }
+    }
     return (body.answers && typeof body.answers === "object" && !Array.isArray(body.answers)
       ? body.answers
       : body) as Record<string, unknown>;
@@ -434,7 +453,9 @@ export function createSystemOneReviewDecisionPort(options: {
   return {
     provider: options.provider,
     modelLabel: options.modelLabel,
-    estimateCallUsd: options.estimateCallUsd,
+    get estimateCallUsd() {
+      return lastObservedCallUsd;
+    },
 
     async tagUnit(unit): Promise<FactoryReviewHunkCategory | undefined> {
       const request = buildHunkTagDecisionRequest(unit);

@@ -10,7 +10,7 @@
  * Jev keep their own request shape, and neither is a fallback for the other.
  */
 
-import type { DecisionImageMimeType } from "./decision-models";
+import { picodollarsToUsd, type DecisionImageMimeType } from "./decision-models";
 
 export const OPENAI_DECISIONS_ORIGIN = "https://api.openai.com";
 export const OPENAI_DECISIONS_ENDPOINT = `${OPENAI_DECISIONS_ORIGIN}/v1/decisions`;
@@ -903,6 +903,8 @@ export type OpenAIDecisionsPrice =
       cacheWriteInputCostMicros: number;
       outputCostMicros: 0;
       totalCostMicros: number;
+      totalCostPicodollars: bigint;
+      estimatedCostUsd: number;
     }
   | { status: "unpriced"; reason: "insufficient-token-breakdown" };
 
@@ -910,7 +912,7 @@ export type OpenAIDecisionsPrice =
  * Cache writes are separate costs and never count as a cache hit. */
 export function decisionCacheSavingsMicros(usage: OpenAIDecisionsUsage, price: Extract<OpenAIDecisionsPrice, { status: "priced" }>) {
   const rate = OPENAI_DECISIONS_RATES_MICROS_PER_MILLION.uncachedInput * (price.longContext ? 2 : 1);
-  return Math.max(0, costMicros(usage.cachedTokens, rate) - price.cachedInputCostMicros);
+  return Math.max(0, roundPicodollarsToMicros(BigInt(usage.cachedTokens) * BigInt(rate)) - price.cachedInputCostMicros);
 }
 
 /**
@@ -918,7 +920,8 @@ export function decisionCacheSavingsMicros(usage: OpenAIDecisionsUsage, price: E
  * cached and cache-write tokens, so they are subtracted, never added. A
  * negative remainder means the usage object is inconsistent: unpriced, not
  * free. Output, including reasoning, is $0 on this route. The long-context
- * band doubles input and cache rates for this one request only.
+ * band doubles input and cache rates for this one request only. Positive
+ * sub-micro billable totals never round away to zero.
  */
 export function priceOpenAIDecisionsUsage(usage: OpenAIDecisionsUsage | undefined): OpenAIDecisionsPrice {
   if (!usage) return { status: "unpriced", reason: "insufficient-token-breakdown" };
@@ -929,9 +932,24 @@ export function priceOpenAIDecisionsUsage(usage: OpenAIDecisionsUsage | undefine
   const longContext = usage.inputTokens > OPENAI_DECISIONS_LONG_CONTEXT_THRESHOLD;
   const multiplier = longContext ? 2 : 1;
   const rates = OPENAI_DECISIONS_RATES_MICROS_PER_MILLION;
-  const uncachedInputCostMicros = costMicros(regularUncachedTokens, rates.uncachedInput * multiplier);
-  const cachedInputCostMicros = costMicros(usage.cachedTokens, rates.cachedInput * multiplier);
-  const cacheWriteInputCostMicros = costMicros(usage.cacheWriteTokens, rates.cacheWriteInput * multiplier);
+  const uncachedPico = BigInt(regularUncachedTokens) * BigInt(rates.uncachedInput * multiplier);
+  const cachedPico = BigInt(usage.cachedTokens) * BigInt(rates.cachedInput * multiplier);
+  const cacheWritePico = BigInt(usage.cacheWriteTokens) * BigInt(rates.cacheWriteInput * multiplier);
+  const totalCostPicodollars = uncachedPico + cachedPico + cacheWritePico;
+  let uncachedInputCostMicros = roundPicodollarsToMicros(uncachedPico);
+  let cachedInputCostMicros = roundPicodollarsToMicros(cachedPico);
+  let cacheWriteInputCostMicros = roundPicodollarsToMicros(cacheWritePico);
+  let totalCostMicros = uncachedInputCostMicros + cachedInputCostMicros + cacheWriteInputCostMicros;
+  if (totalCostPicodollars > 0n && totalCostMicros === 0) {
+    if (uncachedPico >= cacheWritePico && uncachedPico >= cachedPico) {
+      uncachedInputCostMicros = 1;
+    } else if (cacheWritePico >= cachedPico) {
+      cacheWriteInputCostMicros = 1;
+    } else {
+      cachedInputCostMicros = 1;
+    }
+    totalCostMicros = 1;
+  }
   return {
     status: "priced",
     rateId: longContext
@@ -943,13 +961,15 @@ export function priceOpenAIDecisionsUsage(usage: OpenAIDecisionsUsage | undefine
     cachedInputCostMicros,
     cacheWriteInputCostMicros,
     outputCostMicros: 0,
-    totalCostMicros: uncachedInputCostMicros + cachedInputCostMicros + cacheWriteInputCostMicros,
+    totalCostMicros,
+    totalCostPicodollars,
+    estimatedCostUsd: picodollarsToUsd(totalCostPicodollars),
   };
 }
 
-function costMicros(tokens: number, microsPerMillion: number): number {
-  if (tokens <= 0 || microsPerMillion <= 0) return 0;
-  return Math.round((tokens * microsPerMillion) / 1_000_000);
+function roundPicodollarsToMicros(picodollars: bigint): number {
+  if (picodollars <= 0n) return 0;
+  return Number((picodollars + 500_000n) / 1_000_000n);
 }
 
 // --- Redaction --------------------------------------------------------------
@@ -981,7 +1001,7 @@ export function normalizeOpenAIDecisionsAccountId(value: unknown): string | unde
 }
 
 function isTokenCount(value: unknown): value is number {
-  return Number.isInteger(value) && (value as number) >= 0;
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

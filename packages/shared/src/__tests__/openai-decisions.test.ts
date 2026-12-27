@@ -183,6 +183,8 @@ describe("usage and price", () => {
       cacheWriteInputCostMicros: 13, // 100 × $0.125/1M = 12.5, rounded like the shared pricer
       outputCostMicros: 0, // output, including 7 reasoning tokens, is not charged
       totalCostMicros: 67,
+      totalCostPicodollars: 66_500_000n,
+      estimatedCostUsd: 0.0000665,
     });
   });
 
@@ -212,9 +214,9 @@ describe("usage and price", () => {
     expect(readOpenAIDecisionsUsage({ input_tokens: -1, output_tokens: 0, input_tokens_details: {} })).toBeUndefined();
   });
 
-  it("matches a direct reading of the documented formula for every consistent usage", () => {
-    const rate = (perMillionUsd: number, tokens: number, multiplier: number) =>
-      Math.round((tokens * perMillionUsd * multiplier * 1_000_000) / 1_000_000);
+  it("matches a direct reading of the documented formula for every consistent usage without rounding positive costs to zero", () => {
+    const rate = (microsPerMillion: number, tokens: number, multiplier: number) =>
+      Number((BigInt(tokens) * BigInt(microsPerMillion * multiplier) + 500_000n) / 1_000_000n);
     fc.assert(fc.property(
       fc.nat({ max: 2_000_000 }), fc.nat({ max: 2_000_000 }), fc.nat({ max: 2_000_000 }), fc.nat({ max: 50_000 }),
       (input, cached, writes, output) => {
@@ -227,14 +229,32 @@ describe("usage and price", () => {
           return;
         }
         const multiplier = input > 272_000 ? 2 : 1;
+        const uncachedPico = BigInt(uncached) * BigInt(100_000 * multiplier);
+        const cachedPico = BigInt(cached) * BigInt(10_000 * multiplier);
+        const writePico = BigInt(writes) * BigInt(125_000 * multiplier);
+        const totalPico = uncachedPico + cachedPico + writePico;
+        let expectedUncached = rate(100_000, uncached, multiplier);
+        let expectedCached = rate(10_000, cached, multiplier);
+        let expectedWrite = rate(125_000, writes, multiplier);
+        if (totalPico > 0n && expectedUncached + expectedCached + expectedWrite === 0) {
+          if (uncachedPico >= writePico && uncachedPico >= cachedPico) expectedUncached = 1;
+          else if (writePico >= cachedPico) expectedWrite = 1;
+          else expectedCached = 1;
+        }
         expect(price).toMatchObject({
           status: "priced",
           regularUncachedTokens: uncached,
-          uncachedInputCostMicros: rate(0.1, uncached, multiplier),
-          cachedInputCostMicros: rate(0.01, cached, multiplier),
-          cacheWriteInputCostMicros: rate(0.125, writes, multiplier),
+          uncachedInputCostMicros: expectedUncached,
+          cachedInputCostMicros: expectedCached,
+          cacheWriteInputCostMicros: expectedWrite,
           outputCostMicros: 0,
+          totalCostMicros: expectedUncached + expectedCached + expectedWrite,
+          totalCostPicodollars: totalPico,
         });
+        if (totalPico > 0n) {
+          expect((price as Extract<typeof price, { status: "priced" }>).totalCostMicros).toBeGreaterThanOrEqual(1);
+          expect((price as Extract<typeof price, { status: "priced" }>).estimatedCostUsd).toBeGreaterThan(0);
+        }
       },
     ));
   });

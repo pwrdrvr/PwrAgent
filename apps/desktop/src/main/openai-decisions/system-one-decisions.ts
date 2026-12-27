@@ -175,7 +175,7 @@ function record(value: unknown): Record<string, unknown> {
 export const SYSTEM_ONE_DECISION_TIMEOUT_MS = 30_000;
 
 export type SystemOneDecisionResult =
-  | { ok: true; model?: string; answers: RegisteredDecisionAnswer[] }
+  | { ok: true; model?: string; requestId?: string; usage?: unknown; answers: RegisteredDecisionAnswer[] }
   | { ok: false; code: OpenAIDecisionsFailureCode; status?: number; detail?: string };
 
 /**
@@ -235,10 +235,14 @@ export async function postSystemOneDecision(params: {
         : timeout.aborted ? "The request timed out." : "The response was not a JSON object.",
     };
   }
-  const model = (body as Record<string, unknown>).model;
+  const recordBody = body as Record<string, unknown>;
+  const model = recordBody.model;
+  const requestId = response.headers.get("x-request-id") ?? undefined;
   return {
     ok: true,
     ...(typeof model === "string" ? { model } : {}),
+    ...(requestId ? { requestId } : {}),
+    ...("usage" in recordBody ? { usage: recordBody.usage } : {}),
     answers: readSystemOneDecisionAnswers(body, params.questions, params.request.keys),
   };
 }

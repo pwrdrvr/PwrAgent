@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import type { ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
-import { OPENAI_DECISIONS_PROVIDER } from "@pwragent/shared/openai-decisions";
 
 /**
  * One ledger row costs about 16 B-tree leaf pages (~66 KB of WAL): the
@@ -73,6 +72,7 @@ export class OpenAIDecisionsUsageBatcher {
   add(group: OpenAIDecisionsUsageGroup, line: ThreadUsageLineRecord): void {
     const bucket = Math.floor(line.createdAt / OPENAI_DECISIONS_USAGE_BUCKET_MS);
     const key = JSON.stringify([
+      line.provider,
       line.backend,
       line.threadId,
       group.decisionId,
@@ -134,7 +134,7 @@ export class OpenAIDecisionsUsageBatcher {
     const batchId = (this.options.newBatchId ?? randomUUID)();
     const lines = groups.map(({ group, line, requests: groupRequests }, index) => ({
       ...line,
-      usageLineId: `${OPENAI_DECISIONS_PROVIDER}:${batchId}:${index}`,
+      usageLineId: `${line.provider}:${batchId}:${index}`,
       sourceItemId: `${group.decisionId}:${group.version}:batch:${batchId}:${groupRequests}`,
     }));
     this.writing = this.writing.then(async () => {
