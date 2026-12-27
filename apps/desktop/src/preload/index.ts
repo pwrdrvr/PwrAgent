@@ -275,6 +275,7 @@ import type {
   ReadThreadFamilyPricingResponse,
 } from "@pwragent/shared/thread-family-pricing";
 import type { PrActivitySnapshot } from "@pwragent/shared/contracts/pr-activity";
+import { subscribeHeapSnapshot } from "./heap-snapshot";
 import { subscribeBundledGitLfsAdvisory } from "./bundled-git-lfs-advisory";
 import { subscribeGithubPrAuthenticationFailure } from "./github-pr-authentication-notice";
 import { unwrapNavigationRead } from "../shared/navigation-ipc-result";
@@ -1328,7 +1329,6 @@ import {
   TOOL_OUTPUT_INCIDENT_EXPLORER_SHOW_THREAD_CHANNEL,
   DIAGNOSTICS_CAPTURE_HEAP_SNAPSHOT_CHANNEL,
   DIAGNOSTICS_CODEX_PROTOCOL_CAPTURE_STATUS_CHANNEL,
-  DIAGNOSTICS_HEAP_SNAPSHOT_CAPTURED_EVENT_CHANNEL,
   DIAGNOSTICS_START_CODEX_PROTOCOL_CAPTURE_CHANNEL,
   DIAGNOSTICS_STOP_CODEX_PROTOCOL_CAPTURE_CHANNEL,
   DIAGNOSTICS_TELEMETRY_EXPORT_STATUS_CHANNEL,
@@ -3276,19 +3276,7 @@ const desktopApi = Object.freeze({
   > => await ipcRenderer.invoke(DIAGNOSTICS_TELEMETRY_EXPORT_STATUS_CHANNEL, request),
   onHeapSnapshotCaptured: (
     callback: (result: CaptureHeapSnapshotResult) => void,
-  ): (() => void) => {
-    const listener = (
-      _event: Electron.IpcRendererEvent,
-      payload: CaptureHeapSnapshotResult,
-    ) => callback(payload);
-    ipcRenderer.on(DIAGNOSTICS_HEAP_SNAPSHOT_CAPTURED_EVENT_CHANNEL, listener);
-    return () => {
-      ipcRenderer.off(
-        DIAGNOSTICS_HEAP_SNAPSHOT_CAPTURED_EVENT_CHANNEL,
-        listener,
-      );
-    };
-  },
+  ): (() => void) => subscribeHeapSnapshot(ipcRenderer, callback),
   listIntegratedTerminals: async (): Promise<
     IntegratedTerminalSessionSummary[]
   > => await ipcRenderer.invoke(INTEGRATED_TERMINAL_LIST_CHANNEL),

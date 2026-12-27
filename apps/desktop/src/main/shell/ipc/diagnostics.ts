@@ -4,6 +4,7 @@ import {
   DIAGNOSTICS_CAPTURE_HEAP_SNAPSHOT_CHANNEL,
   DIAGNOSTICS_CODEX_PROTOCOL_CAPTURE_STATUS_CHANNEL,
   DIAGNOSTICS_HEAP_SNAPSHOT_CAPTURED_EVENT_CHANNEL,
+  DIAGNOSTICS_PENDING_HEAP_SNAPSHOT_CHANNEL,
   DIAGNOSTICS_START_CODEX_PROTOCOL_CAPTURE_CHANNEL,
   DIAGNOSTICS_STOP_CODEX_PROTOCOL_CAPTURE_CHANNEL,
   DIAGNOSTICS_TELEMETRY_EXPORT_STATUS_CHANNEL,
@@ -32,6 +33,9 @@ const logger = getMainLogger("pwragent:diagnostics-ipc");
 const MAX_CAPTURE_DELAY_MS = 60_000;
 
 let pendingCapture: NodeJS.Timeout | undefined;
+// Recovery reloads the same WebContents. Keep only its latest undelivered
+// failure in main, without storing paths in the profile or a remote viewer.
+let pendingFailures = new WeakMap<WebContents, CaptureHeapSnapshotResult>();
 
 export type ScheduleHeapSnapshotResponse = {
   /** Wall-clock ms until the capture runs; 0 means it already started. */
@@ -46,8 +50,11 @@ function broadcastCaptured(result: CaptureHeapSnapshotResult): void {
   for (const webContents of subscribersForChannel(
     DIAGNOSTICS_HEAP_SNAPSHOT_CAPTURED_EVENT_CHANNEL,
   )) {
-    if (!webContents.isDestroyed() && !isFederationWindowWebContents(webContents)) {
+    if (webContents.isDestroyed() || isFederationWindowWebContents(webContents) || webContents.isCrashed()) continue;
+    try {
       webContents.send(DIAGNOSTICS_HEAP_SNAPSHOT_CAPTURED_EVENT_CHANNEL, result);
+    } catch (error) {
+      logger.warn("heap-snapshot-notice-failed", { error });
     }
   }
 }
@@ -61,23 +68,27 @@ async function runCapture(
   request: CaptureHeapSnapshotRequest,
   webContents: WebContents,
 ): Promise<void> {
+  let result: CaptureHeapSnapshotResult;
   try {
-    const result = await captureHeapSnapshot({
+    result = await captureHeapSnapshot({
       outputRoot: resolveDiagnosticsOutputRoot(),
       target: request.target ?? "both",
       webContents,
     });
-    broadcastCaptured(result);
   } catch (error) {
     logger.error("heap-snapshot-capture-failed", error);
-    broadcastCaptured({
+    result = {
       capturedAt: new Date().toISOString(),
       sessionDirectory: "",
       sessionDirectoryName: "",
       artifacts: [],
       errors: [error instanceof Error ? error.message : String(error)],
-    });
+    };
   }
+  if (result.errors.length > 0 && !webContents.isDestroyed()) {
+    pendingFailures.set(webContents, result);
+  }
+  broadcastCaptured(result);
 }
 
 export function registerDiagnosticsIpcHandlers(
@@ -124,6 +135,7 @@ export function registerDiagnosticsIpcHandlers(
     },
   );
   ipcMain.removeHandler(DIAGNOSTICS_CAPTURE_HEAP_SNAPSHOT_CHANNEL);
+  ipcMain.removeHandler(DIAGNOSTICS_PENDING_HEAP_SNAPSHOT_CHANNEL);
   ipcMain.removeHandler(DIAGNOSTICS_CODEX_PROTOCOL_CAPTURE_STATUS_CHANNEL);
   ipcMain.removeHandler(DIAGNOSTICS_START_CODEX_PROTOCOL_CAPTURE_CHANNEL);
   ipcMain.removeHandler(DIAGNOSTICS_STOP_CODEX_PROTOCOL_CAPTURE_CHANNEL);
@@ -156,6 +168,12 @@ export function registerDiagnosticsIpcHandlers(
       return await getDesktopBackendRegistry().stopCodexProtocolCapture();
     },
   );
+  ipcMain.handle(DIAGNOSTICS_PENDING_HEAP_SNAPSHOT_CHANNEL, ({ sender }, acknowledgedAt?: string) => {
+    if (!isLocalMainWindowWebContents(sender)) return;
+    const result = pendingFailures.get(sender);
+    if (acknowledgedAt === undefined) return result;
+    if (result?.capturedAt === acknowledgedAt) pendingFailures.delete(sender);
+  });
   ipcMain.handle(
     DIAGNOSTICS_CAPTURE_HEAP_SNAPSHOT_CHANNEL,
     (
@@ -200,11 +218,13 @@ export function registerDiagnosticsIpcHandlers(
 }
 
 export function disposeDiagnosticsIpcHandlers(): void {
+  pendingFailures = new WeakMap();
   ipcMain.removeHandler(HOT_CPU_PROFILE_REARMABLE_CHANNEL);
   ipcMain.removeHandler(HOT_CPU_PROFILE_REARM_CHANNEL);
   ipcMain.removeHandler(DIAGNOSTICS_CAPTURE_RENDERING_CHANNEL);
   ipcMain.removeHandler(DIAGNOSTICS_STOP_RENDERING_CHANNEL);
   ipcMain.removeHandler(DIAGNOSTICS_CAPTURE_HEAP_SNAPSHOT_CHANNEL);
+  ipcMain.removeHandler(DIAGNOSTICS_PENDING_HEAP_SNAPSHOT_CHANNEL);
   ipcMain.removeHandler(DIAGNOSTICS_CODEX_PROTOCOL_CAPTURE_STATUS_CHANNEL);
   ipcMain.removeHandler(DIAGNOSTICS_START_CODEX_PROTOCOL_CAPTURE_CHANNEL);
   ipcMain.removeHandler(DIAGNOSTICS_STOP_CODEX_PROTOCOL_CAPTURE_CHANNEL);

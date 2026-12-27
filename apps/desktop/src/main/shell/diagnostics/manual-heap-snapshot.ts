@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import v8 from "node:v8";
-import type { WebContents } from "electron";
+import type { RenderProcessGoneDetails, WebContents } from "electron";
 import type {
   CaptureHeapSnapshotRequest,
   CaptureHeapSnapshotResult,
@@ -11,6 +11,7 @@ import type {
 } from "../../../shared/heap-snapshot";
 import { getMainLogger } from "../../log";
 import { HEAP_CAPTURE_COMPLETION_FILE } from "../../diagnostics/diagnostic-capture-retention";
+import { readAppMetrics } from "./app-metrics";
 
 const logger = getMainLogger("pwragent:heap-snapshot");
 
@@ -28,18 +29,42 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-async function statBytes(filePath: string): Promise<number> {
+// V8 builds the object graph in native memory before writing any bytes.
+// A ~3 GB renderer grew past 11 GB and died mapping that graph on macOS.
+// This conservative working-set guard is a heuristic, not a V8 heap limit.
+const RENDERER_WORKING_SET_LIMIT_KIB = 2 * 1024 * 1024;
+
+async function writeRendererSnapshot(contents: WebContents | undefined, filePath: string): Promise<void> {
+  if (!contents || contents.isDestroyed() || contents.isCrashed()) {
+    throw new Error("no live window to capture");
+  }
+  const pid = contents.getOSProcessId();
+  const metric = readAppMetrics().metrics.find((entry) => entry.pid === pid);
+  const workingSetKiB = metric?.memory?.workingSetSize;
+  if (workingSetKiB !== undefined && workingSetKiB >= RENDERER_WORKING_SET_LIMIT_KIB) {
+    throw new Error(`skipped to avoid running out of memory (${Math.round(workingSetKiB / 1024)} MiB in use, 2 GiB limit)`);
+  }
+
+  // The WebContents survives automatic reload. Electron's native callback
+  // can disappear with the old renderer, leaving its promise pending forever.
+  const exit = Promise.withResolvers<never>();
+  const onGone = (_event: Electron.Event, details: RenderProcessGoneDetails) => {
+    exit.reject(new Error(`process exited during capture (${details.reason}, exit code ${details.exitCode})`));
+  };
+  const onDestroyed = () => exit.reject(new Error("window closed during capture"));
+  contents.once("render-process-gone", onGone);
+  contents.once("destroyed", onDestroyed);
   try {
-    return (await fs.stat(filePath)).size;
-  } catch {
-    return 0;
+    await Promise.race([exit.promise, contents.takeHeapSnapshot(filePath)]);
+  } finally {
+    contents.removeListener("render-process-gone", onGone);
+    contents.removeListener("destroyed", onDestroyed);
   }
 }
 
 export type CaptureHeapSnapshotOptions = CaptureHeapSnapshotRequest & {
   outputRoot: string;
-  /** The window that asked; omit to capture main only. */
-  target?: HeapSnapshotTarget;
+  /** The window that asked. Required for renderer capture. */
   webContents?: WebContents;
   createdAt?: Date;
   sessionId?: string;
@@ -65,45 +90,30 @@ export async function captureHeapSnapshot(
   await fs.mkdir(options.outputRoot, { recursive: true });
   await fs.mkdir(sessionDirectory);
 
-  if (target === "main" || target === "both") {
-    const filename = "main.heapsnapshot";
+  for (const process of ["main", "renderer"] as const) {
+    if (target !== "both" && target !== process) continue;
+    const filename = `${process}.heapsnapshot`;
     const filePath = path.join(sessionDirectory, filename);
+    const staging = `${filePath}.partial`;
     try {
-      // Synchronous and stop-the-world; that is the only API V8 gives us for
-      // the main process, and a manual capture is an explicit operator action.
-      v8.writeHeapSnapshot(filePath);
-      artifacts.push({
-        process: "main",
-        filename,
-        path: filePath,
-        bytes: await statBytes(filePath),
-      });
-    } catch (error) {
-      errors.push(`main: ${errorMessage(error)}`);
-      logger.warn("main-heap-snapshot-failed", { error: errorMessage(error) });
-    }
-  }
-
-  if (target === "renderer" || target === "both") {
-    const filename = "renderer.heapsnapshot";
-    const filePath = path.join(sessionDirectory, filename);
-    if (!options.webContents || options.webContents.isDestroyed()) {
-      errors.push("renderer: no live window to capture");
-    } else {
-      try {
-        await options.webContents.takeHeapSnapshot(filePath);
-        artifacts.push({
-          process: "renderer",
-          filename,
-          path: filePath,
-          bytes: await statBytes(filePath),
-        });
-      } catch (error) {
-        errors.push(`renderer: ${errorMessage(error)}`);
-        logger.warn("renderer-heap-snapshot-failed", {
-          error: errorMessage(error),
-        });
+      if (process === "main") {
+        v8.writeHeapSnapshot(staging);
+      } else {
+        await writeRendererSnapshot(options.webContents, staging);
       }
+      const { size: bytes } = await fs.stat(staging).catch(() => {
+        throw new Error("snapshot file could not be read");
+      });
+      if (bytes === 0) throw new Error("snapshot file was empty");
+      await fs.rename(staging, filePath);
+      artifacts.push({ process, filename, path: filePath, bytes });
+    } catch (error) {
+      const message = errorMessage(error);
+      errors.push(`${process}: ${message}`);
+      logger.warn(`${process}-heap-snapshot-failed`, { error: message });
+      await fs.rm(staging, { force: true }).catch((cleanupError: unknown) => {
+        logger.warn("heap-snapshot-cleanup-failed", { error: errorMessage(cleanupError) });
+      });
     }
   }
 
@@ -114,7 +124,7 @@ export async function captureHeapSnapshot(
     artifacts,
     errors,
   };
-  if (errors.length === 0 && artifacts.every(({ bytes }) => bytes > 0)) {
+  if (errors.length === 0 && artifacts.length > 0) {
     // Publish only after every requested snapshot has finished. Previous
     // versions left no durable way to distinguish a partial manual capture.
     await fs.writeFile(path.join(sessionDirectory, HEAP_CAPTURE_COMPLETION_FILE), JSON.stringify({

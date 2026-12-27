@@ -1104,6 +1104,8 @@ export const DIAGNOSTICS_CAPTURE_HEAP_SNAPSHOT_CHANNEL =
   "diagnostics:capture-heap-snapshot";
 export const DIAGNOSTICS_HEAP_SNAPSHOT_CAPTURED_EVENT_CHANNEL =
   "diagnostics:heap-snapshot-captured";
+export const DIAGNOSTICS_PENDING_HEAP_SNAPSHOT_CHANNEL =
+  "diagnostics:pending-heap-snapshot";
 export const DIAGNOSTICS_CODEX_PROTOCOL_CAPTURE_STATUS_CHANNEL =
   "diagnostics:codex-protocol-capture-status";
 export const DIAGNOSTICS_START_CODEX_PROTOCOL_CAPTURE_CHANNEL =

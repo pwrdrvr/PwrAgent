@@ -1674,6 +1674,7 @@ function DesktopAppShell(props: {
             ? undefined
             : [{ label: "Session", value: result.sessionDirectoryName }],
           id: `heap-snapshot:${result.capturedAt}`,
+          revealOnArrival: failed || partial,
           title,
           message,
         });
