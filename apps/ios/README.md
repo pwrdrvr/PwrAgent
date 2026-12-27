@@ -95,8 +95,8 @@ Attention is a separate lens. The owner supplies membership, request kind,
 unread and pinned flags, and a bounded summary of up to eight attached
 reviews per thread. Filters and Reviews cover loaded pages only. Star a
 thread to include it in the phone’s Watched filter. Switching tabs, opening
-a thread or returning from the background keeps list positions and filters
-in memory. The thread key includes the pinned computer, backend and thread
+a thread, returning from the background or starting the app again keeps list
+positions and filters. The thread key includes the pinned computer, backend and thread
 ID. From each paired computer on CONNECT v3 or later, the phone requests
 one recent dashboard from that gateway. Each authorized owner contributes
 its own summaries over an authenticated link. The gateway can read the
@@ -245,10 +245,17 @@ workspace transfers. Approvals are in Inbox.
 A phone can save 32 computers. Initial dashboard connections and reconnects
 share four dial slots. Each owner allows up to 16 devices. Opening a thread
 pushes over the mounted dashboard while dashboard subscriptions stay live
-underneath. Backgrounding a detail view closes its sessions.
+underneath.
 
-A live single-gateway dashboard keeps its connection for a background
-absence shorter than five seconds. On return or a network path change,
+Threads and lists that the phone has read stay on it, in SQLite. They open at
+once, without a connection, at the message you left. The line under a thread's
+title says whether you see a saved copy, what the computer has now, or a thread
+that is working. New messages come in below. A lost connection deletes nothing.
+**Forget** and the end of read access do. See
+[Saved threads](../../docs/ios-saved-threads.md) for the rules and limits.
+
+Every connection lasts through a background absence shorter than five seconds.
+On return or a network path change,
 the phone tests the encrypted session with one outstanding PING. A missing
 PONG closes the session after three seconds. The first reconnect after a
 path change can run immediately. Other transient failures use exponential
@@ -257,12 +264,10 @@ reset the delay. The supervisor never submits a reply. Choose **Filters**
 then **Recheck dashboard** to bypass the local delay. Requests share a result
 until the refreshed range is applied, the attempt fails or the view closes.
 
-Closing a session drops its authority immediately. Retained rows expire
-after 90 seconds unless
-revalidated by a fresh read or an authorized resume. A refusal, identity
-mismatch or loss of read permission removes affected rows immediately. A
-transport close alone can also mean revocation, so the phone treats retained
-rows as stale and requires a live authorized session to open or send. Failed
+Closing a session drops its authority immediately. Its rows stay as a saved
+copy, and the phone requires a live authorized session to send. A refusal, identity
+mismatch or loss of read permission removes affected rows immediately, on
+screen and in storage. Failed
 pages retry automatically with backoff. For an expired page or new activity,
 refresh the affected computer to reload the browsed range. The phone replaces
 those pages together only after they all load.
@@ -395,7 +400,11 @@ against the saved identities and its expiration time.
   at eight. Records are bounded at 65,559 bytes and RPC payloads at 256 KiB.
   The phone bounds queues and socket backlog, times out the handshake after
   15 seconds and requests after ten. Reconnection reauthenticates and reloads
-  the active view. Oversized pages may fail. There is no offline transcript cache.
+  the active view. Oversized pages may fail.
+* Saved threads are readable text on the phone while it is unlocked. iOS encrypts the
+  file while the iPhone is locked, and backups leave it out. A computer that removed
+  the phone while it was away says so at its next connection, and the phone then deletes
+  its copy. A phone that never connects again keeps it for up to 30 days.
 
 ## Comparison and verification
 
@@ -455,6 +464,13 @@ is a local one, without Cloudflare Access. It also opens the system
 photo picker, and hands the app photos as that picker would. It cannot tap inside
 the picker, which is another process. It cannot cover the **Allow Paste**
 prompt, the keyboard's **Paste from Screenshots** suggestion or a physical iPhone.
+
+`scripts/connect-iphone-saved.test.ts` runs the same way. It reads a thread, freezes the
+app as iOS does when it suspends one, kills the page's process, ends the app and starts it
+again without a network. Each time it checks the thread, the message in view, the draft and
+what came in below, then the file on disk and that a removed iPhone deletes it. Set
+`PHONE_SOURCE` to another checkout's `apps/ios` to time that build.
+It cannot cover a locked iPhone, a real suspension or a mobile network.
 
 The owner storage test measured three
 commits and 24,752 WAL bytes for one submission, one retry and two lookups.

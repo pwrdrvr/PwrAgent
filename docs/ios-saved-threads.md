@@ -1,0 +1,138 @@
+# Saved threads on the iPhone
+
+PwrAgent for iPhone keeps the threads and lists it has read in SQLite on the
+phone. A thread opens from that copy at once. The computer that has the thread
+then confirms it, and what is new comes in below. This page holds the rules and
+the reasons for them.
+
+## What the person sees
+
+| The line under the title | What it means |
+| --- | --- |
+| Up to date · Encrypted · Studio | The computer answered on this connection, and the phone follows its changes. |
+| Working now · Encrypted · Studio | The same, and the computer says that a turn is running. |
+| Saved copy from 2:14 PM · Catching up… | The phone shows what it saved while it connects and reads. |
+| Offline · Saved copy from 2:14 PM · Reconnecting… | There is no connection. The time is when the computer last confirmed the text. |
+| Connecting… or Loading messages… | Nothing was saved for this thread yet. |
+
+A saved copy never says that a thread works now. Only the computer knows that.
+
+A lost connection, another app, a locked iPhone, a page that iOS ended and a new
+start of the app all come back to the same screen, thread, message and draft.
+
+## One rule for the transcript
+
+`ThreadCopy` in [thread-copy.ts](../apps/ios/thread-copy.ts) holds the messages of an
+open thread, oldest first. From `fresh` down they are exact: the computer sent
+them on this connection. Above it they are a saved copy.
+
+A page joins the copy at the first message that both have. If the two are not
+known to be neighbours, the lower message carries `gap`, and the phone says
+**Messages are missing here**. It reads up to ten pages by itself to close that gap,
+and then asks. A row that did not change keeps its node, so nothing flashes and
+the message in view stays where it is.
+
+Saved messages above the newest page can be out of date. The phone reads them again
+as they come into view. A message that was edited or removed above the newest page
+while the thread is open and connected is corrected the next time the thread opens or
+connects.
+
+### Why there is no "newer than" read
+
+The computer keeps no list of past edits that a phone could continue from after a
+disconnect. For one connection it remembers two places to continue paging, above its newest page and above the
+last older one. A read for "everything after this message" would miss edits and
+removals, so the phone would have to read the newest page anyway. Joining pages by
+message ID needs no change to the protocol, and works with every computer
+that can already show a thread.
+
+## Storage
+
+[Saved.swift](../apps/ios/Saved.swift) owns the database and is the only code with SQL.
+The page calls it with `saved` messages: `read`, `put`, `drop`, `forget`, `keep`,
+`size` and `clear`. It is not IndexedDB, because the page's own storage is
+never written to disk.
+
+* The file has iOS's complete protection, so it cannot be read while the iPhone is
+  locked. The app closes it then. It is left out of backups.
+* Rows belong to one pairing: the computer, this iPhone's key for it, and the other
+  computer behind it if there is one. A new pairing never finds what an old one left.
+* It is a cache. The computer has every row. A damaged file, or one from another
+  version of the app, is replaced by an empty one, and the phone reads again.
+* It keeps at most 200 threads, 64 MB and 30 days since the computer last confirmed a
+  copy. The thread that was open longest ago goes first. One thread keeps its newest
+  500 messages or 2 MB of text. A list keeps its newest 200 rows.
+* Images, open Inbox items and answers, and to-do cards are not saved. A message still says how
+  many images it has.
+
+### What deletes a copy
+
+| What happened | What the phone deletes |
+| --- | --- |
+| The connection ended, for any reason | Nothing |
+| The phone became read only | Nothing |
+| Cloudflare wants a sign-in | Nothing |
+| A computer refused one thread | That thread |
+| A computer behind the gateway no longer lets this iPhone read it | What came from that computer |
+| The phone lost read access, was removed, or the computer has another identity | Everything of that pairing |
+| **Forget** | Everything of that computer, before its keys |
+
+A computer tells a removed iPhone so when it next connects, after the phone proved who
+it is. The phone believes that only from the computer's pinned key. An older desktop
+closes the connection without a reason, and a phone that never connects again hears
+nothing. Its copy then goes after 30 days.
+
+A computer whose Connect is stopping, or that cannot read its list of iPhones, only
+closes the connection. It never says that a phone was removed.
+
+## Writes
+
+A copy is written when the newest page arrives, at the end of a turn, when the thread
+or the app is left, and at most every five seconds while an answer streams. A list is
+written every 30 seconds at most, and when the app is left. Each write is one transaction with only the
+rows that changed.
+
+One minute of a streaming answer is at most 13 writes, which
+`scripts/connect-ios.test.mjs` checks. In a thread with 500 messages, 12 writes
+came to 97 KB of log for a short answer, 233 KB for 6,000 characters and 660 KB for
+40,000, and SQLite writes it once more into the file. Two hours a day of watching
+answers stream is about 25 to 55 MB.
+
+## Coming back
+
+A hidden app keeps its connections for five seconds, and its content always. After
+that it lets them go and connects again on return. The first try is immediate. iOS can
+stop the page between any two steps, so everything that matters is written when the
+app is hidden, not later.
+
+Whatever has its own socket, such as a voice call, is not part of this. Nothing here
+closes every connection of a computer.
+
+## Lists
+
+A saved list has no place in the computer's feed, so the phone always reads it again.
+The newest page goes over the saved rows as soon as it is live. The rows below stay
+until the pages that replace them are read, so the list never gets shorter only because
+it is still loading. A gateway that changes all the time can keep those rows a while.
+They are saved like any others, and never count as complete.
+
+## Checks
+
+* `scripts/connect-ios-gateway.dst.property.test.mjs` restarts the app at any moment
+  while the computers change.
+* `scripts/connect-ios-saved.dst.property.test.mjs` runs the real page against a
+  computer, a network and an iOS that do things in any order. The transcript ends equal
+  to the computer's, and no absence takes a message off the screen.
+* `scripts/connect-ios-saved.property.test.mjs` covers joining pages, and writes that fail.
+* `scripts/ios-saved.test.mjs` compares Saved.swift with the model that those tests use.
+* `scripts/connect-iphone-saved.test.ts` is the proof in the Simulator, with the real
+  app, WebKit and SQLite. The Simulator never stops a hidden app, so the test freezes the
+  processes. See the [app's README](../apps/ios/README.md#comparison-and-verification).
+
+Time to the first readable message in that test, with 60 ms each way:
+
+| | Before | With saved threads |
+| --- | --- | --- |
+| Opening a thread again | 702 ms | 48 ms |
+| Coming back to the app | 704 ms | 0 ms |
+| Starting the app again | 1,568 ms and a tap on the thread | 85 ms, in the thread, without a network |

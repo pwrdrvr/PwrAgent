@@ -5,6 +5,7 @@ import { JSDOM } from "jsdom";
 import { afterEach, expect, it, vi } from "vitest";
 import { WireErrorCode, wireRetryable } from "../packages/shared/src/contracts/pwf3";
 import { openViewer, ReadError, tuple } from "../packages/federation/relay/viewer";
+import { savedStore } from "./ios-saved-fixture.mjs";
 
 vi.mock("../packages/federation/relay/viewer", async importOriginal => ({
   ...await importOriginal(), openViewer: vi.fn(),
@@ -35,13 +36,17 @@ function resetPage() {
   vi.clearAllMocks();
   vi.restoreAllMocks();
 }
-afterEach(resetPage);
+// A dial that a test left on its way must land while its page is still there.
+afterEach(async () => {
+  if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(0);
+  resetPage();
+});
 
 const computerId = n => "00000000-0000-4000-8000-" + String(n).padStart(12, "0");
 const ownerId = computerId(1), officeId = computerId(2);
 const phoneKey = "A".repeat(43);
 
-async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = [], label = "Owner", navigation = 3, page, header, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false, followDashboard, configureViewer, beforeImport, durableVault = false, vaultReply } = {}) {
+async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = [], label = "Owner", navigation = 3, page, header, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false, followDashboard, configureViewer, beforeImport, durableVault = false, vaultReply, store = savedStore() } = {}) {
   // Keep digest completion on the same microtask clock as the bridge mock.
   vi.spyOn(crypto.subtle, "digest").mockImplementation(async (_, bytes) =>
     Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer);
@@ -63,7 +68,9 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
   const changes = new Map();
   let active, downgrade;
   let opens = 0;
-  const bridge = async ({ action, slot, data }) => {
+  const bridge = async message => {
+    const { action, slot, data } = message;
+    if (message.saved) return store.handle(message);
     if (action === "read" && slot === "hosts") return readHosts(hosts);
     if (action === "read" && pending) return JSON.stringify(pending);
     if (action === "readLocal") return local.get(slot) ?? "";
@@ -217,7 +224,7 @@ function visibility(hidden) {
 }
 
 const startupActions = () => window.webkit.messageHandlers.phone.postMessage.mock.calls
-  .map(([{ action, slot }]) => action + "/" + slot);
+  .filter(([{ action }]) => action).map(([{ action, slot }]) => action + "/" + slot);
 
 it.each([
   ["protected-data-unavailable", [200]],
@@ -1141,8 +1148,9 @@ it("keeps the draft while another computer is away, and never sends a reply twic
   offline = true;
   invalidateThread();
   await tick(400);
-  expect(detailStatus.textContent).toBe("Offline · Laptop · Reconnecting…");
-  expect(detail.textContent).not.toContain("From");
+  // What it sent stays readable, with the time it was last confirmed.
+  expect(detailStatus.textContent).toMatch(/^Offline · Laptop · Saved copy from .+ · Reconnecting…$/);
+  expect(detail.textContent).toContain("From");
   expect(sendBlocked()).toBe(true);
   const session = opens();
   // One read at a time, with a growing delay, on the same gateway session.
@@ -1273,7 +1281,7 @@ it("follows a downgrade and its restoration while the thread is open", async () 
   await setAccess([3, 7]);
   expect(readOnly()).toBe(true);
   expect(document.getElementById("read-only").textContent).toBe("Read only · Laptop");
-  expect(detailStatus.textContent).toBe("Read only · Laptop");
+  expect(detailStatus.textContent).toBe("Up to date · Read only · Laptop through Studio");
   expect(detail.textContent).toContain("From remote-a");
   document.getElementById("send").click();
   await setAccess([7, 7]);
@@ -1329,7 +1337,7 @@ it.each([
   expect(detail.textContent).toContain("From remote-a");
 });
 
-it("keeps an unpaged live window bounded and makes progress on the first Earlier tap", async () => {
+it("keeps what a live window showed as it moves, and makes progress on the first Earlier tap", async () => {
   let newest = 10;
   const range = end => Array.from({ length: 10 }, (_, index) => String(end - 9 + index));
   const { thread, tick, detail, invalidateThread } = await remotePhone({ answer(_method, _owner, params) {
@@ -1344,11 +1352,12 @@ it("keeps an unpaged live window bounded and makes progress on the first Earlier
     newest++;
     invalidateThread();
     await tick(401);
-    expect(visible()).toEqual(range(newest));
+    expect(visible()).toEqual([...range(10), ...range(newest)].filter((id, i, all) => all.indexOf(id) === i));
   }
   detail.firstElementChild.click();
   await tick();
-  expect(visible()).toEqual([...range(10), ...range(20)]);
+  // The owner continues from its newest page, which is what this read on from.
+  expect(visible()).toEqual([...range(0), ...range(10), ...range(20)]);
 });
 
 it.each([true, false])("only shows an empty transcript after the final page (older text %s)", async hasText => {
@@ -2188,7 +2197,7 @@ it("names only the computers this phone may see, and points to the gateway for t
   expect(sheet.textContent).toContain("Missing a computer? On Studio, open Settings → Federation → PwrAgent Connect");
 });
 
-it("rechecks a window whose grace ended while waiting for the resume ACK", async () => {
+it("keeps its rows for as long as the resume takes, and resumes without reading them again", async () => {
   const metadata = tuple([tuple("local", "included")], 90, "local");
   const follow = vi.fn((_cursor, listener) => listener.ready());
   const page = vi.fn(() => {
@@ -2197,17 +2206,20 @@ it("rechecks a window whose grace ended while waiting for the resume ACK", async
     return tuple(3, new Uint8Array(32), tuple(3, 0), undefined, undefined, [tuple("local", summary)]).set(10, metadata);
   });
   const { main, tick } = await phone({ page, followDashboard: follow });
-  expect(main.textContent).toContain("Load 1");
+  const node = main.querySelector(".thread");
   follow.mockImplementationOnce(() => {});
   visibility(true);
-  await tick(89000);
+  await tick(3600000);
+  expect(main.querySelector(".thread")).toBe(node);
   visibility(false);
   await tick(1100);
-  expect(main.querySelector(".thread")).toBeNull();
+  expect(main.querySelector(".thread")).toBe(node);
+  expect(document.getElementById("status").textContent).toContain("catching up");
   follow.mock.calls[1][1].ready();
   await tick();
-  expect(page).toHaveBeenCalledTimes(2);
-  expect(main.textContent).toContain("Load 2");
+  expect(page).toHaveBeenCalledTimes(1);
+  expect(document.getElementById("status").textContent).toBe("1 computer live");
+  expect(main.querySelector(".thread")).toBe(node);
 });
 
 it("stages a replay until its target and drops a late page superseded by an update", async () => {
@@ -2431,7 +2443,7 @@ it("shares one visible Filters recheck until the gateway range is applied or abo
   await tick();
   expect(check.disabled).toBe(true);
   visibility(true);
-  await tick();
+  await tick(5000);
   expect(check.disabled).toBe(false);
 });
 
@@ -2819,7 +2831,7 @@ it("never offers a previous device's receipt for recovery after re-pairing", asy
   expect(calls.map(([, method]) => method)).toEqual(["collection.read", "collection.read", "thread.history"]);
 });
 
-it("dates a selected review from the owner, reconciles the list and drops it on disconnect", async () => {
+it("dates a selected review from the owner, reconciles the list and checks it again after a disconnect", async () => {
   const old = tuple("github.com", "org", "repo", 7, "Repair", "passing", "open");
   const observed = Date.UTC(2026, 11, 19, 0, 15);
   let verifies = 0;
@@ -2844,11 +2856,15 @@ it("dates a selected review from the owner, reconciles the list and drops it on 
   expect(main.querySelector(".review").textContent).toContain("merged");
   main.querySelector(".review").click();
   await tick();
+  expect(verifies).toBe(2);
   disconnect(ownerId);
   // The open review keeps what was checked, and says that it is not live.
   expect(detail.textContent).toContain("merged");
   expect(document.getElementById("detail-status").textContent).toContain("Not connected");
   expect(main.textContent).not.toContain(new Date(observed).toLocaleString());
+  await tick(2000);
+  expect(verifies).toBe(3);
+  expect(detail.textContent).toContain("merged");
 });
 
 it("does not mask a subsequent merge with a checked open observation", async () => {
@@ -3372,7 +3388,7 @@ it("distinguishes empty incomplete inventory from a completed empty inventory", 
   expect(main.textContent).toContain("Nothing here in the loaded threads");
 });
 
-it("refreshes age in place without a network read and stops the clock on background exit", async () => {
+it("refreshes age in place without a network read, and at once on return", async () => {
   const { main, reads, tick } = await phone({ updated: Date.now() });
   const row = main.querySelector(".thread");
   row.focus();
@@ -3382,8 +3398,10 @@ it("refreshes age in place without a network read and stops the clock on backgro
   expect(document.activeElement).toBe(row);
   expect(reads).toHaveLength(1);
   visibility(true);
-  await tick(120000);
-  expect(row.textContent).toContain("2m");
+  vi.setSystemTime(Date.now() + 3600000);
+  visibility(false);
+  expect(row.textContent).toContain("1h");
+  expect(main.querySelector(".thread")).toBe(row);
 });
 
 it("appends a live answer without reloading history or replacing its existing nodes", async () => {
@@ -3481,7 +3499,7 @@ it("keeps stale rows during transport loss but purges on a thread session grant 
   expect(main.querySelector(".thread")).toBeNull();
 });
 
-it("expires disconnected rows during a stalled reconnect and fences expiry after successful refresh", async () => {
+it("keeps disconnected rows through a stalled reconnect of any length, and never sends", async () => {
   let seen = 0;
   const { main, tick, disconnect, calls } = await phone({ multiple: true, page: (result, _, id) => {
     if (id === officeId && seen++) return new Promise(() => {});
@@ -3489,38 +3507,25 @@ it("expires disconnected rows during a stalled reconnect and fences expiry after
   } });
   disconnect(officeId);
   disconnect(ownerId);
-  await tick(89999);
+  await tick(600000);
   expect(main.querySelectorAll(".thread")).toHaveLength(2);
-  await tick(1);
-  expect(main.querySelectorAll(".thread")).toHaveLength(1);
-  expect(JSON.parse(main.querySelector(".thread").dataset.key)[0]).toBe(ownerId);
+  expect(document.getElementById("status").textContent).toContain("Office");
   expect(calls.filter(([, method]) => method === "command.dispatch")).toHaveLength(0);
 });
 
-it("does not renew the disconnected range lifetime on repeated background cycles", async () => {
-  let loads = 0;
-  const { main, tick } = await phone({ page: page => ++loads === 1 ? page : new Promise(() => {}) });
-  visibility(true);
-  await tick(60000);
-  visibility(false);
-  await tick();
-  expect(main.querySelectorAll(".thread")).toHaveLength(3);
-  visibility(true);
-  await tick(30001);
-  visibility(false);
-  await tick();
-  expect(main.querySelectorAll(".thread")).toHaveLength(0);
-});
-
-it("expires the fifth retained owner even while the first four handshakes stall", async () => {
+it("keeps every owner's rows across background cycles while reads and handshakes stall", async () => {
   let count = 0;
   const extra = [2, 3, 4, 5].map(i => ({ id: computerId(i), key: String(i).repeat(43), label: "Team " + i }));
   const { main, tick } = await phone({ extra, width: 1, page: result => ++count <= 5 ? result : new Promise(() => {}) });
-  expect(main.querySelectorAll(".thread")).toHaveLength(5);
-  visibility(true);
-  visibility(false);
-  await tick(90000);
-  expect(main.querySelectorAll(".thread")).toHaveLength(0);
+  const rows = [...main.querySelectorAll(".thread")];
+  expect(rows).toHaveLength(5);
+  for (const ms of [1000, 60000, 90000]) {
+    visibility(true);
+    await tick(ms);
+    visibility(false);
+    await tick(ms);
+    expect([...main.querySelectorAll(".thread")]).toEqual(rows);
+  }
 });
 
 it("does not count a reconnected owner as live until the retained range is confirmed", async () => {
@@ -3719,7 +3724,7 @@ it("searches the displayed review, excluding sibling reviews and superseded titl
   expect(results()).toEqual(["Second title"]);
 });
 
-it.each(["present", "removed"])("keeps a selected project through expiry until complete inventory (%s)", async outcome => {
+it.each(["present", "removed"])("keeps a selected project and its rows through an absence until complete inventory (%s)", async outcome => {
   const replacement = Promise.withResolvers();
   let reload = false;
   const { main, tick } = await phone({ page: async page => {
@@ -3740,9 +3745,8 @@ it.each(["present", "removed"])("keeps a selected project through expiry until c
   reload = true;
   visibility(false);
   await tick();
-  expect(visible()).toEqual([]);
-  expect(document.getElementById("clear-view").hidden).toBe(false);
-  expect(document.getElementById("clear-view").textContent).not.toContain("Clock");
+  expect(visible()).toEqual(["Thread 0"]);
+  expect(document.getElementById("clear-view").textContent).toContain("Clock");
   replacement.resolve();
   await tick();
   expect(visible()).toEqual(outcome === "present" ? ["Thread 0"] : ["Thread 0", "Thread 1", "Thread 2"]);
@@ -4562,7 +4566,7 @@ it("shows why Send is blocked and keeps the button focusable", async () => {
   expect(document.querySelector("footer").hidden).toBe(false);
   expect(editor.value).toBe("Short again");
   expect(sendBlocked()).toBe(true);
-  expect(receipt.textContent).toContain("Offline · reconnecting");
+  expect(receipt.textContent).toBe("Not connected. Your draft stays on this iPhone.");
   send.click();
   await tick();
   expect(dispatches(calls)).toBe(0);
@@ -5494,7 +5498,7 @@ it("says that a stopped reply was not sent when a newer draft keeps it from goin
   expect(sendBlocked()).toBe(false);
 });
 
-it("keeps one copy of a reply when the operator leaves just before it goes out", async () => {
+it.each(["leaves", "leaves and locks the iPhone"])("keeps one copy of a reply when the operator %s just before it goes out", async how => {
   const digest = Promise.withResolvers();
   const { sent, held, thread, tick } = await stopBeforeDispatch(async ({ tick }) => {
     // The dispatch hashes its request last. Leave during that.
@@ -5505,9 +5509,11 @@ it("keeps one copy of a reply when the operator leaves just before it goes out",
     await tick();
   }, async () => {
     back();
+    if (how !== "leaves") visibility(true);
     digest.resolve();
     // Leaving does not take it back.
   }, ["First", "Second"]);
+  if (how !== "leaves") visibility(false);
   thread("Task A").click();
   await tick(500);
   const copies = [document.querySelector("footer textarea").value, ...held().map(({ text }) => text)].filter(text => text === "Second");
@@ -6613,4 +6619,198 @@ it("scaling: single-row live dashboard updates mutate O(1) DOM row nodes indepen
     expect(node.isConnected).toBe(true);
     expect(main.querySelector(`button.thread[data-key='${key.replace(/'/g, "\\'")}']`)).toBe(node);
   }
+});
+
+// What the phone keeps, and what takes it away again.
+const savedIn = store => [...store.copies.values()].map(({ pairing, key }) => pairing.split(".").slice(2).concat(key).join(" "))
+  .filter(name => name !== "app").sort();
+const onDisk = store => JSON.stringify([...store.copies.values()].map(copy => [copy.meta, ...[...copy.rows.values()].map(({ body }) => body)]));
+
+it("shows its lists and the open thread from storage before any connection, and says how old they are", async () => {
+  const store = savedStore();
+  const first = await phone({ store });
+  first.main.querySelector(".thread").click();
+  await first.tick(1);
+  expect(first.detail.querySelectorAll("article")).toHaveLength(3);
+  visibility(true);
+  await first.tick(10);
+  resetPage();
+  // Nothing answers this time.
+  const { main, detail, detailStatus, detailTitle, tick } = await phone({ store, configureViewer() { throw new Error("Offline"); } });
+  expect(main.querySelectorAll(".thread")).toHaveLength(3);
+  expect(detailTitle.textContent).toBe("Thread 0");
+  expect(detail.querySelectorAll("article")).toHaveLength(3);
+  expect(detailStatus.textContent).toMatch(/^Offline · Saved copy from .+ · Reconnecting…$/);
+  expect(detailStatus.dataset.tone).toBe("away");
+  await tick(600000);
+  expect(detail.querySelectorAll("article")).toHaveLength(3);
+});
+
+it("keeps the saved thread on screen while Cloudflare wants a sign-in", async () => {
+  const store = savedStore();
+  const first = await phone({ store });
+  first.main.querySelector(".thread").click();
+  await first.tick(1);
+  visibility(true);
+  await first.tick(10);
+  resetPage();
+  const { detail, detailStatus } = await phone({ store, beforeImport(window) {
+    const { postMessage } = window.webkit.messageHandlers.phone;
+    window.webkit.messageHandlers.phone.postMessage = async message => message.action === "open" ? "sign-in" : postMessage(message);
+  } });
+  expect(detail.querySelectorAll("article")).toHaveLength(3);
+  expect(detail.querySelector(".sign-in button").textContent).toBe("Sign in");
+  expect(detailStatus.textContent).toMatch(/^Cloudflare sign-in required · Saved copy from /);
+});
+
+it("deletes nothing on a read-only grant or a lost connection, and everything below read access", async () => {
+  const store = savedStore();
+  const { main, detail, tick, downgrade, disconnect } = await phone({ store });
+  main.querySelector(".thread").click();
+  await tick(40000);
+  const kept = savedIn(store);
+  expect(kept).toHaveLength(2);
+  downgrade(3);
+  await tick(1000);
+  expect(savedIn(store)).toEqual(kept);
+  disconnect(ownerId);
+  await tick(100000);
+  expect(savedIn(store)).toEqual(kept);
+  expect(detail.querySelectorAll("article")).toHaveLength(3);
+  downgrade(1);
+  await tick(100000);
+  expect(savedIn(store)).toEqual([]);
+  expect(detail.querySelector("article")).toBeNull();
+  // Leaving the view must not write it again.
+  document.getElementById("back").click();
+  visibility(true);
+  await tick(10000);
+  expect(savedIn(store)).toEqual([]);
+});
+
+it("deletes only the thread whose owner refused it", async () => {
+  const store = savedStore();
+  let refusing = false;
+  const { thread, tick, detail, invalidateThread } = await remotePhone({ store,
+    answer(method) { if (refusing && method === "thread.history") throw new ReadError(WireErrorCode.ERR_SCOPE_DENIED); } });
+  for (const title of ["Task B", "Task A"]) {
+    if (title === "Task A") back();
+    thread(title).click();
+    await tick(1);
+  }
+  expect(onDisk(store)).toContain("From remote-a");
+  refusing = true;
+  invalidateThread();
+  await tick(500);
+  expect(detail.textContent).not.toContain("From remote-a");
+  expect(onDisk(store)).not.toContain("From remote-a");
+  expect(onDisk(store)).toContain("From remote-b");
+});
+
+it("deletes the threads of one computer when it stops letting this iPhone read it", async () => {
+  const store = savedStore();
+  const { thread, tick, setAccess } = await remotePhone({ store });
+  for (const title of ["Task A", "Task B"]) {
+    thread(title).click();
+    await tick(1);
+    back();
+    await tick(1);
+  }
+  await setAccess([3, 7]);
+  await tick(1);
+  expect(onDisk(store)).toContain("From remote-a");
+  await setAccess([undefined, 7]);
+  await tick(1);
+  expect(onDisk(store)).not.toContain("From remote-a");
+  expect(onDisk(store)).toContain("From remote-b");
+});
+
+it("never finds what an earlier pairing with the same computer saved", async () => {
+  const store = savedStore();
+  const first = await phone({ store });
+  first.main.querySelector(".thread").click();
+  await first.tick(1);
+  visibility(true);
+  await first.tick(10);
+  resetPage();
+  const { main } = await phone({ store, device: "C".repeat(43), configureViewer() { throw new Error("Offline"); } });
+  expect(main.querySelectorAll(".thread")).toHaveLength(0);
+  expect(savedIn(store)).toEqual([]);
+});
+
+it("writes a streamed answer every few seconds and at the end of its turn, never for each piece", async () => {
+  const store = savedStore(), writes = vi.fn(), handle = store.handle;
+  store.handle = message => {
+    if (message.saved === "put" && message.key !== "app" && message.key !== "list") writes(JSON.parse(message.data));
+    return handle(message);
+  };
+  const { main, tick, push } = await phone({ store });
+  main.querySelector(".thread").click();
+  await tick(1000);
+  writes.mockClear();
+  push({ kind: "turn", fresh: true }, answer("new", "Start", true));
+  // One minute of text, ten pieces a second.
+  for (let i = 0; i < 600; i++) {
+    push(answer("new", " word", false));
+    await tick(100);
+  }
+  push({ kind: "turn", fresh: false });
+  await tick(1);
+  expect(writes.mock.calls.length).toBeLessThanOrEqual(13);
+  // Each writes the one message that grew, not the thread.
+  expect(writes.mock.calls.every(([{ rows, replace }]) => rows.length <= 1 && !replace)).toBe(true);
+  expect(onDisk(store)).toContain("Start" + " word".repeat(600));
+});
+
+it("waits for approval while the computer does not know the new iPhone yet", async () => {
+  const { tick, detailStatus, opens } = await phone({ configureViewer() {
+    openViewer.mock.calls.at(-1)[1].socket.removed = true;
+    throw new Error("Removed");
+  } });
+  const before = opens();
+  await window.pairPhone("pwragent-mobile://pair?" + new URLSearchParams({
+    id: officeId, key: "B".repeat(43), nonce: "N".repeat(32), access: "oauth",
+    team: "team.cloudflareaccess.com", host: "test.example.com", expires: String(Date.now() + 60000),
+  }));
+  document.querySelector("#detail-main button.primary").click();
+  await tick(10000);
+  expect(detailStatus.textContent).toBe("Waiting for approval…");
+  expect(opens() - before).toBeGreaterThan(2);
+});
+
+it("keeps the saved list while a dashboard is rebuilt and then lost", async () => {
+  const store = savedStore();
+  const { thread, tick, follow, disconnect } = await remotePhone({ store });
+  expect(thread("Task A")).toBeDefined();
+  // The write from before the rebuild is still waiting. The rebuild never ends.
+  // A gateway says this when a computer behind it left or changed access.
+  follow.mock.calls.at(-1)[1].reset(new ReadError(WireErrorCode.ERR_SCOPE_DENIED));
+  expect(thread("Task A")).toBeUndefined();
+  openViewer.mockImplementation(async () => { throw new Error("Offline"); });
+  disconnect(ownerId);
+  await tick(40000);
+  expect(onDisk(store)).toContain("Task A");
+});
+
+it("draws a thread's to-dos for the connection it has now", async () => {
+  const { thread, tick, disconnect, routed } = await remotePhone({ scopes: 15, versions: [7, 7], navigation: 5, todos: 1, answer: actionsAnswer() });
+  thread("Task A").click();
+  await tick();
+  const card = document.querySelector("#detail-todos .todo-card");
+  expect(card).not.toBeNull();
+  disconnect(ownerId);
+  await tick(3000);
+  expect(routed.length).toBeGreaterThan(2);
+  const now = document.querySelector("#detail-todos .todo-card");
+  expect(now).not.toBeNull();
+  expect(now).not.toBe(card);
+});
+
+it("opens the list when the saved place cannot be opened", async () => {
+  const store = savedStore();
+  store.handle({ saved: "put", pairing: "app", key: "app", data: JSON.stringify({ at: Date.now(), replace: true, remove: [], rows: [],
+    meta: JSON.stringify({ at: Date.now(), tab: "Threads", thread: { host: ownerId, thread: null } }) }) });
+  const { main } = await phone({ store });
+  expect(document.getElementById("title").textContent).toBe("Threads");
+  expect(main.querySelectorAll(".thread")).toHaveLength(3);
 });

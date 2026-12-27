@@ -146,6 +146,8 @@ export function dashboardBatch(host: Computer, window: GatewayWindow, batch: Fie
 export function gatewaySession(host: Computer, viewer: Viewer, port: {
   active(): boolean;
   retained(): GatewayWindow | undefined;
+  /** Rows from storage that are on screen until this session has read as many pages. They cannot resume. */
+  saved?(): Pick<GatewayWindow, "items" | "depth"> | undefined;
   invalidate(): void;
   publish(view: GatewayWindow, refreshing: boolean): void;
   fail(error: unknown): void;
@@ -220,8 +222,8 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
   // A changed head, over the rows below it that are on screen. A row that
   // would sort into the head and is not there has left the list, and so has
   // each row of a computer that is no longer included.
-  function above(head: GatewayWindow): GatewayWindow {
-    const shown = port.retained()!, { last, owners, local } = head, items = new Map(head.items);
+  function above(head: GatewayWindow, shown: Pick<GatewayWindow, "items" | "depth"> = port.retained()!): GatewayWindow {
+    const { last, owners, local } = head, items = new Map(head.items);
     for (const [id, item] of shown.items) {
       if (items.has(id) || item.remote && owners.get(item.remote)?.state !== "included") continue;
       if (last && before(last, { owner: item.remote ?? local, time: BigInt(item.updated), item })) items.set(id, item);
@@ -266,10 +268,16 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
         if (changed) settleAt = performance.now() + freshMs;
         changed = false;
         port.publish(view, refreshRequested);
-      } else if (!refreshRequested) {
-        const wait = settleAt - performance.now();
-        if (wait > 0) settle = setTimeout(advance, wait);
-        else void load(view.next);
+      } else {
+        // The current head goes over saved rows at once. They stay below it
+        // until the pages that replace them are read.
+        const saved = port.retained() ? undefined : port.saved?.();
+        if (saved) port.publish(above(view, saved), true);
+        if (!refreshRequested) {
+          const wait = settleAt - performance.now();
+          if (wait > 0) settle = setTimeout(advance, wait);
+          else void load(view.next);
+        }
       }
     }
     if (refreshRequested) {
@@ -345,7 +353,10 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
     reading: () => reading,
     start() {
       view = port.retained();
-      if (!view) return load();
+      if (!view) {
+        depth = port.saved?.()?.depth ?? 1;
+        return load();
+      }
       depth = view.depth;
       // Only the head goes with this cursor.
       if (view.behind) view = { ...view, items: index(view.head), depth: 1, behind: undefined };

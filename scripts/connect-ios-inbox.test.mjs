@@ -245,6 +245,7 @@ it("says why an open item does not load when its computer goes away first", asyn
   };
   await away(true);
   fleet.down = true;
+  await tick(5000);
   await away(false);
   expect(detail.textContent).not.toContain("Loading…");
   expect(detail.textContent).toContain("Mini is offline. Try again when it reconnects.");

@@ -305,6 +305,19 @@ footer.read-only #read-only {
 }
 #latest::after { content: ""; position: absolute; inset: -4px -2px; }
 #latest svg { width: 16px; height: 16px; }
+/* Solid: the computer stands behind this. Hollow: a copy that this iPhone kept. */
+#detail-status[data-tone]::before {
+  content: ""; display: inline-block; box-sizing: border-box; width: 8px; height: 8px; margin-inline-end: 7px;
+  border-radius: 50%; border: 1.5px solid currentColor; color: var(--muted);
+}
+#detail-status[data-tone=live]::before { background: currentColor; color: var(--ready); }
+#detail-status[data-tone=working] { color: #9fc8ff; }
+#detail-status[data-tone=working]::before { background: currentColor; color: inherit; }
+#detail-status:is([data-tone=working], [data-tone=busy])::before { animation: writing 1s ease-in-out infinite alternate; }
+.gap { display: flex; align-items: center; gap: 10px; margin: 14px 0; color: var(--muted); font-size: .85rem; line-height: 1.35; text-align: center; }
+.gap::before, .gap::after { content: ""; flex: 1 1 12px; min-width: 12px; border-top: 1px dashed #4a453e; }
+.gap > * { flex: 0 1 auto; min-width: 0; }
+.gap button { min-height: 44px; }
 article.streaming > small::after { content: " · Writing…"; }
 article.streaming > .message-body::after {
   content: ""; display: inline-block; width: 8px; height: 8px; margin-inline-start: 5px; border-radius: 50%;
@@ -312,7 +325,8 @@ article.streaming > .message-body::after {
 }
 @keyframes writing { to { opacity: .25; } }
 @media (prefers-reduced-motion: reduce) {
-  #send[aria-busy=true] svg, .start[aria-busy=true] svg, article.streaming > .message-body::after, #receipt.pulse { animation: none; }
+  #send[aria-busy=true] svg, .start[aria-busy=true] svg, article.streaming > .message-body::after, #receipt.pulse,
+  #detail-status::before { animation: none !important; }
 }
 #dock {
   flex: none; gap: 0; padding: 0 0 env(safe-area-inset-bottom, 0px);

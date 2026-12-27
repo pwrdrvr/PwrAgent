@@ -25,12 +25,16 @@ import { messageArticle } from "./transcript";
 import { composerCap, grow, pillLabel, receiptLine, SEND_ARC, SEND_ARROW, sendBlocker, type Icon, type Tone } from "./composer";
 import { counted, DraftImages, drawImages, icon, imageBytes, imageCount, insertText, pasted, photosButton, type ImageStore, type StoredImage, type Strip } from "./images";
 import { connectKey, hostId } from "../../packages/federation/src/connect";
-import { bindBack, bindSheetDismiss, listControls, openModalDialog, reducedMotion } from "./list-controls";
-import { DashboardSupervisor, RetrySchedule } from "./connection-supervisor";
+import { bindBack, bindSheetDismiss, chooseProject, listControls, openModalDialog, reducedMotion } from "./list-controls";
+import { DashboardSupervisor, hiddenGrace, RetrySchedule } from "./connection-supervisor";
 import { DashboardState, type Tab } from "./dashboard-state";
 import { gatewaySession, type GatewayWindow, type RemoteOwner } from "./gateway";
 import { age, groups, route, work, type Computer, type Review, type Thread, type Work } from "./dashboard";
-import { belongs, combine, pairedWith, serves, through } from "./combined";
+import { awayLimit, belongs, combine, pairedWith, serves, through } from "./combined";
+import { copyState, savedAt, type CopyState } from "./copy-state";
+import { Saved } from "./saved";
+import { listContent, listed } from "./saved-list";
+import { gapPages, mostRows, newest, same as sameRow, ThreadCopy, type Row } from "./thread-copy";
 import { TodoReads } from "./todo-reads";
 import { InboxScreen, type InboxReturn } from "./inbox";
 import { InboxReads, type InboxRoute } from "./inbox-reads";
@@ -103,7 +107,10 @@ class PhoneSocket extends EventTarget implements ViewerSocket {
   private readonly id = crypto.randomUUID();
   private sending = Promise.resolve();
   private closed = false;
+  private sent = 0;
   bufferedAmount = 0;
+  /** The computer proved who it is and then closed because it removed this iPhone. */
+  removed = false;
 
   constructor(private readonly host: Computer, private readonly signal: AbortSignal) {
     super();
@@ -131,6 +138,7 @@ class PhoneSocket extends EventTarget implements ViewerSocket {
 
   send(bytes: Uint8Array) {
     if (this.closed || bytes.length > 65559 || this.bufferedAmount + bytes.length > 262144) return this.close();
+    this.sent++;
     this.bufferedAmount += bytes.length;
     this.sending = this.sending.then(async () => {
       if (!this.closed) await this.call("send", { data: to64(bytes) });
@@ -147,7 +155,12 @@ class PhoneSocket extends EventTarget implements ViewerSocket {
         const data = from64(await this.call("next")).buffer;
         if (!this.closed) this.dispatchEvent(new MessageEvent("message", { data }));
       }
-    } catch { this.close(); }
+    } catch (error) {
+      // The second message goes out only once the computer's pinned key has
+      // signed this handshake. Before that, anyone could be answering.
+      this.removed = this.sent > 1 && String(error instanceof Error ? error.message : error).includes("access-removed");
+      this.close();
+    }
   }
 }
 
@@ -195,7 +208,31 @@ let lifetime = new AbortController();
 let detailLifetime = new AbortController();
 let signingIn: AbortSignal | undefined;
 let dashboardSupervisor: DashboardSupervisor | undefined;
-let rejoin: (() => void) | undefined;
+/** What this iPhone shows without a connection. */
+const saved = new Saved();
+/** What covers the list, as it needs to know that the app went away and came back. */
+type OpenView = {
+  /** Enough to open it again after iOS ends the app. */
+  place?: () => Partial<LastPlace>;
+  hide?(): void;
+  /** Another view takes its place. */
+  leave?(): void;
+  /** The app was away too long for this view's connection. */
+  suspend?(): void;
+  resume?(): void;
+};
+let openView: OpenView | undefined;
+type LastPlace = {
+  tab: Exclude<Tab, "Settings">; scope: string; filter: string; project: string; scroll: number;
+  thread?: { host: string; thread: Thread; returnTo?: SavedReturn };
+  review?: SavedReturn;
+  settings?: true;
+};
+/** Save where the person is. The next start of the app opens there. */
+function keepPlace() {
+  if (!activeDashboard) return;
+  saved.place().keep(() => ({ items: [], meta: { at: Date.now(), ...activeDashboard?.place(), ...openView?.place?.() } }), 300);
+}
 let detailReturnFocus: HTMLElement | undefined;
 let detailReturnKey: string | undefined;
 let detailAnimations: Animation[] = [];
@@ -218,6 +255,9 @@ type ActiveDashboard = {
   /** The inbox of one computer, whichever list is on screen. */
   inboxRoute(host: Computer, remote?: string): InboxRoute | undefined;
   dismissControls(): void;
+  /** Its clock stood still while the app was away. */
+  refreshAges(): void;
+  place(): LastPlace;
   currentTab(): Exclude<Tab, "Settings">;
   /** Current access to an owner behind host, or undefined before its list loads. */
   remote(host: Computer, id: string): RemoteOwner | undefined;
@@ -226,6 +266,8 @@ type ActiveDashboard = {
   /** The listed row for an open thread, with its attached reviews. */
   row(host: Computer, threadKey: string): Work | undefined;
 };
+type SavedReturn = Omit<ReviewReturn, "host"> & { host: string };
+const savedReturn = ({ host, ...rest }: ReviewReturn): SavedReturn => ({ ...rest, host: host.id });
 let activeDashboard: ActiveDashboard | undefined;
 // The open thread follows access changes that the list learns first.
 let remoteAccessChanged: ((host: Computer) => void) | undefined;
@@ -386,10 +428,19 @@ function refreshNames() {
   namesVersion++;
 }
 
-async function loadLocal(host: Computer, signal: AbortSignal) {
-  if (localReady.has(host)) return;
+const localLoads = new WeakMap<Computer, Promise<void>>();
+/** Load drafts, watches and names once. A second reader could undo what was typed since. */
+function loadLocal(host: Computer) {
+  if (localReady.has(host)) return Promise.resolve();
+  let load = localLoads.get(host);
+  if (!load) {
+    localLoads.set(host, load = readLocal(host).finally(() => localLoads.delete(host)));
+  }
+  return load;
+}
+
+async function readLocal(host: Computer) {
   const raw = await vault("readLocal", host.id);
-  if (signal.aborted) return;
   const local = raw ? JSON.parse(raw) : undefined;
   if (local?.device === host.device) {
     const name = safeName(local.ownerName, host.id);
@@ -618,6 +669,7 @@ function clearDetailControls() {
   editor.style.height = editor.style.overflowY = "";
   footer.classList.remove("read-only");
   detailStatus.textContent = "";
+  delete detailStatus.dataset.tone;
   back.textContent = "Back";
   back.hidden = true;
   back.onclick = null;
@@ -629,8 +681,10 @@ function pushView(name: string, previous: () => void, backLabel = "Back") {
   flushPendingPop(false, false);
   stopDetailAnimations();
   flushDrafts();
+  openView?.leave?.();
   detailLifetime.abort();
   detailLifetime = new AbortController();
+  openView = undefined;
   const freshPush = detailPane.hidden;
   if (freshPush) {
     activeDashboard?.dismissControls();
@@ -667,6 +721,7 @@ function popView(afterPop?: () => void) {
   flushPendingPop(false, false);
   stopDetailAnimations();
   flushDrafts();
+  openView?.leave?.();
   detailLifetime.abort();
   detailLifetime = new AbortController();
   const skip = skipNextPopAnim;
@@ -675,7 +730,8 @@ function popView(afterPop?: () => void) {
   const focusKey = detailReturnKey;
   detailReturnFocus = detailReturnKey = undefined;
   clearDetailControls();
-  rejoin = activeDashboard ? home : undefined;
+  openView = undefined;
+  keepPlace();
   document.body.classList.remove("has-detail");
   setBaseInert(false);
   const finish = (restoreFocus: boolean, runAfterPop: boolean) => {
@@ -725,6 +781,7 @@ function begin(name: string) {
   pendingPop = undefined;
   stopDetailAnimations();
   flushDrafts();
+  openView?.leave?.();
   detailLifetime.abort();
   detailLifetime = new AbortController();
   lifetime.abort();
@@ -733,7 +790,7 @@ function begin(name: string) {
   dashboardSupervisor = undefined;
   detailReturnFocus = detailReturnKey = undefined;
   skipNextPopAnim = false;
-  rejoin = undefined;
+  openView = undefined;
   detailPane.hidden = true;
   detailPane.style.pointerEvents = "";
   detailContent.replaceChildren();
@@ -797,9 +854,13 @@ type Owner = {
   busy?: boolean;
   coverage?: "checking" | "degraded";
   depth: number;
-  expiry?: ReturnType<typeof setTimeout>;
+  /** When its connection was lost, and the timer that lets a live gateway take over. */
+  lost?: number;
+  lapse?: ReturnType<typeof setTimeout>;
   issue?: "activity" | "expired" | "more" | "refresh";
   reconnect?: () => void;
+  retry?: () => void;
+  drop?: () => void;
   deny?: () => void;
 };
 
@@ -929,19 +990,16 @@ function openDashboard(returnTo?: ReviewReturn) {
   let settingsOpen = false;
   let autoFillWaves = 0;
   if (filter && !computers.some(host => host.id === filter || dashboard.range(host).window?.owners.has(filter))) filter = "";
-  const owners: Owner[] = computers.map(host => ({
-    host, state: "Connecting", ...dashboard.range(host), observations: new Map(),
-  }));
+  const owners: Owner[] = computers.map(host => {
+    const range = dashboard.range(host);
+    return { host, state: "Connecting", ...range, observations: new Map(),
+      ...(range.depth && { lost: Date.now(), lastSeen: range.updated }) };
+  });
   const supervisor = dashboardSupervisor = new DashboardSupervisor(signal, owners);
   signal.addEventListener("abort", () => {
-    for (const owner of owners) {
-      clearTimeout(owner.expiry);
-      dashboard.detach(owner.host, supervisor.hiddenAt);
-    }
+    for (const owner of owners) clearTimeout(owner.lapse);
   }, { once: true });
-  // Arm all deadlines before queuing work. Four stalled reads must not
-  // leave a fifth owner's old projection visible past its own deadline.
-  for (const owner of owners) armExpiry(owner, dashboard.range(owner.host).expires, render);
+  for (const owner of owners) if (owner.lost !== undefined) armLapse(owner, render);
   const byHost = new Map(owners.map(owner => [owner.host, owner]));
   const mounted = new Map<string, HTMLButtonElement>();
   const liveRows = new Map<string, { item: Work; opens: boolean; machine?: string }>();
@@ -954,9 +1012,16 @@ function openDashboard(returnTo?: ReviewReturn) {
     openThread: (host, thread, back, problem) => connect(host, thread, undefined, back && { label: back.item.label, inbox: back }, undefined, problem),
     push(name, previous, again, label) {
       const view = pushView(name, previous, "‹ " + label);
-      rejoin = () => {
-        openDashboard();
-        activeDashboard?.openInbox(again());
+      // An answer can hold a secret. It goes when the app does, and the rest
+      // opens again with the item.
+      let from: InboxReturn | undefined;
+      openView = {
+        hide() {
+          from = again();
+          detailLifetime.abort();
+          detailContent.replaceChildren();
+        },
+        resume() { if (from) inbox.open(from); },
       };
       return view;
     },
@@ -1129,7 +1194,6 @@ function openDashboard(returnTo?: ReviewReturn) {
   /** Whether this gateway can check a review with the computer that has it. */
   const canCheck = (owner: Owner, item: Thread) => owner.state === "Live" && (item.remote
     ? !!owner.viewer?.actions && serves(owner.window?.owners.get(item.remote)) : (owner.viewer?.navigation ?? 0) >= 4);
-  rejoin = home;
   dock.hidden = false;
   const recheck = supervisor.recheck;
   refresh.onclick = recheck.run;
@@ -1756,6 +1820,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     if (restoring) return;
     const vf = controls.viewFilter(tab);
     dashboard.remember(tab, scope, filter, { scroll: content.scrollTop, focus }, vf.project, vf.query);
+    keepPlace();
   };
   signal.addEventListener("abort", () => {
     rememberView();
@@ -1775,10 +1840,8 @@ function openDashboard(returnTo?: ReviewReturn) {
     if (reviewView) leaveReview(false);
     settingsOpen = true;
     const viewSignal = pushView("Settings", closeSettings, "‹ " + tab);
-    rejoin = () => {
-      openDashboard();
-      activeDashboard?.openSettings();
-    };
+    openView = { place: () => ({ settings: true }) };
+    keepPlace();
     viewSignal.addEventListener("abort", () => { settingsOpen = false; }, { once: true });
     settings(owners, viewSignal, id => {
       closeSettings();
@@ -1802,6 +1865,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       dashboard.remember(tab, scope, filter, { scroll: 0 }, vf.project, vf.query);
     }
     restoring = true;
+    keepPlace();
     // A new to-do changes no row, so look for one when the operator does.
     if (tab === "Attention") for (const owner of owners) owner.todoReads?.refresh();
     render(true);
@@ -1909,6 +1973,9 @@ function openDashboard(returnTo?: ReviewReturn) {
       leaveReview();
       return toast("That thread is no longer available here.", { warn: true });
     }
+    // The link is up, and the list that says whether this review is still there
+    // is on its way. One check follows it.
+    if (owner.viewer && owner.viewer !== view.viewer && owner.state === "Catching up") return;
     const baseline = link ? reviewBaseline(link) : view.baseline;
     // The link can be back before its owner takes a check.
     const sooner = !view.verifying && canCheck(owner, item);
@@ -1940,6 +2007,8 @@ function openDashboard(returnTo?: ReviewReturn) {
       reviewTodoKey = "";
       reviewTodo.replaceChildren();
       const viewSignal = pushView("Review", () => { leaveReview(); }, "‹ " + back);
+      openView = { place: () => reviewView ? { review: savedReturn(target()) } : {} };
+      keepPlace();
       viewSignal.addEventListener("abort", () => {
         if (reviewView) {
           reviewView = undefined;
@@ -1947,8 +2016,6 @@ function openDashboard(returnTo?: ReviewReturn) {
         }
       }, { once: true });
     }
-    let place = target();
-    rejoin = () => openDashboard(place);
     const current = () => request === selectionId && !signal.aborted && viewer === owner.viewer && !!reviewView;
     const previous = owner.observations.get(saved);
     let repaint = !fresh;
@@ -1967,7 +2034,6 @@ function openDashboard(returnTo?: ReviewReturn) {
         if (focused) (detailContent.querySelector("button") ?? threadButton).focus({ preventScroll: true });
       }
       repaint = true;
-      place = target();
     };
     if (!viewer) return paint(item, last?.link ?? previous?.review ?? pr, "offline", last?.observed ?? previous?.observed);
     paint(item, previous?.review ?? pr, verifying ? "checking" : "reading", previous?.observed);
@@ -2034,9 +2100,9 @@ function openDashboard(returnTo?: ReviewReturn) {
       }
       if (owner.deny) owner.deny();
       else {
-        clearTimeout(owner.expiry);
+        clearTimeout(owner.lapse);
         retainedRemoteNames.delete(host);
-        owner.items.clear();
+        owner.items = new Map();
         owner.updated = owner.coverage = undefined;
         owner.depth = 0;
         owner.state = "Access removed";
@@ -2068,6 +2134,8 @@ function openDashboard(returnTo?: ReviewReturn) {
     },
     openSettings,
     dismissControls: () => controls.dismiss(),
+    refreshAges,
+    place: () => ({ tab, scope, filter, project: controls.viewFilter(tab).project, scroll: content.scrollTop }),
     currentTab: () => tab,
     remote: (host, id) => byHost.get(host)?.window?.owners.get(id),
     machineName: (host, id) => {
@@ -2802,17 +2870,23 @@ function reconcileReviews(owner: Owner, item: Work) {
   }
 }
 
-function armExpiry(owner: Owner, deadline: number | undefined, render: () => void) {
-  clearTimeout(owner.expiry);
-  if (deadline === undefined) return;
-  owner.expiry = setTimeout(() => {
-    dashboard.purge(owner.host);
-    owner.window = undefined;
-    owner.items.clear();
-    owner.updated = owner.coverage = undefined;
-    owner.depth = 0;
-    render();
-  }, Math.max(0, deadline - Date.now()));
+/** Draw again once a live gateway may answer for a computer whose pairing is away. */
+function armLapse(owner: Owner, render: () => void) {
+  clearTimeout(owner.lapse);
+  owner.lost ??= Date.now();
+  owner.lapse = setTimeout(render, Math.max(0, owner.lost + awayLimit - Date.now()));
+}
+
+/** This computer answered. Its list is current, and worth keeping. */
+function listLive(owner: Owner) {
+  const { host } = owner;
+  owner.updated = owner.lastSeen = Date.now();
+  owner.lost = undefined;
+  clearTimeout(owner.lapse);
+  dashboard.commit(host, owner);
+  // A busy fleet changes many times a minute. Leaving the app writes at once.
+  const { items, window, updated } = owner;
+  saved.list(host).keep(() => listContent({ items, window, updated }, ownerNames.get(host)), 30000);
 }
 
 function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor: DashboardSupervisor,
@@ -2836,11 +2910,12 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
     let appending = false, refreshRequested = false;
     let loadFailures = 0;
     function purgeProjection() {
-      clearTimeout(owner.expiry);
+      clearTimeout(owner.lapse);
       dashboard.purge(host);
       retainedRemoteNames.delete(host);
       owner.window = owner.next = undefined;
-      owner.items.clear();
+      // A write that waits still has the rows it was asked to save.
+      owner.items = new Map();
       owner.observations.clear();
       owner.updated = owner.lastSeen = owner.coverage = undefined;
       owner.depth = 0;
@@ -2856,24 +2931,29 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
       owner.todoReads?.stop();
       owner.todos = owner.loadTodos = owner.todoReads = owner.targets = undefined;
       owner.busy = false;
-      owner.issue = owner.load = owner.reading = owner.deny = undefined;
-      if (state === "Offline") {
-        owner.observations.clear();
-        armExpiry(owner, dashboard.detach(host), render);
-      } else purgeProjection();
+      owner.issue = owner.load = owner.reading = owner.deny = owner.drop = undefined;
+      owner.observations.clear();
+      // Only the computer, or a key that is not the paired one, ends this
+      // iPhone's right to what it read. A lost link, a locked iPhone or an
+      // expired sign-in does not.
+      if (state === "Access removed" || state === "Identity changed") {
+        purgeProjection();
+        void saved.drop(host);
+      } else if (owner.depth) armLapse(owner, render);
       owner.state = state;
       supervisor.recheck.settle(owner);
       socket.close();
       render();
+      const reconnect = () => {
+        if (signal.aborted || owner.retry !== reconnect) return;
+        clearTimeout(retry);
+        owner.reconnect = owner.retry = undefined;
+        owner.state = "Connecting";
+        render();
+        supervisor.enqueue(dial);
+      };
+      owner.retry = reconnect;
       if (state === "Offline" || state === "Storage unavailable") {
-        const reconnect = () => {
-          if (signal.aborted || owner.reconnect !== reconnect) return;
-          clearTimeout(retry);
-          owner.reconnect = undefined;
-          owner.state = "Connecting";
-          render();
-          supervisor.enqueue(dial);
-        };
         owner.reconnect = reconnect;
         const delay = schedule.failed();
         const wake = supervisor.consumeWake(owner) && state === "Offline";
@@ -2954,9 +3034,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
         }
         owner.next = next;
         owner.state = "Live";
-        owner.updated = owner.lastSeen = Date.now();
-        clearTimeout(owner.expiry);
-        dashboard.commit(host, owner);
+        listLive(owner);
         schedule.applied();
         loadFailures = 0;
         if (!cursor) void owner.loadTodos?.();
@@ -2996,20 +3074,21 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
       }
     }
     let key: string;
+    owner.drop = () => offline();
     try {
       key = await vault("public", host.id);
-      if (signal.aborted) return;
+      if (signal.aborted || stopped) return;
       if (token(key) !== host.device) return offline("Identity changed");
       // Keep an unreadable vault inside this owner's retry boundary. Never
       // allow edits until its existing drafts and watches are loaded.
-      await loadLocal(host, signal);
+      await loadLocal(host);
     } catch { return offline("Storage unavailable"); }
     try {
-      if (signal.aborted) return;
+      if (signal.aborted || stopped) return;
       if (!await socket.open(false)) return offline("Sign in");
       const viewer = await openViewer(host, {
         socket, key: from64(key), sign: async data => from64(await vault("sign", host.id, to64(data))),
-      }, signal, changed, reason => offline(accessDenied(reason) ? "Access removed" : "Offline"), scopes => {
+      }, signal, changed, reason => offline(accessDenied(reason) || socket.removed ? "Access removed" : "Offline"), scopes => {
         if ((scopes & 3) !== 3) offline("Access removed");
         else if (!stopped && !signal.aborted) render();
       });
@@ -3076,7 +3155,14 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
         owner.state = "Catching up";
         const session = gatewaySession(host, viewer, {
           active: () => !stopped && !signal.aborted && owner.viewer === viewer,
-          retained: () => dashboard.range(host).window,
+          retained: () => {
+            const range = dashboard.range(host);
+            return range.saved ? undefined : range.window;
+          },
+          saved: () => {
+            const range = dashboard.range(host);
+            return range.saved && range.window && range;
+          },
           invalidate() {
             purgeProjection();
             owner.state = "Catching up";
@@ -3091,7 +3177,11 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
               void saveLocal(host).catch(storageFailure);
             }
             const cache = remoteCache(host);
-            for (const [id, remote] of view.owners) cache.record(id, remote.name);
+            for (const [id, remote] of view.owners) {
+              cache.record(id, remote.name);
+              // It is still there, and no longer lets this iPhone read it.
+              if (remote.state === "included" && !remote.access && owner.window?.owners.get(id)?.access) void saved.drop(host, id);
+            }
             // A computer that left takes its live results along with its rows.
             for (const [key, { remote }] of owner.observations) {
               if (remote && !view.owners.has(remote)) owner.observations.delete(key);
@@ -3106,9 +3196,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
             owner.coverage = view.partial ? "degraded" : undefined;
             owner.next = view.next;
             owner.state = "Live";
-            owner.updated = owner.lastSeen = Date.now();
-            clearTimeout(owner.expiry);
-            dashboard.commit(host, owner);
+            listLive(owner);
             schedule.applied();
             if (!refreshing) supervisor.recheck.settle(owner);
             render();
@@ -3124,12 +3212,12 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
           dashboard.purge(host);
           owner.window = undefined;
           owner.depth = 0;
-          owner.items.clear();
+          owner.items = new Map();
           render();
         }
         await load();
       }
-    } catch { offline(); }
+    } catch { offline(socket.removed ? "Access removed" : "Offline"); }
   }
   supervisor.enqueue(dial);
 }
@@ -3162,6 +3250,7 @@ function settings(owners: Owner[], signal: AbortSignal, browse: (id: string) => 
     const forget = async () => {
       await remember(computers.filter(item => item.id !== host.id));
       dashboard.forget(host);
+      await saved.forget(host);
       retainedRemoteNames.delete(host);
       await vault("forget", host.id);
       for (const key of watched) if (JSON.parse(key)[0] === host.id) watched.delete(key);
@@ -3291,12 +3380,50 @@ async function start(attempt = 0) {
     startupFailure("Couldn’t load your computers", "The saved list has an unexpected format. No changes were made.");
     return;
   }
+  const last = await showSaved();
   startup = "ready";
   refreshNames();
   const link = invitationLink;
   invitationLink = undefined;
   if (link) reviewLink(link, true);
-  else home();
+  else if (!last) home();
+  // A place that cannot be opened must not keep the app from starting.
+  else try { returnTo(last); } catch { home(); }
+}
+
+/** Bring back every list, and say where the person was. Never fails a start. */
+async function showSaved() {
+  if (!computers.length) return;
+  const { place, lists } = await saved.start(computers);
+  for (const [host, found] of lists) {
+    if (!found) continue;
+    try {
+      const { name, range } = listed(host, found);
+      const shown = safeName(name, host.id);
+      if (shown) ownerNames.set(host, shown);
+      for (const [id, remote] of range.window?.owners ?? []) remoteCache(host).record(id, remote.name);
+      dashboard.restore(host, range);
+    } catch { /* An unreadable list is only a list to read again. */ }
+  }
+  return place as (LastPlace & { at: number }) | undefined;
+}
+
+/** Open the app where it was left. */
+function returnTo(last: LastPlace) {
+  const at = (id: string) => computers.find(host => host.id === id);
+  const review = (from?: SavedReturn): ReviewReturn | undefined => {
+    const host = from && at(from.host);
+    return host && { ...from, host };
+  };
+  if (["Threads", "Attention", "Inbox", "Reviews"].includes(last.tab)) {
+    ({ tab, scope, filter } = last);
+    if (tab === "Threads") chooseProject(last.project);
+    dashboard.remember(tab, scope, filter, { scroll: last.scroll }, tab === "Threads" ? last.project : "");
+  }
+  openDashboard(review(last.review));
+  const host = last.thread && at(last.thread.host);
+  if (host) connect(host, last.thread!.thread, undefined, review(last.thread!.returnTo));
+  else if (last.settings) activeDashboard?.openSettings();
 }
 
 window.storageAvailable = () => {
@@ -3429,13 +3556,23 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   const remoteActions = () => !!remote && !refused && !!viewer?.actions && serves(activeDashboard?.remote(host, remote));
   let refused = false, away = false, awayAttempts = 0;
   let awayRetry: ReturnType<typeof setTimeout> | undefined;
-  type MessageEntry = { streaming?: boolean; role: string; origin: unknown; text: string; images?: number; answer: boolean; node: HTMLElement };
-  const displayed = new Map<string, MessageEntry>();
+  // A message on screen, with the row it shows.
+  type MessageEntry = { streaming?: boolean; row: Row; answer: boolean; node: HTMLElement };
+  let displayed = new Map<string, MessageEntry>();
   let latestAnswer: MessageEntry | undefined;
-  let more: HTMLButtonElement | undefined;
-  let oldest: Cursor | undefined, retryPage: Cursor | undefined;
-  let paged = false;
+  const copy = new ThreadCopy();
+  // When the owner last confirmed what is on screen.
+  let confirmed: number | undefined;
+  let link: CopyState["link"] = "connecting";
+  let retryPage: Cursor | undefined;
+  // Pages to read without being asked, to close a gap or check what is in
+  // view, and whether the person asked for what is above the first message.
+  let closing = 0, climbing = false;
+  // An older page failed. The same read again would most likely fail as well,
+  // so it waits for the person, or for something else to succeed.
+  let stalled = false;
   const draftKey = (thread: Thread) => route(host, thread);
+  const store = selected && saved.thread(host, draftKey(selected), remote);
   const shots = selected && imagesOf(host, draftKey(selected));
   let refusedImages: string | undefined, asked = 0;
   const behind = () => remote ? activeDashboard?.remote(host, remote) : undefined;
@@ -3481,15 +3618,28 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   }
   if (invite) detailContent.append(element("h1", "Compare on your computer"), element("code", invite.code),
     element("p", "Approve this iPhone only if the codes match."));
-  signal.addEventListener("abort", () => { clearTimeout(retry); clearTimeout(update); clearTimeout(awayRetry); });
-  const hadDashboard = !!activeDashboard;
-  rejoin = () => {
-    if (hadDashboard) openDashboard();
-    connect(host, selected, pairing, returnTo, pendingInitialPrompt);
-  };
-  // The gateway reads what it carries for another owner, so name it too.
-  const online = () => {
-    detailStatus.textContent = "Encrypted · " + named() + (remote ? " through " + displayName(host) : "");
+  // One connection of this view. The view and what it shows outlive it.
+  let connection = new AbortController();
+  signal.addEventListener("abort", () => {
+    clearTimeout(retry);
+    clearTimeout(update);
+    clearTimeout(awayRetry);
+    clearTimeout(placed);
+    connection.abort();
+  });
+  /** Say what this shows, and whether its owner stands behind it now. */
+  function paintLink(next = link) {
+    link = next;
+    if (signal.aborted || denied) return;
+    // The gateway reads what it carries for another owner, so name it too.
+    const { tone, text } = copyState({ link, at: selected && confirmed, machine: named(),
+      through: remote && displayName(host), readOnly: !!viewer && !replyable(), working });
+    if (detailStatus.textContent !== text) detailStatus.textContent = text;
+    detailStatus.dataset.tone = tone;
+  }
+  const say = (text: string) => {
+    detailStatus.textContent = text;
+    detailStatus.dataset.tone = "away";
   };
   const distance = () => detailContent.scrollHeight - detailContent.scrollTop - detailContent.clientHeight;
   const nearBottom = () => distance() < 70;
@@ -3508,10 +3658,38 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     stick = true;
     updatePill();
   };
+  // The first message in view, and how far its top is from the top of the view.
+  let place: { key: string; offset: number } | undefined;
+  let placed: ReturnType<typeof setTimeout> | undefined;
+  const inView = () => {
+    const top = detailContent.getBoundingClientRect().top;
+    const rows: { key: string; offset: number }[] = [];
+    for (const node of detailContent.children) {
+      const key = (node as HTMLElement).dataset.key;
+      if (key === undefined || displayed.get(key)?.node !== node) continue;
+      const box = node.getBoundingClientRect();
+      if (rows.length || box.bottom > top) rows.push({ key, offset: box.top - top });
+    }
+    return rows;
+  };
   const onScroll = () => {
     stick = nearBottom();
     updatePill();
+    readInView();
+    clearTimeout(placed);
+    placed = setTimeout(() => keepCopy(0), 2000);
   };
+  /** Save what is on screen, and where the person is in it. */
+  function keepCopy(wait: number) {
+    if (!store || denied || confirmed === undefined || signal.aborted) return;
+    // Measured now: the view can be gone when this is written.
+    if (!detailPane.hidden) place = stick ? undefined : inView()[0];
+    store.keep(() => {
+      const { rows, more: cut } = newest(copy.rows);
+      return { items: rows.map(row => ({ id: row.key, value: row })), meta: { at: confirmed!, title: selected!.title,
+        earlier: copy.earlier || cut, replies: replyScope, ...(place && { place }) } };
+    }, wait);
+  }
   // The keyboard shrinks the transcript without a scroll event, and WebKit
   // reports it on the visual viewport rather than the window. Keep a reader
   // who was at the newest message there.
@@ -3526,6 +3704,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   window.addEventListener("resize", onResize);
   window.visualViewport?.addEventListener("resize", onResize);
   signal.addEventListener("abort", () => {
+    void store?.leave();
     detailContent.removeEventListener("scroll", onScroll);
     window.removeEventListener("resize", onResize);
     window.visualViewport?.removeEventListener("resize", onResize);
@@ -3601,7 +3780,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (submitting) send.setAttribute("aria-busy", "true");
     else send.removeAttribute("aria-busy");
     send.querySelector("path")!.setAttribute("d", submitting ? SEND_ARC : SEND_ARROW);
-    if (reason === "offline") deriveLine("mute", "offline", "Offline · reconnecting. Your draft stays on this iPhone.");
+    if (reason === "offline") deriveLine("mute", "offline", "Not connected. Your draft stays on this iPhone.");
     else if (reason === "too-long") deriveLine("fail", "alert", "Too long to send · 16 KiB max");
     else if (derived) uncover();
   }
@@ -3615,7 +3794,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   let pendingInitialPrompt = initialPrompt?.trim();
   signal.addEventListener("abort", () => {
     const text = pendingInitialPrompt;
-    if (text === undefined || !selected || document.hidden || denied) return;
+    if (text === undefined || !selected || denied) return;
     if (!shots?.count) {
       if (text) void sendLeft(host, selected, text);
     } else notSent(host, selected, text);
@@ -3845,7 +4024,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         item.images?.map(({ digest, type }) => ({ digest: imageBytes(digest), type })), item.steer)
         : tuple("turn.start", owner, item.id, target);
       if (signal.aborted) {
-        if (submit && !document.hidden) void carry(host, item);
+        if (submit) void carry(host, item);
         return;
       }
       // Saving the receipt takes time. What let this reply go can have ended.
@@ -3996,7 +4175,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       // The pending receipt is already durable. Commit the draft transition
       // before dispatch so even a lost reply cannot revive a sent draft.
       await saveLocal(host);
-      if (signal.aborted) return document.hidden ? undefined : void carry(host, item);
+      if (signal.aborted) return void carry(host, item);
       const answer = viewer ? await ask(viewer, item, true) : "unsent";
       if (answer) conclude(await applyAnswer(item, answer) ?? showHeld);
     } catch (error) {
@@ -4333,10 +4512,14 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     void read();
   };
 
+  function article({ key, role, origin, text, images }: Row, answer: boolean) {
+    const node = messageArticle(role, origin, text, answer, openReview, images);
+    node.dataset.key = key;
+    return node;
+  }
   // Render a live entry exactly as a snapshot would render the same row.
   function render(key: string, entry: MessageEntry) {
-    const node = messageArticle(entry.role, entry.origin, entry.text, entry.answer, openReview, entry.images);
-    node.dataset.key = key;
+    const node = article(entry.row, entry.answer);
     entry.node.replaceWith(node);
     entry.node = node;
     entry.streaming = false;
@@ -4364,29 +4547,35 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       // never proof that the owner took them.
       if (queued.size || submitting) void checkDelivery();
       working = change.fresh;
+      confirmed = Date.now();
+      paintLink();
       drawDelivery();
+      // The end of a turn is worth a write of its own.
+      keepCopy(change.fresh ? 5000 : 0);
       return true;
     }
-    const { id, role, origin, text } = change;
+    const { id, role, text } = change;
+    const origin = change.origin as string | undefined;
     let entry = displayed.get(id);
     if (change.fresh) {
       if (entry) return false;
       // Match the snapshot rule for the latest answer exactly.
-      const answer = role === "assistant" && origin !== "automation";
+      const row: Row = { key: id, role, origin, text };
+      const answer = isAnswer(row);
       detailContent.querySelector(":scope > .empty-transcript")?.remove();
-      const node = messageArticle(role, origin, text, answer, openReview);
-      node.dataset.key = id;
+      copy.append(row);
+      const node = article(row, answer);
       // A pushed answer arrives as its first streamed bytes.
       const streaming = role === "assistant" && !!node.querySelector(":scope > .message-body");
       node.classList.toggle("streaming", streaming);
-      entry = { role, origin, text, answer, node, streaming };
+      entry = { row, answer, node, streaming };
       displayed.set(id, entry);
       detailContent.append(node);
       if (answer) setLatestAnswer(entry);
     } else {
-      if (!entry || entry.role !== role || entry.origin !== origin) return false;
+      if (!entry || entry.row.role !== role || entry.row.origin !== origin) return false;
       if (!text) return true;
-      entry.text += text;
+      entry.row = copy.grow(id, text)!;
       const body = entry.node.querySelector(":scope > .message-body");
       if (role === "assistant" && body) {
         // Append raw text while streaming. settle() renders the Markdown.
@@ -4401,18 +4590,146 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       else grew = true;
       updatePill();
     }
+    confirmed = Date.now();
+    // Streamed text is written every few seconds, never for each piece.
+    keepCopy(5000);
     return true;
   }
 
+  /** The rows on screen are a saved copy from here on. None of them goes. */
+  function detach() {
+    dismissReview();
+    // A cursor that blinks in a saved message would say that it is still coming.
+    settle();
+    copy.disconnect();
+    retryPage = undefined;
+    closing = 0;
+    climbing = false;
+    draw();
+  }
+
+  /** This iPhone may not read them any more. */
   function clearPage() {
     dismissReview();
+    copy.restore([], false);
+    confirmed = undefined;
     displayed.clear();
     latestAnswer = undefined;
-    oldest = retryPage = undefined;
-    paged = false;
-    more = undefined;
+    retryPage = undefined;
     detailContent.replaceChildren();
   }
+
+  const more = button("Earlier messages", () => {
+    climbing = true;
+    void load(copy.next);
+  });
+  const signInNote = element("div", "", "notice sign-in");
+  signInNote.append(element("p", "Sign in to Cloudflare to reach " + displayName(host) + " at " + host.hostname + "."),
+    button("Sign in", () => {
+      signInNote.remove();
+      void dial(true);
+    }, "primary"));
+
+  /**
+   * Show the copy's rows. Every row that did not change keeps its node, so
+   * focus, an open detail and a selection survive, and nothing flashes. The
+   * message in view stays where it is unless the person is at the bottom.
+   */
+  function draw(head = false) {
+    const visible = stick ? [] : inView();
+    const { scrollTop: top, scrollHeight: height } = detailContent;
+    const first = displayed.size ? copy.rows[0]?.key : undefined, grown = !!first && !displayed.has(first);
+    const last = copy.rows.findLastIndex(isAnswer);
+    const nodes: HTMLElement[] = [], next = new Map<string, MessageEntry>();
+    if (copy.earlier) nodes.push(more);
+    more.disabled = !viewer || away;
+    for (const [i, row] of copy.rows.entries()) {
+      if (row.gap) nodes.push(gapNote());
+      const answer = i === last;
+      let entry = displayed.get(row.key);
+      if (!entry || entry.answer !== answer || (head && entry.streaming) || !sameRow({ ...entry.row, gap: row.gap }, row)) {
+        entry = { row, answer, node: article(row, answer) };
+      } else entry.row = row;
+      next.set(row.key, entry);
+      nodes.push(entry.node);
+    }
+    if (!copy.rows.length && !copy.earlier && confirmed !== undefined) nodes.push(element("p", "No messages yet.", "empty-transcript"));
+    if (signInNote.isConnected) nodes.push(signInNote);
+    displayed = next;
+    latestAnswer = last < 0 ? undefined : next.get(copy.rows[last]!.key);
+    const kept = new Set<Element>(nodes);
+    for (const node of [...detailContent.children]) if (!kept.has(node)) node.remove();
+    let at = detailContent.firstElementChild;
+    for (const node of nodes) {
+      if (at === node) at = at.nextElementSibling;
+      else detailContent.insertBefore(node, at);
+    }
+    if (stick) return toBottom();
+    const anchor = visible.find(({ key }) => displayed.has(key));
+    if (anchor) putAt(anchor);
+    else detailContent.scrollTop = top + (grown ? detailContent.scrollHeight - height : 0);
+    updatePill();
+  }
+  const isAnswer = ({ role, origin }: Row) => role === "assistant" && origin !== "automation";
+  function putAt({ key, offset }: { key: string; offset: number }) {
+    const node = displayed.get(key)?.node;
+    if (node) detailContent.scrollTop += node.getBoundingClientRect().top - detailContent.getBoundingClientRect().top - offset;
+  }
+  /** Between two messages that are not known to follow each other. */
+  function gapNote() {
+    const note = element("div", "", "gap");
+    note.setAttribute("role", "note");
+    if (!viewer || away) note.append(element("span", "Messages are missing here. They load when " + named() + " is back."));
+    else if (closing > 0) note.append(element("span", "Loading missing messages…"));
+    else note.append(button("Load missing messages", () => {
+      closing = gapPages;
+      stalled = false;
+      draw();
+      readInView();
+    }));
+    return note;
+  }
+
+  /**
+   * Read on above what the owner confirmed: to close a gap, to check saved
+   * messages that are in view, and to reach what the person asked for.
+   */
+  function readInView() {
+    if (loading || stalled || !viewer || away || copy.next === undefined || signal.aborted) return;
+    const gap = closing > 0 && copy.rows.some(row => row.gap);
+    const top = copy.fresh > 0 ? inView()[0] : undefined;
+    const unchecked = top && copy.rows.findIndex(row => row.key === top.key) < copy.fresh;
+    if (!gap && !unchecked && !climbing) return;
+    closing--;
+    void load(copy.next);
+  }
+
+  /** Show what this iPhone saved, before and without any connection. */
+  async function restore() {
+    const found = await store?.read();
+    if (!found || signal.aborted || denied || copy.rows.length || confirmed !== undefined) return;
+    const { meta } = found;
+    copy.restore(found.items as Row[], meta.earlier === true);
+    confirmed = meta.at;
+    replyScope = meta.replies === true;
+    place = meta.place as typeof place;
+    stick = !place;
+    // Its composer waits for this iPhone's own drafts, not for the owner.
+    draw();
+    if (place) {
+      putAt(place);
+      updatePill();
+    }
+    paintLink();
+    await loadLocal(host).catch(() => {});
+    if (signal.aborted || denied || connected) return;
+    connected = true;
+    editor.value = drafts.get(draftKey(selected!)) ?? "";
+    updateSend();
+    fit();
+    void shots?.load();
+  }
+  const restored = restore();
 
   editor.oninput = () => {
     pendingInitialPrompt = undefined;
@@ -4494,108 +4811,41 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       away = false;
       awayAttempts = 0;
       const rows = transcriptItems(page.get(1));
+      await restored;
+      if (signal.aborted || revision !== version) return;
       received = true;
+      stalled = false;
       retryPage = undefined;
-      const lastAnswer = cursor ? -1 : rows.findLastIndex(row =>
-        row.get(2) === "assistant" && row.get(4) !== "automation");
-      const incoming = new Map<string, MessageEntry>();
-      for (const [index, row] of rows.entries()) {
-        const key = String(row.get(1));
-        const previous = displayed.get(key);
-        // A cursor may overlap the newer page. Never replace newer content
-        // with an earlier snapshot or walk the previously loaded history.
-        if ((cursor && previous) || incoming.has(key)) continue;
-        const role = String(row.get(2)), origin = row.get(4), text = String(row.get(3));
-        const images = row.get(6) as number | undefined;
-        const answer = index === lastAnswer;
-        if (previous && !previous.streaming && previous.role === role && previous.origin === origin
-          && previous.text === text && previous.images === images && previous.answer === answer) {
-          incoming.set(key, previous);
-        } else {
-          const node = messageArticle(role, origin, text, answer, openReview, images);
-          node.dataset.key = key;
-          incoming.set(key, { role, origin, text, images, answer, node });
-        }
+      const seen = new Set<string>(), fresh: Row[] = [];
+      for (const row of rows) {
+        const key = String(row.get(1)), origin = row.get(4), images = row.get(6);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        fresh.push({ key, role: String(row.get(2)), text: String(row.get(3)),
+          ...(typeof origin === "string" && { origin }), ...(typeof images === "number" && { images }) });
       }
-      // Measure immediately before committing the response. The operator
-      // can move or focus a link while the owner is reading history.
-      const top = detailContent.scrollTop, height = detailContent.scrollHeight;
-      const wasBottom = stick;
-      // Keep the first visible message at the same screen position when a
-      // resync replaces or grows anything above it.
-      const frame = detailContent.getBoundingClientRect().top;
-      let anchorKey: string | undefined, anchorAt = 0;
-      if (!cursor && !wasBottom) {
-        for (const node of detailContent.children) {
-          const key = (node as HTMLElement).dataset.key;
-          if (key === undefined || displayed.get(key)?.node !== node) continue;
-          const box = node.getBoundingClientRect();
-          if (box.bottom > frame) {
-            anchorKey = key;
-            anchorAt = box.top - frame;
-            break;
-          }
-        }
-      }
-      const added = cursor || wasBottom ? 0 : [...incoming.keys()].filter(key => !displayed.has(key)).length;
       const next = page.get(2) as Cursor | undefined;
-      // A refreshed head supersedes its suffix (including rewound rows).
-      // Keep a contiguous older prefix and its own continuation when the
-      // windows overlap. Never splice unrelated snapshots across a gap.
-      const first = rows.length ? displayed.get(String(rows[0].get(1)))?.node : undefined;
-      const keep = paged && !cursor && next && first && first.previousElementSibling?.hasAttribute("data-key");
-      if (!keep) oldest = next;
-      paged = !!cursor || !!keep;
-      if (oldest) {
-        const earlier = () => void load(oldest);
-        if (more) more.onclick = earlier;
-        else {
-          more = button("Earlier messages", earlier);
-          detailContent.prepend(more);
-        }
-      } else {
-        more?.remove();
-        more = undefined;
+      const shown = new Set(displayed.keys()), above = copy.fresh;
+      if (cursor) copy.older(fresh, next);
+      else {
+        copy.head(fresh, next, stick ? mostRows : undefined);
+        // Follow a gap to where the saved copy ends, within reason.
+        if (copy.rows.some(row => row.gap)) closing = gapPages;
       }
-      detailContent.querySelector(":scope > .empty-transcript")?.remove();
-      let anchor = more ? more.nextSibling : detailContent.firstChild;
-      if (!cursor) {
-        if (keep) anchor = first;
-        for (let node = anchor; node;) {
-          const after = node.nextSibling;
-          const key = (node as HTMLElement).dataset?.key;
-          if (key !== undefined) {
-            displayed.delete(key);
-            if (incoming.get(key)?.node !== node) {
-              if (node === anchor) anchor = after;
-              node.remove();
-            }
-          }
-          node = after;
-        }
-        if (latestAnswer && !displayed.has(latestAnswer.node.dataset.key!)) latestAnswer = undefined;
-        if (!anchor?.isConnected) anchor = null;
-      }
-      for (const [key, entry] of incoming) {
-        displayed.set(key, entry);
-        if (entry.node === anchor) anchor = anchor.nextSibling;
-        else detailContent.insertBefore(entry.node, anchor);
-      }
-      if (!displayed.size && !oldest) detailContent.append(element("p", "No messages yet.", "empty-transcript"));
-      if (lastAnswer >= 0) setLatestAnswer(incoming.get(String(rows[lastAnswer].get(1)))!);
+      // The person asked for older messages. Saved ones above them come first.
+      if (cursor && !above && fresh.some(({ key }) => !shown.has(key)) || copy.next === undefined) climbing = false;
+      confirmed = Date.now();
+      // The operator can move or focus a link while the owner is reading.
+      // draw() measures immediately before it commits the response.
+      if (!cursor && !stick && shown.size) arrived += fresh.filter(({ key }) => !shown.has(key)).length;
       if (!cursor && !dirty) {
         session.followThread(page, change =>
           !signal.aborted && session === viewer && selected === thread && !denied
           && applyLive(change));
       }
-      if (cursor) detailContent.scrollTop = top + detailContent.scrollHeight - height;
-      else if (wasBottom) toBottom();
-      else {
-        const anchor = anchorKey === undefined ? undefined : displayed.get(anchorKey)?.node;
-        detailContent.scrollTop = top + (anchor?.isConnected ? anchor.getBoundingClientRect().top - frame - anchorAt : 0);
-        arrived += added;
-        updatePill();
-      }
+      paintLink("live");
+      draw(!cursor);
+      keepCopy(cursor ? 5000 : 0);
       updateSend();
       if (replyable() && held().length) checkRefreshed();
       else if (replyable() && !dirty && !submitting && pendingInitialPrompt !== undefined) {
@@ -4609,28 +4859,35 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         problem = undefined;
       }
       if (!cursor) void refreshDetailTodos(session);
-      if (!replyable()) detailStatus.textContent = "Read only · " + named();
-      else online();
       const header = await title;
       if (signal.aborted || revision !== version) return;
-      if (header) detailTitle.textContent = thread.title = String(header.get(4) || "Untitled thread");
+      if (header) {
+        const name = String(header.get(4) || "Untitled thread");
+        if (name !== thread.title) {
+          detailTitle.textContent = thread.title = name;
+          keepCopy(5000);
+          keepPlace();
+        }
+      }
     } catch (error) {
       // A failed read never blocks a reply. The status says what failed.
       if (!signal.aborted && version === revision) {
         const code = error instanceof ReadError ? error.code : undefined;
         const expired = code === WireErrorCode.ERR_CURSOR_EXPIRED;
         retryPage = expired ? undefined : cursor;
-        if (expired && cursor) {
-          paged = false;
-          if (more) more.onclick = () => void load();
-        }
-        detailStatus.textContent = received ? "Couldn’t update the title · Try again"
+        if (expired && cursor) copy.expire();
+        closing = 0;
+        climbing = false;
+        stalled = !received;
+        const kept = link === "live" || confirmed === undefined ? "" : " · Saved copy from " + savedAt(confirmed);
+        say((received ? "Couldn’t update the title · Try again"
           : expired ? "History changed · Refresh to continue"
           : code === WireErrorCode.ERR_ITEM_TOO_LARGE ? "Message too large · Update the owning computer"
           : code === WireErrorCode.ERR_DEADLINE_EXCEEDED ? "History timed out · Try again"
-          : "Couldn’t load these messages · Try again";
-        if (!received && remote && error instanceof ReadError) {
-          const offline = error.code === WireErrorCode.ERR_PEER_OFFLINE;
+          : "Couldn’t load these messages · Try again") + kept);
+        if (copy.rows.some(row => row.gap)) draw();
+        if (!received && error instanceof ReadError) {
+          const offline = !!remote && error.code === WireErrorCode.ERR_PEER_OFFLINE;
           // Reread only the newest page, and only after a passing failure. A
           // failed earlier page keeps what the reader already loaded.
           if (offline || !cursor && wireRetryable[error.code as WireErrorCode]) ownerAway(offline);
@@ -4639,6 +4896,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     } finally {
       loading = false;
       if (dirty) changed();
+      else readInView();
     }
   }
 
@@ -4665,10 +4923,12 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   // The pill only scrolls. It never gates or triggers a read.
   latest.onclick = toBottom;
   refresh.onclick = () => void load(retryPage);
-  function denyRead(threadOnly = false) {
+  function denyRead(threadOnly = false, update?: string) {
     if (denied || signal.aborted) return;
     denied = true;
     strip?.clear();
+    // It said that this iPhone may not read this. An old build said nothing.
+    if (!update) void (threadOnly && selected ? saved.drop(host, remote, draftKey(selected)) : saved.drop(host));
     const purgedThread = threadOnly && selected ? route(host, selected) : undefined;
     // Another owner's summary does not need access to its messages. Its
     // gateway withdraws the row itself when this phone may not list it.
@@ -4686,7 +4946,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     updateSend();
     clearPage();
     detailTitle.textContent = threadOnly ? named() : displayName(host);
-    detailStatus.textContent = threadOnly ? "No access to this thread" : displayName(host) + " removed access";
+    say(update ?? (threadOnly ? "No access to this thread" : displayName(host) + " removed access"));
     // A thread refusal still permits local recovery. No network actions remain.
     forget();
     if (threadOnly && held().length && viewer && (viewer.scopes & 7) === 7) showHeld();
@@ -4701,8 +4961,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       forget();
       revision++;
       latest.hidden = true;
-      clearPage();
-      detailStatus.textContent = "Offline · " + named() + " · Reconnecting…";
+      working = false;
+      detach();
+      paintLink("away");
       updateSend();
       drawDetailTodos();
     }
@@ -4723,11 +4984,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       acting = acts;
       if (signal.aborted) return;
       if (nameChanged && !denied) {
-        if (away) detailStatus.textContent = "Offline · " + named() + " · Reconnecting…";
-        else if (viewer) {
-          if (replyable()) online();
-          else detailStatus.textContent = "Read only · " + named();
-        }
+        paintLink();
         updateSend();
       }
       if (!owner || next === access && !refused) return;
@@ -4741,13 +4998,54 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (held().length && !submitting) showHeld();
       if (!away) void checkDelivery();
       if (!viewer || denied || away) return updateSend();
-      if (replyable()) online();
-      else detailStatus.textContent = "Read only · " + named();
+      paintLink();
       updateSend();
     };
     remoteAccessChanged = follow;
     signal.addEventListener("abort", () => { if (remoteAccessChanged === follow) remoteAccessChanged = undefined; }, { once: true });
   }
+  // Coming back to the app, and a change of network, are each worth one
+  // prompt try before the usual wait.
+  let suspended = false, prompt = 0;
+  function redial() {
+    if (signal.aborted || denied || document.hidden) return;
+    clearTimeout(retry);
+    retry = undefined;
+    void dial();
+  }
+  function wake() {
+    if (signal.aborted || document.hidden || suspended) return;
+    if (!viewer) {
+      if (retry !== undefined) redial();
+      return;
+    }
+    prompt = Date.now();
+    viewer.checkLiveness();
+  }
+  window.addEventListener("online", wake);
+  window.addEventListener("pwragent-network-change", wake);
+  signal.addEventListener("abort", () => {
+    window.removeEventListener("online", wake);
+    window.removeEventListener("pwragent-network-change", wake);
+  }, { once: true });
+  openView = {
+    place: () => selected && !pairing ? { thread: { host: host.id, thread: selected, returnTo: returnTo && "reviewKey" in returnTo ? savedReturn(returnTo) : undefined } } : {},
+    hide() { keepCopy(0); },
+    leave() { keepCopy(0); },
+    suspend() {
+      if (suspended || denied) return;
+      suspended = true;
+      connection.abort();
+      offline();
+    },
+    resume() {
+      if (!suspended) return wake();
+      suspended = false;
+      attempts = 0;
+      redial();
+    },
+  };
+  keepPlace();
   function offline() {
     // A failed Keychain read can close the socket and also reject dial().
     if (signal.aborted || denied || retry !== undefined) return;
@@ -4763,24 +5061,26 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     clearLine();
     updateSend();
     drawDetailTodos();
-    if (!pairing) clearPage();
+    if (!pairing) detach();
     // Reconnecting recovers an outstanding receipt without submitting again.
-    detailStatus.textContent = pairing ? "Waiting for approval…" : "Offline · Reconnecting…";
+    if (pairing) say("Waiting for approval…");
+    else paintLink("offline");
+    if (suspended) return;
+    const soon = Date.now() - prompt < 4000;
+    prompt = 0;
     retry = setTimeout(() => {
       retry = undefined;
       void dial();
-    }, pairing ? 1500 : Math.min(30000, 1000 * 2 ** Math.min(5, attempts)));
+    }, pairing ? 1500 : soon ? 0 : Math.min(30000, 1000 * 2 ** Math.min(5, attempts)));
   }
   function signInRequired() {
     if (signal.aborted) return;
-    dashboard.purge(host);
-    detailStatus.textContent = "Cloudflare sign-in required";
-    detailContent.replaceChildren(element("p", host.hostname), button("Sign in", () => {
-      detailContent.replaceChildren();
-      if (pairing) detailContent.append(element("h1", "Compare on your computer"), element("code", pairing.code));
-      void dial(true);
-    }, "primary"));
+    say("Cloudflare sign-in required" + (confirmed === undefined ? "" : " · Saved copy from " + savedAt(confirmed)));
+    detailContent.append(signInNote);
+    if (stick) toBottom();
   }
+  // Until the computer's owner approves it, a new iPhone is also not known there.
+  const removed = (socket: PhoneSocket) => socket.removed && !pairing;
   async function dial(interactive = false) {
     if (signal.aborted) return;
     if (pairing && Date.now() >= pairing.expires) {
@@ -4791,16 +5091,21 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       detailStatus.textContent = "This link needs Cloudflare Access. Forget this computer and pair again.";
       return;
     }
-    const socket = new PhoneSocket(host, signal);
+    // Signing in can overtake a try that is still on its way.
+    connection.abort();
+    const own = connection = new AbortController();
+    const socket = new PhoneSocket(host, own.signal);
     try {
       const key = await vault("public", host.id);
       check(token(key) === host.device);
-      if (signal.aborted) return;
-      detailStatus.textContent = "Connecting through Cloudflare Access…";
-      if (interactive) signingIn = signal;
+      if (own.signal.aborted) return;
+      if (confirmed === undefined) say("Connecting through Cloudflare Access…");
+      else paintLink("connecting");
+      if (interactive) signingIn = own.signal;
       const ready = await socket.open(interactive).finally(() => {
-        if (signingIn === signal) signingIn = undefined;
+        if (signingIn === own.signal) signingIn = undefined;
       });
+      if (own.signal.aborted) return;
       if (!ready) {
         socket.close();
         signInRequired();
@@ -4817,25 +5122,25 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         sign: async data => from64(await vault("sign", host.id, to64(data))),
         pairingNonce: attempts++ % 4 === 0 ? pairing?.nonce : undefined,
       };
-      if (signal.aborted) return;
-      viewer = await openViewer(host, identity, signal, changed, reason => {
-        if (accessDenied(reason)) denyRead();
+      if (own.signal.aborted) return;
+      const opened = await openViewer(host, identity, own.signal, changed, reason => {
+        if (accessDenied(reason) || removed(socket)) denyRead();
         else offline();
       }, scopes => {
         if ((scopes & 3) !== 3) denyRead();
         else changed();
       });
-      if (signal.aborted || denied) return;
+      if (own.signal.aborted || denied) return;
+      viewer = opened;
+      signInNote.remove();
       if ((viewer.scopes & 3) !== 3) return denyRead();
       if (remote && !viewer.routing) {
-        denyRead(true);
-        detailStatus.textContent = "Update PwrAgent on " + displayName(host) + " to open this thread";
-        return;
+        return denyRead(true, "Update PwrAgent on " + displayName(host) + " to open this thread");
       }
       let pairedNow = false;
       if (pairing) {
         await remember([...computers.filter(item => item.id !== host.id), host]);
-        if (signal.aborted) return;
+        if (own.signal.aborted) return;
         pairing = undefined;
         pairedNow = true;
       }
@@ -4854,17 +5159,17 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       // The store keeps the receipt of a submission around this read. The stored
       // copy can predate its write or its clearing, and never replaces it.
       const busy = submitting;
-      await readPending(host);
-      if (signal.aborted || !viewer) return;
+      await Promise.all([loadLocal(host), readPending(host), restored]);
+      if (own.signal.aborted || !viewer) return;
       if (held().length) pendingInitialPrompt = undefined;
       // A reply tapped during the read is still sending and shows its own line.
       if (held().length && (busy || !submitting) && (viewer.scopes & 7) === 7) showHeld();
       attempts = 0;
       refresh.hidden = false;
-      online();
+      paintLink("reading");
       editor.value = drafts.get(draftKey(selected)) ?? "";
       // The composer does not wait for the transcript read.
-      connected = stick = true;
+      connected = true;
       updateSend();
       fit();
       void load();
@@ -4873,45 +5178,50 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         void askImages().catch(() => {});
       }
     } catch {
+      const refused = removed(socket);
       socket.close();
-      if (!signal.aborted) {
-        if (interactive && attempts === 0) signInRequired();
-        else offline();
-      }
+      if (own.signal.aborted) return;
+      if (refused) denyRead();
+      else if (interactive && attempts === 0) signInRequired();
+      else offline();
     }
   }
-  detailStatus.textContent = "Connecting…";
+  if (selected) paintLink("connecting");
+  else say("Connecting…");
   void dial(!selected);
 }
 
+let away: { at: number; timer: ReturnType<typeof setTimeout> } | undefined;
 document.addEventListener("visibilitychange", () => {
   if (startup !== "ready") {
     if (document.hidden) clearTimeout(startupTimer);
     else window.storageAvailable();
     return;
   }
-  // The system sign-in sheet can briefly background the bundled page.
-  const signing = signingIn === lifetime.signal || signingIn === detailLifetime.signal;
-  if (document.hidden && rejoin && !signing) {
+  if (document.hidden) {
+    // The system sign-in sheet can briefly background the bundled page.
+    if (away || (signingIn && !signingIn.aborted)) return;
+    // iOS can end the app at any moment from here on, without another event.
+    // What is on screen stays there for the return, and is saved for a start.
     flushDrafts();
-    const current = lifetime;
-    if (detailPane.hidden && dashboardSupervisor?.hide(() => current.abort())) return;
-    detailLifetime.abort();
-    lifetime.abort();
-    activeDashboard = undefined;
-    send.setAttribute("aria-disabled", "true");
-    content.replaceChildren();
-    detailContent.replaceChildren();
-    detailPane.hidden = true;
-    document.body.classList.remove("has-detail");
-    setBaseInert(false);
-    receipt.replaceChildren();
-    receipt.className = "";
-    footer.hidden = true;
-  } else if (!document.hidden) {
-    if (!lifetime.signal.aborted && dashboardSupervisor?.resume() === false) lifetime.abort();
-    if (lifetime.signal.aborted || detailLifetime.signal.aborted) rejoin?.();
+    keepPlace();
+    openView?.hide?.();
+    void saved.flush();
+    dashboardSupervisor?.hide();
+    away = { at: Date.now(), timer: setTimeout(() => openView?.suspend?.(), hiddenGrace) };
+    return;
   }
+  if (away) {
+    const elapsed = Date.now() - away.at;
+    clearTimeout(away.timer);
+    away = undefined;
+    if (elapsed < 0 || elapsed >= hiddenGrace) openView?.suspend?.();
+    openView?.resume?.();
+    // Storage was closed while the iPhone was locked.
+    void saved.flush();
+  }
+  activeDashboard?.refreshAges();
+  dashboardSupervisor?.resume();
 });
 
 void start();
