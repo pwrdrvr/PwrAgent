@@ -27,7 +27,7 @@ type Writer = {
   bytes: number;
   /** The newest finished message. A provider's history can list it later. */
   ended?: LiveText;
-  /** The newest text that this owner saw begin. */
+  /** The newest text this owner saw begin and has not closed. */
   begun?: string;
   /** Items whose beginning this owner missed, or whose text is complete. */
   closed: Set<string>;
@@ -122,7 +122,7 @@ export class ConnectLive {
     return state;
   }
 
-  private writer({ writers }: Thread, turn: string | undefined, item?: string) {
+  private writer({ writers }: Thread, turn: string | undefined, item?: string, starting = false) {
     const found = writers.get(turn);
     if (found && (!item || found.live?.item === item || found.closed.has(item))) return found;
     // A provider can name a pending turn after its first text, or omit
@@ -137,12 +137,11 @@ export class ConnectLive {
         }
         return writer;
       }
-      if (!turn && writers.size) {
-        // An untagged provider can start its next item between texts. An
-        // unmatched item cannot replace one already announced or streaming:
-        // another turn may have started before we attached.
-        const only = writers.size === 1 ? writers.values().next().value : undefined;
-        if (only && !only.live && (!only.begun || only.closed.has(only.begun))) return only;
+      // Only an item start proves an untagged prefix. A delta or completion
+      // must match the item above, even between texts on a single known turn.
+      if (!turn && (!starting || writers.size)) {
+        const only = starting && writers.size === 1 ? writers.values().next().value : undefined;
+        if (only && !only.live && !only.begun) return only;
         // A later suffix must still wait for history when the other items end.
         for (const writer of writers.values()) this.remember(writer, item);
         return;
@@ -197,8 +196,8 @@ export class ConnectLive {
         const state = this.open(key);
         if (!label) {
           if (item.type !== "agentMessage" && item.type !== "reasoning") return;
-          const writer = this.writer(state, turnId, item.id);
-          if (writer) writer.begun = item.id;
+          const writer = this.writer(state, turnId, item.id, true);
+          if (writer && !writer.closed.has(item.id)) writer.begun = item.id;
         } else if (state.running.size < maxItems) {
           state.running.set(item.id, { id: item.id, label, start: startedAtMs ?? this.now(), turn: turnId });
           this.step(key);
@@ -316,6 +315,7 @@ export class ConnectLive {
   }
 
   private remember(state: Writer, id: string) {
+    if (state.begun === id) state.begun = undefined;
     if (state.closed.has(id)) return;
     if (state.closed.size >= maxItems) state.closed.delete(state.closed.values().next().value!);
     state.closed.add(id);

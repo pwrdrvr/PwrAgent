@@ -126,6 +126,123 @@ function replayItems(feed: ConnectFeed, cursor: ConnectFeed["log"]["current"]) {
       .map(({ itemId, content, offset }) => [itemId, content, offset]));
 }
 
+// An idle turn proves nothing about a different producer already writing
+// when the listener attached, even if it is the only turn we observed.
+it.each(["agentMessage", "reasoning"])("rejects unseen %s tails before and between A's items", async type => {
+  const o = owner(() => ({ entries: [] }));
+  const method = type === "agentMessage" ? "item/agentMessage/delta" : "item/reasoning/textDelta";
+  try {
+    o.notify("turn/started", { turnId: "A" });
+    await o.read();
+    for (const id of ["first", "next"]) {
+      const cursor = o.feed.log.current;
+      o.notify(method, { itemId: "b-" + id, delta: "tail", contentIndex: 0 });
+      const item = { id, type: "agentMessage" };
+      o.notify("item/started", { turnId: "A", item });
+      o.notify("item/agentMessage/delta", { turnId: "A", itemId: id, delta: "Omega" });
+      o.notify("item/completed", { turnId: "A", item });
+      expect(replayItems(o.feed, cursor)).toEqual([[id, "Omega", 0]]);
+      expect(pageText((await o.read()).page)).toEqual({ [id]: "Omega" });
+    }
+  } finally {
+    o.stop();
+  }
+});
+
+it("accepts a real anonymous start after missed items evict the previous completion", async () => {
+  const o = owner(() => ({ entries: [] }));
+  try {
+    o.notify("turn/started", { turnId: "A" });
+    const prior = { id: "prior", type: "agentMessage" };
+    o.notify("item/started", { item: prior });
+    o.notify("item/completed", { item: prior });
+    await o.read();
+    const cursor = o.feed.log.current;
+    for (let i = 0; i < 513; i++) o.notify("item/agentMessage/delta", { itemId: "late-" + i, delta: "tail" });
+    const item = { id: "next", type: "agentMessage" };
+    o.notify("item/started", { item });
+    o.notify("item/agentMessage/delta", { itemId: item.id, delta: "Next" });
+    o.notify("item/completed", { item });
+    expect(replayItems(o.feed, cursor)).toEqual([["next", "Next", 0]]);
+  } finally {
+    o.stop();
+  }
+});
+
+it("does not use an anonymous completion to authorize another unseen item", async () => {
+  const o = owner(() => ({ entries: [] }));
+  try {
+    await o.read();
+    const cursor = o.feed.log.current;
+    o.notify("item/completed", { item: { id: "b1", type: "agentMessage" } });
+    o.notify("item/agentMessage/delta", { itemId: "b1", delta: "late" });
+    o.notify("item/agentMessage/delta", { itemId: "b0", delta: "tail" });
+    o.notify("item/agentMessage/delta", { itemId: "b0", delta: "語" });
+    expect([pageText((await o.read()).page), replayItems(o.feed, cursor)]).toEqual([{}, []]);
+  } finally {
+    o.stop();
+  }
+});
+
+// The producer has already written a prefix for each partial item below.
+// None of their starts reached this listener. Race their tails and completions
+// with a page read while zero, one or several unrelated writers are idle.
+it("requires an item's own beginning across scheduled idle gaps", async () => {
+  const partial = fc.record({
+    thinking: fc.boolean(), named: fc.boolean(), ended: fc.boolean(),
+    completion: fc.constantFrom("before", "after", "lost"),
+  });
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.constantFrom(0, 1, 3), fc.boolean(),
+    fc.array(partial, { minLength: 2, maxLength: 6, size: "max" }), async (scheduler, writers, between, partials) => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const clock = createSimulatedClock();
+      const o = owner(() => scheduler.schedule(Promise.resolve({ entries: [] }), "history"), scheduler);
+      const settle = async <T>(work: Promise<T>) => {
+        let done = false;
+        const result = work.finally(() => { done = true; });
+        await drainSchedulerUntil(scheduler, () => done);
+        return result;
+      };
+      try {
+        for (let i = 0; i < writers; i++) o.notify("turn/started", { turnId: "A" + i });
+        if (between && writers) {
+          o.notify("item/agentMessage/delta", { turnId: "A0", itemId: "prior", delta: "First" });
+          o.notify("item/completed", { turnId: "A0", item: { id: "prior", type: "agentMessage" } });
+        }
+        const expected = between && writers ? { prior: "First" } : {};
+        expect(pageText((await settle(o.read())).page)).toEqual(expected);
+        const cursor = o.feed.log.current;
+        const late = partials.map(async ({ thinking, named, ended, completion }, i) => {
+          const id = "b" + i, turnId = "B" + i;
+          const item = { id, type: thinking ? "reasoning" : "agentMessage" };
+          if (ended) {
+            o.notify("turn/started", { turnId });
+            o.notify("turn/cancelled", { turnId });
+          }
+          const finish = () => o.notify("item/completed", { item });
+          if (completion === "before") finish();
+          for (const delta of ["tail", "語"]) {
+            await scheduler.schedule(Promise.resolve(), id);
+            o.notify(thinking ? "item/reasoning/textDelta" : "item/agentMessage/delta",
+              { itemId: id, turnId: named ? turnId : undefined, delta, contentIndex: 0 });
+            const start = clock.monotonic();
+            clock.advance(125);
+            vi.advanceTimersByTime(clock.monotonic() - start);
+          }
+          if (completion === "after") finish();
+        });
+        const [snapshot] = await settle(Promise.all([o.read(), ...late] as const));
+        expect(pageText(snapshot.page)).toEqual(expected);
+        expect(replayItems(o.feed, cursor)).toEqual([]);
+        expect(pageText((await settle(o.read())).page)).toEqual(expected);
+      } finally {
+        o.stop();
+        clock.restore();
+        vi.useRealTimers();
+      }
+    }), { numRuns: dstRunCount(5) });
+});
+
 // B was already writing before the owner attached. Only A's beginning is known.
 it("keeps byte 11 for A when a different active producer sends an untagged tail", async () => {
   const o = owner(() => ({ entries: [] }));
@@ -213,15 +330,15 @@ it("delivers only A's continuation while a sibling's unobserved prefix waits for
   }), { numRuns: dstRunCount(5) });
 });
 
-it("streams successive untagged items after their own starts and completions", async () => {
+it.each([false, true])("streams successive untagged items after their own starts (turn observed=%s)", async observed => {
   const o = owner(() => ({ entries: [] }));
   try {
-    o.notify("turn/started", { turnId: "A" });
+    if (observed) o.notify("turn/started", { turnId: "A" });
     await o.read();
     const cursor = o.feed.log.current;
     const prompt = { id: "prompt", type: "userMessage" };
-    o.notify("item/started", { turnId: "A", item: prompt });
-    o.notify("item/completed", { turnId: "A", item: prompt });
+    o.notify("item/started", { turnId: observed ? "A" : undefined, item: prompt });
+    o.notify("item/completed", { turnId: observed ? "A" : undefined, item: prompt });
     for (const id of ["a", "next"]) {
       const item = { id, type: "agentMessage" };
       o.notify("item/started", { item });
@@ -770,6 +887,7 @@ it("counts the bytes of a long answer once, however many pushes carry it", async
   const o = owner(() => ({ entries: [said("ask", "user", "Go")] }));
   try {
     o.notify("turn/started", { turn: { id: "turn" } });
+    o.notify("item/started", { item: { id: "long", type: "agentMessage" } });
     await o.read();
     const counted = vi.spyOn(Buffer, "byteLength");
     for (let i = 0; i < 160; i++) {

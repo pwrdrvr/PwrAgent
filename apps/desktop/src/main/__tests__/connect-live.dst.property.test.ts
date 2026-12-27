@@ -175,7 +175,6 @@ async function follow([{ routed, listed, missed }, ops]: Scenario) {
         disruptions++;
         void load();
       } else if (op.kind === "sibling") {
-        if (!working || !current || current.missed) continue;
         // Producer truth includes a prefix. The observer either joined late or
         // receives a queued delta after the producer finished. History still lags.
         const id = siblings++ ? "sibling-" + siblings : "sibling";
@@ -299,6 +298,15 @@ it("keeps the answer on the phone when a missed sibling sends an untagged tail",
   follow([{ routed: true, listed: 0.5, missed: false }, [
     { kind: "write", what: "message", text: "Alpha 🎯 " }, { kind: "answer" }, { kind: "wait", ms: 600 },
     { kind: "sibling", producer: "active", named: false },
+    { kind: "write", what: "message", text: "Omega" }, { kind: "wait", ms: 600 },
+    { kind: "refresh" }, { kind: "answer" },
+  ]]));
+
+it.each([false, true])("rejects a missed sibling's tail on an idle phone (between items=%s)", between =>
+  follow([{ routed: between, listed: between ? 1 : 0, missed: false }, [
+    { kind: "answer" }, { kind: "wait", ms: 600 },
+    ...between ? [{ kind: "write", what: "message", text: "First" }, { kind: "finish" }] as const : [],
+    { kind: "sibling", producer: "active", named: false }, { kind: "wait", ms: 600 },
     { kind: "write", what: "message", text: "Omega" }, { kind: "wait", ms: 600 },
     { kind: "refresh" }, { kind: "answer" },
   ]]));
