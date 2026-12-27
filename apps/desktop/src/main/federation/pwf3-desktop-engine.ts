@@ -1663,12 +1663,16 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
       // viewer without access is refused both times. An upgrade restarts the
       // owner, and its new epoch ends the exception.
       const baseline = refusesUnchanged.has(peer) ? undefined : request.completeBaselineRevision;
-      const result = await load(baseline, base).catch(async (error: unknown) => {
+      const result = await load(baseline, base).catch((error: unknown) => {
         // A route can change after client creation. An older hop still
         // understands the ordinary workspace read and complete revision.
         if (base !== undefined && error instanceof Error && "code" in error && error.code === E.ERR_PROFILE_UNSUPPORTED) {
           return load(baseline);
         }
+        throw error;
+      }).catch(async (error: unknown) => {
+        // The compatible read through a downgraded route can itself reach
+        // a legacy owner that refuses unchanged answers.
         if (!baseline || !(error instanceof Error) || !("code" in error) || error.code !== E.ERR_SCOPE_DENIED) throw error;
         const page = await load();
         refusesUnchanged.set(peer, page.ownerEpoch);

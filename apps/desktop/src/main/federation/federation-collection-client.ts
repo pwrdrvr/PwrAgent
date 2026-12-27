@@ -182,6 +182,11 @@ export async function readFederationPinnedSnapshot(
           }
           const pageRevision = JSON.stringify([page.ownerEpoch, page.generation, page.queryKey, page.countsRevision]);
           ownerEpoch = page.ownerEpoch;
+          // A relay can reconnect between two root batches. Never publish
+          // rows or install proofs collected from different owner processes.
+          if (observedEpoch !== undefined && observedEpoch !== ownerEpoch) {
+            throw new Error("Pinned navigation owner changed between root batches.");
+          }
           if (page.unchanged) {
             if (!baseline || cursor || page.protocol !== 2 || !page.complete || page.nextCursor !== undefined
               || page.rangeUnchanged || page.entries.length || page.directories?.length || page.modelGroups?.length

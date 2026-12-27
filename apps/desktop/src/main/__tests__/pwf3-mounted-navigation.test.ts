@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
 import { expect, it, onTestFinished, vi } from "vitest";
+import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
+import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import type {
-  FederationNavigationPageRequest, NavigationQueryRequest, NavigationThreadSummary,
+  FederationNavigationPageRequest, NavigationQueryPage, NavigationQueryRequest, NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
 import { NavigationQueryStore } from "../app-server/navigation-query-store";
 import { readFederationPinnedSnapshot } from "../federation/federation-collection-client";
@@ -14,7 +16,7 @@ const target = { scope: "remote" as const, instanceId: "owner" };
 const ref = (threadId: string) => buildFederatedThreadRef({ backend: "codex", instanceId: "owner", threadId });
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 
-async function mounted(routed: boolean, size: number, version?: number) {
+async function mounted(routed: boolean, size: number, version?: number, answer = (page: NavigationQueryPage) => page) {
   const graph = await network(routed, false, undefined, undefined, version);
   const store = new NavigationQueryStore();
   // Distinct titles and repeated project metadata put 94 rows near the
@@ -27,12 +29,12 @@ async function mounted(routed: boolean, size: number, version?: number) {
   }));
   let observedAt = 0;
   Object.assign(graph.owner.desktop.backend, {
-    getNavigationQueryPage: async (request: NavigationQueryRequest) => store.readPage({
+    getNavigationQueryPage: async (request: NavigationQueryRequest) => answer(await store.readPage({
       scopeKey: "viewer", request,
       loadIndex: async () => ({
         observedAt: ++observedAt, coverage: { state: "complete" }, directories: [], threads: rows.slice(),
       }),
-    }),
+    })),
   });
   // Measure the owner's encoded RPC_OK frames, before record sealing.
   // On a routed connection this is the owner-to-gateway link.
@@ -192,6 +194,26 @@ it("falls back to the complete proof when a relay's next link drops to v17", asy
   await reconnect();
   await refresh();
   expect(received).toEqual([0]);
+  await refresh(5);
+  expect(received).toEqual([6]);
+});
+
+it("recovers when a downgraded relay reaches an owner refusing unchanged answers", async () => {
+  let refused = 0;
+  const { received, refresh, reconnect, gateway } = await mounted(true, 6, undefined, page => {
+    if (page.unchanged) {
+      refused++;
+      throw new CommandError(WireErrorCode.ERR_SCOPE_DENIED);
+    }
+    return page;
+  });
+  gateway!.carrier.profiles = new Map(gateway!.carrier.profiles).set(2, 17);
+  await reconnect();
+  await refresh();
+  expect(received).toEqual([6]);
+  await refresh();
+  expect(received).toEqual([6]);
+  expect(refused).toBe(1);
   await refresh(5);
   expect(received).toEqual([6]);
 });
