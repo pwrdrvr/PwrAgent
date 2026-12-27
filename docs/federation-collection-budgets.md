@@ -175,6 +175,40 @@ reads make zero SQLite commits. The limits cover the returned index, not SQLite'
 internal JSON parsing or JavaScript heap overhead. `remote-thread-pins-store.test.ts`
 and `navigation-query-write-budget.test.ts` enforce these boundaries.
 
+### Mounted remote pins and watched rows
+
+The viewer reads pins and watched rows together, in batches of up to 100
+roots per owner. A scoped rename outside a known group needs no read. A
+broader notice can change membership, so the viewer revalidates the group.
+The complete revision acknowledges an unchanged group. With THREADS_CORE
+v18 on every hop, each changed page can reuse entries from the same viewer's
+previous page. The owner still projects the current group and the viewer
+still checks missing pins against the archive separately.
+
+`pwf3-mounted-navigation.test.ts` measures the owner's encoded RPC_OK frames
+before record sealing. On a warm single-page group, one rename must send one
+row and less than 2 KiB on both direct and relayed reads. The budget includes
+the header, fresh metadata, order and reuse instructions. A burst of 24 edits
+inside one refresh window must deliver the final title in two replies totaling
+less than 4 KiB.
+
+A local comparison used 93 synthetic pins and one watched row with distinct
+titles and shared directory metadata. After loading the group, 16 successive
+renames alternated between pins and the watched row. Each route made 16
+requests. The table counts only the owner link, with Zstd enabled.
+
+| Route | THREADS_CORE | Request bytes | Changed rows | Unchanged rows sent | Reply bytes before compression | Encoded reply bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| Direct | 17 | 4,814 | 16 | 1,488 | 2,285,784 | 525,426 |
+| Direct | 18 | 5,412 | 16 | 0 | 31,895 | 15,045 |
+| Gateway | 17 | 5,399 | 16 | 1,488 | 2,285,784 | 525,342 |
+| Gateway | 18 | 5,849 | 16 | 0 | 31,895 | 15,021 |
+
+The complete unchanged acknowledgement was 235 bytes on both versions.
+The initial full reply grew from 32,814 to 32,850 bytes with its page token.
+Frame sizes can vary with generated identifiers and compression. These
+measurements exclude QUIC, encryption and network overhead.
+
 ### Main-window paged state
 
 `NavigationWindowQueries` drives the main and remote renderer paged state. It schedules every explicitly demanded resource with four concurrent reads,
