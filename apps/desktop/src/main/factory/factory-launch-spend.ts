@@ -20,22 +20,22 @@ function amount(usd: number, round = Math.ceil) {
 
 const utcDay = (now: number) => Math.floor(now / 86_400_000);
 
-/** Reserved plus settled charges for the current UTC day. */
-export function factorySpentTodayUsd(store: Pick<ReturnType<typeof createFactoryLaunchSpendStorage>, "used">, project: string, now: number) {
-  return store.used(project, utcDay(now)) / 1_000_000;
-}
-
 export function factoryLaunchSpend(
   store: ReturnType<typeof createFactoryLaunchSpendStorage>,
   read: (project: string, thread: string, charge: Pick<Admission, "kind" | "planDigest">) => Promise<{ spendUsd: number; planDigest: string } | undefined>,
   clock = Date.now,
   /** The fleet limit in force right now. It can drop while the setup is being read. */
   currentLimitUsd?: (project: string) => number | undefined,
+  /** Everything Factory has used today, from the reading that every view shows. */
+  usedTodayUsd?: (project: string, now: number) => number,
 ) {
   const day = () => utcDay(clock());
+  /** Autopilot's part of today's cost, which the ledger does not hold. */
+  const other = (project: string) => usedTodayUsd
+    ? Math.max(0, amount(usedTodayUsd(project, clock())) - store.used(project, day())) : 0;
   return {
     remaining(project: string, dailyUsd: number) {
-      return Math.max(0, amount(dailyUsd, Math.floor) - store.used(project, day())) / 1_000_000;
+      return Math.max(0, amount(dailyUsd, Math.floor) - store.used(project, day()) - other(project)) / 1_000_000;
     },
     async reserveSpend({ projectKey, threadRef, claimId, planDigest, maxUsd, kind }: Admission) {
       const reserved = amount(maxUsd);
@@ -43,7 +43,7 @@ export function factoryLaunchSpend(
       if (!projectKey || !threadRef || !claimId || !current || !planDigest || planDigest !== current.planDigest
         || !(current.spendUsd > 0)) throw new Error("Factory spending is paused or the provider plan changed");
       const key = createHash("sha256").update(claimId).digest("hex");
-      store.reserve({ project: projectKey, day: day(), claim: key, plan: planDigest, thread: threadRef, kind, reserved,
+      store.reserve({ project: projectKey, day: day(), claim: key, plan: planDigest, thread: threadRef, kind, reserved, other: other(projectKey),
         limit: amount(Math.min(current.spendUsd, currentLimitUsd?.(projectKey) ?? Infinity), Math.floor) });
       // Keep the full reservation on interrupted or unpriced operations.
       // Only a confirmed final charge can release the unused balance.

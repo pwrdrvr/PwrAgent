@@ -222,6 +222,8 @@ export interface FactoryProjectSetupSnapshot {
   eligibleThreadRefs: string[];
   assignment: FactoryProjectWorkflowAssignment;
   automation: FactoryProjectAutomation;
+  /** Every daily limit. `automation.spendUsd` is the lowest. */
+  dailyLimits?: import("./factory-budget").FactoryDailyLimit[];
   openPrAuthority: FactoryOpenPrAuthority;
   workflow: ResolvedProjectWorkflow;
   profileWorkflow: ResolvedProjectWorkflow;

@@ -15,7 +15,7 @@ import { SetupProposalStore } from "@pwragent/sqlite-storage/setup-proposal-stor
 import type { GithubPrLiveSnapshot } from "../factory/factory-autopilot-live-pr";
 import { factoryDecisionAuthority } from "../factory/factory-decision-authority";
 import { factoryLaunchAuthority } from "../factory/factory-launch-authority";
-import { factorySpentTodayUsd } from "../factory/factory-launch-spend";
+import { readFactoryCost } from "@pwragent/owner-core/factory-day-cost";
 import {
   factoryModelPlan, operatorProjectSetup, projectSetupSnapshot, type FactorySetupEnvironment,
 } from "../factory/factory-project-setup";
@@ -136,9 +136,14 @@ async function harness(toml = jevModels() + accounts + project()) {
     // No coding provider is verified, so nothing here can satisfy the full cost confirmation.
     modelPlan: (choices) => factoryModelPlan(choices, [], decision(choices.decision)),
     jevModel: binding(false)?.model, decisionRevision: (model) => decision(model)?.accountRevision,
-    spentTodayUsd: spent(),
+    costToday: cost(),
   });
-  const spent = () => factorySpentTodayUsd(new SqliteFactoryLaunchSpendStore(db), key, Date.now());
+  const cost = () => readFactoryCost({
+    listRunsUpdatedSince: () => [],
+    readLaunchCharges: (project, from, to) => new SqliteFactoryLaunchSpendStore(db).charges(project, from, to),
+  }, key, Date.now());
+  /** Reservations count until a final charge is confirmed. */
+  const spent = () => cost().usedUsd;
   const engine = createFactorySetupReconciler({
     readRegisteredPolicy, environment, head: async () => head, skills: async () => [],
     async save({ assignment, revision, grants, decisionRevision, preserveTracking, fleetScope }) {

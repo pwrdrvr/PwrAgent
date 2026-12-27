@@ -1,4 +1,5 @@
 import { FACTORY_LAUNCH_REQUEST_CEILINGS, FactoryDailyLimitReached } from "@pwragent/shared/factory-workflow";
+import type { FactoryLaunchCharges } from "@pwragent/owner-core/factory-day-cost";
 import type { StateDb } from "./state-db";
 
 /** One indexed total per project and UTC day. Claims outlive midnight so
@@ -11,6 +12,23 @@ export class SqliteFactoryLaunchSpendStore {
       .pluck().get(project, day) as number | undefined ?? 0;
   }
 
+  /** Charges reserved on these UTC days, in the shape every cost view and cap reads. */
+  charges(project: string, fromDay: number, toDay: number): FactoryLaunchCharges {
+    const used = this.state.raw.prepare("SELECT COALESCE(SUM(micros), 0) FROM factory_launch_days WHERE project = ? AND day BETWEEN ? AND ?")
+      .pluck().get(project, fromDay, toDay) as number;
+    const rows = this.state.raw.prepare(`
+      SELECT thread, SUM(CASE WHEN actual IS NULL THEN reserved ELSE 0 END) AS held,
+        SUM(CASE WHEN kind != 'decision' THEN COALESCE(actual, reserved) ELSE 0 END) AS turns
+      FROM factory_launch_spend INDEXED BY factory_launch_spend_day
+      WHERE project = ? AND day BETWEEN ? AND ? GROUP BY thread
+    `).all(project, fromDay, toDay) as { thread: string; held: number; turns: number }[];
+    return {
+      usedMicros: used,
+      heldMicros: rows.reduce((sum, row) => sum + row.held, 0),
+      turnMicrosByThread: new Map(rows.map((row) => [row.thread, row.turns])),
+    };
+  }
+
   read(project: string, claim: string) {
     return this.state.raw.prepare("SELECT day, reserved, actual FROM factory_launch_spend WHERE project = ? AND claim = ?")
       .get(project, claim) as { day: number; reserved: number; actual: number | null } | undefined;
@@ -19,8 +37,10 @@ export class SqliteFactoryLaunchSpendStore {
   reserve(input: {
     project: string; day: number; claim: string; plan: string; thread: string; kind: string;
     reserved: number; limit: number;
+    /** Factory cost today that this ledger does not hold. It uses up the limit but is not a charge here. */
+    other?: number;
   }) {
-    const { project, day, claim, plan, thread, kind, reserved, limit } = input;
+    const { project, day, claim, plan, thread, kind, reserved, limit, other = 0 } = input;
     const refused = (message: string, dollars?: "spent" | "turn") =>
       new FactoryDailyLimitReached(message, (day + 1) * 86_400_000, dollars);
     this.write(() => {
@@ -31,7 +51,7 @@ export class SqliteFactoryLaunchSpendStore {
       if (excess) throw new Error("This provider plan exceeded its bound. Review its cost guarantee before using a new plan.");
       const total = this.used(project, day) + reserved;
       if (reserved > limit) throw refused("One turn can cost more than the daily limit", "turn");
-      if (total > limit) throw refused("Factory daily budget exceeded", "spent");
+      if (total + other > limit) throw refused("Factory daily budget exceeded", "spent");
       const prior = this.state.raw.prepare("SELECT turns, decisions FROM factory_launch_threads WHERE project = ? AND day = ? AND thread = ?")
         .get(project, day, thread) as { turns: number; decisions: number } | undefined;
       if (!prior) {

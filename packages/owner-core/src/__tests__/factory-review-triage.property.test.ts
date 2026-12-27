@@ -938,10 +938,14 @@ describe("factory review triage properties & MBT", () => {
         checksState: "passed",
       });
 
-      // Earlier Builder/Verifier spend = $2.00
+      // Earlier Verifier spend = $2.00
       engine.applyEvent(projectKey, attached.run.id, {
-        kind: "spend_recorded",
-        totalSpendUsd: 2.0,
+        kind: "verifier_completed",
+        headOid: HEADS[0],
+        passed: true,
+        artifacts: [],
+        detail: "ok",
+        spendUsd: 2.0,
         at: ++clock,
       });
 

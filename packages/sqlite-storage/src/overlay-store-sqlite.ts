@@ -6813,6 +6813,38 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   }
 
   /**
+   * List-price micros of turns that started since `sinceMs`, by `backend:threadId`.
+   * Subagent usage rolls up to its parent thread. Each usage line counts once,
+   * for its own thread when both are requested. A turn belongs to the time it
+   * started, as a launch reservation does, even when its usage arrives later.
+   */
+  readThreadsUsageMicrosSince(
+    threads: readonly { backend: AppServerBackendKind; threadId: string }[], sinceMs: number,
+  ): Map<string, number> {
+    const totals = new Map<string, number>();
+    const counted = new Set<string>();
+    const columns = `SELECT line.usage_line_id AS id, line.total_cost_micros AS micros FROM thread_usage_lines line`;
+    const started = `LEFT JOIN thread_usage_turns turn ON turn.usage_turn_id = line.usage_turn_id`;
+    const priced = `line.created_at >= ? AND line.status != 'superseded' AND line.price_status = 'priced'
+      AND line.currency = 'USD' AND COALESCE(turn.started_at, line.created_at) >= ?`;
+    const own = this.stateDb.raw.prepare(`${columns} INDEXED BY idx_thread_usage_lines_read_thread ${started}
+      WHERE line.backend = ? AND line.thread_id = ? AND ${priced}`);
+    const children = this.stateDb.raw.prepare(`${columns} INDEXED BY idx_thread_usage_lines_read_parent ${started}
+      WHERE line.backend = ? AND line.parent_thread_id = ? AND ${priced}`);
+    for (const statement of [own, children]) {
+      for (const { backend, threadId } of threads) {
+        const key = `${backend}:${threadId}`;
+        for (const row of statement.all(backend, threadId, sinceMs, sinceMs) as { id: string; micros: number }[]) {
+          if (counted.has(row.id)) continue;
+          counted.add(row.id);
+          totals.set(key, (totals.get(key) ?? 0) + row.micros);
+        }
+      }
+    }
+    return totals;
+  }
+
+  /**
    * Records the operator's disposition of this thread's tool-output incident.
    * `firstWarningAt` is written once and never moved forward, so the cost
    * window the notice reports stays anchored to the first warning even after
@@ -16888,6 +16920,7 @@ export type OverlayStoreLike = Pick<
   readLocalThreadAttachmentsForPr?: SqliteOverlayStore["readLocalThreadAttachmentsForPr"];
   listLocalThreadPullRequestAttachments?: SqliteOverlayStore["listLocalThreadPullRequestAttachments"];
   readThreadsSpendUsd?: SqliteOverlayStore["readThreadsSpendUsd"];
+  readThreadsUsageMicrosSince?: SqliteOverlayStore["readThreadsUsageMicrosSince"];
   markThreadsSeen?: SqliteOverlayStore["markThreadsSeen"];
   setThreadsPin?: SqliteOverlayStore["setThreadsPin"];
   setThreadsLock?: SqliteOverlayStore["setThreadsLock"];

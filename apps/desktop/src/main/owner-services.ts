@@ -30,6 +30,7 @@ import { factoryDispatchThread, resolveFactoryDispatchBackend } from "./factory/
 import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
 import { createOwnerFactoryAutopilot } from "./factory/factory-autopilot-runtime";
+import { readOwnerFactoryCost } from "./factory/factory-cost";
 import {
   createFactoryDeliveryLoopRuntime,
   type FactoryDeliveryLoopRuntime,
@@ -1016,21 +1017,18 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     readGuardsBatch: async (lookups) => evaluateProjectAutopilotGuardsBatch(lookups),
     resolveLinkedThreads: linkedThreads.readSnapshot,
     resolveLinkedThreadRefs: linkedThreads.readRefs,
-    readRunSpendUsd: (run) => {
-      const threadRefs = [
-        run.threads.spec,
-        run.threads.builder,
-        run.threads.verifier,
-        run.threads.reviewer,
-        run.threads.steward,
-        run.linkedThread?.threadRef,
-      ].filter((ref): ref is string => Boolean(ref));
-      const parsedThreads = threadRefs
-        .map((ref) => parseThreadUrl(ref))
-        .filter((parsed): parsed is { backend: AppServerBackendKind; threadId: string } =>
-          Boolean(parsed?.backend && parsed.threadId));
-      if (parsedThreads.length === 0) return undefined;
-      return getDesktopOverlayStore().readThreadsSpendUsd?.(parsedThreads);
+    readCost: readOwnerFactoryCost,
+    readThreadEstimateUsd: (thread) => getDesktopOverlayStore().readThreadsSpendUsd?.([thread]) ?? 0,
+    readSpendingAuthority: async (projectKey) => {
+      const config = getDesktopConfigStore().read("factory");
+      const repositoryKey = Object.keys(config.fleet ?? {}).length
+        ? await service.resolveCanonicalRepositoryKeyForProject(projectKey).catch(() => undefined) : undefined;
+      return {
+        setupUsd: config.workflowLibrary?.assignments[projectKey]?.automation?.spendUsd,
+        fleetUsd: factoryFleetSpendLimit(
+          config, { projectKey, repositoryKey }, federationRuntime.localFederationInstanceId() ?? "",
+        ),
+      };
     },
     snoozeThread: async ({ threadRef, snoozedUntil }) => {
       const parsed = parseThreadUrl(threadRef);
@@ -1823,7 +1821,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     federation: federationRuntime,
     config: getDesktopConfigStore(),
     settings: getDesktopSettingsService(),
-    spend: { used: (projectKey, day) => createFactoryLaunchSpendStorage().used(projectKey, day) },
+    usedTodayUsd: (projectKey) => readOwnerFactoryCost(projectKey).usedUsd,
     workHolders: createFactoryWorkHolderStorage(),
     placedWork: async (repositoryKeys) => await heldWork.placedWork(repositoryKeys),
     localLabel: () => getDesktopConfigStore().read("federation").instanceLabel?.trim()
@@ -1854,6 +1852,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     leaseHeld: factoryLeaseHeld,
     store: createFactoryLaunchSpendStorage(),
     readSetup: readLaunchSetup,
+    usedTodayUsd: (projectKey, now) => readOwnerFactoryCost(projectKey, now).usedUsd,
     currentLimitUsd: (projectKey) => factoryFleetSpendLimit(
       getDesktopConfigStore().read("factory"), { projectKey }, federationRuntime.localFederationInstanceId() ?? "",
     ),

@@ -3362,6 +3362,7 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
       ) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS factory_launch_overrun ON factory_launch_spend(project, plan)
         WHERE actual > reserved;
+      CREATE INDEX IF NOT EXISTS factory_launch_spend_day ON factory_launch_spend(project, day);
       CREATE TABLE IF NOT EXISTS factory_thread_continuations (
         thread_key TEXT PRIMARY KEY,
         backend TEXT NOT NULL,

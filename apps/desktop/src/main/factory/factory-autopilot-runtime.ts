@@ -41,6 +41,10 @@ import {
   factoryPrImportDecision,
   normalizeFactoryPrImportPolicy,
 } from "@pwragent/shared/factory-projection";
+import {
+  factoryDayBudget, factoryLinkedThread, factoryPolicyDailyLimits, factoryRunCostUsd, type FactoryCostThread,
+} from "@pwragent/owner-core/factory-day-cost";
+import { effectiveFactoryDailyLimit, type FactoryDailyLimit, type FactoryDayCost } from "@pwragent/shared/factory-budget";
 import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import {
   FACTORY_REVIEW_COMMIT_LEDGER_LIMIT,
@@ -448,7 +452,12 @@ export interface FactoryAutopilotRuntimeOptions {
     prUrls: readonly (string | undefined)[],
   ) => Promise<Record<string, FactoryLinkedThreadInfo>> | Record<string, FactoryLinkedThreadInfo>;
   resolveLinkedThreadRefs?: (prUrls: readonly (string | undefined)[]) => ReadonlyMap<string, FactoryLinkedThreadRef>;
-  readRunSpendUsd?: (run: FactoryRun) => Promise<number | undefined> | number | undefined;
+  /** The owner's one cost reading, which the launch ledger's caps share. */
+  readCost?: (projectKey: string, now: number, days?: number) => FactoryDayCost;
+  /** A thread's lifetime list price. For display only. */
+  readThreadEstimateUsd?: (thread: FactoryCostThread) => number;
+  /** The amount in Project setup and this machine's fleet share. */
+  readSpendingAuthority?: (projectKey: string) => Promise<{ setupUsd?: number; fleetUsd?: number }>;
   snoozeThread?: (params: { threadRef: string; snoozedUntil: number | null }) => Promise<void>;
   closePrAndSettle?: (params: {
     projectKey: string;
@@ -1244,7 +1253,12 @@ function mapMergeState(state: string | undefined): FactoryPrMergeableState | und
 export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOptions): FactoryAutopilotRuntime {
   const store = options.store ?? createFactoryAutopilotStorage();
   const now = options.now ?? Date.now;
-  const engine = new FactoryAutopilotEngine(store, { now, operatorLandingOnly: true });
+  // The limits behind the last policy read, so a cap and the views beside it use the same amount.
+  const dailyLimits = new Map<string, FactoryDailyLimit[]>();
+  const engine = new FactoryAutopilotEngine(store, {
+    now, operatorLandingOnly: true, readCost: options.readCost,
+    dailySpendCapUsd: (projectKey) => effectiveFactoryDailyLimit(dailyLimits.get(projectKey) ?? [])?.usd,
+  });
   const resolveProjectDir = options.resolveProjectDir ?? registeredFactoryProject;
   const resolveProjectRepository = options.resolveProjectRepository ?? (async (projectKey: string) => {
     const remoteRepo = parseRemoteFactoryProjectKey(projectKey);
@@ -1270,10 +1284,17 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
   }
 
   async function readPolicy(projectKey: string): Promise<ParsedFactoryPolicy> {
-    const [result, shared] = await Promise.all([
+    const [result, shared, authority] = await Promise.all([
       readProjectPolicy(projectKey),
       // An unreadable project must not lose its isolation.
       options.isSharedProject?.(projectKey).catch(() => true),
+      options.readSpendingAuthority?.(projectKey),
+    ]);
+    const { setupUsd, fleetUsd } = authority ?? {};
+    dailyLimits.set(projectKey, [
+      // $0 in setup authorizes no launch turns. It was never a limit on Autopilot.
+      ...setupUsd ? [{ source: "setup" as const, usd: setupUsd }] : [],
+      ...factoryPolicyDailyLimits(result.policy, options.readLocalPolicy?.(projectKey)?.dailySpendUsd, fleetUsd),
     ]);
     return shared ? { ...result, policy: requireSharedProjectIsolation(result.policy) } : result;
   }
@@ -1326,13 +1347,15 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     const project = inventorySource === "sync_inventory"
       ? knownProjects.get(projectKey)
       : rememberProject(projectKey, repository, inventorySource === "snapshot" ? repository : undefined);
-    const snapshot = engine.readProjectSnapshot({
+    const { cost, ...read } = engine.readProjectSnapshot({
       projectKey,
       repository: repository ?? project?.repository,
       policy,
       policyWarnings: warnings,
     });
-    // Hydrate linked local threads FIRST so operator-linked thread spend is visible during spend sync.
+    const snapshot: FactoryAutopilotProjectSnapshot = {
+      ...read, budget: factoryDayBudget(cost, dailyLimits.get(projectKey) ?? []),
+    };
     // An action may target a run from a previous origin. Keep inventory-only
     // links for the repository the board last requested or synchronized.
     const inventoryRepository = inventorySource ? repository : undefined;
@@ -1348,44 +1371,16 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
         return linkedThread ? { ...run, linkedThread } : run;
       });
     }
-    if (options.readRunSpendUsd) {
-      let spendChanged = false;
-      for (const run of snapshot.runs) {
-        const hasAnyThread = Boolean(
-          run.threads.spec
-          || run.threads.builder
-          || run.threads.verifier
-          || run.threads.reviewer
-          || run.threads.steward
-          || run.linkedThread?.threadRef,
-        );
-        if (!hasAnyThread) continue;
-        try {
-          const observedSpend = await options.readRunSpendUsd(run);
-          if (typeof observedSpend === "number" && Number.isFinite(observedSpend) && observedSpend > run.spendUsd) {
-            const updated = engine.applyEvent(projectKey, run.id, {
-              kind: "spend_recorded",
-              totalSpendUsd: observedSpend,
-              at: now(),
-            });
-            if (updated.changed) {
-              run.spendUsd = updated.run.spendUsd;
-              spendChanged = true;
-            }
-          }
-        } catch {
-          // Non-fatal spend sync failure.
-        }
-      }
-      if (spendChanged) {
-        snapshot.todaySpendUsd = engine.readProjectSnapshot({
-          projectKey,
-          repository: snapshot.repository,
-          policy,
-          policyWarnings: warnings,
-        }).todaySpendUsd;
-      }
-    }
+    const { readThreadEstimateUsd } = options;
+    snapshot.runs = snapshot.runs.map((run) => {
+      // The operator's own thread is an estimate beside the run, never a Factory cost.
+      const linked = readThreadEstimateUsd && factoryLinkedThread(run);
+      return {
+        ...run,
+        spendUsd: factoryRunCostUsd(run, readThreadEstimateUsd),
+        ...(linked ? { linkedThreadEstimateUsd: readThreadEstimateUsd(linked) } : {}),
+      };
+    });
     snapshot.prImport = normalizeFactoryPrImportPolicy(options.readLocalPolicy?.(projectKey)?.prImport);
     return snapshot;
   }

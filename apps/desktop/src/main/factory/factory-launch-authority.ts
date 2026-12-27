@@ -11,6 +11,7 @@ type Ports = {
   primaryRepository(projectKey: string): Promise<string | undefined>;
   store: Parameters<typeof factoryLaunchSpend>[0];
   currentLimitUsd?(projectKey: string): number | undefined;
+  usedTodayUsd?(projectKey: string, now: number): number;
 };
 
 /** What stops Factory for the whole project. The authority refuses exactly when this answers. */
@@ -65,7 +66,8 @@ export function factoryLaunchAuthority(ports: Ports) {
     if (!current) return;
     const calls = kind === "decision" ? approvedDecisionCalls(current) : undefined;
     return calls?.planDigest === planDigest ? calls : confirmedAutomation(current);
-  }, Date.now, (projectKey) => ports.currentLimitUsd?.(projectKey));
+  }, Date.now, (projectKey) => ports.currentLimitUsd?.(projectKey),
+  ports.usedTodayUsd && ((projectKey, now) => ports.usedTodayUsd!(projectKey, now)));
   return {
     readAutomation,
     /** One setup read explains `readAutomation` for every thread in the project. It grants nothing. */
