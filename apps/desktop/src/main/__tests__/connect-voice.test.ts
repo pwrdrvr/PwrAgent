@@ -36,6 +36,17 @@ async function waitingKey(gateway: VoiceGateway, kind: string) {
   return (value.items as { kind: string; key: string }[]).find(item => item.kind === kind)!.key;
 }
 
+it("offers voice on the paired gateway without forwarding it to the desktop owner", async () => {
+  const gateway = await voiceGateway();
+  const phone = await gateway.dial(3n);
+  expect(phone.viewer.voice).toBe(true);
+  expect(phone.session.profiles?.get(13)).toBe(16);
+  expect(gateway.peer.client.profiles?.get(13)).toBe(14);
+  await expect(phone.viewer.read("connect.voice", new Map([[1, "status"]]), gateway.remote)).rejects.toThrow("Invalid PWF3 value");
+  expect(await send(phone, { tag: "status" })).toMatchObject({ state: "ready" });
+  expect(gateway.voice.state.started).toBe(0);
+});
+
 it("carries the offer, the answer, the words and the end of one call", async () => {
   const gateway = await voiceGateway();
   const phone = await gateway.dial();

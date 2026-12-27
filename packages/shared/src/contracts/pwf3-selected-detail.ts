@@ -284,6 +284,7 @@ const pageValues = row({
 export const selectionRequest = row({
   includeWorkspaceConfiguration: opt(bool), workspaceDirectoryScope: opt(one("primary", "all")),
   probeWorkingStates: opt(bool), knownRevision: opt(id), collection: opt(row({ name: collectionName, cursor: opt(id) })),
+  inspection: opt(yes),
 });
 export const selection = row({
   identity: one("present", "archived", "unresolved", "deleted", "denied"), readiness: one("ready", "failed"),
@@ -294,4 +295,12 @@ export const selection = row({
     name: collectionName, revision: id, complete: bool, nextCursor: opt(id), values: pageValues,
   }), "one matching collection and continuation", p =>
     Object.keys(p.values).length === 1 && Object.hasOwn(p.values, p.name) && p.complete === !p.nextCursor)),
+  // Only on explicit metadata reads. Never transmit the pending prompt or a failure log.
+  inspection: opt(row({
+    pending: bool,
+    lastError: opt(row({
+      turnId: id, message: text(16384), occurredAt: opt(u53), errorCode: opt(union(label, signed)),
+      codexErrorInfo: opt(label), httpStatusCode: opt(u32),
+    })),
+  })),
 });

@@ -4,7 +4,7 @@ import { incomingRoute, outgoingRoute, type CollectionRoute } from "@pwragent/fe
 import { failure } from "@pwragent/federation/pwf3/cbor";
 import { decodeWireError, encodeWireError, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
-import { PWF3_SCHEDULED_RETURN_VERSION, WireErrorCode as E, wireRetryable, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_SCHEDULED_RETURN_VERSION, Pwf3CoreFeature, WireErrorCode as E, wireRetryable, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { describe, descriptionFor, detail, ProfileId } from "@pwragent/shared/contracts/pwf3-registry";
 import { withPullRequestThreadsVersion } from "@pwragent/shared/contracts/pwf3-navigation-fields";
 import { decodeValue, encodeValue, SchemaError } from "@pwragent/shared/contracts/pwf3-schema";
@@ -14,9 +14,17 @@ type Result = Pwf3IpcResult<DescribeResult>;
 export type RelayDescribe = (route: CollectionRoute, budget: number, request: DescribeRequest,
   signal: AbortSignal) => Promise<Result>;
 
-function denied(session: Session, scopes: bigint) {
-  if (!(scopes & 1n)) return E.ERR_SCOPE_DENIED;
-  if (!session.profiles?.get(ProfileId.THREADS_CORE)) return E.ERR_PROFILE_UNSUPPORTED;
+function requiredScopes(request: DescribeRequest) {
+  return request.selection?.inspection ? 3n : 1n;
+}
+
+function denied(session: Session, scopes: bigint, request: DescribeRequest) {
+  const required = requiredScopes(request);
+  if ((scopes & required) !== required) return E.ERR_SCOPE_DENIED;
+  if (!session.profiles?.get(ProfileId.THREADS_CORE)
+    || (request.selection?.inspection && !(session.features & Pwf3CoreFeature.CORE_THREAD_INSPECTION))) {
+    return E.ERR_PROFILE_UNSUPPORTED;
+  }
 }
 
 export class DescribeRpc {
@@ -29,7 +37,7 @@ export class DescribeRpc {
   }
 
   async read(request: DescribeRequest, budget: number, signal: AbortSignal, route?: CollectionRoute): Promise<Result> {
-    const code = denied(this.session, this.session.peerReceiveScopes);
+    const code = denied(this.session, this.session.peerReceiveScopes, request);
     if (code) return failure(code);
     if (this.session.signal.aborted) return failure(E.ERR_PEER_DISCONNECTED);
     if (signal.aborted) return failure(E.ERR_CANCELLED);
@@ -63,7 +71,7 @@ export class DescribeRpc {
       } else {
         const payload = body(frame.payload);
         const value = decodeValue(descriptionFor(call.request), payload.get(1));
-        const code = denied(this.session, this.session.peerReceiveScopes);
+        const code = denied(this.session, this.session.peerReceiveScopes, call.request);
         if (frame.frameType !== 2 || payload.size !== 1 || frame.payload[0] !== 0xa1 || frame.payload[1] !== 1) {
           call.finish(failure());
           return true;
@@ -91,13 +99,13 @@ export class DescribeRpc {
     let result: Result;
     try {
       const request = decodeValue(describe, envelope.get(3));
-      const route = incomingRoute(this.session, envelope.get(5), 1n);
-      const code = denied(this.session, this.session.receiveScopes);
+      const route = incomingRoute(this.session, envelope.get(5), requiredScopes(request));
+      const code = denied(this.session, this.session.receiveScopes, request);
       if (code) result = failure(code);
       else if (!route) result = await serve(request);
       else if (relay) result = await relay(route, uint(envelope.get(2)), request, signal);
       else result = failure(E.ERR_SCOPE_DENIED);
-      const revoked = denied(this.session, this.session.receiveScopes);
+      const revoked = denied(this.session, this.session.receiveScopes, request);
       if (revoked) result = failure(revoked);
     } catch (error) {
       const code = error instanceof Error && "code" in error && typeof error.code === "number"

@@ -420,6 +420,35 @@ it("keeps an answer to the same question when its request changed while the app 
   expect(detail.querySelector("textarea").value).toBe("");
 });
 
+it("requires matching inbox sections before a new Attention revision can start", async () => {
+  const make = (version, prompt, model) => {
+    const promptHash = Uint8Array.from(createHash("sha256").update(prompt).digest());
+    const todo = { id: "card", backend: "codex", threadId: "thread-t", title: "Start a test", kind: "action", updatedAtMs: BigInt(version),
+      action: { type: "start_thread", label: "Start thread", prompt: prompt.slice(0, 100), promptHash, executionMode: "default" } };
+    return { todo, sections: [{ kind: "fact", label: "Model", text: model }], prompt, promptHash };
+  };
+  const entry = waiting("todo:card", "todo", "Start a test", minutes(9), { todo: make(1, "A long prompt ".repeat(100), "Old model") });
+  const fleet = inboxFleet([{ id: studio, name: "Studio", items: [entry] }]);
+  const { show, open, detail, button, press } = await phone(fleet);
+  await show();
+  await open("Start a test");
+  expect(detail.textContent).toContain("Old model");
+  const old = button("Start thread");
+  const next = make(2, "New prompt", "New model");
+  const { renderTodoCard } = await import("../apps/ios/todo-card");
+  document.body.append(renderTodoCard({ ...next.todo, host: { id: studio, device: key }, updatedAt: 2, running: false, items: [] },
+    { hostLabel: "Studio", showThreadLink: false, here: () => true, onOpenThread() {}, onRefresh() {} }));
+  expect(button("Start thread")).toBeUndefined();
+  old.click();
+  expect(fleet.calls.filter(call => call.tag === "command")).toHaveLength(0);
+  Object.assign(entry, { version: 2, todo: next });
+  await press("Refresh to-do");
+  expect(detail.textContent).toContain("New model");
+  expect(detail.querySelector(".todo-prompt").textContent).toBe("New prompt");
+  await press("Start thread");
+  expect(fleet.calls.filter(call => call.tag === "command")).toHaveLength(1);
+});
+
 it("starts a to-do with the whole prompt its computer will run", async () => {
   const prompt = "Fix the flaky test. ".repeat(200), promptHash = Uint8Array.from(createHash("sha256").update(prompt).digest());
   const card = { id: "card", backend: "codex", threadId: "thread-t", title: "Fix the flaky test", kind: "action", updatedAtMs: 5n,

@@ -2,6 +2,7 @@ import { WireErrorCode } from "../../packages/shared/src/contracts/pwf3";
 import {
   connectActionsVersion, connectImageVersion, connectInboxVersion, connectLaunchVersion, connectLinkVersion, connectSteerVersion,
 } from "../../packages/federation/src/pwf3-transport/connect-route";
+import type { Way } from "./carriers";
 import type { RemoteOwner } from "./gateway";
 
 export type ConnectionState = "Connecting" | "Catching up" | "Live" | "Offline" | "Sign in" | "Identity changed"
@@ -22,6 +23,8 @@ export type Connection = {
   /** There is an authenticated session right now. */
   session?: {
     since: number;
+    /** What carries it now. */
+    way: Way;
     scopes: number;
     /** The CONNECT version both ends speak. */
     connect: number;
@@ -115,6 +118,16 @@ export function when(at: number, now = Date.now()) {
   return date.toLocaleDateString(undefined, { day: "numeric", month: "short", ...(now - at > 300 * day && { year: "numeric" }) }) + ", " + time;
 }
 
+/** What carries a session now, by the name that Settings and the copied facts use. */
+export function route(way: Way, name = "the computer"): Fact {
+  switch (way) {
+    case "cloudflare": return { value: "Cloudflare", tone: "" };
+    case "relay": return { value: "Connect relay", note: "PwrDrvr Connect passes on data that it cannot read.", tone: "" };
+    case "direct-lan": return { value: "Direct QUIC", note: "Straight to " + name + " on the same network.", tone: "" };
+    case "direct-wan": return { value: "Direct QUIC", note: "Straight to " + name + " over the internet.", tone: "" };
+  }
+}
+
 /**
  * The one line that says whether this phone is connected. It says so only
  * with a session. A saved sign-in or old rows are not a connection.
@@ -122,7 +135,7 @@ export function when(at: number, now = Date.now()) {
 export function status(connection: Connection, name: string): Fact {
   const { state, session, until } = connection;
   if (session && (state === "Live" || state === "Catching up")) {
-    return { value: "Connected", note: "Through PwrAgent Connect since " + when(session.since)
+    return { value: "Connected", note: "Over " + (session.way === "relay" ? "the " : "") + route(session.way).value + " since " + when(session.since)
       + (state === "Catching up" ? ". Threads are still loading." : "."), tone: "ok" };
   }
   const last = until ? "Last connected " + when(until) + "." : "";

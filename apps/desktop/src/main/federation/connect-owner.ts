@@ -1,4 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
+import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
+import { ConnectActionReceipts } from "@pwragent/owner-core/connect-action-receipts";
+import { createPwf3ReceiptStore } from "../storage/desktop-pwf3-receipts";
 import { selectableNewThreadBackends } from "@pwragent/shared/backend-selection";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type { CodexEnvironmentOption } from "@pwragent/shared/contracts/navigation";
@@ -152,7 +155,8 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
       clearTimeout(timer);
       return new Map(found);
     },
-    createThread: async ({ backend, projectKey, projectLabel, cwd, model, title, choice }) => {
+    actionReceipts: () => new ConnectActionReceipts(createPwf3ReceiptStore(), encodeCbor),
+    prepareThread: async ({ backend, projectKey, projectLabel, cwd, model, title, choice }) => {
       if (choice) {
         const { backends } = await registry.listBackends();
         const provider = selectableNewThreadBackends(backends).find(({ kind }) => kind === backend);
@@ -175,55 +179,57 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
         }
       }
       const worktree = choice?.workMode === "worktree";
-      const created = await registry.startThread({
-        backend,
-        cwd,
-        directoryKey: projectKey,
-        model,
-        ...(choice ? {
-          reasoningEffort: choice.reasoningEffort,
-          serviceTier: choice.serviceTier,
-          fastMode: choice.fastMode,
-        } : {}),
-        ...(worktree ? {
-          workMode: "worktree" as const,
-          requiredWorkMode: "worktree" as const,
-          worktreeBase: "default_branch" as const,
-        } : {}),
-        // startThread prepares an environment only for a named work mode.
-        ...(environment ? {
-          ...(worktree ? {} : { workMode: "local" as const }),
-          codexEnvironment: environment,
-          codexEnvironmentRuntime: {
-            environmentId: environment.id, environmentName: environment.name, executionTarget: "local" as const,
-          },
-          rerunCodexEnvironmentSetup: true,
-        } : {}),
-        // A worktree and its setup take a while, so every list shows the start.
-        ...(worktree || environment?.setupScript ? {
-          pendingStart: {
-            startId: randomUUID(), title: title ?? "New thread", directoryKey: projectKey, directoryLabel: projectLabel,
-          },
-        } : {}),
-        executionMode: choice?.executionMode ?? "default",
-        // Only a person who chose Full Access gets it.
-        rejectExecutionModePromotion: true,
-      });
-      if (choice) {
-        await registry.rememberPhoneLaunchSettings(created.backend, {
-          executionMode: choice.executionMode ?? "default",
-          model, reasoningEffort: choice.reasoningEffort, serviceTier: choice.serviceTier, fastMode: choice.fastMode,
-          workMode: choice.workMode,
-        }, projectKey && cwd && choice.environment !== undefined
-          ? { key: projectKey, label: projectLabel ?? projectKey, path: cwd, environmentId: environment?.id } : undefined);
-      }
-      if (title) {
-        await registry.renameThread({ backend: created.backend, threadId: created.threadId, name: title })
-          .catch(() => {});
-      }
-      return {
-        backend: created.backend, threadId: created.threadId, executionMode: created.executionMode,
-        ...(created.codexEnvironmentStartupFailure ? { setupFailure: created.codexEnvironmentStartupFailure } : {}),
+      return async () => {
+        const created = await registry.startThread({
+          backend,
+          cwd,
+          directoryKey: projectKey,
+          model,
+          ...(choice ? {
+            reasoningEffort: choice.reasoningEffort,
+            serviceTier: choice.serviceTier,
+            fastMode: choice.fastMode,
+          } : {}),
+          ...(worktree ? {
+            workMode: "worktree" as const,
+            requiredWorkMode: "worktree" as const,
+            worktreeBase: "default_branch" as const,
+          } : {}),
+          // startThread prepares an environment only for a named work mode.
+          ...(environment ? {
+            ...(worktree ? {} : { workMode: "local" as const }),
+            codexEnvironment: environment,
+            codexEnvironmentRuntime: {
+              environmentId: environment.id, environmentName: environment.name, executionTarget: "local" as const,
+            },
+            rerunCodexEnvironmentSetup: true,
+          } : {}),
+          // A worktree and its setup take a while, so every list shows the start.
+          ...(worktree || environment?.setupScript ? {
+            pendingStart: {
+              startId: randomUUID(), title: title ?? "New thread", directoryKey: projectKey, directoryLabel: projectLabel,
+            },
+          } : {}),
+          executionMode: choice?.executionMode ?? "default",
+          // Only a person who chose Full Access gets it.
+          rejectExecutionModePromotion: true,
+        });
+        if (choice) {
+          await registry.rememberPhoneLaunchSettings(created.backend, {
+            executionMode: choice.executionMode ?? "default",
+            model, reasoningEffort: choice.reasoningEffort, serviceTier: choice.serviceTier, fastMode: choice.fastMode,
+            workMode: choice.workMode,
+          }, projectKey && cwd && choice.environment !== undefined
+            ? { key: projectKey, label: projectLabel ?? projectKey, path: cwd, environmentId: environment?.id } : undefined);
+        }
+        if (title) {
+          await registry.renameThread({ backend: created.backend, threadId: created.threadId, name: title })
+            .catch(() => {});
+        }
+        return {
+          backend: created.backend, threadId: created.threadId, executionMode: created.executionMode,
+          ...(created.codexEnvironmentStartupFailure ? { setupFailure: created.codexEnvironmentStartupFailure } : {}),
+        };
       };
     },
     inbox: {
@@ -300,7 +306,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
           throw new ThreadTodoError("invalid_arguments", "This deployment gate must be reviewed on GitHub.");
         }
         const updated = await todos.reviewCiDeployment(request);
-        if (updated.error) throw new ThreadTodoError("invalid_arguments", updated.error);
+        if (updated.error) throw new Error("To-do outcome unconfirmed");
         return { updatedAt: updated.updatedAt, result: updated.result };
       },
       runAction: async ({ id, backend, threadId, revision, actionId, start }) => {
@@ -319,18 +325,24 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
           const target = pullRequest
             ? { type: "pullRequest" as const, url: pullRequest }
             : { type: "uncommittedChanges" as const };
-          const submitted = await registry.submitReview({
-            backend,
-            threadId,
-            target,
-            delivery: "inline",
-          });
-          todos.resolveStartedReview({ backend, threadId, id: current.id });
-          const after = todos.get(current.id);
-          return {
-            updatedAt: after.updatedAt,
-            result: submitted.status === "scheduled" ? "Review scheduled" : "Review started",
-          };
+          // Once submission starts, even a typed error finding or resolving
+          // the card cannot establish that the review never began.
+          try {
+            const submitted = await registry.submitReview({
+              backend,
+              threadId,
+              target,
+              delivery: "inline",
+            });
+            todos.resolveStartedReview({ backend, threadId, id: current.id });
+            const after = todos.get(current.id);
+            return {
+              updatedAt: after.updatedAt,
+              result: submitted.status === "scheduled" ? "Review scheduled" : "Review started",
+            };
+          } catch (cause) {
+            throw new Error("Review outcome unconfirmed", { cause });
+          }
         }
         if (actionId === "merge_pull_request" || actionId.startsWith("merge_pull_request:")) {
           if (current.action?.type !== "merge_pull_request") {
@@ -343,7 +355,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
             seenUpdatedAt: revision,
             ...(mergeMethod ? { mergeMethod, rememberMergeMethod: true } : {}),
           });
-          if (updated.error) throw new ThreadTodoError("invalid_arguments", updated.error);
+          if (updated.error) throw new Error("To-do outcome unconfirmed");
           return { updatedAt: updated.updatedAt, result: updated.result };
         }
         if (actionId === "start_thread") {
@@ -365,7 +377,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
             seenExecutionMode: start.executionMode,
             seenNativeAccessMode: start.nativeAccessMode ?? "none",
           });
-          if (updated.error) throw new ThreadTodoError("invalid_arguments", updated.error);
+          if (updated.error) throw new Error("To-do outcome unconfirmed");
           return {
             updatedAt: updated.updatedAt,
             startedThread: updated.startedThread,
@@ -377,7 +389,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
             throw new ThreadTodoError("invalid_arguments", "This action does not match the to-do card.");
           }
           const updated = await todos.runAction(current.id, { seenUpdatedAt: revision });
-          if (updated.error) throw new ThreadTodoError("invalid_arguments", updated.error);
+          if (updated.error) throw new Error("To-do outcome unconfirmed");
           return { updatedAt: updated.updatedAt, result: updated.result };
         }
         throw new ThreadTodoError("invalid_arguments", "Unsupported to-do action.");

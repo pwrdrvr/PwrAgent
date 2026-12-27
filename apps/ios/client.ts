@@ -12,7 +12,7 @@ import {
 } from "../../packages/shared/src/connect-display-labels";
 import {
   ReadError, createThreadDispatch, createThreadLookup, imageRefusal, inventory, openViewer, projectTargets, readHistory, readPicture, readSteps, selectedReview, selectedRow,
-  sendImage, threadTodos, transcriptItems, turnDispatch, tuple, type LiveChange, type PhoneIdentity,
+  lookupTurn, prepareTurn, sendImage, threadTodos, transcriptItems, tuple, type LiveChange, type PhoneIdentity,
 } from "../../packages/federation/relay/viewer";
 import { maxConnectImages } from "../../packages/shared/src/contracts/pwf3-registry";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
@@ -33,6 +33,7 @@ import { composerCap, grow, pillLabel, receiptLine, SEND_ARC, SEND_ARROW, sendBl
 import { counted, DraftImages, drawImages, icon, imageBytes, imageCount, insertText, pasted, photosButton, type ImageStore, type StoredImage, type Strip } from "./images";
 import { connectKey, hostId } from "../../packages/federation/src/connect";
 import { bindBack, bindSheetDismiss, chooseProject, listControls, openModalDialog, reducedMotion } from "./list-controls";
+import type { Way } from "./carriers";
 import { DashboardSupervisor, hiddenGrace, RetrySchedule } from "./connection-supervisor";
 import { DashboardState, type Tab } from "./dashboard-state";
 import { stepCount, stepList, stepRows, stepsBefore, stepSummary } from "./steps";
@@ -60,7 +61,7 @@ import { failure, type ConnectAccount, type ConnectionState, type Problem, type 
 import { applyTextSize, openingPicks, PreferenceStore, voiceApprovals } from "./preferences";
 import { SettingsScreen, type SettingsPage, type SettingsPort } from "./settings";
 import { decodeLaunchTargets, decodeTodos, refusalText, type ConnectLaunchOptions, type ConnectLaunchTargets, type ConnectTodo } from "./todos";
-import { from64, PhoneSocket, refusals, to64 } from "./phone-socket";
+import { from64, PhoneSocket, to64, ways } from "./phone-socket";
 import { keychainItemBytes, PendingReplies, PendingRepliesFull, type Pending } from "./pending-replies";
 
 type Viewer = Awaited<ReturnType<typeof openViewer>>;
@@ -455,21 +456,33 @@ function imagesOf(host: Computer, key: string) {
   return images;
 }
 
+function pendingTurn(host: Computer, { thread, id }: Pending) {
+  return {
+    owner: thread.remote ?? host.id, requestId: id,
+    target: { threadId: thread.id, backend: thread.backend },
+  };
+}
+
+function prepareReply(host: Computer, item: Pending) {
+  return prepareTurn({
+    ...pendingTurn(host, item), created: item.created, text: item.text, steer: item.steer,
+    images: item.images?.map(({ digest, type }) => ({ digest: imageBytes(digest), type })),
+  });
+}
+
 /**
  * Send a held reply whose screen is gone, on the dashboard's own link. Leaving
  * a thread right after Send must not leave the reply behind. It keeps its ID,
  * so whatever asks about it later finds the same one.
  */
 async function carry(host: Computer, item: Pending) {
-  const { thread } = item, session = activeDashboard?.viewer(host), owner = thread.remote ?? host.id;
+  const { thread } = item, session = activeDashboard?.viewer(host);
   const action = { label: "Open", run: () => connect(host, thread) };
   try {
     check(!!session && (session.scopes & 7) === 7);
-    const result = await session!.read("command.dispatch", await turnDispatch(owner, tuple(thread.id, thread.backend), item.id, item.created, item.text,
-      item.images?.map(({ digest, type }) => ({ digest: imageBytes(digest), type })), item.steer), thread.remote);
-    check(result.get(1) === item.id && result.get(2) === owner);
-    const state = result.get(4), outcome = result.get(10);
-    if (state === "accepted" && result.has(8)) return toast("Queued · " + thread.title, { action });
+    const send = await prepareReply(host, item);
+    const { state, outcome, queueEntryId } = await send(session, thread.remote);
+    if (state === "accepted" && queueEntryId !== undefined) return toast("Queued · " + thread.title, { action });
     check(state === "dispatched" || state === "completed" && outcome !== "failed" && outcome !== "cancelled");
     // Its own screen can be back, and have settled it first.
     if (replies(host).has(item)) await replies(host).change(item, "release").catch(() => {});
@@ -681,7 +694,7 @@ function clearDetailControls() {
   back.textContent = "Back";
   back.hidden = true;
   back.onclick = null;
-  refresh.onclick = dashboardSupervisor?.recheck.run ?? null;
+  refresh.onclick = dashboardSupervisor ? checkAgain : null;
 }
 
 function pushView(name: string, previous: () => void, backLabel = "Back") {
@@ -879,11 +892,20 @@ type Owner = {
  * What Settings says of a computer's connection. It is kept for this run of
  * the app, across the list being closed and opened again.
  */
-const connections = new WeakMap<Computer, { since?: number; until?: number; problem?: Problem }>();
+const connections = new WeakMap<Computer, { since?: number; until?: number; problem?: Problem; way?: Way }>();
 function connectionOf(host: Computer) {
   let entry = connections.get(host);
   if (!entry) connections.set(host, entry = {});
   return entry;
+}
+
+// Added before a view listens, so that its next try already knows.
+for (const change of ["online", "pwragent-network-change"]) window.addEventListener(change, () => ways.networkChanged());
+
+/** The person asks for it, so every way gets a try. */
+function checkAgain() {
+  ways.networkChanged();
+  void dashboardSupervisor?.recheck.run();
 }
 
 let tab: Exclude<Tab, "Settings"> = preferences.current.opens === "last" ? "Threads" : preferences.current.opens;
@@ -1227,9 +1249,9 @@ function openDashboard(returnTo?: ReviewReturn) {
   dock.hidden = false;
   voice.offer(true);
   const recheck = supervisor.recheck;
-  refresh.onclick = recheck.run;
+  refresh.onclick = checkAgain;
   const recheckButton = byId("recheck") as HTMLButtonElement;
-  recheckButton.onclick = recheck.run;
+  recheckButton.onclick = checkAgain;
   signal.addEventListener("abort", () => { recheckButton.onclick = null; }, { once: true });
   recheck.subscribe(pending => {
     recheckButton.disabled = pending;
@@ -1875,7 +1897,7 @@ function openDashboard(returnTo?: ReviewReturn) {
   const settingsScreen = new SettingsScreen({
     ...settingsPort,
     computers: () => owners.map(owner => {
-      const { host, viewer } = owner, { since, until, problem } = connectionOf(host);
+      const { host, viewer } = owner, { since, until, problem, way = "cloudflare" } = connectionOf(host);
       return {
         id: host.id, name: displayName(host), hostname: host.hostname, team: host.team,
         phone: host.device.slice(0, 8), key: host.key.slice(0, 6),
@@ -1883,7 +1905,7 @@ function openDashboard(returnTo?: ReviewReturn) {
           state: owner.state, until, problem,
           // A viewer is an authenticated session. Nothing else is one.
           session: viewer && since !== undefined
-            ? { since, scopes: viewer.scopes, connect: viewer.connect ?? 0, navigation: viewer.navigation ?? 0 } : undefined,
+            ? { since, way, scopes: viewer.scopes, connect: viewer.connect ?? 0, navigation: viewer.navigation ?? 0 } : undefined,
         },
       };
     }),
@@ -3011,6 +3033,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
   routes: () => ReturnType<typeof through<Owner>>) {
   const { host } = owner;
   const schedule = new RetrySchedule();
+  let changes = ways.changes;
   let retry: ReturnType<typeof setTimeout> | undefined;
   let update: ReturnType<typeof setTimeout> | undefined;
   let loadRetry: ReturnType<typeof setTimeout> | undefined;
@@ -3043,6 +3066,11 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
   async function dial(interactive = false) {
     if (signal.aborted) return;
     const socket = new PhoneSocket(host, signal);
+    socket.addEventListener("way", () => {
+      if (stopped || signal.aborted || owner.viewer === undefined) return;
+      connection.way = socket.way;
+      render();
+    });
     let stopped = false, dirty = false;
     let appending = false, refreshRequested = false;
     let loadFailures = 0;
@@ -3060,6 +3088,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
     function offline(state: Owner["state"] = "Offline", reason?: string) {
       if (signal.aborted || stopped) return;
       stopped = true;
+      const lived = connection.since !== undefined;
       ended();
       if (reason) connection.problem = { at: Date.now(), reason };
       clearTimeout(update);
@@ -3094,6 +3123,10 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
       owner.retry = reconnect;
       if (state === "Offline" || state === "Storage unavailable") {
         owner.reconnect = reconnect;
+        // The first try on a new network can be too early for it. A computer
+        // that answers and then drops the session is another matter.
+        if (changes !== ways.changes && !lived) schedule.forget();
+        changes = ways.changes;
         const delay = schedule.failed();
         const wake = supervisor.consumeWake(owner) && state === "Offline";
         // The sign-in sheet hides WebKit without suspending the dashboard.
@@ -3244,6 +3277,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
         if ((scopes & 3) !== 3) offline("Access removed", "wire-ERR_SCOPE_DENIED");
         else if (!stopped && !signal.aborted) render();
       });
+      socket.ready();
       if (signal.aborted || stopped) return;
       if ((viewer.scopes & 3) !== 3) return offline("Access removed", "wire-ERR_SCOPE_DENIED");
       let pending: ReadonlyMap<string, Pending>;
@@ -3253,6 +3287,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
       if ((viewer.scopes & 7) === 7) owner.pending = pending;
       owner.viewer = viewer;
       connection.since = Date.now();
+      connection.way = socket.way;
       owner.viewerGen = (owner.viewerGen ?? 0) + 1;
       owner.load = load;
       if ((viewer.navigation ?? 0) >= 5 && viewer.todos >= 1) {
@@ -3431,7 +3466,7 @@ const settingsPort = {
     try {
       const account = JSON.parse(await window.webkit.messageHandlers.phone.postMessage({ connect: action })) as ConnectAccount;
       if (action === "signIn") {
-        refusals.clear();
+        ways.clear();
         activeDashboard?.retry();
       }
       return account;
@@ -4247,12 +4282,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   /** Send one reply, or look up its receipt. Undefined: this view stopped asking. */
   async function ask(session: Viewer, item: Pending, submit: boolean): Promise<Answer | undefined> {
     const stale = () => signal.aborted || viewer !== session || (session.scopes & 7) !== 7;
-    const target = tuple(item.thread.id, item.thread.backend);
-    const owner = item.thread.remote ?? host.id;
     try {
-      const params = submit ? await turnDispatch(owner, target, item.id, item.created, item.text,
-        item.images?.map(({ digest, type }) => ({ digest: imageBytes(digest), type })), item.steer)
-        : tuple("turn.start", owner, item.id, target);
+      const call = submit ? await prepareReply(host, item) : lookupTurn(pendingTurn(host, item));
       if (signal.aborted) {
         if (submit) void carry(host, item);
         return;
@@ -4261,13 +4292,11 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (submit && (stale() || !replyable() || held().some(({ id }) => id !== item.id && !queued.has(id)))) return "unsent";
       if (stale()) return;
       const asked = era;
-      const result = await session.read(submit ? "command.dispatch" : "command.receipt", params, item.thread.remote);
+      const { state, outcome, queueEntryId } = await call(session, item.thread.remote);
       if (stale()) return;
-      check(result.get(1) === item.id && result.get(2) === owner);
-      const state = result.get(4), outcome = result.get(10);
       if (state === "completed" && (outcome === "failed" || outcome === "cancelled")) return outcome;
       if (state === "dispatched" || state === "completed") return "sent";
-      if (state !== "accepted" || !result.has(8)) return "unknown";
+      if (state !== "accepted" || queueEntryId === undefined) return "unknown";
       if (asked === era) return "queued";
       askAgain = true;
       return "unknown";
@@ -5486,6 +5515,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   function wake() {
     if (signal.aborted || document.hidden || suspended) return;
     if (!viewer) {
+      if (!pairing) attempts = 0;
       if (retry !== undefined) redial();
       return;
     }
@@ -5570,7 +5600,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       check(token(key) === host.device);
       if (own.signal.aborted) return;
       if (selected) void openDraft();
-      if (confirmed === undefined) say("Connecting through Cloudflare Access…");
+      if (confirmed === undefined) say("Connecting…");
       else paintLink("connecting");
       if (interactive) signingIn = own.signal;
       const ready = await socket.open(interactive, !!pairing).finally(() => {
@@ -5601,6 +5631,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         if ((scopes & 3) !== 3) denyRead();
         else changed();
       });
+      socket.ready();
       if (own.signal.aborted || denied) return;
       viewer = opened;
       signInNote.remove();
@@ -5683,8 +5714,10 @@ const voice = new VoiceScreen({
       const key = await vault("public", host.id);
       check(token(key) === host.device);
       if (!await socket.open(false)) throw new VoiceBlocked("Sign in to " + displayName(host) + " first. Open it from the list of computers.");
-      return voiceLine(await openViewer(host, { socket, key: from64(key), sign: async data => from64(await vault("sign", host.id, to64(data))) },
-        signal, () => {}, lost));
+      const viewer = await openViewer(host, { socket, key: from64(key), sign: async data => from64(await vault("sign", host.id, to64(data))) },
+        signal, () => {}, lost);
+      socket.ready();
+      return voiceLine(viewer);
     } catch (error) {
       socket.close();
       throw error;
@@ -5728,7 +5761,7 @@ document.addEventListener("visibilitychange", () => {
     if (elapsed < 0 || elapsed >= hiddenGrace) {
       openView?.suspend?.();
       // The person may have turned the other way on meanwhile.
-      refusals.clear();
+      ways.clear();
     }
     openView?.resume?.();
     // Storage was closed while the iPhone was locked.

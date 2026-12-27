@@ -251,6 +251,59 @@ it.each([true, false])("shares one encrypted wake probe and bounds silent handof
   }
 });
 
+// In a dead zone a link dies without a word from iOS or from the socket.
+it.each([true, false])("asks after 30 seconds without a word, and lets a dead link go (alive=%s)", async alive => {
+  vi.useFakeTimers({ toFake: ["performance"] });
+  // The clocks have to be fake before the session starts to listen.
+  const timers = [];
+  vi.stubGlobal("setTimeout", (fn, ms) => ms >= 1000 ? timers.push({ fn, at: performance.now() + ms }) : setImmediate(fn));
+  vi.stubGlobal("clearTimeout", id => { if (typeof id === "number" && timers[id - 1]) timers[id - 1].fn = undefined; });
+  const pass = ms => {
+    const end = performance.now() + ms;
+    for (;;) {
+      const [next] = timers.filter(timer => timer.fn && timer.at <= end).toSorted((a, b) => a.at - b.at);
+      if (!next) break;
+      vi.advanceTimersByTime(next.at - performance.now());
+      const { fn } = next;
+      next.fn = undefined;
+      fn();
+    }
+    vi.advanceTimersByTime(end - performance.now());
+  };
+  try {
+    const { send, opening, take, closed, rx, sent } = await handshake();
+    send(message(1, 11, 2, 7));
+    const viewer = await opening;
+    const word = async n => {
+      send(message(1, 3, n));
+      expect(rx.receive(await take())).toEqual(message(1, 4, n));
+    };
+    // What a live computer sends every 20 seconds keeps the phone quiet.
+    for (let n = 1; n < 5; n++) {
+      pass(20000);
+      expect(sent).toHaveLength(0);
+      await word(n);
+    }
+    pass(29999);
+    expect(sent).toHaveLength(0);
+    pass(1);
+    const asked = Buffer.from(rx.receive(await take()));
+    expect([asked[5], asked[7]]).toEqual([1, 3]);
+    if (alive) {
+      // A PONG returns what the PING said.
+      asked[7] = 4;
+      send(asked);
+      await word(9);
+    }
+    pass(5000);
+    expect(closed).toHaveBeenCalledTimes(alive ? 0 : 1);
+    viewer.close();
+  } finally {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
+});
+
 it.each(["alive", "silent", WireErrorCode.ERR_SCOPE_DENIED, WireErrorCode.ERR_AUTH_FAILED, WireErrorCode.ERR_PEER_REVOKED])("shares a probe after concurrent phone read deadlines (%s)", async state => {
   const { send, opening, take, closed, rx, sent, disconnected } = await handshake();
   send(message(1, 11, 2, 7));

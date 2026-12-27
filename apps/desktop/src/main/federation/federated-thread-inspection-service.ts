@@ -1,3 +1,4 @@
+import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { detailReadKey } from "../app-server/detail-admission";
 import { randomUUID } from "node:crypto";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
@@ -32,13 +33,52 @@ export function createFederatedThreadInspectionHandler(
         runtime: activeRuntime,
         targetStore: options.targetStore,
         request,
+        inspect: request.kind === "metadata" ? async (peer, options) => {
+          for (const capability of ["thread_navigation", "thread_detail"] as const) {
+            if (!peer.capabilities.includes(capability)) {
+              throw new PwrAgentFederatedThreadInspectionError("forbidden",
+                `Federation instance ${peer.label} does not grant ${capability}.`);
+            }
+          }
+          const backend = activeRuntime.remoteBackend(peer.target);
+          const instanceId = peer.target.instanceId;
+          const result = await backend.readThreadMetadata({ backend: request.backend, threadId: request.threadId, instanceId }, options);
+          return {
+            assertCurrent: result.assertCurrent,
+            match: result.thread ? { backend, peer, thread: result.thread, archived: result.archived, inspection: result } : undefined,
+          };
+        } : undefined,
       });
+      if (request.kind === "metadata") {
+        if (!match) return undefined;
+        const instanceId = match.peer.target.instanceId;
+        const result = match.inspection!;
+        result.assertCurrent();
+        return {
+          instanceId, instanceLabel: match.peer.label, thread: result.thread, summary: result.thread,
+          archived: result.archived, metadata: { threadStatus: result.thread.threadStatus, lastError: result.lastError },
+        };
+      }
     } catch (error) {
       if (error instanceof FederatedThreadTargetError) {
         throw new PwrAgentFederatedThreadInspectionError(
           error.code,
           error.message,
         );
+      }
+      if (request.kind === "metadata" && error instanceof Error && "code" in error && typeof error.code === "number") {
+        switch (error.code) {
+          case E.ERR_SCOPE_DENIED: case E.ERR_AUTH_FAILED: case E.ERR_PEER_REVOKED: case E.ERR_LINK_ORIGIN_FENCED:
+            throw new PwrAgentFederatedThreadInspectionError("forbidden", error.message);
+          case E.ERR_PROFILE_UNSUPPORTED: case E.ERR_UPGRADE_REQUIRED:
+            throw new PwrAgentFederatedThreadInspectionError("unsupported_operation", error.message);
+          case E.ERR_RESOURCE_NOT_FOUND:
+            throw new PwrAgentFederatedThreadInspectionError("not_found", error.message);
+          case E.ERR_PEER_OFFLINE: case E.ERR_PEER_DISCONNECTED: case E.ERR_BACKEND_UNAVAILABLE: case E.ERR_DEADLINE_EXCEEDED:
+            throw new PwrAgentFederatedThreadInspectionError("peer_unavailable", error.message);
+          default:
+            throw new PwrAgentFederatedThreadInspectionError("internal_error", error.message);
+        }
       }
       throw error;
     }

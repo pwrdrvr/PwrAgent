@@ -60,6 +60,9 @@ test("an iPhone without a Cloudflare sign-in reaches its computer through Connec
   // The computer: what PwrAgent runs with "iPhones without Cloudflare" on.
   const id = randomUUID(), { privateKeyPem } = generateFederationIdentityKeyPair(), identity = Pwf3IdentityKeyStore.fromPem(id, privateKeyPem);
   const messages = Array.from({ length: 6 }, (_, i) => ({ id: "m" + i, role: i % 2 ? "assistant" : "user", text: "Step " + (i + 1) + " of the plan." }));
+  // Each reply that the computer took, and what happens to the link right then.
+  const taken = new Map<string, object>();
+  let submitted = 0, lose = () => {};
   const reads = new ConnectReads({
     ownerName: () => "Studio", gateway: { local: () => id, owners: () => new Map() }, canonicalReview: async (pr: unknown) => pr,
     index: async () => ({ directories: [], threads: [
@@ -67,7 +70,19 @@ test("an iPhone without a Cloudflare sign-in reaches its computer through Connec
     backends: () => [], todos: { list: () => [] },
     read: async () => ({ replay: { messages, entries: messages.map(message => ({ ...message, type: "message" })),
       pagination: { supportsPagination: true, hasPreviousPage: false } } }),
-    replies: { ownerId: () => id },
+    replies: {
+      ownerId: () => id,
+      submit: async (_scope: string, { clientRequest, request }: { clientRequest: { id: string; payloadHash: string }; request: { input: { text: string }[] } }, digest: string) => {
+        submitted++;
+        const now = Date.now();
+        taken.set(clientRequest.id, { id: clientRequest.id, threadId: "a", backend: "codex", ownerInstanceId: id, payloadHash: digest, state: "dispatched",
+          acceptedAt: now, updatedAt: now, expiresAt: now + 60000, result: { backend: "codex", threadId: "a", turnId: "one" } });
+        messages.push({ id: "reply" + submitted, role: "user", text: request.input[0]!.text });
+        lose();
+        return taken.get(clientRequest.id);
+      },
+      get: async (_scope: string, request: { id: string }) => taken.get(request.id) ?? null,
+    },
   } as unknown as Owner);
   let key: Buffer | undefined, removed = false;
   const refreshers = new Set<() => void>(), life = new AbortController(), keys = () => key && !removed ? [key] : [];
@@ -108,6 +123,8 @@ test("an iPhone without a Cloudflare sign-in reaches its computer through Connec
   const server = new WebSocketServer({ server: web });
   server.on("connection", (socket: WebSocket) => {
     page = socket;
+    // iOS can also end this line while the app is away.
+    socket.on("close", () => { if (page === socket) arrive = Promise.withResolvers(); });
     socket.on("message", data => {
       const { n, ...answer } = JSON.parse(String(data));
       if (n === undefined) return arrive.resolve();
@@ -185,6 +202,7 @@ test("an iPhone without a Cloudflare sign-in reaches its computer through Connec
       const row = text => all("#detail-main .set-row").find(row => (row.querySelector(".set-label") ?? row).textContent === text);
       const ops = {
         async see({ text }) { await until(text, () => new RegExp(text).test(document.body.innerText)); return document.body.innerText; },
+        async gone({ text }) { await until("no " + text, () => !new RegExp(text).test(q("#receipt").innerText)); return ""; },
         async settings() { q("#settings").click(); await until("the list of computers", () => row("Studio")); return ""; },
         async tap({ label }) { const node = await until(label, () => row(label)); node.click(); return ""; },
         async back() { q("#back").click(); await until("the list", () => q("#detail").hidden); return ""; },
@@ -194,6 +212,14 @@ test("an iPhone without a Cloudflare sign-in reaches its computer through Connec
           node.click();
           await until("a message", () => all("#detail-main > article").length);
           return performance.now() - from;
+        },
+        async reply({ text }) {
+          const editor = await until("the reply field", () => q("footer textarea"));
+          editor.value = text;
+          editor.dispatchEvent(new Event("input"));
+          await until("Send", () => q("#send").ariaDisabled !== "true" && !q("#send").disabled);
+          q("#send").click();
+          return "";
         },
         heard: () => heard,
       };
@@ -263,6 +289,36 @@ test("an iPhone without a Cloudflare sign-in reaches its computer through Connec
     // The thread has a session of its own. Closing it takes one frame that names the reason.
     if (room) assert.ok(room.frames <= relayed! + 1);
     assert.equal(pipes.some(outcome => "failed" in outcome), false);
+  }
+
+  if (fake) {
+    // The way goes at the moment the computer has the reply, so its answer is
+    // lost. The app has to come back by itself, ask for the receipt, and not
+    // send the reply again.
+    const rooms = fake.rooms.length;
+    lose = () => {
+      lose = () => {};
+      fake.end("expired");
+    };
+    const lost = Date.now();
+    await ask("reply", { text: "Sent as the signal drops." });
+    await ask("see", { text: "Up to date[\\s\\S]*Sent as the signal drops" });
+    await ask("gone", { text: "Sending|Checking delivery|not confirmed" });
+    console.log("Back with the receipt after the relay ended (ms):", Date.now() - lost);
+    assert.equal(submitted, 1);
+    assert.ok(fake.rooms.length > rooms);
+    shot("reply-once");
+
+    // Out of sight for longer than iOS keeps the app's connections.
+    sim("launch", device, "com.apple.Preferences");
+    await sleep(12000);
+    messages.push({ id: "m7", role: "assistant", text: "Written while the phone was away." });
+    const back = Date.now();
+    sim("launch", device, bundle);
+    await ask("see", { text: "Up to date[\\s\\S]*Written while the phone was away" });
+    console.log("Current again after 12 seconds in the background (ms):", Date.now() - back);
+    assert.equal(submitted, 1);
+    shot("back");
   }
 
   // The computer removes this iPhone while it is connected.

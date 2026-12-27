@@ -39,7 +39,7 @@ import {
   MESSAGING_BINDING_REVOKE_FORBIDDEN_MESSAGE, MESSAGING_BINDING_REVOKE_UNCONFIRMED_MESSAGE, MESSAGING_BINDING_REVOKE_UNSUPPORTED_MESSAGE,
 } from "@pwragent/shared/contracts/messaging-binding-revoke";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
-import { Pwf3GrantScope, WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3GrantScope, Pwf3ProfileId, WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { type Dispatch, type DomainRead, type Lookup, type Receipt, type ReplayCursor, type ResourceRef, type SubscriptionChange, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import type { AppServerThreadEntry, AppServerThreadMessage, AppServerThreadMessageOrigin, ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
 import { qualifyThreadUrlsInText } from "@pwragent/shared/contracts/thread-link";
@@ -91,6 +91,7 @@ type DesktopHost = Omit<Host, "domain" | "nativeScopes" | "historySearch" | "res
   exited?(peer: string, event: FederationPtyExitParams): void;
   queueOutcome?(event: AgentEvent): void;
   routedThreadsVersion?(peer: string): number | undefined;
+  routedTcpVersion?(peer: string, via: string): number | undefined;
   draining?(): boolean;
   allowPeerAdmin?: (viewer: string, target: string) => boolean;
   /** The access levels this owner's configuration allows. Undefined allows all. */
@@ -1263,7 +1264,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     if (ids.size === 0) viewerTerminals.delete(peer);
   };
 
-  const pending = new Map<string, { peer: string; link: Session; read: ReturnType<Backend["readThread"]> }>();
+  const reads = nativeHistoryReads(ingress);
   const contactQueues = createContactQueueTracker({
     client: peer => engine.client(peer),
     nextHop: peer => routing.next(peer),
@@ -1470,7 +1471,14 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       return controls;
     },
     refreshNative() {
-      pending.clear();
+      const retired = (peer: string, link: Session) => ingress(peer) !== link || !capabilities(peer).includes("thread_detail");
+      // Re-evaluate sharing on every grant refresh, even if thread
+      // detail remains available through the very same gateway.
+      reads.retire(retired, "refresh");
+      for (const { session } of links.values()) {
+        const pages = nativeLatestPages.get(session.signal);
+        if (pages) for (const [id, page] of pages) if (retired(page.peer, session)) pages.delete(id);
+      }
       app.refreshNative();
       // A routed viewer can lose authority while the gateway link stays
       // alive. Its cached snapshot and unpublished bytes belong to the old
@@ -1484,10 +1492,13 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     // A new event-stream epoch on the same session can follow owner changes
     // that a pending capture missed. Recovery reads must not join it.
     retireReads(peer: string) {
-      for (const [id, entry] of pending) if (entry.peer === peer) pending.delete(id);
+      reads.retire(owner => owner === peer);
       const session = ingress(peer);
       const pages = session && nativeLatestPages.get(session.signal);
       if (pages) for (const [id, page] of pages) if (page.peer === peer) pages.delete(id);
+    },
+    serviceRouteSignal(peer: string) {
+      return ingress(peer)?.signal;
     },
     serviceRouteActive(peer: string, signal: AbortSignal) {
       const session = ingress(peer);
@@ -1502,11 +1513,17 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       const session = ingress(peer);
       const threadsVersion = Math.min(session?.profiles?.get(2) ?? 0,
         session?.peer === peer ? Infinity : host.routedThreadsVersion?.(peer) ?? 0);
+      const tcpVersion = () => {
+        const current = ingress(peer);
+        if (!current?.peer || current.signal.aborted) return 0;
+        return Math.min(current.profiles?.get(Pwf3ProfileId.REALTIME_TCP) ?? 0,
+          current.peer === peer ? Infinity : host.routedTcpVersion?.(peer, current.peer) ?? 0);
+      };
       const hasScope = (scope: bigint) => {
         const current = ingress(peer);
         return !!current && !current.signal.aborted && (current.peerReceiveScopes & scope) === scope;
       };
-      return desktopClient(app, peer, owner, digests, threadsVersion, hasScope, session?.signal, session && (session.profiles?.get(2) ?? 0) >= 3
+      return desktopClient(app, peer, owner, digests, threadsVersion, tcpVersion, hasScope, session?.signal, session && (session.profiles?.get(2) ?? 0) >= 3
         ? (phase = "staging") => {
           const current = ingress(peer);
           if (!current || current.signal.aborted || (phase === "staging" && current !== session)) throw new CommandError(E.ERR_PEER_DISCONNECTED);
@@ -1514,27 +1531,14 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
             throw new CommandError(E.ERR_SCOPE_DENIED);
           }
           return current;
-        } : undefined, async (request, load) => {
-        const link = ingress(peer);
-        if (!link || link.signal.aborted) throw new CommandError(E.ERR_PEER_DISCONNECTED);
-        const id = JSON.stringify([peer, federationReadThreadDedupKey(request)]);
-        const prior = pending.get(id);
-        if (prior?.link === link) return prior.read;
-        if (pending.size >= 32) return load();
-        const entry = { peer, link, read: load() };
-        pending.set(id, entry);
-        try { return await entry.read; }
-        finally {
-          if (pending.get(id) === entry) pending.delete(id);
-        }
-      }, refusesUnchanged, (receipt, client) => contactQueues.watch(peer, receipt, client));
+        } : undefined, reads.forPeer(peer, session), refusesUnchanged, (receipt, client) => contactQueues.watch(peer, receipt, client));
     },
     dispose() {
       contactQueues.dispose();
       for (const watch of exitWatches.values()) watch.suspend();
       exitWatches.clear();
       viewerTerminals.clear();
-      pending.clear();
+      reads.retire(() => true);
       leaseTarget.disable();
       terminals.dispose();
       unsubscribe();
@@ -1551,7 +1555,161 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
 }
 
 type ThreadRead = ReturnType<Backend["readThread"]>;
-type ShareRead = (request: Input<"readThread">, load: () => ThreadRead) => ThreadRead;
+type HistoryCut = { snapshot: ReplayCursor; earlier?: ReplayCursor; turns: DecodedNativeTurn[] };
+type CommitRead = (cut: HistoryCut) => void;
+type HistoryReads = {
+  shareRead: (request: Input<"readThread">, load: (commit?: CommitRead) => ThreadRead) => ThreadRead;
+  observed(thread: ThreadKey, snapshot: ReplayCursor, source: "install" | "batch"): void;
+};
+
+// Before pages carry no earlierRevision. Two reads may even have the
+// same replay cursor during a coalesced reset. Keep the last observation
+// of each turn until outstanding readers have finished, so a shorter page
+// updates its own rows without losing evidence about the rest.
+type ObservedTurn = {
+  generation: number;
+  seq: bigint;
+  earlier?: ReplayCursor;
+  turn: DecodedNativeTurn;
+};
+
+function historyWatermark() {
+  const rows = new Map<string, ObservedTurn>();
+  let bytes = 0;
+  let generation = 0;
+  let invalidated = 0;
+  let observed = 0;
+  let latest: ReplayCursor | undefined;
+  function invalidate() {
+    invalidated = generation;
+    rows.clear();
+    bytes = 0;
+  }
+  return {
+    get generation() { return generation; },
+    // Other page completions supply evidence at commit. Only a stream
+    // notification or invalidation requires starting a new request.
+    canJoin(baseline: number) { return baseline >= observed && baseline >= invalidated; },
+    observed(snapshot: ReplayCursor, source: "install" | "batch") {
+      if (latest && latest.epoch === snapshot.epoch
+        && (latest.seq > snapshot.seq || (source === "batch" && latest.seq === snapshot.seq))) return;
+      observed = ++generation;
+      // A reinstallation invalidates the view even when its cursor was
+      // coalesced. It is a one-turn signal, not a full transcript.
+      if (source === "install" || (latest && latest.epoch !== snapshot.epoch)) invalidate();
+      latest = snapshot;
+    },
+    commit(baseline: number, { snapshot, earlier, turns }: HistoryCut, anchored: boolean, remember: boolean) {
+      if (baseline < invalidated) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+      if (latest && generation !== baseline) {
+        // A stream delta advances the live edge but need not affect an
+        // older page. Only compare rows the two requests have in common.
+        if (snapshot.epoch !== latest.epoch || (!anchored && snapshot.seq < latest.seq)) {
+          throw new CommandError(E.ERR_CURSOR_EXPIRED);
+        }
+        for (const turn of turns) {
+          const prior = rows.get(turn.turnId);
+          if (!prior || prior.generation <= baseline) continue;
+          if (earlier && prior.earlier) {
+            if (earlier.epoch !== prior.earlier.epoch || earlier.seq < prior.earlier.seq) {
+              throw new CommandError(E.ERR_CURSOR_EXPIRED);
+            }
+            if (earlier.seq > prior.earlier.seq) continue;
+          }
+          if (snapshot.seq <= prior.seq && !isDeepStrictEqual(turn.entries, prior.turn.entries)) {
+            throw new CommandError(E.ERR_CURSOR_EXPIRED);
+          }
+        }
+      }
+      generation++;
+      if (!remember) return;
+      if (latest && latest.epoch !== snapshot.epoch) invalidate();
+      if (!latest || latest.epoch !== snapshot.epoch || latest.seq < snapshot.seq) latest = snapshot;
+      for (const turn of turns) {
+        bytes += turn.bytes - (rows.get(turn.turnId)?.turn.bytes ?? 0);
+        rows.set(turn.turnId, { generation, seq: snapshot.seq, earlier, turn });
+      }
+      // One slow reader must not pin every page of a long scroll.
+      if (bytes > NATIVE_LATEST_CACHE_MAX_BYTES || rows.size > 200 * NATIVE_LATEST_CACHE_MAX_THREADS) invalidate();
+    },
+  };
+}
+
+// Different limits, accounting and media can finish out of order. Keep a
+// watermark only while reads overlap, shared across ephemeral backend objects.
+// A retired read can already have its reply and be waiting on the viewer.
+function nativeHistoryReads(ingress: (peer: string) => Session | undefined) {
+  type Group = { key: string; peer: string; link: Session; users: number; watermark: ReturnType<typeof historyWatermark>; retired?: boolean };
+  // A route change detaches the old group from sharing. Until its last
+  // read settles, a stream retirement must still reach its retry guard.
+  const inFlight = new Set<Group>();
+  const groups = new Map<string, Group>();
+  const pending = new Map<string, { group: Group; baseline: number; read: ThreadRead }>();
+  function forPeer(peer: string, link?: Session): HistoryReads {
+    const threadKey = (thread: { backend?: string; threadId: string }) => JSON.stringify([peer, thread.backend ?? "codex", thread.threadId]);
+    const shareRead: HistoryReads["shareRead"] = async (request, load) => {
+      if (!link || link.signal.aborted || ingress(peer) !== link) throw new CommandError(E.ERR_PEER_DISCONNECTED);
+      const key = threadKey(request);
+      const id = JSON.stringify([peer, federationReadThreadDedupKey(request)]);
+      let group = groups.get(key);
+      if (!group || group.link !== link) {
+        group = { key, peer, link, users: 0, watermark: historyWatermark() };
+        inFlight.add(group);
+        groups.set(key, group);
+      }
+      const prior = pending.get(id);
+      if (prior?.group === group && group.watermark.canJoin(prior.baseline)) return prior.read;
+      const baseline = group.watermark.generation;
+      group.users++;
+      const commit: CommitRead = cut => {
+        if (link.signal.aborted || ingress(peer) !== link || groups.get(key) !== group) {
+          throw new CommandError(E.ERR_CURSOR_EXPIRED);
+        }
+        group.watermark.commit(baseline, cut, !!request.before, group.users > 1);
+      };
+      const read = load(commit).catch((error: unknown) => {
+        // Retirement can race a disconnect on either side of a gateway.
+        // Check the shared promise before any caller retries.
+        if (error instanceof Error && "code" in error && error.code === E.ERR_PEER_DISCONNECTED
+          && (group.retired || !group.watermark.canJoin(baseline))) {
+          throw new CommandError(E.ERR_CURSOR_EXPIRED);
+        }
+        throw error;
+      });
+      const entry = { group, baseline, read };
+      if (pending.size < 32) pending.set(id, entry);
+      try { return await entry.read; }
+      finally {
+        if (pending.get(id) === entry) pending.delete(id);
+        if (!--group.users) {
+          inFlight.delete(group);
+          if (groups.get(key) === group) groups.delete(key);
+        }
+      }
+    };
+    return {
+      shareRead,
+      observed(thread, snapshot, source) {
+        const group = groups.get(threadKey(thread));
+        if (group && group.link === link) group.watermark.observed(snapshot, source);
+      },
+    };
+  }
+  return {
+    forPeer,
+    retire(retired: (peer: string, link: Session) => boolean, reason: "stream" | "refresh" = "stream") {
+      for (const group of inFlight) {
+        if (!retired(group.peer, group.link)) continue;
+        // A live replacement route permits a fresh RPC. An explicit
+        // stream retirement or loss of access never does.
+        const next = ingress(group.peer);
+        group.retired ||= reason === "stream" || !next || next === group.link;
+        if (groups.get(group.key) === group) groups.delete(group.key);
+      }
+      for (const [id, { group }] of pending) if (reason === "refresh" || retired(group.peer, group.link)) pending.delete(id);
+    },
+  };
+}
 
 type HostLifecycle = QueryResult<"admin.shutdown">["typedState"];
 type ChangeInterest = {
@@ -1574,7 +1732,7 @@ async function acrossRoutes<R, T>(first: R, route: () => R | undefined, signal: 
   return result;
 }
 
-function desktopClient(app: Application, peer: string, localInstanceId: string, digests: SubmissionDigests, threadsVersion: number, hasScope: (scope: bigint) => boolean, sessionSignal: AbortSignal | undefined, fileSession: ((phase?: "staging" | "delivery") => Session) | undefined, shareRead: ShareRead, refusesUnchanged: Map<string, string>, watchContactQueue?: (receipt: Extract<Receipt, { tag: "turn.start" }>, client: ContactQueueWatchClient) => void) {
+function desktopClient(app: Application, peer: string, localInstanceId: string, digests: SubmissionDigests, threadsVersion: number, tcpVersion: () => number, hasScope: (scope: bigint) => boolean, sessionSignal: AbortSignal | undefined, fileSession: ((phase?: "staging" | "delivery") => Session) | undefined, reads: HistoryReads, refusesUnchanged: Map<string, string>, watchContactQueue?: (receipt: Extract<Receipt, { tag: "turn.start" }>, client: ContactQueueWatchClient) => void) {
   const domains = () => app.domain(peer);
   const histories = () => app.history(peer);
   const readers = () => app.navigation(peer) ?? app.reader(peer);
@@ -1598,7 +1756,11 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
   };
   const history: typeof past = {
     ...past,
-    read: (request, budget, signal) => acrossRoutes(past, histories, signal, via => via.read(request, budget, signal)),
+    // A desktop page belongs to a session's cache and may span multiple
+    // RPCs. Retry the whole read in nativeHistory on a new session.
+    read: (request, budget, signal) => request.desktop
+      ? past.read(request, budget, signal)
+      : acrossRoutes(past, histories, signal, via => via.read(request, budget, signal)),
     readTurnAssistantReply: (request, budget, signal) =>
       acrossRoutes(past, histories, signal, via => via.readTurnAssistantReply(request, budget, signal)),
   };
@@ -1621,7 +1783,7 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
     }
   }
   return {
-    assertAccessSupported, peer, localInstanceId, sessionSignal, domain, history, desktopHistory: threadsVersion >= 4, threadsVersion, hasScope, navigation, transfers, shareRead, digests, fileSession, resources: app.resources, subscriptions: app.subscriptions,
+    assertAccessSupported, peer, localInstanceId, sessionSignal, domain, history, desktopHistory: threadsVersion >= 4, threadsVersion, tcpVersion, hasScope, navigation, transfers, shareRead: reads.shareRead, digests, fileSession, resources: app.resources, subscriptions: app.subscriptions,
     watchContactQueue(receipt: Extract<Receipt, { tag: "turn.start" }>) {
       watchContactQueue?.(receipt, this);
     },
@@ -1832,10 +1994,12 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
           if (!current) throw new CommandError(E.ERR_PEER_DISCONNECTED);
           const page = unwrap(await current.read({ thread, limit: 1 }, 5000, signal));
           signal.throwIfAborted();
+          reads.observed(thread, page.snapshot, "install");
           install?.(structuredClone(page));
           return { cursor: page.snapshot, state: null };
         },
         apply(_state, batch) {
+          reads.observed(thread, { epoch: batch.epoch, seq: batch.newSeq }, "batch");
           for (const turn of batch.events) changed(turn);
           return null;
         },
@@ -1884,7 +2048,7 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
         throw error;
       }
     },
-    async command(input: Dispatch, signal?: AbortSignal, beforeDispatch?: () => Promise<void>) {
+    async command(input: Dispatch, signal?: AbortSignal, beforeDispatch?: () => Promise<void> | void) {
       const long = ["handoff.import", "handoff.send", "thread.create", "thread.fork", "thread.hibernate",
         "launchpad.materialize"].includes(input.tag)
         || input.tag === "todo.change" && (input.typedInput.kind === "runAction" || input.typedInput.kind === "reviewCiDeployment")
@@ -1907,7 +2071,9 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
       // bytes at the owner. Transient resource handles never enter identity.
       const payloadHash = request.tag === "turn.start" && request.target.durableFiles && request.typedInput.durableFiles
         ? request.payloadHash : await commandHash(request, encodeCbor);
-      if (beforeDispatch) await beforeDispatch();
+      // A synchronous route check must not yield again before selecting the dispatch path.
+      const preparation = beforeDispatch?.();
+      if (preparation) await preparation;
       if (!domains()) throw new CommandError(E.ERR_PEER_DISCONNECTED);
       const abortCode = () => active.reason?.name === "TimeoutError" ? E.ERR_DEADLINE_EXCEEDED : E.ERR_CANCELLED;
       if (active.aborted) throw new CommandError(abortCode());
@@ -2910,8 +3076,9 @@ function unbindFailure(peer: string, cause: unknown): Error {
 export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   constructor(private readonly native: () => Client | undefined,
     private readonly roots: () => readonly string[], rpc: Args[0],
-    transform?: Args[1], prepare?: Args[2], localId?: Args[3], preferred?: EngineResolver, pendingReads?: Args[6]) {
-    super(rpc, transform, prepare, localId, native, preferred, pendingReads);
+    transform?: Args[1], prepare?: Args[2], localId?: Args[3], preferred?: EngineResolver, pendingReads?: Args[6],
+    captureInspectionRoute?: Args[7]) {
+    super(rpc, transform, prepare, localId, native, preferred, pendingReads, captureInspectionRoute);
     this.localId = localId;
   }
 
@@ -3199,17 +3366,31 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       if (request.limit !== undefined && (!Number.isInteger(request.limit) || request.limit < 1 || request.limit > 200)) {
         throw new CommandError(E.ERR_INVALID_REQUEST);
       }
-      return client.shareRead(request, () => this.readNativeThread(client, request));
+      const startedAt = performance.now();
+      let current = client;
+      for (let moves = 0; ; moves++) {
+        try {
+          return await current.shareRead(request, commit => this.readNativeThread(current, request, startedAt, commit));
+        } catch (error) {
+          // A successful old-session reply fails commit with CURSOR_EXPIRED.
+          // An owner link or downstream path can change behind the same
+          // gateway. Re-resolve the peer even if our first hop is intact.
+          if (moves >= 2 || !(error instanceof Error && "code" in error && error.code === E.ERR_PEER_DISCONNECTED)) throw error;
+          const next = this.native();
+          if (!next?.desktopHistory || next.peer !== current.peer) throw error;
+          current = next;
+        }
+      }
     };
   }
 
-  private async readNativeThread(client: Client, request: Input<"readThread">): ThreadRead {
+  private async readNativeThread(client: Client, request: Input<"readThread">, startedAt: number, commit?: CommitRead): ThreadRead {
     const backend = request.backend ?? "codex";
     const thread = { threadId: request.threadId, backend };
-    const budgetMs = 30000;
-    const startedAt = performance.now();
-    const signal = AbortSignal.timeout(budgetMs);
-    const remainingBudgetMs = () => budgetMs - Math.floor(performance.now() - startedAt);
+    const remainingBudgetMs = () => 30000 - Math.floor(performance.now() - startedAt);
+    const remaining = remainingBudgetMs();
+    if (remaining <= 0) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+    const signal = AbortSignal.timeout(remaining);
     const limit = request.limit ?? 20;
     const cacheKey = JSON.stringify([client.peer, backend, request.threadId]);
     const cache = !request.before && client.sessionSignal ? nativeLatestPages.get(client.sessionSignal) : undefined;
@@ -3222,6 +3403,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     // changed. An older one cannot, so every read fetches its full page.
     let confirmsEarlier = client.threadsVersion >= PWF3_EARLIER_TURNS_VERSION;
     let earlierRevision: ReplayCursor | undefined;
+    let snapshot: ReplayCursor | undefined;
     for (let attempt = 0; ; attempt++) {
       rawTurns = [];
       reusedTurns = undefined;
@@ -3238,7 +3420,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         && cached.turns.length >= 2
         && (cached.turns.length >= limit || !cached.hasPreviousPage),
       );
-      let snapshot: ReplayCursor | undefined;
+      snapshot = undefined;
       const seen = new Set<string>();
       if (before) seen.add(before);
       let bytes = 0;
@@ -3315,7 +3497,6 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
                 break;
               }
             }
-            cache?.delete(cacheKey);
             // On a probe miss where earlier turns still exist, restart cleanly
             // from scratch so the full `limit` page is fetched under a single
             // snapshot instead of failing with ERR_CURSOR_EXPIRED across RTTs.
@@ -3340,7 +3521,6 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         // The read may have moved to a route through an older gateway.
         if (confirmsEarlier && error instanceof Error && "code" in error && error.code === E.ERR_PROFILE_UNSUPPORTED) {
           confirmsEarlier = false;
-          cache?.delete(cacheKey);
           continue;
         }
         const retryable = error instanceof Error && "code" in error
@@ -3364,6 +3544,18 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       ? (await client.read({ tag: "usage.pricing", selector: { ...thread, ledger: true } }, signal)).pricing ?? unsupported()
       : undefined;
     const threadStatus = !request.before ? inferNativeThreadStatus(entries, !!before) : undefined;
+    const response = await this.transformReadThreadResponse({
+      ...thread, fetchedAt: Date.now(), ...(threadStatus && { threadStatus }),
+      ...(toolAccounting && { toolAccounting }), ...(pricing && { pricing }),
+      replay: {
+        entries, messages,
+        ...(threadStatus && { threadStatus }),
+        lastUserMessage: messages.findLast(m => m.role === "user")?.text,
+        lastAssistantMessage: messages.findLast(m => m.role === "assistant")?.text,
+        pagination: { supportsPagination: true, hasPreviousPage: !!before, previousCursor: before && historyPrefix + before },
+      },
+    });
+    commit?.({ snapshot: snapshot!, earlier: earlierRevision, turns });
     if (!request.before) {
       const { sessionSignal } = client;
       if (threadStatus === "active" && turns.length >= 2 && earlierRevision && sessionSignal && !sessionSignal.aborted) {
@@ -3395,17 +3587,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         cache?.delete(cacheKey);
       }
     }
-    return this.transformReadThreadResponse({
-      ...thread, fetchedAt: Date.now(), ...(threadStatus && { threadStatus }),
-      ...(toolAccounting && { toolAccounting }), ...(pricing && { pricing }),
-      replay: {
-        entries, messages,
-        ...(threadStatus && { threadStatus }),
-        lastUserMessage: messages.findLast(m => m.role === "user")?.text,
-        lastAssistantMessage: messages.findLast(m => m.role === "assistant")?.text,
-        pagination: { supportsPagination: true, hasPreviousPage: !!before, previousCursor: before && historyPrefix + before },
-      },
-    });
+    return response;
   }
 
   override async readTurnAssistantReply(request: Input<"readTurnAssistantReply">) {

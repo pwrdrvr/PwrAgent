@@ -1,13 +1,22 @@
 import {
+  PWF3_CONNECT_PHONE_VERSION, Pwf3ConnectVersion, Pwf3ProfileId as Profile,
   PWF3_MAGIC, PWF3_PRE_AUTH_BYTES, PWF3_REKEY_RECORDS, Pwf3CoreFeature, Pwf3FrameType, Pwf3PeerRole, WireErrorCode,
   type DetCbor,
 } from "@pwragent/shared/contracts/pwf3";
-import { connectImagePiece, replayCursor, replayDecision, reset, sessionRole, type ReplayCursor, validatePwf3Request, validatePwf3Response, validatePwf3StreamItem } from "@pwragent/shared/contracts/pwf3-registry";
-import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import {
+  commands, connectImagePiece, connectImageScopes, connectImageType, dispatchHashInput, dispatchKeys, lookupKeys,
+  replayCursor, replayDecision, reset, sessionRole,
+  turnCommand, validatePwf3Request, validatePwf3Response, validatePwf3StreamItem, type ConnectImageType, type ReplayCursor,
+} from "@pwragent/shared/contracts/pwf3-registry";
+import { decodeValue, encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import { codexSpeedSettings, type CodexSpeed } from "@pwragent/shared/codex-speed";
 import { check, decodeCbor, encodeBytes } from "../src/pwf3/cbor-values";
 import { connectKey, hostId } from "../src/connect";
-import { connectActionsVersion, connectActivityVersion, connectCallVersion, connectImageVersion, connectInboxVersion, connectLaunchVersion, connectLinkVersion, connectPictureVersion, connectReopenVersion, connectSteerVersion, connectVoiceVersion, historyActivityField, historyImagesField, historyPicturesField, historyStepsField, historyWorkingField, stepsField, launchFields, todoReopenField, turnImagesField, turnSteerField } from "../src/pwf3-transport/connect-route";
+import {
+  connectActionsVersion, connectActivityVersion, connectCallVersion, connectImageVersion, connectInboxVersion, connectLaunchVersion,
+  connectLinkVersion, connectNavigationVersion, connectPictureVersion, connectReopenVersion, connectSteerVersion, connectVoiceVersion,
+  historyActivityField, historyImagesField, historyPicturesField, historyStepsField, historyWorkingField, launchFields, stepsField, todoReopenField,
+} from "../src/pwf3-transport/connect-route";
 
 export interface Machine {
   id: string;
@@ -135,13 +144,65 @@ export function transcriptItems(turns: DetCbor | undefined) {
 /** An image ready to send, named by its SHA-256. */
 export interface WireImage { digest: Uint8Array; type: string }
 
+type TurnDispatch = Infer<typeof turnCommand.dispatch>;
+type TurnIdentity = Pick<Infer<typeof turnCommand.lookup>, "owner" | "requestId"> & {
+  target: Pick<TurnDispatch["target"], "threadId" | "backend">;
+};
+type PhoneTurn = TurnIdentity & {
+  created: number;
+  text: string;
+  images?: readonly { digest: Uint8Array; type: ConnectImageType }[];
+  steer?: boolean;
+};
+type TurnMethod = "command.dispatch" | "command.receipt";
+type TurnReader = { read(method: TurnMethod, params: Fields, remote?: string): Promise<Fields> };
+export type TurnReceipt = Infer<typeof turnCommand.receipt>;
+
+async function encodeTurn({ owner, target, requestId, created, text, images, steer }: PhoneTurn) {
+  check(Number.isSafeInteger(created));
+  // Own the target and each digest before hashing. A caller can reuse a
+  // backing buffer both during the digest await and before sending.
+  const typedInput: TurnDispatch["typedInput"] = {
+    input: text, queuePolicy: "queue",
+    ...(images?.length && { connectImages: images.map(({ digest, type }) => {
+      check(digest instanceof Uint8Array);
+      return { digest: new Uint8Array(digest), mediaType: type };
+    }) }),
+    ...(steer && { connectSteer: true }),
+  };
+  const payload = { tag: "turn.start" as const, owner, target: { ...target }, typedInput };
+  const payloadHash = await digest(encodeBytes(dispatchHashInput(payload)));
+  return fields(encodeValue(turnCommand.dispatch, { ...payload, requestId, createdAtMs: BigInt(created), payloadHash }));
+}
+
+// A prepared call holds its exact request across the transport await. Validate
+// identity, hash (dispatch only), target and lifecycle before exposing a result.
+function bindTurn(method: TurnMethod, params: Fields) {
+  return async (viewer: TurnReader, remote?: string): Promise<TurnReceipt> => {
+    const response = await viewer.read(method, structuredClone(params), remote);
+    const receipt = validatePwf3Response(method, params, response);
+    check(receipt.tag === "turn.start");
+    return receipt;
+  };
+}
+
+/** Keep the send separate so a viewer can recheck its session after hashing. */
+export async function prepareTurn(input: PhoneTurn) {
+  return bindTurn("command.dispatch", await encodeTurn(input));
+}
+
+export function lookupTurn({ owner, requestId, target }: TurnIdentity) {
+  return bindTurn("command.receipt", fields(encodeValue(turnCommand.lookup, { tag: "turn.start", owner, requestId, target })));
+}
+
+/** Wire fixtures also exercise the expanded form a CBOR reader hands to the owner. */
 export async function turnDispatch(owner: string, target: Fields, id: string, created: number, text: string,
   images: readonly WireImage[] = [], steer = false) {
-  const input = tuple(text, undefined, "queue");
-  if (images.length) input.set(turnImagesField, images.map(({ digest, type }) => tuple(digest, type)));
-  if (steer) input.set(turnSteerField, true);
-  const hash = await digest(encodeBytes(tuple("turn.start", owner, undefined, undefined, undefined, target, input)));
-  return tuple("turn.start", owner, id, created, hash, target, input);
+  const params = await encodeTurn({
+    owner, target: decodeValue(commands["turn.start"].target, target), requestId: id, created, text, steer,
+    images: images.map(({ digest, type }) => ({ digest, type: decodeValue(connectImageType, type) })),
+  });
+  return params.set(dispatchKeys.createdAtMs, created);
 }
 
 /** Where a new thread can start, with what it can run on if that computer says (CONNECT v10). */
@@ -179,7 +240,7 @@ async function imagePiece(viewer: Awaited<ReturnType<typeof openViewer>>, params
   }
 }
 
-/** One picture of a message, by the name its history page gave it (CONNECT v11). */
+/** One picture of a message, by the name its history page gave it (CONNECT v13). */
 export async function readPicture(viewer: Awaited<ReturnType<typeof openViewer>>, thread: { id: string; backend: string; remote?: string },
   picture: { message: string; ref: Uint8Array }, size: "preview" | "full", signal: AbortSignal, progress?: (share: number) => void) {
   const piece = async (offset: number) => {
@@ -372,14 +433,14 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
   const ephemeral = await subtle.generateKey("X25519", false, ["deriveBits"]) as CryptoKeyPair;
   const pub = await raw(ephemeral.publicKey);
   const nonce = crypto.getRandomValues(new Uint8Array(32));
-  const offered = "sign" in identity ? 5 : 2;
+  const offered = "sign" in identity ? connectNavigationVersion : 2;
   const offeredTodos = "sign" in identity ? 1 : 0;
   // A thread of the paired computer needs CONNECT too, to open its localhost links.
-  const gateway = "sign" in identity && !identity.pairingNonce ? connectReopenVersion : 0;
+  const gateway = "sign" in identity && !identity.pairingNonce ? PWF3_CONNECT_PHONE_VERSION : 0;
   const profiles = (navigation: number, todosVer: number, routes: number) => {
-    const entries: [number, number][] = [[1, navigation], [2, 1]];
-    if (todosVer) entries.push([3, todosVer]);
-    if (routes) entries.push([13, routes]);
+    const entries: [number, number][] = [[Profile.NAVIGATION, navigation], [Profile.THREADS_CORE, 1]];
+    if (todosVer) entries.push([Profile.THREAD_TODOS, todosVer]);
+    if (routes) entries.push([Profile.CONNECT, routes]);
     const bytes = new Uint8Array(2 + entries.length * 4);
     bytes[1] = entries.length;
     let offset = 2;
@@ -390,9 +451,9 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
     }
     return bytes;
   };
-  const request = tuple(offered, 1);
-  if (offeredTodos) request.set(3, offeredTodos);
-  if (gateway) request.set(13, gateway);
+  const request: Fields = new Map([[Profile.NAVIGATION, offered], [Profile.THREADS_CORE, 1]]);
+  if (offeredTodos) request.set(Profile.THREAD_TODOS, offeredTodos);
+  if (gateway) request.set(Profile.CONNECT, gateway);
   return {
     init: encodeBytes(tuple(3, pub, nonce, features, request, scopes)),
     async accept(bytes: Uint8Array) {
@@ -420,18 +481,18 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
       const auth = unpack(new Uint8Array(await subtle.decrypt(algorithm, await derive("hs-s2c", "decrypt"), sealed)));
       const key = binary(auth.get(2), 32);
       const selected = fields(auth.get(3));
-      const navigation = selected.get(1);
+      const navigation = selected.get(Profile.NAVIGATION);
       check(typeof navigation === "number" && Number.isInteger(navigation)
-        && (navigation === 2 || (offered === 5 && navigation >= 3 && navigation <= 5)));
-      const todos = selected.get(3) ?? 0;
+        && (navigation === 2 || (offered === connectNavigationVersion && navigation >= 3 && navigation <= offered)));
+      const todos = selected.get(Profile.THREAD_TODOS) ?? 0;
       check(typeof todos === "number" && Number.isInteger(todos) && todos >= 0 && todos <= offeredTodos);
-      const routes = selected.get(13) ?? 0;
+      const routes = selected.get(Profile.CONNECT) ?? 0;
       check(typeof routes === "number" && Number.isInteger(routes) && routes >= 0 && routes <= gateway);
       const granted = auth.get(4);
       check(typeof granted === "number" && Number.isInteger(granted) && granted > 0
         && (granted & ~scopes) === 0 && (granted & 3) === 3);
       check(auth.size === 5 && auth.get(1) === host.id && base64url(key) === host.key
-        && selected.size === 2 + (todos ? 1 : 0) + (routes ? 1 : 0) && selected.get(2) === 1);
+        && selected.size === 2 + (todos ? 1 : 0) + (routes ? 1 : 0) && selected.get(Profile.THREADS_CORE) === 1);
       const pin = await subtle.importKey("raw", key, "Ed25519", false, ["verify"]);
       check(await subtle.verify("Ed25519", pin, binary(auth.get(5), 64),
         join("PWF3-handshake-server-v3\0", th, lp(host.id), key, profiles(navigation, todos, routes), u64(granted))));
@@ -520,6 +581,9 @@ function browserSocket(hostname: string) {
   return socket;
 }
 
+// How long a phone waits without a word before it asks whether the link lives.
+const quietMs = 30000;
+
 // The viewer subscribes to one invalidation feed and has at most eight
 // bounded reads in flight. Serialize WebCrypto so counters cannot race.
 export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdentity, signal: AbortSignal,
@@ -556,6 +620,16 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   let probe: { timestamp: number; deadline: number; timeout: ReturnType<typeof setTimeout> } | undefined;
   const ready = Promise.withResolvers<void>();
   const timer = setTimeout(close, 15000);
+  // The computer sends something at least every 20 seconds. A phone's link can
+  // die in a dead zone without a word, so a longer silence is worth a question.
+  let heard = 0, silence: ReturnType<typeof setTimeout> | undefined;
+  function listen(wait = quietMs) {
+    silence = setTimeout(() => {
+      const left = heard + quietMs - performance.now();
+      if (left <= 0) checkLiveness(5000);
+      listen(left > 0 ? left : quietMs);
+    }, wait);
+  }
   function close() { stop(); }
   function stop(refusal?: ReadError) {
     if (stopped) return;
@@ -568,6 +642,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     ws.removeEventListener("close", close);
     ws.removeEventListener("error", close);
     clearTimeout(timer);
+    clearTimeout(silence);
     clearTimeout(probe?.timeout);
     clearTimeout(dashboard?.timeout);
     dashboard = undefined;
@@ -641,6 +716,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       return;
     }
     const rx = keys.rx;
+    heard = performance.now();
     check(bytes.length >= 25 && dataView(bytes).getBigUint64(0) === BigInt(rx.count));
     const plain = await crypto.subtle.decrypt(cipher(bytes.subarray(0, 8), rx.epoch), rx.aes, bytes.subarray(8));
     // Only a count boundary can interrupt a fragmented frame. Never sniff
@@ -660,6 +736,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       keys.scopes = Number(receiveScopes);
       established = true;
       clearTimeout(timer);
+      if ("sign" in pair) listen();
       ready.resolve();
       if (keys.direct) ws.direct!.ready((attempt, payload) => send(1, Pwf3FrameType.Control.CARRIER_SIGNAL, 0, tuple(attempt, payload)));
       return;
@@ -837,7 +914,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     /** The CONNECT version both ends speak. */
     get connect() { return keys?.routes ?? 0; },
     // Whether this gateway can carry reads and replies for another owner.
-    get routing() { return !!keys && keys.routes >= 5; },
+    get routing() { return !!keys && keys.routes >= Pwf3ConnectVersion.threads; },
     // Whether it can also carry to-dos, new threads and review checks.
     get actions() { return !!keys && keys.routes >= connectActionsVersion; },
     // Whether it can carry the pages behind localhost links.
@@ -996,13 +1073,14 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         const id = ++stream;
         const dispatch = method === "command.dispatch";
         const command = dispatch || method === "command.receipt";
+        const tag = command ? params.get(dispatch ? dispatchKeys.tag : lookupKeys.tag) : undefined;
         // Opening a link searches the thread for its port on the owner. A pull
         // may wait there for 8 seconds, then send 128 KB over a slow network.
         const inbox = method === "connect.inbox";
         const deadline = (dispatch && "sign" in pair) || link || image || inbox || voice ? 30000 : 10000;
         // Another owner can stall on any call. That never ends this session.
         const phoneRpc = "sign" in pair && (method === "collection.read" || method === "thread.history" || dispatch || link || image || inbox || voice || !!owner
-          || (command && params.get(1) === "thread.create"));
+          || tag === "thread.create");
         // Session can abort a read or command silently at its deadline. Allow an error
         // to cross the wire, then cancel just this RPC and probe liveness
         // separately. Concurrent timeouts share one outstanding PING.
@@ -1046,8 +1124,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
             resolve(reply);
           } catch (cause) { reject(cause); close(); }
         });
-        try { send(2, 1, id, tuple(method, deadline, params, method === "command.dispatch" ? params.get(3) : undefined,
-          via(image ? params.get(1) === "get" ? 3 : 7 : inbox ? 15 : !command ? 3 : params.get(1) === "turn.start" ? 7 : 15))); } catch { close(); }
+        try { send(2, 1, id, tuple(method, deadline, params, dispatch ? params.get(dispatchKeys.requestId) : undefined,
+          via(image ? Number(connectImageScopes(params)) : inbox ? 15 : !command ? 3 : tag === "turn.start" ? 7 : 15))); } catch { close(); }
       });
     },
   };

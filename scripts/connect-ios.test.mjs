@@ -4,7 +4,8 @@ import fc from "fast-check";
 import { JSDOM } from "jsdom";
 import { afterEach, expect, it, vi } from "vitest";
 import { WireErrorCode, wireRetryable } from "../packages/shared/src/contracts/pwf3";
-import { openViewer, ReadError, tuple } from "../packages/federation/relay/viewer";
+import { openViewer, ReadError, tuple, turnDispatch } from "../packages/federation/relay/viewer";
+import { turnReceipt } from "./ios-turn-fixture.mjs";
 import { savedStore } from "./ios-saved-fixture.mjs";
 
 vi.mock("../packages/federation/relay/viewer", async importOriginal => ({
@@ -45,6 +46,7 @@ afterEach(async () => {
 const computerId = n => "00000000-0000-4000-8000-" + String(n).padStart(12, "0");
 const ownerId = computerId(1), officeId = computerId(2);
 const phoneKey = "A".repeat(43);
+const ownerAnswer = (id, owner, state) => dispatch => turnReceipt(dispatch, owner, state, id);
 
 async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = [], label = "Owner", navigation = 3, page, header, history, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false, followDashboard, configureViewer, beforeImport, durableVault = false, vaultReply, store = savedStore() } = {}) {
   // Keep digest completion on the same microtask clock as the bridge mock.
@@ -97,6 +99,12 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
     await vaultReply(message.action);
     return result;
   }) } } };
+  const turns = new Map();
+  // The older phone fixtures start after the paired machine forwarded this reply.
+  if (pending?.thread?.remote) {
+    const { id, thread, created, text } = pending;
+    turns.set(thread.remote + " " + id, await turnDispatch(thread.remote, tuple(thread.id, thread.backend), id, created, text));
+  }
   let live, invalidated;
   openViewer.mockImplementation(async (_host, identity, signal, invalidate, offline, grantReduced) => {
     opens++;
@@ -129,7 +137,9 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
       calls.push([_host.id, method, target.get(1), target.get(2)]);
       // Like the viewer, a new selection read retires the previous binding.
       if (method === "thread.history" && !args.has(3)) live = undefined;
-      if (method === "command.dispatch") return reply?.(args.get(3)) ?? tuple(args.get(3), _host.id, args.get(5), "dispatched");
+      if (method === "command.dispatch" && args.get(1) === "turn.start") {
+        return reply?.(args.get(3)) ?? ownerAnswer(args.get(3), _host.id, "dispatched");
+      }
       const cursor = Number(args.get(3) ?? 0);
       if (exact && args.get(2).get(2) === "compact") {
         await header?.();
@@ -160,6 +170,18 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
       return response;
     } };
     configureViewer?.(active, { disconnected: offline });
+    const read = active.read;
+    active.read = (method, params, remote) => {
+      if ((method !== "command.dispatch" && method !== "command.receipt") || params.get(1) !== "turn.start") {
+        return read(method, params, remote);
+      }
+      const key = (remote ?? _host.id) + " " + params.get(3);
+      if (method === "command.dispatch") turns.set(key, params);
+      const dispatch = turns.get(key);
+      // Only explicit owner answers need encoding. Raw wire responses and
+      // rejections reach the real client unchanged, including negative cases.
+      return read(method, params, remote).then(answer => typeof answer === "function" ? answer(dispatch) : answer);
+    };
     return active;
   });
   const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
@@ -1080,8 +1102,9 @@ async function remotePhone({ access = [7, 7], versions = [5, 5], names = ["Lapto
       routed.push([method, owner, params]);
       const reply = await answer?.(method, owner, params);
       if (reply) return reply;
-      if (method === "command.receipt") return tuple(params.get(3), owner, new Uint8Array(32), "dispatched");
-      if (method === "command.dispatch") return tuple(params.get(3), owner, params.get(5), "dispatched");
+      if ((method === "command.receipt" || method === "command.dispatch") && params.get(1) === "turn.start") {
+        return ownerAnswer(params.get(3), owner ?? ownerId, "dispatched");
+      }
       return tuple([tuple("m", [tuple("m", "assistant", "From " + owner, "message", 0)])], undefined, undefined, tuple(1, 0));
     };
   } });
@@ -1178,8 +1201,7 @@ it("keeps a legacy single receipt through another machine's queued reply and cle
     thread: { id: "same", backend: "codex", title: "Task A", remote: "remote-a", state: "running", group: "Running" } };
   const { thread, tick, receipt, routed } = await remotePhone({ pending: old, durableVault: true,
     answer(method, owner, params) {
-      if (owner === "remote-b" && method.startsWith("command.")) return tuple(params.get(3), owner, undefined, "accepted",
-        undefined, undefined, undefined, "queue");
+      if (owner === "remote-b" && method.startsWith("command.")) return ownerAnswer(params.get(3), owner, "queued");
     } });
   thread("Task B").click();
   await tick();
@@ -1232,7 +1254,7 @@ it("isolates unresolved replies with identical thread ids on two machines, inclu
 });
 
 it.each([16, 32, 64])("rechecks only the queued command at turn boundaries across %i deltas", async deltas => {
-  const queued = id => tuple(id, "remote-a", undefined, "accepted", undefined, undefined, undefined, "waiting");
+  const queued = id => ownerAnswer(id, "remote-a", "queued");
   let started = false;
   const { thread, tick, push, receipt, routed } = await remotePhone({ durableVault: true,
     answer(method, owner, params) {
@@ -1267,7 +1289,7 @@ it.each([16, 32, 64])("rechecks only the queued command at turn boundaries acros
 it("never settles a reply with another owner's receipt for the same request id", async () => {
   const { thread, tick, receipt } = await remotePhone({ durableVault: true,
     answer(method, owner, params) {
-      if (method === "command.dispatch") return tuple(params.get(3), "remote-b", params.get(5), "dispatched");
+      if (method === "command.dispatch") return turnReceipt(params, "remote-b", "dispatched");
     } });
   thread("Task A").click();
   await tick();
@@ -1276,6 +1298,39 @@ it("never settles a reply with another owner's receipt for the same request id",
   await tick();
   expect(receipt()?.text).toBe("Keep this");
   expect(document.getElementById("receipt").textContent).toContain("Reply not confirmed");
+});
+
+it("keeps a reply after a short receipt and a wrong-target lookup until the owner confirms it", async () => {
+  let dispatch, matching = false;
+  const { thread, tick, receipt, routed, invalidateThread } = await remotePhone({ durableVault: true,
+    answer(method, owner, params) {
+      if (method === "command.dispatch") {
+        dispatch = params;
+        return tuple(params.get(3), owner, params.get(5), "dispatched");
+      }
+      if (method === "command.receipt" && !matching) {
+        return turnReceipt(dispatch, owner, "dispatched").set(12, tuple("another", "codex"));
+      }
+    } });
+  thread("Task A").click();
+  await tick();
+  type("Only once");
+  document.getElementById("send").click();
+  await tick();
+  const line = document.getElementById("receipt");
+  expect(receipt()?.id).toBe(dispatch.get(3));
+  expect(line.textContent).toContain("Reply not confirmed");
+  invalidateThread();
+  await tick(400);
+  expect(routed.at(-1)[0]).toBe("command.receipt");
+  expect(receipt()?.id).toBe(dispatch.get(3));
+  expect(line.textContent).toContain("Reply not confirmed");
+  matching = true;
+  invalidateThread();
+  await tick(400);
+  expect(receipt()).toBeUndefined();
+  expect(line.textContent).toBe("Sent");
+  expect(commands(routed)).toHaveLength(1);
 });
 
 it("follows a downgrade and its restoration while the thread is open", async () => {
@@ -1679,7 +1734,7 @@ it("keeps Start blocked after a late refusal refreshes a reopened draft with no 
 
 it("coalesces live boundaries while a queued receipt check is outstanding", async () => {
   const held = Promise.withResolvers();
-  const queued = id => tuple(id, "remote-a", undefined, "accepted", undefined, undefined, undefined, "waiting");
+  const queued = id => ownerAnswer(id, "remote-a", "queued");
   let first = true;
   const { thread, tick, push, receipt, routed } = await remotePhone({ durableVault: true,
     answer(method, owner, params) {
@@ -3147,8 +3202,7 @@ it.each(["dispatched", "failed", "manual"])("persists draft before dropping the 
         if (deleting === (outcome === "dispatched")) return gate.promise;
       }
     },
-    reply: id => outcome === "failed" ? tuple(id, ownerId, undefined, "completed", undefined, undefined, undefined, undefined, undefined, "failed")
-      : tuple(id, ownerId, undefined, outcome === "manual" ? "uncertain" : outcome),
+    reply: id => ownerAnswer(id, ownerId, outcome === "manual" ? "uncertain" : outcome),
   });
   main.querySelector(".thread").click();
   await tick();
@@ -4010,6 +4064,7 @@ it("renders GFM tables, blockquotes, horizontal rules, strikethrough, task lists
 });
 
 it("creates a new thread from the dock and Projects drawer and renders actionable to-do cards on v5 owners", async () => {
+  const { todoRevision } = await import("../packages/federation/relay/viewer");
   const dispatches = [];
   const promptHash = new Uint8Array(32).fill(9);
   const { main, tick } = await phone({
@@ -4049,7 +4104,7 @@ it("creates a new thread from the dock and Projects drawer and renders actionabl
           }
           if (tag === "todo.action" || tag === "todo.resolve" || tag === "todo.check") {
             return tuple(params.get(3), params.get(2), params.get(5), "completed", 1, 2, 3, undefined,
-              tuple(new Uint8Array(16)), "completed", tag, params.get(6), tuple(1n, 0n));
+              tuple(todoRevision(tag === "todo.check" ? 1001 : 1002)), "completed", tag, params.get(6), tuple(1n, 0n));
           }
         }
         return origRead(method, params);
@@ -4083,7 +4138,13 @@ it("creates a new thread from the dock and Projects drawer and renders actionabl
   await tick();
   const cards = [...main.querySelectorAll(".todo-card")];
   expect(cards).toHaveLength(2);
-  const mergeCard = cards[0];
+  // Even an ordinary step blocks a merge. The list still returns v1000
+  // when the step receipt advances the card to v1001.
+  expect(cards[0].querySelector("button.primary").disabled).toBe(true);
+  cards[0].querySelector(".todo-step").click();
+  await tick();
+  expect(dispatches.filter(d => d.tag === "todo.check")).toHaveLength(1);
+  const mergeCard = main.querySelector(".todo-card");
   mergeCard.querySelector("button.primary").click();
   expect(mergeCard.querySelector(".todo-confirm").hidden).toBe(false);
   expect(dispatches.some(d => d.tag === "todo.action")).toBe(false);
@@ -4091,7 +4152,8 @@ it("creates a new thread from the dock and Projects drawer and renders actionabl
   await tick();
   expect(dispatches.some(d => d.tag === "todo.action" && d.params.get(7).get(3) === "merge_pull_request:squash")).toBe(true);
 
-  const startCard = cards[1];
+  expect(dispatches.find(d => d.tag === "todo.action").params.get(7).get(2)).toEqual(todoRevision(1001));
+  const startCard = main.querySelectorAll(".todo-card")[1];
   startCard.querySelector("button.primary").click();
   expect(startCard.querySelector(".todo-confirm").textContent).toContain("Full Access");
 });
@@ -4252,7 +4314,7 @@ it("coalesces a trailing to-do refresh when a dismiss completes while an older r
         }
         if (method === "command.dispatch" && params.get(1) === "todo.resolve") {
           openCards = [];
-          return tuple(params.get(3), "host", new Uint8Array(32), "todo.resolve", params.get(6), 1, 1000, 1001, tuple(new Uint8Array(16)));
+          return settled(params, tuple(new Uint8Array(16)));
         }
         return origRead(method, params);
       });
@@ -4318,8 +4380,8 @@ it("rebinds Attention to-do cards to the new live Viewer after reconnect and pre
         }
         if (method === "command.dispatch") {
           viewerDispatches.push({ connIdx, tag: params.get(1), project: params.get(7)?.get?.(2), backend: params.get(7)?.get?.(1) });
-          return tuple(params.get(3), "host", new Uint8Array(32), params.get(1), params.get(6), 1, 1000, 1001,
-            params.get(1) === "thread.create" ? tuple("t-new", params.get(7).get(1), "default") : tuple(new Uint8Array(16)));
+          return settled(params, params.get(1) === "thread.create"
+            ? tuple("t-new", params.get(7).get(1), "default") : tuple(new Uint8Array(16)));
         }
         return origRead(method, params);
       });
@@ -4732,11 +4794,6 @@ const receiptCommand = fc.oneof(
 async function replayReceipts(commands) {
   const owner = new Map(), wire = hearing();
   let answer = "dispatched";
-  const shape = (id, state) => state === "queued"
-    ? tuple(id, ownerId, undefined, "accepted", undefined, undefined, undefined, 1)
-    : state === "failed"
-      ? tuple(id, ownerId, undefined, "completed", undefined, undefined, undefined, undefined, undefined, "failed")
-      : tuple(id, ownerId, undefined, state === "lost" ? "accepted" : state);
   let session = 0;
   dom?.window.close();
   vi.resetModules();
@@ -4744,7 +4801,7 @@ async function replayReceipts(commands) {
     owner.set(id, answer.later);
     if (answer.now === "lost") throw new Error("Lost reply");
     wire.hear(session, id, answer.now);
-    return shape(id, answer.now);
+    return ownerAnswer(id, ownerId, answer.now);
   }, configureViewer(viewer) {
     const read = viewer.read;
     const mine = session = wire.connect();
@@ -4754,7 +4811,7 @@ async function replayReceipts(commands) {
       // A lookup that finds nothing makes that delivery unknown again.
       wire.hear(mine, args.get(3), state);
       if (state === undefined || state === "lost") throw new Error("Unknown receipt");
-      return shape(args.get(3), state);
+      return ownerAnswer(args.get(3), ownerId, state);
     };
   } });
   const { main, tick, calls, reads, push, disconnect } = fixture;
@@ -4873,11 +4930,6 @@ const seamCommand = fc.oneof(
 async function replaySeams(commands, scheduler) {
   const owner = new Map(), sent = new Map(), delivered = new Set(), wire = hearing();
   let outcome = { now: "dispatched", later: "dispatched" }, inFlight = 0, session = 0;
-  const shape = (id, state) => state === "queued"
-    ? tuple(id, ownerId, undefined, "accepted", undefined, undefined, undefined, 1)
-    : state === "failed"
-      ? tuple(id, ownerId, undefined, "completed", undefined, undefined, undefined, undefined, undefined, "failed")
-      : tuple(id, ownerId, undefined, state === "lost" ? "accepted" : state);
   dom?.window.close();
   vi.resetModules();
   let receipts = () => [];
@@ -4902,7 +4954,7 @@ async function replaySeams(commands, scheduler) {
       if (now === "lost") throw new Error("Lost reply");
       if (now === "dispatched") delivered.add(id);
       wire.hear(mine, id, now);
-      return shape(id, now);
+      return ownerAnswer(id, ownerId, now);
     },
     configureViewer(viewer) {
       const read = viewer.read, mine = session = wire.connect();
@@ -4913,7 +4965,7 @@ async function replaySeams(commands, scheduler) {
         if (state === undefined) throw new Error("Unknown receipt");
         if (state === "dispatched") delivered.add(args.get(3));
         wire.hear(mine, args.get(3), state);
-        return shape(args.get(3), state);
+        return ownerAnswer(args.get(3), ownerId, state);
       };
     } });
   receipts = () => [fixture.receipt()].flat().filter(Boolean);
@@ -5098,11 +5150,6 @@ const viewCommand = fc.oneof(
 async function replayViews(commands, scheduler) {
   const owner = new Map(), sent = new Map(), delivered = new Set(), wire = hearing();
   let outcome = { now: "dispatched", later: "dispatched" };
-  const shape = (id, state) => state === "queued"
-    ? tuple(id, ownerId, undefined, "accepted", undefined, undefined, undefined, 1)
-    : state === "failed"
-      ? tuple(id, ownerId, undefined, "completed", undefined, undefined, undefined, undefined, undefined, "failed")
-      : tuple(id, ownerId, undefined, state === "lost" ? "accepted" : state);
   dom?.window.close();
   vi.resetModules();
   const attempts = [];
@@ -5122,7 +5169,7 @@ async function replayViews(commands, scheduler) {
       if (now === "lost") throw new Error("Lost reply");
       if (now === "dispatched") delivered.add(id);
       wire.hear(answers.get(id), id, now);
-      return shape(id, now);
+      return ownerAnswer(id, ownerId, now);
     },
     configureViewer(viewer) {
       const read = viewer.read, session = wire.connect();
@@ -5140,7 +5187,7 @@ async function replayViews(commands, scheduler) {
         if (state === undefined) throw new Error("Unknown receipt");
         if (state === "dispatched") delivered.add(args.get(3));
         wire.hear(session, args.get(3), state);
-        return shape(args.get(3), state);
+        return ownerAnswer(args.get(3), ownerId, state);
       };
     } });
   receipts = () => [fixture.receipt()].flat().filter(Boolean);
@@ -5298,10 +5345,6 @@ it.each([
 
 // One thread can hold several replies that its owner queued. Each keeps its own
 // receipt, and only an owner's queued answer lets the next reply go.
-const ownerAnswer = (id, owner, state) => state === "queued" ? tuple(id, owner, undefined, "accepted", undefined, undefined, undefined, "entry-" + id)
-  : state === "failed" || state === "cancelled" ? tuple(id, owner, undefined, "completed", undefined, undefined, undefined, undefined, undefined, state)
-    // A failed release keeps its queue entry id. The state alone says it is unknown.
-    : state === "unsettled" ? tuple(id, owner, undefined, "uncertain", undefined, undefined, undefined, "entry-" + id) : tuple(id, owner, undefined, "dispatched");
 /** Owners that answer each request ID with the state set for it. */
 async function queueingPhone(options = {}) {
   const states = new Map(), next = ["queued"];
@@ -5992,8 +6035,7 @@ it("binds pushed changes before a slow title read finishes", async () => {
 
 // A blocker's reason covers an informational line only while it applies.
 it("restores a failed turn's notice after a too-long draft is trimmed", async () => {
-  const { main, tick } = await phone({ reply: id =>
-    tuple(id, ownerId, undefined, "completed", undefined, undefined, undefined, undefined, undefined, "failed") });
+  const { main, tick } = await phone({ reply: id => ownerAnswer(id, ownerId, "failed") });
   main.querySelector(".thread").click();
   await tick();
   const receipt = document.getElementById("receipt");

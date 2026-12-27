@@ -8,6 +8,9 @@ export class RetrySchedule {
     this.liveSince ??= Date.now();
   }
 
+  /** The network is another one now, so earlier failures say nothing about it. */
+  forget() { this.failures = 0; }
+
   failed() {
     if (this.liveSince !== undefined && Date.now() - this.liveSince >= 10000) this.failures = 0;
     this.liveSince = undefined;

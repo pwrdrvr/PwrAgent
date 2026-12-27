@@ -361,6 +361,15 @@ final class Access {
       if let saved = grant, saved.host != host || saved.team != team { throw AccessError.invalid }
       if let saved = grant, saved.expires.timeIntervalSinceNow < 45 {
         do {
+          // iOS stops the app soon after it leaves the screen. The server can have
+          // replaced the token by then, and only this answer names the new one.
+          var finishing = UIBackgroundTaskIdentifier.invalid
+          let done = {
+            UIApplication.shared.endBackgroundTask(finishing)
+            finishing = .invalid
+          }
+          finishing = UIApplication.shared.beginBackgroundTask(withName: "Cloudflare sign-in", expirationHandler: done)
+          defer { done() }
           let refreshed = try await exchange(host: host, team: team, client: saved.client, endpoint: saved.tokenURL,
             fields: ["grant_type": "refresh_token", "refresh_token": saved.refresh], prior: saved)
           // A refresh can rotate the token while the app backgrounds. Preserve

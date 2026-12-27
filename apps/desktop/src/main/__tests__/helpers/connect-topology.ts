@@ -1,3 +1,4 @@
+import { memoryActionReceipts } from "./connect-receipts";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -61,7 +62,8 @@ export async function computer(id: string, extend: Partial<ConnectThreadOwner & 
     canonicalReview: async pr => pr,
     verify: async (_thread, pr) => ({ pr, fetchedAt: observedAt }),
     backends: () => [{ id: "codex", label: "Codex" }],
-    async createThread({ title }) {
+    actionReceipts: memoryActionReceipts().actionReceipts,
+    prepareThread: async ({ title }) => async () => {
       created.push(title ?? "");
       return { backend: "codex", threadId: "new-" + created.length, executionMode: "default" };
     },

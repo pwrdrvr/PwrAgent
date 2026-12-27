@@ -59,6 +59,9 @@ export function fingerprints(operations: readonly Operation[], portable = false)
         && value.variants[1].fields?.[0]?.name === "dependencyMutation") return value.variants[0];
       if (key === "command.dispatch/turn.control" && value?.kind === "union" && value.variants.length === 2
         && value.variants[1].fields?.[0]?.name === "operation") return value.variants[0];
+      if ((key === "command.dispatch/tcp.declareLink" || key === "command.receipt/tcp.declareLink")
+        && value?.kind === "union" && value.variants.length === 2
+        && value.variants[1].fields?.[0]?.name === "refusalReason") return value.variants[0];
       if ((key === "command.dispatch/turn.start" || key === "command.receipt/turn.start" || key === "events.subscribe/command")
         && value?.kind === "union" && value.variants.length === 2
         && value.variants[1].fields?.[0]?.name === "refusalReason") return value.variants[0];
@@ -74,6 +77,8 @@ export function fingerprints(operations: readonly Operation[], portable = false)
 // Filtering fields, never renumbering them, also catches insertions that
 // displaced existing keys. The unfiltered signature pins each new type.
 const optionalSuffixes = new Map([
+  ["command.dispatch/tcp.declareLink", ["refusalReason/3"]],
+  ["command.receipt/tcp.declareLink", ["refusalReason/3"]],
   ["command.dispatch/file.push", []],
   ["command.receipt/file.push", []],
   ["collection.read/12", ["dependencySelection/3"]],
@@ -342,7 +347,7 @@ const optionalSuffixes = new Map([
     "autoFix/2", "cancellation/2", "acceptance/2", "environmentResult/2", "runtimeResult/2", "modelResult/2", "answered/2", "approved/2"]],
   ["events.subscribe/dashboard", ["access/3", "name/4", "version/5", "inbox/6"]],
   ["thread.subscribe/thread", ["status/4"]],
-  ["thread.describe", ["headCommit/19", "mergeProtectionBlocked/36", "viewerCanMergeAsAdmin/37", "scheduledReturn/56", "scheduledReturn/86"]],
+  ["thread.describe", ["inspection/6", "inspection/10", "headCommit/19", "mergeProtectionBlocked/36", "viewerCanMergeAsAdmin/37", "scheduledReturn/56", "scheduledReturn/86"]],
   ["search.threads", ["headCommit/19", "mergeProtectionBlocked/36", "viewerCanMergeAsAdmin/37"]],
   ["resource.prepare", ["preview/5", "offset/6", "maxBytes/7", "media/3"]],
   ["thread.history", ["desktop/5", "images/6", "working/7", "earlierRevision/8", "pictures/9", "activity/10", "steps/11"]],

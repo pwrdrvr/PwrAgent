@@ -4282,6 +4282,10 @@ export class AcpAgentClient {
     );
   }
 
+  readLastTurnError(sessionId: string) {
+    return this.normalizers.get(sessionId)?.readLastTurnError();
+  }
+
   readReplay(sessionId: string): AppServerThreadReplay {
     const replay = this.normalizerFor(sessionId).replay();
     // Stop ends the visible turn as soon as session/cancel is sent. Keep

@@ -7,6 +7,7 @@ import { decodeClientInit, decodeServerAccept } from "../../pwf3-crypto/index";
 import { decodeWireError, encodeWireError } from "../../pwf3/codec";
 import { Mux, Credit, unwrap } from "../mux";
 import { fields, Session, type Options } from "../session";
+import { encodeNativeRequest } from "../native-rpc";
 import { RetrySupervisor } from "../retry";
 
 function identity(id: string) {
@@ -374,6 +375,66 @@ it("lets a crossed navigation reply unblock a read with the same RPC ID", async 
   p.client.request(1, "navigation.read", 1000, null, p.client.signal);
   await p.drain();
   expect(received).toEqual([5, 2]);
+});
+
+it("charges an unsent cancel to the caller until it leaves the mux", () => {
+  const mux = new Mux();
+  for (const bidirectional of [true, false]) {
+    const pending = (bidirectional ? 2048 : 4096) - 1;
+    expect(mux.canStartRpc(pending, bidirectional)).toBe(true);
+    mux.push({ lane: 2, frameType: 4, streamId: 1, flags: 0, payload: fields(E.ERR_CANCELLED) }, 0);
+    expect(mux.canStartRpc(pending, bidirectional)).toBe(false);
+    expect(mux.take()?.frame.frameType).toBe(4);
+    expect(mux.canStartRpc(pending, bidirectional)).toBe(true);
+  }
+});
+
+it("reserves slots for crossed domain reads when the other direction submits 4096 requests", async () => {
+  const received: number[] = [];
+  const refused: number[] = [];
+  const p = pair(async ({ frameType, streamId, payload }, _, session) => {
+    if (frameType === 1) {
+      session.send({
+        lane: 2, streamId, frameType: 2, flags: 0,
+        payload: session === p.server ? fields(new Map([[1, "active"]])) : fields(true),
+      });
+    } else if (session === p.client) {
+      if (frameType === 2) received.push(streamId);
+    } else if (frameType === 3) {
+      refused.push(unwrap(decodeWireError(payload)).code);
+    }
+  }, 8191n, 3n, true);
+  await p.drain();
+  const port = p.server["port"];
+  const write = port.write.bind(port);
+  let release!: () => void;
+  const stalled = vi.spyOn(port, "write").mockImplementationOnce((bytes, done) => {
+    write(bytes, () => { release = done; });
+  });
+  try {
+    const call = unwrap(encodeNativeRequest(p.client, "domain.read", {
+      tag: "turn.active", selector: { backend: "codex", threadId: "t" },
+    }));
+    // One request is on the wire. The rest compete with replies on the same lane.
+    const callers = Array.from({ length: 4096 }, () => new AbortController());
+    callers.forEach((caller, i) => p.server.request(i + 1, "navigation.read", 1000, null, caller.signal));
+    for (const id of [1, 2]) p.client.request(id, "domain.read", 1000, call.params, p.client.signal);
+    await p.drain();
+    expect(p.server.closeCode).toBeUndefined();
+    expect(refused).toHaveLength(2048);
+    expect(new Set(refused)).toEqual(new Set([E.ERR_OVERLOADED_BUSY]));
+    // The first request has already received its response.
+    expect(refused.length + p.server["pendingRpc"].size + 1).toBe(4096);
+    for (const caller of callers.slice(1)) caller.abort();
+    release();
+    await p.drain();
+    expect(received).toEqual([1, 2]);
+    expect(p.server.idle && p.client.idle).toBe(true);
+  } finally {
+    stalled.mockRestore();
+    p.client.close();
+    p.server.close();
+  }
 });
 
 it.each([2, 3])("replaces blocked items and terminal type %i while preserving a crossed request", async terminal => {

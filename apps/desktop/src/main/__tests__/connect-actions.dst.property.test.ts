@@ -1,18 +1,20 @@
+import { memoryActionReceipts } from "./helpers/connect-receipts";
 import { createHash, randomUUID } from "node:crypto";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { record, tuple } from "@pwragent/federation/pwf3-navigation/wire";
-import type { DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { ConnectActions, type ConnectActionsPort } from "../federation/connect-actions";
+import { ThreadTodoError } from "../thread-todos/thread-todo-service";
+import { actionRefusal, ConnectActions, type ConnectActionsPort } from "../federation/connect-actions";
 import type { ConnectCaller } from "../federation/connect-threads";
-import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
+import { createSimulatedClock, drainSchedulerUntil, dstRunCount, SimulatedEnvelopeQueue } from "./helpers/dst-kit";
 
 const owner = "owner";
 
-function dispatch(tag: "thread.create", id: string, target: DetCbor, input: DetCbor) {
+function dispatch(tag: "thread.create" | "todo.action", id: string, target: DetCbor, input: DetCbor) {
   const hash = createHash("sha256").update(encodeCbor(tuple(tag, owner, undefined, undefined, undefined, target, input))).digest();
-  return record(tuple(tag, owner, id, 1, hash, target, input));
+  return record(tuple(tag, owner, id, Date.now(), hash, target, input));
 }
 const create = (id: string, title = "0") =>
   dispatch("thread.create", id, tuple(owner), tuple("codex", "scratch", undefined, title));
@@ -47,7 +49,8 @@ async function replay(s: fc.Scheduler, steps: Step[]) {
     canonicalReview: async () => undefined,
     backends: () => s.schedule(Promise.resolve([{ id: "codex", label: "Codex" }]), "backends"),
     // The title names the caller, so the provider can tell who is starting.
-    async createThread({ title }: { title?: string }) {
+    actionReceipts: memoryActionReceipts().actionReceipts,
+    prepareThread: async ({ title }: { title?: string }) => async () => {
       if (!allowed[Number(title)]) unauthorized++;
       const fails = failures.shift() ?? false;
       await s.schedule(Promise.resolve(), "start");
@@ -82,6 +85,19 @@ async function replay(s: fc.Scheduler, steps: Step[]) {
   // A phone that lost every answer asks again with the same request.
   failures.length = 0;
   allowed.fill(true);
+  // Revocation can hide a successful start from every waiter. Recover by
+  // lookup first, without submitting any request whose start was refused.
+  for (const [index, requests] of ids.entries()) {
+    for (const [request, id] of requests.entries()) {
+      const page = await actions.command("thread.create", false, record(tuple("thread.create", owner, id, tuple(owner))),
+        caller(index)).catch(() => undefined);
+      if (!page) continue;
+      const key = index + "/" + request;
+      const names = answers.get(key) ?? new Set<string>();
+      names.add(String(record(page.get(9)).get(1)));
+      answers.set(key, names);
+    }
+  }
   const before = started.length;
   const known = answers.size;
   for (const key of [...answers.keys()]) send(Number(key.split("/")[0]), Number(key.split("/")[1]));
@@ -100,18 +116,262 @@ it("starts one thread per request in every order of retries, failures and access
     { numRuns: dstRunCount(20) });
 });
 
-it("keeps a phone's receipts however busy another phone is", async () => {
+it.each([
+  { pressure: "same phone", count: 128, source: () => callers[0]! },
+  { pressure: "another phone", count: 200, source: () => callers[2]! },
+  { pressure: "many phones", count: 65, source: (i: number) => "phone:other-" + i },
+])("keeps the first live receipt under pressure from $pressure", async ({ count, source }) => {
   let started = 0;
+  const { counts, actionReceipts } = memoryActionReceipts();
   const actions = new ConnectActions({
     index: async () => ({ threads: [], directories: [] }), canonicalReview: async () => undefined,
     backends: () => [{ id: "codex", label: "Codex" }],
-    createThread: async () => ({ backend: "codex", threadId: "thread-" + ++started, executionMode: "default" }),
+    actionReceipts,
+    prepareThread: async () => async () => ({ backend: "codex", threadId: "thread-" + ++started, executionMode: "default" }),
   } as unknown as ConnectActionsPort, () => {});
   const from = (receipts: string): ConnectCaller => ({ owner, receipts, allows: () => true });
   const id = randomUUID();
-  const first = await actions.command("thread.create", true, create(id), from(callers[0]!));
-  for (let i = 0; i < 200; i++) await actions.command("thread.create", true, create(randomUUID()), from(callers[2]!));
-  const again = await actions.command("thread.create", true, create(id), from(callers[0]!));
+  const request = create(id);
+  const first = await actions.command("thread.create", true, request, from(callers[0]!));
+  for (let i = 0; i < count; i++) await actions.command("thread.create", true, create(randomUUID()), from(source(i)));
+  const again = await actions.command("thread.create", true, request, from(callers[0]!));
   expect(record(again.get(9)).get(1)).toBe(record(first.get(9)).get(1));
-  expect(started).toBe(201);
+  expect(started).toBe(count + 1);
+  expect(counts).toEqual({ reads: 3 * (count + 1) + 1, writes: 2 * (count + 1) });
+});
+
+const requestId = "00000000-0000-4000-8000-000000000001";
+const todoTarget = (thread = "local") => tuple("thread", tuple(thread, "codex"));
+const action = (card: string, thread?: string) =>
+  dispatch("todo.action", requestId, todoTarget(thread), tuple(card, new Uint8Array(16), "start_review"));
+const lookup = (thread?: string) => record(tuple("todo.action", owner, requestId, todoTarget(thread)));
+
+function cards(runAction: (args: { id: string }) => Promise<{ updatedAt: number }>, scheduler?: fc.Scheduler) {
+  const memory = memoryActionReceipts();
+  const port = {
+    actionReceipts: memory.actionReceipts,
+    index: async () => {
+      if (scheduler) await scheduler.schedule(Promise.resolve(), "owner index");
+      return { threads: [{ id: "local", source: "codex" }] };
+    },
+    todos: { runAction },
+  } as unknown as ConnectActionsPort;
+  return { ...memory, open: (monotonic?: () => number) => new ConnectActions(port, () => {}, monotonic) };
+}
+
+it.each([
+  ["conflict", E.ERR_CONFLICT],
+  ["not_found", E.ERR_RESOURCE_NOT_FOUND],
+  ["invalid_arguments", E.ERR_INVALID_REQUEST],
+] as const)("replays the terminal %s refusal after settlement and restart without the original text", async (reason, code) => {
+  let effects = 0;
+  const { open, counts, records } = cards(async () => {
+    effects++;
+    throw new ThreadTodoError(reason, "Card already updated");
+  });
+  const caller = { owner, receipts: callers[0]!, allows: () => true };
+  const request = action("card");
+  const dispatch = (handler: ConnectActions) => handler.command("todo.action", true, request, caller).catch(actionRefusal);
+  const live = open();
+  expect(await dispatch(live)).toEqual({ code, message: "Card already updated" });
+  expect(await dispatch(live)).toEqual({ code });
+  expect(await open().command("todo.action", false, lookup(), caller).catch(actionRefusal)).toEqual({ code });
+  expect(await dispatch(open())).toEqual({ code });
+  expect([...records.values()][0]?.receipt).toMatchObject({ state: "completed", outcome: "failed" });
+  expect({ effects, writes: counts.writes }).toEqual({ effects: 1, writes: 2 });
+});
+
+it("keeps the claim between an effect and its lost completion, and after restart", async () => {
+  let effects = 0;
+  const reached = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const { open } = cards(async () => {
+    effects++;
+    reached.resolve();
+    if (effects === 1) await finish.promise;
+    throw new Error("lost after effect");
+  });
+  let allowed = true;
+  const caller = { owner, receipts: callers[0]!, allows: () => allowed };
+  const request = action("card");
+  const first = open().command("todo.action", true, request, caller);
+  await reached.promise;
+  await expect(open().command("todo.action", true, request, caller)).rejects.toMatchObject({ wireCode: E.ERR_INTERNAL });
+  finish.resolve();
+  await expect(first).rejects.toMatchObject({ wireCode: E.ERR_INTERNAL });
+  await expect(open().command("todo.action", false, lookup(), caller)).rejects.toMatchObject({ wireCode: E.ERR_INTERNAL });
+  await expect(open().command("todo.action", true, action("other"), caller)).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+  await expect(open().command("todo.action", false, lookup("other"), caller)).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+  allowed = false;
+  await expect(open().command("todo.action", false, lookup(), caller)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(effects).toBe(1);
+});
+
+it("withholds a late completion after revocation, then recovers on a fresh connection", async () => {
+  let allowed = true;
+  const caller = { owner, receipts: callers[0]!, allows: () => allowed };
+  const { open, counts } = cards(async () => {
+    allowed = false;
+    return { updatedAt: 12 };
+  });
+  await expect(open().command("todo.action", true, action("card"), caller)).rejects.toMatchObject({ wireCode: E.ERR_INTERNAL });
+  await expect(open().command("todo.action", false, lookup(), caller)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  allowed = true;
+  expect((await open().command("todo.action", false, lookup(), caller)).get(4)).toBe("completed");
+  expect(counts.writes).toBe(2);
+});
+
+it("refuses stale or future requests and stops admitting new work at capacity without losing results", async () => {
+  const clock = createSimulatedClock();
+  try {
+    let effects = 0;
+    const { open, store } = cards(async () => ({ updatedAt: ++effects }));
+    const caller = { owner, receipts: callers[0]!, allows: () => true };
+    const dispatch = (request: ReturnType<typeof action>, receipts = caller.receipts) =>
+      open(clock.monotonic).command("todo.action", true, request, { ...caller, receipts });
+    const first = action("card");
+    clock.advance(3_600_000);
+    await expect(dispatch(first)).rejects.toMatchObject({ code: E.ERR_RESOURCE_NOT_FOUND });
+    const fresh = action("card");
+    clock.jump(-300_001);
+    await expect(dispatch(fresh)).rejects.toMatchObject({ code: E.ERR_INVALID_REQUEST });
+    clock.jump(300_001);
+    store.saveConnectWindow({ hour: Math.floor(clock.now() / 3_600_000), count: 4095, prunedThrough: 0 });
+    const receipt = await dispatch(fresh);
+    await expect(dispatch(fresh, callers[1])).rejects.toMatchObject({ code: E.ERR_OVERLOADED_BUSY });
+    expect(encodeCbor(await dispatch(fresh))).toEqual(encodeCbor(receipt));
+    expect(effects).toBe(1);
+  } finally {
+    clock.restore();
+  }
+});
+
+const operation = fc.record({
+  kind: fc.constantFrom("send", "send", "duplicate", "drop", "disconnect", "reconnect", "step", "advance", "jump"),
+  pick: fc.nat(5),
+});
+
+type Operation = typeof operation extends fc.Arbitrary<infer T> ? T : never;
+
+async function redeliver(s: fc.Scheduler, ops: Operation[]) {
+  const clock = createSimulatedClock();
+  try {
+    // All three principals use the same UUID. Each names its own card, so the
+    // independent effect ledger sees which principal actually reached dispatch.
+    const effects: string[] = [];
+    const { open, counts } = cards(async ({ id }) => {
+      effects.push(id);
+      await s.schedule(Promise.resolve(), "review completion");
+      return { updatedAt: 1 + Number(id) };
+    }, s);
+    const queue = new SimulatedEnvelopeQueue<number>();
+    const requests = callers.map((_, i) => action(String(i)));
+    const links = callers.map(() => ({ live: true }));
+    let handler = open(clock.monotonic);
+    let issued = 0, settled = 0;
+    const answers: { caller: number; revision: number }[] = [];
+    const send = (id: number) => {
+      const link = links[id]!;
+      const caller = { owner, receipts: callers[id]!, allows: () => link.live };
+      issued++;
+      void handler.command("todo.action", true, requests[id]!, caller).then(async page => {
+        await s.schedule(Promise.resolve(), "wire response");
+        if (link.live) answers.push({
+          caller: id, revision: Number(Buffer.from(record(page.get(9)).get(1) as Uint8Array).readBigUInt64BE()),
+        });
+      }, () => {}).finally(() => { settled++; });
+    };
+    callers.forEach((_, i) => queue.enqueue(i));
+    for (const { kind, pick } of ops) {
+      const id = pick % callers.length;
+      if (kind === "send") queue.enqueue(id);
+      if (kind === "drop") queue.drop(pick);
+      if (kind === "disconnect") links[id]!.live = false;
+      if (kind === "reconnect") {
+        links[id] = { live: true };
+        handler = open(clock.monotonic);
+      }
+      if (kind === "jump") clock.jump(pick % 2 ? -1_000 : 1_000);
+      if (kind === "advance") clock.advance(pick * 4_000);
+      if (kind === "step" && s.count()) await s.waitOne();
+      const packet = kind === "duplicate" ? queue.peek(pick) : kind === "send" ? queue.take(pick) : undefined;
+      if (packet !== undefined && links[packet]!.live) send(packet);
+    }
+    await drainSchedulerUntil(s, () => issued === settled);
+    // Reconnect, lose every response, and retry all original requests at a
+    // cold owner. Even dropped packets must eventually make one effect each.
+    for (let round = 0; round < 2; round++) {
+      const before = answers.length;
+      handler = open(clock.monotonic);
+      callers.forEach((_, id) => {
+        links[id] = { live: true };
+        send(id);
+      });
+      await drainSchedulerUntil(s, () => issued === settled);
+      expect(answers).toHaveLength(before + callers.length);
+    }
+    expect(effects.sort()).toEqual(["0", "1", "2"]);
+    expect(answers.map(row => row.revision)).toEqual(answers.map(row => row.caller + 1));
+    expect(counts.writes).toBe(6);
+    expect(counts.reads).toBeLessThanOrEqual(3 * issued);
+  } finally {
+    clock.restore();
+  }
+}
+
+it("matches the owner ledger across packet loss, link replacement and reordered effects", async () => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.array(operation, { minLength: 8, maxLength: 24, size: "max" }), redeliver),
+    { numRuns: dstRunCount(8) });
+});
+
+it.each(["success", "failure"])("recovers the winning claim after late preparation %s", async outcome => {
+  const waiting = Promise.withResolvers<void>();
+  const reached = Promise.withResolvers<void>();
+  const { actionReceipts } = memoryActionReceipts();
+  let effects = 0;
+  const open = (slow: boolean) => new ConnectActions({
+    actionReceipts,
+    backends: () => [{ id: "codex", label: "Codex" }],
+    prepareThread: async () => {
+      reached.resolve();
+      if (slow) {
+        await waiting.promise;
+        if (outcome === "failure") throw new Error("Provider is no longer available");
+      }
+      return async () => ({ backend: "codex", threadId: "thread-" + ++effects, executionMode: "default" });
+    },
+  } as unknown as ConnectActionsPort, () => {});
+  const caller = { owner, receipts: callers[0]!, allows: () => true };
+  const request = create(requestId);
+  const late = open(true).command("thread.create", true, request, caller);
+  await reached.promise;
+  const replacement = await open(false).command("thread.create", true, request, caller);
+  waiting.resolve();
+  expect(encodeCbor(await late)).toEqual(encodeCbor(replacement));
+  expect(effects).toBe(1);
+});
+
+it("keeps receipt storage errors retryable without leaking diagnostics or repeating a start", async () => {
+  const { actionReceipts, store } = memoryActionReceipts();
+  let effects = 0;
+  const handler = new ConnectActions({
+    actionReceipts,
+    backends: () => [{ id: "codex", label: "Codex" }],
+    prepareThread: async () => async () => ({ backend: "codex", threadId: "t" + ++effects, executionMode: "default" }),
+  } as unknown as ConnectActionsPort, () => {});
+  const caller = { owner, receipts: callers[0]!, allows: () => true };
+  const start = () => handler.command("thread.create", true, create(requestId), caller).then(page => encodeCbor(page), actionRefusal);
+  const { read, transaction } = store;
+  const broken = () => { throw new Error("private SQLite failure"); };
+  store.transaction = broken;
+  expect(await start()).toEqual({ code: E.ERR_STORAGE_IO });
+  store.transaction = transaction;
+  const lost = await start();
+  store.read = broken;
+  expect(await start()).toEqual({ code: E.ERR_STORAGE_IO });
+  const query = record(tuple("thread.create", owner, requestId, tuple(owner)));
+  expect(await handler.command("thread.create", false, query, caller).catch(actionRefusal)).toEqual({ code: E.ERR_STORAGE_IO });
+  store.read = read;
+  expect(await start()).toEqual(lost);
+  expect(effects).toBe(1);
 });

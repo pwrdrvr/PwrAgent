@@ -7,7 +7,8 @@ import { randomUUID } from "node:crypto";
 import type { FederationInstanceId, FederationThreadSelection, ReadOutpostHostPolicyResponse } from "@pwragent/shared/contracts/federation";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { ThreadEvent } from "@pwragent/shared/contracts/pwf3-registry";
-import { PWF3_SHORT_LIVED_SERVERS_VERSION, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { ServiceLinkRefusal } from "./federation-services";
+import { PWF3_LINK_REFUSAL_VERSION, PWF3_SHORT_LIVED_SERVERS_VERSION, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { type Dispatch, type DomainRead, type Lookup, type Receipt, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
@@ -23,7 +24,7 @@ type NativeClient = {
   peer: string;
   threadsVersion: number;
   read<Q extends DomainRead>(query: Q, signal?: AbortSignal): Promise<import("../app-server/pwf3-domain-dispatch").QueryResult<Q["tag"]>>;
-  command(input: Dispatch, signal?: AbortSignal): Promise<Receipt>;
+  command(input: Dispatch, signal?: AbortSignal, beforeDispatch?: () => void): Promise<Receipt>;
   receipt(lookup: Lookup, signal?: AbortSignal): Promise<Receipt>;
   navigation: Pick<import("./pwf3-navigation-bridge").Pwf3NavigationBridge, "read" | "describe">;
 };
@@ -433,23 +434,51 @@ export async function stopNativeThreadServer(client: NativeClient, thread: Servi
   }
 }
 
-export async function declareNativeThreadService(client: NativeClient, input: ServiceLinkDeclaration, timeoutMs: number) {
+export async function declareNativeThreadService(
+  client: NativeClient & { tcpVersion(): number }, input: ServiceLinkDeclaration, timeoutMs: number, bindRoute?: () => void,
+) {
   const { backend, threadId, host, protocol, port } = input;
+  const reasons = client.threadsVersion >= 5 && client.tcpVersion() >= PWF3_LINK_REFUSAL_VERSION;
+  const target = { backend, threadId, ...(reasons && { refusalReason: true as const }) };
+  const command = { ...admission(client.peer), tag: "tcp.declareLink" as const, target, typedInput: { host, protocol, port } };
+  const signal = AbortSignal.timeout(timeoutMs);
+  // A relay can change during hashing. Only this local, pre-dispatch signal
+  // permits rebuilding the command. A wire error can never trigger a resend.
+  const routeChanged = new Error("Link profile changed before dispatch.");
   let receipt: Receipt;
   try {
-    receipt = await client.command({
-      ...admission(client.peer), tag: "tcp.declareLink", target: { backend, threadId }, typedInput: { host, protocol, port },
-    }, AbortSignal.timeout(timeoutMs));
+    receipt = await client.command(command, signal, () => {
+      if (target.refusalReason && client.tcpVersion() < PWF3_LINK_REFUSAL_VERSION) throw routeChanged;
+      bindRoute?.();
+    }).catch(error => {
+      if (error !== routeChanged) throw error;
+      delete target.refusalReason;
+      return client.command(command, signal, bindRoute);
+    });
   } catch (error) {
     // TCP v2 knows the thread but its portable listing omits the address
     // family. Only localhost can use either family. A denial stays final.
-    if (host !== "localhost" || (error as { code?: unknown })?.code !== E.ERR_PROFILE_UNSUPPORTED) throw error;
-    const services = await listNativeThreadServices(client, { backend, threadId });
+    const failure = error as { code?: E; uncertain?: boolean } | undefined;
+    if (target.refusalReason || failure?.uncertain || failure?.code !== E.ERR_PROFILE_UNSUPPORTED || host !== "localhost") {
+      // Wire errors can contain arbitrary owner text. Only translate a typed receipt below.
+      throw new CommandError(failure?.code ?? E.ERR_INTERNAL, "The owner could not confirm opening this link.");
+    }
+    const services = await listNativeThreadServices(client, { backend, threadId }).catch(() => {
+      throw new CommandError(E.ERR_PROFILE_UNSUPPORTED);
+    });
     const declared = services.find(service => service.port === port);
-    if (!declared) throw error;
+    if (!declared) throw new CommandError(E.ERR_PROFILE_UNSUPPORTED);
     return declared;
   }
-  if (receipt.tag !== "tcp.declareLink" || receipt.outcome !== "completed" || !receipt.result
+  if (receipt.tag !== command.tag || receipt.owner !== command.owner || receipt.requestId !== command.requestId
+    || receipt.target.backend !== backend || receipt.target.threadId !== threadId
+    || receipt.target.refusalReason !== target.refusalReason) throw new CommandError(E.ERR_SCOPE_DENIED);
+  if (receipt.state === "completed" && receipt.outcome === "failed" && target.refusalReason
+    && receipt.result && "refusalReason" in receipt.result) {
+    throw new ServiceLinkRefusal(receipt.result.refusalReason, port);
+  }
+  if (receipt.state !== "completed") throw new Error("The owner could not confirm opening this link.");
+  if (receipt.outcome !== "completed" || !receipt.result || "refusalReason" in receipt.result
     || receipt.result.ownerInstanceId !== client.peer || receipt.result.threadId !== threadId
     || receipt.result.backend !== backend || receipt.result.port !== port
     || (host !== "localhost" && host !== receipt.result.address)) throw new CommandError(E.ERR_SCOPE_DENIED);
@@ -497,12 +526,12 @@ export async function listNativeThreadServices(
   }));
 }
 
-export async function leaseNativeThreadService(client: NativeClient, serviceId: string, port: number) {
+export async function leaseNativeThreadService(client: NativeClient, serviceId: string, port: number, checkRoute?: () => void) {
   const createdAtMs = BigInt(Date.now());
   const receipt = await client.command({
     ...admission(client.peer), tag: "tcp.lease", target: { serviceId },
     typedInput: { port, requestedExpiry: createdAtMs + 60000n },
-  });
+  }, undefined, checkRoute);
   if (receipt.tag !== "tcp.lease" || receipt.outcome !== "completed" || !receipt.result) {
     throw new Error("Service lease was not confirmed.");
   }
@@ -512,11 +541,12 @@ export async function leaseNativeThreadService(client: NativeClient, serviceId: 
 export async function renewNativeThreadService(
   client: NativeClient,
   lease: { serviceId: string; lease: string; port: number; expiresAtMs: bigint },
+  checkRoute?: () => void,
 ) {
   const receipt = await client.command({
     ...admission(client.peer), tag: "tcp.renew", target: { serviceId: lease.serviceId },
     typedInput: lease,
-  });
+  }, undefined, checkRoute);
   if (receipt.tag !== "tcp.renew" || receipt.outcome !== "completed" || !receipt.result) {
     throw new Error("Service lease renewal was not confirmed.");
   }
@@ -549,19 +579,19 @@ export async function removeNativeThreadService(
   }
 }
 
-export function createNativeServiceRpc(client: NativeClient, service: ThreadService) {
+export function createNativeServiceRpc(client: NativeClient, service: ThreadService, checkRoute?: () => void) {
   const leases = new Map<string, { serviceId: string; lease: string; port: number; expiresAtMs: bigint }>();
   return {
     async request<T>(req: { method: string; params?: unknown }): Promise<T> {
       if (req.method === "services.v1.lease") {
-        const result = await leaseNativeThreadService(client, service.serviceId, service.port);
+        const result = await leaseNativeThreadService(client, service.serviceId, service.port, checkRoute);
         leases.set(result.lease, result);
         return { leaseId: result.lease } as T;
       }
       const leaseId = (req.params as { leaseId?: string } | undefined)?.leaseId;
       const entry = leaseId ? leases.get(leaseId) : undefined;
       if ((req.method === "services.v1.renew" || req.method === "services.v2.renew") && entry) {
-        const renewed = await renewNativeThreadService(client, entry);
+        const renewed = await renewNativeThreadService(client, entry, checkRoute);
         leases.set(renewed.lease, renewed);
         return { ok: true } as T;
       }

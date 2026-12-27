@@ -40,6 +40,9 @@ final class ConnectBridge: NSObject, ASWebAuthenticationPresentationContextProvi
     }
   }
 
+  /// A relay session can look for a direct link again at once.
+  func networkChanged() { relays.values.forEach { $0.relay.networkChanged() } }
+
   func handle(_ input: [String: String], window: UIWindow) async throws -> String {
     switch input["connect"] {
     case "status": return try account.status()
