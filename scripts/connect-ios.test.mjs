@@ -4010,6 +4010,7 @@ it("renders GFM tables, blockquotes, horizontal rules, strikethrough, task lists
 });
 
 it("creates a new thread from the dock and Projects drawer and renders actionable to-do cards on v5 owners", async () => {
+  const { todoRevision } = await import("../packages/federation/relay/viewer");
   const dispatches = [];
   const promptHash = new Uint8Array(32).fill(9);
   const { main, tick } = await phone({
@@ -4049,7 +4050,7 @@ it("creates a new thread from the dock and Projects drawer and renders actionabl
           }
           if (tag === "todo.action" || tag === "todo.resolve" || tag === "todo.check") {
             return tuple(params.get(3), params.get(2), params.get(5), "completed", 1, 2, 3, undefined,
-              tuple(new Uint8Array(16)), "completed", tag, params.get(6), tuple(1n, 0n));
+              tuple(todoRevision(tag === "todo.check" ? 1001 : 1002)), "completed", tag, params.get(6), tuple(1n, 0n));
           }
         }
         return origRead(method, params);
@@ -4083,7 +4084,13 @@ it("creates a new thread from the dock and Projects drawer and renders actionabl
   await tick();
   const cards = [...main.querySelectorAll(".todo-card")];
   expect(cards).toHaveLength(2);
-  const mergeCard = cards[0];
+  // Even an ordinary step blocks a merge. The list still returns v1000
+  // when the step receipt advances the card to v1001.
+  expect(cards[0].querySelector("button.primary").disabled).toBe(true);
+  cards[0].querySelector(".todo-step").click();
+  await tick();
+  expect(dispatches.filter(d => d.tag === "todo.check")).toHaveLength(1);
+  const mergeCard = main.querySelector(".todo-card");
   mergeCard.querySelector("button.primary").click();
   expect(mergeCard.querySelector(".todo-confirm").hidden).toBe(false);
   expect(dispatches.some(d => d.tag === "todo.action")).toBe(false);
@@ -4091,7 +4098,8 @@ it("creates a new thread from the dock and Projects drawer and renders actionabl
   await tick();
   expect(dispatches.some(d => d.tag === "todo.action" && d.params.get(7).get(3) === "merge_pull_request:squash")).toBe(true);
 
-  const startCard = cards[1];
+  expect(dispatches.find(d => d.tag === "todo.action").params.get(7).get(2)).toEqual(todoRevision(1001));
+  const startCard = main.querySelectorAll(".todo-card")[1];
   startCard.querySelector("button.primary").click();
   expect(startCard.querySelector(".todo-confirm").textContent).toContain("Full Access");
 });

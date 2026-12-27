@@ -469,6 +469,7 @@ class InboxDetail {
     // The list cuts a long prompt. This one is whole, and so can be started.
     if (card.action && todo!.prompt) Object.assign(card.action, { prompt: todo!.prompt, promptHash: todo!.promptHash });
     const node = renderTodoCard(card, {
+      onRefreshDetail: () => void this.read(),
       hostLabel: route.name, viewer: port.viewer(route.host), writable: route.writable && route.state === "live", showThreadLink: false,
       undo: port.undo(route.host, route.remote),
       here: () => !this.lifetime.aborted,

@@ -4,6 +4,7 @@ import { JSDOM } from "jsdom";
 import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ReadError, todoRevision, tuple } from "../packages/federation/relay/viewer";
 import { WireErrorCode } from "../packages/shared/src/contracts/pwf3";
+import { threadTodoBlockingItems } from "../packages/shared/src/contracts/thread-todos";
 import { hideToast, toast } from "../apps/ios/toast";
 import { renderTodoCard } from "../apps/ios/todo-card";
 import { forgetOffers, offerUndo } from "../apps/ios/todo-undo";
@@ -48,8 +49,8 @@ class Screen {
       action: { type: "merge_pull_request", label: "Merge PR", mergeMethod: "squash", pullRequest: "7" },
       items: steps.map((checked, i) => ({ id: "s" + i, text: "Step " + i, checked, prerequisite: true })) };
   }
-  draw() {
-    for (const place of document.querySelectorAll("main, aside")) place.replaceChildren(...this.seen.open ? [renderTodoCard(this.todo(), {
+  draw(selector = "main, aside", snapshot) {
+    for (const place of document.querySelectorAll(selector)) place.replaceChildren(...this.seen.open ? [renderTodoCard(snapshot ?? this.todo(), {
       hostLabel: "Studio", viewer: this.viewer, showThreadLink: false, here: () => true, onOpenThread() {}, onRefresh: () => { this.stale = true; },
     })] : []);
   }
@@ -110,6 +111,9 @@ class Screen {
     if (this.pending.length || !this.seen.open) return;
     for (const card of document.querySelectorAll(".todo-card")) {
       expect(card.getAttribute("aria-busy")).toBe("false");
+      expect(card.querySelector(".todo-step").getAttribute("aria-pressed")).toBe(String(this.seen.steps[0]));
+      if (card.querySelector(".todo-confirm")) expect(this.asked).toBe(this.seen.version);
+      if (!this.seen.steps[0]) expect(card.querySelector("button.primary:not(:disabled)")).toBeNull();
       expect(!!card.querySelector("button:not(:disabled)") || /Dismissed|Merge PR · Done/.test(card.textContent)).toBe(true);
     }
   }
@@ -159,7 +163,276 @@ async function play(ops) {
   expect(screen.runs).toHaveLength(1);
 }
 
+const button = (place, part) => document.querySelector(`${place} [data-part="${part}"]`);
+
+// Count the calls at the actual dispatch boundary, including ones the owner
+// would refuse. Exercise the origin, question and answer on either screen.
+it("blocks every path to a merge after an acknowledged uncheck, then recovers", async () => {
+  const places = ["main", "aside"];
+  for (const source of places) for (const ask of places) for (const go of places) for (const redraw of [false, true]) {
+    const screen = new Screen();
+    screen.steps = [true];
+    screen.read();
+    screen.tap(source, "step:s0");
+    await settle();
+    screen.draw();
+    screen.answer(false);
+    await settle();
+    expect(threadTodoBlockingItems(screen.todo())).toHaveLength(1);
+    screen.tap(ask, "primary");
+    if (redraw) screen.draw();
+    screen.tap(go, "confirm");
+    await settle();
+    expect(screen.pending).toHaveLength(0);
+    for (const place of places) {
+      expect(button(place, "step:s0").getAttribute("aria-pressed")).toBe("false");
+      expect(button(place, "primary").disabled).toBe(true);
+      expect(button(place, "dismiss").disabled).toBe(false);
+    }
+    // A stale command is refused. Reconcile and check again.
+    screen.version++;
+    for (let i = 0; i < 2; i++) {
+      screen.tap(source, "step:s0");
+      await settle();
+      screen.answer(false);
+      await settle();
+      screen.read();
+    }
+    expect(screen.steps).toEqual([true]);
+    screen.tap(ask, "primary");
+    screen.tap(go, "confirm");
+    await settle();
+    expect(screen.pending).toHaveLength(1);
+    screen.answer(false);
+    await settle();
+    screen.check();
+    expect(screen.runs).toHaveLength(1);
+  }
+});
+
+it("matches the owner's ordinary and prerequisite steps without blocking dismissal", () => {
+  for (const type of [undefined, "merge_pull_request", "start_review", "start_thread", "send_message"]) {
+    for (const prerequisite of [true, false]) {
+      const screen = new Screen(), todo = screen.todo();
+      todo.action = type && { type, promptHash: new Uint8Array(32) };
+      todo.items[0].prerequisite = prerequisite;
+      screen.todo = () => todo;
+      screen.draw();
+      const blocks = prerequisite || (type !== "start_thread" && type !== "send_message");
+      expect(threadTodoBlockingItems(todo).length > 0).toBe(blocks);
+      expect(button("main", "primary").disabled, type).toBe(blocks);
+      expect(button("aside", "dismiss").disabled).toBe(false);
+    }
+  }
+});
+
+it("keeps the newer list choice over a delayed receipt and a stale redraw", async () => {
+  const screen = new Screen();
+  screen.draw();
+  screen.tap("main", "step:s0");
+  await settle();
+  const stale = screen.todo();
+  screen.answer(false); // v2 in transit
+  screen.version++;
+  screen.steps = [false];
+  screen.read(); // v3 wins before the promise resumes
+  await settle();
+  screen.draw("main", stale);
+  for (const place of ["main", "aside"]) {
+    expect(button(place, "step:s0").getAttribute("aria-pressed")).toBe("false");
+    expect(button(place, "primary").disabled).toBe(true);
+  }
+  screen.tap("main", "step:s0");
+  await settle();
+  screen.answer(false);
+  await settle();
+  expect(screen.version).toBe(4);
+});
+
+it("retires a question on either a new revision or a different action, even on the other screen", async () => {
+  for (const change of [{ updatedAt: 2 }, { action: { type: "merge_pull_request", pullRequest: "8", mergeMethod: "merge" } }]) {
+    const screen = new Screen();
+    screen.steps = [true];
+    screen.read();
+    screen.tap("aside", "primary");
+    const old = button("main", "confirm");
+    screen.draw("aside", { ...screen.todo(), ...change });
+    expect(document.querySelector(".todo-confirm")).toBeNull();
+    old.click();
+    await settle();
+    expect(screen.pending).toHaveLength(0);
+  }
+});
+
+it("rechecks the snapshot between confirmation and dispatch while hashing the command", async () => {
+  const screen = new Screen();
+  screen.steps = [true];
+  screen.read();
+  screen.tap("main", "primary");
+  screen.tap("aside", "confirm");
+  screen.version++;
+  screen.steps = [false];
+  screen.read();
+  await settle();
+  expect(screen.pending).toHaveLength(0);
+  screen.check();
+});
+
+it("replays a lost step with the original envelope and counts just one owner change", async () => {
+  const screen = new Screen();
+  screen.draw();
+  screen.tap("main", "step:s0");
+  await settle();
+  const first = screen.pending[0].request;
+  screen.answer(true);
+  await settle();
+  vi.advanceTimersByTime(1000);
+  screen.draw();
+  screen.tap("aside", "step:s0");
+  await settle();
+  expect(screen.pending[0].request).toEqual(first);
+  screen.answer(false);
+  await settle();
+  expect(screen.version).toBe(2);
+  expect(screen.ids.size).toBe(1);
+  for (const place of ["main", "aside"]) expect(button(place, "step:s0").getAttribute("aria-pressed")).toBe("true");
+});
+
+it("keeps the whole prompt usable when a list redraws its truncated copy", async () => {
+  const screen = new Screen(), todo = screen.todo();
+  todo.items = [];
+  todo.action = { type: "start_thread", executionMode: "full-access", prompt: "Start…" };
+  screen.draw("main", todo);
+  screen.draw("aside", { ...todo, action: { ...todo.action, prompt: "Start a test", promptHash: new Uint8Array(32) } });
+  screen.tap("aside", "primary");
+  screen.draw("main", todo);
+  expect(button("main", "confirm")).toBeNull();
+  expect(button("main", "primary")).toBeNull();
+  expect(screen.tap("aside", "confirm")).toBe(true);
+  await settle();
+  expect(screen.pending[0].request.get(7).get(3)).toBe("start_thread");
+});
+
+it("mounts siblings together and redraws only this card once per busy transition", async () => {
+  const screen = new Screen(), other = new Screen();
+  const mount = s => renderTodoCard(s.todo(), { hostLabel: "Studio", viewer: s.viewer, here: () => true, onRefresh() {} });
+  const siblings = Array.from({ length: 4 }, () => mount(screen)), unrelated = mount(other);
+  document.querySelector("main").replaceChildren(...siblings, unrelated);
+  await settle();
+  const draws = [...siblings, unrelated].map(node => vi.spyOn(node, "replaceChildren"));
+  screen.tap("main", "step:s0");
+  await settle();
+  expect(screen.pending).toHaveLength(1);
+  screen.answer(false);
+  await settle();
+  expect(draws.map(draw => draw.mock.calls.length)).toEqual([2, 2, 2, 2, 0]);
+});
+
+it("does not reopen a completed command when running status arrives before its answer", async () => {
+  const screen = new Screen();
+  screen.steps = [true];
+  screen.read();
+  screen.tap("main", "primary");
+  screen.tap("aside", "confirm");
+  await settle();
+  screen.draw("main", { ...screen.todo(), running: true });
+  screen.answer(false);
+  await settle();
+  screen.draw();
+  screen.tap("aside", "primary");
+  screen.tap("main", "confirm");
+  await settle();
+  expect(screen.runs).toHaveLength(1);
+  expect(screen.pending).toHaveLength(0);
+});
+
+it("applies an uncheck by step ID across a same-revision action change", async () => {
+  const screen = new Screen();
+  screen.steps = [true];
+  screen.read();
+  screen.tap("main", "step:s0");
+  await settle();
+  const changed = screen.todo();
+  changed.action.mergeMethod = "rebase";
+  screen.draw("aside", changed);
+  screen.answer(false);
+  await settle();
+  screen.check();
+  for (const place of ["main", "aside"]) expect(button(place, "primary").disabled).toBe(true);
+  screen.tap("aside", "step:s0");
+  await settle();
+  screen.answer(false);
+  await settle();
+  screen.tap("main", "primary");
+  screen.tap("aside", "confirm");
+  await settle();
+  expect(screen.pending[0].request.get(7).get(3)).toBe("merge_pull_request:rebase");
+  screen.answer(false);
+  await settle();
+  expect(screen.runs).toEqual([{ revision: 3, ready: true }]);
+});
+
+it("recovers a lost send_message across the list preview and the full inbox prompt", async () => {
+  const screen = new Screen(), prompt = "Task ".repeat(300);
+  const send = async (place, text) => {
+    screen.draw(place, { ...screen.todo(), items: [], action: { type: "send_message", prompt: text } });
+    screen.tap(place, "primary");
+    await settle();
+    return screen.pending[0].request;
+  };
+  const first = await send("main", prompt.slice(0, 1000));
+  screen.answer(true);
+  await settle();
+  vi.advanceTimersByTime(1000);
+  const retry = await send("aside", prompt);
+  expect(retry).toEqual(first);
+  screen.answer(false);
+  await settle();
+  expect(screen.ids.size).toBe(1);
+});
+
+it("distinguishes different start inputs while ignoring label changes on retry", async () => {
+  const screen = new Screen();
+  const attempt = async (label, hash) => {
+    const action = { type: "start_thread", label, promptHash: new Uint8Array(32).fill(hash) };
+    screen.draw("main", { ...screen.todo(), items: [], action });
+    screen.tap("main", "primary");
+    await settle();
+    const sent = screen.pending.shift();
+    sent.reject(new ReadError(WireErrorCode.ERR_PEER_DISCONNECTED, undefined, true));
+    await settle();
+    return sent.request;
+  };
+  const first = await attempt("Start", 1);
+  expect(await attempt("Start thread", 1)).toEqual(first);
+  expect((await attempt("Start thread", 2)).get(3)).not.toBe(first.get(3));
+});
+
+it("uses the new pairing for thread links and navigation after a start", async () => {
+  const screen = new Screen(), opened = [];
+  for (const device of ["old", "new"]) {
+    const card = renderTodoCard({ ...screen.todo(), items: [], host: { ...screen.host, device }, threadTitle: "Source",
+      action: { type: "start_thread", promptHash: new Uint8Array(32) } }, {
+      hostLabel: "Studio", viewer: screen.viewer, showThreadLink: true, here: () => true, onRefresh() {},
+      onOpenThread(host, thread) { opened.push([host.device, thread.id]); },
+    });
+    document.querySelector("main").replaceChildren(card);
+  }
+  document.querySelector(".todo-thread-link").click();
+  screen.tap("main", "primary");
+  await settle();
+  const sent = screen.pending.shift();
+  sent.resolve(tuple(sent.request.get(3)).set(9, tuple(todoRevision(2), tuple("codex", "started"))));
+  await settle();
+  expect(opened).toEqual([["new", "t"], ["new", "started"]]);
+});
+
 it.each([
+  // Both screens replaced the checked row before the uncheck was acknowledged.
+  ["an uncheck across redraws", [
+    { tap: "step:s0", place: "main" }, { answer: "heard" }, { tap: "step:s0", place: "main" }, { redraw: true },
+    { answer: "heard" }, { tap: "primary", place: "main" }, { redraw: true }, { tap: "confirm", place: "main" },
+  ]],
   // The answer to a merge is lost, and the list redraws before the retry.
   ["a lost merge", [{ tap: "step:s0", place: "main" }, { answer: "heard" }, { read: true }, { tap: "primary", place: "main" }, { tap: "confirm", place: "main" },
     { redraw: true }, { answer: "lost" }, { redraw: true }, { tap: "primary", place: "main" }, { tap: "confirm", place: "main" }, { answer: "heard" }]],
