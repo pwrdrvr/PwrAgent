@@ -32,7 +32,7 @@ import { assertDesktopProviderAutomationAllowed } from "../settings/provider-aut
 import { projectCodexEnvironmentRuntimeForWire, projectCreatedThread } from "../app-server/pwf3-owner-projections";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { commandHandlers, DomainDispatcher, type OwnerCommands, type OwnerContext, type OwnerQueries } from "../app-server/pwf3-domain-dispatch";
-import type { FederationServices } from "./federation-services";
+import { type FederationServices, ServiceLinkRefusal } from "./federation-services";
 import { SERVICE_LEASE_MS } from "./federation-service-socket";
 import type { FederationPtyService } from "./federation-pty-service";
 import type { RemoteProjectService } from "./remote-project-service";
@@ -1021,8 +1021,17 @@ function bindTcp(tcp: NonNullable<DesktopDomainOptions["tcp"]>, reads: Partial<O
     return page(items, selector);
   };
   writes.tcpDeclareLink = async (target, endpoint, caller) => {
-    const result = await services.declareLink?.({ ...local(target), ...endpoint }, caller.recheck) ?? unsupported();
-    return { ...completed, result };
+    try {
+      const result = await services.declareLink?.({ ...local(target), ...endpoint }, caller.recheck) ?? unsupported();
+      return { ...completed, result };
+    } catch (error) {
+      if (!(error instanceof ServiceLinkRefusal)) throw error;
+      // Access can change while checking the thread. Never disclose its evidence after revocation.
+      if (!target.refusalReason) return failed;
+      try { caller.recheck?.(); }
+      catch { return failed; }
+      return { ...failed, result: { refusalReason: error.reason } };
+    }
   };
   writes.tcpLease = async ({ serviceId }, { port, requestedExpiry }, { authenticatedOrigin: viewer, recheck }) => {
     for await (const { service, thread } of visible(viewer, undefined, serviceId)) {

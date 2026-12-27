@@ -59,6 +59,9 @@ export function fingerprints(operations: readonly Operation[], portable = false)
         && value.variants[1].fields?.[0]?.name === "dependencyMutation") return value.variants[0];
       if (key === "command.dispatch/turn.control" && value?.kind === "union" && value.variants.length === 2
         && value.variants[1].fields?.[0]?.name === "operation") return value.variants[0];
+      if ((key === "command.dispatch/tcp.declareLink" || key === "command.receipt/tcp.declareLink")
+        && value?.kind === "union" && value.variants.length === 2
+        && value.variants[1].fields?.[0]?.name === "refusalReason") return value.variants[0];
       if ((key === "command.dispatch/turn.start" || key === "command.receipt/turn.start" || key === "events.subscribe/command")
         && value?.kind === "union" && value.variants.length === 2
         && value.variants[1].fields?.[0]?.name === "refusalReason") return value.variants[0];
@@ -74,6 +77,8 @@ export function fingerprints(operations: readonly Operation[], portable = false)
 // Filtering fields, never renumbering them, also catches insertions that
 // displaced existing keys. The unfiltered signature pins each new type.
 const optionalSuffixes = new Map([
+  ["command.dispatch/tcp.declareLink", ["refusalReason/3"]],
+  ["command.receipt/tcp.declareLink", ["refusalReason/3"]],
   ["command.dispatch/file.push", []],
   ["command.receipt/file.push", []],
   ["collection.read/12", ["dependencySelection/3"]],

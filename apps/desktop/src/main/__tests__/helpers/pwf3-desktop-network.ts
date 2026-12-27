@@ -29,7 +29,7 @@ type Host = Parameters<typeof bindDesktopEngine>[2];
 const thread = { backend: "codex", threadId: "t" } as const;
 export async function network(routed: boolean, queued = false, factoryGrant?: boolean,
   observe?: (receiver: string, sender: string, frame: Pwf3Frame) => void, ownerThreadsVersion?: number, peerAdmin = false, gitWrite = false,
-  published?: { side: "viewer" | "owner"; connect: 1 | 3 },
+  published?: { side: "viewer" | "owner"; connect: 1 | 3 } | { side: "viewer" | "gateway" | "backup"; tcp: number },
   servers?: Pick<import("../../federation/thread-servers").ThreadServers, "list" | "stop">, ownerTcpVersion?: number) {
   const root = mkdtempSync(join(tmpdir(), "pwf3-engine-"));
   const db = StateDb.open(join(root, "db"));
@@ -48,6 +48,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     db.close();
     rmSync(root, { recursive: true, force: true });
   });
+  let routedTcpVersion: () => number | undefined = () => undefined;
   function node(local: string) {
     const policy = new ProductionPolicy();
     const carrier = policy.build({
@@ -71,10 +72,12 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     if (factoryGrant !== undefined && (local === "owner" || factoryGrant)) caps.push("factory_federation_v2");
     const permissions = { filePull: true, filePullOutsideThreadDirectories: false, filePush: false, portForwarding: false, remoteShells: false };
     const threadExists = vi.fn(async () => true);
+    const allowForwarding = vi.fn(() => permissions.portForwarding);
+    const threadNamesPort = vi.fn(async () => true);
     let reap: (() => Promise<void>) | undefined;
     const services = new DesktopThreadServices({
-      instanceId: local, allowForwarding: () => permissions.portForwarding, threadExists,
-      threadNamesPort: async () => true, servers: local === "owner" ? servers : undefined,
+      instanceId: local, allowForwarding, threadExists,
+      threadNamesPort, servers: local === "owner" ? servers : undefined,
       // Drive inventory maintenance explicitly so it cannot consume a dispatch's probes.
       scheduleReap(tick) {
         reap = tick;
@@ -205,6 +208,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     const queueOutcomeListeners = new Set<(event: AgentEvent) => void>();
     const engine = bindDesktopEngine(policy, carrier, {
       routedThreadsVersion: () => ownerThreadsVersion ?? carrier.profiles.get(2),
+      routedTcpVersion: () => routedTcpVersion(),
       desktop, inheritedOrigin, originRoot: join(root, local), directory: () => [], resourceCheckoutProtocol: () => undefined,
       full: () => true, capabilities: () => caps, permissions: () => permissions,
       ...(peerAdmin && { allowPeerAdmin: () => true }),
@@ -221,7 +225,8 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     });
     close.push(() => engine.dispose());
     return {
-      hostPolicy, identity, pem, engine, inheritedOrigin, connections, receiveEnvelope, pty: pty!, writers, ack, services, threadExists,
+      hostPolicy, identity, pem, engine, inheritedOrigin, connections, receiveEnvelope, pty: pty!, writers, ack,
+      services, threadExists, allowForwarding, threadNamesPort,
       screen, desktop, carrier, routes, sourceCapabilities, permissions, listeners, caps, entries, turnViewers, turnStore, reads,
       queueOutcomes, reapServices: () => reap?.(),
       onQueueOutcome: (fn: (event: AgentEvent) => void) => {
@@ -263,7 +268,10 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
             ...(ownerTcpVersion ? [[11, ownerTcpVersion] as const] : []),
           ]),
         }),
-        ...(published && here.identity.id === published.side && {
+        ...(published && "tcp" in published && here.identity.id === published.side && {
+          profiles: new Map(here.carrier.profiles).set(11, published.tcp),
+        }),
+        ...(published && "connect" in published && here.identity.id === published.side && {
           profiles: new Map(Array.from({ length: 13 }, (_, i) => [i + 1, i === 1 ? 2 : i === 12 ? published.connect : 1] as const)),
           features: 0x1e8n,
         }),
@@ -317,6 +325,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
   const gateway = routed ? node("gateway") : undefined;
   const last = await link(gateway ?? viewer, owner);
   const first = gateway ? await link(viewer, gateway) : last;
+  routedTcpVersion = () => gateway?.engine.directorySupport("owner")?.profiles?.get(11);
   if (gateway) {
     viewer.routes.set("owner", "gateway");
     owner.routes.set("viewer", "gateway");
@@ -326,6 +335,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     const last = await link(relay, owner);
     const first = await link(from, relay);
     function select() {
+      if (from === viewer) routedTcpVersion = () => relay.engine.directorySupport("owner")?.profiles?.get(11);
       from.routes.set("owner", id);
       if (from !== viewer) relay.routes.set("viewer", from.identity.id);
       owner.routes.set("viewer", id);

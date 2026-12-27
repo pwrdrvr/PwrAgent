@@ -39,7 +39,7 @@ import {
   MESSAGING_BINDING_REVOKE_FORBIDDEN_MESSAGE, MESSAGING_BINDING_REVOKE_UNCONFIRMED_MESSAGE, MESSAGING_BINDING_REVOKE_UNSUPPORTED_MESSAGE,
 } from "@pwragent/shared/contracts/messaging-binding-revoke";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
-import { Pwf3GrantScope, WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3GrantScope, Pwf3ProfileId, WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { type Dispatch, type DomainRead, type Lookup, type Receipt, type ReplayCursor, type ResourceRef, type SubscriptionChange, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import type { AppServerThreadEntry, AppServerThreadMessage, AppServerThreadMessageOrigin, ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
 import { qualifyThreadUrlsInText } from "@pwragent/shared/contracts/thread-link";
@@ -91,6 +91,7 @@ type DesktopHost = Omit<Host, "domain" | "nativeScopes" | "historySearch" | "res
   exited?(peer: string, event: FederationPtyExitParams): void;
   queueOutcome?(event: AgentEvent): void;
   routedThreadsVersion?(peer: string): number | undefined;
+  routedTcpVersion?(peer: string, via: string): number | undefined;
   draining?(): boolean;
   allowPeerAdmin?: (viewer: string, target: string) => boolean;
   /** The access levels this owner's configuration allows. Undefined allows all. */
@@ -1496,6 +1497,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       const pages = session && nativeLatestPages.get(session.signal);
       if (pages) for (const [id, page] of pages) if (page.peer === peer) pages.delete(id);
     },
+    serviceRouteSignal(peer: string) {
+      return ingress(peer)?.signal;
+    },
     serviceRouteActive(peer: string, signal: AbortSignal) {
       const session = ingress(peer);
       return !signal.aborted && session?.signal === signal
@@ -1509,11 +1513,17 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       const session = ingress(peer);
       const threadsVersion = Math.min(session?.profiles?.get(2) ?? 0,
         session?.peer === peer ? Infinity : host.routedThreadsVersion?.(peer) ?? 0);
+      const tcpVersion = () => {
+        const current = ingress(peer);
+        if (!current?.peer || current.signal.aborted) return 0;
+        return Math.min(current.profiles?.get(Pwf3ProfileId.REALTIME_TCP) ?? 0,
+          current.peer === peer ? Infinity : host.routedTcpVersion?.(peer, current.peer) ?? 0);
+      };
       const hasScope = (scope: bigint) => {
         const current = ingress(peer);
         return !!current && !current.signal.aborted && (current.peerReceiveScopes & scope) === scope;
       };
-      return desktopClient(app, peer, owner, digests, threadsVersion, hasScope, session?.signal, session && (session.profiles?.get(2) ?? 0) >= 3
+      return desktopClient(app, peer, owner, digests, threadsVersion, tcpVersion, hasScope, session?.signal, session && (session.profiles?.get(2) ?? 0) >= 3
         ? (phase = "staging") => {
           const current = ingress(peer);
           if (!current || current.signal.aborted || (phase === "staging" && current !== session)) throw new CommandError(E.ERR_PEER_DISCONNECTED);
@@ -1722,7 +1732,7 @@ async function acrossRoutes<R, T>(first: R, route: () => R | undefined, signal: 
   return result;
 }
 
-function desktopClient(app: Application, peer: string, localInstanceId: string, digests: SubmissionDigests, threadsVersion: number, hasScope: (scope: bigint) => boolean, sessionSignal: AbortSignal | undefined, fileSession: ((phase?: "staging" | "delivery") => Session) | undefined, reads: HistoryReads, refusesUnchanged: Map<string, string>, watchContactQueue?: (receipt: Extract<Receipt, { tag: "turn.start" }>, client: ContactQueueWatchClient) => void) {
+function desktopClient(app: Application, peer: string, localInstanceId: string, digests: SubmissionDigests, threadsVersion: number, tcpVersion: () => number, hasScope: (scope: bigint) => boolean, sessionSignal: AbortSignal | undefined, fileSession: ((phase?: "staging" | "delivery") => Session) | undefined, reads: HistoryReads, refusesUnchanged: Map<string, string>, watchContactQueue?: (receipt: Extract<Receipt, { tag: "turn.start" }>, client: ContactQueueWatchClient) => void) {
   const domains = () => app.domain(peer);
   const histories = () => app.history(peer);
   const readers = () => app.navigation(peer) ?? app.reader(peer);
@@ -1773,7 +1783,7 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
     }
   }
   return {
-    assertAccessSupported, peer, localInstanceId, sessionSignal, domain, history, desktopHistory: threadsVersion >= 4, threadsVersion, hasScope, navigation, transfers, shareRead: reads.shareRead, digests, fileSession, resources: app.resources, subscriptions: app.subscriptions,
+    assertAccessSupported, peer, localInstanceId, sessionSignal, domain, history, desktopHistory: threadsVersion >= 4, threadsVersion, tcpVersion, hasScope, navigation, transfers, shareRead: reads.shareRead, digests, fileSession, resources: app.resources, subscriptions: app.subscriptions,
     watchContactQueue(receipt: Extract<Receipt, { tag: "turn.start" }>) {
       watchContactQueue?.(receipt, this);
     },
@@ -2038,7 +2048,7 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
         throw error;
       }
     },
-    async command(input: Dispatch, signal?: AbortSignal, beforeDispatch?: () => Promise<void>) {
+    async command(input: Dispatch, signal?: AbortSignal, beforeDispatch?: () => Promise<void> | void) {
       const long = ["handoff.import", "handoff.send", "thread.create", "thread.fork", "thread.hibernate",
         "launchpad.materialize"].includes(input.tag)
         || input.tag === "todo.change" && (input.typedInput.kind === "runAction" || input.typedInput.kind === "reviewCiDeployment")
@@ -2061,7 +2071,9 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
       // bytes at the owner. Transient resource handles never enter identity.
       const payloadHash = request.tag === "turn.start" && request.target.durableFiles && request.typedInput.durableFiles
         ? request.payloadHash : await commandHash(request, encodeCbor);
-      if (beforeDispatch) await beforeDispatch();
+      // A synchronous route check must not yield again before selecting the dispatch path.
+      const preparation = beforeDispatch?.();
+      if (preparation) await preparation;
       if (!domains()) throw new CommandError(E.ERR_PEER_DISCONNECTED);
       const abortCode = () => active.reason?.name === "TimeoutError" ? E.ERR_DEADLINE_EXCEEDED : E.ERR_CANCELLED;
       if (active.aborted) throw new CommandError(abortCode());

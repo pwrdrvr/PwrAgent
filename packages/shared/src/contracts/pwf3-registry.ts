@@ -20,7 +20,7 @@ import {
   Pwf3ConnectVersion as Connect, Pwf3PeerRole, Pwf3ProfileId, PWF3_CONNECT_NAVIGATION_VERSION,
   Pwf3CollectionId as Id, Pwf3CoreFeature as Feature, Pwf3GrantScope, PWF3_CORE_FEATURE_MASK, PWF3_LENS_RANGE_VERSION,
   PWF3_EARLIER_TURNS_VERSION, PWF3_LAUNCH_ORIGIN_VERSION, PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, PWF3_SHORT_LIVED_SERVERS_VERSION,
-  PWF3_PIN_PAGE_VERSION, PWF3_THREAD_LIST_WATCH_VERSION, WireErrorCode as E, wireRetryable,
+  PWF3_PIN_PAGE_VERSION, PWF3_THREAD_LIST_WATCH_VERSION, PWF3_LINK_REFUSAL_VERSION, WireErrorCode as E, wireRetryable,
   type DetCbor,
 } from "./pwf3";
 import {
@@ -1956,7 +1956,8 @@ function buildCommands() {
         currentVersion: opt(id), targetVersion: opt(id), restarting: opt(bool), message: body })),
     })),
     "outpost.shutdown": host(ownerTarget, row({ drainMs: u32 })),
-    "tcp.declareLink": forward(threadKey, linkEndpoint, threadService),
+    "tcp.declareLink": forward(row({ threadId: id, backend: id, refusalReason: opt(lit(true)) }), linkEndpoint,
+      union(threadService, row({ refusalReason: one("port_unmentioned", "forwarding_disabled") }, { refusalReason: 13 }))),
     "tcp.stopServer": forward(threadKey, row(serverIdentity)),
     "todo.change": todos(ownerTarget, ownerWork.todoChangeRequest, ownerWork.todoChangeReply),
     "operator.respond": operate(row({ owner: peer, operatorAction: one("reply", "markSeen", "dismiss") }),
@@ -2023,8 +2024,8 @@ function commandRecords<K extends string, T extends Schema, I extends Schema, R 
     return (v.state === "completed") === (v.outcome !== undefined)
       && v.acceptedAtMs <= v.updatedAtMs && v.updatedAtMs <= v.expiresAtMs
       && (tag !== "turn.queue" || v.queueEntryId !== undefined)
-      && (tag !== "turn.start" || !r.result || typeof r.result !== "object" || !("refusalReason" in r.result)
-        || (v.outcome === "cancelled" && typeof r.target === "object" && r.target !== null
+      && ((tag !== "turn.start" && tag !== "tcp.declareLink") || !r.result || typeof r.result !== "object" || !("refusalReason" in r.result)
+        || (v.outcome === (tag === "turn.start" ? "cancelled" : "failed") && typeof r.target === "object" && r.target !== null
           && "refusalReason" in r.target && (r.target as { refusalReason?: unknown }).refusalReason === true));
   });
   return { dispatch, lookup, receipt };
@@ -2763,6 +2764,9 @@ function buildRegistry() {
       coreFeatureBits: tag === "pty.reattach" ? relayFeature : 0n,
     };
     function turnGate(target: object) {
+      if (tag === "tcp.declareLink" && "refusalReason" in target) {
+        return { profileVersion: PWF3_LINK_REFUSAL_VERSION };
+      }
       if (tag === "operator.respond" && "operatorAction" in target && target.operatorAction === "markSeen") {
         return { requiredGrantScopes: 3n };
       }

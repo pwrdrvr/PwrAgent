@@ -768,6 +768,39 @@ it("answers an earlier-turn revision only for a latest desktop page on THREADS_C
   expect(() => validatePwf3Response("thread.history", encode({ desktop: true }), answer)).toThrow();
 });
 
+it("requires REALTIME_TCP v4 and the TCP grant for opted-in link refusals", () => {
+  const thread = { backend: "codex", threadId: "t" };
+  const lookup = { owner: "owner", requestId: "r", tag: "tcp.declareLink", target: { ...thread, refusalReason: true } };
+  const receipt = getPwf3Operation("command.receipt", lookup.tag)!;
+  const payloadHash = new Uint8Array(32);
+  const dispatch = encodeValue(getPwf3Operation("command.dispatch", lookup.tag)!.requestSchema, {
+    ...lookup, createdAtMs: 1n, payloadHash, typedInput: { protocol: "http", host: "localhost", port: 4500 },
+  });
+  const subscription = encodeValue(getPwf3Operation("events.subscribe", "command")!.requestSchema, {
+    subId: 1, topic: "command", scope: lookup, resume: { epoch: 1n, seq: 1n },
+  });
+  for (const [method, wire] of [
+    ["command.dispatch", dispatch], ["command.receipt", encodeValue(receipt.requestSchema, lookup)], ["events.subscribe", subscription],
+  ] as const) {
+    const authorize = (version: number, grants: bigint, threads = 5) => authorizePwf3Operation(PeerRole.dual, {
+      coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map([[2, threads], [11, version]]),
+    }, grants, method, wire);
+    expect(authorize(3, 128n)).toBe(E.ERR_PROFILE_UNSUPPORTED);
+    expect(authorize(4, 128n, 4)).toBe(E.ERR_PROFILE_UNSUPPORTED);
+    expect(authorize(4, 7n)).toBe(E.ERR_SCOPE_DENIED);
+    expect(authorize(4, 128n)).toBeUndefined();
+  }
+  const failure = {
+    ...lookup, payloadHash, acceptedAtMs: 1n, updatedAtMs: 2n, expiresAtMs: 10n, snapshot: { epoch: 1n, seq: 2n },
+    state: "completed", outcome: "failed", result: { refusalReason: "port_unmentioned" },
+  };
+  expect(decodeValue(receipt.responseSchema, encodeValue(receipt.responseSchema, failure))).toEqual(failure);
+  for (const invalid of [
+    { ...failure, target: thread }, { ...failure, outcome: "completed" }, { ...failure, outcome: "cancelled" },
+    { ...failure, result: { refusalReason: "owner exception" } },
+  ]) expect(() => encodeValue(receipt.responseSchema, invalid)).toThrow(SchemaError);
+});
+
 it("gates queued contact refusal reasons on THREADS_CORE v10 and messaging scope", () => {
   const base = { owner: "owner", requestId: "r", createdAtMs: 1n, payloadHash: new Uint8Array(32) };
   const target = { backend: "codex", threadId: "t", refusalReason: true as const };
