@@ -7,7 +7,7 @@ import type { DetCbor } from "../../packages/shared/src/contracts/pwf3";
 import type { Computer, Review, Thread } from "./dashboard";
 import { forgeLink, type ReviewLink } from "./forge-links";
 import { toast } from "./toast";
-import { drawTodo, failureText, madeRevision, outdated, requestId, todoState } from "./todo-actions";
+import { drawTodo, failureText, madeRevision, outdated, replaceTodo, todoRequest, todoState } from "./todo-actions";
 import { offerUndo, type UndoPort } from "./todo-undo";
 import { type ConnectTodo, type ConnectTodoStep } from "./todos";
 
@@ -108,68 +108,80 @@ export type TodoCardHandlers = {
   undo?: UndoPort;
 };
 
+// Ordinary steps are work for the destination only on handoffs.
+// Keep this projection in sync with threadTodoBlockingItems.
+function needsSteps({ action, items }: ConnectTodo) {
+  const handoff = action?.type === "start_thread" || action?.type === "send_message";
+  return items.some(step => !step.checked && (!handoff || step.prerequisite));
+}
+
 /** One to-do. Its state is shared by every screen that shows it, so drawing it again loses nothing. */
-export function renderTodoCard(todo: ConnectTodo, handlers: TodoCardHandlers): HTMLElement {
-  const card = el("section", "", "todo-card"), state = todoState(todo), { remote } = todo;
-  card.dataset.todoId = todo.id;
-  const owner = remote ?? todo.host.id, thread = { id: todo.threadId, backend: todo.backend }, { hostLabel } = handlers;
+export function renderTodoCard(initial: ConnectTodo, handlers: TodoCardHandlers): HTMLElement {
+  const card = el("section", "", "todo-card"), state = todoState(initial), { remote } = initial;
+  card.dataset.todoId = initial.id;
+  const owner = remote ?? initial.host.id, { hostLabel } = handlers;
   const allowed = () => !!handlers.viewer && (handlers.viewer.scopes & 15) === 15 && handlers.writable !== false && handlers.reachable !== false;
   /** Why nothing here can be tapped, in words. */
-  const blocked = () => todo.running ? "Running on " + hostLabel + "…"
+  const blocked = () => state.todo.running ? "Running on " + hostLabel + "…"
     : !handlers.viewer || handlers.reachable === false ? hostLabel + " isn’t connected. You can act on this when it reconnects."
       : !allowed() ? "This iPhone can read this, but not change it." : undefined;
-  let sending: string | undefined;
 
-  /** Send one command. What it asks for keeps its ID until the computer answers. */
-  async function send(asks: string, waiting: string, make: (id: string) => Promise<Fields>): Promise<Fields | undefined> {
+  /** Keep the card busy through receipt application. Hashing the command
+   * yields too: a newer list can retire this snapshot before dispatch. */
+  async function send(todo: ConnectTodo, asks: unknown[], waiting: string, make: (id: string, created: number) => Promise<Fields>,
+    accept: (receipt: Fields) => void, stepId?: string) {
     const { viewer } = handlers;
-    if (state.busy || state.settled || !viewer || blocked()) return;
-    const request = JSON.stringify([asks, todo.updatedAt]);
-    Object.assign(state, { busy: true, confirming: false, message: waiting, failed: false, carry: false });
+    if (state.todo !== todo || state.busy || state.settled || !viewer || blocked()) return;
+    const request = JSON.stringify([todo.updatedAt, todo.backend, todo.threadId, ...asks]);
+    Object.assign(state, { busy: true, sending: stepId, confirming: undefined, message: waiting, failed: false, carry: false });
     drawTodo(state);
+    let receipt: Fields | undefined;
     try {
-      const receipt = await viewer.read("command.dispatch", await make(requestId(state, request)), remote);
-      state.requests.delete(request);
-      Object.assign(state, { busy: false, message: "" });
-      return receipt;
-    } catch (error) {
-      Object.assign(state, { busy: false, failed: true, message: failureText(error, hostLabel) });
-      if (outdated(error)) {
-        state.requests.delete(request);
-        state.carry = state.updatedAt === todo.updatedAt;
+      const { id, created } = todoRequest(state, request);
+      const command = await make(id, created);
+      if (state.todo !== todo || blocked()) {
+        state.message = "";
+        return;
       }
-      // The command can have run, or the card can be another one by now.
-      handlers.onRefresh();
+      receipt = await viewer.read("command.dispatch", command, remote);
+      state.requests.delete(request);
+      state.message = "";
+    } catch (error) {
+      if (state.todo !== todo) return;
+      Object.assign(state, { failed: true, message: failureText(error, hostLabel) });
+      state.carry = outdated(error);
     } finally {
-      sending = undefined;
+      state.sending = undefined;
+      state.busy = false;
+      if (receipt) accept(receipt);
       drawTodo(state);
+      handlers.onRefresh();
     }
   }
 
-  function settle(message: string) {
-    // An approval can leave the card open with the next one. That is another version.
-    const current = state.updatedAt === todo.updatedAt;
-    Object.assign(state, { settled: current, failed: false, message: current ? message : "" });
-    drawTodo(state);
-    handlers.onRefresh();
-  }
-
-  async function primary() {
+  function primary(todo: ConnectTodo) {
+    if (needsSteps(todo) || (confirmation(todo) && state.confirming !== todo)) return;
     const { action } = todo, label = primaryLabel(todo);
-    const receipt = await send("primary", "Working on " + hostLabel + "…", async id => {
-      const dispatch = (actionId: string, start?: Fields) => todoActionDispatch(owner, thread, id, Date.now(), todo.id, todo.updatedAt, actionId, start);
+    const thread = { id: todo.threadId, backend: todo.backend };
+    void send(todo, ["primary", action], "Working on " + hostLabel + "…", async (id, created) => {
+      const dispatch = (actionId: string, start?: Fields) => todoActionDispatch(owner, thread, id, created, todo.id, todo.updatedAt, actionId, start);
       if (action?.type === "approve_ci") {
-        return todoDeployDispatch(owner, thread, id, Date.now(), todo.id, todo.updatedAt, action.ciApprovals![0]!.url);
+        return todoDeployDispatch(owner, thread, id, created, todo.id, todo.updatedAt, action.ciApprovals![0]!.url);
       }
       if (action?.type === "start_thread") {
         return dispatch("start_thread", tuple("default", "daybreakBlue", action.promptHash!, action.executionMode ?? "inherit", action.nativeAccessMode ?? "none"));
       }
       return dispatch(!action ? "done" : action.type === "merge_pull_request" && action.mergeMethod ? "merge_pull_request:" + action.mergeMethod : action.type);
-    });
-    if (!receipt) return;
+    }, receipt => completed(todo, label, receipt));
+  }
+
+  function completed(todo: ConnectTodo, label: string, receipt: Fields) {
+    const { action } = todo;
     const result = receipt.get(9), started = result instanceof Map ? result.get(2) : undefined;
     const said = (result instanceof Map ? text(result.get(3)) : undefined) || (action ? label + " · Done" : "Done · " + todo.title);
-    settle(said);
+    // Running status can arrive first. Only another revision can offer
+    // the next action (for example a second deployment).
+    if (state.todo.updatedAt === todo.updatedAt) Object.assign(state, { settled: true, message: said });
     const id = started instanceof Map ? text(started.get(2)) : undefined, backend = started instanceof Map ? text(started.get(1)) : undefined;
     if (!(started instanceof Map) || !id || !backend || text(started.get(3))) return toast(said);
     const failure = text(started.get(5));
@@ -180,41 +192,46 @@ export function renderTodoCard(todo: ConnectTodo, handlers: TodoCardHandlers): H
     else toast(problem ?? "Started · " + (action?.targetThreadTitle || todo.title), { action: { label: "Open", run: open }, warn: !!problem });
   }
 
-  async function dismiss() {
+  function dismiss(todo: ConnectTodo) {
     // A finger does not focus a button. VoiceOver and a keyboard do.
     const focus = card.contains(document.activeElement);
-    const receipt = await send("dismiss", "Dismissing…", id => todoResolveDispatch(owner, thread, id, Date.now(), todo.id, todo.updatedAt));
-    if (!receipt) return;
-    settle("Dismissed");
-    const made = madeRevision(receipt), { undo } = handlers;
-    if (made === undefined || !undo?.link()) return toast("Dismissed · " + todo.title);
-    offerUndo(todo, made, hostLabel, undo, focus);
+    const thread = { id: todo.threadId, backend: todo.backend };
+    void send(todo, ["dismiss"], "Dismissing…", (id, created) => todoResolveDispatch(owner, thread, id, created, todo.id, todo.updatedAt), receipt => {
+      if (state.todo.updatedAt === todo.updatedAt) Object.assign(state, { settled: true, message: "Dismissed" });
+      const made = madeRevision(receipt), { undo } = handlers;
+      if (made === undefined || !undo?.link()) return toast("Dismissed · " + todo.title);
+      offerUndo(todo, made, hostLabel, undo, focus);
+    });
   }
 
-  async function check(step: ConnectTodoStep) {
-    const checked = !step.checked;
-    sending = step.id;
-    const receipt = await send(JSON.stringify([step.id, checked]), "", id =>
-      todoCheckDispatch(owner, thread, id, Date.now(), todo.id + ":" + step.id, todo.updatedAt, checked));
-    if (!receipt) return;
-    // The answer names the card's next version. Another step can go at once.
-    const next = madeRevision(receipt);
-    step.checked = checked;
-    if (next !== undefined && next > todo.updatedAt) todo.updatedAt = state.updatedAt = next;
-    drawTodo(state);
-    handlers.onRefresh();
+  function check(todo: ConnectTodo, step: ConnectTodoStep) {
+    const thread = { id: todo.threadId, backend: todo.backend }, checked = !step.checked;
+    void send(todo, ["step", step.id, checked], "", (id, created) =>
+      todoCheckDispatch(owner, thread, id, created, todo.id + ":" + step.id, todo.updatedAt, checked), receipt => {
+      // Apply a delta only to the snapshot it was sent against. A newer
+      // list already knows this step and may have reversed it since.
+      if (state.todo !== todo) return;
+      const next = madeRevision(receipt);
+      if (next !== undefined && next > todo.updatedAt) replaceTodo(state, {
+        ...todo, updatedAt: next, items: todo.items.map(item => item === step ? { ...item, checked } : item),
+      });
+    }, step.id);
   }
 
   function press(words: string, run: () => void, className: string, disabled = false) {
     const node = el("button", words, className);
     node.type = "button";
     node.disabled = disabled;
-    node.onclick = run;
+    node.onclick = () => { if (node.isConnected && card.contains(node)) run(); };
     return node;
   }
 
   function draw() {
-    const { action } = todo, idle = !state.busy && !state.settled, why = blocked();
+    const { todo } = state;
+    // Only a view that received the whole prompt may offer Start.
+    const preview = todo.action?.type === "start_thread" && initial.action?.type === "start_thread"
+      && !initial.action.promptHash && todo.updatedAt === initial.updatedAt;
+    const action = preview ? initial.action : todo.action, idle = !state.busy && !state.settled, why = blocked();
     const top = el("div", "", "todo-head");
     top.append(el("span", todoBadge(todo), "todo-badge todo-badge-" + (action?.type ?? "note")));
     if (action?.executionMode === "full-access") top.append(el("span", "Full Access", "todo-badge todo-badge-warn"));
@@ -223,15 +240,18 @@ export function renderTodoCard(todo: ConnectTodo, handlers: TodoCardHandlers): H
       if (meta) top.append(el("small", meta, "todo-meta"));
     }
     const nodes: HTMLElement[] = [top, el("strong", todo.title, "todo-title")];
-    if (handlers.showThreadLink && todo.threadTitle) {
-      nodes.push(press(todo.threadTitle + " ›", () => handlers.onOpenThread(todo.host,
-        { id: todo.threadId, backend: todo.backend, title: todo.threadTitle!, remote }), "todo-thread-link"));
+    // The list can learn a new thread name without changing the card.
+    const threadTitle = initial.threadId === todo.threadId ? initial.threadTitle : todo.threadTitle;
+    if (handlers.showThreadLink && threadTitle) {
+      nodes.push(press(threadTitle + " ›", () => handlers.onOpenThread(todo.host,
+        { id: todo.threadId, backend: todo.backend, title: threadTitle, remote }), "todo-thread-link"));
     }
     if (todo.detail) nodes.push(el("p", todo.detail, "todo-detail"));
-    const named = todoReview(todo), { review } = handlers, standing = review && mergeState(review);
+    const named = todoReview(todo), sameReview = action?.pullRequest === initial.action?.pullRequest;
+    const standing = sameReview && handlers.review ? mergeState(handlers.review) : undefined;
     if (named) {
       const words = named.label + (standing ? " · " + standing.text : "");
-      nodes.push(handlers.onReview ? press(words + " ›", handlers.onReview, "todo-review" + (standing?.warn ? " warn" : ""))
+      nodes.push(sameReview && handlers.onReview ? press(words + " ›", handlers.onReview, "todo-review" + (standing?.warn ? " warn" : ""))
         : el("small", words, "todo-sub" + (standing?.warn ? " warn" : "")));
     }
     for (const approval of action?.ciApprovals ?? []) {
@@ -243,8 +263,8 @@ export function renderTodoCard(todo: ConnectTodo, handlers: TodoCardHandlers): H
       const steps = el("div", "", "todo-steps");
       for (const step of todo.items) {
         // A tap shows at once, and goes back if the computer says no.
-        const checked = step.checked !== (sending === step.id);
-        const node = press("", () => void check(step), "todo-step" + (checked ? " checked" : ""), !idle || !!why);
+        const checked = step.checked !== (state.sending === step.id);
+        const node = press("", () => check(todo, step), "todo-step" + (checked ? " checked" : ""), !idle || !!why);
         node.setAttribute("aria-pressed", String(checked));
         node.dataset.part = "step:" + step.id;
         const box = el("span", checked ? "☑" : "☐", "todo-box");
@@ -263,12 +283,12 @@ export function renderTodoCard(todo: ConnectTodo, handlers: TodoCardHandlers): H
       nodes.push(feedback);
     }
 
-    const confirm = confirmation(todo);
-    if (state.confirming && confirm && idle && !why) {
+    const confirm = confirmation(todo), needs = needsSteps(todo);
+    if (!preview && state.confirming === todo && confirm && idle && !why && !needs) {
       const box = el("div", "", "todo-confirm"), row = el("div", "", "todo-confirm-row");
       box.append(el("p", confirm, "todo-confirm-text"));
       if (action?.type === "merge_pull_request" && standing?.warn) box.append(el("p", standing.text + ".", "todo-error"));
-      const cancel = press("Cancel", () => { state.confirming = false; drawTodo(state); }, "todo-act"), go = press(primaryLabel(todo), () => void primary(), "primary todo-act");
+      const cancel = press("Cancel", () => { state.confirming = undefined; drawTodo(state); }, "todo-act"), go = press(primaryLabel(todo), () => primary(todo), "primary todo-act");
       cancel.dataset.part = "cancel";
       go.dataset.part = "confirm";
       row.append(cancel, go);
@@ -277,20 +297,19 @@ export function renderTodoCard(todo: ConnectTodo, handlers: TodoCardHandlers): H
     } else if (why && !state.settled) nodes.push(el("small", why, "todo-sub"));
     else if (!state.settled) {
       const actions = el("div", "", "todo-actions");
-      const needs = todo.items.some(step => step.prerequisite && !step.checked);
       if (action?.type === "start_thread" && !action.promptHash) {
         actions.append(handlers.onWhole ? press("Read the whole prompt", handlers.onWhole, "primary todo-act", !idle)
           : el("small", "Open on a computer to read the whole prompt", "todo-sub"));
       } else {
         const run = press(primaryLabel(todo), () => {
-          if (!confirm) return void primary();
-          state.confirming = true;
+          if (!confirm) return primary(todo);
+          state.confirming = todo;
           drawTodo(state);
         }, "primary todo-act", !idle || needs);
         run.dataset.part = "primary";
         actions.append(run);
       }
-      const drop = press("Dismiss", () => void dismiss(), "todo-dismiss todo-act", !idle);
+      const drop = press("Dismiss", () => dismiss(todo), "todo-dismiss todo-act", !idle);
       drop.dataset.part = "dismiss";
       actions.append(drop);
       if (needs) actions.append(el("small", "Check the required steps first.", "todo-sub todo-needs"));

@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { InboxReads } from "../apps/ios/inbox-reads";
 import { PendingReplies } from "../apps/ios/pending-replies";
 import { ThreadStrip } from "../apps/ios/thread-strip";
-import { requestId, todoState } from "../apps/ios/todo-actions";
+import { todoRequest, todoState } from "../apps/ios/todo-actions";
 import { TodoReads } from "../apps/ios/todo-reads";
 import { encodeInboxReply } from "../packages/shared/src/contracts/pwf3-registry";
 
@@ -175,12 +175,12 @@ it("keeps one state for each card of a long list, and none for cards that are go
   const first = draw(600);
   await Promise.resolve();
   first[3].busy = true;
-  const id = requestId(first[3], "dismiss");
+  const request = todoRequest(first[3], "dismiss");
   let states;
   for (let i = 0; i < 50; i++) { states = draw(600); await Promise.resolve(); }
   // The same card, however often its list is drawn: a second tap finds the first.
   expect(states.every((state, i) => state === first[i])).toBe(true);
-  expect(requestId(states[3], "dismiss")).toBe(id);
+  expect(todoRequest(states[3], "dismiss")).toBe(request);
   // The card on screen, and the one that it took the place of.
   expect(Math.max(...states.map(({ views }) => views.size))).toBeLessThanOrEqual(2);
 });
