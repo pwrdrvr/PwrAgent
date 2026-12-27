@@ -1,4 +1,5 @@
 import { expect, it, vi } from "vitest";
+import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import { AssignedAgentStore } from "@pwragent/sqlite-storage/assigned-agent-store";
 import { SetupProposalStore } from "@pwragent/sqlite-storage/setup-proposal-store";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
@@ -37,7 +38,7 @@ it("binds the ceiling before publishing a real Agent, then reuses it with no inh
     recorded.push(roles.tools(input));
     return persist(input);
   });
-  const projectKey = "directory:" + nonRepositoryCwd;
+  const projectKey = "directory:" + canonicalizeNavigationPath(nonRepositoryCwd);
   try {
     await registry.startThread({ backend: "codex", cwd: nonRepositoryCwd });
     const { turnId } = await registry.startTurn({

@@ -6813,6 +6813,42 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   }
 
   /**
+   * List-price micros of turns that started since `sinceMs`, oldest first, by
+   * `backend:threadId`. Subagent usage rolls up to its parent thread. Each
+   * usage line counts once, for its own thread when both are requested. A turn
+   * belongs to the time it started, even when its usage arrives later.
+   */
+  readThreadsUsageSince(
+    threads: readonly { backend: AppServerBackendKind; threadId: string }[], sinceMs: number,
+  ): Map<string, { at: number; micros: number }[]> {
+    const usage = new Map<string, { at: number; micros: number }[]>();
+    const counted = new Set<string>();
+    const columns = `SELECT line.usage_line_id AS id, line.total_cost_micros AS micros,
+      COALESCE(turn.started_at, line.created_at) AS at FROM thread_usage_lines line`;
+    const started = `LEFT JOIN thread_usage_turns turn ON turn.usage_turn_id = line.usage_turn_id`;
+    const priced = `line.created_at >= ? AND line.status != 'superseded' AND line.price_status = 'priced'
+      AND line.currency = 'USD' AND COALESCE(turn.started_at, line.created_at) >= ?`;
+    const own = this.stateDb.raw.prepare(`${columns} INDEXED BY idx_thread_usage_lines_read_thread ${started}
+      WHERE line.backend = ? AND line.thread_id = ? AND ${priced}`);
+    const children = this.stateDb.raw.prepare(`${columns} INDEXED BY idx_thread_usage_lines_read_parent ${started}
+      WHERE line.backend = ? AND line.parent_thread_id = ? AND ${priced}`);
+    for (const statement of [own, children]) {
+      for (const { backend, threadId } of threads) {
+        const key = `${backend}:${threadId}`;
+        for (const { id, at, micros } of statement.all(backend, threadId, sinceMs, sinceMs) as { id: string; at: number; micros: number }[]) {
+          if (counted.has(id)) continue;
+          counted.add(id);
+          const turns = usage.get(key);
+          if (turns) turns.push({ at, micros });
+          else usage.set(key, [{ at, micros }]);
+        }
+      }
+    }
+    for (const turns of usage.values()) turns.sort((a, b) => a.at - b.at);
+    return usage;
+  }
+
+  /**
    * Records the operator's disposition of this thread's tool-output incident.
    * `firstWarningAt` is written once and never moved forward, so the cost
    * window the notice reports stays anchored to the first warning even after
@@ -11101,6 +11137,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
 
   async refundThreadPrAutoDispatch(params: {
     conflictFailure?: string;
+    releaseWorkspace?: boolean;
     backend: ThreadOverlayState["backend"];
     budgetConfig: PrAutoDispatchBudgetConfig;
     threadId: string;
@@ -11139,6 +11176,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         ...record,
         pending,
         ...(params.conflictFailure ? { conflictFailure: params.conflictFailure } : {}),
+        ...(params.releaseWorkspace ? { conflictWorkspace: undefined } : {}),
       });
       this.stateDb.raw
         .prepare(
@@ -13590,6 +13628,39 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         );
       return adopted;
     }).immediate();
+  }
+
+  readDirectoryGitStatusCacheEntry(
+    directoryKey: string,
+  ): DirectoryGitStatusCacheEntry | undefined {
+    const row = this.stateDb.raw
+      .prepare(
+        `SELECT directory_key, directory_path, directory_updated_at, fetched_at, payload
+         FROM directory_git_status
+         WHERE directory_key = ?`,
+      )
+      .get(directoryKey) as
+      | {
+          directory_key: string;
+          directory_path: string | null;
+          directory_updated_at: number | null;
+          fetched_at: number;
+          payload: string | null;
+        }
+      | undefined;
+    if (!row) {
+      return undefined;
+    }
+    const gitStatus = parseDirectoryGitStatusCachePayload(row.payload);
+    return {
+      directoryKey: row.directory_key,
+      ...(row.directory_path ? { directoryPath: row.directory_path } : {}),
+      ...(row.directory_updated_at !== null
+        ? { directoryUpdatedAt: row.directory_updated_at }
+        : {}),
+      fetchedAt: row.fetched_at,
+      ...(gitStatus ? { gitStatus } : {}),
+    };
   }
 
   async readDirectoryGitStatusCache(): Promise<
@@ -16853,6 +16924,7 @@ export type OverlayStoreLike = Pick<
   readLocalThreadAttachmentsForPr?: SqliteOverlayStore["readLocalThreadAttachmentsForPr"];
   listLocalThreadPullRequestAttachments?: SqliteOverlayStore["listLocalThreadPullRequestAttachments"];
   readThreadsSpendUsd?: SqliteOverlayStore["readThreadsSpendUsd"];
+  readThreadsUsageSince?: SqliteOverlayStore["readThreadsUsageSince"];
   markThreadsSeen?: SqliteOverlayStore["markThreadsSeen"];
   setThreadsPin?: SqliteOverlayStore["setThreadsPin"];
   setThreadsLock?: SqliteOverlayStore["setThreadsLock"];

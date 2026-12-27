@@ -1,5 +1,5 @@
 import type { AppServerBackendKind, AppServerReviewTarget, ThreadIdentifier } from "./normalized-app-server";
-import type { ModelSettingsRecent, ReviewAfterAction, ReviewRunMode } from "./agent";
+import type { ReviewAfterAction, ReviewerSettings, ReviewRunMode } from "./agent";
 import type { ClaudeCodeReviewLevel } from "../review-command";
 import type { FederationTarget } from "./federation";
 import type {
@@ -68,7 +68,7 @@ export type ComposerTokenMiserSend =
       afterReview?: ReviewAfterAction;
       codeReviewLevel?: ClaudeCodeReviewLevel;
       target: AppServerReviewTarget;
-      reviewer?: ModelSettingsRecent;
+      reviewer?: ReviewerSettings;
     };
   };
 

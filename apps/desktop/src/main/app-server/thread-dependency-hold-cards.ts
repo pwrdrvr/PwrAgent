@@ -1,6 +1,7 @@
 import {
   threadDependencyConditionName,
-  threadDependencyOperatorHeldIndexes,
+  threadDependencyOperatorHolds,
+  threadDependencyRequestShownOnPrerequisite,
   type ThreadDependency,
 } from "@pwragent/shared/contracts/thread-dependencies";
 import {
@@ -33,21 +34,23 @@ function clip(text: string, max: number): string {
 /**
  * The "Waiting on you" cards a wait asks for, on its own thread: one per
  * open `marked_done` prerequisite whose latest hold says only the operator
- * can unblock it, while the wait still waits. A wait that is met, fired or
- * ended asks for none, so its cards are withdrawn.
+ * can unblock it, while the wait still waits, and only when no prerequisite
+ * thread shows the request itself: something that is no thread, or a thread
+ * whose machine cannot show it. A wait that is met, fired or ended asks for
+ * none, so its cards are withdrawn.
  */
-export function dependencyHoldCards(dependency: ThreadDependency): DependencyHoldCard[] {
-  return threadDependencyOperatorHeldIndexes(dependency).flatMap((conditionIndex) => {
-    const condition = dependency.conditions[conditionIndex]!;
-    const key = JSON.stringify(condition);
-    const hold = dependency.evidence.find((entry) => JSON.stringify(entry.condition) === key)?.hold;
-    if (!hold) return [];
+export function dependencyHoldCards(
+  dependency: ThreadDependency,
+  shownByPeer: (instanceId: string) => boolean = () => false,
+): DependencyHoldCard[] {
+  return threadDependencyOperatorHolds(dependency).flatMap(({ conditionIndex, condition, hold }) => {
+    if (threadDependencyRequestShownOnPrerequisite(condition, shownByPeer)) return [];
     const name = threadDependencyConditionName(condition) || condition.threadId || "A prerequisite";
     return [{
       dependencyId: `${dependencyHoldCardPrefix(dependency.id)}${conditionIndex}:${hold.heldAt}`,
       key: `${dependencyHoldCardPrefix(dependency.id)}${conditionIndex}`,
       title: clip(`${name} is waiting on you`, THREAD_TODO_TITLE_MAX_LENGTH),
-      detail: clip(`${hold.note}\n\nThis thread is waiting for ${name} to be marked done. Do what it asks, or mark it done here.`,
+      detail: clip(`${hold.note}\n\nThis thread is blocked until ${name} is done. Do what it asks. Release wait resumes this thread without it.`,
         THREAD_TODO_DETAIL_MAX_LENGTH),
       action: { type: "mark_dependency_done", dependencyId: dependency.id, conditionIndex },
     }];

@@ -68,6 +68,7 @@ export class ClaudeTranscriptHistory {
   private readonly rows: AppServerThreadEntry[] = [];
   private readonly positionById = new Map<string, number>();
   private readonly firstByTurn = new Map<string, number>();
+  private readonly lastAssistantIndexByTurn = new Map<string, number>();
   private firstUnbound = Infinity;
   private readonly turnEnds = new Map<string, AppServerThreadTurnMetadata>();
   private readonly reviews = new Map<string, AppServerThreadReviewEntry>();
@@ -118,6 +119,14 @@ export class ClaudeTranscriptHistory {
           if (turnId && this.firstByTurn.get(turnId) === this.rows.length) {
             this.firstByTurn.delete(turnId);
           }
+          if (
+            entry.type === "message"
+            && entry.role === "assistant"
+            && turnId
+            && this.lastAssistantIndexByTurn.get(turnId) === this.rows.length
+          ) {
+            reindexTurns = true;
+          }
         }
         if (removedChecklist) {
           this.checklistByList.clear();
@@ -132,7 +141,10 @@ export class ClaudeTranscriptHistory {
         this.positionById.set(line.id, this.rows.length);
         this.rows.push(line);
       } else {
-        reindexTurns ||= this.rows[index]?.turn?.id !== line.turn?.id;
+        const previous = this.rows[index];
+        reindexTurns ||= previous?.turn?.id !== line.turn?.id
+          || (previous?.type === "message" && previous.role === "assistant")
+            !== (line.type === "message" && line.role === "assistant");
         this.rows[index] = line;
       }
       if (isClaudeChecklistPlan(line)) {
@@ -159,6 +171,7 @@ export class ClaudeTranscriptHistory {
     }
     if (reindexTurns) {
       this.firstByTurn.clear();
+      this.lastAssistantIndexByTurn.clear();
       this.firstUnbound = Infinity;
       this.rows.forEach((row, index) => this.recordPosition(row, index));
     }
@@ -170,7 +183,12 @@ export class ClaudeTranscriptHistory {
   private recordPosition(entry: AppServerThreadEntry, index: number): void {
     const turnId = entry.turn?.id;
     if (!turnId) this.firstUnbound = Math.min(this.firstUnbound, index);
-    else if (!this.firstByTurn.has(turnId)) this.firstByTurn.set(turnId, index);
+    else {
+      if (!this.firstByTurn.has(turnId)) this.firstByTurn.set(turnId, index);
+      if (entry.type === "message" && entry.role === "assistant") {
+        this.lastAssistantIndexByTurn.set(turnId, index);
+      }
+    }
   }
 
   private removeReview(id: string): void {
@@ -189,7 +207,22 @@ export class ClaudeTranscriptHistory {
     const turn = turnId ? this.turnEnds.get(turnId) : undefined;
     if (!turn) return row;
     const error = row.turn?.error;
-    return { ...row, turn: error ? { ...turn, error } : turn };
+    const settledTurn = error ? { ...turn, error } : turn;
+    // Older saved Claude assistant rows omitted createdAt; date the turn's
+    // final assistant answer from turn completion, matching Codex replay.
+    const backfillCreatedAt =
+      row.type === "message"
+      && row.role === "assistant"
+      && row.createdAt === undefined
+      && typeof turn.completedAt === "number"
+      && this.lastAssistantIndexByTurn.get(turnId!) === this.positionById.get(row.id)
+        ? turn.completedAt
+        : undefined;
+    return {
+      ...row,
+      ...(backfillCreatedAt !== undefined ? { createdAt: backfillCreatedAt } : {}),
+      turn: settledTurn,
+    };
   }
 
   private readRow(row: AppServerThreadEntry): AppServerThreadEntry {

@@ -84,6 +84,7 @@ import {
   addNavigationThreadStateCounts,
   normalizeNavigationThreadFilter,
   passesNavigationThreadFilter,
+  type NavigationThreadStateSignals,
 } from "@pwragent/shared/navigation-thread-filter";
 import { effectiveUnpushedCommitCount } from "@pwragent/shared/landed-pull-request";
 import { rankDirectoryMentionMatches } from "@pwragent/shared/directory-mention-match";
@@ -124,6 +125,8 @@ export type NavigationQueryMaterialization = {
 export type NavigationQueryIndex = {
   /** Exact stack detail, stored once per owner inventory. */
   stacks?: StackSummary[];
+  /** Extra stacks visible through attached PRs without layer ownership, before preview limits. */
+  displayStackKeys?: Record<string, string[]>;
   localInstanceId?: string;
   coverage?: NavigationQueryCoverage;
   directories: NavigationDirectorySummary[];
@@ -1797,6 +1800,25 @@ function projectDirectoryGitStatus(status: NavigationDirectoryGitStatus | undefi
   };
 }
 
+/** Retain only the fields navigation projections and Git revision proofs read,
+ * dropping branch/commit inventories from every retained index snapshot. */
+export function compactNavigationDirectoryGitStatus(
+  status: NavigationDirectoryGitStatus | undefined,
+): NavigationDirectoryGitStatus | undefined {
+  if (!status) {
+    return undefined;
+  }
+  return {
+    ...projectDirectoryGitStatus(status),
+    ...(status.originRepository !== undefined
+      ? { originRepository: status.originRepository }
+      : {}),
+    ...(status.remoteRepositories !== undefined
+      ? { remoteRepositories: status.remoteRepositories }
+      : {}),
+  };
+}
+
 export function navigationDirectoryRepositoryRevision(status: NavigationDirectoryGitStatus | undefined): string | undefined {
   const remotes = status?.remoteRepositories;
   if ((status?.originRepository?.length ?? 0) > 1024
@@ -2519,16 +2541,23 @@ function threadMatchesFilter(
   filter: NonNullable<ReturnType<typeof normalizeNavigationThreadFilter>>,
   index: NavigationQueryIndex,
 ): boolean {
-  if (!isOrdinaryThread(thread)) return false;
+  return isOrdinaryThread(thread) && passesNavigationThreadFilter(thread, filter, navigationThreadFilterSignals(thread, index));
+}
+
+/** The pending requests and clock a row does not carry, as the thread filter reads them. */
+export function navigationThreadFilterSignals(
+  thread: NavigationThreadSummary,
+  index: AttentionCountIndexContext,
+): NavigationThreadStateSignals {
   const hasApproval = threadHasApprovalRequest(thread, index);
   const hasInputRequest = threadHasUserInputRequest(thread, index);
-  return passesNavigationThreadFilter(thread, filter, {
+  return {
     now: indexNow(index),
     needsInput: threadNeedsInput(thread, index) || hasApproval || hasInputRequest,
     hasApproval,
     hasInputRequest,
     hasOpenQuestion: threadHasOpenQuestion(thread, index),
-  });
+  };
 }
 
 function lensTextFilter(query: Extract<NavigationQuery, { kind: "lens" }>): string | undefined {

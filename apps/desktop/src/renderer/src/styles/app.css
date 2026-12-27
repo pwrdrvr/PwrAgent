@@ -11327,6 +11327,12 @@ button.stack-display__thread,
   font-size: 11px;
 }
 
+.pr-status-card__confirm-bypass {
+  margin-top: 2px;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
 .pr-status-card__action:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: -2px;
@@ -37662,6 +37668,10 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
   color: var(--status-error);
 }
 
+.thread-todo-launches__row.is-unconfirmed .thread-todo-launches__glyph {
+  color: var(--status-warning-text);
+}
+
 .thread-todo-launches__main {
   display: flex;
   min-width: 0;
@@ -37691,6 +37701,10 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
 
 .thread-todo-launches__row.is-failed .thread-todo-launches__state {
   color: var(--danger-text);
+}
+
+.thread-todo-launches__row.is-unconfirmed .thread-todo-launches__state {
+  color: var(--status-warning-text);
 }
 
 .thread-todo-launches__message {
@@ -38429,6 +38443,200 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
 .thread-todos-panel__resolved-toggle:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
+}
+
+/* The order and project of All's list, under the lens switch. */
+.thread-todos-panel__inbox-controls {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.thread-todos-panel__inbox-select.select-trigger {
+  flex: 0 1 auto;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.thread-todos-panel__inbox-select.select-trigger:first-child {
+  flex: 1 1 0;
+}
+
+.thread-todos-panel__inbox-select.select-trigger:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.thread-todos-panel__inbox-select.select-trigger:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.inbox-entry {
+  min-width: 0;
+}
+
+.inbox-entry + .inbox-entry {
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* Where an item belongs: its project, its computer and its thread. */
+.inbox-entry__place {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 8px 0 30px;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.inbox-entry__context {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-width: 0;
+  column-gap: 12px;
+  /* Cuts the dot in front of a part that starts a line. */
+  overflow-x: clip;
+}
+
+.inbox-entry__part {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.inbox-entry__part::before {
+  content: "·";
+  position: absolute;
+  top: 50%;
+  left: -8px;
+  transform: translateY(-50%);
+}
+
+.inbox-entry__part > * {
+  overflow: hidden;
+  min-width: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.inbox-entry__toggle {
+  flex: none;
+}
+
+.inbox-entry__project {
+  color: var(--text-secondary);
+}
+
+button.inbox-entry__thread {
+  min-height: 24px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  text-align: start;
+}
+
+button.inbox-entry__thread:hover {
+  color: var(--text-primary);
+  text-decoration: underline;
+}
+
+button.inbox-entry__thread:focus-visible {
+  border-radius: 3px;
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.inbox-details {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  margin: 6px 0 4px 30px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.inbox-details p,
+.inbox-details ul,
+.inbox-details__block {
+  min-width: 0;
+  margin: 0;
+}
+
+.inbox-details ul {
+  padding-inline-start: 16px;
+}
+
+.inbox-details__text {
+  white-space: pre-wrap;
+}
+
+.inbox-details__warning {
+  color: var(--status-warning-text);
+}
+
+.inbox-details__label,
+.inbox-details__block figcaption {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.inbox-details__label {
+  margin-inline-end: 6px;
+}
+
+.inbox-details__block pre {
+  overflow: auto;
+  max-height: 260px;
+  margin: 3px 0 0;
+  padding: 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  white-space: pre-wrap;
+}
+
+.inbox-details__block pre:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.thread-todos-panel__more {
+  width: 100%;
+  margin-top: 12px;
+}
+
+.thread-todos-panel__coverage p {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.thread-todos-panel__coverage {
+  display: grid;
+  gap: 4px;
+}
+
+.thread-todos-panel__coverage-reason {
+  color: var(--text-secondary);
 }
 
 .stale-todos-tray {
@@ -48576,6 +48784,10 @@ div.composer-error-row__toggle {
   gap: 6px;
 }
 
+.transcript-review__artifact-actions--choosing {
+  gap: 8px 12px;
+}
+
 .transcript-review__artifact-status {
   display: inline-flex;
   align-items: center;
@@ -48613,6 +48825,12 @@ div.composer-error-row__toggle {
   color: var(--text-primary);
 }
 
+.transcript-review__artifact-button--confirm,
+.transcript-review__artifact-button--confirm:hover:not(:disabled) {
+  border-color: var(--accent-border);
+  color: var(--accent-bright);
+}
+
 .transcript-review__artifact-button:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
@@ -48621,6 +48839,15 @@ div.composer-error-row__toggle {
 .transcript-review__artifact-button:disabled {
   opacity: 0.6;
   cursor: default;
+}
+
+.transcript-review__artifact-option.composer__checkbox {
+  font-size: 11px;
+}
+
+.transcript-review__artifact-option strong {
+  color: var(--text-primary);
+  font-weight: var(--font-weight-medium);
 }
 
 .transcript-review__artifact-error {
@@ -74315,11 +74542,13 @@ select.composer__review-input {
 .federation-chip__label { overflow: hidden; text-overflow: ellipsis; }
 /* How an instance is reached. The words carry the meaning; the tone repeats
    it: green goes straight there, neutral passes a tunnel, blue is relayed. */
-.federation-route { display: inline-flex; flex: none; align-items: center; gap: 4px; max-width: 14em; padding: 1px 5px; border-radius: 4px; background: var(--bg-panel-hover); color: var(--text-secondary); font: 550 10px/1.4 var(--font-sans, sans-serif); white-space: nowrap; }
+.federation-route { display: inline-flex; flex: none; align-items: center; gap: 4px; padding: 1px 5px; border-radius: 4px; background: var(--bg-panel-hover); color: var(--text-secondary); font: 550 10px/1.4 var(--font-sans, sans-serif); white-space: nowrap; }
 .federation-route__dot { flex: none; width: 5px; height: 5px; border-radius: 999px; background: currentColor; }
 .federation-route__label { overflow: hidden; text-overflow: ellipsis; }
 .federation-route--direct { background: var(--success-soft); color: var(--success-text); }
 .federation-route--relay { background: var(--info-soft); color: var(--info-text); }
+/* Only a gateway's name can be any length. Routes and carriers are short words that must not be cut. */
+.federation-route--via { max-width: 14em; }
 .federation-connections__head { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; }
 .federation-connections__protocol { color: var(--text-muted); font: 550 10px/1.4 var(--font-mono); }
 .federation-chip__offline { width: 6px; height: 6px; border-radius: 999px; background: var(--text-muted); }
@@ -76847,9 +77076,12 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 .continue-after-status {
   display: flex;
   flex: 0 0 auto;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  flex-direction: column;
+  gap: 10px;
+  /* Several long requests scroll here instead of pushing the transcript and
+     composer out of the window. */
+  max-height: 40%;
+  overflow-y: auto;
   padding: 8px 16px;
   border-bottom: 1px solid var(--border-subtle);
   color: var(--text-secondary);
@@ -76861,7 +77093,48 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   overflow-wrap: anywhere;
 }
 
+.continue-after-status__row {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+
+.continue-after-status__text { min-width: 0; }
+
+.continue-after-status .continue-after-status__note {
+  color: var(--text-primary);
+  white-space: pre-wrap;
+}
+
+.continue-after-status__actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.release-wait-dialog button[aria-disabled="true"] { opacity: 0.52; cursor: progress; }
+
+.pr-detach-warning-dialog .release-wait-dialog__effect--spaced,
+.pr-detach-warning-dialog .release-wait-dialog__error { margin-top: 8px; }
+
+.release-wait-dialog h2,
+.release-wait-dialog p,
+.release-wait-dialog__list { overflow-wrap: anywhere; }
+
+.pr-detach-warning-dialog__list.release-wait-dialog__list { font-family: inherit; }
+
+.pr-detach-warning-dialog .release-wait-dialog__error {
+  color: var(--danger-text);
+  white-space: pre-line;
+}
+
 .continue-after-status strong { color: var(--accent); }
+/* The operator acts on the other thread, as its quiet row chip says. */
+.continue-after-status__row[data-operator-request="blocked"] strong { color: var(--text-primary); }
 .continue-after-status .button { flex-shrink: 0; }
 
 /* Inline transcript recovery banner (rate-limit auto-continue & transient auto-retry). */
@@ -81097,6 +81370,19 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 .artifact-review--compact .artifact-review__summary {
   padding: 8px 12px;
   font-size: 12px;
+}
+
+.artifact-review__notice {
+  margin: 0;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--danger-text);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.artifact-review--compact .artifact-review__notice {
+  padding: 8px 12px;
 }
 
 .artifact-review__body {

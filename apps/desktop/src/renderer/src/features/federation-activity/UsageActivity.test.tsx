@@ -1551,3 +1551,25 @@ it("coalesces resize pointermove drags through requestAnimationFrame without re-
   expect(grip).toHaveAttribute("aria-valuenow", "380");
   expect(JSON.parse(window.localStorage.getItem("pwragent.usageActivity.layout") ?? "{}")).toEqual({ resultsHeight: 380 });
 });
+
+it("classifies PWF3 unsupported and offline wire errors accurately in coverage notices", async () => {
+  const now = new Date(2026, 8, 28, 12).getTime();
+  vi.spyOn(Date, "now").mockReturnValue(now);
+  const readUsageActivity = vi.fn(async (request) => {
+    if (request.federationTarget?.instanceId === "old-pwf3") {
+      throw new Error("PWF3 request failed (771)");
+    }
+    if (request.federationTarget?.instanceId === "dropped-pwf3") {
+      throw new Error("PWF3 request failed (770)");
+    }
+    return { rows: [], readAt: now, rateLimits: [], truncated: false };
+  });
+  const readFederationActivity = peers([
+    { id: "old-pwf3", label: "OldPeer", status: "connected" },
+    { id: "dropped-pwf3", label: "DroppedPeer", status: "connected" },
+  ]);
+  render(<UsageActivity desktopApi={{ readUsageActivity, readFederationActivity }} />);
+  await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(
+    "Not included: OldPeer needs a PwrAgent update to share usage · DroppedPeer is offline.",
+  ));
+});

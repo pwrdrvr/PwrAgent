@@ -17,6 +17,10 @@ import {
   HANDOFF_TO_NEW_WORKTREE_UNSUPPORTED_MESSAGE,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
+import {
+  MESSAGING_BINDING_REVOKE_FORBIDDEN_MESSAGE,
+  MESSAGING_BINDING_REVOKE_UNSUPPORTED_MESSAGE,
+} from "@pwragent/shared/contracts/messaging-binding-revoke";
 import { rankThreadJumpMatches } from "@pwragent/shared/thread-jump-match";
 import {
   FEDERATION_BACKEND_METHODS,
@@ -98,6 +102,53 @@ describe("federation backend bridge", () => {
 
     await expect(new FederationRemoteBackendClient(rpc).mergeThreadPullRequestV1(request)).resolves.toMatchObject({ ok: true });
     expect(mergeThreadPullRequestV1).toHaveBeenCalledExactlyOnceWith(request, { deadlineAt: now + 180_000 });
+  });
+
+  describe("a peer's messaging Unbind", () => {
+    const request = { bindingId: "binding-1", connectionId: "telegram-1", backend: "codex", threadId: "thread-1" } as const;
+    function pair(options: { capabilities: FederationCapability[]; register?: boolean; contained?: boolean }) {
+      const router = new FederationRouter({ localInstanceId: "owner", methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES,
+        ...(options.contained ? { peerRole: () => "contained" as const } : {}) });
+      const rpc = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: "owner",
+        sendEnvelope: (envelope) => { void router.routeEnvelope({ envelope, sourcePeerId: "viewer" }); } });
+      router.registerConnection({ peerId: "viewer", capabilities: options.capabilities,
+        sendEnvelope: (envelope) => { rpc.receiveEnvelope(envelope); } });
+      const revokeThreadMessagingBindingV1 = vi.fn(async () => ({ outcome: "revoked" as const, notifiedPlatform: true }));
+      if (options.register !== false) {
+        registerFederationBackendHandlers({ router, backend: { revokeThreadMessagingBindingV1 } as unknown as FederationBackendOperations });
+      }
+      return { rpc, client: new FederationRemoteBackendClient(rpc), revokeThreadMessagingBindingV1 };
+    }
+
+    it("reaches the owner with only the policy's fields and the authenticated requester", async () => {
+      const { rpc, client, revokeThreadMessagingBindingV1 } = pair({ capabilities: ["turn_control"] });
+      const spoofed = { ...request, federationTarget: { scope: "remote", instanceId: "third-party" }, origin: "ui" };
+      await expect(client.revokeThreadMessagingBindingV1(spoofed as never))
+        .resolves.toEqual({ outcome: "revoked", notifiedPlatform: true });
+      expect(revokeThreadMessagingBindingV1).toHaveBeenCalledExactlyOnceWith(request, { requesterInstanceId: "viewer" });
+      for (const invalid of [{ ...request, bindingId: "" }, { ...request, backend: "nope" }, { bindingId: "binding-1" }, "binding-1"]) {
+        await expect(rpc.request({ method: FEDERATION_BACKEND_METHODS.revokeThreadMessagingBindingV1, params: invalid }))
+          .rejects.toThrow("Invalid messaging unbind request.");
+      }
+      expect(revokeThreadMessagingBindingV1).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+      ["an owner without turn control", { capabilities: ["thread_navigation"] as FederationCapability[] },
+        MESSAGING_BINDING_REVOKE_FORBIDDEN_MESSAGE],
+      ["an owner that predates Unbind", { capabilities: ["turn_control"] as FederationCapability[], register: false },
+        MESSAGING_BINDING_REVOKE_UNSUPPORTED_MESSAGE],
+    ])("explains %s", async (_name, options, message) => {
+      const { client, revokeThreadMessagingBindingV1 } = pair(options);
+      await expect(client.revokeThreadMessagingBindingV1(request)).rejects.toThrow(message);
+      expect(revokeThreadMessagingBindingV1).not.toHaveBeenCalled();
+    });
+
+    it("denies a contained peer even with turn control", async () => {
+      const { client, revokeThreadMessagingBindingV1 } = pair({ capabilities: ["turn_control"], contained: true });
+      await expect(client.revokeThreadMessagingBindingV1(request)).rejects.toThrow(MESSAGING_BINDING_REVOKE_FORBIDDEN_MESSAGE);
+      expect(revokeThreadMessagingBindingV1).not.toHaveBeenCalled();
+    });
   });
 
   it.each(["acp:antigravity", "acp:grok"] as const)("requires file-pull capability for %s skill discovery on the owner", async (backend) => {

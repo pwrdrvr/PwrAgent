@@ -10,7 +10,7 @@ it.each(Object.values(Code))("ignores conflicting legacy markers for typed code 
   const error = Object.assign(new Error(message), { code });
   expect(isNavigationCursorExpired(error)).toBe(code === Code.ERR_CURSOR_EXPIRED);
   expect(isNavigationAnchorMissing(error)).toBe(code === Code.ERR_ANCHOR_NOT_FOUND);
-  expect(navigationReadWasBusy(message, code)).toBe(code === Code.ERR_OVERLOADED_BUSY);
+  expect(navigationReadWasBusy(message, code)).toBe(code === Code.ERR_OVERLOADED_BUSY || code === Code.ERR_DEADLINE_EXCEEDED);
   const expected = new Map<number, string>([
     [Code.ERR_ITEM_TOO_LARGE, "item-too-large"],
     [Code.ERR_UPGRADE_REQUIRED, "owner-upgrade"],

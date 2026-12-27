@@ -1103,6 +1103,7 @@ describe("DiscordAdapter", () => {
       ],
       messageOrigin: {
         kind: "messaging",
+        fullAccessCleared: true,
         messaging: {
           actor: {
             displayName: "Ada New",

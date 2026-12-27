@@ -1,4 +1,5 @@
 import Database from "better-sqlite3";
+import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
@@ -88,6 +89,61 @@ it("does not certify a first stamp read inside a transaction", () => {
     expect(committed).not.toBe(first);
     db.raw.prepare("INSERT INTO threads(thread_id, payload) VALUES (?, ?)").run("codex:fixture", "{}");
     expect(store.readNavigationSourceVersion()).not.toBe(committed);
+  } finally { db.close(); }
+});
+
+it("advances the owner stamp for Git cache writes exactly when their index content changes", async () => {
+  // The index reads each entry's Git state and a directory's path. Probe times
+  // only schedule the next poll. The oracle is the content readers would get.
+  const states = [undefined, "main", "feature"] as const;
+  const write = fc.record({
+    table: fc.constantFrom("directory" as const, "worktree" as const),
+    key: fc.constantFrom("/repo/a", "/repo/b"),
+    branch: fc.constantFrom(...states),
+    path: fc.constantFrom(undefined, "/repo"),
+    activityAt: fc.constantFrom(undefined, 5, 6),
+  });
+  const db = openInMemoryStateDb();
+  const store = new SqliteOverlayStore(db);
+  const content = async () => JSON.stringify([
+    Object.values(await store.readDirectoryGitStatusCache())
+      .map((entry) => [entry.directoryKey, entry.directoryPath, entry.gitStatus]).sort(),
+    Object.values(await store.readThreadGitWorkingStateCache())
+      .map((entry) => [entry.worktreePath, entry.gitWorkingState]).sort(),
+  ]);
+  let fetchedAt = 0;
+  try {
+    await fc.assert(fc.asyncProperty(fc.array(write, { maxLength: 12 }), async (writes) => {
+      db.raw.exec("DELETE FROM directory_git_status; DELETE FROM thread_git_working_state");
+      const known = new Set<string>();
+      for (const { table, key, branch, path, activityAt } of writes) {
+        const before = { stamp: store.readOwnerNavigationSourceVersion(), content: await content() };
+        fetchedAt++;
+        if (table === "directory") {
+          await store.writeDirectoryGitStatusCacheEntry({ directoryKey: key, fetchedAt,
+            ...(path ? { directoryPath: path } : {}), ...(activityAt ? { directoryUpdatedAt: activityAt } : {}),
+            ...(branch ? { gitStatus: { currentBranch: branch } } : {}) });
+        } else {
+          await store.writeThreadGitWorkingStateCacheEntry({ worktreePath: key, fetchedAt,
+            ...(branch ? { gitWorkingState: { dirtyFiles: 0, dirtyAdditions: 0, dirtyDeletions: 0,
+              untrackedFiles: 0, unpushedCommits: 0, baseBranch: branch } } : {}) });
+        }
+        const created = !known.has(`${table}:${key}`);
+        known.add(`${table}:${key}`);
+        const changed = created || await content() !== before.content;
+        expect(store.readOwnerNavigationSourceVersion() !== before.stamp).toBe(changed);
+      }
+    }), { numRuns: 5, examples: [[[
+      { table: "worktree", key: "/repo/a", branch: "main", path: undefined, activityAt: undefined },
+      { table: "worktree", key: "/repo/a", branch: "main", path: undefined, activityAt: undefined },
+      { table: "directory", key: "/repo/a", branch: "main", path: "/repo", activityAt: 5 },
+      { table: "directory", key: "/repo/a", branch: "main", path: "/repo", activityAt: 6 },
+    ]]] });
+    // A probe still records when it ran.
+    db.raw.exec("DELETE FROM thread_git_working_state");
+    await store.writeThreadGitWorkingStateCacheEntry({ worktreePath: "/repo/a", fetchedAt: 10 });
+    await store.writeThreadGitWorkingStateCacheEntry({ worktreePath: "/repo/a", fetchedAt: 20 });
+    expect((await store.readThreadGitWorkingStateCache())["/repo/a"]?.fetchedAt).toBe(20);
   } finally { db.close(); }
 });
 
@@ -187,5 +243,50 @@ it("fences harness-native sub-agent card writes while ignoring Token Miser and P
     const afterHarness = store.readOwnerNavigationSourceVersion();
     expect(afterHarness).not.toBe(initial);
     expect(store.readChangedNavigationThreadKeys(initial, afterHarness)).toEqual(["claude:claude-thread"]);
+  } finally { db.close(); }
+});
+
+it("ignores subthread and remote peer launchpad writes while fencing owner directory launchpads", () => {
+  const db = openInMemoryStateDb();
+  const store = new SqliteOverlayStore(db);
+  try {
+    const initial = store.readOwnerNavigationSourceVersion();
+    for (const key of [
+      "subthread:codex:parent-1:inline",
+      "peer:peer-1:directory:/remote/project",
+    ]) {
+      db.raw.prepare("INSERT INTO directory_launchpads(directory_path, payload, created_at, updated_at) VALUES (?, ?, 1, 1)")
+        .run(key, JSON.stringify({ directoryKey: key, directoryKind: "directory", directoryLabel: "x", prompt: "draft", createdAt: 1, updatedAt: 1 }));
+      db.raw.prepare("UPDATE directory_launchpads SET payload = ?, updated_at = 2 WHERE directory_path = ?")
+        .run(JSON.stringify({ directoryKey: key, directoryKind: "directory", directoryLabel: "x", prompt: "draft 2", createdAt: 1, updatedAt: 2 }), key);
+      db.raw.prepare("DELETE FROM directory_launchpads WHERE directory_path = ?").run(key);
+    }
+    expect(store.readOwnerNavigationSourceVersion()).toBe(initial);
+
+    db.raw.prepare("INSERT INTO directory_launchpads(directory_path, payload, created_at, updated_at) VALUES (?, ?, 1, 1)")
+      .run("directory:/local/project", JSON.stringify({ directoryKey: "directory:/local/project", directoryKind: "directory", directoryLabel: "project", prompt: "hi", createdAt: 1, updatedAt: 1 }));
+    expect(store.readOwnerNavigationSourceVersion()).not.toBe(initial);
+  } finally { db.close(); }
+});
+
+it("reads full directory gitStatus on demand by directory key", async () => {
+  const db = openInMemoryStateDb();
+  const store = new SqliteOverlayStore(db);
+  try {
+    await store.writeDirectoryGitStatusCacheEntry({
+      directoryKey: "directory:/local/repo",
+      directoryPath: "/local/repo",
+      fetchedAt: 123,
+      gitStatus: {
+        currentBranch: "main",
+        originRepository: "github.com/org/repo",
+        branches: ["main", "feat/x"],
+        recentCommits: [{ sha: "1234567890", shortSha: "1234567", committedAt: 100, subject: "init" }],
+      },
+    });
+    const entry = store.readDirectoryGitStatusCacheEntry("directory:/local/repo");
+    expect(entry?.gitStatus?.branches).toEqual(["main", "feat/x"]);
+    expect(entry?.gitStatus?.recentCommits?.[0]?.shortSha).toBe("1234567");
+    expect(store.readDirectoryGitStatusCacheEntry("directory:/missing")).toBeUndefined();
   } finally { db.close(); }
 });

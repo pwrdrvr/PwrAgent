@@ -23,6 +23,8 @@ export type Contributor = {
   state: string;
   revision: Uint8Array;
   name?: DetCbor;
+  // How many items wait on the operator there, for a phone on CONNECT v11.
+  inbox?: DetCbor;
   // The first owner page, whose prefix is on the phone.
   count: number;
   next?: Uint8Array;

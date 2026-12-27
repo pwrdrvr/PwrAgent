@@ -55,8 +55,8 @@ const line = row({
   uncachedInputCostMicros: u53, usageLineId: id, usageTurnId: opt(id),
 });
 export const pricing: Schema<NonNullable<AppServerReadThreadResponse["pricing"]>> = row({
-  lines: array(line, 4096), summaries: array(summary, 512), snapshot: opt(snapshot),
-  compactions: opt(array(compaction, 1024)), omittedSubAgentCount: opt(u53),
+  lines: array(line, 16384), summaries: array(summary, 512), snapshot: opt(snapshot),
+  compactions: opt(array(compaction, 4096)), omittedSubAgentCount: opt(u53),
 });
 
 export const familyOptions = row({
@@ -117,7 +117,7 @@ const observation = row({
 export const activityWindow = row({ from: u53, to: u53, includeAccountTokenUsage: opt(bool) });
 export const activityReport: Schema<ReadUsageActivityResponse> = row({
   rows: array(row({ line, title: label, updatedAt: u53, accountKey: opt(label),
-    rollup: opt(row({ kind: id, count: u53, groupKey: opt(label) })) }), 8192),
+    rollup: opt(row({ kind: id, count: u53, groupKey: opt(label) })) }), 16384),
   truncated: bool, readAt: u53,
   rateLimits: array(row({ ...limitFields, limitName: opt(label), remaining: opt(quantity), windowSeconds: opt(quantity) }), 512),
   limitObservation: opt(observation), limitHistory: opt(array(observation, 8192)),

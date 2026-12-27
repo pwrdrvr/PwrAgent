@@ -100,8 +100,8 @@ function limitStart(preset: Preset, account: LimitAccount | undefined) {
  * one that answers "not connected" dropped between discovery and the read.
  */
 function unavailableKind(error: string): "outdated" | "offline" | "failed" {
-  if (/method_not_found|No federation handler/i.test(error)) return "outdated";
-  if (/target_unavailable|not connected/i.test(error)) return "offline";
+  if (/method_not_found|No federation handler|PWF3 request failed \((?:258|771)\)/i.test(error)) return "outdated";
+  if (/target_unavailable|not connected|PWF3 request failed \((?:769|770)\)/i.test(error)) return "offline";
   return "failed";
 }
 

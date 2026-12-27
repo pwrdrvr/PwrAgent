@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { SqliteFactoryLaunchSpendStore } from "@pwragent/sqlite-storage/factory-launch-spend-store";
 import { pushFactoryLaunchHead } from "../factory-launch-git";
 import { createFactoryLaunchRecovery } from "../factory-launch-recovery";
@@ -14,9 +14,12 @@ import { journeyRepository, journeySetup, runJourneyCheck } from "./helpers/fact
 import { forge } from "./helpers/factory-recovery";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
-it.each(["transient", "regression", "shared"] as const)(
-  "binds %s recovery to the saved Agent, decision account and verified branch across replay",
-  async cause => {
+it.each([["transient"], ["regression"], ["shared"], ["regression", 9.99], ["regression", 9.6]] as const)(
+  "binds %s recovery to the saved Agent, decision account and verified branch across replay (spent today: %s)",
+  async (cause, spent?: number) => {
+    // The ledger and the engine keep the clock they start with.
+    const clock = spent ? vi.spyOn(Date, "now").mockReturnValue(Date.now()) : undefined;
+    onTestFinished(() => clock?.mockRestore());
     const { tempDir, dbPath } = createTempStateDb("recovery-launch-");
     vi.stubEnv("PWRAGENT_HOME", tempDir);
     const db = StateDb.open(dbPath);
@@ -61,7 +64,7 @@ it.each(["transient", "regression", "shared"] as const)(
       const attempts: string[] = [];
       const verificationErrors: string[] = [];
       const active = () => createFactoryLaunchRecovery({
-        ...f.deps, store: createFactoryRecoveryStorage(db), directory: async () => cwd,
+        ...f.deps, now: () => Date.now(), store: createFactoryRecoveryStorage(db), directory: async () => cwd,
         readAutomation: owner.readAutomation, reserveSpend: owner.reserveSpend,
         classify: createRecoveryClassifier(decisions, settings, owner.reserveSpend),
         repair: async (actor, worktree, _evidence, coder, authorize, admitRecovery) => {
@@ -90,9 +93,24 @@ it.each(["transient", "regression", "shared"] as const)(
           attempts.push("push");
         },
       });
+      if (spent) {
+        // The rest of a $10 day can't pay for the $0.02 decision, or for the $0.50 turn after it.
+        await owner.reserveSpend({ projectKey, threadRef: event.threadRef, claimId: "earlier", kind: "investigation",
+          planDigest: (await owner.readAutomation(projectKey, event.threadRef))!.planDigest, maxUsd: spent });
+        const waiting = await active().handle(event);
+        expect(waiting).toMatchObject({ phase: "held", detail: "Factory daily budget exceeded. Continues after 00:00 UTC. "
+          + "To continue sooner, raise the daily limit in Project setup.", counters: { repairTurns: 0, pushes: 0 } });
+        expect(active().resumable(event.pr, event.projectKey)).toBe(false);
+        expect(await active().handle(event)).toEqual(waiting);
+        expect(fetcher).toHaveBeenCalledTimes(spent === 9.99 ? 0 : 1);
+        expect(attempts).toEqual([]);
+        clock!.mockReturnValue(waiting!.wait!.until!);
+        expect(active().resumable(event.pr, event.projectKey)).toBe(true);
+      }
       const first = active();
       const record = await first.handle(event);
       if (!record) throw new Error("Missing recovery receipt");
+      if (cause === "regression") expect(record.detail).toBe("Signed repair passed local checks and was pushed once with a lease.");
       const reopened = active();
       await reopened.handle(event);
       expect(fetcher).toHaveBeenCalledTimes(cause === "shared" ? 0 : 1);
@@ -114,7 +132,8 @@ it.each(["transient", "regression", "shared"] as const)(
       });
       const expected = cause === "shared" ? 0 : cause === "regression" ? 0.52 : 0.02;
       expect(record.counters.reservedUsd).toBeCloseTo(expected);
-      expect((await owner.readRiskAutomation(projectKey, event.threadRef))?.spendUsd).toBeCloseTo(10 - expected);
+      // The decision paid for yesterday isn't bought again.
+      expect((await owner.readRiskAutomation(projectKey, event.threadRef))?.spendUsd).toBeCloseTo(10 - (spent === 9.6 ? 0.5 : expected));
       if (process.env.FACTORY_LAUNCH_METRICS === "1") console.info(JSON.stringify({
         fixture: "recovery", cause, base, head: branch.head, remoteHead, attempts,
         decisions: fetcher.mock.calls.length, models: record.models, counters: record.counters, phase: reopened.receipt(event.pr)?.phase,

@@ -196,6 +196,26 @@ describe("owner-routed To-do IPC", () => {
     });
   });
 
+  it("broadcasts threadTodosChanged on PWFv3 thread/todos/delta for selected remote threads and matching windows", () => {
+    fixture.remoteListener!({
+      backend: "codex",
+      federationTarget: fixture.target,
+      notification: {
+        method: "thread/todos/delta",
+        params: { epoch: "ep", revision: 3, backend: "codex", threadId: "thread", removedIds: ["card"] },
+      },
+    });
+    for (const window of fixture.windows.slice(0, 2)) {
+      expect(window.send).toHaveBeenCalledWith(THREAD_TODOS_CHANGED_EVENT_CHANNEL, {
+        at: expect.any(Number),
+        backend: "codex",
+        threadId: "thread",
+        federationTarget: fixture.target,
+      });
+    }
+    expect(fixture.windows[2]!.send).not.toHaveBeenCalled();
+  });
+
   it("sends local invalidations only to local windows", () => {
     events.emit("threadTodosChanged", { backend: "codex", threadId: "local-thread", at: 2 });
     expect(fixture.windows[0]!.send).toHaveBeenCalledOnce();

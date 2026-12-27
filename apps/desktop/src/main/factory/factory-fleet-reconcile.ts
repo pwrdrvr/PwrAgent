@@ -67,7 +67,7 @@ export function createFactoryFleetSettings(
     if (!snapshot.tracked) return;
     const { assignment } = snapshot;
     const automation = {
-      ...snapshot.automation, ...assignment.automation, models: costs.models,
+      ...snapshot.automation, ...assignment.automation, models: costs.models, modelOptions: costs.modelOptions,
       spendUsd: enrollment.dailySpendUsd, turnMaxUsd: costs.turnMaxUsd, jevMaxUsd: costs.jevMaxUsd,
     };
     if (automation.paused) return;

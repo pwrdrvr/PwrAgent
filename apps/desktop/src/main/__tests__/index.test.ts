@@ -135,6 +135,7 @@ const remoteBackendMock = vi.fn();
 const federationRuntimeRestartMock = vi.fn<() => Promise<void>>();
 const federationShutdownExitingMock = vi.fn();
 const disposeDesktopFederationRuntimeMock = vi.fn<() => Promise<void>>();
+const stopPeerOperatorRequestsMock = vi.fn();
 const drainRemoteProjectClonesMock = vi.fn<() => Promise<void>>();
 const connectedPeerTargetsMock = vi.fn(() => [] as Array<{
   target: { scope: "remote"; instanceId: string };
@@ -705,6 +706,7 @@ vi.mock("../messaging/messaging-runtime", () => { const mocked = {
 vi.mock("../federation/federation-runtime", () => { const mocked = {
   federationEventClassForMethod: vi.fn(() => "transcript"),
   setFederationMessagingPlatformStatusReader: vi.fn(),
+  setFederationMessagingBindingRevoker: vi.fn(),
   getDesktopFederationRuntime: vi.fn(() => ({
     onRemoteBackendEvent: vi.fn(() => () => {}),
     setAgentEventPublisher: vi.fn(),
@@ -1038,6 +1040,7 @@ describe("bootstrapApp", async () => {
       ...recordCall("setNavigationDetailPendingWakesProjector", projectorSpy),
       ...recordCall("subscribeManagedRuntimeProgress", progressSpy),
       ...recordCall("setFederationMessagingPlatformStatusReader", federation.setFederationMessagingPlatformStatusReader),
+      ...recordCall("setFederationMessagingBindingRevoker", federation.setFederationMessagingBindingRevoker),
       ...recordCall("setInboundPreviewSink", previewSpy),
       ...recordCall("state.initialize", initializeAppStateMock),
       ...recordCall("maintenance.start", runStartupStorageMaintenanceMock),
@@ -1060,7 +1063,8 @@ describe("bootstrapApp", async () => {
       .replace(/getDesktopFederationRuntime\(\)/g, "federation"));
     const isHandler = (name: string) => /^(registry|federation)\.set/.test(name)
       || ["setBundledGitLfsAdvisory", "setNavigationDetailPendingWakesProjector",
-        "setFederationMessagingPlatformStatusReader", "setInboundPreviewSink"].includes(name);
+        "setFederationMessagingPlatformStatusReader", "setFederationMessagingBindingRevoker",
+        "setInboundPreviewSink"].includes(name);
     const legacyHandlers = legacy.filter(isHandler);
     // Include the owner handlers added after the boot recording.
     const coreHandlers = legacyHandlers.flatMap((name) => {
@@ -1072,6 +1076,7 @@ describe("bootstrapApp", async () => {
       if (name === "registry.setFederatedThreadMutationHandler") return [name, "registry.setFederatedThreadReactionsHandler"];
       if (name === "setNavigationDetailPendingWakesProjector") return [name, "federation.setFactoryPeerHandler"];
       if (name === "registry.setMessagingAgentToolService") return [name, "registry.setMessagingWorkingUpdatesSettings"];
+      if (name === "setFederationMessagingPlatformStatusReader") return [name, "setFederationMessagingBindingRevoker"];
       return [name];
     });
     const handlers = [
@@ -1345,6 +1350,7 @@ describe("bootstrapApp", async () => {
     federationRuntimeRestartMock.mockResolvedValue();
     federationShutdownExitingMock.mockReset();
     disposeDesktopFederationRuntimeMock.mockReset();
+    stopPeerOperatorRequestsMock.mockReset();
     drainRemoteProjectClonesMock.mockReset();
     disposeDesktopFederationRuntimeMock.mockResolvedValue();
     connectedPeerTargetsMock.mockReset();
@@ -4096,6 +4102,11 @@ describe("bootstrapApp", async () => {
       disposeDesktopFederationRuntimeMock.mock.invocationCallOrder[0],
     );
 
+    // A peer read that ends without the runtime must find itself stopped.
+    expect(stopPeerOperatorRequestsMock.mock.invocationCallOrder[0]).toBeLessThan(
+      disposeDesktopFederationRuntimeMock.mock.invocationCallOrder[0],
+    );
+
     // A replacement instance must not be able to acquire the profile lease
     // while this process's listener is still bound (EADDRINUSE deadlock).
     expect(disposeDesktopFederationRuntimeMock).toHaveBeenCalledTimes(1);
@@ -4379,6 +4390,7 @@ vi.mock("../app-server/desktop-app-server-service", () => {
     setThreadParent: vi.fn(),
     setThreadDependencyWaitRegisteredHook: vi.fn(),
     preparePrPollingShutdown: preparePrPollingShutdownMock,
+    stopPeerOperatorRequests: stopPeerOperatorRequestsMock,
     close: vi.fn(async () => {}),
   };
   return {

@@ -1617,12 +1617,17 @@ export class MessagingInboundTurns {
         const permitted = this.context.host().requireFullAccessReply(dispatchEvent, federationTargetForBinding(params.binding) !== undefined);
         if (isPromiseLike(permitted) ? !await permitted : !permitted) return "failed";
       }
+      // The access read above can be old, and the message may wait in a queue.
+      const clearance = turnSettings.executionMode === "full-access"
+        || (dispatchEvent !== undefined && this.context.host().clearedForFullAccess(
+          dispatchEvent, federationTargetForBinding(params.binding) !== undefined));
+      const fullAccessCleared = isPromiseLike(clearance) ? await clearance : clearance;
       const started = await this.context.backend.startTurn({
         backend: params.binding.backend,
         federationTarget: federationTargetForBinding(params.binding),
         threadId: params.binding.threadId,
         input: params.input,
-        messageOrigin: messageOriginForInboundEvent(params.event, startingOrigin?.source?.ref),
+        messageOrigin: messageOriginForInboundEvent(params.event, startingOrigin?.source?.ref, fullAccessCleared),
         ...turnSettings,
         ...(params.collaborationMode ? { collaborationMode: params.collaborationMode } : {}),
       });
@@ -2103,7 +2108,13 @@ export class MessagingInboundTurns {
     const startFirstTurnAfterEnvironmentSetup = Boolean(
       launchpad.codexEnvironmentId,
     );
-    const startInline = !startFirstTurnAfterEnvironmentSetup && prepared.pendingOriginals.length === 0;
+    // A peer accepts a contact's text only on a turn. Bind the thread first,
+    // so its first message carries the contact and the source to verify it.
+    const startInline = !startFirstTurnAfterEnvironmentSetup && prepared.pendingOriginals.length === 0
+      && project.federationTarget?.scope !== "remote";
+    // Choosing Full Access for the new thread already cleared this contact.
+    const fullAccessCleared = launchpad.executionMode === "full-access"
+      || await this.context.host().clearedForFullAccess(event, project.federationTarget?.scope === "remote");
     const environmentSetupReporter = startFirstTurnAfterEnvironmentSetup
       ? this.createMessagingEnvironmentSetupReporter(event)
       : undefined;
@@ -2122,7 +2133,7 @@ export class MessagingInboundTurns {
               ...(startInline ? { input: prepared.input } : {}),
             },
             {
-              messageOrigin: messageOriginForInboundEvent(event),
+              messageOrigin: messageOriginForInboundEvent(event, undefined, fullAccessCleared),
               ...(environmentSetupReporter
                 ? {
                     onCodexEnvironmentSetupProgress: (
@@ -2136,7 +2147,7 @@ export class MessagingInboundTurns {
                 const bound = await bindStartedThread(started);
                 if (startInline && prepared.input.length > 0) {
                   materializedOrigin = await this.context.host().buildAgentMessagingOrigin({ ...bound, event });
-                  return messageOriginForInboundEvent(event, materializedOrigin?.source?.ref);
+                  return messageOriginForInboundEvent(event, materializedOrigin?.source?.ref, fullAccessCleared);
                 }
               },
             },

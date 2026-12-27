@@ -161,10 +161,11 @@ it.each([false, true])("keeps an earlier capture's conflict out of the native re
   acknowledge("second");
   graph.delayProvider();
   await settle(() => graph.requests.length === 2);
-  provider.resolve();
-  await expect(earlier).rejects.toMatchObject({ code: E.ERR_CONFLICT });
   const oracle = await graph.transcript();
+  // Recovery completes independently while the earlier capture is still held.
   expect((await Promise.all(recovery)).map(texts)).toEqual([oracle, oracle]);
+  provider.resolve();
+  expect(texts(await earlier)).toEqual(oracle);
   expect(graph.requests).toHaveLength(2);
 });
 
@@ -229,11 +230,12 @@ it("keeps a pending native read on a replaced route separate from reads on the r
   const results = Promise.all([read(), read()]);
   await settle(() => graph.requests.length === 2);
   replies.release();
-  // Once the route moves, the old route's read is denied, not shared.
-  await expect(earlier).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  // Once the route moves, the old route's reply is dropped, not shared. Its
+  // reader asks again on the replacement and gets the owner's current text.
   const oracle = await graph.transcript();
+  expect(texts(await earlier)).toEqual(oracle);
   expect((await results).map(texts)).toEqual([oracle, oracle]);
-  expect(graph.requests).toHaveLength(2);
+  expect(graph.requests).toHaveLength(3);
 });
 
 type Command = "read" | "page" | "change" | "epoch" | "duplicate" | "unrelated" | "refresh"
@@ -321,11 +323,14 @@ async function replay(graph: Graph, routed: boolean, steps: Command[]) {
   }
   const oracle = await graph.transcript();
   const checked = reads.map(({ step, floor, group, outcome }) => typeof outcome === "number"
-    ? { step, explained: group.faulted || (outcome === E.ERR_CONFLICT && group.changed) }
+    ? { step, explained: group.faulted || ((outcome === E.ERR_CONFLICT || outcome === E.ERR_CURSOR_EXPIRED) && group.changed) }
     : { step, explained: !!outcome && outcome.length - 1 >= floor && JSON.stringify(outcome) === JSON.stringify(oracle.slice(0, outcome.length)) });
   expect(checked).toEqual(reads.map(({ step }) => ({ step, explained: true })));
+  const changedGroups = groups.filter(group => group.changed).length;
   const outcomes = groups.map(group => new Set(reads.filter(entry => entry.group === group).map(entry => JSON.stringify(entry.outcome))).size);
-  expect({ requests: graph.requests.length - before, outcomes }).toEqual({ requests: groups.length, outcomes: groups.map(() => 1) });
+  expect(outcomes).toEqual(groups.map(() => 1));
+  expect(graph.requests.length - before).toBeGreaterThanOrEqual(groups.length);
+  expect(graph.requests.length - before).toBeLessThanOrEqual(groups.length + changedGroups * 3);
 }
 
 // Shrunk from main, where a read after the acknowledgement joined the earlier one.

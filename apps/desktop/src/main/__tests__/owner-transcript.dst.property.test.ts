@@ -89,6 +89,37 @@ it("keeps lagging and reordered provider reads at the committed byte boundary", 
   await fc.assert(fc.asyncProperty(operations, fc.scheduler(), replay), { numRuns: Number(process.env.MBT_RUNS ?? 20) });
 });
 
+it("hides the first text of a turn whose start is not reported yet until that text is sent", () => {
+  let emit!: (event: AgentEvent) => void;
+  let flush!: () => void;
+  const transcripts = new OwnerTranscripts({
+    onEvent(listener) { emit = listener; return () => {}; },
+  }, run => { flush = run; return () => {}; });
+  const publisher = createDesktopEventPublisher({
+    owner: "owner", transcripts, authorized: () => true,
+    server: new NativeSubscriptionServer({ localId: "owner", authorize: () => undefined }),
+  });
+  const feed = publisher.thread("viewer", thread, new AbortController().signal);
+  const { backend, threadId } = thread;
+  const read = () => {
+    const page = feed.capture({
+      length: 1, snapshotId: "page", snapshot: { epoch: 0n, seq: 0n }, indexOf: id => id === "u" ? 0 : -1,
+      at: () => ({ turnId: "u", items: historySegments([{ itemId: "i", role: "assistant", origin: "message", offset: 0, content: "λ" }]) }),
+    });
+    expect(page.snapshot).toEqual(feed.cursor());
+    return page.at(0).items.map(item => item.content).join("");
+  };
+  try {
+    emit({ backend, notification: { method: "turn/started", params: { threadId, turn: { id: "pending:" + threadId } } } });
+    emit({ backend, notification: { method: "item/agentMessage/delta", params: { threadId, turnId: "u", itemId: "i", delta: "λ" } } });
+    expect(read()).toBe("");
+    flush();
+    expect(read()).toBe("λ");
+  } finally {
+    publisher.dispose();
+  }
+});
+
 // Completions through the real coalescer: each answer streams, then
 // completes with exactly its streamed text or an extension. A completion is
 // an ordering barrier that flushes pending deltas first. No completion may

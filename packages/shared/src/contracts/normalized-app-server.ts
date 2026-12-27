@@ -915,6 +915,12 @@ export type AppServerThreadMessageOrigin = {
   causalMessagingSource?: MessagingCausalSourceRef;
   /** Messaging caused the turn, but no single transferable source is established. */
   causalMessagingAmbiguous?: boolean;
+  /**
+   * Messaging cleared this contact to reply to a Full Access thread. Without
+   * it, the thread's owner refuses to run a contact's message with Full
+   * Access. Used at admission only, never kept in a transcript.
+   */
+  fullAccessCleared?: true;
   /** Durable cross-thread prerequisite admission. */
   dependencyId?: string;
   stackNotice?: import("./thread-system-messages").StackNotice;
@@ -2642,6 +2648,7 @@ export type FederationEventStreamChangedNotification = {
   params: {
     instanceId: string;
     epoch: string;
+    threadId?: string;
     navigationContinuous?: true;
     /** Local acknowledgement covers all of this owner's navigation markers, including queue changes. */
     fullNavigationContinuous?: true;
@@ -3317,6 +3324,11 @@ export type AppServerNotification =
       params: AppServerThreadTurnRecoveryStatus;
     }
   | {
+      /** Sent when the owner stores a finished turn's usage row, which its transcript shows. */
+      method: "thread/usageActivity/recorded";
+      params: { threadId: string; turnId?: string };
+    }
+  | {
       method: "thread/pricing/updated";
       params: {
         /** Owner listeners may receive changed turn lines. Viewers refetch their selected display. */
@@ -3386,6 +3398,10 @@ export type AppServerNotification =
         /** Complete Git-only delta of one provider's reconciled inventory. */
         directoryGitBackend?: AppServerBackendScope;
         directoryGitChanges?: readonly { key: string; revisions: NavigationDirectoryGitRevisions }[];
+        /** Complete delta of one provider's reconciled inventory, when no thread changed groups. */
+        reconciledRows?: import("../navigation-query-events").NavigationReconciledRows;
+        /** Complete delta of one provider's reconciled inventory when directory activity or launchpads changed without membership changes. */
+        reconciledDirectories?: import("../navigation-query-events").NavigationReconciledDirectories;
         /** Capture-only reconciliation correlation. Never used as a navigation proof. */
         reconciliationDiagnostic?: import("../navigation-reconciliation-diagnostics").NavigationReconciliationDiagnostic;
         threadId?: string;
@@ -3894,6 +3910,14 @@ export type AppServerNotification =
        */
       method: "agentNotifications/updated";
       params: { threadId?: string };
+    }
+  | {
+      /**
+       * The owner's Setup Proposals changed: one was requested, decided,
+       * refreshed, expired, or recovered. Viewers re-read the owner's list.
+       */
+      method: "setupProposals/updated";
+      params: { proposalId?: string; threadId?: string };
     }
   | {
       method: "thread/reactions/updated";

@@ -11,6 +11,7 @@ import { expect, it, vi } from "vitest";
 import { parseTurnRoutingRule } from "@pwragent/shared/turn-routing";
 import { TurnRoutingStore } from "../storage/turn-routing-storage";
 import { TurnRoutingService } from "../turn-routing";
+import { FactoryDispatchRefused } from "../app-server/factory-turn-pin";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import type { FactoryLaunchInput, FactoryLaunchReservation } from "../factory-automatic-scheduler";
 import type { FactoryLaunchSpend } from "../factory/factory-launch-review-ports";
@@ -49,7 +50,8 @@ it("runs a real managed child on the pinned branch and charges only the existing
   const model = "gpt-5.5";
   const codexClient = new MockBackendClient({
     initializeResult: { methods: ["thread/start", "turn/start", "review/start", "thread/resume"] },
-    models: [{ id: model, label: "GPT-5.5", current: true, supportsReasoning: true }],
+    models: [{ id: model, label: "GPT-5.5", current: true, supportsReasoning: true,
+      availableAccessPrograms: { cyber: ["standard", "daybreakBlue"], daybreakAvailability: "available" } }],
     threads: [{ id: thread.threadId, source: thread.backend, title: "Test", titleSource: "explicit",
       linkedDirectories: [{ id: cwd, kind: "local", label: "Repo", path: cwd }] }],
     startThreadResult: { threadId: "independent" },
@@ -63,10 +65,14 @@ it("runs a real managed child on the pinned branch and charges only the existing
     target: { type: "baseBranch" as const, branch: baseOid },
   };
   try {
+    await overlayStore.setThreadModelSettings({ ...thread, model, cyberAccessProgram: "daybreakBlue" });
     const { result, writes } = await measureSqliteWrites(async () => registry.startFactoryLaunchReview(request, launch));
     expect(result).toMatchObject({ ...thread, reviewThreadId: "independent" });
     expect(codexClient.lastStartThreadParams).toMatchObject({ cwd, model, ephemeral: true });
-    expect(codexClient.lastStartTurnParams).toMatchObject({ threadId: "independent", cwd, model });
+    // The review reads the same code as the thread's own Daybreak turns.
+    expect(codexClient.lastStartTurnParams).toMatchObject({
+      threadId: "independent", cwd, model, cyberAccessProgram: "daybreakBlue",
+    });
     expect(JSON.stringify(codexClient.lastStartTurnParams?.input)).toContain(baseOid);
     expect(getReviewAutoFixArming().armedTurnIds(thread)).toEqual([]);
     expect(launch.authorize).toHaveBeenCalledTimes(3);
@@ -487,5 +493,52 @@ it("rechecks the implementation authorization after preparation and does not dis
     await expect(registry.submitFactoryLaunchTurn(params, { ...input, model, authorize })).rejects.toThrow("Paused");
     await expect(registry.submitFactoryLaunchTurn(params, { ...input, model: "different" })).rejects.toThrow(/model/);
     expect(codexClient.startTurnCallCount).toBe(0);
+  } finally { await close(); }
+});
+
+it("dispatches explicit Factory review and repair efforts through the registry", async () => {
+  const { owner, input, close, codexClient, completeChild } = await ownerFixture();
+  try {
+    input.automation.modelOptions = { review: { reasoningEffort: "high" }, repair: { reasoningEffort: "high" } };
+    expect(await owner().advance(input)).toMatchObject({ status: "running", turnId: "review-turn" });
+    expect(codexClient.lastStartTurnParams).toMatchObject({ reasoningEffort: "high", threadId: "independent" });
+    await completeChild(true);
+    input.resume = true;
+    expect(await owner().advance(input)).toMatchObject({ status: "running", turnId: "fix" });
+    expect(codexClient.lastStartTurnParams).toMatchObject({ reasoningEffort: "high", threadId: thread.threadId });
+  } finally { await close(); }
+});
+
+it.each([true, false])("forwards only the verified Factory account into Claude admission (match = %s)", async (match) => {
+  const { registry, cwd, close } = await ownerFixture(true);
+  try {
+    const backend = registry["claudeBackend"];
+    const factoryAccountId = "a".repeat(64);
+    const threadId = "claude-fixture";
+    vi.spyOn(registry, "resolveThreadWorkspaceCwd").mockResolvedValue(cwd);
+    vi.spyOn(backend, "summary").mockReturnValue({
+      ...backend.summary(), launchpadOptions: { models: [{ id: "opus", supportsReasoning: true, reasoningEfforts: ["high"] }] },
+    });
+    const identity = vi.spyOn(backend, "factorySessionAccountId").mockReturnValue(match ? factoryAccountId : undefined);
+    const send = vi.spyOn(backend, "startTurn").mockResolvedValue({ backend: "claude", threadId, turnId: "audit" });
+    const submit = () => registry.submitFactoryLaunchTurn({
+      backend: "claude", threadId, model: "opus", input: [{ type: "text", text: "Inspect" }],
+    }, { model: "opus", reasoningEffort: "high", worktreePath: cwd, authorize: async () => {}, factoryAccountId });
+    if (match) {
+      const failure = new Error("Claude reconfiguration refused.");
+      send.mockRejectedValueOnce(failure);
+      await expect(submit()).rejects.toBeInstanceOf(FactoryDispatchRefused);
+      send.mockImplementationOnce(async (params) => {
+        params.factorySubmitting?.();
+        throw failure;
+      });
+      await expect(submit()).rejects.toBe(failure);
+      await submit();
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({ threadId, factoryAccountId, model: "opus", reasoningEffort: "high" }));
+    } else {
+      await expect(submit()).rejects.toBeInstanceOf(FactoryDispatchRefused);
+      expect(send).not.toHaveBeenCalled();
+    }
+    expect(identity).toHaveBeenCalledWith(threadId, "opus");
   } finally { await close(); }
 });

@@ -47,8 +47,12 @@ export async function stackPublishRemote(git: StackGit, repository: ForgeReposit
   };
   for (const remote of (await git.output(["remote"])).trim().split("\n")) {
     if (!/^[\w][\w.-]*$/.test(remote)) continue;
-    const fetch = (await git.output(["remote", "get-url", "--all", remote])).trim();
-    const push = (await git.output(["remote", "get-url", "--push", "--all", remote])).trim();
+    const [fetchRaw, pushRaw] = await Promise.all([
+      git.output(["remote", "get-url", "--all", remote]),
+      git.output(["remote", "get-url", "--push", "--all", remote]),
+    ]);
+    const fetch = fetchRaw.trim();
+    const push = pushRaw.trim();
     if (await matches(fetch) && await matches(push)) return remote;
   }
   throw new ForgeReadError("ambiguous_repository", "No single fetch and push destination matches the stack repository");
@@ -112,7 +116,7 @@ export async function readGithubStackPublishTarget(
 
 export async function readStackRemoteBranch(git: StackGit, remote: string, branch: string, fetch = false): Promise<string> {
   const ref = branchRef(branch);
-  await git.output(["check-ref-format", ref]);
+  await git.checkRefFormat(ref);
   const output = await git.output(["ls-remote", "--refs", "--exit-code", "--", remote, ref]);
   const [tip, name] = output.trimEnd().split("\t");
   if (!isOid(tip) || name !== ref) throw new Error(`Could not verify remote branch ${branch}`);

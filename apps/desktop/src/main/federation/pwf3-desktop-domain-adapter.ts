@@ -4,7 +4,8 @@ import { REMOTE_PROJECT_CLONE_CANCELLED_MESSAGE } from "@pwragent/shared/contrac
 import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { DURABLE_TURN_REQUEST_RETENTION_MS, FACTORY_ADMISSION_CALLER_SCOPE } from "@pwragent/shared/contracts/durable-turn-requests";
-import { authenticateMessageOrigin } from "@pwragent/federation/federation-message-origin";
+import { Pwf3GrantScope } from "@pwragent/shared/contracts/pwf3";
+import { authenticateMessageOrigin, authenticateMessagingOrigin } from "@pwragent/federation/federation-message-origin";
 import { resolveTurnInputSource } from "@pwragent/owner-core/turn-input-source";
 import { revision as wireRevision } from "@pwragent/federation/pwf3/cbor";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
@@ -17,14 +18,18 @@ import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import type { AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import {
-  commands, queries, type CommandTag, type Dispatch, type DomainRead, type Lookup, type ResourceRef, type ThreadKey,
+  attributedOrigin, commands, queries, type CommandTag, type Dispatch, type DomainRead, type Lookup, type ResourceRef, type ThreadKey,
 } from "@pwragent/shared/contracts/pwf3-registry";
 import type { DesktopApplicationsSnapshot } from "@pwragent/shared/contracts/settings";
 import type { MessagingPlatformStatus } from "@pwragent/shared/contracts/messaging";
 import type { FactoryPeerProjectsResponse } from "@pwragent/shared/factory-projection";
 import { resolveDurableFederationCallerOrigin } from "@pwragent/shared/provider-automation-policy";
+import {
+  validateFactoryPeerConfigureRequest,
+  validateFactoryPeerDispatchRequest,
+} from "../factory/factory-federation-peer";
 import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
-import { projectCodexEnvironmentRuntimeForWire } from "../app-server/pwf3-owner-projections";
+import { projectCodexEnvironmentRuntimeForWire, projectCreatedThread } from "../app-server/pwf3-owner-projections";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { commandHandlers, DomainDispatcher, type OwnerCommands, type OwnerContext, type OwnerQueries } from "../app-server/pwf3-domain-dispatch";
 import type { FederationServices } from "./federation-services";
@@ -125,6 +130,7 @@ const queryBindings = {
   "operator.queue": ["operatorQueue", "operator_requests"],
   "research.records": ["researchRecords", "thread_research"],
   "notifications.inbox": ["notificationsInbox", "agent_notifications"],
+  "setup.proposals": ["setupProposals", "setup_proposals"],
 } as const satisfies Bindings<QueryTag>;
 
 const commandBindings = {
@@ -234,6 +240,7 @@ const commandBindings = {
   "operator.respond": ["operatorRespond", "operator_requests"],
   "research.apply": ["researchApply", "thread_research"],
   "notifications.change": ["notificationsChange", "agent_notifications"],
+  "setup.decide": ["setupDecide", "setup_proposals"],
   "tcp.declareLink": ["tcpDeclareLink", "service_forward_v2"],
   "tcp.lease": ["tcpLease", "service_forward_v2"],
   "tcp.renew": ["tcpRenew", "service_forward_v2"],
@@ -262,6 +269,7 @@ const commandBindings = {
   "handoff.send": ["handoffSend", "thread_handoff"],
   "handoff.import": ["handoffImport", "thread_handoff"],
   "messaging.deliver": ["messagingDeliver", "messaging_route"],
+  "messaging.unbind": ["messagingUnbind", "messaging_binding_revoke_v1"],
   "file.push": ["filePush", "file_push"],
   "messaging.exportOriginal": ["messagingExportOriginal", "messaging_original_attachments_v1"],
   "pty.rename": ["ptyRename", "remote_pty"],
@@ -300,7 +308,8 @@ type Registry = Pick<DesktopBackendRegistry,
   | "readThreadMcpConnections" | "setThreadMcpConnections" | "setThreadLock" | "renameThread" | "startThread" | "forkThread"
   | "setThreadJobMonitorCreation" | "setThreadTokenMiser" | "setThreadModelSettings" | "interruptTurn"
   | "runCodexEnvironmentAction" | "setCodexThreadEnvironment" | "undoThreadRewind"
-  | "onEvent" | "unsnoozeThreadAndAncestorsOnOperatorReply" | "submitTurn" | "submitTurnIfIdle" | "steerTurn">;
+  | "onEvent" | "unsnoozeThreadAndAncestorsOnOperatorReply" | "submitTurn" | "submitTurnIfIdle" | "steerTurn"
+  | "resolveNextTurnExecutionMode" | "resolveTurnExecutionMode" | "assertAgentMessageWithinThreadAccess">;
 
 type Request = DomainRead | Dispatch | Lookup;
 type Policy = {
@@ -465,6 +474,8 @@ function registryReads(registry: Registry, { admissionState: admission, listProv
       if (selector.mcpDetails) {
         const { backend, threadId, ...report } = await registry.describeThreadMcpConnections(local(selector.thread));
         if (backend !== selector.thread.backend || threadId !== selector.thread.threadId) deny();
+        // Older viewers reject unknown record keys, even optional ones.
+        if (!selector.mcpAuthorizationFailures) delete report.authorizationFailures;
         return { items: [], mcpReport: omitUndefinedFields(report) };
       }
       const { connections } = await registry.describeThreadMcpConnections(local(selector.thread));
@@ -484,6 +495,19 @@ function registryReads(registry: Registry, { admissionState: admission, listProv
   };
 }
 
+export function truncateUtf8(value: string, maxBytes: number): string {
+  if (Buffer.byteLength(value, "utf8") <= maxBytes) return value;
+  let bytes = 0;
+  let end = 0;
+  for (const ch of value) {
+    const size = Buffer.byteLength(ch, "utf8");
+    if (bytes + size > maxBytes) break;
+    bytes += size;
+    end += ch.length;
+  }
+  return value.slice(0, end);
+}
+
 // One owner-local subscription while work is outstanding. Install before
 // submission because even a terminal event can precede the admission ACK.
 function queueProgress(registry: Registry, update: DomainDispatcher["receipts"]["update"]) {
@@ -491,6 +515,7 @@ function queueProgress(registry: Registry, update: DomainDispatcher["receipts"][
     work: CommandWork;
     thread: ThreadKey;
     queuedCommand: boolean;
+    includeRefusalReason: boolean;
     observed: boolean;
     startedTurnId: string | undefined;
     timer: NodeJS.Timeout;
@@ -505,15 +530,20 @@ function queueProgress(registry: Registry, update: DomainDispatcher["receipts"][
     }
   }
   return async <T extends { status: string }>(work: CommandWork, thread: ThreadKey, queuedCommand: boolean,
-    submit: () => Promise<T>) => {
+    submit: () => Promise<T>, includeRefusalReason = false) => {
     unsubscribe ??= registry.onEvent(({ backend, federationTarget, notification }) => {
       if (federationTarget || notification.method !== "thread/turnQueue/updated") return;
-      const { queueEntryId, threadId, status, turnId, terminalStatus } = notification.params;
+      const { queueEntryId, threadId, status, turnId, terminalStatus, errorMessage } = notification.params;
       if (typeof queueEntryId !== "string") return;
       const item = pending.get(queueEntryId);
       if (!item || backend !== item.thread.backend || threadId !== item.thread.threadId) return;
       item.observed = true;
-      const result = item.queuedCommand ? { queueEntryId } : turnId ? { turnId } : undefined;
+      const trimmedError = typeof errorMessage === "string" ? errorMessage.trim() : "";
+      const refusalReason = status === "cancelled" && item.includeRefusalReason && trimmedError.length > 0
+        ? truncateUtf8(trimmedError, 1024) : undefined;
+      const result = item.queuedCommand ? { queueEntryId }
+        : turnId ? { turnId }
+        : refusalReason ? { refusalReason } : undefined;
       try {
         if (status === "started" && turnId) {
           item.startedTurnId = turnId;
@@ -539,7 +569,7 @@ function queueProgress(registry: Registry, update: DomainDispatcher["receipts"][
       }
     });
     const timer = setTimeout(() => forget(work.workId), DURABLE_TURN_REQUEST_RETENTION_MS).unref();
-    const item = { work, thread, queuedCommand, observed: false, startedTurnId: undefined, timer };
+    const item = { work, thread, queuedCommand, includeRefusalReason, observed: false, startedTurnId: undefined, timer };
     pending.set(work.workId, item);
     try {
       const result = await submit();
@@ -573,7 +603,7 @@ export function nativeTurnContext(owner: string, caller: OwnerContext,
   const principal = caller.authenticatedOrigin;
   return {
     owner, principal, route: caller.route ?? [principal], delegatedNamespace: caller.callerNamespace,
-    ...(!executing && { deadlineAt: caller.deadlineAt, signal: caller.signal }),
+    ...(!executing && { monotonicDeadline: caller.monotonicDeadline, signal: caller.signal }),
     current() {
       const live = caller.currentAccess?.();
       if (!live) return;
@@ -596,9 +626,14 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
     return resolveDurableFederationCallerOrigin({ callerScope: context.callerNamespace }) === "federated_operator"
       ? "federation" : "automation";
   }
-  function attribution(context: OwnerContext, origin: Parameters<typeof authenticateMessageOrigin>[0]["messageOrigin"]) {
-    const messageOrigin = authenticateMessageOrigin({ messageOrigin: origin, sourceInstanceId: context.authenticatedOrigin });
-    return { messageOrigin, turnInputSource: source(context, messageOrigin) };
+  function attribution(context: OwnerContext, origin: Parameters<typeof authenticateMessageOrigin>[0]["messageOrigin"],
+    contact?: Parameters<typeof authenticateMessagingOrigin>[0]) {
+    const messageOrigin = contact ? authenticateMessagingOrigin(contact, context.authenticatedOrigin)
+      : authenticateMessageOrigin({ messageOrigin: origin, sourceInstanceId: context.authenticatedOrigin });
+    const turnInputSource = source(context, messageOrigin);
+    const origins = { federation: "manual", messaging: "messaging" } as const;
+    return { messageOrigin, turnInputSource,
+      origin: turnInputSource === "federation" || turnInputSource === "messaging" ? origins[turnInputSource] : "automation" as const };
   }
   async function input(context: OwnerContext, target: ThreadKey, message: { input: string; resources?: ResourceRef[] }) {
     if (!message.resources?.length) return [{ type: "text" as const, text: message.input }];
@@ -622,7 +657,7 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       const result = { backend: created.backend, threadId: created.threadId };
       options.recordCreation(context.threadAuthority, result);
       if (title !== undefined) await registry.renameThread({ ...result, name: title });
-      return { ...completed, result: omitUndefinedFields(created) };
+      return { ...completed, result: omitUndefinedFields(projectCreatedThread("thread.create", created)) };
     },
     async threadFork(thread, { turnId, title, projectKey, ...settings }, context) {
       if (!options.recordCreation || !context.threadAuthority) return failed;
@@ -640,7 +675,7 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       const result = { backend: fork.backend, threadId: fork.threadId };
       options.recordCreation(context.threadAuthority, result);
       if (title !== undefined) await registry.renameThread({ ...result, name: title });
-      return { ...completed, result: omitUndefinedFields(fork) };
+      return { ...completed, result: omitUndefinedFields(projectCreatedThread("thread.fork", fork)) };
     },
     async threadLock(thread, { enabled, placementInput }, context) {
       const result = await registry.setThreadLock({ ...local(thread), locked: enabled, ...placementInput }, {
@@ -709,7 +744,7 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
             ? { kind: "turn", turnId } : { kind: "queued", queueEntryId: work.workId });
         }
       };
-      const { queuePolicy, input: _text, resources: _refs, messageOrigin: claimed, mountCreatedThreads: _mount,
+      const { queuePolicy, input: _text, resources: _refs, messageOrigin: claimed, messagingOrigin, mountCreatedThreads: _mount,
         acpRuntime, clearDeveloperInstructions, collaborationMode, ...rest } = message;
       const settings = {
         ...rest,
@@ -720,8 +755,11 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
           ...acpRuntime, configValues: acpRuntime.configValues && Object.fromEntries(acpRuntime.configValues.map(({ key, value }) => [key, value])),
         } }),
       };
-      const { turnInputSource, messageOrigin } = attribution(context, claimed);
-      const origin: "manual" | "automation" = turnInputSource === "federation" ? "manual" : "automation";
+      const { turnInputSource, messageOrigin, origin } = attribution(context, claimed, messagingOrigin);
+      // Admission and attachments take time, and access can change meanwhile.
+      // The registry checks a queued message again when it starts.
+      if (messagingOrigin && !messagingOrigin.fullAccess
+        && await registry.resolveNextTurnExecutionMode(target) === "full-access") return failed;
       // Bounded work must go through submitTurn's checkout verification,
       // provider isolation and submit-if-idle fence, even with reject policy.
       if (queuePolicy === "reject" && !message.boundedStart) {
@@ -738,7 +776,7 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       }
       const { result, progress } = await track(work, target, false, () => run(() => registry.submitTurn({
         ...settings, ...target, messageOrigin, input: items, origin: message.boundedStart ? "manual" : origin, queueEntryId: work.workId,
-      }, turnInputSource)));
+      }, turnInputSource)), thread.refusalReason === true);
       accepted(result.status === "queued" ? progress.startedTurnId : result.turnId);
       return result.status === "queued" ? { state: "accepted" }
         : { state: "dispatched", result: { turnId: result.turnId } };
@@ -747,15 +785,15 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       const target = local(thread);
       const items = await input(context, target, message);
       const { input: _text, resources: _refs, messageOrigin: claimed, ...settings } = message;
-      const { turnInputSource, messageOrigin } = attribution(context, claimed);
+      const { turnInputSource, messageOrigin, origin } = attribution(context, claimed);
       const { result } = await track(work, target, true, () => registry.submitTurn({
-        ...settings, ...target, messageOrigin, input: items, origin: turnInputSource === "federation" ? "manual" : "automation", queueEntryId: work.workId,
+        ...settings, ...target, messageOrigin, input: items, origin, queueEntryId: work.workId,
       }, turnInputSource));
       return { state: result.status === "queued" ? "accepted" : "dispatched", result: { queueEntryId: result.entry.id } };
     },
     async turnSteer(thread, message, context, work) {
       const target = local(thread);
-      const { turnInputSource, messageOrigin } = attribution(context, message.messageOrigin);
+      const { turnInputSource, messageOrigin, origin } = attribution(context, message.messageOrigin, message.messagingOrigin);
       const request = {
         ...(message.delivery && { delivery: message.delivery }),
         ...target, input: await input(context, target, message), expectedTurnId: message.expectedTurnId, requestId: work.workId,
@@ -787,7 +825,6 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
         return { state: "dispatched", result: { turnId: result.turnId } };
       } catch (error) {
         if (message.fallback === "none" || !isStaleSteerError(error)) throw error;
-        const origin: "manual" | "automation" = turnInputSource === "federation" ? "manual" : "automation";
         if (message.fallback === "start") {
           const { result: started } = await track(work, target, false, () => registry.submitTurnIfIdle({
             ...target, messageOrigin, input: request.input, origin,
@@ -929,11 +966,11 @@ function bindTcp(tcp: NonNullable<DesktopDomainOptions["tcp"]>, reads: Partial<O
   const leases = new Map<string, {
     viewer: string; thread: ReturnType<typeof local>; serviceId: string; port: number; expiresAtMs: bigint;
   }>();
-  async function* visible(viewer: string, signal?: AbortSignal) {
+  async function* visible(viewer: string, signal?: AbortSignal, serviceId?: string) {
     for (const key of tcp.threads(viewer)) {
       signal?.throwIfAborted();
       const thread = local(key);
-      for (const service of await services.list(thread)) yield { thread, service };
+      for (const service of await services.list(thread, serviceId)) yield { thread, service };
     }
   }
   function ownedLease(viewer: string, serviceId: string, input: Parameters<OwnerCommands["tcpRenew"]>[1], cleanup = false) {
@@ -948,10 +985,12 @@ function bindTcp(tcp: NonNullable<DesktopDomainOptions["tcp"]>, reads: Partial<O
   }
   // Discovery includes undeclared listeners. The owner verifies process
   // ownership independently of the advertised service index.
-  reads.tcpServers = async (target, { signal }) => {
+  reads.tcpServers = async (selector, { signal }) => {
     signal.throwIfAborted();
-    const servers = await services.listServers?.(local(target)) ?? unsupported();
-    return { servers: servers.slice(0, 64).map(({ serverId, port, command }) => ({ serverId, port, command })) };
+    const servers = await services.listServers?.(local(selector)) ?? unsupported();
+    return { servers: servers.slice(0, 64).map(({ serverId, port, command, shortLived }) => ({
+      serverId, port, command, ...(selector.shortLived && shortLived && { shortLived }),
+    })) };
   };
   writes.tcpStopServer = async (target, { serverId, port }, caller) => {
     if (!services.stopServer) return unsupported();
@@ -986,7 +1025,7 @@ function bindTcp(tcp: NonNullable<DesktopDomainOptions["tcp"]>, reads: Partial<O
     return { ...completed, result };
   };
   writes.tcpLease = async ({ serviceId }, { port, requestedExpiry }, { authenticatedOrigin: viewer, recheck }) => {
-    for await (const { service, thread } of visible(viewer)) {
+    for await (const { service, thread } of visible(viewer, undefined, serviceId)) {
       if (service.serviceId !== serviceId || service.port !== port) continue;
       const now = BigInt(Date.now());
       for (const [id, lease] of leases) if (lease.expiresAtMs <= now) leases.delete(id);
@@ -1058,16 +1097,45 @@ function bindPty(pty: NonNullable<DesktopDomainOptions["pty"]>, writes: Partial<
   };
 }
 
+function viewerDesktopAdminPolicy(request: Request): { mask: bigint; capability: FederationCapability } | undefined {
+  if ("selector" in request) {
+    if ((request.tag === "admin.capture" || request.tag === "admin.load" || request.tag === "admin.applications")
+      && request.selector.observation === true
+      && request.selector.viewer === true) {
+      if (request.tag === "admin.capture") return { mask: 3n, capability: "pwrsnap_connection" };
+      if (request.tag === "admin.applications") return { mask: 3n, capability: "remote_window" };
+      return { mask: 1n, capability: "thread_navigation" };
+    }
+    if (request.tag === "admin.workspace" && request.selector.viewer === true) {
+      return { mask: 3n, capability: "remote_window" };
+    }
+    return undefined;
+  }
+  if ("viewer" in request.target && request.target.viewer === true) {
+    if (request.tag === "admin.launch") return { mask: 4n, capability: "remote_window" };
+    if (request.tag === "admin.reloadMcp") return { mask: 4n, capability: "turn_control" };
+    if (request.tag === "admin.icon" || request.tag === "admin.name") return { mask: 4n, capability: "thread_navigation" };
+    if (request.tag === "admin.intake") {
+      const hasResources = "typedInput" in request && Boolean(request.typedInput.resources?.length);
+      return { mask: hasResources ? (4n | 512n) : 4n, capability: "environment_actions" };
+    }
+  }
+  return undefined;
+}
+
 function check(options: DesktopDomainOptions, context: OwnerContext, request: Request, executing = false) {
   const viewer = context.authenticatedOrigin;
   const read = "selector" in request;
   const target = read ? request.selector : request.target;
+  const viewerAdmin = viewerDesktopAdminPolicy(request);
   const mask = request.tag === "operator.respond" && request.target.operatorAction === "markSeen" ? 3n
+    : viewerAdmin ? viewerAdmin.mask
     : read ? queries[request.tag].mask : commands[request.tag].mask;
   const capability = request.tag === "operator.queue" && request.selector.kind === "listDismissed" ? "operator_questions"
     : request.tag === "operator.respond" && request.target.operatorAction === "dismiss" ? "operator_questions"
     : request.tag === "thread.admission" && request.selector.ownerAdmission ? "messaging_route"
     : request.tag === "search.metadata" && request.selector.jump ? "thread_navigation"
+    : viewerAdmin ? viewerAdmin.capability
       : read ? queryBindings[request.tag][1] : commandBindings[request.tag][1];
   const live = context.currentAccess?.();
   if (context.currentAccess && !live) deny();
@@ -1080,8 +1148,21 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
   if (request.tag === "thread.admission" && request.selector.ownerAdmission && !(context.grants & 2048n)) deny();
   if (request.tag === "thread.backends" && request.selector.providerQuery
     && (context.callerNamespace || !caps.includes("thread_detail") || !(context.grants & 2n))) deny();
-  if ((request.tag === "factory.items" || request.tag === "factory.prStates") && request.selector.peerQuery
+  if ((((request.tag === "factory.items" || request.tag === "factory.prStates") && request.selector.peerQuery)
+    || (request.tag === "factory.policies" && request.selector.repositories))
     && (context.callerNamespace || !caps.includes("thread_navigation") || !(context.grants & 1n))) deny();
+  // A contact's input needs the same grant as any other messaging control.
+  if ("typedInput" in request && "messagingOrigin" in request.typedInput && request.typedInput.messagingOrigin
+    && (context.callerNamespace || !caps.includes("messaging_route")
+      || !(context.grants & Pwf3GrantScope.SCOPE_MESSAGING_MANAGE))) deny();
+  if (request.tag === "turn.start" && request.target.refusalReason
+    && (context.callerNamespace || !caps.includes("messaging_route")
+      || !(context.grants & Pwf3GrantScope.SCOPE_MESSAGING_MANAGE))) deny();
+  if ("typedInput" in request && attributedOrigin(request.typedInput)?.causalMessagingSource
+    && (!caps.includes("messaging_route") || !(context.grants & Pwf3GrantScope.SCOPE_MESSAGING_MANAGE))) deny();
+  if (request.tag === "schedule.upsert" && "typedInput" in request && request.typedInput.scheduleWrite?.turn?.messagingOrigin
+    && (context.callerNamespace || !caps.includes("messaging_route")
+      || !(context.grants & Pwf3GrantScope.SCOPE_MESSAGING_MANAGE))) deny();
   if (request.tag === "dependency.write") {
     if (!caps.includes("turn_control")) deny();
     if ("typedInput" in request && "dependencyMutation" in request.typedInput) {
@@ -1108,7 +1189,7 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
       threads: context.threadAuthority, origin: options.origin,
       // A durable admission transfers completion to the owner. Revalidate
       // authority before the effect, but a disconnected waiter cannot undo it.
-      ...(!executing && { signal: context.signal, deadlineAt: context.deadlineAt }),
+      ...(!executing && { signal: context.signal, monotonicDeadline: context.monotonicDeadline }),
     };
     const thread = local(request.target);
     if (!executing) {
@@ -1127,7 +1208,7 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
     if (request.tag === "environment.continue" && request.typedInput.environmentRequest?.fallbackTurn) {
       const fallback = request.typedInput.environmentRequest.fallbackTurn;
       if (context.callerNamespace || (context.grants & 7n) !== 7n || !caps.includes("turn_control")
-        || fallback.executionMode === "full-access" || fallback.sandbox !== undefined || fallback.approvalPolicy !== undefined) deny();
+        || fallback.sandbox !== undefined || fallback.approvalPolicy !== undefined) deny();
     }
     if (request.tag === "turn.start") {
       const m = request.typedInput;
@@ -1353,6 +1434,45 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
           provider: backend, callerOrigin: request.tag === "turn.start" && request.typedInput.boundedStart
               ? "factory" : resolveDurableFederationCallerOrigin({ callerScope: context.callerNamespace }),
         });
+      }
+      if (request.tag === "turn.start" && request.typedInput.messageOrigin?.kind === "agent") {
+        const { executionMode, sandbox, approvalPolicy, messageOrigin } = request.typedInput;
+        if (executionMode !== undefined || sandbox !== undefined || approvalPolicy !== undefined) {
+          if (!options.registry) unsupported();
+          try {
+            await options.registry.assertAgentMessageWithinThreadAccess({
+              ...local(request.target), messageOrigin, executionMode, sandbox, approvalPolicy,
+            });
+          } catch {
+            deny();
+          }
+        }
+      }
+      if (request.tag === "turn.start" && request.typedInput.messagingOrigin && !request.typedInput.messagingOrigin.fullAccess) {
+        // The peer decides whether a contact may use Full Access, from the
+        // access it last read. Refuse a reply that it cleared for less, before
+        // admission so that the contact can learn why. turnStart checks again.
+        if (await options.registry?.resolveNextTurnExecutionMode(local(request.target)) === "full-access") deny(E.ERR_CONFLICT);
+      }
+      if (request.tag === "turn.steer" && request.typedInput.messagingOrigin && !request.typedInput.messagingOrigin.fullAccess) {
+        // A steer joins the turn that runs now. The registry checks again.
+        if (await options.registry?.resolveTurnExecutionMode(local(request.target), request.typedInput.expectedTurnId) === "full-access") {
+          deny(E.ERR_CONFLICT);
+        }
+      }
+      if (request.tag === "factory.step" && "dispatch" in request.typedInput && request.typedInput.dispatch) {
+        try {
+          validateFactoryPeerDispatchRequest(request.typedInput.dispatch);
+        } catch {
+          deny(E.ERR_INVALID_REQUEST);
+        }
+      }
+      if (request.tag === "factory.autopilot" && "configure" in request.typedInput && request.typedInput.configure) {
+        try {
+          validateFactoryPeerConfigureRequest(request.typedInput.configure);
+        } catch {
+          deny(E.ERR_INVALID_REQUEST);
+        }
       }
       // Admission is asynchronous. Revalidate the stored copy immediately
       // before execution, including all target-specific revision checks.

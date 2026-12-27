@@ -1147,3 +1147,184 @@ export const todoDelta = row({
   mergeMethods: opt(threadTodoMergeMethodPreferences), errors: opt(array(valueText, 4096)),
   unavailableInstances: opt(array(todoUnavailableInstance, 4096)), resync: opt(lit(true)),
 });
+
+const setupGrant = one(
+  "track_project", "pr_late", "route_jev", "observe_merge", "open_ready_pr", "repair_push", "semi_auto",
+  "model_plan", "daily_spend", "decision_calls", "coding_turns", "auto_merge_low",
+);
+const setupRemedy = one("project_setup", "factory", "decision_account", "github", "pr_automation", "skills");
+const setupBlocker = row({
+  grant: setupGrant,
+  reason: valueText,
+  kind: opt(one("configuration", "authority", "evidence", "policy")),
+  remedy: opt(setupRemedy),
+});
+const setupChange = row({
+  grant: setupGrant,
+  setting: valueText,
+  before: opt(providerValue),
+  after: opt(providerValue),
+});
+const setupCodingRoleOptions = row({
+  reasoningEffort: opt(valueText),
+  contextWindow: opt(decimal),
+  accountRef: opt(valueText),
+});
+const setupModelOptions = row({
+  investigation: opt(setupCodingRoleOptions),
+  review: opt(setupCodingRoleOptions),
+  repair: opt(setupCodingRoleOptions),
+  fallback: opt(setupCodingRoleOptions),
+  decision: opt(row({ accountRef: valueText })),
+});
+const setupPreferencesModels = row({
+  decision: opt(valueText),
+  investigation: opt(valueText),
+  review: opt(valueText),
+  repair: opt(valueText),
+  fallback: opt(valueText),
+});
+const setupPreferences = row({
+  models: opt(setupPreferencesModels),
+  modelOptions: opt(setupModelOptions),
+  dailyUsd: opt(decimal),
+  decisionMaxUsd: opt(decimal),
+  turnMaxUsd: opt(decimal),
+  semiAuto: opt(bool),
+  autoMergeLow: opt(bool),
+});
+const setupSpending = row({
+  period: lit("utc_day"),
+  scope: lit("project"),
+  currentDailyUsd: decimal,
+  offeredDailyUsd: decimal,
+  limits: array(row({ source: one("repository", "machine", "fleet", "default"), usd: decimal }), 32),
+  decision: opt(row({
+    provider: one("jev", "openai"),
+    model: valueText,
+    account: valueText,
+    bound: one("operator", "computed"),
+    maxUsd: opt(decimal),
+    enabled: bool,
+    requiresRoute: bool,
+    replaces: opt(row({ model: valueText, maxUsd: decimal })),
+  })),
+  codingTurns: row({ confirmed: bool, maxUsd: opt(decimal) }),
+  requestCeilings: row({
+    threadsPerProjectDay: decimal,
+    turnsPerThreadDay: decimal,
+    decisionsPerThreadDay: decimal,
+  }),
+  holds: array(row({ grant: one("daily_spend", "decision_calls", "coding_turns"), reason: valueText }), 32),
+});
+const setupSpendingApproval = row({
+  dailyUsd: opt(decimal),
+  decisionMaxUsd: opt(decimal),
+  turnMaxUsd: opt(decimal),
+});
+const setupPlan = row({
+  preferences: opt(setupPreferences),
+  codingPlan: opt(row({ digest: valueText, requiresConfirmation: bool })),
+  optIns: opt(array(setupChange, 64)),
+  spending: opt(setupSpending),
+  info: opt(array(row({ setting: valueText, value: valueText }), 64)),
+  projectKey: valueText,
+  instanceId: valueText,
+  instanceLabel: opt(valueText),
+  repositoryKey: opt(valueText),
+  revision: valueText,
+  head: valueText,
+  changes: array(setupChange, 64),
+  requiredGrants: array(setupGrant, 32),
+  prerequisites: array(setupBlocker, 64),
+});
+const setupReadback = array(row({ setting: valueText, value: opt(providerValue) }), 128);
+const setupOutcome = row({
+  status: one("applied", "partial", "failed", "stale"),
+  readback: setupReadback,
+  remaining: array(setupBlocker, 64),
+});
+const setupApplied = row({
+  version: decimal,
+  grants: array(setupGrant, 32),
+  readback: setupReadback,
+  readbackAt: opt(decimal),
+});
+const setupThread = row({ backend, threadId: valueText });
+const setupAgent = row({ backend, threadId: valueText, name: valueText });
+const setupWorkerIssue = row({
+  state: one("uncertain", "unavailable", "archived", "missing", "changed", "other_owner"),
+  thread: opt(setupThread),
+  message: valueText,
+});
+const setupProposal = row({
+  id: valueText,
+  version: decimal,
+  origin: setupThread,
+  originTitle: opt(valueText),
+  readbackAt: opt(decimal),
+  authority: opt(lit("one-shot")),
+  createdAt: decimal,
+  expiresAt: decimal,
+  status: one("pending", "applying", "applied", "partial", "denied", "stale", "expired", "failed", "blocked"),
+  approvedGrants: array(setupGrant, 32),
+  approvedSpending: opt(setupSpendingApproval),
+  outcome: opt(setupOutcome),
+  applied: opt(setupApplied),
+  closedAt: opt(decimal),
+  reason: opt(valueText),
+  deliveryFailed: opt(bool),
+  deliveryUncertain: opt(bool),
+  bootstrapUncertain: opt(bool),
+  dismissedFrom: opt(one("stale", "failed")),
+  selfApprovalRefused: opt(bool),
+  plan: setupPlan,
+  agent: union(setupAgent, nil),
+  worker: opt(setupWorkerIssue),
+});
+const setupProposalListResponse = row({
+  proposals: array(setupProposal, 512),
+  ownerNow: decimal,
+});
+const setupProposalDecideResponse = row({
+  proposal: setupProposal,
+  ownerNow: decimal,
+});
+
+export const setupProposalsRequest = tagged("kind", 1, [
+  ["list", row({ kind: lit("list"), value: row({}) })],
+]);
+export const setupProposalsReply = tagged("kind", 1, [
+  ["list", row({ kind: lit("list"), value: setupProposalListResponse })],
+]);
+
+const setupApproveDecision = row({
+  id: valueText,
+  version: decimal,
+  action: lit("approve"),
+  grants: array(setupGrant, 32),
+  spending: opt(setupSpendingApproval),
+});
+const setupDenyDecision = row({
+  id: valueText,
+  version: decimal,
+  action: lit("deny"),
+  reason: opt(valueText),
+});
+const setupRefreshDecision = row({
+  id: valueText,
+  version: decimal,
+  action: one("refresh", "retry"),
+});
+export const setupDecideRequest = tagged("kind", 1, [
+  ["approve", row({ kind: lit("approve"), value: setupApproveDecision })],
+  ["deny", row({ kind: lit("deny"), value: setupDenyDecision })],
+  ["refresh", row({ kind: lit("refresh"), value: setupRefreshDecision })],
+  ["retry", row({ kind: lit("retry"), value: setupRefreshDecision })],
+]);
+export const setupDecideReply = tagged("kind", 1, [
+  ["approve", row({ kind: lit("approve"), value: setupProposalDecideResponse })],
+  ["deny", row({ kind: lit("deny"), value: setupProposalDecideResponse })],
+  ["refresh", row({ kind: lit("refresh"), value: setupProposalDecideResponse })],
+  ["retry", row({ kind: lit("retry"), value: setupProposalDecideResponse })],
+]);

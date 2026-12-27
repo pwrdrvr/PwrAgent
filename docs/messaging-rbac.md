@@ -436,6 +436,58 @@ exempt because it is a local unbind that never touches the peer**: gating it
 would strand an actor whose scope was revoked mid-binding, unable to drive the
 conversation and unable to leave it. Detaching is how they get unstuck.
 
+**Unbind from another machine's window is not a messaging action.** When the
+operator unbinds a peer's thread from a desktop or remote viewer window, the
+viewer asks the owning instance to revoke the binding
+(`backend.revokeThreadMessagingBindingV1`; see
+[Unbinding a peer's thread](messaging-architecture.md#unbinding-a-peers-thread)).
+No messaging actor is involved, so no role applies, just as none applies to the
+local right-click Unbind. The owner does not take the viewer's word for it:
+Federation requires the `turn_control` grant and denies contained peers, PWF3
+checks the thread originates on the owner, and the owner revokes only a binding
+its own thread shows.
+
+**The owner sees a contact, not the operator.** A reply or steer to a peer's
+thread carries the contact's origin over PWF3 (`messagingOrigin`, THREADS_CORE
+v7). The owner stamps it with the authenticated machine, so tool checks come
+back to the machine whose roles apply. A provider that retains no source (all
+but Slack and Telegram) leaves nothing to check, so the owner denies that turn's
+gated tools. An owner older than v7 cannot tell a contact from the operator, so
+the reply is refused with a request to update PwrAgent.
+
+A new thread on a peer is created empty and bound first. Its first message then
+goes as a reply, with the contact. `/schedule` and `/scheduled edit` carry the
+contact too (THREADS_CORE v8); an edit runs with the editor's permissions,
+because the editor wrote the text. An agent's message to a peer carries the
+contact whose message caused it (v8). A source may name a third machine, which
+is the one that is asked. In each case an older owner gets nothing, and the
+sender is asked to update it.
+
+**The owner checks Full Access when the message runs.** Messaging decides
+whether a contact may reply to a Full Access thread: resuming those threads must
+be on, and the contact needs `message.reply`, `thread.execution.full_access`
+and, for a peer, `federation.remote_control`. That answer travels with the
+message (`fullAccessCleared`), for local threads as well. The thread's owner
+then compares it with the thread's access, because messaging may have read an
+older value:
+
+| Message | Access that counts |
+| --- | --- |
+| Reply | The access its turn starts with, counting a change that waits for the current turn |
+| Queued or scheduled message | The access when it starts, not when it was sent |
+| Steer, or an answer that joins a running turn | The running turn's access |
+
+The owner checks again where the turn takes its access, because the operator can
+raise it while the turn is prepared. An access that the message names is not
+clearance: a schedule names the access of the one who wrote it. `/scheduled
+edit` therefore drops that access and its source, and keeps the model settings.
+
+An uncleared message is refused with the reason. A queued one is cancelled
+rather than held, so the messages behind it still run. On THREADS_CORE v10 and
+later, the contact's machine watches its queued message's command receipt and
+reports when the message starts, is cancelled, fails to start, or is refused
+with the reason. Older owners still accept the reply and keep the queued notice.
+
 **The picker filters, it doesn't just refuse.** The resume browser lists thread
 titles and projects, so enforcement alone would still leak a peer's work to an
 actor who can't touch it. `renderResumeBrowser` strips remote threads for actors

@@ -1945,8 +1945,73 @@ describe("Claude SDK backend", () => {
     const restarted = f.openBackend();
     await restarted.discover({ models: false });
     expect(await restarted.usageAccountKey()).toBe(account);
+    expect(restarted.summary().account).toBeUndefined();
     expect(restarted.limitObservation()).toMatchObject({ accountKey: account, planType: "max",
       observedAt: (await f.store.readRateLimits()).observedAt });
+  });
+
+  it.each([
+    { apiProvider: "firstParty", subscriptionType: "pro" },
+    { apiProvider: "firstParty", email: "account@example.org" },
+    { apiProvider: "gateway", email: "account@example.org", subscriptionType: "pro" },
+  ])("rejects incomplete or non-first-party SDK account information %#", async (info) => {
+    const exit = Promise.withResolvers<void>();
+    const f = await fixture(async function* () {
+      yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+      await exit.promise;
+    }, { accountInfo: vi.fn().mockResolvedValue(info) });
+    const backend = f.openBackend({
+      ...f.backendOptions,
+      inspectInstallation: async () => ({ executable: "/fixture/claude", authStatus: "signed-in", authMethod: "claude-account" }),
+    });
+    try {
+      const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+      await backend.startTurn({ threadId, input: [{ type: "text", text: "Hi" }] });
+      await backend.usageAccountKey(threadId);
+      expect(backend.factorySessionAccountId(threadId)).toBeUndefined();
+      expect(backend.summary().account).toBeUndefined();
+    } finally {
+      exit.resolve();
+    }
+  });
+
+  it("binds Factory only to a live, unambiguous Claude session and never to restored usage", async () => {
+    const exit = Promise.withResolvers<void>();
+    const accountInfo = vi.fn().mockResolvedValueOnce({ apiProvider: "firstParty", email: "one@example.org", subscriptionType: "max" })
+      .mockResolvedValueOnce({ apiProvider: "firstParty", email: "two@example.org", subscriptionType: "max" });
+    const f = await fixture(async function* () {
+      yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+      await exit.promise;
+      yield { type: "result", subtype: "success", is_error: false } as SDKMessage;
+    }, { accountInfo });
+    const backend = f.openBackend({
+      ...f.backendOptions,
+      inspectInstallation: async () => ({ executable: "/fixture/claude", authStatus: "signed-in", authMethod: "claude-account" }),
+    });
+    const start = async () => {
+      const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+      await backend.startTurn({ threadId, input: [{ type: "text", text: "Hi" }] });
+      await backend.usageAccountKey(threadId);
+      return threadId;
+    };
+    try {
+      expect(backend.summary().account).toBeUndefined();
+      const first = await start();
+      const identity = backend.summary().account;
+      expect(identity).toEqual({ accountId: expect.stringMatching(/^[a-f0-9]{64}$/), planType: "max" });
+      expect(identity?.accountId?.slice(0, 16)).toBe(await backend.usageAccountKey());
+      expect(backend.factorySessionAccountId(first)).toBe(identity?.accountId);
+      expect(backend.factorySessionAccountId("other")).toBeUndefined();
+      const second = await start();
+      expect(backend.summary().account).toBeUndefined();
+      expect(backend.factorySessionAccountId(first)).toBeUndefined();
+      expect(backend.factorySessionAccountId(second)).toBeUndefined();
+      expect(accountInfo).toHaveBeenCalledTimes(2);
+    } finally {
+      exit.resolve();
+      await backend.close();
+    }
+    expect(backend.summary().account).toBeUndefined();
   });
 
   it("names a turn's account only after its session confirms the signed-in account", async () => {
@@ -3992,6 +4057,228 @@ describe("Claude SDK backend", () => {
       && (event.notification.params.item as { id?: string }).id === "tool-bash")?.notification.params)
       .toMatchObject({ turnId: first.turnId, item: { status: "cancelled" } });
     expect((await f.store.read(threadId)).modelUsage?.opus.costUSD).toBe(5);
+  });
+
+  it("sends pinned Factory turns only on the verified live Claude session", async () => {
+    let answers = 0;
+    let revision = "one";
+    const controls = {
+      accountInfo: vi.fn().mockResolvedValue({ apiProvider: "firstParty", email: "worker@example.org", subscriptionType: "pro" }),
+      setModel: vi.fn().mockResolvedValue(undefined),
+      applyFlagSettings: vi.fn().mockResolvedValue(undefined),
+      setPermissionMode: vi.fn().mockResolvedValue(undefined),
+      setMcpServers: vi.fn().mockResolvedValue({ added: [], removed: [], errors: {} }),
+    };
+    const f = await fixture(async function* (_options, prompt) {
+      yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+      yield { type: "system", subtype: "task_started", task_id: "task-1", description: "pnpm dev", task_type: "local_bash", is_backgrounded: true } as SDKMessage;
+      for await (const message of prompt) {
+        answers += 1;
+        yield { type: "assistant", parent_tool_use_id: null, message: { id: `answer-${answers}`, content: [{ type: "text", text: "OK" }] } } as SDKMessage;
+        yield { type: "result", subtype: "success", is_error: false, result: "OK",
+          ...(message.uuid ? { user_message_uuids: [message.uuid] } : {}) } as unknown as SDKMessage;
+      }
+    }, controls);
+    const backend = f.openBackend({
+      ...f.backendOptions, providerEnvRevision: () => revision,
+      inspectInstallation: async () => ({ executable: "/fixture/claude", authStatus: "signed-in", authMethod: "claude-account" }),
+    });
+    const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+    const input = [{ type: "text" as const, text: "Start" }];
+    await backend.startTurn({ threadId, input, model: "opus" });
+    await f.waitForTurn();
+    const factoryAccountId = backend.factorySessionAccountId(threadId, "sonnet")!;
+    expect(factoryAccountId).toBeTruthy();
+    const factorySubmitting = vi.fn();
+    const pinned = { threadId, input, model: "sonnet", reasoningEffort: "high", factoryAccountId, factorySubmitting };
+    expect(backend.factorySessionAccountId(threadId, "sonnet[200k]")).toBeUndefined();
+    await expect(backend.startTurn({ ...pinned, model: "sonnet[200k]" })).rejects.toThrow(/Factory/);
+    await expect(backend.startTurn({ ...pinned, factoryAccountId: "wrong" })).rejects.toThrow(/Factory/);
+    expect(factorySubmitting).not.toHaveBeenCalled();
+    await backend.startTurn(pinned);
+    expect(factorySubmitting).toHaveBeenCalledOnce();
+    await f.waitForTurn();
+    expect(controls.setModel).toHaveBeenCalledWith("sonnet");
+    expect(controls.applyFlagSettings).toHaveBeenCalledWith({ effortLevel: "high" });
+    controls.setModel.mockRejectedValueOnce(new Error("Unsupported model"));
+    await expect(backend.startTurn({ ...pinned, model: "opus" })).rejects.toThrow(/Unsupported model/);
+    // A session replaced during an awaited live update may have the same account.
+    const sessions = backend["sessions"];
+    const admitted = sessions.get(threadId)!;
+    controls.setModel.mockImplementationOnce(async () => { sessions.set(threadId, { ...admitted }); });
+    try {
+      await expect(backend.startTurn({ ...pinned, model: "opus" })).rejects.toThrow(/Factory/);
+    } finally {
+      sessions.set(threadId, admitted);
+    }
+    controls.setModel.mockImplementationOnce(async () => { revision = "two"; });
+    await expect(backend.startTurn(pinned)).rejects.toThrow(/Factory/);
+    expect(backend.factorySessionAccountId(threadId)).toBeUndefined();
+    expect(answers).toBe(2);
+    await expect(backend.startTurn({ ...pinned, threadId: "no-session" })).rejects.toThrow(/Factory/);
+    expect(factorySubmitting).toHaveBeenCalledOnce();
+    expect(f.run).toHaveBeenCalledOnce();
+  });
+
+  describe("Factory authority after an ordinary completed turn", () => {
+    const verified = () => ({
+      accountInfo: vi.fn().mockResolvedValue({ apiProvider: "firstParty", email: "worker@example.org", subscriptionType: "pro" }),
+      setModel: vi.fn().mockResolvedValue(undefined),
+      applyFlagSettings: vi.fn().mockResolvedValue(undefined),
+      setMcpServers: vi.fn().mockResolvedValue({ added: [], removed: [], errors: {} }),
+    });
+    const input = [{ type: "text" as const, text: "Start" }];
+    /** Answers each prompt. `wake` has Claude schedule its own wake-up in the first turn. */
+    async function factoryFixture({ wake, providerEnvRevision }: { wake: boolean; providerEnvRevision?: () => string }) {
+      const answers: string[] = [];
+      const controls = verified();
+      const f = await fixture(async function* (options, prompt) {
+        yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+        for await (const message of prompt) {
+          if (wake && !answers.length) yield* scheduleLoopWakeup(options, "/loop check the deploy");
+          answers.push("OK");
+          yield { type: "assistant", parent_tool_use_id: null, message: {
+            id: `answer-${answers.length}`, content: [{ type: "text", text: "OK" }],
+          } } as SDKMessage;
+          yield { type: "result", subtype: "success", is_error: false, result: "OK",
+            ...(message.uuid ? { user_message_uuids: [message.uuid] } : {}) } as unknown as SDKMessage;
+        }
+      }, controls);
+      const backend = f.openBackend({
+        ...f.backendOptions,
+        inspectInstallation: async () => ({ executable: "/fixture/claude", authStatus: "signed-in", authMethod: "claude-account" }),
+        ...(providerEnvRevision ? { providerEnvRevision } : {}),
+      });
+      const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+      await backend.startTurn({ threadId, input, model: "opus" });
+      await f.waitForTurn();
+      return { ...f, backend, threadId, controls, answers };
+    }
+
+    it("loses the verified identity with the session when Claude scheduled no wake, and opens nothing to recover it", async () => {
+      // The same sign-in on a retained session gives the genuine account to replay below.
+      const retained = await factoryFixture({ wake: true });
+      const factoryAccountId = retained.backend.factorySessionAccountId(retained.threadId, "opus");
+      expect(factoryAccountId).toMatch(/^[a-f0-9]{64}$/);
+      const f = await factoryFixture({ wake: false });
+      await vi.waitFor(() => expect(f.backend.liveSessionThreadIds()).toEqual([]));
+      expect(f.close).toHaveBeenCalled();
+      expect(f.backend.listSessionWakes(f.threadId)).toEqual([]);
+      expect(f.backend.factorySessionAccountId(f.threadId)).toBeUndefined();
+      expect(f.backend.factorySessionAccountId(f.threadId, "opus")).toBeUndefined();
+      const factorySubmitting = vi.fn();
+      // Even the right account cannot vouch for a session that has closed.
+      await expect(f.backend.startTurn({
+        threadId: f.threadId, input, model: "opus", factoryAccountId, factorySubmitting,
+      })).rejects.toThrow(/Factory/);
+      expect(factorySubmitting).not.toHaveBeenCalled();
+      expect(f.run).toHaveBeenCalledOnce();
+      expect(f.answers).toHaveLength(1);
+      expect((await f.backend.readThread(f.threadId)).threadStatus).toBe("idle");
+    });
+
+    it("keeps the verified identity on an idle session held open only by a wake Claude scheduled", async () => {
+      const f = await factoryFixture({ wake: true });
+      expect(f.backend.liveSessionThreadIds()).toEqual([f.threadId]);
+      expect(f.backend.backgroundTaskThreadIds()).toEqual([]);
+      expect((await f.backend.readThread(f.threadId)).threadStatus).toBe("idle");
+      const factoryAccountId = f.backend.factorySessionAccountId(f.threadId, "opus")!;
+      expect(factoryAccountId).toMatch(/^[a-f0-9]{64}$/);
+      const factorySubmitting = vi.fn();
+      await f.backend.startTurn({ threadId: f.threadId, input, model: "opus", factoryAccountId, factorySubmitting });
+      await f.waitForTurn();
+      expect(factorySubmitting).toHaveBeenCalledOnce();
+      expect(f.answers).toHaveLength(2);
+      // The same process ran both turns, and Factory added no wake of its own.
+      expect(f.run).toHaveBeenCalledOnce();
+      expect(f.backend.listSessionWakes(f.threadId)).toHaveLength(1);
+    });
+
+    it("sends nothing when the retained session closes after selection or during its final update", async () => {
+      for (const lost of ["selection", "update"] as const) {
+        const f = await factoryFixture({ wake: true });
+        const factoryAccountId = f.backend.factorySessionAccountId(f.threadId, "opus")!;
+        const sessions = f.backend["sessions"];
+        if (lost === "selection") await f.backend.setArchived(f.threadId, true);
+        else f.controls.setModel.mockImplementationOnce(async () => { sessions.delete(f.threadId); });
+        const live = sessions.get(f.threadId);
+        const factorySubmitting = vi.fn();
+        try {
+          await expect(f.backend.startTurn({
+            threadId: f.threadId, input, model: "sonnet", factoryAccountId, factorySubmitting,
+          })).rejects.toThrow();
+        } finally {
+          if (live) sessions.set(f.threadId, live);
+        }
+        expect(factorySubmitting).not.toHaveBeenCalled();
+        expect(f.answers).toHaveLength(1);
+        expect(f.run).toHaveBeenCalledOnce();
+      }
+    });
+
+    type Loss = "closed" | "dropped" | "replaced" | "environment" | "signed-in-again" | "other-account";
+    const losses: Loss[] = ["closed", "dropped", "replaced", "environment", "signed-in-again", "other-account"];
+    /** Sends one Factory turn. The identity is lost as the send resumes from its `at`th await, counted from zero. */
+    async function sendLosing(loss?: Loss, at = -1) {
+      let revision = "one";
+      const f = await factoryFixture({ wake: true, providerEnvRevision: () => revision });
+      const { backend, threadId } = f;
+      const sessions = backend["sessions"];
+      const live = sessions.get(threadId)!;
+      const factoryAccountId = backend.factorySessionAccountId(threadId, "sonnet")!;
+      const lose: Record<Loss, () => void> = {
+        closed: () => void backend["closeSession"](live),
+        dropped: () => void sessions.delete(threadId),
+        // The same account in another process never confirmed this selection.
+        replaced: () => void sessions.set(threadId, { ...live }),
+        environment: () => { revision = "two"; },
+        "signed-in-again": () => { backend["launchEpoch"] += 1; },
+        "other-account": () => void sessions.set("other", { ...live, providerAccount: { accountId: "b".repeat(64), planType: "pro" } }),
+      };
+      const seams: string[] = [];
+      const factorySubmitting = vi.fn();
+      const seam = <T extends object>(target: T, name: keyof T & string) => {
+        type Step = (...args: unknown[]) => Promise<unknown>;
+        const spy = vi.spyOn(target as Record<string, Step>, name);
+        // A control is already a mock, and spying on it returns that mock.
+        const original = spy.getMockImplementation() ?? (Object.getPrototypeOf(target) as Record<string, Step>)[name]!;
+        spy.mockImplementation(async (...args) => {
+          const result = await original.apply(target, args);
+          if (!factorySubmitting.mock.calls.length && seams.push(name) - 1 === at && loss) lose[loss]();
+          return result;
+        });
+      };
+      for (const name of ["setModel", "applyFlagSettings", "setMcpServers"] as const) seam(f.controls, name);
+      for (const name of ["read", "save", "append"] as const) seam(f.store, name);
+      seam(backend as unknown as { emit(): Promise<void> }, "emit");
+      const outcome = await backend.startTurn({
+        threadId, input, model: "sonnet", reasoningEffort: "high", factoryAccountId, factorySubmitting,
+      }).then(() => "sent", () => "refused");
+      if (outcome === "sent") await f.waitForTurn();
+      const result = {
+        outcome, submitted: factorySubmitting.mock.calls.length, prompts: f.answers.length - 1, processes: f.run.mock.calls.length,
+      };
+      sessions.delete("other");
+      if (loss === "dropped" || loss === "replaced") sessions.set(threadId, live);
+      return { seams, result };
+    }
+
+    // The last awaits are inside the opening turn, after every earlier identity check has passed.
+    // MBT_RUNS widens this to every await in the send.
+    it("submits nothing when the identity is lost at an await before submission", async () => {
+      const clean = await sendLosing();
+      expect(clean.result).toEqual({ outcome: "sent", submitted: 1, prompts: 1, processes: 1 });
+      expect(clean.seams).toEqual(expect.arrayContaining(["setModel", "applyFlagSettings", "read", "append", "emit"]));
+      const last = clean.seams.length - 1;
+      for (let at = process.env.MBT_RUNS ? 0 : last; at <= last; at++) {
+        for (const loss of losses) {
+          const { seams, result } = await sendLosing(loss, at);
+          expect(seams.length).toBeGreaterThan(at);
+          expect({ loss, at, seam: seams[at], ...result })
+            .toEqual({ loss, at, seam: clean.seams[at], outcome: "refused", submitted: 0, prompts: 0, processes: 1 });
+        }
+      }
+    });
   });
 
   it("applies a later turn's settings to the live session without stopping its tasks", async () => {
@@ -7553,5 +7840,94 @@ describe("Claude history turn ends", () => {
       content: ["Pre-steer thought. Finished."],
       turn: { id: turn.turnId, status: "completed" },
     });
+  });
+
+  it("stamps and persists createdAt on streamed, completed, and local-command assistant messages", async () => {
+    const f = await fixture(async function* () {
+      yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+      yield {
+        type: "system", subtype: "local_command_output", uuid: "11111111-2222-4333-8444-555555555555",
+        session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd", content: "Cleared context.",
+      } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "message_start", message: { id: "msg_timed" },
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Hello " },
+      } } as SDKMessage;
+      yield { type: "assistant", parent_tool_use_id: null, message: {
+        id: "msg_timed", content: [{ type: "text", text: "Hello world" }],
+      } } as SDKMessage;
+      yield { type: "result", subtype: "success", is_error: false, result: "Hello world" } as SDKMessage;
+    });
+
+    const before = Date.now();
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Say hello" }] });
+    await f.waitForTurn();
+    const after = Date.now();
+
+    const coldEntries = await new ClaudeSessionStore(f.root).entries(threadId);
+    const localOut = coldEntries.find((entry) => entry.type === "message" && entry.id === "11111111-2222-4333-8444-555555555555");
+    const answer = coldEntries.find((entry) => entry.type === "message" && entry.id === "msg_timed");
+    expect(localOut?.type === "message" && typeof localOut.createdAt === "number").toBe(true);
+    expect(answer?.type === "message" && typeof answer.createdAt === "number").toBe(true);
+    if (localOut?.type === "message" && answer?.type === "message") {
+      expect(localOut.createdAt).toBeGreaterThanOrEqual(before);
+      expect(localOut.createdAt).toBeLessThanOrEqual(after);
+      expect(answer.createdAt).toBeGreaterThanOrEqual(before);
+      expect(answer.createdAt).toBeLessThanOrEqual(after);
+    }
+
+    const deltaEvent = f.events.find((event) => event.notification.method === "item/agentMessage/delta");
+    expect(deltaEvent?.notification.method === "item/agentMessage/delta"
+      && deltaEvent.notification.params.startedAtMs).toBe(answer?.type === "message" ? answer.createdAt : undefined);
+
+    const completedItems = f.events
+      .filter((event) => event.notification.method === "item/completed")
+      .map((event) => (event.notification.params as { item?: Record<string, unknown> }).item);
+    expect(completedItems.find((item) => item?.id === "11111111-2222-4333-8444-555555555555")?.startedAtMs)
+      .toBe(localOut?.type === "message" ? localOut.createdAt : undefined);
+    expect(completedItems.find((item) => item?.id === "msg_timed")?.startedAtMs)
+      .toBe(answer?.type === "message" ? answer.createdAt : undefined);
+  });
+
+  it("keeps in_progress turn metadata on interim assistant messages so mid-turn reads and crash recovery stay accurate", async () => {
+    const release = Promise.withResolvers<void>();
+    const saved = Promise.withResolvers<void>();
+    const f = await fixture(async function* () {
+      yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+      yield { type: "assistant", parent_tool_use_id: null, message: {
+        id: "msg_interim", content: [{ type: "text", text: "Checking files..." }],
+      } } as SDKMessage;
+      saved.resolve();
+      await release.promise;
+      yield { type: "result", subtype: "success", is_error: false, result: "Done" } as SDKMessage;
+    });
+
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    const turn = await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Check" }] });
+    try {
+      await saved.promise;
+      await vi.waitFor(async () => {
+        const midTurn = await f.backend.readThread(threadId);
+        expect(midTurn.entries.some((entry) => entry.id === "msg_interim")).toBe(true);
+      });
+
+      const midTurn = await f.backend.readThread(threadId);
+      expect(midTurn.entries.find((entry) => entry.id === "msg_interim")).toMatchObject({
+        type: "message",
+        role: "assistant",
+        turn: { id: turn.turnId, status: "in_progress" },
+      });
+
+      const coldBeforeEnd = await new ClaudeSessionStore(f.root).entries(threadId);
+      expect(coldBeforeEnd.find((entry) => entry.id === "msg_interim")).toMatchObject({
+        turn: { id: turn.turnId, status: "in_progress" },
+      });
+    } finally {
+      release.resolve();
+    }
+    await f.waitForTurn();
   });
 });

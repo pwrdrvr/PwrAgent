@@ -58,10 +58,18 @@ export class ThreadModelSettings {
     private readonly host: RegistryHost<ThreadModelSettingsHost>,
   ) {}
 
-  // Observations also read and replace the full overlay. A separate queue
-  // would let an in-flight speed edit restore the previous reasoning effort.
+  // Observations and accepted turn overrides also read/write the overlay and
+  // broadcast thread/modelSettings/updated. Sharing the per-thread lock keeps
+  // SQLite commits and renderer broadcasts strictly ordered.
+  runWithLock<T>(
+    identity: { backend: AppServerBackendKind; threadId: string },
+    work: () => Promise<T>,
+  ): Promise<T> {
+    return this.threadModelSettingsLocks.run(buildThreadIdentityKey(identity.backend, identity.threadId), work);
+  }
+
   runCodexSettingsObservation(threadId: string, observe: () => Promise<void>): Promise<void> {
-    return this.threadModelSettingsLocks.run(buildThreadIdentityKey("codex", threadId), observe);
+    return this.runWithLock({ backend: "codex", threadId }, observe);
   }
 
   async setThreadModelSettings(

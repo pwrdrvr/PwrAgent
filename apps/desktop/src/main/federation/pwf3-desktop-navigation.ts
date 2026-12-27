@@ -1,11 +1,14 @@
 import { admittedDescriptions, admittedDetails, admittedQueues } from "../app-server/detail-admission";
-import { admittedCollectionPage } from "@pwragent/federation/pwf3-navigation/rpc";
+import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
+import { responseMap } from "@pwragent/federation/pwf3-navigation/wire";
+import { admittedCollectionPage, collectionDeltaGrant } from "@pwragent/federation/pwf3-navigation/rpc";
 import { recordSidebarAdmission } from "./sidebar-admission";
 import { navigationQueryKey } from "@pwragent/owner-core/navigation-query-projection";
-import { isAppServerBackendKind, type NavigationQueryPage, type NavigationQueryRequest,
+import { isAppServerBackendKind, NAVIGATION_RANGE_REVALIDATION_MAX_PAGES, type FederationNavigationPageRequest, type FederationNavigationPageResult,
+  type FederationNavigationPagePatch,
   type NavigationQueueProjection, type NavigationQueueProjectionRequest, type NavigationRow,
   type NavigationSelectedDetailRequest, type NavigationSelectedDetailResponse } from "@pwragent/shared/contracts/navigation";
-import { Pwf3CollectionId as Id, WireErrorCode as E, type CollectionRead,
+import { Pwf3CollectionId as Id, WireErrorCode as E, type CollectionRead, type CollectionResponse,
   type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { threadListAnchor } from "@pwragent/shared/contracts/pwf3-domain";
 import { lensMetadata, queueMetadata } from "@pwragent/shared/contracts/pwf3-navigation-fields";
@@ -46,6 +49,29 @@ function paging(cursor?: string, known?: string) {
   return {};
 }
 
+// Keep the native token and range digest together in the existing viewer
+// cache. A JSON token or missing proof can only request a full native page.
+function lensBase(value?: string) {
+  if (!value || !/^pwf3:[A-Za-z0-9_-]{64}$/.test(value)) return;
+  const bytes = binary(value.slice(5));
+  return { baseline_token: bytes.subarray(0, 16), range_rev: bytes.subarray(16) };
+}
+
+function lensPaging(request: FederationNavigationPageRequest) {
+  const known_baseline = lensBase(request.ownerPageBase);
+  if (!known_baseline) return paging(request.cursor, request.completeBaselineRevision);
+  const known_range = [];
+  if (!request.cursor && !request.anchor) {
+    for (const offer of request.ownerRange ?? []) {
+      if (known_range.length === NAVIGATION_RANGE_REVALIDATION_MAX_PAGES) break;
+      const prior = lensBase(offer.base);
+      if (!prior) break;
+      known_range.push({ page_limit: offer.pageSize, ...prior });
+    }
+  }
+  return { ...paging(request.cursor), known_baseline, ...(known_range.length && { known_range }) };
+}
+
 // One deadline and one authenticated route per desktop operation. A peer
 // error always propagates to the window, including after a route change.
 export class Pwf3DesktopNavigation {
@@ -63,9 +89,11 @@ export class Pwf3DesktopNavigation {
     return ms;
   }
 
-  private async read(request: CollectionRead) {
+  private async read(request: CollectionRead, lens = false) {
     const result = unwrap(await this.reader.read(request, this.remaining(), this.signal));
-    if (result.kind !== "Page" && result.kind !== "Unchanged") return reject(E.ERR_PROTOCOL_VIOLATION);
+    if (!lens && (result.range_pages || result.kind === "Delta" || result.kind === "RangeUnchanged")) {
+      return reject(E.ERR_PROTOCOL_VIOLATION);
+    }
     if (result.kind === "Unchanged" && (!request.known_rev || token(result.collection_rev) !== token(request.known_rev))) {
       return reject(E.ERR_PROTOCOL_VIOLATION);
     }
@@ -127,7 +155,7 @@ export class Pwf3DesktopNavigation {
     return { threads: items, ...metadata };
   }
 
-  async page(request: NavigationQueryRequest): Promise<NavigationQueryPage> {
+  async page(request: FederationNavigationPageRequest): Promise<FederationNavigationPageResult> {
     const { query, anchor } = request;
     if (query.kind !== "lens" || request.inventory === "viewer" || anchor && anchor.kind !== "thread") return reject();
     const { lens, filter, roots, attention, reactions } = query;
@@ -143,13 +171,52 @@ export class Pwf3DesktopNavigation {
     const result = await this.read({
       collection_id: Id.THREAD_LIST, scope_params: scope, page_limit: request.pageSize,
       anchor_id: anchor && threadListAnchor(anchor.ref.backend, anchor.ref.threadId),
-      ...paging(request.cursor, request.completeBaselineRevision),
-    });
+      ...lensPaging(request),
+    }, true);
+    const deltas = request.ownerPageBase !== undefined ? collectionDeltaGrant(result) : undefined;
+    // RangeUnchanged omits total_hint. A Page or Delta in this same
+    // snapshot supplies the current hint for every reconstructed header.
+    let total = "total_hint" in result ? result.total_hint : undefined;
+    for (const page of result.range_pages ?? []) {
+      if ("total_hint" in page) total ??= page.total_hint;
+    }
+    const head = this.lensPage(request, result, total, deltas);
+    if (result.range_pages) {
+      const offers = request.ownerRange;
+      if (!deltas || !offers || result.range_pages.length > offers.length) return reject(E.ERR_PROTOCOL_VIOLATION);
+      head.ownerRangePages = result.range_pages.map((page, i) => this.lensPage({
+        ...request, pageSize: offers[i].pageSize, ownerPageBase: offers[i].base,
+      }, { ...page, metadata: result.metadata }, total, deltas));
+    }
+    return head;
+  }
+
+  private lensPage(request: FederationNavigationPageRequest, result: CollectionResponse,
+    total: number | undefined, deltas?: () => boolean): FederationNavigationPageResult {
     const generation = token(result.collection_rev);
-    const page = result.kind === "Page" ? result : undefined;
-    if (page && page.items.length > (request.pageSize ?? 50)) return reject(E.ERR_PROTOCOL_VIOLATION);
+    const page = result.kind === "Unchanged" ? undefined : result;
     const meta = decodeValue(lensMetadata, result.metadata);
-    const entries = (page?.items ?? []).map(item => {
+    const items = page?.kind === "Page" ? page.items
+      : page?.kind === "Delta" ? page.ops.flatMap(op => op.kind === "Insert" ? [op.item] : []) : [];
+    const limit = request.pageSize ?? 50;
+    if ((page?.kind === "Delta" ? page.ops.length : items.length) > limit) return reject(E.ERR_PROTOCOL_VIOLATION);
+    let patch: FederationNavigationPagePatch | undefined;
+    const prior = lensBase(request.ownerPageBase);
+    if (page && page.kind !== "Page" && (!deltas || !prior)) return reject(E.ERR_PROTOCOL_VIOLATION);
+    if (page && deltas) {
+      if (page.kind === "RangeUnchanged") {
+        if (!prior?.range_rev.equals(page.range_rev)) return reject(E.ERR_PROTOCOL_VIOLATION);
+        patch = { token: request.ownerPageBase!, base: request.ownerPageBase };
+      } else {
+        patch = { token: "pwf3:" + token(Buffer.concat([page.baseline_token, page.range_rev])) };
+        if (page.kind === "Delta") {
+          patch.base = request.ownerPageBase;
+          patch.length = page.ops.length;
+          patch.slots = Object.fromEntries(page.ops.map((op, i) => [i, op.kind === "Insert" ? -1 : op.prior_idx]));
+        }
+      }
+    }
+    const entries = items.map(item => {
       const { backend, threadId, title, navigation } = decodeValue(fullRow, item);
       if (!navigation || !isAppServerBackendKind(backend)) return reject(E.ERR_PROTOCOL_VIOLATION);
       const { fields, orderKey, siblingOrder, attentionRank, parent, directoryAncestors } = navigation;
@@ -159,13 +226,29 @@ export class Pwf3DesktopNavigation {
         placement: parent ? { kind: "child" as const, parent } : { kind: "root" as const, directoryAncestors },
       };
     });
-    const resultPage: NavigationQueryPage = {
+    const resultPage: FederationNavigationPageResult = {
       protocol: 2, queryKey: navigationQueryKey(request), generation, ownerEpoch: this.peer + "/" + result.resume_epoch,
       countsRevision: generation, ...meta, entries, directories: [],
       complete: !page?.next_cursor, nextCursor: page?.next_cursor && token(page.next_cursor),
-      ...(!page && { unchanged: true }),
+      ...(!page && { unchanged: true }), ...(patch && { ownerPagePatch: patch }),
     };
-    recordSidebarAdmission(resultPage, page && admittedCollectionPage(page)?.byteLength);
+    if (page && patch) {
+      // Reconstruct the full Page charge from local row sizes, never the
+      // compact patch length or a size supplied by the other endpoint.
+      const header = encodeCbor(responseMap({
+        kind: "Page", collection_rev: page.collection_rev, resume_epoch: page.resume_epoch, resume_seq: page.resume_seq,
+        metadata: page.metadata, range_rev: page.range_rev, next_cursor: page.next_cursor, items: [],
+        baseline_token: page.kind === "RangeUnchanged" ? prior!.baseline_token : page.baseline_token,
+        // An edit outside the retained range can leave every window
+        // unchanged. Reserve the largest u32 when no page supplies a hint.
+        total_hint: page.kind === "RangeUnchanged" ? total ?? 0xffffffff : page.total_hint,
+      }));
+      recordSidebarAdmission(resultPage, undefined, {
+        limit, header: header.length, rows: items.map(item => encodeCbor(item).length), current: deltas,
+      });
+    } else {
+      recordSidebarAdmission(resultPage, page && admittedCollectionPage(page)?.byteLength);
+    }
     return resultPage;
   }
 

@@ -94,12 +94,17 @@ const FEDERATION_CAPABILITY_LABELS: Record<FederationCapability, string> = {
   thread_dependency_turns_v1: "",
   // Recording why a wait is held rides on thread_dependencies_v1 and turn_control.
   thread_dependency_holds_v1: "",
+  // Showing a hold on its own thread is the owner's display, not a remote action.
+  thread_dependency_requests_v1: "",
   project_forge_automation: "pause project forge activity",
   thread_pull_request_auto_fix_v1: "switch Auto-fix for one pull request",
   thread_research: "view and control Research runs",
   // Reading and dismissing notices is authorized by thread_detail and
   // turn_control.
   agent_notifications: "",
+  // Reading and deciding setup proposals requires pending_request_control and
+  // turn_control, plus this capability for protocol negotiation.
+  setup_proposals: "review and decide setup proposals",
   // Screenshots on an answer ride on pending_request_control.
   questionnaire_answer_images_v1: "",
   // Federated Factory reads and actions ride on thread_navigation and turn_control.
@@ -108,6 +113,8 @@ const FEDERATION_CAPABILITY_LABELS: Record<FederationCapability, string> = {
   factory_federation_v3: "",
   // Host build diagnostics on PWF3 directory entries are negotiation, not a remote action.
   host_build_identity_v1: "",
+  // Rides on turn_control, which the operator grants, as merging does.
+  messaging_binding_revoke_v1: "unbind messaging conversations",
 };
 
 /**

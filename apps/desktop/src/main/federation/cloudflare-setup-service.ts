@@ -26,7 +26,7 @@ import {
   type CloudflareGate,
 } from "./cloudflare-api";
 import { DNS_PUBLICATION_DELAY_MS, isUnresolvedHost, pendingDnsCheck, unresolvedHostMessage } from "./cloudflare-dns";
-import { createCloudflareCa, issueCloudflareClient, type CloudflareCertificate } from "./cloudflare-certificates";
+import type { CloudflareCertificate } from "./cloudflare-certificates";
 import { normalizeCloudflareTeamDomain } from "@pwragent/federation/cloudflare-access-jwt";
 import type { CloudflareOriginProbes } from "./cloudflare-origin-probes";
 import { missingAccessVerification, teamDomainReadRepair } from "./connect-readiness";
@@ -435,6 +435,7 @@ export class CloudflareSetupService {
     if (cloudflareSetupGate(state) === "mtls") {
       if (!state.ca) throw new Error("This setup has no certificate authority. Recreate the protected endpoint.");
       const id = `pwragent-${randomBytes(16).toString("hex")}`;
+      const { issueCloudflareClient } = await import("./cloudflare-certificates");
       const certificate = await issueCloudflareClient(state.ca, id);
       return { ...certificate, id, label,
         expiresAt: new Date(new X509Certificate(certificate.certificate).validTo).toISOString(), revoked: false };
@@ -672,6 +673,7 @@ export class CloudflareSetupService {
         ...(issuer ? { teamDomain: issuer } : {}),
       };
       if (gate === "mtls") {
+        const { createCloudflareCa, issueCloudflareClient } = await import("./cloudflare-certificates");
         const ca = await createCloudflareCa();
         const id = `pwragent-${randomBytes(16).toString("hex")}`;
         const verifier = await issueCloudflareClient(ca, id);
@@ -939,6 +941,7 @@ export class CloudflareSetupService {
     const state = await this.state();
     if (cloudflareSetupGate(state) === "mtls" && state.ca
       && Date.parse(state.verifier.expiresAt) < Date.now() + 7 * 86_400_000) {
+      const { issueCloudflareClient } = await import("./cloudflare-certificates");
       const renewed = await issueCloudflareClient(state.ca, state.verifier.id);
       state.verifier = { ...state.verifier, ...renewed, expiresAt: new X509Certificate(renewed.certificate).validTo };
       await this.deps.save(state);

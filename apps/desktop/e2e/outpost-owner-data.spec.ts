@@ -261,13 +261,13 @@ test("an operator reviews mounted Outpost cards and starts the proposal from To-
     if (!(await stack.getByText("Review proposal", { exact: true }).count())) {
       await stack.getByRole("button", { name: "Next to-do" }).click();
     }
-    await stack.getByRole("button", { name: "Show the whole proposed prompt" }).click();
+    await stack.getByRole("button", { name: "Show prompt in full" }).click();
     await expect(stack.getByRole("region", { name: "Proposed prompt" })).toHaveText(prompt);
     await app.window.getByRole("tab", { name: /^To-dos/ }).click();
     const panel = app.window.getByRole("tabpanel", { name: /^To-dos/ });
     await expect(panel).toContainText("Release checklist");
     const proposal = panel.locator(".thread-todo-card").filter({ hasText: "Review proposal" });
-    await proposal.getByRole("button", { name: "Show the whole proposed prompt" }).click();
+    await proposal.getByRole("button", { name: "Show prompt in full" }).click();
     await expect(proposal.getByRole("region", { name: "Proposed prompt" })).toHaveText(prompt);
     const machine = "Machine for the new thread";
     await proposal.getByRole("button", { name: /^Machine for the new thread:/ }).click();

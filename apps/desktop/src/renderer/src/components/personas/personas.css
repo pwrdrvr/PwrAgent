@@ -125,6 +125,16 @@
   border-inline-start: 3px solid var(--proposal-tone, var(--accent));
 }
 
+/* A request the operator must read and edit keeps room for its fields beside its buttons. */
+.persona-inline:has(> [data-setup-id] > :is([data-status="pending"], [data-status="blocked"], [data-status="needs_input"])) {
+  --setup-height: max(40vh, min(300px, 100vh - 160px));
+  max-height: var(--setup-height);
+}
+
+.persona-inline .persona-card.transcript-request {
+  max-height: calc(var(--setup-height, 40vh) - 12px);
+}
+
 .persona-body {
   container-type: scroll-state;
   display: grid;
@@ -132,6 +142,17 @@
   gap: 6px;
   align-content: start;
   overflow: auto;
+}
+
+/* Too short for fields and buttons together, as at 200% zoom. The whole card scrolls instead. */
+@media (height < 400px) {
+  .persona-inline .persona-card.transcript-request:not([data-collapsed="true"]) {
+    max-height: none;
+  }
+
+  .persona-inline .persona-body {
+    overflow: visible;
+  }
 }
 
 .persona-actions {
@@ -178,6 +199,61 @@
 
 .persona-spending__amount input {
   width: 96px;
+}
+
+.persona-spending__amount input[aria-invalid="true"] {
+  border-color: var(--danger-text);
+}
+
+.persona-spending__problem {
+  color: var(--danger-text);
+}
+
+.persona-spending__needed {
+  color: var(--status-warning-text);
+}
+
+.persona-spending__readback {
+  color: var(--text-secondary);
+}
+
+.persona-spending__readback:empty {
+  display: none;
+}
+
+/* Clicking a button doesn't show a focus ring on the control it moves to. */
+.persona-diff:has(input:focus), .persona-spending__choice:has(input:focus), .persona-spending__amount:has(input:focus) {
+  border-radius: 4px;
+  background: var(--accent-soft);
+}
+
+/* Clear of the fade at the bottom of the card. */
+.persona-spending__field {
+  display: grid;
+  gap: 4px;
+  scroll-margin-block: 4px 20px;
+}
+
+.persona-issue {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+}
+
+.persona-issue > span {
+  min-width: 0;
+}
+
+.persona-issue > .button {
+  min-height: 28px;
+  flex: none;
+}
+
+.persona-review {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .persona-diff[data-blocked="true"] {
@@ -308,7 +384,7 @@
   min-width: 0;
 }
 
-.persona-actions button[aria-pressed="true"] {
+.persona-actions button[aria-expanded="true"] {
   background: var(--bg-row-active);
   border-color: var(--accent-border);
 }
@@ -329,6 +405,10 @@
 .persona-diff > code {
   white-space: pre;
   overflow-x: auto;
+}
+
+.persona-diff > code[data-prose="true"] {
+  white-space: pre-wrap;
 }
 
 .persona-diff > code > span {

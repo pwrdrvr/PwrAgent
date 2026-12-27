@@ -46,8 +46,17 @@ function legacyCode(error: unknown): string | undefined {
 
 // Agent and to-do IPC still expose the two expected 1.6.x failures.
 export function expectedNavigationReadFailure(error: unknown): NavigationReadFailure | undefined {
-  const code = legacyCode(error);
-  if (!(error instanceof Error) || (code !== "FEDERATION_PEER_UNAVAILABLE" && code !== "navigation_busy")) return undefined;
+  if (!(error instanceof Error)) return undefined;
+  const legacy = legacyCode(error);
+  const typed = typedNavigationCode(error);
+  const code = legacy === "FEDERATION_PEER_UNAVAILABLE" || legacy === "navigation_busy"
+    ? legacy
+    : typed === Code.ERR_PEER_OFFLINE || typed === Code.ERR_PEER_DISCONNECTED
+      ? "FEDERATION_PEER_UNAVAILABLE"
+      : typed === Code.ERR_OVERLOADED_BUSY
+        ? "navigation_busy"
+        : undefined;
+  if (!code) return undefined;
   return { navigationReadFailure: true, code, message: error.message,
     ...("instanceId" in error && typeof error.instanceId === "string" ? { instanceId: error.instanceId } : {}) };
 }

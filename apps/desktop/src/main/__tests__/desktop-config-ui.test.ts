@@ -258,6 +258,7 @@ describe("desktop config [ui] section", () => {
       'active_context_tab = "providers"',
       'edited_files_dock = "sidebar"',
       'launchpad_connections_dock = "sidebar"',
+      'thread_ports_dock = "sidebar"',
       "",
     ].join("\n");
 
@@ -269,6 +270,7 @@ describe("desktop config [ui] section", () => {
       activeContextTab: "providers",
       editedFilesDock: "sidebar",
       launchpadConnectionsDock: "sidebar",
+      threadPortsDock: "sidebar",
     });
   });
 
@@ -287,6 +289,7 @@ describe("desktop config [ui] section", () => {
         activeContextTab: "providers",
         editedFilesDock: "sidebar",
         launchpadConnectionsDock: "sidebar",
+        threadPortsDock: "sidebar",
       },
     });
     const written = applyTomlEdits("", edits);
@@ -298,6 +301,7 @@ describe("desktop config [ui] section", () => {
       activeContextTab: "providers",
       editedFilesDock: "sidebar",
       launchpadConnectionsDock: "sidebar",
+      threadPortsDock: "sidebar",
     });
   });
 
@@ -343,6 +347,7 @@ describe("desktop config [ui] section", () => {
       'active_context_tab = "providers"',
       'edited_files_dock = "sidebar"',
       'launchpad_connections_dock = "sidebar"',
+      'thread_ports_dock = "sidebar"',
       "",
     ].join("\n");
     const edits = desktopSettingsPatchToEdits(
@@ -355,6 +360,7 @@ describe("desktop config [ui] section", () => {
           activeContextTab: "info",
           editedFilesDock: "above",
           launchpadConnectionsDock: "launchpad",
+          threadPortsDock: "header",
         },
       },
       parseTomlTables(existing, "test.toml"),

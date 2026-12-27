@@ -3,11 +3,13 @@ import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { normalizeRenamedTitleSource } from "@pwragent/shared/contracts/normalized-app-server";
 import type { AppServerBackendKind, AppServerBackendScope, AppServerThreadSummary, CodexNativeSubAgentSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import { buildThreadIdentityKey, parseThreadIdentityKey, type NavigationDirectoryGitRevisions, type NavigationDirectorySummary, type NavigationThreadSummary, type NavigationIdentity } from "@pwragent/shared/contracts/navigation";
-import { NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS, NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD, navigationInvalidationMayChangeMembership, navigationQueryEventRequiresRefresh, readReconciledDirectoryGit } from "@pwragent/shared/navigation-query-events";
-import type { NavigationReconciliationEvidence } from "@pwragent/shared/navigation-reconciliation-diagnostics";
+import { NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS, NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, NAVIGATION_STACK_MEMBERSHIP_UPDATED_METHOD, NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD, navigationInvalidationMayChangeMembership, navigationQueryEventRequiresRefresh, readNavigationDirectoryScope, readNavigationReconciledDirectories, readNavigationReconciledRows, readReconciledDirectoryGit,
+  type NavigationReconciledDirectories, type NavigationReconciledRows } from "@pwragent/shared/navigation-query-events";
+import { navigationReconciliationBroadField, type NavigationReconciliationBroadField, type NavigationReconciliationEvidence,
+  type NavigationReconciliationGapSource } from "@pwragent/shared/navigation-reconciliation-diagnostics";
 import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
 import { compactNavigationProviderRow } from "@pwragent/shared/navigation-state";
-import { createNavigationQuerySnapshot, replaceNavigationQueryMember, replaceNavigationQueryRows, navigationDirectoryGitRevisions, navigationQuerySnapshotAuxiliaryBytes, navigationQuerySnapshotSharedThreads, navigationSettledThreadKeys, setNavigationQuerySnapshotTrayBudget,
+import { createNavigationQuerySnapshot, replaceNavigationQueryMember, replaceNavigationQueryRows, navigationDirectoryGitRevisions, navigationQuerySnapshotAuxiliaryBytes, navigationQuerySnapshotSharedThreads, navigationSettledThreadKeys, releaseNavigationQuerySnapshotProjection, setNavigationQuerySnapshotTrayBudget,
   type NavigationDirectoryActivity, type NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { retainedIndexBytes } from "./navigation-index-read-pool";
 import { nextNavigationObservation } from "./navigation-observation-clock";
@@ -26,7 +28,10 @@ type ReconciledDirectoryGit = {
   directoryGitBackend: AppServerBackendScope;
 };
 type ReconciliationEvidence = Omit<NavigationReconciliationEvidence, "provider" | "localOnly">;
-type DirectoryReconciliation = Pick<ReconciliationEvidence, "reason" | "proof" | "proofKeys"> & { directoryGit?: ReconciledDirectoryGit };
+type DirectoryReconciliation = Pick<ReconciliationEvidence, "reason" | "proof" | "proofKeys" | "broadField"> & {
+  directoryGit?: ReconciledDirectoryGit;
+  activityKeys?: string[];
+};
 export type NavigationViewerProjection = {
   source: object;
   /** Local rows and directory positions precede all mounted peers. */
@@ -85,6 +90,9 @@ type Source = {
   sqlite(rows: ProviderRow[]): Promise<ProviderRow[]>;
   changedKeys(before: string, after: string): string[] | undefined;
   list(scope: AppServerBackendScope, saved: boolean, forceRefresh?: boolean, archiveDisplay?: ArchiveDisplayDemand): Promise<Listing>;
+  /** Initial startup uses a saved seed followed by live verification; warm rebuilds after retention eviction skip straight to live listing. */
+  shouldSeed?(): boolean;
+  onPublished?(index: NavigationQueryIndex): void;
   verifySeedDirectories?(index: NavigationQueryIndex): boolean;
   status?(row: ProviderRow): ProviderRow["threadStatus"];
   refresh?(backend: AppServerBackendKind, id: string, activity: boolean, workers: boolean): Promise<AppServerThreadSummary | undefined> | undefined;
@@ -105,35 +113,132 @@ type Source = {
     userInputRequestThreadKeys: ReadonlySet<string>;
   };
   openQuestionKeys?(): ReadonlySet<string>;
-  notify(row?: NavigationIdentity, options?: { localOnly?: boolean; directoryGit?: ReconciledDirectoryGit; reconciliation?: ReconciliationEvidence }): void;
+  notify(row?: NavigationIdentity, options?: { localOnly?: boolean; directoryGit?: ReconciledDirectoryGit;
+    rowDelta?: { reconciledRows: NavigationReconciledRows };
+    directoryDelta?: { reconciledDirectories: NavigationReconciledDirectories };
+    reconciliation?: ReconciliationEvidence }): void;
   retentionChanged?(bytes: number): void;
   failed(error: unknown): void;
 };
 
-/** Certify coalesced writes only when every other directory input stayed equal. */
+/** These redraw their own row and its project's counts. Any other difference,
+ * including a field added later, can move a row between groups. */
+const ROW_ONLY_FIELDS: ReadonlySet<string> = new Set<keyof NavigationThreadSummary>([
+  "title", "titleSource", "threadStatus", "updatedAt", "inbox", "summary", "contextWindow",
+  "gitWorkingState", "gitWorkingStateFetchedAt", "hasActiveSubAgent", "hasBackgroundTasks", "hasAgentCommands",
+  "model", "serviceTier", "reasoningEffort", "fastMode", "executionMode",
+  "lastTurnFailedAt", "hasOpenQuestion", "queueHeld", "dependencyWaiting", "dependencyReview", "dependencyBlocked",
+  "prAutoDispatchEnabled", "prAutoDispatchPending", "prAutoDispatchActive",
+]);
+
+/** Key order and an explicit `undefined` are storage details, not changes.
+ * Every rejoined row passes through here, so equal rows must not allocate. */
+function changedFields<T extends object>(before: T, after: T): string[] {
+  const changed: string[] = [];
+  if (before === after) return changed;
+  for (const field in after) {
+    const previous = before[field];
+    const next = after[field];
+    if (Object.is(previous, next)) continue;
+    if (previous && next && typeof previous === "object" && typeof next === "object"
+      && (JSON.stringify(previous) === JSON.stringify(next) || isDeepStrictEqual(previous, next))) continue;
+    changed.push(field);
+  }
+  for (const field in before) if (before[field] !== undefined && !(field in after)) changed.push(field);
+  return changed;
+}
+
+/** Name the changed rows only while every thread keeps its group. */
+function reconcileRows(before: readonly NavigationThreadSummary[], after: readonly NavigationThreadSummary[]):
+  { rows: NavigationThreadSummary[]; broadField?: NavigationReconciliationBroadField } {
+  const rows: NavigationThreadSummary[] = [];
+  if (before.length !== after.length) return { rows, broadField: "membership" };
+  const reordered = before.some((row, position) => row.id !== after[position]!.id || row.source !== after[position]!.source);
+  const previous = reordered ? new Map(before.map((row) => [key(row), row])) : undefined;
+  let broadField: NavigationReconciliationBroadField | undefined;
+  for (const [position, row] of after.entries()) {
+    const id = previous && key(row);
+    const prior = id === undefined ? before[position]! : previous!.get(id);
+    if (!prior) return { rows, broadField: "membership" };
+    // Each prior row answers once, so a repeated identity is a membership change.
+    if (id !== undefined) previous!.delete(id);
+    const fields = changedFields(prior, row);
+    if (!fields.length) continue;
+    rows.push(row);
+    const moved = fields.find((field) => !ROW_ONLY_FIELDS.has(field));
+    if (moved) broadField ??= navigationReconciliationBroadField(moved);
+  }
+  if (!broadField && !rows.length && reordered) broadField = "order";
+  return { rows, ...(broadField ? { broadField } : {}) };
+}
+
+function directoryLaunchpadProjectionChanged(
+  before: NavigationDirectorySummary["launchpad"],
+  after: NavigationDirectorySummary["launchpad"],
+): boolean {
+  return Boolean(before) !== Boolean(after) || before?.backend !== after?.backend;
+}
+
+/** Certify coalesced writes only when every other directory input stayed equal,
+ * apart from activity/launchpad changes that affected pages can refresh by key. */
 function reconcileDirectories(before: readonly NavigationDirectorySummary[], after: readonly NavigationDirectorySummary[],
-  backend: AppServerBackendScope): DirectoryReconciliation | undefined {
-  if (before.length !== after.length) return { reason: "directory-delta", proof: "none", proofKeys: 0 };
+  backend: AppServerBackendScope, rows: ReadonlySet<string>): DirectoryReconciliation | undefined {
   const changes: ReconciledDirectoryGit["directoryGitChanges"] = [];
-  for (let i = 0; i < before.length; i++) {
-    const previous = before[i]!;
-    const next = after[i]!;
-    if (previous === next || JSON.stringify(previous) === JSON.stringify(next)) continue;
-    const { gitStatus: previousStatus, ...previousDirectory } = previous;
-    const { gitStatus, ...directory } = next;
-    if (isDeepStrictEqual(previousStatus, gitStatus) || !isDeepStrictEqual(previousDirectory, directory)) {
-      return { reason: "directory-delta", proof: "none", proofKeys: changes.length };
-    }
-    const revisions = navigationDirectoryGitRevisions(gitStatus);
+  const activityKeys: string[] = [];
+  let reordered = false;
+  const broad = (field: string): DirectoryReconciliation => ({ reason: "directory-delta", proof: "none", proofKeys: changes.length,
+    broadField: navigationReconciliationBroadField(field) });
+  const previous = new Map(before.map((directory) => [directory.key, directory]));
+  if (before.length !== after.length || previous.size !== before.length) return broad("membership");
+  for (const [position, next] of after.entries()) {
+    const prior = previous.get(next.key);
+    if (!prior) return broad("membership");
+    if (before[position] !== prior) reordered = true;
+    const fields = changedFields(prior, next);
+    const hasChangedRow = next.threadKeys.some((id) => rows.has(id));
+    const unexplained = fields.find((field) => field !== "gitStatus"
+      && field !== "latestUpdatedAt"
+      && field !== "launchpad"
+      && !(field === "needsAttentionCount" && hasChangedRow));
+    if (unexplained) return broad(unexplained);
+    const activityChanged = (fields.includes("latestUpdatedAt") && !hasChangedRow)
+      || (fields.includes("launchpad") && directoryLaunchpadProjectionChanged(prior.launchpad, next.launchpad));
+    if (activityChanged) activityKeys.push(next.key);
+    if (!fields.includes("gitStatus")) continue;
+    const revisions = navigationDirectoryGitRevisions(next.gitStatus);
     if (!revisions) return { reason: "git-delta", proof: "unusable", proofKeys: changes.length + 1 };
     if (changes.length === NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS) return { reason: "git-delta", proof: "overflow", proofKeys: changes.length + 1 };
-    changes.push({ key: directory.key, revisions });
+    changes.push({ key: next.key, revisions });
   }
-  if (!changes.length) return undefined;
-  const directoryGit = readReconciledDirectoryGit(changes) ? { directoryGitChanges: changes, directoryGitBackend: backend } : undefined;
-  // Keys originate in the index's unique directory inventory. A rejected set
-  // of valid revision pairs did not fit the directory scope's key/byte bounds.
-  return { reason: "git-delta", proof: directoryGit ? "directory-git" : "overflow", proofKeys: changes.length, directoryGit };
+  // Activity or a changed row can reorder projects; without either, nothing explains it.
+  if (reordered && !rows.size && !activityKeys.length) return broad("order");
+  if (!changes.length && !activityKeys.length) return undefined;
+  const directoryGit = changes.length && readReconciledDirectoryGit(changes)
+    ? { directoryGitChanges: changes, directoryGitBackend: backend } : undefined;
+  if (changes.length && !directoryGit) {
+    // Keys originate in the index's unique directory inventory. A rejected set
+    // of valid revision pairs did not fit the directory scope's key/byte bounds.
+    return { reason: "git-delta", proof: "overflow", proofKeys: changes.length };
+  }
+  if (activityKeys.length) {
+    const directoryScope = readNavigationDirectoryScope({ version: 1, directoryKeys: activityKeys });
+    if (!directoryScope) {
+      return {
+        reason: "directory-delta",
+        proof: "overflow",
+        proofKeys: activityKeys.length,
+        broadField: "size",
+      };
+    }
+    return {
+      reason: "directory-delta",
+      proof: "directories",
+      proofKeys: activityKeys.length,
+      ...(directoryGit ? { directoryGit } : {}),
+      activityKeys,
+    };
+  }
+  return { reason: "git-delta", proof: "directory-git", proofKeys: changes.length, directoryGit };
 }
 
 function setsEqual(left: ReadonlySet<string> | undefined, right: ReadonlySet<string> | undefined): boolean {
@@ -236,6 +341,9 @@ export class LiveNavigationIndex {
   private version: string;
   private summaryCheckpoint?: number;
   private staleServedToFederation = false;
+  /** A reader took the last snapshot while a newer one was on its way. It has
+   * already spent the notices for the edits that snapshot lacks. */
+  private staleServed = false;
   private unannouncedGap = false;
   private disposed = false;
   private needsRetry = false;
@@ -257,7 +365,8 @@ export class LiveNavigationIndex {
   private readonly snapshotBytes = new WeakMap<NavigationQueryIndex, number>();
 
   private charge(index: NavigationQueryIndex, previous?: NavigationQueryIndex,
-    changes?: { rows: number[]; directories: number[] }, sharedRows = 0): number {
+    changes?: { rows: number[]; directories: number[] }, sharedRows = 0,
+    ownerDirectories?: NavigationQueryIndex["directories"]): number {
     let bytes = this.snapshotBytes.get(index);
     if (bytes === undefined) {
       const before = previous && this.snapshotBytes.get(previous);
@@ -279,7 +388,12 @@ export class LiveNavigationIndex {
         if (index.openQuestionThreadKeys !== previous.openQuestionThreadKeys) {
           bytes += jsonBytes([...(index.openQuestionThreadKeys ?? [])]) - jsonBytes([...(previous.openQuestionThreadKeys ?? [])]);
         }
-      } else bytes = retainedIndexBytes(index, sharedRows, Infinity);
+      } else {
+        // Cached viewer leases and incremental patches already have a byte
+        // baseline. Only a full measurement needs to index owner directories.
+        const sharedDirectories = ownerDirectories && new Set(ownerDirectories);
+        bytes = retainedIndexBytes(index, sharedRows, Infinity, undefined, sharedDirectories);
+      }
       this.snapshotBytes.set(index, bytes);
     }
     return bytes + navigationQuerySnapshotAuxiliaryBytes(index);
@@ -292,9 +406,42 @@ export class LiveNavigationIndex {
   }
 
   private reportRetention(): void {
-    // Include the provider/checkout inputs, mutable and published owner rows,
-    // and the viewer's prepared pins and mounted projection.
-    this.source.retentionChanged?.(2 * (this.providerBytes + this.ownerBytes + this.viewerBytes));
+    // Provider rows, the published owner snapshot (plus its auxiliary indexes),
+    // and the mounted viewer projection's non-shared delta. `this.rows` shares
+    // frozen row references with `this.snapshot.threads`, and auxiliary bytes
+    // already charge V8 Map/Set acceleration explicitly.
+    this.source.retentionChanged?.(this.providerBytes + this.ownerBytes + this.viewerBytes);
+  }
+
+  /** Shed optional projection acceleration to fit within `targetBytes` before
+   * evicting the live index. Releases the owner's projection first so a mounted
+   * viewer snapshot keeps O(1) indexed trays for as long as possible. */
+  releaseOptionalAcceleration(targetBytes = 0): number {
+    const total = () => this.providerBytes + this.ownerBytes + this.viewerBytes;
+    if (total() <= targetBytes) return total();
+    if (this.snapshot && navigationQuerySnapshotAuxiliaryBytes(this.snapshot) > 0) {
+      releaseNavigationQuerySnapshotProjection(this.snapshot);
+      this.ownerBytes = this.charge(this.snapshot);
+    }
+    if (total() > targetBytes) {
+      let viewerBytes = 0;
+      for (const state of this.viewers.values()) {
+        const page = state.page;
+        if (!page || page.index === page.owner) continue;
+        if (navigationQuerySnapshotAuxiliaryBytes(page.index) > 0) {
+          releaseNavigationQuerySnapshotProjection(page.index);
+        }
+        viewerBytes += this.charge(
+          page.index,
+          undefined,
+          undefined,
+          this.viewerSharedRows(page.owner, page.index, true),
+          page.owner.directories,
+        );
+      }
+      this.viewerBytes = viewerBytes;
+    }
+    return total();
   }
 
   setTrayBudget(bytes: number): void {
@@ -355,6 +502,7 @@ export class LiveNavigationIndex {
   event(event: AgentEvent): void {
     const n = event.notification;
     if (n.method === "navigation/invalidated" && (n.params.sourceMethod === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD
+      || n.params.sourceMethod === NAVIGATION_STACK_MEMBERSHIP_UPDATED_METHOD
       || n.params.sourceMethod === NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD)) return;
     if (n.method === "navigation/remoteThreadPins/changed" || n.method === "federation/peerStatus/changed"
       || n.method === "federation/eventStream/changed" || event.federationTarget?.scope === "remote") {
@@ -509,6 +657,7 @@ export class LiveNavigationIndex {
       }
     }
     if (this.snapshot && (this.gaps.size || this.reconciling)) {
+      this.staleServed = true;
       if (options?.federated) this.staleServedToFederation = true;
       this.schedule();
       return this.snapshot;
@@ -640,7 +789,13 @@ export class LiveNavigationIndex {
           const index = this.projectViewerSnapshot(currentOwner, applied, observation, former?.index);
           observation.page = { owner: currentOwner, index };
           if (this.source.retentionChanged) {
-            this.viewerBytes = index === currentOwner ? 0 : this.charge(index, undefined, undefined, this.viewerSharedRows(currentOwner, index, viewer.appendsPins));
+            this.viewerBytes = index === currentOwner ? 0 : this.charge(
+              index,
+              undefined,
+              undefined,
+              this.viewerSharedRows(currentOwner, index, viewer.appendsPins),
+              currentOwner.directories,
+            );
             this.reportRetention();
           }
           // An equivalent owner reconciliation can advance the observation
@@ -699,7 +854,13 @@ export class LiveNavigationIndex {
       state.page = { owner, index: wokenViewer };
       if (priorViewer !== wokenViewer && priorViewer !== this.snapshot) setNavigationQuerySnapshotTrayBudget(priorViewer, 0);
       if (this.source.retentionChanged && this.viewers.get(viewer.source) === state) {
-        this.viewerBytes = wokenViewer === owner ? 0 : this.charge(wokenViewer, priorViewer, undefined, this.viewerSharedRows(owner, wokenViewer, viewer.appendsPins));
+        this.viewerBytes = wokenViewer === owner ? 0 : this.charge(
+          wokenViewer,
+          priorViewer,
+          undefined,
+          this.viewerSharedRows(owner, wokenViewer, viewer.appendsPins),
+          owner.directories,
+        );
         this.reportRetention();
       }
       return wokenViewer;
@@ -743,7 +904,13 @@ export class LiveNavigationIndex {
     if (page && page.index !== index && page.index !== this.snapshot) setNavigationQuerySnapshotTrayBudget(page.index, 0);
     if (this.source.retentionChanged && this.viewers.get(viewer.source) === state) {
       const changed = viewer.appendsPins && page && patch?.to === owner && patch.from.deref() === page.owner ? patch : undefined;
-      this.viewerBytes = index === owner ? 0 : this.charge(index, page?.index, changed, this.viewerSharedRows(owner, index, viewer.appendsPins));
+      this.viewerBytes = index === owner ? 0 : this.charge(
+        index,
+        page?.index,
+        changed,
+        this.viewerSharedRows(owner, index, viewer.appendsPins),
+        owner.directories,
+      );
       this.reportRetention();
     }
     return index;
@@ -850,6 +1017,7 @@ export class LiveNavigationIndex {
       }
     } else if (!index || gaps.length) {
       const scopes = !index || gaps.includes(this.source.backend) ? [this.source.backend] : gaps;
+      const seed = !prior && (this.source.shouldSeed?.() ?? true);
       let coverage = this.seedCoverage ?? index?.coverage;
       for (const scope of scopes) {
         if (scope === "geometry" || scope === "overlay" || scope === "checkout") continue;
@@ -867,7 +1035,7 @@ export class LiveNavigationIndex {
         }
         const providerScope = scope;
         this.lastDiscovery = Date.now();
-        const listing = await list(providerScope, !prior, gaps.includes("saved"));
+        const listing = await list(providerScope, seed, gaps.includes("saved"));
         if (this.disposed) throw new Error("Navigation source was replaced.");
         // A failed provider listing has no authority to remove its saved rows.
         if (listing.coverage?.state === "complete" || !prior) {
@@ -884,7 +1052,7 @@ export class LiveNavigationIndex {
           this.gaps.add(this.source.backend);
           this.unannouncedGap = true;
         }
-        if (!prior) {
+        if (seed) {
           const verify = listing.verifyAfterSeed ? this.source.backend : listing.checkoutsAfterSeed ? "checkout" : undefined;
           if (verify) {
             if (!gaps.length && !this.gaps.size && !this.changes.size) {
@@ -900,16 +1068,16 @@ export class LiveNavigationIndex {
         this.providerBytes = 0;
         for (const row of this.providers.values()) this.providerBytes += jsonBytes(row);
       }
-      const seed = this.seedVerification;
-      const seedCurrent = !prior && seed
-        ? () => !this.disposed && !this.changes.size && this.seedVerification === seed && this.gaps.size === 1
+      const verifySeed = this.seedVerification;
+      const seedCurrent = seed && verifySeed
+        ? () => !this.disposed && !this.changes.size && this.seedVerification === verifySeed && this.gaps.size === 1
         : seedVerification && gaps.length === 1 && gaps[0] === seedVerification && coverage?.state === "complete"
           ? () => !this.disposed && !this.changes.size && !this.gaps.size : undefined;
-      const joined = await this.source.join([...this.providers.values()], coverage, !prior ? "saved"
-        : gaps.every((scope) => scope === "overlay" || (scope === "saved" && !(this.source.backend === "all" || this.source.backend === "codex"))) ? "reuse" : "refresh",
+      const joined = await this.source.join([...this.providers.values()], coverage, seed ? "saved"
+        : prior && gaps.every((scope) => scope === "overlay" || (scope === "saved" && !(this.source.backend === "all" || this.source.backend === "codex"))) ? "reuse" : "refresh",
         seedCurrent);
       if (this.disposed) throw new Error("Navigation source was replaced.");
-      if (!prior && coverage && coverage.state !== "checking") {
+      if (seed && coverage && coverage.state !== "checking") {
         if (!this.gaps.size && this.source.verifySeedDirectories?.(joined)) {
           this.gaps.add("geometry");
           this.unannouncedGap = true;
@@ -959,6 +1127,7 @@ export class LiveNavigationIndex {
     if (index) this.advancePositions(index, true);
     this.snapshot = index;
     this.publishedPositions = this.positions;
+    if (index) this.source.onPublished?.(index);
     if (prior && prior !== index) setNavigationQuerySnapshotTrayBudget(prior, 0);
     if (index && this.source.retentionChanged) {
       const patch = this.lastPatch?.from.deref() === prior ? this.lastPatch : undefined;
@@ -971,15 +1140,15 @@ export class LiveNavigationIndex {
     if (index && !this.gaps.size && !this.visibilityChanged) visibility?.(index, this.lifecycleEdit);
     const staleServedToFederation = this.staleServedToFederation;
     this.staleServedToFederation = false;
+    const staleServed = this.staleServed;
+    this.staleServed = false;
     // A delayed point observation can settle without changing any rows.
     // A discovery gap still needs to announce that verification finished.
-    if (prior && (this.reconciling || replays.size) && (gaps.length || index !== prior)) {
+    if (prior && (this.reconciling || replays.size || staleServed) && (gaps.length || index !== prior)) {
       const rows = !gaps.length && !this.directoryReconciliation && index
         ? this.reconciledReplayRows(prior, index, replays) : undefined;
       if (rows) for (const row of rows) this.source.notify({ backend: row.source, threadId: row.id });
       else {
-        const rowsEqual = <T>(left: readonly T[], right: readonly T[]): boolean =>
-          left.length === right.length && left.every((item, pos) => item === right[pos] || JSON.stringify(item) === JSON.stringify(right[pos]));
         const coverageChanged = index !== undefined && !isDeepStrictEqual(prior.coverage, index.coverage);
         const stateChanged = !coverageChanged && index !== undefined && (
           !isDeepStrictEqual(prior.directoryCaseAliases, index.directoryCaseAliases)
@@ -988,16 +1157,63 @@ export class LiveNavigationIndex {
           || (index.evaluatedAt !== undefined && this.hasExpiredSnoozeIn(prior, index.evaluatedAt))
           || !requestKeysEqual(prior, index)
         );
+        const delta = index && !coverageChanged && !stateChanged ? reconcileRows(prior.threads, index.threads) : undefined;
         const reason = coverageChanged ? "coverage" : stateChanged ? "owner-state"
-          : index && !rowsEqual(prior.threads, index.threads) ? "row-delta" : undefined;
-        const directories = !reason && index ? reconcileDirectories(prior.directories, index.directories, this.source.backend) : undefined;
+          : delta && (delta.rows.length || delta.broadField) ? "row-delta" : undefined;
+        const directories = delta && index && !delta.broadField
+          ? reconcileDirectories(prior.directories, index.directories, this.source.backend, new Set(delta.rows.map(key))) : undefined;
         if (reason || directories) {
-          const directoryGit = prior.coverage?.state === "complete" && index?.coverage?.state === "complete" ? directories?.directoryGit : undefined;
+          const complete = prior.coverage?.state === "complete" && index?.coverage?.state === "complete";
+          const gitProofOnly = directories?.proof === "directory-git" && !directories.broadField;
+          const directoryGit = complete && (gitProofOnly || (directories?.proof === "directories" && !directories.broadField))
+            ? directories?.directoryGit : undefined;
+          const activityKeys = directories?.activityKeys;
+          const hasDirectoryActivity = Boolean(activityKeys?.length);
+          // Carry directory activity in `reconciledDirectories` without top-level
+          // `reconciledRows` or `directoryGitChanges` so older peers keep broad refresh.
+          const reconciledDirectories: NavigationReconciledDirectories | undefined = hasDirectoryActivity ? {
+            backend: this.source.backend,
+            directoryKeys: activityKeys!,
+            ...(delta?.rows.length ? { rows: delta.rows.map((row) => ({ backend: row.source, threadId: row.id })) } : {}),
+            ...(directoryGit ? { directoryGitChanges: directoryGit.directoryGitChanges } : {}),
+          } : undefined;
+          const directoriesExplained = complete && !delta?.broadField && hasDirectoryActivity
+            && !directories?.broadField && directories?.proof === "directories";
+          const directoryDelta = directoriesExplained && readNavigationReconciledDirectories(reconciledDirectories)
+            ? reconciledDirectories : undefined;
+          // The list names every difference from the previous publication, so
+          // it also covers a peer that read it and a gap nobody announced.
+          const reconciledRows: NavigationReconciledRows | undefined = !hasDirectoryActivity && delta?.rows.length ? {
+            backend: this.source.backend, rows: delta.rows.map((row) => ({ backend: row.source, threadId: row.id })),
+            ...(directoryGit && gitProofOnly ? { directoryGitChanges: directoryGit.directoryGitChanges } : {}),
+          } : undefined;
+          const explained = complete && !delta?.broadField && !hasDirectoryActivity
+            && (!directories || Boolean(directoryGit && gitProofOnly));
+          const rowDelta = explained && readNavigationReconciledRows(reconciledRows) ? reconciledRows : undefined;
+          const standaloneDirectoryGit = directoryGit && gitProofOnly && !reason ? directoryGit : undefined;
+          const broadField = delta?.broadField ?? directories?.broadField
+            ?? (directoriesExplained && reconciledDirectories && !directoryDelta ? "size" as const : undefined)
+            ?? (explained && reconciledRows && !rowDelta ? "size" as const : undefined);
+          const gapSources = [...new Set(gaps.map((gap): NavigationReconciliationGapSource =>
+            gap === "overlay" || gap === "saved" || gap === "checkout" || gap === "geometry" ? gap : "provider"))];
           this.source.notify(undefined, { localOnly: !staleServedToFederation && !unannouncedGap,
-            ...(directoryGit ? { directoryGit } : {}),
+            ...(directoryDelta
+              ? { directoryDelta: { reconciledDirectories: directoryDelta } }
+              : rowDelta
+                ? { rowDelta: { reconciledRows: rowDelta } }
+                : standaloneDirectoryGit ? { directoryGit: standaloneDirectoryGit } : {}),
             reconciliation: { producer: "owner-reconcile", reason: reason ?? directories!.reason, gap: gaps.length > 0 || unannouncedGap,
-              proof: directories?.directoryGit && !directoryGit ? "unusable" : directories?.proof ?? "none",
-              proofKeys: directories?.proofKeys ?? 0 } });
+              proof: directoryDelta ? "directories"
+                : rowDelta ? "rows"
+                : reason ? "none"
+                : directories?.activityKeys?.length && !directoryDelta ? "unusable"
+                : directories?.directoryGit && !standaloneDirectoryGit ? "unusable"
+                : directories?.proof ?? "none",
+              proofKeys: directoryDelta ? directoryDelta.directoryKeys.length
+                : rowDelta ? rowDelta.rows.length
+                : reason ? 0
+                : directories?.proofKeys ?? 0,
+              ...(gapSources.length ? { gapSources } : {}), ...(broadField ? { broadField } : {}) } });
         }
       }
     }
@@ -1232,8 +1448,13 @@ export class LiveNavigationIndex {
             if (this.directoryMembership?.canRecount(summary)) recalculateLatest.add(position);
             else geometry = true;
           }
-          patch.directories.set(position, { latestUpdatedAt: Math.max(directory.latestUpdatedAt ?? 0, row.updatedAt ?? 0),
-            needsAttentionCount: directory.needsAttentionCount + Number(row.inbox.inInbox) - Number(previous.inbox.inInbox) });
+          const nextLatest = Math.max(directory.latestUpdatedAt ?? 0, row.updatedAt ?? 0);
+          patch.directories.set(position, {
+            latestUpdatedAt: nextLatest === 0 && directory.latestUpdatedAt === undefined
+              ? undefined
+              : nextLatest,
+            needsAttentionCount: directory.needsAttentionCount + Number(row.inbox.inInbox) - Number(previous.inbox.inInbox),
+          });
         }
       }
       if (row) {

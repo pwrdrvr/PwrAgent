@@ -330,6 +330,9 @@ export function useQueuedTurnRelease(params: {
                   ...(reviewCommand.reviewer.reasoningEffort
                     ? { reasoningEffort: reviewCommand.reviewer.reasoningEffort }
                     : {}),
+                  ...(reviewCommand.reviewer.cyberAccessProgram
+                    ? { cyberAccessProgram: reviewCommand.reviewer.cyberAccessProgram }
+                    : {}),
                 }
               : {
                   ...(releaseThread.model ? { model: releaseThread.model } : {}),

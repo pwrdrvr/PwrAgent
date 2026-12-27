@@ -1,3 +1,4 @@
+import { messageOriginForInboundEvent } from "./messaging-command-helpers";
 import { MessagingThreadSettings } from "./messaging-thread-settings";
 import { MessagingOutboundDelivery, type MessagingControllerDeliveryBudgetEvent, type MessagingReplyReceiptRequest } from "./messaging-outbound-delivery";
 import type { MessagingDeliveryRecord, MessagingReplyReceipt, MessagingReplyReceiptReason } from "./messaging-migrations";
@@ -988,6 +989,7 @@ export class MessagingController {
       cycleStreamingResponseMode: (...args) => this.threadSettings.cycleStreamingResponseMode(...args),
       requirePermission: (...args) => this.accessControl.requirePermission(...args),
       requireFullAccessReply: (...args) => this.accessControl.requireFullAccessReply(...args),
+      clearedForFullAccess: (...args) => this.accessControl.clearedForFullAccess(...args),
       requireRemoteScopeForBinding: (...args) => this.accessControl.requireRemoteScopeForBinding(...args),
       get bindingService() { return controller.bindingService; },
       defaultAgentRouteBinding: (...args) => this.defaultAgentRouteBinding(...args),
@@ -1090,7 +1092,7 @@ export class MessagingController {
       requireRemoteScopeForBinding: (...args) => this.accessControl.requireRemoteScopeForBinding(...args),
       isTurnOccupied: (...args) => this.inboundTurns.isTurnOccupied(...args),
       resolveSteerableActiveTurn: (...args) => this.resolveSteerableActiveTurn(...args),
-      rememberHumanMessagingSource: (...args) => this.rememberHumanMessagingSource(...args),
+      contactMessageOrigin: (...args) => this.contactMessageOrigin(...args),
       startPreparedInput: (...args) => this.inboundTurns.startPreparedInput(...args),
       isChannelInScope: (...args) => this.isChannelInScope(...args),
       agentMessagingOriginForPendingIntent: (...args) => this.agentMessagingOriginForPendingIntent(...args),
@@ -1226,7 +1228,7 @@ export class MessagingController {
       detachBinding: (...args) => this.bindingService.detachBinding(...args),
       presentResumeBrowser: (...args) => this.browse.presentResumeBrowser(...args),
       presentAgentBrowser: (...args) => this.browse.presentAgentBrowser(...args),
-      rememberHumanMessagingSource: (...args) => this.rememberHumanMessagingSource(...args),
+      contactMessageOrigin: (...args) => this.contactMessageOrigin(...args),
       deliver: (...args) => this.deliver(...args),
       newIntentId: (...args) => this.newIntentId(...args),
       shouldHandleAmbientSharedMessage: (...args) => this.inboundTurns.shouldHandleAmbientSharedMessage(...args),
@@ -1353,6 +1355,7 @@ export class MessagingController {
       signalTurnActivity: (...args) => this.signalTurnActivity(...args),
       detachBinding: (...args) => this.bindingService.detachBinding(...args),
       rememberHumanMessagingSource: (...args) => this.rememberHumanMessagingSource(...args),
+      contactMessageOrigin: (...args) => this.contactMessageOrigin(...args),
       dismissActiveSkillsWorkflow: (...args) => this.dismissActiveSkillsWorkflow(...args),
       clearActiveBindingSubmodeIntent: (...args) => this.bindingService.clearActiveBindingSubmodeIntent(...args),
       presentSkillsBrowser: (...args) => this.presentSkillsBrowser(...args),
@@ -1762,11 +1765,11 @@ export class MessagingController {
       }, entry.pdfAttachments ?? []);
     }
     if (!transition.retire) return;
-    const { entry, outcome: { status, turnId } } = transition.retire;
+    const { entry, outcome: { status, turnId, reason } } = transition.retire;
     entry.status = status === "started" ? "submitted" : status === "cancelled" ? "cancelled" : "failed";
     await this.retireQueuedTurnNotice(entry, status === "started"
       ? "Queued message sent as the next turn."
-      : status === "cancelled" ? "Queued message cancelled." : "Queued message could not start. Check the thread queue.");
+      : status === "cancelled" ? reason ?? "Queued message cancelled." : "Queued message could not start. Check the thread queue.");
     await this.reconcileQueuedAgentMessagingOrigin({
       backend: entry.binding.backend, threadId: entry.binding.threadId,
       update: { status, turnId, queueEntryId: entry.id, origin: "messaging" },
@@ -3868,6 +3871,17 @@ export class MessagingController {
       event: params.event,
       privateResponseRequested: params.privateResponseRequested,
     };
+  }
+
+  /** What the thread's owner needs to run a contact's text with the contact's permissions. */
+  private async contactMessageOrigin(
+    binding: MessagingBindingRecord,
+    event: MessagingInboundEvent | undefined,
+  ): Promise<AppServerThreadMessageOrigin> {
+    if (!event) return messageOriginForInboundEvent(event);
+    const source = this.rememberHumanMessagingSource(binding, event)?.ref;
+    const cleared = await this.accessControl.clearedForFullAccess(event, federationTargetForBinding(binding) !== undefined);
+    return messageOriginForInboundEvent(event, source, cleared);
   }
 
   private rememberHumanMessagingSource(binding: MessagingBindingRecord, event: MessagingInboundEvent): MessagingRequestSource | undefined {

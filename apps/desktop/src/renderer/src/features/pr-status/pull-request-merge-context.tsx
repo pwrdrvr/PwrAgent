@@ -33,6 +33,8 @@ export type PullRequestMergeService = {
     pr: PrSummary;
     method: ThreadTodoMergeMethod;
     rememberMethod: boolean;
+    /** Operator explicitly chose to bypass branch protection / required checks when permitted. */
+    bypassChecks?: boolean;
     /** The open lower layers of the PR's GitHub stack the operator chose to merge with it. */
     mergeOpenLayersBelow?: number[];
   }) => Promise<boolean>;
@@ -111,7 +113,7 @@ export function PullRequestMergeProvider(props: {
   children: ReactNode;
 }) {
   const { desktopApi, showNotice } = props;
-  const merge = useCallback<PullRequestMergeService["merge"]>(async ({ thread, threadLink, pr, method, rememberMethod, mergeOpenLayersBelow }) => {
+  const merge = useCallback<PullRequestMergeService["merge"]>(async ({ thread, threadLink, pr, method, rememberMethod, bypassChecks, mergeOpenLayersBelow }) => {
     const label = `#${pr.number}`;
     // The toast names the thread and the PR as chips that open them; their
     // titles come with the chips' hover cards and the copied notice.
@@ -129,6 +131,7 @@ export function PullRequestMergeProvider(props: {
       if (!desktopApi?.mergeThreadPullRequest) throw new Error("Merging is not available in this window.");
       const result = await desktopApi.mergeThreadPullRequest({
         ...thread, url: pr.url, method, rememberMethod,
+        ...(bypassChecks ? { bypassChecks: true } : {}),
         // A peer's owner takes no choice of lower layers; only a local merge sends one.
         ...(mergeOpenLayersBelow?.length && thread.federationTarget?.scope !== "remote" ? { mergeOpenLayersBelow } : {}),
       });

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FederationStore } from "../storage/federation-store";
 import { StateDb } from "../state/state-db";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
@@ -16,6 +16,25 @@ afterEach(() => {
 });
 
 describe("FederationStore", () => {
+  it("compiles the peer lookup once and reads every change through it", () => {
+    const upsert = (label: string, updatedAt: number) => store.upsertPeer({ updatedAt,
+      peer: { id: "laptop_one", label, role: "client", status: "connected", capabilities: ["remote_window"] } });
+    expect(store.getPeer("laptop_one")).toBeUndefined();
+    upsert("Laptop", 1_000);
+    const prepare = vi.spyOn(stateDb.raw, "prepare");
+    // A replaced `prepare` drops cached statements, so the first read compiles.
+    expect(store.getPeer("laptop_one")).toMatchObject({ label: "Laptop", status: "connected" });
+    const lookups = () => prepare.mock.calls.filter(([sql]) => /FROM federation_peers\s+WHERE peer_id = \?/.test(sql)).length;
+    const compiled = lookups();
+    for (let i = 0; i < 20; i++) store.getPeer("laptop_one");
+    expect(lookups()).toBe(compiled);
+    upsert("Renamed", 2_000);
+    expect(store.getPeer("laptop_one")?.label).toBe("Renamed");
+    // Authorization reads this row, so a revocation must apply to the next read.
+    store.revokePeer("laptop_one", 3_000);
+    expect(store.getPeer("laptop_one")).toMatchObject({ status: "revoked", revokedAt: 3_000 });
+  });
+
   it("persists peer metadata and filters revoked peers by default", () => {
     store.upsertPeer({
       updatedAt: 1_000,

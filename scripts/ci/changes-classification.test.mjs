@@ -114,10 +114,42 @@ const paths = [
   { path: "apps/ios/Web/style.css", product: false, ios: true },
   { path: "scripts/connect-iphone.test.ts", product: false, ios: true },
   { path: "scripts/connect-iphone-images.test.ts", product: false, ios: true },
+  { path: "scripts/connect-iphone-saved.test.ts", product: false, ios: true },
+  { path: "scripts/connect-ios-saved.property.test.mjs", product: false, ios: true },
+  { path: "scripts/connect-ios-saved.dst.property.test.mjs", product: false, ios: true },
+  { path: "scripts/connect-ios-screens.dst.property.test.mjs", product: false, ios: true },
+  { path: "scripts/ios-saved.test.mjs", product: false, ios: true },
+  { path: "scripts/ios-saved-fixture.mjs", product: false, ios: true },
+  { path: "scripts/fixtures/ios-saved-main.swift", product: false, ios: true },
   { path: "scripts/connect-ios-images.test.mjs", product: false, ios: true },
+  { path: "scripts/connect-ios-settings.test.mjs", product: false, ios: true },
+  { path: "scripts/connect-ios-settings.dst.property.test.mjs", product: false, ios: true },
+  { path: "scripts/connect-iphone-settings.test.ts", product: false, ios: true },
+  { path: "scripts/connect-ios-carriers.property.test.mjs", product: false, ios: true },
+  { path: "scripts/connect-ios-recovery.dst.property.test.mjs", product: false, ios: true },
+  { path: "scripts/ios-connect.test.mjs", product: false, ios: true },
+  { path: "scripts/fixtures/ios-connect-main.swift", product: false, ios: true },
+  { path: "scripts/fixtures/ios17-webkit.js", product: false, ios: true },
+  { path: "scripts/connect-iphone-relay.test.ts", product: false, ios: true },
   { path: "scripts/connect-ios-draft-images.dst.property.test.mjs", product: false, ios: true },
+  { path: "scripts/connect-ios-inbox.test.mjs", product: false, ios: true },
+  { path: "scripts/connect-ios-inbox.property.test.mjs", product: false, ios: true },
+  { path: "scripts/connect-ios-inbox-detail.property.test.mjs", product: false, ios: true },
+  { path: "scripts/ios-inbox-fixture.mjs", product: false, ios: true },
+  { path: "scripts/connect-ios-workflows.test.mjs", product: false, ios: true },
+  { path: "scripts/connect-ios-todo-card.property.test.mjs", product: false, ios: true },
+  { path: "scripts/connect-ios-gateway.dst.property.test.mjs", product: false, ios: true },
+  { path: "scripts/connect-ios-seams.dst.property.test.mjs", product: false, ios: true },
+  { path: "scripts/ios-workflow-fixture.mjs", product: false, ios: true },
+  { path: "scripts/connect-ios-voice.test.mjs", product: false, ios: true },
+  { path: "scripts/connect-ios-voice.dst.property.test.mjs", product: false, ios: true },
+  { path: "scripts/connect-voice-line.dst.property.test.mjs", product: false, ios: true },
+  { path: "scripts/ios-voice-fixture.mjs", product: false, ios: true },
   { path: "scripts/connect-ios.test.mjs", product: false, ios: true },
   { path: "scripts/connect-ios.property.test.mjs", product: false, ios: true },
+  { path: "scripts/connect-ios-launch.property.test.mjs", product: false, ios: true },
+  { path: "scripts/connect-ios-transcript.property.test.mjs", product: false, ios: true },
+  { path: "scripts/connect-ios-times.property.test.mjs", product: false, ios: true },
   { path: "apps/ios/README.md", product: false },
   { path: "apps/ios/package.json", product: true, ios: true },
   { path: "apps/ios-other/AppIcon.png", product: true },
@@ -261,9 +293,10 @@ it("runs both job groups for every shared input to the actual Safari bundle on P
   }
 });
 
-it("keeps syntax and script lint in the required iPhone job when the workspace skips Lint", () => {
+it("keeps lint and typechecking in the required iPhone job when the workspace skips Lint", () => {
   const job = jobSection("ios");
   expect(job).toContain("if: needs.changes.outputs.code_impacting == 'false'");
+  expect(job).toContain("node node_modules/typescript-native/bin/tsc --project apps/ios");
   for (const check of ["oxlint", "property-budget", "codex-storage"]) {
     expect(job).toContain(`pnpm lint:${check}`);
   }

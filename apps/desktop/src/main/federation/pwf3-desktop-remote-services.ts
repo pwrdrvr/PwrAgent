@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import type { FederationInstanceId, FederationThreadSelection, ReadOutpostHostPolicyResponse } from "@pwragent/shared/contracts/federation";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { ThreadEvent } from "@pwragent/shared/contracts/pwf3-registry";
-import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_SHORT_LIVED_SERVERS_VERSION, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { type Dispatch, type DomainRead, type Lookup, type Receipt, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
@@ -21,6 +21,7 @@ import { omitUndefinedFields } from "./pwf3-desktop-domain-adapter";
 
 type NativeClient = {
   peer: string;
+  threadsVersion: number;
   read<Q extends DomainRead>(query: Q, signal?: AbortSignal): Promise<import("../app-server/pwf3-domain-dispatch").QueryResult<Q["tag"]>>;
   command(input: Dispatch, signal?: AbortSignal): Promise<Receipt>;
   receipt(lookup: Lookup, signal?: AbortSignal): Promise<Receipt>;
@@ -251,6 +252,72 @@ export async function requestNativeAgentNotifications(
   return unsupportedOperation(operation);
 }
 
+function decodeNativeSetupProposal(
+  raw: import("@pwragent/shared/contracts/pwf3-schema").Infer<typeof work.setupProposalsReply>["value"]["proposals"][number],
+): import("@pwragent/shared/setup-proposal").SetupProposal {
+  const decodeChange = (
+    change: typeof raw.plan.changes[number],
+  ): import("@pwragent/shared/setup-proposal").FactorySetupPlan["changes"][number] => ({
+    grant: change.grant,
+    setting: change.setting,
+    before: change.before,
+    after: change.after,
+  });
+  const decodeReadback = (
+    rows: NonNullable<typeof raw.outcome>["readback"],
+  ): import("@pwragent/shared/setup-proposal").FactorySetupOutcome["readback"] =>
+    rows.map(({ setting, value }) => ({ setting, value }));
+  const { optIns, ...planRest } = raw.plan;
+  const { outcome, applied, ...proposalRest } = raw;
+  return {
+    ...proposalRest,
+    plan: {
+      ...planRest,
+      changes: raw.plan.changes.map(decodeChange),
+      ...(optIns ? { optIns: optIns.map(decodeChange) } : {}),
+    },
+    ...(outcome ? { outcome: { ...outcome, readback: decodeReadback(outcome.readback) } } : {}),
+    ...(applied ? { applied: { ...applied, readback: decodeReadback(applied.readback) } } : {}),
+  };
+}
+
+export async function requestNativeSetupProposalsList(
+  client: NativeClient,
+): Promise<import("@pwragent/shared/setup-proposal").SetupProposalListResponse> {
+  const selector = work.setupProposalsRequest.parse({ kind: "list", value: {} }, "encode", []).value;
+  const result = await client.read({ tag: "setup.proposals", selector });
+  if (result.kind !== "list") throw new CommandError(E.ERR_INVALID_REQUEST);
+  return {
+    proposals: result.value.proposals.map(decodeNativeSetupProposal),
+    ownerNow: result.value.ownerNow,
+  };
+}
+
+export async function requestNativeSetupProposalDecide(
+  client: NativeClient,
+  decision: import("@pwragent/shared/setup-proposal").SetupProposalDecision,
+): Promise<import("@pwragent/shared/setup-proposal").SetupProposalDecideResponse> {
+  const value = omitUndefinedFields(decision);
+  const typedInput = work.setupDecideRequest.parse({ kind: decision.action, value }, "encode", []).value;
+  const receipt = await client.command({
+    ...admission(client.peer),
+    tag: "setup.decide",
+    target: { owner: client.peer },
+    typedInput,
+  });
+  if (receipt.tag !== "setup.decide" || receipt.outcome !== "completed" || receipt.result?.kind !== decision.action) {
+    // Only a receipt of failed or cancelled proves that the owner changed nothing.
+    const uncertain = receipt.outcome !== "failed" && receipt.outcome !== "cancelled";
+    throw Object.assign(new Error(uncertain
+      ? "The owner may have applied this decision. Check the proposal before you decide again."
+      : `The owner refused to ${decision.action} this proposal. It may have changed since you opened it.`), { uncertain });
+  }
+  return {
+    proposal: decodeNativeSetupProposal(receipt.result.value.proposal),
+    ownerNow: receipt.result.value.ownerNow,
+  };
+}
+
 export async function requestNativeResourceCheckout<T>(
   client: NativeClient & { localInstanceId: string },
   rawRequest: unknown,
@@ -351,7 +418,9 @@ export async function requestNativeMessagingOriginals(
 }
 
 export async function listNativeThreadServers(client: NativeClient, thread: ServiceThread, signal: AbortSignal) {
-  const { servers } = await client.read({ tag: "tcp.servers", selector: thread }, signal);
+  const { servers } = await client.read({
+    tag: "tcp.servers", selector: { ...thread, ...(client.threadsVersion >= PWF3_SHORT_LIVED_SERVERS_VERSION && { shortLived: true as const }) },
+  }, signal);
   return servers;
 }
 
@@ -592,11 +661,21 @@ export class NativeEventSubscriptionManager {
         () => {
           if (this.peers.get(peerId) !== existing || existing.get(key) !== sub) return;
           // A one-turn snapshot cannot replace the renderer's transcript.
-          // Invalidate the cached view before committing its cursor.
-          this.hooks.onStreamCleared(peerId);
+          // Invalidate only this thread's cached view before committing its cursor;
+          // navigation, todo, and operator streams run on independent PWF3 topics,
+          // so keep peer-wide stream readiness intact across thread-scoped SUB_RESETs.
           this.hooks.onEvent({
             backend: thread.backend, federationTarget: { scope: "remote", instanceId: peerId },
-            notification: { method: "federation/eventStream/changed", params: { instanceId: peerId, epoch: randomUUID() } },
+            notification: {
+              method: "federation/eventStream/changed",
+              params: {
+                instanceId: peerId,
+                epoch: randomUUID(),
+                threadId: thread.threadId,
+                navigationContinuous: true,
+                fullNavigationContinuous: true,
+              },
+            },
           });
         },
         () => {

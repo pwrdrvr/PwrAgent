@@ -3,9 +3,10 @@ import {
   authorizePwf3Operation, getPwf3Operation, PeerRole, route as routeSchema,
   validatePwf3Request, validatePwf3Response, validatePwf3StreamItem,
   type Operation, type Dispatch, type Lookup, type DomainRead, type Receipt,
-  type describe, type detail, type history, type historyWindow,
+  type describe, type detail, type history, type latestHistoryWindow,
 } from "@pwragent/shared/contracts/pwf3-registry";
-import { decodeValue, encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
+import { withPullRequestThreadsVersion } from "@pwragent/shared/contracts/pwf3-navigation-fields";
+import { decodeValue, encodeValue, projectValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import { failure } from "../pwf3/cbor";
 import { connectLeg, connectLinkScopes, connectNavigationVersion } from "./connect-route";
 import type { Session } from "./session";
@@ -14,13 +15,15 @@ type Direction = "incoming" | "outgoing";
 export type NativeRoute = Infer<typeof routeSchema>;
 interface Contracts {
   "thread.describe": [Infer<typeof describe>, Infer<typeof detail>];
-  "thread.history": [Infer<typeof history>, Infer<typeof historyWindow>];
+  "thread.history": [Infer<typeof history>, Infer<typeof latestHistoryWindow>];
   "command.dispatch": [Dispatch, Receipt];
   "command.receipt": [Lookup, Receipt];
   "domain.read": [DomainRead, unknown];
 }
 type Request<M extends string> = M extends keyof Contracts ? Contracts[M][0] : unknown;
 type Response<M extends string> = M extends keyof Contracts ? Contracts[M][1] : unknown;
+
+export type ReplyDropped = (operation: string, dropped: readonly string[]) => void;
 
 export interface NativeCall<M extends string = string> {
   method: M;
@@ -29,6 +32,7 @@ export interface NativeCall<M extends string = string> {
   request: Request<M>;
   features: bigint;
   navigationVersion?: number;
+  threadsVersion?: number;
   route?: NativeRoute;
   /** Which leg of a phone's routed CONNECT call this is. */
   connect?: "phone" | "owner";
@@ -98,7 +102,7 @@ function decodeConnect(session: Session, direction: Direction, method: string, p
   wireRoute: DetCbor): Pwf3IpcResult<NativeCall> | undefined {
   // Decode a route once, and only for a method a phone could route.
   if (method !== "collection.read" && method !== "command.dispatch" && method !== "command.receipt"
-    && method !== "connect.image") return;
+    && method !== "connect.image" && method !== "connect.inbox") return;
   const leg = connectLeg(session, direction === "incoming", method, params, decodeValue(routeSchema, wireRoute));
   if (!leg) return;
   const { kind: connect, grants, version } = leg;
@@ -115,7 +119,8 @@ function decodeConnect(session: Session, direction: Direction, method: string, p
     requiredGrantScopes: connectLinkScopes(scopes),
   };
   const request = validatePwf3Request(method, params);
-  return { ok: true, value: { method, operation, params, request, features: session.features, navigationVersion, connect } };
+  const threadsVersion = session.profiles?.get(Pwf3ProfileId.THREADS_CORE) ?? 0;
+  return { ok: true, value: { method, operation, params, request, features: session.features, navigationVersion, threadsVersion, connect } };
 }
 
 // Values here are the inner RPC_REQ.params, RPC_OK.result and RPC_STREAM_ITEM.item.
@@ -128,6 +133,7 @@ export function decodeNativeRequest(session: Session, direction: Direction, meth
     const connect = wireRoute === undefined ? undefined : decodeConnect(session, direction, method, params, wireRoute);
     if (connect) return connect;
     const navigationVersion = wireRoute === undefined ? session.profiles?.get(1) : undefined;
+    const threadsVersion = session.profiles?.get(Pwf3ProfileId.THREADS_CORE) ?? 0;
     const operation = family(method)?.resolve(params, navigationVersion);
     if (operation?.lane !== 2) return failure(E.ERR_INVALID_REQUEST);
     if (wireRoute !== undefined && (operation.requiresConnectIngress || operation.requiresConnectOwner)) return failure(E.ERR_SCOPE_DENIED);
@@ -135,7 +141,7 @@ export function decodeNativeRequest(session: Session, direction: Direction, meth
     const code = authorizeNative(session, direction, method, params, route);
     if (code) return failure(code);
     const request = validatePwf3Request(method, params);
-    return { ok: true, value: { method, operation, params, request, features: session.features, navigationVersion, route } };
+    return { ok: true, value: { method, operation, params, request, features: session.features, navigationVersion, threadsVersion, route } };
   } catch {
     return failure(E.ERR_INVALID_REQUEST);
   }
@@ -169,13 +175,16 @@ export function decodeNativeResponse(call: NativeCall, wire: DetCbor, stream = f
 }
 
 export function encodeNativeResponse<M extends string>(call: NativeCall<M>,
-  response: Response<NoInfer<M>>): Pwf3IpcResult<DetCbor>;
-export function encodeNativeResponse(call: NativeCall, response: unknown, stream: boolean): Pwf3IpcResult<DetCbor>;
-export function encodeNativeResponse(call: NativeCall, response: unknown, stream = false): Pwf3IpcResult<DetCbor> {
+  response: Response<NoInfer<M>>, stream?: false, onDropped?: ReplyDropped): Pwf3IpcResult<DetCbor>;
+export function encodeNativeResponse(call: NativeCall, response: unknown, stream: boolean, onDropped?: ReplyDropped): Pwf3IpcResult<DetCbor>;
+export function encodeNativeResponse(call: NativeCall, response: unknown, stream = false, onDropped?: ReplyDropped): Pwf3IpcResult<DetCbor> {
   try {
     const schema = stream ? call.operation.streamItemSchema : call.operation.responseSchema;
     if (!schema) return failure(E.ERR_INVALID_REQUEST);
-    const value = encodeValue(schema, response);
+    // The local reply can carry fields the wire has no key for. They stay
+    // here, and the closed schema still checks every byte that leaves.
+    const { wire: value, dropped } = withPullRequestThreadsVersion(call.threadsVersion, () => projectValue(schema, response));
+    if (dropped.length) onDropped?.(String(call.operation.variant ?? call.method), dropped);
     const checked = decodeNativeResponse(call, value, stream);
     return checked.ok ? { ok: true, value } : checked;
   } catch {

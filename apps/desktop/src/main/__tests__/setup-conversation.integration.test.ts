@@ -4,6 +4,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { expect, it, vi } from "vitest";
 import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { AssignedAgentStore } from "@pwragent/sqlite-storage/assigned-agent-store";
@@ -39,7 +40,7 @@ it("takes an ordinary MCP request through a durable one-use approval and reports
     .mockResolvedValue({ threadId: "restricted" });
   const wake = vi.spyOn(registry, "deliverOwnerWakeup");
   const client = new Client({ name: "ordinary-thread", version: "1" });
-  const projectKey = "directory:" + nonRepositoryCwd;
+  const projectKey = "directory:" + canonicalizeNavigationPath(nonRepositoryCwd);
   const initial = '# Keep my settings\n[factory]\nrequire_exact_head_review = false\n\n[[factory.projects]]\n'
     + "project_key = " + JSON.stringify(projectKey) + '\ntracked = true\nworkflow = "pr-early"\n';
   const configPath = path.join(tempDir, "config.toml");
@@ -60,9 +61,9 @@ it("takes an ordinary MCP request through a durable one-use approval and reports
     readRegisteredPolicy: async () => registered,
     environment: async () => environment(),
     head: async () => "b".repeat(40), skills: async () => installedSkills,
-    async save({ assignment, revision, grants, decisionRevision, preserveTracking }) {
+    async save({ assignment, revision, grants, decisionRevision, preserveTracking, fleetScope }) {
       await settings.write({ factory: { projectWorkflow: { projectKey, assignment } } }, ["factory"], {
-        expectedFactoryRevision: revision, operatorGrants: grants, expectedDecisionRevision: decisionRevision,
+        expectedFactoryRevision: revision, fleetScope, operatorGrants: grants, expectedDecisionRevision: decisionRevision,
         operatorTracking: preserveTracking,
       });
     },

@@ -281,7 +281,16 @@ export class HeadlessAutomationTurns {
     // Tool calls can arrive before turn/start returns. Install the scoped
     // authorization before allowing the runtime to execute any tools.
     this.headlessAutomationTurns.set(pendingKey, record);
-    for (const registration of mcp?.registrations ?? []) registration.bindThread(headlessThread.threadId);
+    if (mcp) {
+      const granted = new Set(mcp.grantedConnectionIds);
+      for (const registration of mcp.registrations) {
+        registration.bindThread(headlessThread.threadId, {
+          backend: agentBackend,
+          threadId: params.agentThreadId,
+          granted: granted.has(registration.server.name),
+        });
+      }
+    }
     let turn: Awaited<ReturnType<BackendClient["startTurn"]>>;
     try {
       const start = async (retry: boolean) => {

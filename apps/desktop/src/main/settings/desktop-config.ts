@@ -241,7 +241,7 @@ import {
 } from "./factory-project-policy";
 import { factoryFleetEdits, readFactoryFleetConfig } from "./factory-fleet-config";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
-import { factoryDecisionBinding, factorySettingsRevision } from "./factory-project-automation";
+import { factoryDecisionBinding, factorySettingsRevision, FactorySetupConflict, type FactorySetupFleetScope } from "./factory-project-automation";
 import { factoryProjectWorkflowEdits, factoryWorkflowLibraryEdits, readFactoryWorkflowLibrary } from "./factory-workflow-config";
 import { resolveActiveProfilePath } from "../profile";
 import {
@@ -290,6 +290,7 @@ export type DesktopSettingsConfig = {
   general?: {
     confirmQuitWithInProgressThreads?: boolean;
     attentionPromoteOnTurnEnd?: boolean;
+    operatorRequestNotices?: boolean;
     pinnedThreadsOnTop?: boolean;
     autoFixReviews?: boolean;
     passSetupVariablesToAgents?: boolean;
@@ -408,6 +409,7 @@ export type DesktopSettingsConfig = {
     editedFilesDock?: string;
     actionRunsDock?: string;
     launchpadConnectionsDock?: string;
+    threadPortsDock?: string;
     logs?: Partial<DesktopLogsViewerPreferences>;
   };
   federation?: {
@@ -419,6 +421,8 @@ export type DesktopSettingsConfig = {
     directConnections?: boolean;
     /** Whether PwrDrvr Connect is tried after or before the configured endpoints. */
     pwrdrvrConnectRoute?: DesktopPwrDrvrConnectRoute;
+    /** `pwrdrvr_connect_phones`: approved iPhones may arrive over PwrDrvr Connect, without Cloudflare. */
+    pwrdrvrConnectPhones?: boolean;
     /** Whether native QUIC links rank split-tunnel VPN paths below (`avoid`) or above (`prefer`) direct WAN. */
     vpnPreference?: DesktopFederationVpnPreference;
     /** Another Connect service, for development. */
@@ -826,6 +830,7 @@ export function acpAgentEnabledFor(
 
 export type FactorySetupWriteGuard = {
   expectedFactoryRevision: string;
+  fleetScope?: FactorySetupFleetScope;
   operatorGrants?: readonly import("@pwragent/shared/setup-proposal").FactorySetupGrant[];
   operatorTracking?: boolean;
   expectedDecisionRevision?: string;
@@ -1266,6 +1271,12 @@ export function desktopSettingsPatchToEdits(
     set(
       ["general", "attention_promote_on_turn_end"],
       patch.general.attentionPromoteOnTurnEnd,
+    );
+  }
+  if (patch.general?.operatorRequestNotices !== undefined) {
+    set(
+      ["general", "operator_request_notices"],
+      patch.general.operatorRequestNotices,
     );
   }
   if (patch.general?.pinnedThreadsOnTop !== undefined) {
@@ -1920,6 +1931,13 @@ export function desktopSettingsPatchToEdits(
       set(["ui", "launchpad_connections_dock"], patch.ui.launchpadConnectionsDock);
     }
   }
+  if (patch.ui?.threadPortsDock !== undefined) {
+    if (patch.ui.threadPortsDock === "header") {
+      edits.push({ op: "delete", path: ["ui", "thread_ports_dock"] });
+    } else {
+      set(["ui", "thread_ports_dock"], patch.ui.threadPortsDock);
+    }
+  }
   // Help → Logs viewer prefs: same delete-on-default rule, in [ui.logs].
   const logsPatch = patch.ui?.logs;
   if (logsPatch) {
@@ -2128,6 +2146,9 @@ export function desktopSettingsPatchToEdits(
   }
   if (patch.federation?.pwrdrvrConnectRoute !== undefined) {
     set(["federation", "pwrdrvr_connect_route"], patch.federation.pwrdrvrConnectRoute);
+  }
+  if (patch.federation?.pwrdrvrConnectPhones !== undefined) {
+    set(["federation", "pwrdrvr_connect_phones"], patch.federation.pwrdrvrConnectPhones);
   }
   if (patch.federation?.vpnPreference !== undefined) {
     set(["federation", "vpn_preference"], patch.federation.vpnPreference);
@@ -2884,13 +2905,14 @@ function factorySettingsEdits(
     if (setup && setup.expectedFactoryRevision !== factorySettingsRevision({
       ...readFactoryProjectSettings(currentTables.factory?.projects),
       workflowLibrary: readFactoryWorkflowLibrary(currentTables.factory),
-    }, projectKey)) throw new Error("Project settings changed. Refresh Factory setup.");
+      ...(setup.fleetScope ? readFactoryFleetConfig(currentTables) : {}),
+    }, projectKey, setup.fleetScope)) throw new FactorySetupConflict("Project settings changed. Refresh Factory setup.");
     if (setup?.expectedDecisionRevision !== undefined) {
       const config = normalizeDesktopConfig(currentTables);
       const model = assignment.automation?.models.decision;
       const current = factoryDecisionBinding(model === OPENAI_DECISIONS_MODEL, config.models, config.apiKeys?.keys);
       if (current?.accountRevision !== setup.expectedDecisionRevision || current.model !== model) {
-        throw new Error("The decision account changed. Preview Factory setup again.");
+        throw new FactorySetupConflict("The decision account changed. Preview Factory setup again.");
       }
     }
     edits.push(...factoryProjectWorkflowEdits(
@@ -3157,6 +3179,7 @@ function normalizeDesktopConfig(
       attentionPromoteOnTurnEnd: readBoolean(
         general?.attention_promote_on_turn_end,
       ),
+      operatorRequestNotices: readBoolean(general?.operator_request_notices),
       pinnedThreadsOnTop: readBoolean(general?.pinned_threads_on_top),
       autoFixReviews: readBoolean(general?.auto_fix_reviews),
       passSetupVariablesToAgents: readBoolean(
@@ -3374,6 +3397,7 @@ function normalizeDesktopConfig(
       editedFilesDock: readString(ui?.edited_files_dock),
       actionRunsDock: readString(ui?.action_runs_dock),
       launchpadConnectionsDock: readString(ui?.launchpad_connections_dock),
+      threadPortsDock: readString(ui?.thread_ports_dock),
       logs: readLogsViewerConfig(uiLogs),
     },
     federation: {
@@ -3383,6 +3407,7 @@ function normalizeDesktopConfig(
       directConnections: readBoolean(federation?.direct_connections),
       pwrdrvrConnectRoute: isDesktopPwrDrvrConnectRoute(federation?.pwrdrvr_connect_route)
         ? federation.pwrdrvr_connect_route : undefined,
+      pwrdrvrConnectPhones: readBoolean(federation?.pwrdrvr_connect_phones),
       vpnPreference: isDesktopFederationVpnPreference(federation?.vpn_preference)
         ? federation.vpn_preference : undefined,
       pwrdrvrConnectOrigin: readString(federation?.pwrdrvr_connect_origin),
@@ -3977,6 +4002,7 @@ const GENERAL_CONFIG_PRUNERS: FieldPruner<
 > = {
   confirmQuitWithInProgressThreads: keepDefined,
   attentionPromoteOnTurnEnd: keepDefined,
+  operatorRequestNotices: keepDefined,
   pinnedThreadsOnTop: keepDefined,
   autoFixReviews: keepDefined,
   passSetupVariablesToAgents: keepDefined,

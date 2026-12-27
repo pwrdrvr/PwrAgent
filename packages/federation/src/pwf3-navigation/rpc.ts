@@ -1,5 +1,5 @@
 import {
-  Pwf3CollectionId as Id, Pwf3CoreFeature, Pwf3ProfileId, unsupportedInventoryScope, WireErrorCode as E, wireRetryable,
+  Pwf3CollectionId as Id, Pwf3CoreFeature, Pwf3GrantScope, Pwf3ProfileId, PWF3_LENS_RANGE_VERSION, unsupportedInventoryScope, WireErrorCode as E, wireRetryable,
   type CollectionRead, type CollectionResponse, type DetCbor, type Pwf3IpcResult,
 } from "@pwragent/shared/contracts/pwf3";
 import { decodeCollectionResponse, validTotalHint } from "../pwf3/budget-encoder";
@@ -7,6 +7,7 @@ import { failure } from "../pwf3/cbor";
 import { decodeWireError, encodeWireError, type Pwf3Frame } from "../pwf3/codec";
 import { fields, type Session } from "../pwf3-transport/session";
 import { PeerRole, route as routeSchema, collections } from "@pwragent/shared/contracts/pwf3-registry";
+import { stripV11PullRequestFromDesktopEntry } from "@pwragent/shared/contracts/pwf3-navigation-fields";
 import { decodeValue, SchemaError } from "@pwragent/shared/contracts/pwf3-schema";
 import { collectionRule, denied } from "./policy";
 import { body, readRequest, record, requestMap, responseMap, tuple, uint } from "./wire";
@@ -27,12 +28,34 @@ function inspectionError(session: Session, request: CollectionRead, mask: bigint
 }
 
 function negotiated(session: Session, request: CollectionRead): CollectionRead {
-  if (!request.known_baseline || (session.features & Pwf3CoreFeature.CORE_COLLECTION_DELTA)) return request;
-  return { ...request, known_baseline: undefined };
+  if (!request.known_baseline && !request.known_range) return request;
+  if (!(session.features & Pwf3CoreFeature.CORE_COLLECTION_DELTA)) {
+    return { ...request, known_baseline: undefined, known_range: undefined };
+  }
+  // Each relay negotiates its own onward link. A shorter reply is valid.
+  if (request.known_range && (session.profiles?.get(Pwf3ProfileId.THREADS_CORE) ?? 0) < PWF3_LENS_RANGE_VERSION) {
+    return { ...request, known_range: undefined };
+  }
+  return request;
 }
 
 // Only a successful, bounded codec decode supplies this evidence. Never
 // accept admission metadata from a peer or serialize it into a request.
+const deltaPages = new WeakMap<CollectionResponse, {
+  link: WeakRef<Session>;
+  git: bigint;
+  current?: CollectionRoute["current"];
+}>();
+export function collectionDeltaGrant(result: CollectionResponse) {
+  const grant = deltaPages.get(result);
+  return grant && (() => {
+    const session = grant.link.deref();
+    return !!session && !session.signal.aborted && !denied(session, Id.THREAD_LIST, session.peerReceiveScopes)
+      && (session.peerReceiveScopes & grant.git) === grant.git
+      && (!grant.current || grant.current(session));
+  });
+}
+
 const admittedPages = new WeakMap<CollectionResponse, Uint8Array>();
 export function admittedCollectionPage(result: CollectionResponse) {
   return admittedPages.get(result);
@@ -47,6 +70,8 @@ export interface CollectionRoute {
   effectiveScopeMask?: bigint;
   // Only a gateway that authenticated path[0] itself may attest this.
   delegatedCaller?: string;
+  // Local selection guard for retained replies. Never sent on the wire.
+  current?: (session: Session) => boolean;
 }
 
 export function outgoingRoute(session: Session, route?: CollectionRoute) {
@@ -89,7 +114,7 @@ function nativeScope({ collection_id: id, scope_params: scope }: CollectionRead)
 function inventoryRequest(request: CollectionRead) {
   const { collection_id: id, scope_params: scope } = request;
   if (!(scope instanceof Map)) return request;
-  if ((id === Id.PEER_DIRECTORY && scope.get(1) === "visible") || (id === Id.PROJECT_DIRS && scope.get(1) === "roots")
+  if ((id === Id.PEER_DIRECTORY && scope.get(1) === "visible") || (id === Id.PROJECT_DIRS && scope.get(1) === "roots" && !scope.has(2))
     || (id === Id.THREAD_LIST && scope.get(1) === "lens" && scope.get(2) === "full"
       && scope.get(3) instanceof Map && record(scope.get(3)).size === 1 && record(scope.get(3)).get(1) === "inventory")) {
     return { ...request, scope_params: null };
@@ -149,7 +174,10 @@ export class CollectionRpc {
     if (this.closed !== undefined) return Promise.resolve(failure(this.closed));
     if (signal.aborted) return Promise.resolve(failure(E.ERR_CANCELLED));
     if (budget <= 0) return Promise.resolve(failure(E.ERR_DEADLINE_EXCEEDED));
-    const error = inspectionError(session, request, session.peerReceiveScopes);
+    // Capture visibility at dispatch. Git access can narrow while a
+    // navigation read remains permitted, including before the reply arrives.
+    const scopes = session.peerReceiveScopes;
+    const error = inspectionError(session, request, scopes);
     if (error) return Promise.resolve(failure(error));
     const id = this.nextId();
     return new Promise(resolve => {
@@ -157,6 +185,11 @@ export class CollectionRpc {
       const finish = (result: Result) => {
         this.pending.delete(id);
         signal.removeEventListener("abort", cancel);
+        if (result.ok && (session.features & Pwf3CoreFeature.CORE_COLLECTION_DELTA)) {
+          deltaPages.set(result.value, {
+            link: new WeakRef(session), git: scopes & Pwf3GrantScope.SCOPE_GIT_READ, current: route?.current,
+          });
+        }
         resolve(result);
       };
       this.pending.set(id, finish);
@@ -186,7 +219,7 @@ export class CollectionRpc {
         const bytes = payload.subarray(2);
         const result = frameType === 2 && payload[0] === 0xa1 && payload[1] === 1
           ? decodeCollectionResponse(bytes) : failure();
-        if (result.ok && (result.value.kind === "Delta" || result.value.kind === "RangeUnchanged")
+        if (result.ok && (result.value.range_pages || result.value.kind === "Delta" || result.value.kind === "RangeUnchanged")
           && !(session.features & Pwf3CoreFeature.CORE_COLLECTION_DELTA)) {
           finish(failure());
           return true;
@@ -210,17 +243,22 @@ export class CollectionRpc {
       const capture = (bytes: Uint8Array) => { page = bytes; };
       const params = record(envelope.get(3));
       const scopedList = request.collection_id === Id.THREAD_LIST && request.scope_params !== null;
+      // CONNECT v10 asks for launch settings with the projects. A computer
+      // that is not serving a phone refuses it with the scope it does not know.
+      const launch = request.collection_id === Id.PROJECT_DIRS && request.scope_params instanceof Map
+        && request.scope_params.get(1) === "roots";
       const delegated = connectOwnerRead(request);
       const target = delegated ? record(request.scope_params).get(3) : undefined;
       if (code) result = failure(code);
       else if (!native && (registeredProjection(request) || envelope.has(5))
-        || [...params.keys()].some(k => k < 1 || k > 8)) result = failure(E.ERR_INVALID_REQUEST);
+        || [...params.keys()].some(k => k < 1 || k > (native && request?.known_range ? 9 : 8))) result = failure(E.ERR_INVALID_REQUEST);
       else if (delegated && (envelope.has(5) || !this.allowsGateway(session, target))) result = failure(E.ERR_SCOPE_DENIED);
       else if (delegated && request.known_rev && (session.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) < 3) {
         result = failure(E.ERR_PROFILE_UNSUPPORTED);
       } else if (delegated && request.known_rev && request.cursor) result = failure(E.ERR_INVALID_REQUEST);
-      else if (!scopedList && unsupportedInventoryScope(request)) result = failure(E.ERR_SCOPE_DENIED);
+      else if (!scopedList && !launch && unsupportedInventoryScope(request)) result = failure(E.ERR_SCOPE_DENIED);
       else {
+        if (launch) decodeValue(collections[Id.PROJECT_DIRS].scope, request.scope_params);
         if (scopedList) decodeValue(collections[Id.THREAD_LIST].scope, request.scope_params);
         if (native) nativeReads.add(request);
         const route = incomingRoute(session, envelope.get(5), inspection(request) ? 3n : collectionRule(request.collection_id)![0]);
@@ -239,7 +277,35 @@ export class CollectionRpc {
         && Object.hasOwn(wireRetryable, error.code) ? error.code as E : undefined;
       result = failure(code ?? (error instanceof SchemaError ? E.ERR_SCOPE_DENIED : request ? E.ERR_INTERNAL : E.ERR_INVALID_REQUEST));
     }
-    if (result.ok) page ??= admittedCollectionPage(result.value);
+    if (result.ok) {
+      const fullThreadList = request?.collection_id === Id.THREAD_LIST
+        && request.scope_params instanceof Map && request.scope_params.get(2) === "full";
+      if (fullThreadList && (session.profiles?.get(Pwf3ProfileId.THREADS_CORE) ?? 0) < 11) {
+        let changed = false;
+        const downgradeRow = (item: DetCbor): DetCbor => {
+          if (!(item instanceof Map) || !item.has(18)) return item;
+          const entry = item.get(18);
+          if (!(entry instanceof Map)) return item;
+          const next = stripV11PullRequestFromDesktopEntry(entry);
+          if (next === entry) return item;
+          changed = true;
+          const copy = new Map(item);
+          copy.set(18, next);
+          return copy;
+        };
+        if (result.value.kind === "Page") {
+          const items = result.value.items.map(downgradeRow);
+          if (changed) {
+            result = { ok: true, value: { ...result.value, items } };
+            page = undefined;
+          }
+        } else if (result.value.kind === "Delta") {
+          const ops = result.value.ops.map(op => op.kind === "Insert" ? { ...op, item: downgradeRow(op.item) } : op);
+          if (changed) result = { ok: true, value: { ...result.value, ops } };
+        }
+      }
+      if (!page) page = admittedCollectionPage(result.value);
+    }
     if (!signal.aborted) {
       session.send({ lane: 2, streamId, flags: 0, frameType: result.ok ? 2 : 3,
         payload: !result.ok ? encodeWireError(result.error)

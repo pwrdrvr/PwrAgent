@@ -5,6 +5,7 @@ import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized
 import type { OverlayStoreLike } from "../state/overlay-store-sqlite";
 import { mockSubAgentReads } from "./helpers/mock-sub-agent-store";
 import { ReplayClient } from "../shell/testing/replay-client";
+import { connectOwnerPort } from "../federation/connect-owner";
 import { ThreadCorrespondenceStore } from "../app-server/thread-correspondence-store";
 
 function createOverlayStoreMock() {
@@ -46,6 +47,34 @@ function createOverlayStoreMock() {
 }
 
 describe("DesktopBackendRegistry replay integration", () => {
+  it("defers command output on the Codex provider read for Connect messages only", async () => {
+    const result = { entries: [], messages: [], pagination: { supportsPagination: true, hasPreviousPage: false } };
+    const codexClient = ReplayClient.fromFixture({
+      metadata: { backend: "codex", scenario: "connect-message-read" },
+      steps: [
+        { id: "initialize", kind: "response", method: "initialize", result: { methods: ["thread/read"] } },
+        { id: "connect", kind: "response", method: "thread/read", result },
+        { id: "ordinary", kind: "response", method: "thread/read", result },
+      ],
+    });
+    const read = vi.spyOn(codexClient, "readThread");
+    const registry = createDesktopBackendRegistry({
+      codexClient, overlayStore: createOverlayStoreMock(), threadTitleGenerationService: null,
+    });
+    try {
+      const owner = connectOwnerPort(registry, {} as Parameters<typeof connectOwnerPort>[1]);
+      const request = { backend: "codex", threadId: "thread", limit: 10, viewOnly: true,
+        includeTurns: true, includeAccounting: false, countsAsActivity: false, preserveAutomaticArchive: true } as const;
+      await owner.read(request);
+      await registry.readThread(request);
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(read.mock.calls[0]![0]).toMatchObject({ threadId: "thread", limit: 10, deferCommandOutput: true });
+      expect(read.mock.calls[1]![0]).not.toHaveProperty("deferCommandOutput");
+    } finally {
+      await registry.close();
+    }
+  });
+
   it("returns each delivery only with its source turn when reading newest and older transcript pages", async () => {
     const source = { backend: "codex" as const, threadId: "sender" };
     const correspondenceStore = new ThreadCorrespondenceStore();

@@ -1,13 +1,14 @@
 import { pathToFileURL } from "node:url";
 import { createHash, generateKeyPairSync, Hash } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { link } from "node:fs/promises";
+import { link, statfs } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
 import { Pwf3CoreFeature, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { pushFederationFile } from "../federation/federation-file-push";
+import { FileStage, FileStagingPool } from "../federation/pwf3-file-stage";
 import { createDesktopEventPublisher } from "../federation/pwf3-desktop-event-publisher";
 import type { Receipt } from "@pwragent/shared/contracts/pwf3-registry";
 import { bindApplication } from "../federation/pwf3-application";
@@ -19,7 +20,7 @@ import { ProductionPolicy } from "../federation/pwf3-production-policy";
 
 vi.mock(import("node:fs/promises"), async original => {
   const fs = await original();
-  return { ...fs, link: vi.fn(fs.link) };
+  return { ...fs, link: vi.fn(fs.link), statfs: vi.fn(fs.statfs) as typeof fs.statfs };
 });
 
 const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest();
@@ -53,6 +54,7 @@ async function endpoint(local: string, next: string) {
     permissions: () => permissions,
     resources: createDesktopResourceAdapter({
       filePushEnabled: () => receiving.enabled,
+      filePushDirectory: () => join(originRoot, "downloads"),
       inbox, retainedMedia, canRead: (viewer, thread) => viewer === "viewer" && thread.threadId === "t",
       registry: {
         resolveThread: vi.fn().mockResolvedValue({ id: "t", source: "codex", linkedDirectories: [{ path: originRoot }] }),
@@ -66,14 +68,15 @@ async function endpoint(local: string, next: string) {
 }
 type Endpoint = Awaited<ReturnType<typeof endpoint>>;
 
-async function connect(a: Endpoint, b: Endpoint, scopes: bigint = 8191n, version = 2, resume = true) {
+async function connect(a: Endpoint, b: Endpoint, scopes: bigint = 8191n, version = 2, resume = true, window = true) {
   const port = (peer: () => Session) => ({
     close() {}, pause() {}, resume() {},
     write(bytes: Buffer, done: () => void) { queueMicrotask(() => { peer().receive(bytes); done(); }); },
   });
   const ready = Promise.withResolvers<void>();
   const options = { scopes, receiveScopes: 0n, profiles: new Map([[2, version], [7, 1]]),
-    features: Pwf3CoreFeature.CORE_NATIVE | (resume ? Pwf3CoreFeature.CORE_BULK_RESUME : 0n) };
+    features: Pwf3CoreFeature.CORE_NATIVE | (window ? Pwf3CoreFeature.CORE_BULK_WINDOW : 0n)
+      | (resume ? Pwf3CoreFeature.CORE_BULK_RESUME : 0n) };
   const pin = { ...a.identity, scopes };
   const remote = { ...b.identity, scopes };
   const server: Session = new Session(port(() => client), { ...b.carrier, ...options, identity: b.identity,
@@ -469,7 +472,7 @@ it.each([1, 2])("recovers a lost file commit reply without committing or deliver
   const consume = () => owner.app.resources.deliverFilePush(links.at(-1)!.server, "viewer", ref, async (bytes, authorize) => {
     await finish.promise;
     authorize();
-    return bytes;
+    return readFileSync(bytes.path);
   });
   const delivery = consume();
   // A late release must not invalidate a claim while the owner writes the file.
@@ -502,21 +505,21 @@ it.each(["uncommitted", "cancel", "reject"] as const)("releases every unclaimed 
   expect(command).toHaveBeenCalledTimes(fault === "reject" ? 9 : 0);
 });
 
-it("hashes each sender prefix byte at most once across two reconnects", async () => {
-  const drops = 2;
+it("retains even the first ACK and hashes each sender prefix byte at most once across reconnects", async () => {
   const { owner, viewer, resources, links } = await topology(1);
   owner.permissions.filePush = owner.receiving.enabled = true;
-  const checkpoint = 1024 * 1024;
-  const bytes = Buffer.alloc(drops * checkpoint + 12345, 42);
+  const chunk = 256 * 1024 - 24;
+  const cuts = [chunk, 6 * chunk];
+  const bytes = Buffer.alloc(8 * chunk + 12345, 42);
   let link: Awaited<ReturnType<typeof connect>> = links[0];
   let disconnected = 0;
   const resumed = new Set<number>();
   const updates = vi.spyOn(Hash.prototype, "update");
   try {
     const ref = await desktopTransfers(resources, "owner").filePush("item.bin", bytes, undefined, {
-      progress(_sent, committed, from) {
+      progress(sent, _committed, from) {
         if (from) resumed.add(from);
-        if (committed > disconnected * checkpoint) {
+        if (sent === cuts[disconnected]) {
           disconnected++;
           link.client.close();
           link.server.close();
@@ -524,11 +527,11 @@ it("hashes each sender prefix byte at most once across two reconnects", async ()
       },
       async reconnect() { link = await connect(viewer, owner); },
     });
-    expect([...resumed]).toEqual(Array.from({ length: drops }, (_, i) => (i + 1) * checkpoint));
+    expect([...resumed]).toEqual(cuts);
     expect(await resources.status(ref)).toEqual({ state: "committed", verifiedOffset: ref.length });
     const scanned = updates.mock.calls.reduce((sum, [input]) => sum + (Buffer.isBuffer(input)
       && input.buffer === bytes.buffer && input.length < bytes.length ? input.length : 0), 0);
-    expect(scanned).toBeLessThanOrEqual(bytes.length);
+    expect(scanned).toBe(cuts.at(-1));
   } finally {
     updates.mockRestore();
   }
@@ -577,21 +580,40 @@ it.each([1, 2])("refuses unsupported file delivery before staging over %i hop(s)
   await expect(send()).resolves.toMatchObject({ purpose: "filePush" });
 });
 
+it("closes the writable stage before attempting publication", async () => {
+  const { owner, resources, links } = await topology(1);
+  owner.permissions.filePush = owner.receiving.enabled = true;
+  const create = vi.spyOn(FileStagingPool.prototype, "create");
+  try {
+    const ref = await desktopTransfers(resources, "owner").filePush("item.bin", data);
+    const disk = await create.mock.results[0].value as FileStage;
+    const directory = join(owner.originRoot, "downloads");
+    const deliver = desktopFilePush(owner.app.resources, () => links[0].server, { directory: () => directory, onCompleted() {} });
+    vi.mocked(link).mockImplementationOnce(async () => {
+      await expect(disk.read(Buffer.alloc(1), 0)).rejects.toMatchObject({ code: "EBADF" });
+      throw Object.assign(new Error("link unsupported"), { code: "ENOTSUP" });
+    });
+    expect(readFileSync((await deliver(viewer, ref)).path)).toEqual(data);
+  } finally {
+    create.mockRestore();
+  }
+});
+
 it("receives on a volume without hard links without replacing an existing destination", async () => {
   const { owner, resources, links } = await topology(1);
   owner.permissions.filePush = true;
   owner.receiving.enabled = true;
-  const directory = realpathSync(owner.originRoot);
+  const directory = join(realpathSync(owner.originRoot), "downloads");
   const onCompleted = vi.fn();
   const deliver = desktopFilePush(owner.app.resources, () => links[0].server, { directory: () => directory, onCompleted });
   const existing = join(directory, "item.bin");
-  writeFileSync(existing, "existing");
   const stage = () => desktopTransfers(resources, "owner").filePush("item.bin", data);
   const ref = await stage();
+  writeFileSync(existing, "existing");
   const unsupported = Object.assign(new Error("link unsupported"), { code: "ENOTSUP" });
-  vi.mocked(link).mockRejectedValueOnce(unsupported).mockRejectedValueOnce(unsupported);
+  vi.mocked(link).mockRejectedValueOnce(unsupported);
   const result = await deliver(viewer, ref);
-  expect(result.path).toEqual(join(directory, "item (1).bin"));
+  expect(result.path).toMatch(/PwrAgent-[^/\\]+[/\\]item\.bin$/);
   expect(readFileSync(existing, "utf8")).toBe("existing");
   expect(readFileSync(result.path)).toEqual(data);
   expect(onCompleted).toHaveBeenCalledExactlyOnceWith("viewer", result);
@@ -606,6 +628,8 @@ it("resumes a downstream interruption and reports waiting before reconnect", asy
   const { owner, resources, links, lastHop } = await topology(2);
   owner.permissions.filePush = owner.receiving.enabled = true;
   const bytes = Buffer.alloc(1500000, 33);
+  const source = join(owner.originRoot, "source.bin");
+  writeFileSync(source, bytes);
   const states: string[] = [];
   let dropped = false;
   let last = links[1].server;
@@ -613,10 +637,10 @@ it("resumes a downstream interruption and reports waiting before reconnect", asy
     async command(request) {
       if (request.tag !== "file.push") throw Error("wrong command");
       const result = await owner.app.resources.deliverFilePush(last, "viewer", request.typedInput.ref,
-        async payload => ({ path: "file", sizeBytes: payload.length, sha256: hash(payload).toString("hex") }));
+        async payload => ({ path: "file", sizeBytes: payload.length, sha256: hash(readFileSync(payload.path)).toString("hex") }));
       return { ...request, outcome: "completed", result } as unknown as Receipt;
     },
-  }, bytes, "file", { onTransferProgress(update) {
+  }, source, "file", { onTransferProgress(update) {
     if (states.at(-1) !== update.link) states.push(update.link);
     if (!dropped && update.bytesCommitted >= 1048576) {
       dropped = true;
@@ -645,18 +669,132 @@ it("recovers an unclaimed commit after replacing the transport", async () => {
   const ref = await desktopTransfers(resources, "owner").filePush("item.bin", data, undefined, {
     progress() {}, async reconnect() { last = (await connect(viewer, owner)).server; },
   });
-  expect(await owner.app.resources.deliverFilePush(last, "viewer", ref, async bytes => bytes)).toEqual(data);
+  expect(await owner.app.resources.deliverFilePush(last, "viewer", ref, async stage => readFileSync(stage.path))).toEqual(data);
   expect(calls).toHaveBeenCalledOnce();
 });
 
-it("admits 512 MiB only for native file pushes and bounds concurrent reservations", async () => {
+it("separates native disk reservations from the ordinary RAM budget", async () => {
   const { owner, resources } = await topology(1);
   owner.permissions.filePush = owner.receiving.enabled = true;
   const file = { direction: "upload", purpose: "filePush", name: "file.bin", target: { kind: "owner", owner: "owner" },
     digest: hash(data), mediaType: "application/octet-stream", requestedLifetime: 60000n, length: 512n * 1024n * 1024n } as const;
-  await expect(resources.prepare("owner", { ...file, length: file.length + 1n })).rejects.toThrow();
+  await expect(resources.prepare("owner", { ...file, length: 64n * 1024n ** 3n + 1n })).rejects.toThrow();
   const { ref } = await resources.prepare("owner", file);
-  await expect(resources.prepare("owner", file)).rejects.toMatchObject({ code: E.ERR_OVERLOADED_BUSY });
+  const other = await resources.prepare("owner", file);
+  await resources.abort(other.ref);
   await resources.abort(ref);
   await expect(resources.prepare("owner", { ...file, purpose: "turnInput", target })).rejects.toThrow();
+});
+
+it.each([true, false])("protects a resume read across the idle deadline and rearms idle on valid proof %s", async valid => {
+  const { owner, resources } = await topology(1);
+  owner.permissions.filePush = owner.receiving.enabled = true;
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  const read = FileStage.prototype.read;
+  const delayed = vi.spyOn(FileStage.prototype, "read").mockImplementationOnce(async function(this: FileStage, target, offset) {
+    await vi.advanceTimersByTimeAsync(2000);
+    await read.call(this, target, offset);
+  });
+  try {
+    const { ref } = await resources.prepare("owner", {
+      direction: "upload", purpose: "filePush", name: "file.bin", target: { kind: "owner", owner: "owner" },
+      digest: hash(data), mediaType: "application/octet-stream", requestedLifetime: 120000n, length: BigInt(data.length),
+    });
+    await resources.upload(ref, data);
+    await vi.advanceTimersByTimeAsync(29000);
+    const reopen = resources.upload(ref, valid ? data : Buffer.alloc(data.length, 7), 1);
+    if (valid) await reopen;
+    else await expect(reopen).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+    expect(delayed).toHaveBeenCalledOnce();
+    expect((await resources.status(ref)).state).toBe("transferring");
+    await vi.advanceTimersByTimeAsync(30000);
+    expect((await resources.status(ref)).state).toBe("aborted");
+    await resources.abort(ref);
+  } finally {
+    delayed.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it("keeps multi-GiB reservations on disk and removes the private stage before abort returns", async () => {
+  const { owner, resources } = await topology(1);
+  owner.permissions.filePush = owner.receiving.enabled = true;
+  const file = { direction: "upload", purpose: "filePush", name: "file.bin", target: { kind: "owner", owner: "owner" },
+    digest: hash(data), mediaType: "application/octet-stream", requestedLifetime: 60000n, length: 5n * 1024n ** 3n } as const;
+  const stats = await statfs(owner.originRoot, { bigint: true });
+  const space = { ...stats, bsize: 1024n ** 3n, bavail: 8n };
+  vi.mocked(statfs).mockResolvedValueOnce(space);
+  const { ref } = await resources.prepare("owner", file);
+  // A second reservation sees the same statfs result, but the first has
+  // already claimed five GiB of that free space.
+  vi.mocked(statfs).mockResolvedValueOnce(space);
+  await expect(resources.prepare("owner", file)).rejects.toMatchObject({ code: E.ERR_STORAGE_IO });
+  const directory = join(owner.originRoot, "downloads");
+  expect(readdirSync(directory)).toEqual([expect.stringMatching(/^\.pwragent-transfer-/)]);
+  await resources.abort(ref);
+  expect(readdirSync(directory)).toEqual([]);
+  vi.mocked(statfs).mockResolvedValueOnce(space);
+  const again = await resources.prepare("owner", file);
+  await resources.abort(again.ref);
+});
+
+it.each([2, 4, 8])("bounds the largest sender allocation for a %i MiB path", async size => {
+  const { viewer, resources } = await topology(1);
+  const source = join(viewer.originRoot, "source.bin");
+  writeFileSync(source, Buffer.alloc(size * 1024 * 1024));
+  const transfers = desktopTransfers(resources, "owner");
+  vi.spyOn(transfers, "filePush").mockRejectedValue(new Error("prepared"));
+  const allocate = vi.spyOn(Buffer, "allocUnsafe");
+  try {
+    await expect(pushFederationFile({ peer: "owner", transfers, command: vi.fn() }, source)).rejects.toThrow("prepared");
+    expect(Math.max(...allocate.mock.calls.map(([bytes]) => bytes))).toBeLessThanOrEqual(1024 * 1024);
+  } finally {
+    allocate.mockRestore();
+  }
+});
+
+it.each(["abort", "release", "expiry", "tamper"] as const)("never publishes a discarded disk stage after %s", async fault => {
+  const { owner, resources, links } = await topology(1);
+  owner.permissions.filePush = owner.receiving.enabled = true;
+  const directory = join(owner.originRoot, "downloads");
+  const completed = vi.fn();
+  const deliver = desktopFilePush(owner.app.resources, () => links[0].server, { directory: () => directory, onCompleted: completed });
+  const file = { direction: "upload", purpose: "filePush", name: "file.bin", target: { kind: "owner", owner: "owner" },
+    digest: hash(data), mediaType: "application/octet-stream", requestedLifetime: 60000n, length: BigInt(data.length) } as const;
+  if (fault === "expiry") vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  try {
+    const { ref } = await resources.prepare("owner", file);
+    await resources.upload(ref, data);
+    const [folder] = readdirSync(directory);
+    const staged = join(directory, folder, "data");
+    expect(readFileSync(staged)).toEqual(data);
+    if (fault === "abort") await resources.abort(ref);
+    else if (fault === "expiry") {
+      await vi.advanceTimersByTimeAsync(60000);
+      expect((await resources.status(ref)).state).toBe("expired");
+      await vi.waitFor(() => expect(readdirSync(directory)).toEqual([]));
+    } else {
+      await resources.commit(ref);
+      if (fault === "release") await resources.releaseUpload(ref);
+      else writeFileSync(staged, "corrupt");
+    }
+    await expect(deliver(viewer, ref)).rejects.toThrow();
+    expect(completed).not.toHaveBeenCalled();
+    expect(readdirSync(directory)).toEqual([]);
+  } finally {
+    if (fault === "expiry") vi.useRealTimers();
+  }
+});
+
+it("keeps old-framing transfers usable but rejects unrepresentable delivery receipts before staging", async () => {
+  const owner = await endpoint("owner", "");
+  const sender = await endpoint("viewer", "owner");
+  owner.permissions.filePush = owner.receiving.enabled = true;
+  await connect(sender, owner, 8191n, 2, true, false);
+  const resources = sender.app.resources;
+  const file = { direction: "upload", purpose: "filePush", name: "file.bin", target: { kind: "owner", owner: "owner" },
+    digest: hash(data), mediaType: "application/octet-stream", requestedLifetime: 60000n, length: 2n ** 32n } as const;
+  await expect(resources.prepare("owner", file)).rejects.toMatchObject({ code: E.ERR_PROFILE_UNSUPPORTED });
+  const saved = await desktopTransfers(resources, "owner").filePush("small.bin", Buffer.alloc(1024 * 1024));
+  await resources.releaseUpload(saved);
 });

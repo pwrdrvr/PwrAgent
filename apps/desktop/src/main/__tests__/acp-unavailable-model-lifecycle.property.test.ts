@@ -395,6 +395,9 @@ async function replay(config: ScenarioConfig, commands: Command[]) {
             await waitForTurnCompleted(startedTurnId);
           }
           expect(promptCalls.length).toBe(promptsBefore + 1);
+          if (cmd.explicitModel !== undefined) {
+            overlayModelById.set(activeThreadId, cmd.explicitModel);
+          }
           if (effectiveModel) {
             sessionModelById.set(activeThreadId, effectiveModel);
           }
@@ -402,6 +405,11 @@ async function replay(config: ScenarioConfig, commands: Command[]) {
           // (at most 1 pre-turn + 1 post-resume live check + 1 turn-origin lookup = 3 total).
           expect(launchpadSpy.mock.calls.length).toBeLessThanOrEqual(3);
         }
+        const overlay = await overlayStore.getThreadOverlayState({
+          backend: "acp:antigravity",
+          threadId: activeThreadId,
+        });
+        expect({ step, model: overlay?.model }).toEqual({ step, model: overlayModelById.get(activeThreadId) });
       }
     }
   } finally {
@@ -425,6 +433,13 @@ const commandArb: fc.Arbitrary<Command> = fc.oneof(
 );
 
 describe("ACP unavailable-model lifecycle MBT", () => {
+  // The replay kept the retired overlay model after an accepted explicit switch.
+  it("uses the explicit model from an accepted turn on the next implicit turn", () =>
+    replay(
+      { advertiseVia: "models", setModelBehavior: "throw", catalogStale: false, overlayHasModel: true },
+      [{ kind: "startTurn", explicitModel: "gemini-4-neon" }, { kind: "startTurn", explicitModel: undefined }],
+    ));
+
   // Pinned counterexample: existing ACP thread with no overlay.model (only
   // session.acpRuntime holds the retired model) previously fell back to default.
   it("rejects a retired model recorded only on session.acpRuntime without overlay.model", () =>

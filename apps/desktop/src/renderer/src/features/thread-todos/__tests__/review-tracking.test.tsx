@@ -326,6 +326,8 @@ describe("review To-do card", () => {
     fireEvent.click(select);
     expect(select).toHaveAttribute("aria-pressed", "true");
     expect(within(select.closest("li")!).getAllByText("Selected")).toHaveLength(2);
+    // The name holds the text the chip shows.
+    expect(select).toHaveAccessibleName("Selected finding: Keep the selected output format");
     fireEvent.click(screen.getByRole("button", { name: "Fix 1 selected" }));
     expect(handlers.onDoHere).toHaveBeenCalledWith(todo, {
       prompt: prompt([

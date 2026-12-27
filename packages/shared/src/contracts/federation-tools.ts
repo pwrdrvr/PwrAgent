@@ -60,6 +60,8 @@ export const PWRAGENT_FEDERATION_ERROR_CODES = [
   "peer_unavailable",
   "forbidden",
   "turn_start_failed",
+  /** The owner may have done the work. Check there before repeating it. */
+  "outcome_unknown",
   "internal_error",
 ] as const;
 
@@ -592,6 +594,8 @@ export type GetFederationTelemetryResult = {
     lastErrorStatus?: number;
     /** Failed attempts since the last delivered export; 0 when healthy. */
     consecutiveFailures?: number;
+    /** Items rejected by the collector in HTTP 200 OTLP partialSuccess replies. */
+    partialRejections?: number;
   };
   peers: FederationTelemetryPeerSummary[];
   peersTruncated: boolean;

@@ -1,5 +1,6 @@
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import * as forgeNames from "../pr-status/forge-repository-names";
 import type { PrSummary } from "@pwragent/shared/contracts/navigation";
 import {
   GitWorkingStateService,
@@ -43,6 +44,7 @@ function makeSha(seed: number): string {
 function makeFakeGitRunner(checkout: FakeCheckout) {
   const headCommit = checkout.headCommit ?? makeSha(0xdead);
   const refsByName = new Map(checkout.refs.map((entry) => [entry.ref, entry]));
+  const refsByTip = new Map(checkout.refs.map((entry) => [entry.tip, entry]));
   const calls: string[][] = [];
   const mergeBaseTargets: string[] = [];
 
@@ -82,9 +84,7 @@ function makeFakeGitRunner(checkout: FakeCheckout) {
       case "merge-base": {
         const target = args[args.length - 1] ?? "";
         mergeBaseTargets.push(target);
-        const ref = refsByName.get(target)
-          ?? refsByName.get(`refs/heads/${target}`)
-          ?? refsByName.get(`refs/remotes/${target}`);
+        const ref = refsByTip.get(target);
         if (!ref || ref.disconnected) return "";
         return `${makeSha(Number.parseInt(ref.tip.slice(-4), 16) + 0x1000)}\n`;
       }
@@ -141,7 +141,7 @@ describe("multi-remote base branch resolution", () => {
       isBehindBase: false,
     });
     expect(state).not.toHaveProperty("upstreamBranch");
-    expect(mergeBaseTargets).toEqual(["refs/remotes/upstream/main"]);
+    expect(mergeBaseTargets).toEqual([makeSha(2)]);
     expect(calls.length).toBeLessThanOrEqual(WORKING_STATE_MAX_GIT_COMMANDS);
   });
 
@@ -188,6 +188,65 @@ describe("multi-remote base branch resolution", () => {
       baseAheadCommitCount: 1,
     });
     expect(state).not.toHaveProperty("baseRepository");
+  });
+
+  it("matches same-head PR hints without resolving every repository for every hint", async () => {
+    const remotes = Array.from({ length: 16 }, (_, i) => ({
+      name: `mirror-${i}`, url: `https://github.com/team-${i}/app.git`,
+    }));
+    const openPrBaseHints = remotes.map(({ name }, i) => ({
+      repositoryKey: `github.com/team-${i}/app`, headRefName: "feat/topic", baseRefName: `stack/${name}`,
+    }));
+    const resolve = vi.spyOn(forgeNames, "forgeRepositoryName");
+    try {
+      const { state } = await probeFakeCheckout({
+        currentBranch: "feat/topic", remotes, openPrBaseHints,
+        refs: [
+          { ref: "refs/remotes/mirror-0/main", tip: makeSha(1), behind: 0, ahead: 1 },
+          { ref: "refs/remotes/mirror-9/stack/mirror-9", tip: makeSha(2), behind: 1, ahead: 2 },
+        ],
+      });
+      expect(state?.baseBranch).toBe("mirror-9/stack/mirror-9");
+      expect(resolve.mock.calls.length).toBeLessThanOrEqual(2 * (remotes.length + openPrBaseHints.length));
+    } finally {
+      resolve.mockRestore();
+    }
+  });
+
+  it("ignores a configured comparison with the topic itself", async () => {
+    const { state } = await probeFakeCheckout({
+      currentBranch: "feat/topic",
+      configuredBase: "origin/feat/topic",
+      originHead: "refs/remotes/origin/main",
+      remotes: [{ name: "origin", url: "https://github.com/org/app.git" }],
+      refs: [
+        { ref: "refs/remotes/origin/feat/topic", tip: makeSha(9), behind: 0, ahead: 0 },
+        { ref: "refs/remotes/origin/main", tip: makeSha(10), behind: 1, ahead: 2 },
+      ],
+    });
+    expect(state).toMatchObject({ baseBranch: "main", baseAheadCommitCount: 2 });
+  });
+
+  it("does not scan every slash-named remote for each ref", async () => {
+    const remotes = Array.from({ length: 16 }, (_, i) => ({
+      name: `mirror/team-${i}`, url: `https://github.com/team-${i}/app.git`,
+    }));
+    const refs = Array.from({ length: 32 }, (_, i) => ({
+      ref: `refs/remotes/mirror/team-9/feature/${i}`, tip: makeSha(i), behind: 0, ahead: 0,
+    }));
+    const prefixes = new Set(remotes.map(({ name }) => `${name}/`));
+    const startsWith = vi.spyOn(String.prototype, "startsWith");
+    try {
+      const { state } = await probeFakeCheckout({
+        currentBranch: "feat/topic",
+        remotes: [...remotes, { name: "mirror", url: "https://github.com/org/app.git" }],
+        refs: [...refs, { ref: "refs/remotes/mirror/team-9/main", tip: makeSha(42), behind: 1, ahead: 2 }],
+      });
+      expect(state?.baseBranch).toBe("mirror/team-9/main");
+      expect(startsWith.mock.calls.filter(([prefix]) => prefixes.has(prefix)).length).toBeLessThan(refs.length * 4);
+    } finally {
+      startsWith.mockRestore();
+    }
   });
 
   // Remote names with slashes (e.g. contributor/fork) must still be recognized as likely bases.
@@ -569,7 +628,7 @@ describe("multi-remote base branch resolution", () => {
             baseBehindCommitCount: input.otherBehind,
             isBehindBase: input.otherBehind > 0,
           });
-          expect(mergeBaseTargets).toEqual([`refs/remotes/${input.otherRemote}/${input.branch}`]);
+          expect(mergeBaseTargets).toEqual([makeSha(102)]);
           expect(calls.length).toBeLessThanOrEqual(WORKING_STATE_MAX_GIT_COMMANDS);
         },
       ),
@@ -745,7 +804,7 @@ describe("GitWorkingStateService base-hint cache and scaling model", () => {
       baseAheadCommitCount: 1,
     });
     expect(calls.length).toBe(WORKING_STATE_MAX_GIT_COMMANDS);
-    expect(mergeBaseTargets).toEqual(["refs/remotes/upstream/main"]);
+    expect(mergeBaseTargets).toEqual([makeSha(2)]);
 
     // Repeated warm reads (10 * scale) trigger 0 additional Git processes.
     for (let repeat = 0; repeat < 10 * scale; repeat += 1) {

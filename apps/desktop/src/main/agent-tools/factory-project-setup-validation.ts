@@ -1,3 +1,4 @@
+import { spendMicros } from "@pwragent/shared/setup-proposal";
 import { z } from "zod";
 import {
   normalizeAtlassianJql, normalizeAtlassianSite, normalizeJiraProjectKey,
@@ -7,6 +8,7 @@ import {
   FACTORY_WORKFLOW_STEP_KINDS, FACTORY_WORKFLOW_GATES, FACTORY_OPEN_PR_AUTHORITIES,
   MAX_FACTORY_WORKFLOW_STEP_LABEL_LENGTH, MAX_FACTORY_WORKFLOW_BADGE_LENGTH, MAX_FACTORY_PROMPT_TEXT_LENGTH,
 } from "@pwragent/shared/factory-workflow";
+import { modelSelectionDescriptions } from "./factory-model-schema";
 
 const setupProjectKey = z.string().startsWith("directory:").min("directory:".length + 1).max(2048);
 export const setupRead = z.strictObject({ projectKey: setupProjectKey });
@@ -40,17 +42,38 @@ const setupStep = z.strictObject({
   })
   .refine((step) => step.text === undefined || step.snippetId === undefined, "Choose inline text or a snippet");
 
-const automation = z.strictObject({
+const accountRef = z.string().regex(/^[a-f0-9]{64}$/).describe(modelSelectionDescriptions.accountRef);
+const codingOptions = z.strictObject({
+  reasoningEffort: stepId.optional(), contextWindow: z.int().positive().optional(), accountRef: accountRef.optional(),
+});
+const selection = z.strictObject({
+  models: z.strictObject({
+    decision: stepId.optional(), investigation: stepId.optional(), review: stepId.optional(),
+    repair: stepId.optional(), fallback: stepId.optional(),
+  }).describe(modelSelectionDescriptions.models),
+  modelOptions: z.strictObject({
+    decision: z.strictObject({ accountRef }).optional(),
+    investigation: codingOptions.optional(), review: codingOptions.optional(),
+    repair: codingOptions.optional(), fallback: codingOptions.optional(),
+  }).optional(),
+});
+
+const amount = z.number().nonnegative().refine((value) => spendMicros(value) !== undefined);
+export const setupPreferences = selection.partial().extend({
+  dailyUsd: amount.positive().optional(),
+  decisionMaxUsd: amount.positive().optional(),
+  turnMaxUsd: amount.optional(),
+  semiAuto: z.boolean().optional(),
+  autoMergeLow: z.boolean().optional(),
+}).refine((value) => Object.keys(value).length > 0, "Supply the requested settings.");
+
+const automation = selection.extend({
   mode: z.enum(["observe", "live"]),
   paused: z.boolean(),
   excludedThreadRefs: z.array(z.string().trim().min(1).max(1024)).max(4096),
   repairAuthority: z.enum(["ask", "auto_push"]),
   mergeAuthority: z.enum(["observe", "auto_low"]),
   spendUsd: z.number().nonnegative(),
-  models: z.strictObject({
-    decision: stepId.optional(), investigation: stepId.optional(), review: stepId.optional(),
-    repair: stepId.optional(), fallback: stepId.optional(),
-  }),
 });
 
 const assignWorkflow = setupRead.extend({
@@ -141,6 +164,10 @@ const adoptCurrentThread = setupRead.extend({
 });
 export const configureFactoryProjectWorkflowSchema = z.discriminatedUnion("action", [
   assignWorkflow,
+  setupRead.extend({
+    action: z.literal("set_models"), ...selection.shape,
+    expectedRevision: stepId, preview: z.boolean().optional(), expectedPlanDigest: stepId.optional(),
+  }).refine((input) => Object.keys(input.models).length > 0, "Select at least one model."),
   enrollDryRun,
   setLinearScope,
   setAtlassianScope,

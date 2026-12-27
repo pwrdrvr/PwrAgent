@@ -21,7 +21,7 @@ updates:
       semver-minor-days: 7
       semver-patch-days: 7
     # @types/node stays on Electron 44's Node 24 major. Development and CI
-    # require Node 24.22.1 or newer for security fixes. Block major bumps so
+    # require Node 24.24.0 or newer for security fixes. Block major bumps so
     # v25+ types don't sneak ahead of the runtime via a grouped dev-dep PR.
     ignore:
       - dependency-name: "@types/node"

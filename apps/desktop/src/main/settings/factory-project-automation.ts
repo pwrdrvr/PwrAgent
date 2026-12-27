@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { factoryFleetSpendLimit } from "@pwragent/owner-core/factory-fleet";
 import type { ApiKeyRecord } from "@pwragent/shared/api-keys";
 import type { DesktopOpenAIDecisionsSettings } from "@pwragent/shared/contracts/settings";
 import { resolveDecisionModelSettings, type DesktopDecisionModelSettings } from "@pwragent/shared/decision-models";
@@ -6,7 +8,7 @@ import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import type { FactoryLocalProjectPolicy } from "@pwragent/shared/factory-autopilot";
 import type { FactoryFleetEnrollment, FactoryFleetRecord } from "@pwragent/shared/factory-fleet";
 import {
-  resolveFactoryProjectAutomation, type FactoryProjectAutomation, type FactoryProjectModelRole,
+  resolveFactoryProjectAutomation, type FactoryModelOptions, type FactoryProjectAutomation, type FactoryProjectModelRole,
   type FactoryProjectWorkflowAssignment, type FactoryWorkflowLibrarySnapshot,
 } from "@pwragent/shared/factory-workflow";
 import { isSpendAmount } from "@pwragent/shared/setup-proposal";
@@ -45,12 +47,19 @@ export function factoryDecisionCallDigest(model: string, accountRevision: string
   return setupDigest(["decision_calls", model === OPENAI_DECISIONS_MODEL ? "OpenAI" : "Jev", model, accountRevision, maxUsd]);
 }
 
-/** Include referenced presets and snippets but allow other projects to save independently. */
-export function factorySettingsRevision(config: FactorySetupConfig, key: string): string {
+/** The guarded file write found newer inputs than the in-memory settings snapshot. */
+export class FactorySetupConflict extends Error {}
+
+export type FactorySetupFleetScope = { instanceId: string; repositoryKey?: string };
+
+/** Bind a proposal to this checkout’s actual cap, independent of unrelated fleet updates. */
+export function factorySettingsRevision(config: FactorySetupConfig, key: string, scope?: FactorySetupFleetScope): string {
+  const limit = scope && factoryFleetSpendLimit(config, { projectKey: key, repositoryKey: scope.repositoryKey }, scope.instanceId);
   const library = config.workflowLibrary;
   return setupDigest([
     key, config.tracking?.[key], config.projectPolicies?.[key], library?.assignments[key],
     library?.workflows ?? [], library?.snippets.filter((s) => s.scope === "profile" || s.scope === key) ?? [],
+    ...(limit !== undefined ? [limit] : []),
   ]);
 }
 
@@ -60,7 +69,12 @@ export const modelFields = {
 } as const satisfies Record<FactoryProjectModelRole, string>;
 export const modelRoles = Object.keys(modelFields) as FactoryProjectModelRole[];
 
+export const modelOptionFields = modelRoles.flatMap((role) => [
+  role + "_account_ref", ...role === "decision" ? [] : [role + "_reasoning_effort", role + "_context_window"],
+]);
+
 export const automationFields = [
+  ...modelOptionFields,
   "automation_mode", "automation_paused", "excluded_thread_refs", "repair_authority",
   "merge_authority", "automation_spend_usd", "jev_max_usd", "turn_max_usd", "attested_plan_digest",
   "decision_call_plan_digest", "decision_call_max_usd",
@@ -91,10 +105,13 @@ export function readProjectAutomation(row: Record<string, unknown>): Pick<
     if (typeof value !== "string" || !value.trim() || value.length > 128) return invalid;
     models[role] = value;
   }
+  const modelOptions = readModelOptions(row, models);
+  if (!modelOptions) return invalid;
   const attested = isDigest(digest);
   return {
     automation: {
       mode, paused, excludedThreadRefs, repairAuthority, mergeAuthority, spendUsd, models,
+      ...Object.keys(modelOptions).length ? { modelOptions } : {},
       ...(attested && jevMaxUsd !== undefined ? { jevMaxUsd } : {}),
       ...(attested && turnMaxUsd !== undefined ? { turnMaxUsd } : {}),
     },
@@ -125,6 +142,40 @@ export function projectAutomationFields({ automation, attestedPlanDigest, decisi
     const value = automation.models[role];
     if (value) row[modelFields[role]] = value;
   }
+  return Object.assign(row, modelOptionValues(automation.modelOptions));
+}
+
+export function readModelOptions(row: Record<string, unknown>, models: FactoryProjectAutomation["models"]) {
+  const modelOptions: FactoryModelOptions = {};
+  for (const role of modelRoles) {
+    const accountRef = row[role + "_account_ref"];
+    if (accountRef !== undefined && (!models[role] || !isDigest(accountRef))) return undefined;
+    if (role === "decision") {
+      if (accountRef) modelOptions.decision = { accountRef };
+      continue;
+    }
+    const reasoningEffort = row[role + "_reasoning_effort"];
+    const contextWindow = row[role + "_context_window"];
+    if (accountRef === undefined && reasoningEffort === undefined && contextWindow === undefined) continue;
+    if (!models[role] || (reasoningEffort !== undefined && (typeof reasoningEffort !== "string" || !reasoningEffort.trim()))
+      || (contextWindow !== undefined && (typeof contextWindow !== "number" || !Number.isSafeInteger(contextWindow) || contextWindow <= 0))) return undefined;
+    modelOptions[role] = {
+      ...(accountRef ? { accountRef } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(contextWindow ? { contextWindow } : {}),
+    };
+  }
+  return modelOptions;
+}
+
+export function modelOptionValues(modelOptions: FactoryModelOptions | undefined) {
+  const row: Record<string, string | number> = {};
+  for (const role of modelRoles) {
+    const options = modelOptions?.[role];
+    if (options?.accountRef) row[role + "_account_ref"] = options.accountRef;
+    if (options && "reasoningEffort" in options && options.reasoningEffort) row[role + "_reasoning_effort"] = options.reasoningEffort;
+    if (options && "contextWindow" in options && options.contextWindow) row[role + "_context_window"] = options.contextWindow;
+  }
   return row;
 }
 
@@ -141,5 +192,6 @@ export function raisesProjectAutomation(before: FactoryProjectWorkflowAssignment
     || (next.attestedPlanDigest !== undefined && before?.attestedPlanDigest !== next.attestedPlanDigest)
     || (next.decisionCalls !== undefined && (before?.decisionCalls?.planDigest !== next.decisionCalls.planDigest
       || before.decisionCalls.maxUsd !== next.decisionCalls.maxUsd || a.models.decision !== b.models.decision))
+    || (next.attestedPlanDigest !== undefined && !isDeepStrictEqual(a.modelOptions ?? {}, b.modelOptions ?? {}))
     || (next.attestedPlanDigest !== undefined && modelRoles.some((role) => a.models[role] !== b.models[role]));
 }

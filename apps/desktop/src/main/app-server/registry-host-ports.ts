@@ -34,6 +34,7 @@ import type {
 } from "@pwragent/shared/contracts/backend";
 import type { MessagingDynamicToolCategory } from "@pwragent/shared/contracts/rbac";
 import type {
+  CodexEnvironmentOption,
   NavigationLaunchpadDraft,
   ProjectPathRedirect,
   ThreadOverlayState,
@@ -70,6 +71,8 @@ export type RegistryThreadSearchOrigin = {
  * callers and the local Outpost CLI's `show` can.
  */
 export type RegistryReadThreadRequest = AppServerReadThreadRequest & {
+  /** Connect reads message text, never command output or desktop display rows. */
+  connectMessages?: true;
   /** Host-side attribution for a transcript search read. */
   searchOrigin?: RegistryThreadSearchOrigin;
   /**
@@ -282,6 +285,8 @@ export interface RegistryHostPorts {
      * new worktree. A named environment has never run there.
      */
     rerunCodexEnvironmentSetup?: boolean;
+    /** The environment as the caller read it. A new worktree has no uncommitted environment file. */
+    codexEnvironment?: CodexEnvironmentOption;
     linkedDirectories?: LinkedDirectorySummary[];
     /**
      * Initial prompt-derived placeholder title for a newly created ACP thread
@@ -337,7 +342,7 @@ export interface RegistryHostPorts {
     reviewFix?: boolean;
     automationRunId?: string;
     messageOrigin?: AppServerThreadMessageOrigin;
-    delivery?: "new_turn";
+    delivery?: "new_turn" | "steer";
     boundedStart?: BoundedDurableTurnStart;
     factoryBuilderIsolation?: typeof FACTORY_BUILDER_ISOLATION;
   }, turnInputSource?: TurnInputSource): Promise<ThreadTurnQueueSubmissionResult>;

@@ -43,8 +43,9 @@ export type PrChipWatch = {
   autoFix?: boolean;
   /**
    * Auto-fix is on for the thread, but main will not wake it for this PR:
-   * the repair budget is paused, another thread owns this PR's repairs, or
-   * the operator switched it off for this PR here.
+   * the repair budget is paused, another thread owns this PR's repairs, the
+   * project's Factory policy holds them, or the operator switched it off for
+   * this PR here.
    */
   autoFixBlocked?: PrAutoFixBlock;
 };
@@ -53,6 +54,8 @@ export type PrAutoFixBlock =
   | { reason: "paused" }
   | { reason: "handled_by_other_thread"; threadTitle?: string }
   | { reason: "switched_off" }
+  /** This thread owns the repairs, but the project's Factory policy starts none. */
+  | { reason: "held"; detail: string }
   /** The project's Forge Automation leaves the PR to its maintainers. */
   | { reason: "hands_off"; detail: string };
 
@@ -408,7 +411,7 @@ function resolveCiChipWatch(
   // Main says when it will not repair here. No entry yet reads as active:
   // the candidate list catches up on main's next refresh.
   const autoFixState = watches?.autoFixByPrKey?.get(prKey);
-  if (autoFixState && autoFixState.state !== "active") {
+  if (autoFixState && (autoFixState.state !== "active" || autoFixState.hold)) {
     return withBlockedAutoFix(base, autoFixState);
   }
   if (!base) return AUTO_FIX_ONLY;
@@ -437,6 +440,8 @@ function withBlockedAutoFix(
       ...base,
       autoFixBlocked: state.state === "paused"
         ? { reason: "paused" }
+        : state.state === "active"
+        ? { reason: "held", detail: state.hold ?? "" }
         : { reason: "handled_by_other_thread", ...(title ? { threadTitle: title } : {}) },
     };
     byBase.set(key, combined);
@@ -513,6 +518,7 @@ function sameAutoFixStates(
     if (
       !other
       || state.state !== other.state
+      || state.hold !== other.hold
       || state.handledBy?.backend !== other.handledBy?.backend
       || state.handledBy?.threadId !== other.handledBy?.threadId
       || state.handledBy?.title !== other.handledBy?.title

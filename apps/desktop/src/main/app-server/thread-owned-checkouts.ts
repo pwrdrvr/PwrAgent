@@ -60,7 +60,7 @@ export class CheckoutDirectoryOwners {
 async function checkoutRoot(cwd: string): Promise<string | undefined> {
   try {
     if (!(await stat(cwd)).isDirectory()) return undefined;
-    const { stdout } = await runGitCommand(cwd, ["rev-parse", "--path-format=absolute", "--show-toplevel"], { timeout: 10_000 });
+    const { stdout } = await runGitCommand(cwd, ["rev-parse", "--path-format=absolute", "--show-toplevel"], { timeout: 10_000, metadataRead: {} });
     const root = stdout.trim();
     return path.isAbsolute(root) ? await realpath(root) : undefined;
   } catch {
@@ -81,7 +81,9 @@ export async function resolveOwnedMaintenanceCheckouts(
 ): Promise<{ path: string; candidates: ThreadArchiveCandidate[] }[]> {
   const byCwd = new Map<string, ThreadArchiveCandidate[]>();
   for (const candidate of candidates) for (const cwd of candidateCheckoutDirectories(candidate)) {
-    byCwd.set(cwd, [...byCwd.get(cwd) ?? [], candidate]);
+    const owners = byCwd.get(cwd);
+    if (owners) owners.push(candidate);
+    else byCwd.set(cwd, [candidate]);
   }
   const entries = [...byCwd];
   const resolved: { path: string; candidates: ThreadArchiveCandidate[] }[] = [];

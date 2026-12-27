@@ -235,6 +235,9 @@ export type UpdateThreadTodoInput = {
   action?: ThreadTodoActionPatch;
 };
 
+/** The result of a Waiting on you card PwrAgent took down itself; the operator's Dismiss records none. */
+const HOLD_CARD_WITHDRAWN = "No longer waiting on you.";
+
 const START_THREAD_PATCH_FIELDS = [
   "prompt",
   "title",
@@ -362,10 +365,13 @@ export class ThreadTodoService {
       const key = JSON.stringify([todo.backend, todo.threadId]);
       let pending = defaults.get(key);
       if (!pending) {
-        pending = this.readDispatchSettings(todo).then((defaults) => ({
-          ...defaults,
-          lastDispatch: this.store.getThreadModelSettings(todo.backend, todo.threadId),
-        }));
+        pending = this.readDispatchSettings(todo).then((defaults) => {
+          const lastDispatch = this.store.getThreadModelSettings(todo.backend, todo.threadId);
+          return {
+            ...defaults,
+            ...(lastDispatch ? { lastDispatch } : {}),
+          };
+        });
         defaults.set(key, pending);
       }
       return { ...todo, dispatchDefaults: await pending };
@@ -545,6 +551,8 @@ export class ThreadTodoService {
     sourceProject?: ThreadTodoProject;
     targetProject?: ThreadTodoProject;
     input: AddThreadTodoInput;
+    /** Refuses to replace an open card the caller did not name. Asked under the write lock. */
+    mayReplace?: (open: ThreadTodo) => boolean;
   }): { todo: ThreadTodo; created: boolean } {
     const { backend, threadId, input, sourceProject } = params;
     const action: ThreadTodoAction | undefined =
@@ -584,6 +592,9 @@ export class ThreadTodoService {
       if (existing) {
         if (params.draftsOnly && !isThreadTodoDraft(existing)) {
           throw new ThreadTodoError("conflict", "Choose a different card key.");
+        }
+        if (params.mayReplace && !params.mayReplace(existing)) {
+          throw new ThreadTodoError("conflict", "This to-do changed. Refresh and try again.");
         }
         if (this.running.has(existing.id)) throw new ThreadTodoError("conflict", "This to-do is already running.");
         const todo = this.store.replaceContent({
@@ -774,7 +785,8 @@ export class ThreadTodoService {
   /**
    * Makes one wait's "Waiting on you" cards current. Each desired card names
    * one hold in its `dependencyId`, so it is raised unless a card for that
-   * exact hold exists, even one the operator dismissed. Every other open card
+   * exact hold exists, even one the operator dismissed. One withdrawn here is
+   * opened again: the thread that showed the request no longer can. Every other open card
    * under `dependencyPrefix` on the thread is withdrawn, except one whose
    * action is running, which finishes on its own. One commit when anything
    * changes; nothing is written when the cards are already current.
@@ -797,14 +809,21 @@ export class ThreadTodoService {
     const stale = this.store.list({ status: "open", backend: params.backend, threadId: params.threadId })
       .filter((todo) => todo.dependencyId?.startsWith(params.dependencyPrefix) && !wanted.has(todo.dependencyId)
         && !this.running.has(todo.id));
-    const missing = params.desired.filter((card) => !this.store.findByDependency(card.dependencyId));
-    if (stale.length === 0 && missing.length === 0) return;
+    const missing: typeof params.desired[number][] = [];
+    const withdrawn: ThreadTodo[] = [];
+    for (const card of params.desired) {
+      const existing = this.store.findByDependency(card.dependencyId);
+      if (!existing) missing.push(card);
+      else if (existing.status === "dismissed" && existing.result === HOLD_CARD_WITHDRAWN) withdrawn.push(existing);
+    }
+    if (stale.length === 0 && missing.length === 0 && withdrawn.length === 0) return;
     const now = this.now();
     const changed = this.store.transaction(() => [
       ...stale.flatMap((todo) => {
-        const next = this.store.setStatus({ id: todo.id, status: "dismissed", now, result: { result: "No longer waiting on you." } });
+        const next = this.store.setStatus({ id: todo.id, status: "dismissed", now, result: { result: HOLD_CARD_WITHDRAWN } });
         return next ? [next] : [];
       }),
+      ...withdrawn.map((todo) => this.store.setStatus({ id: todo.id, status: "open", now })),
       ...missing.map((card) => this.raiseForDependency({
         backend: params.backend, threadId: params.threadId, dependencyId: card.dependencyId, key: card.key,
         title: card.title, detail: card.detail, action: card.action,
@@ -827,8 +846,10 @@ export class ThreadTodoService {
     cwd?: string;
     sourceProject?: ThreadTodoProject;
     plan: ThreadTodoPlan;
+    mayReplace?: (open: ThreadTodo) => boolean;
   }): ThreadTodo {
     return this.add({
+      ...(params.mayReplace ? { mayReplace: params.mayReplace } : {}),
       backend: params.backend,
       threadId: params.threadId,
       ...(params.cwd ? { cwd: params.cwd } : {}),
@@ -1077,8 +1098,10 @@ export class ThreadTodoService {
     resolution?: ThreadTodoResolution;
     /** Complete it done although steps are unchecked. Dismiss never needs it. */
     allowOpenItems?: boolean;
+    seenUpdatedAt?: number;
   }): ThreadTodo {
     const current = this.require(params.id);
+    assertSeen(current, params.seenUpdatedAt);
     if (current.status === params.status) {
       return current;
     }
@@ -1114,13 +1137,17 @@ export class ThreadTodoService {
         }
       }
     }
-    const todo = this.store.setStatus({
+    const write = () => this.store.setStatus({
       id: params.id,
       status: params.status,
       now: this.now(),
       ...(params.status === "done" && params.resolution
         ? { result: { result: THREAD_TODO_RESOLUTION_RESULTS[params.resolution] } }
         : {}),
+    });
+    const todo = params.seenUpdatedAt === undefined ? write() : this.store.transaction(() => {
+      assertSeen(this.require(params.id), params.seenUpdatedAt);
+      return write();
     });
     this.syncOpenPrCard(todo);
     this.emit(todo, params.draftsOnly);
@@ -1130,13 +1157,17 @@ export class ThreadTodoService {
   /**
    * Resolves multiple open local cards in one IMMEDIATE SQLite transaction
    * (1 commit total for N eligible cards; 0 commits when none are eligible).
+   * A card that changed since the caller saw it refuses the whole batch.
+   * When `atomic` is true, any unresolvable card refuses the entire batch with
+   * zero cards mutated.
    */
   resolveBatch(items: readonly {
     id: string;
     status: Exclude<ThreadTodoStatus, "open">;
     resolution?: ThreadTodoResolution;
     allowOpenItems?: boolean;
-  }[]): { todos: ThreadTodo[]; failed: Array<{ id: string; error: string }> } {
+    seenUpdatedAt?: number;
+  }[], options?: { atomic?: boolean }): { todos: ThreadTodo[]; failed: Array<{ id: string; error: string }> } {
     if (items.length === 0) return { todos: [], failed: [] };
     const seen = new Set<string>();
     const uniqueItems = items.filter((item) => {
@@ -1146,67 +1177,87 @@ export class ThreadTodoService {
     });
     if (uniqueItems.length === 0) return { todos: [], failed: [] };
 
+    const atomic = options?.atomic === true;
     const updated: ThreadTodo[] = [];
     const failed: Array<{ id: string; error: string }> = [];
     const now = this.now();
-
-    // Check up-front whether any card actually needs a write so a no-op batch
-    // avoids even starting a write transaction (0 SQLite commits).
-    const candidates = uniqueItems.filter((item) => {
-      const current = this.store.get(item.id);
-      if (!current) {
-        failed.push({ id: item.id, error: "To-do not found." });
-        return false;
-      }
-      if (current.status === item.status) {
-        return false;
-      }
-      if (current.status !== "open") {
-        failed.push({ id: item.id, error: `To-do is already ${current.status}.` });
-        return false;
-      }
-      if (this.running.has(current.id)) {
-        failed.push({ id: item.id, error: "This to-do's action is running now." });
-        return false;
-      }
+    const checkResolvable = (
+      item: typeof uniqueItems[number],
+      current: ThreadTodo | undefined,
+    ): "write" | "noop" | { id: string; error: string } => {
+      if (!current) return { id: item.id, error: "To-do not found." };
+      if (current.status === item.status) return "noop";
+      if (current.status !== "open") return { id: item.id, error: `To-do is already ${current.status}.` };
+      if (this.running.has(current.id)) return { id: item.id, error: "This to-do's action is running now." };
       if (item.status === "done" && !item.allowOpenItems) {
         try {
           assertNoBlockingItems(current);
         } catch (error) {
-          failed.push({ id: item.id, error: error instanceof Error ? error.message : String(error) });
-          return false;
+          return { id: item.id, error: error instanceof Error ? error.message : String(error) };
         }
       }
-      return true;
+      return "write";
+    };
+
+    // Check up-front whether any card actually needs a write so a no-op or
+    // deterministically refused batch avoids even starting a write transaction
+    // (0 SQLite commits), while still enforcing caller revision checks.
+    const candidates = uniqueItems.filter((item) => {
+      const current = this.store.get(item.id);
+      if (item.seenUpdatedAt !== undefined) {
+        if (!current) throw new ThreadTodoError("not_found", "To-do not found.");
+        assertSeen(current, item.seenUpdatedAt);
+      }
+      const verdict = checkResolvable(item, current);
+      if (verdict === "write") return true;
+      if (verdict !== "noop") failed.push(verdict);
+      return false;
     });
 
+    if (atomic && failed.length > 0) {
+      return { todos: [], failed };
+    }
     if (candidates.length === 0) {
       return { todos: [], failed };
     }
 
     this.store.transaction(() => {
-      for (const item of candidates) {
+      const loaded = new Map<string, ThreadTodo>();
+      for (const item of uniqueItems) {
         const current = this.store.get(item.id);
-        if (!current) {
-          failed.push({ id: item.id, error: "To-do not found." });
-          continue;
+        if (item.seenUpdatedAt !== undefined) {
+          if (!current) throw new ThreadTodoError("not_found", "To-do not found.");
+          assertSeen(current, item.seenUpdatedAt);
         }
-        if (current.status === item.status) continue;
-        if (current.status !== "open") {
-          failed.push({ id: item.id, error: `To-do is already ${current.status}.` });
-          continue;
+        if (current) loaded.set(item.id, current);
+      }
+      if (atomic) {
+        // Validate every card under the write lock before writing any row so
+        // an atomic batch never partially commits.
+        const toWrite: typeof uniqueItems[number][] = [];
+        for (const item of uniqueItems) {
+          const verdict = checkResolvable(item, loaded.get(item.id));
+          if (verdict === "write") toWrite.push(item);
+          else if (verdict !== "noop") failed.push(verdict);
         }
-        if (this.running.has(current.id)) {
-          failed.push({ id: item.id, error: "This to-do's action is running now." });
-          continue;
+        if (failed.length > 0) return;
+        for (const item of toWrite) {
+          updated.push(this.store.setStatus({
+            id: item.id,
+            status: item.status,
+            now,
+            ...(item.status === "done" && item.resolution
+              ? { result: { result: THREAD_TODO_RESOLUTION_RESULTS[item.resolution] } }
+              : {}),
+          }));
         }
-        if (item.status === "done" && !item.allowOpenItems) {
-          try {
-            assertNoBlockingItems(current);
-          } catch (error) {
-            failed.push({ id: item.id, error: error instanceof Error ? error.message : String(error) });
-            continue;
-          }
+        return;
+      }
+      for (const item of candidates) {
+        const verdict = checkResolvable(item, loaded.get(item.id));
+        if (verdict !== "write") {
+          if (verdict !== "noop") failed.push(verdict);
+          continue;
         }
         const todo = this.store.setStatus({
           id: item.id,
@@ -1334,6 +1385,7 @@ export class ThreadTodoService {
     /** Resolved project; null returns the card to its thread's project. */
     targetProject?: ThreadTodoProject | null;
     action?: ThreadTodoActionPatch;
+    seenUpdatedAt?: number;
   }): ThreadTodo {
     const contentChanges = params.title !== undefined
       || params.detail !== undefined
@@ -1349,10 +1401,12 @@ export class ThreadTodoService {
         id: params.id,
         check: params.check ?? [],
         uncheck: params.uncheck ?? [],
+        seenUpdatedAt: params.seenUpdatedAt,
       });
     }
     const todo = this.store.transaction(() => {
       const current = this.requireOpen(params.id);
+      assertSeen(current, params.seenUpdatedAt);
       if (this.running.has(current.id)) {
         throw new ThreadTodoError("conflict", "This to-do's action is running now.");
       }
@@ -1373,8 +1427,10 @@ export class ThreadTodoService {
     id: string;
     executionMode: ThreadExecutionMode;
     nativeAccessMode?: ThreadTodoNativeAccessMode;
+    seenUpdatedAt?: number;
   }): ThreadTodo {
     const before = this.requireOpen(params.id);
+    assertSeen(before, params.seenUpdatedAt);
     if (before.action?.type !== "start_thread") {
       throw new ThreadTodoError("invalid_arguments", "Only a card that starts a thread has access to choose.");
     }
@@ -1383,6 +1439,7 @@ export class ThreadTodoService {
     if (before.action.executionMode === params.executionMode && sameNative(before.action)) return before;
     const todo = this.store.transaction(() => {
       const current = this.requireOpen(params.id);
+      assertSeen(current, params.seenUpdatedAt);
       if (this.running.has(current.id)) {
         throw new ThreadTodoError("conflict", "This to-do's action is running now.");
       }
@@ -1420,6 +1477,7 @@ export class ThreadTodoService {
     id: string;
     check: readonly string[];
     uncheck: readonly string[];
+    seenUpdatedAt?: number;
   }): ThreadTodo {
     const both = params.check.filter((itemId) => params.uncheck.includes(itemId));
     if (both.length > 0) {
@@ -1431,11 +1489,13 @@ export class ThreadTodoService {
     // Checked outside the transaction first, so a tick that changes
     // nothing (a repeat, or an agent restating) opens no transaction.
     const before = this.requireOpen(params.id);
+    assertSeen(before, params.seenUpdatedAt);
     const unchanged = applyItemChecks(before.items ?? [], params.check, params.uncheck)
       .every((item, index) => item.checked === before.items?.[index]?.checked);
     if (unchanged) return before;
     const todo = this.store.transaction(() => {
       const current = this.requireOpen(params.id);
+      assertSeen(current, params.seenUpdatedAt);
       if (params.prerequisiteAcknowledgement) {
         const item = current.items?.find((entry) => entry.id === params.check[0]);
         if (params.check.length !== 1 || params.uncheck.length !== 0
@@ -1634,9 +1694,12 @@ export class ThreadTodoService {
       seenNativeAccessMode?: string;
       /** The operator's placement, replacing the card's proposal. */
       placement?: ThreadTodoPlacement;
+      seenUpdatedAt?: number;
     } & ThreadTodoStartChoices = {},
   ): Promise<ThreadTodo> {
+    // The action runs from this copy, so one check of it is enough.
     const todo = this.require(id);
+    assertSeen(todo, options.seenUpdatedAt);
     if (todo.status !== "open") {
       throw new ThreadTodoError("conflict", "This to-do is already resolved.");
     }
@@ -1915,6 +1978,16 @@ function sameCiDeploymentReview(
     && stored.environments.length === request.environments.length
     && stored.environments.every((name, index) => name === request.environments[index]
       && stored.environmentIds[index] === request.environmentIds[index]);
+}
+
+/**
+ * `updatedAt` is a card's revision. A caller that names the one it saw is
+ * refused once the card changed, also when another instance changed it.
+ */
+function assertSeen(todo: ThreadTodo, seenUpdatedAt: number | undefined): void {
+  if (seenUpdatedAt !== undefined && todo.updatedAt !== seenUpdatedAt) {
+    throw new ThreadTodoError("conflict", "This to-do changed. Refresh and try again.");
+  }
 }
 
 /**

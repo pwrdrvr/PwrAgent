@@ -22,7 +22,7 @@ import {
   readFileAsImageDataUrl,
 } from "../composer/composer-image-files";
 import { isAnswerSubmitKey } from "./freeform-answer-keys";
-import { presentPendingRequestSubAgent } from "./pending-approval-model";
+import { presentPendingRequestSubAgent } from "@pwragent/shared/pending-approval-model";
 import { PendingRequestSubAgentLine } from "./PendingRequestSubAgentLine";
 import {
   questionnaireHotkey,
@@ -47,7 +47,7 @@ import {
   type PendingQuestionnaireImage,
   type PendingQuestionnaireOption,
   type PendingQuestionnaireState,
-} from "./questionnaire";
+} from "@pwragent/shared/questionnaire";
 
 type PendingQuestionnaireProps = {
   busy?: boolean;

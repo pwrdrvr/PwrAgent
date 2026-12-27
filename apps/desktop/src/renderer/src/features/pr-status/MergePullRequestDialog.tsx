@@ -8,7 +8,10 @@ import { PendingSpinner } from "../../components/PendingSpinner";
 import { Select } from "../../components/Select";
 import { useModalDialog } from "../../lib/useModalDialog";
 import type { CompactStackMembership } from "@pwragent/shared/stacks/stack-status";
-import { githubStackMergeNote } from "@pwragent/shared/pull-request-merge-offer";
+import {
+  canBypassPullRequestProtection,
+  githubStackMergeNote,
+} from "@pwragent/shared/pull-request-merge-offer";
 import { buildProjectNeverMergeError } from "@pwragent/shared/project-forge-automation";
 import {
   pullRequestMergeButtonLabel,
@@ -35,6 +38,7 @@ export function MergePullRequestDialog(props: PrCardMerge & {
   const { pr, service } = props;
   const offer = usePullRequestMergeOffer(pr, props.thread, service);
   const [picked, setPicked] = useState<ThreadTodoMergeMethod>();
+  const [bypassChecks, setBypassChecks] = useState(false);
   const [running, setRunning] = useState(false);
   const titleId = useId();
   const methodId = useId();
@@ -57,6 +61,7 @@ export function MergePullRequestDialog(props: PrCardMerge & {
     ? pullRequestMergeQuestion(pr, { queue: offer.noun }, stackPlan)
     : method ? pullRequestMergeQuestion(pr, { method }, stackPlan) : `Merge #${pr.number}?`;
   const runnable = queueable || method !== undefined;
+  const bypassAllowed = offer.kind === "merge" && !stackPlan && canBypassPullRequestProtection(pr);
   const warning = runnable ? pullRequestMergeCheckWarning(pr) : undefined;
   const merge = (): void => {
     if (running) return;
@@ -66,6 +71,7 @@ export function MergePullRequestDialog(props: PrCardMerge & {
       pr,
       method: method ?? "squash",
       rememberMethod: offer.kind === "merge" && method !== offer.method,
+      ...(bypassAllowed && bypassChecks ? { bypassChecks: true } : {}),
       ...(stackPlan?.kind === "with_layers_below" ? { mergeOpenLayersBelow: stackPlan.below } : {}),
     }).finally(props.onClose);
   };
@@ -124,6 +130,17 @@ export function MergePullRequestDialog(props: PrCardMerge & {
           <p className="pr-merge-dialog__warning">{githubStackMergeNote(stackPlan, pr.number)}</p>
         ) : null}
         {runnable && warning ? <p className="pr-merge-dialog__warning">{warning}</p> : null}
+        {runnable && bypassAllowed ? (
+          <label className="composer__checkbox pr-detach-warning-dialog__checkbox">
+            <input
+              checked={bypassChecks}
+              disabled={running}
+              type="checkbox"
+              onChange={(event) => setBypassChecks(event.currentTarget.checked)}
+            />
+            <span>Bypass branch protection and required checks</span>
+          </label>
+        ) : null}
         <div className="pr-detach-warning-dialog__actions">
           {running ? (
             <span className="pr-merge-dialog__running" role="status">

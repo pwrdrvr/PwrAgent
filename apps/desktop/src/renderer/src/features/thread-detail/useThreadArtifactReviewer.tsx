@@ -10,6 +10,7 @@ import type { DesktopApi } from "../../lib/desktop-api";
 import { resolvePreferredEditor } from "../../lib/preferred-application";
 import { useEventCallback } from "../../lib/useEventCallback";
 import { ArtifactReviewModal } from "./ArtifactReviewModal";
+import { createArtifactReviewDraftStore } from "./artifact-review-drafts";
 import type { ArtifactsContextPanelProps } from "./context-panels/ArtifactsContextPanel";
 import { useThreadArtifacts } from "./useThreadArtifacts";
 
@@ -62,18 +63,22 @@ export function useThreadArtifactReviewer(
     open: boolean;
     query?: string;
     path?: string;
+    /** The refresh this open asked for, which may be what lists its artifact. */
+    refresh?: number;
   }>({ open: false });
+  const [drafts] = useState(createArtifactReviewDraftStore);
 
   useEffect(() => {
     setModalState({ open: false });
   }, [selectedThreadKey]);
 
   const openModal = useEventCallback((options?: { query?: string; path?: string }) => {
-    reviewable.refresh();
+    const refresh = reviewable.refresh();
     setModalState({
       open: true,
       query: options?.query,
       path: options?.path,
+      refresh,
     });
   });
 
@@ -125,8 +130,9 @@ export function useThreadArtifactReviewer(
     : composerDisabled
       ? "Replies are currently disabled for this thread."
       : undefined;
-  const canSend = !reviewDisabled;
   const canPopOut = Boolean(fileViewerContext && desktopApi?.openMarkdownFileViewer);
+  // `sendReviewReply` refuses while replies are disabled. The surfaces keep the
+  // handler either way, so a brief disconnect only disables their controls.
   const threadRef = { backend: selectedThread.source, threadId: selectedThread.id };
 
   return {
@@ -147,7 +153,8 @@ export function useThreadArtifactReviewer(
       reviewDisabled,
       reviewDisabledReason,
       onRefresh: reviewable.refresh,
-      onSendReply: canSend ? sendReviewReply : undefined,
+      onSendReply: sendReviewReply,
+      drafts,
       onOpenModal: (artifact) => openModal({ path: artifact?.path }),
       onPopOut: canPopOut ? popOut : undefined,
     },
@@ -160,6 +167,7 @@ export function useThreadArtifactReviewer(
         unavailableReason={reviewable.unavailableReason}
         initialQuery={modalState.query}
         initialArtifactPath={modalState.path}
+        initialSelectionPending={reviewable.settledRefresh < (modalState.refresh ?? 0)}
         thread={threadRef}
         federationTarget={federationTarget}
         applications={applications}
@@ -170,7 +178,8 @@ export function useThreadArtifactReviewer(
         reviewDisabled={reviewDisabled}
         reviewDisabledReason={reviewDisabledReason}
         onRefresh={reviewable.refresh}
-        onSendReply={canSend ? sendReviewReply : undefined}
+        onSendReply={sendReviewReply}
+        drafts={drafts}
         onPopOut={canPopOut ? popOut : undefined}
         onClose={closeModal}
       />

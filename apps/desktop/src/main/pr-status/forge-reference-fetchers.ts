@@ -211,8 +211,7 @@ export function createForgeReferenceFetchers(options: {
   requestGithub: GithubRequester;
   readGitlab: GitlabReader;
   isAllowed: ForgeReferenceFetchers["isAllowed"];
-  /** The raw stack read, for the status poll's stack cache: a stack read here is not read again there. */
-  onGithubStack?: (identity: ForgeReferenceIdentity, raw: unknown) => void;
+  readStackMembers?: (repository: ForgeRepository, number: number) => Promise<unknown>;
 }): ForgeReferenceFetchers {
   return {
     isAllowed: options.isAllowed,
@@ -242,10 +241,10 @@ export function createForgeReferenceFetchers(options: {
       const target: ForgeRepository = { provider: "github", host: identity.host, owner: identity.owner, repo: identity.repo };
       const path = `repos/${encodeURIComponent(identity.owner)}/${encodeURIComponent(identity.repo)}/stacks/${identity.number}`;
       try {
-        const raw = await options.requestGithub(target, { path });
-        const stack = readGithubStackAnswer(identity, raw);
-        if (stack) options.onGithubStack?.(identity, raw);
-        return stack;
+        const raw = options.readStackMembers
+          ? await options.readStackMembers(target, identity.number)
+          : await options.requestGithub(target, { path });
+        return readGithubStackAnswer(identity, raw);
       } catch (error) {
         return isMissing(error) ? "missing" : undefined;
       }

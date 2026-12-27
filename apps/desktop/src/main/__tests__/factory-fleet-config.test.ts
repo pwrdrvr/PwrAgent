@@ -109,6 +109,21 @@ describe("Factory fleet settings", () => {
     }), { numRuns: PROP_RUNS });
   });
 
+  it("round-trips local cost pins and removes omitted options on replacement", () => {
+    fs.writeFileSync(file, "", "utf8");
+    const costs = { planDigest: "one", models: { review: "code", decision: "jev-latest" }, turnMaxUsd: 1 };
+    const enrollment = { managers: ["pwr_a"], grants: [], dailySpendUsd: 5, costs };
+    const modelOptions = {
+      review: { accountRef: "a".repeat(64), reasoningEffort: "high", contextWindow: 200000 },
+      decision: { accountRef: "b".repeat(64) },
+    };
+    expect(save({ enrollment: { ...enrollment, costs: { ...costs, modelOptions } } })?.enrollment?.costs)
+      .toEqual({ ...costs, modelOptions });
+    expect(save({ enrollment })?.enrollment?.costs).toEqual(costs);
+    const invalid = { review: { accountRef: "truncated" } };
+    expect(save({ enrollment: { ...enrollment, costs: { ...costs, modelOptions: invalid } } })?.enrollment).toBeUndefined();
+  });
+
   it("takes no new work while the saved availability plan cannot be read", () => {
     fs.writeFileSync(file, "[factory.availability]\nrevision = 4\nmode = \"on holiday\"\n", "utf8");
     expect(load()?.availability).toMatchObject({ revision: 4, mode: "draining" });

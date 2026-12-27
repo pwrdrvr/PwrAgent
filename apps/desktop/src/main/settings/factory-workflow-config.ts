@@ -25,7 +25,7 @@ import {
 } from "@pwragent/shared/factory-workflow";
 import { isSpendAmount, type FactorySetupGrant } from "@pwragent/shared/setup-proposal";
 import {
-  automationFields, projectAutomationFields, raisesProjectAutomation, readProjectAutomation,
+  automationFields, modelFields, modelOptionFields, projectAutomationFields, raisesProjectAutomation, readProjectAutomation,
 } from "./factory-project-automation";
 import type { TomlEdit, TomlEditScalar, TomlValue } from "./toml-editor";
 
@@ -213,7 +213,7 @@ function approvedProjectEdit(
   const row: TomlRow = { project_key: projectKey };
   const remove: string[] = [];
   if (!before?.automation && grants.some((grant) => grant === "route_jev" || grant === "repair_push" || grant === "semi_auto"
-    || grant === "daily_spend" || grant === "decision_calls" || grant === "auto_merge_low")) {
+    || grant === "model_plan" || grant === "coding_turns" || grant === "daily_spend" || grant === "decision_calls" || grant === "auto_merge_low")) {
     Object.assign(row, projectAutomationFields({
       workflowId: before?.workflowId ?? BUILTIN_PR_EARLY_WORKFLOW_ID, automation: resolveFactoryProjectAutomation(),
     }));
@@ -229,7 +229,27 @@ function approvedProjectEdit(
   if (grants.includes("route_jev")) {
     if (!decision?.startsWith("jev-")) throw new Error("Select a bound Jev model.");
     row.decision_model = decision;
-    remove.push("attested_plan_digest", "turn_max_usd", "jev_max_usd", "decision_call_plan_digest", "decision_call_max_usd");
+    remove.push("decision_account_ref", "attested_plan_digest", "turn_max_usd", "jev_max_usd", "decision_call_plan_digest", "decision_call_max_usd");
+  }
+  if (grants.includes("model_plan")) {
+    const fields = [...Object.values(modelFields), ...modelOptionFields];
+    const values = projectAutomationFields(approved);
+    for (const field of fields) {
+      const value = values[field];
+      if (value !== undefined) row[field] = value;
+      else remove.push(field);
+    }
+    remove.push("attested_plan_digest", "turn_max_usd", "jev_max_usd");
+  }
+  if (grants.includes("coding_turns")) {
+    const turn = approved.automation?.turnMaxUsd;
+    const jev = approved.automation?.jevMaxUsd;
+    if (!approved.attestedPlanDigest || turn === undefined || !Number.isFinite(turn) || turn < 0 || !isSpendAmount(jev)) {
+      throw new Error("Confirm the model plan and both cost guarantees.");
+    }
+    row.attested_plan_digest = approved.attestedPlanDigest;
+    row.turn_max_usd = turn;
+    row.jev_max_usd = jev;
   }
   if (grants.includes("daily_spend")) {
     const usd = approved.automation?.spendUsd;

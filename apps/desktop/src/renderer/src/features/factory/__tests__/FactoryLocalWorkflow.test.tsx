@@ -399,30 +399,75 @@ describe("Factory v3.2 Local Threads, Workflows & Skill Composer", () => {
     expect(screen.queryByText(/Continue to Investigate/)).toBeNull();
   });
 
-  it("drops Verify consent on a stale head, base, policy or missing failure pin", () => {
+  it.each([
+    ["prompt", "Investigate"], ["review", "Review"], ["rebase", "Refresh base"], ["verify", "Verify"],
+  ] as const)("offers a failed %s step again and drops consent on a stale head, base, policy or missing failure pin", (kind, label) => {
     const item = makeLocalItem({ ahead: 2, dirtyFiles: 0 });
     item.workflowId = "pr-late";
     item.git.baseTipCommit = "b".repeat(40);
     item.policyKey = "f".repeat(64);
-    const failure = { stepId: "verify", reason: "Failed", at: NOW, headOid: HEAD,
+    const failure = { stepId: kind, reason: "Failed", at: NOW, headOid: HEAD,
       baseOid: item.git.baseTipCommit, policyKey: item.policyKey };
     item.run = { backend: item.backend, threadId: item.threadId, workflowId: item.workflowId,
       resumedGates: [], updatedAt: NOW, failed: failure, done: [] };
     item.disposition.nextStep = {
-      phase: "pre_pr", status: "blocked", step: { id: "verify", kind: "verify", label: "Verify", gate: "auto" },
+      phase: "pre_pr", status: "blocked", step: { id: kind, kind, label, gate: "auto" },
     };
+    const advance = vi.fn();
     const drawer = () => <FactoryLocalDrawer item={item} showRepo={false} snippets={[]} skills={[]}
       drawerRef={createRef()} titleRef={createRef()} onClose={vi.fn()}
-      onOpenThread={vi.fn()} onEditWorkflow={vi.fn()} onAdvanceStep={vi.fn()} />;
+      onOpenThread={vi.fn()} onEditWorkflow={vi.fn()} onAdvanceStep={advance} />;
     const view = render(drawer());
-    expect(screen.getByRole("button", { name: /Retry Verify/ })).toBeEnabled();
+    const name = new RegExp("Retry " + label);
+    fireEvent.click(screen.getByRole("button", { name }));
+    expect(advance.mock.calls).toEqual([[{ stepId: kind,
+      approval: { headOid: HEAD, baseOid: item.git.baseTipCommit, policyKey: item.policyKey } }]]);
     for (const key of ["headOid", "baseOid", "policyKey"] as const) {
       for (const value of [undefined, "stale"]) {
         item.run.failed = { ...failure, [key]: value };
         view.rerender(drawer());
-        expect(screen.queryByRole("button", { name: /Retry Verify/ })).toBeNull();
+        expect(screen.queryByRole("button", { name })).toBeNull();
       }
     }
+  });
+
+  it.each([
+    ["Factory", "/review", "Daily limit reached. Continues after 00:00 UTC.", "Daily limit reached. Continues after 00:00 UTC."],
+    ["the operator", "Autopilot", "Paused Autopilot for this thread", "This thread is paused."],
+  ])("says why %s paused a branch beside its Resume button", (_by, stepLabel, detail, shown) => {
+    const item = makeLocalItem({ ahead: 2, dirtyFiles: 0 });
+    item.workflowId = "pr-late";
+    item.run = { backend: item.backend, threadId: item.threadId, workflowId: item.workflowId, done: [], resumedGates: [],
+      updatedAt: NOW, heldUntil: Date.now() + 60_000, log: [{ stepId: "review", stepLabel, event: "note", detail, at: NOW }] };
+    const advance = vi.fn();
+    render(<FactoryLocalDrawer item={item} showRepo={false} snippets={[]} skills={[]}
+      drawerRef={createRef()} titleRef={createRef()} onClose={vi.fn()}
+      onOpenThread={vi.fn()} onEditWorkflow={vi.fn()} onAdvanceStep={advance} />);
+    const resume = screen.getByRole("button", { name: "Resume for this thread" });
+    expect(resume.previousSibling).toHaveTextContent(shown);
+    fireEvent.click(resume);
+    expect(advance).toHaveBeenCalledWith(expect.objectContaining({ override: "release_hold" }));
+  });
+
+  it.each(["interrupted", "failed"] as const)("says that Factory waits after an %s turn, and offers the step", (status) => {
+    const item = makeLocalItem({ ahead: 2, dirtyFiles: 0 });
+    const oid = "a".repeat(40);
+    const step = { id: "investigate", kind: "prompt", label: "Investigate", gate: "auto" } as const;
+    const nextStep = { step, phase: "pre_pr", status: "current" } as const;
+    Object.assign(item, { workflowId: "pr-late", prMode: "late", headOid: oid, policyKey: "policy", plan: [nextStep] });
+    item.git.baseTipCommit = "b".repeat(40);
+    item.disposition = disposeLocalThread({ plan: [nextStep], autopilotMode: "semi_auto", agentRunning: false, stoppedTurn: { turnId: "mine", status } });
+    const advance = vi.fn();
+    render(<FactoryLocalDrawer item={item} showRepo={false} snippets={[]} skills={[]}
+      drawerRef={createRef()} titleRef={createRef()} onClose={vi.fn()}
+      onOpenThread={vi.fn()} onEditWorkflow={vi.fn()} onAdvanceStep={advance} />);
+    expect(screen.getByText(`The last turn in this thread ${status === "failed" ? "failed" : "was stopped"}, so Factory is waiting. `
+      + "It continues after another turn completes, or start Investigate now.")).toBeVisible();
+    // The click accepts the stopped turn. The steps after it keep their own grants.
+    expect(screen.queryByText(/Approve once/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Start Investigate at aaaaaaaaaa" }));
+    expect(advance).toHaveBeenCalledExactlyOnceWith({ stepId: "investigate",
+      approval: { headOid: oid, baseOid: "b".repeat(40), policyKey: "policy" } });
   });
 
   it("directs the operator to the owning peer when project keys overlap", () => {

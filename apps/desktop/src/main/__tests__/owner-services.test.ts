@@ -19,7 +19,8 @@ import { getOwnerHostServices } from "../owner-host";
 import { NAVIGATION_MENTION_SOURCES_CHANGED_EVENT_CHANNEL } from "../../shared/ipc";
 import { startOwnerServices, disposeOwnerServices, disposeOwnerServicesSync, prepareOwnerShutdown } from "../owner-services";
 import { getDesktopBackendRegistry, getExistingDesktopBackendRegistry } from "../app-server/backend-registry";
-import { getDesktopAppServerService } from "../app-server/desktop-app-server-service";
+import { getDesktopAppServerService, resetAppServerServiceForTests } from "../app-server/desktop-app-server-service";
+import { OperatorRequestOwner } from "../app-server/thread-dependency-operator-request-owner";
 import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-pool";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
 import { getDesktopFederationRuntime } from "../federation/federation-runtime";
@@ -246,7 +247,10 @@ it("publishes queue changes and feed revisions to federation without an IPC subs
     expect(publishQuestions).toHaveBeenCalledExactlyOnceWith(thread);
 
     getThreadTodoService().add({ ...thread, input: { title: "Review deployment" } });
-    expect(publishTodos).toHaveBeenCalledWith(expect.objectContaining(thread));
+    expect(publishTodos).toHaveBeenCalledWith(
+      expect.objectContaining(thread),
+      expect.objectContaining({ skipNativeInvalidation: true, feedEpoch: expect.any(String), feedRevision: expect.any(Number) }),
+    );
     const feed = getThreadTodoFeed();
     await feed.idle();
     const before = await feed.snapshot();
@@ -554,6 +558,17 @@ it("persists live automation prices published during the clean shutdown drain", 
     allowLedgerWrite.resolve();
     holdUsageWrite.mockRestore();
     unsubscribe();
+  }
+});
+
+it("stops calls to peers when the app server closes without the Federation phase", async () => {
+  resetAppServerServiceForTests();
+  const stop = vi.spyOn(OperatorRequestOwner.prototype, "stop");
+  try {
+    await getDesktopAppServerService().close();
+    expect(stop).toHaveBeenCalledOnce();
+  } finally {
+    stop.mockRestore();
   }
 });
 

@@ -1779,6 +1779,41 @@ describe("DesktopMessagingBackendBridge", () => {
     expect(setThreadLock).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    undefined,
+    { kind: "messaging" as const, causalMessagingSource: { ownerId: "profile", requestId: "request" } },
+  ])("tells a remote owner that a contact wrote a steer (%j)", async (messageOrigin) => {
+    const steerTurn = vi.fn(async () => ({
+      backend: "codex" as const, threadId: "thread-1", turnId: "active", disposition: "steered" as const,
+    }));
+    const localSteer = vi.fn();
+    const target = { scope: "remote" as const, instanceId: "peer" };
+    const bridge = new DesktopMessagingBackendBridge(
+      { steerTurn: localSteer } as unknown as DesktopBackendRegistry,
+      { connectedPeerTargets: () => [{ target, capabilities: ["messaging_route"] }], remoteBackend: () => ({ steerTurn }) } as unknown as DesktopMessagingFederationBridge,
+    );
+    const request = {
+      backend: "codex" as const, threadId: "thread-1", expectedTurnId: "active", requestId: "steer",
+      input: [{ type: "text" as const, text: "Continue" }],
+    };
+    await bridge.steerTurn({ ...request, messageOrigin, federationTarget: target });
+    expect(steerTurn).toHaveBeenCalledWith({ ...request, messageOrigin: messageOrigin ?? { kind: "messaging" } });
+    expect(localSteer).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    undefined, { kind: "messaging" as const, fullAccessCleared: true as const },
+  ])("tells a remote owner that a contact asked for a new thread (%j)", async (messageOrigin) => {
+    const materializeDirectoryLaunchpad = vi.fn(async () => ({ backend: "codex" as const, threadId: "new", executionMode: "default" as const, workMode: "local" as const }));
+    const target = { scope: "remote" as const, instanceId: "peer" };
+    const bridge = new DesktopMessagingBackendBridge(
+      {} as DesktopBackendRegistry,
+      { connectedPeerTargets: () => [{ target, capabilities: ["messaging_route"] }], remoteBackend: () => ({ materializeDirectoryLaunchpad }) } as unknown as DesktopMessagingFederationBridge,
+    );
+    await bridge.materializeDirectoryLaunchpad({ directoryKey: "dir", federationTarget: target }, { messageOrigin });
+    expect(materializeDirectoryLaunchpad).toHaveBeenCalledWith({ directoryKey: "dir" }, { messageOrigin: messageOrigin ?? { kind: "messaging" } });
+  });
+
   it("routes targeted messaging turns and navigation to the remote backend", async () => {
     const startTurn = vi.fn(async () => ({
       backend: "codex" as const,

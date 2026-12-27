@@ -49,7 +49,6 @@ import {
 import {
   buildThreadIdentityKey,
   parseThreadIdentityKey,
-  type MessagingThreadBindingSummary,
   type NavigationThreadSummary,
   type PrSummary,
   SUBTHREAD_LAUNCHPAD_KEY_PREFIX,
@@ -133,7 +132,6 @@ import { useThreadMaintenanceSession } from "./features/maintenance/thread-maint
 import { threadMaintenanceAccess, useThreadMaintenanceArchiveSettled } from "./features/maintenance/useArchiveSettledRun";
 import {
   ThreadDependencyIndicatorsContext,
-  useThreadDependencyIndicators,
   useThreadDependencyIndicatorsValue,
 } from "./features/thread-dependencies/useThreadDependencyIndicators";
 import {
@@ -186,14 +184,17 @@ import {
   DEFAULT_CONTEXT_TAB,
   DEFAULT_ACTION_RUNS_DOCK,
   DEFAULT_EDITED_FILES_DOCK,
+  DEFAULT_THREAD_PORTS_DOCK,
   isActionRunsDock,
   isContextTabId,
   isEditedFilesDock,
   isLaunchpadConnectionsDock,
+  isThreadPortsDock,
   type ActionRunsDock,
   type ContextTabId,
   type EditedFilesDock,
   type LaunchpadConnectionsDock,
+  type ThreadPortsDock,
 } from "./features/thread-detail/context-panels/context-tab";
 import type { ProviderStatusHostContext } from "./features/thread-detail/context-panels/ProviderStatusPanel";
 import { ThreadPlaceholderHeader } from "./features/thread-detail/ThreadPlaceholderHeader";
@@ -211,6 +212,7 @@ import { useSidebarOwnerBackends } from "./lib/useSidebarOwnerBackends";
 import { useDesktopApi, type DesktopApi } from "./lib/desktop-api";
 import { remoteApplicationInstanceIdFor, useDesktopApplications } from "./lib/useDesktopApplications";
 import { useEventCallback } from "./lib/useEventCallback";
+import { useMessagingBindingUnbind } from "./lib/useMessagingBindingUnbind";
 import {
   isAllMachinesViewerWindow,
   readRendererFederationLabel,
@@ -274,6 +276,8 @@ import {
   ThreadTodoCountsContext,
   useThreadTodos,
 } from "./features/thread-todos/useThreadTodos";
+import { useInboxFleet } from "./features/thread-todos/useInboxFleet";
+import { useThreadTitlesAndProjects } from "./features/thread-todos/useThreadTitlesAndProjects";
 import { useThreadTodoStaleness } from "./features/thread-todos/stale-todo-keep-active";
 import { newestResolvedFirst } from "./features/thread-todos/busy-thread-todos";
 import { StackRailContext } from "./features/stacks/stack-presentation";
@@ -291,11 +295,10 @@ import type {
 } from "./features/thread-todos/thread-todos-view";
 import {
   OperatorWaitsContext,
-  useOperatorRequests,
 } from "./features/operator-requests/useOperatorRequests";
 import { useOffscreenQuestionAnswers } from "./features/operator-requests/useOffscreenQuestionAnswers";
 import { useApprovalNotices } from "./features/operator-requests/approval-notices";
-import type { OperatorWait } from "./features/operator-requests/operator-waits";
+import type { OperatorWait } from "@pwragent/shared/operator-waits";
 import { copyTextAsCodeBlock } from "./lib/copy-text";
 import { resolveThreadWorkingStatePath } from "./lib/thread-working-state-path";
 import { CodexConfigWarningBanner } from "./features/codex-config/CodexConfigWarningBanner";
@@ -306,6 +309,7 @@ import {
 } from "./features/notifications/CodexLaunchNotice";
 import { turnFailureAcknowledgements, turnFailureNoticeId, turnFailureScopeKey } from "./features/notifications/turn-failure-acknowledgements";
 import { AppNoticeStack } from "./features/notifications/AppNoticeStack";
+import { useOperatorQueue, useOperatorQueueNotices } from "./features/thread-dependencies/useContinueAfterRequests";
 import { useJobMonitorWakeNotices } from "./features/notifications/useJobMonitorWakeNotices";
 import { useAgentNotificationsSurface } from "./features/agent-notifications/useAgentNotificationsSurface";
 import { useClaudeSignIn } from "./features/notifications/useClaudeSignIn";
@@ -1095,6 +1099,7 @@ function DesktopAppShell(props: {
     activeContextTab,
     editedFilesDock,
     actionRunsDock,
+    threadPortsDock,
     launchpadConnectionsDock,
     launchpadConnectionsDockExplicit,
     threadJump,
@@ -1108,6 +1113,7 @@ function DesktopAppShell(props: {
     setActiveContextTabPersisted,
     setEditedFilesDockPersisted,
     setActionRunsDockPersisted,
+    setThreadPortsDockPersisted,
     setLaunchpadConnectionsDockPersisted,
     resizeSidebar,
     startSidebarResize,
@@ -2355,19 +2361,12 @@ function DesktopAppShell(props: {
   });
   const { isAllMachinesWindow, allMachinesNav, windowThreads } = allMachinesShell;
   const sidebarThreadActions = useSidebarThreadActions(desktopApi, showAppNotice, navigation.refresh);
-  const unbindMessagingBinding = useEventCallback(
-    async (
-      _thread: NavigationThreadSummary,
-      binding: MessagingThreadBindingSummary,
-    ) => {
-      if (!desktopApi?.unbindMessagingThread) return;
-      await desktopApi.unbindMessagingThread({
-        bindingId: binding.bindingId,
-        ...(binding.connectionId === undefined ? {} : { connectionId: binding.connectionId }),
-      });
-      await navigation.refresh?.("action/messaging-unbind");
-    },
-  );
+  const unbindMessagingBinding = useMessagingBindingUnbind({
+    desktopApi,
+    health: liveFederationHealth,
+    showAppNotice,
+    refreshNavigation: navigation.refresh,
+  });
   usePendingThreadSpendAlerts({
     acknowledge: acknowledgeThreadSpendAlert,
     desktopApi,
@@ -3050,7 +3049,7 @@ function DesktopAppShell(props: {
     !readRendererFederationTarget() && selectedTodoThread && selectedTodoTarget?.scope === "remote"
       ? { backend: selectedTodoThread.source, threadId: selectedTodoThread.id, federationTarget: selectedTodoTarget }
       : undefined);
-  const operatorRequests = useOperatorRequests(desktopApi);
+  const operatorRequests = useOperatorQueue(desktopApi, windowFederationTarget, liveFederationHealth);
   // Providers with threads, from the directory index that counts them all.
   // Keyed by the joined list so a refreshed page keeps one array identity.
   // Each row names a Codex model provider from its owner's catalog.
@@ -3063,32 +3062,7 @@ function DesktopAppShell(props: {
   const threadProviders = useStableThreadProviders(
     directoryIndexCounts?.providers ?? directoryIndexCounts?.backends,
   );
-  const localThreadTitles = useMemo(() => {
-    const titles = new Map<string, string>();
-    for (const thread of navigation.threads) {
-      titles.set(threadSummaryIdentityKey(thread), thread.title);
-    }
-    return titles;
-  }, [navigation.threads]);
-  // The project each thread files under, by its primary workspace, as
-  // the sidebar groups it.
-  const localThreadProjects = useMemo(() => {
-    const projects = new Map<string, { key: string; label: string }>();
-    for (const thread of navigation.threads) {
-      if (thread.checkoutProject) {
-        projects.set(threadSummaryIdentityKey(thread), thread.checkoutProject);
-        continue;
-      }
-      const linked = thread.linkedDirectories[0];
-      if (!linked) continue;
-      const descriptor = classifyDirectory(linked);
-      projects.set(threadSummaryIdentityKey(thread), {
-        key: descriptor.key,
-        label: descriptor.label,
-      });
-    }
-    return projects;
-  }, [navigation.threads]);
+  const { titles: localThreadTitles, projects: localThreadProjects } = useThreadTitlesAndProjects(navigation.threads);
   // What the selected thread shows is on screen: its cards in the stack and
   // its waits in the transcript. Marked only while the window has focus, so
   // a thread left selected behind another app still counts what arrives.
@@ -3117,8 +3091,9 @@ function DesktopAppShell(props: {
   // it only closes the card; the request stays in its thread and To-dos.
   // One lookup for every surface that names a wait's thread.
   const waitThreadTitle = useCallback(
-    (threadKey: string) => localThreadTitles.get(threadKey)
+    (threadKey: string, title?: string) => localThreadTitles.get(threadKey)
       ?? operatorRequests.waitsByThreadKey.get(threadKey)?.[0]?.threadTitle
+      ?? title
       ?? "Untitled thread",
     [localThreadTitles, operatorRequests.waitsByThreadKey],
   );
@@ -3160,13 +3135,15 @@ function DesktopAppShell(props: {
     selectedThreadKey,
     threadTitleForKey: waitThreadTitle,
     onReview: reviewApprovalNotice,
+    onReviewThread: showThreadFromLink,
     ...(submitServerRequest ? { respond: respondToOperatorWait } : {}),
   });
   const monitorWakeNotices = useJobMonitorWakeNotices(desktopApi, showAppNotice);
-  // The durable notice stack: approvals, agent notices, then the rest.
+  // The durable notice stack: approvals and requests, agent notices, then the rest.
   const agentNotices = useAgentNotificationsSurface(
     desktopApi, localThreadTitles, showThreadFromLink, showAppNotice,
-    approvalNotices, monitorWakeNotices, appNotices.durable,
+    useOperatorQueueNotices(approvalNotices, operatorRequests, props.settings, waitThreadTitle, reviewApprovalNotice),
+    monitorWakeNotices, appNotices.durable,
   );
   const listThreadTodos = desktopApi?.listThreadTodos;
   const listThreadTodoProjects = desktopApi?.listThreadTodoProjects;
@@ -3353,6 +3330,7 @@ function DesktopAppShell(props: {
     // and clear its errors for nothing.
     if (threadKey !== selectedThreadKeyRef.current) selectThreadNavigation(thread);
   });
+  const inboxFleet = useInboxFleet(desktopApi, windowFederationTarget, liveFederationHealth, todoHandoffInstances);
   const threadTodosView = useMemo<ThreadTodosView | undefined>(() => {
     if (!listThreadTodos) return undefined;
     const showTodoThread = (todo: ThreadTodo): void => {
@@ -3452,12 +3430,14 @@ function DesktopAppShell(props: {
       ...offscreenQuestionAnswers,
       threadTitleForKey: waitThreadTitle,
       threadProjectForKey: (threadKey) => localThreadProjects.get(threadKey),
+      fleet: inboxFleet,
     };
   }, [
     configuredMergeMethod,
     desktopApi,
     federationMachines,
     gateTodoRun,
+    inboxFleet,
     listThreadTodos,
     localThreadProjects,
     localThreadTitles,
@@ -3804,11 +3784,10 @@ function DesktopAppShell(props: {
   useEffect(() => {
     if (automaticArchiveRetiredNotice) showAppNotice(automaticArchiveRetiredNotice);
   }, [automaticArchiveRetiredNotice, showAppNotice]);
-  const threadDependencyIndicators = useThreadDependencyIndicators(desktopApi);
   // A peer's thread is managed on its owner, from any window.
   const canContinueAfter = Boolean(desktopApi?.manageThreadDependencies);
   const threadDependencyContext = useThreadDependencyIndicatorsValue(
-    threadDependencyIndicators, canContinueAfter ? setContinueAfter : undefined,
+    operatorRequests.dependencyIndicators, canContinueAfter ? setContinueAfter : undefined,
   );
   // PR watches that wake threads. A federation window lists none of this
   // instance's. A peer's thread is stopped and armed on its owner, where
@@ -4538,7 +4517,8 @@ function DesktopAppShell(props: {
     allMachinesNav,
     desktopApi,
   );
-  const threadViewProps = buildThreadViewProps();
+  // Keep this builder separate when minifying so the shell stays within the V8 bytecode budget.
+  const threadViewProps = buildThreadViewProps.call(undefined);
 
   function buildThreadViewProps() {
     return (
@@ -4794,6 +4774,8 @@ function DesktopAppShell(props: {
         onEditedFilesDockChange: setEditedFilesDockPersisted,
         actionRunsDock,
         onActionRunsDockChange: setActionRunsDockPersisted,
+        threadPortsDock,
+        onThreadPortsDockChange: setThreadPortsDockPersisted,
         ...postOnboardingLaunchpad.threadViewProps,
         onLaunchpadConnectionsDockChange: setLaunchpadConnectionsDockPersisted,
         sidebarHidden,
@@ -6188,6 +6170,9 @@ function useShellLayout(settings: DesktopSettingsState, actions: {
   const [actionRunsDock, setActionRunsDock] = useState<ActionRunsDock>(
     DEFAULT_ACTION_RUNS_DOCK,
   );
+  const [threadPortsDock, setThreadPortsDock] = useState<ThreadPortsDock>(
+    DEFAULT_THREAD_PORTS_DOCK,
+  );
   // "pending" until the snapshot says where the cards live, so cards the
   // operator moved to the rail never flash on the launchpad at launch.
   const [launchpadConnectionsDock, setLaunchpadConnectionsDock] =
@@ -6280,6 +6265,14 @@ function useShellLayout(settings: DesktopSettingsState, actions: {
     },
     [writeConfig],
   );
+  const setThreadPortsDockPersisted = useCallback(
+    (dock: ThreadPortsDock) => {
+      layoutPrefsChosenRef.current.add("threadPortsDock");
+      setThreadPortsDock(dock);
+      void writeConfig({ ui: { threadPortsDock: dock } });
+    },
+    [writeConfig],
+  );
   const setLaunchpadConnectionsDockPersisted = useCallback(
     (dock: LaunchpadConnectionsDock) => {
       layoutPrefsChosenRef.current.add("launchpadConnectionsDock");
@@ -6341,6 +6334,13 @@ function useShellLayout(settings: DesktopSettingsState, actions: {
       && isActionRunsDock(actionRunsDockPref)
     ) {
       setActionRunsDock(actionRunsDockPref);
+    }
+    const threadPortsDockPref = uiPrefs.threadPortsDock?.value;
+    if (
+      !chosen.has("threadPortsDock")
+      && isThreadPortsDock(threadPortsDockPref)
+    ) {
+      setThreadPortsDock(threadPortsDockPref);
     }
     if (!chosen.has("launchpadConnectionsDock")) {
       const connectionsDockPref = uiPrefs.launchpadConnectionsDock?.value;
@@ -6436,6 +6436,7 @@ function useShellLayout(settings: DesktopSettingsState, actions: {
     activeContextTab,
     editedFilesDock,
     actionRunsDock,
+    threadPortsDock,
     launchpadConnectionsDock,
     launchpadConnectionsDockExplicit,
     threadJump,
@@ -6449,6 +6450,7 @@ function useShellLayout(settings: DesktopSettingsState, actions: {
     setActiveContextTabPersisted,
     setEditedFilesDockPersisted,
     setActionRunsDockPersisted,
+    setThreadPortsDockPersisted,
     setLaunchpadConnectionsDockPersisted,
     resizeSidebar,
     startSidebarResize,

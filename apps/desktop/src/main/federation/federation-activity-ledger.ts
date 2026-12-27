@@ -1,4 +1,5 @@
 import { FederationSizeStatistics } from "./federation-size-statistics";
+import { Pwf3FrameType, Pwf3Lane } from "@pwragent/shared/contracts/pwf3";
 import type {
   ReadFederationActivityRequest,
   FederationActivityCounts,
@@ -19,6 +20,25 @@ const counts = (): FederationActivityCounts => ({
 });
 const totals = (): FederationActivityTotals => ({ sent: counts(), received: counts() });
 const EVENT_FIELDS = ["requests", "responses", "notifications", "other"] as const;
+
+export function pwf3FrameActivityKind(
+  lane: number,
+  frameType: number,
+): "request" | "response" | "error" | "notification" | "other" {
+  if (lane === Pwf3Lane.InteractiveRpc) {
+    if (frameType === Pwf3FrameType.InteractiveRpc.RPC_REQ) return "request";
+    if (frameType === Pwf3FrameType.InteractiveRpc.RPC_OK) return "response";
+    if (frameType === Pwf3FrameType.InteractiveRpc.RPC_ERR) return "error";
+    return "other";
+  }
+  if (lane === Pwf3Lane.EventStream && frameType === Pwf3FrameType.EventStream.EVENT_BATCH) {
+    return "notification";
+  }
+  if (lane === Pwf3Lane.Control && frameType === Pwf3FrameType.Control.PEER_DIR_DELTA) {
+    return "notification";
+  }
+  return "other";
+}
 function addBucket(target: FederationActivityTotals, values: Float64Array, offset: number) {
   for (const direction of ["sent", "received"] as const) {
     const value = target[direction];
@@ -145,6 +165,31 @@ export class FederationActivityLedger {
     } else if (info.direction === "received"
       && (!info.envelope.targetInstanceId || info.envelope.targetInstanceId === info.localInstanceId)) {
       this.series(this.logical, info.envelope.sourceInstanceId).record(second, info.direction, kind, info.dataByteCount, info.byteCount);
+    }
+  }
+  recordPwf3Frame(info: {
+    peerId: string;
+    direction: "sent" | "received";
+    byteCount: number;
+    dataByteCount: number;
+    lane: number;
+    frameType: number;
+    routed?: boolean;
+    at?: number;
+  }) {
+    if (!Number.isSafeInteger(info.byteCount) || info.byteCount < 0
+      || !Number.isSafeInteger(info.dataByteCount) || info.dataByteCount < 0) return;
+    const second = Math.max(this.lastSecond, Math.floor((info.at ?? Date.now()) / SECOND));
+    this.lastSecond = second;
+    const envelopeKind = pwf3FrameActivityKind(info.lane, info.frameType);
+    const kind = envelopeKind === "request" ? 0 : envelopeKind === "response" || envelopeKind === "error"
+      ? 1 : envelopeKind === "notification" ? 2 : 3;
+    this.physical.record(second, info.direction, kind, info.dataByteCount, info.byteCount);
+    this.series(this.peers, info.peerId).record(second, info.direction, kind, info.dataByteCount, info.byteCount);
+    // Routed/relayed PWF3 frames cross a gateway hop and must not be attributed
+    // to that hop peer in the logical endpoint view.
+    if (!info.routed) {
+      this.series(this.logical, info.peerId).record(second, info.direction, kind, info.dataByteCount, info.byteCount);
     }
   }
   snapshot(now = Date.now(), request: ReadFederationActivityRequest = {}): FederationActivitySnapshot {

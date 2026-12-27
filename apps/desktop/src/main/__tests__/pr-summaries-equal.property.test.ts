@@ -40,6 +40,8 @@ const VARIANTS: Variants = {
   mergeQueue: [undefined, { kind: "merge_queue", state: "removed", removedAt: 1_700_000_100_000 }],
   allowedMergeMethods: [undefined, ["squash"]],
   viewerCanMerge: [undefined, false],
+  mergeProtectionBlocked: [undefined, true],
+  viewerCanMergeAsAdmin: [undefined, true],
   githubStack: [undefined, { number: 4402, position: 2, size: 2 }],
   headSha: ["9f2c41e", "1b7d03a"],
   failedCheckUrl: { notCompared: "it changes only with the checks or the head, which are compared" },

@@ -88,6 +88,25 @@ describe("Git store admission", () => {
     expect(await cache.read("repo", async () => "recovered")).toBe("recovered");
   });
 
+  it("keeps in-flight variants indexed across eviction and drops old group members", async () => {
+    const cache = new GitReadCache<number>({
+      ttlMs: 10, now: () => 0, maxEntries: 1, groupBy: (key) => key.split(":")[0],
+      budget: new GitUserRefreshBudget(() => 0, vi.fn()),
+    });
+    cache.prime("work:a", 1, 0);
+    const stale = cache.read("work:a", async () => 2, { userAction: true });
+    cache.prime("other:b", 3, 0);
+    cache.invalidateGroup("work");
+    expect(await stale).toBe(2);
+    expect(cache.readExisting("work:a")).toBeUndefined();
+    expect(await cache.readExisting("other:b")).toBe(3);
+    for (let i = 0; i < 20; i++) cache.prime(`work:${i}`, i, 0);
+    const invalidate = vi.spyOn(cache, "invalidate");
+    cache.invalidateGroup("work");
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(cache.readExisting("work:19")).toBeUndefined();
+  });
+
   it("bounds retained paths and lets evicted paths recover", async () => {
     const cache = new GitReadCache<number>({ ttlMs: 1_000, maxEntries: 2 });
     const load = vi.fn(async () => 1);

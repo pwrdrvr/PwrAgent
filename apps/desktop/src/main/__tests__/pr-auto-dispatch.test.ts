@@ -2145,6 +2145,33 @@ describe("PR Late exclusive recovery admission", () => {
   });
 });
 
+it.each(["conflicting", "mergeable"] as const)("offers a %s PR again after recovery waited for its daily limit", async mergeState => {
+  const currentPr = pr({ mergeState, headRefName: "topic", baseRefName: "main", baseSha: "b".repeat(40) });
+  const answers = [{ waiting: "Waiting for the daily limit." }, { waiting: "Waiting for the daily limit." }, "Repaired"];
+  const recover = vi.fn(async (_canAdmit: () => Promise<boolean>, claim: () => Promise<boolean>) => {
+    if (mergeState === "conflicting") expect(await claim()).toBe(true);
+    return answers.shift();
+  });
+  const h = createHarness({ currentPr, recovery: () => recover });
+  try {
+    // More waits than an incident has attempts. Each one gives its attempt back.
+    for (const attempt of [1, 2, 3]) {
+      expect(await observe(h.coordinator, currentPr)).toEqual([expect.objectContaining({ status: "scheduled" })]);
+      await runCountdown();
+      expect(recover).toHaveBeenCalledTimes(attempt);
+      // Nothing is armed or saved while the limit holds the repair.
+      await runCountdown();
+      expect(recover).toHaveBeenCalledTimes(attempt);
+      expect(h.pendingUpdates.at(-1)).toBeNull();
+    }
+    expect(h.onActivity).toHaveBeenCalledWith(expect.objectContaining({ message: "Waiting for the daily limit.", delta: 1 }));
+    expect(await observe(h.coordinator, currentPr)).toEqual([expect.objectContaining({ status: "duplicate" })]);
+    expect(h.submitTurnIfIdle).not.toHaveBeenCalled();
+  } finally {
+    h.coordinator.close();
+  }
+});
+
 it("PR Late joins the same branch exclusion as a running Forge conflict", async () => {
   const currentPr = pr({ mergeState: "conflicting", headRefName: "topic", baseRefName: "main", baseSha: "b".repeat(40) });
   const resolve = vi.fn(async () => "recovered");

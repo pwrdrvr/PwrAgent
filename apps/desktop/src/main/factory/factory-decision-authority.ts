@@ -36,6 +36,7 @@ export function factoryDecisionAuthority(
     if (!expectedApiKeyId) return { hold: "Bind the selected decision provider to the authorized account." };
     const { planDigest } = automation;
     let settle: ((actualUsd: number) => Promise<void>) | undefined;
+    let settlement: { actualUsd: number; promise: Promise<void> } | undefined;
     let previouslyClaimed = false;
     return {
       ...route,
@@ -64,7 +65,26 @@ export function factoryDecisionAuthority(
       },
       settle: async (actualUsd) => {
         if (!settle) throw new Error("Missing Factory decision reservation.");
-        await settle(actualUsd);
+        if (settlement !== undefined) {
+          if (settlement.actualUsd !== actualUsd) {
+            throw new Error("Conflicting Factory charge");
+          }
+          await settlement.promise;
+          return;
+        }
+        // Latch the in-flight settlement synchronously before awaiting so
+        // concurrent callers coalesce onto a single underlying settle call.
+        const run = settle(actualUsd);
+        const latched = { actualUsd, promise: run };
+        settlement = latched;
+        try {
+          await run;
+        } catch (error) {
+          if (!(error instanceof Error && error.message === "Factory charge exceeded its guaranteed maximum")) {
+            if (settlement === latched) settlement = undefined;
+          }
+          throw error;
+        }
       },
     };
   };

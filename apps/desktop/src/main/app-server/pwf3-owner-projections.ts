@@ -1,6 +1,7 @@
 import { dependency, dependencyMetadata, type dependencySelection } from "@pwragent/shared/contracts/pwf3-dependencies";
 import {
   desktopEntry, entryFields, lensMetadata, queueMetadata, queueOptions, selectedSummary, summaryFields,
+  withPullRequestThreadsVersion,
 } from "@pwragent/shared/contracts/pwf3-navigation-fields";
 import { configurationFields, runtime as wireCodexEnvironmentRuntime, selection } from "@pwragent/shared/contracts/pwf3-selected-detail";
 import { archivedThread, archiveMetadata, pickerProject, pickerMetadata, collections, detail, scheduleMetadata, type scheduleSelection, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
@@ -14,18 +15,22 @@ import { peerRow } from "@pwragent/federation/pwf3-navigation/directory";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { Pwf3CollectionId as Id, WireErrorCode, unsupportedInventoryScope, type CollectionRead, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { inlineWorkspaceLimit, threadListAnchor, type PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain";
-import { type NavigationDirectorySummary, type NavigationRow,
+import { type NavigationDirectoryGitStatus, type NavigationDirectorySummary, type NavigationRow,
   buildThreadIdentityKey, isAppServerBackendKind, isNavigationThreadRunning, type NavigationSelectedDetailResponse,
   type NavigationThreadSummary, type ThreadQueuedTurnSummary } from "@pwragent/shared/contracts/navigation";
+import type { AppServerThreadMessageOrigin, CodexThreadEnvironmentRuntime } from "@pwragent/shared/contracts/normalized-app-server";
+import type { commands } from "@pwragent/shared/contracts/pwf3-registry";
 import type { ScheduledThreadAction } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import type { ThreadDependency } from "@pwragent/shared/contracts/thread-dependencies";
 import { threadTodoActionProject, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { projectReply } from "./pwf3-reply-drift";
 import {
   MAX_PWF3_PROJECTION_BYTES, projectCollection, projectWorkspaceBranches, projectWorkspaceDirs,
   readRetainedProjection, readRetainedRanks, retainProjection, retainRanks, type Pwf3CollectionProjection,
 } from "./pwf3-collection-service";
 import { getDesktopNavigationDetailService, orderWorkspaceDirectories } from "./navigation-detail-service";
 import { getDesktopBackendRegistry } from "./backend-registry";
+import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
 import { NavigationQueryError } from "./navigation-query-store";
 import { workspaceFields, OwnerOperationError, type DetailSource, type OwnerNavigationService, type SidebarContext } from "@pwragent/owner-core/owner-capabilities";
 import { admittedDescriptions } from "./detail-admission";
@@ -44,6 +49,8 @@ export interface AuthorizedInventory {
   attentionOrder?(index: NavigationQueryIndex, signal: AbortSignal): AttentionRanks | Promise<AttentionRanks>;
   /** Return a new immutable observation when membership or any row changes. */
   index(signal: AbortSignal, backend?: NavigationThreadSummary["source"]): Promise<NavigationQueryIndex>;
+  /** Full cached directory Git status (branches/commits) read on demand when the navigation index holds compacted Git metadata. */
+  directoryGitStatus?(directoryKey: string): NavigationDirectoryGitStatus | undefined;
   scopeKey?: string;
   selected?: DetailSource["read"];
   todoInventory?(): Promise<readonly ThreadTodo[]>;
@@ -57,6 +64,7 @@ export interface AuthorizedInventory {
   authorizeDetail?(): void;
   authorizeSelection?(): void;
   gitAllowed?(): boolean;
+  threadsVersion?(): number | undefined;
   queueGeneration?(ref: { backend: NavigationThreadSummary["source"]; threadId: string }): symbol | undefined;
   queueMode?(thread: NavigationThreadSummary): ReturnType<ReturnType<typeof getDesktopBackendRegistry>["getQueuedExecutionModeForThread"]>;
   readQueuedTurn?: ReturnType<typeof getDesktopBackendRegistry>["readQueuedTurn"];
@@ -93,6 +101,9 @@ export const readPwf3QueueMode: NonNullable<AuthorizedInventory["queueMode"]> = 
 export const readPwf3Queue: NonNullable<AuthorizedInventory["queue"]> = thread =>
   getDesktopBackendRegistry().iterateQueuedTurnSummaries({ backend: thread.source, threadId: thread.id });
 
+export const readPwf3DirectoryGitStatus: NonNullable<AuthorizedInventory["directoryGitStatus"]> = directoryKey =>
+  getDesktopOverlayStore().readDirectoryGitStatusCacheEntry?.(directoryKey)?.gitStatus;
+
 export async function* readPwf3Scheduled(thread: NavigationThreadSummary, signal: AbortSignal) {
   const { getScheduledThreadActionService } = await import("../scheduled-actions/scheduled-thread-action-service");
   const service = getScheduledThreadActionService();
@@ -126,6 +137,7 @@ type Observation = {
   lookups: IndexLookups;
   scoped: WeakMap<NavigationThreadSummary, Map<Id, Projection>>;
   externalKeys: WeakMap<NavigationThreadSummary, Map<Id, symbol>>;
+  fullGitStatusByKey?: Map<string, NavigationDirectoryGitStatus | undefined>;
 };
 // Only raw lookup tables are intrinsic to the immutable index. A caller
 // must still acquire that exact index through its authorized inventory.
@@ -161,7 +173,21 @@ const directoryIndexes = new WeakMap<NavigationQueryIndex, Map<string, Navigatio
 const commitPages = new WeakMap<NonNullable<NavigationDirectorySummary["gitStatus"]>, Projection>();
 const branchPages = new WeakMap<NonNullable<NavigationDirectorySummary["gitStatus"]>, Projection>();
 
-function gitProjection(index: NavigationQueryIndex, key: unknown, id: Id, seq: bigint) {
+function resolveDirectoryGitStatus(
+  owner: AuthorizedInventory,
+  observation: Observation,
+  directory: NavigationDirectorySummary | undefined,
+): NavigationDirectoryGitStatus | undefined {
+  if (!directory?.gitStatus) return undefined;
+  if (!owner.directoryGitStatus) return directory.gitStatus;
+  const cache = observation.fullGitStatusByKey ??= new Map();
+  if (cache.has(directory.key)) return cache.get(directory.key) ?? directory.gitStatus;
+  const full = owner.directoryGitStatus(directory.key);
+  cache.set(directory.key, full);
+  return full ?? directory.gitStatus;
+}
+
+function gitProjection(owner: AuthorizedInventory, index: NavigationQueryIndex, key: unknown, id: Id, seq: bigint) {
   if (typeof key !== "string") return unavailable();
   let byKey = directoryIndexes.get(index);
   if (!byKey) {
@@ -171,7 +197,7 @@ function gitProjection(index: NavigationQueryIndex, key: unknown, id: Id, seq: b
     }
     directoryIndexes.set(index, byKey);
   }
-  const git = byKey.get(key)?.gitStatus ?? unavailable();
+  const git = resolveDirectoryGitStatus(owner, observationFor(owner, index), byKey.get(key)) ?? unavailable();
   const cache = id === Id.WORKSPACE_BRANCHES ? branchPages : commitPages;
   const cached = cache.get(git);
   if (cached) return { ...cached, seq };
@@ -282,29 +308,55 @@ function normalizeWirePullRequest(pr: Record<string, unknown>) {
 // The registry validates every retained value before the RPC is sent.
 export function projectChildSummary(thread: NavigationThreadSummary) {
   const fields = navigationFields(thread, summaryFields, true);
-  const summary = selectedSummary.parse({ title: thread.title, ...fields }, "encode", []).value;
+  const summary = projectReply("thread.summary", selectedSummary, { title: thread.title, ...fields }).value;
   return { id: thread.id, source: thread.source, ...summary };
 }
 
-const WIRE_CODEX_ENVIRONMENT_RUNTIME_KEYS = new Set(
-  (() => {
-    const descriptor = wireCodexEnvironmentRuntime.describe();
-    return descriptor.kind === "record" ? descriptor.fields.map((field) => field.name) : [];
-  })(),
-);
+type WireRuntime = Infer<typeof wireCodexEnvironmentRuntime>;
+// Every local field states whether it crosses. A new one fails typecheck
+// until it is classified, and "wire" needs a registered key.
+const CODEX_ENVIRONMENT_RUNTIME_POLICY = {
+  environmentId: "wire", environmentName: "wire", executionTarget: "wire", selectedActionIdByEnvironmentId: "wire",
+  cwd: "wire", setupStatus: "wire", setupCommand: "wire", setupOutput: "wire", setupExitCode: "wire",
+  setupDurationMs: "wire", setupStartedAt: "wire", setupFinishedAt: "wire", setupFailureAcknowledgedAt: "wire",
+  // Captured from the owner's shell and processes. Neither leaves the owner.
+  shellEnvironment: "local", actionOutput: "local",
+  actions: "wire", actionRuns: "wire", sourcePath: "wire", actionId: "wire", actionName: "wire", actionCommand: "wire",
+  actionStatus: "wire", actionPid: "wire", actionStartedAt: "wire", actionExitedAt: "wire", actionExitCode: "wire",
+  actionExitSignal: "wire", actionDurationMs: "wire",
+} as const satisfies {
+  [K in keyof Required<CodexThreadEnvironmentRuntime>]: K extends keyof WireRuntime ? "wire" : "local";
+};
 
-// Closed PWF3 wire schemas reject legacy persisted overlay fields (such as
-// `setupEnabled`) and owner-local fields (`shellEnvironment`, `actionOutput`).
-// Project strictly to the fields registered by the wire schema.
-export function projectCodexEnvironmentRuntimeForWire<T extends object>(
-  value: T,
-): Infer<typeof wireCodexEnvironmentRuntime> {
+// Persisted overlays can also hold fields no current type declares, such as
+// `setupEnabled`. Only a field the policy sends crosses.
+export function projectCodexEnvironmentRuntimeForWire<T extends object>(value: T): WireRuntime {
   const projected: Record<string, unknown> = {};
   for (const [key, field] of Object.entries(value)) {
-    if (field === undefined || !WIRE_CODEX_ENVIRONMENT_RUNTIME_KEYS.has(key)) continue;
+    if (field === undefined || !Object.hasOwn(CODEX_ENVIRONMENT_RUNTIME_POLICY, key)
+      || CODEX_ENVIRONMENT_RUNTIME_POLICY[key as keyof typeof CODEX_ENVIRONMENT_RUNTIME_POLICY] !== "wire") continue;
     projected[key] = field;
   }
-  return projected as Infer<typeof wireCodexEnvironmentRuntime>;
+  return projected as WireRuntime;
+}
+
+type CreationTag = "thread.create" | "thread.fork" | "launchpad.materialize";
+type CreationReply<K extends CreationTag> = Infer<(typeof commands)[K]["result"]>;
+// Names the local fields a reply has no key for. Only an empty set compiles.
+type Unregistered<Local, Wire> = Exclude<keyof Local, keyof Wire>;
+
+/**
+ * The reply to a command that created a thread. The thread already exists, so
+ * a field added to the local response must fail typecheck here instead of
+ * making the owner's reply unsendable.
+ */
+export function projectCreatedThread<K extends CreationTag, T extends { codexEnvironmentRuntime?: CodexThreadEnvironmentRuntime }>(
+  _tag: K, { codexEnvironmentRuntime, ...created }: T & Record<Unregistered<T, CreationReply<K>>, never>,
+) {
+  return {
+    ...created,
+    ...(codexEnvironmentRuntime && { codexEnvironmentRuntime: projectCodexEnvironmentRuntimeForWire(codexEnvironmentRuntime) }),
+  } as unknown as CreationReply<K>;
 }
 
 function navigationFields(thread: NavigationThreadSummary | NavigationRow, shape: object, git: boolean) {
@@ -387,12 +439,12 @@ async function describeSelection(owner: AuthorizedInventory, request: DescribeRe
   }
   const { thread, identity, readiness, collections, collectionPage, unchanged } = response;
   if (git && owner.gitAllowed?.() === false) return unavailable();
-  const projected = selection.parse(defined({
+  const projected = projectReply("thread.selection", selection, defined({
     identity, readiness, unchanged, revision: response.revision,
     configuration: thread && navigationFields(thread, configurationFields, git),
     collections, collectionPage, workspaceDirectories: response.workspaceDirectories,
     workspaceDirectoriesIncomplete: response.workspaceDirectoriesIncomplete,
-  }), "encode", []).value;
+  })).value;
   return {
     thread: request.thread, snapshot,
     header: { threadId, workspaceCount: git ? thread?.linkedDirectories.length ?? 0 : 0,
@@ -432,9 +484,9 @@ export async function describeThread(owner: AuthorizedInventory, request: Descri
     ...(thread.model && { model: thread.model }),
     ...(thread.executionMode && { executionMode: thread.executionMode }),
     ...(thread.threadStatus && { providerState: thread.threadStatus }),
-    ...(thread.title !== undefined && { selected: selectedSummary.parse(defined({
+    ...(thread.title !== undefined && { selected: projectReply("thread.summary", selectedSummary, defined({
       title: thread.title, ...navigationFields(thread, summaryFields, git), linkedDirectories: selectedLinks,
-    }), "encode", []).value }),
+    })).value }),
     workspaceCount: git ? thread.linkedDirectories.length : 0,
     inline: [],
     manifest: new Map(),
@@ -443,7 +495,7 @@ export async function describeThread(owner: AuthorizedInventory, request: Descri
     const observation = observationFor(owner, index);
     const byPath = observation.lookups.byPath ??= new Map(index.directories.map(d => [d.path, d]));
     for (const link of workspaces) {
-      const status = byPath.get(link.path)?.gitStatus;
+      const status = resolveDirectoryGitStatus(owner, observation, byPath.get(link.path));
       if (!status) continue;
       const workspace = projectWorkspaceGitSummary(status, {
         dirId: link.id, path: link.path, gitFlags: 0,
@@ -466,21 +518,33 @@ export async function describeThread(owner: AuthorizedInventory, request: Descri
   return result;
 }
 
-export function scheduledRow(action: ScheduledThreadAction) {
-  const { id, kind, status, scheduledFor, displayText, review } = action;
+// Name the contact who scheduled a message only to a viewer that can read it.
+// A contact's source is for the machine that can verify it, never a viewer.
+function scheduledOrigin(origin: AppServerThreadMessageOrigin, contacts: boolean) {
+  const { causalMessagingSource: _source, causalMessagingAmbiguous: _ambiguous, fullAccessCleared, ...messageOrigin } = origin;
+  if (origin.kind !== "messaging") return { messageOrigin };
+  return contacts ? { messagingOrigin: defined({ messaging: origin.messaging, fullAccess: fullAccessCleared }) } : {};
+}
+
+export function scheduledRow(action: ScheduledThreadAction, contacts = false) {
+  const { id, kind, status, scheduledFor, displayText, review, turn } = action;
+  const { messageOrigin, ...settings } = turn ?? {};
+  // Released viewers reject a review with a field they do not know.
+  const { cyberAccessProgram: _access, ...sharedReview } = review ?? {};
   const target = review?.target;
-  const projected = target?.type === "commit" && target.title === null
-    ? { ...action, review: { ...review, target: { ...target, title: undefined } } } : action;
-  return collections[Id.SCHEDULED_ACTIONS].item.parse(defined({
+  const projected = review
+    ? { ...action, review: { ...sharedReview, target: target?.type === "commit" ? { ...target, title: target.title ?? undefined } : target } }
+    : messageOrigin ? { ...action, turn: { ...settings, ...scheduledOrigin(messageOrigin, contacts) } } : action;
+  return projectReply("schedule.row", collections[Id.SCHEDULED_ACTIONS].item, defined({
     id, kind, status, scheduledTime: BigInt(scheduledFor), displayText: displayText.slice(0, 512), action: projected,
-  }), "encode", []).wire;
+  })).wire;
 }
 
 export function queueRow(entry: ThreadQueuedTurnSummary) {
   const { queueEntryId, origin, displayText, createdAt, position, paused, model, manualReleaseRequired, holdReason,
     pauseRevision, concurrencyWait, title } = entry;
-  const options = queueOptions.parse(defined({ model, manualReleaseRequired, holdReason, pauseRevision, concurrencyWait,
-    title, explicitPause: paused === false ? true : undefined }), "encode", []);
+  const options = projectReply("queue.options", queueOptions, defined({ model, manualReleaseRequired, holdReason, pauseRevision, concurrencyWait,
+    title, explicitPause: paused === false ? true : undefined }));
   const fields = { queueEntryId, origin, displayText, createdAtMs: BigInt(createdAt), position, paused: !!paused };
   const digest = revision(encodeCbor(tuple(queueEntryId, origin, displayText, createdAt, position, !!paused, options.wire)));
   return { ...fields, options: options.value, revision: digest.subarray(0, 16) };
@@ -534,7 +598,7 @@ function queueProjection(owner: AuthorizedInventory, thread: NavigationThreadSum
     }
     return projectCollection(rows(), seq, anchors, summary ? {
       scope: tuple(Id.THREAD_QUEUE, tuple(tuple(ref.threadId, ref.backend), "summary")),
-      metadata: queueMetadata.parse(defined(mode), "encode", []).wire,
+      metadata: projectReply("queue.metadata", queueMetadata, defined(mode)).wire,
     } : undefined, "queue");
   });
   if (read !== "manifest" || previous && readRetainedProjection(previous.slot)) {
@@ -592,7 +656,9 @@ async function selectList(owner: AuthorizedInventory, index: NavigationQueryInde
   const { lookups } = observation;
   const cache = observation.lenses ??= new Map();
   const lens = selector?.kind === "lens" ? selector : undefined;
-  const key = JSON.stringify([git, lens ?? null]);
+  const threadsVersion = owner.threadsVersion?.();
+  const v11Pr = threadsVersion === undefined || threadsVersion >= 11;
+  const key = JSON.stringify([git, v11Pr, lens ?? null]);
   const exact = selector?.kind === "exact" ? authorizedPosition(index, lookups, selector.selector) : undefined;
   const live = lens && owner.scopeKey && (lens.attentionView !== undefined
     || (observation.hasAttachments ??= index.threads.some(thread => !!thread.prs?.length)));
@@ -656,8 +722,8 @@ async function selectList(owner: AuthorizedInventory, index: NavigationQueryInde
   const projected = await service.collection(context, request, index, live ? owner.scopeKey : undefined);
   signal.throwIfAborted();
   const { counts, coverage, collectionSize, attentionReactionFacets, lensReactionFacets } = projected;
-  const metadata = lensMetadata.parse(defined({ counts, coverage, collectionSize, attentionReactionFacets,
-    lensReactionFacets }), "encode", []).wire;
+  const metadata = projectReply("lens.metadata", lensMetadata, defined({ counts, coverage, collectionSize, attentionReactionFacets,
+    lensReactionFacets })).wire;
   const entries = projected.entries.map(entry => ({ entry, item: lookup(entry.row) }));
   const attention = lens.query.lens === "attention";
   if (attention && !lens.attentionView) entries.sort((a, b) => Number(b.item.get(7)) - Number(a.item.get(7)));
@@ -667,11 +733,11 @@ async function selectList(owner: AuthorizedInventory, index: NavigationQueryInde
     if (row.prCount !== undefined) item.set(13, row.prCount);
     else if (live) item.delete(13);
     anchors.set(threadListAnchor(row.source, row.id), i);
-    item.set(18, desktopEntry.parse(defined({
+    item.set(18, withPullRequestThreadsVersion(threadsVersion, () => projectReply("navigation.entry", desktopEntry, defined({
       fields: navigationFields(row, entryFields, git), orderKey, siblingOrder,
       attentionRank: attention ? Number(item.get(7)) : undefined,
       ...(placement.kind === "child" ? { parent: placement.parent } : { directoryAncestors: placement.directoryAncestors }),
-    }), "encode", []).wire);
+    })).wire));
     item.set(16, revision(encodeCbor(item)).subarray(0, 16));
     return item;
   });
@@ -726,8 +792,8 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
       const { directories, ...metadata } = await owner.picker(query.projectPicker, signal);
       signal.throwIfAborted();
       owner.authorizeNavigation?.();
-      const rows = directories.map(({ threadKeys: _keys, ...item }) => pickerProject.parse(defined(item), "encode", []).wire);
-      return projectCollection(rows, seq, undefined, { scope, metadata: pickerMetadata.parse(defined(metadata), "encode", []).wire });
+      const rows = directories.map(({ threadKeys: _keys, ...item }) => projectReply("picker.project", pickerProject, defined(item)).wire);
+      return projectCollection(rows, seq, undefined, { scope, metadata: projectReply("picker.metadata", pickerMetadata, defined(metadata)).wire });
     }
     if (query.kind === "archive" && query.archiveLookup && owner.archived) {
       const backend = query.selector[0]?.backend;
@@ -736,8 +802,8 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
       const { threads, parentLinks } = await owner.archived({ backend, threadIds, ...query.archiveLookup }, signal);
       signal.throwIfAborted();
       owner.authorizeNavigation?.();
-      const rows = threads.map(item => archivedThread.parse(defined(item), "encode", []).wire);
-      return projectCollection(rows, seq, undefined, { scope, metadata: archiveMetadata.parse(defined({ parentLinks }), "encode", []).wire });
+      const rows = threads.map(item => projectReply("archive.thread", archivedThread, defined(item)).wire);
+      return projectCollection(rows, seq, undefined, { scope, metadata: projectReply("archive.metadata", archiveMetadata, defined({ parentLinks })).wire });
     }
     return unavailable();
   }
@@ -757,9 +823,9 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
     signal.throwIfAborted();
     owner.authorizeDetail?.();
     function* rows() {
-      for (const item of dependencies) yield dependency.parse(defined(item), "encode", []).wire;
+      for (const item of dependencies) yield projectReply("dependency.row", dependency, defined(item)).wire;
     }
-    return projectCollection(rows(), seq, undefined, { scope, metadata: dependencyMetadata.parse(defined(metadata), "encode", []).wire });
+    return projectCollection(rows(), seq, undefined, { scope, metadata: projectReply("dependency.metadata", dependencyMetadata, defined(metadata)).wire });
   }
   if (id === Id.SCHEDULED_ACTIONS && scope instanceof Map && scope.get(1) === "project") {
     const schema = collections[Id.SCHEDULED_ACTIONS];
@@ -768,13 +834,14 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
       return unavailable();
     }
     owner.authorizeDetail?.();
-    const { actions, ...metadata } = await owner.schedules(query.scheduleSelection, signal);
+    const { contacts, ...selection } = query.scheduleSelection;
+    const { actions, ...metadata } = await owner.schedules(selection, signal);
     signal.throwIfAborted();
     owner.authorizeDetail?.();
     function* rows() {
-      for (const action of actions) yield scheduledRow(action);
+      for (const action of actions) yield scheduledRow(action, contacts);
     }
-    return projectCollection(rows(), seq, undefined, { scope, metadata: scheduleMetadata.parse(defined(metadata), "encode", []).wire });
+    return projectCollection(rows(), seq, undefined, { scope, metadata: projectReply("schedule.metadata", scheduleMetadata, defined(metadata)).wire });
   }
   const service = owner.sidebar?.service ?? ownerNavigation;
   const context = owner.sidebar ? { ...owner.sidebar.context, signal } : {
@@ -815,7 +882,7 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
   const key = summary?.threadId ?? scope.get(1);
   if (id === Id.WORKSPACE_BRANCHES || id === Id.WORKSPACE_COMMITS) {
     if (scope.size !== 1) return unavailable();
-    return gitProjection(index, key, id, seq);
+    return gitProjection(owner, index, key, id, seq);
   }
   if (!selection && scope.size !== 2) return unavailable();
   const backend = summary?.backend ?? scope.get(2);
@@ -865,7 +932,7 @@ export async function ownerProjection(owner: AuthorizedInventory, request: Colle
       const value = defined({ queueEntryId: entryId, origin, displayText, createdAtMs, position, paused, revision,
         input, resources: [],
         inspection: inspect && { contentHash, parts, imageParts, messageOrigin: provenance } });
-      return projectCollection([collections[Id.THREAD_QUEUE].item.parse(value, "encode", []).wire], seq);
+      return projectCollection([projectReply("queue.row", collections[Id.THREAD_QUEUE].item, value).wire], seq);
     }
     return queueProjection(owner, thread, key, !!summary, seq, signal, request.cursor ? "cursor" : "initial");
   }
@@ -952,7 +1019,7 @@ async function projectScoped(owner: AuthorizedInventory, thread: NavigationThrea
       const byPath = observation.lookups.byPath ??= new Map(index.directories.map(d => [d.path, d]));
       return projectWorkspaceDirs(thread.linkedDirectories.map(link => {
         const directory = byPath.get(link.path);
-        const git = directory?.gitStatus ?? {};
+        const git = resolveDirectoryGitStatus(owner, observation, directory) ?? {};
         return projectWorkspaceGitSummary(git, { dirId: directory?.key ?? link.id, path: link.path,
           gitFlags: 0, gitRev: revision(Buffer.from(JSON.stringify(git))).subarray(0, 16) });
       }), seq);
@@ -1045,7 +1112,7 @@ export function projectWorkspaceFullRow(
     queueDepth,
     rowRev,
     backend,
-    navigation: decodeValue(desktopEntry, desktopEntry.parse(navigation, "encode", []).wire),
+    navigation: decodeValue(desktopEntry, projectReply("navigation.entry", desktopEntry, navigation).wire),
   };
   return base;
 }

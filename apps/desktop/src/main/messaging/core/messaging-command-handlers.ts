@@ -1,3 +1,4 @@
+import type { ScheduledThreadActionMutationResponse } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import { federationTargetForBinding } from "./messaging-backend-event-helpers";
 import { permissionForCommandVerb } from "@pwragent/shared/contracts/rbac";
 import type { MessagingBindingRecord, MessagingInboundCallbackEvent, MessagingInboundCommandEvent, MessagingInboundEvent, MessagingSurfaceRef } from "@pwragent/messaging-interface";
@@ -5,7 +6,7 @@ import { buildHelpActions, formatMessagingCommandHelpBody, matchMessagingCommand
 import { buildConfirmationIntent, buildErrorIntent } from "./messaging-renderer.js";
 import { isBareClaudeCodeReviewCommand, parseReviewCommand } from "../../../shared/review-command.js";
 import { parseMessagingSchedule, resolveScheduledAction, scheduledActionDisplayId } from "./messaging-scheduled-actions.js";
-import { messageOriginForInboundEvent, scheduledActionFailureMessage, parseDefaultAgentScopeKind, normalizeMonitorCommandAction, type MonitorCommandAction, readStringValue } from "./messaging-command-helpers";
+import { scheduledActionFailureMessage, parseDefaultAgentScopeKind, normalizeMonitorCommandAction, type MonitorCommandAction, readStringValue } from "./messaging-command-helpers";
 import type { MessagingCommandContext } from "./messaging-command-context";
 import { resolveSavedPromptCommand, type SavedPromptCommandResult } from "@pwragent/shared/saved-prompts";
 
@@ -209,19 +210,25 @@ export class MessagingCommandHandlers {
       await this.deliverScheduledActionError(binding, event, parsed.error);
       return;
     }
-    const response = await this.context.backend.createScheduledThreadAction({
-      backend: binding.backend,
-      federationTarget: federationTargetForBinding(binding),
-      threadId: binding.threadId,
-      kind: "turn",
-      origin: "messaging",
-      scheduledFor: parsed.scheduledFor,
-      displayText: parsed.text,
-      turn: {
-        input: [{ type: "text", text: parsed.text }],
-        messageOrigin: messageOriginForInboundEvent(event, this.context.host().rememberHumanMessagingSource(binding, event)?.ref),
-      },
-    });
+    let response: ScheduledThreadActionMutationResponse;
+    try {
+      response = await this.context.backend.createScheduledThreadAction({
+        backend: binding.backend,
+        federationTarget: federationTargetForBinding(binding),
+        threadId: binding.threadId,
+        kind: "turn",
+        origin: "messaging",
+        scheduledFor: parsed.scheduledFor,
+        displayText: parsed.text,
+        turn: {
+          input: [{ type: "text", text: parsed.text }],
+          messageOrigin: await this.context.host().contactMessageOrigin(binding, event),
+        },
+      });
+    } catch (error) {
+      await this.deliverScheduledActionError(binding, event, error instanceof Error ? error.message : String(error));
+      return;
+    }
     const failureMessage = scheduledActionFailureMessage(response.action);
     if (failureMessage) {
       await this.deliverScheduledActionError(binding, event, failureMessage);
@@ -329,17 +336,21 @@ export class MessagingCommandHandlers {
         }
         const parsed = parseMessagingSchedule(remaining, this.context.now());
         if (!parsed.ok) throw new Error(parsed.error);
+        // The editor wrote this text, so it runs with the editor's permissions.
+        // The access and the source of the previous author go with their text.
+        const {
+          executionMode: _executionMode, approvalPolicy: _approvalPolicy, sandbox: _sandbox, reviewFix: _reviewFix,
+          steerFallbackInputSource: _source, ...settings
+        } = resolved.action.turn ?? {};
         const mutation = await this.context.backend.updateScheduledThreadAction({
           federationTarget: federationTargetForBinding(binding),
           id: resolved.action.id,
           scheduledFor: parsed.scheduledFor,
           displayText: parsed.text,
           turn: {
-            ...resolved.action.turn,
+            ...settings,
             input: [{ type: "text", text: parsed.text }],
-            messageOrigin:
-              resolved.action.turn?.messageOrigin
-              ?? messageOriginForInboundEvent(event),
+            messageOrigin: await this.context.host().contactMessageOrigin(binding, event),
           },
         });
         const failureMessage = scheduledActionFailureMessage(mutation.action);

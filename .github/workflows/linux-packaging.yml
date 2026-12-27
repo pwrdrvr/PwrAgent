@@ -57,7 +57,7 @@ jobs:
         uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
         timeout-minutes: 10
         with:
-          node-version: "^24.22.1"
+          node-version: "^24.24.0"
           cache-electron: "true"
 
       - name: Install RPM and Arch packaging tools

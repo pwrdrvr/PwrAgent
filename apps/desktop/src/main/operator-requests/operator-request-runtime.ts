@@ -8,15 +8,11 @@ import type {
 import { OPERATOR_REQUEST_BATCH_SIZE } from "@pwragent/shared/contracts/operator-requests";
 import type { SubmitThreadReplyRequest, SubmitThreadReplyResponse } from "@pwragent/shared/contracts/agent";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
+import { setOpenQuestionSource } from "./open-question-thread-keys";
 import { OperatorRequestService } from "./operator-request-service";
 import { createOperatorRequestStorage } from "../storage/desktop-operator-request-storage";
 
 let service: OperatorRequestService | undefined;
-const EMPTY_OPEN_QUESTION_THREAD_KEYS: ReadonlySet<string> = new Set();
-
-export function getLocalOpenQuestionThreadKeys(): ReadonlySet<string> {
-  return service?.getOpenQuestionThreadKeys() ?? EMPTY_OPEN_QUESTION_THREAD_KEYS;
-}
 
 export function createDesktopOperatorRequestService(
   broadcast: ConstructorParameters<typeof OperatorRequestService>[0]["broadcast"],
@@ -30,11 +26,13 @@ export function createDesktopOperatorRequestService(
 
 export function installOperatorRequestService(current: OperatorRequestService): void {
   service = current;
+  setOpenQuestionSource(current);
 }
 
 export function disposeOperatorRequestService(): void {
   service?.stop();
   service = undefined;
+  setOpenQuestionSource(undefined);
 }
 
 function localService(request: OperatorQuestionThreadRequest): OperatorRequestService {
@@ -63,6 +61,12 @@ function queueService(request: FederationOperatorQueueRead): OperatorRequestServ
   }
   if (!service) throw new Error("Operator request service is not ready.");
   return service;
+}
+
+/** Everything this computer's threads wait on the operator for, without the seen marks. */
+export function readLocalOperatorQueue() {
+  const current = queueService({});
+  return { serverRequests: current.listPending({}), questions: current.listQuestions() };
 }
 
 export const localOperatorQuestionOperations = {

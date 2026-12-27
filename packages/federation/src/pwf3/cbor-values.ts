@@ -11,14 +11,16 @@ export function check(condition: unknown): asserts condition {
 }
 
 const maxBytes = 256 * 1024;
+export const MAX_STREAMED_CBOR_BYTES = 32 * 1024 * 1024;
+export const DOMAIN_READ_CHUNK_BYTES = 240 * 1024;
 const maxDepth = 64;
 const encoder = new TextEncoder();
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export class CborSizeError extends RangeError {}
 
-export function encodeBytes(value: DetCbor, initialDepth = 0, budget = maxBytes) {
-  check(Number.isSafeInteger(budget) && budget <= maxBytes);
+export function encodeBytes(value: DetCbor, initialDepth = 0, budget = maxBytes, maxBudget = maxBytes) {
+  check(Number.isSafeInteger(budget) && budget >= 0 && budget <= maxBudget && maxBudget <= MAX_STREAMED_CBOR_BYTES);
   function checkSize(size: number) {
     if (size > budget) throw new CborSizeError("CBOR byte limit exceeded");
   }
@@ -90,17 +92,27 @@ export function encodeBytes(value: DetCbor, initialDepth = 0, budget = maxBytes)
 }
 
 export function decodeCbor(bytes: Uint8Array): Pwf3IpcResult<DetCbor> {
-  return parseCbor(bytes, true);
+  return parseCbor(bytes, true, maxBytes, WireErrorCode.ERR_FRAME_TOO_LARGE);
+}
+
+export function decodeStreamedCbor(bytes: Uint8Array, budget = MAX_STREAMED_CBOR_BYTES): Pwf3IpcResult<DetCbor> {
+  if (!Number.isSafeInteger(budget) || budget < 0 || budget > MAX_STREAMED_CBOR_BYTES) return failure();
+  return parseCbor(bytes, true, budget, WireErrorCode.ERR_ITEM_TOO_LARGE);
 }
 
 // Raw frame handling only needs canonicality. Share all checks with the
 // decoder while skipping the result tree and binary views.
 export function isCanonicalCbor(bytes: Uint8Array): boolean {
-  return parseCbor(bytes, false).ok;
+  return parseCbor(bytes, false, maxBytes, WireErrorCode.ERR_FRAME_TOO_LARGE).ok;
 }
 
-function parseCbor(bytes: Uint8Array, materialize: boolean): Pwf3IpcResult<DetCbor> {
-  if (bytes.length > maxBytes) return failure(WireErrorCode.ERR_FRAME_TOO_LARGE);
+function parseCbor(
+  bytes: Uint8Array,
+  materialize: boolean,
+  limit = maxBytes,
+  tooLarge: WireErrorCode = WireErrorCode.ERR_FRAME_TOO_LARGE,
+): Pwf3IpcResult<DetCbor> {
+  if (bytes.length > limit) return failure(tooLarge);
   let offset = 0;
   function read(depth: number): DetCbor {
     check(depth <= maxDepth && offset < bytes.length);

@@ -1320,6 +1320,12 @@ export type DesktopGeneralSettingsSnapshot = {
    */
   attentionPromoteOnTurnEnd: DesktopSettingsValue<boolean>;
   /**
+   * Show a notice, until it is closed or its thread is opened, when a thread
+   * that others wait on asks the operator for something. The request itself
+   * always stays on its thread and in Attention.
+   */
+  operatorRequestNotices: DesktopSettingsValue<boolean>;
+  /**
    * Gather every pinned thread into one Pinned group, in the operator's own
    * pin order, above the Updated and Created lists. Off keeps both lenses
    * pure time sorts with each pin in its own slot. Directories is unaffected.
@@ -1801,6 +1807,8 @@ export type DesktopFederationSettingsSnapshot = {
   directConnections: DesktopSettingsValue<boolean>;
   /** `[federation] pwrdrvr_connect_route`: when a client tries PwrDrvr Connect. */
   pwrdrvrConnectRoute: DesktopSettingsValue<DesktopPwrDrvrConnectRoute>;
+  /** `[federation] pwrdrvr_connect_phones`: approved iPhones may use PwrDrvr Connect, without Cloudflare. */
+  pwrdrvrConnectPhones: DesktopSettingsValue<boolean>;
   /** `[federation] vpn_preference`: whether native QUIC links rank split-tunnel VPN paths below (`avoid`) or above (`prefer`) direct WAN. */
   vpnPreference: DesktopSettingsValue<DesktopFederationVpnPreference>;
   /**
@@ -2074,7 +2082,8 @@ export type DesktopSettingsSnapshot = {
    * pattern: "above" (default, edited files render above the composer)
    * or "sidebar" (the content only shows in its context-rail tab).
    * `launchpadConnectionsDock` is the same idea for the new-thread
-   * connection cards: "launchpad" (default) or "sidebar".
+   * connection cards: "launchpad" (default) or "sidebar". `threadPortsDock`
+   * is where a thread's Ports control sits: "header" (default) or "sidebar".
    */
   ui: {
     sidebarHidden: DesktopSettingsValue<boolean>;
@@ -2087,6 +2096,7 @@ export type DesktopSettingsSnapshot = {
     editedFilesDock: DesktopSettingsValue<string>;
     actionRunsDock: DesktopSettingsValue<string>;
     launchpadConnectionsDock: DesktopSettingsValue<string>;
+    threadPortsDock: DesktopSettingsValue<string>;
   };
   federation: DesktopFederationSettingsSnapshot;
   messaging: {
@@ -2450,6 +2460,7 @@ export type DesktopSettingsConfigPatch = {
   general?: {
     confirmQuitWithInProgressThreads?: boolean;
     attentionPromoteOnTurnEnd?: boolean;
+    operatorRequestNotices?: boolean;
     pinnedThreadsOnTop?: boolean;
     autoFixReviews?: boolean;
     passSetupVariablesToAgents?: boolean;
@@ -2598,6 +2609,7 @@ export type DesktopSettingsConfigPatch = {
     editedFilesDock?: string;
     actionRunsDock?: string;
     launchpadConnectionsDock?: string;
+    threadPortsDock?: string;
     logs?: Partial<DesktopLogsViewerPreferences>;
   };
   federation?: {
@@ -2605,6 +2617,7 @@ export type DesktopSettingsConfigPatch = {
     protocolMode?: DesktopFederationProtocolMode;
     directConnections?: boolean;
     pwrdrvrConnectRoute?: DesktopPwrDrvrConnectRoute;
+    pwrdrvrConnectPhones?: boolean;
     vpnPreference?: DesktopFederationVpnPreference;
     /** `full` is the default, so it deletes `member_role`. */
     memberRole?: FederationPeerRole;

@@ -1,11 +1,19 @@
 import { randomBytes } from "node:crypto";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
+import { SetupDecisionRefused } from "@pwragent/owner-core/setup-proposal-service";
 import type { OwnerCommands, OwnerQueries, QueryResult } from "../app-server/pwf3-domain-dispatch";
+import {
+  decideLocalSetupProposalForFederation,
+  listLocalSetupProposalsForFederation,
+} from "./federation-setup-proposals";
 import type { DesktopEngineServices } from "./pwf3-desktop-owner-bindings";
 import { omitUndefinedFields as clean } from "./pwf3-desktop-domain-adapter";
+import { runWithTodoBeforeWrite } from "../thread-todos/thread-todo-runtime";
 
 const completed = { state: "completed", outcome: "completed" } as const;
+const failed = { state: "completed", outcome: "failed" } as const;
+class PreWriteRevokedError extends Error {}
 type Cards = QueryResult<"todo.cards">;
 
 // Materialize each owner read once. Continuations consume a single page,
@@ -84,8 +92,8 @@ function cardReader(desktop: Pick<DesktopEngineServices, "reviews">): OwnerQueri
   };
 }
 
-export function ownerWork(desktop: Pick<DesktopEngineServices, "reviews" | "questions" | "research" | "notices">) {
-  const reads: Pick<OwnerQueries, "todoCards" | "operatorQueue" | "researchRecords" | "notificationsInbox"> = {
+export function ownerWork(desktop: Pick<DesktopEngineServices, "registry" | "reviews" | "questions" | "research" | "notices">) {
+  const reads: Pick<OwnerQueries, "todoCards" | "operatorQueue" | "researchRecords" | "notificationsInbox" | "setupProposals"> = {
     todoCards: cardReader(desktop),
     async operatorQueue(input) {
       switch (input.kind) {
@@ -122,33 +130,49 @@ export function ownerWork(desktop: Pick<DesktopEngineServices, "reviews" | "ques
     async notificationsInbox(input) {
       return { kind: input.kind, value: clean(await desktop.notices(input.value)) };
     },
+    async setupProposals(input) {
+      const value = await listLocalSetupProposalsForFederation(() => desktop.registry.setupProposalOperator);
+      return { kind: input.kind, value: clean(value) };
+    },
   };
-  const writes: Pick<OwnerCommands, "todoChange" | "operatorRespond" | "researchApply" | "notificationsChange"> = {
+  const writes: Pick<OwnerCommands, "todoChange" | "operatorRespond" | "researchApply" | "notificationsChange" | "setupDecide"> = {
     async todoChange(_, input, caller) {
       caller.recheck?.();
-      switch (input.kind) {
-        case "updateReview":
-          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.updateReview(input.value)) } };
-        case "resolveTodo":
-          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.resolveTodo(input.value)) } };
-        case "resolveTodosBatch":
-          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.resolveTodosBatch(input.value)) } };
-        case "setItemChecked":
-          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.setItemChecked(input.value)) } };
-        case "setProject":
-          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.setProject(input.value)) } };
-        case "setAccess":
-          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.setAccess(input.value)) } };
-        case "runAction":
-          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.runAction(input.value)) } };
-        case "raisePlan":
-          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.raisePlan(input.value)) } };
-        case "disarmReviewAutoFix":
-          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.disarmReviewAutoFix(input.value)) } };
-        case "reviewCiDeployment":
-          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.reviewCiDeployment(input.value)) } };
-        case "viewerStart":
-          return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.viewerStart(input.value)) } };
+      const beforeWrite = () => {
+        try {
+          caller.recheck?.();
+        } catch (error) {
+          throw new PreWriteRevokedError(error instanceof Error ? error.message : String(error));
+        }
+      };
+      try {
+        switch (input.kind) {
+          case "updateReview":
+            return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.updateReview(input.value)) } };
+          case "resolveTodo":
+            return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.resolveTodo(input.value)) } };
+          case "resolveTodosBatch":
+            return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.resolveTodosBatch(input.value)) } };
+          case "setItemChecked":
+            return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.setItemChecked(input.value)) } };
+          case "setProject":
+            return { ...completed, result: { kind: input.kind, value: clean(await runWithTodoBeforeWrite(beforeWrite, () => desktop.reviews.setProject(input.value))) } };
+          case "setAccess":
+            return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.setAccess(input.value)) } };
+          case "runAction":
+            return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.runAction(input.value)) } };
+          case "raisePlan":
+            return { ...completed, result: { kind: input.kind, value: clean(await runWithTodoBeforeWrite(beforeWrite, () => desktop.reviews.raisePlan(input.value))) } };
+          case "disarmReviewAutoFix":
+            return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.disarmReviewAutoFix(input.value)) } };
+          case "reviewCiDeployment":
+            return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.reviewCiDeployment(input.value)) } };
+          case "viewerStart":
+            return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.viewerStart(input.value)) } };
+        }
+      } catch (error) {
+        if (error instanceof PreWriteRevokedError) return failed;
+        throw error;
       }
     },
     async operatorRespond(_, input, caller) {
@@ -186,6 +210,17 @@ export function ownerWork(desktop: Pick<DesktopEngineServices, "reviews" | "ques
       caller.recheck?.();
       if (input.kind !== input.value.action) throw new CommandError(E.ERR_INVALID_REQUEST);
       return { ...completed, result: { kind: input.kind, value: clean(await desktop.notices(input.value)) } };
+    },
+    async setupDecide(_, input, caller) {
+      caller.recheck?.();
+      if (input.kind !== input.value.action) throw new CommandError(E.ERR_INVALID_REQUEST);
+      try {
+        const value = await decideLocalSetupProposalForFederation(() => desktop.registry.setupProposalOperator, input.value);
+        return { ...completed, result: { kind: input.kind, value: clean(value) } };
+      } catch (error) {
+        if (error instanceof SetupDecisionRefused) return { state: "completed", outcome: "failed" };
+        throw error;
+      }
     },
   };
   return { reads, writes };

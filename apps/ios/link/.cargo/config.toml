@@ -1,0 +1,3 @@
+[net]
+# The SSH agent and its keys are where git finds them, not where Cargo does.
+git-fetch-with-cli = true

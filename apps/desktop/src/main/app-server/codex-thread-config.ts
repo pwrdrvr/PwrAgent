@@ -262,10 +262,23 @@ export function buildCodexConnectionMcpServerName(
   return buildConnectionMcpServerName(server, encodeCodexMcpConnectionId(server.name));
 }
 
+/**
+ * Claude reuses one deterministic alias per managed connection ID across
+ * session restarts and turns, so resumed sessions keep their deferred tool
+ * names and prompt cache intact when PwrAgent rotates the bridge's
+ * per-session bearer token or socket path. Live mid-session changes still
+ * trigger `setMcpServers` and clear conversation grants through `mcpKey`,
+ * which serializes the full server config including `env`.
+ */
 export function buildClaudeConnectionMcpServerName(
   server: McpConnectionBridgeRegistration["server"],
 ): string {
-  return buildConnectionMcpServerName(server, server.name);
+  const identity = createHash("sha256")
+    .update("pwragent-claude-mcp-connection\0")
+    .update(server.name)
+    .digest("hex")
+    .slice(0, PWRAGENT_MCP_SERVER_HASH_LENGTH);
+  return `${PWRAGENT_MCP_SERVER_PREFIX}${server.name}_${identity}`;
 }
 
 function buildConnectionMcpServerName(

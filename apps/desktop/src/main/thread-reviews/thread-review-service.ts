@@ -43,6 +43,11 @@ function reviewId(identity: ThreadReviewIdentity, sourceKey: string): string {
   return createHash("sha256").update(JSON.stringify([identity.backend, identity.threadId, sourceKey])).digest("hex");
 }
 
+/** A review's `updatedAt` is its revision, so every change moves it forward, whatever the clock says. */
+function nextRevision(review: ThreadReview, now: number): number {
+  return Math.max(now, review.updatedAt + 1);
+}
+
 export class ThreadReviewError extends Error {
   constructor(readonly code: "not_found" | "invalid_arguments" | "conflict", message: string) {
     super(message);
@@ -173,7 +178,7 @@ export class ThreadReviewService {
           ...(item.body === undefined ? {} : { body: reviewTextExcerpt(item.body, THREAD_REVIEW_TEXT_LIMITS.body) }),
           id: randomUUID(), status: "open", createdAt, updatedAt: createdAt,
         })),
-        createdAt, updatedAt: existing ? now : createdAt,
+        createdAt, updatedAt: existing ? nextRevision(existing, now) : createdAt,
         ...(input.clean && input.items.length === 0 && !input.couldNotRun ? { resolution: {
           note: "Review completed with no findings.", actor: "system", at: createdAt,
         } as ThreadReviewResolution } : {}),
@@ -261,8 +266,9 @@ export class ThreadReviewService {
     actor: ThreadReviewResolution["actor"],
     identity?: ThreadReviewIdentity,
     todo?: { id: string; title: string },
+    seenUpdatedAt?: number,
   ): ThreadReview {
-    return this.updateWithOutcome(input, actor, identity, todo).review;
+    return this.updateWithOutcome(input, actor, identity, todo, undefined, seenUpdatedAt).review;
   }
 
   updateWithOutcome(
@@ -271,6 +277,7 @@ export class ThreadReviewService {
     identity?: ThreadReviewIdentity,
     todo?: { id: string; title: string },
     beforeAddressingFinding?: () => void,
+    seenUpdatedAt?: number,
   ): { review: ThreadReview; addressedFinding: boolean } {
     // A finding takes its older names too; a review keeps its own statuses.
     const request = input.itemId
@@ -281,10 +288,16 @@ export class ThreadReviewService {
       && (request.note === undefined || request.note === target.resolution?.note)
       && (request.url === undefined || request.url === target.resolution?.url)
       && (request.todoId === undefined || request.todoId === target.resolution?.todo?.id);
+    const assertSeen = (review: ThreadReview) => {
+      if (seenUpdatedAt !== undefined && review.updatedAt !== seenUpdatedAt) {
+        throw new ThreadReviewError("conflict", "This review changed. Refresh and try again.");
+      }
+    };
     const snapshot = this.get(request.id);
     if (!snapshot || (identity && (snapshot.backend !== identity.backend || snapshot.threadId !== identity.threadId))) {
       throw new ThreadReviewError("not_found", "Review not found on this thread.");
     }
+    assertSeen(snapshot);
     if (unchanged(request.itemId ? snapshot.items.find((item) => item.id === request.itemId) : snapshot)) {
       return { review: snapshot, addressedFinding: false };
     }
@@ -295,6 +308,7 @@ export class ThreadReviewService {
       if (!review || (identity && (review.backend !== identity.backend || review.threadId !== identity.threadId))) {
         throw new ThreadReviewError("not_found", "Review not found on this thread.");
       }
+      assertSeen(review);
       const item = request.itemId ? review.items.find((entry) => entry.id === request.itemId) : undefined;
       if (request.itemId && !item) throw new ThreadReviewError("not_found", "Review finding not found.");
       const statuses: readonly string[] = item ? THREAD_REVIEW_ITEM_STATUSES : ["open", "handled", "dismissed"];
@@ -354,7 +368,7 @@ export class ThreadReviewService {
         // Dismissal applies to the whole review without overwriting individually
         // documented findings. Reopening the review restores its open findings.
       }
-      review.updatedAt = now;
+      review.updatedAt = nextRevision(review, now);
       this.storage.update(review);
       changed = true;
       return review;
@@ -414,7 +428,7 @@ export class ThreadReviewService {
         review.status = "handled";
         review.resolution = { note: ALL_FINDINGS_SETTLED_NOTE, actor: "system", at: now };
       }
-      review.updatedAt = now;
+      review.updatedAt = nextRevision(review, now);
       this.storage.update(review);
       changed = true;
       return review;

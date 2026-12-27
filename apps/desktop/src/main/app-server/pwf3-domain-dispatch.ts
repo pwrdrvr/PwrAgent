@@ -8,6 +8,7 @@ import {
 import type {
   commands, queries, CommandTag, Dispatch, DomainRead, Lookup, PeerRole,
 } from "@pwragent/shared/contracts/pwf3-registry";
+import { reportReplyDrift } from "./pwf3-reply-drift";
 import type { Infer } from "@pwragent/shared/contracts/pwf3-schema";
 
 type QueryTag = keyof typeof queries;
@@ -141,6 +142,7 @@ export const queryHandlers: QueryHandlers = {
   "operator.queue": (s, r, c) => s.operatorQueue(r.selector, c),
   "research.records": (s, r, c) => s.researchRecords(r.selector, c),
   "notifications.inbox": (s, r, c) => s.notificationsInbox(r.selector, c),
+  "setup.proposals": (s, r, c) => s.setupProposals(r.selector, c),
 };
 
 export const commandHandlers: CommandHandlers = {
@@ -250,6 +252,7 @@ export const commandHandlers: CommandHandlers = {
   "operator.respond": (s, r, c, w) => s.operatorRespond(r.target, r.typedInput, c, w),
   "research.apply": (s, r, c, w) => s.researchApply(r.target, r.typedInput, c, w),
   "notifications.change": (s, r, c, w) => s.notificationsChange(r.target, r.typedInput, c, w),
+  "setup.decide": (s, r, c, w) => s.setupDecide(r.target, r.typedInput, c, w),
   "tcp.declareLink": (s, r, c, w) => s.tcpDeclareLink(r.target, r.typedInput, c, w),
   "tcp.lease": (s, r, c, w) => s.tcpLease(r.target, r.typedInput, c, w),
   "tcp.renew": (s, r, c, w) => s.tcpRenew(r.target, r.typedInput, c, w),
@@ -278,6 +281,7 @@ export const commandHandlers: CommandHandlers = {
   "handoff.send": (s, r, c, w) => s.handoffSend(r.target, r.typedInput, c, w),
   "handoff.import": (s, r, c, w) => s.handoffImport(r.target, r.typedInput, c, w),
   "messaging.deliver": (s, r, c, w) => s.messagingDeliver(r.target, r.typedInput, c, w),
+  "messaging.unbind": (s, r, c, w) => s.messagingUnbind(r.target, r.typedInput, c, w),
   "file.push": (s, r, c, w) => s.filePush(r.target, r.typedInput, c, w),
   "messaging.exportOriginal": (s, r, c, w) => s.messagingExportOriginal(r.target, r.typedInput, c, w),
   "pty.rename": (s, r, c, w) => s.ptyRename(r.target, r.typedInput, c, w),
@@ -316,7 +320,7 @@ export class DomainDispatcher {
 
   constructor(owner: string, store: CommandReceiptStore,
     private readonly reads: OwnerQueries, private readonly writes: OwnerCommands) {
-    this.receipts = new CommandReceipts(owner, store, encodeCbor);
+    this.receipts = new CommandReceipts(owner, store, encodeCbor, undefined, reportReplyDrift);
   }
 
   read(request: DomainRead, context: OwnerContext, signal: AbortSignal) {

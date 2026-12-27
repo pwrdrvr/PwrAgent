@@ -1,3 +1,4 @@
+import { isDaybreak, reviewCyberProgram } from "@pwragent/shared/codex-daybreak";
 import path from "node:path";
 import { findThreadForBinding } from "./messaging-callback-helpers";
 import { asPlainRecord, federationTargetForBinding } from "./messaging-backend-event-helpers";
@@ -215,13 +216,24 @@ export class MessagingReviewWorkflow {
     const secondaryWorkspace = Boolean(
       params.cwd && primaryCwd && !reviewWorkspaceMatches(params.cwd, primaryCwd),
     );
+    // The owner applies the same rule: a model without the thread's Daybreak
+    // reviews without it, so any engine can run that review.
+    const cyberAccessProgram = params.binding.backend === "codex" && reviewerBackendKind === "codex"
+      ? reviewCyberProgram({
+          threadProgram: thread?.cyberAccessProgram,
+          sameModel: !reviewerModelId || reviewerModelId === thread?.model,
+          model: reviewerModelEntry,
+        })
+      : undefined;
     const managedReason = reviewerBackendKind !== params.binding.backend
       ? "PwrAgent Sub Agent is required for a different review provider."
       : params.binding.backend.startsWith("acp:")
         ? "PwrAgent Sub Agent is required for ACP reviews."
         : secondaryWorkspace
           ? "PwrAgent Sub Agent is required for a secondary workspace."
-          : undefined;
+          : isDaybreak(cyberAccessProgram)
+            ? "PwrAgent Sub Agent is required for Daybreak reviews."
+            : undefined;
     // A Claude thread reviews as Claude Code's /code-review in its own
     // workspace unless the operator picks another mode or reviewer. Choosing
     // Claude Code drops a picked reviewer, so only the workspace rules it out.
@@ -1617,6 +1629,7 @@ export class MessagingReviewWorkflow {
             other: model.other,
             providerId: model.providerId,
             providerLabel: model.providerLabel,
+            availableAccessPrograms: model.availableAccessPrograms,
             reasoningEfforts:
               model.reasoningEfforts
               ?? candidate.launchpadOptions?.reasoningEfforts

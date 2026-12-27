@@ -585,9 +585,20 @@ export interface FactoryRun {
   seats?: FactorySeatEvaluation;
   postMerge?: FactoryPostMergeState;
   threads: FactoryRunThreads;
+  /** Threads Factory started for a role before the one in `threads`. Their cost still counts. */
+  replacedThreadRefs?: string[];
+  /** Costs reported by steps that are no longer in `steps`: a retry replaced them, or the timeline dropped them. */
+  earlierCosts?: { at: number; usd: number; threadRef?: string }[];
   steps: FactoryRunStep[];
   recordedObserveKeys?: string[];
+  /**
+   * What Factory's own work on this run cost, computed for each snapshot. The
+   * stored value is not a cost: older versions added linked threads' lifetime
+   * totals to it. Caps read `FactoryDayBudget`, never this.
+   */
   spendUsd: number;
+  /** Snapshot only. Lifetime list price of the operator's linked thread, which Factory did not start. */
+  linkedThreadEstimateUsd?: number;
   revision: number;
   createdAt: number;
   updatedAt: number;
@@ -645,8 +656,12 @@ export interface FactoryAutopilotProjectSnapshot {
   policySource?: "local" | "repo" | "default";
   repoPolicyFound?: boolean;
   policyWarnings: string[];
+  /** Everything the daily cap compares, reservations included. Equals `budget.usedUsd`. */
   todaySpendUsd: number;
+  /** The limit in force, after every source is applied. Equals `budget.limitUsd`. */
   dailySpendCapUsd: number;
+  /** Absent from older owners. */
+  budget?: import("./factory-budget").FactoryDayBudget;
   activeRunCount: number;
   maxConcurrentRuns: number;
   runs: FactoryRun[];

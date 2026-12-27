@@ -666,7 +666,8 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
         return grants.includes("configure_factory_project_workflow");
       },
       readLibrary: () => getDesktopConfigStore().read("factory").workflowLibrary ?? { workflows: [], snippets: [], assignments: {} },
-      saveAssignment: (projectKey, assignment, revision) => service.saveFactorySetupAssignment(projectKey, assignment, revision),
+      saveAssignment: (projectKey, assignment, revision, _tracking, decisionRevision) =>
+        service.saveFactorySetupAssignment(projectKey, assignment, revision, undefined, decisionRevision),
       listSkills: async (_projectKey, directory) => {
         if (!directory) throw new Error("Select a tracked local Factory project.");
         return dedupeProjectSkills(await readFactoryRepoSkills(directory), []);

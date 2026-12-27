@@ -1370,6 +1370,15 @@ describe("agent ipc", () => {
       expect(() => unwrapNavigationRead(result)).toThrow(expect.objectContaining({
         code: unavailable.code, instanceId: federationTarget.instanceId,
       }));
+      const disconnected = Object.assign(new Error("PWF3 request failed (770)"), { code: 770, retryable: true });
+      federationMock.remoteBackend.listBackends.mockRejectedValueOnce(disconnected);
+      const pwf3Result = await read();
+      expect(() => unwrapNavigationRead(pwf3Result)).toThrow(expect.objectContaining({
+        code: "FEDERATION_PEER_UNAVAILABLE", message: "PWF3 request failed (770)",
+      }));
+      const invalidRequest = Object.assign(new Error("PWF3 request failed (1028)"), { code: 1028, retryable: false });
+      federationMock.remoteBackend.listBackends.mockRejectedValueOnce(invalidRequest);
+      await expect(read()).rejects.toThrow("PWF3 request failed (1028)");
       federationMock.remoteBackend.listBackends.mockRejectedValueOnce(new Error("invalid backend catalog"));
       await expect(read()).rejects.toThrow("invalid backend catalog");
     } finally {

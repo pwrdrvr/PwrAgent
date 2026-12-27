@@ -1,5 +1,8 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { selectableNewThreadBackends } from "@pwragent/shared/backend-selection";
+import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
+import type { CodexEnvironmentOption } from "@pwragent/shared/contracts/navigation";
+import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { findModelOption } from "@pwragent/shared/model-context-variant";
 import {
   threadTodoCiDeploymentReviewRequest,
@@ -7,16 +10,33 @@ import {
 } from "@pwragent/shared/contracts/thread-todos";
 import { acpImageInputUnviewable } from "../acp/acp-image-input";
 import type { getDesktopBackendRegistry } from "../app-server/backend-registry";
+import { listBackgroundCodexEnvironmentOptions, listCodexEnvironmentOptions } from "../app-server/codex-environment-config";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
+import { ownOperatorRequests } from "../app-server/thread-dependency-operator-requests";
 import { stageTurnInputAttachment } from "../app-server/turn-input-attachment-files";
+import { localOperatorQuestionOperations, readLocalOperatorQueue } from "../operator-requests/operator-request-runtime";
 import type { ForgeObservation } from "../pr-status/forge-read-service";
 import { getThreadTodoService } from "../thread-todos/thread-todo-runtime";
 import { ThreadTodoError } from "../thread-todos/thread-todo-service";
 import type { ConnectActionsPort } from "./connect-actions";
 import { boundedText } from "./connect-inventory";
+import {
+  admitEnvironment, admitLaunch, describeEnvironments, describeLaunch, maxLaunchBytes,
+  type ConnectProjectEnvironments,
+} from "./connect-launch";
+import { ConnectLive } from "./connect-live";
 import type { ConnectThreadOwner } from "./connect-threads";
 import { normalizeFederationImage } from "./federation-image-normalization";
+import { materializeTranscriptImagesForPeer } from "./federation-owner-thread-reads";
+import { readImage } from "./pwf3-desktop-resource-adapter";
+import type { PictureThread } from "./connect-pictures";
 import type { ConnectOwner } from "./owner-access";
+
+/** How long an open New Thread sheet waits for its projects' environments. */
+const environmentOfferMs = 1_500;
+
+// Phones paired here and phones of a gateway each get a port of their own.
+const repliedQuestions = new Map<string, string | undefined>();
 
 type Runtime = Pick<ConnectOwner, "getDurableTurnRequest" | "localFederationInstanceId" | "submitDurableTurnRequest">;
 
@@ -26,7 +46,19 @@ type Runtime = Pick<ConnectOwner, "getDurableTurnRequest" | "localFederationInst
  */
 export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRegistry>,
   runtime: Runtime): ConnectThreadOwner & ConnectActionsPort {
+  // Several phones, or one that asks again, share a read of the same project.
+  const environmentReads = new Map<string, ReturnType<typeof listBackgroundCodexEnvironmentOptions>>();
+  const readEnvironments = (path: string) => {
+    let read = environmentReads.get(path);
+    if (!read) {
+      read = listBackgroundCodexEnvironmentOptions(path).finally(() => environmentReads.delete(path));
+      environmentReads.set(path, read);
+    }
+    return read;
+  };
+  const pictureThread = ({ backend, threadId }: PictureThread) => ({ backend: backend as AppServerBackendKind, threadId });
   return {
+    live: new ConnectLive(listener => registry.onEvent(listener)),
     canonicalReview: async (pr, signal) => {
       // The overlay owns membership. Consult the status registry without
       // triggering checkout discovery or any additional forge work.
@@ -49,7 +81,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
       return observation && Number.isSafeInteger(observation.fetchedAt) && observation.fetchedAt > 0 ? observation : undefined;
     },
     index: abort => loadLocalNavigationQueryIndex({ callerReason: "connect", reuseSettledLive: true, signal: abort }),
-    read: request => registry.readThread(request),
+    read: request => registry.readThread({ ...request, connectMessages: true }),
     replies: {
       ownerId: () => runtime.localFederationInstanceId(),
       get: (scope, lookup) => runtime.getDurableTurnRequest(scope, lookup),
@@ -77,6 +109,19 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
         return staged;
       },
     },
+    // Another computer sees these images through the same two steps.
+    pictures: {
+      describe: async (thread, messages) => {
+        const key = pictureThread(thread);
+        const { replay } = await materializeTranscriptImagesForPeer(registry, key, {
+          ...key, fetchedAt: Date.now(),
+          replay: { entries: [], messages, pagination: { supportsPagination: false, hasPreviousPage: false } },
+        });
+        return replay.messages;
+      },
+      read: async (thread, url, preview) =>
+        readImage(url, await registry.getThreadTranscriptImageRoots(pictureThread(thread)), preview),
+    },
     backends: async () => {
       const { backends } = await registry.listBackends();
       return selectableNewThreadBackends(backends).map(backend => ({
@@ -85,20 +130,119 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
         ...(backend.modelDefaults?.model ? { defaultModel: backend.modelDefaults.model } : {}),
       }));
     },
-    createThread: async ({ backend, projectKey, cwd, model, title }) => {
+    launch: async () => {
+      const [{ backends }, defaults] = await Promise.all([registry.listBackends(), registry.readLaunchpadDefaults()]);
+      const providers = selectableNewThreadBackends(backends);
+      return {
+        workspace: defaults.workMode ?? "local",
+        providers: new Map(providers.map(provider =>
+          [provider.kind, describeLaunch(provider, defaults, Math.floor(maxLaunchBytes / providers.length))])),
+      };
+    },
+    environments: async projects => {
+      const remembered = await registry.readLaunchpadEnvironments();
+      const found = new Map<string, ConnectProjectEnvironments>();
+      const reads = Promise.all(projects.map(async ({ key, path }) => {
+        const options = await readEnvironments(path).catch(() => []);
+        if (options.length) found.set(key, describeEnvironments(options, remembered.get(key)));
+      }));
+      // One project on a drive that does not answer must not hold up the sheet.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([reads, new Promise<void>(resolve => { timer = setTimeout(resolve, environmentOfferMs); })]);
+      clearTimeout(timer);
+      return new Map(found);
+    },
+    createThread: async ({ backend, projectKey, projectLabel, cwd, model, title, choice }) => {
+      if (choice) {
+        const { backends } = await registry.listBackends();
+        const provider = selectableNewThreadBackends(backends).find(({ kind }) => kind === backend);
+        if (!provider) {
+          throw Object.assign(new Error("Selected provider is unavailable on this computer."),
+            { wireCode: E.ERR_INVALID_REQUEST });
+        }
+        admitLaunch(provider, { model, ...choice });
+      }
+      let environment: CodexEnvironmentOption | undefined;
+      if (choice && choice.environment !== null) {
+        const remembered = choice.environment === undefined && projectKey
+          ? (await registry.readLaunchpadEnvironments()).get(projectKey) : undefined;
+        if (choice.environment || remembered) {
+          const options = await listCodexEnvironmentOptions(cwd).catch(() => {
+            throw Object.assign(new Error("This project’s environments couldn’t be read. Try again."),
+              { wireCode: E.ERR_INVALID_REQUEST });
+          });
+          environment = admitEnvironment(options, choice.environment, remembered);
+        }
+      }
+      const worktree = choice?.workMode === "worktree";
       const created = await registry.startThread({
         backend,
         cwd,
         directoryKey: projectKey,
         model,
-        executionMode: "default",
+        ...(choice ? {
+          reasoningEffort: choice.reasoningEffort,
+          serviceTier: choice.serviceTier,
+          fastMode: choice.fastMode,
+        } : {}),
+        ...(worktree ? {
+          workMode: "worktree" as const,
+          requiredWorkMode: "worktree" as const,
+          worktreeBase: "default_branch" as const,
+        } : {}),
+        // startThread prepares an environment only for a named work mode.
+        ...(environment ? {
+          ...(worktree ? {} : { workMode: "local" as const }),
+          codexEnvironment: environment,
+          codexEnvironmentRuntime: {
+            environmentId: environment.id, environmentName: environment.name, executionTarget: "local" as const,
+          },
+          rerunCodexEnvironmentSetup: true,
+        } : {}),
+        // A worktree and its setup take a while, so every list shows the start.
+        ...(worktree || environment?.setupScript ? {
+          pendingStart: {
+            startId: randomUUID(), title: title ?? "New thread", directoryKey: projectKey, directoryLabel: projectLabel,
+          },
+        } : {}),
+        executionMode: choice?.executionMode ?? "default",
+        // Only a person who chose Full Access gets it.
         rejectExecutionModePromotion: true,
       });
+      if (choice) {
+        await registry.rememberPhoneLaunchSettings(created.backend, {
+          executionMode: choice.executionMode ?? "default",
+          model, reasoningEffort: choice.reasoningEffort, serviceTier: choice.serviceTier, fastMode: choice.fastMode,
+          workMode: choice.workMode,
+        }, projectKey && cwd && choice.environment !== undefined
+          ? { key: projectKey, label: projectLabel ?? projectKey, path: cwd, environmentId: environment?.id } : undefined);
+      }
       if (title) {
         await registry.renameThread({ backend: created.backend, threadId: created.threadId, name: title })
           .catch(() => {});
       }
-      return { backend: created.backend, threadId: created.threadId, executionMode: created.executionMode };
+      return {
+        backend: created.backend, threadId: created.threadId, executionMode: created.executionMode,
+        ...(created.codexEnvironmentStartupFailure ? { setupFailure: created.codexEnvironmentStartupFailure } : {}),
+      };
+    },
+    inbox: {
+      // Read on every dashboard refresh. Seen marks cover weeks of items, and no phone shows them.
+      requests: readLocalOperatorQueue,
+      dependencies: ownOperatorRequests,
+      replied: repliedQuestions,
+      todos: () => getThreadTodoService().list({ status: "open" }),
+      todo: async card => (await getThreadTodoService().withDispatchDefaults([card]))[0]!,
+      entries: async ({ backend, threadId }) => (await registry.readThread({
+        backend, threadId, limit: 10, viewOnly: true, includeTurns: true, countsAsActivity: false,
+        includeAccounting: false, preserveAutomaticArchive: true,
+      })).replay.entries ?? [],
+      respond: request => registry.submitServerRequest(request),
+      reply: async ({ backend, threadId, text }) =>
+        (await localOperatorQuestionOperations.reply({ backend, threadId, input: [{ type: "text", text }] })).queueEntryId,
+      replying: queueEntryId => registry.locateQueuedEntry(queueEntryId) !== undefined,
+      queued: thread => registry.queuedTexts(thread),
+      dismiss: request => localOperatorQuestionOperations.dismiss(request),
     },
     todos: {
       list: async thread => {
@@ -112,10 +256,16 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
       resolve: async ({ id, backend, threadId, revision, status }) => {
         const todos = getThreadTodoService();
         const current = todos.findForThread({ backend, threadId, id });
-        if (current.status !== "open" || current.updatedAt !== revision) {
+        if (status === "open") {
+          // Undo takes back one dismissal, and nothing that came after it.
+          if (current.status === "open") throw new ThreadTodoError("conflict", "This to-do is already open.");
+          if (current.status !== "dismissed" || current.updatedAt !== revision) {
+            throw new ThreadTodoError("conflict", "This to-do changed after you dismissed it.");
+          }
+        } else if (current.status !== "open" || current.updatedAt !== revision) {
           throw new ThreadTodoError("conflict", "This to-do changed. Refresh and try again.");
         }
-        const updated = todos.resolve({ id: current.id, status });
+        const updated = todos.resolve({ id: current.id, status, seenUpdatedAt: revision });
         return { updatedAt: updated.updatedAt };
       },
       check: async ({ id, stepId, backend, threadId, revision, checked }) => {
@@ -128,6 +278,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
         if (!step) throw new ThreadTodoError("not_found", "Checklist item not found.");
         const updated = todos.setItemsChecked({
           id: current.id,
+          seenUpdatedAt: revision,
           check: checked ? [stepId] : [],
           uncheck: checked ? [] : [stepId],
           ...(checked && step.prerequisite && current.action?.type === "start_thread"
@@ -159,7 +310,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
           throw new ThreadTodoError("conflict", "This to-do changed. Refresh and try again.");
         }
         if (actionId === "done") {
-          const updated = todos.resolve({ id: current.id, status: "done" });
+          const updated = todos.resolve({ id: current.id, status: "done", seenUpdatedAt: revision });
           return { updatedAt: updated.updatedAt, result: updated.result };
         }
         if (actionId === "start_review") {
@@ -189,6 +340,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
           const mergeMethod = methodPart === "squash" || methodPart === "merge" || methodPart === "rebase"
             ? methodPart as ThreadTodoMergeMethod : undefined;
           const updated = await todos.runAction(current.id, {
+            seenUpdatedAt: revision,
             ...(mergeMethod ? { mergeMethod, rememberMergeMethod: true } : {}),
           });
           if (updated.error) throw new ThreadTodoError("invalid_arguments", updated.error);
@@ -201,14 +353,14 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
           if (!start) {
             throw new ThreadTodoError("invalid_arguments", "Review this start card before starting.");
           }
-          if (boundedText(current.action.prompt, 1000) !== current.action.prompt) {
-            throw new ThreadTodoError("invalid_arguments", "Prompt is too long to review on mobile. Open on desktop to review and start.");
-          }
+          // The hash covers the whole prompt. A phone has it only when it read
+          // all of that prompt, however long.
           const expectedHash = createHash("sha256").update(current.action.prompt, "utf8").digest();
           if (!expectedHash.equals(start.promptHash)) {
             throw new ThreadTodoError("conflict", "The proposal changed. Refresh and review it before starting.");
           }
           const updated = await todos.runAction(current.id, {
+            seenUpdatedAt: revision,
             seenPrompt: current.action.prompt,
             seenExecutionMode: start.executionMode,
             seenNativeAccessMode: start.nativeAccessMode ?? "none",
@@ -224,7 +376,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
           if (current.action?.type !== actionId) {
             throw new ThreadTodoError("invalid_arguments", "This action does not match the to-do card.");
           }
-          const updated = await todos.runAction(current.id);
+          const updated = await todos.runAction(current.id, { seenUpdatedAt: revision });
           if (updated.error) throw new ThreadTodoError("invalid_arguments", updated.error);
           return { updatedAt: updated.updatedAt, result: updated.result };
         }

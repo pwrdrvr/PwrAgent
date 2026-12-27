@@ -53,7 +53,7 @@ export interface CodexTurnStartPreparationHost<Context> {
 
 export type StartedTurn = { threadId: string; turnId: string };
 
-export type ClaudeTurnStartStage = "origin" | "persist-origin" | "dispose-origin" | "revoke-connections";
+export type ClaudeTurnStartStage = "origin" | "persist-origin" | "model" | "dispose-origin" | "revoke-connections";
 
 export interface ClaudeTurnStartHost<Origin, Turn extends StartedTurn> {
   prepare(): Promise<void>;
@@ -62,13 +62,14 @@ export interface ClaudeTurnStartHost<Origin, Turn extends StartedTurn> {
   submit(release: () => void): Promise<Turn>;
   bindOrigin(origin: Origin | undefined, turn: Turn): void;
   persistOrigin(origin: Origin | undefined): Promise<void>;
+  persistModel?(turn: Turn): Promise<unknown>;
   disposeOrigin(origin: Origin | undefined): void;
   revokeConnections(): void;
   failed(stage: ClaudeTurnStartStage, error: unknown, turn: Turn | undefined): void;
 }
 
 export type AcpTurnStartFinalizationStage = "origin" | "review-contexts" | "pdf" | "title" | "context"
-  | "persist-origin" | "attachments" | "forget-context" | "dispose-origin" | "release";
+  | "persist-origin" | "model" | "attachments" | "forget-context" | "dispose-origin" | "release";
 
 export interface AcpTurnStartHost<Context, Origin, Turn extends StartedTurn> {
   reserve(): void;
@@ -82,6 +83,7 @@ export interface AcpTurnStartHost<Context, Origin, Turn extends StartedTurn> {
   scheduleTitle(turn: Turn): Promise<unknown> | void;
   bindContext(context: Context | undefined, turn: Turn): void;
   persistOrigin(origin: Origin | undefined): Promise<void>;
+  persistModel?(turn: Turn): Promise<unknown>;
   retainAttachments(turn: Turn): Promise<void>;
   forgetContext(context: Context | undefined): void;
   disposeOrigin(origin: Origin | undefined): void;
@@ -312,6 +314,9 @@ export class ThreadTurnStartLifecycle {
       turn = accepted;
       effect("origin", () => host.bindOrigin(origin, accepted));
       try { await host.persistOrigin(origin); } catch (error) { report("persist-origin", error); }
+      if (host.persistModel) {
+        try { await host.persistModel(accepted); } catch (error) { report("model", error); }
+      }
       return accepted;
     } finally {
       // Before invocation the caller owns grants; afterward only the session
@@ -351,6 +356,9 @@ export class ThreadTurnStartLifecycle {
       await persist("title", () => Promise.resolve(host.scheduleTitle(accepted)));
       effect("context", () => host.bindContext(context, accepted));
       await persist("persist-origin", () => host.persistOrigin(origin));
+      if (host.persistModel) {
+        await persist("model", () => host.persistModel!(accepted));
+      }
       await persist("attachments", () => host.retainAttachments(accepted));
       return accepted;
     } finally {

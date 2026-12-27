@@ -270,14 +270,22 @@ topologyTest("projects thread features across every directed PWF3 route", async 
     await wait(async () => expect(await call(viewer, "subscribed", id), `${viewer} → ${owner}`).toBe(true));
     const { turnId } = await remote<{ turnId: string }>("startTurn", { ...ref, input: [{ type: "text", text: "pwf3-stream-hold" }] });
     const seen: unknown[] = [];
+    // The owner reports the provider's start after some work of its own. The
+    // text comes with the guidance, once that start has crossed the route.
+    await wait(async () => {
+      seen.push(...await call<unknown[]>(viewer, "events"));
+      expect(seen).toContainEqual(expect.objectContaining({ notification: expect.objectContaining({
+        method: "turn/started", params: expect.objectContaining({ threadId, turnId }),
+      }) }));
+    });
+    await expect(remote("steerTurn", { ...ref, expectedTurnId: turnId, requestId: `steer-${threadId}`,
+      input: [{ type: "text", text: "fixture guidance" }] })).resolves.toMatchObject({ turnId });
     await wait(async () => {
       seen.push(...await call<unknown[]>(viewer, "events"));
       expect(seen).toContainEqual(expect.objectContaining({ notification: expect.objectContaining({
         method: "item/agentMessage/delta", params: expect.objectContaining({ threadId, delta: "Fixture streaming delta" }),
       }) }));
     });
-    await expect(remote("steerTurn", { ...ref, expectedTurnId: turnId, requestId: `steer-${threadId}`,
-      input: [{ type: "text", text: "fixture guidance" }] })).resolves.toMatchObject({ turnId });
     // Native commands use the caller ID for idempotence. The durable
     // receipt assigns the queue identity used by projections and replay.
     const queued = { ...ref, queueEntryId: `queue-${threadId}`, input: [{ type: "text", text: "queued fixture" }] };
@@ -428,8 +436,9 @@ topologyTest("relays binary traffic on every PWF3 route and retains terminals ac
     const name = `payload-${viewer}-${owner}.bin`;
     const source = join(work(viewer), name);
     const disconnectAtCheckpoint = viewer === "B" && owner === "A";
-    // Cross a frame boundary on every route. Only the resume case needs
-    // multiple 1 MiB checkpoints before the final partial chunk.
+    // The driver disconnects on the first data ACK. A full frame includes
+    // the 16-byte header and 8-byte offset before the acknowledged data.
+    const firstAck = 256 * 1024 - 16 - 8;
     const bytes = Buffer.alloc(disconnectAtCheckpoint ? 2_300_000 : 300_000, 0xa5);
     writeFileSync(source, bytes);
     const listenersBefore = (await state(viewer)).peerStatusListeners;
@@ -437,7 +446,7 @@ topologyTest("relays binary traffic on every PWF3 route and retains terminals ac
       id, source, name, disconnectAtCheckpoint,
     });
     expect(transfer).toMatchObject({ sha256: createHash("sha256").update(bytes).digest("hex"), sizeBytes: bytes.length });
-    if (disconnectAtCheckpoint) expect(transfer).toMatchObject({ dropped: true, resumedFromBytes: 1024 * 1024 });
+    if (disconnectAtCheckpoint) expect(transfer).toMatchObject({ dropped: true, resumedFromBytes: firstAck });
     expect((await state(viewer)).peerStatusListeners).toBe(listenersBefore);
     expect(readFileSync(transfer.path).equals(bytes)).toBe(true);
     const { turnId } = await backend<{ turnId: string }>(viewer, owner, "startTurn", { ...ref,

@@ -865,4 +865,307 @@ describe("Antigravity ACP overlapping-prompt steering model", () => {
       await client.dispose();
     }
   });
+
+  async function checkSteeredCompactContinuation(
+    confirmViaThoughtBeforeFill: boolean,
+    emitSummaryUsage: boolean,
+    postCompactUsed: number,
+  ): Promise<void> {
+    const runDir = mkdtempSync(path.join(tempDir, "steer-compact-continue-"));
+    const rolloutStore = new AcpRolloutStore(runDir);
+    const transport = new FakeAcpAgentTransport({
+      initialize: {
+        protocolVersion: 1,
+        agentInfo: { version: "1.5.16" },
+        agentCapabilities: { loadSession: true },
+      },
+    });
+    const prompts: DeferredPrompt[] = [];
+    transport.request = async (method, params) => {
+      if (method === "initialize") {
+        return {
+          protocolVersion: 1,
+          agentInfo: { version: "1.5.16" },
+          agentCapabilities: { loadSession: true },
+        };
+      }
+      if (method === "session/new") {
+        return { sessionId: path.basename(runDir) };
+      }
+      if (method === "session/prompt") {
+        const deferred = createDeferredPrompt();
+        prompts.push(deferred);
+        return await deferred.promise;
+      }
+      throw new Error(`unexpected ${method}: ${JSON.stringify(params)}`);
+    };
+
+    const usageEvents: Array<{ used: number; source?: string }> = [];
+    let completedAcpCompactionRequest: boolean | undefined;
+    let turnFinished = false;
+    let promptError: unknown;
+    const client = new AcpAgentClient({
+      backendId: "acp:antigravity",
+      agentDisplayName: "Antigravity",
+      supportsTurnSteering: true,
+      store,
+      rolloutStore,
+      transport,
+      onSessionUpdate: (event) => {
+        if (event.update.sessionUpdate === "usage_update" && typeof event.update.used === "number") {
+          usageEvents.push({ used: event.update.used, source: event.contextUsageSource });
+        }
+        if (event.update.kind === "turn_finished") {
+          turnFinished = true;
+          completedAcpCompactionRequest = event.completedAcpCompactionRequest;
+        }
+      },
+      onPromptError: ({ error }) => {
+        promptError = error;
+      },
+    });
+
+    try {
+      await client.initialize();
+      const session = await client.startSession({
+        cwd: "/repo",
+        executionMode: "default",
+      });
+      const existing = store.getSession("acp:antigravity", session.sessionId)!;
+      store.upsertSession({
+        ...existing,
+        availableCommands: [{ name: "compact", description: "Compact conversation" }],
+        agentInstructionsDigest: "digest-before-compact",
+      });
+
+      await client.startPrompt({
+        sessionId: session.sessionId,
+        prompt: "Run long benchmark",
+        turnId: "turn-1",
+      });
+      transport.emitSessionUpdate(session.sessionId, {
+        sessionUpdate: "usage_update",
+        used: 412_012,
+        size: 1_048_576,
+      });
+      usageEvents.length = 0;
+
+      const compactSteer = client.steerSession({
+        sessionId: session.sessionId,
+        text: "/compact",
+        prompt: "/compact",
+        content: [{ type: "text", text: "/compact" }],
+        interjectionId: "auto-compact-1",
+      });
+      await flushMicrotasks();
+      expect(prompts).toHaveLength(2);
+      expect(client.isSessionCompacting(session.sessionId)).toBe(true);
+
+      // Prompt 1 detaches cleanly.
+      prompts[0]!.resolve({ stopReason: "end_turn" });
+      await flushMicrotasks();
+
+      if (emitSummaryUsage) {
+        transport.emitSessionUpdate(session.sessionId, {
+          sessionUpdate: "usage_update",
+          used: 425_000,
+          size: 1_048_576,
+        });
+      }
+
+      if (confirmViaThoughtBeforeFill) {
+        transport.emitSessionUpdate(session.sessionId, {
+          sessionUpdate: "agent_thought_chunk",
+          content: { type: "text", text: "Benchmarks finished after compaction" },
+        });
+        await expect(compactSteer).resolves.toEqual({ delivery: "currentTurn" });
+      }
+
+      // First post-compaction model call reports lowered context fill while turn stays open.
+      transport.emitSessionUpdate(session.sessionId, {
+        sessionUpdate: "usage_update",
+        used: postCompactUsed,
+        size: 1_048_576,
+      });
+      await expect(compactSteer).resolves.toEqual({ delivery: "currentTurn" });
+
+      // Compaction is done inside the still-running turn: isSessionCompacting clears,
+      // summary usage (if emitted) was flushed as source="compaction", and post-compaction
+      // usage was emitted immediately as an ordinary fill.
+      expect(client.isSessionCompacting(session.sessionId)).toBe(false);
+      expect(usageEvents).toEqual([
+        ...(emitSummaryUsage ? [{ used: 425_000, source: "compaction" }] : []),
+        { used: postCompactUsed, source: undefined },
+      ]);
+      // When the drop is less than 50% (above half of 412,012), contextFillHalved did not
+      // clear the digest mid-turn; finishTrackedTurn must clear it at turn settlement.
+      if (postCompactUsed >= 412_012 / 2) {
+        expect(store.getSession("acp:antigravity", session.sessionId)?.agentInstructionsDigest).toBe("digest-before-compact");
+      }
+
+      // User steering with rejectIfCompacting=true must now succeed immediately.
+      const userSteer = client.steerSession({
+        sessionId: session.sessionId,
+        expectedTurnId: "turn-1",
+        rejectIfCompacting: true,
+        text: "Compare to reftable",
+        prompt: "Compare to reftable",
+        content: [{ type: "text", text: "Compare to reftable" }],
+        interjectionId: "user-steer-1",
+      });
+      await flushMicrotasks();
+      expect(prompts).toHaveLength(3);
+      prompts[1]!.resolve({ stopReason: "end_turn" });
+      await flushMicrotasks();
+      transport.emitSessionUpdate(session.sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Comparing to reftable now." },
+      });
+      await expect(userSteer).resolves.toEqual({ delivery: "currentTurn" });
+
+      prompts[2]!.resolve({ stopReason: "end_turn" });
+      await flushMicrotasks();
+      expect(promptError).toBeUndefined();
+      expect(turnFinished).toBe(true);
+      expect(completedAcpCompactionRequest).toBeUndefined();
+      expect(store.getSession("acp:antigravity", session.sessionId)?.agentInstructionsDigest).toBeUndefined();
+    } finally {
+      await client.dispose();
+    }
+  }
+
+  it("clears compacting and accepts steering after a steered /compact continues in-turn at 10% context", async () => {
+    await checkSteeredCompactContinuation(true, true, 104_858);
+  });
+
+  it("clears compacting via summary-drop and clears instructions digest at turn end when post-compaction drop is under 50%", async () => {
+    await checkSteeredCompactContinuation(true, true, 250_000);
+  });
+
+  it("does not misclassify a pre-handoff ordinary usage_update as a compaction summary when summary usage is slightly lower", async () => {
+    const runDir = mkdtempSync(path.join(tempDir, "steer-compact-pre-handoff-"));
+    const rolloutStore = new AcpRolloutStore(runDir);
+    const transport = new FakeAcpAgentTransport({
+      initialize: {
+        protocolVersion: 1,
+        agentInfo: { version: "1.5.16" },
+        agentCapabilities: { loadSession: true },
+      },
+    });
+    const prompts: DeferredPrompt[] = [];
+    transport.request = async (method, params) => {
+      if (method === "initialize") {
+        return {
+          protocolVersion: 1,
+          agentInfo: { version: "1.5.16" },
+          agentCapabilities: { loadSession: true },
+        };
+      }
+      if (method === "session/new") return { sessionId: path.basename(runDir) };
+      if (method === "session/prompt") {
+        const deferred = createDeferredPrompt();
+        prompts.push(deferred);
+        return await deferred.promise;
+      }
+      throw new Error(`unexpected ${method}: ${JSON.stringify(params)}`);
+    };
+
+    const usageEvents: Array<{ used: number; source?: string }> = [];
+    const client = new AcpAgentClient({
+      backendId: "acp:antigravity",
+      agentDisplayName: "Antigravity",
+      supportsTurnSteering: true,
+      store,
+      rolloutStore,
+      transport,
+      onSessionUpdate: (event) => {
+        if (event.update.sessionUpdate === "usage_update" && typeof event.update.used === "number") {
+          usageEvents.push({ used: event.update.used, source: event.contextUsageSource });
+        }
+      },
+    });
+
+    try {
+      await client.initialize();
+      const session = await client.startSession({ cwd: "/repo", executionMode: "default" });
+      const existing = store.getSession("acp:antigravity", session.sessionId)!;
+      store.upsertSession({
+        ...existing,
+        availableCommands: [{ name: "compact", description: "Compact conversation" }],
+      });
+      await client.startPrompt({ sessionId: session.sessionId, prompt: "Work", turnId: "turn-1" });
+      transport.emitSessionUpdate(session.sessionId, {
+        sessionUpdate: "usage_update",
+        used: 412_000,
+        size: 1_048_576,
+      });
+      usageEvents.length = 0;
+
+      const compactSteer = client.steerSession({
+        sessionId: session.sessionId,
+        text: "/compact",
+        prompt: "/compact",
+        content: [{ type: "text", text: "/compact" }],
+        interjectionId: "auto-compact-pre-handoff",
+      });
+      await flushMicrotasks();
+      expect(prompts).toHaveLength(2);
+
+      // Trailing usage_update from outgoing prompt 1 arrives BEFORE prompt 1 detaches.
+      transport.emitSessionUpdate(session.sessionId, {
+        sessionUpdate: "usage_update",
+        used: 420_000,
+        size: 1_048_576,
+      });
+      expect(usageEvents).toEqual([]);
+      expect(client.isSessionCompacting(session.sessionId)).toBe(true);
+
+      // Prompt 1 detaches; /compact summarization reports slightly lower 415k.
+      prompts[0]!.resolve({ stopReason: "end_turn" });
+      await flushMicrotasks();
+      transport.emitSessionUpdate(session.sessionId, {
+        sessionUpdate: "usage_update",
+        used: 415_000,
+        size: 1_048_576,
+      });
+      // Outgoing 420k flushes as ordinary while 415k stays buffered as summary; compacting remains active.
+      expect(client.isSessionCompacting(session.sessionId)).toBe(true);
+      expect(usageEvents).toEqual([{ used: 420_000, source: undefined }]);
+
+      // Actual post-compaction fill (250k) clears compacting and flushes 415k as source="compaction".
+      transport.emitSessionUpdate(session.sessionId, {
+        sessionUpdate: "usage_update",
+        used: 250_000,
+        size: 1_048_576,
+      });
+      await expect(compactSteer).resolves.toEqual({ delivery: "currentTurn" });
+      expect(client.isSessionCompacting(session.sessionId)).toBe(false);
+      expect(usageEvents).toEqual([
+        { used: 420_000, source: undefined },
+        { used: 415_000, source: "compaction" },
+        { used: 250_000, source: undefined },
+      ]);
+
+      prompts[1]!.resolve({ stopReason: "end_turn" });
+      await flushMicrotasks();
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it("clears compacting, flushes summary usage, and accepts steering when an Antigravity /compact turn continues with a lowered fill", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.boolean(),
+        fc.oneof(
+          fc.tuple(fc.constant(true), fc.integer({ min: 20_000, max: 390_000 })),
+          fc.tuple(fc.constant(false), fc.integer({ min: 20_000, max: 180_000 })),
+        ),
+        async (confirmViaThoughtBeforeFill, [emitSummaryUsage, postCompactUsed]) => {
+          await checkSteeredCompactContinuation(confirmViaThoughtBeforeFill, emitSummaryUsage, postCompactUsed);
+        },
+      ),
+      { numRuns: 5 },
+    );
+  });
 });

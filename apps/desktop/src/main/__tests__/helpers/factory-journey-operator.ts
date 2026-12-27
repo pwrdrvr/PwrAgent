@@ -2,7 +2,9 @@ import { createSetupProposalService } from "@pwragent/owner-core/setup-proposal-
 import {
   BUILTIN_PR_LATE_WORKFLOW_ID, FACTORY_PR_LATE_SKILLS, resolveFactoryProjectAutomation, type FactoryProjectAutomation,
 } from "@pwragent/shared/factory-workflow";
-import type { FactorySetupGrant, SetupProposal } from "@pwragent/shared/setup-proposal";
+import type {
+  FactorySetupGrant, FactorySetupPreferences, FactorySpendingApproval, SetupProposal,
+} from "@pwragent/shared/setup-proposal";
 import { SetupProposalStore } from "@pwragent/sqlite-storage/setup-proposal-store";
 import { operatorProjectSetup } from "../../factory/factory-project-setup";
 import { createFactorySetupReconciler } from "../../factory/factory-setup-reconciliation";
@@ -39,8 +41,10 @@ automation_spend_usd = 0
 `;
 
 /** Settings change only through the two operator paths: an approved proposal or Factory project setup. */
-export function journeyOperator(root: string, projectKey: string, base: string, topics: string[], db: StateDb) {
-  const setup = journeySetup(root, projectKey, base, topics, db, reportedSettings(projectKey));
+export function journeyOperator(
+  root: string, projectKey: string, base: string, topics: string[], db: StateDb, toml = reportedSettings(projectKey),
+) {
+  const setup = journeySetup(root, projectKey, base, topics, db, toml);
   const { owner } = setup;
   const engine = createFactorySetupReconciler({
     readRegisteredPolicy: async key => ({
@@ -72,11 +76,12 @@ export function journeyOperator(root: string, projectKey: string, base: string, 
       setup.reopen(database);
       proposals = connect(database);
     },
-    propose: () => proposals.requester.request({ ...caller, turnId: "turn-" + ++turn }, projectKey),
+    propose: (preferences?: FactorySetupPreferences) =>
+      proposals.requester.request({ ...caller, turnId: "turn-" + ++turn }, projectKey, preferences),
     status: (id: string) => proposals.requester.status(caller, id),
     refresh: (p: SetupProposal) => proposals.operator.decide({ action: "refresh", id: p.id, version: p.version }),
-    approve: (p: SetupProposal, grants: FactorySetupGrant[]) =>
-      proposals.operator.decide({ action: "approve", id: p.id, version: p.version, grants }),
+    approve: (p: SetupProposal, grants: FactorySetupGrant[], spending?: FactorySpendingApproval) =>
+      proposals.operator.decide({ action: "approve", id: p.id, version: p.version, grants, ...(spending ? { spending } : {}) }),
     /** Factory project setup: preview the verified plan, then save it with the operator's changes. */
     async configure(patch: Partial<FactoryProjectAutomation>, reattestCosts = false) {
       const current = await setup.read();

@@ -97,7 +97,21 @@ export interface FactoryPromptSnippet {
 
 export type FactoryProjectModelRole = "decision" | "investigation" | "review" | "repair" | "fallback";
 
-export interface FactoryProjectAutomation {
+export type FactoryCodingRole = Exclude<FactoryProjectModelRole, "decision">;
+
+export type FactoryModelOptions = Partial<Record<FactoryCodingRole, {
+  reasoningEffort?: string;
+  /** Constraint on the advertised model, never a request to enlarge its window. */
+  contextWindow?: number;
+  accountRef?: string;
+}>> & { decision?: { accountRef: string } };
+
+export interface FactoryModelSelection {
+  models: Partial<Record<FactoryProjectModelRole, string>>;
+  modelOptions?: FactoryModelOptions;
+}
+
+export interface FactoryProjectAutomation extends FactoryModelSelection {
   mode: "observe" | "live";
   paused: boolean;
   excludedThreadRefs: string[];
@@ -109,7 +123,6 @@ export interface FactoryProjectAutomation {
   jevMaxUsd?: number;
   /** Operator-attested upper bound per coding turn, including retries. */
   turnMaxUsd?: number;
-  models: Partial<Record<FactoryProjectModelRole, string>>;
 }
 
 export function resolveFactoryProjectAutomation(assignment?: FactoryProjectWorkflowAssignment): FactoryProjectAutomation {
@@ -136,21 +149,85 @@ export const FACTORY_LAUNCH_REQUEST_CEILINGS = {
   threadsPerProjectDay: 24, turnsPerThreadDay: 8, decisionsPerThreadDay: 8,
 } as const;
 
+/** Why Factory itself paused a held thread. An operator's own pause has no reason to repeat. */
+export function factoryHoldReason(run?: Pick<FactoryWorkflowRun, "log">): string | undefined {
+  const note = run?.log?.findLast((entry) => entry.event === "note");
+  return note?.stepLabel === "Autopilot" ? undefined : note?.detail;
+}
+
+/** Nothing was charged or sent. The same request can be admitted once `until` starts a new UTC day. */
+export class FactoryDailyLimitReached extends Error {
+  readonly until: number;
+  /** A higher daily limit admits the request today. `turn` alone exceeds the whole limit, so waiting never helps. */
+  readonly dollars?: "spent" | "turn";
+  /** Set when a limit other than Project setup's applies, so raising that one changes nothing. */
+  readonly limitNote?: string;
+  constructor(message: string, until: number, dollars?: "spent" | "turn", limitNote?: string) {
+    super(message);
+    this.until = until;
+    this.dollars = dollars;
+    this.limitNote = limitNote;
+  }
+}
+
+/** `then` finishes the advice for a surface that needs one more action after the limit is raised. */
+export function factoryDailyLimitReason({ message, dollars, limitNote }: FactoryDailyLimitReached, then = ""): string {
+  const never = dollars === "turn";
+  if (dollars && limitNote) return message + "." + (never ? "" : " Continues after 00:00 UTC.") + " " + limitNote;
+  return message + "." + (never ? "" : " Continues after 00:00 UTC.")
+    + (dollars ? ` ${never ? "R" : "To continue sooner, r"}aise the daily limit in Project setup${then}.` : "");
+}
+
+/** Why a selected coding model cannot dispatch now, and which advertised models could.
+ * Explanation only. It never grants authority or changes an approved model. */
+export interface FactoryDispatchHold {
+  model: string;
+  reason: string;
+  alternatives: FactoryDispatchAlternative[];
+  /** Every eligible alternative, including those left out of the bounded list. */
+  alternativeCount: number;
+}
+
+export interface FactoryDispatchAlternative {
+  backend: string;
+  model: string;
+  /** Only the saved fallback under a confirmed plan is approved. Anything else needs the operator. */
+  approval: "approved_fallback" | "operator";
+}
+
+/** Threads that share the same cause are counted together. */
+export interface FactoryProjectDispatchHold extends FactoryDispatchHold {
+  roles: ("investigation" | "review" | "repair")[];
+  threadBackend: string;
+  threads: number;
+}
+
 export interface FactoryProjectSetupSnapshot {
   requestCeilings?: typeof FACTORY_LAUNCH_REQUEST_CEILINGS;
   localPolicy?: import("./factory-autopilot").FactoryLocalProjectPolicy;
   effectiveMode: FactoryAutopilotMode;
   plan: { digest: string; summaries: string[]; holds: string[] };
+  /** Present on operator and Agent readback only. Schedulers decide from the authority itself. */
+  dispatchHolds?: FactoryProjectDispatchHold[];
   /** Present only while the saved approval matches the current model and account. */
   decisionCalls?: FactoryDecisionCallApproval;
   projectKey: string;
   revision: string;
   tracked: boolean;
   owner: { instanceId: string; label: string };
-  ownership: { complete: boolean; warnings: string[] };
+  ownership: {
+    complete: boolean;
+    warnings: string[];
+    /** When notices follow the blocking warnings, only the first N explain an incomplete inventory. */
+    blockingWarningCount?: number;
+    /** Bounded explanations for local threads held because an offline or unavailable peer owns their branch or PR. */
+    heldThreads?: Record<string, string>;
+  };
   eligibleThreadRefs: string[];
   assignment: FactoryProjectWorkflowAssignment;
   automation: FactoryProjectAutomation;
+  /** Every daily limit. `automation.spendUsd` is the lowest. */
+  dailyLimits?: import("./factory-budget").FactoryDailyLimit[];
   openPrAuthority: FactoryOpenPrAuthority;
   workflow: ResolvedProjectWorkflow;
   profileWorkflow: ResolvedProjectWorkflow;
@@ -338,6 +415,18 @@ export interface FactoryLocalDisposition {
   auto: boolean;
   nextStep?: FactoryPlannedStep;
   pausedAfter?: FactoryPlannedStep;
+  /** Set instead of `auto` while this turn keeps Factory from starting or finishing `nextStep`. Owner machine only. */
+  stoppedTurn?: FactoryStoppedTurn;
+}
+
+/** A thread's latest turn, when it didn't complete. Derived from the turn, so a later completed one clears it. */
+export interface FactoryStoppedTurn {
+  turnId: string;
+  status: "interrupted" | "cancelled" | "failed";
+}
+
+export function isStoppedTurnStatus(status: string | undefined): status is FactoryStoppedTurn["status"] {
+  return status === "interrupted" || status === "cancelled" || status === "failed";
 }
 
 export interface FactoryLocalReviewState {
@@ -1513,8 +1602,10 @@ export function disposeLocalThread(params: {
   now?: number;
   run?: FactoryWorkflowRun;
   continuation?: FactoryPostMergeContinuationProjection;
+  /** Only for a workflow whose steps wait for the thread's last turn to complete. */
+  stoppedTurn?: FactoryStoppedTurn;
 }): FactoryLocalDisposition {
-  const { plan, autopilotMode, headOid, agentRunning, idleSinceAt, run, continuation } = params;
+  const { plan, autopilotMode, headOid, agentRunning, idleSinceAt, run, continuation, stoppedTurn } = params;
   const now = params.now ?? Date.now();
   const nextStep = plan.find((entry) => entry.status === "current" || entry.status === "running" || entry.status === "blocked");
 
@@ -1569,6 +1660,27 @@ export function disposeLocalThread(params: {
     };
   }
 
+  const isSemiAuto = autopilotMode === "semi_auto" || autopilotMode === "enforce";
+  const isHeld = Boolean(run?.heldUntil && run.heldUntil > now);
+
+  function waitForTurn({ turnId, status }: FactoryStoppedTurn, next: FactoryPlannedStep): FactoryLocalDisposition {
+    const failed = status === "failed";
+    return {
+      lane: "needs_you",
+      reasonRank: 2,
+      pill: failed ? "Turn failed" : "Turn stopped",
+      pillKind: "decision",
+      reasonLine: `${next.step.label} · The last turn in this thread ${failed ? "failed" : "was stopped"}, so Factory is waiting`,
+      auto: false,
+      nextStep: next,
+      stoppedTurn: { turnId, status },
+    };
+  }
+  // A claimed step also waits, because its result can start a repair. Its own stopped turn is a failure instead.
+  if (stoppedTurn && isSemiAuto && !isHeld && !agentRunning && run?.running?.claim && run.running.turnId !== stoppedTurn.turnId) {
+    return waitForTurn(stoppedTurn, nextStep);
+  }
+
   // 1. Running step (or active agent turn) stays in Pre-PR background.
   if (nextStep.status === "running" || agentRunning) {
     const pill = nextStep.status === "running" ? runningPillForStep(nextStep.step) : "Agent working";
@@ -1600,9 +1712,6 @@ export function disposeLocalThread(params: {
       nextStep,
     };
   }
-
-  const isSemiAuto = autopilotMode === "semi_auto" || autopilotMode === "enforce";
-  const isHeld = Boolean(run?.heldUntil && run.heldUntil > now);
 
   // 3. Require consent for the current range before starting another step.
   const pausedAfter = isSemiAuto && !isHeld ? pendingWorkflowPause(plan, nextStep, run, headOid) : undefined;
@@ -1636,6 +1745,7 @@ export function disposeLocalThread(params: {
       canAuto = true;
     }
 
+    if (canAuto && stoppedTurn && step.kind !== "commit") return waitForTurn(stoppedTurn, nextStep);
     if (canAuto) {
       return {
         lane: "pre_pr",
@@ -1651,12 +1761,14 @@ export function disposeLocalThread(params: {
 
   // 5. Waiting on operator.
   const pill = decisionPillForStep(nextStep.step);
+  // Without its reason, a waiting branch looks like one Factory ignored.
+  const holdReason = isHeld ? factoryHoldReason(run) : undefined;
   return {
     lane: "needs_you",
     reasonRank: 2,
     pill,
     pillKind: "decision",
-    reasonLine: nextStep.subLabel ? `${nextStep.step.label} · ${nextStep.subLabel}` : `Next: ${nextStep.step.label}`,
+    reasonLine: holdReason ? `${nextStep.step.label} · ${holdReason}` : nextStep.subLabel ? `${nextStep.step.label} · ${nextStep.subLabel}` : `Next: ${nextStep.step.label}`,
     auto: false,
     nextStep,
   };

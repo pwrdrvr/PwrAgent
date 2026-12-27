@@ -11,6 +11,7 @@ export function unwrap<T>(result: Pwf3IpcResult<T>): T {
 
 const streamLimit = 512 * 1024;
 const connectionLimit = 8 * streamLimit;
+const bulkLimit = 8 * 1024 * 1024;
 export const receivePauseBytes = 2 * 1024 * 1024;
 // Lane 4 is uncompressed. Keep one 64 KiB margin below socket pause
 // and reserve a maximum-size interruption for each of the 64 bindings.
@@ -25,14 +26,28 @@ export function reverseRelay(streamId: number) {
 
 export class Credit {
   private total = 0;
+  private separateBulk = false;
   private relayBytes = 0;
   private lanes = new Map<number, number>();
   private streams = new Map<string, number>();
 
   constructor(private readonly changed?: (lane: number, stream: number, delta: number) => void) {}
 
+  // Both endpoints opt in. Charge expanded bytes even with Zstd, and
+  // bound the number of queued handlers for tiny frames as well.
+  enableBulkWindow() { this.separateBulk = true; }
+
+  cost(frame: Pwf3Frame, wire: number) {
+    return this.separateBulk && frame.lane === 5
+      ? Math.max(4096, wire, PWF3_HEADER_BYTES + frame.payload.length) : wire;
+  }
+
+  get bulkAvailable() {
+    return this.separateBulk ? bulkLimit - (this.lanes.get(5) ?? 0) : undefined;
+  }
+
   get available() {
-    // Lane and connection limits are equal, so total usage is the tighter bound.
+    // Negotiated bulk credit never spends the interactive connection budget.
     return connectionLimit - this.total;
   }
 
@@ -41,10 +56,11 @@ export class Credit {
   }
 
   streamAllows(lane: number, stream: number, bytes: number) {
-    return (this.streams.get(lane + "/" + stream) ?? 0) + bytes <= streamLimit;
+    return (this.streams.get(lane + "/" + stream) ?? 0) + bytes <= (this.separateBulk && lane === 5 ? bulkLimit : streamLimit);
   }
 
   allows(lane: number, stream: number, bytes: number) {
+    if (lane === 5 && this.separateBulk) return bytes <= this.bulkAvailable! && this.streamAllows(lane, stream, bytes);
     return this.total + bytes <= connectionLimit
       && (this.lanes.get(lane) ?? 0) + bytes <= connectionLimit
       && this.streamAllows(lane, stream, bytes);
@@ -54,7 +70,7 @@ export class Credit {
     const key = lane + "/" + stream;
     const next = (this.streams.get(key) ?? 0) + bytes;
     if (!Number.isSafeInteger(bytes) || !bytes || next < 0 || !this.allows(lane, stream, bytes)) throw flow;
-    this.total += bytes;
+    if (lane !== 5 || !this.separateBulk) this.total += bytes;
     if (lane === 4 && stream >= 0x40000000) this.relayBytes += bytes;
     this.lanes.set(lane, (this.lanes.get(lane) ?? 0) + bytes);
     if (next) this.streams.set(key, next);
@@ -116,6 +132,7 @@ interface Item {
   queued: number;
   required: bigint;
   retained: number;
+  routed?: boolean;
 }
 
 const order = [2, 4, 3, 5];
@@ -186,11 +203,13 @@ class ReadyStreams {
       const live = this.ready.filter((entry): entry is Stream => !!entry);
       let capacity = 8;
       while (capacity < 2 * live.length) capacity *= 2;
+      const previous = this.minimum;
       this.minimum = new Float64Array(2 * capacity).fill(Infinity);
       this.ready = live;
       for (const [slot, entry] of live.entries()) {
+        // Keep the listed charge, including expansion and the Lane 5 floor.
+        this.minimum[capacity + slot] = previous[previous.length / 2 + entry.slot!]!;
         entry.slot = slot;
-        this.minimum[capacity + slot] = entry.items.first!.value.bytes.length;
       }
       for (let i = capacity - 1; i > 0; i--) {
         this.minimum[i] = Math.min(this.minimum[2 * i]!, this.minimum[2 * i + 1]!);
@@ -293,8 +312,9 @@ export class Mux {
     const type = item?.frame.frameType;
     const reserve = lane === 4 && id >= 0x40000000 && type && type <= 4
       ? PWF3_HEADER_BYTES + (type <= 2 ? 0 : 2) : 0;
-    if (lane !== 1 && item && this.credit.streamAllows(lane, id, item.bytes.length + reserve)) {
-      queue.list(stream, item.bytes.length);
+    const cost = item ? this.credit.cost(item.frame, item.bytes.length) : 0;
+    if (lane !== 1 && item && this.credit.streamAllows(lane, id, cost + reserve)) {
+      queue.list(stream, cost);
     } else {
       queue.unlist(stream);
     }
@@ -307,7 +327,7 @@ export class Mux {
     return this.lanes[3]!.bytes + payloadBytes + PWF3_HEADER_BYTES <= connectionLimit - streamLimit;
   }
 
-  push(frame: Pwf3Frame, queued: number, required = 0n, complete?: Item["complete"], publication?: AbortSignal, consumed?: () => void) {
+  push(frame: Pwf3Frame, queued: number, required = 0n, complete?: Item["complete"], publication?: AbortSignal, consumed?: () => void, routed?: boolean) {
     if (publication?.aborted) return complete?.(false);
     const bytes = unwrap(Pwf3Codec.encode(frame, this.codec));
     const { lane, streamId } = frame;
@@ -331,7 +351,10 @@ export class Mux {
       ...(frame.route ? { route: Uint8Array.from(frame.route) } : {}),
       payload: request ? Buffer.from(frame.payload) : frame.payload,
     };
-    const item: Item = { consumed, complete, frame: retainedFrame, bytes, queued, required, retained };
+    const item: Item = {
+      consumed, complete, frame: retainedFrame, bytes, queued, required, retained,
+      ...(routed ? { routed: true } : {}),
+    };
     const stream: Stream = queue.streams.get(streamId) ?? { items: new Queue<Item>() };
     if (request && stream.request) throw protocol;
     queue.streams.set(streamId, stream);
@@ -394,6 +417,16 @@ export class Mux {
     }
   }
 
+  hasRoutedReply(streamId: number) {
+    const stream = this.lanes[2]!.streams.get(streamId);
+    if (!stream) return false;
+    for (let link = stream.items.first; link; link = link.next) {
+      const type = link.value.frame.frameType;
+      if ((type === 2 || type === 3 || type === 5) && link.value.routed) return true;
+    }
+    return false;
+  }
+
   cancelReply(streamId: number) {
     const stream = this.lanes[2]!.streams.get(streamId);
     if (!stream) return false;
@@ -438,7 +471,8 @@ export class Mux {
     while (idle < order.length) {
       const lane = order[this.cursor]!;
       const queue = this.lanes[lane]!;
-      const stream = !writable || writable(lane) ? queue.firstFitting(available, this.credit) : undefined;
+      const budget = lane === 5 ? this.credit.bulkAvailable ?? available : available;
+      const stream = !writable || writable(lane) ? queue.firstFitting(budget, this.credit) : undefined;
       if (stream) {
         const link = stream.items.first!;
         if (queue.deficit >= link.value.bytes.length) {

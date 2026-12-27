@@ -502,7 +502,7 @@ for (const [jobName, firstNodeStep] of [
 ]) {
   for (const expected of [
     "uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
-    'node-version: "^24.22.1"',
+    'node-version: "^24.24.0"',
     "package-manager-cache: false",
   ]) {
     assertWorkflowStepContainsText(

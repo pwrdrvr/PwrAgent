@@ -10,7 +10,7 @@ import {
   decideCommitAndPush,
   isAcceptableBranchName,
   pickDefaultRemote,
-  splitUpstream,
+  parseBranchUpstream,
   type BranchSwitchState,
   type CommitPushState,
 } from "./thread-git-action-rules";
@@ -79,8 +79,14 @@ function failed(prefix: string, error: unknown): ThreadGitActionRefusal {
   return { ok: false, reason: "failed", message: `${prefix} ${gitFailureText(error)}`.trim() };
 }
 
+// Short refs are display names. A tag named "feature" makes Git shorten
+// refs/heads/feature to heads/feature, which would push a different branch.
+function withinRef(ref: string | undefined, prefix: string): string | undefined {
+  return ref?.startsWith(prefix) ? ref.slice(prefix.length) : undefined;
+}
+
 async function readCurrentBranch(git: ThreadGitRunner, cwd: string): Promise<string | undefined> {
-  return await readOptional(git, cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+  return withinRef(await readOptional(git, cwd, ["symbolic-ref", "--quiet", "HEAD"]), "refs/heads/");
 }
 
 /**
@@ -169,28 +175,49 @@ export async function switchCheckoutBranch(
   return { ok: true, branch: target, switched: true };
 }
 
+async function readRemoteNames(git: ThreadGitRunner, cwd: string): Promise<string[]> {
+  return ((await readOptional(git, cwd, ["remote"])) ?? "")
+    .split("\n").map((name) => name.trim()).filter(Boolean);
+}
+
+async function readUpstream(git: ThreadGitRunner, cwd: string, branch: string, names: readonly string[]) {
+  // A custom fetch refspec can put the tracking ref anywhere. Ask Git for
+  // the remote and the source ref instead of parsing the local destination.
+  const ref = `refs/heads/${branch}`;
+  const row = await readOptional(git, cwd, [
+    "for-each-ref", "--count=1", "--format=%(refname)%09%(upstream:remotename)%09%(upstream:remoteref)", ref,
+  ]);
+  return row ? parseBranchUpstream(row, ref, names) : undefined;
+}
+
+async function countUnpushedCommits(
+  git: ThreadGitRunner,
+  cwd: string,
+  name: string,
+  exclusionInput?: string,
+): Promise<number> {
+  const args = ["rev-list", "--ignore-missing", "--count", "HEAD", "--not", `--remotes=${name}`];
+  const count = exclusionInput
+    ? (await readOptional(git, cwd, [...args, "--stdin"], { input: exclusionInput }))
+      ?? (await readOptional(git, cwd, args))
+    : await readOptional(git, cwd, args);
+  const unpushed = Number.parseInt(count ?? "0", 10);
+  return Number.isFinite(unpushed) ? unpushed : 0;
+}
+
 async function readRemotes(
   git: ThreadGitRunner,
   cwd: string,
   acceptedPushedCommitShas?: readonly string[],
 ): Promise<ThreadGitRemote[]> {
-  const names = ((await readOptional(git, cwd, ["remote"])) ?? "")
-    .split("\n").map((name) => name.trim()).filter(Boolean);
+  const names = await readRemoteNames(git, cwd);
   const hasHead = await readOptional(git, cwd, ["rev-parse", "--verify", "--quiet", "HEAD"]) !== undefined;
   const exclusionInput = buildPublishedCommitExclusionInput(acceptedPushedCommitShas);
   const remotes: ThreadGitRemote[] = [];
   for (const name of names) {
     const url = await readOptional(git, cwd, ["remote", "get-url", "--push", name]);
-    let count: string | undefined;
-    if (hasHead) {
-      const baseArgs = ["rev-list", "--ignore-missing", "--count", "HEAD", "--not", `--remotes=${name}`];
-      count = exclusionInput
-        ? (await readOptional(git, cwd, [...baseArgs, "--stdin"], { input: exclusionInput }))
-          ?? (await readOptional(git, cwd, baseArgs))
-        : await readOptional(git, cwd, baseArgs);
-    }
-    const unpushedCommits = Number.parseInt(count ?? "0", 10);
-    remotes.push({ name, ...(url ? { url } : {}), unpushedCommits: Number.isFinite(unpushedCommits) ? unpushedCommits : 0 });
+    const unpushedCommits = hasHead ? await countUnpushedCommits(git, cwd, name, exclusionInput) : 0;
+    remotes.push({ name, ...(url ? { url } : {}), unpushedCommits });
   }
   return remotes;
 }
@@ -201,8 +228,9 @@ async function readDefaultBranch(
   remotes: readonly ThreadGitRemote[],
 ): Promise<string | undefined> {
   for (const remote of remotes) {
-    const head = await readOptional(git, cwd, ["symbolic-ref", "--quiet", "--short", `refs/remotes/${remote.name}/HEAD`]);
-    const branch = head?.startsWith(`${remote.name}/`) ? head.slice(remote.name.length + 1) : undefined;
+    const prefix = `refs/remotes/${remote.name}/`;
+    const head = await readOptional(git, cwd, ["symbolic-ref", "--quiet", `${prefix}HEAD`]);
+    const branch = withinRef(head, prefix);
     if (branch) return branch;
   }
   for (const candidate of ["main", "master"]) {
@@ -222,12 +250,7 @@ export async function readCommitPushPlan(
 ): Promise<ThreadCommitPushPlan> {
   const branch = await readCurrentBranch(git, cwd);
   const remotes = await readRemotes(git, cwd, options.acceptedPushedCommitShas);
-  const upstreamName = branch
-    ? await readOptional(git, cwd, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"])
-    : undefined;
-  const upstream = upstreamName
-    ? splitUpstream(upstreamName, remotes.map((remote) => remote.name))
-    : undefined;
+  const upstream = branch ? await readUpstream(git, cwd, branch, remotes.map((remote) => remote.name)) : undefined;
   const defaultBranch = await readDefaultBranch(git, cwd, remotes);
   const defaultRemote = pickDefaultRemote(remotes, upstream);
   return {
@@ -247,22 +270,27 @@ export async function commitAndPushCheckout(
   request: { message: string; remote: string },
   options: CommitPushPlanOptions = {},
 ): Promise<{ ok: true; branch: string; remote: string; commit?: string } | (ThreadGitActionRefusal & { commit?: string })> {
-  let plan: ThreadCommitPushPlan;
+  let state: CommitPushState;
   try {
-    plan = await readCommitPushPlan(git, cwd, options);
+    // Only the preview needs URLs, default branches and counts for every
+    // remote. A write needs history only for a push without a new commit.
+    const branch = await readCurrentBranch(git, cwd);
+    const remoteNames = await readRemoteNames(git, cwd);
+    const upstream = branch ? await readUpstream(git, cwd, branch, remoteNames) : undefined;
+    const changedFiles = await countChangedFiles(git, cwd, "all");
+    const conflictedFiles = await countConflictedFiles(git, cwd);
+    const hasUnpushedCommits = changedFiles === 0 && conflictedFiles === 0
+      && branch !== undefined && remoteNames.includes(request.remote)
+      && await countUnpushedCommits(
+        git, cwd, request.remote, buildPublishedCommitExclusionInput(options.acceptedPushedCommitShas),
+      ) > 0;
+    state = { branch, upstream, remoteNames, hasUnpushedCommits, changedFiles, conflictedFiles };
   } catch (error) {
     return failed("Could not read this checkout.", error);
   }
-  const state: CommitPushState = {
-    branch: plan.branch,
-    upstream: plan.upstream,
-    remotes: plan.remotes,
-    changedFiles: plan.changedFiles,
-    conflictedFiles: plan.conflictedFiles,
-  };
   const decision = decideCommitAndPush(request, state);
   if (decision.kind === "refuse") return { ok: false, reason: decision.reason, message: decision.message };
-  const branch = plan.branch!;
+  const branch = state.branch!;
   let commit: string | undefined;
   if (decision.commit) {
     // The index as the operator left it, so a commit a hook rejects does not

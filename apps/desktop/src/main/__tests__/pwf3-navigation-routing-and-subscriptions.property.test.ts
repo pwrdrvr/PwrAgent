@@ -765,6 +765,73 @@ describe("PWF3 navigation routing and subscription resilience", () => {
     });
   });
 
+  it("projects listBackends selector fields without ERR_INVALID_REQUEST across extra caller fields and reconnects", async () => {
+    const graph = await network(false);
+    const received: unknown[] = [];
+    Object.assign(graph.owner.desktop.backend, {
+      listBackends: vi.fn(async (query: unknown) => {
+        received.push(query);
+        return {
+          fetchedAt: 1_700_000_000_000,
+          backends: [{
+            kind: "codex" as const,
+            source: "builtin" as const,
+            label: "OpenAI",
+            available: true,
+            methods: ["thread/start"],
+            capabilities: {
+              listThreads: true, createThread: true, resumeThread: true, renameThread: true,
+              readThread: true, startTurn: true, interruptTurn: true, steerTurn: true,
+              transcriptPagination: true, toolUse: true, approvalRequests: true, multiDirectoryThreads: true,
+            },
+            executionModes: [{ mode: "default" as const, label: "Default", available: true, isDefault: true }],
+          }],
+        };
+      }),
+    });
+
+    await fc.assert(
+      fc.asyncProperty(
+        fc.option(fc.boolean(), { nil: undefined }),
+        fc.option(fc.boolean(), { nil: undefined }),
+        fc.option(fc.boolean(), { nil: undefined }),
+        fc.option(fc.constantFrom<"settings-user-action" | "setup-user-action">("settings-user-action", "setup-user-action"), { nil: undefined }),
+        fc.dictionary(
+          fc.string({ minLength: 1, maxLength: 16 }).filter((key) =>
+            !["refreshRateLimits", "refreshAntigravityQuota", "includeUnavailable", "refreshModels", "discoveryIntent", "federationTarget"].includes(key),
+          ),
+          fc.oneof(fc.boolean(), fc.string({ maxLength: 16 }), fc.integer({ min: 0, max: 100 })),
+          { maxKeys: 3 },
+        ),
+        async (includeUnavailable, refreshRateLimits, refreshAntigravityQuota, discoveryIntent, extras) => {
+          received.length = 0;
+          const request = {
+            ...extras,
+            ...(includeUnavailable !== undefined ? { includeUnavailable } : {}),
+            ...(refreshRateLimits !== undefined ? { refreshRateLimits } : {}),
+            ...(refreshAntigravityQuota !== undefined ? { refreshAntigravityQuota } : {}),
+            ...(discoveryIntent !== undefined ? { discoveryIntent } : {}),
+            federationTarget: { scope: "remote" as const, instanceId: "owner" },
+          };
+          const response = await graph.backend.listBackends(request as Parameters<typeof graph.backend.listBackends>[0]);
+          expect(response.backends).toHaveLength(1);
+          expect(received).toEqual([{
+            ...(includeUnavailable !== undefined ? { includeUnavailable } : {}),
+            ...(refreshRateLimits !== undefined ? { refreshRateLimits } : {}),
+            ...(refreshAntigravityQuota === true ? { refreshAntigravityQuota: true } : {}),
+            ...(discoveryIntent !== undefined ? { discoveryIntent } : {}),
+          }]);
+        },
+      ),
+      { numRuns: dstRunCount(20) },
+    );
+
+    await graph.reconnect();
+    const afterReconnect = await graph.backend.listBackends({ includeUnavailable: true });
+    expect(afterReconnect.backends).toHaveLength(1);
+    expect(graph.legacy).not.toHaveBeenCalled();
+  });
+
   it("strips legacy setupEnabled and arbitrary unregistered keys from codexEnvironmentRuntime before PWF3 encoding", () => {
     fc.assert(
       fc.property(

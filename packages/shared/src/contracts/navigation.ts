@@ -264,11 +264,13 @@ export type NavigationThreadSummary = AppServerThreadSummary & {
    */
   dependencyReview?: true;
   /**
-   * An active Continue After wait on this thread has a `marked_done`
-   * prerequisite whose thread holds it on the operator (`blockedOn:
-   * "operator"`): nothing moves until the operator acts or marks it done.
-   * Set by the owner on navigation rows; absent from owners that predate
-   * it. Like a held message, it makes the thread an Attention member.
+   * This thread asks the operator to act, and Continue After waits are
+   * blocked until then: it holds a `marked_done` wait on it with `blockedOn:
+   * "operator"`. The waiting thread wears it instead when the prerequisite
+   * cannot show the request (`threadDependencyRequestShownOnPrerequisite`),
+   * and always from owners that predate requests. Set by the owner on
+   * navigation rows; absent from owners that predate holds. Like a held
+   * message, it makes the thread an Attention member.
    */
   dependencyBlocked?: true;
   /**
@@ -770,6 +772,18 @@ export type PrSummary = {
    */
   viewerCanMerge?: boolean;
   /**
+   * True when the forge reports the open PR is blocked by branch protection
+   * or required status checks (GitHub `mergeStateStatus` in `BLOCKED` or
+   * `BEHIND`). Absent when clean, non-blocking, terminal, or unread.
+   */
+  mergeProtectionBlocked?: boolean;
+  /**
+   * Whether the authenticated forge account is permitted to bypass branch
+   * protection / required checks when merging (GitHub `viewerCanMergeAsAdmin`).
+   * Absent from older builds, peers, GitLab, or when the forge omits it.
+   */
+  viewerCanMergeAsAdmin?: boolean;
+  /**
    * The PR's layer in one of GitHub's own stacks, read with the status poll.
    * GitHub keeps a layer in its stack after the layers below it merge and it
    * retargets to trunk, and merges it only through its asynchronous merge.
@@ -991,7 +1005,7 @@ export const DEFAULT_NAVIGATION_BROWSE_MODE: NavigationBrowseMode = "inbox";
  * - `delivery`: a Continue After delivery needs the operator's review
  *   (`dependencyReview`). Like `held`, such threads are Attention members
  *   even once read. Shown in the card only when non-zero.
- * - `blocked`: a Continue After prerequisite is held on the operator
+ * - `blocked`: asks the operator to act while other threads wait
  *   (`dependencyBlocked`). Like `held`, such threads are Attention members
  *   even once read. Shown in the card only when non-zero.
  * - `waiting`: has an active Continue After registration
@@ -1169,7 +1183,7 @@ export function isNavigationQueuedTurnHeld(
 
 /**
  * The thread waits on the operator outside a turn: a held message, a
- * Continue After delivery to review, or a prerequisite held on the operator.
+ * Continue After delivery to review, or a request other threads wait on.
  * Any makes it an Attention member, even once read and through Snooze, as
  * an approval does.
  */
@@ -3026,7 +3040,7 @@ export type NavigationRow = {
   dependencyWaiting?: true;
   /** A Continue After delivery needs the operator's review. Absent from older owners. */
   dependencyReview?: true;
-  /** A Continue After prerequisite is held on the operator. Absent from older owners. */
+  /** Asks the operator to act while other threads wait. Absent from older owners. */
   dependencyBlocked?: true;
   parentThreadId?: ThreadIdentifier;
   parentThreadBackend?: AppServerBackendKind;
@@ -3545,6 +3559,8 @@ export type FederationNavigationPageRequest = NavigationQueryRequest & {
    * viewer holds, in order. It sends no cursors. The owner follows its own, authorizes each
    * page and may stop early. The viewer reads whatever the reply omits page by page. */
   ownerRange?: FederationNavigationRangeBase[];
+  /** Only with ownerRange. This reader can resolve references across the offered bases. */
+  reuseRangeRows?: true;
 };
 /** No base means a full page. With a base, keep its collection order unless a slot or length
  * changes. A base with no edits acknowledges every retained row. Only metadataUnchanged
@@ -3558,6 +3574,10 @@ export type FederationNavigationPagePatch = {
   slots?: Record<number, number>;
   length?: number;
   orderKeys?: Record<number, string>;
+  /** With reuseRangeRows, a -1 slot can take its payload from another offered base
+   * (head = 0, continuations = 1..N). The check binds the row and fresh order key
+   * to this patch and position. Resolve before applying the ordinary page patch. */
+  rangeRows?: Record<number, [page: number, slot: number, check: string]>;
   /** Range pages only: these NAVIGATION_RANGE_INHERITED_FIELDS bits are absent here and equal the
    * head page's, as the viewer expanded it. Restored before the patch is checked. */
   inherit?: number;
@@ -4421,6 +4441,11 @@ export type MergeThreadPullRequestRequest = ThreadPullRequestMergeTarget & {
   /** The pick came from the method list, so it becomes the project's. */
   rememberMethod?: boolean;
   /**
+   * Operator explicitly chose to bypass branch protection / required checks
+   * (GitHub `--admin`) when permitted by the forge.
+   */
+  bypassChecks?: boolean;
+  /**
    * The PR is in a GitHub stack whose layers below it are still open, and the
    * operator chose to merge those layers with it: their numbers, as the card
    * listed them. GitHub's asynchronous merge lands every open layer below the
@@ -4453,6 +4478,7 @@ export type FederationMergeThreadPullRequestRequestV1 = {
   url: string;
   method: PrMergeMethod;
   rememberMethod?: boolean;
+  bypassChecks?: boolean;
 };
 
 /**

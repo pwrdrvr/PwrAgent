@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
-import { connectActionsVersion } from "@pwragent/federation/pwf3-transport/connect-route";
+import { connectActionsVersion, connectInboxVersion } from "@pwragent/federation/pwf3-transport/connect-route";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { encodeCollectionPage } from "@pwragent/federation/pwf3/budget-encoder";
 import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
@@ -71,7 +71,7 @@ function contributor(reply: Contribution, link: unknown, baseline?: Baseline): C
   const page = reply.kind === "Page" ? reply : baseline;
   return {
     link, state: metadata.get(1) === "complete" ? "included" : "catching-up", name: metadata.get(2),
-    revision: Buffer.from(reply.collection_rev), count: page?.items.length ?? 0,
+    inbox: metadata.get(3), revision: Buffer.from(reply.collection_rev), count: page?.items.length ?? 0,
     next: page?.next_cursor && Buffer.from(page.next_cursor),
   };
 }
@@ -300,12 +300,13 @@ export class ConnectDashboard {
       return shared >= connectActionsVersion ? shared : undefined;
     };
     const digest = createHash("sha256");
-    for (const [id, { state, revision }] of [...contributors].sort(([a], [b]) => a < b ? -1 : 1)) {
+    for (const [id, { state, revision, inbox }] of [...contributors].sort(([a], [b]) => a < b ? -1 : 1)) {
       const shown = silent.size && id === local ? "catching-up" : state;
       const safeLabel = detailed && id !== local
         ? sanitizeMachineDisplayName(labels?.get(id), { instanceId: id })
         : undefined;
       const entry = detailed && id !== local ? tuple(id, shown, access?.get(id), safeLabel, version(id)) : tuple(id, shown);
+      if (profile >= connectInboxVersion && inbox) entry.set(6, inbox);
       coverage.push(entry);
       digest.update(encodeCbor([entry, revision]));
     }

@@ -7,7 +7,12 @@ import type { FederationRemoteBackendClient, FederationBackendOperations } from 
 import { FederationCoordinator, type FederationProtocolEngine } from "./federation-coordinator";
 import type { FederationRemoteTarget, FederationTarget } from "@pwragent/shared/contracts/federation";
 
-export { federationEventClassForMethod, setFederationMessagingPlatformStatusReader } from "./federation-runtime";
+export {
+  federationEventClassForMethod,
+  setFederationMessagingBindingRevoker,
+  setFederationMessagingPlatformStatusReader,
+} from "./federation-runtime";
+export { isPwf3ObservationDeniedError } from "./pwf3-viewer-observation-gate";
 
 // Structural ports preserve optional startup and runtime replacement. No proxy,
 // method copying or per-request allocation. Protocol controls stay in the adapter.
@@ -89,6 +94,10 @@ export type MessagingOwner = Port<
 > & import("../messaging/desktop-backend-bridge").DesktopMessagingFederationBridge;
 export const getMessagingOwner = (): MessagingOwner => getDesktopFederationRuntime();
 
+/** A viewer's Unbind of a peer thread's messaging conversation. */
+export type MessagingUnbindOwner = Port<"connectedPeerTargets"> & Remote<"revokeThreadMessagingBindingV1">;
+export const getMessagingUnbindOwner = (): MessagingUnbindOwner => getDesktopFederationRuntime();
+
 export type QueueOwner = Port<
   "localFederationInstanceId" | "publishOperatorQuestionsChanged"
   | "publishOperatorRequestsChanged" | "publishThreadTodoDelta"
@@ -141,6 +150,13 @@ export type NotificationsOwner = Port<
 >;
 export const getNotificationsOwner = (): NotificationsOwner => getDesktopFederationRuntime();
 
+export type SetupProposalsOwner = Port<
+  "connectedPeerTargets" | "onPeerLabelsChanged" | "onPeerStatusChanged"
+  | "onRemoteBackendEvent" | "requestSetupProposalDecide" | "requestSetupProposalsList"
+  | "setEventSubscriptions"
+>;
+export const getSetupProposalsOwner = (): SetupProposalsOwner => getDesktopFederationRuntime();
+
 export type ProjectionOwner = Port<
   "remoteTargetSupportsCapability" | "describePwf3Thread" | "listVisiblePeers" | "readPwf3Collection"
 > & Remote<
@@ -151,7 +167,7 @@ export type ProjectionOwner = Port<
 export const getProjectionOwner = (): ProjectionOwner => getDesktopFederationRuntime();
 
 export type FilesOwner = Port<
-  "pullMarkdownFile" | "pushFile" | "resolveTranscriptFiles"
+  "canAccessRemoteApplications" | "noteRemoteApplicationsScopeDenied" | "pullMarkdownFile" | "pushFile" | "resolveTranscriptFiles"
 > & Remote<
   "applicationWorkspaceExists" | "openApplication" | "readApplications"
 >;
@@ -203,8 +219,8 @@ export type HandoffOwner = Port<
 export const getHandoffOwner = (): HandoffOwner => getDesktopFederationRuntime();
 
 export type AdministrationOwner = Port<
-  "activity" | "clearRendererEventSubscriptions" | "connectedPeerTargets" | "diagnostics"
-  | "generateInvite" | "health" | "importInvite" | "loopbackListenPort"
+  "activity" | "canObserveRemoteLoadStatus" | "clearRendererEventSubscriptions" | "connectedPeerTargets" | "diagnostics"
+  | "generateInvite" | "health" | "importInvite" | "loopbackListenPort" | "noteRemoteLoadScopeDenied"
   | "readOutpostModelProxies" | "readRemoteOutpostHostPolicy" | "readRemoteThreadPinImpact"
   | "reconcileOutpostModelProxies" | "remoteProject" | "resetActivity" | "resetEnrollment"
   | "revokePeer" | "setCelestialIcon" | "setDetailedTrafficCapture" | "setEnabledForSession"
@@ -215,7 +231,9 @@ export type AdministrationOwner = Port<
 };
 export const getAdministrationOwner = (): AdministrationOwner => getDesktopFederationRuntime();
 
-export type ToolsOwner = Remote<
+export type ToolsOwner = Port<
+  "canObserveRemotePwrSnapStatus" | "noteRemotePwrSnapScopeDenied"
+> & Remote<
   "cancelScheduledThreadAction" | "createScheduledThreadAction"
   | "describeThreadMcpConnections" | "listMcpConnections" | "listScheduledThreadActions"
   | "readPwrSnapConnectionStatus" | "readThreadMcpConnections"
@@ -256,7 +274,8 @@ export const getMaintenanceOwner = (): MaintenanceOwner => getDesktopFederationR
 export type ConnectOwner = Port<
   "connectBridge" | "connectGateway" | "connectedPeerTargets" | "getDurableTurnRequest"
   | "localFederationDisplayName" | "localFederationInstanceId" | "onPeerLabelsChanged"
-  | "onRemoteBackendEvent" | "openPhoneLink" | "phoneOmissions" | "setEventSubscriptions" | "submitDurableTurnRequest"
+  | "onRemoteBackendEvent" | "openPhoneLink" | "phoneOmissions" | "setEventSubscriptions" | "setPhoneIngress"
+  | "submitDurableTurnRequest"
 >;
 export const getConnectOwner = (): ConnectOwner => getDesktopFederationRuntime();
 
@@ -270,9 +289,9 @@ export type ThreadToolBackend = BackendPort<
 >;
 
 export type ThreadToolsOwner = Port<
-  "assertRemoteNavigationQueryProtocol" | "configureFederationObservability"
+  "assertRemoteNavigationQueryProtocol" | "canObserveRemoteLoadStatus" | "configureFederationObservability"
   | "connectedPeerTargets" | "handoffInstanceThread" | "health"
-  | "localFederationInstanceId" | "mountCreatedThreadOnTurnViewers" | "pushFile"
+  | "localFederationInstanceId" | "mountCreatedThreadOnTurnViewers" | "noteRemoteLoadScopeDenied" | "pushFile"
   | "readFederationTelemetry" | "remoteNavigationLaunchpadConfig"
   | "remoteNavigationQueryPage" | "remoteNavigationSelectedDetail"
   | "requireThreadFileRoute" | "threadServices"

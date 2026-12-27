@@ -12,6 +12,7 @@ import { factoryLaunchAuthority } from "../../factory/factory-launch-authority";
 import { factoryLaunchChecks } from "../../factory/factory-launch-checks";
 import { createFactoryLaunchReview } from "../../factory/factory-launch-review";
 import { inspectLaunchReview, verifyLaunchSignatures } from "../../factory/factory-launch-review-runtime";
+import type { LaunchReviewPorts } from "../../factory/factory-launch-review-ports";
 import { createFactoryLaunchVerify } from "../../factory/factory-launch-verify";
 import { collectFactoryLocalItems } from "../../factory/factory-local-threads";
 import type { StateDb } from "../../state/state-db";
@@ -23,14 +24,18 @@ type Project = ReturnType<typeof journeyRepository>;
 export function journeyOwner(
   project: Project, setup: Pick<ReturnType<typeof journeySetup>, "read" | "library">,
   options: {
+    /** The thread whose first turn stops before doing any work. */
+    interrupted?: string;
     exhausted?: string; loseResponse?: string; failCheck?: string;
     /** The owner's own launch gate, when the test has one with more limits. */
     authority?: ReturnType<typeof factoryLaunchAuthority>;
+    /** The provider, model and effort check that dispatch repeats before each turn. */
+    select?: LaunchReviewPorts["select"];
   } = {},
 ) {
   const { root, projectKey, base, branches } = project;
   const events: string[] = [];
-  const turns = journeyTurns(branches, events, options.exhausted);
+  const turns = journeyTurns(branches, events, options.exhausted, options.interrupted);
   const pulls = new Map<string, unknown>();
   const observed: FactoryLaunchPublication[] = [];
   const errors: unknown[] = [];
@@ -45,7 +50,7 @@ export function journeyOwner(
       primaryRepository: async () => repository,
     });
     const review = createFactoryLaunchReview({
-      ...turns, evidenceDir, inspect: inspectLaunchReview, verifySignedRange: verifyLaunchSignatures,
+      ...turns, select: options.select, evidenceDir, inspect: inspectLaunchReview, verifySignedRange: verifyLaunchSignatures,
       reserveSpend: authority.reserveSpend, maxTurnUsd: input => input.automation.turnMaxUsd,
       savedPrompt: input => input.step.text ?? "",
       listSkills: async () => FACTORY_PR_LATE_SKILLS.map(name => ({ name })),
@@ -106,6 +111,20 @@ export function journeyOwner(
         observed.push(publication);
       },
     });
+    const discover = () => collectFactoryLocalItems({
+      listThreads: () => branches.map(({ threadId, worktreePath }) => ({
+        source: "codex", id: threadId, title: threadId, titleSource: "explicit", threadStatus: "idle", updatedAt: 1,
+        projectKey: worktreePath, inbox: { inInbox: false },
+        linkedDirectories: [{ id: threadId, path: projectKey.slice("directory:".length), label: threadId,
+          worktreePath, gitBranch: threadId, kind: "worktree" }],
+        gitWorkingState: { baseBranch: "main", baseTipCommit: base, baseAheadCommitCount: 1, dirtyFiles: 0,
+          dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0, unpushedCommits: 1 },
+      })),
+      hasActiveTurn: () => controls.busy, isLiveReviewRunning: () => false, iterateThreadReviews: () => [],
+      readWorkflowRun: (backend, threadId) => store.get(backend, threadId), readWorkflowLibrary: setup.library,
+      readDeliveryRemoteName: () => "origin", readDeliveryBaseBranch: () => "main",
+      readProjectAutopilotMode: () => "semi_auto", projectLabel: () => "Orchard",
+    }, [projectKey]);
     const scheduler = createFactoryAutomaticScheduler({
       owner: factoryLaunchStages(setup.read, review, verification, publisher), store,
       ready: () => controls.lease, failed: error => errors.push(error),
@@ -113,23 +132,11 @@ export function journeyOwner(
         expect(controls.busy).toBe(false);
         expect(project.git(item.worktreePath!, "rev-parse", "HEAD")).toBe(item.headOid);
       },
-      discover: () => collectFactoryLocalItems({
-        listThreads: () => branches.map(({ threadId, worktreePath }) => ({
-          source: "codex", id: threadId, title: threadId, titleSource: "explicit", threadStatus: "idle", updatedAt: 1,
-          projectKey: worktreePath, inbox: { inInbox: false },
-          linkedDirectories: [{ id: threadId, path: projectKey.slice("directory:".length), label: threadId,
-            worktreePath, gitBranch: threadId, kind: "worktree" }],
-          gitWorkingState: { baseBranch: "main", baseTipCommit: base, baseAheadCommitCount: 1, dirtyFiles: 0,
-            dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0, unpushedCommits: 1 },
-        })),
-        hasActiveTurn: () => controls.busy, isLiveReviewRunning: () => false, iterateThreadReviews: () => [],
-        readWorkflowRun: (backend, threadId) => store.get(backend, threadId), readWorkflowLibrary: setup.library,
-        readDeliveryRemoteName: () => "origin", readDeliveryBaseBranch: () => "main",
-        readProjectAutopilotMode: () => "semi_auto", projectLabel: () => "Orchard",
-      }, [projectKey]),
+      discover,
     });
     return {
-      authority, store, dispose: () => scheduler.dispose(),
+      authority, store, approve: scheduler.approve, dispose: () => scheduler.dispose(),
+      item: async (threadId: string) => (await discover()).find((item) => item.threadId === threadId)!,
       async wake() {
         scheduler.request();
         scheduler.request();

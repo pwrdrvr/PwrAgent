@@ -20,6 +20,7 @@ import type {
   NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
 import type { ModelSettingsRecent } from "@pwragent/shared/contracts/agent";
+import type { ModelAccessPrograms } from "@pwragent/shared/codex-daybreak";
 import type { ModelMenuEntry } from "@pwragent/shared/model-menu";
 import type { PendingRequestApprovalContext } from "@pwragent/shared/pending-request-response";
 import type { FederatedThreadRef, FederationTarget } from "@pwragent/shared/contracts/federation";
@@ -1274,7 +1275,11 @@ export type MessagingReviewIntent = MessagingBaseSurfaceIntent & {
       capabilities?: BackendCapabilities;
       backend: AppServerBackendKind;
       label: string;
-      models: (ModelMenuEntry & { label: string; reasoningEfforts: string[] })[];
+      models: (ModelMenuEntry & {
+        availableAccessPrograms?: ModelAccessPrograms;
+        label: string;
+        reasoningEfforts: string[];
+      })[];
     }[];
   };
 };

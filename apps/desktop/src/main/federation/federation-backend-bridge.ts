@@ -63,6 +63,13 @@ import {
   type SettleDirectoryUnpinnedResponse,
 } from "@pwragent/shared/contracts/thread-settle";
 import {
+  MESSAGING_BINDING_REVOKE_FORBIDDEN_MESSAGE,
+  MESSAGING_BINDING_REVOKE_UNSUPPORTED_MESSAGE,
+  readFederationRevokeThreadMessagingBindingRequest,
+  type FederationRevokeThreadMessagingBindingRequestV1,
+  type FederationRevokeThreadMessagingBindingResultV1,
+} from "@pwragent/shared/contracts/messaging-binding-revoke";
+import {
   readSetThreadSnoozeRequest,
   type SetThreadSnoozeRequest,
   type SetThreadSnoozeResponse,
@@ -1342,6 +1349,15 @@ export type FederationBackendOperations = NavigationBackendOperations & DirectBa
   ): Promise<FederationMergeThreadPullRequestResultV1>;
   /**
    * Optional on owner adapters so a viewer of an older owner receives
+   * method_not_found and offers no Unbind. The handler parses each request
+   * against the shared field policy before the owner sees it.
+   */
+  revokeThreadMessagingBindingV1?(
+    request: FederationRevokeThreadMessagingBindingRequestV1,
+    options?: { requesterInstanceId?: string },
+  ): Promise<FederationRevokeThreadMessagingBindingResultV1>;
+  /**
+   * Optional on owner adapters so a viewer of an older owner receives
    * method_not_found and offers no branch switch or Commit & push. The owner
    * parses each request against its own allowlist.
    */
@@ -2091,6 +2107,20 @@ export function registerFederationBackendHandlers(params: {
     params.router.registerHandler(
       FEDERATION_BACKEND_METHODS.mergeThreadPullRequestV1,
       async (envelope) => await params.backend.mergeThreadPullRequestV1!(envelope.params, { deadlineAt: envelope.deadlineAt }),
+    );
+  }
+  if (params.backend.revokeThreadMessagingBindingV1) {
+    // The router already required turn_control, and the PWF3 guard the
+    // thread's origin. Only the policy's fields reach the owner.
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.revokeThreadMessagingBindingV1,
+      async (envelope) => {
+        const request = readFederationRevokeThreadMessagingBindingRequest(envelope.params);
+        if (!request) throw new Error("Invalid messaging unbind request.");
+        return await params.backend.revokeThreadMessagingBindingV1!(request, {
+          requesterInstanceId: envelope.sourceInstanceId,
+        });
+      },
     );
   }
   if (params.backend.switchThreadBranch) {
@@ -3435,6 +3465,26 @@ export class FederationRemoteBackendClient extends BoundClient implements Federa
     );
   }
 
+  /** An older owner, or one that withholds turn control, explains itself. */
+  async revokeThreadMessagingBindingV1(
+    request: FederationRevokeThreadMessagingBindingRequestV1,
+  ): Promise<FederationRevokeThreadMessagingBindingResultV1> {
+    try {
+      return await this.rpc.request<FederationRevokeThreadMessagingBindingResultV1>({
+        method: FEDERATION_BACKEND_METHODS.revokeThreadMessagingBindingV1,
+        params: request,
+      });
+    } catch (error) {
+      if (hasFederationErrorCode(error, "method_not_found")) {
+        throw new Error(MESSAGING_BINDING_REVOKE_UNSUPPORTED_MESSAGE, { cause: error });
+      }
+      if (hasFederationErrorCode(error, "capability_denied")) {
+        throw new Error(MESSAGING_BINDING_REVOKE_FORBIDDEN_MESSAGE, { cause: error });
+      }
+      throw error;
+    }
+  }
+
   async switchThreadBranch(request: SwitchThreadBranchRequest): Promise<SwitchThreadBranchResponse> {
     return await this.requestThreadGitAction<SwitchThreadBranchResponse>(
       FEDERATION_BACKEND_METHODS.switchThreadBranch,
@@ -3964,6 +4014,7 @@ export class FederationRemoteBackendClient extends BoundClient implements Federa
     const input = qualified && this.prepareTurnInput
       ? await this.prepareTurnInput(qualified)
       : qualified;
+    if (options?.beforeDispatch) await options.beforeDispatch();
     return await this.rpc.request<MaterializeDirectoryLaunchpadResponse>({
       method: FEDERATION_BACKEND_METHODS.materializeDirectoryLaunchpad,
       timeoutMs: null,

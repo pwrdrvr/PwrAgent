@@ -1,6 +1,8 @@
 export type QueueNoticeOutcome = {
   status: "started" | "cancelled" | "failed";
   turnId?: string;
+  /** Why the owner did not send the message, in words for its sender. */
+  reason?: string;
 };
 
 /** Owner admission, notice delivery, and owner outcomes can arrive independently. */

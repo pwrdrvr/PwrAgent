@@ -110,7 +110,7 @@ import {
   showFederationActivityWindow,
   setFederationActivityTopmost,
 } from "../federation-activity-window";
-import { getAdministrationOwner } from "../../federation/owner-access";
+import { getAdministrationOwner, isPwf3ObservationDeniedError } from "../../federation/owner-access";
 import {
   buildFederationAdvertisedEndpoints,
   collectFederationInterfaceAddresses,
@@ -140,6 +140,8 @@ function peerAllowsEventClass(
       return capabilities.includes("pending_request_control");
     case "scheduled_actions":
       return capabilities.includes("scheduled_actions");
+    case "todo_feed":
+      return capabilities.includes("thread_navigation") && capabilities.includes("thread_detail") && capabilities.includes("thread_todo_feed");
     default:
       return false;
   }
@@ -294,7 +296,8 @@ export function registerFederationIpcHandlers(): void {
         subscriptions: runtime.setRendererEventSubscriptions(
           event.sender.id,
           request.consumer === "queue_projection" ? `queue-projection:${request.consumerInstanceId}`
-            : request.consumer === "thread_view" ? "thread-view" : "star-map",
+            : request.consumer === "thread_view" ? "thread-view"
+              : request.consumer === "action_inbox" ? "action-inbox" : "star-map",
           subscriptions,
         ),
       };
@@ -531,15 +534,26 @@ export function registerFederationIpcHandlers(): void {
         const peer = runtime.connectedPeerTargets().find(
           (candidate) => candidate.target.instanceId === instanceId,
         );
-        if (!peer || !peer.capabilities.includes("thread_navigation")) {
+        if (
+          !peer
+          || !peer.capabilities.includes("thread_navigation")
+          || runtime.canObserveRemoteLoadStatus?.(peer.target) === false
+        ) {
           // Unreachable reads as "no load reading", never an error — a
           // polling health surface wants a missing indicator, not a
           // dialog, when a peer drops mid-poll.
           return {};
         }
-        return {
-          load: await runtime.remoteBackend(peer.target).getLoadStatus(),
-        };
+        try {
+          return {
+            load: await runtime.remoteBackend(peer.target).getLoadStatus(),
+          };
+        } catch (error) {
+          if (isPwf3ObservationDeniedError(error)) {
+            runtime.noteRemoteLoadScopeDenied?.(peer.target);
+          }
+          return {};
+        }
       } catch {
         return {};
       }

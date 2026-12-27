@@ -1141,6 +1141,21 @@ export class ThreadTurnQueue {
     return this.runningEntries.get(this.keyFor(params))?.entry.isCompactCommand === true;
   }
 
+  /** Clears the running compaction marker when a compaction turn resumes ordinary work mid-turn. */
+  clearRunningCompaction(params: {
+    backend: AppServerBackendKind;
+    threadId: ThreadIdentifier;
+    turnId?: string;
+  }): boolean {
+    const running = this.runningEntries.get(this.keyFor(params));
+    if (!running || running.entry.isCompactCommand !== true) return false;
+    if (params.turnId !== undefined && running.turnId !== undefined && running.turnId !== params.turnId) {
+      return false;
+    }
+    running.entry = { ...running.entry, isCompactCommand: false };
+    return true;
+  }
+
   /** Dispatch on this thread is temporarily paused across a boundary or handoff. */
   isDispatchSuspended(params: { backend: AppServerBackendKind; threadId: ThreadIdentifier }): boolean {
     return (this.dispatchSuspensions.get(this.keyFor(params)) ?? 0) > 0;

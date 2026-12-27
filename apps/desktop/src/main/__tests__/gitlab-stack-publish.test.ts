@@ -1,9 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { expect, inject, it, onTestFinished, vi, type TestContext } from "vitest";
+import { afterAll, beforeAll, expect, inject, it, onTestFinished, vi, type TestContext } from "vitest";
 import { StackGit } from "@pwragent/owner-core/stacks/engine/git";
 import type { GhStack, GhStackCatalog } from "@pwragent/shared/stacks/catalog";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
@@ -76,6 +76,77 @@ const replayScenarios = [
   ["advanced lower and upper targeting trunk", true, "main"],
   ["advanced lower and upper targeting lower", true, "lower"],
 ] as const;
+
+type ReplaySeed = {
+  dir: string;
+  trunk: string;
+  lower: string;
+  original: string;
+};
+
+let replaySeedRoot: string | undefined;
+let replaySeeds: Promise<{ independent: ReplaySeed; advanced: ReplaySeed }>;
+
+async function createReplaySeeds() {
+  replaySeedRoot = await realpath(await mkdtemp(join(tmpdir(), "pwragent-gitlab-stack-seed-")));
+  const baseDir = join(replaySeedRoot, "base");
+  await mkdir(baseDir);
+  const baseWorkspace = join(baseDir, "workspace");
+  const baseBare = join(baseDir, "remote.git");
+  const initGit = new StackGit(stackGitRunner, baseDir);
+  await initGit.output(["init", "--template=", "-b", "main", baseWorkspace]);
+  await initGit.output(["init", "--template=", "--bare", baseBare]);
+  const baseGit = new StackGit(stackGitRunner, baseWorkspace);
+  await baseGit.output(["config", "user.email", "fixture@example.invalid"]);
+  await baseGit.output(["config", "user.name", "Fixture"]);
+  await baseGit.output(["config", "commit.gpgSign", "false"]);
+  await baseGit.output(["config", "core.autocrlf", "false"]);
+  const commitIn = async (git: StackGit, cwd: string, file: string, content = file) => {
+    await writeFile(join(cwd, `${file}.txt`), `${content}\n`);
+    await git.output(["add", `${file}.txt`]);
+    await git.output(["commit", "-m", file]);
+  };
+  await commitIn(baseGit, baseWorkspace, "trunk");
+  const trunk = (await baseGit.tip("main"))!;
+  await baseGit.output(["switch", "-c", "lower"]);
+  await commitIn(baseGit, baseWorkspace, "trunk", "lower first edit");
+  await baseGit.output(["remote", "add", "origin", "https://gitlab.com/fixture/subgroup/stack.git"]);
+
+  const buildVariant = async (name: string, lowerAdvanced: boolean): Promise<ReplaySeed> => {
+    const dir = join(replaySeedRoot!, name);
+    await cp(baseDir, dir, { recursive: true });
+    const cwd = join(dir, "workspace");
+    const bare = join(dir, "remote.git");
+    const git = new StackGit(stackGitRunner, cwd);
+    await git.output(["update-index", "-q", "--refresh"]);
+    await git.output(["switch", "-c", "upper", lowerAdvanced ? "lower" : "main"]);
+    await commitIn(git, cwd, "upper");
+    const original = (await git.tip("upper"))!;
+    if (lowerAdvanced) {
+      await git.output(["switch", "lower"]);
+      await commitIn(git, cwd, "trunk", "lower second edit");
+      await git.output(["switch", "upper"]);
+    }
+    const lower = (await git.tip("lower"))!;
+    await git.output(["push", bare, "main", "lower", "upper"]);
+    return { dir, trunk, lower, original };
+  };
+
+  const independent = await buildVariant("independent", false);
+  const advanced = await buildVariant("advanced", true);
+  return { independent, advanced };
+}
+
+beforeAll(async () => {
+  replaySeeds = createReplaySeeds();
+  await replaySeeds;
+});
+
+afterAll(async () => {
+  // The setup hook can time out before Git has finished writing the seeds.
+  await replaySeeds?.catch(() => {});
+  if (replaySeedRoot) await rm(replaySeedRoot, { recursive: true, force: true });
+});
 
 it.for(replayScenarios)("replays only the upper changes and can retry publication (%s)", ([, lowerAdvanced, initialBase], context) =>
   runPublicationFixture(context, own => replayPublication(lowerAdvanced, initialBase, own)));
@@ -228,6 +299,7 @@ it("drains publication Git before removing a timed-out fixture and refuses late 
 });
 
 async function replayPublication(lowerAdvanced: boolean, initialBase: "main" | "lower", own: (cleanup: PublicationCleanup) => void) {
+  const seed = (await replaySeeds)[lowerAdvanced ? "advanced" : "independent"];
   const parentDir = await realpath(await mkdtemp(join(tmpdir(), "pwragent-gitlab-stack-")));
   const cwd = join(parentDir, "workspace");
   const bare = join(parentDir, "remote.git");
@@ -238,34 +310,17 @@ async function replayPublication(lowerAdvanced: boolean, initialBase: "main" | "
     if (gitDrained) await rm(parentDir, { recursive: true, force: true });
   });
   setDesktopOverlayStoreForTests(new SqliteOverlayStore(db));
-  const fixture = new StackGit(stackGitRunner, parentDir);
-  await fixture.output(["init", "-b", "main", cwd]);
-  await fixture.output(["init", "--bare", bare]);
+  await cp(seed.dir, parentDir, { recursive: true });
   const git = new StackGit(stackGitRunner, cwd);
   const remote = new StackGit(stackGitRunner, bare);
-  await git.output(["config", "user.email", "fixture@example.invalid"]);
-  await git.output(["config", "user.name", "Fixture"]);
-  await git.output(["config", "commit.gpgSign", "false"]);
+  // Copying .git/index gives working files new inodes/mtimes; refresh the stat cache once.
+  await git.output(["update-index", "-q", "--refresh"]);
   const commit = async (file: string, content = file) => {
     await writeFile(join(cwd, `${file}.txt`), `${content}\n`);
     await git.output(["add", `${file}.txt`]);
     await git.output(["commit", "-m", file]);
   };
-  await commit("trunk");
-  const trunk = (await git.tip("main"))!;
-  await git.output(["switch", "-c", "lower"]);
-  await commit("trunk", "lower first edit");
-  await git.output(["switch", "-c", "upper", lowerAdvanced ? "lower" : "main"]);
-  await commit("upper");
-  const original = (await git.tip("upper"))!;
-  if (lowerAdvanced) {
-    await git.output(["switch", "lower"]);
-    await commit("trunk", "lower second edit");
-    await git.output(["switch", "upper"]);
-  }
-  const lower = (await git.tip("lower"))!;
-  await git.output(["push", bare, "main", "lower", "upper"]);
-  await git.output(["remote", "add", "origin", "https://gitlab.com/fixture/subgroup/stack.git"]);
+  const { trunk, lower, original } = seed;
 
   let rejected = false;
   let lowerIntegration: string | undefined;

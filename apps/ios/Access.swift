@@ -3,7 +3,34 @@ import CryptoKit
 import Network
 import WebKit
 
-private enum AccessError: Error { case invalid, signIn, cancelled }
+enum AccessError: Error { case invalid, signIn, cancelled, removed, answered(Int) }
+
+/// Why a connection failed, as one word for the page to explain. It names no
+/// address, token or account.
+func accessFailure(_ error: Error) -> String {
+  switch error {
+  case AccessError.cancelled: return "access:cancelled"
+  case AccessError.signIn: return "access:sign-in"
+  // The computer closed the door itself. The page checks that it may say so.
+  case AccessError.removed: return "access-removed"
+  case AccessError.answered(let status): return "access:http-\(status)"
+  case let error as ConnectFailure: return error.word
+  // The Keychain is closed while the iPhone is locked.
+  case is Vault.Failure: return "access:storage"
+  case let error as URLError:
+    switch error.code {
+    case .notConnectedToInternet, .dataNotAllowed, .internationalRoamingOff, .callIsActive: return "access:no-internet"
+    case .timedOut: return "access:timeout"
+    case .cannotFindHost, .dnsLookupFailed: return "access:no-address"
+    case .cannotConnectToHost, .networkConnectionLost: return "access:unreachable"
+    case .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate,
+      .serverCertificateNotYetValid, .serverCertificateHasUnknownRoot, .appTransportSecurityRequiresSecureConnection:
+      return "access:tls"
+    default: return "access:failed"
+    }
+  default: return "access:failed"
+  }
+}
 
 private func encoded(_ bytes: Data) -> String {
   bytes.base64EncodedString().replacingOccurrences(of: "+", with: "-")
@@ -139,6 +166,8 @@ private struct Grant: Codable {
   let refresh: String
   let access: String
   let expires: Date
+  /// When the person signed in. Grants that older builds saved do not say.
+  let signedIn: Date?
 }
 
 private final class Transport: NSObject, URLSessionWebSocketDelegate {
@@ -179,7 +208,7 @@ private final class Transport: NSObject, URLSessionWebSocketDelegate {
     MainActor.assumeIsolated {
       let status = (socket.response as? HTTPURLResponse)?.statusCode ?? 0
       let denied = status == 401 || status == 403 || (300..<400).contains(status)
-      finish(socket, .failure(denied ? AccessError.signIn : error ?? AccessError.invalid))
+      finish(socket, .failure(denied ? AccessError.signIn : status >= 400 ? AccessError.answered(status) : error ?? AccessError.invalid))
     }
   }
 
@@ -232,11 +261,13 @@ final class Access {
       guard data.count < 65536 else { throw AccessError.invalid }
       data.append(byte)
     }
-    let result = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+    // Cloudflare's own error pages are HTML. Their status says what happened.
+    let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     if let error = result?["error"] as? String, ["invalid_grant", "invalid_client", "unauthorized_client"].contains(error) {
       throw AccessError.signIn
     }
-    guard (200..<300).contains(http.statusCode), let result else { throw AccessError.invalid }
+    guard (200..<300).contains(http.statusCode) else { throw AccessError.answered(http.statusCode) }
+    guard let result else { throw AccessError.invalid }
     return result
   }
 
@@ -261,7 +292,7 @@ final class Access {
   }
 
   private func exchange(host: String, team: String, client: String, endpoint: URL, fields: [String: String],
-    refresh: String? = nil) async throws -> Grant {
+    prior: Grant? = nil) async throws -> Grant {
     var form = URLComponents()
     var values = fields
     values["resource"] = "https://" + host
@@ -274,12 +305,12 @@ final class Access {
     let reply = try await json(request)
     guard let access = reply["access_token"] as? String, !access.isEmpty, access.utf8.count <= 8192,
       !access.contains(where: { $0.isWhitespace || $0.isNewline }),
-      let next = (reply["refresh_token"] as? String) ?? refresh, !next.isEmpty, next.utf8.count <= 8192,
+      let next = (reply["refresh_token"] as? String) ?? prior?.refresh, !next.isEmpty, next.utf8.count <= 8192,
       (reply["token_type"] as? String ?? "bearer").lowercased() == "bearer",
       let lifetime = reply["expires_in"] as? Double, lifetime > 0
     else { throw AccessError.invalid }
     return Grant(host: host, team: team, client: client, tokenURL: endpoint, refresh: next, access: access,
-      expires: Date().addingTimeInterval(lifetime))
+      expires: Date().addingTimeInterval(lifetime), signedIn: prior == nil ? Date() : prior?.signedIn)
   }
 
   private func signIn(host: String, team: String, window: UIWindow, version: Int) async throws -> Grant {
@@ -330,8 +361,17 @@ final class Access {
       if let saved = grant, saved.host != host || saved.team != team { throw AccessError.invalid }
       if let saved = grant, saved.expires.timeIntervalSinceNow < 45 {
         do {
+          // iOS stops the app soon after it leaves the screen. The server can have
+          // replaced the token by then, and only this answer names the new one.
+          var finishing = UIBackgroundTaskIdentifier.invalid
+          let done = {
+            UIApplication.shared.endBackgroundTask(finishing)
+            finishing = .invalid
+          }
+          finishing = UIApplication.shared.beginBackgroundTask(withName: "Cloudflare sign-in", expirationHandler: done)
+          defer { done() }
           let refreshed = try await exchange(host: host, team: team, client: saved.client, endpoint: saved.tokenURL,
-            fields: ["grant_type": "refresh_token", "refresh_token": saved.refresh], refresh: saved.refresh)
+            fields: ["grant_type": "refresh_token", "refresh_token": saved.refresh], prior: saved)
           // A refresh can rotate the token while the app backgrounds. Preserve
           // it only if the original grant has not been forgotten or replaced.
           if try Vault.read(name) == stored { try Vault.write(name, JSONEncoder().encode(refreshed)) }
@@ -356,6 +396,18 @@ final class Access {
     return try await task.value
   }
 
+  /// Whether this iPhone keeps a sign-in for this computer's address, and when
+  /// the person made it. The tokens stay here. Cloudflare alone knows when it ends.
+  nonisolated static func status(slot: String, host: String, team: String) throws -> String {
+    var facts: [String: Any] = ["saved": false]
+    if let data = try Vault.read("access." + slot), let grant = try? JSONDecoder().decode(Grant.self, from: data),
+      grant.host == host, grant.team == team {
+      facts["saved"] = true
+      if let date = grant.signedIn { facts["since"] = Int(date.timeIntervalSince1970 * 1000) }
+    }
+    return String(decoding: try JSONSerialization.data(withJSONObject: facts), as: UTF8.self)
+  }
+
   // The bundled page can request a connection, but never reads a bearer or
   // refresh token. Authorize and refresh before starting the PWF3 deadline.
   func handle(_ input: [String: String], window: UIWindow) async throws -> String {
@@ -374,8 +426,15 @@ final class Access {
         try await socket.send(.data(data))
         return ""
       }
-      guard case .data(let data) = try await socket.receive(), data.count <= 65559 else { throw AccessError.invalid }
-      return data.base64EncodedString()
+      do {
+        guard case .data(let data) = try await socket.receive(), data.count <= 65559 else { throw AccessError.invalid }
+        return data.base64EncodedString()
+      } catch {
+        // ERR_PEER_REVOKED. The page decides whether the computer had proved
+        // who it is when this arrived.
+        if socket.closeCode == .policyViolation, socket.closeReason == Data("515".utf8) { throw AccessError.removed }
+        throw error
+      }
     }
     guard action == "open", sockets[id] == nil, !opening.contains(id), sockets.count + opening.count < 4,
       let host = input["host"], let team = input["team"],

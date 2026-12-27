@@ -38,7 +38,9 @@ Code Mode: text(await tools.pwragent__tool_search({query: "read thread"})), then
 // Small domain vocabulary supplies words users use that need not appear in a
 // tool's literal name. Ranking otherwise follows the live catalog, not a copy.
 const SEARCH_ALIASES: Record<string, string> = {
-  setup_discover: "configure pwragnt pwragent machine once setup automation proposal",
+  setup_discover: "configure pwragnt pwragent machine once setup automation proposal factory spend models",
+  setup_request: "factory proposal preferences PR Late semi-auto models shared daily budget spend coding Jev merge",
+  setup_status: "factory proposal effective settings approved readback spending",
   resource_checkout_publish: "create register publish apply reload update federation resource checkout definition gpu",
   search_threads: "find list model models filter criteria",
   get_forge_status: "forge cache cached github gitlab pr mr pull merge request status checks freshness",
@@ -130,8 +132,8 @@ const SEARCH_ALIASES: Record<string, string> = {
   decisions_delete: "decision decisions remove retire",
   decisions_batch_results: "decision decisions batch results answers read page progress status background failed skipped",
   decisions_batch_cancel: "decision decisions batch cancel stop abort background",
-  read_factory_project_setup: "factory project setup workflows policy presets skills gates tracker readiness enrollment caps",
-  configure_factory_project_workflow: "set up factory project workflows assign preset steps gates enroll dry run",
+  read_factory_project_setup: "factory project setup workflows policy presets skills gates tracker readiness enrollment caps models modelChoices accounts reasoning effort context spend",
+  configure_factory_project_workflow: "set up factory project workflows assign preset steps gates enroll dry run set_models models reasoning effort context account fallback repair review investigation decision",
   read_factory_state: "factory board lanes projects todos backlog pr pull requests queue status",
   read_factory_pr_evidence: "factory pr evidence checks ci reviews staleness logic diff rebase docs tests federated thread",
   focus_factory_item: "factory window focus show open switch project mode board backlog brief prepare todos walkthrough policy pr drawer next item queue",

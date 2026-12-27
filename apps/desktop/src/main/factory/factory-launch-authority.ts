@@ -2,7 +2,9 @@ import type { FactoryConditionalMergeGate } from "@pwragent/shared/factory-autop
 import type { FactoryProjectSetupSnapshot } from "@pwragent/shared/factory-workflow";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
+import { factoryDailyLimitNote } from "@pwragent/shared/factory-budget";
 import { factoryLaunchSpend } from "./factory-launch-spend";
+import type { FactoryThreadHold } from "./factory-recovery-admission";
 
 type Ports = {
   readSetup(projectKey: string): Promise<FactoryProjectSetupSnapshot>;
@@ -10,7 +12,27 @@ type Ports = {
   primaryRepository(projectKey: string): Promise<string | undefined>;
   store: Parameters<typeof factoryLaunchSpend>[0];
   currentLimitUsd?(projectKey: string): number | undefined;
+  usedTodayUsd?(projectKey: string, now: number): number;
 };
+
+/** What stops Factory for the whole project. The authority refuses exactly when this answers. */
+function projectHold(setup: FactoryProjectSetupSnapshot, projectKey: string): string | undefined {
+  const { automation, owner, ownership } = setup;
+  if (!setup.tracked || setup.projectKey !== projectKey) return "Track this project.";
+  if (!owner.instanceId || !ownership.complete) return ["Confirm thread ownership.", ownership.warnings[0]].filter(Boolean).join(" ");
+  if (automation.paused) return "Automation is paused.";
+  if (!Number.isFinite(automation.spendUsd) || automation.spendUsd < 0) return "Set a valid daily budget.";
+}
+
+/** What stops automatic coding. Approved decision calls do not need this. */
+function automationHold({ automation, assignment, plan, localPolicy, effectiveMode }: FactoryProjectSetupSnapshot): string | undefined {
+  if (automation.mode !== "live") return "Observation only.";
+  if (localPolicy?.autopilotMode !== "semi_auto") return "Enable Semi-auto in Factory Autopilot.";
+  if (!["semi_auto", "enforce"].includes(effectiveMode)) return "Repository policy requires observation.";
+  if (plan.holds.length || !plan.digest || plan.digest !== assignment.attestedPlanDigest) {
+    return plan.holds[0] ?? "Preview and confirm the current model costs in Factory setup.";
+  }
+}
 
 /** Obtain a new owner decision at each boundary. A pre-PR selection does
  * not give a later review, model call, repair or merge any authority. */
@@ -18,18 +40,13 @@ export function factoryLaunchAuthority(ports: Ports) {
   async function readProject(projectKey: string, threadRef: string) {
     if (!ports.leaseHeld() || !projectKey || !threadRef) return;
     const current = await ports.readSetup(projectKey);
-    const { automation, owner, ownership } = current;
-    if (!ports.leaseHeld() || !current.tracked || current.projectKey !== projectKey || !owner.instanceId
-      || !ownership.complete || automation.paused
-      || !current.eligibleThreadRefs.includes(threadRef) || automation.excludedThreadRefs.includes(threadRef)
-      || !Number.isFinite(automation.spendUsd) || automation.spendUsd < 0) return;
+    if (!ports.leaseHeld() || projectHold(current, projectKey)
+      || !current.eligibleThreadRefs.includes(threadRef) || current.automation.excludedThreadRefs.includes(threadRef)) return;
     return current;
   }
-  function confirmedAutomation({ automation, assignment, plan, localPolicy, effectiveMode }: FactoryProjectSetupSnapshot) {
-    if (automation.mode !== "live" || localPolicy?.autopilotMode !== "semi_auto"
-      || !["semi_auto", "enforce"].includes(effectiveMode)
-      || !plan.digest || plan.holds.length || plan.digest !== assignment.attestedPlanDigest) return;
-    return { ...automation, planDigest: plan.digest };
+  function confirmedAutomation(setup: FactoryProjectSetupSnapshot) {
+    if (automationHold(setup)) return;
+    return { ...setup.automation, planDigest: setup.plan.digest };
   }
   /** Risk classifications only. This needs neither Semi-auto nor confirmed coding costs, so it
    * must never admit a coding turn, publication or merge. Recovery still needs confirmed costs. */
@@ -49,10 +66,27 @@ export function factoryLaunchAuthority(ports: Ports) {
     const current = await readProject(projectKey, threadRef);
     if (!current) return;
     const calls = kind === "decision" ? approvedDecisionCalls(current) : undefined;
-    return calls?.planDigest === planDigest ? calls : confirmedAutomation(current);
-  }, Date.now, (projectKey) => ports.currentLimitUsd?.(projectKey));
+    const authority = calls?.planDigest === planDigest ? calls : confirmedAutomation(current);
+    return authority && { ...authority, limitNote: factoryDailyLimitNote(current.dailyLimits ?? []) };
+  }, Date.now, (projectKey) => ports.currentLimitUsd?.(projectKey),
+  ports.usedTodayUsd && ((projectKey, now) => ports.usedTodayUsd!(projectKey, now)));
   return {
     readAutomation,
+    /** One setup read explains `readAutomation` for every thread in the project. It grants nothing. */
+    async readRecoveryHolds(this: void, projectKey: string): Promise<FactoryThreadHold | undefined> {
+      if (!ports.leaseHeld()) return;
+      const setup = await ports.readSetup(projectKey);
+      if (!ports.leaseHeld()) return;
+      const hold = projectHold(setup, projectKey) ?? automationHold(setup);
+      const { heldThreads } = setup.ownership;
+      const excluded = new Set(setup.automation.excludedThreadRefs);
+      const eligible = new Set(setup.eligibleThreadRefs);
+      return (threadRef) => {
+        if (hold) return hold;
+        if (excluded.has(threadRef)) return "This thread is excluded.";
+        if (!eligible.has(threadRef)) return heldThreads?.[threadRef] ?? "This thread's active workspace is not the project's checkout.";
+      };
+    },
     reserveSpend: (input: Parameters<typeof ledger.reserveSpend>[0]) => ledger.reserveSpend(input),
     async readRiskAutomation(this: void, projectKey: string, threadRef: string) {
       const current = await readProject(projectKey, threadRef);

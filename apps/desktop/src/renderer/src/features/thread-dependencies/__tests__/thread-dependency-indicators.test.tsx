@@ -108,7 +108,7 @@ describe("summarizeThreadDependencies", () => {
     expect(summarizeThreadDependencies([waiting]).get("codex:consumer")!.tooltip).not.toContain("reminds you");
   });
 
-  it("says Waiting on you while a prerequisite is held on the operator, below an uncertain delivery", () => {
+  it("says Blocked while a prerequisite is held on the operator, below an uncertain delivery", () => {
     const condition = { backend: "codex" as const, threadId: "sidebar-fix", when: "marked_done" as const, title: "Sidebar fix" };
     const blocked: ThreadDependency = {
       ...waiting, id: "blocked", conditions: [condition], holdMerge: true,
@@ -119,7 +119,12 @@ describe("summarizeThreadDependencies", () => {
       evidence: [{ ...blocked.evidence[0]!, hold: { note: "Waiting for CI", heldBy: "agent:codex:sidebar-fix", heldAt: 2 } }] };
     const indicators = summarizeThreadDependencies([blocked, quiet]);
     // Over Merge held, which only informs.
-    expect(indicators.get("codex:consumer")).toMatchObject({ label: "Waiting on you", alert: false });
+    expect(indicators.get("codex:consumer")).toMatchObject({ label: "Blocked", alert: false });
+    expect(indicators.get("codex:consumer")!.tooltip).toContain("Sidebar fix is waiting on you: Waiting for an operator-started review");
+    // Something that is no thread has no row of its own to ask on.
+    const subject = { ...condition, threadId: "", subject: "Vendor reply" };
+    expect(summarizeThreadDependencies([{ ...blocked, conditions: [subject],
+      evidence: [{ ...blocked.evidence[0]!, condition: subject }] }]).get("codex:consumer")!.label).toBe("Waiting on you");
     expect(indicators.get("codex:other")!.label).toBe("Merge held");
     const withDelivery = summarizeThreadDependencies([blocked,
       { ...waiting, id: "uncertain", status: "dispatching", error: "Delivery was interrupted", createdAt: 3 }]);
@@ -272,6 +277,75 @@ describe("useThreadDependencyIndicators", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(200); });
     expect(manage).toHaveBeenCalledTimes(2);
     expect(screen.getByRole("status")).toHaveTextContent("1 of 2");
+  });
+
+  it("refreshes on federated dependency invalidations, stream resets, and peer reconnects, including after an initial failure", async () => {
+    vi.useFakeTimers();
+    let listener: ((event: AgentEvent) => void) | undefined;
+    const cpuWait: ThreadDependency = {
+      ...waiting,
+      id: "cpu-wait-1",
+      conditions: [{ backend: "codex", threadId: "", when: "resource_checkout", resourceCheckout: { resourceId: "machine-cpu", requestKey: "req-1" } }],
+      evidence: [],
+    };
+    let current: ThreadDependency[] = [];
+    const manage = vi.fn()
+      .mockRejectedValueOnce(new Error("transient connect failure"))
+      .mockImplementation(async () => ({ dependencies: current }));
+    const api = {
+      manageThreadDependencies: manage,
+      onAgentEvent: (callback: (event: AgentEvent) => void) => { listener = callback; return () => { listener = undefined; }; },
+    } as unknown as DesktopApi;
+    render(<Probe api={api} />);
+    await act(async () => {});
+    expect(screen.getByRole("status")).toHaveTextContent("none");
+
+    // A PWFv3 / federated invalidation recovers after an initial failure and renders Waiting.
+    current = [cpuWait];
+    act(() => listener!({
+      backend: "codex",
+      federationTarget: { scope: "remote", instanceId: "owner_m2" },
+      notification: { method: "navigation/invalidated", params: { sourceMethod: "thread/dependencies/updated" } },
+    } as AgentEvent));
+    await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+    expect(manage).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("status")).toHaveTextContent("Waiting");
+
+    // Unrelated navigation invalidations, per-thread PWFv3 transcript stream
+    // installs (federation/eventStream/changed), and non-connected peer
+    // statuses must never trigger a refresh (prevents O(clicks * peers) storms).
+    act(() => {
+      listener!({
+        backend: "codex",
+        federationTarget: { scope: "remote", instanceId: "owner_m2" },
+        notification: { method: "navigation/invalidated", params: { sourceMethod: "thread/name/updated", threadId: "consumer" } },
+      } as AgentEvent);
+      listener!({
+        backend: "codex",
+        federationTarget: { scope: "remote", instanceId: "owner_m2" },
+        notification: { method: "federation/peerStatus/changed", params: { instanceId: "owner_m2", status: "disconnected" } },
+      } as AgentEvent);
+      for (let click = 0; click < 20; click++) {
+        listener!({
+          backend: "codex",
+          federationTarget: { scope: "remote", instanceId: "owner_m2" },
+          notification: { method: "federation/eventStream/changed", params: { instanceId: "owner_m2", epoch: `switch-${click}` } },
+        } as AgentEvent);
+      }
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+    expect(manage).toHaveBeenCalledTimes(2);
+
+    // Peer reconnect refreshes and updates the chip.
+    current = [];
+    act(() => listener!({
+      backend: "codex",
+      federationTarget: { scope: "remote", instanceId: "owner_m2" },
+      notification: { method: "federation/peerStatus/changed", params: { instanceId: "owner_m2", status: "connected" } },
+    } as AgentEvent));
+    await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+    expect(manage).toHaveBeenCalledTimes(3);
+    expect(screen.getByRole("status")).toHaveTextContent("none");
   });
 });
 

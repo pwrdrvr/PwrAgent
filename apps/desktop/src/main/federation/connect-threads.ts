@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { hostId, connectOrigin } from "@pwragent/federation/connect";
+import { hostId } from "@pwragent/federation/connect";
 import { CborSizeError, encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { record, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { findLocalNavigationThread, type NavigationQueryIndex as Inventory } from "@pwragent/owner-core/navigation-query-projection";
@@ -7,11 +7,16 @@ import type { DurableTurnPayload, DurableTurnReceipt, GetDurableTurnRequest, Sub
 import type { AppServerReadThreadRequest, AppServerThreadReplay } from "@pwragent/shared/contracts/normalized-app-server";
 import { WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
-import { historyImagesField, turnImagesField } from "@pwragent/federation/pwf3-transport/connect-route";
+import {
+  activityField, historyActivityField, historyImagesField, historyPicturesField, historyStepsField, historyWorkingField, stepsField, turnImagesField, turnSteerField, workingField,
+} from "@pwragent/federation/pwf3-transport/connect-route";
 import type { ConnectImageType } from "@pwragent/shared/contracts/pwf3-registry";
 import type { ConnectFeed } from "./connect-feed";
 import { ImageRefusal, type ConnectImageDestination, type ConnectImages, type ConnectImagesPort, type TurnImage } from "./connect-images";
-import { boundedText } from "./connect-inventory";
+import { liveAuthor, stepsBefore, threadActivity, withLive } from "./connect-activity";
+import { historyPage } from "./connect-history";
+import type { ConnectLive } from "./connect-live";
+import type { ConnectPictures, ConnectPicturesPort, PictureThread } from "./connect-pictures";
 
 export interface ConnectThreadOwner {
   index(signal: AbortSignal): Promise<Inventory>;
@@ -23,6 +28,10 @@ export interface ConnectThreadOwner {
   };
   /** Absent where this owner cannot take images from a phone. */
   images?: ConnectImagesPort;
+  /** Absent where this owner cannot show a phone the images of a message. */
+  pictures?: ConnectPicturesPort;
+  /** Absent where this owner cannot follow the text of a running turn. */
+  live?: ConnectLive;
 }
 
 /** The authenticated phone behind one call, however it reached this owner. */
@@ -64,6 +73,25 @@ export function imageDestination(owner: ConnectThreadOwner, signal: AbortSignal)
   };
 }
 
+/** Read one piece of a picture, with the authority that reads its message. */
+export function readConnectPicture(owner: ConnectThreadOwner, pictures: ConnectPictures, params: DetCbor,
+  caller: ConnectCaller, signal: AbortSignal) {
+  return pictures.call(params, async ({ backend, threadId }) => {
+    if (!caller.allows(3n)) throw refusal(E.ERR_SCOPE_DENIED);
+    const thread = findLocalNavigationThread(await inventory(owner, signal), backend, threadId);
+    if (!thread || !caller.allows(3n)) throw refusal(E.ERR_SCOPE_DENIED);
+    return { backend: thread.source, threadId: thread.id };
+  }, async thread => (await owner.read(page(thread, 10))).replay?.messages ?? []);
+}
+
+/** A bounded read that never marks a thread seen or resumes its provider. */
+function page({ backend, threadId }: PictureThread, limit: number, before?: string) {
+  return {
+    backend: backend as AppServerReadThreadRequest["backend"], threadId, before, limit, viewOnly: true,
+    includeTurns: true, countsAsActivity: false, includeAccounting: false, preserveAutomaticArchive: true,
+  } as const;
+}
+
 function turnImages(input: Fields): TurnImage[] {
   const rows = input.get(turnImagesField);
   return !Array.isArray(rows) ? [] : rows.map(row => {
@@ -74,45 +102,86 @@ function turnImages(input: Fields): TurnImage[] {
 
 /** Read one bounded page of messages. Never marks seen or resumes a provider. */
 export async function readConnectHistory(owner: ConnectThreadOwner, args: Fields, feed: ConnectFeed,
-  caller: ConnectCaller, signal: AbortSignal, send: (page: Map<number, DetCbor>) => void) {
+  caller: ConnectCaller, signal: AbortSignal, send: (page: Map<number, DetCbor>) => void, pictures?: ConnectPictures) {
   const target = record(args.get(1));
   const id = string(target.get(1)), source = string(target.get(2));
   if (!caller.allows(3n) || args.has(4) || args.has(5)) throw refusal(E.ERR_SCOPE_DENIED);
   const key = JSON.stringify([source, id]);
-  const before = args.has(3) ? feed.resolve(key, string(args.get(3))) : undefined;
-  if (args.has(3) && !before) throw refusal(E.ERR_CURSOR_EXPIRED);
+  if (args.has(historyStepsField)) return send(await readSteps(owner, args, feed, key, caller, signal));
+  const position = args.has(3) ? feed.resolve(key, string(args.get(3))) : undefined;
+  if (args.has(3) && !position) throw refusal(E.ERR_CURSOR_EXPIRED);
   const thread = findLocalNavigationThread(await inventory(owner, signal), source, id);
   if (!thread) throw refusal(E.ERR_SCOPE_DENIED);
-  const { epoch, seq } = feed.select({ threadId: id, backend: source });
-  const { replay } = await owner.read({
-    backend: thread.source, threadId: thread.id, before, limit: Math.min(10, Number(args.get(2))), viewOnly: true,
-    includeTurns: true, countsAsActivity: false, includeAccounting: false, preserveAutomaticArchive: true,
-  });
-  if (!replay) throw refusal(E.ERR_RESOURCE_NOT_FOUND);
+  const capture = feed.select({ threadId: id, backend: source });
+  const limit = Math.min(10, Number(args.get(2)));
+  const active = args.has(historyActivityField);
+  const cached = position?.cache;
+  const read = { backend: thread.source, threadId: thread.id };
+  const { replay } = cached ? {} : await owner.read(page(read, position?.within?.limit ?? limit, position?.before));
+  if (!cached && !replay) throw refusal(E.ERR_RESOURCE_NOT_FOUND);
+  const names = args.has(historyPicturesField) ? pictures : undefined;
+  const named = names && replay ? await names.list(read, replay.messages) : undefined;
   signal.throwIfAborted();
-  const latest = await inventory(owner, signal);
-  if (!caller.allows(3n) || !findLocalNavigationThread(latest, source, id) || signal.aborted) throw refusal(E.ERR_SCOPE_DENIED);
-  const counted = args.has(historyImagesField);
-  const turns = replay.messages.map(message => {
-    if (Buffer.byteLength(message.text) > 262144) throw new CborSizeError();
-    const items = [];
-    // Offsets on the wire count UTF-8 bytes. The phone joins a segment only
-    // where the previous one ended, and drops the rest of a message otherwise.
-    for (let at = 0, offset = 0; at < message.text.length || !at;) {
-      const text = boundedText(message.text.slice(at), 10000);
-      const item = tuple(message.id, message.role, text, connectOrigin(message.origin?.kind) ?? "local", offset);
-      const images = counted && !at ? message.parts?.filter(part => part.type === "image").length : 0;
-      if (images) item.set(6, Math.min(255, images));
-      items.push(item);
-      if (!text) break;
-      at += text.length;
-      offset += Buffer.byteLength(text);
+  const latest = findLocalNavigationThread(await inventory(owner, signal), source, id);
+  if (!caller.allows(3n) || !latest || signal.aborted) throw refusal(E.ERR_SCOPE_DENIED);
+  const working = latest.threadStatus === "active";
+  // From here to the reply nothing waits, so the page holds exactly the text
+  // that was pushed up to its cursor.
+  const { live, ended, running } = (active && !position && owner.live?.read(key)) || { live: undefined, ended: undefined, running: [] };
+  const now = feed.log.current;
+  const listed = replay && withLive(replay, ended, live);
+  const current = listed && withLive(listed, live);
+  const activity = active && current ? threadActivity(current, live, running, working) : undefined;
+  const thinking = live?.kind === "thinking" ? live.text : "";
+  const shown = historyPage(current, position, limit, args.has(historyImagesField), active && !position && now.epoch === capture.epoch ? now : capture,
+    names && { named, rows: names.rows.bind(names) }, activity?.marks, activity && !position ? 1024 + (thinking ? thinking.length + 512 : 0) : 0);
+  if (!shown) throw refusal(E.ERR_CURSOR_EXPIRED);
+  let { left } = shown;
+  let missing: string | undefined;
+  if (live?.kind === "message" && current === listed) missing = live.id;
+  if (thinking) {
+    // The rest of the page took the room of an unusually long message.
+    if (left < thinking.length + 512) missing = live!.id;
+    else {
+      const { role, origin } = liveAuthor.thinking;
+      shown.turns.push(tuple(live!.id, [tuple(live!.id, role, thinking, origin, 0)]));
+      left -= thinking.length + 512;
     }
-    return tuple(message.id, items);
+  }
+  feed.sendPage(key, !!position, shown.anchor, shown.next, anchor => {
+    const answer = tuple(shown.turns, anchor, undefined, tuple(shown.cursor.epoch, shown.cursor.seq));
+    // Only a live turn can take a steer. Work that outlives it cannot.
+    if (args.has(historyWorkingField)) answer.set(workingField, working);
+    const wire = position ? undefined : activity?.wire(left * 3);
+    if (wire) answer.set(activityField, wire);
+    send(answer);
   });
-  feed.sendPage(key, replay.messages[0]?.id,
-    replay.pagination.hasPreviousPage ? replay.pagination.previousCursor : undefined,
-    anchor => send(tuple(turns, anchor, undefined, tuple(epoch, seq))));
+  if (active && !position) feed.follow(missing);
+  if (activity) feed.listSteps(activity.ids, { before: position?.before, limit: position?.within?.limit ?? limit });
+}
+
+/** What a turn did before one message. Its page is read again, so nothing keeps the output. */
+async function readSteps(owner: ConnectThreadOwner, args: Fields, feed: ConnectFeed, key: string, caller: ConnectCaller, signal: AbortSignal) {
+  const target = record(args.get(1)), message = string(args.get(3));
+  const find = async () => {
+    const thread = findLocalNavigationThread(await inventory(owner, signal), string(target.get(2)), string(target.get(1)));
+    if (!caller.allows(3n) || !thread) throw refusal(E.ERR_SCOPE_DENIED);
+    return { backend: thread.source, threadId: thread.id };
+  };
+  const thread = await find();
+  const known = feed.stepsPage(key, message);
+  // New turns push a message off the page that showed it. Look further once.
+  for (const { before, limit } of [known ?? { limit: 10 }, ...known?.before ? [] : [{ before: undefined, limit: 50 }]]) {
+    const { replay } = await owner.read(page(thread, limit, before));
+    signal.throwIfAborted();
+    const steps = replay && stepsBefore(replay, message);
+    if (!steps) continue;
+    // Access can end while the provider reads.
+    await find();
+    const { epoch, seq } = feed.log.current;
+    return new Map<number, DetCbor>([[1, []], [4, tuple(epoch, seq)], [stepsField, steps]]);
+  }
+  throw refusal(E.ERR_RESOURCE_NOT_FOUND);
 }
 
 /** Submit or look up one turn: its text, and images this phone already sent. */
@@ -161,6 +230,7 @@ export async function replyConnect(owner: ConnectThreadOwner, method: "command.d
       const request: DurableTurnPayload = {
         backend: thread.source, threadId: thread.id,
         input: [...(text.trim() ? [{ type: "text" as const, text }] : []), ...attached],
+        ...(input.has(turnSteerField) ? { delivery: "steer" as const } : {}),
       };
       const clientRequest = { version: 1 as const, id: requestId, createdAt };
       const canonical = canonicalDurableTurnRequest(commands.ownerId(), { clientRequest, request });

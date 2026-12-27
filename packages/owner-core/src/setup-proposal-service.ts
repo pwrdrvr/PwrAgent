@@ -49,6 +49,9 @@ export class SetupBootstrapUncertain extends SetupWorkerUnusable {
   }
 }
 
+/** The owner refused a decision before it changed anything. Any other error leaves the outcome unknown. */
+export class SetupDecisionRefused extends Error {}
+
 export interface SetupPorts {
   store: SetupStore;
   now(): number;
@@ -63,7 +66,7 @@ export interface SetupPorts {
     proposal: SetupProposal, authorize: () => void, revalidate: () => Promise<void>,
   ): Promise<SetupThread>;
   inspect(thread: SetupThread, project: string): Promise<Candidate | null>;
-  plan(project: string): Promise<FactorySetupPlan>;
+  plan(project: string, preferences?: FactorySetupPlan["preferences"]): Promise<FactorySetupPlan>;
   apply(
     plan: FactorySetupPlan, grants: readonly FactorySetupGrant[], authorize: () => Promise<void>, spending?: FactorySpendingApproval,
   ): Promise<FactorySetupOutcome>;
@@ -158,7 +161,7 @@ export function createSetupProposalService(ports: SetupPorts): {
   function requireOwner(record?: SetupRecord) {
     const owner = ports.owner();
     if (!owner || (record && (owner.machineId !== record.machineId || owner.instanceId !== record.proposal.plan.instanceId))) {
-      throw new Error("Setup requires the original local Factory owner.");
+      throw new SetupDecisionRefused("Setup requires the original local Factory owner.");
     }
     return owner;
   }
@@ -216,7 +219,7 @@ export function createSetupProposalService(ports: SetupPorts): {
 
   function read(id: string) {
     const record = store.get(id);
-    if (!record) throw new Error("Unknown setup proposal.");
+    if (!record) throw new SetupDecisionRefused("Unknown setup proposal.");
     requireOwner(record);
     return withApplied(record);
   }
@@ -230,7 +233,12 @@ export function createSetupProposalService(ports: SetupPorts): {
     try {
       await ports.resume(structuredClone(proposal));
     } catch {
-      return publish(terminal, { ...proposal, deliveryFailed: true }, false, changed).proposal;
+      try {
+        return publish(terminal, { ...proposal, deliveryFailed: true }, false, changed).proposal;
+      } catch (error) {
+        // The result is saved. A later change to it only means this mark is not.
+        if (!(error instanceof SetupDecisionRefused)) throw error;
+      }
     }
     const latest = store.get(proposal.id)?.proposal;
     return latest?.version === proposal.version ? latest : proposal;
@@ -274,12 +282,12 @@ export function createSetupProposalService(ports: SetupPorts): {
     return p;
   }
 
-  async function prepare(caller: SetupCaller, project: string, previous?: SetupRecord): Promise<SetupRecord> {
+  async function prepare(caller: SetupCaller, project: string, previous?: SetupRecord, preferences = previous?.proposal.plan.preferences): Promise<SetupRecord> {
     const origin = identity(caller);
     const owner = requireOwner(previous);
     if (!project.startsWith("directory:") || !isAbsolute(project.slice(10)) || project.length > 512
-      || !ports.origin(origin, project, caller.turnId)) throw new Error("Select an exact linked local project.");
-    const plan = jsonPlan(await ports.plan(project));
+      || !ports.origin(origin, project, caller.turnId)) throw new SetupDecisionRefused("Select an exact linked local project.");
+    const plan = jsonPlan(await ports.plan(project, preferences));
     checkPlan(plan, project);
     let candidate: Candidate | null = null;
     let unusable: SetupWorkerUnusable | undefined;
@@ -291,7 +299,7 @@ export function createSetupProposalService(ports: SetupPorts): {
     }
     const source = ports.origin(origin, project, caller.turnId);
     if (!source || candidate && same(candidate, origin) || owner.instanceId !== plan.instanceId
-      || !isDeepStrictEqual(owner, requireOwner(previous))) throw new Error("Setup origin or owner changed.");
+      || !isDeepStrictEqual(owner, requireOwner(previous))) throw new SetupDecisionRefused("Setup origin or owner changed.");
     const createdAt = ports.now();
     const applied = previous && appliedChanges(previous.proposal);
     return {
@@ -312,7 +320,7 @@ export function createSetupProposalService(ports: SetupPorts): {
     };
   }
 
-  async function request(caller: SetupCaller, project: string) {
+  async function request(caller: SetupCaller, project: string, preferences?: FactorySetupPlan["preferences"]) {
     const origin = identity(caller);
     requireOwner();
     if (!ports.origin(origin, project, caller.turnId)) throw new Error("Unknown setup origin.");
@@ -320,12 +328,15 @@ export function createSetupProposalService(ports: SetupPorts): {
       const last = store.latest(origin, project, caller.turnId);
       if (last && (open(last.proposal) || last.proposal.status === "applying" || last.turnId === caller.turnId)) {
         requireOwner(last);
+        if (!isDeepStrictEqual(last.proposal.plan.preferences, preferences)) {
+          throw new Error("A different proposal already exists. Review it before requesting changed settings.");
+        }
         return observed(last);
       }
     };
     const prior = existing();
     if (prior) return prior;
-    const record = await prepare(caller, project);
+    const record = await prepare(caller, project, undefined, preferences);
     const raced = existing();
     if (raced) return raced;
     try {
@@ -341,27 +352,27 @@ export function createSetupProposalService(ports: SetupPorts): {
     let record = read(input.id);
     const p = await observed(record);
     if (p !== record.proposal) return p;
-    if (p.version !== input.version) throw new Error("Proposal version changed.");
+    if (p.version !== input.version) throw new SetupDecisionRefused("Proposal version changed.");
     if (input.action === "refresh" || input.action === "retry") {
       if (input.action === "retry" ? p.status !== "failed"
         : p.closedAt === undefined && !["partial", "stale", "expired", "blocked"].includes(p.status)
           // The operator can restore the recorded worker and check again instead of replacing it.
           && !(p.status === "pending" && p.worker)) {
-        throw new Error("Proposal cannot be refreshed.");
+        throw new SetupDecisionRefused("Proposal cannot be refreshed.");
       }
       const other = store.list().find(({ proposal: entry }) => entry.id !== p.id && same(entry.origin, p.origin)
         && entry.plan.projectKey === p.plan.projectKey && (open(entry) || entry.status === "applying"));
       if (other) {
         // Reading an overdue request closes it, which leaves this one free to continue.
         const latest = await observed(other);
-        if (open(latest) || latest.status === "applying") throw new Error(OTHER_REQUEST);
+        if (open(latest) || latest.status === "applying") throw new SetupDecisionRefused(OTHER_REQUEST);
       }
       const next = await prepare(p.origin, p.plan.projectKey, record);
       if (unchanged(record, next)) {
         const { closedAt, ...reopened } = p;
         if (closedAt !== undefined) return publish(record, reopened).proposal;
         const latest = await observed(read(p.id));
-        if (latest.version !== p.version) throw new Error("Proposal version changed.");
+        if (latest.version !== p.version) throw new SetupDecisionRefused("Proposal version changed.");
         return latest;
       }
       return publish(next, next.proposal).proposal;
@@ -385,18 +396,19 @@ export function createSetupProposalService(ports: SetupPorts): {
     if (input.action !== "approve" || !Array.isArray(input.grants)
       || new Set(input.grants).size !== input.grants.length
       || input.grants.some(grant => ![...p.plan.requiredGrants, ...offeredSetupGrants(p.plan)].includes(grant))) {
-      throw new Error("Invalid setup grants.");
+      throw new SetupDecisionRefused("Invalid setup grants.");
     }
     const grants = [...approvableSetupGrants(p.plan), ...offeredSetupGrants(p.plan)].filter(grant =>
       input.grants.includes(grant) && !p.plan.prerequisites.some(blocker => blocker.grant === grant));
-    if (!grants.length && (p.plan.requiredGrants.length || setupNeedsInput(p.plan))) throw new Error("Select at least one unblocked grant.");
-    const { dailyUsd, decisionMaxUsd } = input.spending ?? {};
-    const spending = dailyUsd === undefined && decisionMaxUsd === undefined ? undefined : {
+    if (!grants.length && (p.plan.requiredGrants.length || setupNeedsInput(p.plan))) throw new SetupDecisionRefused("Select at least one unblocked grant.");
+    const { dailyUsd, decisionMaxUsd, turnMaxUsd } = input.spending ?? {};
+    const spending = dailyUsd === undefined && decisionMaxUsd === undefined && turnMaxUsd === undefined ? undefined : {
+      ...(turnMaxUsd === undefined ? {} : { turnMaxUsd }),
       ...(dailyUsd === undefined ? {} : { dailyUsd }), ...(decisionMaxUsd === undefined ? {} : { decisionMaxUsd }),
     };
     // Refuse before claiming the proposal, so a mistyped amount leaves it open.
     const problem = setupSpendingError(p.plan, grants, spending);
-    if (problem) throw new Error(problem);
+    if (problem) throw new SetupDecisionRefused(problem);
     const applicationId = randomUUID();
     const applicationLease = requireOwner(record).leaseId;
     activeApplications.add(applicationId);
@@ -405,6 +417,10 @@ export function createSetupProposalService(ports: SetupPorts): {
       record = publish({ ...record, applyingPid: process.pid, applicationId, applicationLease }, { ...p, status: "applying" });
       claimed = true;
       return await applyReceipt(record, grants, spending);
+    } catch (error) {
+      // Settings may be saved by now, so this is no longer a refusal.
+      if (claimed && error instanceof SetupDecisionRefused) throw new Error(error.message, { cause: error });
+      throw error;
     } finally {
       activeApplications.delete(applicationId);
       // A failed terminal commit can leave this process alive with no task.
@@ -451,13 +467,13 @@ export function createSetupProposalService(ports: SetupPorts): {
     let result: Partial<SetupProposal>;
     try {
       current();
-      if (!isDeepStrictEqual(jsonPlan(await ports.plan(project)), p.plan)) throw new Stale();
+      if (!isDeepStrictEqual(jsonPlan(await ports.plan(project, p.plan.preferences)), p.plan)) throw new Stale();
       if (grants.length && !p.agent) {
         await reviewedWorker();
         current();
         const created = await ports.create(p.origin, project, record.turnId, p, current, async () => {
           current();
-          if (!isDeepStrictEqual(jsonPlan(await ports.plan(project)), p.plan)) throw new Stale();
+          if (!isDeepStrictEqual(jsonPlan(await ports.plan(project, p.plan.preferences)), p.plan)) throw new Stale();
           if (p.worker) await reviewedWorker();
         });
         if (same(created, p.origin)) throw new Stale();
@@ -501,8 +517,8 @@ export function createSetupProposalService(ports: SetupPorts): {
           || !caller.turnId || !ports.origin(p.origin, p.plan.projectKey, caller.turnId)) return;
         publish(record, { ...p, selfApprovalRefused: true });
       },
-      async discover(caller, project) {
-        const { agent, plan, worker } = (await prepare(caller, project)).proposal;
+      async discover(caller, project, preferences) {
+        const { agent, plan, worker } = (await prepare(caller, project, undefined, preferences)).proposal;
         return { agent, plan, ...(worker ? { worker } : {}) };
       },
       request,
@@ -548,5 +564,5 @@ export function createSetupProposalService(ports: SetupPorts): {
   };
 }
 
-class SetupChanged extends Error {}
+class SetupChanged extends SetupDecisionRefused {}
 class Stale extends Error {}

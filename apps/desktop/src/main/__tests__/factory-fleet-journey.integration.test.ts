@@ -114,6 +114,7 @@ describe("one Factory project on an M4, an M2, an M5 and an Outpost", { timeout:
       const setup = await machine.setup();
       expect(setup).toMatchObject({ projectKey: machine.projectKey, workflow: { workflowId: "pr-late" }, effectiveMode: "semi_auto", tracked: true });
       expect(setup.plan.holds).toEqual([]);
+      expect(setup.automation.modelOptions).toEqual({ review: { reasoningEffort: "medium" } });
       expect(setup.eligibleThreadRefs).toEqual(machine.localThreadRefs);
       // The owner's own launch gate, not the coordinator, allows the run on its worktree.
       expect(await machine.launch.readAutomation(machine.projectKey, machine.localThreadRefs[0]!)).toMatchObject({

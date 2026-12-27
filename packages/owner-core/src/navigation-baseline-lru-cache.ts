@@ -26,11 +26,17 @@ export class NavigationBaselineLruCache {
   private readonly idsByScope = new Map<string, ScopeOrder>();
   private retained = 0;
 
-  constructor(private readonly capacity = baselineByteLimit, private readonly scopeLimit = capacity) {
+  constructor(
+    private readonly capacity = baselineByteLimit,
+    private readonly scopeLimit = capacity,
+    // Every entry costs at least one byte. Callers can impose a tighter count.
+    private readonly maxEntries = capacity,
+  ) {
     if (!Number.isSafeInteger(scopeLimit) || scopeLimit < 0) throw new RangeError("Invalid scope limit");
     if (!Number.isSafeInteger(capacity) || capacity < 0 || capacity > baselineByteLimit) {
       throw new RangeError("Invalid baseline cache capacity");
     }
+    if (!Number.isSafeInteger(maxEntries) || maxEntries < 0) throw new RangeError("Invalid entry limit");
   }
 
   get retainedBytes(): number {
@@ -49,7 +55,7 @@ export class NavigationBaselineLruCache {
   }
 
   set(scope: string, key: string, value: Uint8Array): boolean {
-    if (!value.byteLength || value.byteLength > Math.min(this.capacity, this.scopeLimit)) return false;
+    if (!this.maxEntries || !value.byteLength || value.byteLength > Math.min(this.capacity, this.scopeLimit)) return false;
     const bytes = new Uint8Array(value);
     const id = JSON.stringify([scope, key]);
     this.remove(id);
@@ -57,7 +63,7 @@ export class NavigationBaselineLruCache {
       this.remove(this.idsByScope.get(scope)!.oldest!.id);
     }
     // Restarting Map.keys() scans deleted slots on every eviction.
-    while (this.oldest && this.retained + bytes.byteLength > this.capacity) {
+    while (this.oldest && (this.retained + bytes.byteLength > this.capacity || this.entries.size >= this.maxEntries)) {
       this.remove(this.oldest.id);
     }
     const entry = { id, scope, bytes };

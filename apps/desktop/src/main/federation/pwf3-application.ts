@@ -10,7 +10,8 @@ import { remainingBudget, StreamRelay, validPath } from "./pwf3-stream-relay";
 import { denied } from "@pwragent/federation/pwf3-navigation/policy";
 import type { RelayDescribe } from "./pwf3-describe-rpc";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
-import { ownerSummaries } from "./connect-inventory";
+import { connectInboxVersion } from "@pwragent/federation/pwf3-transport/connect-route";
+import { ownerSummaries, withInbox } from "./connect-inventory";
 import { connectOwnerRead, registeredProjection, type CollectionRoute, type RelayRead } from "@pwragent/federation/pwf3-navigation/rpc";
 import { failure } from "@pwragent/federation/pwf3/cbor";
 import { PeerDirectoryPublisher } from "@pwragent/federation/pwf3-navigation/directory";
@@ -26,7 +27,7 @@ import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-po
 import { CollectionRevisions, LiveCollections } from "../app-server/pwf3-live-collections";
 import { localAttentionOrder } from "../app-server/pwf3-attention-order";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
-import { readPwf3Selection, readPwf3DetailPage, readPwf3Queue, readPwf3QueuedTurn, readPwf3QueueGeneration, readPwf3QueueMode, readPwf3Scheduled, type AuthorizedInventory } from "../app-server/pwf3-owner-projections";
+import { readPwf3Selection, readPwf3DetailPage, readPwf3DirectoryGitStatus, readPwf3Queue, readPwf3QueuedTurn, readPwf3QueueGeneration, readPwf3QueueMode, readPwf3Scheduled, type AuthorizedInventory } from "../app-server/pwf3-owner-projections";
 import { Pwf3CollectionId, Pwf3CoreFeature, Pwf3GrantScope, Pwf3ProfileId, WireErrorCode, type CollectionRead, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import type { FederationGatewayConnection } from "./federation-transport";
 import type { FederationServices } from "./federation-services";
@@ -42,6 +43,11 @@ import type { ProductionPolicy } from "./pwf3-production-policy";
 
 type Callbacks = Parameters<NonNullable<CarrierConfig["adaptClient"]>>[1];
 type Tunnel = Awaited<ReturnType<FederationServices["openRaw"]>>;
+
+interface WatchObserver {
+  reset(): void;
+  acknowledged?(): void;
+}
 
 interface Host extends NativeHost {
   connectBridge?: import("@pwragent/federation/pwf3-transport/connect-bridge").ConnectBridge;
@@ -60,10 +66,12 @@ interface Host extends NativeHost {
   connected(connection: FederationGatewayConnection): void;
   disconnected(connection: FederationGatewayConnection): void;
   sessionOpened?(session: Session, direction: "incoming" | "outgoing"): FrameObserver | undefined;
+  sessionAttached?(session: Session, upstream: boolean): void;
   canPublishDirectory?(): boolean;
   publishedDirectory?(principal: string): DirectoryRow[];
   // Threads and actions this owner serves to phones that a trusted gateway attests.
   connectThreads?: { threads: ConnectThreadOwner & ConnectActionsPort; onChanged(listener: (backend?: string, threadId?: string) => void): () => void };
+  routedThreadsVersion?(peer: string): number | undefined;
   supportsHostBuild?(peer: string): boolean;
   installDirectory?(peer: string, entries: readonly PeerDirectoryEntry[], removes?: readonly string[]): void;
   directory(peer: string): FederationPeerSummary[];
@@ -256,8 +264,10 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     if (!remaining) return failure(WireErrorCode.ERR_DEADLINE_EXCEEDED);
     const forwarded = mask & next.peerReceiveScopes;
     const result = await send(next, remaining, { target, path: [...path, routing.local], effectiveScopeMask: forwarded });
-    return stillAuthorized() && (next.peerReceiveScopes & forwarded) === forwarded && byPeer.get(hop) === next && routing.next(target) === hop
-      && host.full(hop) && host.full(target) && !routing.revoked(hop) ? result : reject();
+    if (!stillAuthorized() || !host.full(hop) || !host.full(target) || routing.revoked(hop)) return reject();
+    // The onward link was replaced or the target moved to another path.
+    if (next.signal.aborted || byPeer.get(hop) !== next || routing.next(target) !== hop) return failure(WireErrorCode.ERR_PEER_DISCONNECTED);
+    return (next.peerReceiveScopes & forwarded) === forwarded ? result : reject();
   }
 
   const relay = (session: Session, started: number): RelayRead => (route, budget, request, signal, page) =>
@@ -309,6 +319,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   const connectGrants = new WeakMap<Session, () => number>();
   const delegation = host.connectThreads && new ConnectDelegation({
     threads: host.connectThreads.threads, grant: session => connectGrants.get(session)?.() ?? 0,
+    decides: session => !!session.peer && !!host.capabilities(session.peer, get(session).upstream)?.includes("pending_request_control"),
   });
   const stopThreadChanges = host.connectThreads?.onChanged((...thread) => delegation!.invalidate(...thread));
   const stopRefresh = carrier.subscribePins?.(() => {
@@ -321,9 +332,11 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     const { navigation } = get(session);
     if (await delegation?.handle(frame, signal, session) || await native.handle(frame, signal, session)) return;
     if (await resources.handle(session, frame, signal) || await realtime.handle(session, frame, signal)) return;
-    if (!await navigation.handle(frame, signal, relay(session, started), relayDescribe(session, started))) {
-      throw new Error("Unregistered federation RPC");
-    }
+    if (await navigation.handle(frame, signal, relay(session, started), relayDescribe(session, started))) return;
+    // Session drops a reply to a call it no longer knows. This one was known,
+    // but its caller left while the handlers above were asked in turn. A read
+    // given up at that moment must not end the link for everyone else.
+    if (frame.frameType === 1) throw new Error("Unregistered federation RPC");
   });
   const removeEvents = policy.registerPwf3LaneHandler(3, async (frame, signal, session) => {
     if (!await delegation?.handle(frame, signal, session) && !await native.events(frame, signal, session)) await get(session).navigation.handle(frame, signal);
@@ -452,6 +465,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         },
       },
       attentionOrder: localAttentionOrder, gitAllowed, queueMode: readPwf3QueueMode, queueGeneration: readPwf3QueueGeneration,
+      threadsVersion: () => Math.min(session.profiles?.get(2) ?? 0, peer === hop ? Infinity : host.routedThreadsVersion?.(peer) ?? 0),
       scopeKey: `federation:${peer}`, selected: readPwf3Selection,
       index: async (signal, backend) => {
         signal.throwIfAborted();
@@ -460,6 +474,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         membership();
         return index;
       },
+      directoryGitStatus: readPwf3DirectoryGitStatus,
       origin: (backend, id) => origins.get(backend, id),
       peers: inventory,
       todoInventory: host.todoInventory,
@@ -549,7 +564,9 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
           signal.throwIfAborted();
           requireCapability("gateway_relay");
           requireCapability("thread_detail");
-          const snapshot = ownerSummaries(index);
+          const summaries = ownerSummaries(index);
+          const inbox = session && (session.profiles?.get(13) ?? 0) >= connectInboxVersion ? delegation?.waiting(session, index) : undefined;
+          const snapshot = inbox ? withInbox(summaries, inbox) : summaries;
           return { ...this.sources, [Pwf3CollectionId.THREAD_LIST]: () => snapshot };
         }
         if (id === Pwf3CollectionId.THREAD_DEPENDENCIES && thread instanceof Map && thread.get(1) === "feed") {
@@ -624,10 +641,9 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       opening: new Map(), attaching: new Map(), exits: new Set(), draining: new Map(),
       receivers: new Map(), upstream: !!callbacks });
     native.attach(session, !!callbacks);
+    const old = capabilities ? byPeer.get(peer) : undefined;
     if (capabilities) {
-      const old = byPeer.get(peer);
       byPeer.set(peer, session);
-      old?.close();
       if (host.installDirectory && negotiatedDirectory(session) && session.peerReceiveScopes & Pwf3GrantScope.SCOPE_NAV_READ) {
         session.directorySignal.addEventListener("abort", () => {
           if (!session.signal.aborted && byPeer.get(peer) === session) {
@@ -666,9 +682,20 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       directory.dispose();
       if (connection) host.disconnected(connection);
     }, { once: true });
-    if (connection) {
-      host.connected(connection);
+    if (capabilities) host.sessionAttached?.(session, !!callbacks);
+    // Register the replacement connection before closing its predecessor so
+    // host.disconnected(old) sees the live replacement instead of triggering a
+    // spurious peer disconnect while byPeer already points at the new session.
+    // If host.connected throws, close the new session first so byPeer is cleared
+    // before old.close() tears down the previous route.
+    try {
+      if (connection) host.connected(connection);
+    } catch (error) {
+      session.close();
+      old?.close();
+      throw error;
     }
+    old?.close();
     host.connectBridge?.peer(session, connectGrant, (phone, limit, cursor, signal, knownRev) =>
       navigation.readConnect(phone, limit, cursor, signal, knownRev), native.threads(session));
     return client;
@@ -732,12 +759,13 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   const directionalStreams = carrier.directionalStreams;
   carrier.directionalStreams = true;
   const features = carrier.features;
-  if (features !== undefined) carrier.features |= Pwf3CoreFeature.CORE_BULK_RESUME;
+  if (features !== undefined) carrier.features |= Pwf3CoreFeature.CORE_BULK_RESUME | Pwf3CoreFeature.CORE_BULK_WINDOW;
   const supportsNative = carrier.supportsNative;
   const routedNavigation = carrier.routedNavigation;
   carrier.supportsNative = method => method === "thread.describe" || method === "collection.read"
     || supportsApplicationMethod(method) || resourceMethods.includes(method) || !!supportsNative?.(method)
-    || (method === "connect.image" && !!host.connectThreads?.threads.images);
+    || (method === "connect.image" && !!(host.connectThreads?.threads.images || host.connectThreads?.threads.pictures))
+    || (method === "connect.inbox" && !!host.connectThreads?.threads.inbox);
   carrier.routedNavigation = true;
   carrier.adaptClient = (session, callbacks) => {
     if (disposed) throw new Error("Application disposed");
@@ -756,6 +784,15 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         && !!host.routing?.source(principal, hop)?.includes("thread_navigation")));
   }
 
+  // Keep the cached guard independent of the reader's strong session reference.
+  function routeGuard(routing: NonNullable<Host["routing"]>, peer: string, hop: string) {
+    const trusted = () => host.full(hop) && host.full(peer) && !routing.revoked(hop) && !routing.revoked(peer);
+    const allowed = (link: Session) => trusted() && routing.next(peer) === hop && byPeer.get(hop) === link;
+    // The desktop selects a direct reader before consulting the next hop.
+    const current = (link: Session) => !byPeer.has(peer) && allowed(link);
+    return { trusted, allowed, current };
+  }
+
   function currentDetail(session: Session, principal: string) {
     const hop = session.peer!;
     const state = sessions.get(session);
@@ -769,7 +806,31 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     origins,
     history: native.history,
     domain: native.domain,
-    subscriptions: native.subscriptions,
+    subscriptions: {
+      ...native.subscriptions,
+      create<S, T>(view: Parameters<typeof native.subscriptions.create<S, T>>[0]):
+        ReturnType<typeof native.subscriptions.create<S, T>> & { observeWatch?(observer: WatchObserver): void } {
+        if (view.topic !== "owner" && view.topic !== "operator") return native.subscriptions.create(view);
+        // NativeSubscriptionClient handles a reset inside the same stream.
+        // Tell the desktop when the old cursor stops covering this interest,
+        // before the replacement snapshot read can block.
+        let observer: WatchObserver | undefined;
+        let started = false;
+        const stream = native.subscriptions.create<S, T>({
+          ...view,
+          read(signal) {
+            if (started) observer?.reset();
+            started = true;
+            return view.read(signal);
+          },
+          acknowledged() {
+            view.acknowledged?.();
+            observer?.acknowledged?.();
+          },
+        });
+        return Object.assign(stream, { observeWatch(listener: WatchObserver) { observer = listener; } });
+      },
+    },
     refreshNative() {
       native.refresh();
       delegation?.refresh();
@@ -797,14 +858,21 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       const session = hop && byPeer.get(hop);
       if (!routing || !session) return;
       const { navigation } = get(session);
-      const route = { target: peer, path: [routing.local] };
-      const allowed = () => host.full(hop) && host.full(peer) && !routing.revoked(hop) && !routing.revoked(peer)
-        && routing.next(peer) === hop && byPeer.get(hop) === session;
-      async function guarded<T>(read: () => Promise<Pwf3IpcResult<T>>) {
-        if (!allowed()) return failure(WireErrorCode.ERR_SCOPE_DENIED);
+      const { trusted, allowed, current: selected } = routeGuard(routing, peer, hop);
+      const route = { target: peer, path: [routing.local], current: selected };
+      // Losing the link is retryable, whether to its replacement or to a
+      // better path. Only lost authority is a refusal.
+      const lost = () => {
+        if (!trusted()) return failure(WireErrorCode.ERR_SCOPE_DENIED);
+        if (session.signal.aborted) return failure(session.closeCode ?? WireErrorCode.ERR_PEER_DISCONNECTED);
+        const current = routing.next(peer);
+        return failure(current && byPeer.has(current) ? WireErrorCode.ERR_PEER_DISCONNECTED : WireErrorCode.ERR_PEER_OFFLINE);
+      };
+      const guarded = async <T>(read: () => Promise<Pwf3IpcResult<T>>) => {
+        if (!allowed(session)) return lost();
         const result = await read();
-        return allowed() ? result : failure(WireErrorCode.ERR_SCOPE_DENIED);
-      }
+        return allowed(session) ? result : lost();
+      };
       return {
         describe: (request: Parameters<typeof navigation.describe>[0], budget: number, signal: AbortSignal) =>
           guarded(() => navigation.describe(request, budget, signal, route)),

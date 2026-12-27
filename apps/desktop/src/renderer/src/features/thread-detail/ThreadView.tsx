@@ -37,8 +37,9 @@ import { threadTodoThreadKey } from "@pwragent/shared/contracts/thread-todos";
 import { StartupTiming } from "../composer/StartupTiming";
 import { ThreadStartupSteps } from "./ThreadStartupSteps";
 import { LaunchpadFirstTurnError, LaunchpadStartupCancelledError } from "../../lib/launchpad-creation-client";
-import { ThreadServices } from "../federation/ThreadServices";
+import { useThreadPortsDock } from "../federation/useThreadPortsDock";
 import { OpenThreadLinkProvider, useThreadLinks } from "../federation/thread-links";
+import { useThreadLinks as useAppThreadLinks } from "../../lib/thread-links";
 import type { BackgroundTerminalsViewProps } from "./BackgroundTerminalsView";
 import type { AgentCommandsStatus } from "../../lib/useThreadSessionState";
 import { useEventCallback } from "../../lib/useEventCallback";
@@ -194,9 +195,11 @@ import { ArrowRightToLineIcon } from "../../icons/ArrowRightToLineIcon";
 import {
   DEFAULT_CONTEXT_TAB,
   DEFAULT_ACTION_RUNS_DOCK,
+  DEFAULT_THREAD_PORTS_DOCK,
   DEFAULT_EDITED_FILES_DOCK,
   DEFAULT_LAUNCHPAD_CONNECTIONS_DOCK,
   type ActionRunsDock,
+  type ThreadPortsDock,
   type ChangesReveal,
   type ChangesRevealSection,
   type ContextTabId,
@@ -278,8 +281,8 @@ import {
   pwrGitConnectionIds,
 } from "./PwrGitConnectionPrompt";
 import { BoatConnectionPrompt, boatConnectionIds } from "./BoatConnectionPrompt";
-import type { PendingQuestionnaireState } from "./questionnaire";
-import type { PendingMcpInteractionState } from "./mcp-elicitation";
+import type { PendingQuestionnaireState } from "@pwragent/shared/questionnaire";
+import type { PendingMcpInteractionState } from "@pwragent/shared/mcp-elicitation";
 import { usePendingRequestControls } from "./usePendingRequestControls";
 import { segmentedTranscriptDisplay } from "../../lib/segmented-transcript";
 import { ThreadLockCard } from "../thread-lock/ThreadLockCard";
@@ -979,7 +982,10 @@ export type ThreadViewProps = {
   renderedTranscriptEntryLimit?: number;
   transcriptPagination?: AppServerThreadReplayPagination;
   updatingExecutionMode?: ThreadExecutionMode;
-  onActiveTurnIdChange?: (turnId?: string) => void;
+  onActiveTurnIdChange?: (
+    turnId?: string,
+    options?: { expectedTurnId?: string; onlyIfUnconfirmed?: boolean; clearPendingStatus?: boolean },
+  ) => void;
   skillCatalogTargetKey?: string;
   onEnsureSkillsLoaded?: (options?: { force?: boolean; includeCommands?: boolean }) => void | Promise<void>;
   codexSkillProfiles?: readonly CodexSkillProfile[];
@@ -1044,6 +1050,9 @@ export type ThreadViewProps = {
   onEditedFilesDockChange?: (dock: EditedFilesDock) => void;
   actionRunsDock?: ActionRunsDock;
   onActionRunsDockChange?: (dock: ActionRunsDock) => void;
+  /** Where the thread's servers are listed: behind a header button, or in the rail. */
+  threadPortsDock?: ThreadPortsDock;
+  onThreadPortsDockChange?: (dock: ThreadPortsDock) => void;
   /**
    * Where the new-thread connection cards render: the launchpad (default)
    * or the context rail's Connections tab. "pending" until App has read the
@@ -1124,7 +1133,14 @@ export type ThreadViewProps = {
   onComposerInsertRequestHandled?: ComposerProps["onComposerInsertRequestHandled"];
   onDetachLaunchpadParent?: (directoryKey: string) => void;
   onSelectLaunchpadParent?: (launchpad: NavigationLaunchpadDraft) => void;
-  onPendingStatusChange?: (status?: string) => void;
+  onPendingStatusChange?: (
+    status?: string,
+    options?: {
+      expectedTurnId?: string;
+      preserveActiveTurn?: boolean;
+      restoreActiveTurnStatus?: boolean;
+    },
+  ) => void;
   /**
    * Called when the operator sends or steers a turn on a thread. The
    * Attention lens uses it as its only unread-clearing signal — focusing a
@@ -1972,7 +1988,17 @@ export function ThreadView(props: ThreadViewProps) {
     visibleEntries: visibleTranscriptEntries,
     visiblePagination: visibleTranscriptPagination,
   } = transcriptWindow;
+  const appThreadLinks = useAppThreadLinks();
   const openWorkerThread = useEventCallback((worker: TaskThread & { turnId?: string }) => {
+    if (threadOwnerTarget?.scope === "remote") {
+      appThreadLinks?.show({
+        backend: worker.backend,
+        threadId: worker.threadId,
+        instanceId: threadOwnerTarget.instanceId,
+        title: "",
+      });
+      return;
+    }
     void props.desktopApi?.openThreadInMainWindow?.(worker);
   });
   const delegationJump = useDelegationResultJump(
@@ -2328,6 +2354,7 @@ export function ThreadView(props: ThreadViewProps) {
     handleAnswerAsyncQuestions,
     transcriptQuestionProps,
     todoReviewRequest,
+    openReviewSetup,
     startTodoReview,
     runReviewAgain,
     todoReviewSetup,
@@ -3533,6 +3560,7 @@ export function ThreadView(props: ThreadViewProps) {
     </div>
   ) : null;
 
+  const { ports, threadLinks } = useSelectedThreadServices(props, selectedThread, onActiveContextTabChange);
   const header = renderThreadViewHeader({
     props,
     selectedThread,
@@ -3549,6 +3577,7 @@ export function ThreadView(props: ThreadViewProps) {
         ?? (hasRewindableMessages ? undefined : "No prompts to rewind to yet"),
       onOpen: openLastPromptRewind,
     } : undefined,
+    ports: ports.header,
   });
   const hasRegisteredProjects = useMemo(
     () => hasRegisteredProjectDirectory(props.directories ?? []),
@@ -3999,15 +4028,6 @@ export function ThreadView(props: ThreadViewProps) {
         }
       : {};
 
-  const serviceTarget = selectedThread?.federation?.ref.target ?? props.activeFederationTarget;
-  const serviceInstanceId = serviceTarget?.scope === "remote" ? serviceTarget.instanceId : undefined;
-  const threadLinks = useThreadLinks({
-    api: props.desktopApi?.threadServices,
-    backend: selectedThread?.source,
-    threadId: selectedThread?.id,
-    instanceId: serviceInstanceId,
-    ownerLabel: selectedThread?.federation?.instanceLabel ?? props.activeFederationOwnerLabel,
-  });
   // Compile JSX separately from setup so both functions stay optimizable by V8.
   function renderThreadLayout() {
     return (
@@ -4070,23 +4090,15 @@ export function ThreadView(props: ThreadViewProps) {
               <CelestialWatermark
                 icon={threadView ? celestialWatermarkIcon : launchpadWatermarkIcon}
               />
-              {selectedThread && props.desktopApi?.threadServices ? <ThreadServices
-                key={`${serviceInstanceId ?? "local"}:${selectedThread.source}:${selectedThread.id}`}
-                api={props.desktopApi.threadServices}
-                backend={selectedThread.source}
-                threadId={selectedThread.id}
-                instanceId={serviceInstanceId}
-                ownerLabel={props.activeFederationOwnerLabel}
-                onOpenFederationSettings={props.starMap?.onOpenFederationSettings}
-              /> : null}
               {threadLinks.notice}
-              {selectedThread ? <ContinueAfterStatus thread={selectedThread} api={props.desktopApi} /> : null}
+              {selectedThread ? <ContinueAfterStatus thread={selectedThread} api={props.desktopApi} onReview={threadLock ? undefined : openReviewSetup} /> : null}
               {primaryContent}
-              {selectedThread && threadOwnerTarget?.scope !== "remote" ? (
+              {selectedThread ? (
                 <ThreadSetup
-                  key={`${selectedThread.source}:${selectedThread.id}`}
+                  key={`setup:${threadOwnerTarget?.scope === "remote" ? threadOwnerTarget.instanceId : "local"}:${selectedThread.source}:${selectedThread.id}`}
                   origin={{ backend: selectedThread.source, threadId: selectedThread.id }}
-                  onOpenSettings={props.onOpenSetupSettings}
+                  ownerTarget={threadOwnerTarget?.scope === "remote" ? threadOwnerTarget : undefined}
+                  onOpenSettings={threadOwnerTarget?.scope === "remote" ? undefined : props.onOpenSetupSettings}
                   onOpenAgent={openWorkerThread}
                   onFocusComposer={props.onFocusComposer}
                 />
@@ -4178,6 +4190,7 @@ export function ThreadView(props: ThreadViewProps) {
                     }
                   : undefined
               }
+              ports={ports.sidebar}
               {...contextPanelThreadProps}
             />
           </div>
@@ -4454,6 +4467,31 @@ function useThreadFileViewerContext(
   return { directoryPaths, fileViewerContext };
 }
 
+/** The selected thread's servers and localhost links, both read from the machine that owns it. */
+function useSelectedThreadServices(
+  props: ThreadViewProps,
+  selectedThread: NavigationThreadSummary | undefined,
+  onActiveContextTabChange: (tab: ContextTabId) => void,
+) {
+  const target = selectedThread?.federation?.ref.target ?? props.activeFederationTarget;
+  const thread = {
+    api: props.desktopApi?.threadServices,
+    backend: selectedThread?.source,
+    threadId: selectedThread?.id,
+    instanceId: target?.scope === "remote" ? target.instanceId : undefined,
+    ownerLabel: selectedThread?.federation?.instanceLabel ?? props.activeFederationOwnerLabel,
+  };
+  const ports = useThreadPortsDock({
+    ...thread,
+    dock: props.threadPortsDock ?? DEFAULT_THREAD_PORTS_DOCK,
+    onDockChange: props.onThreadPortsDockChange ?? noop,
+    onOpenTab: () => onActiveContextTabChange("ports"),
+    desktopApi: props.desktopApi,
+    onOpenFederationSettings: props.starMap?.onOpenFederationSettings,
+  });
+  return { ports, threadLinks: useThreadLinks(thread) };
+}
+
 // Pure header projection shared by the thread, launchpad and setup views.
 function renderThreadViewHeader({
   props,
@@ -4467,6 +4505,7 @@ function renderThreadViewHeader({
   onContextRailPinnedChange,
   setLaunchpadMachineSlot,
   rewind,
+  ports,
 }: {
   props: ThreadViewProps;
   selectedThread: NavigationThreadSummary | undefined;
@@ -4479,6 +4518,7 @@ function renderThreadViewHeader({
   onContextRailPinnedChange: (pinned: boolean) => void;
   setLaunchpadMachineSlot: (element: HTMLSpanElement | null) => void;
   rewind: ComponentProps<typeof ThreadHeader>["rewind"];
+  ports: ReactNode;
 }) {
   const headerChrome = {
     desktopApi: props.localDesktopApi ?? props.desktopApi,
@@ -4599,6 +4639,7 @@ function renderThreadViewHeader({
       titleRename={props.titleRename}
       rewind={rewind}
       openInOwnerWindow={props.openInOwnerWindow}
+      ports={ports}
     />
   );
 }
@@ -5312,6 +5353,17 @@ function useThreadQuestionReplies(
         : {}),
     });
   });
+  // The panel alone, with no card behind it: a request that another thread
+  // waits on ends when this thread says so, not when a review starts.
+  const openReviewSetup = useEventCallback(() => {
+    if (!selectedThread || selectedThread.lock) return;
+    setTodoReviewRequest({
+      id: ++todoReviewRequestId.current,
+      threadId: selectedThread.id,
+      backend: selectedThread.source,
+      federationTarget: selectedThread.federation?.ref.target,
+    });
+  });
   // A review that could not run, run again from the transcript, is replaced
   // by the new review the way its To-do card's Run again replaces it.
   const runReviewAgain = useEventCallback((review: ThreadReview) => {
@@ -5507,6 +5559,7 @@ function useThreadQuestionReplies(
       planReview: planReviewHandlers,
     },
     todoReviewRequest,
+    openReviewSetup,
     startTodoReview,
     runReviewAgain,
     todoReviewSetup,

@@ -1,5 +1,52 @@
 # Changelog
 
+## v1.6.45 - 2026-12-27
+- iPhone Voice - Start a live voice call from the thread list or a thread through a paired computer, and see requests that need your attention during the call.
+- iPhone Threads - Reopen saved threads immediately, see images, links, timestamps, and live text, and keep draft images across app restarts.
+- iPhone Settings - See connection and sign-in status, check how much the app has saved, and clear saved data.
+- Federation and Connect - Deliver live updates over native links and retry Connect when Cloudflare Access expires.
+- Factory - Count only Factory work against the daily budget.
+- Reviews - Ask for the machine name when publishing a review.
+
+## v1.6.44 - 2026-12-26
+- iPhone Inbox - Review and respond to approvals, questions, and other items that need your attention across connected computers.
+- iPhone Composer - Choose a model, reasoning level, and speed in one picker with recent selections. Steer a reply into a running turn or send another reply after the owner confirms the previous one is queued.
+- Desktop To-dos - See items from every connected computer in the All view. Sort by age, group by project, or filter by repository.
+- Continue After - Show pending requests on the thread that made them.
+- Federation History - Load large Connect histories in pages and refresh the full thread page when a remote turn finishes.
+
+## v1.6.43 - 2026-12-26
+- Factory - See why work is waiting and resume it when eligible. Continue from a setup proposal through to its first Factory PR.
+- Federation - See whether each link uses native QUIC or WebSocket. Stream large file pushes and resume from the last acknowledged byte. Preserve authorized Full Access when launching agents on paired computers.
+- Thread Ports - Find the selected thread's servers in its header or sidebar. Short-lived helper servers are grouped separately.
+- Pull Requests and Reviews - Keep PR stack positions consistent across threads. Published GitHub review artifacts identify the reviewer and omit local checkout paths.
+- Telemetry - Export OTLP through the OpenTelemetry SDK and distinguish data by host, profile, and runtime.
+- Thread Cards and Archiving - Restore committed line counts and include hibernated threads in repository archive quotas.
+
+## v1.6.42 - 2026-12-25
+- Reviews - Use Daybreak access for managed reviews and keep the artifact reviewer open at the same place while other threads update.
+- Factory and Setup - Keep work on reachable computers moving when a peer goes offline. Explain ownership holds and show when a setup decision was refused.
+- Federation - Keep navigation updates smaller across paired computers and windows. Check that a plan update still targets the current to-do card before saving it.
+- Git and Pull Requests - Push the correct branch when a tag has the same name, and settle merge-build watches when completed Actions runs leave stale checks queued.
+- Boat - Check access when a Codex handoff is bound or resumed, and show authorization denials in thread MCP diagnostics.
+- Minor - Update Electron and editor dependencies, and clear the Antigravity compacting indicator when the turn resumes.
+
+## v1.6.41 - 2026-12-25
+- Federation - Restore live updates for to-dos and thread dependencies on paired computers, recover subscriptions after reconnecting, and load large thread histories more reliably.
+- Remote Git and Pull Requests - Restore Git writes in both directions and support the available PR merge methods on paired computers.
+- Factory and Setup - Review setup proposals on paired computers, see deadlines with their time zones, and find eligible alternatives when a Factory model is unavailable.
+- Threads and Search - Save and sync explicit model overrides when a turn starts. Apply search filters using the thread's actual unread, turn, and approval state.
+- Messaging and iPhone - Report whether a remote reply was queued or refused and why. Keep an in-flight reply's receipt when the iPhone reconnects.
+- Windows Projects - Recognize equivalent paths to the same project and reduce Git subprocesses in StackGit.
+
+## v1.6.40 - 2026-12-24
+- iPhone - Choose the model, reasoning, speed, access and project environment when starting a thread. Add photos from the system picker when starting a thread or replying.
+- Factory - Configure models for Factory work and send grouped change proposals from chat for operator approval.
+- Federation - Preserve the first streamed text of remote turns and improve remote thread lists and route changes. Activity counts now include native PWF3 traffic.
+- Thread Search - Show when message search skipped threads or older history, and when a paired computer needs an update to support remote search.
+- Messaging - Deliver replies and steers to threads on paired computers, and unbind a conversation from a remote thread.
+- Desktop - Refresh the sidebar with less work when threads or pins change. Load Cloudflare certificate tooling only when issuing or renewing a client certificate.
+
 ## v1.6.39 - 2026-12-24
 - iPhone - Paste images into new threads and replies. Keep the selected thread steady as Connect updates the list.
 - Federation - Route remote navigation through native PWF3 and choose whether native QUIC links prefer a VPN. Relayed terminals recover output when gateway routes return out of order.

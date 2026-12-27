@@ -124,6 +124,34 @@ export function federationTransportTag(connection: FederationActiveConnection): 
   return connection.remoteAddress ? classifyHost(hostOf(connection.remoteAddress)) : "Connected";
 }
 
+/**
+ * What carries a session now, or nothing when the session did not say. An
+ * endpoint only shows how a session began: `ws://` can be on QUIC by now.
+ */
+function federationCarrier({ carrier, path }: FederationActiveConnection): FederationActiveConnection["carrier"] {
+  // Only native QUIC and the Connect relay know their path.
+  if (path) return path.kind === "connect-relay" ? "websocket" : "quic";
+  return carrier;
+}
+
+/** The carrier beside a route, where space is short: `Direct LAN · QUIC`. */
+export function federationCarrierTag(connection: FederationActiveConnection): "QUIC" | "WebSocket" | undefined {
+  const carrier = federationCarrier(connection);
+  return carrier && (carrier === "quic" ? "QUIC" : "WebSocket");
+}
+
+/** The carrier in full, for a connection's own row. */
+export function federationCarrierLabel(connection: FederationActiveConnection): string | undefined {
+  if (connection.path?.kind === "connect-relay") return "PwrDrvr Connect relay";
+  const tag = federationCarrierTag(connection);
+  return tag === "QUIC" ? "Native QUIC" : tag;
+}
+
+/** The round trip the current path measured, when it measured one. */
+export function federationRttLabel({ path }: FederationActiveConnection): string | undefined {
+  return path?.rttMs ? `${path.rttMs < 1 ? "<1" : Math.round(path.rttMs)} ms` : undefined;
+}
+
 /** The route an incoming connection took through a local connector, in words. */
 export function federationViaLabel(via: FederationActiveConnection["via"]): string | undefined {
   return via === "cloudflare-tunnel" ? "Cloudflare Tunnel"

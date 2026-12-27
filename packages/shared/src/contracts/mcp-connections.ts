@@ -2042,6 +2042,17 @@ export type DescribeThreadMcpConnectionsResponse = {
   backend: AppServerBackendKind;
   threadId: string;
   connections: ThreadMcpConnectionReport[];
+  /**
+   * Local denials on current bridges, separate from account and transport
+   * health. A bridge can still call after its connection left the selection.
+   */
+  authorizationFailures?: Array<{
+    connectionId: McpConnectionId;
+    displayName: string;
+    route: keyof McpThreadSessionStates;
+    reason: "not_selected";
+    session: McpThreadSessionState;
+  }>;
   providerServersEnabled: boolean;
   appliesAt: McpSelectionApplyTiming;
   /** This ACP session received live tool search for managed connections. */

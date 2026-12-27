@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { decisionResponseModelMatchesAuthority } from "@pwragent/shared/decision-models";
 import type { FactoryPolicy, FactoryRun } from "@pwragent/shared/factory-autopilot";
 import { landingRisk, type FactoryRiskAssessment, type LandingRisk } from "@pwragent/shared/factory-landing-risk";
 import { isProtectedFactoryPath, isSmallFactoryChange } from "@pwragent/shared/factory-proof";
@@ -53,7 +54,7 @@ export interface FactoryRiskResult {
   decision?: { answers: Answers; risk: LandingRisk; change: FactoryChangeSummary };
 }
 
-type Verdict = { reservedUsd?: number; answers?: Answers; spendUsd?: number; reason?: string };
+type Verdict = { reservedUsd?: number; answers?: Answers; spendUsd?: number; model?: string; reason?: string };
 
 function digest(value: string): string {
   return createHash("sha256").update(value).digest("hex");
@@ -97,23 +98,51 @@ async function ask(
   const cost = usage?.estimatedCostUsd;
   const spendUsd = usage?.priceStatus === "estimated" && typeof cost === "number" && Number.isFinite(cost) && cost >= 0
     ? cost : undefined;
-  // Persist the actual cost even when it exceeds the reservation, so later admissions see the overrun.
-  if (spendUsd !== undefined && authority.settle) {
+  const confirmed = raw.name === FACTORY_PR_PRESET
+    && raw.version === 1
+    && raw.provider === authority.provider
+    && decisionResponseModelMatchesAuthority(authority.provider, authority.model, raw.model);
+  const confirmedModel = confirmed && typeof raw.model === "string" ? raw.model : undefined;
+  const overrun = spendUsd !== undefined && authority.maxUsd !== undefined && spendUsd > authority.maxUsd;
+  // Settle an eligible receipt once. Persist an overrun even when the response
+  // fails confirmation, so later admissions see the broken guarantee; never
+  // release a reservation downward for an unconfirmed provider or model.
+  if (spendUsd !== undefined && authority.settle && (confirmed || overrun)) {
     try {
       await authority.settle(spendUsd);
-    } catch {
-      return { spendUsd, reason: "Could not settle decision spend. Check the reservation." };
+    } catch (error) {
+      if (error instanceof Error && error.message === "Factory charge exceeded its guaranteed maximum") {
+        return {
+          spendUsd,
+          ...(confirmedModel ? { model: confirmedModel } : {}),
+          reason: "Reported spend exceeded the authorized maximum. Check the decision plan.",
+        };
+      }
+      return {
+        spendUsd,
+        ...(confirmedModel ? { model: confirmedModel } : {}),
+        reason: "Could not settle decision spend. Check the reservation.",
+      };
     }
   }
-  if (spendUsd !== undefined && authority.maxUsd !== undefined && spendUsd > authority.maxUsd) {
-    return { spendUsd, reason: "Reported spend exceeded the authorized maximum. Check the decision plan." };
+  if (overrun) {
+    return {
+      spendUsd,
+      ...(confirmedModel ? { model: confirmedModel } : {}),
+      reason: "Reported spend exceeded the authorized maximum. Check the decision plan.",
+    };
   }
-  if (raw.name !== FACTORY_PR_PRESET || raw.version !== 1 || raw.provider !== authority.provider || raw.model !== authority.model) {
+  if (!confirmed) {
     return { spendUsd, reason: "The decision did not confirm the configured provider, model and preset." };
   }
   const answers = readFactoryDecisionAnswers(raw);
-  return answers && answers.evidence_coverage !== "absent" ? { answers, spendUsd }
-    : { spendUsd, reason: "The decision is missing, unknown, or insufficiently confident. Review the evidence." };
+  return answers && answers.evidence_coverage !== "absent"
+    ? { answers, spendUsd, ...(confirmedModel ? { model: confirmedModel } : {}) }
+    : {
+        spendUsd,
+        ...(confirmedModel ? { model: confirmedModel } : {}),
+        reason: "The decision is missing, unknown, or insufficiently confident. Review the evidence.",
+      };
 }
 
 /** Shared by Agent assessments and both reads of the conditional merge gate. Cache only
@@ -229,6 +258,7 @@ export function createFactoryRiskAssessor(ports: FactoryRiskPorts) {
       }
     }
     const verdict = await pending;
+    if (verdict.model) snapshot.model = verdict.model;
     snapshot.reservedUsd = verdict.reservedUsd;
     snapshot.spendUsd = verdict.spendUsd;
     snapshot.spendStatus = verdict.spendUsd === undefined ? "unavailable" : "estimated";

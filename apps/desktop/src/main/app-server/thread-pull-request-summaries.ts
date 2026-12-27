@@ -224,6 +224,8 @@ export function prSummariesEqual(left: PrSummary[], right: PrSummary[]): boolean
       JSON.stringify(candidate.allowedMergeMethods ?? null)
         === JSON.stringify(pr.allowedMergeMethods ?? null) &&
       candidate.viewerCanMerge === pr.viewerCanMerge &&
+      candidate.mergeProtectionBlocked === pr.mergeProtectionBlocked &&
+      candidate.viewerCanMergeAsAdmin === pr.viewerCanMergeAsAdmin &&
       JSON.stringify(candidate.githubStack ?? null) === JSON.stringify(pr.githubStack ?? null) &&
       candidate.baseRefName === pr.baseRefName &&
       candidate.headRefName === pr.headRefName &&

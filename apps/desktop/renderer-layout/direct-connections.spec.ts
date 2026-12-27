@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import { runAxeAudit } from "./axe-audit";
 
 /** Settings → Experimental → Direct connections, in each synthetic state (`?direct=` in settings-nav-fixture.tsx). */
-const STATES = ["old", "no-vpn", "v3off", "off", "out", "wait", "failed", "in", "team", "unpaid", "relay", "refused", "offline", "revoked"];
+const STATES = ["old", "no-vpn", "v3off", "off", "out", "wait", "failed", "in", "team", "unpaid", "relay", "refused", "phones", "offline", "revoked"];
 
 for (const theme of ["dark", "light"] as const) {
   for (const width of [1100, 650]) {

@@ -25,7 +25,7 @@ A manager can only ask. The owner applies the intersection of the shared grants 
 5. **Delivery.** The sender stores an intent before it sends, and the receiver stores a receipt before it starts. A lost answer is settled with the same key. The item waits as `dispatch_unconfirmed` until then.
 6. **Handover.** Work holders record which machine has an item's thread. They can only make a coordinator wait. They never start work. A record is withdrawn only by the coordinator that made it, after proof that the item never started there. A coordinator that runs the item later takes the record over.
 7. **Budget.** The coordinator divides the daily budget into shares. A machine without a share holds paid work. A raise waits until every other machine has confirmed its lower share. Money already spent is never divided again.
-8. **Absent machines.** An offline member keeps the branches and pull requests its threads had when last seen. Work on other branches continues. An offline machine outside the project leaves ownership unconfirmed.
+8. **Absent machines.** An offline machine with known project threads keeps the branches and pull requests those threads had when last seen, whether or not it belongs to a shared project. Local work on those branches or pull requests waits; owner-local setup, routing previews and work on other branches continue. An offline thread without an identifiable machine, or a connected peer whose inventory is denied, timed out or incomplete, still leaves ownership unconfirmed.
 9. **Outside work.** An issue or pull request whose author is not a repository owner, member or collaborator (or not in the configured owner logins) goes only to an isolated Outpost. Without one it is held. Its text is fenced in prompts and gives no authority. Outposts receive no workflow, budget or merge authority. Enrolment and shared workflows can be changed only by an operator, not by an Agent.
 10. **Merges.** Only the coordinator decides a merge.
 
@@ -38,6 +38,7 @@ PR Late does not go through placement. Each owner runs it on its own branches, a
   - Days are UTC, so clock differences matter around midnight.
   - Shares are equal. A small budget can fall below one turn's maximum, which is shown as a hold. A lower owner limit is not given to the others.
   - Spending by another checkout on the first day is reported but not deducted.
+  - Each machine reports the cost that its own caps compare. See [daily cost](#daily-cost).
   - A member that ends its enrolment stops raises until it is removed from the project. Removing an unreachable member accepts that it may still spend its share until it reconnects or the day ends.
 - **Handover.**
   - Read-only runs may repeat.
@@ -54,3 +55,13 @@ PR Late does not go through placement. Each owner runs it on its own branches, a
 ## Tests
 
 [`factory-fleet-journey.integration.test.ts`](../apps/desktop/src/main/__tests__/factory-fleet-journey.integration.test.ts) runs the full journey on an M4, an M2, an M5 and an Outpost. Each has its own database, `config.toml` and checkout. They are connected by the real Federation router, grants and request validation. Agent backends, GitHub, machine load and the clock are stand-ins. The PR Late case uses real Git worktrees and signed commits. See the [verification map](../apps/desktop/docs/factory-verification.md#shared-projects).
+
+## Daily cost
+
+`readOwnerFactoryCost` ([factory-cost.ts](../apps/desktop/src/main/factory/factory-cost.ts)) is the only reading of what Factory has used for a project in a UTC day. Autopilot's cap, the launch ledger, setup readback, fleet reports, the title bar and the policy panel all use it. Do not add a second total.
+
+- **Counted.** Launch charges reserved that day, at their final amount or in full while no final charge is confirmed. The list price of turns on threads that Factory started (`run.threads`), by the day the turn started. Dated costs that a run reports, such as review triage.
+- **Never counted.** A linked thread (`run.linkedThread`). It is an operator's own work, and its lifetime list price appears only as a labeled estimate.
+- **Once each.** Several runs can share a thread, and the ledger can hold a turn on a thread that Autopilot also uses. A thread's own usage wins over the costs its runs report, which count only when it has none. The ledger's charge pays only for turns that start after it was reserved, on its own day or within five minutes of it, so a reservation always takes its whole amount from what is left.
+- **Derived, not stored.** The cost is computed from dated records on each read. Do not store a running total on a run. Versions up to 1.6.43 did, and an imported PR brought its thread's whole history into the day it was imported. The stored `spendUsd` of those runs is ignored.
+- **Limit.** The lowest of Project setup, the repository's `autopilot.daily_spend_usd`, this machine's `daily_spend_usd` and the fleet share applies. Without a repository or machine value, PwrAgent's $60 default applies, so $500 in Project setup alone still stops at $60. The settings are read again at each use, and the repository's value is the newest policy read.

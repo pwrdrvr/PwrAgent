@@ -7,6 +7,7 @@ import {
   type ThreadTodo,
   type ThreadTodoProject,
 } from "@pwragent/shared/contracts/thread-todos";
+import { showAllTodos } from "../../../test/todo-inbox";
 import { ThreadTodosPanel } from "../ThreadTodosPanel";
 import { reviewTranscriptEntryId } from "../review-tracking";
 import type { ThreadTodosView } from "../thread-todos-view";
@@ -90,7 +91,7 @@ describe("To-do thread provenance", () => {
           onStartReview={vi.fn()}
         />,
       );
-      fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
+      showAllTodos("By project");
       for (const card of open) {
         const title = screen.getByText(card.title);
         const run = title.closest(".thread-todos-panel__thread");
@@ -115,7 +116,7 @@ describe("To-do thread provenance", () => {
     };
     const view = createView([other]);
     render(<ThreadTodosPanel view={view} threadKey={CURRENT} onStartReview={vi.fn()} />);
-    fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
+    showAllTodos("By project");
     fireEvent.click(screen.getByRole("button", { name: "Open thread: Thread b" }));
     expect(view.openThread).toHaveBeenCalledWith(other);
   });
@@ -128,7 +129,7 @@ describe("To-do thread provenance", () => {
     const openReview = vi.fn();
     const view = createView([review], { openReview });
     render(<ThreadTodosPanel view={view} threadKey={CURRENT} onStartReview={vi.fn()} />);
-    fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
+    showAllTodos("By project");
     fireEvent.click(screen.getByRole("button", { name: /^Show review: Review of PR #12/ }));
     expect(openReview).toHaveBeenCalledWith(review);
     expect(view.openThread).not.toHaveBeenCalled();
@@ -167,7 +168,7 @@ describe("To-do thread provenance", () => {
         onStartReview={vi.fn()}
       />,
     );
-    fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
+    showAllTodos("By project");
     expect(screen.getAllByRole("heading", { level: 4 }).map((heading) =>
       heading.querySelector(".thread-todos-panel__group-name")?.textContent))
       .toEqual(["PwrAgent · M2 Max", "PwrAgent · M5 Max"]);
@@ -184,7 +185,7 @@ describe("To-do thread provenance", () => {
       sourceProject: { key: "directory:/wt/abc/PwrAgnt", label: "PwrAgnt", path: "/wt/abc/PwrAgnt" },
     };
     render(<ThreadTodosPanel view={createView([checkout, worktree])} threadKey={CURRENT} onStartReview={vi.fn()} />);
-    fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
+    showAllTodos("By project");
     expect(screen.getAllByRole("heading", { level: 4 }).map((heading) =>
       heading.querySelector(".thread-todos-panel__group-name")?.textContent))
       .toEqual(["PwrAgnt · github/PwrAgnt", "PwrAgnt · abc/PwrAgnt"]);

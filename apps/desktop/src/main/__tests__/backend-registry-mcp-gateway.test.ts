@@ -23,7 +23,10 @@ import type {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { DesktopBackendRegistry } from "../app-server/backend-registry";
-import { buildCodexConnectionMcpServerName } from "../app-server/codex-thread-config";
+import {
+  buildClaudeConnectionMcpServerName,
+  buildCodexConnectionMcpServerName,
+} from "../app-server/codex-thread-config";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
 import { createTempStateDb } from "./sqlite-test-utils";
@@ -34,7 +37,7 @@ import { McpConnectionRegistry } from "../mcp-connections/mcp-connection-registr
 import type { AcpBackendAdapter } from "../app-server/acp-backend-adapter";
 import type { AgentToolCallContext } from "../agent-tools/agent-tool-definition";
 import type { McpGatewayInvocation, McpGatewayTool } from "../mcp-connections/mcp-gateway-catalog";
-import { buildMcpElicitationResponse, createMcpElicitationState, readMcpApprovalPersistence } from "../../renderer/src/features/thread-detail/mcp-elicitation";
+import { buildMcpElicitationResponse, createMcpElicitationState, readMcpApprovalPersistence } from "@pwragent/shared/mcp-elicitation";
 import { nativeCodexMcpApprovalFixture } from "./fixtures/native-codex-mcp-approval";
 
 type McpApprovalEvent = Pick<AgentEvent, "backend"> & { notification: AppServerMcpElicitationRequestNotification };
@@ -140,7 +143,13 @@ describe("backend MCP gateway dispatch", () => {
     vi.spyOn(registryModules(registry).threadMcpConnections, "readThreadMcpConnections").mockResolvedValue({ connectionIds: ["one"], providerServersEnabled: true });
     vi.spyOn(registryModules(registry).threadMcpConnections, "listThreadMcpServers").mockResolvedValue({ backend, threadId: "thread-1", detail: "toolsAndAuthOnly", servers: [] });
     const report = await registry.describeThreadMcpConnections({ backend, threadId: "thread-1" });
-    expect(report.connections[0].serverNameInAgent).toBe(backend === "acp:fixture" ? bridge.name : buildCodexConnectionMcpServerName(bridge));
+    expect(report.connections[0].serverNameInAgent).toBe(
+      backend === "acp:fixture"
+        ? bridge.name
+        : backend === "claude"
+          ? buildClaudeConnectionMcpServerName(bridge)
+          : buildCodexConnectionMcpServerName(bridge),
+    );
   });
 
   it("bounds bridge registration, retains selected order and starts cwd inventory while bridges wait", async () => {
@@ -1080,7 +1089,9 @@ describe("backend MCP gateway dispatch", () => {
     expect(operation.mock.calls.filter(([entry]) => entry.operation === "gateway/tools/call")).toHaveLength(1);
     expect(internals.pendingServerRequests.size).toBe(0);
     const bridge = await registerBridge.mock.results[0].value;
-    expect(bridge.bindThread).toHaveBeenCalledWith("headless-1");
+    expect(bridge.bindThread).toHaveBeenCalledWith("headless-1", {
+      backend: "codex", threadId: "thread-1", granted: false,
+    });
     await registry.close();
     expect(bridge.revoke).toHaveBeenCalled();
   });
@@ -1121,6 +1132,10 @@ describe("backend MCP gateway dispatch", () => {
       mcpAllowlist: [allowed], input: [{ type: "text", text: "Look up the fixture." }],
     });
     expect(registerBridge).toHaveBeenCalledWith("one", undefined, undefined, "codex");
+    const bridge = await registerBridge.mock.results[0].value;
+    expect(bridge.bindThread).toHaveBeenCalledWith("headless-1", {
+      backend: "codex", threadId: "thread-1", granted: true,
+    });
     registryModules(registry).turnState.registerTurn("codex:headless-1:turn-1");
     const call = request("call_mcp_tool", args);
     expect((await internals.handleServerRequest("codex", { ...call, params: { ...call.params, threadId: "headless-1" } })).success).toBe(true);
@@ -2258,13 +2273,13 @@ describe("backend MCP gateway dispatch", () => {
     await registry.setThreadMcpConnections({ backend: "codex", threadId: "thread-1", connectionIds: ["one", "two"] });
     expect(closeThreadSessions).not.toHaveBeenCalled();
     await registry.setThreadMcpConnections({ backend: "codex", threadId: "thread-1", connectionIds: ["two"] });
-    expect(closeThreadSessions).toHaveBeenCalledExactlyOnceWith("thread-1", ["one"]);
+    expect(closeThreadSessions).toHaveBeenCalledExactlyOnceWith("thread-1", ["one"], "codex");
 
     // A failed release is logged; the operator's selection still lands.
     closeThreadSessions.mockRejectedValueOnce(new Error("owner went away"));
     await expect(registry.setThreadMcpConnections({ backend: "codex", threadId: "thread-1", connectionIds: [] }))
       .resolves.toBeDefined();
-    expect(closeThreadSessions).toHaveBeenLastCalledWith("thread-1", ["two"]);
+    expect(closeThreadSessions).toHaveBeenLastCalledWith("thread-1", ["two"], "codex");
     expect((await store.getThreadOverlayState({ backend: "codex", threadId: "thread-1" }))?.mcpConnectionIds ?? []).toEqual([]);
   });
 

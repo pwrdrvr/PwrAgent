@@ -267,7 +267,10 @@ export class MessagingBackendEventRouter {
       if (turnQueueUpdate.queueEntryId && (turnQueueUpdate.status === "started" || turnQueueUpdate.status === "cancelled" || turnQueueUpdate.status === "failed")) {
         const key = `${threadKeyForBackendEvent(event, threadId)}:${turnQueueUpdate.queueEntryId}`;
         await this.context.host().applySharedQueueNoticeEvent(key, {
-          type: "ownerOutcome", outcome: { status: turnQueueUpdate.status, turnId: turnQueueUpdate.turnId },
+          type: "ownerOutcome", outcome: {
+            status: turnQueueUpdate.status, turnId: turnQueueUpdate.turnId,
+            ...(turnQueueUpdate.status === "cancelled" && { reason: turnQueueUpdate.errorMessage }),
+          },
         });
       }
       await this.context.host().reconcileQueuedAgentMessagingOrigin({

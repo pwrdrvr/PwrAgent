@@ -50,7 +50,7 @@ test("renders a Markdown to-do prompt and pastes the copied card as a quote", as
     const card = app.window.getByRole("article", { name: "Find the build memory peak" });
     await expect(card).toBeVisible();
     await card.screenshot({ path: testInfo.outputPath("prompt-collapsed.png") });
-    await card.getByRole("button", { name: "Show the whole proposed prompt", exact: true }).click();
+    await card.getByRole("button", { name: "Show prompt in full", exact: true }).click();
     const region = card.getByRole("region", { name: "Proposed prompt" });
     await expect(region.getByRole("heading", { name: "Goal", exact: true })).toBeVisible();
     await expect(region.locator("strong")).toHaveText("heap usage");

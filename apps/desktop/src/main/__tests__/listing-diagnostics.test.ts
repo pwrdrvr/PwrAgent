@@ -3,6 +3,7 @@ import fc from "fast-check";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { NavigationQueryPage, NavigationQueryRequest } from "@pwragent/shared/contracts/navigation";
 import { NAVIGATION_LIVE_INDEX_RECONCILED_METHOD } from "@pwragent/shared/navigation-query-events";
+import { readNavigationReconciliationDiagnostic } from "@pwragent/shared/navigation-reconciliation-diagnostics";
 import { ListingDiagnostics, listingDiagnostics, listingRequestFields } from "../diagnostics/listing-diagnostics";
 import { NavigationQueryPool } from "../app-server/navigation-query-pool";
 import { NavigationIndexReadPool } from "../app-server/navigation-index-read-pool";
@@ -65,7 +66,8 @@ describe("bounded listing diagnostics", () => {
 
   it("admits only bounded reconciliation evidence on receipt", () => {
     const diagnostics = new ListingDiagnostics();
-    const evidence = { producer: "owner-reconcile", reason: "git-delta", provider: "all", gap: true, proof: "overflow", proofKeys: 120 } as const;
+    const evidence = { producer: "owner-reconcile", reason: "git-delta", provider: "all", gap: true, proof: "overflow", proofKeys: 120,
+      gapSources: ["overlay", "provider"], broadField: "other" } as const;
     expect(diagnostics.publishReconciliation(evidence)).toBeUndefined();
     diagnostics.setEnabled(true);
     const reconciliation = diagnostics.publishReconciliation(evidence)!;
@@ -78,6 +80,10 @@ describe("bounded listing diagnostics", () => {
     expect(clean.notification.params).toEqual(event(reconciliation).notification.params);
     const invalid = diagnostics.receiveReconciliation(event({ ...reconciliation, producer: secret }));
     expect(invalid.notification.params).toMatchObject({ reconciliationDiagnostic: { producer: "unattributed", reason: "unknown" } });
+    expect(diagnostics.snapshot().events[1]?.reconciliation).toMatchObject({ gapSources: ["overlay", "provider"], broadField: "other" });
+    for (const unknown of [{ gapSources: [secret] }, { gapSources: secret }, { broadField: secret }]) {
+      expect(readNavigationReconciliationDiagnostic({ ...reconciliation, ...unknown })).toBeUndefined();
+    }
     expect(diagnostics.snapshot().events.map(({ phase, reconciliation }) => [phase, reconciliation?.producer]))
       .toEqual([["invalidate", "owner-reconcile"], ["receive", "owner-reconcile"], ["receive", "unattributed"]]);
     expect(JSON.stringify(diagnostics.snapshot())).not.toContain(secret);

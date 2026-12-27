@@ -1,9 +1,10 @@
 import { ownerWork } from "./pwf3-owner-work";
+import { ownerAccess } from "./pwf3-full-access";
 import { forgeReply } from "@pwragent/shared/contracts/pwf3-forge-reads";
 import { ForgeReadError, validateForgeReadArgs } from "../pr-status/forge-tool-contract";
 import { parsePullRequestReferenceUrl } from "../pr-status/forge-reference";
 import { isCelestialIconId } from "@pwragent/shared/contracts/celestial";
-import { authenticateMessageOrigin } from "@pwragent/federation/federation-message-origin";
+import { authenticateMessageOrigin, authenticateMessagingOrigin } from "@pwragent/federation/federation-message-origin";
 import { authenticateClaudeReviewSource } from "./review-source";
 import { validateFactoryPeerLocalItemsRequest, validateFactoryPeerPrStatesRequest, validateFactoryPeerStatusRequest, validateFactoryPeerDispatchRequest,
   validateFactoryRemoteAdvanceStepRequest, validateFactoryRemoteOpenPrRequest, validateFactorySetPeerAutopilotModeRequest,
@@ -15,7 +16,7 @@ import type { AsyncLocalStorage } from "node:async_hooks";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { lstat, opendir, realpath } from "node:fs/promises";
 import { resolveReadableLocalFilePath } from "@pwragent/agent-tools/local-file-access";
-import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
+import { CommandError, wallDeadline } from "@pwragent/owner-core/pwf3-command-receipts";
 import { isAppServerBackendKind, projectFederatedLaunchpad, redactLaunchpadAgentDraft, type NavigationLaunchpadAgent } from "@pwragent/shared/contracts/navigation";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { rankedThreadFilter, type Dispatch, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
@@ -29,15 +30,23 @@ import { projectChildSummary, projectWorkspaceFullRow, queueRow, scheduledRow } 
 import { checkHostFilePathSafety, resolveCanonicalPwragentRoots } from "../host-path-safety";
 import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
 import { federationTurnInputSource, type FederationBackendOperations } from "./federation-backend-bridge";
+import { FederationNavigationPageDeltas } from "./federation-navigation-page-deltas";
 import type { FederationFilePullReader } from "./federation-file-pull";
 import type { FederationServices } from "./federation-services";
 import { local, omitUndefinedFields, revision, type DesktopServices } from "./pwf3-desktop-domain-adapter";
 import {
-  boundedBody, operatorText, policy as policyState, type DesktopPlatformServices,
+  boundedBody, operatorText, policy as policyState, type DesktopPlatformServices, type TodoScope,
 } from "./pwf3-desktop-platform-handlers";
 import type { desktopFilePush } from "./pwf3-desktop-resource-adapter";
-import type { ReviewedTodoWorkflow } from "./pwf3-todo-start";
+import { todoRevision, type ReviewedTodoWorkflow } from "./pwf3-todo-start";
+import { ThreadTodoError } from "../thread-todos/thread-todo-service";
+import { ThreadReviewError } from "../thread-reviews/thread-review-service";
+import { isThreadTodoStatus } from "@pwragent/shared/contracts/thread-todos";
+import type { AgentNotificationItem, AgentNotificationsSnapshot } from "@pwragent/shared/contracts/scheduled-thread-actions";
+import { operatorQuestionItemKey, operatorServerRequestItemKey } from "@pwragent/shared/contracts/operator-requests";
 import type { TurnInputViewers } from "./turn-input-viewers";
+import { projectCreatedThread } from "../app-server/pwf3-owner-projections";
+import { projectReply } from "../app-server/pwf3-reply-drift";
 import type { ReadMcpAppRequest } from "@pwragent/shared/contracts/agent";
 
 type Destination = Extract<Dispatch, { tag: "messaging.upload" }>["target"];
@@ -95,6 +104,9 @@ export interface DesktopEngineServices extends Pick<DesktopServices,
   checkoutAction?(viewer: string, request: unknown): unknown;
   handoff(): Handoff | undefined;
   reviewedStart: ReviewedTodoWorkflow;
+  /** A review by ID. A list stops at its display limit, so it cannot say who owns one. */
+  readReview(id: string): import("@pwragent/shared/contracts/thread-reviews").ThreadReview | undefined;
+  listThreadEnvironments: typeof import("../thread-todos/thread-todo-operations").listLocalThreadEnvironments;
   backend: Partial<FederationBackendOperations> & Pick<import("./federation-backend-bridge").FederationBackendOperations,
     "readFactoryPeerLocalItems" | "readFactoryPeerPolicies" | "replaceQueuedMessage" | "materializeDirectoryLaunchpad" | "steerTurn" | "setThreadPin" | "setThreadReaction" | "listSkills" | "listMcpConnections" | "listRecentFileReferences" | "applicationWorkspaceExists">;
   durableTurns?: import("@pwragent/owner-core/durable-turn-request-service").DurableTurnRequestService;
@@ -243,7 +255,11 @@ export function bindDesktopFiles(desktop: DesktopEngineServices): DesktopPlatfor
 
 function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["git"] {
   const { registry, backend } = desktop;
-  async function snapshot(thread: ReturnType<typeof local>, url: string) {
+  async function snapshot(
+    thread: ReturnType<typeof local>,
+    url: string,
+    options?: { method?: "squash" | "merge" | "rebase"; bypassChecks?: boolean },
+  ) {
     const ref = parsePullRequestReferenceUrl(url);
     if (!ref) throw new CommandError(E.ERR_CONFLICT);
     const refreshed = await requireFn(backend.refreshThreadPullRequests)({
@@ -253,13 +269,21 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
       && p.repo === ref.repo && p.number === ref.number);
     if (!pr?.headSha || !pr.baseSha || refreshed.backend !== thread.backend || refreshed.threadId !== thread.threadId
       || refreshed.providerAvailable === false) throw new CommandError(E.ERR_CONFLICT);
+    const method = options?.method ?? "squash";
+    const bypass = options?.bypassChecks === true;
+    const queueEnqueue = !bypass && Boolean(pr.mergeQueue && pr.mergeQueue.state !== "merged_by_queue");
+    const methodAllowed = queueEnqueue
+      || ((ref.kind !== "gitlab" || method !== "rebase")
+        && (!pr.allowedMergeMethods || pr.allowedMergeMethods.includes(method)));
+    const protectionReady = bypass
+      ? ref.kind === "github" && !pr.githubStack && pr.viewerCanMergeAsAdmin === true
+      : pr.mergeProtectionBlocked !== true || queueEnqueue;
     return {
       repository: ref.org + "/" + ref.repo, pr: ref.number, head: pr.headSha, base: pr.baseSha,
       ready: refreshed.provider === ref.provider && !refreshed.skippedReason && !refreshed.shortCircuited
         && refreshed.refreshStarted !== false && (ref.kind !== "github" || refreshed.ghAvailable !== false)
         && pr.lifecycleState === "open" && pr.reviewState !== "draft" && pr.mergeState === "mergeable"
-        && pr.checkState === "passing" && !pr.checksStillRunning && pr.viewerCanMerge === true
-        && (!pr.allowedMergeMethods || pr.allowedMergeMethods.includes("squash")),
+        && pr.viewerCanMerge === true && methodAllowed && protectionReady,
     };
   }
   return {
@@ -280,7 +304,7 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
           }
         }
         omitNull(reply);
-        return forgeReply.parse(reply, "encode", []).value;
+        return projectReply("git.forge", forgeReply, reply).value;
       } catch (error) {
         if (error instanceof ForgeReadError) return { error: { code: error.code, message: error.message } };
         throw error;
@@ -301,7 +325,15 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
       if (!("gitThread" in request)) unsupported();
       const thread = local(request.gitThread);
       const gitPolicy = omitUndefinedFields(await requireFn(backend.readThreadPullRequestMergeV1)(thread));
-      return { gitPolicy, ...(request.url && { snapshot: await snapshot(thread, request.url) }) };
+      return {
+        gitPolicy,
+        ...(request.url && {
+          snapshot: await snapshot(thread, request.url, {
+            ...(request.method && { method: request.method }),
+            ...(request.bypassChecks && { bypassChecks: true }),
+          }),
+        }),
+      };
     },
     heldWakes: request => requireFn(backend.listProjectHeldWakeups)(request),
     drift: request => requireFn(backend.checkThreadBranchDrift)(request),
@@ -331,17 +363,20 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
     automation: request => requireFn(backend.setProjectForgeAutomation)(request),
     resolveWake: request => requireFn(backend.resolveProjectHeldWakeups)(request),
     async squashMerge(request, caller) {
-      if (!("gitThread" in request) || request.strategy !== "squash") return undefined;
+      if (!("gitThread" in request)) return undefined;
+      const method = request.method ?? request.strategy;
+      const bypassChecks = request.bypassChecks === true;
       const thread = local(request.gitThread);
-      const current = await snapshot(thread, request.url);
+      const current = await snapshot(thread, request.url, { method, bypassChecks });
       if (!current.ready || current.repository !== request.repository || current.pr !== request.pr
         || current.head !== request.expectedHead || current.base !== request.expectedBase) {
         return { gitMerge: { ok: false, message: "Pull request changed or is no longer ready to merge." } };
       }
       const gitMerge = await requireFn(backend.mergeThreadPullRequestV1)({
-        ...thread, url: request.url, method: request.strategy,
+        ...thread, url: request.url, method,
         ...(request.rememberMethod !== undefined && { rememberMethod: request.rememberMethod }),
-      }, { deadlineAt: caller.deadlineAt, expectedHeadSha: current.head });
+        ...(bypassChecks && { bypassChecks: true }),
+      }, { deadlineAt: wallDeadline(caller), expectedHeadSha: current.head });
       return { gitMerge: omitUndefinedFields(gitMerge) };
     },
     expectBranch: request => requireFn(backend.updateThreadExpectedBranch)(request),
@@ -398,10 +433,10 @@ function bindWorkspacePorts(desktop: DesktopEngineServices): DesktopPlatformServ
     detach: request => requireFn(backend.detachDirectoryFromThread)(request),
       async materialize({ dirId, launchpad, input, messageOrigin, resolveInput, clearDeveloperInstructions, collaborationMode, ...settings }, caller) {
         if (!caller.threadAuthority) throw new CommandError(E.ERR_SCOPE_DENIED);
-        const { clearSkillProfile, ...draft } = launchpad ?? {};
+        const { clearSkillProfile, fullAccess: _fullAccess, ...draft } = launchpad ?? {};
         const sourceInstanceId = caller.authenticatedOrigin;
         const text = input === undefined ? undefined : [{ type: "text" as const, text: input }];
-        const { scheduledAction, ...created } = await requireFn(backend.materializeDirectoryLaunchpad)({
+        const { scheduledAction, ...local } = await requireFn(backend.materializeDirectoryLaunchpad)({
           ...settings, directoryKey: dirId, input: text,
           reviewTarget: settings.reviewTarget?.type === "commit"
             ? { ...settings.reviewTarget, title: settings.reviewTarget.title ?? null } : settings.reviewTarget,
@@ -412,7 +447,7 @@ function bindWorkspacePorts(desktop: DesktopEngineServices): DesktopPlatformServ
             ...draft, backend: launchpad.backend, directoryKey: dirId, prompt: input ?? "",
             directoryKind: launchpad.directoryKind, directoryLabel: launchpad.directoryLabel,
             createdAt: launchpad.createdAt, updatedAt: launchpad.updatedAt,
-            workMode: launchpad.workMode, executionMode: launchpad.executionMode,
+            workMode: launchpad.workMode, executionMode: launchpad.fullAccess ? "full-access" : launchpad.executionMode,
             ...(clearSkillProfile && { codexSkillProfileId: null }),
           },
         }, {
@@ -420,6 +455,7 @@ function bindWorkspacePorts(desktop: DesktopEngineServices): DesktopPlatformServ
           sourceInstanceId, messageOrigin, resolveInput: resolveInput ?? (text && (async () => text)),
           turnInputSource: federationTurnInputSource(sourceInstanceId, messageOrigin, true),
         });
+        const created = projectCreatedThread("launchpad.materialize", local);
         if (!scheduledAction) return omitUndefinedFields(created);
         const { id, kind, origin, status, scheduledFor, createdAt, updatedAt } = scheduledAction;
         return omitUndefinedFields({ ...created, scheduledAction: { id, kind, origin, status, scheduledFor, createdAt, updatedAt } });
@@ -488,10 +524,9 @@ function scheduledPayload(thread: ThreadKey, write: NonNullable<Infer<typeof com
   viewer: string) {
   const { turn, review } = write;
   if (turn) {
-    if (turn.executionMode === "full-access" || turn.sandbox === "danger-full-access" || turn.steerFallbackInputSource) {
-      throw new CommandError(E.ERR_SCOPE_DENIED);
-    }
-    return { turn: { ...turn, ...(turn.messageOrigin && { messageOrigin: authenticateMessageOrigin({
+    const { messagingOrigin, ...settings } = turn;
+    if (messagingOrigin) return { turn: { ...settings, messageOrigin: authenticateMessagingOrigin(messagingOrigin, viewer) } };
+    return { turn: { ...settings, ...(turn.messageOrigin && { messageOrigin: authenticateMessageOrigin({
       messageOrigin: turn.messageOrigin, sourceInstanceId: viewer,
     }) }) } };
   }
@@ -507,7 +542,7 @@ function scheduledPayload(thread: ThreadKey, write: NonNullable<Infer<typeof com
 // An edit can fit in its RPC and still make the combined action impossible
 // to read. Reserve space for the collection header and owner status changes.
 function checkScheduleSize(action: Parameters<typeof scheduledRow>[0]) {
-  if (encodeCbor(scheduledRow(action)).length > 240 * 1024) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+  if (encodeCbor(scheduledRow(action, true)).length > 240 * 1024) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
 }
 
 function bindTurnPorts(desktop: DesktopEngineServices): DesktopPlatformServices["turns"] {
@@ -632,70 +667,155 @@ function bindTurnPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
   };
 }
 
+/** Whether this owner lists the notice on that thread, in the sections `pick` names. */
+async function listsNotice(
+  desktop: DesktopEngineServices, thread: ReturnType<typeof local>, id: string,
+  pick: (snapshot: AgentNotificationsSnapshot) => readonly AgentNotificationItem[],
+) {
+  const result = await desktop.notices({ action: "snapshot" });
+  return result.ok && pick(result.snapshot).some(notice => notice.id === id && !notice.federationTarget
+    && notice.backend === thread.backend && notice.threadId === thread.threadId);
+}
+
+// Both services check a request before they write. Their own errors are
+// refusals. Any other error leaves the outcome uncertain.
+async function refusable(effect: () => boolean | Promise<boolean>) {
+  try {
+    return await effect();
+  } catch (error) {
+    if (error instanceof ThreadTodoError || error instanceof ThreadReviewError) return false;
+    throw error;
+  }
+}
+
 function bindTodoPorts(desktop: DesktopEngineServices): DesktopPlatformServices["todos"] {
   const { reviews } = desktop;
+  // The services find a card by ID alone, so check the thread and revision the
+  // caller named. Each write then passes on the revision, which the service
+  // compares again under its write lock.
+  const currentCard = (scope: TodoScope, id: string, expected: Uint8Array) => {
+    if (scope.kind !== "thread") return undefined;
+    const card = desktop.reviewedStart.get(id);
+    return card.backend === scope.thread.backend && card.threadId === scope.thread.threadId
+      && todoRevision(card.updatedAt).equals(expected) ? card : undefined;
+  };
+  const autoFix = (thread: Parameters<typeof reviews.readReviewAutoFix>[0]) => {
+    const { status } = reviews.readReviewAutoFix(thread);
+    return { enabled: status.armedTurnIds.length > 0, version: JSON.stringify(status) };
+  };
   return {
     async reviews(scope) {
       if (scope.kind === "thread") return reviews.listReviews({ ...local(scope.thread), status: "all" }).reviews;
       return reviews.listReviews({ status: "all" }).reviews;
     },
     async environment(thread) {
-      const response = await reviews.listDispatchEnvironments({ id: thread.threadId } as Parameters<typeof reviews.listDispatchEnvironments>[0]);
-      const environments = (response as { environments?: Array<{ id: string }> }).environments ?? [];
-      return { id: thread.threadId, status: environments.length ? "available" : "none", version: JSON.stringify(environments.map(e => e.id)) };
+      // Older callers put a card ID here, so a card with this ID answers first.
+      const { environments, defaultEnvironmentId } = await reviews.listDispatchEnvironments({ id: thread.threadId })
+        .catch((error: unknown) => {
+          if (error instanceof ThreadTodoError && error.code === "not_found") return desktop.listThreadEnvironments(local(thread));
+          throw error;
+        });
+      return {
+        id: thread.threadId,
+        status: environments.length ? "available" : "none",
+        version: JSON.stringify([environments.map(e => e.id), defaultEnvironmentId ?? null]),
+      };
     },
-    async autoFix(thread) {
-      const { status } = reviews.readReviewAutoFix(thread);
-      return { enabled: status.armedTurnIds.length > 0, version: JSON.stringify(status) };
-    },
-    async write({ itemId, status }) {
-      reviews.resolveTodo({ id: itemId, status: status === "dismissed" ? "dismissed" : "done" });
+    autoFix: async thread => autoFix(thread),
+    write: ({ scope, itemId, revision: expected, title, status }) => refusable(() => {
+      const card = currentCard(scope, itemId, expected);
+      // The owner cannot rename a card, so refuse a new title instead of dropping it.
+      if (title !== card?.title || !isThreadTodoStatus(status)) return false;
+      return reviews.resolveTodo({ id: itemId, status }, card.updatedAt).todo.status === status;
+    }),
+    review: ({ scope, reviewId, revision: expected, status }) => refusable(() => {
+      if (scope.kind !== "thread" || (status !== "open" && status !== "handled" && status !== "dismissed")) return false;
+      const { backend, threadId } = local(scope.thread);
+      const review = desktop.readReview(reviewId);
+      if (review?.backend !== backend || review.threadId !== threadId
+        || !revision([review.id, review.updatedAt]).equals(expected)) return false;
+      reviews.updateReview({ id: reviewId, status }, review.updatedAt);
       return true;
-    },
-    async review({ reviewId, status }) {
-      reviews.updateReview({
-        id: reviewId,
-        status: status === "dismissed" ? "dismissed" : status === "open" ? "open" : "handled",
-      } as Parameters<typeof reviews.updateReview>[0]);
+    }),
+    resolve: ({ scope, itemId, revision: expected }) => refusable(() => {
+      const card = currentCard(scope, itemId, expected);
+      if (!card) return false;
+      reviews.resolveTodo({ id: itemId, status: "done" }, card.updatedAt);
       return true;
-    },
-    async resolve({ itemId }) {
-      reviews.resolveTodo({ id: itemId, status: "done" });
+    }),
+    batch: ({ scope, items }) => refusable(() => {
+      const seen = new Map<string, number>();
+      for (const item of items) {
+        const card = currentCard(scope, item.itemId, item.revision);
+        if (!card) return false;
+        seen.set(card.id, card.updatedAt);
+      }
+      const { todos, failed } = reviews.resolveTodosBatch(
+        { items: items.map(item => ({ id: item.itemId, status: "done" })) },
+        seen,
+        { atomic: true },
+      );
+      if (!failed) return true;
+      // Some cards are settled and some are not, which neither outcome describes.
+      if (todos.length) throw new Error("The owner settled only part of the batch.");
+      return false;
+    }),
+    check: ({ scope, itemId, revision: expected, checked }) => refusable(() => {
+      const split = itemId.indexOf(":");
+      const id = split >= 0 ? itemId.slice(0, split) : itemId;
+      const stepId = split >= 0 ? itemId.slice(split + 1) : itemId;
+      const card = currentCard(scope, id, expected);
+      if (!card) return false;
+      reviews.setItemChecked({ id, itemId: stepId, checked }, card.updatedAt);
       return true;
-    },
-    async batch({ items }) {
-      reviews.resolveTodosBatch({ items: items.map(i => ({ id: i.itemId, status: "done" })) });
+    }),
+    project: ({ scope, itemId, revision: expected, projectKey }, caller) => refusable(async () => {
+      const card = currentCard(scope, itemId, expected);
+      if (!card) return false;
+      await reviews.setProject({ id: itemId, projectKey }, card.updatedAt, () => {
+        try {
+          caller.recheck?.();
+        } catch (error) {
+          throw new ThreadTodoError("conflict", error instanceof Error ? error.message : String(error));
+        }
+      });
       return true;
-    },
-    async check({ itemId, checked }) {
-      const [id, stepId = itemId] = itemId.split(":");
-      reviews.setItemChecked({ id, itemId: stepId, checked });
+    }),
+    access: ({ scope, itemId, revision: expected, peerId, enabled }, caller) => refusable(() => {
+      // A card has one access setting. The owner cannot hold it for another peer.
+      const card = currentCard(scope, itemId, expected);
+      if (peerId !== caller.authenticatedOrigin || !card) return false;
+      reviews.setAccess({ id: itemId, executionMode: enabled ? "auto" : "default" }, card.updatedAt);
       return true;
-    },
-    async project({ itemId, projectKey }) {
-      await reviews.setProject({ id: itemId, projectKey });
-      return true;
-    },
-    async access({ itemId, enabled }) {
-      reviews.setAccess({ id: itemId, executionMode: enabled ? "auto" : "default" });
-      return true;
-    },
-    async action({ itemId }) {
-      await reviews.runAction({ id: itemId });
-      return true;
-    },
+    }),
+    action: ({ scope, itemId, revision: expected, actionId }) => refusable(async () => {
+      const card = currentCard(scope, itemId, expected);
+      const action = card?.action;
+      // Starting a thread needs the reviewed form, which names the prompt and access seen.
+      if (!action || action.type !== actionId || action.type === "start_thread") return false;
+      return (await reviews.runAction({ id: itemId }, card.updatedAt)).todo.status === "done";
+    }),
     reviewedStart: desktop.reviewedStart,
-    async plan({ scope, plan }) {
+    // The item and revision name the open plan card to replace. With none open, they are not read.
+    plan: ({ scope, itemId, revision: expected, plan }, caller) => refusable(async () => {
       if (scope.kind !== "thread") return false;
       const lines = plan.split("\n").map(l => l.trim()).filter(Boolean);
-      const [title = "Plan", ...items] = lines;
-      await reviews.raisePlan({ ...local(scope.thread), title, items: items.length ? items : [title] });
+      const [title, ...items] = lines;
+      if (!title) return false;
+      await reviews.raisePlan({ ...local(scope.thread), title, items: items.length ? items : [title] }, () => {
+        try {
+          caller.recheck?.();
+        } catch (error) {
+          throw new ThreadTodoError("conflict", error instanceof Error ? error.message : String(error));
+        }
+      }, open => open.id === itemId && todoRevision(open.updatedAt).equals(expected));
       return true;
-    },
-    async disarm({ scope, itemId }) {
+    }),
+    async disarm({ scope, itemId, revision: expected }) {
       if (scope.kind !== "thread") return false;
-      reviews.disarmReviewAutoFix({ ...local(scope.thread), turnId: itemId });
-      return true;
+      const thread = local(scope.thread);
+      if (!policyState(autoFix(thread)).revision.equals(expected)) return false;
+      return reviews.disarmReviewAutoFix({ ...thread, turnId: itemId }).disarmed;
     },
     deploy: unsupported,
     acknowledge: unsupported,
@@ -791,18 +911,25 @@ function bindFactoryPorts(
     if (!match?.repositoryKey) throw new CommandError(E.ERR_SCOPE_DENIED);
     return match.repositoryKey;
   }
+  function validated<T>(parse: () => T): T {
+    try {
+      return parse();
+    } catch {
+      throw new CommandError(E.ERR_INVALID_REQUEST);
+    }
+  }
   return {
     status(request, caller) {
-      return requireFn(desktop.backend.readFactoryPeerStatus)(validateFactoryPeerStatusRequest(request),
-        { signal: caller.signal, deadlineAt: caller.deadlineAt }, caller.authenticatedOrigin);
+      return requireFn(desktop.backend.readFactoryPeerStatus)(validated(() => validateFactoryPeerStatusRequest(request)),
+        { signal: caller.signal, deadlineAt: wallDeadline(caller) }, caller.authenticatedOrigin);
     },
     dispatch(request, caller) {
       return requireFn(desktop.backend.dispatchFactoryPeerThread)(validateFactoryPeerDispatchRequest(request),
-        { signal: caller.signal, deadlineAt: caller.deadlineAt }, caller.authenticatedOrigin);
+        { signal: caller.signal, deadlineAt: wallDeadline(caller) }, caller.authenticatedOrigin);
     },
     configure(request, caller) {
       return requireFn(desktop.backend.configureFactoryPeer)(validateFactoryPeerConfigureRequest(request),
-        { signal: caller.signal, deadlineAt: caller.deadlineAt }, caller.authenticatedOrigin);
+        { signal: caller.signal, deadlineAt: wallDeadline(caller) }, caller.authenticatedOrigin);
     },
     async items(projectKey, { authenticatedOrigin }) {
       const repository = await project(projectKey, authenticatedOrigin);
@@ -828,11 +955,11 @@ function bindFactoryPorts(
         .map(p => ({ enabled: p.effectiveMode !== "off", version: JSON.stringify(p) }));
     },
     peerItems: (request, options) => requireFn(desktop.backend.readFactoryPeerLocalItems)(
-      validateFactoryPeerLocalItemsRequest(request), options),
+      validated(() => validateFactoryPeerLocalItemsRequest(request)), options),
     peerPulls: (request, options) => requireFn(desktop.backend.readFactoryPeerPrStates)(
-      validateFactoryPeerPrStatesRequest(request), options),
+      validated(() => validateFactoryPeerPrStatesRequest(request)), options),
     peerPolicies: (request, options) => requireFn(desktop.backend.readFactoryPeerPolicies)(
-      validateFactoryPeerPoliciesRequest(request), options),
+      validated(() => validateFactoryPeerPoliciesRequest(request)), options),
     advance: (request, options) => requireFn(desktop.backend.advanceFactoryLocalStep)(
       validateFactoryRemoteAdvanceStepRequest(request), options),
     open: (request, options) => requireFn(desktop.backend.openFactoryLocalPullRequest)(
@@ -868,7 +995,7 @@ export async function readCheckoutViews(
   throw new CommandError(E.ERR_ITEM_TOO_LARGE);
 }
 
-function bindCheckoutPorts(desktop: DesktopEngineServices, owner: string): DesktopPlatformServices["checkout"] {
+function bindCheckoutPorts(desktop: DesktopEngineServices): DesktopPlatformServices["checkout"] {
   const act = (viewer: string, payload: unknown) => {
     if (!desktop.checkoutAction) unsupported();
     return desktop.checkoutAction(viewer, payload);
@@ -885,52 +1012,6 @@ function bindCheckoutPorts(desktop: DesktopEngineServices, owner: string): Deskt
         if (match) return { id: match.allocationId, status: "active", version: match.generation };
       }
       return { id: allocation.allocationId, status: "ended", version: String(allocation.generation) };
-    },
-    async request(input, caller) {
-      const res = await act(caller.authenticatedOrigin, {
-        kind: "request", resourceId: input.resourceId, units: input.units,
-        expectedDurationMs: Number(input.durationMs), idempotencyKey: caller.workId,
-      }) as { allocation?: { allocationId: string; generation: number; deadlineAt: number }; status?: string } | undefined;
-      const alloc = res?.allocation;
-      if (!alloc) return undefined;
-      return {
-        allocationId: alloc.allocationId, authority: owner, holder: input.holder,
-        generation: BigInt(alloc.generation), expiry: BigInt(alloc.deadlineAt),
-      };
-    },
-    async extend(allocation, expiry, caller) {
-      const res = await act(caller.authenticatedOrigin, {
-        kind: "extend", allocationId: allocation.allocationId,
-        generation: Number(allocation.generation), deadlineAt: Number(expiry), idempotencyKey: caller.workId,
-      }) as { allocation?: { allocationId: string; generation: number; deadlineAt: number } } | undefined;
-      const alloc = res?.allocation;
-      if (!alloc) return undefined;
-      return {
-        allocationId: alloc.allocationId, authority: owner, holder: allocation.holder,
-        generation: BigInt(alloc.generation), expiry: BigInt(alloc.deadlineAt),
-      };
-    },
-    async release(allocation, caller) {
-      const res = await act(caller.authenticatedOrigin, {
-        kind: "release", allocationId: allocation.allocationId,
-        generation: Number(allocation.generation), idempotencyKey: caller.workId,
-      }) as { status?: string } | undefined;
-      return res?.status === "ended" || res?.status === "released" || res !== undefined;
-    },
-    async cancel(requestId, caller) {
-      await act(caller.authenticatedOrigin, { kind: "cancel_request", queueEntryId: requestId, idempotencyKey: caller.workId });
-      return true;
-    },
-    async delegate(allocation, delegate, caller) {
-      const res = await act(caller.authenticatedOrigin, {
-        kind: "delegate", allocationId: allocation.allocationId,
-        generation: Number(allocation.generation), delegate, idempotencyKey: caller.workId,
-      }) as { allocation?: { allocationId: string; generation: number; deadlineAt: number } } | undefined;
-      const alloc = res?.allocation;
-      return alloc ? {
-        allocationId: alloc.allocationId, authority: owner, holder: delegate,
-        generation: BigInt(alloc.generation), expiry: BigInt(alloc.deadlineAt),
-      } : undefined;
     },
   };
 }
@@ -980,6 +1061,7 @@ function bindHostPorts(desktop: DesktopEngineServices, owner: string): DesktopPl
 
 export function buildDesktopPlatformServices(params: {
   owner: string;
+  workspaceSession?: (viewer: string) => AbortSignal | undefined;
   desktop: DesktopEngineServices;
   services: FederationServices;
   isThreadServices: (s: FederationServices) => s is import("./pwf3-desktop-engine").DesktopThreadServices;
@@ -991,6 +1073,7 @@ export function buildDesktopPlatformServices(params: {
   const { owner, desktop, services, isThreadServices, pty, leaseTarget, input, upload } = params;
   const { registry, backend } = desktop;
   const git = bindGitPorts(desktop);
+  const pinPages = new FederationNavigationPageDeltas({ shiftedPinContinuations: true });
   const handoff = (automated?: boolean) => {
     if (automated) assertDesktopProviderAutomationAllowed({ provider: "codex", callerOrigin: "federated_agent" });
     const svc = desktop.handoff();
@@ -1000,11 +1083,11 @@ export function buildDesktopPlatformServices(params: {
   return {
     ...desktop,
     work: ownerWork(desktop),
-    ownerState: topic => desktop.ownerState?.(topic) ?? unsupported(),
+    ownerState: (topic, after) => desktop.ownerState?.(topic, after) ?? unsupported(),
     input,
     workspacePage: desktop.workspacePage ?? (backend.getNavigationQueryPage
       ? async (selector, caller) => {
-        const result = await backend.getNavigationQueryPage!({
+        const request = {
           protocol: 2,
           consumer: selector.consumer,
           query: selector.query,
@@ -1016,12 +1099,31 @@ export function buildDesktopPlatformServices(params: {
             ? { kind: "directory", key: selector.anchor.key } : { kind: "thread", ref: local(selector.anchor) } }),
           ...(selector.retainedRange && { retainedRange: selector.retainedRange }),
           ...(selector.completeBaselineRevision && { completeBaselineRevision: selector.completeBaselineRevision }),
-        } as unknown as Parameters<NonNullable<FederationBackendOperations["getNavigationQueryPage"]>>[0], { signal: caller.signal });
+        } as unknown as Parameters<NonNullable<FederationBackendOperations["getNavigationQueryPage"]>>[0];
+        const session = selector.ownerPageBase !== undefined ? params.workspaceSession?.(caller.authenticatedOrigin) : undefined;
+        const result = await backend.getNavigationQueryPage!(request, { signal: caller.signal });
         const limit = selector.pageSize ?? 100;
         if (result.entries.length + (result.directories?.length ?? 0) + (result.modelGroups?.length ?? 0) > limit) {
           throw new CommandError(E.ERR_ITEM_TOO_LARGE);
         }
-        const threads = result.entries.map(entry => projectWorkspaceFullRow(entry.row, {
+        // Fingerprint only the authorized page. An unchanged answer covers
+        // the whole group and must leave the previous page tokens intact.
+        const offered = session && !session.aborted && !result.unchanged && result.entries.length
+          ? pinPages.encode(caller.authenticatedOrigin, session, { ...request, ownerPageBase: selector.ownerPageBase }, result)
+          : undefined;
+        const patch = offered?.ownerPagePatch;
+        const ownerPagePatch: QueryResult<"navigation.workspace">["ownerPagePatch"] = patch && {
+          token: patch.token,
+          ...(patch.base && { delta: {
+            base: patch.base,
+            slots: result.entries.map((_, i): number | [number, string] => {
+              const prior = patch.slots?.[i] ?? i;
+              const order = patch.orderKeys?.[i];
+              return order === undefined ? prior : [prior, order];
+            }),
+          } }),
+        };
+        const threads = (offered ?? result).entries.map(entry => projectWorkspaceFullRow(entry.row, {
           orderKey: entry.orderKey,
           siblingOrder: entry.siblingOrder,
           attentionRank: entry.attentionRank,
@@ -1057,7 +1159,9 @@ export function buildDesktopPlatformServices(params: {
               version: 1 as const, directories: result.directoryGitProof.directories.map(([key, hash]): [string, string] => [key, hash]),
             } : undefined,
           } : undefined,
-          revision: result.generation,
+          // Relays and viewers through 1.6.39 require an unchanged page's
+          // revision to echo the baseline. It has no cursor to continue.
+          revision: result.unchanged ? result.countsRevision : result.generation,
           ownerEpoch: result.ownerEpoch,
           nextCursor: result.nextCursor,
           unchanged: result.unchanged,
@@ -1073,6 +1177,7 @@ export function buildDesktopPlatformServices(params: {
           modelGroups,
           rangeUnchanged: result.rangeUnchanged,
           rangeStart: result.rangeStart,
+          ownerPagePatch,
         });
       } : undefined),
     launchpadConfig: desktop.launchpadConfig ?? (backend.getNavigationLaunchpadConfig
@@ -1235,7 +1340,9 @@ export function buildDesktopPlatformServices(params: {
           serverRequests: desktop.questions.listPending(thread),
         };
       },
-      async reply({ backend: b, threadId, text }) {
+      async reply({ backend: b, threadId, requestId, text }) {
+        const { questions } = desktop.questions.list({ backend: b, threadId });
+        if (!questions.some(question => question.messageId === requestId)) return false;
         await desktop.questions.reply({ backend: b, threadId, input: [{ type: "text", text }] });
         return true;
       },
@@ -1246,17 +1353,26 @@ export function buildDesktopPlatformServices(params: {
         if (!result.ok) throw new CommandError(E.ERR_INTERNAL);
         return result.snapshot;
       },
-      async seen({ requestId }) {
-        desktop.questions.markSeen({ keys: [requestId] });
+      async seen({ backend: b, threadId, requestId }) {
+        // The owner stores a mark under the item's own key, not the ID the viewer lists.
+        const thread = { backend: b, threadId };
+        const key = desktop.questions.list(thread).questions.some(question => question.messageId === requestId)
+          ? operatorQuestionItemKey(b, threadId, requestId)
+          : desktop.questions.listPending(thread).some(({ notification }) => notification.params.requestId === requestId)
+            ? operatorServerRequestItemKey(b, threadId, requestId) : undefined;
+        if (!key) return false;
+        desktop.questions.markSeen({ keys: [key] });
         return true;
       },
-      async dismiss({ requestId }) {
-        const result = await desktop.notices({ action: "dismiss", id: requestId });
-        return result.ok;
+      async dismiss({ requestId, ...thread }) {
+        if (!await listsNotice(desktop, thread, requestId, ({ unread, earlier }) => [...unread, ...earlier])) return false;
+        return (await desktop.notices({ action: "dismiss", id: requestId })).ok;
       },
-      async manage({ requestId, enabled }) {
-        const result = await desktop.notices(enabled ? { action: "snapshot" } : { action: "cancel", id: requestId });
-        return result.ok;
+      async manage({ requestId, enabled, ...thread }) {
+        // A cancelled notice cannot be scheduled again from here.
+        if (enabled || !await listsNotice(desktop, thread, requestId,
+          ({ scheduled }) => scheduled.filter(({ status }) => status === "scheduled" || status === "held"))) return false;
+        return (await desktop.notices({ action: "cancel", id: requestId })).ok;
       },
     },
     handoff: {
@@ -1266,9 +1382,10 @@ export function buildDesktopPlatformServices(params: {
       async import(req, caller) {
         return omitUndefinedFields(await handoff(req.automatedInitiator).receive(caller.authenticatedOrigin, req));
       },
-      async send({ threadId, backend: b, ...req }) {
+      async send({ threadId, backend: b, continuation, ...req }) {
         return omitUndefinedFields(await handoff(req.automatedInitiator).send({
           ...req, sourceBackend: b, sourceThreadId: threadId,
+          ...(continuation && { continuation: ownerAccess(continuation) }),
         }));
       },
     },
@@ -1297,11 +1414,14 @@ export function buildDesktopPlatformServices(params: {
           { platform: req.platform, channelId: req.channelId, ...(req.bindingId ? { bindingId: req.bindingId } : {}) },
           { input: req.input, ...(req.resources ? { resources: req.resources } : {}) },
         ) : unsupported(),
+      unbind: (req, caller) => requireFn(backend.revokeThreadMessagingBindingV1)(
+        req, { requesterInstanceId: caller.authenticatedOrigin },
+      ),
       upload,
     },
     factory: bindFactoryPorts(desktop, git),
     research: bindResearchPorts(desktop),
-    checkout: bindCheckoutPorts(desktop, owner),
+    checkout: bindCheckoutPorts(desktop),
     host: bindHostPorts(desktop, owner),
     ...(desktop.outpostHost && {
       outpost: {

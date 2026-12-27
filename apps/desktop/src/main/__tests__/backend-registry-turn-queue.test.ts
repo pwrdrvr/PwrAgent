@@ -1399,7 +1399,7 @@ describe("DesktopBackendRegistry", () => {
           if (state === "completion-failed") read.mockRejectedValueOnce(new Error("Origin read failed"));
           const request = { backend: "codex" as const, threadId: "thread-1", expectedTurnId: "turn-1",
             requestId: "accepted", input: text(`Steer ${suffix}`) };
-          const origin = { kind: "messaging" as const };
+          const origin = { kind: "messaging" as const, fullAccessCleared: true as const };
           const first = registry.steerTurn(request, origin);
           try {
             await waitForCondition(() => steer.mock.calls.length === 1);

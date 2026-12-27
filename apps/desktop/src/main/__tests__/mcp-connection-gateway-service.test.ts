@@ -2550,7 +2550,7 @@ describe("McpConnectionGatewayService", () => {
     for (const grant of internals.grants.values()) {
       expect(grant.threadId).toBe(scopeKey);
     }
-    expect(internals.threadRegistrations.has(`${conn.id}:${scopeKey}`)).toBe(false);
+    expect(internals.threadRegistrations.size).toBe(0);
 
     // Closing the first session revokes only its own grant; the second stays live.
     await first.close();

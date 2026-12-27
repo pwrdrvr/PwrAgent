@@ -1,3 +1,4 @@
+import type { ThreadLinkRef } from "../../packages/shared/src/contracts/thread-link";
 import type { Computer, Work } from "./dashboard";
 import type { GatewayWindow, RemoteOwner } from "./gateway";
 
@@ -7,7 +8,13 @@ export type View = {
   state: string;
   window?: Pick<GatewayWindow, "local" | "owners">;
   items: ReadonlyMap<string, Work>;
+  /** When its connection was lost. */
+  lost?: number;
 };
+
+/** After this long, a pairing's own rows give way to a gateway that is live. */
+export const awayLimit = 90000;
+const away = (view: View) => view.state !== "Live" && view.lost !== undefined && Date.now() - view.lost >= awayLimit;
 
 /**
  * The computer a paired gateway says it is, when its build can say. A pairing
@@ -31,6 +38,8 @@ function rank(view: View, owner: RemoteOwner | undefined) {
  * One row per thread across every pairing. A pairing with the owner itself
  * comes first, and keeps its rows while it reconnects. Otherwise use the
  * gateway that can do the most, then the order the computers were paired in.
+ * Rows from before a connection was lost stay until something live answers for
+ * their computer. Then they could only bring back what it has removed.
  */
 export function combine(views: readonly View[]): Work[] {
   if (views.length === 1) return [...views[0]!.items.values()];
@@ -39,9 +48,16 @@ export function combine(views: readonly View[]): Work[] {
   // same provider thread, created at the same moment, is the same thread.
   const unnamed = new Set<string>();
   const created = (item: Work) => JSON.stringify([item.backend, item.id, item.created]);
+  const answered = new Set<string>();
   for (const view of views) {
-    const local = identity(view);
+    if (view.state !== "Live") continue;
+    answered.add(identity(view));
+    for (const [id, owner] of view.window?.owners ?? []) if (owner.state === "included") answered.add(id);
+  }
+  for (const view of views) {
+    const local = identity(view), lapsed = away(view);
     for (const item of view.items.values()) {
+      if ((item.remote ? view.state !== "Live" : lapsed) && answered.has(item.remote ?? local)) continue;
       if (!view.window && item.created) unnamed.add(created(item));
       const key = JSON.stringify([item.remote ?? local, item.backend, item.id]);
       const next = item.remote ? rank(view, view.window?.owners.get(item.remote)) : Infinity;
@@ -74,6 +90,28 @@ export function through<T extends View>(views: readonly T[]) {
 /** The pairing that is this computer, if the phone has one. */
 export function pairedWith<T extends View>(views: readonly T[], id: string) {
   return views.find(view => view.window?.local === id);
+}
+
+/**
+ * Where a thread link leads from this phone, or undefined when no pairing
+ * reaches that computer. A link that names no computer means the one that
+ * wrote it. The link never grants anything: the owner authorizes every read.
+ */
+export function linked<T extends View>(views: readonly T[], from: { host: Computer; remote?: string }, ref: ThreadLinkRef) {
+  const own = views.find(view => view.host === from.host);
+  const owner = ref.instanceId ?? from.remote;
+  let view = own, remote: string | undefined;
+  if (owner && owner !== own?.window?.local) {
+    view = pairedWith(views, owner);
+    if (!view) {
+      remote = owner;
+      view = owner === from.remote ? own : through(views).get(owner)?.view;
+    }
+  }
+  if (!view) return;
+  const row = [...view.items.values()].find(item => item.id === ref.threadId && item.remote === remote
+    && (!ref.backend || item.backend === ref.backend));
+  return { host: view.host, remote, row, backend: ref.backend ?? row?.backend };
 }
 
 /** Whether a row came from the computer that this filter names. */

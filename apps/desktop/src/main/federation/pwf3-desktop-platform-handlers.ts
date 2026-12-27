@@ -10,7 +10,7 @@ import { randomBytes } from "node:crypto";
 import { basename, join, relative, sep } from "node:path";
 import { readCodexEnvironmentActionRuns } from "@pwragent/shared/codex-environment-action-runs";
 import { authenticateMessageOrigin } from "@pwragent/federation/federation-message-origin";
-import { CommandError, type CommandWork } from "@pwragent/owner-core/pwf3-command-receipts";
+import { CommandError, wallDeadline, type CommandWork } from "@pwragent/owner-core/pwf3-command-receipts";
 import type { CallMcpAppToolRequest, ReadMcpAppRequest } from "@pwragent/shared/contracts/agent";
 import { mcpConnectionsForPeer, type McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
 import type { NavigationLaunchpadAgent } from "@pwragent/shared/contracts/navigation";
@@ -31,9 +31,12 @@ import type { DesktopOwnerStorage } from "../storage/desktop-overlay-store";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
 import { destinationOperation, packDestination } from "./pwf3-destinations";
 import type { FederationMessagingDestinationOperation, FederationMessagingDestinationResult } from "./federation-messaging-tools";
+import { normalizeCanonicalRepositoryKey } from "@pwragent/shared/factory-federation";
+import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
 import { local, page, revision, omitUndefinedFields, type DesktopServices, type PlatformReads, type PlatformWrites } from "./pwf3-desktop-domain-adapter";
 import { runReviewedTodoStart, type ReviewedTodoWorkflow } from "./pwf3-todo-start";
 import type { ChangeTarget, createDesktopEventPublisher } from "./pwf3-desktop-event-publisher";
+import { projectReply } from "../app-server/pwf3-reply-drift";
 import type { FederationPtyService } from "./federation-pty-service";
 
 type Thread = ReturnType<typeof local>;
@@ -44,7 +47,7 @@ type Write = OwnerContext & CommandWork;
 type Selector<K extends keyof typeof queries> = Infer<(typeof queries)[K]["selector"]>;
 type Input<K extends keyof typeof commands> = Infer<(typeof commands)[K]["input"]>;
 type Result<K extends keyof typeof commands> = Infer<(typeof commands)[K]["result"]>;
-type Scope = Selector<"todo.review">;
+export type TodoScope = Selector<"todo.review">;
 type FileEntry = { path: string; size: number | bigint };
 type Status = { id: string; status: string; version: string | number };
 type Policy = { enabled: boolean; version: string | number };
@@ -55,7 +58,7 @@ type Change<T> = (request: T, caller: Write) => Promise<boolean>;
 type PlacementChange<K extends keyof typeof commands, T> =
   (input: T & Input<K>, caller: Write) => Promise<NonNullable<Result<K>["placementResult" & keyof Result<K>]>>;
 type ThreadChange<K extends keyof typeof commands> = Change<Thread & Input<K>>;
-type TodoChange<K extends keyof typeof commands> = Change<{ scope: Scope } & Input<K>>;
+type TodoChange<K extends keyof typeof commands> = Change<{ scope: TodoScope } & Input<K>>;
 type RunChange<K extends keyof typeof commands> = Change<{ runId: string } & Input<K>>;
 type Destination = Selector<"messaging.binding">;
 type List<T> = Promise<readonly T[]>;
@@ -68,7 +71,8 @@ type Lifecycle = QueryResult<"admin.update">["typedState"];
 // and CommandReceipts records uncertainty. Never send a wire envelope to a
 // service or attach a requester's signal to admitted work.
 export interface DesktopPlatformServices extends DesktopServices {
-  ownerState?: (topic: "identity" | "shutdown") => QueryResult<"owner.watch">["typedState"];
+  ownerState?: (topic: "identity" | "shutdown" | "star_map", after?: string) =>
+    QueryResult<"owner.watch">["typedState"] | Promise<QueryResult<"owner.watch">["typedState"]>;
   work?: ReturnType<typeof import("./pwf3-owner-work").ownerWork>;
   // State ports return only local, viewer-authorized rows. The connection
   // lifetime outlives individual RPCs, and ends all of its replay producers.
@@ -224,7 +228,7 @@ export interface DesktopPlatformServices extends DesktopServices {
     close(serviceId: string, input: Input<"tcp.close">, caller: Write): Promise<boolean>;
   };
   todos: {
-    reviews(scope: Scope, caller: Read): List<ThreadReview>;
+    reviews(scope: TodoScope, caller: Read): List<ThreadReview>;
     environment(thread: Thread, caller: Read): Promise<Status>;
     autoFix(thread: Thread, caller: Read): Promise<Policy>;
     write: TodoChange<"todo.write">;
@@ -265,6 +269,7 @@ export interface DesktopPlatformServices extends DesktopServices {
     destinations(caller: Read): List<Destination>;
     binding(destination: Destination, caller: Read): Promise<Status>;
     deliver: Change<Destination & Input<"messaging.deliver">>;
+    unbind(request: Thread & Input<"messaging.unbind">, caller: Write): Promise<Result<"messaging.unbind">>;
     upload: Change<Destination & Input<"messaging.upload">>;
   };
   factory: {
@@ -306,11 +311,6 @@ export interface DesktopPlatformServices extends DesktopServices {
     authority?: ReturnType<typeof import("./pwf3-checkout-operations").bindCheckoutAuthority>;
     discover(caller: Read): List<{ resourceId: string; displayName: string }>;
     status(allocation: Allocation, caller: Read): Promise<Status>;
-    request(input: Input<"checkout.request">, caller: Write): Promise<Allocation | undefined>;
-    extend(allocation: Allocation, expiry: bigint, caller: Write): Promise<Allocation | undefined>;
-    release(allocation: Allocation, caller: Write): Promise<boolean>;
-    cancel(requestId: string, caller: Write): Promise<boolean>;
-    delegate(allocation: Allocation, peer: string, caller: Write): Promise<Allocation | undefined>;
   };
   host: {
     capture(caller: Read): Promise<Status & Pick<QueryResult<"admin.capture">, "capture">>;
@@ -780,9 +780,11 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     async factoryItems(s, c) {
       if (!s.peerQuery) return page((await factory.items(s.projectKey, c)).filter(i => i.projectKey === s.projectKey), s);
       if (s.projectKey !== "fleet" || s.cursor || s.limit) reject(E.ERR_INVALID_REQUEST);
-      const result = await factory.peerItems?.(s.peerQuery, { signal: c.signal, deadlineAt: c.deadlineAt })
+      const result = await factory.peerItems?.(s.peerQuery, { signal: c.signal, deadlineAt: wallDeadline(c) })
         ?? reject(E.ERR_PROFILE_UNSUPPORTED);
-      const requested = new Set(s.peerQuery.repositoryKeys);
+      const requested = new Set(s.peerQuery.repositoryKeys
+        .map(key => normalizeCanonicalRepositoryKey(key))
+        .filter((key): key is string => Boolean(key)));
       if (result.items.some(item => item.peer || !item.repositoryKey || !requested.has(item.repositoryKey))
         || (result.deliveryOwnership && (!s.peerQuery.deliveryOwnership
           || Object.keys(result.deliveryOwnership).some(key => !requested.has(key))))) reject();
@@ -791,7 +793,7 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     async factoryPrStates(s, c) {
       if (!s.peerQuery) return page([...await factory.pulls(s.projectKey, c)], s);
       if (s.projectKey !== "fleet" || s.cursor || s.limit) reject(E.ERR_INVALID_REQUEST);
-      const result = await factory.peerPulls?.(s.peerQuery, { signal: c.signal, deadlineAt: c.deadlineAt })
+      const result = await factory.peerPulls?.(s.peerQuery, { signal: c.signal, deadlineAt: wallDeadline(c) })
         ?? reject(E.ERR_PROFILE_UNSUPPORTED);
       const requested = new Set(s.peerQuery.pullRequests.map(pr => String(pr.number)));
       if (Object.keys(result.states).some(key => !requested.has(key))) reject();
@@ -800,7 +802,11 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     async factoryPolicies(s, c) {
       if (s.repositories) {
         if (s.fleet || s.cursor || s.limit || s.projectKey !== "fleet") reject(E.ERR_INVALID_REQUEST);
-        const peerPolicies = await factory.peerPolicies({ repositoryKeys: s.repositories }, { signal: c.signal, deadlineAt: c.deadlineAt });
+        const peerPolicies = await factory.peerPolicies({ repositoryKeys: s.repositories }, { signal: c.signal, deadlineAt: wallDeadline(c) });
+        const requested = new Set(s.repositories
+          .map(key => normalizeCanonicalRepositoryKey(key))
+          .filter((key): key is string => Boolean(key)));
+        if (peerPolicies.policies.some(entry => !requested.has(entry.repositoryKey))) reject();
         return { items: [], peerPolicies: omitUndefinedFields(peerPolicies) };
       }
       if (!s.fleet) return page((await factory.policies(s.projectKey, c)).map(policy), s);
@@ -866,8 +872,9 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
       const authorityReply = await d.checkout.authority.query(c.authenticatedOrigin, s.authorityQuery);
       return { items: [], authorityReply };
     },
-    ownerWatch: (scope, c) => capture({ topic: "owner", scope }, c, async () => {
-      const { interest } = scope;
+    ownerWatch: ({ owner, interest, after }, c) => capture({ topic: "owner", scope: { owner, interest } }, c, async () => {
+      if (interest === "star_map") return await d.ownerState?.(interest, after) ?? { interest };
+      if (after) reject();
       if (interest === "identity" || interest === "shutdown") {
         return d.ownerState?.(interest) ?? reject(E.ERR_PROFILE_UNSUPPORTED);
       }
@@ -877,6 +884,7 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     operatorQueue: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).reads.operatorQueue(...args),
     researchRecords: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).reads.researchRecords(...args),
     notificationsInbox: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).reads.notificationsInbox(...args),
+    setupProposals: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).reads.setupProposals(...args),
     checkoutStatus: async (s, c) => status(await d.checkout.status(s, c)),
   };
 }
@@ -901,9 +909,10 @@ class StaleQueueEdit extends Error {}
 
 function writesFor(d: DesktopPlatformServices): PlatformWrites {
   const { registry, workspace, placement, turns, git, pty, todos, factory, research, checkout, host } = d;
-  async function performCheckout(caller: OwnerContext, input: NonNullable<Input<"checkout.request">["authorityAction"]>) {
+  async function performCheckout({ authorityAction }: Pick<Input<"checkout.request">, "authorityAction">, caller: OwnerContext) {
+    if (!authorityAction) reject(E.ERR_PROFILE_UNSUPPORTED);
     if (!checkout.authority || caller.callerNamespace) reject();
-    return { ...completed, result: await checkout.authority.act(caller.authenticatedOrigin, input) };
+    return { ...completed, result: await checkout.authority.act(caller.authenticatedOrigin, authorityAction) };
   }
   function current(thread: Thread, expectedTurnId: string) {
     return (turns.latestTurnId(thread) ?? "idle") === expectedTurnId;
@@ -1022,7 +1031,7 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       }
       const { operation: _operation, ...request } = i.groupAction;
       const response = await placement.mutate({ ...target, ...request });
-      const inspection = parentReply.parse({ inspection: omitUndefinedFields(response) }, "encode", []).value;
+      const inspection = projectReply("thread.parent", parentReply, { inspection: omitUndefinedFields(response) }).value;
       return { ...completed, result: { revision: revision(inspection), parentReply: inspection } };
     },
     async threadOrder(t, i) {
@@ -1161,12 +1170,12 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     scheduleCancel: (t, i, c, w) => confirm(turns.cancel({ ...local(t), ...i }, { ...c, ...w })),
     scheduleRun: (t, i, c, w) => confirm(turns.run({ ...local(t), ...i }, { ...c, ...w })),
     async executionSet(t, { mode, acpMode, modeDetails }) {
-      if (mode !== "default" && mode !== "auto") reject(E.ERR_SCOPE_DENIED);
+      if (!isThreadExecutionMode(mode)) reject(E.ERR_SCOPE_DENIED);
       const modeResult = await turns.execution({ ...local(t), executionMode: mode, ...(acpMode && { acpMode }) });
       return modeDetails ? { ...completed, result: { revision: revision(modeResult), modeResult } } : completed;
     },
     async executionQueue(t, { mode, expectedTurnId, modeDetails }) {
-      if (mode !== "default" && mode !== "auto") reject(E.ERR_SCOPE_DENIED);
+      if (!isThreadExecutionMode(mode)) reject(E.ERR_SCOPE_DENIED);
       const thread = local(t);
       if (!current(thread, expectedTurnId)) return failed;
       const queuedMode = await turns.queueExecution({ ...thread, executionMode: mode });
@@ -1318,14 +1327,15 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       const detachedDirectory = omitUndefinedFields(await workspace.detach({ ...local(t), directory: i.detachment }));
       return { ...completed, result: { revision: revision(detachedDirectory), detachedDirectory } };
     },
-    async launchpadMaterialize({ dirId }, { resources, messageOrigin, ...settings }, c, w) {
+    async launchpadMaterialize({ dirId }, { resources, messageOrigin, pwragentOrigin, ...settings }, c, w) {
       const caller = { ...c, ...w };
       const resolve = d.launchpadInput?.bind(d);
       if (!c.threadAuthority || (resources?.length && !resolve)) return failed;
       // Register the operation before resolving its single-use attachments.
       const created = await workspace.materialize({
         ...settings, dirId,
-        ...(messageOrigin && { messageOrigin: authenticateMessageOrigin({ messageOrigin, sourceInstanceId: c.authenticatedOrigin }) }),
+        ...(pwragentOrigin ? { messageOrigin: { kind: "pwragent" as const } }
+          : messageOrigin && { messageOrigin: authenticateMessageOrigin({ messageOrigin, sourceInstanceId: c.authenticatedOrigin }) }),
         ...(resources?.length && resolve && { resolveInput: () => resolve(caller, dirId, settings.input ?? "", resources) }),
       }, caller);
       if (!created) return failed;
@@ -1367,6 +1377,8 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     async gitWatch(t, i) {
       if (!("gitThread" in t) || !("watchCommand" in i)) return failed;
       const watchResult = omitUndefinedFields(await git.watch({ ...local(t.gitThread), ...i.watchCommand }));
+      // The v2 result has no key for this. `prAutomation.guidance` states the same reason.
+      if (watchResult.ok && watchResult.watch) delete watchResult.watch.prAutomation.autoFixHold;
       return { ...completed, result: { revision: revision(watchResult), watchResult } };
     },
     async gitAutomation(t, i) {
@@ -1505,6 +1517,7 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       if (reply.kind === "permission") return failed;
       return { ...completed, result: { revision: revision([w.workId, action.kind]), reply } };
     },
+    messagingUnbind: async (t, i, c, w) => ({ ...completed, result: await d.messaging.unbind({ ...local(t), ...i }, { ...c, ...w }) }),
     async messagingExportOriginal(t, i, c, w) {
       local(t.thread);
       if (!d.messaging.exportOriginal) return failed;
@@ -1533,21 +1546,21 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       }
       const request = i.factoryAction;
       if (t.projectKey !== request.projectKey) return failed;
-      const factoryReply = omitUndefinedFields(await factory.advance(request, { deadlineAt: c.deadlineAt }));
+      const factoryReply = omitUndefinedFields(await factory.advance(request, { deadlineAt: wallDeadline(c) }));
       return { ...completed, result: { revision: revision(factoryReply), factoryReply } };
     },
     async factoryPr(t, i, c) {
       if (!("factoryAction" in i)) return failed;
       const request = i.factoryAction;
       if (t.projectKey !== request.projectKey) return failed;
-      const factoryReply = omitUndefinedFields(await factory.open(request, { deadlineAt: c.deadlineAt }));
+      const factoryReply = omitUndefinedFields(await factory.open(request, { deadlineAt: wallDeadline(c) }));
       return { ...completed, result: { revision: revision(factoryReply), factoryReply } };
     },
     async factoryContinuation(t, i, c) {
       if (!("factoryAction" in i)) return failed;
       const request = i.factoryAction;
       if (!same(t, request)) return failed;
-      const factoryReply = omitUndefinedFields(await factory.control(request, { deadlineAt: c.deadlineAt }));
+      const factoryReply = omitUndefinedFields(await factory.control(request, { deadlineAt: wallDeadline(c) }));
       return { ...completed, result: { revision: revision(factoryReply), factoryReply } };
     },
     async factoryAutopilot(t, i, c, w) {
@@ -1559,14 +1572,14 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       }
       const request = i.factoryAction;
       if (t.projectKey !== request.repositoryKey) return failed;
-      const factoryReply = omitUndefinedFields(await factory.setMode(request, { deadlineAt: c.deadlineAt }));
+      const factoryReply = omitUndefinedFields(await factory.setMode(request, { deadlineAt: wallDeadline(c) }));
       return { ...completed, result: { revision: revision(factoryReply), factoryReply } };
     },
     async factoryRefinery(t, i, c) {
       if (!("factoryAction" in i)) return failed;
       const request = i.factoryAction;
       if (t.projectKey !== request.assignment.repositoryKey) return failed;
-      const factoryReply = omitUndefinedFields(await factory.sync(request, { deadlineAt: c.deadlineAt }));
+      const factoryReply = omitUndefinedFields(await factory.sync(request, { deadlineAt: wallDeadline(c) }));
       return { ...completed, result: { revision: revision(factoryReply), factoryReply } };
     },
     async researchWork(t, i, c, w) {
@@ -1587,25 +1600,12 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     operatorRespond: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).writes.operatorRespond(...args),
     researchApply: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).writes.researchApply(...args),
     notificationsChange: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).writes.notificationsChange(...args),
-    async checkoutRequest(_, i, c, w) {
-      if (i.authorityAction) return performCheckout(c, i.authorityAction);
-      const result = await checkout.request(i, { ...c, ...w });
-      return result ? { ...completed, result } : failed;
-    },
-    async checkoutExtend(t, i, c, w) {
-      if (i.authorityAction) return performCheckout(c, i.authorityAction);
-      const result = await checkout.extend(t, i.expiry, { ...c, ...w });
-      return result ? { ...completed, result } : failed;
-    },
-    checkoutRelease: (t, i, c, w) => i.authorityAction ? performCheckout(c, i.authorityAction)
-      : confirm(checkout.release(t, { ...c, ...w })),
-    checkoutCancel: (_, i, c, w) => i.authorityAction ? performCheckout(c, i.authorityAction)
-      : confirm(checkout.cancel(i.requestId, { ...c, ...w })),
-    async checkoutDelegate(t, i, c, w) {
-      if (i.authorityAction) return performCheckout(c, i.authorityAction);
-      const result = await checkout.delegate(t, i.delegate, { ...c, ...w });
-      return result ? { ...completed, result } : failed;
-    },
+    setupDecide: (...args) => (d.work ?? reject(E.ERR_PROFILE_UNSUPPORTED)).writes.setupDecide(...args),
+    checkoutRequest: (_, i, c) => performCheckout(i, c),
+    checkoutExtend: (_, i, c) => performCheckout(i, c),
+    checkoutRelease: (_, i, c) => performCheckout(i, c),
+    checkoutCancel: (_, i, c) => performCheckout(i, c),
+    checkoutDelegate: (_, i, c) => performCheckout(i, c),
     adminReloadMcp: (_, i, c, w) => confirm(d.mcp.reload({ ...c, ...w }, i.reloadThread && local(i.reloadThread))),
     adminLaunch: (_, i, c, w) => confirm(host.launch(i, { ...c, ...w })),
     async adminTrust(t, i, c, w) {

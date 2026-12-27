@@ -10,7 +10,8 @@ type Metadata = Omit<Extract<CollectionResponse, { kind: "Page" }>, "items" | "k
 export interface CollectionCodec {
   encode(value: DetCbor): Uint8Array;
   fitsInsert(item: DetCbor, depth?: number): boolean;
-  page(items: Iterable<DetCbor>, finalize: (count: number) => Metadata, limit: number, encoded?: readonly (Uint8Array | undefined)[]):
+  page(items: Iterable<DetCbor>, finalize: (count: number) => Metadata, limit: number, encoded?: readonly (Uint8Array | undefined)[],
+    fixedMetadata?: DetCbor):
     Pwf3IpcResult<{ bytes: Uint8Array; count: number }>;
 }
 
@@ -137,7 +138,8 @@ export class Pwf3CollectionService {
         ...continuation(count),
       };
       return meta;
-    }, page_limit, encodedRows);
+      // Metadata can be far larger than a page header. Set its bytes aside first.
+    }, page_limit, encodedRows, snapshot.metadata);
     if (!encoded.ok) return encoded;
     if (start < snapshot.length && items.length === 0) return failure(WireErrorCode.ERR_ITEM_TOO_LARGE);
     const old = key && header && this.cache.get(peer, key)?.subarray(headerSize);

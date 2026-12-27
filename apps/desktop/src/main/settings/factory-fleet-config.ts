@@ -13,7 +13,7 @@ import {
 import { normalizeCanonicalRepositoryKey } from "@pwragent/shared/factory-federation";
 import type { FactoryProjectModelRole } from "@pwragent/shared/factory-workflow";
 import type { DesktopSettingsConfigPatch } from "@pwragent/shared/contracts/settings";
-import { modelRoles } from "./factory-project-automation";
+import { modelOptionFields, modelOptionValues, modelRoles, readModelOptions } from "./factory-project-automation";
 import type { TomlEdit, TomlEditScalar, TomlTables, TomlValue } from "./toml-editor";
 
 type Row = Record<string, TomlEditScalar | string[]>;
@@ -114,6 +114,8 @@ function readEnrollment(table: Record<string, TomlValue> | undefined): FactoryFl
     const model = text(table[`${role}_model`]);
     if (model) models[role] = model;
   }
+  const modelOptions = readModelOptions(table, models);
+  if (!modelOptions) return undefined;
   return {
     managers,
     grants: grants(table.grants),
@@ -123,6 +125,7 @@ function readEnrollment(table: Record<string, TomlValue> | undefined): FactoryFl
         costs: {
           planDigest,
           models,
+          ...(Object.keys(modelOptions).length ? { modelOptions } : {}),
           turnMaxUsd: table.turn_max_usd,
           ...(usd(table.jev_max_usd) ? { jevMaxUsd: table.jev_max_usd } : {}),
         },
@@ -136,6 +139,7 @@ function enrollmentEdits(enrollment: FactoryFleetEnrollment | null): TomlEdit[] 
     throw new Error("Invalid Factory enrollment.");
   }
   const costs = enrollment?.costs;
+  const options = modelOptionValues(costs?.modelOptions);
   const values: Record<string, TomlEditScalar | readonly string[] | undefined> = {
     managers: enrollment?.managers,
     grants: enrollment?.grants,
@@ -143,6 +147,7 @@ function enrollmentEdits(enrollment: FactoryFleetEnrollment | null): TomlEdit[] 
     plan_digest: costs?.planDigest,
     turn_max_usd: costs?.turnMaxUsd,
     jev_max_usd: costs?.jevMaxUsd,
+    ...Object.fromEntries(modelOptionFields.map((field) => [field, options[field]])),
     ...Object.fromEntries(modelRoles.map((role) => [`${role}_model`, costs?.models[role]])),
   };
   return Object.entries(values).map(([key, value]) => value === undefined

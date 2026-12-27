@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { formatExactDecisionUsd } from "@pwragent/shared/decision-models";
 import type { FactoryConditionalMergeGate } from "@pwragent/shared/factory-autopilot";
 import type { FactoryWorkflowRun } from "@pwragent/shared/factory-workflow";
 import { useDesktopApi } from "../../lib/desktop-api";
@@ -14,7 +15,7 @@ type TraceProps = {
 };
 
 function money(amount?: number) {
-  return amount === undefined ? "Unavailable" : "$" + amount;
+  return amount === undefined ? "Unavailable" : formatExactDecisionUsd(amount);
 }
 
 export function FactoryStageTrace({ reference, peerInstanceId, run, head, base, policyKey }: TraceProps) {
@@ -136,7 +137,7 @@ export function PublishedStageTrace({ gate, head, base }: {
           <p>{risk.reason}</p>
           <p>Head · <code>{risk.headOid}</code> · {stamp(head, risk.headOid)}</p>
           <p>Base · <code>{risk.baseOid}</code> · {stamp(base, risk.baseOid)}</p>
-          <p>{risk.provider} {risk.model ?? "Model unavailable"} · Estimated spend · {money(risk.spendUsd)} · Reserved · {money(risk.reservedUsd)}</p>
+          <p>{risk.provider} {risk.model ?? "Model unavailable"} · Estimated spend · {money(risk.spendUsd)} · Reservation ceiling · {money(risk.reservedUsd)}</p>
           {risk.fallback && <p>Fallback · {risk.fallback}</p>}
           {risk.routeReason && <p>{risk.routeReason}</p>}
           <details>

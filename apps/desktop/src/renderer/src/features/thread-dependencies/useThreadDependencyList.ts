@@ -8,6 +8,7 @@ import type {
 import { threadDependencyMarkDoneIndex } from "@pwragent/shared/contracts/thread-dependencies";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { ipcErrorMessage } from "../../lib/open-path-failure";
+import { isThreadDependencyRefreshEvent } from "./useThreadDependencyIndicators";
 
 /** A wait on this thread that it can mark done, with the machine that keeps it. */
 export type MarkDoneWait = {
@@ -103,7 +104,7 @@ export function useThreadDependencyList(
     void refresh();
     const unsubscribe = api.onAgentEvent?.((event) => {
       // A merge's holds also follow which threads have its PR attached.
-      if (event.notification.method !== "thread/dependencies/updated"
+      if (!isThreadDependencyRefreshEvent(event)
         && !(pullRequest && event.notification.method === "thread/pullRequests/updated")) return;
       clearTimeout(timer);
       timer = setTimeout(() => void refresh(), REFRESH_DEBOUNCE_MS);

@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { disposeMcpConnectionIpcHandlers, registerMcpConnectionIpcHandlers } from "../shell/ipc/mcp-connections";
 import type {
   PwrGitConnectionStatus,
@@ -32,6 +33,8 @@ const mocks = vi.hoisted(() => {
     setThreadMcpConnections: vi.fn(async () => ({ connectionIds: ["rovo"], providerServersEnabled: false })),
     describeThreadMcpConnections: vi.fn(async () => ({ connections: [{ connectionId: "rovo" }] })),
     readRemoteStatus: vi.fn(async () => remoteStatus),
+    canObserveRemotePwrSnapStatus: vi.fn(() => true),
+    noteRemotePwrSnapScopeDenied: vi.fn(),
     remoteBackend: vi.fn(() => ({
       readPwrSnapConnectionStatus: mocks.readRemoteStatus,
       listMcpConnections: mocks.listMcpConnections,
@@ -56,7 +59,11 @@ vi.mock("electron", () => ({
 }));
 
 vi.mock("../federation/federation-runtime", () => ({
-  getDesktopFederationRuntime: () => ({ remoteBackend: mocks.remoteBackend }),
+  getDesktopFederationRuntime: () => ({
+    canObserveRemotePwrSnapStatus: mocks.canObserveRemotePwrSnapStatus,
+    noteRemotePwrSnapScopeDenied: mocks.noteRemotePwrSnapScopeDenied,
+    remoteBackend: mocks.remoteBackend,
+  }),
 }));
 
 vi.mock("../shell/window-channels", () => ({
@@ -144,6 +151,9 @@ describe("MCP connection IPC", () => {
     vi.clearAllMocks();
     mocks.handlers.clear();
     mocks.readRemoteStatus.mockClear();
+    mocks.canObserveRemotePwrSnapStatus.mockReset();
+    mocks.canObserveRemotePwrSnapStatus.mockReturnValue(true);
+    mocks.noteRemotePwrSnapScopeDenied.mockClear();
     mocks.remoteBackend.mockClear();
     for (const stub of [service, pwrGit]) {
       stub.readStatus.mockClear();
@@ -179,6 +189,52 @@ describe("MCP connection IPC", () => {
     expect(mocks.readRemoteStatus).toHaveBeenCalledOnce();
     expect(service.readStatus).not.toHaveBeenCalled();
     expect(response).toMatchObject({ configured: true, availability: "running" });
+  });
+
+  it("suppresses remote PwrSnap status reads when the peer cannot observe capture status and degrades on ERR_SCOPE_DENIED", async () => {
+    const { MCP_CONNECTION_PWRSNAP_STATUS_CHANNEL } = await import(
+      "../../shared/ipc"
+    );
+    registerMcpConnectionIpcHandlers(
+      service as never,
+      pwrGit as never,
+      installer as never,
+    );
+    const handler = mocks.handlers.get(MCP_CONNECTION_PWRSNAP_STATUS_CHANNEL)!;
+
+    mocks.canObserveRemotePwrSnapStatus.mockReturnValueOnce(false);
+    await expect(
+      handler({ sender: remoteSender }, {} satisfies ReadPwrSnapConnectionStatusRequest),
+    ).resolves.toEqual({
+      connectionId: "pwrsnap",
+      displayName: "PwrSnap",
+      availability: "not_installed",
+      configured: false,
+    });
+    expect(mocks.noteRemotePwrSnapScopeDenied).not.toHaveBeenCalled();
+    expect(mocks.remoteBackend).not.toHaveBeenCalled();
+    expect(mocks.readRemoteStatus).not.toHaveBeenCalled();
+    expect(service.readStatus).not.toHaveBeenCalled();
+
+    mocks.readRemoteStatus.mockRejectedValueOnce(
+      Object.assign(new Error("PWF3 request failed (514)"), {
+        code: WireErrorCode.ERR_SCOPE_DENIED,
+      }),
+    );
+    await expect(
+      handler({ sender: remoteSender }, {} satisfies ReadPwrSnapConnectionStatusRequest),
+    ).resolves.toEqual({
+      connectionId: "pwrsnap",
+      displayName: "PwrSnap",
+      availability: "not_installed",
+      configured: false,
+    });
+    expect(mocks.noteRemotePwrSnapScopeDenied).toHaveBeenCalledWith(federationTarget);
+
+    mocks.readRemoteStatus.mockRejectedValueOnce(new Error("Peer disconnected"));
+    await expect(
+      handler({ sender: remoteSender }, {} satisfies ReadPwrSnapConnectionStatusRequest),
+    ).rejects.toThrow("Peer disconnected");
   });
 
   /**

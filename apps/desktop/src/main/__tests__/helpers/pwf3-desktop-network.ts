@@ -14,6 +14,7 @@ import { onTestFinished, vi } from "vitest";
 import { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
 import { body } from "@pwragent/federation/pwf3-navigation/wire";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { FederationCapability, FederationProtocolEnvelope } from "@pwragent/shared/contracts/federation";
 import { SqliteCommandReceiptStore } from "@pwragent/sqlite-storage/pwf3-command-receipt-store";
 import { StateDb } from "@pwragent/sqlite-storage/state-db";
@@ -57,8 +58,8 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     const key = createPublicKey(privateKey).export({ type: "spki", format: "der" }).subarray(-32);
     const identity = { id: local, scopes: peerAdmin ? 8191n : 4095n, key, sign: (data: Uint8Array) => sign(null, data, privateKey) };
     const caps: FederationCapability[] = [
-      "durable_turn_requests_v1", "gateway_relay", "thread_navigation", "thread_detail", "turn_control", "remote_project_management_v1",
-      "federated_search", "turn_input_blobs", "messaging_route", "messaging_files", "file_pull", "file_push",
+      "durable_turn_requests_v1", "gateway_relay", "remote_window", "thread_navigation", "thread_detail", "turn_control", "environment_actions", "remote_project_management_v1",
+      "federated_search", "turn_input_blobs", "messaging_route", "messaging_files", "file_pull", "file_push", "pwrsnap_connection",
       ...(peerAdmin ? [
         "peer_roles_v1" as const,
         "outpost_host_policy_v1" as const,
@@ -70,9 +71,15 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     if (factoryGrant !== undefined && (local === "owner" || factoryGrant)) caps.push("factory_federation_v2");
     const permissions = { filePull: true, filePullOutsideThreadDirectories: false, filePush: false, portForwarding: false, remoteShells: false };
     const threadExists = vi.fn(async () => true);
+    let reap: (() => Promise<void>) | undefined;
     const services = new DesktopThreadServices({
       instanceId: local, allowForwarding: () => permissions.portForwarding, threadExists,
       threadNamesPort: async () => true, servers: local === "owner" ? servers : undefined,
+      // Drive inventory maintenance explicitly so it cannot consume a dispatch's probes.
+      scheduleReap(tick) {
+        reap = tick;
+        return () => { reap = undefined; };
+      },
     });
     close.push(() => services.dispose());
     const routes = new Map<string, string>();
@@ -143,6 +150,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
       notices: async () => ({ ok: true, snapshot: { unread: [{ ...thread, id: "n", title: "Ready", deliveredAt: 11 }],
         scheduled: [], earlier: [] } }),
       reviews: { listReviews: () => ({ reviews: [{ ...thread, id: "r", updatedAt: 1, status: "open" }] }) },
+      readReview: () => undefined,
       research: { listMathosSwarms: async () => ({ ok: true, swarms: [{ session: "s", swarm: "alpha" }] }) },
       factoryProjects: async () => ({ projects: [{ ownerProjectKey: "pr", label: "Example", repositoryKey: "github.com/a/b" }] }),
       messagingPlatforms: async () => [{ platform: "slack", health: "connected", changedAt: 12 }],
@@ -156,6 +164,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
       push: { directory: () => join(root, local, "downloads"), onCompleted: vi.fn() },
       inbox: join(root, local, "inbox"), store: new SqliteCommandReceiptStore(db),
       registry: {
+        assertAgentMessageWithinThreadAccess: vi.fn(async () => {}),
         assertProjectAcceptsThreadMessage: vi.fn(), getTurnError: vi.fn(), hasQueuedTurn: async () => queued,
         getLocalFilePrivateStorageRoots: () => [],
         describeThreadMcpConnections: async () => ({ connections: [{ connectionId: "conn", displayName: "Local" }] }),
@@ -167,6 +176,8 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
         renameThread, submitTurn, onEvent: (fn: Listener) => { listeners.add(fn); return () => listeners.delete(fn); },
         steerTurn: async () => ({ turnId: "active" }),
         getActiveTurnForThread: () => ({ turnId: "active" }),
+        resolveNextTurnExecutionMode: vi.fn(async () => "default" as const),
+        resolveTurnExecutionMode: vi.fn(async () => "default" as const),
         resolveThread: async () => ({ id: "t", source: "codex", linkedDirectories: [{ path: root }] }),
         readThread: async ({ threadId }: { threadId: string }) => {
           if (reads.has(threadId)) await reads.get(threadId);
@@ -188,19 +199,37 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     const connections = new Map<string, Parameters<Host["connected"]>[0]>();
     const receiveEnvelope = vi.fn((_envelope: FederationProtocolEnvelope): void => legacy());
     const inheritedOrigin = vi.fn((_actor: string, _via: string): string | undefined => undefined);
+    const untrusted = new Set<string>();
+    const hostPolicy: { executionModes?: ReturnType<NonNullable<Host["executionModes"]>> } = {};
+    const queueOutcomes: AgentEvent[] = [];
+    const queueOutcomeListeners = new Set<(event: AgentEvent) => void>();
     const engine = bindDesktopEngine(policy, carrier, {
       routedThreadsVersion: () => ownerThreadsVersion ?? carrier.profiles.get(2),
       desktop, inheritedOrigin, originRoot: join(root, local), directory: () => [], resourceCheckoutProtocol: () => undefined,
       full: () => true, capabilities: () => caps, permissions: () => permissions,
       ...(peerAdmin && { allowPeerAdmin: () => true }),
-      routing: { local, next: peer => routes.get(peer), revoked: () => false,
+      executionModes: () => hostPolicy.executionModes,
+      routing: { local, next: peer => routes.get(peer), revoked: peer => untrusted.has(peer),
         source: (peer, via) => routes.get(peer) === via ? sourceCapabilities.get(peer) ?? caps : undefined },
       callbacks: () => ({ onEnvelope: receiveEnvelope }), connected(connection) { connections.set(connection.peerId, connection); }, disconnected() {},
       todos: async () => [], dependencies: async () => [],
       services: () => services, pty: () => pty, output: vi.fn(),
+      queueOutcome(event) {
+        queueOutcomes.push(event);
+        for (const fn of queueOutcomeListeners) fn(event);
+      },
     });
     close.push(() => engine.dispose());
-    return { identity, pem, engine, inheritedOrigin, connections, receiveEnvelope, pty: pty!, writers, ack, services, threadExists, screen, desktop, carrier, routes, sourceCapabilities, permissions, listeners, caps, entries, turnViewers, turnStore, reads };
+    return {
+      hostPolicy, identity, pem, engine, inheritedOrigin, connections, receiveEnvelope, pty: pty!, writers, ack, services, threadExists,
+      screen, desktop, carrier, routes, sourceCapabilities, permissions, listeners, caps, entries, turnViewers, turnStore, reads,
+      queueOutcomes, reapServices: () => reap?.(),
+      onQueueOutcome: (fn: (event: AgentEvent) => void) => {
+        queueOutcomeListeners.add(fn);
+        return () => { queueOutcomeListeners.delete(fn); };
+      },
+      untrust: (peer: string) => { untrusted.add(peer); },
+    };
   }
 
   type Node = ReturnType<typeof node>;
@@ -292,12 +321,13 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     viewer.routes.set("owner", "gateway");
     owner.routes.set("viewer", "gateway");
   }
-  async function alternate(id: string) {
+  async function alternate(id: string, from = viewer) {
     const relay = gateway?.identity.id === id ? gateway : node(id);
     const last = await link(relay, owner);
-    const first = await link(viewer, relay);
+    const first = await link(from, relay);
     function select() {
-      viewer.routes.set("owner", id);
+      from.routes.set("owner", id);
+      if (from !== viewer) relay.routes.set("viewer", from.identity.id);
       owner.routes.set("viewer", id);
     }
     return { first, last, relay, select };
@@ -307,7 +337,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     localInstanceId: "viewer", remoteInstanceId: "owner", sendEnvelope: legacy,
   }), async response => response);
   resetPwf3Telemetry();
-  return { db, alternate, reconnect: () => link(viewer, gateway ?? owner), backend: openBackend(), openBackend, viewer, gateway, client: native()!, root, first, last, owner, methods, received, submitTurn, renameThread, legacy };
+  return { db, alternate, reconnect: () => link(viewer, gateway ?? owner), relinkOwner: () => link(gateway ?? viewer, owner), backend: openBackend(), openBackend, viewer, gateway, client: native()!, root, first, last, owner, methods, received, submitTurn, renameThread, legacy };
 }
 
 type Graph = Awaited<ReturnType<typeof network>>;

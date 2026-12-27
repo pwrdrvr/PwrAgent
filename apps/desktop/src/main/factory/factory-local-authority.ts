@@ -1,7 +1,9 @@
 import path from "node:path";
 import type { FactoryAdmissionRow, FactoryOwner } from "@pwragent/owner-core/factory-admission";
 import type { FactoryLocalProjectPolicy } from "@pwragent/shared/factory-autopilot";
-import { BUILTIN_PR_LATE_WORKFLOW_ID, type FactoryWorkflowLibrarySnapshot } from "@pwragent/shared/factory-workflow";
+import {
+  BUILTIN_PR_LATE_WORKFLOW_ID, type FactoryProjectWorkflowAssignment, type FactoryWorkflowLibrarySnapshot,
+} from "@pwragent/shared/factory-workflow";
 import { parseFactoryWorkItem } from "@pwragent/shared/factory-work-item";
 import type { FactoryOwnerPort } from "../federation/owner-access";
 import { getExistingDesktopConfigStore } from "../settings/desktop-settings-singleton";
@@ -83,6 +85,55 @@ export function hasFactoryLaunchGrant(
     exclusions.set(projectKey, refs);
   }
   return !refs.has(threadRef);
+}
+
+type FactoryRecoveryConfig = FactoryTrackingConfigSlice & { workflowLibrary?: FactoryWorkflowLibrarySnapshot };
+
+/**
+ * The assignment that takes a project's CI failures and merge conflicts away
+ * from ordinary Auto-fix.
+ *
+ * A saved automation policy is the operator's explicit decision, so it applies
+ * whether or not the project is tracked. The PR Late workflow alone is a
+ * preference that stays in `config.toml` after tracking is turned off, so it
+ * applies only while the project is tracked.
+ */
+export function factoryRecoveryAssignment(
+  projectKey: string, config?: FactoryRecoveryConfig,
+): FactoryProjectWorkflowAssignment | undefined {
+  const assignment = config?.workflowLibrary?.assignments[projectKey];
+  if (!assignment) return undefined;
+  if (assignment.automation) return assignment;
+  return assignment.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && isFactoryProjectTracked(projectKey, config)
+    ? assignment : undefined;
+}
+
+/**
+ * Why Factory keeps a new failure in this project from starting any repair, or
+ * undefined when ordinary Auto-fix or PR Late recovery may take it. It only
+ * explains a refusal and never grants repair authority.
+ *
+ * This reads saved settings alone. The app server service's `recoveryHold` adds
+ * what only the owner's live setup knows, such as an unconfirmed model plan.
+ * Scheduling, PR activity and thread status read that one, so none can promise
+ * what another refuses.
+ */
+export function factoryRecoveryHold(
+  projectKey: string, config: FactoryRecoveryConfig | undefined, threadRef: string,
+): string | undefined {
+  const assignment = factoryRecoveryAssignment(projectKey, config);
+  if (!assignment) return undefined;
+  const { automation } = assignment;
+  if (!automation) {
+    return "PR Late recovery held in observe mode, the default for a tracked PR Late project with no saved automation.";
+  }
+  if (automation.mode !== "live") return "PR Late recovery held in observe mode.";
+  if (automation.paused) return "PR Late recovery held while automation is paused.";
+  if (automation.excludedThreadRefs.includes(threadRef)) return "PR Late recovery held for an excluded thread.";
+  // Recovery admits neither of these, and retrying would never change that.
+  if (!isFactoryProjectTracked(projectKey, config)) return "PR Late recovery held because Factory does not track this project.";
+  if (!hasFactoryAutomaticWorkflowGrant(projectKey, config)) return "PR Late recovery held until Factory Semi-auto is on for this project.";
+  return undefined;
 }
 
 /**

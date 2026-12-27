@@ -4,6 +4,8 @@ import type { Tab } from "./dashboard-state";
 // UI filters only. Project labels are neither unique identities nor action targets.
 const searches = new Map<Tab, string>();
 let project = "";
+/** Choose the project that was chosen when the app stopped. */
+export function chooseProject(name: string) { project = name; }
 const get = (id: string) => document.getElementById(id)!;
 const drawer = get("drawer") as HTMLDialogElement;
 const sheet = get("filter-sheet") as HTMLDialogElement;
@@ -576,7 +578,7 @@ function bindDrawer(open: () => void, fill: () => void, choose: (name: string) =
   let snapped = false;
   let preview = false;
   let scroll = 0;
-  let holdTimer: ReturnType<typeof setTimeout> | undefined;
+  let holdTimer: number | undefined;
   let settling: Animation | undefined;
 
   function clearHold() {

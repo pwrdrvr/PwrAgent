@@ -32,6 +32,14 @@ function directoryRequest(key: string): NavigationQueryRequest {
   };
 }
 
+function directoryPage(key: string, countsRevision: string): NavigationQueryPage {
+  return {
+    protocol: 2, queryKey: `directory:${key}`, generation: "generation", ownerEpoch: "owner", countsRevision,
+    counts: { total: 0, active: 0, unread: 0, review: 0 }, coverage: { state: "complete" },
+    entries: [], directories: [], complete: true,
+  };
+}
+
 describe("navigation window and detail recompute bounds", () => {
   it.each(["local", "peer"] as const)("refreshes %s selected detail for an Auto-fix-only watch notice", async (scope) => {
     const owner = scope === "peer" ? { scope: "remote" as const, instanceId: "owner" } : undefined;
@@ -106,6 +114,105 @@ describe("navigation window and detail recompute bounds", () => {
     );
   });
 
+  // Every publish re-renders the shell. The number of publishes for one refresh
+  // must follow its duration, not how many collections the sidebar shows.
+  it("coalesces the settled reads of one refresh without withholding a page or its completion", async () => {
+    vi.useFakeTimers();
+    try {
+      await fc.assert(
+        fc.asyncProperty(
+          fc.array(fc.integer({ min: 0, max: 400 }), { minLength: 1, maxLength: 28 }),
+          async (latencies) => {
+            const requests = new Map(latencies.map((_, i) => [`directory:dir-${i}`, directoryRequest(`dir-${i}`)] as const));
+            const landed = new Map<string, number>();
+            let revision = "before";
+            const api: Pick<DesktopApi, "getNavigationQueryPage" | "releaseNavigationQuery"> = {
+              getNavigationQueryPage: vi.fn(async (request: NavigationQueryRequest) => {
+                const key = request.query.kind === "directory" ? request.query.directoryKey : "";
+                const countsRevision = revision;
+                if (revision === "after") {
+                  await new Promise((resolve) => setTimeout(resolve, latencies[Number(key.slice(4))]));
+                  landed.set(`directory:${key}`, Date.now());
+                }
+                return directoryPage(key, countsRevision);
+              }),
+              releaseNavigationQuery: vi.fn(async () => undefined),
+            };
+            const controller = new NavigationWindowQueries(api, { view: 1, effect: 1 });
+            try {
+              controller.setPreparedDemand(prepareNavigationDemand(requests));
+              await vi.advanceTimersByTimeAsync(0);
+              const shown = (id: string) => controller.getSnapshot().resources.get(id);
+              for (const id of requests.keys()) expect(shown(id)?.state.page?.countsRevision).toBe("before");
+
+              const publishedAt = new Map<string, number>();
+              let publishes = 0;
+              controller.subscribe(() => {
+                publishes += 1;
+                for (const id of requests.keys()) {
+                  if (shown(id)?.state.page?.countsRevision === "after" && !publishedAt.has(id)) publishedAt.set(id, Date.now());
+                }
+              });
+              revision = "after";
+              const startedAt = Date.now();
+              let completed = false;
+              const refresh = controller.refresh().then(() => {
+                completed = true;
+                // A caller that awaits the refresh reads its result at once.
+                for (const id of requests.keys()) {
+                  expect(shown(id)?.state.page?.countsRevision).toBe("after");
+                  expect(shown(id)?.loading).toBe(false);
+                }
+              });
+              expect(publishes).toBe(1);
+              while (!completed) await vi.advanceTimersByTimeAsync(1);
+              await refresh;
+
+              const elapsed = Date.now() - startedAt;
+              // Loading, the final flush, and at most one publish per window.
+              expect(publishes).toBeLessThanOrEqual(2 + Math.floor(elapsed / 100));
+              for (const [id, at] of landed) expect(publishedAt.get(id)! - at).toBeLessThanOrEqual(100);
+            } finally {
+              controller.dispose();
+            }
+          },
+        ),
+        { numRuns: 5, examples: [[Array.from({ length: 28 }, (_, i) => 10 + i)], [[0, 400]], [[5]]] },
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("publishes a first page at once and a failed refresh within one batch window", async () => {
+    vi.useFakeTimers();
+    const pending = new Promise<NavigationQueryPage>(() => {});
+    let mode: "load" | "fail" = "load";
+    const api: Pick<DesktopApi, "getNavigationQueryPage" | "releaseNavigationQuery"> = {
+      getNavigationQueryPage: vi.fn(async (request: NavigationQueryRequest) => {
+        if (request.query.kind === "directory" && request.query.directoryKey === "slow") return pending;
+        if (mode === "fail") throw new Error("owner unavailable");
+        return directoryPage("fast", "before");
+      }),
+      releaseNavigationQuery: vi.fn(async () => undefined),
+    };
+    const controller = new NavigationWindowQueries(api, { view: 1, effect: 1 });
+    try {
+      controller.setPreparedDemand(prepareNavigationDemand(new Map([
+        ["fast", directoryRequest("fast")], ["slow", directoryRequest("slow")],
+      ])));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(controller.getSnapshot().resources.get("fast")?.state.page?.countsRevision).toBe("before");
+      mode = "fail";
+      void controller.refresh();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(controller.getSnapshot().resources.get("fast")?.state.error).toBeTruthy();
+    } finally {
+      controller.dispose();
+      vi.useRealTimers();
+    }
+  });
+
   it("preserves unchanged NavigationDirectorySummary object identities in reconcileLoadedNavigationRows", () => {
     fc.assert(
       fc.property(
@@ -155,6 +262,31 @@ describe("navigation window and detail recompute bounds", () => {
       ),
       { numRuns: 5, examples: [[2, 0], [6, 3]] },
     );
+  });
+
+  it("reuses a directory row exactly when its serialized fields match", () => {
+    const directory = fc.record({
+      label: fc.constantFrom("Project", "Renamed"),
+      pinnedRank: fc.constantFrom(undefined, 1, 2),
+      counts: fc.record({ total: fc.nat(1), active: fc.nat(1), unread: fc.nat(1), review: fc.constant(0) }),
+      gitStatus: fc.constantFrom(undefined, { branch: "main" }, { branch: "topic" }),
+    });
+    const rows = (value: object): NavigationLoadedRows => ({
+      directoryRows: indexLoadedDirectoryRows([{ key: "dir", path: "/repo", kind: "directory", ...value } as unknown as NavigationDirectorySummary]),
+      threadRows: indexLoadedThreadRows([]),
+    });
+    fc.assert(fc.property(directory, directory, (left, right) => {
+      const previous = rows(left);
+      const reused = reconcileLoadedNavigationRows(previous, rows(right)).directoryRows.get("dir") === previous.directoryRows.get("dir");
+      expect(reused).toBe(JSON.stringify(left) === JSON.stringify(right));
+    }), { numRuns: 5, examples: [
+      [{ label: "Project", pinnedRank: undefined, counts: { total: 1, active: 0, unread: 0, review: 0 }, gitStatus: undefined },
+        { label: "Project", pinnedRank: undefined, counts: { total: 1, active: 0, unread: 0, review: 0 }, gitStatus: undefined }],
+      [{ label: "Project", pinnedRank: 1, counts: { total: 1, active: 0, unread: 0, review: 0 }, gitStatus: { branch: "main" } },
+        { label: "Project", pinnedRank: 1, counts: { total: 1, active: 0, unread: 1, review: 0 }, gitStatus: { branch: "main" } }],
+      [{ label: "Project", pinnedRank: 1, counts: { total: 1, active: 0, unread: 0, review: 0 }, gitStatus: { branch: "main" } },
+        { label: "Project", pinnedRank: undefined, counts: { total: 1, active: 0, unread: 0, review: 0 }, gitStatus: { branch: "main" } }],
+    ] });
   });
 
   it("does not emit collectionReadiness loading/ready commits when all collections are already cached", async () => {

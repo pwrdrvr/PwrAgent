@@ -12,6 +12,7 @@ export type ContextTabId =
   | "edits"
   | "pricing"
   | "decisions"
+  | "ports"
   | "actions"
   | "subagents"
   | "automations"
@@ -32,6 +33,7 @@ export const CONTEXT_TAB_IDS: ContextTabId[] = [
   "edits",
   "pricing",
   "decisions",
+  "ports",
   "actions",
   "subagents",
   "automations",
@@ -62,6 +64,7 @@ export type ContextRailTabId =
   | "waiting"
   | "pricing"
   | "decisions"
+  | "ports"
   | "providers"
   | "connections";
 
@@ -129,6 +132,7 @@ export function resolveContextTabTarget(id: ContextTabId): ContextRailTarget {
     case "waiting":
     case "pricing":
     case "decisions":
+    case "ports":
     case "providers":
     case "connections":
       return { tab: id };
@@ -189,4 +193,17 @@ export function isLaunchpadConnectionsDock(
   value: unknown,
 ): value is LaunchpadConnectionsDock {
   return value === "launchpad" || value === "sidebar";
+}
+
+/**
+ * Where a thread's servers are listed: behind the header's Ports button
+ * (default), or in the context rail's Ports tab. Never both. Persisted to
+ * `config.toml` `[ui] thread_ports_dock`.
+ */
+export type ThreadPortsDock = "header" | "sidebar";
+
+export const DEFAULT_THREAD_PORTS_DOCK: ThreadPortsDock = "header";
+
+export function isThreadPortsDock(value: unknown): value is ThreadPortsDock {
+  return value === "header" || value === "sidebar";
 }

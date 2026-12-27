@@ -35,10 +35,14 @@ export async function mergeForgePullRequest(params: {
   commitTitle?: string;
   commitMessage?: string;
   deadlineAt?: number;
+  bypassChecks?: boolean;
   mergeOpenLayersBelow?: readonly number[];
 }): Promise<ThreadPullRequestMergeResult> {
   const reference = parsePullRequestReferenceUrl(params.pullRequest);
   if (reference?.kind === "gitlab") {
+    if (params.bypassChecks) {
+      throw new ForgeReadError("invalid_arguments", "Bypassing branch protection checks is supported for GitHub pull requests only.");
+    }
     const gitlab = readSharedGitLabPrFetcher?.() ?? new GitLabPrFetcher();
     const directories = params.checkStackOrder && params.thread
       ? await readMergeDirectories?.(params.thread) : params.cwd ? [params.cwd] : [];

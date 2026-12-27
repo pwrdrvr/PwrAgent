@@ -370,6 +370,23 @@ describe("mapGraphqlPrNode", () => {
     }
     expect(mapGraphqlPrNode(settings(true, true, true, null))).not.toHaveProperty("viewerCanMerge");
     expect(mapGraphqlPrNode(settings(true, true, true, undefined))).not.toHaveProperty("viewerCanMerge");
+
+    // Branch protection / required check blocking and admin bypass rights.
+    expect(mapGraphqlPrNode(node({ mergeStateStatus: "BLOCKED", viewerCanMergeAsAdmin: true }))).toMatchObject({
+      mergeState: "mergeable",
+      mergeProtectionBlocked: true,
+      viewerCanMergeAsAdmin: true,
+    });
+    expect(mapGraphqlPrNode(node({ mergeStateStatus: "BEHIND", viewerCanMergeAsAdmin: false }))).toMatchObject({
+      mergeState: "mergeable",
+      mergeProtectionBlocked: true,
+      viewerCanMergeAsAdmin: false,
+    });
+    for (const nonBlocking of ["CLEAN", "UNSTABLE", "HAS_HOOKS", "UNKNOWN", null]) {
+      expect(mapGraphqlPrNode(node({ mergeStateStatus: nonBlocking }))).not.toHaveProperty("mergeProtectionBlocked");
+    }
+    expect(mapGraphqlPrNode(node({ state: "MERGED", mergeStateStatus: "BLOCKED" }))).not.toHaveProperty("mergeProtectionBlocked");
+    expect(mapGraphqlPrNode(node({ mergeStateStatus: "DIRTY", mergeable: "UNKNOWN" })).mergeState).toBe("conflicting");
   });
 
   it("keys fork contributions by the destination repository", () => {

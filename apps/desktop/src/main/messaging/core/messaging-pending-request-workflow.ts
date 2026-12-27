@@ -1,7 +1,6 @@
 import { matchesMcpElicitationCompletion } from "@pwragent/shared/mcp-elicitation-purpose";
 import type { MessagingPendingRequestContext } from "./messaging-pending-request-context";
 import { isMessagingInteractivePendingRequest } from "./messaging-pending-request";
-import { messageOriginForInboundEvent } from "./messaging-command-helpers";
 import { threadIdForBackendEvent, bindingMatchesFederationTarget, federationTargetForBinding, isTerminalTurnLifecycle } from "./messaging-backend-event-helpers";
 import {
   codexAsyncQuestionItemId,
@@ -646,7 +645,7 @@ export class MessagingPendingRequestWorkflow {
             expectedTurnId: activeTurn.turnId,
             input,
             requestId: this.context.host().newIntentId("async-question-reply"),
-            messageOrigin: messageOriginForInboundEvent(event, this.context.host().rememberHumanMessagingSource(binding, event)?.ref),
+            messageOrigin: await this.context.host().contactMessageOrigin(binding, event),
           });
           return true;
         } catch (error) {

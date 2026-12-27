@@ -6,7 +6,7 @@ import { IterableMapper } from "@shutterstock/p-map-iterable";
 import { buildPullRequestStatusKey, buildThreadIdentityKey, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import { parseGhStackCatalog, type GhStack, type GhStackBranch, type GhStackCatalogRead } from "@pwragent/shared/stacks/catalog";
 import {
-  inferPullRequestStacks, STACK_DETAIL_REUSE_MS, stackLayerBinding, stackLayerHealth,
+  indexStackLayerBindings, inferPullRequestStacks, STACK_DETAIL_REUSE_MS, stackLayerHealth,
   type StackLayer, type StackLayerPullRequest, type StackSummary, type StackThread, type StackWorktree, type ThreadStackMembership,
 } from "@pwragent/shared/stacks/stack-status";
 import { resolveCheckState } from "@pwragent/shared/pull-request-rollup";
@@ -16,7 +16,7 @@ import { PR_METADATA_PRIORITY, runPrMetadataFileProbe, runPrMetadataGit, SharedP
 import { createStoredAttachmentObservation, type PrAttachmentDemand } from "../pr-status/pr-detection";
 import type { CheckoutPathClass, SidebarCheckoutObservation, StackCheckoutOperation } from "../git-info/sidebar-checkout-launch-budget";
 import { createStackCheckoutHints, STACK_CHECKOUT_SCAN_LIMITS } from "../git-info/stack-checkout-store";
-import { githubForgeStackCatalog, githubForgeStackLayerHealth, githubForgeStacksIn, readGithubForgeStack } from "./github-forge-stacks";
+import { githubForgeStackCatalog, githubForgeStackLayerHealth, githubForgeStacksIn, githubForgeStackPlace } from "./github-forge-stacks";
 
 type CatalogRead = GhStackCatalogRead | { status: "missing" | "unavailable" };
 
@@ -1029,6 +1029,13 @@ function sameRepositoryHead(pr: PrSummary): boolean {
 }
 
 type StackThreadRow = Pick<NavigationThreadSummary, "id" | "source" | "title" | "linkedDirectories" | "prs" | "federation">;
+type StackReadResult = {
+  stacks: StackSummary[];
+  catalogs: CatalogRead[];
+  /** Only the checkouts validated by the successful projection attempt. */
+  verifiedAttachments?: ReadonlyMap<string, readonly PrSummary[]>;
+};
+
 type ValidateStackAttachments = (row: StackThreadRow & { prs: PrSummary[] }, demand: PrAttachmentDemand) => Promise<PrSummary[]>;
 
 function threadDirectories(thread: StackThreadRow): string[] {
@@ -1159,12 +1166,11 @@ async function projectCatalogLayers(input: {
   stack: GhStack;
   refs: Refs;
   prs: readonly PrSummary[];
-  worktrees: readonly StackWorktree[];
-  threads: readonly StackThread[];
+  bind: ReturnType<typeof indexStackLayerBindings>;
   graph: CommitGraph;
   forgeOnly: boolean;
 }): Promise<StackLayer[]> {
-  const { stack, refs, prs, worktrees, threads, graph, forgeOnly } = input;
+  const { stack, refs, prs, bind, graph, forgeOnly } = input;
   const local = (branch: GhStackBranch) => refs.get(`refs/heads/${branch.branch}`);
   const trunk = local(stack.trunk);
   const observedTrunkTip = (trunk?.upstream ? refs.get(trunk.upstream)?.head : undefined) ?? trunk?.head;
@@ -1200,7 +1206,7 @@ async function projectCatalogLayers(input: {
     const parentPr = associated[index - 1];
     const retargeted = index > 0 && pr?.baseRefName === stack.trunk.branch && allBelowMerged[index];
     const number = branch.pullRequest?.number ?? pr?.number;
-    const binding = stackLayerBinding({ branch: branch.branch, pullRequest: number, worktrees, threads });
+    const binding = bind(branch.branch, number);
     const current = local(branch);
     const localHead = current?.head;
     const activeParent = retargeted ? stack.trunk : parent;
@@ -1879,13 +1885,14 @@ async function projectClone(
   const busy = Boolean(catalog?.stacks.length) && await stackJournalInFlight(clone.commonDir);
   for (const { repository, catalogStacks, forgeNumbers, prs, bindings, inferred } of plans) {
     for (const pr of prs) observed.set(prIdentity(pr), pr);
+    const bind = indexStackLayerBindings(worktrees, bindings);
     const prefix = `${cloneKey}:${repository}`;
     for (const stack of catalogStacks) {
       if (!stack.branches.length) continue;
       const name = stack.branches[0]!.branch;
       const forgeStack = stack.number !== undefined ? forgeNumbers.get(stack.number) : undefined;
       const forge = forgeStack !== undefined;
-      const projected = await projectCatalogLayers({ stack, refs, prs, worktrees, threads: bindings, graph, forgeOnly: forge });
+      const projected = await projectCatalogLayers({ stack, refs, prs, bind, graph, forgeOnly: forge });
       // A layer no thread polls takes its lifecycle from GitHub's member list.
       const layers = forgeStack
         ? projected.map((layer, index) => {
@@ -1910,14 +1917,14 @@ async function projectClone(
     }
     for (const chain of inferred) {
       const name = chain[0]!.headRefName!;
-      const layers = await Promise.all(chain.map(async (pr): Promise<StackLayer> => {
+      const layers = await Promise.all(chain.map(async (pr, index): Promise<StackLayer> => {
         const branch = pr.headRefName!;
-        const binding = stackLayerBinding({ branch, pullRequest: pr.number, worktrees, threads: bindings });
+        const binding = bind(branch, pr.number);
         return {
           branch, parent: pr.baseRefName!, role: binding.role,
           health: binding.role === "ambiguous" ? "ambiguous"
             : pr.headSha && pr.baseSha && refs.get(`refs/heads/${branch}`)?.head === pr.headSha
-              && (chain.find((parent) => parent.headRefName === pr.baseRefName)?.headSha ?? pr.baseSha) === pr.baseSha
+              && (chain[index - 1]?.headSha ?? pr.baseSha) === pr.baseSha
               && await graph.isAncestor(pr.baseSha, pr.headSha) ? "in_sync" : "unknown",
           pullRequest: stackPullRequest(pr),
           ...("thread" in binding ? { thread: { key: binding.thread.key, title: binding.thread.title } } : {}),
@@ -1954,7 +1961,7 @@ function possibleInferredLayers(threads: readonly StackThreadRow[], knownPrs: re
   const eligible = new Set<string>();
   // A PR in a GitHub stack whose members are known projects that stack.
   for (const pr of [...attached, ...knownPrs]) {
-    if (pr.githubStack && attachedIds.has(prIdentity(pr)) && readGithubForgeStack(prRepository(pr), pr.githubStack.number)) {
+    if (attachedIds.has(prIdentity(pr)) && githubForgeStackPlace(prRepository(pr), pr.number)) {
       eligible.add(prIdentity(pr));
     }
   }
@@ -2377,7 +2384,7 @@ export class StackReader {
     directories: readonly string[] | undefined, activity: ((threadKey: string) => Promise<StackThreadActivity>) | undefined,
     observation: StackReadObservation, retried: boolean, validateAttachments?: ValidateStackAttachments,
     publishingPrs?: readonly PrSummary[],
-  ): Promise<{ stacks: StackSummary[]; catalogs: CatalogRead[] }> {
+  ): Promise<StackReadResult> {
     const { demand, hints, inventoryDemand } = observation;
     demand.signal?.throwIfAborted();
     const local = threads.filter((row) => !row.federation);
@@ -2391,7 +2398,7 @@ export class StackReader {
     const scopedCatalogsChanged = async () => (await Promise.all(
       scopedCommonDirs.map((commonDir) => observation.revalidateCatalog(commonDir)),
     )).some(Boolean);
-    const retryProjection = async (): Promise<{ stacks: StackSummary[]; catalogs: CatalogRead[] }> => {
+    const retryProjection = async (): Promise<StackReadResult> => {
       if (retried) return { stacks: [], catalogs: [{ status: "unavailable" }] };
       return await this.readProjection(
         threads, knownPrs, directories, activity, new StackReadObservation(demand, { source: observation.source, backend: observation.sidebarObservation?.backend }), true, validateAttachments, publishingPrs,
@@ -2607,7 +2614,7 @@ export class StackReader {
     const attachments = validateAttachments && observeStackAttachments(checkouts, observation, retried);
     const attachmentWitnesses = new Set<Checkout>();
     const attachmentBindingClones = new Set<string>();
-    let validatedAny = false;
+    const verifiedAttachments = new Map<string, readonly PrSummary[]>();
     const rows = validateAttachments && attachments ? await Promise.all(local.map(async (row) => {
       if (!row.prs?.length) return row;
       const paths = threadDirectories(row);
@@ -2615,8 +2622,8 @@ export class StackReader {
         const checkout = checkouts.get(cwd);
         return checkout && cloneCheckouts.has(checkout.commonDir);
       })) return row;
-      validatedAny = true;
       const prs = await validateAttachments({ ...row, prs: row.prs }, attachments.demand);
+      verifiedAttachments.set(buildThreadIdentityKey(row.source, row.id), prs);
       if (backgroundNavigation) {
         // A row without a PR can still supply the binding for a layer in a
         // clone whose attachments were validated.
@@ -2636,6 +2643,7 @@ export class StackReader {
       }
       return { ...row, prs };
     })) : local;
+    const validatedAny = verifiedAttachments.size > 0;
     demand.signal?.throwIfAborted();
     const attachmentCheckouts = await resolveAttachmentCheckouts(
       rows,
@@ -2754,7 +2762,7 @@ export class StackReader {
       || (hintVersion && hintVersion !== readHintVersion())) {
       return await retryProjection();
     }
-    return { stacks: stacks.map(({ stack, observed }) => {
+    return { ...(validatedAny ? { verifiedAttachments } : {}), stacks: stacks.map(({ stack, observed }) => {
       const layers = stack.layers.map((layer) => {
         const state = layer.thread && activityByThread.get(layer.thread.key);
         return state && state.held ? { ...layer, health: "held" as const } : layer;
@@ -2786,15 +2794,38 @@ export function getDesktopStackReader(): StackReader {
   return desktopStackReader ??= new StackReader();
 }
 
-export function stackMemberships(stacks: readonly StackSummary[]): Map<string, ThreadStackMembership[]> {
+/**
+ * Layer ownership requires an unambiguous checkout. Display membership also
+ * follows an attached PR, including when several threads share it. Never
+ * choose between competing clone projections on behalf of an unbound row.
+ */
+export function stackMemberships(
+  stacks: readonly StackSummary[],
+  attachments: ReadonlyMap<string, readonly PrSummary[]> = new Map(),
+): Map<string, ThreadStackMembership[]> {
   const memberships = new Map<string, ThreadStackMembership[]>();
+  const byPr = new Map<string, ThreadStackMembership | null>();
+  const add = (key: string, member: ThreadStackMembership) => {
+    const current = memberships.get(key) ?? [];
+    current.push(member);
+    memberships.set(key, current);
+  };
   for (const stack of stacks) {
     for (const [index, layer] of stack.layers.entries()) {
-      if (!layer.thread) continue;
-      const { key } = layer.thread;
-      const current = memberships.get(key) ?? [];
-      current.push({ stack, position: index + 1 });
-      memberships.set(key, current);
+      const member = { stack, position: index + 1 };
+      if (layer.thread) add(layer.thread.key, member);
+      if (!layer.pullRequest) continue;
+      const id = `${stack.repository}#${layer.pullRequest.number}`;
+      byPr.set(id, byPr.has(id) ? null : member);
+    }
+  }
+  for (const [key, prs] of attachments) {
+    const seen = new Set(memberships.get(key));
+    for (const pr of prs) {
+      const member = byPr.get(prIdentity(pr));
+      if (!member || seen.has(member)) continue;
+      add(key, member);
+      seen.add(member);
     }
   }
   return memberships;

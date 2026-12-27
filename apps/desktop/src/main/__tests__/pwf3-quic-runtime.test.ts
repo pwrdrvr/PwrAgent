@@ -2,18 +2,23 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
+import { ConnectError } from "@pwragent/federation/pwr-connect/errors";
 import { DeviceKey } from "@pwragent/federation/pwr-connect/key";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { generateFederationIdentityKeyPair } from "../federation/federation-identity";
 import { generateFederationNoiseStaticKeyPair } from "../federation/federation-noise";
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
+import { CloudflareSignInRequiredError } from "../federation/cloudflare-access-oauth";
 import { resolveFederationRuntimeConfig, type FederationRuntimeConfig } from "../federation/federation-runtime-config";
 import { Pwf3QuicUpgrader } from "../federation/pwf3-quic-upgrade";
 import { PWRDRVR_CONNECT_ENDPOINT, PwrDrvrConnect } from "../federation/pwrdrvr-connect";
 import { createFileKeyEncryption } from "../headless/file-key-encryption";
 import { DbBackedSafeStorageSecretStore } from "../state/secret-store-sqlite";
+import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import { StateDb } from "../state/state-db";
 import { FederationStore } from "../storage/federation-store";
 import { fakePwrDrvrConnect } from "./fake-pwrdrvr-connect";
+import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
 
 // Two real runtimes, a real gateway socket and a real link process per side.
@@ -32,6 +37,11 @@ vi.mock("../profile", async importOriginal => ({
 }));
 vi.mock("../log", () => ({ getMainLogger: () => ({ warn: vi.fn(), info: vi.fn(), debug: vi.fn(), error: vi.fn() }) }));
 vi.mock("../settings/desktop-settings-singleton", () => ({ getDesktopSettingsService: mocks.settings }));
+vi.mock("../federation/cloudflare-access-sign-in", () => ({
+  getCloudflareAccessSignIn: () => ({
+    accessToken: async () => { throw new CloudflareSignInRequiredError(); },
+  }),
+}));
 vi.mock("../state/app-state", () => ({ isAppStateInitialized: () => false, getAppStateDb: mocks.db }));
 vi.mock("../app-server/backend-registry", () => ({
   getDesktopBackendRegistry: () => ({
@@ -63,12 +73,16 @@ type Runtime = {
   listenUrl: string;
   gatewayUrl?: string;
   lastConnectionError?: string;
+  handleClientConnectionFailure(error: unknown): void;
   pwf3Session?: Session;
+  pwrdrvrConnect: PwrDrvrConnect;
   rpcFor(target: object): { request(input: object): Promise<unknown> };
   router: { getConnection(peer: string): unknown; registerHandler(method: string, handler: () => Promise<unknown>): void };
   revokePeer: DesktopFederationRuntime["revokePeer"];
   readFederationTelemetry: DesktopFederationRuntime["readFederationTelemetry"];
   health: DesktopFederationRuntime["health"];
+  onPeerStatusChanged: DesktopFederationRuntime["onPeerStatusChanged"];
+  application?: { client(peer: string): unknown };
   liveSessions: { active: ReadonlyMap<string, { carrier: string }> };
   remoteBackend: DesktopFederationRuntime["remoteBackend"];
   remotePty: DesktopFederationRuntime["remotePty"];
@@ -122,21 +136,25 @@ type Service = Awaited<ReturnType<typeof fakePwrDrvrConnect>>;
 /** A computer that already signed in to PwrDrvr Connect. */
 function signedIn(service: Service) {
   const key = DeviceKey.generate();
-  return new PwrDrvrConnect({
+  const account = new PwrDrvrConnect({
     load: async () => ({ origin: service.origin, privateKeyPem: key.toPem(), login: {
       origin: service.origin, deviceId: key.id, workspace: service.workspace, refreshToken: "refresh-" + key.id,
     } }),
     save: async () => {}, openExternal: async () => {}, origin: () => service.origin,
   });
+  // Both peers are local, even when the installed native link runs this test.
+  vi.spyOn(account, "iceServers", "get").mockReturnValue([]);
+  return account;
 }
 
 async function pair(
-  quic: { gateway?: string; client?: string },
+  quic: { gateway?: string; client?: string; viewerDbPath?: string },
   service?: Service,
   vpnPreference?: { gateway?: "avoid" | "prefer"; client?: "avoid" | "prefer" },
+  beforeClientStart?: (gateway: Runtime) => void | (() => void),
 ) {
   const db = openInMemoryStateDb();
-  const viewer = openInMemoryStateDb();
+  const viewer = quic.viewerDbPath ? StateDb.open(quic.viewerDbPath) : openInMemoryStateDb();
   const gatewayKeys = generateFederationIdentityKeyPair();
   const viewerKeys = generateFederationIdentityKeyPair();
   const noise = generateFederationNoiseStaticKeyPair();
@@ -157,7 +175,14 @@ async function pair(
   }) as unknown as Runtime;
   const gateway = runtime("gateway_one", store);
   const client = runtime("client_one", new FederationStore(viewer));
-  const configure = (host: boolean, change: { gatewayEndpoints?: string[]; directConnections?: boolean; pwrdrvrConnectRoute?: "first"; vpnPreference?: "avoid" | "prefer" } = {}) => {
+  const configure = (host: boolean, change: {
+    gatewayEndpoints?: string[];
+    cloudflareEndpoint?: string;
+    cloudflareAccessOAuthEnabled?: boolean;
+    directConnections?: boolean;
+    pwrdrvrConnectRoute?: "first";
+    vpnPreference?: "avoid" | "prefer";
+  } = {}) => {
     const config = { allowPortForwarding: true, allowFilePush: true, allowRemoteShells: true, protocolMode: "auto" as const,
       listenHost: "127.0.0.1", listenPort: 0, mode: host ? "gateway" as const : "client" as const,
       gatewayEndpoints: host ? [] : [gateway.listenUrl], quicLinkPath: host ? quic.gateway : quic.client,
@@ -175,6 +200,8 @@ async function pair(
   };
   cleanup.push(() => { db.close(); viewer.close(); }, () => gateway.stop(), () => client.stop());
   await gateway.startAfterLeaseAcquired("gateway", configure(true));
+  const stopObserving = beforeClientStart?.(gateway);
+  if (stopObserving) cleanup.push(stopObserving);
   await client.startAfterLeaseAcquired("client", configure(false));
   await vi.waitFor(() => expect(client.pwf3Session?.peer, client.lastConnectionError).toBe("gateway_one"), waiting);
   mocks.read.mockResolvedValue({ backend: "codex", threadId: thread.threadId, fetchedAt: 1,
@@ -209,7 +236,7 @@ describe.skipIf(process.platform === "win32")("QUIC between two desktop runtimes
     // The addresses of the first socket no longer describe this connection.
     for (const [runtime, direction] of [[gateway, "incoming"], [client, "outgoing"]] as const) {
       const [connection] = (await runtime.health()).activeConnections!;
-      expect(connection).toMatchObject({ direction, path: { kind: expect.stringMatching(/^direct-/), rttMs: expect.any(Number) } });
+      expect(connection).toMatchObject({ direction, carrier: "quic", path: { kind: expect.stringMatching(/^direct-/), rttMs: expect.any(Number) } });
       expect(connection.remoteAddress).toBeUndefined();
     }
     expect(first.signal.aborted).toBe(true);
@@ -225,6 +252,34 @@ describe.skipIf(process.platform === "win32")("QUIC between two desktop runtimes
     await client.stop();
     await gateway.stop();
     await vi.waitFor(() => expect([...a.alive(), ...b.alive()]).toEqual([]), waiting);
+  }, testMs);
+
+  it("upgrades a gateway session to QUIC without publishing a disconnected transition or throwing from application.client", async () => {
+    const [a, b] = [linkCommand("gateway-link"), linkCommand("client-link")];
+    let sawPwf3Websocket = false;
+    const postWebsocketStatuses: string[] = [];
+    const clientErrors: unknown[] = [];
+    const { read, onCarrier } = await pair({ gateway: a.command, client: b.command }, undefined, undefined, gateway =>
+      gateway.onPeerStatusChanged((instanceId, status) => {
+        if (instanceId !== "client_one") return;
+        const carrier = gateway.liveSessions.active.get(instanceId)?.carrier;
+        if (sawPwf3Websocket) {
+          postWebsocketStatuses.push(status);
+        } else if (status === "connected" && carrier === "websocket") {
+          sawPwf3Websocket = true;
+        }
+        try {
+          gateway.application?.client(instanceId);
+        } catch (error) {
+          clientErrors.push(error);
+        }
+      }),
+    );
+    await onCarrier("quic");
+    await expect(read()).resolves.toMatchObject({ threadId: thread.threadId });
+    expect(sawPwf3Websocket).toBe(true);
+    expect(postWebsocketStatuses).not.toContain("disconnected");
+    expect(clientErrors).toEqual([]);
   }, testMs);
 
   it("waits for an admitted native mutation awaiting its receipt", async () => {
@@ -416,6 +471,59 @@ describe.skipIf(process.platform === "win32")("PwrDrvr Connect between two paire
     await vi.waitFor(() => expect([...a.alive(), ...b.alive()]).toEqual([]), waiting);
   }, testMs);
 
+  it("budgets one recurring gateway retry with expired Access", async () => {
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    cleanup.push(() => { vi.unstubAllEnvs(); });
+    const shared = await service();
+    const { client, restart } = await pair({ viewerDbPath: join(mocks.profile, "viewer.db") }, shared);
+    const cloudflareEndpoint = "wss://gateway.example.test";
+    const dial = vi.spyOn(client.pwrdrvrConnect, "dial").mockRejectedValue(new ConnectError("expired"));
+    await restart({
+      gatewayEndpoints: [cloudflareEndpoint], cloudflareEndpoint, cloudflareAccessOAuthEnabled: true,
+      pwrdrvrConnectRoute: "first",
+    });
+    expect(client.lastConnectionError).toContain("Cloudflare Access sign-in is required");
+    expect(dial).toHaveBeenCalledOnce();
+    // The initial walk seeded both audit rows. Measure the next timer-driven
+    // failure, including any UPDATEs that collapse repeated diagnostics.
+    const failed = vi.spyOn(client, "handleClientConnectionFailure");
+    const { writes } = await measureSqliteWrites(() => vi.waitFor(() => expect(failed).toHaveBeenCalledOnce(), waiting));
+    expect(dial).toHaveBeenCalledTimes(2);
+    expectSqliteWriteBudget({
+      scenario: "federation-gateway-retry",
+      writes,
+      note: "One repeated Connect failure with Access expired, including attempt and error audits.",
+    });
+  }, testMs);
+
+  it("reports both failed routes and restores reads after a QUIC gateway stops answering with Access expired", async () => {
+    const shared = await service();
+    const { client, read, onCarrier, restart } = await pair({
+      gateway: linkCommand("gateway-link").command, client: linkCommand("client-link").command,
+    }, shared);
+    const cloudflareEndpoint = "wss://gateway.example.test";
+    await restart({
+      gatewayEndpoints: [cloudflareEndpoint], cloudflareEndpoint, cloudflareAccessOAuthEnabled: true,
+      pwrdrvrConnectRoute: "first",
+    });
+    await onCarrier("quic");
+    const original = client.pwf3Session!;
+    // A suspended gateway may still be listed online when the next offer expires.
+    const dial = vi.spyOn(client.pwrdrvrConnect, "dial").mockRejectedValueOnce(new ConnectError("expired"));
+    shared.end("expired");
+    await vi.waitFor(() => expect(client.lastConnectionError).toContain("Cloudflare Access sign-in is required"), waiting);
+    const outage = await client.health();
+    expect(original.signal.aborted).toBe(true);
+    await connected(client);
+    await onCarrier("quic");
+    await expect(read()).resolves.toMatchObject({ threadId: thread.threadId });
+    expect(dial.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(outage.status).toBe("connecting");
+    expect(outage.unavailableReason).toContain("PwrDrvr Connect: expired");
+    expect(outage.cloudflareSignInRequired?.endpoint).toBe(cloudflareEndpoint);
+    expect((await client.health()).unavailableReason).toBeUndefined();
+  }, testMs);
+
   it("works through the relay alone when neither side has a link program", async () => {
     const shared = await service();
     const { gateway, client, read, restart } = await pair({}, shared);
@@ -427,7 +535,7 @@ describe.skipIf(process.platform === "win32")("PwrDrvr Connect between two paire
     await connected(client);
     await vi.waitFor(async () => {
       for (const runtime of [gateway, client]) {
-        expect((await runtime.health()).activeConnections).toEqual([expect.objectContaining({ path: { kind: "connect-relay" } })]);
+        expect((await runtime.health()).activeConnections).toEqual([expect.objectContaining({ path: { kind: "connect-relay" }, carrier: "websocket" })]);
       }
     }, waiting);
     await expect(read()).resolves.toMatchObject({ threadId: thread.threadId });

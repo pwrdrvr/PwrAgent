@@ -266,6 +266,7 @@ import {
   threadSnoozeOffered,
   type SetThreadSnoozeResponse,
 } from "@pwragent/shared/contracts/thread-snooze";
+import { messagingUnbindOffered } from "@pwragent/shared/contracts/messaging-binding-revoke";
 import { ResumeForgeAutomationDialog } from "../forge-automation/ResumeForgeAutomationDialog";
 import { usePublishForgeAutomationOpener } from "../forge-automation/thread-hands-off";
 import {
@@ -937,7 +938,8 @@ type SidebarProps = {
   /**
    * Called when the user unbinds a messaging conversation from a
    * thread via the binding chip. Receives the thread + binding so the
-   * parent can call the IPC and refresh navigation.
+   * parent can call the IPC and refresh navigation. In a peer's window,
+   * absent unless that peer takes Unbind from this machine.
    */
   onUnbindMessagingBinding?: (
     thread: NavigationThreadSummary,
@@ -4712,12 +4714,13 @@ function SidebarContent(props: SidebarProps) {
     contextMenuCanMarkRead ||
     contextMenuCanMarkUnread ||
     contextMenuCanSendToMachine;
+  // A peer's row unbinds on its owner, which must take it. In a peer's
+  // window the host passes no handler unless that peer does.
   const contextMenuHasBindings = Boolean(
     !contextMenuIsBulk &&
       contextMenu &&
-      (contextMenu.thread.messagingBindings ?? []).length > 0 &&
-      contextMenu.thread.federation?.ref.target.scope !== "remote" &&
-      props.onUnbindMessagingBinding,
+      props.onUnbindMessagingBinding &&
+      messagingUnbindOffered(contextMenu.thread, federationTarget ? true : undefined),
   );
 
   const bulkRemovableRemotePins = contextMenuThreads.filter(canRemoveRemotePin);

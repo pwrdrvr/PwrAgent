@@ -55,6 +55,15 @@ const LINK_TTL_SECONDS = 3600;
 const LINK_PROBE_MS = 2000;
 const MAX_SERVICES = 64;
 
+type Inventory = {
+  thread: ServiceThread;
+  endpoints: Map<string, { service: ThreadService; revision: number }>;
+};
+
+function endpoint(address: ThreadService["address"], port: number): string {
+  return address + ":" + port;
+}
+
 type Lease = { leaseId: string; peerId: string; service: ThreadService; expiresAt: number };
 type Stream = {
   streamId: string; lease: Lease; socket: Socket; seq: number; busy: boolean;
@@ -93,16 +102,27 @@ function id(value: unknown): string {
   return value;
 }
 
+function scheduleReap(reap: () => Promise<void>) {
+  const timer = setInterval(() => { void reap(); }, 1000);
+  timer.unref();
+  return () => clearInterval(timer);
+}
+
 /** Owner-side allowlist. No persistent state, DNS resolution, or agent-controlled destination in tunnel RPCs. */
 export class FederationServices {
   private readonly services = new Map<string, ThreadService>();
+  private readonly inventories = new Map<string, Inventory>();
+  private revision = 0;
+  // An early wake after removal or renewal is harmless. Ordinary reads skip
+  // the global expiry scan until at least one declaration could have expired.
+  private nextServiceExpiry = Infinity;
   /** Declared from a link, not by the agent: a live forward keeps these from expiring. */
   private readonly linkServices = new Set<string>();
   private readonly leases = new Map<string, Lease>();
   private readonly leasesByService = new Map<string, Set<Lease>>();
   private readonly streams = new Map<string, Stream>();
   private readonly sessionId = randomUUID();
-  private readonly timer: ReturnType<typeof setInterval>;
+  private readonly stopReaping: () => void;
   private nextQuantumAt = 0;
   private disposed = false;
   private checking = false;
@@ -117,6 +137,7 @@ export class FederationServices {
     allowForwarding: () => boolean;
     threadExists: (thread: ServiceThread) => Promise<boolean>;
     now?: () => number;
+    scheduleReap?: typeof scheduleReap;
     blockedPorts?: () => readonly number[];
     /** Whether the thread's agent or terminals named this loopback port. */
     threadNamesPort?: (thread: ServiceThread, port: number) => Promise<boolean>;
@@ -128,8 +149,7 @@ export class FederationServices {
     streamFrameBytes?: number;
   }) {
     this.budget = new ServiceStreamBudget(options.streamBudgetBytes);
-    this.timer = setInterval(() => { void this.reap(); }, 1000);
-    this.timer.unref();
+    this.stopReaping = (options.scheduleReap ?? scheduleReap)(() => this.reap());
   }
 
   /** Enables windowed streams; frames to viewers leave through `link`. */
@@ -150,12 +170,29 @@ export class FederationServices {
     if (!exists || this.disposed) throw new Error("Service thread is unavailable.");
   }
 
+  private threadKey({ backend, threadId }: { backend: string; threadId: string }) {
+    return JSON.stringify([backend, threadId]);
+  }
+
+  protected declaredThreads(serviceId?: string): ServiceThread[] {
+    if (serviceId !== undefined) {
+      const service = this.services.get(serviceId);
+      return service ? [serviceThread(service)] : [];
+    }
+    return Array.from(this.inventories.values(), ({ thread }) => ({ ...thread }));
+  }
+
+  protected hasDeclarations(thread: { backend: string; threadId: string }) {
+    return this.inventories.has(this.threadKey(thread));
+  }
+
   /** The only place a declaration starts, from an agent or a link. Synchronous: callers rely on no gap. */
-  protected declare(thread: ServiceThread, args: AdvertiseServiceArgs): ThreadService {
+  private declare(thread: ServiceThread, args: AdvertiseServiceArgs): ThreadService {
     if (this.options.blockedPorts?.().includes(args.port)) throw new Error("Federation control ports cannot be advertised.");
     const address = args.address ?? "127.0.0.1";
-    const previous = [...this.services.values()].find((entry) => sameThread(entry, thread)
-      && entry.port === args.port && entry.address === address);
+    const key = this.threadKey(thread);
+    const location = endpoint(address, args.port);
+    const previous = this.inventories.get(key)?.endpoints.get(location)?.service;
     if (!previous && this.services.size >= MAX_SERVICES) {
       // An unused link declaration gives way: the next click makes it again.
       const unused = [...this.linkServices].find((serviceId) => !this.leasesByService.has(serviceId));
@@ -172,6 +209,11 @@ export class FederationServices {
       expiresAt: this.now() + (args.ttlSeconds ?? 3600) * 1000,
     };
     this.services.set(record.serviceId, record);
+    this.nextServiceExpiry = Math.min(this.nextServiceExpiry, record.expiresAt);
+    // Replacement or eviction may have removed this thread's last declaration.
+    const inventory: Inventory = this.inventories.get(key) ?? { thread, endpoints: new Map() };
+    inventory.endpoints.set(location, { service: record, revision: ++this.revision });
+    this.inventories.set(key, inventory);
     return { ...record };
   }
 
@@ -212,7 +254,7 @@ export class FederationServices {
     this.prune();
     // No await from here on: the agent, or another click, may have declared the
     // port meanwhile, and a link must not rename or withdraw that declaration.
-    const declared = serviceForLink({ host: address, port }, [...this.services.values()].filter((entry) => sameThread(entry, thread)));
+    const declared = this.inventories.get(this.threadKey(thread))?.endpoints.get(endpoint(address, port))?.service;
     if (declared) return { ...declared };
     const service = this.declare(thread, {
       port, protocol, address, name: `Port ${port}`, description: "Opened from a link in this thread.", ttlSeconds: LINK_TTL_SECONDS,
@@ -245,22 +287,39 @@ export class FederationServices {
     });
   }
 
-  async list(threadInput: ServiceThread): Promise<ThreadService[]> {
+  private async checkInventory(inventory: Inventory): Promise<boolean> {
+    // A negative answer only covers declarations present when the probe began.
+    // Re-advertising an endpoint can reuse its service ID even within one clock tick.
+    const revision = this.revision;
+    if (await this.options.threadExists(inventory.thread)) return true;
+    for (const entry of inventory.endpoints.values()) {
+      if (entry.revision <= revision) this.remove(inventory.thread, entry.service.serviceId);
+    }
+    return false;
+  }
+
+  async list(threadInput: ServiceThread, serviceId?: string): Promise<ThreadService[]> {
     const thread = serviceThread(threadInput);
     this.prune();
-    // Ordinary thread viewers poll too. Only declarations need authoritative
-    // membership checks; an empty inventory must not scan provider history.
-    let hasThreadService = false;
-    for (const entry of this.services.values()) {
-      if (sameThread(entry, thread)) { hasThreadService = true; break; }
+    const key = this.threadKey(thread);
+    let inventory = this.inventories.get(key);
+    while (inventory) {
+      const present = await this.checkInventory(inventory);
+      this.prune();
+      const current = this.inventories.get(key);
+      if (serviceId !== undefined) {
+        if (!present || current !== inventory) return [];
+        const service = this.services.get(serviceId);
+        return service && sameThread(service, thread) ? [{ ...service }] : [];
+      }
+      if (present && current === inventory) {
+        return Array.from(inventory.endpoints.values(), ({ service }) => ({ ...service }));
+      }
+      // Polls disconnect missing forwards. Check any replacement or declarations
+      // that survived a stale negative probe before reporting absence.
+      inventory = current;
     }
-    if (!hasThreadService) return [];
-    if (!await this.options.threadExists(thread)) {
-      for (const service of this.services.values()) if (sameThread(service, thread)) this.remove(thread, service.serviceId);
-      return [];
-    }
-    this.prune();
-    return [...this.services.values()].filter((entry) => sameThread(entry, thread)).map((entry) => ({ ...entry }));
+    return [];
   }
 
   remove(threadInput: ServiceThread, serviceId: string): void {
@@ -269,15 +328,23 @@ export class FederationServices {
     if (!service) return;
     if (!sameThread(service, thread)) throw new Error("Service does not belong to this thread.");
     this.services.delete(serviceId);
+    const key = this.threadKey(thread);
+    const inventory = this.inventories.get(key)!;
+    inventory.endpoints.delete(endpoint(service.address, service.port));
+    if (!inventory.endpoints.size) this.inventories.delete(key);
     this.linkServices.delete(serviceId);
     for (const lease of [...(this.leasesByService.get(serviceId) ?? [])]) this.release(lease.peerId, lease.leaseId);
   }
 
   async lease(peerId: string, thread: ServiceThread, serviceId: string): Promise<{ leaseId: string }> {
     this.assertForwardingAllowed();
-    const service = (await this.list(thread)).find((entry) => entry.serviceId === id(serviceId));
+    const [listed] = await this.list(thread, id(serviceId));
     this.assertForwardingAllowed();
-    if (!service || this.disposed) throw new Error("Service is no longer advertised.");
+    // The declaration can be removed or renewed after list resolves.
+    const service = this.services.get(serviceId);
+    if (!listed || !service || service.expiresAt <= this.now()) {
+      throw new Error("Service is no longer advertised.");
+    }
     if (this.leases.size >= 64 || [...this.leases.values()].filter((entry) => entry.peerId === peerId).length >= 16) {
       throw new Error("Service forwarding lease limit reached.");
     }
@@ -317,7 +384,10 @@ export class FederationServices {
     lease.expiresAt = this.now() + SERVICE_LEASE_MS;
     const { serviceId } = lease.service;
     const service = this.linkServices.has(serviceId) ? this.services.get(serviceId) : undefined;
-    if (service) service.expiresAt = this.now() + LINK_TTL_SECONDS * 1000;
+    if (service) {
+      service.expiresAt = this.now() + LINK_TTL_SECONDS * 1000;
+      this.nextServiceExpiry = Math.min(this.nextServiceExpiry, service.expiresAt);
+    }
   }
 
   release(peerId: string, leaseId: string): void {
@@ -538,11 +608,12 @@ export class FederationServices {
 
   dispose(): void {
     this.disposed = true;
-    clearInterval(this.timer);
+    this.stopReaping();
     for (const lease of this.leases.values()) this.release(lease.peerId, lease.leaseId);
     this.leasesByService.clear();
     this.linkServices.clear();
     this.services.clear();
+    this.inventories.clear();
   }
 
   private now(): number { return this.options.now?.() ?? Date.now(); }
@@ -574,7 +645,14 @@ export class FederationServices {
   }
   private prune(): void {
     if (this.leases.size > 0 && !this.options.allowForwarding()) this.revokeForwards();
-    for (const service of this.services.values()) if (service.expiresAt <= this.now()) this.remove(service, service.serviceId);
+    const now = this.now();
+    if (this.nextServiceExpiry <= now) {
+      this.nextServiceExpiry = Infinity;
+      for (const service of this.services.values()) {
+        if (service.expiresAt <= now) this.remove(service, service.serviceId);
+        else this.nextServiceExpiry = Math.min(this.nextServiceExpiry, service.expiresAt);
+      }
+    }
     for (const lease of this.leases.values()) if (lease.expiresAt <= this.now()) this.release(lease.peerId, lease.leaseId);
     for (const stream of this.streams.values()) {
       if (stream.touchedAt + SERVICE_LEASE_MS <= this.now()) this.close(stream.lease.peerId, stream.streamId, "Service stream was idle.");
@@ -586,14 +664,12 @@ export class FederationServices {
     this.nextThreadCheckAt = this.now() + 10_000;
     this.checking = true;
     try {
-      const threads = new Map([...this.services.values()].map((service) => [`${service.backend}:${service.threadId}`, service]));
-      for (const thread of threads.values()) {
-        if (!await this.options.threadExists(thread)) {
-          for (const service of this.services.values()) if (sameThread(service, thread)) this.remove(thread, service.serviceId);
-        }
+      for (const inventory of [...this.inventories.values()]) {
+        if (!inventory.endpoints.size || this.disposed) continue;
+        try { await this.checkInventory(inventory); }
+        catch { /* A transient lookup failure leaves only this thread for the next sweep. */ }
       }
-    } catch { /* A transient backend failure does not extend expiry. */ }
-    finally { this.checking = false; }
+    } finally { this.checking = false; }
   }
 }
 

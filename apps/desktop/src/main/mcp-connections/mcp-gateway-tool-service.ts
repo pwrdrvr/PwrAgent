@@ -48,7 +48,8 @@ export type McpGatewaySearchResult = {
 };
 
 export type McpGatewayToolServiceOptions = {
-  connections: Pick<McpConnectionGatewayService, "requestGatewayToolOperation">;
+  connections: Pick<McpConnectionGatewayService, "requestGatewayToolOperation">
+    & Partial<Pick<McpConnectionGatewayService, "observeGatewaySelection">>;
   /** Must check active turn, actor permissions and the latest saved selection. */
   selectedConnections: (context: AgentToolCallContext) => Promise<string[]>;
   /** Trusted host identity, never supplied by tool arguments. */
@@ -201,7 +202,7 @@ export class McpGatewayToolService {
     }
     const resultBudget = includeLargeSchema ? MAX_ACP_GATEWAY_PAYLOAD_BYTES : MAX_SEARCH_RESULT_BYTES;
     return await this.run(context, MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS, async (signal, deadlineAt) => {
-      const selected = await this.options.selectedConnections(context);
+      const selected = await this.readSelection(args.connectionId, context, signal);
       if (args.connectionId && !selected.includes(args.connectionId)) throw new Error("This connection is not selected for the calling thread.");
       const ids = args.connectionId ? [args.connectionId] : [...new Set(selected)];
       if (ids.length > 64) throw new Error("Specify a connectionId when searching more than 64 selected connections.");
@@ -266,7 +267,7 @@ export class McpGatewayToolService {
           }
         }
       }));
-      const current = new Set(await this.options.selectedConnections(context));
+      const current = new Set(await this.readSelection(args.connectionId, context, signal));
       signal.throwIfAborted();
       const terms = args.query.toLowerCase().split(/[^\p{L}\p{N}_]+/u).filter(Boolean);
       const scoreText = (text: string): number => {
@@ -518,9 +519,18 @@ export class McpGatewayToolService {
     return this.options.scopeKey?.(context) ?? JSON.stringify(["gateway", context.backend, context.threadId]);
   }
 
+  private async readSelection(id: string | undefined, context: AgentToolCallContext, signal: AbortSignal) {
+    // Pin the binding before the async host check. A rejected request never
+    // reaches the broker, and a general search does not target omitted tools.
+    const denied = id && this.options.connections.observeGatewaySelection?.(id, this.scopeKey(context));
+    const selected = await this.options.selectedConnections(context);
+    if (id && denied && !signal.aborted && !selected.includes(id)) await denied();
+    return selected;
+  }
+
   private async requireSelected(id: string, context: AgentToolCallContext, signal: AbortSignal): Promise<void> {
     signal.throwIfAborted();
-    if (!(await this.options.selectedConnections(context)).includes(id)) {
+    if (!(await this.readSelection(id, context, signal)).includes(id)) {
       if (context.recheckScriptAccess) throw new ScriptToolError("CAPABILITY_DENIED");
       throw new Error("This connection is no longer selected for the calling thread.");
     }

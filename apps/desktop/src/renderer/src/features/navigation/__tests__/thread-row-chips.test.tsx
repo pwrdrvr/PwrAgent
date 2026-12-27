@@ -336,14 +336,14 @@ describe("ThreadRow chip flow", () => {
     expect(bindingChip?.getAttribute("role")).toBe("button");
   });
 
-  it("offers Unbind on a local row's binding chip but not on a peer's", () => {
+  it("offers Unbind on a local row's binding chip but not on a peer's that cannot take it", () => {
     const local = renderRow();
     const localChip = local.container.querySelector(".thread-row__chip--binding");
     expect(localChip?.getAttribute("aria-haspopup")).toBe("menu");
     expect(localChip?.getAttribute("aria-disabled")).toBeNull();
     local.unmount();
 
-    // The peer holds this binding, so this machine cannot revoke it.
+    // The peer holds this binding, so only the peer can revoke it.
     const remote = renderRow({
       thread: {
         ...baseThread,
@@ -358,6 +358,52 @@ describe("ThreadRow chip flow", () => {
     expect(remoteChip).not.toBeNull();
     expect(remoteChip?.getAttribute("aria-haspopup")).toBeNull();
     expect(remoteChip?.getAttribute("aria-disabled")).toBe("true");
+  });
+
+  it.each([
+    ["a connected peer that takes Unbind", "connected", ["messaging_binding_revoke_v1", "turn_control"], true],
+    ["an offline peer", "disconnected", ["messaging_binding_revoke_v1", "turn_control"], false],
+    ["a peer that predates Unbind", "connected", ["turn_control"], false],
+    ["a peer that withholds turn control", "connected", ["messaging_binding_revoke_v1"], false],
+  ] as const)("offers Unbind on a peer's chip only for %s", (_case, peerStatus, capabilities, offered) => {
+    const { container } = renderRow({
+      thread: {
+        ...baseThread,
+        messagingBindings: [telegramBinding],
+        federation: {
+          ref: { target: { scope: "remote", instanceId: "peer" }, backend: "codex", threadId: baseThread.id },
+          instanceLabel: "Peer",
+          peerStatus,
+          capabilities: [...capabilities],
+        },
+      } as NavigationThreadSummary,
+    });
+    const chip = container.querySelector(".thread-row__chip--binding");
+    expect(chip?.getAttribute("aria-haspopup")).toBe(offered ? "menu" : null);
+    expect(chip?.getAttribute("aria-disabled")).toBe(offered ? null : "true");
+  });
+
+  it.each([true, false])("in a peer's window, offers Unbind exactly when the window has a handler (%s)", (handler) => {
+    const viewer = window as typeof window & { __pwragentFederationTarget?: unknown };
+    viewer.__pwragentFederationTarget = { scope: "remote", instanceId: "peer" };
+    try {
+      // The window's owner decides; App passes no handler when it cannot take Unbind.
+      const { container } = renderRow({
+        thread: {
+          ...baseThread,
+          messagingBindings: [telegramBinding],
+          federation: {
+            ref: { target: { scope: "remote", instanceId: "peer" }, backend: "codex", threadId: baseThread.id },
+            instanceLabel: "Peer",
+          },
+        } as NavigationThreadSummary,
+        ...(handler ? {} : { onUnbindMessagingBinding: undefined }),
+      });
+      const chip = container.querySelector(".thread-row__chip--binding");
+      expect(chip?.getAttribute("aria-haspopup")).toBe(handler ? "menu" : null);
+    } finally {
+      delete viewer.__pwragentFederationTarget;
+    }
   });
 
   it("renders Slack binding chips with the Slack icon", () => {

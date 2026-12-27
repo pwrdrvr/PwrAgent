@@ -79,8 +79,10 @@ export const Pwf3CoreFeature = {
   CORE_STREAM_RELAY: 128n,
   CORE_NATIVE: 256n,
   CORE_CARRIER_UPGRADE: 512n,
+  // Independent Lane 5 credit and safe-integer file.push result sizes.
+  CORE_BULK_WINDOW: 1024n,
 } as const;
-export const PWF3_CORE_FEATURE_MASK = 1023n;
+export const PWF3_CORE_FEATURE_MASK = 2047n;
 export type Pwf3CoreFeature = typeof Pwf3CoreFeature[keyof typeof Pwf3CoreFeature];
 
 export const Pwf3PeerRole = { client: 1, owner: 2, gateway: 3, dual: 4 } as const;
@@ -198,6 +200,14 @@ export type Pwf3IpcResult<T> =
 export type DetCbor = null | boolean | string | number | bigint | Uint8Array
   | readonly DetCbor[] | ReadonlyMap<number, DetCbor>;
 
+export const PWF3_LENS_RANGE_VERSION = 12;
+export const PWF3_MCP_AUTHORIZATION_FAILURES_VERSION = 13;
+export const PWF3_SHORT_LIVED_SERVERS_VERSION = 14;
+export const PWF3_LAUNCH_ORIGIN_VERSION = 15;
+export const PWF3_EARLIER_TURNS_VERSION = 16;
+export const PWF3_THREAD_LIST_WATCH_VERSION = 17;
+export const PWF3_PIN_PAGE_VERSION = 18;
+
 export interface CollectionRead {
   collection_id: Pwf3CollectionId;
   scope_params: DetCbor;
@@ -208,6 +218,8 @@ export interface CollectionRead {
   known_baseline?: { baseline_token: Uint8Array; range_rev: Uint8Array };
   resume_seq?: bigint;
   resume_epoch?: bigint;
+  /** Unanchored full lens head only. No client offsets or cursors. */
+  known_range?: readonly { page_limit: number; baseline_token: Uint8Array; range_rev: Uint8Array }[];
 }
 
 export function unsupportedInventoryScope({ collection_id: id, scope_params }: CollectionRead) {
@@ -230,7 +242,7 @@ interface PageMetadata extends WindowMetadata {
   string_table?: readonly string[];
 }
 
-export type CollectionResponse<T = DetCbor> = {
+export type CollectionPageResult<T = DetCbor> = {
   collection_rev: Uint8Array;
   resume_seq: bigint;
   metadata?: DetCbor;
@@ -241,3 +253,8 @@ export type CollectionResponse<T = DetCbor> = {
   | ({ kind: "Page"; items: readonly T[] } & PageMetadata)
   | ({ kind: "Delta"; ops: readonly DeltaOp<T>[] } & PageMetadata)
 );
+
+export type CollectionResponse<T = DetCbor> = CollectionPageResult<T> & {
+  /** A prefix of the requested continuations, sharing the head's metadata. */
+  range_pages?: readonly CollectionPageResult<T>[];
+};

@@ -116,6 +116,13 @@ export function describePrRepairDecision(status: string): string {
   }
 }
 
+/** One observed decision with every blocker it carries, so clearing one does not look like enough. */
+export function describePrRepairOutcome(outcome: { status: string; handsOff?: string; stackHold?: string }): string {
+  if (!outcome.handsOff) return outcome.stackHold ?? describePrRepairDecision(outcome.status);
+  const reason = `Not scheduled: ${outcome.handsOff}`;
+  return outcome.stackHold ? `${reason.replace(/\.$/, "")}. ${outcome.stackHold}` : reason;
+}
+
 export function prRepairDecisionTone(status: string): PrActivityTone | undefined {
   switch (status) {
     case "scheduled":
@@ -126,6 +133,7 @@ export function prRepairDecisionTone(status: string): PrActivityTone | undefined
     case "missing-head":
     case "disabled":
     case "project-off":
+    case "hands-off":
     case "locked":
     case "busy":
     case "attempt-limit":

@@ -7,13 +7,14 @@ import type { RunThreadTodoActionRequest, ThreadTodo } from "@pwragent/shared/co
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import type { Dispatch, Lookup } from "@pwragent/shared/contracts/pwf3-registry";
+import { reportReplyDrift } from "../app-server/pwf3-reply-drift";
 import type { OwnerCommands } from "../app-server/pwf3-domain-dispatch";
 import type { DomainCommandRpc, DomainServer } from "./pwf3-domain-command-rpc";
 
 type Start = Extract<Dispatch, { tag: "todo.action" }>;
 type Client = Pick<DomainCommandRpc, "dispatch" | "receipt"> | undefined;
 
-function revision(updatedAt: number) {
+export function todoRevision(updatedAt: number) {
   const bytes = Buffer.alloc(16);
   bytes.writeBigUInt64BE(BigInt(updatedAt), 8);
   return bytes;
@@ -30,7 +31,8 @@ function operatorText(value: string) {
 
 export interface ReviewedTodoWorkflow {
   get(id: string): ThreadTodo;
-  run(request: RunThreadTodoActionRequest): Promise<{ todo: ThreadTodo }>;
+  /** Refuses a card that is no longer at the revision this caller saw. */
+  run(request: RunThreadTodoActionRequest, seenUpdatedAt: number): Promise<{ todo: ThreadTodo }>;
 }
 
 // Both owner entry points already hold a command receipt. Execute the
@@ -45,7 +47,7 @@ export async function runReviewedTodoStart(
   try {
     const card = workflow.get(typedInput.itemId);
     if (card.backend !== target.thread.backend || card.threadId !== target.thread.threadId
-      || !revision(card.updatedAt).equals(typedInput.revision)
+      || !todoRevision(card.updatedAt).equals(typedInput.revision)
       || !(card.action?.type === "start_thread" || (card.action?.type === "send_message" && start.startNewThread))) {
       return { state: "completed", outcome: "failed" };
     }
@@ -60,12 +62,12 @@ export async function runReviewedTodoStart(
       cyberAccessProgram: start.program, modelSettings: { backend: "codex", model: start.model, reasoningEffort: start.reasoningEffort },
       workMode: start.workMode, speed: start.speed, environment: start.environment, placement: start.placement,
       startNewThread: start.startNewThread, allowOpenItems: start.allowOpenItems,
-    });
+    }, card.updatedAt);
     const message = todo.status === "done" ? todo.result : todo.error ?? todo.result;
     return {
       state: "completed", outcome: todo.status === "done" ? "completed" : "failed",
       result: {
-        revision: revision(todo.updatedAt),
+        revision: todoRevision(todo.updatedAt),
         ...(todo.startedThread ? { startedThread: todo.startedThread } : {}),
         ...(message ? { result: operatorText(message) } : {}),
       },
@@ -82,7 +84,7 @@ export function reviewedTodoOwner(owner: string, store: () => CommandReceiptStor
   get: ReviewedTodoWorkflow["get"], run: ReviewedTodoWorkflow["run"],
 ): NonNullable<DomainServer["owner"]> {
   let receipts: CommandReceipts | undefined;
-  const ledger = () => receipts ??= new CommandReceipts(owner, store(), encodeCbor);
+  const ledger = () => receipts ??= new CommandReceipts(owner, store(), encodeCbor, undefined, reportReplyDrift);
   return {
     read() { throw new CommandError(E.ERR_PROFILE_UNSUPPORTED); },
     receipt(request, caller) {
@@ -116,7 +118,7 @@ export async function dispatchReviewedTodoStart(owner: string, source: Client | 
   const command: Start = {
     ...lookup, createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32),
     typedInput: {
-      itemId: request.id, revision: revision(card.updatedAt), actionId: "start_thread",
+      itemId: request.id, revision: todoRevision(card.updatedAt), actionId: "start_thread",
       start: {
         model: settings.model, program, promptHash: promptHash(request.seenPrompt), executionMode: request.seenExecutionMode,
         ...(request.seenNativeAccessMode !== undefined && { nativeAccessMode: request.seenNativeAccessMode }),

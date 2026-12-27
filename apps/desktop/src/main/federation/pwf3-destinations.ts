@@ -3,6 +3,7 @@ import { deliveryAction, destinationQuery, destinationReply, mutationFields } fr
 import type { Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import type { PwrAgentMessagingContext } from "@pwragent/shared/contracts/messaging-tools";
 import type { FederationMessagingDestinationOperation as Operation, FederationMessagingDestinationResult as Result } from "./federation-messaging-tools";
+import { projectReply } from "../app-server/pwf3-reply-drift";
 import { omitUndefinedFields } from "./pwf3-desktop-domain-adapter";
 
 type Query = Infer<typeof destinationQuery>;
@@ -89,7 +90,7 @@ export function packDestination(value: Result): Reply {
     images: value.imageContent.map(({ base64, ...rest }) => ({ ...rest, data: Buffer.from(base64, "base64") })),
   }) };
   // Original attachment lists and exports have separate, resource-gated operations.
-  return destinationReply.parse({ kind: "inspect", ...data }, "encode", []).value;
+  return projectReply("messaging.destination", destinationReply, { kind: "inspect", ...data }).value;
 }
 
 export function unpackDestination(reply: Reply): Result {

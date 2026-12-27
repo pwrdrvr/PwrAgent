@@ -13318,6 +13318,66 @@ describe("Composer", () => {
     expect(recordModelSettingsRecent).not.toHaveBeenCalled();
   });
 
+  it.each([
+    // [thread program, toggle Blue in the picker, program sent, mode sent]
+    [undefined, true, "daybreakBlue", "pwragent-sub-agent"],
+    ["daybreakBlue", false, undefined, "pwragent-sub-agent"],
+    ["daybreakBlue", true, "standard", "codex-sub-agent"],
+  ] as const)("reviews a thread on %s with Blue toggled %s", async (threadProgram, toggles, sent, runMode) => {
+    const startReview = vi.fn(async (_request: StartReviewRequest) => ({
+      backend: "codex" as const, threadId: "codex-thread", reviewThreadId: "review-1", turnId: "turn-1",
+    }));
+    const recordModelSettingsRecent = vi.fn(async () => undefined);
+    const onSetThreadModelSettings = vi.fn(async () => undefined);
+    const codex = backendSummary("codex", { models: [{
+      id: "gpt-6-astra", label: "GPT-6-Astra", current: true,
+      availableAccessPrograms: { cyber: ["standard", "daybreakBlue"], daybreakAvailability: "available" },
+    }] });
+    codex.capabilities = {
+      ...codex.capabilities, startReview: true, reviewRunner: true, reviewRunMode: true, reviewCodexSubAgent: true,
+    };
+    render(
+      <Composer
+        backends={[codex]}
+        desktopApi={{
+          onAgentEvent: () => () => undefined,
+          listModelSettingsRecents: async () => ({ recents: [] }),
+          recordModelSettingsRecent,
+          startReview,
+        }}
+        disabled={false}
+        onSetThreadModelSettings={onSetThreadModelSettings}
+        skills={[]}
+        thread={{
+          id: "codex-thread", title: "Codex thread", titleSource: "explicit", source: "codex",
+          model: "gpt-6-astra", ...(threadProgram ? { cyberAccessProgram: threadProgram } : {}),
+          executionMode: "default", linkedDirectories: [], inbox: { inInbox: false },
+        }}
+      />
+    );
+    fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "/review" } });
+    fireEvent.keyDown(screen.getByLabelText("Reply"), { key: "Enter" });
+    const reviewTarget = screen.getByRole("group", { name: "Review target" });
+    const panel = within(openModelSettings("Reviewer model", within(reviewTarget)));
+    const blue = panel.getByRole("button", { name: "Daybreak Blue" });
+    expect(blue).toHaveAttribute("aria-pressed", String(threadProgram === "daybreakBlue"));
+    expect(blue).toHaveAttribute("aria-description", "This review requests Daybreak Blue");
+    if (toggles) fireEvent.click(blue);
+
+    await act(async () => {
+      fireEvent.click(within(reviewTarget).getByRole("button", { name: "Start review" }));
+    });
+    expect(startReview).toHaveBeenCalledTimes(1);
+    const request = startReview.mock.calls[0]![0];
+    expect(request).toMatchObject({ runMode, model: "gpt-6-astra" });
+    expect(request.cyberAccessProgram).toBe(sent);
+    // The choice is this review's alone.
+    expect(onSetThreadModelSettings).not.toHaveBeenCalled();
+    for (const call of recordModelSettingsRecent.mock.calls) {
+      expect(JSON.stringify(call)).not.toContain("cyberAccessProgram");
+    }
+  });
+
   it("lists reviewer models the way the model pill does: current first, superseded under Other", async () => {
     const startReview = vi.fn(async () => ({
       backend: "codex" as const,
@@ -15514,7 +15574,7 @@ describe("Composer", () => {
     // The owning FIFO is the oracle: a queued response has no user item in
     // the provider transcript and cannot establish a new thinking state.
     await waitFor(() => expect(removeOptimisticMessage).toHaveBeenCalledWith("optimistic-queued-reply"));
-    expect(onPendingStatusChange).toHaveBeenLastCalledWith(undefined);
+    expect(onPendingStatusChange).toHaveBeenLastCalledWith(undefined, { preserveActiveTurn: true });
     expect(screen.getByLabelText("Queued message")).toHaveTextContent("did this finish?");
   });
 
@@ -32581,8 +32641,8 @@ describe("Composer", () => {
       });
       expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument();
     });
-    expect(onActiveTurnIdChange).toHaveBeenCalledWith(undefined);
-    expect(onPendingStatusChange).toHaveBeenCalledWith(undefined);
+    expect(onActiveTurnIdChange).toHaveBeenCalledWith(undefined, { expectedTurnId: "turn-stale", clearPendingStatus: true });
+    expect(onPendingStatusChange).toHaveBeenCalledWith(undefined, { expectedTurnId: "turn-stale" });
     expect(
       screen.queryByText(/no active turn to interrupt/i)
     ).not.toBeInTheDocument();

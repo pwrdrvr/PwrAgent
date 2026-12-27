@@ -36,7 +36,9 @@ function violations(measure: SkyMeasure): string[] {
     if (!inside(chip, measure.card)) found.push(`chip ${i} leaves the card`);
   });
   measure.badges.forEach((badge, i) => {
-    if (!measure.chips.some((chip) => inside(badge, chip))) found.push(`route badge ${i} leaves its chip`);
+    if (!measure.chips.some((chip) => inside(badge.rect, chip))) found.push(`route badge ${i} leaves its chip`);
+    // A long gateway name may give way; a carrier may not, or QUIC and WebSocket read alike.
+    if (badge.clipped && !badge.label.startsWith("Via ")) found.push(`route badge ${i} cuts "${badge.label}"`);
   });
   measure.bodies.forEach((a, i) => measure.bodies.slice(i + 1).forEach((b) => {
     if (overlaps(a.name, b.name) || overlaps(a.planet, b.planet)) found.push(`${a.label} overlaps ${b.label}`);
@@ -51,6 +53,9 @@ const chips = (list: Chip[]) => list.map((chip, index) => ({
   ...(chip.profileName ? { profileName: chip.profileName } : {}),
   online: chip.online ?? true,
   ...(chip.online === false ? {} : { transport: ROUTES[index % ROUTES.length], viaHost: LONG_HOST }),
+  // The longest carrier word, on every route this instance holds itself.
+  ...(chip.online === false || ROUTES[index % ROUTES.length] === "Via gateway" ? {}
+    : { connection: { peerId: `instance-${index}`, direction: "incoming" as const, carrier: "websocket" as const } }),
 }));
 
 const LONG_PROFILE = "feature-branch-experiment-long";
@@ -95,6 +100,24 @@ test.describe("Federation popover Star Map preview", () => {
       const measure = await page.evaluate((list) => window.renderSky(list), chips(scenario.chips));
       expect(measure.bodies).toHaveLength(scenario.drawn);
       expect(violations(measure)).toEqual([]);
+    });
+  }
+
+  // The badge narrows with its carrier, and a tooltip closes when its anchor changes size.
+  for (const [trigger, selector] of [["body", ".federation-sky__body"], ["machine chip", ".federation-sky__chip:has(.federation-route)"]] as const) {
+    test(`keeps the open tooltip of a ${trigger} current when its link moves to native QUIC`, async ({ page }) => {
+      const draw = (carrier: "websocket" | "quic") => page.evaluate((list) => { window.renderSky(list); }, [{
+        instanceId: "laptop", label: "Laptop", host: "Laptop", online: true, transport: "Direct LAN" as const,
+        connection: { peerId: "laptop", direction: "incoming" as const, carrier },
+      }]);
+      await draw("websocket");
+      await page.locator(selector).first().hover();
+      const tooltip = page.getByRole("tooltip");
+      await expect(tooltip).toContainText("Laptop · Direct LAN · WebSocket · incoming");
+      await draw("quic");
+      // Two frames: the anchor's observers have reported the new size by then.
+      await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+      expect(await tooltip.allTextContents()).toEqual([expect.stringContaining("Laptop · Direct LAN · QUIC · incoming")]);
     });
   }
 

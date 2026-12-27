@@ -1039,20 +1039,40 @@ export function createOverlayStoreMock(params?: {
       reasoningEffort?: string;
       serviceTier?: string;
       fastMode?: boolean;
+      expectedPreferences?: Pick<
+        ThreadOverlayState,
+        "model" | "reasoningEffort" | "serviceTier" | "fastMode" | "cyberAccessProgram" | "modelSettingsManuallyUpdatedAt"
+      >;
       modelMigrationRevision?: string;
       modelSettingsManuallyUpdatedAt?: number;
     }) => {
       const key = `${settings.backend}:${settings.threadId}`;
       const current = overlays.get(key);
+      const { expectedPreferences, ...rest } = settings;
+      if (expectedPreferences && (
+        current?.modelSettingsManuallyUpdatedAt !== expectedPreferences.modelSettingsManuallyUpdatedAt
+        || current?.model !== expectedPreferences.model
+        || current?.reasoningEffort !== expectedPreferences.reasoningEffort
+        || current?.serviceTier !== expectedPreferences.serviceTier
+        || current?.fastMode !== expectedPreferences.fastMode
+        || current?.cyberAccessProgram !== expectedPreferences.cyberAccessProgram
+      )) {
+        return current ?? {
+          backend: settings.backend,
+          threadId: settings.threadId,
+          executionMode: "default" as const,
+          extraLinkedDirectories: [],
+        };
+      }
       const reasoningEffortsByModel = {
         ...(current?.reasoningEffortsByModel ?? {}),
       };
-      if (settings.model && settings.reasoningEffort) {
-        reasoningEffortsByModel[settings.model] = settings.reasoningEffort;
+      if (rest.model && rest.reasoningEffort) {
+        reasoningEffortsByModel[rest.model] = rest.reasoningEffort;
       }
       const next = {
         ...current,
-        ...settings,
+        ...rest,
         reasoningEffortsByModel:
           Object.keys(reasoningEffortsByModel).length > 0
             ? reasoningEffortsByModel

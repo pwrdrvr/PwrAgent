@@ -2,6 +2,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { StackEngine, type GitRunner } from "../index";
+import { isAsciiValidGitRefFormat, StackGit } from "../git";
 import { StackCoordinator } from "../../stack-coordinator";
 import { commit, git, memoryStore, repository, runner, withRepo, withStack } from "./fixture.test-support";
 
@@ -201,4 +202,89 @@ test("a patch newly present upstream is accounted for in the proof", () => withR
   expect(plan.steps[0].proof).toEqual({ preserved: 0, dropped: [{ commit: tip, id: expect.any(String) }] });
   await engine.apply(plan, "upstream-patch", 1);
   expect(await git(cwd, "diff", upstream, "layer")).toBe("");
+}));
+
+test("StackGit.checkRefFormat matches git check-ref-format and skips subprocesses for ASCII refs", () => withRepo(async (cwd) => {
+  const calls: string[][] = [];
+  const tracked: GitRunner = {
+    run: (dir, args, opts) => {
+      calls.push(args);
+      return runner.run(dir, args, opts);
+    },
+  };
+  const stackGit = new StackGit(tracked, cwd);
+  const refs = [
+    "refs/heads/main",
+    "refs/heads/feature/a-1_b.c",
+    "refs/heads/@",
+    "refs/heads/a..b",
+    "refs/heads/.hidden",
+    "refs/heads/foo.lock",
+    "refs/heads/foo/bar/",
+    "refs/heads/foo@{0}",
+    "refs/heads/a~1",
+    "refs/heads/a^2",
+    "refs/heads/a:b",
+    "refs/heads/a?b",
+    "refs/heads/a*b",
+    "refs/heads/a[b",
+    "refs/heads/a\\b",
+    "refs/heads/a b",
+    "bare-without-slash",
+    "@",
+  ];
+  for (const ref of refs) {
+    const expected = (await runner.run(cwd, ["check-ref-format", ref])).exitCode === 0;
+    expect(isAsciiValidGitRefFormat(ref), ref).toBe(expected);
+    if (expected) {
+      await expect(stackGit.checkRefFormat(ref)).resolves.toBeUndefined();
+    } else {
+      await expect(stackGit.checkRefFormat(ref)).rejects.toThrow(/Invalid Git ref format/);
+    }
+  }
+  expect(calls.filter(args => args[0] === "check-ref-format")).toHaveLength(0);
+  expect(isAsciiValidGitRefFormat("refs/heads/café")).toBeUndefined();
+  await expect(stackGit.checkRefFormat("refs/heads/café")).resolves.toBeUndefined();
+  expect(calls.filter(args => args[0] === "check-ref-format")).toEqual([["check-ref-format", "refs/heads/café"]]);
+}));
+
+test("StackGit.tips filters for-each-ref prefix matches, verifies missing refs, and throws on broken refs", () => withRepo(async (cwd, base) => {
+  await git(cwd, "switch", "-qc", "feature/a/sub");
+  const sub = await commit(cwd, "sub.txt", "sub\n");
+  await git(cwd, "switch", "-q", "main");
+  const calls: string[][] = [];
+  const stackGit = new StackGit({
+    run: (dir, args, opts) => {
+      calls.push(args);
+      return runner.run(dir, args, opts);
+    },
+  }, cwd);
+
+  // All-present fast path uses a single for-each-ref subprocess.
+  const present = await stackGit.tips(["main", "feature/a/sub", "main"]);
+  expect(present).toEqual({ main: base, "feature/a/sub": sub });
+  expect(calls).toHaveLength(1);
+  expect(calls[0]?.[0]).toBe("for-each-ref");
+
+  // Querying the parent prefix "feature/a" causes for-each-ref to emit refs/heads/feature/a/sub;
+  // tips() must ignore the nested ref and return null for the absent parent prefix.
+  const withPrefix = await stackGit.tips(["main", "feature/a", "missing"]);
+  expect(withPrefix).toEqual({ main: base, "feature/a": null, missing: null });
+
+  // Corrupt and dangling symbolic refs must throw just like StackGit.tip().
+  await writeFile(join(cwd, ".git", "refs", "heads", "corrupt"), "not-a-valid-oid\n");
+  await expect(stackGit.tip("corrupt")).rejects.toThrow();
+  await expect(stackGit.tips(["main", "corrupt"])).rejects.toThrow();
+  await writeFile(join(cwd, ".git", "refs", "heads", "dangling"), "ref: refs/heads/does-not-exist\n");
+  await expect(stackGit.tip("dangling")).rejects.toThrow();
+  await expect(stackGit.tips(["main", "dangling"])).rejects.toThrow("Cannot read refs/heads/dangling");
+}));
+
+test("StackGit.dirtyOverlap reports worktree-changed error when HEAD switches to an unborn branch", () => withRepo(async (cwd, base) => {
+  await git(cwd, "switch", "-qc", "layer");
+  const tip = await commit(cwd, "layer.txt", "layer\n");
+  await git(cwd, "switch", "--orphan", "unborn");
+  const stackGit = new StackGit(runner, cwd);
+  await expect(stackGit.dirtyOverlap([{ branch: "layer", path: cwd, old: base, next: tip }]))
+    .rejects.toThrow(`Stack worktree is missing or changed: ${cwd}`);
 }));

@@ -16,6 +16,7 @@ import {
   parseThreadIdentityKey,
 } from "@pwragent/shared/contracts/navigation";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
+import { directoryOffersWorktree } from "@pwragent/shared/directory-navigation";
 import type {
   AppServerBackendKind,
   ThreadExecutionMode,
@@ -779,17 +780,7 @@ export function newThreadOptionsForSession(
 export function canCreateNewThreadWorktree(
   directory: MessagingLaunchpadDirectory | undefined,
 ): boolean {
-  if (!directory?.path || directory.kind !== "directory") {
-    return false;
-  }
-  if (directory.gitStatus?.worktreeCreationAvailable !== undefined) {
-    return directory.gitStatus.worktreeCreationAvailable;
-  }
-  return Boolean(
-    directory.gitStatus?.currentBranch
-    || (directory.gitStatus?.baseBranches?.length ?? 0) > 0
-    || (directory.gitStatus?.branches?.length ?? 0) > 0,
-  );
+  return directoryOffersWorktree(directory);
 }
 
 export function resolveNewThreadWorkMode(params: {

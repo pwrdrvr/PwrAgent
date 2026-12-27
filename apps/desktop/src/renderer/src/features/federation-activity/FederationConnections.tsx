@@ -1,7 +1,13 @@
 import type { FederationHealthStatus } from "@pwragent/shared/contracts/federation";
 import { formatFederationPeerDisplayLabel } from "@pwragent/shared/contracts/federation";
 import { FederationRouteBadge } from "./FederationInstanceChips";
-import { federationTransportTag, federationViaLabel, isPwrDrvrConnectEndpoint } from "./federation-transport";
+import {
+  federationCarrierLabel,
+  federationRttLabel,
+  federationTransportTag,
+  federationViaLabel,
+  isPwrDrvrConnectEndpoint,
+} from "./federation-transport";
 
 /**
  * Only authenticated local transports belong here, not relayed directory peers.
@@ -18,7 +24,13 @@ export function FederationConnections({ health, collapsible = false }: {
     {connections.map((connection) => {
       const peer = peers.get(connection.peerId);
       const { path } = connection;
-      const rtt = path?.rttMs ? ` · ${path.rttMs < 1 ? "<1" : Math.round(path.rttMs)} ms` : "";
+      const carrier = federationCarrierLabel(connection);
+      const rtt = federationRttLabel(connection);
+      const viaConnect = connection.direction === "outgoing" && isPwrDrvrConnectEndpoint(connection.endpoint);
+      // The relay's own name already says PwrDrvr Connect.
+      const route = viaConnect && path?.kind !== "connect-relay"
+        ? carrier ? `${carrier} (via PwrDrvr Connect)` : "PwrDrvr Connect" : carrier;
+      const summary = [connection.direction === "outgoing" ? "Outgoing" : "Incoming", route, rtt].filter(Boolean).join(" · ");
       return <li key={`${connection.direction}:${connection.peerId}`}>
         <div className="federation-connections__head">
           <span>{peer ? formatFederationPeerDisplayLabel(peer) : connection.peerId}</span>
@@ -26,21 +38,23 @@ export function FederationConnections({ health, collapsible = false }: {
           {connection.protocol ? <span className="federation-connections__protocol">
             {connection.protocol === "pwf3" ? "PWF3" : "Legacy"}</span> : null}
         </div>
-        {connection.direction === "outgoing" ? <p>Outgoing · {isPwrDrvrConnectEndpoint(connection.endpoint)
-          ? "PwrDrvr Connect" : <code>{connection.endpoint ?? "Endpoint unavailable"}</code>}{rtt}</p>
+        {connection.direction === "outgoing" ? <>
+          <p>{summary}</p>
+          {viaConnect ? null : <p>Endpoint: <code>{connection.endpoint ?? "Unavailable"}</code></p>}
+        </>
           // No socket of ours carries this session, so it has no address to show.
-          : path ? <p>Incoming · {path.kind === "connect-relay" ? "PwrDrvr Connect" : "Native QUIC"}{rtt}</p>
+          : path ? <p>{summary}</p>
           : connection.via === "cloudflare-tunnel" ? <>
             {/* The remote socket is this computer's own cloudflared, which read as a local peer. */}
-            <p>Incoming · via Cloudflare Tunnel{connection.reportedClientAddress
+            <p>{summary} · via Cloudflare Tunnel{connection.reportedClientAddress
               ? <> · client <code>{connection.reportedClientAddress}</code> (reported by Cloudflare)</> : null}</p>
             <p>Local socket: <code>{connection.localAddress ?? "Unavailable"}</code></p>
           </> : connection.via ? <>
             {/* tailscaled proxies over loopback too; its socket is not the peer's. */}
-            <p>Incoming · via {federationViaLabel(connection.via)}</p>
+            <p>{summary} · via {federationViaLabel(connection.via)}</p>
             <p>Local socket: <code>{connection.localAddress ?? "Unavailable"}</code></p>
           </> : <>
-            <p>Incoming · Remote socket: <code>{connection.remoteAddress ?? "Unavailable"}</code></p>
+            <p>{summary} · Remote socket: <code>{connection.remoteAddress ?? "Unavailable"}</code></p>
             <p>Local socket: <code>{connection.localAddress ?? "Unavailable"}</code></p>
           </>}
       </li>;

@@ -1652,16 +1652,19 @@ describe("archive cleanup and finished helper threads", () => {
     const service = new WorktreeArchiveService({ maxSnapshotBytes: 1 });
     const archive = vi.spyOn(service, "archive");
     const instance = fixture.reopen(fixture.directory, false, undefined, [], { worktreeArchiveService: service });
-    // A sibling checkout's removal holds this thread-wide approval meanwhile.
-    instance.registry.approveReviewedSnapshotLimit("codex", "archived-owner", 7);
+    const sibling = path.join(fixture.worktree, "..", "sibling");
+    instance.registry.approveReviewedSnapshotLimit("codex", "archived-owner", { worktreePath: sibling, bytes: 7 });
+    const coordinator = registryModules(instance.registry).threadArchiveCoordinator as unknown as {
+      reviewedSnapshotLimitFor(backend: string, threadId: string, worktreePath: string): number | undefined;
+    };
+    expect(coordinator.reviewedSnapshotLimitFor("codex", "archived-owner", fixture.worktree)).toBeUndefined();
 
     const result = await instance.registry.removeArchivedCheckouts({ worktreePaths: [fixture.worktree], emptyFolders: false,
       snapshotLimits: [{ worktreePath: fixture.worktree, bytes: 1_000_000 }] });
 
     expect(result.removed).toEqual([{ worktreePath: fixture.worktree }]);
     expect(archive.mock.calls.map(([options]) => options.maxSnapshotBytes)).toEqual([1_000_000]);
-    const held = (registryModules(instance.registry).threadArchiveCoordinator as unknown as { reviewedSnapshotLimits: Map<string, { bytes: number }> }).reviewedSnapshotLimits;
-    expect([...held.values()].map((approval) => approval.bytes)).toEqual([7]);
+    expect(coordinator.reviewedSnapshotLimitFor("codex", "archived-owner", sibling)).toBe(7);
   }, 30_000);
 
   // Rule: Unlock and Remove acts on the checkout the operator saw under one

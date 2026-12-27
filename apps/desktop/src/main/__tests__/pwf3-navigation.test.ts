@@ -5,7 +5,7 @@ import { encodeCbor, revision } from "@pwragent/federation/pwf3/cbor";
 import { Session, type Options } from "@pwragent/federation/pwf3-transport/session";
 import { PeerDirectoryPublisher } from "@pwragent/federation/pwf3-navigation/directory";
 import { Pwf3CollectionId as Id, WireErrorCode as E, type CollectionRead, type DetCbor } from "@pwragent/shared/contracts/pwf3";
-import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
+import { compactNavigationDirectoryGitStatus, type NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { LiveCollections } from "../app-server/pwf3-live-collections";
 import { createCollectionService, MAX_RETAINED_PWF3_PROJECTION_BYTES, projectCollection } from "../app-server/pwf3-collection-service";
@@ -619,5 +619,81 @@ it("recovers the actual snapshot epoch when late Control traffic belongs to a re
     expect(p.pages()).toBe(1);
   } finally {
     p.close();
+  }
+});
+
+it("serves full PWF3 workspace branches and commits via directoryGitStatus when the index holds compacted gitStatus", async () => {
+  const fullGitStatus = {
+    currentBranch: "main",
+    originRepository: "github.com/org/repo",
+    branches: ["main", "feat/compact"],
+    recentCommits: [{ sha: "abcdef1234", shortSha: "abcdef1", committedAt: 100, subject: "compact" }],
+  };
+  const compacted = compactNavigationDirectoryGitStatus(fullGitStatus);
+  expect(compacted?.branches).toBeUndefined();
+  expect(compacted?.recentCommits).toBeUndefined();
+  const index = {
+    threads: [{ id: "t", source: "codex", title: "T", inbox: { inInbox: false }, linkedDirectories: [{ id: "d", path: "/repo" }] }],
+    directories: [{ key: "d", label: "repo", path: "/repo", gitStatus: compacted }],
+  } as unknown as NavigationQueryIndex;
+  const owner = new LiveCollections({
+    index: async () => index,
+    directoryGitStatus: (key) => (key === "d" ? fullGitStatus : undefined),
+    peers: () => [],
+    todos: async () => [],
+    dependencies: async () => [],
+  });
+  const p = await pair(undefined, 8191n, owner);
+  try {
+    const branches = await p.read({ collection_id: Id.WORKSPACE_BRANCHES, scope_params: tuple("d") });
+    expect(branches).toMatchObject({ ok: true, value: { items: expect.arrayContaining([expect.any(Map)]) } });
+    if (branches.ok && branches.value.kind === "Page") {
+      expect(branches.value.items).toHaveLength(2);
+    }
+    const commits = await p.read({ collection_id: Id.WORKSPACE_COMMITS, scope_params: tuple("d") });
+    expect(commits).toMatchObject({ ok: true, value: { items: [tuple("abcdef1234", "abcdef1", "compact", 100)] } });
+    const dirs = await p.read({ collection_id: Id.WORKSPACE_DIRS, scope_params: tuple("t", "codex") });
+    expect(dirs).toMatchObject({ ok: true, value: { items: [expect.any(Map)] } });
+    if (dirs.ok && dirs.value.kind === "Page") {
+      const row = dirs.value.items[0] as Map<number, unknown>;
+      expect(row.get(5)).toBe("abcdef1"); // headShaShort
+      expect(row.get(9)).toBe(2); // branchCount
+      expect(row.get(10)).toBe(1); // commitCount
+    }
+  } finally {
+    p.close();
+  }
+});
+
+it("isolates directoryGitStatus caches per AuthorizedInventory sharing the same NavigationQueryIndex", async () => {
+  const compacted = compactNavigationDirectoryGitStatus({ currentBranch: "main", branches: ["main"] });
+  const sharedIndex = {
+    threads: [{ id: "t", source: "codex", title: "T", inbox: { inInbox: false }, linkedDirectories: [{ id: "d", path: "/repo" }] }],
+    directories: [{ key: "d", label: "repo", path: "/repo", gitStatus: compacted }],
+  } as unknown as NavigationQueryIndex;
+  const ownerA = new LiveCollections({
+    index: async () => sharedIndex,
+    directoryGitStatus: () => ({ currentBranch: "main", branches: ["alpha"] }),
+    peers: () => [],
+    todos: async () => [],
+    dependencies: async () => [],
+  });
+  const ownerB = new LiveCollections({
+    index: async () => sharedIndex,
+    directoryGitStatus: () => ({ currentBranch: "main", branches: ["beta", "gamma"] }),
+    peers: () => [],
+    todos: async () => [],
+    dependencies: async () => [],
+  });
+  const pairA = await pair(undefined, 8191n, ownerA);
+  const pairB = await pair(undefined, 8191n, ownerB);
+  try {
+    const resA = await pairA.read({ collection_id: Id.WORKSPACE_BRANCHES, scope_params: tuple("d") });
+    const resB = await pairB.read({ collection_id: Id.WORKSPACE_BRANCHES, scope_params: tuple("d") });
+    expect(resA.ok && resA.value.kind === "Page" ? resA.value.items.length : -1).toBe(1);
+    expect(resB.ok && resB.value.kind === "Page" ? resB.value.items.length : -1).toBe(2);
+  } finally {
+    pairA.close();
+    pairB.close();
   }
 });

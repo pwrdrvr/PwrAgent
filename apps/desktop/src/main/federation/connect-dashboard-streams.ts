@@ -59,7 +59,8 @@ export class DashboardStreams {
     if (!added.length && next.size === this.interested.size) return;
     this.interested = next;
     gateway.setEventSubscriptions(this.consumer, [...next].map(sourceInstanceId => ({
-      sourceInstanceId, eventClasses: ["navigation"], threadSelection: { kind: "all" },
+      // A card changes no thread row, so its feed has to say so itself.
+      sourceInstanceId, eventClasses: ["navigation", "todo_feed"], threadSelection: { kind: "all" },
     })));
     // A change may have raced the snapshot and the start of demand.
     // Check each new source once through the coalesced, authorized read path.

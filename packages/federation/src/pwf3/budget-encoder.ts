@@ -1,3 +1,4 @@
+import { NAVIGATION_RANGE_REVALIDATION_MAX_PAGES } from "@pwragent/shared/contracts/navigation";
 import {
   PWF3_HEADER_BYTES, WireErrorCode,
   type CollectionResponse, type DetCbor, type Pwf3IpcResult,
@@ -100,6 +101,23 @@ export function decodeCollectionResponse(bytes: Uint8Array): Pwf3IpcResult<Colle
   if (!decoded.ok) return decoded;
   try {
     const fields = decoded.value;
+    const head = decodePage(fields);
+    if (!(fields instanceof Map) || !fields.has(11)) return { ok: true, value: head };
+    const range = fields.get(11);
+    check(Array.isArray(range) && range.length > 0 && range.length <= NAVIGATION_RANGE_REVALIDATION_MAX_PAGES);
+    const range_pages = range.map(page => {
+      check(page instanceof Map && !page.has(11) && !page.has(10));
+      const result = decodePage(page);
+      check(result.kind !== "Unchanged" && result.resume_epoch === head.resume_epoch && result.resume_seq === head.resume_seq
+        && Buffer.from(head.collection_rev).equals(result.collection_rev));
+      return result;
+    });
+    return { ok: true, value: { ...head, range_pages } };
+  } catch {
+    return failure();
+  }
+
+  function decodePage(fields: DetCbor): CollectionResponse {
     check(fields instanceof Map);
     function binary(data: unknown, size: number) {
       check(data instanceof Uint8Array && data.length === size);
@@ -115,11 +133,11 @@ export function decodeCollectionResponse(bytes: Uint8Array): Pwf3IpcResult<Colle
     const base = { collection_rev: binary(fields.get(2), 32), resume_seq: BigInt(seq),
       ...(epoch !== undefined && { resume_epoch: BigInt(epoch) }),
       ...(fields.has(10) && { metadata: fields.get(10) }) };
-    if (tag === responseTags.Unchanged) return { ok: true, value: { ...base, kind: "Unchanged" } };
+    if (tag === responseTags.Unchanged) return { ...base, kind: "Unchanged" };
     const cursor = fields.get(7);
     check(cursor === undefined || (cursor instanceof Uint8Array && cursor.length <= 64));
     const range = { ...base, range_rev: binary(fields.get(4), 32), next_cursor: cursor };
-    if (tag === responseTags.RangeUnchanged) return { ok: true, value: { ...range, kind: "RangeUnchanged" } };
+    if (tag === responseTags.RangeUnchanged) return { ...range, kind: "RangeUnchanged" };
     const table = fields.get(9);
     check(table === undefined || (Array.isArray(table) && table.every((id) => typeof id === "string")
       && new Set(table).size === table.length));
@@ -129,7 +147,7 @@ export function decodeCollectionResponse(bytes: Uint8Array): Pwf3IpcResult<Colle
     const rows = fields.get(6);
     check(Array.isArray(rows) && rows.length <= 200);
     if (tag === responseTags.Page) {
-      return { ok: true, value: { ...page, kind: "Page", items: rows } };
+      return { ...page, kind: "Page", items: rows };
     }
     check(tag === responseTags.Delta);
     const ops = rows.map((row) => {
@@ -141,8 +159,6 @@ export function decodeCollectionResponse(bytes: Uint8Array): Pwf3IpcResult<Colle
       check(row[0] === 2);
       return { kind: "Insert" as const, item: row[1] };
     });
-    return { ok: true, value: { ...page, kind: "Delta", ops } };
-  } catch {
-    return failure();
+    return { ...page, kind: "Delta", ops };
   }
 }

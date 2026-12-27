@@ -10,6 +10,7 @@ import {
 import { filePreviewKind, isFilePreviewPath, MAX_TEXT_FILE_PREVIEW_BYTES } from "@pwragent/shared/file-preview";
 import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
 import {
+  type DesktopApplicationsSnapshot,
   type OpenDesktopApplicationRequest,
   type OpenDesktopApplicationResponse,
   type PeerApplicationWorkspaceRequest,
@@ -61,7 +62,7 @@ import {
   readMarkdownFileViewerSnapshot,
   showMarkdownFileViewerWindow,
 } from "../markdown-files-window";
-import { getFilesOwner } from "../../federation/owner-access";
+import { getFilesOwner, isPwf3ObservationDeniedError } from "../../federation/owner-access";
 import { getDesktopBackendRegistry } from "../../app-server/backend-registry";
 import { listAntigravityThreadArtifacts } from "../../acp/antigravity-artifacts";
 import { resolveFilePullThread } from "../../federation/federation-file-pull";
@@ -312,15 +313,45 @@ async function openApplication(
   return await openDesktopApplication(request);
 }
 
+function emptyRemoteDesktopApplicationsSnapshot(): DesktopApplicationsSnapshot {
+  return {
+    editors: [],
+    terminals: [],
+    preferredEditorId: { value: "", source: "default" },
+    preferredTerminalId: { value: "", source: "default" },
+    gh: {
+      enabled: { value: false, source: "default" },
+      path: { value: "", source: "default" },
+      discovery: { candidates: [] },
+    },
+    git: {
+      path: { value: "", source: "default" },
+      discovery: { candidates: [] },
+    },
+  };
+}
+
 async function readApplications(
   request: ReadDesktopApplicationsRequest,
 ): Promise<ReadDesktopApplicationsResponse> {
   if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
-    return {
-      applications: await getFilesOwner()
-        .remoteBackend(request.federationTarget)
-        .readApplications(),
-    };
+    const filesOwner = getFilesOwner();
+    if (filesOwner.canAccessRemoteApplications?.(request.federationTarget) === false) {
+      return { applications: emptyRemoteDesktopApplicationsSnapshot() };
+    }
+    try {
+      return {
+        applications: await filesOwner
+          .remoteBackend(request.federationTarget)
+          .readApplications(),
+      };
+    } catch (error) {
+      if (isPwf3ObservationDeniedError(error)) {
+        filesOwner.noteRemoteApplicationsScopeDenied?.(request.federationTarget);
+        return { applications: emptyRemoteDesktopApplicationsSnapshot() };
+      }
+      throw error;
+    }
   }
   return { applications: await withApplicationIcons(await discoverDesktopApplications()) };
 }
@@ -367,9 +398,23 @@ export function registerApplicationIpcHandlers(): void {
   ipcMain.removeHandler(APPLICATION_WORKSPACE_EXISTS_CHANNEL);
   ipcMain.handle(
     APPLICATION_WORKSPACE_EXISTS_CHANNEL,
-    async (_event, request: PeerApplicationWorkspaceRequest) => await getFilesOwner()
-      .remoteBackend(request.federationTarget)
-      .applicationWorkspaceExists(request.targetPath),
+    async (_event, request: PeerApplicationWorkspaceRequest) => {
+      const filesOwner = getFilesOwner();
+      if (filesOwner.canAccessRemoteApplications?.(request.federationTarget) === false) {
+        return false;
+      }
+      try {
+        return await filesOwner
+          .remoteBackend(request.federationTarget)
+          .applicationWorkspaceExists(request.targetPath);
+      } catch (error) {
+        if (isPwf3ObservationDeniedError(error)) {
+          filesOwner.noteRemoteApplicationsScopeDenied?.(request.federationTarget);
+          return false;
+        }
+        throw error;
+      }
+    },
   );
   ipcMain.removeHandler(APPLICATIONS_READ_CHANNEL);
   ipcMain.handle(

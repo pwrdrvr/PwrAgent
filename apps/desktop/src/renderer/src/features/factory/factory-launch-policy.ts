@@ -48,9 +48,11 @@ export function launchDraft(saved: FactoryProjectSetupSnapshot): LaunchDraft {
 export function changeLaunchModel(draft: LaunchDraft, role: FactoryProjectModelRole, value: string): LaunchDraft {
   const models = { ...draft.automation.models, [role]: value };
   if (!value) delete models[role];
+  const modelOptions = { ...draft.automation.modelOptions };
+  if (draft.automation.models[role] !== value) delete modelOptions[role];
   return {
     ...draft, turn: "", jev: "", attest: false,
-    automation: { ...draft.automation, models, turnMaxUsd: undefined, jevMaxUsd: undefined },
+    automation: { ...draft.automation, models, modelOptions, turnMaxUsd: undefined, jevMaxUsd: undefined },
   };
 }
 
@@ -127,15 +129,16 @@ export function launchApproval(item: FactoryLocalItem) {
   const policyKey = item.policyKey;
   const { nextStep: next, pausedAfter } = item.disposition;
   const run = item.run;
+  const waiting = Boolean(item.disposition.stoppedTurn);
   const now = Date.now();
   if (!isPublicationWorkflow(item) || item.prMode !== "late" || !headOid || !baseOid || !policyKey
-    || item.peer || item.agentRunning || run?.running || item.detached || !item.worktreePath
+    || item.peer || item.agentRunning || (run?.running && !waiting) || item.detached || !item.worktreePath
     || !item.branch || item.branch === item.baseBranch || item.continuation || item.review.status === "running"
     || item.git.dirtyFiles !== 0 || item.git.untrackedFiles !== 0 || !(Number(item.git.baseAheadCommitCount) > 0)
     || item.git.rebaseInProgress || item.git.conflictedFiles?.length
     || (item.ownerProjectKey && item.ownerProjectKey !== item.projectKey)
     || (item.snoozedUntil ?? 0) > now || (run?.heldUntil ?? 0) > now || !next
-    || (next.status !== "current" && next.status !== "blocked")) return;
+    || (next.status !== "current" && next.status !== "blocked" && !waiting)) return;
 
   const approval = { headOid, baseOid, policyKey };
   const matches = (entry: { headOid?: string; baseOid?: string; policyKey?: string }) =>
@@ -152,12 +155,15 @@ export function launchApproval(item: FactoryLocalItem) {
     };
   }
 
-  if (next.stale) return;
   const stepId = next.step.id;
+  // The step keeps its own grants. This only accepts the turn that Factory is waiting on.
+  if (waiting) return { label: `${run?.running ? "Continue" : "Start"} ${next.step.label} at ${short}`, request: { stepId, approval } };
   const retry = next.status === "blocked" && run?.failed?.stepId === stepId && matches(run.failed);
-  if (retry && next.step.kind === "verify") {
-    return { label: "Retry Verify at " + short, request: { stepId, approval } };
+  if (retry && next.step.kind !== "open_pr") {
+    return { label: `Retry ${next.step.label} at ${short}`, request: { stepId, approval } };
   }
+  // An older receipt marks the step stale. It can't hide a failure at this exact range.
+  if (next.stale) return;
   if (next.step.kind !== "open_pr" || next.step.draft || next.step.gate === "auto_draft"
     || run?.done.some((row) => row.stepId === stepId && matches(row))) return;
   if (!retry && (next.status !== "current" || next.step.gate !== "ask" || run?.failed?.stepId === stepId)) return;

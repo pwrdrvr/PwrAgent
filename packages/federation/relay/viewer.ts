@@ -4,9 +4,10 @@ import {
 } from "@pwragent/shared/contracts/pwf3";
 import { connectImagePiece, replayCursor, replayDecision, reset, sessionRole, type ReplayCursor, validatePwf3Request, validatePwf3Response, validatePwf3StreamItem } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { codexSpeedSettings, type CodexSpeed } from "@pwragent/shared/codex-speed";
 import { check, decodeCbor, encodeBytes } from "../src/pwf3/cbor-values";
 import { connectKey, hostId } from "../src/connect";
-import { connectActionsVersion, connectCallVersion, connectImageVersion, connectLinkVersion, historyImagesField, turnImagesField } from "../src/pwf3-transport/connect-route";
+import { connectActionsVersion, connectActivityVersion, connectCallVersion, connectImageVersion, connectInboxVersion, connectLaunchVersion, connectLinkVersion, connectPictureVersion, connectReopenVersion, connectSteerVersion, connectVoiceVersion, historyActivityField, historyImagesField, historyPicturesField, historyStepsField, historyWorkingField, stepsField, launchFields, todoReopenField, turnImagesField, turnSteerField } from "../src/pwf3-transport/connect-route";
 
 export interface Machine {
   id: string;
@@ -135,15 +136,17 @@ export function transcriptItems(turns: DetCbor | undefined) {
 export interface WireImage { digest: Uint8Array; type: string }
 
 export async function turnDispatch(owner: string, target: Fields, id: string, created: number, text: string,
-  images: readonly WireImage[] = []) {
+  images: readonly WireImage[] = [], steer = false) {
   const input = tuple(text, undefined, "queue");
   if (images.length) input.set(turnImagesField, images.map(({ digest, type }) => tuple(digest, type)));
+  if (steer) input.set(turnSteerField, true);
   const hash = await digest(encodeBytes(tuple("turn.start", owner, undefined, undefined, undefined, target, input)));
   return tuple("turn.start", owner, id, created, hash, target, input);
 }
 
-export async function projectTargets(viewer: Awaited<ReturnType<typeof openViewer>>, owner?: string) {
-  return viewer.read("collection.read", tuple(2, tuple("roots"), undefined, 200), owner);
+/** Where a new thread can start, with what it can run on if that computer says (CONNECT v10). */
+export async function projectTargets(viewer: Awaited<ReturnType<typeof openViewer>>, owner?: string, launch = false) {
+  return viewer.read("collection.read", tuple(2, tuple("roots", launch || undefined), undefined, 200), owner);
 }
 
 export async function threadTodos(viewer: Awaited<ReturnType<typeof openViewer>>,
@@ -161,6 +164,58 @@ export async function imageRefusal(viewer: Awaited<ReturnType<typeof openViewer>
   return typeof refusal === "string" ? refusal : undefined;
 }
 
+/** One piece of an image, either way. A busy computer did nothing, so repeating it is always safe. */
+async function imagePiece(viewer: Awaited<ReturnType<typeof openViewer>>, params: Fields, owner: string | undefined, signal: AbortSignal) {
+  for (let attempt = 1;; attempt++) {
+    try {
+      const reply = await viewer.read("connect.image", params, owner);
+      signal.throwIfAborted();
+      return reply;
+    } catch (error) {
+      if (signal.aborted || attempt === 4 || !(error instanceof ReadError) || error.code !== WireErrorCode.ERR_OVERLOADED_BUSY) throw error;
+    }
+    await new Promise(resolve => setTimeout(resolve, 250 * 2 ** attempt));
+    signal.throwIfAborted();
+  }
+}
+
+/** One picture of a message, by the name its history page gave it (CONNECT v11). */
+export async function readPicture(viewer: Awaited<ReturnType<typeof openViewer>>, thread: { id: string; backend: string; remote?: string },
+  picture: { message: string; ref: Uint8Array }, size: "preview" | "full", signal: AbortSignal, progress?: (share: number) => void) {
+  const piece = async (offset: number) => {
+    const reply = await imagePiece(viewer, tuple("get", tuple(thread.id, thread.backend), picture.message, picture.ref, size, offset),
+      thread.remote, signal);
+    return { digest: reply.get(1) as Uint8Array, type: reply.get(2) as string, length: Number(reply.get(3)),
+      data: reply.get(4) as Uint8Array, reduced: reply.get(5) === true };
+  };
+  signal.throwIfAborted();
+  const first = await piece(0);
+  const { length, type, reduced } = first;
+  const bytes = new Uint8Array(length);
+  let next = connectImagePiece, got = 0;
+  const place = (offset: number, { data, ...from }: typeof first) => {
+    // The owner may have read a changed file in between.
+    check(from.length === length && data.length === Math.min(connectImagePiece, length - offset)
+      && from.digest.every((byte, i) => byte === first.digest[i]));
+    bytes.set(data, offset);
+    progress?.((got += data.length) / length);
+  };
+  const lane = async () => {
+    while (next < length) {
+      const offset = next;
+      next += connectImagePiece;
+      try { place(offset, await piece(offset)); }
+      catch (error) {
+        next = length;
+        throw error;
+      }
+    }
+  };
+  place(0, first);
+  await Promise.all([lane(), lane()]);
+  return { bytes, type, reduced };
+}
+
 /**
  * Send one image ahead of its turn, a few pieces at a time. The owner keeps
  * pieces by content, so sending again after a failure resumes or repeats
@@ -169,27 +224,17 @@ export async function imageRefusal(viewer: Awaited<ReturnType<typeof openViewer>
 export async function sendImage(viewer: Awaited<ReturnType<typeof openViewer>>, image: WireImage & { bytes: Uint8Array },
   owner: string | undefined, signal: AbortSignal, progress: (sent: number) => void) {
   const { bytes, digest, type } = image;
+  const stop = () => { next = bytes.length; };
   let sent = 0, next = 0, complete = false;
   const piece = async () => {
     const offset = next;
     next += connectImagePiece;
     const data = bytes.slice(offset, next);
     const params = tuple("put", digest, type, bytes.length, offset, data);
-    let reply: Fields | undefined;
-    for (let attempt = 1; !reply; attempt++) {
-      try { reply = await viewer.read("connect.image", params, owner); }
-      catch (error) {
-        // A busy computer took nothing. Repeating a piece is always safe.
-        if (signal.aborted || attempt === 4 || !(error instanceof ReadError) || error.code !== WireErrorCode.ERR_OVERLOADED_BUSY) {
-          next = bytes.length;
-          throw error;
-        }
-        await new Promise(resolve => setTimeout(resolve, 250 * 2 ** attempt));
-        if (signal.aborted) next = bytes.length;
-        signal.throwIfAborted();
-      }
-      signal.throwIfAborted();
-    }
+    const reply = await imagePiece(viewer, params, owner, signal).catch(error => {
+      stop();
+      throw error;
+    });
     complete ||= reply.get(1) === true;
     progress(complete ? bytes.length : sent += data.length);
   };
@@ -205,10 +250,31 @@ async function commandDispatch(tag: string, owner: string, target: Fields, id: s
   return tuple(tag, owner, id, created, hash, target, input);
 }
 
+/** What a person chose for a new thread. Each value comes from the computer's own list. */
+export interface LaunchChoice {
+  effort?: string;
+  speed?: CodexSpeed;
+  access?: "default" | "auto" | "full-access";
+  workspace?: "local" | "worktree";
+  /** An environment of the project, or an empty string for none. */
+  environment?: string;
+}
+
 export function createThreadDispatch(owner: string, id: string, created: number,
-  backend: string, projectKey?: string, model?: string, title?: string) {
-  return commandDispatch("thread.create", owner, tuple(owner), id, created,
-    tuple(backend, projectKey || undefined, model || undefined, title || undefined));
+  backend: string, projectKey?: string, model?: string, title?: string, choice: LaunchChoice = {}) {
+  const input = tuple(backend, projectKey || undefined, model || undefined, title || undefined, choice.access);
+  const { serviceTier, fastMode } = choice.speed ? codexSpeedSettings(choice.speed) : {};
+  if (serviceTier) input.set(launchFields.serviceTier, serviceTier);
+  if (choice.effort) input.set(launchFields.reasoningEffort, choice.effort);
+  if (fastMode !== undefined) input.set(launchFields.fastMode, fastMode);
+  if (choice.workspace) input.set(launchFields.workMode, choice.workspace);
+  if (choice.environment !== undefined) input.set(launchFields.environment, tuple(choice.environment || undefined, undefined, "local"));
+  return commandDispatch("thread.create", owner, tuple(owner), id, created, input);
+}
+
+/** Ask what became of a new thread that takes a while. It never starts one. */
+export function createThreadLookup(owner: string, id: string) {
+  return tuple("thread.create", owner, id, tuple(owner));
 }
 
 export function todoRevision(updatedAtMs: number | bigint): Uint8Array {
@@ -227,6 +293,13 @@ export function todoResolveDispatch(owner: string, thread: { id: string; backend
   created: number, itemId: string, updatedAtMs: number | bigint) {
   return commandDispatch("todo.resolve", owner, tuple("thread", tuple(thread.id, thread.backend)), id, created,
     tuple(itemId, todoRevision(updatedAtMs)));
+}
+
+/** Take back a dismissal (CONNECT v16). `updatedAtMs` is the version that the dismissal made. */
+export function todoReopenDispatch(owner: string, thread: { id: string; backend: string }, id: string,
+  created: number, itemId: string, updatedAtMs: number | bigint) {
+  return commandDispatch("todo.resolve", owner, tuple("thread", tuple(thread.id, thread.backend)), id, created,
+    tuple(itemId, todoRevision(updatedAtMs)).set(todoReopenField, true));
 }
 
 export function todoCheckDispatch(owner: string, thread: { id: string; backend: string }, id: string,
@@ -266,6 +339,15 @@ export interface ViewerSocket extends EventTarget {
   readonly bufferedAmount: number;
   close(): void;
   send(data: Uint8Array<ArrayBuffer>): void;
+  /**
+   * A carrier that can add a direct link below the same records. Its setup
+   * messages carry addresses, so they travel encrypted, inside the session.
+   */
+  readonly direct?: {
+    /** The computer can do it too. */
+    ready(send: (attempt: number, payload: Uint8Array) => void): void;
+    receive(attempt: number, payload: Uint8Array): void;
+  };
 }
 
 export interface PhoneIdentity {
@@ -283,7 +365,9 @@ export type DashboardListener = {
 
 async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) {
   const subtle = crypto.subtle;
-  const features = Number(Pwf3CoreFeature.CORE_NATIVE | Pwf3CoreFeature.CORE_RPC_CANCEL);
+  const base = Number(Pwf3CoreFeature.CORE_NATIVE | Pwf3CoreFeature.CORE_RPC_CANCEL);
+  const direct = Number(Pwf3CoreFeature.CORE_CARRIER_UPGRADE);
+  const features = "sign" in identity && identity.socket.direct ? base | direct : base;
   const scopes = "sign" in identity ? 15 : 3;
   const ephemeral = await subtle.generateKey("X25519", false, ["deriveBits"]) as CryptoKeyPair;
   const pub = await raw(ephemeral.publicKey);
@@ -291,7 +375,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
   const offered = "sign" in identity ? 5 : 2;
   const offeredTodos = "sign" in identity ? 1 : 0;
   // A thread of the paired computer needs CONNECT too, to open its localhost links.
-  const gateway = "sign" in identity && !identity.pairingNonce ? connectImageVersion : 0;
+  const gateway = "sign" in identity && !identity.pairingNonce ? connectReopenVersion : 0;
   const profiles = (navigation: number, todosVer: number, routes: number) => {
     const entries: [number, number][] = [[1, navigation], [2, 1]];
     if (todosVer) entries.push([3, todosVer]);
@@ -314,12 +398,14 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
     async accept(bytes: Uint8Array) {
       check(bytes.length <= PWF3_PRE_AUTH_BYTES);
       const msg = unpack(bytes);
-      check(msg.size === 5 && msg.get(1) === 3 && msg.get(4) === features);
+      check(msg.size === 5 && msg.get(1) === 3);
+      const chosen = msg.get(4);
+      check(chosen === features || chosen === base);
       const remote = binary(msg.get(2), 32);
       const serverNonce = binary(msg.get(3), 32);
       const sealed = binary(msg.get(5));
       const th = await digest(join("PWF3-transcript-v3\0", Uint8Array.of(3), pub, nonce, u64(features),
-        profiles(offered, offeredTodos, gateway), u64(scopes), remote, serverNonce, u64(features)));
+        profiles(offered, offeredTodos, gateway), u64(scopes), remote, serverNonce, u64(chosen)));
       const server = await subtle.importKey("raw", remote, "X25519", false, []);
       const secret = await subtle.deriveBits({ name: "X25519", public: server }, ephemeral.privateKey, 256);
       const ikm = await subtle.importKey("raw", secret, "HKDF", false, ["deriveKey", "deriveBits"]);
@@ -360,7 +446,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
         encodeBytes(tuple(id, device, new Uint8Array(signature))));
       return {
         finish: encodeBytes(tuple(new Uint8Array(finish))),
-        scopes: granted, navigation, todos, routes,
+        scopes: granted, navigation, todos, routes, direct: (chosen & direct) !== 0,
         tx: await application("app-c2s", "encrypt"), rx: await application("app-s2c", "decrypt"),
       };
     },
@@ -400,11 +486,23 @@ export class ReadError extends Error {
   }
 }
 
+/** What a turn did before one message (CONNECT v14). */
+export async function readSteps(viewer: Awaited<ReturnType<typeof openViewer>>,
+  thread: { id: string; backend: string; remote?: string }, message: string) {
+  const params = tuple(tuple(thread.id, thread.backend), 1, message).set(historyStepsField, true);
+  return fields((await viewer.read("thread.history", params, thread.remote)).get(stepsField));
+}
+
 export async function readHistory(viewer: Awaited<ReturnType<typeof openViewer>>,
-  thread: { id: string; backend: string; remote?: string }, before?: string | Uint8Array, images = false) {
+  thread: { id: string; backend: string; remote?: string }, before?: string | Uint8Array, images?: "count" | "name",
+  working = false, activity = false) {
   const request = (limit: number) => {
     const params = tuple(tuple(thread.id, thread.backend), limit, before);
-    return images ? params.set(historyImagesField, true) : params;
+    // The wire refuses a map whose keys are out of order.
+    if (images === "count") params.set(historyImagesField, true);
+    if (working) params.set(historyWorkingField, true);
+    if (images === "name") params.set(historyPicturesField, true);
+    return activity ? params.set(historyActivityField, true) : params;
   };
   try {
     return await viewer.read("thread.history", request(10), thread.remote);
@@ -421,6 +519,9 @@ function browserSocket(hostname: string) {
   socket.binaryType = "arraybuffer";
   return socket;
 }
+
+// How long a phone waits without a word before it asks whether the link lives.
+const quietMs = 30000;
 
 // The viewer subscribes to one invalidation feed and has at most eight
 // bounded reads in flight. Serialize WebCrypto so counters cannot race.
@@ -440,12 +541,14 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   let generation = 0;
   let currentPage: Fields | undefined;
   let appendText: ((batch: Fields) => boolean) | undefined;
+  // The selection of a thread's newest page that is still being read.
+  let selecting: number | undefined;
   let dashboard: { listener: DashboardListener; epoch: bigint; applied: bigint; target?: bigint;
     timeout?: ReturnType<typeof setTimeout> } | undefined;
   let established = false;
   let stopped = false;
   let keys: Awaited<ReturnType<typeof handshake.accept>> | undefined;
-  let feedCredit = 0, stream = 0, waiting = 0, outbound = 0, linking = 0, imaging = 0;
+  let feedCredit = 0, stream = 0, waiting = 0, outbound = 0, linking = 0, imaging = 0, voicing = 0;
   // Image calls waiting for one of their slots.
   const imageQueue: (() => void)[] = [];
   let sending = Promise.resolve(), receiving = Promise.resolve();
@@ -456,6 +559,16 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   let probe: { timestamp: number; deadline: number; timeout: ReturnType<typeof setTimeout> } | undefined;
   const ready = Promise.withResolvers<void>();
   const timer = setTimeout(close, 15000);
+  // The computer sends something at least every 20 seconds. A phone's link can
+  // die in a dead zone without a word, so a longer silence is worth a question.
+  let heard = 0, silence: ReturnType<typeof setTimeout> | undefined;
+  function listen(wait = quietMs) {
+    silence = setTimeout(() => {
+      const left = heard + quietMs - performance.now();
+      if (left <= 0) checkLiveness(5000);
+      listen(left > 0 ? left : quietMs);
+    }, wait);
+  }
   function close() { stop(); }
   function stop(refusal?: ReadError) {
     if (stopped) return;
@@ -463,7 +576,12 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     currentPage = appendText = feed = undefined;
     keys = undefined;
     signal.removeEventListener("abort", close);
+    ws.removeEventListener("open", open);
+    ws.removeEventListener("message", message);
+    ws.removeEventListener("close", close);
+    ws.removeEventListener("error", close);
     clearTimeout(timer);
+    clearTimeout(silence);
     clearTimeout(probe?.timeout);
     clearTimeout(dashboard?.timeout);
     dashboard = undefined;
@@ -537,6 +655,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       return;
     }
     const rx = keys.rx;
+    heard = performance.now();
     check(bytes.length >= 25 && dataView(bytes).getBigUint64(0) === BigInt(rx.count));
     const plain = await crypto.subtle.decrypt(cipher(bytes.subarray(0, 8), rx.epoch), rx.aes, bytes.subarray(8));
     // Only a count boundary can interrupt a fragmented frame. Never sniff
@@ -556,7 +675,9 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       keys.scopes = Number(receiveScopes);
       established = true;
       clearTimeout(timer);
+      if ("sign" in pair) listen();
       ready.resolve();
+      if (keys.direct) ws.direct!.ready((attempt, payload) => send(1, Pwf3FrameType.Control.CARRIER_SIGNAL, 0, tuple(attempt, payload)));
       return;
     }
     if (required || (lane === 1 && type === 7)) {
@@ -583,6 +704,12 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         check(id === 0 && probe && body.get(1) === probe.timestamp);
         clearTimeout(probe.timeout);
         probe = undefined;
+        return;
+      }
+      if (type === Pwf3FrameType.Control.CARRIER_SIGNAL) {
+        const attempt = body.get(1);
+        check(id === 0 && keys.direct && body.size === 2 && typeof attempt === "number");
+        ws.direct!.receive(attempt, binary(body.get(2)));
         return;
       }
       check(id === 0 && (type === 3 || type === 6 || type === 10));
@@ -650,7 +777,9 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
               currentPage = appendText = feed = undefined;
               changed(method === "thread.subscribe");
             } else if (decision === "apply") {
-              if (!appendText?.(body)) {
+              // The page on its way brings this text, or its own feed does.
+              // Asking again for each push would never let that page land.
+              if (selecting === undefined && !appendText?.(body)) {
                 // Stop the failed text binding before recovery. Late batches
                 // cannot keep superseding a slower replacement history read.
                 if (appendText) {
@@ -707,11 +836,12 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     if (ws.protocol !== "pwragent-fed.v3") return close();
     ws.send(handshake.init);
   };
-  ws.addEventListener("message", event => {
+  function message(event: Event) {
     const data = (event as MessageEvent).data;
     if (!(data instanceof ArrayBuffer) || data.byteLength > 65559 || ++waiting > 32) return close();
     receiving = receiving.then(() => receive(new Uint8Array(data))).then(() => { waiting--; }).catch(close);
-  });
+  }
+  ws.addEventListener("message", message);
   if ("sign" in pair) open();
   else ws.addEventListener("open", open);
   await ready.promise;
@@ -720,6 +850,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     checkLiveness: () => checkLiveness(),
     get navigation() { return keys?.navigation; },
     get todos() { return keys?.todos ?? 0; },
+    /** The CONNECT version both ends speak. */
+    get connect() { return keys?.routes ?? 0; },
     // Whether this gateway can carry reads and replies for another owner.
     get routing() { return !!keys && keys.routes >= 5; },
     // Whether it can also carry to-dos, new threads and review checks.
@@ -728,6 +860,20 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     get links() { return !!keys && keys.routes >= connectLinkVersion; },
     // Whether it can carry a message's images, for itself or another owner.
     get images() { return !!keys && keys.routes >= connectImageVersion; },
+    // Whether it can carry the pictures of a message to this phone.
+    /** Whether it can carry what a turn did, and its text as it is written. */
+    get activity() { return !!keys && keys.routes >= connectActivityVersion; },
+    get pictures() { return !!keys && keys.routes >= connectPictureVersion; },
+    // Whether it can offer and carry the settings of a new thread.
+    get launch() { return !!keys && keys.routes >= connectLaunchVersion; },
+    // Whether it can carry the action inbox, for itself or another owner.
+    get inbox() { return !!keys && keys.routes >= connectInboxVersion; },
+    /** Whether a reply can join a running turn on this computer. */
+    get steer() { return !!keys && keys.routes >= connectSteerVersion; },
+    /** Whether this gateway can hold a live voice call. */
+    get voice() { return !!keys && keys.routes >= connectVoiceVersion; },
+    /** Whether it can carry the taking back of a dismissed to-do. */
+    get reopen() { return !!keys && keys.routes >= connectReopenVersion; },
     get dashboard() { return !!keys && keys.routes >= 3 && keys.navigation >= 3 && (keys.scopes & 3) === 3; },
     closeDashboard() {
       if (!dashboard) return;
@@ -782,8 +928,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     },
     // Apply every append-consistent feed event to the installed page: new
     // items at offset 0 in any role, contiguous UTF-8 appends, and turn
-    // boundaries. Any other shape (gap, resource, older turn, mismatched
-    // offset) returns false, and the caller recovers with one snapshot read.
+    // boundaries. Any other shape (gap, resource, new item in an older turn,
+    // mismatched offset) returns false, and the caller recovers with one snapshot read.
     followThread(page: Fields, apply: (change: LiveChange) => boolean) {
       if (!feed || currentPage !== page || stopped || page.has(3)) return;
       const turns = page.get(1);
@@ -793,7 +939,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       const last = turns.length ? fields(turns.at(-1)) : undefined;
       let turnId = last?.get(1);
       const offsets = new Map<string, number>();
-      for (const value of (last?.get(2) ?? []) as DetCbor[]) {
+      for (const value of turns.flatMap(turn => (fields(turn).get(2) ?? []) as DetCbor[])) {
         const item = fields(value);
         const id = String(item.get(1)), text = item.get(3), offset = Number(item.get(5));
         // A resource segment ends a text run. It cannot be extended here.
@@ -807,11 +953,14 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
           const turn = fields(value);
           const id = turn.get(1), items = turn.get(2);
           if (typeof id !== "string" || turn.has(3) || !Array.isArray(items)) return false;
-          if (id !== turnId) {
-            if (known.has(id)) return false;
+          // A message can grow after a later one, such as a steer, joined its
+          // page. Only text that the page already shows can grow there.
+          const older = id !== turnId && known.has(id);
+          if (older) {
+            if (!items.length || !items.every(raw => offsets.has(String(fields(raw).get(1))))) return false;
+          } else if (id !== turnId) {
             known.add(id);
             turnId = id;
-            offsets.clear();
             if (!apply({ kind: "turn", turnId: id, fresh: true })) return false;
           } else if (!items.length && !apply({ kind: "turn", turnId: id, fresh: false })) return false;
           for (const raw of items) {
@@ -841,8 +990,9 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         // A page's own calls are few and one always waits. They take no slot
         // from reads, and a full set of reads never breaks the page.
         // An upload keeps three calls going the same way.
-        const link = method === "connect.link", image = method === "connect.image";
-        check(!stopped && (link ? linking < 4 : image ? imaging < 4 : pending.size - linking - imaging < 8));
+        const link = method === "connect.link", image = method === "connect.image", voice = method === "connect.voice";
+        check(!stopped && (link ? linking < 4 : image ? imaging < 4 : voice ? voicing < 4
+          : pending.size - linking - imaging - voicing < 8));
         check(!owner || caller && keys && keys.routes >= (connectCallVersion(method, params) ?? Infinity));
         const via = (scopes: number) => owner ? tuple(owner, [caller!], scopes) : undefined;
         validatePwf3Request(method, params);
@@ -858,14 +1008,17 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
           }
           currentPage = appendText = undefined;
         }
+        if (history) selecting = revision ?? selecting;
         const id = ++stream;
         const dispatch = method === "command.dispatch";
         const command = dispatch || method === "command.receipt";
         // Opening a link searches the thread for its port on the owner. A pull
         // may wait there for 8 seconds, then send 128 KB over a slow network.
-        const deadline = (dispatch && "sign" in pair) || link || image ? 30000 : 10000;
+        const inbox = method === "connect.inbox";
+        const deadline = (dispatch && "sign" in pair) || link || image || inbox || voice ? 30000 : 10000;
         // Another owner can stall on any call. That never ends this session.
-        const phoneRpc = "sign" in pair && (method === "collection.read" || method === "thread.history" || dispatch || link || image || !!owner);
+        const phoneRpc = "sign" in pair && (method === "collection.read" || method === "thread.history" || dispatch || link || image || inbox || voice || !!owner
+          || (command && params.get(1) === "thread.create"));
         // Session can abort a read or command silently at its deadline. Allow an error
         // to cross the wire, then cancel just this RPC and probe liveness
         // separately. Concurrent timeouts share one outstanding PING.
@@ -880,14 +1033,17 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         }, deadline + 5000) : setTimeout(close, deadline);
         if (link) linking++;
         if (image) imaging++;
+        if (voice) voicing++;
         pending.set(id, (reply, error) => {
           clearTimeout(timeout);
           if (link) linking--;
+          if (voice) voicing--;
           if (image) {
             imaging--;
             for (const free of imageQueue.splice(0)) free();
           }
           pending.delete(id);
+          if (revision !== undefined && revision === selecting) selecting = undefined;
           if (!reply) return reject(error ?? new Error("Disconnected"));
           try {
             validatePwf3Response(method, params, reply, Pwf3CoreFeature.CORE_NATIVE, keys?.navigation);
@@ -907,7 +1063,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
           } catch (cause) { reject(cause); close(); }
         });
         try { send(2, 1, id, tuple(method, deadline, params, method === "command.dispatch" ? params.get(3) : undefined,
-          via(image ? 7 : !command ? 3 : params.get(1) === "turn.start" ? 7 : 15))); } catch { close(); }
+          via(image ? params.get(1) === "get" ? 3 : 7 : inbox ? 15 : !command ? 3 : params.get(1) === "turn.start" ? 7 : 15))); } catch { close(); }
       });
     },
   };

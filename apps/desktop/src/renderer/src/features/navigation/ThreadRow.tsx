@@ -18,10 +18,12 @@ import {
   type NavigationThreadSummary,
   type PrSummary,
 } from "@pwragent/shared/contracts/navigation";
+import { messagingUnbindOffered } from "@pwragent/shared/contracts/messaging-binding-revoke";
 import { isKeptAtTopThread } from "@pwragent/shared/thread-pins";
 import { DraftIcon, LockIcon, MoreVerticalIcon, PinIcon, SmileyIcon } from "../../icons";
 import { InstanceGlyph } from "../federation/InstanceGlyph";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
+import { isFederationViewerWindow } from "../../lib/federation-window";
 import {
   formatMessagingPlatformName,
   MESSAGING_PLATFORM_ICONS,
@@ -288,10 +290,14 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
   const canReact = Boolean(props.onSetReaction);
   const onSetThreadPin = props.onSetThreadPin;
   const bindings = props.thread.messagingBindings ?? [];
-  // A peer's thread is bound on the peer. Unbind here would ask this
-  // machine's messaging runtime, which does not hold that binding.
+  // A peer's thread is bound on the peer, so its owner unbinds it, and
+  // only an owner that takes Unbind from this machine is offered it. A
+  // peer's window gets a handler only when that peer does.
   const canUnbind = Boolean(props.onUnbindMessagingBinding)
-    && props.thread.federation?.ref.target.scope !== "remote";
+    && messagingUnbindOffered(
+      props.thread,
+      isFederationViewerWindow() ? Boolean(props.onUnbindMessagingBinding) : undefined,
+    );
   // Compact rows serve the chips immediately. The disclosure reads the
   // owner's full collection when the row only carries a preview.
   const attachedPrs = props.thread.prs ?? [];

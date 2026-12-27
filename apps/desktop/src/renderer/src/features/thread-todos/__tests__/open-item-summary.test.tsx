@@ -5,7 +5,7 @@ import { threadTodoThreadKey, type ThreadTodo } from "@pwragent/shared/contracts
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { ThreadMetaChips } from "../../navigation/ThreadMetaChips";
 import { OperatorWaitsContext } from "../../operator-requests/useOperatorRequests";
-import type { OperatorWait, OperatorWaitKind } from "../../operator-requests/operator-waits";
+import type { OperatorWait, OperatorWaitKind } from "@pwragent/shared/operator-waits";
 import { ThreadTodoCountsContext } from "../useThreadTodos";
 import { formatOpenItemCount, summarizeOpenItems } from "../open-item-summary";
 

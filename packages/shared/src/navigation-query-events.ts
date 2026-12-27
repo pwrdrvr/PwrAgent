@@ -1,4 +1,5 @@
 import { isAppServerBackendKind, type NavigationDirectoryGitRevisions, type NavigationIdentity } from "./contracts/navigation";
+import type { AppServerBackendScope } from "./contracts/normalized-app-server";
 import { readDirectoryGitRevisions } from "./navigation-metadata-dependencies";
 
 /**
@@ -15,6 +16,10 @@ export const NAVIGATION_SIDEBAR_ENRICHMENT_MAX_ROWS = 32;
 
 /** An omitted or invalid scope requires a refresh of every row-bearing page. */
 export function readNavigationSidebarEnrichmentRows(value: unknown): readonly NavigationIdentity[] | undefined {
+  return readOwnerRows(value);
+}
+
+function readOwnerRows(value: unknown): readonly NavigationIdentity[] | undefined {
   if (!Array.isArray(value) || !value.length || value.length > NAVIGATION_SIDEBAR_ENRICHMENT_MAX_ROWS) return undefined;
   const rows: NavigationIdentity[] = [];
   for (const row of value) {
@@ -27,6 +32,8 @@ export function readNavigationSidebarEnrichmentRows(value: unknown): readonly Na
 
 // A known thread's point summary may have changed without a membership change.
 export const NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD = "navigation/threadSummary/updated";
+/** Stack projections changed without a locally authoritative PR status. */
+export const NAVIGATION_STACK_MEMBERSHIP_UPDATED_METHOD = "navigation/stackMembership/updated";
 // The owner has already published the new observation. Viewers still need to refetch.
 export const NAVIGATION_LIVE_INDEX_RECONCILED_METHOD = "navigation/liveIndex/reconciled";
 
@@ -48,6 +55,60 @@ export function readReconciledDirectoryGit(value: unknown): ReadonlyMap<string, 
     changes.set(change.key, revisions);
   }
   return readNavigationDirectoryScope({ version: 1, directoryKeys: [...changes.keys()] }) ? changes : undefined;
+}
+
+/** Everything one reconciliation changed, when no thread changed groups. The
+ * directory Git part is nested because an older viewer reads the top-level
+ * `directoryGitChanges` as the whole change. */
+export type NavigationReconciledRows = {
+  backend: AppServerBackendScope;
+  rows: readonly NavigationIdentity[];
+  directoryGitChanges?: readonly { key: string; revisions: NavigationDirectoryGitRevisions }[];
+};
+
+/** Any unreadable part voids the whole list. A partial one could hide a change. */
+export function readNavigationReconciledRows(value: unknown): {
+  backend: AppServerBackendScope;
+  rows: readonly NavigationIdentity[];
+  directoryGit?: ReadonlyMap<string, NavigationDirectoryGitRevisions>;
+} | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const { backend, rows: listed, directoryGitChanges } = value as Partial<NavigationReconciledRows>;
+  if (typeof backend !== "string" || (backend !== "all" && !isAppServerBackendKind(backend))) return undefined;
+  const rows = readOwnerRows(listed);
+  const directoryGit = directoryGitChanges === undefined ? undefined : readReconciledDirectoryGit(directoryGitChanges);
+  if (!rows || (directoryGitChanges !== undefined && !directoryGit)) return undefined;
+  return { backend, rows, ...(directoryGit ? { directoryGit } : {}) };
+}
+
+/** Everything one reconciliation changed when directory activity or launchpad
+ * metadata changed without membership changes. Carried separately from
+ * `reconciledRows` and `directoryGitChanges` so older peers keep broad refresh. */
+export type NavigationReconciledDirectories = {
+  backend: AppServerBackendScope;
+  directoryKeys: readonly string[];
+  rows?: readonly NavigationIdentity[];
+  directoryGitChanges?: readonly { key: string; revisions: NavigationDirectoryGitRevisions }[];
+};
+
+/** Any unreadable part voids the whole scope. A partial one could hide a change. */
+export function readNavigationReconciledDirectories(value: unknown): {
+  backend: AppServerBackendScope;
+  directoryKeys: ReadonlySet<string>;
+  rows?: readonly NavigationIdentity[];
+  directoryGit?: ReadonlyMap<string, NavigationDirectoryGitRevisions>;
+} | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const { backend, directoryKeys: listedKeys, rows: listedRows, directoryGitChanges } = value as Partial<NavigationReconciledDirectories>;
+  if (typeof backend !== "string" || (backend !== "all" && !isAppServerBackendKind(backend))) return undefined;
+  const scoped = readNavigationDirectoryScope({ version: 1, directoryKeys: listedKeys });
+  if (!scoped?.length) return undefined;
+  const directoryKeys = new Set(scoped);
+  if (directoryKeys.size !== scoped.length) return undefined;
+  const rows = listedRows === undefined ? undefined : readOwnerRows(listedRows);
+  const directoryGit = directoryGitChanges === undefined ? undefined : readReconciledDirectoryGit(directoryGitChanges);
+  if ((listedRows !== undefined && !rows) || (directoryGitChanges !== undefined && !directoryGit)) return undefined;
+  return { backend, directoryKeys, ...(rows ? { rows } : {}), ...(directoryGit ? { directoryGit } : {}) };
 }
 
 /** Validate once per event, before a viewer uses an owner's exclusion proof. */
@@ -137,7 +198,12 @@ export function navigationPullRequestKeysMayMatch(left: string, right: string): 
 // Only these events are known to leave group membership unchanged. Creation,
 // archive, reparenting, provider refreshes and unknown future events retain
 // discovery coverage even when the new child's identity is not subscribed yet.
+// A thread id on one of these also limits the read to that thread's pin batches.
+// A notice other threads' rows depend on belongs in SHARED_ROW_RESOURCE_METHODS too.
+// Never list one that can move a thread to another worktree: a worktree notice
+// reads only the batches whose held rows show its path.
 const THREAD_ROW_ONLY_METHODS = new Set([
+  NAVIGATION_STACK_MEMBERSHIP_UPDATED_METHOD,
   NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD,
   NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD,
   "thread/dependencies/updated", "thread/scheduledAction/updated", "thread/operatorRequests/changed",
@@ -166,6 +232,20 @@ const THREAD_ROW_ONLY_METHODS = new Set([
 
 export function navigationInvalidationMayChangeMembership(sourceMethod: unknown): boolean {
   return typeof sourceMethod !== "string" || !THREAD_ROW_ONLY_METHODS.has(sourceMethod);
+}
+
+// Row-only notices that name a worktree, repository or pull request. Any number
+// of threads can show it, so a thread id beside it does not bound the change.
+const SHARED_ROW_RESOURCE_METHODS = new Set([
+  NAVIGATION_STACK_MEMBERSHIP_UPDATED_METHOD,
+  NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD,
+  "navigation/threadGitWorkingState/updated", "navigation/directoryGitStatus/updated", "pullRequest/status/updated",
+]);
+
+/** The only thread whose row a notice can change, or undefined when it may change others. */
+export function navigationInvalidationOnlyThreadId(sourceMethod: unknown, threadId: unknown): string | undefined {
+  return typeof threadId === "string" && threadId && !navigationInvalidationMayChangeMembership(sourceMethod)
+    && !SHARED_ROW_RESOURCE_METHODS.has(sourceMethod as string) ? threadId : undefined;
 }
 
 /** Same path precedence used by owner working-state probes and visible rows. */

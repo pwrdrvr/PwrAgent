@@ -153,3 +153,57 @@ test("a pending decision has no dismiss control", async ({ page }) => {
   await expect(card).toContainText("Already applied in v3");
   await shoot(page, "pending");
 });
+
+test("remote M4 Mini setup proposals render unambiguous local deadlines across time zones", async ({ browser, baseURL }) => {
+  const v1Now = Date.UTC(2026, 11, 22, 21, 25, 40); // 4:25:40 PM EST (14m left on v1)
+  const v2Now = Date.UTC(2026, 11, 22, 21, 48, 9);  // 4:48:09 PM EST (15m left on v2)
+  const zones = [
+    { timezoneId: "America/New_York", v1Date: "Dec 22, 2026", v1Time: "4:39 PM", v2Time: "5:03 PM" },
+    { timezoneId: "America/Los_Angeles", v1Date: "Dec 22, 2026", v1Time: "1:39 PM", v2Time: "2:03 PM" },
+    { timezoneId: "UTC", v1Date: "Dec 22, 2026", v1Time: "9:39 PM", v2Time: "10:03 PM" },
+    { timezoneId: "Asia/Tokyo", v1Date: "Dec 23, 2026", v1Time: "6:39 AM", v2Time: "7:03 AM" },
+  ] as const;
+
+  for (const zone of zones) {
+    const context = await browser.newContext({
+      baseURL,
+      locale: "en-US",
+      timezoneId: zone.timezoneId,
+      viewport: { width: 1200, height: 760 },
+    });
+    const page = await context.newPage();
+    try {
+      await page.clock.install({ time: v1Now });
+      await page.goto("/thread-receipts.html?scenario=m4-v1-pending");
+      const card = page.getByRole("article", { name: "Setup proposal" });
+      await expect(card).toContainText("Configure PwrAgent on M4 Mini");
+      await expect(card).toContainText("Owner · M4 Mini");
+      await expect(card).toContainText(zone.v1Date);
+      await expect(card).toContainText(zone.v1Time);
+      await expect(card).toContainText("14m left");
+      expect(await card.textContent()).not.toMatch(/\b12\/22\/26\b/);
+
+      await page.clock.setFixedTime(v2Now);
+      await page.goto("/thread-receipts.html?scenario=m4-v1-expired");
+      const expiredCard = page.getByRole("article", { name: "Setup proposal" });
+      await expiredCard.getByRole("button", { name: "Details" }).click();
+      await expect(expiredCard).toContainText("15-minute review window ended; not dismissed or denied");
+      await expect(expiredCard).toContainText("does not approve changes or raise the $0 spending cap");
+      await expect(expiredCard.getByRole("button", { name: "Refresh proposal" })).toBeVisible();
+
+      await page.goto("/thread-receipts.html?scenario=m4-v2-refreshed");
+      const refreshedCard = page.getByRole("article", { name: "Setup proposal" });
+      await expect(refreshedCard).toContainText("v2");
+      await expect(refreshedCard).toContainText(zone.v2Time);
+      await expect(refreshedCard).toContainText("15m left");
+      await expect(refreshedCard).toContainText("does not approve changes or raise the $0 spending cap");
+
+      const { bounds, hits } = await measure(page);
+      expect([...bounds.violations, ...hits.violations], zone.timezoneId).toEqual([]);
+      const { violations } = await runAxeAudit(page, ".persona-inline");
+      expect(violations.map((v) => [v.id, v.nodes.map((n) => n.target)]), zone.timezoneId).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  }
+});

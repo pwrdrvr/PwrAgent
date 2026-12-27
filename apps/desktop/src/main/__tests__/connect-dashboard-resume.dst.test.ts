@@ -293,7 +293,7 @@ it("holds independent navigation demand for contributing owners until the last s
   const m = model(() => new Map(owners), {
     setEventSubscriptions(id, subscriptions) {
       for (const entry of subscriptions) {
-        expect(entry.eventClasses).toEqual(["navigation"]);
+        expect(entry.eventClasses).toEqual(["navigation", "todo_feed"]);
         expect(entry.threadSelection).toEqual({ kind: "all" });
       }
       if (subscriptions.length) demand.set(id, subscriptions.map(entry => entry.sourceInstanceId));

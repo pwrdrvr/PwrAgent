@@ -31,6 +31,7 @@ describe("desktop settings contracts", () => {
           value: true,
           source: "default",
         },
+        operatorRequestNotices: { value: true, source: "default" },
         attentionPromoteOnTurnEnd: {
           value: true,
           source: "default",
@@ -186,12 +187,14 @@ describe("desktop settings contracts", () => {
         editedFilesDock: { value: "above", source: "default" },
         actionRunsDock: { value: "above", source: "default" },
         launchpadConnectionsDock: { value: "launchpad", source: "default" },
+        threadPortsDock: { value: "header", source: "default" },
       },
       federation: {
         mode: { value: "disabled", source: "default" },
         protocolMode: { value: "legacy", source: "default" },
         directConnections: { value: false, source: "default" },
         pwrdrvrConnectRoute: { value: "fallback", source: "default" },
+        pwrdrvrConnectPhones: { value: false, source: "default" },
         vpnPreference: { value: "avoid", source: "default" },
         memberRole: { value: "full", source: "default" },
         instanceLabel: { value: "", source: "default" },

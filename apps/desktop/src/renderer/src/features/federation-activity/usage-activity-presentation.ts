@@ -19,7 +19,9 @@ const COMPACT_COUNT_FORMAT = new Intl.NumberFormat(undefined, {
 });
 
 export const usageMoney = (micros: number) =>
-  (micros > 0 && micros < 10_000 ? USD_SUBCENT_FORMAT : USD_STANDARD_FORMAT).format(micros / 1_000_000);
+  micros > 0 && micros < 100
+    ? "<$0.0001"
+    : (micros > 0 && micros < 10_000 ? USD_SUBCENT_FORMAT : USD_STANDARD_FORMAT).format(micros / 1_000_000);
 export const usageCount = (value: number) => COMPACT_COUNT_FORMAT.format(value);
 export const usageClock = (at: number) => new Date(at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 

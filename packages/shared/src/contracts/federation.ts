@@ -214,6 +214,12 @@ export const FEDERATION_CAPABILITIES = [
    */
   "thread_dependency_holds_v1",
   /**
+   * The owner shows a hold on the operator on the prerequisite thread it
+   * keeps, and takes `check_notices` when a peer's hold on one changes. For
+   * an owner without it the waiting thread keeps the request.
+   */
+  "thread_dependency_requests_v1",
+  /**
    * Owner-local Research runs, Harness reads/imports/execution, and live
    * `thread/research/changed` notifications. The owner stays the only writer
    * and keeps all Harness secrets local.
@@ -285,6 +291,23 @@ export const FEDERATION_CAPABILITIES = [
    * `host.build` on PWF3 until the recipient advertises this capability.
    */
   "host_build_identity_v1",
+  /**
+   * The owner answers `setupProposals.list` and `setupProposals.decide` (and
+   * native PWF3 `setup.proposals` / `setup.decide`), and sends
+   * `setupProposals/updated` to `setup_proposals` subscribers so an
+   * authenticated remote operator can review and decide Setup Proposals
+   * through the owning instance. Reading additionally requires `thread_detail`
+   * and `pending_request_control`; deciding requires `pending_request_control`
+   * and `turn_control`. Contained peers and Agents are denied.
+   */
+  "setup_proposals",
+  /**
+   * The owner answers `backend.revokeThreadMessagingBindingV1`, unbinding one
+   * messaging conversation from a thread it owns as its own window's Unbind
+   * does. A viewer offers no Unbind on an older owner's threads. See
+   * `MESSAGING_BINDING_REVOKE_FEDERATION_CAPABILITY`.
+   */
+  "messaging_binding_revoke_v1",
 ] as const;
 
 export const FEDERATION_SHUTDOWN_METHOD = "federation/shutdown";
@@ -345,6 +368,12 @@ export const FEDERATION_EVENT_CLASSES = [
    * it, and the viewer then reads the owner's notices when it connects.
    */
   "agent_notifications",
+  /**
+   * Threadless; carries only `setupProposals/updated`. Setup proposals belong
+   * to their owning instance, so a viewer follows connected peers' setup
+   * proposal changes without following every thread.
+   */
+  "setup_proposals",
 ] as const;
 
 export type FederationEventClass =
@@ -372,7 +401,9 @@ export type FederationEventSubscription = {
 export type FederationEventSubscriptionConsumer =
   | "star_map"
   | "thread_view"
-  | "queue_projection";
+  | "queue_projection"
+  /** The To-dos list of every computer. It brings no agent event to the window; see `rendererWantsRemoteEvent`. */
+  | "action_inbox";
 
 export type SetFederationEventSubscriptionsRequest = {
   consumer?: FederationEventSubscriptionConsumer;
@@ -1040,6 +1071,11 @@ export type FederationActiveConnection = {
    * It outranks every address here, which only describe the first socket.
    */
   path?: FederationConnectionPath;
+  /**
+   * What carries the session now, as the session itself reports it. Absent
+   * when no live session can say; never derived from `endpoint`.
+   */
+  carrier?: "websocket" | "quic";
   /** Active transport protocol for this connection when known (`pwf3` or `legacy`). */
   protocol?: "pwf3" | "legacy";
   /** Negotiated PWF3 core features on this connection when `protocol === "pwf3"`. */

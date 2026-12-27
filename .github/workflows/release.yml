@@ -163,7 +163,7 @@ jobs:
         uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
         timeout-minutes: 10
         with:
-          node-version: "^24.22.1"
+          node-version: "^24.24.0"
           cache-electron: "true"
           lookup-only: "true"
 
@@ -184,7 +184,7 @@ jobs:
         uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
         timeout-minutes: 10
         with:
-          node-version: "^24.22.1"
+          node-version: "^24.24.0"
           cache-electron: "true"
 
       - name: Check release metadata
@@ -245,7 +245,7 @@ jobs:
             uses: pwrdrvr/configure-nodejs@2b052650176a940c4aaf67b88ba87b4f58ed5c46 # v1.8.0
             timeout-minutes: 10
             with:
-              node-version: "^24.22.1"
+              node-version: "^24.24.0"
               dependency-cache: none
               cache-electron: "true"
 
@@ -338,7 +338,7 @@ jobs:
         uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
         timeout-minutes: 10
         with:
-          node-version: "^24.22.1"
+          node-version: "^24.24.0"
           cache-electron: "true"
 
       - name: Install Rust targets for the universal MCP stdio relay
@@ -489,7 +489,7 @@ jobs:
         uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
         timeout-minutes: 10
         with:
-          node-version: "^24.22.1"
+          node-version: "^24.24.0"
 
       - name: Download signed macOS targets
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -541,7 +541,7 @@ jobs:
         uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
         timeout-minutes: 10
         with:
-          node-version: "^24.22.1"
+          node-version: "^24.24.0"
           cache-electron: "true"
 
       - name: Check release metadata
@@ -609,7 +609,7 @@ jobs:
         uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
         timeout-minutes: 10
         with:
-          node-version: "^24.22.1"
+          node-version: "^24.24.0"
           working-directory: .
           cache-electron: "true"
 
@@ -671,7 +671,7 @@ jobs:
       - name: Set up Node.js runtime only
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "^24.22.1"
+          node-version: "^24.24.0"
           package-manager-cache: false
 
       - name: Download Windows signing input
@@ -782,7 +782,7 @@ jobs:
         timeout-minutes: 2
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "^24.22.1"
+          node-version: "^24.24.0"
           package-manager-cache: false
 
       - name: Checkout repository
@@ -983,7 +983,7 @@ jobs:
       - name: Set up Node.js runtime only
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "^24.22.1"
+          node-version: "^24.24.0"
           package-manager-cache: false
 
       - name: Checkout repository

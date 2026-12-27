@@ -137,7 +137,7 @@ it("refuses a charge when the fleet share drops while the setup is being read", 
     () => shareUsd,
   );
   try {
-    await expect(ledger.reserveSpend(call)).rejects.toThrow(/budget/);
+    await expect(ledger.reserveSpend(call)).rejects.toThrow(/more than the daily limit/);
     await ledger.reserveSpend({ ...call, maxUsd: 0.2 });
   } finally {
     db.close();

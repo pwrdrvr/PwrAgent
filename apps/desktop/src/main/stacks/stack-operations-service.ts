@@ -302,10 +302,17 @@ export class StackOperationsService {
     request.signal?.throwIfAborted();
     const git = new StackGit(stackGitRunner, cwd);
     if (link) {
-      await stackPublishRemote(git, request.repository);
-      if (await git.tip(link.parentBranch) !== link.parentHead || !await git.tip(link.trunk)) {
+      const [, tips] = await Promise.all([
+        stackPublishRemote(git, request.repository),
+        git.tips([link.parentBranch, link.trunk, branch]),
+      ]);
+      if (tips[link.parentBranch] !== link.parentHead || !tips[link.trunk]) {
         throw new ForgeReadError("stale_plan", "Check out the project's default branch and the lower MR's exact head locally before stacking.");
       }
+      const tip = tips[branch];
+      if (!tip) throw new Error("The layer's local branch is missing");
+      await stackPublishBoundary(git, repoKey, branch, tip, expectedHead);
+      return;
     }
     const tip = await git.tip(branch);
     if (!tip) throw new Error("The layer's local branch is missing");
@@ -406,7 +413,8 @@ export class StackOperationsService {
           await completeStackPublication(() => target.retarget(), async () => {
             await request.readGate();
             signal?.throwIfAborted();
-            if (await git.tip(branchName) !== head || (link && await git.tip(link.parentBranch) !== link.parentHead)) {
+            const tips = await git.tips(link ? [branchName, link.parentBranch] : [branchName]);
+            if (tips[branchName] !== head || (link && tips[link.parentBranch] !== link.parentHead)) {
               throw new ForgeReadError("stale_plan", "A local layer changed before publication.");
             }
             await pushStackLayers(git, remote, [move]);

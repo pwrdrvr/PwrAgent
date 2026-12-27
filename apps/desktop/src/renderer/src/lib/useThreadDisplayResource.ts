@@ -51,6 +51,8 @@ export function useThreadDisplayResource(params: {
       const method = event.notification.method;
       if (instanceId && fields.instanceId === instanceId
         && (method === "federation/eventStream/changed" || (method === "federation/peerStatus/changed" && fields.status === "connected"))) {
+        if (method === "federation/eventStream/changed" && typeof fields.threadId === "string"
+          && (event.backend !== backend || fields.threadId !== threadId)) return;
         refresh(); return;
       }
       if (event.backend !== backend

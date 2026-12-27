@@ -121,7 +121,7 @@ describe("archive cleanup notices", () => {
 
   it("raises a notice exactly when an outcome still needs attention, in outcome order", () => {
     const outcome = fc.record({
-      kind: fc.constantFrom("removed", "absent", "shared", "repository-missing", "failed"),
+      kind: fc.constantFrom("removed", "absent", "shared", "unknown-workspace", "repository-missing", "failed"),
       path: fc.string({ minLength: 1 }),
       hasError: fc.boolean(),
     }).map(({ kind, path, hasError }) => {
@@ -131,10 +131,11 @@ describe("archive cleanup notices", () => {
         deletedBranch: false,
         ...(kind === "absent" ? { skippedReason: "Worktree directory no longer exists." } : {}),
         ...(kind === "shared" ? { skippedReason: "Worktree is still used by another active thread: other." } : {}),
+        ...(kind === "unknown-workspace" ? { skippedReason: "Worktree kept because another active thread has an unknown workspace: linked-acp." } : {}),
         ...(kind === "repository-missing" ? { skippedReason: "Its repository no longer exists; the checkout was kept." } : {}),
         ...(hasError ? { error: "Snapshot failed." } : {}),
       };
-      return { result, needsAttention: hasError || kind === "repository-missing" || kind === "failed" };
+      return { result, needsAttention: hasError || kind === "unknown-workspace" || kind === "repository-missing" || kind === "failed" };
     });
     fc.assert(fc.property(fc.array(outcome, { maxLength: 30 }), (outcomes) => {
       const expected = outcomes.find((item) => item.needsAttention)?.result;

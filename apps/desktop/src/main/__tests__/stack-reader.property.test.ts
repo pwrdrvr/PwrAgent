@@ -1189,6 +1189,11 @@ describe("stack checkout demand", () => {
         ],
       })!);
       const { stacks } = await new StackReader().read(rows, [lower, upper]);
+      // Another member learned the list. A row without a GraphQL stackEntry
+      // must admit the same clone even after the branch chain disappears.
+      const partial = { ...upper, githubStack: undefined };
+      const fromList = await reader.read([{ ...rows[0]!, prs: [partial] }], [lower, partial]);
+      expect(fromList.stacks).toEqual(stacks);
       expect(stacks).toHaveLength(1);
       expect(stacks[0]).toMatchObject({
         inferred: false,

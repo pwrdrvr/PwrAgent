@@ -213,6 +213,8 @@ export function sameFactoryPrSummary(left: PrSummary | undefined, right: PrSumma
     && left.mergedAt === right.mergedAt
     && left.closedAt === right.closedAt
     && left.viewerCanMerge === right.viewerCanMerge
+    && left.mergeProtectionBlocked === right.mergeProtectionBlocked
+    && left.viewerCanMergeAsAdmin === right.viewerCanMergeAsAdmin
     && sameMergeQueue(left.mergeQueue, right.mergeQueue)
     && sameStringList(left.allowedMergeMethods, right.allowedMergeMethods)
     && sameStringList(left.labels, right.labels);

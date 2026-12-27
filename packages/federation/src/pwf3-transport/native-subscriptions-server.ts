@@ -1,8 +1,9 @@
-import { Pwf3FrameType, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3FrameType, Pwf3ProfileId, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import {
   PeerRole, resolvePwf3Stream, validatePwf3Request,
 } from "@pwragent/shared/contracts/pwf3-registry";
-import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { withPullRequestThreadsVersion } from "@pwragent/shared/contracts/pwf3-navigation-fields";
+import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { encodeCbor } from "../pwf3/cbor";
 import type { Pwf3Frame } from "../pwf3/codec";
 import type { ReplayLog } from "./replay-log";
@@ -202,9 +203,15 @@ export class NativeSubscriptionServer {
       }
     };
 
+    const threadsVersion = session.profiles?.get(Pwf3ProfileId.THREADS_CORE) ?? 0;
     try {
       if (leg) {
         watchSubscription(leg.next, leg.outgoing, task.signal, (type, fields) => {
+          if (type === EVENT_BATCH && op.variant === "collection" && threadsVersion < 11 && op.streamItemSchema) {
+            const decoded = decodeValue(op.streamItemSchema, fields) as Record<string, unknown>;
+            return send(type, withPullRequestThreadsVersion(threadsVersion, () =>
+              encodeValue(op.streamItemSchema!, { ...decoded, subId })));
+          }
           return send(type, new Map(fields).set(1, subId));
         });
       } else {
@@ -213,9 +220,10 @@ export class NativeSubscriptionServer {
           ({ epoch, seq, event }) => {
             try {
               pendingEvent = event;
-              const write = send(EVENT_BATCH, encodeValue(op.streamItemSchema!, {
-                subId, epoch, baseSeq: seq - 1n, newSeq: seq, events: [event],
-              }));
+              const write = send(EVENT_BATCH, withPullRequestThreadsVersion(threadsVersion, () =>
+                encodeValue(op.streamItemSchema!, {
+                  subId, epoch, baseSeq: seq - 1n, newSeq: seq, events: [event],
+                })));
               return write?.finally(() => { pendingEvent = undefined; });
             } catch {
               reset(E.ERR_INVALID_REQUEST);

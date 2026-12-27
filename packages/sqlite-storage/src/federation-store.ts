@@ -17,6 +17,7 @@ import type {
 } from "@pwragent/shared/contracts/federation";
 import { isFederationInstanceId, normalizeFederationPeerRole } from "@pwragent/shared/contracts/federation";
 import type { StateDb } from "./state-db";
+import { prepareSqliteRead } from "./sqlite-prepared-read";
 
 const FEDERATION_ENROLLMENT_SECRET_META_KEY =
   "federation_enrollment_secret_v1";
@@ -175,14 +176,15 @@ export class FederationStore implements FederationStorage {
     pinnedPublicKeyPem?: string;
   }) | undefined {
     assertPeerId(peerId);
-    const row = this.stateDb.raw
-      .prepare(
-        `SELECT peer_id, label, role, status, created_at, updated_at,
-                last_seen_at, revoked_at, payload
-         FROM federation_peers
-         WHERE peer_id = ?`,
-      )
-      .get(peerId) as FederationPeerRow | undefined;
+    // Federation authorization checks read this row repeatedly. Reuse the
+    // compiled statement, never the row: a revocation must apply at once.
+    const row = prepareSqliteRead(
+      this.stateDb.raw,
+      `SELECT peer_id, label, role, status, created_at, updated_at,
+              last_seen_at, revoked_at, payload
+       FROM federation_peers
+       WHERE peer_id = ?`,
+    ).get(peerId) as FederationPeerRow | undefined;
     return row ? rowToPeer(row) : undefined;
   }
 

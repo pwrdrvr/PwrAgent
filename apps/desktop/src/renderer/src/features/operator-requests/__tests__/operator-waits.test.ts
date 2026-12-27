@@ -7,7 +7,7 @@ import {
   isBlockingWait,
   leadingOperatorWait,
   operatorWaitLabel,
-} from "../operator-waits";
+} from "@pwragent/shared/operator-waits";
 
 function serverRequest(
   method: string,

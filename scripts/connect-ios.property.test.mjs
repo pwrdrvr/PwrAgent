@@ -102,7 +102,7 @@ async function mountPhone({ multiple = false, width = 6, page, waapi: enableWaap
       this.dispatchEvent(new dom.window.Event("close"));
     };
   }
-  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
 
   const host = {
     id: ownerId, hostname: "test.example.com", label: "Studio", key: "A".repeat(43),
@@ -710,7 +710,7 @@ it("scaling: bounds preservePosition layout reads and avoids redundant DOM rebui
 
   ui.drawer.close();
   ui.computersSheet.open = false;
-  document.querySelector("#tabs button:nth-child(3)").click();
+  document.querySelector("#tabs [data-tab=Reviews]").click();
   await ui.tick();
   const reviewBefore = [...ui.main.querySelectorAll(".review")];
   ui.drop(officeId);
@@ -729,7 +729,7 @@ it("scaling: bounds preservePosition layout reads and avoids redundant DOM rebui
 // its linked thread must still clear reviewView so returning and opening other reviews work.
 it("pinned review fix: re-checking a review then opening its thread keeps Reviews navigation alive", async () => {
   const ui = await mountPhone({ width: 4, reviews: true, waapi: true });
-  document.querySelector("#tabs button:nth-child(3)").click();
+  document.querySelector("#tabs [data-tab=Reviews]").click();
   await ui.tick();
 
   // Open PR 1, tap "Check now" (increments selectionId with fresh === false), then open its thread.
@@ -774,7 +774,7 @@ it("pinned review fix: re-checking a review then opening its thread keeps Review
 // review-linked thread must NOT fire the superseded pop's afterPop (reopenReview).
 it("pinned review fix: pushing a new review mid-pop does not run superseded afterPop", async () => {
   const ui = await mountPhone({ width: 4, reviews: true, waapi: true });
-  document.querySelector("#tabs button:nth-child(3)").click();
+  document.querySelector("#tabs [data-tab=Reviews]").click();
   await ui.tick();
   const reviewButtons = [...ui.main.querySelectorAll("button.review")];
 
@@ -807,13 +807,13 @@ it("pinned review fix: re-attaching cached thread rows after tab switch refreshe
   expect(row.querySelector("time[data-updated]").textContent).toBe("Now");
 
   // Switch away to Reviews so the cached thread row detaches from #main.
-  document.querySelector("#tabs button:nth-child(3)").click();
+  document.querySelector("#tabs [data-tab=Reviews]").click();
   await ui.tick();
   expect(row.isConnected).toBe(false);
 
   // Advance clock by 5 minutes without hitting a 60s interval after return.
   vi.setSystemTime(Date.now() + 5 * 60_000);
-  document.querySelector("#tabs button:nth-child(1)").click();
+  document.querySelector("#tabs [data-tab=Threads]").click();
   await ui.tick();
   expect(row.isConnected).toBe(true);
   expect(row.querySelector("time[data-updated]").textContent).toBe("5m");
@@ -903,6 +903,7 @@ it("property (Card 2): GFM Markdown renderer is strictly XSS-safe, protocol-safe
     }), { numRuns: 60 });
   } finally {
     globalThis.document = prevDoc;
+    vi.unstubAllGlobals();
   }
 });
 
@@ -948,6 +949,7 @@ it("property: structured Codex async question replies render cleanly without lea
     }), { numRuns: 50 });
   } finally {
     globalThis.document = prevDoc;
+    vi.unstubAllGlobals();
   }
 });
 
@@ -980,18 +982,28 @@ it("scaling: unmatched fold tags and multi-piece Linear pastes stay linear and w
     expect(ticksArticle.querySelectorAll("p").length).toBe(2);
   } finally {
     globalThis.document = prevDoc;
+    vi.unstubAllGlobals();
   }
 });
 
 // MBT & DST regressions for To-do scope gating, blocked prereqs, idempotent retries,
 // sheet scroll-vs-drag guard, and snapped drawer pull-back cancel.
 it("MBT: to-do cards enforce scope 15, preserve blocked prerequisites after failures, and keep requestId on retryable errors", async () => {
-  const { renderTodoCard } = await import("../apps/ios/todos");
+  const { renderTodoCard: render } = await import("../apps/ios/todo-card");
   const { ReadError } = await import("../packages/federation/relay/viewer");
   const { JSDOM } = await import("jsdom");
   const dom = new JSDOM("<!doctype html><html><body></body></html>");
   const prevDoc = globalThis.document;
   globalThis.document = dom.window.document;
+  // Only a card on screen follows its to-do. Each one here is another to-do.
+  let made = 0;
+  const renderTodoCard = (todo, handlers) => {
+    const card = render({ ...todo, id: "todo-" + ++made }, { here: () => true, ...handlers });
+    document.body.append(card);
+    return card;
+  };
+  vi.stubGlobal("CSS", { escape: value => value });
+  vi.stubGlobal("window", dom.window);
   try {
     const baseTodo = {
       host: { id: "00000000-0000-4000-8000-000000000001", name: "Studio", key: "k", hostname: "h", device: "d" },
@@ -1015,7 +1027,7 @@ it("MBT: to-do cards enforce scope 15, preserve blocked prerequisites after fail
       onRefresh: () => {},
     });
     expect(scope7Card.querySelector("button.primary")).toBeNull();
-    expect(scope7Card.textContent).toContain("Read-only");
+    expect(scope7Card.textContent).toContain("This iPhone can read this, but not change it.");
 
     // Scope 15: primary stays disabled after a failed Dismiss when required prereq is unchecked.
     const failingViewer = {
@@ -1029,11 +1041,16 @@ it("MBT: to-do cards enforce scope 15, preserve blocked prerequisites after fail
       onOpenThread: () => {},
       onRefresh: () => {},
     });
-    const primary = prereqCard.querySelector("button.primary");
-    expect(primary.disabled).toBe(true);
+    const primary = () => prereqCard.querySelector("button.primary");
+    expect(primary().disabled).toBe(true);
     prereqCard.querySelector("button.todo-dismiss").click();
-    await new Promise(r => setTimeout(r, 10));
-    expect(primary.disabled).toBe(true);
+    // Hashing the request takes as long as it takes. The buttons return when it failed.
+    await vi.waitFor(() => {
+      expect(failingViewer.read).toHaveBeenCalledOnce();
+      expect(prereqCard.querySelector("button.todo-dismiss").disabled).toBe(false);
+    });
+    expect(primary().disabled).toBe(true);
+    expect(prereqCard.textContent).toContain("Check the required steps first.");
 
     // Retryable failure preserves the same requestId across retries on confirmed primary action.
     const seenReqIds = [];
@@ -1054,11 +1071,13 @@ it("MBT: to-do cards enforce scope 15, preserve blocked prerequisites after fail
     });
     retryCard.querySelector("button.primary").click();
     retryCard.querySelector(".todo-confirm button.primary").click();
-    await new Promise(r => setTimeout(r, 10));
+    await vi.waitFor(() => {
+      expect(seenReqIds).toHaveLength(1);
+      expect(retryCard.querySelector("button.primary").disabled).toBe(false);
+    });
     retryCard.querySelector("button.primary").click();
     retryCard.querySelector(".todo-confirm button.primary").click();
-    await new Promise(r => setTimeout(r, 10));
-    expect(seenReqIds).toHaveLength(2);
+    await vi.waitFor(() => expect(seenReqIds).toHaveLength(2));
     expect(seenReqIds[0]).toBe(seenReqIds[1]);
 
     // Finding #2: truncated start_thread card (promptHash omitted) hides Start button and directs to desktop.
@@ -1074,10 +1093,11 @@ it("MBT: to-do cards enforce scope 15, preserve blocked prerequisites after fail
       onRefresh: () => {},
     });
     expect(truncatedStartCard.querySelector("button.primary")).toBeNull();
-    expect(truncatedStartCard.textContent).toContain("Open on desktop to review full prompt");
+    expect(truncatedStartCard.textContent).toContain("Open on a computer to read the whole prompt");
     expect(truncatedStartCard.querySelector("button.todo-dismiss")).not.toBeNull();
   } finally {
     globalThis.document = prevDoc;
+    vi.unstubAllGlobals();
   }
 });
 
@@ -1147,7 +1167,12 @@ it("property: any set of pairings shows each thread once, by the best route", as
     });
     const truth = (view, row) => row.remote ?? owner(unique[views.findIndex(({ host }) => host === row.host)].computer);
     const shown = combine(views);
-    const listed = new Set(views.flatMap(view => [...view.items.values()].map(row => truth(view, row) + row.id)));
+    // What an unreachable gateway last said about another computer counts only
+    // while nothing live can speak for that computer.
+    const spoken = new Set(views.filter(view => view.state === "Live" && view.window)
+      .flatMap(({ window }) => [window.local, ...window.owners.keys()]));
+    const listed = new Set(views.flatMap(view => [...view.items.values()]
+      .filter(row => !row.remote || view.state === "Live" || !spoken.has(row.remote)).map(row => truth(view, row) + row.id)));
     expect(shown.map(row => truth(undefined, row) + row.id).sort()).toEqual([...listed].sort());
     for (const row of shown) {
       if (!row.remote) continue;
@@ -1331,7 +1356,7 @@ it("property: live reorders, renames, opaque metadata, and retargeted taps never
       vi.stubGlobal("document", dom.window.document);
       dom.window.HTMLDialogElement.prototype.showModal ??= function () { this.open = true; };
       dom.window.HTMLDialogElement.prototype.close ??= function () { this.open = false; this.dispatchEvent(new dom.window.Event("close")); };
-      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+      vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
       const host = { id: ownerId, hostname: "mini.example.com", label: "Studio Mini", key: "A".repeat(43), team: "team.cloudflareaccess.com", device: phoneKey, protocol: 3, provisioned: true };
       dom.window.webkit = { messageHandlers: { phone: { postMessage: vi.fn(async ({ action, slot }) => {
         if (action === "read" && slot === "hosts") return JSON.stringify([host]);
@@ -1431,4 +1456,37 @@ it("property: live reorders, renames, opaque metadata, and retargeted taps never
       teardown();
     }
   }), { numRuns: Number(process.env.MBT_RUNS ?? 6) });
+});
+
+// A thread link shows its title and leads to its thread wherever Markdown
+// allows a link. Emphasis once put its content into the page as plain text,
+// and a title with brackets was not read as a link at all.
+it("shows any thread link as its title, inside any emphasis or block", async () => {
+  dom?.window.close();
+  dom = new JSDOM("");
+  vi.stubGlobal("window", dom.window);
+  vi.stubGlobal("document", window.document);
+  const { messageArticle } = await import("../apps/ios/transcript");
+  const { buildThreadMarkdownLink, parseThreadUrl } = await import("../packages/shared/src/contracts/thread-link");
+  const { buildThreadCorrespondenceHeading } = await import("../packages/shared/src/contracts/thread-system-messages");
+  const wraps = [
+    ["", link => "See " + link + "."], ["*", link => "**" + link + "**"], ["*", link => "*to " + link + "*"],
+    ["*", link => "***" + link + "***"], ["_", link => "__to " + link + "__"], ["_", link => "_" + link + "_"],
+    ["~", link => "~~" + link + "~~"], ["*_", link => "**to _" + link + "_**"], ["", link => "- " + link],
+    ["", link => "## " + link], ["", link => "> " + link], ["", link => buildThreadCorrespondenceHeading(link, "started") + "\n\nBody"],
+  ];
+  const title = fc.string({ unit: fc.constantFrom(..."ab [](*_~`)\\.!"), minLength: 1, maxLength: 16 })
+    .map(text => text.trim().replace(/\s+/g, " ")).filter(Boolean);
+  fc.assert(fc.property(title, fc.constantFrom(...wraps), fc.uuid(), fc.boolean(), (text, [delimiters, wrap], threadId, message) => {
+    // Emphasis ends at its own delimiter, also inside a title.
+    const name = [...text].filter(char => !delimiters.includes(char)).join("").trim() || "a";
+    const ref = { threadId, backend: "codex", messageId: message ? "user:" + threadId : undefined };
+    const article = messageArticle("assistant", "pwragent", wrap(buildThreadMarkdownLink({ ...ref, title: name })), false, () => {});
+    const chips = [...article.querySelectorAll("button.thread-ref")];
+    expect(chips.map(chip => chip.textContent)).toEqual([name.replace(/\s+/g, " ")]);
+    expect(parseThreadUrl(chips[0].dataset.thread)).toMatchObject({ threadId, backend: "codex" });
+    expect(article.textContent).not.toContain("pwragent://");
+    expect(article.querySelector("a")).toBeNull();
+  }), { numRuns: 100, examples: [["Rust async scheduler without work stealing", wraps[11], "01a2b338-deaf-7c03-8619-a27bc5b96349", true],
+    ["a [b] * c", wraps[11], "01a2b338-deaf-7c03-8619-a27bc5b96349", false]] });
 });

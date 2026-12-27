@@ -41,6 +41,7 @@ import type { ForgeRepository } from "../pr-status/forge-tool-contract";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 import { measureSqliteWrites } from "../state/sqlite-write-metrics";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
+import { queuedBuild } from "./fixtures/merge-build-queued";
 import { ciRunUrl, failedCheckRuns, mergeSha, prHeadSha, repoUrl, updaterRunUrl, workflowRuns } from "./fixtures/merge-build-pr-5426";
 
 const PR_URL = "https://github.com/example/app/pull/41";
@@ -516,6 +517,33 @@ describe("Continue After a merge build", () => {
     expect(prompt).not.toContain("A newer push cancelled");
     expect(agent.mergeBuildUrls()).toEqual([]);
     expect(store.list("codex", "feature")[0]).toMatchObject({ status: "delivered", outcome: "failure" });
+  });
+
+  it("wakes a restored automatic watch once for a failed run even if its jobs stay queued forever", async () => {
+    merge();
+    const first = coordinator();
+    await first.armMergeBuild({ backend: "codex", threadId: "feature" }, { url: PR_URL });
+    await first.handleMergeBuildObservation(PR_URL, build({}));
+    now += 12 * 86_400_000;
+    const restored = coordinator();
+    await restored.reconcile();
+    expect(restored.mergeBuildUrls()).toEqual([PR_URL]);
+    expect(restored.mergeBuildPullRequest(PR_URL)).toMatchObject({ lifecycleState: "merged" });
+    const { ci, assets, checks } = queuedBuild(MERGE_SHA);
+    const seen = await readMergeBuild(async (_repo, path) => {
+      if (path.includes("/check-runs?")) return { total_count: checks.length, check_runs: checks };
+      if (path.includes("/actions/runs?")) return { total_count: 2, workflow_runs: [assets, ci] };
+      if (path.includes("/status?")) return { statuses: [] };
+      throw new Error(`unexpected ${path}`);
+    }, { ...TARGET, mergedAt: pr.mergedAt }, now);
+    await restored.handleMergeBuildObservation(PR_URL, seen);
+    await coordinator().handleMergeBuildObservation(PR_URL, seen);
+    expect(store.list("codex", "feature")[0]).toMatchObject({ status: "delivered", outcome: "failure", wakeOn: "failure" });
+    expect(submit).toHaveBeenCalledTimes(1);
+    const prompt = submit.mock.calls[0]![0].input[0]!.text;
+    expect(prompt).toContain("https://github.com/example/app/actions/runs/71");
+    expect(prompt).not.toContain("/job/");
+    expect(prompt).not.toContain("/runs/72");
   });
 
   it("ends a failure-only watch quietly when the build passes", async () => {

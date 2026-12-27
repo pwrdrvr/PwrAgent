@@ -246,6 +246,8 @@ export const START_REVIEW_REQUEST_AGENT_TOOL_POLICY = {
   reasoningEffort: "tool_arg",
   serviceTier: "tool_arg",
   fastMode: "tool_arg",
+  // Only the operator selects Daybreak; an agent's review inherits the thread's.
+  cyberAccessProgram: "context_owned",
 } as const satisfies Record<keyof StartReviewRequest, StartReviewRequestAgentToolFieldPolicy>;
 
 type ReviewRequestArgKey = {

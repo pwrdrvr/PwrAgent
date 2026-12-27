@@ -23,6 +23,17 @@ describe("ProviderTranscriptThreadSearchAdapter", () => {
     });
   });
 
+  // Found by a model hunt: these left no token, so no transcript was read.
+  it.each(["C++", "c#", "猫", "x x"])("searches messages for %s as typed", async (query) => {
+    const read = vi.fn(async ({ threadId }: { threadId: string }) =>
+      readThreadResponse(threadId === "match" ? `Notes about ${query} today` : "Different subject"));
+    const response = await new ProviderTranscriptThreadSearchAdapter(read).searchContent({
+      candidates: [candidate("other"), candidate("match")], limit: 5, query,
+    });
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(response.results.map(({ threadId }) => threadId)).toEqual(["match"]);
+  });
+
   it("captures the matched message's turn id for deep-linking", async () => {
     const adapter = new ProviderTranscriptThreadSearchAdapter(async () => {
       const response = readThreadResponse(

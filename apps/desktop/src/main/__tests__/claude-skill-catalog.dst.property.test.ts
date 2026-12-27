@@ -100,6 +100,9 @@ async function replay(scheduler: fc.Scheduler, commands: readonly Command[]) {
     await answers;
   };
   try {
+    // The first installation check reads saved rate limits from disk. Finish it
+    // here: the scheduler can only drain work whose turns it controls.
+    await backend.discover({ models: false });
     for (const [step, cmd] of commands.entries()) {
       if (cmd.kind === "open" || cmd.kind === "refresh") {
         void ask(`${step}: ${cmd.kind}`, cmd.kind === "refresh").catch(() => {});

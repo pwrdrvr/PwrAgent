@@ -36,6 +36,7 @@ import {
 import { registerWorktreeTerminalOwner } from "../terminal/worktree-terminals";
 import { ArchiveWorktreeTransport } from "./fixtures/archive-worktree-transport";
 import type { CodexEnvironmentCommandRunner } from "../app-server/codex-environment-runtime";
+import * as gitExecutable from "../app-server/git-executable";
 import * as codexEnvironmentConfig from "../app-server/codex-environment-config";
 import { inspectRegisterableWorktree } from "../app-server/worktree-maintenance-registration";
 import { getOwnerHostServices, installOwnerHostServices } from "../owner-host";
@@ -1832,7 +1833,6 @@ describe("Thread maintenance's hibernate step", () => {
       getPolicy: () => registry.getThreadArchivePolicy(),
       snapshotLimitBytes: 100 * MB,
       listCandidates: async () => await registry.listAutoArchiveCandidates(),
-      resolveProject: async (candidate) => await registry.resolveAutoArchiveProject(candidate),
       refreshCandidate: async (candidate) => await registry.refreshArchiveCandidate(candidate),
       isBusy: (candidate) => registry.isArchiveCandidateBusy(candidate),
       auditArchivedCheckouts: async () => ({ candidates: [], kept: {}, emptyFolders: 0 }),
@@ -1843,6 +1843,50 @@ describe("Thread maintenance's hibernate step", () => {
       hibernation: checkoutHibernationReviewDeps(() => registry),
     });
   }
+
+  // Removing the checkout must leave the same repository quota and filter membership.
+  it("keeps a hibernated Codex thread in its live repository's archive quota", ownFixtureTest(async () => {
+    const fixture = await createFixture();
+    const { registry } = fixture.open();
+    const service = maintenance(registry);
+    const scan = async (projectKey?: string) => (await service.scan({
+      steps: ["threads"], rules: { mode: "count", keepPerProject: 0 }, projectKey,
+    })).threads.projects.map((project) => [project.key, project.idle.map((row) => row.threadId)]);
+    const live = await scan();
+    expect(live).toEqual([[fixture.repo, [THREAD_ID]]]);
+    expect(await sweep(registry)).toMatchObject({ hibernated: 1 });
+    expect(await exists(fixture.worktree)).toBe(false);
+    expect({ all: await scan(), filtered: await scan(fixture.repo) }).toEqual({ all: live, filtered: live });
+  }));
+
+  it("shares Git probes per live cwd for one scan and never launches Git in a missing cwd", ownFixtureTest(async () => {
+    const fixture = await createFixture();
+    const { registry } = fixture.open();
+    const service = maintenance(registry);
+    const [base] = await registry.listAutoArchiveCandidates();
+    const missing = path.join(fixture.root, "gone");
+    const rows = Array.from({ length: 12 }, (_, index) => {
+      const cwd = index % 2 ? fixture.repo : missing;
+      return { ...base!, thread: { ...base!.thread, id: String(index), projectKey: cwd,
+        linkedDirectories: [{ ...fixture.directory, path: cwd, worktreePath: cwd }] } };
+    });
+    const listing = vi.spyOn(registry, "listAutoArchiveCandidates").mockResolvedValue(rows);
+    const probe = vi.spyOn(gitExecutable, "runGitCommand");
+    try {
+      const first = await service.scan({ steps: ["threads"] });
+      expect(first.threads.checked).toBe(rows.length);
+      expect(first.failures).toEqual([]);
+      const counts = () => [missing, fixture.repo].map((cwd) => probe.mock.calls.filter(([dir]) => dir === cwd).length);
+      // Common directory and primary-workspace inspection each need one command.
+      expect(counts()).toEqual([0, 2]);
+      await service.scan({ steps: ["threads"] });
+      expect(counts()).toEqual([0, 4]);
+      expect(probe.mock.calls.every(([, , options]) => options?.metadataRead !== undefined)).toBe(true);
+    } finally {
+      probe.mockRestore();
+      listing.mockRestore();
+    }
+  }));
 
   it("hibernates a reviewed checkout in one commit while the hourly sweep is off", ownFixtureTest(async () => {
     const fixture = await createFixture();

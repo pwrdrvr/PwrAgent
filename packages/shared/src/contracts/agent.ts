@@ -536,6 +536,12 @@ export type StartReviewRequest = {
   serviceTier?: string;
   reasoningEffort?: string;
   fastMode?: boolean;
+  /**
+   * Cyber access for this review alone. Omitted, a Codex review inherits the
+   * thread's program. Codex's `review/start` cannot name one, so Daybreak runs
+   * on the PwrAgent Sub Agent. Local owners only: Federation does not carry it.
+   */
+  cyberAccessProgram?: CyberAccessProgram;
 };
 
 export type StartReviewResponse = {
@@ -1417,6 +1423,8 @@ export type MaterializedDirectoryLaunchpadThread = {
 };
 
 export type MaterializeDirectoryLaunchpadOptions = {
+  /** Sender only. Revalidate the caller after staging remote input, immediately before sending. */
+  beforeDispatch?: () => Promise<void>;
   /** Local host hook for the effective parent, after resolving the draft and before preparing a workspace. */
   authorizeParent?: (backend: AppServerBackendKind, threadId: ThreadIdentifier) => void;
   /** Owner-side attachment preparation runs only after startup registration. */
@@ -1734,6 +1742,11 @@ export type ModelSettingsRecent = {
   reasoningEffort?: string;
   serviceTier?: string;
   fastMode?: boolean;
+};
+
+/** A picked reviewer. Recents never keep its Cyber access. */
+export type ReviewerSettings = ModelSettingsRecent & {
+  cyberAccessProgram?: CyberAccessProgram;
 };
 
 export type ListModelSettingsRecentsResponse = {

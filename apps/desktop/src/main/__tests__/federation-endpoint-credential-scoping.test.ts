@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { generateFederationNoiseStaticKeyPair } from "../federation/federation-noise";
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
+import { PWRDRVR_CONNECT_ENDPOINT, type PwrDrvrConnectHost } from "../federation/pwrdrvr-connect";
 import { CloudflareAccessRefusedError, CloudflareSignInRequiredError } from "../federation/cloudflare-access-oauth";
 import { classifyFederationClientFailure } from "../federation/federation-redaction";
 import type { FederationClientWebSocketClient } from "../federation/federation-transport";
@@ -52,6 +53,7 @@ vi.mock("../federation/federation-transport", async (importOriginal) => ({
 }));
 
 const cloudflareEndpoint = vi.hoisted(() => ({ value: "" }));
+const direct = vi.hoisted(() => ({ route: undefined as "first" | "fallback" | undefined }));
 const signIn = vi.hoisted(() => ({
   enabled: false,
   accessToken: vi.fn(async (_endpoint: string): Promise<string> => "oauth:access-token"),
@@ -74,6 +76,9 @@ vi.mock("../settings/desktop-settings-singleton", () => {
   return {
     getDesktopSettingsService: () => ({
       readFederationConfig: () => ({
+        directConnections: !!direct.route,
+        pwrdrvrConnectRoute: direct.route,
+        protocolMode: direct.route ? "experimental_v3" : undefined,
         cloudflareEndpoint: cloudflareEndpoint.value,
         cloudflareMtlsEnabled: true,
         cloudflareAccessServiceAuthEnabled: true,
@@ -113,6 +118,7 @@ describe("federation endpoint credential scoping", () => {
   beforeEach(() => {
     connectCalls.length = 0;
     cloudflareEndpoint.value = "";
+    direct.route = undefined;
     signIn.enabled = false;
     signIn.accessToken.mockReset();
     signIn.accessToken.mockImplementation(async () => "oauth:access-token");
@@ -302,6 +308,63 @@ describe("federation endpoint credential scoping", () => {
         expect(Boolean(harness.reconnectTimer)).toBe(!parks);
         clearTimeout(harness.reconnectTimer);
       }
+    }
+  });
+
+  // One configured URL can still mean two routes. Only park while every
+  // eligible route needs the operator to renew Cloudflare Access.
+  it.each([
+    ["first", "timeout"],
+    ["fallback", "timeout"],
+    ["first", "signed out"],
+    ["fallback", "pending invite"],
+  ] as const)("keeps a recoverable gateway dial alive with Connect %s and %s", async (route, state) => {
+    direct.route = route;
+    const url = "wss://federation.example.com";
+    cloudflareEndpoint.value = url;
+    metaStore.set("federation_gateway_pwf3_migration", "saved");
+    if (state === "pending invite") metaStore.set("federation_pending_invite_token", "pending");
+    const runtime = createHarness([url]) as CredentialHarness & {
+      gatewayAutomatic: boolean;
+      productionCarrier: { adaptClient: () => void };
+      pwrdrvrConnect: { available: boolean; attach(host: PwrDrvrConnectHost): Promise<void> };
+      attachPwrDrvrConnect(mode: string, label: string, answers: boolean): Promise<void>;
+      connectToGateway(): Promise<void>;
+      handleClientConnectionFailure(error: unknown): void;
+      lastConnectionError?: string;
+      cloudflareClientConnection: DesktopFederationRuntime["cloudflareClientConnection"];
+      disconnectAdvertisedPeers(): { published: Set<string>; directoryChanged: boolean };
+      parked: boolean;
+      reconnectTimer?: ReturnType<typeof setTimeout>;
+    };
+    runtime.gatewayAutomatic = true;
+    runtime.productionCarrier = { adaptClient: vi.fn() };
+    runtime.disconnectAdvertisedPeers = () => ({ published: new Set(), directoryChanged: false });
+    const attach = vi.fn(async (_host: PwrDrvrConnectHost) => {});
+    runtime.pwrdrvrConnect = { available: state !== "signed out", attach };
+    await runtime.attachPwrDrvrConnect("dual", "client", true);
+    const dial = vi.fn(async (endpoint: string) => {
+      if (endpoint === url) throw new CloudflareSignInRequiredError();
+      throw new Error("Connect timed out at wss://relay.example.test/session?ticket=private");
+    });
+    runtime.connectClient = dial;
+    try {
+      await runtime.connectToGateway().catch(error => runtime.handleClientConnectionFailure(error));
+      const routes = [url, PWRDRVR_CONNECT_ENDPOINT];
+      expect(dial.mock.calls.flat()).toEqual(state !== "timeout" ? [url] : route === "first" ? routes.reverse() : routes);
+      expect(runtime.parked).toBe(state !== "timeout");
+      expect(Boolean(runtime.reconnectTimer)).toBe(state === "timeout");
+      if (state === "timeout") {
+        expect(runtime.cloudflareClientConnection(url).state).toBe("rejected");
+        expect(runtime.lastConnectionError).toContain("PwrDrvr Connect could not establish a session");
+        expect(runtime.lastConnectionError).not.toMatch(/relay\.example|ticket|private/);
+      }
+      // Signing in to Connect can add a route without restarting Federation.
+      runtime.pwrdrvrConnect.available = true;
+      attach.mock.calls[0][0].online();
+      expect(Boolean(runtime.reconnectTimer)).toBe(state !== "pending invite");
+    } finally {
+      clearTimeout(runtime.reconnectTimer);
     }
   });
 

@@ -9,7 +9,7 @@ import { registerNavigationBackendHandlers } from "../federation/federation-navi
 import { FederationRouter } from "../federation/federation-router";
 import { FederationRpcEndpoint } from "../federation/federation-rpc";
 import { navigationRequestForOwner } from "../federation/federation-navigation-query";
-import { FederationNavigationPageDeltas } from "../federation/federation-navigation-page-deltas";
+import { expandOwnerPage, FederationNavigationPageDeltas } from "../federation/federation-navigation-page-deltas";
 import { RemoteNavigationPageBaselines } from "../federation/remote-navigation-page-baselines";
 import { NavigationWindowPageDeltas } from "../app-server/navigation-window-page-deltas";
 import { expandNavigationRemoteOwner } from "@pwragent/shared/navigation-remote-owner";
@@ -38,7 +38,7 @@ function fixture(inventory: number, beforeIndex?: () => Promise<void>) {
   registerNavigationBackendHandlers({ router, backend: {
     getNavigationQueryPage: (request, options) => project(request, options!.requesterInstanceId!),
   } });
-  function connect(viewer: string, negotiated = true, maxEntries = 64, navigation = true) {
+  function connect(viewer: string, negotiated = true, maxEntries?: number, navigation = true) {
     const results: FederationNavigationPageResult[] = [];
     const ipc: NavigationQueryPage[] = [];
     let requests = 0;
@@ -165,7 +165,7 @@ it("scopes tokens to the authenticated requester, page size, view and anchor and
   const query = request(8);
   const first = await viewer.raw({ ...query, ownerPageBase: "" });
   const base = first.ownerPagePatch!.token;
-  const denied = f.connect("denied", true, 64, false);
+  const denied = f.connect("denied", true, undefined, false);
   await expect(denied.raw({ ...query, ownerPageBase: base })).rejects.toThrow(/capability|permission/i);
   for (const wire of [
     await other.raw({ ...query, ownerPageBase: base }),
@@ -311,6 +311,90 @@ it("drops removed directory slots, including the last row, and preserves fresh c
   expect(viewer.results.at(-1)!.ownerPagePatch?.length).toBe(0);
 });
 
+it("charges an unchanged page only once when its viewer confirms it", async () => {
+  const query = request(1);
+  const page = await fixture(1).fresh(query);
+  // One copy fits the requester budget, two do not.
+  page.entries[0]!.orderKey = "x".repeat(129 * 1024);
+  const encoder = new FederationNavigationPageDeltas();
+  const connection = {};
+  let ownerPageBase = encoder.encode("viewer", connection, query, page).ownerPagePatch!.token;
+  for (let i = 0; i < 2; i++) {
+    const result = encoder.encode("viewer", connection, { ...query, ownerPageBase }, page);
+    expect(result.entries).toHaveLength(0);
+    ownerPageBase = result.ownerPagePatch!.token;
+  }
+});
+
+it("keeps the accepted base when three overlapping reads see the same edit", async () => {
+  const f = fixture(8);
+  const query = request(8);
+  const viewer = f.connect("viewer");
+  const cache = new RemoteNavigationPageBaselines();
+  await cache.read(query, viewer.raw, true);
+  f.threads[2] = { ...f.threads[2]!, title: "first edit" };
+  f.publish();
+  // The last-issued read reaches the owner first. Two older requests still echo the original token.
+  const older = [0, 1].map(() => {
+    const gate = Promise.withResolvers<void>();
+    const read = cache.read(query, async sent => {
+      await gate.promise;
+      return viewer.raw(sent);
+    }, true);
+    return { gate, read };
+  });
+  await cache.read(query, viewer.raw, true);
+  for (const { gate, read } of older) {
+    gate.resolve();
+    await read;
+  }
+  f.threads[5] = { ...f.threads[5]!, title: "second edit" };
+  f.publish();
+  const page = await cache.read(query, viewer.raw, true);
+  expect(page.entries).toEqual((await f.fresh(query)).entries);
+  expect(viewer.results.at(-1)!.entries).toHaveLength(1);
+});
+
+it("drops old offers before a head edit can evict the next live continuation", async () => {
+  const query = request(2);
+  const viewer = fixture(4).connect("source");
+  const page = await viewer.read(query);
+  const continuation = { ...query, cursor: page.nextCursor };
+  const tail = await viewer.read(continuation);
+  // Two pages fit together. Retaining a second copy of the head would displace the tail.
+  page.entries[0]!.orderKey = "x".repeat(100 * 1024);
+  tail.entries[0]!.orderKey = "y".repeat(100 * 1024);
+  const encoder = new FederationNavigationPageDeltas();
+  const connection = {};
+  const headBase = encoder.encode("viewer", connection, query, page).ownerPagePatch!.token;
+  const tailBase = encoder.encode("viewer", connection, continuation, tail).ownerPagePatch!.token;
+  page.entries[1]!.row.title = "edited";
+  expect(encoder.encode("viewer", connection, { ...query, ownerPageBase: headBase }, page).entries).toHaveLength(1);
+  expect(encoder.encode("viewer", connection, { ...continuation, ownerPageBase: tailBase }, tail).entries).toHaveLength(0);
+});
+
+it("evicts a busy requester's own pages first under key and byte pressure", async () => {
+  const query = request(1);
+  const page = await fixture(1).fresh(query);
+  const connection = {};
+  for (const [count, orderBytes] of [[65, 10], [2, 129 * 1024]] as const) {
+    // Two large order keys exceed the requester's 256 KiB even with just one row each.
+    const encoder = new FederationNavigationPageDeltas();
+    const quiet = encoder.encode("quiet", connection, query, page).ownerPagePatch!.token;
+    const entry = { ...page.entries[0]!, orderKey: "x".repeat(orderBytes) };
+    const offers = Array.from({ length: count }, (_, i) => {
+      const continuation = { ...query, cursor: String(i + 1) };
+      const current = { ...page, rangeStart: i + 1, entries: [entry] };
+      const ownerPageBase = encoder.encode("busy", connection, continuation, current).ownerPagePatch!.token;
+      return { request: { ...continuation, ownerPageBase }, current };
+    });
+    // Inspect both without committing the first miss and displacing the second page.
+    expect(encoder.offer("busy", connection, offers[0]!.request, offers[0]!.current).result.entries).toHaveLength(1);
+    expect(encoder.offer("busy", connection, offers[1]!.request, offers[1]!.current).result.entries).toHaveLength(0);
+    expect(encoder.encode("quiet", connection, { ...query, ownerPageBase: quiet }, page).entries).toHaveLength(0);
+  }
+});
+
 it("evicts owner fingerprints across requesters and keeps full baseline offers within the result budget", async () => {
   const f = fixture(32);
   const query = request(8);
@@ -382,7 +466,7 @@ function mountedGroup(size: number, negotiated = true, beforeIndex?: () => Promi
   };
   const read = (backend: Pick<FederationRemoteBackendClient, "getNavigationQueryPage"> = viewer.backend, deadlineAt?: number) =>
     readFederationPinnedSnapshot(backend, ["codex:0"], { deadlineAt }, state, negotiated);
-  return { ...viewer, read, edit };
+  return { ...viewer, read, edit, state };
 }
 
 it("refreshes a changed mounted child without resending its siblings and rebaselines on replacement", async () => {
@@ -425,6 +509,59 @@ it("sends only a changed child across a complete multi-page pin refresh", async 
   const refreshed = await group.read();
   expect(refreshed.threads.find(row => row.id === last)?.title).toBe("tail");
   expect(group.results.slice(-2).map(page => page.entries.length)).toEqual([0, 1]);
+});
+
+it("uses a moved continuation only for its authenticated group, session, owner epoch and page limit", async () => {
+  const f = fixture(4);
+  const query: FederationNavigationPageRequest = {
+    protocol: 2, consumer: "main-sidebar", readReason: "pins", pageSize: 4,
+    query: { kind: "group-members", roots: f.threads.map(row => ({ backend: row.source, threadId: row.id })) },
+  };
+  const page = await f.fresh(query);
+  expect(page.entries).toHaveLength(4);
+  const prior = { ...page, rangeStart: 1, entries: page.entries.slice(1) };
+  const next = { ...page, rangeStart: 2, entries: page.entries.slice(2) };
+  const encoder = new FederationNavigationPageDeltas({ shiftedPinContinuations: true });
+  const session = {};
+  const first = encoder.encode("viewer", session, { ...query, cursor: "before", ownerPageBase: "" }, prior);
+  const token = first.ownerPagePatch!.token;
+  const offered = { ...query, cursor: "current", ownerPageBase: token };
+  const patched = encoder.encode("viewer", session, offered, next);
+  expect(patched.entries).toHaveLength(0);
+  expect(expandOwnerPage(patched, { token, page: prior, pinStart: 2 })).toEqual(next);
+  expect(expandOwnerPage(patched, { token, page: prior })).toBeUndefined();
+  expect(expandOwnerPage(patched, { token, page: prior, pinStart: 3 })).toBeUndefined();
+  for (const full of [
+    encoder.encode("other", session, offered, next),
+    encoder.encode("viewer", {}, offered, next),
+    encoder.encode("viewer", session, { ...offered, pageSize: 3 }, next),
+    encoder.encode("viewer", session, offered, { ...next, queryKey: "another group" }),
+    encoder.encode("viewer", session, offered, { ...next, ownerEpoch: "restarted" }),
+    encoder.encode("viewer", session, { ...offered, ownerPageBase: token + "expired" }, next),
+  ]) {
+    expect(full.ownerPagePatch?.base).toBeUndefined();
+    expect(full.entries).toEqual(next.entries);
+  }
+});
+
+it("rejects a continuation repair that skips a row and keeps the prior complete group", async () => {
+  const group = mountedGroup(104);
+  const first = await group.read();
+  const retained = structuredClone(group.state);
+  expect(retained.size).toBe(1);
+  group.edit("new title");
+  let continuations = 0;
+  await expect(group.read({ getNavigationQueryPage: async request => {
+    const page = await group.backend.getNavigationQueryPage(request);
+    if (!request.cursor) return page;
+    continuations++;
+    return { ...page, rangeStart: page.rangeStart! + 1, entries: page.entries.slice(1) };
+  } })).rejects.toThrow(/inconsistent|invalid page patch/);
+  expect(continuations).toBe(2);
+  expect(group.state).toEqual(retained);
+  const recovered = await group.read();
+  expect(recovered.threads).toEqual(first.threads.map(row =>
+    row.id === "1" ? expect.objectContaining({ id: "1", title: "new title" }) : row));
 });
 
 it("keeps the last complete pin group after a lost continuation and rebaselines on reconnect", async () => {
@@ -642,6 +779,24 @@ it("restores an empty directory's dependencies only from the matching renderer p
   const replacement = ipc.encode("window", next.windowPagePatch!.token, { ...page, metadataDependencies: changed });
   expect(replacement.metadataDependencies).toEqual(changed);
   expect(replacement.windowPagePatch?.metadataUnchanged).toBeUndefined();
+});
+
+it("distinguishes identical rows with different order keys or directory dependencies", async () => {
+  const f = directoryFixture(1, 16);
+  const query = f.demand.get("directory:/project-0")!;
+  const page = await f.fresh(query);
+  const encoder = new FederationNavigationPageDeltas();
+  const connection = {};
+  const cache = new RemoteNavigationPageBaselines();
+  const read = (current: NavigationQueryPage) => cache.read(query, async sent =>
+    encoder.encode("viewer", connection, sent, current), true);
+  const reordered = { ...page, entries: page.entries.map(entry => ({ ...entry, orderKey: "new-" + entry.orderKey })) };
+  const changed = { ...page, metadataDependencies: { ...page.metadataDependencies!,
+    threadKeys: page.metadataDependencies!.threadKeys.slice(0, -1) } };
+  // A stale token for the original would acknowledge the wrong content on the way back.
+  for (const current of [page, reordered, page, changed, page]) {
+    expect(await read(current)).toEqual(current);
+  }
 });
 
 it("resends directory metadata when membership changes, even outside the visible page", async () => {

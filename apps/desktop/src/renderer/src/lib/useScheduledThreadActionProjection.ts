@@ -450,6 +450,9 @@ function projectionFromAction(action: ScheduledThreadAction, target: FederationT
                     ...(action.review.reasoningEffort
                       ? { reasoningEffort: action.review.reasoningEffort }
                       : {}),
+                    ...(action.review.cyberAccessProgram
+                      ? { cyberAccessProgram: action.review.cyberAccessProgram }
+                      : {}),
                   },
                 }
               : {}),

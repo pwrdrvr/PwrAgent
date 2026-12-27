@@ -15,9 +15,9 @@ import { pwragentToolSkipsAgentApproval } from "../app-server/acp-host-tool-appr
 import { CLAUDE_MCP_GATEWAY_TOOL, createClaudePermissionHandler } from "../claude/claude-permissions";
 import { buildApprovalIntent } from "../messaging/core/messaging-approval-renderer";
 import { redactSecretStringValue } from "../util/redact-mcp-tool-args";
-import { buildOperatorWaits } from "../../renderer/src/features/operator-requests/operator-waits";
+import { buildOperatorWaits } from "@pwragent/shared/operator-waits";
 import { buildApprovalNotices } from "../../renderer/src/features/operator-requests/approval-notices";
-import { approvalChoices } from "../../renderer/src/features/operator-requests/approval-choices";
+import { approvalChoices } from "@pwragent/shared/approval-choices";
 
 class DummyAcpTransport implements AcpJsonRpcTransport {
   private requestHandler?: (

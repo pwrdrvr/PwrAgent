@@ -5,11 +5,14 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type KeyboardEvent,
   type MouseEvent,
 } from "react";
 import {
   parseArtifactReviewSections,
+  resolveArtifactReviewSection,
+  type ArtifactReviewAnchor,
   type ArtifactReviewComment,
   type ArtifactReviewSection,
   type ThreadArtifactDocument,
@@ -34,17 +37,22 @@ import { FilePreviewCopyButton } from "./FilePreview";
 import { splitFilePath } from "./FileViewerHeader";
 import { SaveMarkdownCopy } from "./SaveMarkdownCopy";
 import { ThreadMarkdown } from "./ThreadMarkdown";
+import {
+  createArtifactReviewDraftStore,
+  EMPTY_ARTIFACT_REVIEW_DRAFT,
+  type ArtifactReviewDraft,
+  type ArtifactReviewDraftStore,
+} from "./artifact-review-drafts";
 import { formatArtifactTime } from "./context-panels/ThreadArtifactsSection";
 import type { FilePreviewLoadState } from "./useFilePreviewRead";
-
-export type ArtifactReviewDraftState = {
-  comments: ArtifactReviewComment[];
-  generalFeedback: string;
-};
 
 type ArtifactReviewerBodyProps = {
   artifact: ThreadArtifactDocument;
   loadState: FilePreviewLoadState;
+  /** The newest listing failed, so this artifact's details may be out of date. */
+  listingError?: string;
+  /** Drafts shared with the other reviewer surfaces. Defaults to its own. */
+  drafts?: ArtifactReviewDraftStore;
   applications?: DesktopApplicationsSnapshot;
   desktopApi?: Pick<
     DesktopApi,
@@ -75,7 +83,13 @@ type ArtifactReviewerBodyProps = {
   onOpenInEditor?: () => void;
 };
 
-const EMPTY_DRAFT: ArtifactReviewDraftState = { comments: [], generalFeedback: "" };
+function sectionAnchor(section: ArtifactReviewSection): ArtifactReviewAnchor {
+  return {
+    sectionIndex: section.index,
+    ...(section.heading ? { sectionHeading: section.heading } : {}),
+    sectionExcerpt: section.excerpt,
+  };
+}
 
 function sectionDisplayLabel(section: ArtifactReviewSection): string {
   return section.heading?.trim() || `Section ${section.index + 1}`;
@@ -83,11 +97,11 @@ function sectionDisplayLabel(section: ArtifactReviewSection): string {
 
 export function ArtifactReviewerBody(props: ArtifactReviewerBodyProps) {
   const { artifact, loadState, compact } = props;
-  const [draftsByPath, setDraftsByPath] = useState<Record<string, ArtifactReviewDraftState>>({});
-  const [editingSectionIndex, setEditingSectionIndex] = useState<number>();
+  const [ownDrafts] = useState(createArtifactReviewDraftStore);
+  const drafts = props.drafts ?? ownDrafts;
+  const [editingAnchor, setEditingAnchor] = useState<ArtifactReviewAnchor>();
   const [editingCommentId, setEditingCommentId] = useState<string>();
   const [inlineCommentText, setInlineCommentText] = useState("");
-  const [sending, setSending] = useState<"approve" | "feedback">();
   const [status, setStatus] = useState<{ text: string; tone: "ok" | "error" }>();
   const inlineInputRef = useRef<HTMLTextAreaElement>(null);
   const inlineEditorRef = useRef<HTMLDivElement>(null);
@@ -95,22 +109,35 @@ export function ArtifactReviewerBody(props: ArtifactReviewerBodyProps) {
   // focus here through the dismissable layer; Save and Cancel do it by hand,
   // so closing the editor never drops focus to the document body.
   const commentOpenerRef = useRef<HTMLElement | null>(null);
+  // A send can settle after the operator moved to another artifact. Its result
+  // belongs to the one it was sent for.
+  const shownPathRef = useRef(artifact.path);
   const feedbackFieldId = useId();
   const inlineFieldId = useId();
 
-  const currentDraft = draftsByPath[artifact.path] ?? EMPTY_DRAFT;
-  const comments = currentDraft.comments;
-  const generalFeedback = currentDraft.generalFeedback;
+  const readDraft = () => drafts.read(artifact.path);
+  const { comments, generalFeedback, sending } = useSyncExternalStore(drafts.subscribe, readDraft);
   const busy = sending !== undefined;
 
   useEffect(() => {
+    shownPathRef.current = artifact.path;
     // Switching artifacts closes any open inline editor and clears transient status,
     // while keeping saved inline comments and general feedback per artifact path.
-    setEditingSectionIndex(undefined);
+    setEditingAnchor(undefined);
     setEditingCommentId(undefined);
     setInlineCommentText("");
     setStatus(undefined);
   }, [artifact.path]);
+
+  const loadedContent = loadState.status === "loaded" ? loadState.content : undefined;
+  const sections = useMemo(
+    () => (loadedContent === undefined ? [] : parseArtifactReviewSections(loadedContent)),
+    [loadedContent],
+  );
+  const editingSectionIndex = useMemo(
+    () => editingAnchor && resolveArtifactReviewSection(sections, editingAnchor),
+    [editingAnchor, sections],
+  );
 
   useEffect(() => {
     if (editingSectionIndex !== undefined) {
@@ -118,40 +145,33 @@ export function ArtifactReviewerBody(props: ArtifactReviewerBodyProps) {
     }
   }, [editingSectionIndex, editingCommentId]);
 
-  const sections = useMemo(
-    () => (loadState.status === "loaded" ? parseArtifactReviewSections(loadState.content) : []),
-    [loadState],
-  );
-
   const commentsBySection = useMemo(() => {
     const grouped = new Map<number, ArtifactReviewComment[]>();
     for (const item of comments) {
-      const existing = grouped.get(item.sectionIndex);
+      const sectionIndex = resolveArtifactReviewSection(sections, item);
+      if (sectionIndex === undefined) {
+        continue;
+      }
+      const existing = grouped.get(sectionIndex);
       if (existing) {
         existing.push(item);
       } else {
-        grouped.set(item.sectionIndex, [item]);
+        grouped.set(sectionIndex, [item]);
       }
     }
     return grouped;
-  }, [comments]);
+  }, [comments, sections]);
 
   const updateCurrentDraft = useCallback(
-    (updater: (current: ArtifactReviewDraftState) => ArtifactReviewDraftState) => {
-      setDraftsByPath((previous) => {
-        const existing = previous[artifact.path] ?? EMPTY_DRAFT;
-        return {
-          ...previous,
-          [artifact.path]: updater(existing),
-        };
-      });
+    (updater: (current: ArtifactReviewDraft) => ArtifactReviewDraft) => {
+      drafts.update(artifact.path, updater);
     },
-    [artifact.path],
+    [artifact.path, drafts],
   );
 
   const openNewComment = (section: ArtifactReviewSection, event: MouseEvent<HTMLElement>) => {
     commentOpenerRef.current = event.currentTarget;
-    setEditingSectionIndex(section.index);
+    setEditingAnchor(sectionAnchor(section));
     setEditingCommentId(undefined);
     setInlineCommentText("");
     setStatus(undefined);
@@ -159,14 +179,14 @@ export function ArtifactReviewerBody(props: ArtifactReviewerBodyProps) {
 
   const openEditComment = (comment: ArtifactReviewComment, event: MouseEvent<HTMLElement>) => {
     commentOpenerRef.current = event.currentTarget;
-    setEditingSectionIndex(comment.sectionIndex);
+    setEditingAnchor(comment);
     setEditingCommentId(comment.id);
     setInlineCommentText(comment.comment);
     setStatus(undefined);
   };
 
   const cancelInlineComment = useCallback(() => {
-    setEditingSectionIndex(undefined);
+    setEditingAnchor(undefined);
     setEditingCommentId(undefined);
     setInlineCommentText("");
   }, []);
@@ -201,9 +221,7 @@ export function ArtifactReviewerBody(props: ArtifactReviewerBodyProps) {
       }
       const nextComment: ArtifactReviewComment = {
         id: `${section.index}:${Date.now()}:${draft.comments.length}`,
-        sectionIndex: section.index,
-        ...(section.heading ? { sectionHeading: section.heading } : {}),
-        sectionExcerpt: section.excerpt,
+        ...sectionAnchor(section),
         comment: trimmed,
       };
       return {
@@ -239,66 +257,61 @@ export function ArtifactReviewerBody(props: ArtifactReviewerBodyProps) {
     }
   };
 
-  const handleApprove = async () => {
-    if (!props.onApprove || props.reviewDisabled || busy || comments.length > 0) {
+  const submit = async (
+    kind: "approve" | "feedback",
+    send: () => Promise<boolean>,
+    text: { sent: string; refused: string; failed: string },
+  ) => {
+    updateCurrentDraft((draft) => ({ ...draft, sending: kind }));
+    setStatus(undefined);
+    let outcome: { text: string; tone: "ok" | "error" };
+    try {
+      outcome = await send()
+        ? { text: text.sent, tone: "ok" }
+        : { text: text.refused, tone: "error" };
+    } catch (error) {
+      outcome = { text: error instanceof Error ? error.message : text.failed, tone: "error" };
+    }
+    updateCurrentDraft((draft) => outcome.tone === "ok"
+      ? EMPTY_ARTIFACT_REVIEW_DRAFT
+      : { ...draft, sending: undefined });
+    if (shownPathRef.current !== artifact.path) {
       return;
     }
-    setSending("approve");
-    setStatus(undefined);
-    try {
-      const accepted = await props.onApprove(generalFeedback.trim() || undefined);
-      if (!accepted) {
-        setStatus({
-          text: "The approval was not sent. Try again when the thread is ready.",
-          tone: "error",
-        });
-        return;
-      }
-      updateCurrentDraft(() => EMPTY_DRAFT);
+    if (outcome.tone === "ok") {
       cancelInlineComment();
-      setStatus({ text: "Approval sent to thread.", tone: "ok" });
-    } catch (error) {
-      setStatus({
-        text: error instanceof Error ? error.message : "Could not send approval.",
-        tone: "error",
-      });
-    } finally {
-      setSending(undefined);
     }
+    setStatus(outcome);
+  };
+
+  const handleApprove = async () => {
+    const { onApprove } = props;
+    if (!onApprove || props.reviewDisabled || busy || comments.length > 0) {
+      return;
+    }
+    await submit("approve", () => onApprove(generalFeedback.trim() || undefined), {
+      sent: "Approval sent to thread.",
+      refused: "The approval was not sent. Try again when the thread is ready.",
+      failed: "Could not send approval.",
+    });
   };
 
   const handleSendFeedback = async () => {
-    if (!props.onSendFeedback || props.reviewDisabled || busy) {
+    const { onSendFeedback } = props;
+    if (!onSendFeedback || props.reviewDisabled || busy) {
       return;
     }
     if (comments.length === 0 && !generalFeedback.trim()) {
       return;
     }
-    setSending("feedback");
-    setStatus(undefined);
-    try {
-      const accepted = await props.onSendFeedback({
-        comments,
-        generalFeedback: generalFeedback.trim(),
-      });
-      if (!accepted) {
-        setStatus({
-          text: "Review feedback was not sent. Try again when the thread is ready.",
-          tone: "error",
-        });
-        return;
-      }
-      updateCurrentDraft(() => EMPTY_DRAFT);
-      cancelInlineComment();
-      setStatus({ text: "Review feedback sent to thread.", tone: "ok" });
-    } catch (error) {
-      setStatus({
-        text: error instanceof Error ? error.message : "Could not send review feedback.",
-        tone: "error",
-      });
-    } finally {
-      setSending(undefined);
-    }
+    await submit("feedback", () => onSendFeedback({
+      comments,
+      generalFeedback: generalFeedback.trim(),
+    }), {
+      sent: "Review feedback sent to thread.",
+      refused: "Review feedback was not sent. Try again when the thread is ready.",
+      failed: "Could not send review feedback.",
+    });
   };
 
   // A Files-window entry with no artifact metadata carries 0: show no time
@@ -313,6 +326,8 @@ export function ArtifactReviewerBody(props: ArtifactReviewerBodyProps) {
   );
   const hasReviewContent = comments.length > 0 || generalFeedback.trim().length > 0;
   const canReview = Boolean((props.onApprove || props.onSendFeedback) && !props.reviewDisabled);
+  const staleReason = (loadState.status === "loaded" ? loadState.refreshError : undefined)
+    ?? props.listingError;
   // An approval carries no inline comments, so Approve waits until they are
   // sent or cleared instead of silently discarding them.
   const approveBlockedByComments = comments.length > 0;
@@ -398,7 +413,14 @@ export function ArtifactReviewerBody(props: ArtifactReviewerBodyProps) {
         <p className="artifact-review__summary">{artifact.summary}</p>
       ) : null}
 
-      <div className="artifact-review__body">
+      {staleReason ? (
+        <p className="artifact-review__notice" role="alert">
+          This may be out of date. {staleReason}
+        </p>
+      ) : null}
+
+      {/* Keyed by file, so another artifact starts at its own top. */}
+      <div key={artifact.path} className="artifact-review__body">
         {loadState.status === "loading" ? (
           <p className="artifact-review__status-line">Loading artifact…</p>
         ) : null}

@@ -19,7 +19,7 @@ import {
   type NativeVoiceResponse, type NativeVoiceStart, type NativeVoiceStop, type NativeVoiceTarget, type NativeVoiceText,
 } from "../../../shared/native-voice";
 import { getDesktopBackendRegistry, getExistingDesktopBackendRegistry } from "../../app-server/backend-registry";
-import { NativeVoiceSessionManager } from "../../codex-app-server/native-voice-session";
+import { nativeVoiceBusy, voiceSessions } from "../../native-voice/voice-sessions";
 import {
   isOperatorFocusSnapshot,
   publishOperatorFocus,
@@ -30,11 +30,8 @@ import { setWindowThreadPrivacyGuard } from "../window-show-thread";
 import { allowsDictationMicrophone, dictationActive } from "./audio-transcription";
 
 const cameraLog = getMainLogger("pwragent:voice-camera");
-const sessions = new NativeVoiceSessionManager(
-  (threadId) => getDesktopBackendRegistry().acquireNativeVoiceBackend(threadId),
-  (emit) => getDesktopBackendRegistry().acquireDirectorVoiceBackend(emit),
-);
-export const nativeVoiceBusy = (): boolean => sessions.active;
+const sessions = voiceSessions;
+export { nativeVoiceBusy };
 // Cold model loading can take a minute or more. Opt-out still aborts immediately.
 const CAMERA_WARMUP_TIMEOUT_MS = 5 * 60_000;
 const CAMERA_ANALYSIS_TIMEOUT_MS = 8000;

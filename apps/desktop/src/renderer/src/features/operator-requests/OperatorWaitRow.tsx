@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ComponentType } from "react";
 import type { SubmitServerRequestRequest } from "@pwragent/shared/contracts/agent";
 import {
   CheckIcon,
+  ContinueAfterIcon,
   EditsIcon,
   HelpCircleIcon,
   JumpToIcon,
@@ -17,13 +18,13 @@ import {
   APPROVAL_STILL_OPEN_MESSAGE,
   approvalChoices,
   type ApprovalChoice,
-} from "./approval-choices";
+} from "@pwragent/shared/approval-choices";
 import { OperatorQuestionForm } from "./OperatorQuestionForm";
 import {
   operatorWaitLabel,
   isBlockingWait,
   type OperatorWait,
-} from "./operator-waits";
+} from "@pwragent/shared/operator-waits";
 import { PendingSpinner } from "../../components/PendingSpinner";
 
 export type OperatorWaitRowProps = {
@@ -113,7 +114,7 @@ export function OperatorWaitRow(props: OperatorWaitRowProps) {
       <span className="thread-todo-card__kind" aria-hidden="true">
         <KindIcon size={13} />
       </span>
-      <span className="thread-todos-panel__row-title">{wait.title}</span>
+      <span className="thread-todos-panel__row-title">{wait.title}</span>{" "}
       <span className="thread-todo-card__age">{age}</span>
       {question ? (
         <span className="thread-todos-panel__row-jump" aria-hidden="true">
@@ -122,9 +123,10 @@ export function OperatorWaitRow(props: OperatorWaitRowProps) {
       ) : null}
     </>
   );
+  // The age follows the title, as painted, so the name holds the visible text.
   const mainLabel = props.current
-    ? `Show question in thread: ${wait.title}${props.unread ? ", unread" : ""}`
-    : `Open thread: ${operatorWaitLabel(wait)}, ${wait.title}${
+    ? `Show question in thread: ${wait.title}, ${age}${props.unread ? ", unread" : ""}`
+    : `Open thread: ${operatorWaitLabel(wait)}, ${wait.title}, ${age}${
       props.threadName ? `, in ${props.threadName}` : ""
     }${props.unread ? ", unread" : ""}`;
 
@@ -327,5 +329,7 @@ function waitIcon(wait: OperatorWait): ComponentType<IconProps> {
       return PlanIcon;
     case "question":
       return HelpCircleIcon;
+    case "dependency":
+      return ContinueAfterIcon;
   }
 }

@@ -72,6 +72,8 @@ type GithubMergeOptions = {
   /** Optional merge/squash commit body (forwarded via `--body` for non-rebase merges). */
   commitMessage?: string;
   deadlineAt?: number;
+  /** Operator explicitly chose to bypass branch protection / required checks (`gh pr merge --admin`). */
+  bypassChecks?: boolean;
   /** An explicit operator confirmation backed by a revision-bound Factory plan. */
   confirmedQueue?: {
     stackRead?: ForgeCiClient["requestGithub"];
@@ -434,6 +436,9 @@ export class GithubPrFetcher {
     }
     const matchHead = expectedHead || checkedHead;
     const label = `#${reference.number}`;
+    if (params.bypassChecks && (params.beforeConditionalMerge || params.confirmedQueue)) {
+      throw new ForgeReadError("rejected", "Automated merges cannot bypass branch protection.");
+    }
     if (params.confirmedQueue) {
       if (checked?.nativeStack) {
         throw new ForgeReadError("rejected", "Use the approved GitHub stack action after checking all affected layers.");
@@ -453,10 +458,16 @@ export class GithubPrFetcher {
     }
     // GitHub's own stacks merge only through its asynchronous merge, which
     // also takes a required merge queue.
-    if (checked?.nativeStack) return await this.mergeAsynchronously(reference, params, run, matchHead, checked.nativeStack);
+    if (checked?.nativeStack) {
+      if (params.bypassChecks) {
+        throw new ForgeReadError("rejected", "Bypassing branch protection checks is not supported for GitHub stack merges.");
+      }
+      return await this.mergeAsynchronously(reference, params, run, matchHead, checked.nativeStack);
+    }
     // Conditional admission must discover a required queue even before the first poll.
+    // An explicit admin bypass skips queue enqueueing so `gh pr merge --admin` runs directly.
     const queueRepository = isMergeQueueRepository(reference.provider, reference.org, reference.repo);
-    if (queueRepository || params.beforeConditionalMerge) {
+    if (!params.bypassChecks && (queueRepository || params.beforeConditionalMerge)) {
       const queued = await this.mergeThroughQueue(reference, label, run, checkedBase, matchHead, params.beforeConditionalMerge);
       if (queued) return queued;
     }
@@ -465,6 +476,7 @@ export class GithubPrFetcher {
     let output: { stdout: string; stderr?: string };
     try {
       output = await run(["pr", "merge", mergeTarget, `--${params.method}`,
+        ...(params.bypassChecks ? ["--admin"] : []),
         ...(matchHead ? ["--match-head-commit", matchHead] : []),
         ...(params.method !== "rebase" && params.commitTitle ? ["--subject", params.commitTitle] : []),
         ...(params.method !== "rebase" && params.commitMessage !== undefined ? ["--body", params.commitMessage] : []),
@@ -475,6 +487,9 @@ export class GithubPrFetcher {
       // A stack GitHub keeps, unseen by the order check (which a caller may
       // skip): still never land the layers below with this one.
       if (GITHUB_ASYNC_MERGE_REQUIRED.test(detail)) {
+        if (params.bypassChecks) {
+          throw new ForgeReadError("rejected", "Bypassing branch protection checks is not supported for GitHub stack merges.");
+        }
         const get = this.githubGet(reference, run, signal);
         const pull = await get(`/pulls/${reference.number}`) as GithubStackPull;
         // The order check passed at one base; a stack GitHub formed since may have retargeted it.
@@ -492,7 +507,7 @@ export class GithubPrFetcher {
         return await this.mergeAsynchronously(reference, params, run, matchHead ?? pull?.head?.sha, stack);
       }
       // Refused for want of the queue: learn the repository and queue it.
-      if (!queueRepository && mentionsMergeQueue(detail)) {
+      if (!params.bypassChecks && !queueRepository && mentionsMergeQueue(detail)) {
         noteMergeQueueRepository(reference.provider, reference.org, reference.repo);
         const queued = await this.mergeThroughQueue(reference, label, run, checkedBase, matchHead, params.beforeConditionalMerge);
         if (queued) return queued;

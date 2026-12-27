@@ -14,14 +14,14 @@ const noEffects = {
   wake: async () => {},
 };
 
-const acpFinalization = ["origin", "review-contexts", "pdf", "title", "context", "persist-origin", "attachments",
+const acpFinalization = ["origin", "review-contexts", "pdf", "title", "context", "persist-origin", "model", "attachments",
   "forget-context", "dispose-origin", "release"] as const;
 const acpPreparation = ["reserve", "prepare", "register", "begin-origin", "submit"] as const;
 
 // The provider owns acceptance and session-close timing. Preparation owns
 // grants only until invocation, including when a live session refuses a turn.
 it("preserves Claude outcomes and one-shot grant ownership across independent host failures", async () => {
-  const stages = ["origin", "persist-origin", "dispose-origin", "revoke-connections"] as const;
+  const stages = ["origin", "persist-origin", "model", "dispose-origin", "revoke-connections"] as const;
   await fc.assert(fc.asyncProperty(fc.constantFrom("none", "prepare", "begin-origin", "submit"),
     fc.subarray([...stages]), fc.constantFrom("submit", "persist", "later"), fc.boolean(),
     async (rejection, failures, closeAt, reportingFails) => {
@@ -52,6 +52,10 @@ it("preserves Claude outcomes and one-shot grant ownership across independent ho
           if (closeAt === "persist") { close!(); close!(); }
           step("persist-origin");
         },
+        persistModel: async (turn) => {
+          expect(turn).toBe(accepted);
+          step("model");
+        },
         disposeOrigin: (value) => {
           expect(value).toBe(["none", "submit"].includes(rejection) ? origin : undefined);
           step("dispose-origin");
@@ -68,7 +72,7 @@ it("preserves Claude outcomes and one-shot grant ownership across independent ho
       else await expect(pending).rejects.toBe(refused);
       const preparation = ["prepare", "begin-origin", "submit"];
       const expected = rejection === "none"
-        ? [...preparation, "origin", "persist-origin", "dispose-origin"]
+        ? [...preparation, "origin", "persist-origin", "model", "dispose-origin"]
         : [...preparation.slice(0, preparation.indexOf(rejection) + 1), "dispose-origin"];
       expect(effects.filter((effect) => effect !== "revoke-connections")).toEqual(expected);
       const submitted = effects.includes("submit");
@@ -155,6 +159,7 @@ it("preserves the ACP provider outcome and ordered resource protocol across inde
         scheduleTitle: (turn) => { expect(turn).toBe(accepted); step("title"); },
         bindContext: (value, turn) => { expect(value).toBe(context); expect(turn).toBe(accepted); step("context"); },
         persistOrigin: async (value) => { expect(value).toBe(origin); step("persist-origin"); },
+        persistModel: async (turn) => { expect(turn).toBe(accepted); step("model"); },
         retainAttachments: async (turn) => { expect(turn).toBe(accepted); step("attachments"); },
         forgetContext: (value) => {
           expect(value).toBe(["none", "begin-origin", "submit"].includes(rejection) ? context : undefined);

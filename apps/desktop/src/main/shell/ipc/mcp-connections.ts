@@ -143,7 +143,7 @@ import {
   type PwrSuiteInstallerService,
 } from "../../mcp-connections/pwrsuite-installer-service";
 import { getDesktopBackendRegistry } from "../../app-server/backend-registry";
-import { getToolsOwner } from "../../federation/owner-access";
+import { getToolsOwner, isPwf3ObservationDeniedError } from "../../federation/owner-access";
 import { federationWindowTargetForWebContents } from "../window";
 import { subscribersForChannel } from "../window-channels";
 
@@ -691,9 +691,27 @@ export function registerMcpConnectionIpcHandlers(
         federationWindowTargetForWebContents(event.sender)
         ?? request.federationTarget;
       if (federationTarget && isRemoteFederationTarget(federationTarget)) {
-        return await getToolsOwner()
-          .remoteBackend(federationTarget)
-          .readPwrSnapConnectionStatus();
+        const unavailable: PwrSnapConnectionStatus = {
+          connectionId: "pwrsnap",
+          displayName: "PwrSnap",
+          availability: "not_installed",
+          configured: false,
+        };
+        const toolsOwner = getToolsOwner();
+        if (toolsOwner.canObserveRemotePwrSnapStatus?.(federationTarget) === false) {
+          return unavailable;
+        }
+        try {
+          return await toolsOwner
+            .remoteBackend(federationTarget)
+            .readPwrSnapConnectionStatus();
+        } catch (error) {
+          if (isPwf3ObservationDeniedError(error)) {
+            toolsOwner.noteRemotePwrSnapScopeDenied?.(federationTarget);
+            return unavailable;
+          }
+          throw error;
+        }
       }
       return await service.readStatus();
     },

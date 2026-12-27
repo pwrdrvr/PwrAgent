@@ -109,13 +109,14 @@ describe("messaging command owner protocol", () => {
     expect(f.delivered).toEqual([expect.objectContaining({ kind: "error", body: "Fixture getter failure" })]);
   });
 
-  it("propagates list getter and schedule creation failures instead of changing their error boundary", async () => {
+  it("propagates a list getter failure, and tells the contact why a message was not scheduled", async () => {
     const f = commandHarness();
     const list = new MessagingCommandHandlers({ ...f.context, backend: { get listScheduledThreadActions(): NonNullable<typeof f.context.backend.listScheduledThreadActions> { throw new Error("List getter"); } } });
     await expect(list.handleCommand(commandEvent("scheduled"))).rejects.toThrow("List getter");
     const create = new MessagingCommandHandlers({ ...f.context, backend: { createScheduledThreadAction: async () => { throw new Error("Create failure"); } } });
-    await expect(create.handleCommand(commandEvent("schedule", ["2m", "Fixture"]))).rejects.toThrow("Create failure");
     expect(f.delivered).toEqual([]);
+    await create.handleCommand(commandEvent("schedule", ["2m", "Fixture"]));
+    expect(f.delivered).toEqual([expect.objectContaining({ kind: "error", body: "Create failure" })]);
   });
 
   it("reads host and store after each await rather than capturing an earlier overlay", async () => {

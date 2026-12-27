@@ -13,14 +13,15 @@ import {
 } from "@pwragent/shared/contracts/navigation";
 import { federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
 import type { FederationBackendOperations } from "./federation-backend-bridge";
-import { expandOwnerPage, inheritRangePage } from "./federation-navigation-page-deltas";
+import { expandOwnerPage, expandRangePage, inheritRangePage } from "./federation-navigation-page-deltas";
 import { FEDERATION_COLLECTION_PAGE_ROWS } from "./federation-collection-reads";
 import { hasFederationErrorCode, type FederationRpcRequestOptions } from "./federation-rpc";
 
-type PinPageBases = Map<number, { token: string; page: NavigationQueryPage }>;
+type PinPageBase = { token: string; page: NavigationQueryPage; pageIndex: number };
+type PinPageBases = Map<number, PinPageBase>;
 
-/** One retained complete baseline per bounded root query; replaced atomically after a successful read. */
-export type PinnedNavigationReadState = Map<string, {
+/** One retained complete baseline of a bounded root query. */
+export type PinnedNavigationBatch = {
   queryKey: string;
   revision: string;
   ownerEpoch: string;
@@ -28,7 +29,14 @@ export type PinnedNavigationReadState = Map<string, {
   /** Raw owner pages by starting offset, sharing rows with threads before viewer stamping. */
   patchBases?: PinPageBases;
   threads: NavigationThreadSummary[];
-}>;
+  /** The caller's count of this owner's notices when the batch was last known current. */
+  noticesSeen?: number;
+  /** The caller proved that no later notice can change this batch. Read it only if the owner restarted. */
+  current?: boolean;
+};
+
+/** Baselines by root batch; replaced atomically after a successful read. */
+export type PinnedNavigationReadState = Map<string, PinnedNavigationBatch>;
 
 export class PinnedNavigationCoveragePending extends Error {
   constructor() { super("Pinned navigation owner coverage is checking."); }
@@ -78,10 +86,33 @@ export async function readFederationPinnedSnapshot(
       // The pin cache must use the same owner projection as visible rows.
       // The retired descendant-snapshot RPC leaves persisted unread flags
       // stuck forever on peers that correctly reject that old protocol.
+      const batches: Array<{ batch: typeof roots; batchKey: string; baseline?: PinnedNavigationBatch }> = [];
       for (let offset = 0; offset < roots.length; offset += NAVIGATION_QUERY_MAX_PAGE_ROWS) {
         const batch = roots.slice(offset, offset + NAVIGATION_QUERY_MAX_PAGE_ROWS);
         const batchKey = JSON.stringify(batch);
-        const baseline = state?.get(batchKey);
+        batches.push({ batch, batchKey, baseline: state?.get(batchKey) });
+      }
+      const retain = (batchKey: string, retained: PinnedNavigationBatch) => {
+        // Charge a full admitted page plus its token, avoiding another serialization
+        // of the retained group on every compact acknowledgement.
+        patchBytes += (retained.patchBases?.size ?? 0) * (NAVIGATION_QUERY_MAX_RESULT_BYTES + 1024);
+        if (retained.directoryGitProof) {
+          proofBytes += Buffer.byteLength(JSON.stringify({ directoryGitProof: retained.directoryGitProof })) - 1;
+        }
+        nextState.set(batchKey, retained);
+      };
+      const batchRows = new Map<string, NavigationThreadSummary[]>();
+      let observedEpoch: string | undefined;
+      // Read the stale batches first. A current batch is reused only beside a
+      // reply from the same owner process, so every refresh reads the owner.
+      for (const { batch, batchKey, baseline } of [
+        ...batches.filter((entry) => !entry.baseline?.current), ...batches.filter((entry) => entry.baseline?.current),
+      ]) {
+        if (baseline?.current && baseline.ownerEpoch === observedEpoch) {
+          retain(batchKey, baseline);
+          batchRows.set(batchKey, baseline.threads);
+          continue;
+        }
         let patchBases: PinPageBases = new Map();
         const batchThreads: NavigationThreadSummary[] = [];
         let batchProof: NavigationDirectoryGitProof | undefined;
@@ -94,24 +125,37 @@ export async function readFederationPinnedSnapshot(
         // Continuations the head reply already carried, in owner order, and the head they inherit from.
         let batched: FederationNavigationRangePage[] = [];
         let head: NavigationQueryPage | undefined;
+        const offer = pageDeltas && state !== undefined;
+        // A full page can fit without room for a token. Keep its position
+        // empty both in range offers and when following individual cursors.
+        const previous: (PinPageBase | undefined)[] = [];
+        if (offer && baseline?.patchBases) {
+          for (const held of baseline.patchBases.values()) previous[held.pageIndex] = held;
+        }
+        const ranged = rangeRevalidation ? previous.slice(1, NAVIGATION_RANGE_REVALIDATION_MAX_PAGES + 1) : [];
+        let bases = [previous[0]];
         do {
-          // Follow only this generation's cursor. A previous complete read can
-          // supply rows for the same offset, never a cursor or a partial group.
-          const offer = pageDeltas && state !== undefined;
-          const base = baseline?.patchBases?.get(batchThreads.length);
-          const ranged = offer && rangeRevalidation && !cursor && baseline?.patchBases
-            ? [...baseline.patchBases].filter(([start]) => start > 0).sort(([a], [b]) => a - b)
-              .slice(0, NAVIGATION_RANGE_REVALIDATION_MAX_PAGES)
-              .map(([, held]) => ({ pageSize: NAVIGATION_QUERY_MAX_PAGE_ROWS, base: held.token }))
-            : [];
+          // Follow only this generation's cursor. If the byte limit moved a
+          // page boundary, the corresponding old continuation can still
+          // supply rows. The new page must start at the current offset.
+          const offset = batchThreads.length;
+          const pageIndex = cursors.size;
+          const prior = previous[pageIndex];
+          const start = prior?.page.rangeStart;
+          const overlaps = prior && start !== undefined && start < offset + NAVIGATION_QUERY_MAX_PAGE_ROWS
+            && start + prior.page.entries.length > offset;
+          const base = baseline?.patchBases?.get(offset)
+            ?? (overlaps ? { ...prior, pinStart: offset } : undefined);
           const request: FederationNavigationPageRequest = {
             protocol: 2, consumer: "main-sidebar", inventory: "owner", readReason: "pins",
             query: { kind: "group-members", roots: batch },
             pageSize: NAVIGATION_QUERY_MAX_PAGE_ROWS,
             ...(cursor ? { cursor } : baseline ? { completeBaselineRevision: baseline.revision } : {}),
             ...(offer && { ownerPageBase: base?.token ?? "" }),
-            ...(ranged.length && { ownerRange: ranged }),
+            ...(!cursor && ranged.length && { reuseRangeRows: true,
+              ownerRange: Array.from(ranged, held => ({ pageSize: NAVIGATION_QUERY_MAX_PAGE_ROWS, base: held?.token ?? "" })) }),
           };
+          const index = cursor ? bases.length - batched.length : 0;
           const carried = cursor ? batched.shift() : undefined;
           // A batched page must continue exactly where the group stands. Restore
           // the fields it shares with its head. Otherwise read the owner instead.
@@ -120,17 +164,21 @@ export async function readFederationPinnedSnapshot(
           if (carried && !inherited) batched = [];
           if (inherited) rpcOptions.signal?.throwIfAborted();
           let wire: FederationNavigationPageResult = inherited ?? await read(request);
-          if (!cursor) batched = ranged.length ? wire.ownerRangePages ?? [] : [];
+          if (!cursor && Array.isArray(wire.ownerRangePages)) {
+            batched = wire.ownerRangePages.slice(0, ranged.length);
+            bases = [base, ...ranged.slice(0, batched.length)];
+          }
           let page: NavigationQueryPage | undefined = wire;
           if (wire.ownerPagePatch) {
             if (!offer) throw new Error("Pinned navigation returned an unexpected page patch.");
-            page = expandOwnerPage(wire, base);
+            page = inherited || (!cursor && batched.length)
+              ? expandRangePage(wire, index, bases) : expandOwnerPage(wire, base);
             if (!page) {
               // Repair once, without either proof. Charge both replies to the
               // same collection and never install a second dependent delta.
               // A repaired head starts a new generation. Its batch is unusable.
-              const { completeBaselineRevision: _revision, ownerRange: _range, ...fresh } = request;
-              if (!cursor) batched = [];
+              const { completeBaselineRevision: _revision, ownerRange: _range, reuseRangeRows: _rows, ...fresh } = request;
+              batched = [];
               wire = await read({ ...fresh, ownerPageBase: "" });
               page = expandOwnerPage(wire);
               if (!page) throw new Error("Pinned navigation returned an invalid page patch.");
@@ -146,6 +194,11 @@ export async function readFederationPinnedSnapshot(
           }
           const pageRevision = JSON.stringify([page.ownerEpoch, page.generation, page.queryKey, page.countsRevision]);
           ownerEpoch = page.ownerEpoch;
+          // A relay can reconnect between two root batches. Never publish
+          // rows or install proofs collected from different owner processes.
+          if (observedEpoch !== undefined && observedEpoch !== ownerEpoch) {
+            throw new Error("Pinned navigation owner changed between root batches.");
+          }
           if (page.unchanged) {
             if (!baseline || cursor || page.protocol !== 2 || !page.complete || page.nextCursor !== undefined
               || page.rangeUnchanged || page.entries.length || page.directories?.length || page.modelGroups?.length
@@ -162,15 +215,14 @@ export async function readFederationPinnedSnapshot(
             break;
           }
           if (page.protocol !== 2 || page.rangeUnchanged
-            || page.entries.length > NAVIGATION_QUERY_MAX_PAGE_ROWS || (revision !== undefined && revision !== pageRevision)
+            || (page.rangeStart ?? 0) !== offset || page.entries.length > NAVIGATION_QUERY_MAX_PAGE_ROWS
+            || (revision !== undefined && revision !== pageRevision)
             || (!page.complete && (!page.nextCursor || cursors.has(page.nextCursor)))
             || (page.complete && page.nextCursor !== undefined)) {
             throw new Error("Pinned navigation returned an oversized, incomplete or inconsistent collection.");
           }
           revision = pageRevision;
-          if (wire.ownerPagePatch && (page.rangeStart ?? 0) === batchThreads.length) {
-            patchBases.set(batchThreads.length, { token: wire.ownerPagePatch.token, page });
-          }
+          if (wire.ownerPagePatch) patchBases.set(offset, { token: wire.ownerPagePatch.token, page, pageIndex });
           if (state && !batchProof) batchProof = readDirectoryGitProof(page.directoryGitProof);
           batchThreads.push(...page.entries.map(({ row }) => row));
           batchRevision = page.countsRevision;
@@ -178,18 +230,16 @@ export async function readFederationPinnedSnapshot(
           cursor = page.complete ? undefined : page.nextCursor;
           if (cursor) cursors.add(cursor);
         } while (cursor !== undefined);
-        result.threads.push(...batchThreads);
+        observedEpoch = ownerEpoch;
+        batchRows.set(batchKey, batchThreads);
         if (batchRevision && batchQueryKey && ownerEpoch) {
-          // Charge a full admitted page plus its token, avoiding another serialization
-          // of the retained group on every compact acknowledgement.
-          patchBytes += patchBases.size * (NAVIGATION_QUERY_MAX_RESULT_BYTES + 1024);
-          nextState.set(batchKey, {
+          retain(batchKey, {
             queryKey: batchQueryKey, revision: batchRevision, ownerEpoch, threads: batchThreads,
             directoryGitProof: batchProof, patchBases,
           });
-          if (batchProof) proofBytes += Buffer.byteLength(JSON.stringify({ directoryGitProof: batchProof })) - 1;
         }
       }
+      for (const { batchKey } of batches) result.threads.push(...batchRows.get(batchKey)!);
       result.threads = [...new Map(result.threads.map((thread) => [
         thread.federation?.ref ? federatedThreadIdentityKey(thread.federation.ref)
           : buildThreadIdentityKey(thread.source, thread.id), thread,

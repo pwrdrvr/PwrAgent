@@ -145,6 +145,34 @@ describe("ScheduledThreadActionService", () => {
     expect(prepare).toHaveBeenCalledTimes(2);
   });
 
+  // A viewer on another machine never sees a review's Cyber access, so its edits omit it.
+  it.each([
+    ["keeps", "an edit that names none", { model: "blue" }, "daybreakBlue"],
+    ["replaces", "an edit that names one", { model: "blue", cyberAccessProgram: "standard" }, "standard"],
+    ["drops", "another model", { model: "plain" }, undefined],
+    ["drops", "another provider", { reviewBackend: "claude", model: "blue" }, undefined],
+  ] as const)("%s a scheduled review's Cyber access on %s", async (_verb, _edit, change, expected) => {
+    const harness = createHarness();
+    const target = { type: "uncommittedChanges" as const };
+    const { action } = await harness.service.create({
+      backend: "codex", threadId: "thread-1", kind: "review", scheduledFor: 20_000, displayText: "Review",
+      review: { target, reviewBackend: "codex", model: "blue", cyberAccessProgram: "daybreakBlue" },
+    });
+    await harness.service.update({ id: action.id, review: { target, reviewBackend: "codex", ...change } });
+    expect(store.get(action.id)?.review?.cyberAccessProgram).toBe(expected);
+  });
+
+  // Standard matters as much as Daybreak: without it the review inherits the thread's Daybreak.
+  it.each(["standard", "daybreakBlue", undefined] as const)("dispatches a scheduled review with its Cyber access %s", async (program) => {
+    const harness = createHarness();
+    const { action } = await harness.service.create({
+      backend: "codex", threadId: "thread-1", kind: "review", scheduledFor: 20_000, displayText: "Review",
+      review: { target: { type: "uncommittedChanges" }, reviewBackend: "codex", model: "blue", ...(program ? { cyberAccessProgram: program } : {}) },
+    });
+    await harness.service.sendNow({ id: action.id });
+    expect(harness.submitReview).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cyberAccessProgram: program }), true);
+  });
+
   it("persists future turns without dispatching them", async () => {
     const harness = createHarness();
     const response = await harness.service.create({
@@ -384,6 +412,47 @@ describe("ScheduledThreadActionService", () => {
         backend: "codex", threadId: "thread-1", origin: "scheduled",
         input: [{ type: "text", text: "Follow up" }],
       }));
+    harness.service.dispose();
+  });
+
+  // Its source says whose input it is, and decides the rules for tools.
+  it.each([true, false])("keeps the operator as the source of a message only while the text is the operator's (contact %s)", async (contact) => {
+    const harness = createHarness(5_000);
+    store.create({
+      id: "scheduled-1", backend: "codex", threadId: "thread-1", kind: "turn", origin: "desktop", scheduledFor: 10_000,
+      displayText: "Follow up", now: 1_000,
+      turn: { input: [{ type: "text", text: "Follow up" }], steerFallbackInputSource: "desktop", reviewFix: true },
+    });
+    const input = [{ type: "text" as const, text: "Edited" }];
+    const messageOrigin = contact ? { kind: "messaging" as const } : undefined;
+    const { action } = await harness.service.update({ id: "scheduled-1", turn: { input, ...(messageOrigin && { messageOrigin }) } });
+    expect(action.turn).toEqual({ input, reviewFix: true, ...(contact ? { messageOrigin } : { steerFallbackInputSource: "desktop" }) });
+    harness.service.dispose();
+  });
+
+  // The owner's queue refuses a contact when the thread has Full Access by then.
+  it.each([
+    [undefined, { status: "cancelled" }],
+    ["This contact is not allowed", { status: "failed", errorMessage: "This contact is not allowed" }],
+  ])("tells a refused queue entry from a cancelled one (%s)", async (errorMessage, expected) => {
+    const harness = createHarness(20_000);
+    store.create({
+      id: "scheduled-1", backend: "codex", threadId: "thread-1", kind: "turn", origin: "messaging", scheduledFor: 10_000,
+      displayText: "Follow up", turn: { input: [{ type: "text", text: "Follow up" }] }, now: 1_000,
+    });
+    harness.submitTurn.mockResolvedValueOnce({ status: "queued", entry: {
+      id: "scheduled-turn:scheduled-1", backend: "codex", threadId: "thread-1", origin: "scheduled", createdAt: 1,
+      input: [{ type: "text", text: "Follow up" }],
+    } } as never);
+    await harness.service.evaluateDueActions();
+    harness.service.start();
+    for (const listener of harness.listeners) {
+      await listener({ backend: "codex", notification: { method: "thread/turnQueue/updated", params: {
+        threadId: "thread-1", queueEntryId: "scheduled-turn:scheduled-1", origin: "scheduled", status: "cancelled",
+        ...(errorMessage && { errorMessage }),
+      } } });
+    }
+    expect(store.get("scheduled-1")).toMatchObject(expected);
     harness.service.dispose();
   });
 

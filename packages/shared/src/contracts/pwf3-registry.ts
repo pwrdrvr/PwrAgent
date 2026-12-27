@@ -1,3 +1,4 @@
+import { inboxLimits } from "../action-inbox";
 import { nil } from "./pwf3-history-entry";
 import * as ownerWork from "./pwf3-owner-work";
 import { forgeRead, forgeReply } from "./pwf3-forge-reads";
@@ -12,12 +13,13 @@ import {
   automationSettings, branchDrift, commitPlan, draftedMessage, heldWake, pushResult, resolveWake, retainedBranch,
   handedOff, handoff, lockState, moved, recreated, removal, removed, switchedBranch, updatedBranch, watchCommand, watchResult,
 } from "./pwf3-forge";
-import { activityDetail, approvalEvidence, decimal } from "./pwf3-history-entry";
+import { activityDetail, approvalEvidence, decimal, messageOriginMessaging } from "./pwf3-history-entry";
 import { CELESTIAL_ICON_IDS } from "./celestial";
 import { fleetConfiguration, fleetConfigured, fleetDispatch, fleetDispatched, fleetRequest, fleetStatus } from "./pwf3-factory-fleet";
 import {
-  Pwf3CollectionId as Id, Pwf3CoreFeature as Feature, Pwf3GrantScope, PWF3_CORE_FEATURE_MASK,
-  WireErrorCode as E, wireRetryable,
+  Pwf3CollectionId as Id, Pwf3CoreFeature as Feature, Pwf3GrantScope, PWF3_CORE_FEATURE_MASK, PWF3_LENS_RANGE_VERSION,
+  PWF3_EARLIER_TURNS_VERSION, PWF3_LAUNCH_ORIGIN_VERSION, PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, PWF3_SHORT_LIVED_SERVERS_VERSION,
+  PWF3_PIN_PAGE_VERSION, PWF3_THREAD_LIST_WATCH_VERSION, WireErrorCode as E, wireRetryable,
   type DetCbor,
 } from "./pwf3";
 import {
@@ -34,7 +36,7 @@ import { checkoutAction, checkoutOutcome, checkoutQuery, checkoutReply } from ".
 import { placement, parentMutation, parentReply, childOrder, ordered, mount } from "./pwf3-placement";
 import { deliveryAction, destinationQuery, destinationReply } from "./pwf3-messaging";
 import { accounting, coverage } from "./pwf3-accounting";
-import { NAVIGATION_ATTENTION_SCOPES, NAVIGATION_GIT_FILTER_KINDS } from "./navigation";
+import { NAVIGATION_ATTENTION_SCOPES, NAVIGATION_GIT_FILTER_KINDS, NAVIGATION_RANGE_REVALIDATION_MAX_PAGES } from "./navigation";
 import { THREAD_SEARCH_SCOPE_NAMES, THREAD_SEARCH_MATCH_REASON_KINDS } from "./thread-search";
 import { inbox, pullRequest, gitWorkingState, backend as nativeBackend, directory as linkedDirectory, desktopEntry, lensMetadata, lensSelector, queueMetadata, queueOptions, selectedSummary, summaryFields, forgeAutomation } from "./pwf3-navigation-fields";
 
@@ -119,8 +121,45 @@ export const threadKey = row({ threadId: id, backend: id });
 export type ThreadKey = Infer<typeof threadKey>;
 const project = row({ kind: lit("project"), projectKey: text(4106, 1) });
 const ownerTarget = row({ owner: peer });
-const watchScope = row({
-  owner: peer, interest: one("scheduled_actions", "agent_notifications", "todo_feed", "shutdown", "identity"),
+const viewerOwnerTarget = row({ owner: peer, viewer: opt(lit(true)) });
+const watchFields = {
+  owner: peer, interest: one("scheduled_actions", "agent_notifications", "todo_feed", "shutdown", "identity", "setup_proposals", "thread_dependencies", "thread_list",
+    "directory_set", "sub_agent_activity", "star_map"),
+};
+const watchScope = row(watchFields);
+// A Star Map arrangement is read in pages. `after` is the `next` of the page before it.
+const watchSelector = row({ ...watchFields, after: opt(text(4096, 1)) });
+const noticeId = text(4096, 1);
+// The limits of `navigation-query-events` and `thread-settle`. A test compares
+// them. Importing those modules would add them to the iPhone bundle.
+export const THREAD_LIST_NOTICE_LIMITS = { directoryKeys: 100, rows: 32, threadIds: 1_000 } as const;
+const directoryKeys = array(noticeId, THREAD_LIST_NOTICE_LIMITS.directoryKeys);
+const gitRevisions = row({ version: lit(1), repository: text(43, 43), descriptor: text(43, 43) });
+const directoryGit = array(row({ key: noticeId, revisions: gitRevisions }), THREAD_LIST_NOTICE_LIMITS.directoryKeys);
+const noticeRows = array(threadKey, THREAD_LIST_NOTICE_LIMITS.rows);
+// The compact `navigation/invalidated` notice of one owner change. It names
+// what to read again and holds no thread content.
+export const threadListChange = row({
+  backend: id, sourceMethod: text(128, 1), threadId: opt(noticeId), threadIds: opt(array(noticeId, THREAD_LIST_NOTICE_LIMITS.threadIds)),
+  settled: opt(bool), worktreePath: opt(noticeId), directoryKey: opt(noticeId), directoryGitRevisions: opt(gitRevisions),
+  directoryKeys: opt(directoryKeys), sidebarEnrichmentRows: opt(noticeRows), ciWatchMarksChanged: opt(lit(false)),
+  automationId: opt(noticeId), runId: opt(noticeId), directoryGitBackend: opt(id), directoryGitChanges: opt(directoryGit),
+  reconciledRows: opt(row({ backend: id, rows: noticeRows, directoryGitChanges: opt(directoryGit) })),
+  reconciledDirectories: opt(row({ backend: id, directoryKeys, rows: opt(noticeRows), directoryGitChanges: opt(directoryGit) })),
+});
+export type ThreadListChange = Infer<typeof threadListChange>;
+export const THREAD_LIST_MAX_CHANGES = 64;
+// What running sub-agents do, by card. The newest line of each card, or its end.
+export const subAgentActivity = row({
+  backend: id, threadId: noticeId, activities: array(row({ monitorId: noticeId, activity: text(4096) }), 64), cleared: opt(array(noticeId, 64, 1)),
+});
+export type SubAgentActivity = Infer<typeof subAgentActivity>;
+const offset = union(integer(-Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER), nil);
+export const starMapEntry = row({ instanceId: id, threadKey: noticeId, dx: offset, dy: offset, updatedAt: u53, by: id });
+export const STAR_MAP_PAGE_ENTRIES = 100;
+export const starMapIntake = row({
+  requestId: id, phase: one("resolving", "creating", "needs_disambiguation", "done", "failed"),
+  message: opt(label), backend: opt(id), threadId: opt(noticeId), directoryLabel: opt(label),
 });
 const assignmentFields = { instanceId: peer, source: one("auto", "override"), updatedAt: u53, removed: opt(bool) };
 export const ownerEvent = tagged("interest", 1, [
@@ -135,8 +174,29 @@ export const ownerEvent = tagged("interest", 1, [
     assignments: array(row({ ...assignmentFields, icon: one(...CELESTIAL_ICON_IDS) }), 512),
     entries: array(row({ ...assignmentFields, basis: label, shortLabel: label }), 512),
   })],
+  ["setup_proposals", row({ interest: lit("setup_proposals") })],
+  ["thread_dependencies", row({ interest: lit("thread_dependencies") })],
+  // Without `changes`, or with `partial`, any row can have changed.
+  ["thread_list", row({
+    interest: lit("thread_list"), changes: opt(array(threadListChange, THREAD_LIST_MAX_CHANGES, 1)), partial: opt(lit(true)),
+  })],
+  ["directory_set", row({ interest: lit("directory_set") })],
+  ["sub_agent_activity", row({ interest: lit("sub_agent_activity"), threads: opt(array(subAgentActivity, 64, 1)) })],
+  ["star_map", row({
+    interest: lit("star_map"), entries: opt(array(starMapEntry, STAR_MAP_PAGE_ENTRIES)), next: opt(text(4096, 1)), intake: opt(starMapIntake),
+  })],
 ]);
 export type OwnerEvent = Infer<typeof ownerEvent>;
+/** Interests a viewer may open only on a link and route of this THREADS_CORE version. */
+export const OWNER_INTEREST_VERSIONS: Partial<Record<OwnerEvent["interest"], number>> = {
+  thread_dependencies: 9,
+  thread_list: PWF3_THREAD_LIST_WATCH_VERSION, directory_set: PWF3_THREAD_LIST_WATCH_VERSION,
+  sub_agent_activity: PWF3_THREAD_LIST_WATCH_VERSION, star_map: PWF3_THREAD_LIST_WATCH_VERSION,
+};
+const ownerInterestGate = (interest: OwnerEvent["interest"]) => {
+  const profileVersion = OWNER_INTEREST_VERSIONS[interest];
+  return profileVersion ? { profileVersion } : {};
+};
 
 // Owner-authored change markers. Sensitive state stays behind the matching
 // authenticated read. A missing thread denotes a change to the owner inbox.
@@ -236,6 +296,11 @@ const inventoryRow = refine(row({
   : v.reviewCount !== undefined && v.reviewCount >= v.reviews.length);
 const coverageState = one("checking", "degraded", "complete");
 const inventoryMetadata = row({ coverageState });
+// CONNECT v11: how many items wait on the operator at one computer. The
+// revision changes whenever that list does, so a phone reads only that owner.
+const inboxSummary = row({ count: u32, revision: bytes(8, 8) });
+// Key 2 names an owner in the local projection, so it stays unused here.
+const connectOwnerMetadata = row({ coverageState, inbox: opt(inboxSummary) }, { coverageState: 1, inbox: 3 });
 const namedInventoryMetadata = row({
   coverageState,
   ownerName: opt(refine(units(64), "owner display name",
@@ -292,6 +357,17 @@ const attribution = row({
   kind: one("agent", "sub-agent", "automation"),
   sourceThread: opt(row({ backend: nativeBackend, threadId: id, messageId: opt(id), turnId: opt(id), rootTurnId: opt(id), title: opt(label) })),
   threadTodo: opt(row({ id, title: opt(label) })),
+  // THREADS_CORE v8. The contact whose message caused this agent's request.
+  causalMessagingSource: opt(reviewSource), causalMessagingAmbiguous: opt(lit(true)),
+});
+// THREADS_CORE v7. A messaging contact's input, sent by the machine that runs
+// the messaging connection. It names no machine: the owner stamps the source
+// with the authenticated peer. `fullAccess` says that the sender cleared the
+// contact for a Full Access thread. It never changes the thread's access.
+const messagingOrigin = row({
+  messaging: opt(messageOriginMessaging),
+  source: opt(row({ ownerId: id, requestId: id, connectionId: opt(id), surfaceSelector: opt(label) })),
+  fullAccess: opt(lit(true)),
 });
 const scheduledReview = {
   target: reviewTarget, delivery: opt(one("inline", "detached")), cwd: opt(text(4096, 1)),
@@ -322,6 +398,7 @@ const scheduleContent = {
     model: opt(id), collaborationMode: opt(collaborationMode), serviceTier: opt(id), reasoningEffort: opt(id),
     fastMode: opt(bool), messageOrigin: opt(attribution), reviewFix: opt(bool),
     steerFallbackInputSource: opt(one("desktop", "federation")),
+    messagingOrigin: opt(messagingOrigin),
   })),
   review: opt(row(scheduledReview)),
   fileAttachments: opt(array(row({ id, label, path: text(4096),
@@ -349,9 +426,11 @@ const scheduleAction = row({
   holdCause: opt(lit("thread_lock")), createdAt: u53, updatedAt: u53,
 });
 export const scheduleSelection = union(
-  row({ actionId: id }),
+  // Only a viewer that speaks THREADS_CORE v8 can read who sent a contact's message.
+  row({ actionId: id, contacts: opt(lit(true)) }),
   row({ projectionProtocol: opt(lit(2)), cursor: opt(label), backend: opt(nativeBackend), threadId: opt(id),
-    kind: opt(scheduleKind), includeTerminal: opt(bool), includeFailed: opt(bool), terminalUpdatedAfter: opt(u53) }),
+    kind: opt(scheduleKind), includeTerminal: opt(bool), includeFailed: opt(bool), terminalUpdatedAfter: opt(u53),
+    contacts: opt(lit(true)) }),
 );
 export const scheduleMetadata = row({ projectionProtocol: opt(lit(2)), revision: opt(label), complete: opt(bool),
   nextCursor: opt(label), observedAt: opt(u53) });
@@ -478,6 +557,7 @@ export const dashboardMetadata = row({
     // CONNECT v7: the version this phone's calls to the owner can use, when
     // that is at least v7. It adds to-dos, new threads and review checks.
     version: opt(integer(7, 255)),
+    inbox: opt(inboxSummary),
   }), 32),
   graceSeconds: lit(90),
   gatewayOwner: opt(peer),
@@ -543,6 +623,32 @@ const queueScope = tagged("kind", 2, [
 const connectProjectRow = row({
   key: text(4106, 1), label: units(100), kind: one("project", "scratch"), defaultBackend: opt(id),
 });
+// CONNECT v10. What a phone may choose for a new thread. Every list comes from
+// the owner's own catalog, and the owner checks each choice against it again.
+const launchAccess = one("default", "auto", "full-access"), launchSpeed = one("standard", "fast", "ultrafast");
+export const maxConnectLaunchModels = 100;
+const connectLaunchProjectRow = row({
+  key: text(4106, 1), label: units(100), kind: one("project", "scratch"), defaultBackend: opt(id),
+  // Where a thread opens. Absent where the project has no choice.
+  workspace: opt(one("local", "worktree")),
+  // The project's own environments, and the one a thread opens on. Absent
+  // where it has none, or where they could not be read in time.
+  environments: opt(array(row({ id, name: opt(units(64)) }), 16, 1)), environment: opt(id),
+});
+const connectLaunchModel = row({
+  id, label: opt(units(64)), group: opt(units(64)),
+  // The level this model opens on, and every level it offers.
+  effort: opt(id), efforts: opt(array(id, 16, 1)), speeds: opt(array(launchSpeed, 3, 2)),
+});
+const connectLaunch = row({
+  models: array(connectLaunchModel, maxConnectLaunchModels), more: opt(u32), model: opt(id), speed: opt(launchSpeed),
+  // Access this provider can run here, and the one a thread opens on.
+  access: opt(array(launchAccess, 3, 1)), opens: opt(launchAccess),
+});
+const connectLaunchMetadata = row({
+  backends: array(row({ id, label: units(64), defaultModel: opt(id), launch: connectLaunch }), 32),
+  defaultBackend: opt(id),
+});
 const connectProjectsMetadata = row({
   backends: array(row({ id, label: units(64), defaultModel: opt(id) }), 32),
   defaultBackend: opt(id),
@@ -569,6 +675,10 @@ const connectTodoRow = row({
   items: opt(array(connectTodoStep, 32, 1)),
 });
 
+export function decodeConnectTodo(value: DetCbor) {
+  return decodeValue(connectTodoRow, value);
+}
+
 function collection<S, T>(profileId: ProfileId, mask: bigint, scope: Schema<S>, item: Schema<T>) {
   return { profileId, mask, scope, item };
 }
@@ -576,7 +686,7 @@ function collection<S, T>(profileId: ProfileId, mask: bigint, scope: Schema<S>, 
 export const collections = {
   [Id.THREAD_LIST]: collection(1, 1n, listScope, union(fullRow, compactRow, inventoryRow)),
   [Id.PROJECT_DIRS]: collection(1, 1n, union(
-    row({ kind: lit("roots") }), row({ kind: lit("children"), projectKey: id }),
+    row({ kind: lit("roots"), launch: opt(lit(true)) }), row({ kind: lit("children"), projectKey: id }),
   ), row({ key: id, label, path: id })),
   [Id.WORKSPACE_DIRS]: collection(5, 17n, threadKey, gitSummary),
   [Id.WORKSPACE_BRANCHES]: collection(5, 17n, directory, row({ name: id, flags: u8, lastCommitAtMs: opt(u64) })),
@@ -603,11 +713,17 @@ const paging = {
   cursor: opt(cursor), pageLimit: opt(limit),
   knownRev: opt(digest), knownBaseline: opt(row({ baselineToken: revision, rangeRev: digest })), resume: opt(replayCursor),
 };
+const lensRange = array(row({ pageLimit: limit, baselineToken: revision, rangeRev: digest }),
+  NAVIGATION_RANGE_REVALIDATION_MAX_PAGES, 1);
+
 export function collectionRequest<K extends Id, S, A>(collectionId: K, scope: Schema<S>, anchor: Schema<A>) {
-  return row({
+  const fields = {
     collectionId: lit(collectionId), scope, cursor: paging.cursor, pageLimit: paging.pageLimit,
     anchor: opt(anchor), knownRev: paging.knownRev, knownBaseline: paging.knownBaseline, resume: paging.resume,
-  });
+  };
+  const withRange = row({ ...fields, knownRange: opt(lensRange) });
+  const schema: typeof withRange = collectionId === Id.THREAD_LIST ? withRange : row(fields);
+  return schema;
 }
 
 const listMetadata = union(lensMetadata, queueMetadata);
@@ -627,6 +743,34 @@ export function collectionResponse<T, M = Infer<typeof listMetadata>>(
     [3, row({ kind: lit(3), ...window, baselineToken: revision, items: array(item, 200), ...meta, metadata })],
     [4, row({ kind: lit(4), ...window, baselineToken: revision, ops, ...meta, metadata })],
   ]);
+}
+
+// THREADS_CORE v12. Only a head offering continuations can receive key 11.
+// Child pages use the original closed shape, with metadata inherited from the head.
+function lensRangeResponse(bases: Infer<typeof lensRange>, head: Infer<typeof paging.knownBaseline>) {
+  const tail = opt(array(collectionResponse(fullRow, lensMetadata), bases.length, 1));
+  const common = { collectionRev: digest, snapshot: replayCursor, rangeRev: digest };
+  const meta = { nextCursor: opt(cursor), totalHint: opt(u32), stringTable: opt(array(text(4096), 4096)),
+    metadata: lensMetadata, rangePages: tail };
+  const ops = array(union(pair(lit(1), u16), pair(lit(2), fullRow)), 200);
+  return refine(tagged("kind", 1, [
+    [2, row({ kind: lit(2), ...common, nextCursor: meta.nextCursor, metadata: lensMetadata, rangePages: tail }, {
+      kind: 1, collectionRev: 2, snapshot: 3, rangeRev: 4, nextCursor: 7, metadata: 10, rangePages: 11,
+    })],
+    [3, row({ kind: lit(3), ...common, baselineToken: revision, items: array(fullRow, 200), ...meta })],
+    [4, row({ kind: lit(4), ...common, baselineToken: revision, ops, ...meta })],
+  ]), "one lens snapshot and matching range proofs", result => {
+    if (result.kind === 2 && !sameValue(head.rangeRev, result.rangeRev)) return false;
+    let more = !!result.nextCursor;
+    return !result.rangePages || result.rangePages.every((page, i) => {
+      const base = bases[i];
+      if (!more || page.kind === 1 || page.metadata || !sameValue(page.collectionRev, result.collectionRev)
+        || page.snapshot.epoch !== result.snapshot.epoch || page.snapshot.seq !== result.snapshot.seq) return false;
+      more = !!page.nextCursor;
+      return page.kind === 2 ? sameValue(base.rangeRev, page.rangeRev)
+        : (page.kind === 3 ? page.items : page.ops).length <= base.pageLimit;
+    });
+  });
 }
 
 const header = refine(row({
@@ -658,7 +802,20 @@ export const history = refine(row({
   thread: threadKey, limit, beforeTurnId: opt(id), gapCursor: opt(cursor), desktop: opt(lit(true)),
   // CONNECT v9. Count the images of each message for a phone that asks.
   images: opt(lit(true)),
-}), "one history continuation", v => (v.beforeTurnId === undefined || v.gapCursor === undefined) && !(v.desktop && v.images));
+  // CONNECT v12. Say whether a turn is running, for a phone that asks.
+  working: opt(lit(true)),
+  // THREADS_CORE v16. Ask when the turns before the running one last changed.
+  earlierRevision: opt(lit(true)),
+  // CONNECT v13. Name and measure the images instead, so the phone can read them.
+  pictures: opt(lit(true)),
+  // CONNECT v14. Also say when each message was written and what a turn did, or
+  // list only the steps before one message.
+  activity: opt(lit(true)), steps: opt(lit(true)),
+}), "one history continuation", v => (v.beforeTurnId === undefined || v.gapCursor === undefined)
+  && !(v.desktop && (v.images || v.working || v.pictures || v.activity || v.steps)) && !(v.images && v.pictures)
+  && (!v.activity || !!v.working && !!v.pictures)
+  && (!v.steps || !!v.beforeTurnId && !(v.images || v.working || v.pictures || v.activity))
+  && (!v.earlierRevision || (!!v.desktop && v.beforeTurnId === undefined && v.gapCursor === undefined)));
 const segment = {
   itemId: id, role: one("user", "assistant", "tool", "system", "developer"),
   content: union(body, resourceRef), origin: id, offset: u32,
@@ -677,9 +834,52 @@ const imageHistory = row({
   turns: array(row({ ...turnFields, items: array(row({ ...segment, images: opt(integer(1, 255)) }), 512) }), 200),
   earlierTurnId: opt(id), gapCursor: opt(cursor), snapshot: replayCursor,
 });
-export const historyWindow = row({
-  turns: array(desktopTurn, 200), earlierTurnId: opt(id), gapCursor: opt(cursor), snapshot: replayCursor,
+const workingHistory = row({
+  turns: array(row({ ...turnFields, items: array(row({ ...segment, images: opt(integer(1, 255)) }), 512) }), 200),
+  earlierTurnId: opt(id), gapCursor: opt(cursor), snapshot: replayCursor, working: bool,
 });
+// A picture's reference is the owner's own name for it. `source` is where its
+// message embeds it, as an absolute address, when the text names a file.
+const picture = row({
+  ref: bytes(16, 16), width: opt(integer(1, 0xffffffff)), height: opt(integer(1, 0xffffffff)),
+  source: opt(text(4096, 1)), alt: opt(text(512, 1)),
+});
+const pictureFields = {
+  turns: array(row({ ...turnFields, items: array(row({ ...segment, pictures: opt(array(picture, 255, 1)) }), 512) }), 200),
+  earlierTurnId: opt(id), gapCursor: opt(cursor), snapshot: replayCursor,
+};
+const pictureHistory = row(pictureFields);
+const pictureWorkingHistory = row({
+  ...pictureFields, working: bool,
+});
+const moment = integer(0, Number.MAX_SAFE_INTEGER);
+/** The steps before a message, without what they did. */
+const stepCount = row({ count: u32, failed: opt(u32), start: opt(moment), end: opt(moment) });
+const step = row({
+  kind: one("thinking", "read", "write", "command"), label: text(640),
+  status: opt(one("in_progress", "completed", "failed", "cancelled")), start: opt(moment), end: opt(moment),
+  text: opt(text(12000, 1)),
+});
+const activityHistory = row({
+  ...pictureFields,
+  turns: array(row({ ...turnFields, items: array(row({
+    ...segment, pictures: opt(array(picture, 255, 1)), at: opt(moment), steps: opt(stepCount),
+  }), 512) }), 200),
+  working: bool,
+  // The steps after the newest message, and the start of a running turn.
+  activity: opt(row({ since: opt(moment), steps: opt(stepCount), latest: opt(array(step, 8, 1)) })),
+});
+const stepHistory = row({
+  turns: array(turn, 0), snapshot: replayCursor, steps: row({ rows: array(step, 200), omitted: opt(u32) }),
+}, { turns: 1, snapshot: 4, steps: 7 });
+const historyWindowFields = {
+  turns: array(desktopTurn, 200), earlierTurnId: opt(id), gapCursor: opt(cursor), snapshot: replayCursor,
+};
+export const historyWindow = row(historyWindowFields);
+// Only a reader that sets `earlierRevision` can receive key 5. The value is
+// opaque. Two equal values prove that no change was reported outside the
+// running turn between the two reads.
+export const latestHistoryWindow = row({ ...historyWindowFields, earlierRevision: opt(replayCursor) });
 
 // §8.9. Each key is a native discriminator. The migration inventory lives
 // exclusively in tests. Keep selector and result together for each query.
@@ -1015,7 +1215,7 @@ function buildQueries() {
       row({ items: array(state, 200), nextCursor: opt(cursor), connectionPage: opt(array(mcp.connections, 200)) })),
     "mcp.threadConnections": sensitive(row({ thread: threadKey, ...page, mcpDetails: opt(lit(true)) }),
       row({ items: array(state, 200), nextCursor: opt(cursor), mcpSelection: opt(mcp.selection) })),
-    "mcp.describe": sensitive(row({ thread: threadKey, ...page, mcpDetails: opt(lit(true)) }),
+    "mcp.describe": sensitive(row({ thread: threadKey, ...page, mcpDetails: opt(lit(true)), mcpAuthorizationFailures: opt(lit(true)) }),
       row({ items: array(named, 200), nextCursor: opt(cursor), mcpReport: opt(mcp.report) })),
     "mcp.app": sensitive(row({ appId: id, invocation: opt(mcp.invocation) }),
       row({ id, name: label, mcpDocument: opt(mcp.document) })),
@@ -1029,7 +1229,7 @@ function buildQueries() {
     "files.browse": sensitive(row({ thread: threadKey, path: id, ...page }), list(file)),
     "git.forge": git(row({ projectKey: id, ...page, forgeRead: opt(forgeRead) }),
       row({ items: array(pr, 200), nextCursor: opt(cursor), forgeReply: opt(forgeReply) })),
-    "git.preflight": git(union(pull, row({ gitThread: threadKey, url: opt(label) })), union(
+    "git.preflight": git(union(pull, row({ gitThread: threadKey, url: opt(label), method: opt(prMethod), bypassChecks: opt(bool) })), union(
       row({ head: id, base: id, mergeable: bool, checksPassed: bool }),
       row({ gitPolicy: mergeSummary, snapshot: opt(row({ repository: id, pr: u32, head: id, base: id, ready: bool })) }),
     )),
@@ -1061,7 +1261,8 @@ function buildQueries() {
       })),
     })),
     "pty.snapshot": query(10, 64n)(row({ sessionId: id, lease: id, lastOutputSeq: u64 }), snapshot),
-    "tcp.servers": query(11, 128n)(threadKey, row({ servers: array(row({ ...serverIdentity, command: text(1024) }), 64) })),
+    "tcp.servers": query(11, 128n)(row({ threadId: id, backend: id, shortLived: opt(lit(true)) }),
+      row({ servers: array(row({ ...serverIdentity, command: text(1024), shortLived: opt(lit(true)) }), 64) })),
     "tcp.services": query(11, 128n)(row({ ...page, thread: opt(threadKey), declarations: opt(lit(true)) }),
       row({ items: array(row({ serviceId: id, name: id, port: positive }), 200), nextCursor: opt(cursor),
         declarations: opt(array(threadService, 200)) })),
@@ -1071,12 +1272,12 @@ function buildQueries() {
     "messaging.destinations": messaging(row({ ...page, lookup: opt(row({ context: originalContext, query: destinationQuery })) }),
       row({ items: array(destination, 200), nextCursor: opt(cursor), reply: opt(destinationReply) })),
     "messaging.binding": messaging(destination, state),
-    "admin.workspace": admin(directory, flag),
-    "admin.applications": admin(row({ ...page, observation: opt(lit(true)) }),
+    "admin.workspace": admin(row({ dirId: text(4106, 1), viewer: opt(lit(true)) }), flag),
+    "admin.applications": admin(row({ ...page, observation: opt(lit(true)), viewer: opt(lit(true)) }),
       row({ items: array(named, 200), nextCursor: opt(cursor), applications: opt(observations.applications) })),
-    "admin.capture": admin(row({ observation: opt(lit(true)) }),
+    "admin.capture": admin(row({ observation: opt(lit(true)), viewer: opt(lit(true)) }),
       row({ id, status: id, revision, capture: opt(observations.capture) })),
-    "admin.load": admin(row({ observation: opt(lit(true)) }),
+    "admin.load": admin(row({ observation: opt(lit(true)), viewer: opt(lit(true)) }),
       row({ busy: u16, capacity: u16, load: opt(observations.load) })),
     "admin.shutdown": admin(ownerTarget, atomic(lifecycle)),
     "admin.update": admin(ownerTarget, atomic(lifecycle)),
@@ -1111,8 +1312,12 @@ function buildQueries() {
       query: workspaceQuery, consumer: id, backend: opt(id), readReason: opt(id), pageSize: opt(integer(1, 100)),
       cursor: opt(text(4096, 1)), anchor: opt(union(threadKey, row({ key: id }))), completeBaselineRevision: opt(id),
       retainedRange: opt(row({ revision: id, ownerEpoch: id, ...interval })), pageIdentity: opt(lit(true)),
+      ownerPageBase: opt(text(128)),
     }), "single continuation", s => !(s.anchor && (s.cursor || s.completeBaselineRevision))
-      && !(s.retainedRange && (s.cursor || s.completeBaselineRevision))), row({
+      && !(s.retainedRange && (s.cursor || s.completeBaselineRevision))
+      && (s.ownerPageBase === undefined || (s.pageIdentity === true && s.consumer === "main-sidebar"
+        && s.readReason === "pins" && s.query.kind === "group-members" && !s.query.membershipOnly
+        && !s.anchor && !s.retainedRange && !(s.cursor && s.completeBaselineRevision)))), row({
       revision: id, ownerEpoch: id, nextCursor: opt(text(4096, 1)), unchanged: opt(bool), metadata: opt(workspaceMetadata),
       threads: array(fullRow, 100), directories: array(workspaceDirectory, 100),
       modelGroups: opt(array(modelGroup, 100)), rangeUnchanged: opt(row(interval)), rangeStart: opt(u32),
@@ -1120,6 +1325,11 @@ function buildQueries() {
         selectionDirectory: opt(selectionDirectory), facets: opt(starMapFacets),
         metadataDependencies: opt(pageDependencies), childRowDependencies: opt(pageDependencies),
         directoryGitProof: opt(row({ version: lit(1), directories: array(pair(text(4096), id), 4096) })) })),
+      // One slot per output row. -1 consumes a transmitted thread, a pair
+      // moves a retained entry and supplies its new order key.
+      ownerPagePatch: opt(row({ token: text(128, 1), delta: opt(row({
+        base: text(128, 1), slots: array(union(integer(-1, 99), pair(integer(0, 99), text(4096))), 100),
+      })) })),
     })),
     "navigation.launchpad": nav(row({ directoryKey: opt(id), knownRevision: opt(id), configuration: opt(lit(true)) }), row({
       revision: id, unchanged: opt(bool), directoryKey: opt(id), defaults: opt(launchSettings),
@@ -1157,11 +1367,12 @@ function buildQueries() {
     "checkout.discovery": query(12, 1024n)(row({ ...page, authorityQuery: opt(checkoutQuery) }),
       row({ items: array(named, 200), nextCursor: opt(cursor), authorityReply: opt(checkoutReply) })),
     "checkout.status": query(12, 1024n)(allocation, state),
-    "owner.watch": metadata(watchScope, atomic(ownerEvent)),
+    "owner.watch": metadata(watchSelector, atomic(ownerEvent)),
     "todo.cards": query(3, 3n)(ownerWork.todoCardsRequest, ownerWork.todoCardsReply),
     "operator.queue": sensitive(ownerWork.operatorQueueRequest, ownerWork.operatorQueueReply),
     "research.records": research(ownerWork.researchRecordsRequest, ownerWork.researchRecordsReply),
     "notifications.inbox": sensitive(ownerWork.notificationsInboxRequest, ownerWork.notificationsInboxReply),
+    "setup.proposals": sensitive(ownerWork.setupProposalsRequest, ownerWork.setupProposalsReply),
   };
 }
 
@@ -1172,10 +1383,30 @@ export function workspacePageError(selector: Infer<Workspace["selector"]>, page:
   const size = page.threads.length + page.directories.length + (page.modelGroups?.length ?? 0);
   if (size > (selector.pageSize ?? 100)) return E.ERR_ITEM_TOO_LARGE;
   if (page.modelGroups?.length && selector.query.kind !== "model-inventory") return E.ERR_SCOPE_DENIED;
-  if (page.unchanged && (size || page.nextCursor || page.revision !== selector.completeBaselineRevision)) return E.ERR_SCOPE_DENIED;
+  if (page.ownerPagePatch) {
+    if (selector.ownerPageBase === undefined || !page.identity || page.unchanged || page.rangeUnchanged
+      || page.directories.length || page.modelGroups) return E.ERR_SCOPE_DENIED;
+    const { delta } = page.ownerPagePatch;
+    if (delta) {
+      if (delta.slots.length > (selector.pageSize ?? 100)) return E.ERR_ITEM_TOO_LARGE;
+      const used = new Set<number>();
+      let inserts = 0;
+      for (const slot of delta.slots) {
+        const prior = typeof slot === "number" ? slot : slot[0];
+        if (prior === -1) inserts++;
+        else if (used.has(prior)) return E.ERR_SCOPE_DENIED;
+        else used.add(prior);
+      }
+      if (delta.base !== selector.ownerPageBase || inserts !== page.threads.length) return E.ERR_SCOPE_DENIED;
+    }
+  }
+  // An acknowledgement names the content the viewer already holds. A page's
+  // own revision can be a snapshot ID that is new on every owner read.
+  const content = page.identity?.countsRevision ?? page.revision;
+  if (page.unchanged && (size || page.nextCursor || content !== selector.completeBaselineRevision)) return E.ERR_SCOPE_DENIED;
   const ack = page.rangeUnchanged;
   const range = selector.retainedRange;
-  if (ack && (page.unchanged || size || !range || range.revision !== page.revision || range.ownerEpoch !== page.ownerEpoch
+  if (ack && (page.unchanged || size || !range || range.revision !== content || range.ownerEpoch !== page.ownerEpoch
     || range.start !== ack.start || range.count !== ack.count || (page.rangeStart !== undefined && page.rangeStart !== ack.start))) {
     return E.ERR_SCOPE_DENIED;
   }
@@ -1229,6 +1460,7 @@ function buildCommands() {
   const writeGit = command(5, 32n);
   const schedule = command(6, 8n);
   const deliver = command(7, 2048n);
+  const unbind = command(7, Pwf3GrantScope.SCOPE_THREAD_OPERATE | Pwf3GrantScope.SCOPE_MESSAGING_MANAGE);
   const build = command(8, 1024n);
   const investigate = command(9, 1028n);
   const shell = command(10, 64n);
@@ -1276,8 +1508,11 @@ function buildCommands() {
     })),
     // CONNECT v9. Images a phone already sent ahead of this turn, in order.
     connectImages: opt(array(row({ digest, mediaType: imageType }), maxConnectImages, 1)),
+    messagingOrigin: opt(messagingOrigin),
+    // CONNECT v12. Join the running turn, or start one when none runs.
+    connectSteer: opt(lit(true)),
   });
-  const pushedFile = row({ path: text(4096, 1), sizeBytes: u32, sha256: text(64, 64) });
+  const pushedFile = (sizeBytes: Schema<number>) => row({ path: text(4096, 1), sizeBytes, sha256: text(64, 64) });
   const receiveHandoff = command(2, Pwf3GrantScope.SCOPE_THREAD_MANAGE | Pwf3GrantScope.SCOPE_THREAD_OPERATE
     | Pwf3GrantScope.SCOPE_BLOB_WRITE);
   const handoffResult = row({
@@ -1401,7 +1636,15 @@ function buildCommands() {
       row({ revision, collapseResult: opt(row({ backend: nativeBackend, parentThreadId: id, collapsed: bool })) })),
   });
   const turnCommands = () => ({
-    "turn.start": submit(row({ threadId: id, backend: id, factoryAdmission: opt(lit(true)), durableFiles: opt(lit(true)) }), turnInput, row({ turnId: id })),
+    "turn.start": submit(
+      row({
+        threadId: id, backend: id, factoryAdmission: opt(lit(true)), durableFiles: opt(lit(true)),
+        // THREADS_CORE v10. Ask the owner to keep a queued contact refusal's reason on the receipt.
+        refusalReason: opt(lit(true)),
+      }),
+      turnInput,
+      union(row({ turnId: id }), row({ refusalReason: text(1024, 1) }, { refusalReason: 2 })),
+    ),
     "turn.steer": submit(threadKey, row({
       ...message, ...expected, fallback: one("none", "queue", "start"), delivery: opt(one("next", "now")),
       messageOrigin: opt(attribution), mountCreatedThreads: opt(lit(false)),
@@ -1410,6 +1653,7 @@ function buildCommands() {
         model: opt(id), collaborationMode: opt(collaborationMode), clearDeveloperInstructions: opt(lit(true)),
         serviceTier: opt(id), reasoningEffort: opt(id), fastMode: opt(bool), reviewFix: opt(bool),
       })),
+      messagingOrigin: opt(messagingOrigin),
     }), row({
       turnId: id, disposition: opt(one("held", "queued", "steered", "scheduled", "started")),
       queueEntryId: opt(id), queueEntryCreatedAt: opt(u53), holdReason: opt(body), fallbackReason: opt(lit("native-review")),
@@ -1532,10 +1776,13 @@ function buildCommands() {
         codexEnvironmentId: opt(id), codexEnvironmentActionId: opt(id), codexEnvironmentExecutionTarget: opt(one("local", "remote")),
         messagingToolUpdateMode: opt(one("show_none", "show_less", "show_some", "show_more", "show_all")),
         tokenMiserEnabled: opt(bool), prAutoDispatchEnabled: opt(bool), ...parent,
+        fullAccess: opt(lit(true)),
       })), agent: opt(agent), ...parent, messageOrigin: opt(attribution), clearDeveloperInstructions: opt(lit(true)),
       scheduledFor: opt(u53), releaseLaunchpadOnSubmit: opt(bool), codexEnvironmentSetupProgressKey: opt(id),
       codexEnvironmentSelector: opt(id), worktreeBase: opt(one("current_branch", "default_branch")),
       requiredWorkMode: opt(one("local", "worktree")), collaborationMode: opt(collaborationMode), reviewTarget: opt(reviewTarget),
+      // THREADS_CORE v15. An intake launch is automated even without a source thread.
+      pwragentOrigin: opt(lit(true)),
     }), materialized),
     "launchpad.manage": manage(union(directory, row({ creationKey: row({ operationId: id }) })),
       union(row({ action: one("create", "cancel"), revision, operationId: opt(id) }), row({ cancelCreation: lit(true) })),
@@ -1564,7 +1811,7 @@ function buildCommands() {
         entryId: id, status: one("sent", "discarded", "suppressed", "not_found", "failed"), error: opt(body),
       }), 512)) })),
     "git.squashMerge": writeGit(union(pull, row({ gitThread: threadKey, repository: id, pr: integer(1, 0xffffffff), url: label })),
-      row({ expectedHead: id, expectedBase: id, strategy: lit("squash"), rememberMethod: opt(bool) }),
+      row({ expectedHead: id, expectedBase: id, strategy: lit("squash"), rememberMethod: opt(bool), method: opt(prMethod), bypassChecks: opt(bool) }),
       union(row({ sha: id }), row({ gitMerge: mergeOutcome }))),
     "git.expectedBranch": writeGit(union(directory, gitThread), union(branch,
       row({ gitAction: row({ branch: id }) })), union(changed, row({ gitResult: updatedBranch }))),
@@ -1603,7 +1850,8 @@ function buildCommands() {
       row({ dependencyMutation })), row({ revision, dependencyReply: opt(dependencyReply) })),
     "todo.write": todos(workScope, row({ ...todoAction, title: label, status: id })),
     "todo.review": todos(workScope, review),
-    "todo.resolve": todos(workScope, row(todoAction)),
+    // CONNECT v16. Take back the dismissal that made this revision.
+    "todo.resolve": todos(workScope, row({ ...todoAction, reopen: opt(lit(true)) })),
     "todo.batch": todos(workScope, row({ items: array(row(todoAction), 200, 1) })),
     "todo.check": todos(workScope, row({ ...todoAction, checked: bool })),
     "todo.project": todos(workScope, row({ ...todoAction, projectKey: id })),
@@ -1637,15 +1885,17 @@ function buildCommands() {
       automatedInitiator: opt(bool), continuation: opt(row({
         backend: opt(nativeBackend), model: opt(id), reasoningEffort: opt(id), executionMode: opt(one("default", "auto")),
         summaryMode: opt(one("agent", "digest")), instructions: opt(body), runningPolicy: opt(one("wrap_up", "wait", "stop")),
+        fullAccess: opt(lit(true)),
       })),
     }), handoffResult),
     "handoff.import": receiveHandoff(ownerTarget, row({
-      handoffId: id, file: pushedFile, targetRepositoryPath: opt(text(4096, 1)), automatedInitiator: opt(bool),
+      handoffId: id, file: pushedFile(u32), targetRepositoryPath: opt(text(4096, 1)), automatedInitiator: opt(bool),
     }), handoffResult),
     "messaging.deliver": deliver(destination, row({ ...message, delivery: opt(row({ context: originalContext, action: deliveryAction })) }),
       row({ revision, reply: opt(destinationReply) })),
     "file.push": command(2, 512n)(ownerTarget, row({ ref: row({ ...resourceIdentity, purpose: lit("filePush") }) }),
-      pushedFile),
+      // resource.prepare requires CORE_BULK_WINDOW for the second size range.
+      pushedFile(union(u32, integer(2 ** 32, Number.MAX_SAFE_INTEGER)))),
     "messaging.exportOriginal": deliver(originalContext, row({ attachmentId: id, receiptId: id }), original),
     "pty.rename": shell(terminal, row({ lease: id, name: label })),
     "messaging.upload": deliver(destination, ref),
@@ -1673,17 +1923,17 @@ function buildCommands() {
     "checkout.delegate": checkout(allocation, row({ delegate: peer, authorityAction: opt(checkoutAction) }), union(allocation, checkoutOutcome)),
   });
   const administration = () => ({
-    "admin.reloadMcp": host(ownerTarget, row({ reloadThread: opt(threadKey) })),
-    "admin.launch": host(ownerTarget, row({ applicationId: id, launch: opt(row({
+    "admin.reloadMcp": host(viewerOwnerTarget, row({ reloadThread: opt(threadKey) })),
+    "admin.launch": host(viewerOwnerTarget, row({ applicationId: id, launch: opt(row({
       kind: one("editor", "terminal"), targetPath: label, targetLine: opt(u32), targetColumn: opt(u32),
     })) })),
     "admin.trust": host(project, row({ enabled: bool, trust: opt(row({ configPath: opt(label) })) }),
       row({ revision, trustResult: opt(row({ projectPath: label, configPath: opt(label), trusted: bool })) })),
-    "admin.icon": host(ownerTarget, row({ icon: id, assignment: opt(override) }),
+    "admin.icon": host(viewerOwnerTarget, row({ icon: id, assignment: opt(override) }),
       row({ revision, assignments: opt(array(row({ ...assignment, icon: one(...CELESTIAL_ICON_IDS) }), 256)) })),
-    "admin.name": host(ownerTarget, row({ shortName: id, assignment: opt(override) }),
+    "admin.name": host(viewerOwnerTarget, row({ shortName: id, assignment: opt(override) }),
       row({ revision, entries: opt(array(row({ ...assignment, basis: label, shortLabel: label }), 256)) })),
-    "admin.intake": host(ownerTarget, row({ peerId: peer, intake: opt(row({
+    "admin.intake": host(viewerOwnerTarget, row({ peerId: peer, intake: opt(row({
       requestId: id, request: body, directoryKey: opt(label), input: opt(body),
     })), resources: opt(resources) }), row({ revision, intakeResult: opt(intakeResult) })),
     "admin.peerPolicy": host(ownerTarget, row({
@@ -1711,6 +1961,11 @@ function buildCommands() {
       ownerWork.operatorRespondRequest, ownerWork.operatorRespondReply),
     "research.apply": investigate(ownerTarget, ownerWork.researchApplyRequest, ownerWork.researchApplyReply),
     "notifications.change": operate(ownerTarget, ownerWork.notificationsChangeRequest, ownerWork.notificationsChangeReply),
+    // A binding ID joins its conversation key and its thread, so it can
+    // outgrow the 512 bytes either part may have.
+    "messaging.unbind": unbind(threadKey, row({ bindingId: text(1024, 1), connectionId: opt(text(1024, 1)) }),
+      row({ outcome: one("revoked", "not_found"), notifiedPlatform: bool })),
+    "setup.decide": operate(ownerTarget, ownerWork.setupDecideRequest, ownerWork.setupDecideReply),
   });
   return { ...placementCommands(), ...turnCommands(), ...workspaceCommands(), ...administration() };
 }
@@ -1760,10 +2015,15 @@ function commandRecords<K extends string, T extends Schema, I extends Schema, R 
     acceptedAtMs: u64, updatedAtMs: u64, expiresAtMs: u64,
     queueEntryId: opt(id), result: opt(result), outcome: opt(one("completed", "failed", "cancelled")),
     tag: lit(tag), target, snapshot: replayCursor,
-  }), "owner receipt lifecycle", v =>
-    (v.state === "completed") === (v.outcome !== undefined)
-    && v.acceptedAtMs <= v.updatedAtMs && v.updatedAtMs <= v.expiresAtMs
-    && (tag !== "turn.queue" || v.queueEntryId !== undefined));
+  }), "owner receipt lifecycle", v => {
+    const r = v as { result?: unknown; target?: unknown };
+    return (v.state === "completed") === (v.outcome !== undefined)
+      && v.acceptedAtMs <= v.updatedAtMs && v.updatedAtMs <= v.expiresAtMs
+      && (tag !== "turn.queue" || v.queueEntryId !== undefined)
+      && (tag !== "turn.start" || !r.result || typeof r.result !== "object" || !("refusalReason" in r.result)
+        || (v.outcome === "cancelled" && typeof r.target === "object" && r.target !== null
+          && "refusalReason" in r.target && (r.target as { refusalReason?: unknown }).refusalReason === true));
+  });
   return { dispatch, lookup, receipt };
 }
 
@@ -1808,7 +2068,181 @@ const imageCalls = {
   }), "one aligned piece", v => v.offset % connectImagePiece === 0
     && v.data.length === Math.min(connectImagePiece, v.length - v.offset)), row({ complete: bool })],
 } as const;
+// CONNECT v11, on verified phone ingress, for any computer. One computer's
+// share of the action inbox: a page of what waits on the operator, everything
+// about one item, and the operator's decision on a request. A to-do's own
+// action still runs through the v7 commands.
+const inboxKey = text(1024, 1), inboxText = text(3 * 65536);
+const inboxProjectKey = text(64, 1);
+export const inboxPageLimit = 50;
+const inboxItem = row({
+  key: inboxKey, kind: one("approval", "mcp-approval", "mcp-input", "questionnaire", "question", "dependency", "todo"),
+  label: units(80), title: units(200), detail: opt(units(200)),
+  // The owner's record of when the item opened. It never follows the thread.
+  openedAtMs: u53,
+  backend: id, threadId: id, threadTitle: opt(units(160)), project: opt(inboxProjectKey),
+  // Its turn is paused until this is answered.
+  blocking: opt(lit(true)),
+  // An answer was accepted and has not reached the thread yet.
+  answered: opt(lit(true)),
+});
+const inboxPosition = row({ openedAtMs: u53, key: inboxKey });
+const inboxSection = row({ kind: one("text", "code", "diff", "fact", "warning"), label: opt(inboxText), text: inboxText });
+const inboxChoice = row({
+  id: inboxKey, label: inboxText, effect: one("allow", "decline", "cancel"), role: one("primary", "decline", "other"),
+});
+const inboxField = row({
+  id: inboxKey, label: inboxText, description: opt(inboxText), kind: one("text", "number", "boolean", "single", "multi"),
+  required: opt(lit(true)), options: opt(array(row({
+    value: inboxText, label: inboxText, description: opt(inboxText), preview: opt(inboxText),
+  }), inboxLimits.options, 1)),
+  other: opt(lit(true)), secret: opt(lit(true)), value: opt(array(inboxText, 256)),
+});
+const inboxRequest = row({
+  title: inboxText, sections: array(inboxSection, inboxLimits.sections), fields: array(inboxField, inboxLimits.fields), choices: array(inboxChoice, 128),
+  note: opt(units(400)),
+});
+const inboxTodo = row({
+  todo: connectTodoRow, sections: array(inboxSection, 64),
+  // The whole prompt, and the hash that the v7 start command repeats.
+  prompt: opt(inboxText), promptHash: opt(digest),
+});
+const inboxCalls = {
+  list: [
+    row({
+      tag: lit("list"), oldestFirst: opt(lit(true)), projects: opt(array(inboxProjectKey, 64, 1)),
+      after: opt(inboxPosition), limit: opt(integer(1, inboxPageLimit)),
+    }),
+    row({
+      items: array(inboxItem, inboxPageLimit), next: opt(inboxPosition),
+      // Everything the filter matches, not just this page.
+      total: u32, revision: bytes(8, 8),
+      projects: array(row({
+        key: inboxProjectKey, label: units(100), repositoryKeys: array(text(512, 1), 8), count: u32,
+      }), 64),
+      // Items this phone cannot open, and whether requests were left out
+      // because this link may not answer them.
+      hidden: opt(u32), withheld: opt(lit(true)),
+    }),
+  ],
+  item: [
+    row({ tag: lit("item"), key: inboxKey }),
+    refine(row({ item: inboxItem, digest, request: opt(inboxRequest), todo: opt(inboxTodo) }), "one kind of item",
+      v => (v.item.kind === "todo") === !!v.todo && !v.request === !!v.todo),
+  ],
+  decide: [
+    row({
+      tag: lit("decide"), requestId: id, key: inboxKey, digest, choice: inboxKey,
+      answers: opt(array(row({
+        id: inboxKey, values: array(text(inboxLimits.answerBytes), inboxLimits.options), text: opt(text(inboxLimits.answerBytes)),
+      }), inboxLimits.fields, 1)),
+    }),
+    row({ outcome: one("answered", "replied", "dismissed") }),
+  ],
+} as const;
+type InboxCalls = typeof inboxCalls;
+export type InboxCall = { [K in keyof InboxCalls]: Infer<InboxCalls[K][0]> }[keyof InboxCalls];
+export type InboxReply<K extends keyof InboxCalls> = Infer<InboxCalls[K][1]>;
+export type InboxWireItem = Infer<typeof inboxItem>;
+export function encodeInboxReply<K extends keyof InboxCalls>(tag: K, value: InboxReply<K>): DetCbor {
+  return encodeValue(inboxCalls[tag][1] as unknown as Schema<InboxReply<K>>, value);
+}
+export function decodeInboxReply<K extends keyof InboxCalls>(tag: K, value: DetCbor): InboxReply<K> {
+  return decodeValue(inboxCalls[tag][1] as unknown as Schema<InboxReply<K>>, value);
+}
+export function encodeInboxCall(value: InboxCall): DetCbor {
+  return encodeValue(inboxCalls[value.tag][0] as unknown as Schema<InboxCall>, value);
+}
+
+// CONNECT v13: a phone reads a picture of a message it can read, in pieces
+// that fit its frames. It names the picture as the history did, never a file.
+const pictureType = one("image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/bmp", "image/svg+xml");
+export type ConnectPictureType = Infer<typeof pictureType>;
+export const connectPictureTypes: ReadonlySet<string> = new Set<ConnectPictureType>([
+  "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/bmp", "image/svg+xml",
+]);
+const pictureCall = [
+  refine(row({
+    tag: lit("get"), thread: threadKey, message: id, ref: bytes(16, 16), size: one("preview", "full"), offset: u32,
+  }), "one aligned piece", v => v.offset % connectImagePiece === 0),
+  refine(row({
+    digest, mediaType: pictureType, length: integer(1, 0xffffffff), data: bytes(connectImagePiece, 1),
+    // A smaller copy. Without it a preview is already the whole picture.
+    reduced: opt(lit(true)),
+  }), "one piece of the picture", v => v.data.length <= v.length),
+] as const;
+export type PictureCall = Infer<(typeof pictureCall)[0]>;
+export type PicturePiece = Infer<(typeof pictureCall)[1]>;
 export type ImageCall = Infer<(typeof imageCalls)["check"][0]> | Infer<(typeof imageCalls)["put"][0]>;
+
+// CONNECT v15: one live voice call between a phone and the computer it is
+// paired with. Only the offer, the answer, words and events go here. Audio
+// goes straight between the phone and the voice service.
+const voiceCallId = text(64, 8), voiceSdp = text(32768, 1);
+const voiceThread = row({
+  // Absent for the gateway's own threads.
+  owner: opt(peer), computer: units(100), backend: id, threadId: id, title: units(200),
+  running: opt(lit(true)), unread: opt(lit(true)), waiting: opt(lit(true)),
+});
+const voiceAsk = row({
+  // Names one read-back. The same request asked again has another number.
+  ask: u32, owner: opt(peer), computer: units(100), backend: id, threadId: id, title: units(200),
+  key: inboxKey, question: units(2000),
+  // `reading` and `listening` can end in a spoken yes. `tap` never does.
+  state: one("reading", "listening", "tap", "deciding", "allowed", "declined", "closed"), note: opt(units(240)),
+});
+export const voiceEndReasons = ["ended", "replaced", "lost-phone", "access", "service", "backend", "muted", "gateway"] as const;
+const voiceEvent = tagged("kind", 1, [
+  ["answer", row({ kind: lit("answer"), sdp: voiceSdp })],
+  ["live", row({ kind: lit("live") })],
+  ["said", row({ kind: lit("said"), role: one("user", "assistant"), text: units(4000), done: opt(lit(true)) })],
+  ["thinking", row({ kind: lit("thinking"), active: bool })],
+  ["tool", row({
+    kind: lit("tool"), use: u32, tool: units(80), state: one("running", "done", "failed"), target: opt(units(160)), computer: opt(units(100)),
+  })],
+  ["threads", row({ kind: lit("threads"), title: units(80), threads: array(voiceThread, 50), more: opt(lit(true)) })],
+  ["open", row({ kind: lit("open"), thread: voiceThread })],
+  ["ask", row({ kind: lit("ask"), ask: voiceAsk })],
+  ["ended", row({ kind: lit("ended"), reason: one(...voiceEndReasons), detail: opt(units(240)) })],
+] as const);
+export type VoiceEvent = Infer<typeof voiceEvent>;
+export type VoiceThread = Infer<typeof voiceThread>;
+export type VoiceAsk = Infer<typeof voiceAsk>;
+const voiceCalls = {
+  // Asked before the microphone. A reason other than `ready` names what to fix.
+  status: [row({ tag: lit("status") }), row({
+    state: one("ready", "busy", "old-codex", "signed-out", "unavailable"), acts: opt(lit(true)), detail: opt(units(240)),
+  })],
+  // Repeating a start is harmless. A new call ends this phone's previous one.
+  start: [row({ tag: lit("start"), call: voiceCallId, sdp: voiceSdp, approvals: opt(lit(true)) }), empty],
+  // `line` counts the phone's connections in this call. What a broken one still
+  // delivers must not undo what a later one said.
+  // `after` is the last event the phone handled. Anything later comes again.
+  pull: [row({ tag: lit("pull"), call: voiceCallId, line: u32, after: u32 }), row({
+    events: array(row({ seq: integer(1, 0xffffffff), event: voiceEvent }), 64),
+  })],
+  // What only the phone knows, in the order it happened there.
+  push: [refine(row({
+    tag: lit("push"), call: voiceCallId, line: u32, speaking: opt(bool), hearing: opt(bool), muted: opt(bool), visible: opt(bool),
+    viewing: opt(row({ owner: opt(peer), thread: opt(threadKey) })), text: opt(text(8000, 1)), dismiss: opt(u32),
+    // The person can turn spoken approvals on or off during a call.
+    approvals: opt(bool),
+  }), "one change", v => ["speaking", "hearing", "muted", "visible", "viewing", "text", "dismiss", "approvals"]
+    .filter(name => (v as Record<string, unknown>)[name] !== undefined).length === 1), empty],
+  end: [row({ tag: lit("end"), call: voiceCallId }), empty],
+} as const;
+type VoiceCalls = typeof voiceCalls;
+export type VoiceCall<K extends keyof VoiceCalls = keyof VoiceCalls> = { [T in K]: Infer<VoiceCalls[T][0]> }[K];
+export type VoiceReply<K extends keyof VoiceCalls> = Infer<VoiceCalls[K][1]>;
+export function encodeVoiceCall(value: VoiceCall): DetCbor {
+  return encodeValue(voiceCalls[value.tag][0] as unknown as Schema<VoiceCall>, value);
+}
+export function encodeVoiceReply<K extends keyof VoiceCalls>(tag: K, value: VoiceReply<K>): DetCbor {
+  return encodeValue(voiceCalls[tag][1] as unknown as Schema<VoiceReply<K>>, value);
+}
+export function decodeVoiceReply<K extends keyof VoiceCalls>(tag: K, value: DetCbor): VoiceReply<K> {
+  return decodeValue(voiceCalls[tag][1] as unknown as Schema<VoiceReply<K>>, value);
+}
 export const reset = row({ subId: u32, current: replayCursor, reasonCode: u16 });
 export const close = row({ subId: u32, reasonCode: opt(u16) });
 export function eventBatch<T>(event: Schema<T>) {
@@ -1833,6 +2267,14 @@ export function replayDecision(applied: ReplayCursor | undefined, batch: { epoch
 }
 
 type Streaming = "unary" | "server_stream" | "duplex_lane4" | "bulk_lane5";
+/** The origin of an agent's request, wherever its command carries it. */
+export function attributedOrigin(input: object): Infer<typeof attribution> | undefined {
+  const { scheduleWrite: write, replacement, messageOrigin } = input as {
+    scheduleWrite?: Infer<typeof scheduleWrite>; replacement?: Infer<typeof attribution>; messageOrigin?: Infer<typeof attribution>;
+  };
+  return write?.turn?.messageOrigin ?? replacement ?? messageOrigin;
+}
+
 interface Gate {
   requiresConnectIngress?: boolean;
   requiresConnectOwner?: boolean;
@@ -1917,6 +2359,16 @@ function buildRegistry() {
       let requiredGrantScopes = mask;
       if (key === Id.THREAD_LIST) {
         const selected = listScope.parse(value.scope, "encode", []).value;
+        if (value.knownRange) {
+          if (selected.kind !== "lens" || selected.projection !== "full"
+            || !["inbox", "recents", "attention"].includes(selected.selector.lensId)
+            || !value.knownBaseline || value.cursor || value.anchor || value.resume || value.knownRev) {
+            throw new SchemaError("constraint", ["collection.read"], "retained full lens head");
+          }
+          return { additionalProfiles: [[ProfileId.THREADS_CORE, PWF3_LENS_RANGE_VERSION]] as const,
+            coreFeatureBits: CORE_NATIVE | Feature.CORE_COLLECTION_DELTA,
+            responseSchema: lensRangeResponse(value.knownRange, value.knownBaseline) };
+        }
         if ((selected.kind === "project" && selected.projectPicker) || (selected.kind === "archive" && selected.archiveLookup)) {
           if (selected.projection !== "full" || value.anchor || value.knownRev || value.knownBaseline || value.resume
             || (selected.kind === "project" && (selected.selector.projectKey !== "picker" || selected.selector.group))
@@ -1935,7 +2387,7 @@ function buildRegistry() {
           return {
             requiredGrantScopes: 3n, additionalProfiles: [[ProfileId.CONNECT, value.knownRev ? 3 : 2]] as const,
             allowedCallerRoles: gateways, requiresConnectOwner: true,
-            responseSchema: refine(collectionResponse(inventoryLinkRow, inventoryMetadata), "owner summaries", response =>
+            responseSchema: refine(collectionResponse(inventoryLinkRow, connectOwnerMetadata), "owner summaries", response =>
               !!response.metadata && (response.kind === 1
                 ? !!value.knownRev && sameValue(value.knownRev, response.collectionRev)
                 : response.kind === 3 && response.items.length <= (value.pageLimit ?? 50)
@@ -1982,6 +2434,11 @@ function buildRegistry() {
       } else if (key === Id.PROJECT_DIRS && (navigationVersion ?? 0) >= 5) {
         requiredGrantScopes = 3n;
         profileVersion = 5;
+        const selected = collections[Id.PROJECT_DIRS].scope.parse(value.scope, "encode", []).value;
+        if (selected.kind === "roots" && selected.launch) {
+          return { requiredGrantScopes, profileVersion, additionalProfiles: [[ProfileId.CONNECT, 10]] as const,
+            responseSchema: collectionResponse(connectLaunchProjectRow, connectLaunchMetadata) };
+        }
         projection = connectProjectRow;
         metadata = connectProjectsMetadata;
       } else if (key === Id.THREAD_TODOS && (navigationVersion ?? 0) >= 5) {
@@ -2027,7 +2484,14 @@ function buildRegistry() {
 
   register("thread.describe", 2, 1n, describe, detail, {}, request => ({ responseSchema: descriptionFor(request) }));
   register("thread.history", 2, 3n, history, portableHistory, {}, request =>
-    request.images ? { additionalProfiles: [[ProfileId.CONNECT, 9]], responseSchema: imageHistory }
+    request.steps ? { additionalProfiles: [[ProfileId.CONNECT, 14]], responseSchema: stepHistory }
+      : request.activity ? { additionalProfiles: [[ProfileId.CONNECT, 14]], responseSchema: activityHistory }
+      : request.pictures ? {
+      additionalProfiles: [[ProfileId.CONNECT, 13]], responseSchema: request.working ? pictureWorkingHistory : pictureHistory,
+    }
+      : request.working ? { additionalProfiles: [[ProfileId.CONNECT, 12]], responseSchema: workingHistory }
+      : request.images ? { additionalProfiles: [[ProfileId.CONNECT, 9]], responseSchema: imageHistory }
+      : request.earlierRevision ? { profileVersion: PWF3_EARLIER_TURNS_VERSION, responseSchema: latestHistoryWindow }
       : request.desktop ? { profileVersion: 4, responseSchema: historyWindow } : {});
   register("search.threads", 1, 3n, ownerSearchRequest, ownerSearchSummary, {
     profileVersion: 2, additionalProfiles: [[2, 5]], streaming: "server_stream", coreFeatureBits: Feature.CORE_RPC_CANCEL, streamItemSchema: ownerSearchHit,
@@ -2040,10 +2504,12 @@ function buildRegistry() {
   for (const tag of Object.keys(queries) as QueryTag[]) {
     const q = queries[tag];
     if (tag === "owner.watch") {
-      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag, profileVersion: 5 });
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag, profileVersion: 5 },
+        ({ selector }) => ownerInterestGate(selector.interest));
       continue;
     }
-    if (tag === "todo.cards" || tag === "operator.queue" || tag === "research.records" || tag === "notifications.inbox") {
+    if (tag === "todo.cards" || tag === "operator.queue" || tag === "research.records"
+      || tag === "notifications.inbox" || tag === "setup.proposals") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag, additionalProfiles: [[2, 5]] });
       continue;
     }
@@ -2082,7 +2548,14 @@ function buildRegistry() {
         selector.detailed ? { additionalProfiles: [[2, 5]] } : {});
       continue;
     }
-    if (tag === "git.preflight" || tag === "git.drift" || tag === "git.plan" || tag === "git.lock") {
+    if (tag === "git.preflight") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        "gitThread" in selector
+          ? { additionalProfiles: [[2, ("method" in selector || "bypassChecks" in selector) ? 11 : 5] as const] }
+          : {});
+      continue;
+    }
+    if (tag === "git.drift" || tag === "git.plan" || tag === "git.lock") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
         "gitThread" in selector ? { additionalProfiles: [[2, 5]] } : {});
       continue;
@@ -2099,9 +2572,24 @@ function buildRegistry() {
             ? { additionalProfiles: [[2, 5]] } : {});
       continue;
     }
-    if (tag === "messaging.platforms" || tag === "admin.applications" || tag === "admin.capture" || tag === "admin.load") {
+    if (tag === "admin.workspace") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
-        selector.observation ? { additionalProfiles: [[2, 5]] } : {});
+        selector.viewer
+          ? { additionalProfiles: [[2, 11]] as const, requiredGrantScopes: 3n }
+          : {});
+      continue;
+    }
+    if (tag === "messaging.platforms" || tag === "admin.applications" || tag === "admin.capture" || tag === "admin.load") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) => {
+        if ("viewer" in selector && selector.viewer) {
+          if (!selector.observation) throw new SchemaError("constraint", ["selector"], "viewer observation");
+          return {
+            additionalProfiles: [[2, tag === "admin.applications" ? 11 : 6]] as const,
+            requiredGrantScopes: tag === "admin.load" ? 1n : 3n,
+          };
+        }
+        return selector.observation ? { additionalProfiles: [[2, 5]] as const } : {};
+      });
       continue;
     }
     if (tag === "thread.skills" || tag === "model.recents" || tag === "files.recent") {
@@ -2111,7 +2599,8 @@ function buildRegistry() {
     }
     if (tag.startsWith("mcp.")) {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
-        "mcpDetails" in selector || "invocation" in selector ? { profileVersion: 5 } : {});
+        "mcpAuthorizationFailures" in selector ? { profileVersion: PWF3_MCP_AUTHORIZATION_FAILURES_VERSION }
+          : "mcpDetails" in selector || "invocation" in selector ? { profileVersion: 5 } : {});
       continue;
     }
     if (tag === "agent.memory" || tag === "rewind.preview") {
@@ -2144,9 +2633,10 @@ function buildRegistry() {
       continue;
     }
     if (tag === "tcp.servers") {
+      // THREADS_CORE v14. Only a viewer that asks can read the mark on a row.
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, {
         variant: tag, profileVersion: 3, additionalProfiles: [[2, 5]],
-      });
+      }, ({ selector }) => selector.shortLived ? { additionalProfiles: [[2, PWF3_SHORT_LIVED_SERVERS_VERSION]] } : {});
       continue;
     }
     if (tag === "tools.history" || tag === "tcp.services" || tag === "usage.pricing") {
@@ -2165,7 +2655,7 @@ function buildRegistry() {
     }
     if (tag === "navigation.workspace") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) => ({
-        ...(selector.pageIdentity && { additionalProfiles: [[2, 5] as const] }),
+        ...(selector.pageIdentity && { additionalProfiles: [[2, selector.ownerPageBase === undefined ? 5 : PWF3_PIN_PAGE_VERSION] as const] }),
         responseSchema: refine(queries[tag].result, "matching workspace page", page => !workspacePageError(selector, page)),
       }));
       continue;
@@ -2180,20 +2670,34 @@ function buildRegistry() {
     return "target" in input && attached(input.target);
   }
 
+  // These published rows name only Default and Auto. An owner before v6 must
+  // refuse the marker rather than run the thread with less access.
+  function asksFullAccess(input: object): boolean {
+    const marked = (row: unknown) => !!row && typeof row === "object" && "fullAccess" in row;
+    return ("launchpad" in input && marked(input.launchpad)) || ("continuation" in input && marked(input.continuation));
+  }
+
   for (const tag of Object.keys(commands) as CommandTag[]) {
     const { profileId, mask } = commands[tag];
     const { dispatch, lookup, receipt } = commandSchemas(tag);
     const additionalProfiles: Gate["additionalProfiles"] =
-      tag === "tcp.declareLink" || tag === "tcp.stopServer"
-      || tag === "todo.change" || tag === "operator.respond" || tag === "research.apply" || tag === "notifications.change" ? [[2, 5]] : tag === "factory.pr" ? [[5, 1]] : tag === "review.messaging" ? [[7, 1]] : [];
+      tag === "tcp.declareLink" || tag === "tcp.stopServer" || tag === "messaging.unbind"
+      || tag === "todo.change" || tag === "operator.respond" || tag === "research.apply"
+      || tag === "notifications.change" || tag === "setup.decide" ? [[2, 5]] : tag === "factory.pr" ? [[5, 1]] : tag === "review.messaging" ? [[7, 1]] : [];
     const shared = {
       variant: tag, additionalProfiles,
-      ...(tag === "tcp.stopServer" && { profileVersion: 3 }),
+      ...((tag === "tcp.stopServer" || tag === "messaging.unbind") && { profileVersion: 3 }),
       coreFeatureBits: tag === "pty.reattach" ? relayFeature : 0n,
     };
     function turnGate(target: object) {
       if (tag === "operator.respond" && "operatorAction" in target && target.operatorAction === "markSeen") {
         return { requiredGrantScopes: 3n };
+      }
+      if (tag === "turn.start" && "refusalReason" in target) {
+        if ("factoryAdmission" in target || "durableFiles" in target) {
+          throw new SchemaError("constraint", ["target"], "contact refusal target");
+        }
+        return { profileVersion: 10, requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_MESSAGING_MANAGE };
       }
       if (tag === "turn.start" && "durableFiles" in target) {
         if ("factoryAdmission" in target) throw new SchemaError("constraint", ["target"], "non-Factory file target");
@@ -2204,7 +2708,7 @@ function buildRegistry() {
         additionalProfiles: [[8, 1]] as const,
       } : undefined;
     }
-    register("command.dispatch", profileId, mask, dispatch, receipt, shared, v => {
+    const dispatchGate = (v: Infer<typeof dispatch>): Partial<Gate & Pick<Operation, "allowedCallerRoles">> => {
       if (tag === "operator.respond" && "operatorAction" in v.target
         && (!("kind" in v.typedInput) || v.target.operatorAction !== v.typedInput.kind)) {
         throw new SchemaError("constraint", ["target"], "matching operator action");
@@ -2212,6 +2716,18 @@ function buildRegistry() {
       if ((tag === "admin.membership" && "declaredRole" in v.typedInput)
         || (tag === "admin.peerPolicy" && ("assignedRole" in v.typedInput || "sequence" in v.typedInput))) {
         return { additionalProfiles: [[2, 5]] as const };
+      }
+      if (tag.startsWith("admin.") && "viewer" in v.target && v.target.viewer) {
+        const hasDesktopPayload =
+          (tag === "admin.reloadMcp" && "reloadThread" in v.typedInput && !!v.typedInput.reloadThread)
+          || (tag === "admin.launch" && "launch" in v.typedInput && !!v.typedInput.launch)
+          || ((tag === "admin.icon" || tag === "admin.name") && "assignment" in v.typedInput && !!v.typedInput.assignment)
+          || (tag === "admin.intake" && "intake" in v.typedInput && !!v.typedInput.intake);
+        if (!hasDesktopPayload) throw new SchemaError("constraint", ["typedInput"], "viewer desktop operation");
+        return {
+          additionalProfiles: [[2, 11]] as const,
+          requiredGrantScopes: attached(v.typedInput) ? 4n | 512n : 4n,
+        };
       }
       if ("dependencyMutation" in v.typedInput || "reloadThread" in v.typedInput) {
         return { additionalProfiles: [...additionalProfiles, [2, 5] as const] };
@@ -2226,6 +2742,9 @@ function buildRegistry() {
       if ("ensure" in v.typedInput || "attachment" in v.typedInput && tag === "directory.attach" || "detachment" in v.typedInput
         || "creationKey" in v.target || "cancelCreation" in v.typedInput) return { profileVersion: 5 };
       if ("backgroundThread" in v.typedInput) return { additionalProfiles: [[2, 5]] as const, requiredGrantScopes: mask | 4n };
+      if (tag === "git.squashMerge" && ("method" in v.typedInput || "bypassChecks" in v.typedInput)) {
+        return { additionalProfiles: [[2, 11]] as const };
+      }
       if ("gitThread" in v.target || "gitAction" in v.typedInput || (tag.startsWith("git.") && ("fingerprint" in v.typedInput
         || "watchCommand" in v.typedInput || "automation" in v.typedInput || "resolutions" in v.typedInput
         || "rememberMethod" in v.typedInput || "provider" in v.typedInput))) {
@@ -2248,6 +2767,14 @@ function buildRegistry() {
       if (tag === "schedule.upsert" && "scheduleWrite" in v.typedInput && v.typedInput.scheduleWrite) {
         const write = v.typedInput.scheduleWrite;
         const messaging = write.operation === "create" && write.origin === "messaging" && write.review?.todo;
+        if (write.turn?.messagingOrigin) {
+          const { messageOrigin, executionMode, approvalPolicy, sandbox, reviewFix, steerFallbackInputSource } = write.turn;
+          if (messageOrigin || executionMode || approvalPolicy || sandbox || reviewFix || steerFallbackInputSource
+            || (write.operation === "create" && write.origin !== "messaging")) {
+            throw new SchemaError("constraint", ["typedInput"], "one source and the thread's own access");
+          }
+          return { additionalProfiles: [[2, 8]] as const, requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_MESSAGING_MANAGE };
+        }
         return { additionalProfiles: [[2, 5]] as const, requiredGrantScopes: messaging ? mask | 2048n : mask };
       }
       if ("authorityAction" in v.typedInput || "placementInput" in v.typedInput) return { additionalProfiles: [[2, 5]] as const };
@@ -2269,14 +2796,38 @@ function buildRegistry() {
         || "modelOptions" in v.typedInput) return { profileVersion: 5 };
       if ("queueOptions" in v.typedInput || "reviewOptions" in v.typedInput || "reviewSource" in v.typedInput || "recoveryAction" in v.typedInput
         || "recoverNow" in v.typedInput || "compactDetails" in v.typedInput) return { profileVersion: 5 };
+      if ("messagingOrigin" in v.typedInput) {
+        if (["messageOrigin", "followUp", "executionMode", "approvalPolicy", "sandbox", "boundedStart", "factoryBuilderIsolation",
+          "durableFiles", "connectImages", "connectSteer"].some(key => key in v.typedInput)
+          // A steer that starts a turn would skip the access check of turn.start.
+          || ("fallback" in v.typedInput && v.typedInput.fallback !== "none")
+          || "factoryAdmission" in v.target || "durableFiles" in v.target) {
+          throw new SchemaError("constraint", ["typedInput"], "one source and the thread's own access");
+        }
+        return {
+          profileVersion: "refusalReason" in v.target ? 10 : 7,
+          requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_MESSAGING_MANAGE
+            | (attached(v.typedInput) ? Pwf3GrantScope.SCOPE_BLOB_WRITE : 0n),
+        };
+      }
       const gate = turnGate(v.target);
-      if ("connectImages" in v.typedInput) {
+      if ("connectImages" in v.typedInput || "connectSteer" in v.typedInput) {
         // Only a phone uploads this way. Another caller would name images
-        // that its owner never received.
+        // that its owner never received. Computers steer with turn.steer.
         if (gate || attached(v.typedInput)) throw new SchemaError("constraint", ["typedInput"], "one kind of attachment");
-        return { additionalProfiles: [[ProfileId.CONNECT, 9]] as const, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client] };
+        return { additionalProfiles: [[ProfileId.CONNECT, "connectSteer" in v.typedInput ? 12 : 9]] as const,
+          requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client] };
+      }
+      // Only a phone asks this way. Another computer's request would dismiss
+      // the card again on an owner that did not read the field.
+      if (tag === "todo.resolve" && "reopen" in v.typedInput) {
+        return { additionalProfiles: [[ProfileId.CONNECT, 16]] as const,
+          requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client] };
       }
       if (tag === "turn.start") {
+        if ("refusalReason" in v.target) {
+          throw new SchemaError("constraint", ["target"], "contact refusal requires messagingOrigin");
+        }
         const files = "durableFiles" in v.target;
         if (files !== ("durableFiles" in v.typedInput)) {
           throw new SchemaError("constraint", ["typedInput"], "matching durable file markers");
@@ -2286,25 +2837,58 @@ function buildRegistry() {
           return layout && typeof layout === "object" && "displayNames" in layout ? { ...gate, profileVersion: 5 } : gate;
         }
       }
-      if (!attached(v.typedInput)) return gate ?? {};
+      const access = asksFullAccess(v.typedInput) ? { profileVersion: 6 } : {};
+      if (!attached(v.typedInput)) return { ...access, ...gate };
       return {
+        ...access,
         requiredGrantScopes: (gate?.requiredGrantScopes ?? mask) | 512n | (profileId === 7 ? 1n : 0n),
         additionalProfiles: [...(gate?.additionalProfiles ?? additionalProfiles), [2, 2]],
       };
+    };
+    register("command.dispatch", profileId, mask, dispatch, receipt, shared, v => {
+      const gate = dispatchGate(v);
+      if (tag === "launchpad.materialize" && "pwragentOrigin" in v.typedInput) {
+        if ("messageOrigin" in v.typedInput) throw new SchemaError("constraint", ["typedInput"], "one launch origin");
+        return { ...gate, profileVersion: PWF3_LAUNCH_ORIGIN_VERSION };
+      }
+      if (tag === "file.push" && "ref" in v.typedInput) {
+        return { ...gate, coreFeatureBits: resourceFeatures(v.typedInput.ref) };
+      }
+      const origin = attributedOrigin(v.typedInput);
+      if (!origin?.causalMessagingSource && !origin?.causalMessagingAmbiguous) return gate;
+      if (origin.causalMessagingSource && origin.causalMessagingAmbiguous) {
+        throw new SchemaError("constraint", ["typedInput"], "one contact or an ambiguous one");
+      }
+      // An older owner would run the message without the contact's limits.
+      return {
+        ...gate, additionalProfiles: [...(gate.additionalProfiles ?? additionalProfiles), [2, 8]],
+        requiredGrantScopes: (gate.requiredGrantScopes ?? mask)
+          | (origin.causalMessagingSource ? Pwf3GrantScope.SCOPE_MESSAGING_MANAGE : 0n),
+      };
     });
     register("command.receipt", profileId, mask, lookup, receipt, shared, v =>
-      "creationKey" in v.target ? { profileVersion: 5 } : "gitThread" in v.target ? { additionalProfiles: [[2, 5]] as const } : turnGate(v.target) ?? {});
+      "creationKey" in v.target ? { profileVersion: 5 }
+        : "gitThread" in v.target ? { additionalProfiles: [[2, 5]] as const }
+          : "viewer" in v.target && v.target.viewer
+            ? { additionalProfiles: [[2, 11]] as const, requiredGrantScopes: 4n }
+            : turnGate(v.target) ?? {});
   }
 
   const bulk = { profileVersion: 2 };
-  function resourceGate(purpose: ResourceRef["purpose"], resume = false) {
+  // Earlier hops validate file.push receipts as u32. A reconnect may change
+  // routes between prepare, resume, commit and the one-shot delivery command.
+  function resourceFeatures(ref: { purpose: ResourceRef["purpose"]; length?: bigint }) {
+    return CORE_NATIVE | (ref.purpose === "filePush" && (ref.length ?? 0n) > 0xffffffffn ? Feature.CORE_BULK_WINDOW : 0n);
+  }
+  function resourceGate(ref: { purpose: ResourceRef["purpose"]; length?: bigint }, resume = false) {
+    const { purpose } = ref;
     const read = purpose === "filePull" || purpose === "transcriptMedia" || purpose === "preview";
     return {
       requiredGrantScopes: (read ? 256n : 512n)
         | (purpose === "transcriptMedia" || purpose === "preview" ? 3n : 0n)
         | (purpose === "messagingAttachment" ? 2049n : 0n),
       additionalProfiles: purpose === "messagingAttachment" ? [[7, 1]] as const : [],
-      coreFeatureBits: CORE_NATIVE | (resume ? Feature.CORE_BULK_RESUME : 0n),
+      coreFeatureBits: resourceFeatures(ref) | (resume ? Feature.CORE_BULK_RESUME : 0n),
     };
   }
 
@@ -2316,7 +2900,7 @@ function buildRegistry() {
       ["image", row({ kind: lit("image"), preview: opt(lit(true)) })],
     ] as const)),
   }), bulk, v => {
-    const gate = resourceGate(v.purpose);
+    const gate = resourceGate(v);
     if (v.direction === "download" && "url" in v.selector) {
       const { preview, offset, maxBytes, kind } = v.selector;
       if (v.purpose !== "transcriptMedia" || (preview && kind !== "image")
@@ -2331,22 +2915,23 @@ function buildRegistry() {
     ref: resourceRef, direction: one("upload", "download"), streamId: bindingId,
     verifiedOffset: u64, prefixDigest: opt(digest),
   }), "direction and verified prefix", v =>
-    (v.direction === "download") === !!(resourceGate(v.ref.purpose).requiredGrantScopes & 256n)
+    (v.direction === "download") === !!(resourceGate(v.ref).requiredGrantScopes & 256n)
     && v.verifiedOffset <= v.ref.length && (!v.verifiedOffset || !!v.prefixDigest));
   const opened = row({ acceptedOffset: u64, streamId: bindingId });
   register("resource.open", 2, 512n, open, opened,
     { ...bulk, streaming: "bulk_lane5", streamItemSchema: bytes(262144, 8) },
     v => ({
-      ...resourceGate(v.ref.purpose, !!v.verifiedOffset),
+      ...resourceGate(v.ref, !!v.verifiedOffset),
       responseSchema: refine(opened, "offset within resource", reply => reply.acceptedOffset <= v.ref.length),
     }));
   // A normal abort preserves a committed receipt for recovery. A failed
   // upload batch can explicitly surrender unclaimed staging reservations.
+  // Cleanup needs no delivery receipt, even on a downgraded route.
   register("resource.abort", 2, 512n, row({ ref: resourceRef, release: opt(lit(true)) }), status, bulk,
-    v => resourceGate(v.ref.purpose));
+    v => resourceGate({ purpose: v.ref.purpose }));
   for (const method of ["resource.status", "resource.commit"]) {
     register(method, 2, 512n, ref, method === "resource.commit" ? resourceRef : status, bulk,
-      v => resourceGate(v.ref.purpose));
+      v => resourceGate(v.ref));
   }
   for (const [method, profile, grant] of [["relay.pty", 10, 64n], ["relay.tcp", 11, 128n]] as const) {
     register(method, profile, grant, relay, relayed, {
@@ -2366,6 +2951,22 @@ function buildRegistry() {
       variant: tag, profileVersion: 9, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
     });
   }
+  for (const [tag, [request, response]] of Object.entries(inboxCalls)) {
+    register<unknown>("connect.inbox", ProfileId.CONNECT, tag === "decide" ? 15n : 3n, request, response, {
+      variant: tag, profileVersion: 11, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
+    });
+  }
+  // Reading a picture takes what reading its message takes.
+  register<unknown>("connect.image", ProfileId.CONNECT, 3n, ...pictureCall, {
+    variant: "get", profileVersion: 13, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
+  });
+  // Direct only, like connect.link. A phone that can only read may still talk.
+  // The gateway checks this phone's grant again for everything the voice does.
+  for (const [tag, [request, response]] of Object.entries(voiceCalls)) {
+    register<unknown>("connect.voice", ProfileId.CONNECT, 3n, request, response, {
+      variant: tag, profileVersion: 15, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
+    });
+  }
   register("events.subscribe", ProfileId.CONNECT, 3n,
     refine(subscription("dashboard", dashboardScope), "direct dashboard", v => !v.route), ack, {
       variant: "dashboard", lane: 3, streaming: "server_stream", profileVersion: 2, requiresConnectIngress: true,
@@ -2376,6 +2977,7 @@ function buildRegistry() {
   register("events.subscribe", 2, 1n, subscription("owner", watchScope), ack, {
     variant: "owner", profileVersion: 5, lane: 3, streaming: "server_stream", streamItemSchema: eventBatch(ownerEvent),
   }, request => ({
+    ...ownerInterestGate(request.scope.interest),
     streamItemSchema: eventBatch(refine(ownerEvent, "matching owner interest", event => event.interest === request.scope.interest)),
   }));
   subscribe("thread", 2, 3n, threadKey, threadEvent);
@@ -2405,7 +3007,11 @@ function buildRegistry() {
       variant: topic, lane: 3, streaming: "server_stream",
       streamItemSchema: eventBatch(union(...sources.map(op => op.responseSchema))),
     }, (v, navigationVersion) => {
-      const source = resolveOperation(method, encodeValue(scope, v.scope), v.route ? undefined : navigationVersion);
+      const request = encodeValue(scope, v.scope);
+      if (topic === "collection" && request instanceof Map && request.has(9)) {
+        throw new SchemaError("constraint", [method], "retained ranges are one-shot reads");
+      }
+      const source = resolveOperation(method, request, v.route ? undefined : navigationVersion);
       if (topic === "collection" && (source.requiresConnectIngress || source.requiresConnectOwner)) {
         throw new SchemaError("constraint", [method], "use dashboard subscription");
       }
@@ -2523,7 +3129,7 @@ export function validatePwf3Response(method: string, request: DetCbor, response:
     }
   }
   if (method === "collection.read" && response instanceof Map
-    && (response.get(1) === 2 || response.get(1) === 4) && !(features & Feature.CORE_COLLECTION_DELTA)) {
+    && (response.has(11) || response.get(1) === 2 || response.get(1) === 4) && !(features & Feature.CORE_COLLECTION_DELTA)) {
     throw new SchemaError("constraint", [method], "CORE_COLLECTION_DELTA");
   }
   return result;

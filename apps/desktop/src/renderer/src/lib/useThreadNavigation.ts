@@ -1350,6 +1350,27 @@ function hasPlaceholderThreadTitle(thread: NavigationThreadSummary): boolean {
   );
 }
 
+/**
+ * This runs for every directory on every accepted page. Most fields keep their
+ * reference between pages, so serialize only the ones that do not.
+ */
+function directorySummariesEqual(
+  left: NavigationDirectorySummary,
+  right: NavigationDirectorySummary
+): boolean {
+  const keys = new Set([...Object.keys(left), ...Object.keys(right)]) as Set<
+    keyof NavigationDirectorySummary
+  >;
+  for (const key of keys) {
+    const previous = left[key];
+    const next = right[key];
+    if (previous === next) continue;
+    if (typeof previous !== "object" || typeof next !== "object") return false;
+    if (JSON.stringify(previous) !== JSON.stringify(next)) return false;
+  }
+  return true;
+}
+
 export function reconcileLoadedNavigationRows(
   previous: NavigationLoadedRows | undefined,
   next: NavigationLoadedRows
@@ -1376,7 +1397,7 @@ export function reconcileLoadedNavigationRows(
         ? { gitStatus: previousDirectory.gitStatus }
         : {}),
     };
-    return previousDirectory && JSON.stringify(previousDirectory) === JSON.stringify(merged)
+    return previousDirectory && directorySummariesEqual(previousDirectory, merged)
       ? previousDirectory
       : merged;
   });

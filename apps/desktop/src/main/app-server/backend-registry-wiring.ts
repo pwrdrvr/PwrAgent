@@ -1370,7 +1370,10 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   const gatewayConnections = mcpConnectionService;
   if (gatewayConnections?.requestGatewayToolOperation) {
     mcpGatewayTools = new McpGatewayToolService({
-      connections: { requestGatewayToolOperation: (params) => gatewayConnections.requestGatewayToolOperation!(params) },
+      connections: {
+        requestGatewayToolOperation: (params) => gatewayConnections.requestGatewayToolOperation!(params),
+        observeGatewaySelection: (id, key) => gatewayConnections.observeGatewaySelection?.(id, key),
+      },
       selectedConnections: async (context) => {
         if (!ports.isLiveDynamicToolCall(context.backend, context)) {
           if (context.recheckScriptAccess) throw new ScriptToolError("CAPABILITY_DENIED");

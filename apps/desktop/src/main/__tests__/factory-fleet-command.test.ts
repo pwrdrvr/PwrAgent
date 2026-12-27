@@ -26,7 +26,10 @@ function make(options: { attested?: string; turnMaxUsd?: number; enrollment?: Fa
     readFactory: () => ({ enrollment: options.enrollment }),
     readSetup: async () => ({
       assignment: { attestedPlanDigest: options.attested ?? "plan-1" },
-      automation: { models: { repair: "m" }, turnMaxUsd: "turnMaxUsd" in options ? options.turnMaxUsd : 2 },
+      automation: {
+        models: { repair: "m" }, modelOptions: { repair: { reasoningEffort: "high" } },
+        turnMaxUsd: "turnMaxUsd" in options ? options.turnMaxUsd : 2,
+      },
       plan: { digest: "plan-1" },
     }) as unknown as Awaited<ReturnType<FactoryFleetCommandDeps["readSetup"]>>,
     localRepositoryKeys: async () => [REPO],
@@ -47,7 +50,7 @@ describe("enrolling this machine", () => {
     expect(await commands.command(enroll())).toEqual({ ok: true });
     expect(setEnrollment).toHaveBeenCalledWith({
       managers: [M5], grants: ["track_project", "pr_late"], dailySpendUsd: 10,
-      costs: { planDigest: "plan-1", models: { repair: "m" }, turnMaxUsd: 2 },
+      costs: { planDigest: "plan-1", models: { repair: "m" }, modelOptions: { repair: { reasoningEffort: "high" } }, turnMaxUsd: 2 },
     }, [REPO]);
   });
 

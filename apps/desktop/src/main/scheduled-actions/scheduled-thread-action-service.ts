@@ -547,11 +547,19 @@ export class ScheduledThreadActionService {
     request: UpdateScheduledThreadActionRequest,
   ): Promise<ScheduledThreadActionMutationResponse> {
     const current = this.requireAction(request.id);
-    if (request.turn) request = { ...request, turn: withOwnerTurnFlags(request.turn, current.turn?.steerFallbackInputSource, current.turn?.reviewFix) };
+    // A contact who edits the text of a waiting steer replaces its source.
+    const source = request.turn?.messageOrigin?.kind === "messaging" ? undefined : current.turn?.steerFallbackInputSource;
+    if (request.turn) request = { ...request, turn: withOwnerTurnFlags(request.turn, source, current.turn?.reviewFix) };
     if (request.review) request = { ...request, review: {
       ...request.review,
       todo: current.review?.todo,
       messagingSource: current.review?.messagingSource,
+      // Another machine never sees this choice, so its edits omit it. Keep it
+      // for the same reviewer; another one follows the thread.
+      cyberAccessProgram: request.review.cyberAccessProgram
+        ?? (request.review.reviewBackend === current.review?.reviewBackend && request.review.model === current.review?.model
+          ? current.review?.cyberAccessProgram
+          : undefined),
     } };
     const candidate = {
       ...current,
@@ -801,6 +809,7 @@ export class ScheduledThreadActionService {
           reasoningEffort: action.review.reasoningEffort,
           serviceTier: action.review.serviceTier,
           fastMode: action.review.fastMode,
+          cyberAccessProgram: action.review.cyberAccessProgram,
         }, true);
         const updated = response.status === "started"
           ? this.markReviewStarted(
@@ -1095,7 +1104,8 @@ export class ScheduledThreadActionService {
         // An unlock starts what the lock held without a new claim. Without
         // this the action stays held after its turn has started.
         ?? this.options.store.markHeldStarted(actionId, params.queueEntryId, turnId, this.now());
-    } else if (params.status === "failed") {
+    } else if (params.status === "failed" || (params.status === "cancelled" && typeof params.errorMessage === "string")) {
+      // The queue gives a reason only when it refused to send the message.
       updated = this.options.store.markFailed(
         actionId,
         typeof params.errorMessage === "string"

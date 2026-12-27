@@ -591,16 +591,12 @@ it("keeps Factory Autopilot semi-auto walkthrough actions bounded with zero writ
     // 3. Cancel client-side auto-merge -> 1 commit; duplicate cancel -> 0 commits.
     engine.applyEvent(projectKey, attached.run.id, { kind: "client_merge_cancelled", reason: "Cancelled by operator", at: ++clock });
     engine.applyEvent(projectKey, attached.run.id, { kind: "client_merge_cancelled", reason: "Cancelled by operator", at: ++clock });
-
-    // 4. Sync finalized thread spend -> 1 commit; unchanged spend poll -> 0 commits.
-    engine.applyEvent(projectKey, attached.run.id, { kind: "spend_recorded", totalSpendUsd: 1.85, at: ++clock });
-    engine.applyEvent(projectKey, attached.run.id, { kind: "spend_recorded", totalSpendUsd: 1.85, at: ++clock });
   });
 
-  expect(writes.commits).toBe(4);
+  expect(writes.commits).toBe(3);
   expectSqliteWriteBudget({
     scenario: "factory-autopilot-semi-auto-walkthrough",
-    note: "One commit each for snooze, arming client auto-merge, cancelling client auto-merge, and spend increase; zero commits on repeated unchanged polls or duplicate commands.",
+    note: "One commit each for snooze, arming client auto-merge, and cancelling client auto-merge; zero commits on repeated unchanged polls or duplicate commands.",
     writes,
   });
 });

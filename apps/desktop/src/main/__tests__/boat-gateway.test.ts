@@ -1,17 +1,22 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import type { AppServerPendingRequestNotification } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   boatSandboxStartAvailability,
   resolveMcpConnectionSetup,
 } from "@pwragent/shared/contracts/mcp-connections";
 import { BOAT_KEY_ARGS } from "../mcp-connections/boat-sign-in";
+import { BoatConnection } from "../mcp-connections/boat-connection";
 import { BOAT_TOOLS } from "../mcp-connections/boat-tools";
-import { McpConnectionGatewayService } from "../mcp-connections/mcp-connection-gateway-service";
+import { McpConnectionGatewayService, type McpConnectionGatewayServiceOptions } from "../mcp-connections/mcp-connection-gateway-service";
+import { ConnectionRpcClient } from "../mcp-connections/mcp-connection-rpc-client";
 import { McpConnectionRegistry } from "../mcp-connections/mcp-connection-registry";
 import type { McpStdioSecretVault } from "../mcp-connections/mcp-stdio-secret-vault";
 import { FAKE_HOST_KEY, fakeTunnelRuntime } from "./helpers/boat-tunnel-fake";
+import { createOverlayStoreMock, createTestDesktopBackendRegistry, MockBackendClient } from "./helpers/backend-registry-fixture";
+import { registryModules } from "../app-server/backend-registry-wiring";
 
 /**
  * Boat end to end through the gateway: a pasted key is checked and vaulted,
@@ -162,7 +167,10 @@ function toolArguments(name: string, sandboxId: string): Record<string, unknown>
   }
 }
 
-function harness(boat: { fetchFn: ReturnType<typeof fakeBoat>["fetchFn"]; sent: Sent[] } = fakeBoat()) {
+function harness(
+  boat: { fetchFn: ReturnType<typeof fakeBoat>["fetchFn"]; sent: Sent[] } = fakeBoat(),
+  readGatewaySelection: McpConnectionGatewayServiceOptions["readGatewaySelection"] = async () => [BOAT],
+) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "pwragent-boat-gateway-"));
   directories.push(directory);
   const registry = new McpConnectionRegistry({ configPath: path.join(directory, "config.toml") });
@@ -203,6 +211,7 @@ function harness(boat: { fetchFn: ReturnType<typeof fakeBoat>["fetchFn"]; sent: 
       savePwrSnapMcpCredential: vi.fn(async () => undefined),
     },
     leaseManager: null,
+    readGatewaySelection,
     fetchFn: boat.fetchFn,
     boatTunnelRuntime: tunnels.runtime,
     stdioSecrets,
@@ -220,14 +229,379 @@ function harness(boat: { fetchFn: ReturnType<typeof fakeBoat>["fetchFn"]; sent: 
   };
   const call = async (threadId: string | undefined, name: string, args: Record<string, unknown> = {}) => {
     const token = `token-${threadId ?? "settings"}`;
-    const grant = { connectionId: BOAT, ...(threadId === undefined ? {} : { threadId }) };
+    const grant = { connectionId: BOAT, ...(threadId === undefined ? {} : { threadId, backend: "codex" }) };
     internals.grants.set(token, grant);
     return await internals.dispatchBridgeOperation(token, grant, "tools/call", { name, arguments: args });
   };
   return { boat, call, registry, rows, service, stored, tunnels };
 }
 
+function nativeBridge(env: Record<string, string>) {
+  return new ConnectionRpcClient(env.PWRAGENT_MCP_CONNECTION_SOCKET!, env.PWRAGENT_MCP_CONNECTION_TOKEN!);
+}
+
 describe("Boat through the MCP gateway", () => {
+  it("keeps default Boat access when a Codex handoff lists tools before binding and resumes the bridge", async () => {
+    const overlayStore = createOverlayStoreMock();
+    const { boat, registry, rows, service } = harness(fakeBoat(), async (scope) =>
+      (await overlayStore.getThreadOverlayState(scope))?.mcpConnectionIds ?? []);
+    registry.setEnabled(BOAT, true);
+    registry.setSelectForNewThreads(BOAT, true);
+    const status = await service.connectBoat(KEY);
+    vi.spyOn(service, "listConnections").mockResolvedValue([status]);
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["thread/start", "thread/list", "turn/start"] },
+      threads: [{
+        id: "parent", title: "Parent", titleSource: "explicit", source: "codex", linkedDirectories: [], updatedAt: 1,
+      }],
+    });
+    const desktop = createTestDesktopBackendRegistry({
+      codexClient, overlayStore, mcpConnectionService: service,
+      createScratchProjectDirectory: async () => "/tmp/pwragent-boat-handoff",
+      threadTitleGenerationService: null,
+    });
+    onTestFinished(() => desktop.close());
+    const start = codexClient.startThread.bind(codexClient);
+    let initialToken: string | undefined;
+    vi.spyOn(codexClient, "startThread").mockImplementation(async (params) => {
+      const servers = params?.config?.mcp_servers as Record<string, { env?: Record<string, string> }>;
+      const name = Object.keys(servers).find((key) => servers[key]?.env?.PWRAGENT_MCP_CONNECTION_NAME === BOAT);
+      const server = name && servers[name];
+      if (!name || !server || !server.env) throw new Error("Missing native Boat bridge");
+      initialToken = server.env.PWRAGENT_MCP_CONNECTION_TOKEN;
+      const rpc = nativeBridge(server.env);
+      const listed = await rpc.request("tools/list", {}) as { tools: Array<{ name: string }> };
+      vi.spyOn(codexClient, "listMcpServers").mockResolvedValue([{
+        name, authStatus: "oAuth", tools: listed.tools.map((tool) => tool.name),
+      }]);
+      await expect(rpc.request("tools/call", { name: "account_status" })).resolves.toMatchObject({ isError: true });
+      return await start(params);
+    });
+    await desktop.publishLocalEvent({
+      backend: "codex",
+      notification: { method: "turn/started", params: { threadId: "parent", turnId: "turn", turn: { id: "turn" } } },
+    });
+    const response = await codexClient.emitRequest({
+      method: "item/tool/call",
+      params: {
+        threadId: "parent", turnId: "turn", callId: "handoff", requestId: "handoff",
+        namespace: "pwragent", tool: "handoff_task",
+        arguments: { task: "Check Boat availability", title: "Boat", workspaceMode: "none" },
+      },
+    } as AppServerPendingRequestNotification);
+    expect(response).toMatchObject({ success: true });
+    const scope = { backend: "codex", threadId: "thread-1" } as const;
+    const bound = await desktop.describeThreadMcpConnections(scope);
+    expect(bound).not.toHaveProperty("authorizationFailures");
+    expect(bound).toMatchObject({
+      connections: [{
+        connectionId: BOAT, configured: true, enabled: true, state: "ready", toolCount: BOAT_TOOLS.length,
+        sessions: { native: "ready", gateway: "not_started" },
+      }],
+    });
+    const resumed = await service.registerBridge(BOAT, scope.threadId, undefined, scope.backend);
+    expect(resumed.server.env.PWRAGENT_MCP_CONNECTION_TOKEN).toBe(initialToken);
+    const rpc = nativeBridge(resumed.server.env);
+    boat.sent.length = 0;
+    await expect(rpc.request("tools/call", { name: "account_status" })).resolves.toMatchObject({
+      structuredContent: { canStart: true },
+    });
+    await rpc.request("tools/call", { name: "create_sandbox" });
+    expect(rows).toMatchObject([{ ...scope, connectionId: BOAT, sandboxId: "bx_0" }]);
+    expect(boat.sent.filter(({ method }) => method === "POST")).toHaveLength(1);
+  });
+
+  it("reports a local Boat denial independently of selection, transport and account health", async () => {
+    const scope = { backend: "codex", threadId: "child" } as const;
+    const overlayStore = createOverlayStoreMock();
+    const select = (enabled: boolean) =>
+      overlayStore.setThreadMcpConnectionIds({ ...scope, connectionIds: enabled ? [BOAT] : [] });
+    const { boat, registry, service, stored } = harness(fakeBoat(), async (owner) =>
+      (await overlayStore.getThreadOverlayState(owner))?.mcpConnectionIds ?? []);
+    registry.setEnabled(BOAT, true);
+    await service.connectBoat(KEY);
+    const desktop = createTestDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }), overlayStore, mcpConnectionService: service,
+    });
+    onTestFinished(() => desktop.close());
+    const report = () => desktop.describeThreadMcpConnections(scope);
+    await select(true);
+    const bridge = await service.registerBridge(BOAT, scope.threadId, undefined, scope.backend);
+    const rpc = nativeBridge(bridge.server.env);
+    const call = () => rpc.request("tools/call", { name: "account_status" });
+    await rpc.request("tools/list", {});
+    await select(false);
+    boat.sent.length = 0;
+    await expect(call()).resolves.toMatchObject({ isError: true });
+    expect(boat.sent).toEqual([]);
+    const failure = {
+      connectionId: BOAT, displayName: "Boat", route: "native", reason: "not_selected", session: "ready",
+    };
+    // A stale native bridge can still issue requests after deselection.
+    // Diagnostics must not put it back into the saved selection.
+    await expect(report()).resolves.toMatchObject({ connections: [], authorizationFailures: [failure] });
+    const agent = registryModules(desktop).threadMcpConnections;
+    await expect(agent.handleAgentMcpConnectionRequest({
+      operation: "manage_mcp_connections", args: { action: "describe_thread" }, context: scope,
+    })).resolves.toMatchObject({ ok: true, data: { action: "describe_thread", authorizationFailures: [failure] } });
+    expect((await service.listConnections()).find(({ id }) => id === BOAT))
+      .toMatchObject({ state: "ready", configured: true, enabled: true });
+    await select(true);
+    await rpc.request("tools/list", {});
+    await expect(report()).resolves.toMatchObject({
+      connections: [{ connectionId: BOAT, state: "ready", sessions: { native: "ready" } }],
+      authorizationFailures: [failure],
+    });
+    await expect(call()).resolves.toMatchObject({ structuredContent: { canStart: true } });
+    expect(await report()).not.toHaveProperty("authorizationFailures");
+
+    // A real HTTP 401 from the fixture must follow the stored-key path,
+    // even when this exact bridge previously failed the local check.
+    await select(false);
+    await expect(call()).resolves.toMatchObject({ isError: true });
+    await select(true);
+    stored.set(BOAT, { BOAT_API_KEY: "boat_live_expired1234567890" });
+    await expect(call()).resolves.toMatchObject({ isError: true, content: [{ text: expect.stringContaining("rejected") }] });
+    const rejected = await report();
+    expect(rejected).not.toHaveProperty("authorizationFailures");
+    expect(rejected.connections).toMatchObject([{
+      connectionId: BOAT, state: "reauthorization_required", configured: false, sessions: { native: "ready" },
+    }]);
+    expect(JSON.stringify(rejected)).not.toContain("boat_live_");
+  });
+
+  it.each(["search_mcp_tools", "call_mcp_tool"])("reports a host denial before %s reaches the Boat broker", async (tool) => {
+    const scope = { backend: "codex", threadId: "worker" } as const;
+    const overlayStore = createOverlayStoreMock();
+    const select = (enabled: boolean) =>
+      overlayStore.setThreadMcpConnectionIds({ ...scope, connectionIds: enabled ? [BOAT] : [] });
+    const { registry, service, boat } = harness(fakeBoat(), async (owner) =>
+      (await overlayStore.getThreadOverlayState(owner))?.mcpConnectionIds ?? []);
+    registry.setEnabled(BOAT, true);
+    await service.connectBoat(KEY);
+    const codexClient = new MockBackendClient({ threads: [] });
+    const desktop = createTestDesktopBackendRegistry({ codexClient, overlayStore, mcpConnectionService: service });
+    onTestFinished(() => desktop.close());
+    registryModules(desktop).turnState.registerTurn("codex:worker:turn");
+    let next = 0;
+    const invoke = (name: string, args: Record<string, unknown>) => {
+      const callId = `boat-${++next}`;
+      return codexClient.emitRequest({
+        method: "item/tool/call",
+        params: { threadId: "worker", turnId: "turn", callId, requestId: callId, namespace: "pwragent", tool: name, arguments: args },
+      } as AppServerPendingRequestNotification);
+    };
+    const target = { query: "account_status", connectionId: BOAT };
+    await select(true);
+    const found = await invoke("search_mcp_tools", target);
+    expect(found).toMatchObject({ success: true });
+    const catalog = JSON.parse((found as { contentItems: Array<{ text: string }> }).contentItems[0]!.text);
+    const { schemaRevision } = catalog.tools.find((entry: { toolName: string }) => entry.toolName === "account_status");
+    await select(false);
+    const dispatch = vi.spyOn(service, "requestGatewayToolOperation");
+    boat.sent.length = 0;
+    const args = tool === "search_mcp_tools" ? target : {
+      connectionId: BOAT, toolName: "account_status", schemaRevision, arguments: {},
+    };
+    await expect(invoke(tool, args)).resolves.toMatchObject({ success: false });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(boat.sent).toEqual([]);
+    await expect(desktop.describeThreadMcpConnections(scope)).resolves.toMatchObject({
+      connections: [],
+      authorizationFailures: [{ connectionId: BOAT, route: "gateway", reason: "not_selected", session: "ready" }],
+    });
+    await select(true);
+    await expect(invoke("search_mcp_tools", target)).resolves.toMatchObject({ success: true });
+    expect(await desktop.describeThreadMcpConnections(scope)).not.toHaveProperty("authorizationFailures");
+    const key = JSON.stringify(["gateway", scope.backend, scope.threadId]);
+    const lateDenial = service.observeGatewaySelection(BOAT, key);
+    expect(lateDenial).toBeDefined();
+    await expect(invoke("search_mcp_tools", target)).resolves.toMatchObject({ success: true });
+    await lateDenial!();
+    expect(await desktop.describeThreadMcpConnections(scope)).not.toHaveProperty("authorizationFailures");
+  });
+
+  it("reports delegated Boat denial only on the monitor's current execution binding", async () => {
+    const { registry, service } = harness(fakeBoat(), async () => []);
+    registry.setEnabled(BOAT, true);
+    await service.connectBoat(KEY);
+    const delegated = {
+      selectionOwner: { backend: "claude", threadId: "parent" }, connectionIds: [BOAT], readOnly: true,
+    };
+    const scope = ["gateway", "codex", "worker"];
+    const monitor = await service.registerBridge(BOAT, JSON.stringify([...scope, delegated]));
+    const search = () => nativeBridge(monitor.server.env).request("gateway/tools/list", {});
+    const state = async (id = "worker", backend: "codex" | "claude" = "codex") =>
+      (await service.readThreadSessionStates(id, backend))[BOAT];
+    await expect(search()).rejects.toThrow("no longer selected");
+    expect(await state()).toMatchObject({ denied: ["gateway"] });
+    expect(await state("parent", "claude")).not.toHaveProperty("denied");
+    expect(await state("worker", "claude")).not.toHaveProperty("denied");
+    const resumed = await service.registerBridge(BOAT, JSON.stringify(scope));
+    expect(resumed.server.env.PWRAGENT_MCP_CONNECTION_TOKEN).not.toBe(monitor.server.env.PWRAGENT_MCP_CONNECTION_TOKEN);
+    await expect(search()).rejects.toThrow("no longer selected");
+    expect(await state()).not.toHaveProperty("denied");
+    monitor.revoke();
+    await expect(nativeBridge(resumed.server.env).request("gateway/tools/list", {})).rejects.toThrow("no longer selected");
+    expect(await state()).toMatchObject({ denied: ["gateway"] });
+  });
+
+  it("tracks the gateway selection check separately from native Boat access", async () => {
+    let selected = false;
+    const { registry, service } = harness(fakeBoat(), async () => selected ? [BOAT] : []);
+    registry.setEnabled(BOAT, true);
+    await service.connectBoat(KEY);
+    const gateway = await service.registerBridge(BOAT, JSON.stringify(["gateway", "codex", "child"]));
+    const native = await service.registerBridge(BOAT, "child", undefined, "codex");
+    const search = () => nativeBridge(gateway.server.env).request("gateway/tools/list", {});
+    const call = () => nativeBridge(native.server.env).request("tools/call", { name: "account_status" });
+    const state = async () => (await service.readThreadSessionStates("child", "codex"))[BOAT];
+    await expect(search()).rejects.toThrow("no longer selected");
+    expect(await state()).toEqual({ native: "not_started", gateway: "not_started", denied: ["gateway"] });
+    await expect(call()).resolves.toMatchObject({ isError: true });
+    expect(await state()).toMatchObject({ denied: ["native", "gateway"] });
+    selected = true;
+    await search();
+    expect(await state()).toEqual({ native: "ready", gateway: "ready", denied: ["native"] });
+    await call();
+    expect(await state()).toEqual({ native: "ready", gateway: "ready" });
+  });
+
+  it.each(["before", "after"] as const)("checks the live selection when native discovery runs %s binding", async (discovery) => {
+    const selected = new Set(["child"]);
+    const { boat, registry, service } = harness(fakeBoat(), async ({ backend, threadId }) =>
+      backend === "codex" && selected.has(threadId) ? [BOAT] : []);
+    registry.setEnabled(BOAT, true);
+    await service.connectBoat(KEY);
+    const bridge = await service.registerBridge(BOAT, undefined, undefined, "codex", true);
+    const rpc = nativeBridge(bridge.server.env);
+    if (discovery === "before") await rpc.request("describe", {});
+    bridge.bindThread("child");
+    if (discovery === "after") await rpc.request("describe", {});
+    await expect(rpc.request("tools/call", { name: "account_status" })).resolves.toMatchObject({
+      structuredContent: { canStart: true },
+    });
+    // Neither a cached grant nor a new-thread default overrides an explicit opt-out.
+    registry.setSelectForNewThreads(BOAT, true);
+    selected.clear();
+    boat.sent.length = 0;
+    for (const name of ["account_status", "create_sandbox"]) {
+      await expect(rpc.request("tools/call", { name })).resolves.toMatchObject({ isError: true });
+    }
+    expect(boat.sent).toHaveLength(0);
+  });
+
+  it("reports, authorizes and closes only the selected backend's native session", async () => {
+    const { boat, registry, service } = harness(fakeBoat(), async ({ backend }) => backend === "codex" ? [BOAT] : []);
+    registry.setEnabled(BOAT, true);
+    await service.connectBoat(KEY);
+    const codex = await service.registerBridge(BOAT, "same-id", undefined, "codex");
+    const rpc = nativeBridge(codex.server.env);
+    await rpc.request("tools/list", {});
+    const claude = await service.registerBridge(BOAT, "same-id", undefined, "claude");
+    const state = async (backend: "codex" | "claude") =>
+      (await service.readThreadSessionStates("same-id", backend))[BOAT]?.native;
+    expect(await state("claude")).toBe("not_started");
+    boat.sent.length = 0;
+    await expect(nativeBridge(claude.server.env).request("tools/call", { name: "account_status" }))
+      .resolves.toMatchObject({ isError: true });
+    expect(boat.sent).toHaveLength(0);
+    await service.closeThreadSessions("same-id", [BOAT], "claude");
+    expect(await state("codex")).toBe("ready");
+    expect(await state("claude")).toBe("not_started");
+    await expect(rpc.request("tools/call", { name: "account_status" }))
+      .resolves.toMatchObject({ structuredContent: { canStart: true } });
+  });
+
+  it("checks a resumed native thread even when its bridge is new and Boat defaults on", async () => {
+    const { boat, registry, service } = harness(fakeBoat(), async () => []);
+    registry.setEnabled(BOAT, true);
+    registry.setSelectForNewThreads(BOAT, true);
+    await service.connectBoat(KEY);
+    const bridge = await service.registerBridge(BOAT, "disabled", undefined, "codex");
+    const rpc = nativeBridge(bridge.server.env);
+    boat.sent.length = 0;
+    const automation = { backend: "codex", threadId: "agent", granted: true } as const;
+    expect(() => bridge.bindThread("disabled", automation)).toThrow("Invalid MCP automation binding");
+    await expect(rpc.request("tools/call", { name: "account_status", arguments: { automation } }))
+      .resolves.toMatchObject({ isError: true });
+    expect(boat.sent).toEqual([]);
+  });
+
+  it("does not transfer Boat access if the grant changes during the selection read", async () => {
+    const reading = Promise.withResolvers<void>();
+    const selected = Promise.withResolvers<string[]>();
+    const { boat, registry, service } = harness(fakeBoat(), async () => {
+      reading.resolve();
+      return await selected.promise;
+    });
+    registry.setEnabled(BOAT, true);
+    await service.connectBoat(KEY);
+    const bridge = await service.registerBridge(BOAT, "first", undefined, "codex");
+    boat.sent.length = 0;
+    const call = nativeBridge(bridge.server.env).request("tools/call", { name: "account_status" });
+    await reading.promise;
+    bridge.bindThread("second");
+    selected.resolve([BOAT]);
+    await expect(call).resolves.toMatchObject({ isError: true });
+    expect(boat.sent).toEqual([]);
+  });
+
+  it("discards a positive selection read if the bridge is revoked while it is pending", async () => {
+    const selected = Promise.withResolvers<string[]>();
+    const { registry, service } = harness(fakeBoat(), () => selected.promise);
+    registry.setEnabled(BOAT, true);
+    await service.connectBoat(KEY);
+    const bridge = await service.registerBridge(BOAT, "child", undefined, "codex");
+    const transport = vi.spyOn(BoatConnection.prototype, "createTransport");
+    onTestFinished(() => transport.mockRestore());
+    await nativeBridge(bridge.server.env).request("tools/list", {});
+    // Check the transport's authorization independently of socket teardown,
+    // which also cancels any outstanding tools/call on revoke.
+    const [readScope] = transport.mock.calls[0]!;
+    const pending = readScope();
+    bridge.revoke();
+    selected.resolve([BOAT]);
+    await expect(pending).resolves.toMatchObject({ role: "none" });
+  });
+
+  it.each([false, true])("keeps a broker-bound run's own sandboxes and its Agent's selection (run grant=%s)", async (granted) => {
+    let enabled = true;
+    const { boat, registry, rows, service } = harness(fakeBoat(), async ({ backend, threadId }) =>
+      enabled && backend === "claude" && threadId === "agent" ? [BOAT] : []);
+    registry.setEnabled(BOAT, true);
+    await service.connectBoat(KEY);
+    const bridge = await service.registerBridge(BOAT, undefined, undefined, "codex");
+    const rpc = nativeBridge(bridge.server.env);
+    await rpc.request("tools/list", {});
+    const broker = service as unknown as { dispatchBrokerOperation(op: string, params: unknown): Promise<unknown> };
+    await broker.dispatchBrokerOperation("broker/bind", {
+      token: bridge.server.env.PWRAGENT_MCP_CONNECTION_TOKEN, threadId: "run",
+      automation: { backend: "claude", threadId: "agent", granted },
+    });
+    expect(() => bridge.bindThread("other")).toThrow("Cannot rebind");
+    await rpc.request("tools/call", { name: "create_sandbox" });
+    expect(rows).toMatchObject([{ backend: "codex", threadId: "run", sandboxId: "bx_0" }]);
+    enabled = false;
+    boat.sent.length = 0;
+    await expect(rpc.request("tools/call", { name: "account_status" })).resolves.toMatchObject(
+      granted ? { structuredContent: { canStart: true } } : { isError: true },
+    );
+    expect(boat.sent.length > 0).toBe(granted);
+    const state = async () => (await service.readThreadSessionStates("run", "codex"))[BOAT];
+    expect(await state()).toEqual({
+      native: "ready", gateway: "not_started", ...(!granted ? { denied: ["native"] } : {}),
+    });
+    expect((await service.readThreadSessionStates("agent", "claude"))[BOAT]).not.toHaveProperty("denied");
+    // A run's allowance ends with the run. An ordinary resume may race
+    // cleanup of the old registration and must use the saved selection.
+    const resumed = await service.registerBridge(BOAT, "run", undefined, "codex");
+    expect(await state()).toEqual({ native: "not_started", gateway: "not_started" });
+    const ordinary = nativeBridge(resumed.server.env);
+    await expect(ordinary.request("tools/call", { name: "account_status" })).resolves.toMatchObject({ isError: true });
+    expect(resumed.server.env.PWRAGENT_MCP_CONNECTION_TOKEN).not.toBe(bridge.server.env.PWRAGENT_MCP_CONNECTION_TOKEN);
+  });
+
   it("stores a key only after Boat accepts it, and never hands it back", async () => {
     const { boat, service, stored } = harness();
 

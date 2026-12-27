@@ -5,8 +5,8 @@ import { LiveNavigationIndex, type NavigationViewerProjection } from "./live-nav
 import path from "node:path";
 import { createHash } from "node:crypto";
 import type { AppServerBackendScope, AppServerThreadSummary, LinkedDirectorySummary } from "@pwragent/shared/contracts/normalized-app-server";
-import type { NavigationDirectorySummary, NavigationIdentity, NavigationQueryRequest, NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
-import { buildPullRequestStatusKey, buildThreadIdentityKey, isAppServerBackendKind, NAVIGATION_INDEX_MAX_INPUT_BYTES, parseThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
+import type { NavigationDirectoryGitStatus, NavigationDirectorySummary, NavigationIdentity, NavigationQueryRequest, NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
+import { buildPullRequestStatusKey, buildThreadIdentityKey, NAVIGATION_INDEX_MAX_INPUT_BYTES, parseThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { navigationPathIdentity } from "@pwragent/shared/directory-navigation";
 import { isWorkspaceHandoffDirectory } from "@pwragent/shared/navigation-state";
 import {
@@ -21,20 +21,20 @@ import {
   readNavigationSidebarEnrichmentRows,
 } from "@pwragent/shared/navigation-query-events";
 import { getDesktopBackendRegistry, type DesktopBackendRegistry } from "./backend-registry";
-import { getLocalOpenQuestionThreadKeys } from "../operator-requests/operator-request-runtime";
+import { getLocalOpenQuestionThreadKeys } from "../operator-requests/open-question-thread-keys";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
-import { createThreadDependencyStorage } from "../storage/desktop-runtime-storage";
 import { createThreadSettlementReader } from "./thread-settlement-placement";
 export { isExplicitSettledPrRequest } from "@pwragent/owner-core/navigation-query-projection";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { hydrateMissingLinkedDirectoriesFromSiblingRepos } from "@pwragent/owner-core/codex-app-server/thread-directory-fallback";
 import { CODEX_THREAD_DISCOVERY_PAGE_SIZE } from "@pwragent/owner-core/codex-app-server/client";
-import { createNavigationQuerySnapshot, findLocalNavigationThread, navigationQuerySnapshotSharedThreads, navigationSettledThreadKeys, navigationSettledThreadResolver } from "@pwragent/owner-core/navigation-query-projection";
+import { compactNavigationDirectoryGitStatus, createNavigationQuerySnapshot, findLocalNavigationThread, navigationQuerySnapshotSharedThreads, navigationSettledThreadKeys, navigationSettledThreadResolver } from "@pwragent/owner-core/navigation-query-projection";
 import type { NavigationPrValidationScope, NavigationPullRequestProjection } from "@pwragent/owner-core/navigation-query-store";
 import { resolveScratchProjectsRoots } from "./scratch-projects";
 import { buildNavigationIndexMessagingBindings } from "../messaging/messaging-bindings-snapshot";
 import { readMessagingBindingsRevision } from "../messaging/named-messaging-bindings";
 import { attachNavigationPrCiWatchMarks } from "./navigation-pr-watch-marks";
+import { markHeldAndWaitingRows } from "./navigation-row-marks";
 import { NAVIGATION_RETAINED_BYTE_BUDGET, NavigationIndexReadPool, type NavigationIndexCheckpoint } from "./navigation-index-read-pool";
 import { isArchivePlanningQuery, navigationQueryShowsStacks } from "./navigation-query-stack-demand";
 export { isArchivePlanningQuery, navigationQueryShowsStacks };
@@ -50,10 +50,10 @@ import { listingDiagnostics } from "../diagnostics/listing-diagnostics";
 import { getMainLogger } from "../log";
 import { withCodexRequestActivity } from "../codex-app-server/request-activity";
 import { PR_METADATA_PRIORITY, SharedPrMetadataRead, type PrMetadataDemand } from "../pr-status/pr-metadata-process";
-import { getDesktopStackReader, StackReadObservation } from "../stacks/stack-reader";
+import { getDesktopStackReader, stackMemberships, StackReadObservation } from "../stacks/stack-reader";
 import type { StackCheckoutSource } from "../diagnostics/git-subprocess-diagnostics";
 import {
-  compactStackMembership, MAX_COMPACT_STACK_MEMBERSHIPS, STACK_DETAIL_REUSE_MS,
+  indexStackMembershipsByPosition, MAX_COMPACT_STACK_MEMBERSHIPS, STACK_DETAIL_REUSE_MS,
   type CompactStackMembership, type SelectedStackLayer, type StackSummary,
 } from "@pwragent/shared/stacks/stack-status";
 import { resolveLifecycleState, selectLeadPullRequest } from "@pwragent/shared/pull-request-rollup";
@@ -200,6 +200,7 @@ function stackInputEpoch(registry: DesktopBackendRegistry): { value: number } | 
 }
 
 type StackProjectionRecord = {
+  displayStackKeys?: NavigationQueryIndex["displayStackKeys"];
   stacks: StackSummary[];
   settledThreads: ReadonlySet<string>;
   prScope?: StackPrRelevanceScope;
@@ -597,6 +598,7 @@ function stripSidebarStackFields(index: NavigationQueryIndex): NavigationQueryIn
     ? createNavigationQuerySnapshot({
         ...index,
         stacks: undefined,
+        displayStackKeys: undefined,
         threads: index.threads.map((row) => {
           if (row.stackMemberships === undefined && row.stackLeadPrKey === undefined) return row;
           const { stackMemberships: _members, stackLeadPrKey: _lead, ...rest } = row;
@@ -717,7 +719,11 @@ export async function loadLocalNavigationQueryIndex(params: {
     const backend = params.backend ?? "all";
     if (registry.getStartupProviderRefreshStatus?.()?.state !== "checking") {
       const owner = liveOwners.get(registry);
-      const live = owner?.overlay === overlayStore ? owner.scopes.get(backend)?.reference.deref() : undefined;
+      const scope = owner?.overlay === overlayStore ? owner.scopes.get(backend) : undefined;
+      const live = scope?.reference.deref();
+      if (owner && scope && live) {
+        retainScopeOnRead(owner, backend, scope, live);
+      }
       const settled = live
         ? await waitForSidebarRead(live.readComplete(display), params.signal)
         : undefined;
@@ -966,6 +972,7 @@ async function readNavigationQueryIndex(
         const combined = createNavigationQuerySnapshot({
           ...viewerLocal,
           stacks: nativeStacks.stacks,
+          displayStackKeys: nativeStacks.displayStackKeys,
           threads,
         }, undefined, share ? nativeStacks : viewerLocal, previous());
         if (stackPrScope) stackPrScopes.set(combined, stackPrScope);
@@ -990,6 +997,7 @@ async function readNavigationQueryIndex(
       // a newer one must not replace it.
       if (!selectedStackDetail && epoch !== undefined && !((latestStackProjections.get(registry)?.epoch ?? -1) > epoch)) {
         latestStackProjections.set(registry, {
+          displayStackKeys: projected.displayStackKeys,
           stacks: projected.stacks ?? [], prScope, overlayStore, epoch, version: sourceVersion, completedAt: Date.now(),
           settledThreads: navigationSettledThreadKeys(local),
         });
@@ -1175,6 +1183,7 @@ function refreshSidebarStacks(read: SidebarStackRead, registry: DesktopBackendRe
       if (!isCurrent()) return;
       if (backend === "all" && startedEpoch !== undefined && owner.coverage?.state === "complete" && live.isCurrent(owner)) {
         latestStackProjections.set(registry, {
+          displayStackKeys: projection?.displayStackKeys,
           stacks: projection?.stacks ?? [], prScope, overlayStore: overlay, epoch: startedEpoch, version, completedAt: Date.now(),
           settledThreads: navigationSettledThreadKeys(owner),
         });
@@ -1372,7 +1381,7 @@ export function getNavigationDirectorySetAnnouncer(): NavigationDirectorySetAnno
 }
 
 type NavigationStackProjection = {
-  projection: Pick<NavigationQueryIndex, "threads" | "stacks"> | undefined;
+  projection: Pick<NavigationQueryIndex, "threads" | "stacks" | "displayStackKeys"> | undefined;
   prScope: StackPrRelevanceScope | undefined;
 };
 const activeStackReads = new Map<string, {
@@ -1508,21 +1517,22 @@ async function projectNavigationStacks(
   for (const row of rows) {
     for (const pr of row.prs) recordPr(pr);
   }
-  const validated = new Map<string, readonly PrSummary[]>(rows.map((row) => [
-    buildThreadIdentityKey(row.source, row.id), row.prs,
-  ]));
   // The successor can reuse witnessed Git results even if the row changed.
   // Keep this read alive once StackReader can start producing that evidence.
   onCheckoutStart?.();
-  const { stacks, catalogs } = await stackReader.read(rows, [], undefined,
+  const { stacks, catalogs, verifiedAttachments } = await stackReader.read(rows, [], undefined,
     (key) => registry.readStackThreadActivity?.(key) ?? Promise.resolve({}),
     new StackReadObservation({ ...demand, checkGitDemand: sidebar?.checkGitDemand, checkoutWaitChanged: sidebar?.checkoutWaitChanged },
-      { source, backend: sidebar?.backend }), async (row, attachmentDemand) => {
-      const prs = await registry.canonicalizeNavigationPullRequests(row.prs, attachmentDemand);
-      validated.set(buildThreadIdentityKey(row.source, row.id), prs);
-      return prs;
-    });
+      { source, backend: sidebar?.backend }), (row, attachmentDemand) =>
+      registry.canonicalizeNavigationPullRequests(row.prs, attachmentDemand));
   signal.throwIfAborted();
+  // Discovery candidates can include stale worktrees. Only explicit links
+  // survive without validation by the checkout that supplied this projection.
+  const validated = new Map<string, readonly PrSummary[]>();
+  for (const row of rows) {
+    const key = buildThreadIdentityKey(row.source, row.id);
+    validated.set(key, verifiedAttachments?.get(key) ?? row.prs.filter((pr) => pr.explicitlyAttached));
+  }
   let incompleteCatalog = false;
   for (const catalog of catalogs) {
     if (catalog.status === "unavailable") {
@@ -1548,30 +1558,35 @@ export function projectBoundNavigationStacks(
   threads: readonly NavigationThreadSummary[],
   stacks: readonly StackSummary[],
   prsByThread?: ReadonlyMap<string, readonly PrSummary[]>,
-): Pick<NavigationQueryIndex, "threads" | "stacks"> | undefined {
-  const localKeys = new Set(threads.filter((thread) => !thread.federation)
-    .map((thread) => buildThreadIdentityKey(thread.source, thread.id)));
-  const memberships = new Map<string, CompactStackMembership[]>();
-  const boundStacks: StackSummary[] = [];
-  for (const stack of stacks) {
-    if (!stack.layers.some((layer) => layer.thread && localKeys.has(layer.thread.key))) continue;
-    boundStacks.push(stack);
-    const detailRevision = stackRevision(stack);
-    const hasOpenPr = stack.layers.some((layer) => layer.pullRequest?.lifecycleState === "open");
-    for (const [offset, layer] of stack.layers.entries()) {
-      if (!layer.thread || !localKeys.has(layer.thread.key)) continue;
-      const entries = memberships.get(layer.thread.key) ?? [];
-      entries.push({ ...compactStackMembership(stack, offset + 1, hasOpenPr)!, detailRevision });
-      memberships.set(layer.thread.key, entries);
-    }
-  }
-  return memberships.size ? { stacks: boundStacks, threads: threads.map((thread) => {
+): Pick<NavigationQueryIndex, "threads" | "stacks" | "displayStackKeys"> | undefined {
+  const local = threads.filter((thread) => !thread.federation);
+  const attachments = prsByThread ?? new Map(local.map((thread) =>
+    [buildThreadIdentityKey(thread.source, thread.id), thread.prs ?? []]));
+  const memberships = stackMemberships(stacks, attachments);
+  const visible = new Map<StackSummary, CompactStackMembership[]>();
+  const displayStackKeys: Record<string, string[]> = {};
+  const rows = threads.map((thread) => {
     if (thread.federation) return thread;
     const key = buildThreadIdentityKey(thread.source, thread.id);
     const entries = memberships.get(key);
-    const preview = entries && previewStackMemberships(entries, prsByThread?.get(key) ?? thread.prs);
-    return preview ? { ...thread, ...preview } : thread;
-  }) } : undefined;
+    if (!entries) return thread;
+    const shared = new Set<string>();
+    const members = entries.map(({ stack, position }) => {
+      if (stack.layers[position - 1]?.thread?.key !== key) shared.add(stack.key);
+      let positions = visible.get(stack);
+      if (!positions) {
+        positions = indexStackMembershipsByPosition(stack);
+        visible.set(stack, positions);
+      }
+      return { ...positions[position - 1]!, detailRevision: stackRevision(stack) };
+    });
+    if (shared.size) displayStackKeys[key] = [...shared];
+    return { ...thread, ...previewStackMemberships(members, attachments.get(key) ?? thread.prs) };
+  });
+  return visible.size ? {
+    stacks: stacks.filter((stack) => visible.has(stack)), threads: rows,
+    ...(Object.keys(displayStackKeys).length ? { displayStackKeys } : {}),
+  } : undefined;
 }
 
 function previewStackMemberships(members: CompactStackMembership[], prs?: readonly PrSummary[]) {
@@ -1622,7 +1637,7 @@ export async function readNavigationStackLayers(ref: NavigationIdentity, signal?
   const registry = getDesktopBackendRegistry();
   const current = currentStackProjection(registry);
   if (current && !current.settledThreads.has(buildThreadIdentityKey(ref.backend, ref.threadId))) {
-    return projectSelectedStackLayers({ threads: [], directories: [], stacks: current.stacks }, ref);
+    return projectSelectedStackLayers({ threads: [], directories: [], stacks: current.stacks, displayStackKeys: current.displayStackKeys }, ref);
   }
   const index = await loadLocalNavigationQueryIndex({
     callerReason: "selected-stack-detail", archiveDisplay: true, includeStacks: true, stackDetailRef: ref, signal,
@@ -1632,7 +1647,8 @@ export async function readNavigationStackLayers(ref: NavigationIdentity, signal?
 
 export function projectSelectedStackLayers(index: NavigationQueryIndex, ref: NavigationIdentity) {
   const key = buildThreadIdentityKey(ref.backend, ref.threadId);
-  const stacks = (index.stacks ?? []).filter((stack) => stack.layers.some((layer) => layer.thread?.key === key));
+  const keys = new Set(index.displayStackKeys?.[key]);
+  const stacks = (index.stacks ?? []).filter((stack) => keys.has(stack.key) || stack.layers.some((layer) => layer.thread?.key === key));
   const revisions = stacks.map(stackRevision);
   return {
     count: stacks.reduce((total, stack) => total + stack.layers.length, 0),
@@ -1738,60 +1754,6 @@ async function buildLocalNavigationQueryIndex(params: {
   };
 }
 
-const NO_KEYS: ReadonlySet<string> = new Set();
-
-function readDependencyRowKeys(): { waiting: ReadonlySet<string>; review: ReadonlySet<string>; blocked: ReadonlySet<string> } {
-  const keys = (rows: Array<{ backend: string; threadId: string }>) => new Set(rows
-    .flatMap(({ backend, threadId }) => isAppServerBackendKind(backend) ? [buildThreadIdentityKey(backend, threadId)] : []));
-  try {
-    const store = createThreadDependencyStorage();
-    return {
-      waiting: keys(store.activeConsumers()),
-      review: keys(store.deliveryReviewConsumers()),
-      blocked: keys(store.operatorBlockedConsumers()),
-    };
-  } catch (error) {
-    // Rows keep no Continue After marks rather than failing the listing; the
-    // next dependency update re-reads.
-    navigationQueryLog.warn("Continue After row marks unavailable", { error: String(error) });
-    return { waiting: NO_KEYS, review: NO_KEYS, blocked: NO_KEYS };
-  }
-}
-
-/**
- * Marks this owner's rows with its turn queue's held messages, its active
- * Continue After registrations, its deliveries to review, and its
- * prerequisites held on the operator. A peer's row keeps the marks its
- * owner set. Rows whose marks are unchanged stay the same object.
- */
-function markHeldAndWaitingRows(rows: NavigationThreadSummary[], registry: DesktopBackendRegistry): NavigationThreadSummary[] {
-  const held = registry.getHeldQueuedTurnThreadKeys?.() ?? NO_KEYS;
-  const { waiting, review, blocked } = readDependencyRowKeys();
-  if (!held.size && !waiting.size && !review.size && !blocked.size
-    && !rows.some((thread) => thread.queueHeld || thread.dependencyWaiting || thread.dependencyReview || thread.dependencyBlocked)) return rows;
-  return rows.map((thread) => {
-    if (thread.federation) return thread;
-    const key = buildThreadIdentityKey(thread.source, thread.id);
-    const queueHeld = held.has(key);
-    const dependencyWaiting = waiting.has(key);
-    const dependencyReview = review.has(key);
-    const dependencyBlocked = blocked.has(key);
-    if (queueHeld === (thread.queueHeld === true) && dependencyWaiting === (thread.dependencyWaiting === true)
-      && dependencyReview === (thread.dependencyReview === true)
-      && dependencyBlocked === (thread.dependencyBlocked === true)) return thread;
-    const {
-      queueHeld: _held, dependencyWaiting: _waiting, dependencyReview: _review, dependencyBlocked: _blocked, ...rest
-    } = thread;
-    return {
-      ...rest,
-      ...(queueHeld ? { queueHeld: true as const } : {}),
-      ...(dependencyWaiting ? { dependencyWaiting: true as const } : {}),
-      ...(dependencyReview ? { dependencyReview: true as const } : {}),
-      ...(dependencyBlocked ? { dependencyBlocked: true as const } : {}),
-    };
-  });
-}
-
 async function decorateNavigationRows(rows: NavigationThreadSummary[], registry: DesktopBackendRegistry, signal?: AbortSignal) {
   const overlayStore = getDesktopOverlayStore();
   const bindings = await buildNavigationIndexMessagingBindings(rows);
@@ -1819,28 +1781,189 @@ async function projectDirectories(index: ReturnType<ReturnType<typeof getDesktop
   overlayStore: ReturnType<typeof getDesktopOverlayStore>, enrich: boolean, signal?: AbortSignal) {
   const directoryStatusCache = await overlayStore.readDirectoryGitStatusCache();
   signal?.throwIfAborted();
+  const compactedGitStatusByKey: Record<string, { gitStatus?: NavigationDirectoryGitStatus }> = {};
+  for (const [key, entry] of Object.entries(directoryStatusCache)) {
+    const gitStatus = compactNavigationDirectoryGitStatus(entry.gitStatus);
+    if (gitStatus) compactedGitStatusByKey[key] = { gitStatus };
+  }
   const withGitStatus: NavigationDirectorySummary[] = index.directories.map(
     (directory) => ({
       ...directory,
-      gitStatus: directoryStatusCache[directory.key]?.gitStatus,
+      gitStatus: compactedGitStatusByKey[directory.key]?.gitStatus,
     }),
   );
   if (!enrich) return { directories: withGitStatus };
   return resolveNavigationWorktreeProjects(withGitStatus, {
-    threads, signal, directoryOverlays: index.directoryOverlays, gitStatusByKey: directoryStatusCache,
+    threads, signal, directoryOverlays: index.directoryOverlays, gitStatusByKey: compactedGitStatusByKey,
   });
 }
 
-type LiveScope = { live?: LiveNavigationIndex; reference: WeakRef<LiveNavigationIndex>; bytes: number; unsubscribe: () => void };
-type LiveOwner = { overlay: ReturnType<typeof getDesktopOverlayStore>; scopes: Map<AppServerBackendScope, LiveScope> };
+const OVER_BUDGET_IDLE_MS = 60_000;
+
+type LiveIndexReference = Pick<WeakRef<LiveNavigationIndex>, "deref">;
+type LiveScope = {
+  live?: LiveNavigationIndex;
+  reference: LiveIndexReference;
+  bytes: number;
+  lastReadAt: number;
+  idleTimer?: ReturnType<typeof setTimeout>;
+  overBudgetDeadlineAt?: number;
+  unsubscribe: () => void;
+};
+type LiveOwner = {
+  overlay: ReturnType<typeof getDesktopOverlayStore>;
+  scopes: Map<AppServerBackendScope, LiveScope>;
+  seededScopes: Set<AppServerBackendScope>;
+};
 const liveOwners = new WeakMap<DesktopBackendRegistry, LiveOwner>();
 const liveVisibilityCheckpoints = new WeakMap<LiveNavigationIndex, number>();
 
+type LiveIndexRetentionTestSeam = {
+  budgetBytes?: number;
+  idleReleaseMs?: number;
+  now?: () => number;
+};
+let liveIndexRetentionSeam: LiveIndexRetentionTestSeam | undefined;
+
+function liveIndexRetainedBudget(): number {
+  return liveIndexRetentionSeam?.budgetBytes ?? NAVIGATION_RETAINED_BYTE_BUDGET;
+}
+
+function liveIndexIdleReleaseMs(): number {
+  return liveIndexRetentionSeam?.idleReleaseMs ?? OVER_BUDGET_IDLE_MS;
+}
+
+function liveIndexNow(): number {
+  return liveIndexRetentionSeam?.now?.() ?? Date.now();
+}
+
+function clearOverBudgetIdleRelease(scope: LiveScope): void {
+  if (scope.idleTimer) clearTimeout(scope.idleTimer);
+  scope.idleTimer = undefined;
+  scope.overBudgetDeadlineAt = undefined;
+}
+
+function scheduleOverBudgetIdleRelease(
+  owner: LiveOwner,
+  backend: AppServerBackendScope,
+  scope: LiveScope,
+  live: LiveNavigationIndex,
+  deadlineAt: number,
+): void {
+  const remainingMs = deadlineAt - liveIndexNow();
+  if (remainingMs <= 0) {
+    clearOverBudgetIdleRelease(scope);
+    if (scope.live === live) {
+      scope.live = undefined;
+      live.setTrayBudget(0);
+    }
+    return;
+  }
+  if (scope.idleTimer) clearTimeout(scope.idleTimer);
+  scope.overBudgetDeadlineAt = deadlineAt;
+  scope.idleTimer = setTimeout(() => {
+    if (owner.scopes.get(backend) !== scope) return;
+    clearOverBudgetIdleRelease(scope);
+    if (scope.live === live) {
+      scope.live = undefined;
+      live.setTrayBudget(0);
+    }
+  }, remainingMs);
+  scope.idleTimer.unref?.();
+}
+
+function retainScopeOnRead(
+  owner: LiveOwner,
+  backend: AppServerBackendScope,
+  scope: LiveScope,
+  live: LiveNavigationIndex,
+): void {
+  scope.lastReadAt = liveIndexNow();
+  if (scope.bytes <= 0) return;
+  const budget = liveIndexRetainedBudget();
+  if (scope.live === live && scope.bytes <= budget && scope.overBudgetDeadlineAt === undefined) return;
+  admitLiveIndex(owner, backend, live, scope.bytes);
+}
+
+/** Test-only seam to control live-index retention bounds without real GC timing. */
+export function setLiveIndexRetentionForTests(seam?: LiveIndexRetentionTestSeam): void {
+  liveIndexRetentionSeam = seam;
+}
+
+/** Test-only seam: expire any idle over-budget leases, then optionally simulate
+ * garbage collection of every scope not strongly retained. */
+export function collectUnretainedLiveIndexesForTests(
+  registry: DesktopBackendRegistry,
+  options?: { collect?: boolean },
+): number {
+  const owner = liveOwners.get(registry);
+  if (!owner) return 0;
+  const now = liveIndexNow();
+  let expired = 0;
+  for (const scope of owner.scopes.values()) {
+    if (scope.live && scope.overBudgetDeadlineAt !== undefined && now >= scope.overBudgetDeadlineAt) {
+      const live = scope.live;
+      clearOverBudgetIdleRelease(scope);
+      scope.live = undefined;
+      live.setTrayBudget(0);
+      expired += 1;
+    }
+  }
+  if (options?.collect === false) return expired;
+  let collected = 0;
+  for (const scope of owner.scopes.values()) {
+    if (!scope.live && scope.reference.deref()) {
+      scope.reference = { deref: () => undefined };
+      collected += 1;
+    }
+  }
+  return collected;
+}
+
+function disposeLiveOwner(owner: LiveOwner): void {
+  for (const scope of owner.scopes.values()) {
+    clearOverBudgetIdleRelease(scope);
+    scope.unsubscribe();
+    scope.reference.deref()?.close();
+  }
+}
+
+export function disposeLiveIndexesForTests(registry: DesktopBackendRegistry): void {
+  const owner = liveOwners.get(registry);
+  if (owner) disposeLiveOwner(owner);
+  liveOwners.delete(registry);
+}
+
+/** Test-only inspection of current live-index retention state for a registry. */
+export function inspectLiveIndexRetentionForTests(registry: DesktopBackendRegistry): Array<{
+  backend: AppServerBackendScope;
+  retained: boolean;
+  alive: boolean;
+  current: boolean;
+  bytes: number;
+  idleReleaseAt?: number;
+}> {
+  const owner = liveOwners.get(registry);
+  if (!owner) return [];
+  return [...owner.scopes.entries()].map(([backend, scope]) => {
+    const live = scope.reference.deref();
+    const published = live?.readPublished();
+    return {
+      backend,
+      retained: Boolean(scope.live),
+      alive: Boolean(live),
+      current: Boolean(published && live?.isCurrent(published)),
+      bytes: scope.bytes,
+      ...(scope.overBudgetDeadlineAt !== undefined ? { idleReleaseAt: scope.overBudgetDeadlineAt } : {}),
+    };
+  });
+}
+
 // A single oversized inventory can finish serving its readers and background
 // verification. Neither the registry listener nor the reuse slot keeps it alive.
-function listenToLiveIndex(registry: DesktopBackendRegistry, reference: WeakRef<LiveNavigationIndex>): () => void {
+function listenToLiveIndex(registry: DesktopBackendRegistry, scope: { reference: LiveIndexReference }): () => void {
   const stop = registry.onEvent((event) => {
-    const live = reference.deref();
+    const live = scope.reference.deref();
     if (live) live.event(event);
     else stop();
   });
@@ -1850,20 +1973,55 @@ function listenToLiveIndex(registry: DesktopBackendRegistry, reference: WeakRef<
 function admitLiveIndex(owner: LiveOwner, backend: AppServerBackendScope, live: LiveNavigationIndex, bytes: number): void {
   const scope = owner.scopes.get(backend);
   if (scope?.reference.deref() !== live) return;
-  scope.bytes = bytes;
-  scope.live = bytes <= NAVIGATION_RETAINED_BYTE_BUDGET ? live : undefined;
+  const budget = liveIndexRetainedBudget();
+  const hardCap = Math.max(budget, NAVIGATION_INDEX_MAX_INPUT_BYTES);
+  let admittedBytes = bytes;
+  if (admittedBytes > budget) {
+    live.setTrayBudget(0);
+    admittedBytes = live.releaseOptionalAcceleration(budget);
+  }
+  scope.bytes = admittedBytes;
+  if (admittedBytes <= budget) {
+    clearOverBudgetIdleRelease(scope);
+    scope.live = live;
+  } else if (admittedBytes <= hardCap) {
+    // Tie the over-budget idle lease strictly to explicit reader access so
+    // background events neither extend the deadline nor resurrect an idle scope.
+    const deadlineAt = scope.lastReadAt + liveIndexIdleReleaseMs();
+    if (liveIndexNow() < deadlineAt) {
+      scope.live = live;
+      scheduleOverBudgetIdleRelease(owner, backend, scope, live, deadlineAt);
+    } else {
+      clearOverBudgetIdleRelease(scope);
+      scope.live = undefined;
+    }
+  } else {
+    clearOverBudgetIdleRelease(scope);
+    scope.live = undefined;
+  }
   let total = 0;
   for (const candidate of owner.scopes.values()) if (candidate.live) total += candidate.bytes;
+  if (total > budget) {
+    for (const candidate of owner.scopes.values()) {
+      if (total <= budget) break;
+      if (candidate === scope || !candidate.live) continue;
+      candidate.live.setTrayBudget(0);
+      const shrunk = candidate.live.releaseOptionalAcceleration(0);
+      total -= candidate.bytes - shrunk;
+      candidate.bytes = shrunk;
+    }
+  }
   for (const [key, candidate] of owner.scopes) {
-    if (total <= NAVIGATION_RETAINED_BYTE_BUDGET) break;
+    if (total <= budget) break;
     if (candidate === scope || !candidate.live) continue;
     total -= candidate.bytes;
+    clearOverBudgetIdleRelease(candidate);
     candidate.live.setTrayBudget(0);
     owner.scopes.delete(key);
     candidate.unsubscribe();
   }
   const active = [...owner.scopes.values()].flatMap((candidate) => candidate.live ? [candidate.live] : []);
-  const spare = Math.max(0, NAVIGATION_RETAINED_BYTE_BUDGET - total);
+  const spare = Math.max(0, budget - total);
   const share = Math.floor(spare / (2 * Math.max(1, active.length)));
   if (!scope.live) live.setTrayBudget(0);
   for (const admitted of active) admitted.setTrayBudget(share);
@@ -1873,8 +2031,8 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
   overlay: ReturnType<typeof getDesktopOverlayStore>, announce: boolean): LiveNavigationIndex {
   let owner = liveOwners.get(registry);
   if (owner?.overlay !== overlay) {
-    for (const scope of owner?.scopes.values() ?? []) { scope.unsubscribe(); scope.reference.deref()?.close(); }
-    liveOwners.set(registry, owner = { overlay, scopes: new Map() });
+    if (owner) disposeLiveOwner(owner);
+    liveOwners.set(registry, owner = { overlay, scopes: new Map(), seededScopes: new Set() });
   }
   const existing = owner.scopes.get(backend);
   const cached = existing?.reference.deref();
@@ -1882,13 +2040,17 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
     owner.scopes.delete(backend);
     if (cached) {
       owner.scopes.set(backend, existing);
+      retainScopeOnRead(owner, backend, existing, cached);
       return cached;
     }
+    clearOverBudgetIdleRelease(existing);
     existing.unsubscribe();
   }
   if (owner.scopes.size >= 8) {
     const oldest = owner.scopes.keys().next().value!;
-    owner.scopes.get(oldest)!.unsubscribe();
+    const evicted = owner.scopes.get(oldest)!;
+    clearOverBudgetIdleRelease(evicted);
+    evicted.unsubscribe();
     owner.scopes.delete(oldest);
   }
   type CheckoutFields = Pick<AppServerThreadSummary, "projectKey" | "linkedDirectories" | "observedGitBranch">;
@@ -1995,6 +2157,12 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
       return { rows, verifyAfterSeed: Boolean(saved) && !checking,
         checkoutsAfterSeed: seed && !saved && !checking && rows.some((row) => row.source === "codex" && (row.projectKey || row.gitOriginUrl)), coverage: checking || saved ? { state: "checking" }
         : registry.isIncompleteThreadList?.(rows) ? { state: "degraded", failedProviders: 1 } : { state: "complete" } };
+    },
+    shouldSeed: () => !owner.seededScopes.has(backend),
+    onPublished: (index) => {
+      if (index.coverage?.state === "complete" || index.coverage?.state === "degraded") {
+        owner.seededScopes.add(backend);
+      }
     },
     cached: (provider, threadId) => registry.getCachedNavigationThread?.({ backend: provider, threadId }) ?? registry.getCachedThreadSummary?.({ backend: provider, threadId }),
     refresh: (backend, threadId, activity, workers) => registry.refreshNavigationThread?.({ backend, threadId }, activity, workers),
@@ -2130,7 +2298,7 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
         notification: {
           method: "navigation/invalidated", params: row
             ? { sourceMethod: NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD, threadId: row.threadId }
-            : { sourceMethod: NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, ...options?.directoryGit,
+            : { sourceMethod: NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, ...options?.directoryGit, ...options?.rowDelta, ...options?.directoryDelta,
               ...(reconciliationDiagnostic ? { reconciliationDiagnostic } : {}) },
         },
       }).catch((error: unknown) => navigationQueryLog.warn("navigation reconciliation notification failed", { error: String(error) }));
@@ -2138,7 +2306,8 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
     retentionChanged: (bytes) => admitLiveIndex(owner, backend, live, bytes),
     failed: (error) => navigationQueryLog.warn("navigation reconciliation failed", { error: String(error) }),
   });
-  const reference = new WeakRef(live);
-  owner.scopes.set(backend, { live, reference, bytes: 0, unsubscribe: listenToLiveIndex(registry, reference) });
+  const scope: LiveScope = { live, reference: new WeakRef(live), bytes: 0, lastReadAt: liveIndexNow(), unsubscribe: () => {} };
+  scope.unsubscribe = listenToLiveIndex(registry, scope);
+  owner.scopes.set(backend, scope);
   return live;
 }

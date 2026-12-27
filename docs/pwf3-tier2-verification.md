@@ -1,6 +1,6 @@
 # Native federation Tier 2 verification
 
-This is a contributor reproduction record for the M5 Max checkout on 2026-12-23. It does not authorize a wire freeze, a change to protocol selection or retirement of the standalone listener.
+This is a contributor reproduction record for the M5 Max checkout on 2026-12-23. It does not authorize a wire freeze, a change to protocol selection or retirement of the standalone listener. [The owner evidence map](pwf3-tier2-owner-evidence.md) lists what each operation family has and has not proven.
 
 ## Owner parity review on v1.6.37
 

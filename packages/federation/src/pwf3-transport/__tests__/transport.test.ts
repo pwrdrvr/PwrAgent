@@ -671,3 +671,33 @@ it("keeps serving requests if the optional frame observer becomes unavailable", 
   p.client.close();
   p.server.close();
 });
+
+it.each([9, 17, 33])("retains the minimum ACK credit charge when rebuilding %i ready streams", count => {
+  const mux = new Mux();
+  mux.credit.enableBulkWindow();
+  // Leave enough for the encoded ACK, but one byte short of its credit cost.
+  mux.credit.change(5, 100, mux.credit.bulkAvailable! - 4095);
+  for (let streamId = 1; streamId <= count; streamId++) {
+    mux.push({ lane: 5, frameType: 3, streamId, flags: 0, payload: Buffer.alloc(8) }, 0);
+  }
+  expect(mux.take()).toBeUndefined();
+  mux.credit.change(5, 100, -1);
+  expect(mux.take()?.frame.streamId).toBe(1);
+});
+
+it("keeps lanes 1–4 writable with a full negotiated Lane 5 window and a blocked bulk carrier", () => {
+  const mux = new Mux();
+  mux.credit.enableBulkWindow();
+  for (let i = 0; i < 32; i++) mux.credit.change(5, 1, 256 * 1024);
+  expect(() => mux.credit.change(5, 2, 1)).toThrow();
+  expect(mux.credit.available).toBe(4 * 1024 * 1024);
+  mux.push(bulk(1), 0);
+  mux.push({ lane: 1, frameType: 3, streamId: 0, flags: 0, payload: fields(1) }, 0);
+  mux.push({ lane: 2, frameType: 4, streamId: 1, flags: 0, payload: fields(1) }, 0);
+  mux.push({ lane: 3, frameType: 1, streamId: 0, flags: 0, payload: fields(1) }, 0);
+  mux.push({ lane: 4, frameType: 1, streamId: 3, flags: 0, payload: Buffer.alloc(12) }, 0);
+  expect(Array.from({ length: 4 }, () => mux.take(lane => lane !== 5)?.frame.lane).sort()).toEqual([1, 2, 3, 4]);
+  expect(mux.take()).toBeUndefined();
+  mux.credit.change(5, 1, -262144);
+  expect(mux.take()?.frame.lane).toBe(5);
+});

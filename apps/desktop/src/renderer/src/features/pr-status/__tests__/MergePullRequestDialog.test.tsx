@@ -159,4 +159,42 @@ describe("MergePullRequestDialog", () => {
     expect(screen.getByRole("button", { name: "Close" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /merge$/i })).toBeNull();
   });
+
+  it("offers an opt-in bypass checkbox when branch protection blocks the merge and the viewer can merge as admin", async () => {
+    const user = userEvent.setup();
+    const { merge } = renderDialog(false, {
+      pr: {
+        ...PR,
+        state: "failing",
+        checkState: "failing",
+        mergeProtectionBlocked: true,
+        viewerCanMergeAsAdmin: true,
+      },
+    });
+    expect(await screen.findByText("Checks are failing and branch protection blocks this merge.")).toBeInTheDocument();
+    const checkbox = screen.getByRole("checkbox", { name: "Bypass branch protection and required checks" });
+    expect(checkbox).not.toBeChecked();
+
+    await user.click(checkbox);
+    expect(checkbox).toBeChecked();
+
+    await act(async () => {
+      await user.click(screen.getByRole("button", { name: "Squash merge" }));
+    });
+    expect(merge).toHaveBeenCalledWith(expect.objectContaining({ method: "squash", bypassChecks: true }));
+  });
+
+  it("hides the bypass checkbox when not permitted, not blocked, on GitLab, or in a GitHub stack", async () => {
+    for (const candidate of [
+      { ...PR, mergeProtectionBlocked: true, viewerCanMergeAsAdmin: false },
+      { ...PR, mergeProtectionBlocked: false, viewerCanMergeAsAdmin: true },
+      { ...PR, url: "https://gitlab.com/acme/orbit/-/merge_requests/11", mergeProtectionBlocked: true, viewerCanMergeAsAdmin: true },
+      { ...PR, githubStack: { number: 4402, position: 2, size: 2 }, mergeProtectionBlocked: true, viewerCanMergeAsAdmin: true },
+    ]) {
+      renderDialog(false, { pr: candidate });
+      await screen.findByRole("dialog");
+      expect(screen.queryByRole("checkbox", { name: "Bypass branch protection and required checks" })).toBeNull();
+      cleanup();
+    }
+  });
 });

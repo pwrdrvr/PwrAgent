@@ -12,6 +12,7 @@ import {
   isCodexFileReferencePreamble,
 } from "@pwragent/shared/attached-file-references";
 import {
+  evaluateHydrationThinkingSettlement,
   hydrationLifecycleChanged,
   isAutoCompactionActive,
   isCurrentHydration,
@@ -102,14 +103,14 @@ import {
   createQuestionnaireState,
   refreshQuestionnaireOrigin,
   type PendingQuestionnaireState,
-} from "../features/thread-detail/questionnaire";
+} from "@pwragent/shared/questionnaire";
 import { pendingRequestWaitsOnCodexWorker } from "@pwragent/shared/pending-request-response";
 import { normalizeReviewDisplayText } from "../../../shared/review-command";
 import { reviewFieldsFromItem } from "@pwragent/shared/review-output";
 import {
   createMcpElicitationState,
   type PendingMcpInteractionState,
-} from "../features/thread-detail/mcp-elicitation";
+} from "@pwragent/shared/mcp-elicitation";
 import {
   appendCommandOutputDelta,
   appendCommandOutputDeltas,
@@ -7073,6 +7074,7 @@ function normalizeReviewContext(
     : [];
   const headCommit = readTrimmedString(record.headCommit);
   const baseCommit = readTrimmedString(record.baseCommit);
+  const reviewedTree = readTrimmedString(record.reviewedTree);
   const snapshot = record.pullRequestSnapshot as Record<string, unknown> | undefined;
   const snapshotPr = snapshot && normalizeReviewPullRequest(snapshot.pullRequest);
   const pullRequestSnapshot = snapshot && snapshotPr
@@ -7096,6 +7098,7 @@ function normalizeReviewContext(
     ...(baseBranch ? { baseBranch } : {}),
     ...(headCommit ? { headCommit } : {}),
     ...(baseCommit ? { baseCommit } : {}),
+    ...(reviewedTree ? { reviewedTree } : {}),
     ...(pullRequestSnapshot ? { pullRequestSnapshot } : {}),
     ...(record.pullRequest === null || pullRequest
       ? { pullRequest: pullRequest ?? null }
@@ -8081,7 +8084,10 @@ export function useThreadSessionState(params: {
   removeOptimisticMessage: (id: string) => void;
   renderedTranscriptEntryLimit?: number;
   response?: AppServerReadThreadResponse;
-  setActiveTurnId: (turnId?: string) => void;
+  setActiveTurnId: (
+    turnId?: string,
+    options?: { expectedTurnId?: string; onlyIfUnconfirmed?: boolean; clearPendingStatus?: boolean },
+  ) => void;
   upsertLiveTranscriptEntry: (entry: AppServerThreadEntry) => void;
   updatePendingUserInput: (
     requestId: string,
@@ -8091,7 +8097,14 @@ export function useThreadSessionState(params: {
     requestId: string,
     updater: (state: PendingMcpInteractionState) => PendingMcpInteractionState
   ) => void;
-  setPendingStatusText: (status?: string) => void;
+  setPendingStatusText: (
+    status?: string,
+    options?: {
+      expectedTurnId?: string;
+      preserveActiveTurn?: boolean;
+      restoreActiveTurnStatus?: boolean;
+    },
+  ) => void;
   setExpandedTranscriptActivityIds: (activityIds: string[]) => void;
   setExpandedTranscriptWorkPhaseGroupIds: (groupIds: string[]) => void;
   setRenderedTranscriptEntryLimit: (limit: number) => void;
@@ -8458,7 +8471,10 @@ export function useThreadSessionState(params: {
         ...current,
         error: undefined,
         failedHydrationVersion: undefined,
-        lastTouchedAt: Date.now(),
+        // Preserve lastTouchedAt while expectOwnUpdate is active so starting a
+        // read does not reset the own-update grace window on stale turns or
+        // after a backward wall-clock jump.
+        ...(current.expectOwnUpdate ? {} : { lastTouchedAt: Date.now() }),
         loading: true,
         // A latest hydration supersedes any older-page read for the same
         // thread. Its request-version bump makes that page response stale, so
@@ -8691,47 +8707,54 @@ export function useThreadSessionState(params: {
             && reportedActiveTurn
             && consumedOptimisticActiveTurnKeysRef.current.has(`${targetThreadKey}:${reportedActiveTurn.id}`);
           const responseThreadStatus = reportedEndedAcpTurn ? undefined : reportedThreadStatus;
-          const responseThreadInactive = isInactiveThreadStatus(responseThreadStatus);
-          const backendReportedActive =
-            responseThreadStatus === "active"
-              ? true
-              : responseThreadInactive
-                ? false
-                : current.backendReportedActive;
-          const now = Date.now();
-          const ownUpdateSettlesAt =
-            current.lastTouchedAt + OWN_UPDATE_IDLE_GRACE_MS;
-          const ownUpdateStillSettling =
-            !recoveringStream
-            && current.expectOwnUpdate
-            && !targetThread.optimisticActiveTurn
-            && responseHasInProgressTurn(current.response ?? response, current.activeTurnId)
-            && !response.replay.entries.some(
+          const {
+            ownUpdateSettlesAt,
+            ownUpdateStillSettling,
+            reviewUpdateStillSettling,
+            backendReportedActive,
+            shouldClearStaleThinking,
+          } = evaluateHydrationThinkingSettlement({
+            lifecycleChangedDuringRead,
+            recoveringStream,
+            isRemoteThread: federationTarget?.scope === "remote",
+            responseThreadStatus,
+            activeTurnId: current.activeTurnId,
+            confirmedActiveTurnId: current.confirmedActiveTurnId,
+            backendReportedActive: current.backendReportedActive,
+            expectOwnUpdate: current.expectOwnUpdate,
+            hasOptimisticActiveTurn: Boolean(targetThread.optimisticActiveTurn),
+            lastTouchedAt: current.lastTouchedAt,
+            now: Date.now(),
+            ownUpdateIdleGraceMs: OWN_UPDATE_IDLE_GRACE_MS,
+            hasThinkingReasons: thinkingReasons.length > 0,
+            pendingReviewSubmissions: Boolean(current.pendingReviewSubmissions),
+            hydratedPendingInteraction,
+            workflowApproval,
+            responseHasActiveTurnCompleted: responseHasCompletedTurn(
+              responseWithRetainedTail,
+              current.activeTurnId,
+            ),
+            responseHasActiveTurnInProgress: responseHasInProgressTurn(
+              responseWithRetainedTail,
+              current.activeTurnId,
+            ),
+            retainedResponseHasActiveTurnInProgress: responseHasInProgressTurn(
+              current.response ?? response,
+              current.activeTurnId,
+            ),
+            hasTrailingInProgressTurn: Boolean(
+              readTrailingInProgressTurn(responseWithRetainedTail),
+            ),
+            hasInProgressReviewTurn: sessionHasInProgressReviewTurn(
+              current,
+              current.activeTurnId,
+            ),
+            rawResponseHasActiveTurnCompleted: response.replay.entries.some(
               (entry) =>
                 entry.turn?.id === current.activeTurnId
-                && isCompletedTurnMetadata(entry.turn)
-            )
-            && now < ownUpdateSettlesAt;
-          const reviewUpdateStillSettling =
-            !recoveringStream
-            && current.expectOwnUpdate
-            && sessionHasInProgressReviewTurn(current, current.activeTurnId)
-            && !responseHasCompletedTurn(
-              responseWithRetainedTail,
-              current.activeTurnId
-            )
-            && now < ownUpdateSettlesAt;
-          const shouldClearStaleThinking =
-            responseThreadInactive
-            && thinkingReasons.length > 0
-            && !current.pendingReviewSubmissions
-            && (!hydratedPendingInteraction || (workflowApproval && Boolean(current.activeTurnId)))
-            && !ownUpdateStillSettling
-            && !reviewUpdateStillSettling
-            && !responseHasInProgressTurn(
-              responseWithRetainedTail,
-              current.activeTurnId
-            );
+                && isCompletedTurnMetadata(entry.turn),
+            ),
+          });
 
           if (shouldClearStaleThinking) {
             if (targetThread.optimisticActiveTurn) {
@@ -9492,10 +9515,16 @@ export function useThreadSessionState(params: {
       if (event.notification.method === "federation/eventStream/changed"
         || (event.notification.method === "federation/peerStatus/changed"
           && event.notification.params.status === "connected")) {
+        const scopedThreadKey =
+          event.notification.method === "federation/eventStream/changed"
+          && typeof event.notification.params.threadId === "string"
+            ? agentEventThreadIdentityKey(event, event.notification.params.threadId)
+            : undefined;
         const targets = new Map(retainedRemoteThreadsRef.current.map((item) => [threadSummaryIdentityKey(item), item.federation?.ref.target]));
         if (threadKey) targets.set(threadKey, thread?.federation?.ref.target ?? readRendererFederationTarget());
         for (const [key, target] of targets) {
           if (target?.scope !== "remote" || target.instanceId !== event.notification.params.instanceId) continue;
+          if (scopedThreadKey && key !== scopedThreadKey) continue;
           // Mark inactive cached sessions too; recover them lazily on selection.
           streamRecoveryVersionsRef.current.set(key, (streamRecoveryVersionsRef.current.get(key) ?? 0) + 1);
           updateSession(key, (current) => ({ ...current, lastTouchedAt: Date.now() }));
@@ -9593,16 +9622,12 @@ export function useThreadSessionState(params: {
         || event.notification.method === "turn/failed"
         || event.notification.method === "turn/cancelled"
       ) {
-        if (isAcpBackendId(event.backend)) {
-          const terminalTurnId = readNotificationTurnId(event.notification);
-          if (terminalTurnId) consumedOptimisticActiveTurnKeysRef.current.add(`${targetThreadKey}:${terminalTurnId}`);
+        const terminalTurnId = readNotificationTurnId(event.notification);
+        if (terminalTurnId) {
+          consumedOptimisticActiveTurnKeysRef.current.add(`${targetThreadKey}:${terminalTurnId}`);
         }
         if (event.relatedReviewTurnId) {
           consumedOptimisticActiveTurnKeysRef.current.add(`${targetThreadKey}:${event.relatedReviewTurnId}`);
-          const terminalTurnId = readNotificationTurnId(event.notification);
-          if (terminalTurnId) {
-            consumedOptimisticActiveTurnKeysRef.current.add(`${targetThreadKey}:${terminalTurnId}`);
-          }
         }
         void desktopApi.logRendererDiagnostic?.({
           level: "info",
@@ -12289,22 +12314,51 @@ export function useThreadSessionState(params: {
   );
 
   const setPendingStatusText = useCallback(
-    (status?: string): void => {
+    (
+      status?: string,
+      options?: {
+        expectedTurnId?: string;
+        preserveActiveTurn?: boolean;
+        restoreActiveTurnStatus?: boolean;
+      },
+    ): void => {
       if (!threadKey) {
         return;
       }
 
-      updateSession(threadKey, (current) => ({
-        ...current,
-        lastTouchedAt: Date.now(),
-        pendingStatusText: status,
-      }));
+      updateSession(threadKey, (current) => {
+        if (options?.expectedTurnId !== undefined && current.activeTurnId !== options.expectedTurnId) {
+          return current;
+        }
+        const activeTurnStatus = current.activeTurnId
+          ? current.pendingUserInput
+            ? "Waiting for input"
+            : current.pendingMcpInteraction
+              ? "Waiting for MCP approval"
+              : current.pendingRequest
+                ? "Waiting for approval"
+                : "Thinking"
+          : undefined;
+        const nextStatus = options?.restoreActiveTurnStatus
+          ? activeTurnStatus
+          : options?.preserveActiveTurn && status === undefined && current.activeTurnId
+            ? activeTurnStatus
+            : status;
+        return {
+          ...current,
+          lastTouchedAt: Date.now(),
+          pendingStatusText: nextStatus,
+        };
+      });
     },
     [threadKey, updateSession]
   );
 
   const setActiveTurnId = useCallback(
-    (turnId?: string): void => {
+    (
+      turnId?: string,
+      options?: { expectedTurnId?: string; onlyIfUnconfirmed?: boolean; clearPendingStatus?: boolean },
+    ): void => {
       if (!threadKey) {
         return;
       }
@@ -12314,6 +12368,14 @@ export function useThreadSessionState(params: {
         // batch must record its turn before we consider the startup response.
         if (turnId && consumedOptimisticActiveTurnKeysRef.current.has(`${threadKey}:${turnId}`)) {
           return current;
+        }
+        if (turnId === undefined) {
+          if (options?.expectedTurnId !== undefined && current.activeTurnId !== options.expectedTurnId) {
+            return current;
+          }
+          if (options?.onlyIfUnconfirmed && current.confirmedActiveTurnId !== undefined) {
+            return current;
+          }
         }
 
         return {
@@ -12332,6 +12394,7 @@ export function useThreadSessionState(params: {
           expectOwnUpdate: Boolean(turnId) || current.expectOwnUpdate,
           interacted: Boolean(turnId) || current.interacted,
           lastTouchedAt: Date.now(),
+          ...(turnId === undefined && options?.clearPendingStatus ? { pendingStatusText: undefined } : {}),
           recentlyCompletedTurnUsage: undefined,
         };
       });

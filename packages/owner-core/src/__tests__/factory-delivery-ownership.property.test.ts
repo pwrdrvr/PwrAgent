@@ -245,3 +245,70 @@ it("charges one shared adopted turn against WIP, with or without a Factory task 
     expect(tick.actions[0]?.action).toBe("dispatch_implement");
   }), { numRuns: 5 });
 });
+
+it("reports offline peer competition instead of checkout drift on adopted threads and blocks adoption of offline-held threads", () => {
+  const peerRef = "pwragent://thread/peer-1?backend=codex&instanceId=pwr_00000000-0000-4000-8000-000000000005";
+  const branchHold = "Held while M5 Max is offline (topic/shared stays with M5 Max).";
+  const prHold = "Held while M5 Max is offline (#5840 stays with M5 Max).";
+
+  const adoptedBranchOverlap = projectFactoryDeliveryOwnership({
+    issues: [{
+      ...makeIssue(1), state: "in_progress", adoptedThread: true, owningThreadId: adoptedThreadRef,
+      owningWorktreePath: "/worktrees/local", branchName: "topic/shared",
+    }],
+    threads: [
+      {
+        threadRef: adoptedThreadRef, title: "Local Owner", hostLabel: "M4", status: "idle",
+        worktreePath: "/worktrees/local", adoptionAllowed: true, offlineHoldReason: branchHold,
+        branches: ["topic/shared"], issueReferences: [], pullRequests: [],
+      },
+      {
+        threadRef: peerRef, title: "M5 Offline", hostLabel: "M5 Max", status: "offline",
+        branches: ["topic/shared"], issueReferences: [], pullRequests: [],
+      },
+    ],
+    openPullRequests: [],
+    trackUnownedInProgress: true,
+  });
+  expect(adoptedBranchOverlap.holds.get("id-1")).toMatchObject({
+    kind: "external_thread", threadRef: peerRef,
+  });
+
+  const adoptedPrOnlyOverlap = projectFactoryDeliveryOwnership({
+    issues: [{
+      ...makeIssue(2), state: "in_progress", adoptedThread: true, owningThreadId: adoptedThreadRef,
+      owningWorktreePath: "/worktrees/local", branchName: "topic/local-only",
+    }],
+    threads: [
+      {
+        threadRef: adoptedThreadRef, title: "Local Owner", hostLabel: "M4", status: "idle",
+        worktreePath: "/worktrees/local", adoptionAllowed: true, offlineHoldReason: prHold,
+        branches: ["topic/local-only"], issueReferences: [], pullRequests: [{ number: 5840 }],
+      },
+      {
+        threadRef: peerRef, title: "M5 PR", hostLabel: "M5 Max", status: "offline",
+        branches: ["main"], issueReferences: [], pullRequests: [{ number: 5840 }],
+      },
+    ],
+    openPullRequests: [],
+    trackUnownedInProgress: true,
+  });
+  expect(adoptedPrOnlyOverlap.holds.get("id-2")).toEqual({
+    kind: "adopted_thread", reason: prHold,
+  });
+
+  const unadoptedHeld = projectFactoryDeliveryOwnership({
+    issues: [{ ...makeIssue(3), branchName: "topic/shared" }],
+    threads: [
+      {
+        threadRef: adoptedThreadRef, title: "Local Unadopted", hostLabel: "M4", status: "idle",
+        worktreePath: "/worktrees/local", adoptionAllowed: true, offlineHoldReason: branchHold,
+        branches: ["topic/shared"], issueReferences: [], pullRequests: [],
+      },
+    ],
+    openPullRequests: [],
+    trackUnownedInProgress: true,
+  });
+  expect(unadoptedHeld.holds.get("id-3")?.kind).toBe("external_thread");
+  expect(unadoptedHeld.threads[0]?.adoptableIssueKeys).toEqual([]);
+});

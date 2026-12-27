@@ -2560,6 +2560,7 @@ describe("TelegramAdapter", () => {
       ],
       messageOrigin: {
         kind: "messaging",
+        fullAccessCleared: true,
         messaging: {
           actor: {
             platformUserId: "42",

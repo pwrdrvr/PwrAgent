@@ -160,7 +160,7 @@ export function DirectConnectionsSettings(props: {
 }) {
   const configure = props.desktopApi?.configureFederationDirectConnections;
   const focusSection = useFocusSettingsSection();
-  const { directConnections, mode, protocolMode, pwrdrvrConnectRoute, vpnPreference } = props.snapshot.federation;
+  const { directConnections, mode, protocolMode, pwrdrvrConnectPhones, pwrdrvrConnectRoute, vpnPreference } = props.snapshot.federation;
   const [status, setStatus] = useState<FederationDirectConnectionsStatus>();
   const [busy, setBusy] = useState<FederationDirectConnectionsAction>();
   const [error, setError] = useState<{ text: string; dormer?: boolean }>();
@@ -438,6 +438,19 @@ export function DirectConnectionsSettings(props: {
             value={pwrdrvrConnectRoute.value}
             onChange={async (value) => {
               await props.onWriteConfig({ federation: { pwrdrvrConnectRoute: value } });
+            }}
+          />
+        ) : null}
+        {(signedIn || pwrdrvrConnectPhones.value) && (mode.value === "gateway" || mode.value === "dual") ? (
+          <ToggleField
+            checked={pwrdrvrConnectPhones.value}
+            disabled={props.saving}
+            label="iPhones without Cloudflare"
+            sub="Let your approved iPhones also connect through PwrDrvr Connect, for example when their Cloudflare sign-in has expired."
+            help="On this route, only the iPhone's own key decides, and Cloudflare Access rules don't apply. If you lose an iPhone, remove it under PwrAgent Connect. Changing this restarts Federation connections."
+            source={sourceBadge(pwrdrvrConnectPhones)}
+            onChange={async (value) => {
+              await props.onWriteConfig({ federation: { pwrdrvrConnectPhones: value } });
             }}
           />
         ) : null}

@@ -21,6 +21,9 @@ import { historySegments, type HistorySnapshot, type HistoryWindow } from "../ap
 import { getMainLogger } from "../log";
 import type { OwnerQueueEvents } from "../owner-queue-services";
 import type { FederationPtyExitParams } from "./federation-pty-service";
+import { starMapIntakeEvent } from "./pwf3-star-map-feed";
+import { SubAgentActivityFeed } from "./pwf3-sub-agent-activity-feed";
+import { ThreadListFeed } from "./pwf3-thread-list-feed";
 
 type Collection = typeof Id.THREAD_LIST | typeof Id.PROJECT_DIRS | typeof Id.THREAD_TODOS;
 type CollectionScope<K extends Collection> = {
@@ -61,6 +64,10 @@ interface Options {
   // For inbox changes, check target.thread visibility when present without
   // requiring a live transcript. This runs on publication and again on replay.
   authorized: (viewer: string, target: Target) => boolean;
+  /** Coalescing window for non-terminal mid-turn SUB_RESET rotations (default 750ms; 0 disables). */
+  midTurnRotateCoalesceMs?: number;
+  /** The first viewer opened this interest, or its last one left. */
+  interestWatched?: (interest: OwnerEvent["interest"], watched: boolean) => void;
 }
 
 function key(viewer: string, target: Target) {
@@ -74,7 +81,10 @@ function key(viewer: string, target: Target) {
 
 // Register interest at the producer. There is no traversal of connections,
 // threads or even other projections of the same collection on publication.
-export function createDesktopEventPublisher({ owner, server, authorized, registry, queueEvents, transcripts = registry && new OwnerTranscripts(registry) }: Options) {
+export function createDesktopEventPublisher({
+  owner, server, authorized, registry, queueEvents, transcripts = registry && new OwnerTranscripts(registry),
+  midTurnRotateCoalesceMs = 750, interestWatched,
+}: Options) {
   type Capture = {
     lifetime: AbortSignal;
     stopped: AbortController;
@@ -91,14 +101,19 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
   const interests = new Map<string, Map<string, Set<Feed>>>();
   function index(topic: string, viewer: string, feed: Feed) {
     let viewers = interests.get(topic);
-    if (!viewers) interests.set(topic, viewers = new Map());
+    if (!viewers) {
+      interests.set(topic, viewers = new Map());
+      if (topic.startsWith("owner:")) interestWatched?.(topic.slice(6) as OwnerEvent["interest"], true);
+    }
     let bucket = viewers.get(viewer);
     if (!bucket) viewers.set(viewer, bucket = new Set());
     bucket.add(feed);
     return () => {
       bucket.delete(feed);
       if (!bucket.size) viewers.delete(viewer);
-      if (!viewers.size) interests.delete(topic);
+      if (!viewers.size && interests.delete(topic) && topic.startsWith("owner:")) {
+        interestWatched?.(topic.slice(6) as OwnerEvent["interest"], false);
+      }
     };
   }
   function threadKey(domain: string, t: ThreadKey) {
@@ -123,7 +138,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
 
   function install<T, U = unknown>(viewer: string, interest: Target, signal: AbortSignal,
     source: Pick<ReplayLog<U, unknown>, "current" | "follow">, emit: (value: T) => void,
-    visible?: (event: U) => boolean) {
+    visible?: (event: U) => boolean, onClose?: () => void) {
     signal.throwIfAborted();
     if (disposed) throw new Error("Desktop publisher is closed");
     const target = structuredClone(interest);
@@ -140,7 +155,11 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
         const capture = feed.capture;
         if (capture && !abort.aborted) {
           capture.users++;
-          abort.addEventListener("abort", () => { capture.users--; }, { once: true });
+          abort.addEventListener("abort", () => {
+            // The owner rebuilds its index for this watch alone, so it ends
+            // with its last viewer instead of waiting for one to resume.
+            if (!--capture.users && target.topic === "owner" && target.scope.interest === "directory_set") close();
+          }, { once: true });
         }
         return source.follow(after, abort, ack, deliver, expired);
       },
@@ -152,6 +171,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     function detach(reason: typeof E.ERR_SCOPE_DENIED | typeof E.ERR_CURSOR_EXPIRED) {
       if (feeds.get(id)?.close !== close) return;
       signal.removeEventListener("abort", close);
+      onClose?.();
       if (unindex) unindex();
       if (target.topic === "thread") transcripts?.forget(target.scope.backend, target.scope.threadId);
       if (target.topic === "factory") {
@@ -210,7 +230,77 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     const window = new TranscriptWindow();
     let active = initialTurn;
     let streamed: Hash | undefined;
+    let ended: string | undefined;
+    let lastMidTurnRotateAt: number | undefined;
+    let pendingMidTurnRotate = false;
+    let pendingMidTurnTimer: ReturnType<typeof setTimeout> | undefined;
+    let closed = false;
+    const admitted = "pending:" + scope.threadId;
+    function clearPendingMidTurnRotate() {
+      if (pendingMidTurnTimer !== undefined) {
+        clearTimeout(pendingMidTurnTimer);
+        pendingMidTurnTimer = undefined;
+      }
+      pendingMidTurnRotate = false;
+    }
+    function rotateImmediate() {
+      clearPendingMidTurnRotate();
+      lastMidTurnRotateAt = undefined;
+      log.rotate();
+    }
+    function rotateMidTurn() {
+      if (!active || midTurnRotateCoalesceMs <= 0) {
+        rotateImmediate();
+        return;
+      }
+      const now = Date.now();
+      const elapsed = lastMidTurnRotateAt === undefined ? Infinity : now - lastMidTurnRotateAt;
+      // Rotate immediately on leading edge, after the window expires, or if
+      // the wall clock jumped backward (elapsed < 0).
+      if (elapsed >= midTurnRotateCoalesceMs || elapsed < 0) {
+        clearPendingMidTurnRotate();
+        lastMidTurnRotateAt = now;
+        log.rotate();
+        return;
+      }
+      pendingMidTurnRotate = true;
+      if (pendingMidTurnTimer === undefined) {
+        const delay = Math.max(1, midTurnRotateCoalesceMs - elapsed);
+        pendingMidTurnTimer = setTimeout(() => {
+          pendingMidTurnTimer = undefined;
+          if (closed || disposed || signal.aborted || !pendingMidTurnRotate) return;
+          pendingMidTurnRotate = false;
+          lastMidTurnRotateAt = Date.now();
+          log.rotate();
+        }, delay);
+      }
+    }
+    function start(turnId: string) {
+      const rotate = pendingMidTurnRotate;
+      clearPendingMidTurnRotate();
+      lastMidTurnRotateAt = undefined;
+      active = turnId;
+      window.clear(true);
+      streamed = createHash("sha256");
+      if (rotate) log.rotate();
+      log.append({ turnId, items: [], ...(lifecycle && { status: "inProgress" as const }) });
+    }
+    // The owner records a provider's start before it reports it. The turn's
+    // first text does not wait for that, and proves the start as well.
+    function replaces(turnId: string | undefined): turnId is string {
+      return active === admitted && !!turnId && turnId !== active && turnId !== ended;
+    }
+    function arrived(turnId: string | undefined) {
+      if (replaces(turnId)) start(turnId);
+    }
+    // Every admission reuses the placeholder, so its end says nothing about
+    // the next one.
+    function end(turnId: string) {
+      if (turnId !== admitted) ended = turnId;
+    }
     function reset() {
+      clearPendingMidTurnRotate();
+      lastMidTurnRotateAt = undefined;
       window.clear();
       active = undefined;
       streamed = undefined;
@@ -219,7 +309,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     const registration = install<Change>(viewer, { topic: "thread", scope }, signal, log, change => {
       // These domains have no transcript payload. Expire only this view and
       // let its owner read refresh the corresponding sensitive snapshots.
-      if (typeof change === "string") return log.rotate();
+      if (typeof change === "string") return rotateImmediate();
       if ("items" in change) {
         const { turnId, gapAfterOffset } = change;
         const items = historySegments(change.items);
@@ -235,14 +325,13 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
         case "turn/started": {
           const { turn } = notification.params;
           if (!turn || typeof turn !== "object" || !("id" in turn) || typeof turn.id !== "string") return reset();
-          if (active === turn.id && streamed) return;
-          active = turn.id;
-          window.clear(true);
-          streamed = createHash("sha256");
-          log.append({ turnId: active, items: [], ...(lifecycle && { status: "inProgress" as const }) });
+          // A short turn can end before its start is reported.
+          if (turn.id === ended || (active === turn.id && streamed)) return;
+          start(turn.id);
           return;
         }
         case "item/agentMessage/delta": {
+          arrived(notification.params.turnId ?? undefined);
           const { itemId, delta, turnId = active } = notification.params;
           if (active && turnId && turnId !== active) return;
           if (typeof itemId !== "string" || typeof delta !== "string" || !turnId || turnId !== active) return reset();
@@ -258,7 +347,15 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
         }
         case "item/completed": {
           const { item, turnId } = notification.params;
-          if (active && turnId && turnId !== active) return;
+          arrived(turnId ?? undefined);
+          if (active && turnId && turnId !== active) {
+            // A row of an earlier turn changed, so followers reread it. Repeated
+            // text of a turn that is over changes nothing, but a row the owner
+            // wrote itself, such as a delivery receipt, has a new status.
+            if (!item || typeof item !== "object" || !("type" in item) || item.type !== "agentMessage"
+              || ("origin" in item && item.origin)) rotateMidTurn();
+            return;
+          }
           // A full item can establish a missing prefix even while the
           // provider is behind. Never substitute a tool's output for text.
           if (!item || typeof item !== "object" || !("id" in item) || typeof item.id !== "string") return reset();
@@ -278,17 +375,21 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
             return;
           }
           window.complete(item.id, text);
-          return log.rotate();
+          if (text !== undefined) return rotateImmediate();
+          return rotateMidTurn();
         }
         case "turn/completed": {
           const { turn } = notification.params;
           if (!turn || typeof turn !== "object") return reset();
           const turnId = notification.params.turnId ?? ("id" in turn && typeof turn.id === "string" ? turn.id : undefined);
           if (!turnId) return reset();
+          // A repeated end never settles the turn admitted after it.
+          if (turnId === ended) return;
           // A queued admission can complete before a provider start arrives.
           // Never let another completion replace a concrete active turn.
-          const pending = active === "pending:" + scope.threadId;
+          const pending = active === admitted;
           if (active && turnId !== active && !pending) return;
+          end(turnId);
           const status = "status" in turn ? turn.status : undefined;
           if ("output" in turn && Array.isArray(turn.output)) {
             // A recovered answer has no canonical item ID. Recover any
@@ -300,6 +401,11 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
             }
             if (final && (!streamed || !streamed.digest().equals(final.digest()))) return reset();
           } else if (status !== "interrupted" && status !== "failed" && status !== "completed") return reset();
+          // Flush any coalesced mid-turn tool/metadata completions at turn end
+          // so the viewer never misses completed tool rows.
+          if (pendingMidTurnRotate) return reset();
+          clearPendingMidTurnRotate();
+          lastMidTurnRotateAt = undefined;
           window.clear();
           active = undefined;
           streamed = undefined;
@@ -309,23 +415,33 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
           return;
         }
         case "turn/failed":
-        case "turn/cancelled":
-          if (active && notification.params.turnId && notification.params.turnId !== active) return;
+        case "turn/cancelled": {
+          const { turnId } = notification.params;
+          if (turnId && (turnId === ended || (active && turnId !== active && active !== admitted))) return;
+          if (turnId) end(turnId);
           return reset();
+        }
         case "thread/rewound":
           return reset();
         default:
           // Metadata and completed items require a snapshot, but the
           // current turn can continue without another start notification.
-          log.rotate();
+          if (active) rotateMidTurn();
+          else rotateImmediate();
       }
+    }, undefined, () => {
+      closed = true;
+      clearPendingMidTurnRotate();
     });
     return {
       ...registration,
       capture(view: HistorySnapshot, turnId?: string) {
         const dirty = transcripts?.stream.pendingText(scope.backend, scope.threadId);
-        active ??= dirty?.turnId ?? turnId;
-        return window.capture(view, log.current, active, dirty?.turnId && dirty.turnId !== active ? undefined : dirty);
+        const liveTurnId = turnId && turnId !== ended ? turnId : undefined;
+        active ??= dirty?.turnId ?? liveTurnId;
+        // Text that waits to replace the placeholder is not committed yet.
+        const current = replaces(dirty?.turnId) ? dirty?.turnId : active;
+        return window.capture(view, log.current, current, dirty?.turnId && dirty.turnId !== current ? undefined : dirty);
       },
     };
   }
@@ -449,6 +565,9 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     publish(viewer, "owner:agent_notifications", { interest: "agent_notifications" });
     publish(viewer, "notifications", { owner, kind: "updated", ...(thread && { thread }) });
   }
+  function setupProposalsChanged(viewer: string | undefined) {
+    publish(viewer, "owner:setup_proposals", { interest: "setup_proposals" });
+  }
   function factoryChanged(viewer: string | undefined, projectKey: string, kind: SubscriptionChange["factory"]["kind"]) {
     publish(viewer, changeKey("factory", projectKey), { owner, projectKey, kind });
   }
@@ -456,12 +575,25 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     publish(viewer, changeKey("checkout", resourceId), { owner, resourceId, kind });
   }
 
+  const threadList = new ThreadListFeed(marker => publish(undefined, "owner:thread_list", marker), () => interests.has("owner:thread_list"));
+
+  const subAgents = new SubAgentActivityFeed(marker => publish(undefined, "owner:sub_agent_activity", marker),
+    () => interests.has("owner:sub_agent_activity"));
+
   function agent(event: AgentEvent, viewer?: string) {
     if (event.federationLocalOnly || event.federationTarget) return;
+    threadList.push(event);
+    subAgents.push(event);
+    const intake = starMapIntakeEvent(event);
+    if (intake) return publish(viewer, "owner:star_map", intake);
     const { method, params } = event.notification;
     if (method === "thread/scheduledAction/updated"
       || method === "navigation/invalidated" && params.sourceMethod === "thread/scheduledAction/updated") {
       publish(viewer, "owner:scheduled_actions", { interest: "scheduled_actions" });
+    }
+    if (method === "thread/dependencies/updated"
+      || method === "navigation/invalidated" && params.sourceMethod === "thread/dependencies/updated") {
+      publish(viewer, "owner:thread_dependencies", { interest: "thread_dependencies" });
     }
     const notify = (topic: string) => publish(viewer, topic, event);
     if (("federationTarget" in params && params.federationTarget)
@@ -481,8 +613,17 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
       if (viewer !== undefined || !queueEvents) operatorChanged(viewer, "questions", t);
     } else if (method === "agentNotifications/updated") {
       return notificationsChanged(viewer, t);
+    } else if (method === "setupProposals/updated") {
+      setupProposalsChanged(viewer);
+      if (t) notify(threadKey("row", t));
+      return;
+    }
+    if (method === "navigation/invalidated" && params.sourceMethod === "setup/approval") {
+      if (t) notify(threadKey("row", t));
+      return;
     }
     if (method === "navigation/directorySet/changed" || method === "navigation/directory/removed") {
+      if (method === "navigation/directorySet/changed") publish(viewer, "owner:directory_set", { interest: "directory_set" });
       notify("roots");
       return;
     }
@@ -491,6 +632,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
       case "thread/todos/changed":
       case "thread/todoDetails/changed":
         return notify(threadKey("todo", t));
+      case "thread/dependencies/updated":
       case "navigation/thread/seen":
       case "thread/parent/set":
       case "thread/parent/cleared":
@@ -642,6 +784,8 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     dispose() {
       if (disposed) return;
       disposed = true;
+      threadList.dispose();
+      subAgents.dispose();
       queueEvents?.off("operatorRequestsChanged", queueChanged);
       unsubscribe?.();
       for (const feed of feeds.values()) feed.close();

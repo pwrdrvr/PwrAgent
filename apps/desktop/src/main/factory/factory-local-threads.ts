@@ -45,6 +45,7 @@ import {
   type FactoryProjectSkillCatalogEntry,
   type FactoryProjectSkillsResponse,
   type FactorySkillOriginKind,
+  type FactoryStoppedTurn,
   type FactoryWorkflowLibrarySnapshot,
   type FactoryWorkflowRun,
   type FactoryWorkflowStep,
@@ -222,6 +223,8 @@ export async function collectFactoryProjectSkills(
 export interface FactoryLocalItemsPorts {
   listThreads: () => Promise<readonly NavigationThreadSummary[]> | readonly NavigationThreadSummary[];
   hasActiveTurn: (identity: { backend: AppServerBackendKind; threadId: string }) => boolean;
+  /** The owner's last observation, unless the operator accepted that turn. Never reads the thread. */
+  stoppedTurn?: (identity: { backend: AppServerBackendKind; threadId: string }) => FactoryStoppedTurn | undefined;
   isLiveReviewRunning: (identity: { backend: AppServerBackendKind; threadId: string }) => boolean;
   iterateThreadReviews: (identity: { backend: AppServerBackendKind; threadId: string }) => Iterable<ThreadReview>;
   readWorkflowRun: (backend: AppServerBackendKind, threadId: string) => FactoryWorkflowRun | undefined;
@@ -738,7 +741,9 @@ function* iterateFactoryRepoThreads(input: RepoThreadProjection & {
     yield {
       threadRef: buildThreadUrl({ backend: thread.source, threadId: thread.id, ...(instanceId ? { instanceId } : {}) }),
       title: thread.title.trim() || branches[0] || "Untitled thread",
-      hostLabel: thread.federation?.instanceLabel || input.localHostLabel,
+      hostLabel: instanceId
+        ? (thread.federation?.instanceLabel?.trim() || instanceId)
+        : input.localHostLabel,
       status: offline ? "offline" : active ? "active" : "idle",
       adoptionAllowed,
       ...(adoptionAllowed && effectivePath ? { worktreePath: effectivePath } : {}),
@@ -799,9 +804,13 @@ export function resolveFactoryLaunchPlan(
   }) : effectiveWorkflow.steps;
   // Bind the saved attestation, resolved snippet text, automation, workspace
   // and branch names. The scheduler also checks live plan attestation on use.
+  // The daily limit bounds later turns, and the ledger reads it live. It says
+  // nothing about finished work, so changing it must not discard paid reviews.
+  const { spendUsd: _spendUsd, ...automation } = library.assignments[projectKey]?.automation ?? {};
   const policyKey = late ? createHash("sha256").update(JSON.stringify([
     "pr-late-v2", projectKey, worktreePath, branch, baseBranch,
-    library.assignments[projectKey], factoryWorkflowPolicyKey({ ...effectiveWorkflow, steps }),
+    library.assignments[projectKey] && { ...library.assignments[projectKey], automation },
+    factoryWorkflowPolicyKey({ ...effectiveWorkflow, steps }),
   ])).digest("hex") : undefined;
   return { steps, policyKey };
 }
@@ -1125,6 +1134,7 @@ export async function collectFactoryLocalItems(
       now,
       run,
       continuation,
+      ...(late && !isRemote && review.status !== "running" ? { stoppedTurn: ports.stoppedTurn?.(identity) } : {}),
     });
 
     const threadRef = buildThreadUrl({

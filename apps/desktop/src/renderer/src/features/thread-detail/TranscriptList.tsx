@@ -155,8 +155,8 @@ import {
 import { TranscriptError } from "./TranscriptError";
 import { TranscriptLoadingState } from "./TranscriptLoadingState";
 import { formatBackendLabel } from "../../lib/backend-label";
-import type { PendingQuestionnaireState } from "./questionnaire";
-import type { McpApprovalPersistence, PendingMcpInteractionState } from "./mcp-elicitation";
+import type { PendingQuestionnaireState } from "@pwragent/shared/questionnaire";
+import type { McpApprovalPersistence, PendingMcpInteractionState } from "@pwragent/shared/mcp-elicitation";
 import {
   ACTIVE_WORK_GROUP_THRESHOLD_MS,
   asyncQuestionsOfEntry,

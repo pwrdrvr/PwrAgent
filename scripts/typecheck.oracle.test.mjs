@@ -37,8 +37,10 @@ function fixture({ nativeCompiler = true } = {}) {
       files: ["empty.ts"], compilerOptions: { noEmit: true, types: [] },
     });
   }
-  put(root, "evals/empty.ts", "export {};\n");
-  put(root, "evals/tsconfig.json", { files: ["empty.ts"], compilerOptions: { noEmit: true, types: [] } });
+  for (const project of ["apps/ios", "evals"]) {
+    put(root, `${project}/empty.ts`, "export {};\n");
+    put(root, `${project}/tsconfig.json`, { files: ["empty.ts"], compilerOptions: { noEmit: true, types: [] } });
+  }
   return root;
 }
 
@@ -176,6 +178,7 @@ it.each([
     { config: "tsconfig.typecheck.json", ...stage },
     ...tests.map((name) => ({ config: `apps/desktop/tsconfig.${name}.json`, ...stage })),
     { config: "apps/desktop/tsconfig.renderer.json", ...stage },
+    { config: "apps/ios/tsconfig.json", ...stage },
     { config: "evals/tsconfig.json", ...stage },
   ]);
 
@@ -186,6 +189,7 @@ it.each([
     { config: "tsconfig.typecheck.json", ...ci },
     { config: "apps/desktop/tsconfig.tests.json", ...ci },
     { config: "apps/desktop/tsconfig.renderer.json", ...ci },
+    { config: "apps/ios/tsconfig.json", ...ci },
     { config: "evals/tsconfig.json", ...ci },
   ]);
 

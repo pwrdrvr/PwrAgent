@@ -229,4 +229,19 @@ describe("mergeThreadPullRequest (property)", () => {
     await expect(readThreadPullRequestMerge(listed.deps, THREAD))
       .resolves.toEqual({ remembered: "rebase", fallback: "squash", neverMergeProject: "canvas", mergeBranches: ["pwrdrvr"] });
   });
+
+  it("forwards bypassChecks on GitHub PRs and refuses it on GitLab MRs or GitHub stack merges", async () => {
+    const ghUrl = githubUrl({ repo: REPOS[0], number: 21 });
+    const glUrl = "https://gitlab.com/pwrdrvr/PwrAgent/-/merge_requests/22";
+    const { deps, merge } = harness([ghUrl, glUrl], new Set());
+
+    await mergeThreadPullRequest(deps, { ...THREAD, url: ghUrl, method: "rebase", bypassChecks: true });
+    expect(merge).toHaveBeenCalledWith(expect.objectContaining({ method: "rebase", bypassChecks: true }), THREAD);
+
+    await expect(mergeThreadPullRequest(deps, { ...THREAD, url: glUrl, method: "merge", bypassChecks: true }))
+      .rejects.toThrow("Bypassing branch protection checks is supported for GitHub pull requests only.");
+    await expect(mergeThreadPullRequest(deps, { ...THREAD, url: ghUrl, method: "squash", bypassChecks: true, mergeOpenLayersBelow: [20] }))
+      .rejects.toThrow("Bypassing branch protection checks is not supported for GitHub stack merges.");
+    expect(merge).toHaveBeenCalledOnce();
+  });
 });

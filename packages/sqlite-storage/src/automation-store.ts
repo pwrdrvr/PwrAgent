@@ -51,6 +51,7 @@ import {
   buildThreadIdentityKey,
 } from "@pwragent/shared/contracts/navigation";
 import type { DreamingSchedule } from "@pwragent/shared/automation-savings";
+import { prepareSqliteRead } from "./sqlite-prepared-read";
 import type { StateDb } from "./state-db.js";
 import { mergeTranscriptEvents } from "@pwragent/owner-core/automation-transcript-merge";
 import type { AutomationRunAdmission, AutomationRunPricingTarget, AutomationStorage, AutomationRecord, CreateAutomationInput, UpdateAutomationInput, CreateAutomationRunInput, PrunedAutomationRunCost, StartupReconciliationInput, StartupReconciliationResult, UpsertAutomationRunArtifactInput } from "@pwragent/owner-core/automation-storage";
@@ -923,11 +924,10 @@ export class AutomationStore implements AutomationStorage {
     backend: AppServerBackendKind;
     backendTurnId: string;
   }): AutomationRunSummary | undefined {
-    const row = this.stateDb.raw
-      .prepare(
-        "SELECT * FROM automation_runs WHERE backend = ? AND backend_turn_id = ? AND status = 'running' ORDER BY updated_at DESC, rowid DESC LIMIT 1",
-      )
-      .get(params.backend, params.backendTurnId) as AutomationRunRow | undefined;
+    const row = prepareSqliteRead(
+      this.stateDb.raw,
+      "SELECT * FROM automation_runs WHERE backend = ? AND backend_turn_id = ? AND status = 'running' ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+    ).get(params.backend, params.backendTurnId) as AutomationRunRow | undefined;
     return row ? this.runFromRow(row) : undefined;
   }
 

@@ -886,4 +886,40 @@ describe("ContinueAfterDialog resource waits", () => {
     expect(readResourceCheckouts).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: "Open in Resources…" })).not.toBeInTheDocument();
   });
+
+  it("coalesces bursts of n = 5, 10, 20 dependency invalidations into O(1) list RPCs", async () => {
+    vi.useFakeTimers();
+    try {
+      for (const burstSize of [5, 10, 20]) {
+        let listener: ((event: import("@pwragent/shared/contracts/agent").AgentEvent) => void) | undefined;
+        const manage = vi.fn(async () => ({ dependencies: [dependency] }));
+        const api = {
+          manageThreadDependencies: manage,
+          onAgentEvent: (callback: (event: import("@pwragent/shared/contracts/agent").AgentEvent) => void) => {
+            listener = callback;
+            return () => { listener = undefined; };
+          },
+        } as unknown as DesktopApi;
+        const { unmount } = renderDialog(api);
+        await act(async () => {});
+        expect(manage).toHaveBeenCalledTimes(1);
+
+        act(() => {
+          for (let i = 0; i < burstSize; i++) {
+            listener!({
+              backend: "codex",
+              federationTarget: { scope: "remote", instanceId: "owner_m2" },
+              notification: { method: "navigation/invalidated", params: { sourceMethod: "thread/dependencies/updated" } },
+            } as import("@pwragent/shared/contracts/agent").AgentEvent);
+          }
+        });
+        await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+        // 1 initial load + 1 coalesced burst refresh, independent of burstSize.
+        expect(manage, `burstSize=${burstSize}`).toHaveBeenCalledTimes(2);
+        unmount();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

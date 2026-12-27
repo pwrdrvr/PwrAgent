@@ -58,7 +58,11 @@ references, model/settings and provenance. Credentials are transport-only and
 never request/hash fields. Server records contain hashes and receipt metadata,
 not input content; error text is neither logged nor persisted by this path.
 
-V1 is a distinct new-turn queue operation (dispatch forces `delivery: "new_turn"`).
+V1 is a distinct new-turn queue operation (dispatch defaults to `delivery: "new_turn"`).
+`delivery: "steer"` keeps the same receipt but joins the running turn when the
+entry reaches the queue's head, and starts a turn when none runs. The inbox waits
+up to two seconds for that before it answers. The steering API below instead
+names one expected turn and never falls back.
 It is not grouped agent steering. `queueEntryId` and `federationTarget` are
 server/routing fields and rejected in the canonical request. A request is at
 most 64 KiB of canonical UTF-8 JSON. Ephemeral `federationBlob` transfer IDs are
@@ -168,6 +172,11 @@ reclaims that claim for redispatch. A claim still pending after five minutes
 becomes uncertain on replay/status; a late proven start can resolve it. Provider
 submission errors are conservatively uncertain, including errors that might
 actually precede acceptance. Queue terminal proof survives an ACK race.
+
+An entry the queue is handing to the provider is neither waiting nor lost. Its
+receipt stays `accepted` until the provider takes it or the entry waits again. If
+the provider fails instead, the queue holds the entry and its receipt becomes
+`uncertain`. Retrying it on the owner, or cancelling it, settles the receipt.
 
 The existing desktop turn queue is in memory. If a queued receipt's entry is
 missing after restart/ownership change, it becomes uncertain: it could have

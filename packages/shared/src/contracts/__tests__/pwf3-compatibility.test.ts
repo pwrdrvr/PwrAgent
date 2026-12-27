@@ -16,11 +16,13 @@ it("preserves v1.6.32 with the three published v1.6.33 Connect changes after rem
     "domain.read/queue.lookup": "Ttt3MAPN4bVx7eGu9IugxaBrMxr0D1jY9xiOOl9cfDM=",
     "search.threads": "PgS8VmcYme+204KZcjSRxvmd2VNIYaXy/bHJua9f3Kg=",
   };
-  // CONNECT v8 and v9 each add a family. No published operation may join it.
-  const added = pwf3Operations.filter(({ method }) => method === "connect.link" || method === "connect.image");
+  // CONNECT v8, v9, v11 and v15 each add a family, and v13 a read. No published operation may join it.
+  const added = pwf3Operations.filter(({ method }) => method === "connect.link" || method === "connect.image" || method === "connect.inbox"
+    || method === "connect.voice");
   expect(added.map(({ method, variant }) => method + "/" + variant)).toEqual([
     "connect.link/open", "connect.link/pull", "connect.link/push", "connect.link/close",
-    "connect.image/check", "connect.image/put",
+    "connect.image/check", "connect.image/put", "connect.image/get", "connect.inbox/list", "connect.inbox/item", "connect.inbox/decide",
+    "connect.voice/status", "connect.voice/start", "connect.voice/pull", "connect.voice/push", "connect.voice/end",
   ]);
   const serverOps = pwf3Operations.filter(op => op.variant === "tcp.servers" || op.variant === "tcp.stopServer");
   expect(serverOps.map(op => [op.method, op.variant, op.profileId, op.profileVersion, op.requiredGrantScopes])).toEqual([
@@ -28,12 +30,20 @@ it("preserves v1.6.32 with the three published v1.6.33 Connect changes after rem
     ["command.dispatch", "tcp.stopServer", 11, 3, 128n],
     ["command.receipt", "tcp.stopServer", 11, 3, 128n],
   ]);
+  // Owners and viewers from v1.6.41 and v1.6.42 read these bytes, so what THREADS_CORE v14 adds must stay optional.
+  expect(fingerprints(serverOps, true)["domain.read/tcp.servers"]).toBe("28TQN+0sNbRY2N3VascyQpXl4GU+7qcqw6Ic0LHEvgQ=");
+  const unbindOps = pwf3Operations.filter(op => op.variant === "messaging.unbind");
+  expect(unbindOps.map(op => [op.method, op.profileId, op.profileVersion, op.additionalProfiles, op.requiredGrantScopes])).toEqual([
+    ["command.dispatch", 7, 3, [[2, 5]], 2052n],
+    ["command.receipt", 7, 3, [[2, 5]], 2052n],
+  ]);
   const work = pwf3Operations.filter(op => [
-    "owner", "owner.watch", "todo.cards", "operator.queue", "research.records", "notifications.inbox",
-    "todo.change", "operator.respond", "research.apply", "notifications.change",
+    "owner", "owner.watch", "todo.cards", "operator.queue", "research.records", "notifications.inbox", "setup.proposals",
+    "todo.change", "operator.respond", "research.apply", "notifications.change", "setup.decide",
   ].includes(String(op.variant)));
-  expect(work).toHaveLength(14);
-  const earlier = pwf3Operations.filter(op => !added.includes(op) && !serverOps.includes(op) && !work.includes(op));
+  expect(work).toHaveLength(17);
+  const earlier = pwf3Operations.filter(op => !added.includes(op) && !serverOps.includes(op) && !unbindOps.includes(op)
+    && !work.includes(op));
   expect(earlier).toHaveLength(Object.keys(published).length);
   expect(fingerprints(earlier, true)).toEqual(published);
   expect(fingerprints(pwf3Operations)).toEqual({ ...published, ...extensions });

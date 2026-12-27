@@ -6,6 +6,7 @@ import {
 } from "@pwragent/shared/contracts/thread-todos";
 import { resolveCheckState, resolveLifecycleState } from "@pwragent/shared/pull-request-rollup";
 import {
+  canBypassPullRequestProtection,
   githubStackMergeNote,
   resolveGithubStackMergePlan,
   type GithubStackMergePlan,
@@ -63,11 +64,21 @@ export function pullRequestMergeButtonLabel(method: ThreadTodoMergeMethod, stack
   return stack?.kind === "with_layers_below" ? `${label} ${stack.count} PRs` : label;
 }
 
-/** One line when the head's checks have not passed; branch protection still decides. */
+/** One line when the head's checks have not passed or branch protection blocks merging. */
 export function pullRequestMergeCheckWarning(pr: PrSummary): string | undefined {
   const checks = resolveCheckState(pr);
-  if (checks === "failing") return "Checks are failing.";
-  if (checks === "pending" || pr.checksStillRunning) return "Checks are still running.";
+  const blocked = pr.mergeProtectionBlocked === true;
+  if (checks === "failing") {
+    return blocked
+      ? "Checks are failing and branch protection blocks this merge."
+      : "Checks are failing.";
+  }
+  if (checks === "pending" || pr.checksStillRunning) {
+    return blocked
+      ? "Checks are still running and branch protection blocks this merge."
+      : "Checks are still running.";
+  }
+  if (blocked) return "Branch protection blocks this merge.";
   return undefined;
 }
 
@@ -165,6 +176,8 @@ export function PrCardMergeControl(props: PrCardMerge & {
     : stackPlan?.kind === "merge_below_first" ? githubStackMergeNote(stackPlan, pr.number)
     : undefined;
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
+  const [bypassChecks, setBypassChecks] = useState(false);
+  useEffect(() => { setBypassChecks(false); }, [pr.url]);
   const mounted = useRef(true);
   useEffect(() => () => { mounted.current = false; }, []);
   const mergeRowRef = useRef<HTMLDivElement>(null);
@@ -175,10 +188,12 @@ export function PrCardMergeControl(props: PrCardMerge & {
   };
   const step = (next: Phase): void => {
     holdRow();
+    if (next.kind !== "confirm") setBypassChecks(false);
     setPhase(next);
   };
+  const bypassAllowed = offer.kind === "merge" && !stackPlan && canBypassPullRequestProtection(pr);
   // A card near the window's bottom edge has to move up as it grows.
-  const layoutKey = `${phase.kind}|${offer.kind}|${stackPlan?.kind ?? ""}`;
+  const layoutKey = `${phase.kind}|${offer.kind}|${stackPlan?.kind ?? ""}|${bypassAllowed ? "bypass" : ""}`;
   const firstLayout = useRef(true);
   useLayoutEffect(() => {
     if (firstLayout.current) {
@@ -191,10 +206,11 @@ export function PrCardMergeControl(props: PrCardMerge & {
     onLayoutChange(row && top !== undefined ? { element: row, top } : undefined);
   }, [layoutKey, onLayoutChange]);
 
-  const run = (method: ThreadTodoMergeMethod, remember: boolean): void => {
+  const run = (method: ThreadTodoMergeMethod, remember: boolean, bypass: boolean): void => {
     step({ kind: "running" });
     void service.merge({
       thread: props.thread, threadLink: props.threadLink, pr, method, rememberMethod: remember,
+      ...(bypass ? { bypassChecks: true } : {}),
       ...(stackPlan?.kind === "with_layers_below" ? { mergeOpenLayersBelow: stackPlan.below } : {}),
     }).finally(() => {
       if (mounted.current) setPhase({ kind: "idle" });
@@ -214,6 +230,17 @@ export function PrCardMergeControl(props: PrCardMerge & {
         </span>
         {plan ? <span className="pr-status-card__confirm-warning">{githubStackMergeNote(plan, pr.number)}</span> : null}
         {warning ? <span className="pr-status-card__confirm-warning">{warning}</span> : null}
+        {bypassAllowed ? (
+          <label className="composer__checkbox pr-status-card__confirm-bypass">
+            <input
+              checked={bypassChecks}
+              tabIndex={buttonTabIndex}
+              type="checkbox"
+              onChange={(event) => setBypassChecks(event.currentTarget.checked)}
+            />
+            <span>Bypass branch protection and required checks</span>
+          </label>
+        ) : null}
       </div>
     );
     control = (
@@ -230,7 +257,7 @@ export function PrCardMergeControl(props: PrCardMerge & {
           type="button"
           tabIndex={buttonTabIndex}
           className="button button--primary thread-todo-card__button"
-          onClick={() => run(confirm.method, confirm.remember)}
+          onClick={() => run(confirm.method, confirm.remember, bypassAllowed && bypassChecks)}
         >
           {offer.kind === "queue" ? <MergeQueueIcon size={12} /> : <MergeIcon size={12} />}
           {offer.kind === "queue"

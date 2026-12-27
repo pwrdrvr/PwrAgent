@@ -1252,8 +1252,8 @@
         "codex thread/status/changed {\"status\":{\"activeFlags\":[],\"type\":\"active\"},\"threadId\":\"thread-1\"}",
         "codex turn/started {\"threadId\":\"thread-1\",\"turn\":{\"error\":null,\"id\":\"turn-1\",\"items\":[],\"status\":\"inProgress\"},\"turnId\":\"turn-1\"}",
         "codex item/started {\"item\":{\"id\":\"review-enter\",\"review\":\"current changes\",\"type\":\"enteredReviewMode\"},\"threadId\":\"thread-1\",\"turnId\":\"turn-1\"}",
-        "codex item/completed {\"item\":{\"data\":{\"context\":{\"projectLabel\":\"<workspace-name>\",\"workspacePath\":\"<workspace>\"},\"reviewer\":{\"backend\":\"codex\"}},\"id\":\"review-enter\",\"review\":\"current changes\",\"type\":\"enteredReviewMode\"},\"threadId\":\"thread-1\",\"turnId\":\"turn-1\"}",
-        "codex item/completed {\"item\":{\"data\":{\"context\":{\"projectLabel\":\"<workspace-name>\",\"workspacePath\":\"<workspace>\"},\"reviewer\":{\"backend\":\"codex\"}},\"id\":\"review-exit\",\"review\":\"No findings.\",\"type\":\"exitedReviewMode\"},\"threadId\":\"thread-1\",\"turnId\":\"turn-1\"}",
+        "codex item/completed {\"item\":{\"data\":{\"context\":{\"projectLabel\":\"<workspace-name>\",\"workspacePath\":\"<workspace>\"},\"reviewer\":{\"backend\":\"codex\",\"model\":\"fixture-mini\",\"reasoningEffort\":\"low\"}},\"id\":\"review-enter\",\"review\":\"current changes\",\"type\":\"enteredReviewMode\"},\"threadId\":\"thread-1\",\"turnId\":\"turn-1\"}",
+        "codex item/completed {\"item\":{\"data\":{\"context\":{\"projectLabel\":\"<workspace-name>\",\"workspacePath\":\"<workspace>\"},\"reviewer\":{\"backend\":\"codex\",\"model\":\"fixture-mini\",\"reasoningEffort\":\"low\"}},\"id\":\"review-exit\",\"review\":\"No findings.\",\"type\":\"exitedReviewMode\"},\"threadId\":\"thread-1\",\"turnId\":\"turn-1\"}",
         "codex thread/subAgents/updated {\"threadId\":\"thread-1\"}",
         "codex turn/completed {\"threadId\":\"thread-1\",\"turn\":{\"error\":null,\"id\":\"turn-1\",\"items\":[],\"status\":\"completed\"},\"turnId\":\"turn-1\"}",
         "codex thread/status/changed {\"status\":{\"type\":\"idle\"},\"threadId\":\"thread-1\"}"

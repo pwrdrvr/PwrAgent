@@ -713,7 +713,7 @@ export class ThreadMcpConnections {
     const connections = await service?.listConnections?.({ cachedLocalStatus: true });
     const names = new Map(connections?.map(({ id, displayName }) => [id, displayName]));
     return selection.connectionIds.map((connectionId) => {
-      const bridge = service?.peekThreadBridge?.(connectionId, request.threadId);
+      const bridge = service?.peekThreadBridge?.(connectionId, request.threadId, request.backend);
       const display = names.get(connectionId);
       return {
         connectionId,
@@ -774,6 +774,21 @@ export class ThreadMcpConnections {
       }
     }
     const sessions = await service?.readThreadSessionStates?.(request.threadId, request.backend);
+    // A stale bridge can be denied precisely because its connection is no
+    // longer selected. Report these failures without changing the selection.
+    const authorizationFailures: NonNullable<DescribeThreadMcpConnectionsResponse["authorizationFailures"]> = [];
+    for (const [connectionId, observation] of Object.entries(sessions ?? {})) {
+      for (const route of observation.denied ?? []) {
+        if (viaGateway && route === "native") continue;
+        authorizationFailures.push({
+          connectionId,
+          displayName: byId.get(connectionId)?.displayName ?? connectionId,
+          route,
+          reason: "not_selected",
+          session: observation[route],
+        });
+      }
+    }
     const connections: ThreadMcpConnectionReport[] = selection.connectionIds
       .map((connectionId) => {
         const status = byId.get(connectionId);
@@ -790,7 +805,10 @@ export class ThreadMcpConnections {
           state: ended && status?.state === "ready" ? "temporarily_unavailable" : status?.state ?? "disconnected",
           configured: status?.configured ?? false,
           enabled: status?.enabled ?? false,
-          ...(sessionStates ? { sessions: viaGateway ? { ...sessionStates, native: "not_started" } : sessionStates } : {}),
+          ...(sessionStates ? { sessions: {
+            native: viaGateway ? "not_started" : sessionStates.native,
+            gateway: sessionStates.gateway,
+          } } : {}),
           ...(toolCount === undefined ? {} : { toolCount }),
         } satisfies ThreadMcpConnectionReport;
       });
@@ -799,6 +817,7 @@ export class ThreadMcpConnections {
       backend: request.backend,
       threadId: request.threadId,
       connections,
+      ...(authorizationFailures.length ? { authorizationFailures } : {}),
       providerServersEnabled: selection.providerServersEnabled,
       appliesAt: viaGateway ? "next_turn" : mcpSelectionApplyTiming(request.backend),
       ...(viaGateway ? { managedConnectionsViaGateway: true } : {}),
@@ -811,7 +830,7 @@ export class ThreadMcpConnections {
     connectionId: string,
     context: { backend: AppServerBackendKind; threadId: string },
   ): string | undefined {
-    const bridge = this.host().mcpConnectionService?.peekThreadBridge?.(connectionId, context.threadId);
+    const bridge = this.host().mcpConnectionService?.peekThreadBridge?.(connectionId, context.threadId, context.backend);
     if (!bridge) return undefined;
     // ACP receives the bridge name verbatim; Codex and Claude receive the
     // hashed configuration alias. Gateway discovery has a separate session.
@@ -888,7 +907,7 @@ export class ThreadMcpConnections {
       const kept = new Set(state.mcpConnectionIds ?? []);
       const released = (previousState?.mcpConnectionIds ?? []).filter((id) => !kept.has(id));
       if (released.length > 0) {
-        void this.host().mcpConnectionService?.closeThreadSessions?.(request.threadId, released)
+        void this.host().mcpConnectionService?.closeThreadSessions?.(request.threadId, released, request.backend)
           .catch((error: unknown) => {
             backendRegistryLog.warn("connection_mcp_session_release_failed", {
               error: error instanceof Error ? error.message : String(error),

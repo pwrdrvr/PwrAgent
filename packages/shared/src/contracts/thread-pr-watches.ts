@@ -114,6 +114,11 @@ export type ThreadPrAutoFixState = {
   threadId: string;
   prKey: string;
   state: "active" | "paused" | "handled_by_other_thread";
+  /**
+   * With `active`: this thread owns the PR's repairs, but its project's
+   * Factory policy starts none. Local only; a peer is not sent this list.
+   */
+  hold?: string;
   handledBy?: {
     backend: AppServerBackendKind;
     threadId: string;

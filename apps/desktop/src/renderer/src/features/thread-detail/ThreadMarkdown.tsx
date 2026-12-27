@@ -116,6 +116,7 @@ import {
 } from "./table-sticky-model";
 import { TranscriptCodeBlock } from "./TranscriptCodeBlock";
 import { TranscriptCopyButton } from "./TranscriptCopyButton";
+import { transcriptDirectories } from "./transcript-directories";
 import { MermaidDiagram } from "./MermaidDiagram";
 import { useMarkdownFileSource } from "./useMarkdownFileSource";
 import { FileViewerHeader, splitFilePath } from "./FileViewerHeader";
@@ -1643,17 +1644,9 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
     [canOpenImage],
   );
 
-  const effectiveDirectoryPathsKey = [
-    ...(props.directoryPaths ?? []),
-    ...(props.fileViewerContext?.directoryPaths ?? []),
-    ...(props.fileViewerContext?.projectPath ? [props.fileViewerContext.projectPath] : []),
-  ]
-    .map((directory) => directory.trim())
-    .filter(Boolean)
-    .join("\u0000");
   const effectiveDirectoryPaths = useMemo(
-    () => (effectiveDirectoryPathsKey ? [...new Set(effectiveDirectoryPathsKey.split("\u0000"))] : undefined),
-    [effectiveDirectoryPathsKey],
+    () => transcriptDirectories(props.directoryPaths, props.fileViewerContext).markdownPaths,
+    [props.directoryPaths, props.fileViewerContext],
   );
   const isRemote = props.fileViewerContext?.federationTarget?.scope === "remote";
   const imageBase = markdownImageBase(props);

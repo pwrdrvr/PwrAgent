@@ -1,5 +1,6 @@
 import CryptoKit
 import Network
+import SafariServices
 import Security
 import SwiftUI
 import UniformTypeIdentifiers
@@ -26,6 +27,9 @@ struct PwrAgentPhone: App {
       .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
         bridge.resumeStartup()
       }
+      .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
+        bridge.lockStorage()
+      }
     }
   }
 }
@@ -34,6 +38,23 @@ private struct Reader: UIViewRepresentable {
   let bridge: PhoneBridge
   func makeUIView(context: Context) -> WKWebView { bridge.makeView() }
   func updateUIView(_ view: WKWebView, context: Context) {}
+}
+
+/// What a person chose in Settings. None of it is secret, so it stays out of
+/// the Keychain. The page owns the format and Swift reads only what it acts on.
+enum Preferences {
+  private static let key = "preferences"
+  static var json: String { UserDefaults.standard.string(forKey: key) ?? "{}" }
+  static var opensLinksHere: Bool {
+    let values = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
+    return values?["links"] as? String == "app"
+  }
+
+  static func write(_ json: String) throws {
+    guard json.utf8.count <= 8192, try JSONSerialization.jsonObject(with: Data(json.utf8)) is [String: Any]
+    else { throw Vault.Failure.invalid }
+    UserDefaults.standard.set(json, forKey: key)
+  }
 }
 
 enum Vault {
@@ -137,6 +158,13 @@ enum Vault {
       try delete("access." + slot)
       try delete(signingSlot)
       try delete(slot)
+    case "accessStatus":
+      guard slot != "hosts", let host = input["host"], let team = input["team"] else { throw Failure.invalid }
+      return try Access.status(slot: slot, host: host, team: team)
+    case "signOut":
+      // The pairing, drafts and pending replies stay. Only the sign-in goes.
+      guard slot != "hosts" else { throw Failure.invalid }
+      try delete("access." + slot)
     case "writeImage", "readImage", "sweepImages":
       guard slot != "hosts" else { throw Failure.invalid }
       return try image(action, slot, input)
@@ -164,7 +192,7 @@ enum Vault {
 // Only the app's signed, bundled client can call the bridge. No remote pages,
 // iframes, injected invitation scripts, cloud-synced keys or plaintext logs.
 @MainActor
-private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegate, WKScriptMessageHandlerWithReply {
+private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply {
   // Each paired owner has independent Access refresh and socket state.
   private var connections: [String: Access] = [:]
   private let paths = NWPathMonitor()
@@ -173,6 +201,10 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
   private var invitation: String?
   private var ready = false
   private var linkPage: LinkPage?
+  private let photos = PhotoPicker()
+  private let saved = Saved(folder: URL.applicationSupportDirectory.appendingPathComponent("Saved", isDirectory: true))
+  private let voice = VoiceAudio()
+  private let connect = ConnectBridge()
   private var page: URL { Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "Web")! }
 
   override init() {
@@ -186,6 +218,7 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
         self.lastPath = path
         guard let previous, previous != path, path.status == .satisfied else { return }
         self.view?.evaluateJavaScript("window.dispatchEvent(new Event('pwragent-network-change'))")
+        self.connect.networkChanged()
       }
     }
     paths.start(queue: .main)
@@ -196,15 +229,42 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
   func makeView() -> WKWebView {
     let configuration = WKWebViewConfiguration()
     configuration.websiteDataStore = .nonPersistent()
+    // The voice of a call starts to play when the computer answers, not at the tap.
+    configuration.mediaTypesRequiringUserActionForPlayback = []
+    configuration.allowsInlineMediaPlayback = true
     configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "phone")
+    introduce(to: configuration.userContentController)
     let reader = WKWebView(frame: .zero, configuration: configuration)
     reader.navigationDelegate = self
+    reader.uiDelegate = self
     reader.isOpaque = false
     reader.scrollView.backgroundColor = .black
     reader.scrollView.contentInsetAdjustmentBehavior = .never
+    // SwiftUI makes room for the keyboard. WebKit would as well, and when an
+    // animation drops a frame it keeps part of that: the page is too short,
+    // and scrolled until a sheet's title is off the screen.
+    for name in [UIResponder.keyboardWillShowNotification, UIResponder.keyboardDidShowNotification,
+      UIResponder.keyboardWillHideNotification, UIResponder.keyboardDidHideNotification,
+      UIResponder.keyboardWillChangeFrameNotification, UIResponder.keyboardDidChangeFrameNotification] {
+      NotificationCenter.default.removeObserver(reader, name: name, object: nil)
+    }
     view = reader
     reader.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
     return reader
+  }
+
+  /// Tell the page which app it is in and what the person prefers before it
+  /// runs, so that nothing is drawn one way and then another.
+  private func introduce(to controller: WKUserContentController, reloaded: Bool = false) {
+    let info = Bundle.main.infoDictionary ?? [:]
+    let facts: [String: Any] = [
+      "reloaded": reloaded, "version": info["CFBundleShortVersionString"] as? String ?? "", "build": info["CFBundleVersion"] as? String ?? "",
+      "system": UIDevice.current.systemVersion, "preferences": Preferences.json,
+    ]
+    guard let data = try? JSONSerialization.data(withJSONObject: facts) else { return }
+    controller.removeAllUserScripts()
+    controller.addUserScript(WKUserScript(source: "window.phoneApp = " + String(decoding: data, as: UTF8.self),
+      injectionTime: .atDocumentStart, forMainFrameOnly: true))
   }
 
   func open(_ url: URL) {
@@ -215,6 +275,14 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
 
   func resumeStartup() {
     view?.evaluateJavaScript("window.storageAvailable?.()")
+  }
+
+  func lockStorage() { saved.close() }
+
+  /// The threads and lists kept to show without a connection.
+  private func saved(_ input: [String: String]) async throws -> String {
+    guard UIApplication.shared.isProtectedDataAvailable else { throw Vault.Failure.protectedDataUnavailable }
+    return try await withCheckedThrowingContinuation { done in saved.perform(input) { done.resume(with: $0) } }
   }
 
   private func deliver() {
@@ -231,9 +299,20 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
   func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
     connections.values.forEach { $0.dispose() }
     connections.removeAll()
+    connect.close()
     linkPage?.close()
+    photos.cancel()
+    voice.end()
     ready = false
+    // The page starts again, with the preferences as they are now.
+    introduce(to: webView.configuration.userContentController, reloaded: true)
     webView.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
+  }
+
+  /// Only the bundled page, only the microphone, and only during a call that the person started.
+  func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin, initiatedByFrame frame: WKFrameInfo,
+    type: WKMediaCaptureType, decisionHandler: @escaping (WKPermissionDecision) -> Void) {
+    decisionHandler(webView === view && webView.url == page && frame.isMainFrame && type == .microphone && voice.active ? .grant : .deny)
   }
 
   func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
@@ -244,7 +323,12 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
       action.navigationType == .linkActivated, let url = action.request.url,
       url.scheme == "https", url.host?.isEmpty == false, url.user == nil, url.password == nil {
       decisionHandler(.cancel)
-      UIApplication.shared.open(url)
+      if Preferences.opensLinksHere, let root = webView.window?.rootViewController, root.presentedViewController == nil {
+        // A sheet, as a full screen would take the page out of the window and stop it.
+        let safari = SFSafariViewController(url: url)
+        safari.modalPresentationStyle = .pageSheet
+        root.present(safari, animated: true)
+      } else { UIApplication.shared.open(url) }
       return
     }
     decisionHandler(action.targetFrame?.isMainFrame == true && action.request.url == page ? .allow : .cancel)
@@ -330,6 +414,10 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
       replyHandler(nil, "Invalid local client")
       return
     }
+    if let action = input["voice"] {
+      Task { @MainActor in replyHandler(await self.voice.handle(action, in: message.webView!), nil) }
+      return
+    }
     if let action = input["page"], let window = view?.window {
       Task { @MainActor in
         do {
@@ -339,8 +427,40 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
       }
       return
     }
+    if input["saved"] != nil {
+      Task { @MainActor in
+        do { replyHandler(try await self.saved(input), nil) }
+        catch Vault.Failure.protectedDataUnavailable { replyHandler(nil, "protected-data-unavailable") }
+        catch { replyHandler(nil, "storage-error") }
+      }
+      return
+    }
+    // Signing out keeps what this iPhone read. Only its connections end.
+    if input["action"] == "signOut", let slot = input["slot"] { connections.removeValue(forKey: slot)?.dispose() }
     if input["action"] == "forget", let slot = input["slot"] {
       connections.removeValue(forKey: slot)?.dispose()
+      connect.close(slot)
+      // What this computer sent goes first. Without its keys, nothing on
+      // this iPhone would still name the pairing that the rows belong to.
+      Task { @MainActor in
+        do {
+          do { _ = try await self.saved(["saved": "forget", "slot": slot]) }
+          catch Vault.Failure.protectedDataUnavailable { throw Vault.Failure.protectedDataUnavailable }
+          // A cache that cannot be edited can go. The keys must not stay for it.
+          catch { _ = try? await self.saved(["saved": "clear"]) }
+          let done = try Vault.handle(input)
+          replyHandler(done, nil)
+        } catch Vault.Failure.protectedDataUnavailable { replyHandler(nil, "protected-data-unavailable") }
+        catch { replyHandler(nil, "storage-error") }
+      }
+      return
+    }
+    if input["connect"] != nil, let window = view?.window {
+      Task { @MainActor in
+        do { replyHandler(try await self.connect.handle(input, window: window), nil) }
+        catch { replyHandler(nil, accessFailure(error)) }
+      }
+      return
     }
     if input["id"] != nil, let window = view?.window {
       guard let slot = input["slot"], UUID(uuidString: slot) != nil else {
@@ -363,8 +483,28 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
           }
         }
         do { replyHandler(try await access.handle(input, window: window), nil) }
-        catch { replyHandler(nil, "Cloudflare Access connection failed.") }
+        catch { replyHandler(nil, accessFailure(error)) }
       }
+      return
+    }
+    if input["action"] == "pickPhotos" {
+      guard let window = view?.window, let limit = Int(input["limit"] ?? ""), limit > 0 else {
+        replyHandler(nil, "This iPhone could not open its photos.")
+        return
+      }
+      Task { @MainActor in replyHandler(await Photos.encoded(await self.photos.choose(limit, over: window)), nil) }
+      return
+    }
+    if input["action"] == "copy" {
+      UIPasteboard.general.string = input["data"] ?? ""
+      replyHandler("", nil)
+      return
+    }
+    if input["action"] == "writePreferences" {
+      do {
+        try Preferences.write(input["data"] ?? "")
+        replyHandler("", nil)
+      } catch { replyHandler(nil, "storage-error") }
       return
     }
     if input["action"] == "pasteImages" {

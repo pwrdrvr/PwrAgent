@@ -14,6 +14,7 @@ import type {
   FactoryWorkflowLogEntry,
   FactoryWorkflowStep,
 } from "@pwragent/shared/factory-workflow";
+import type { FactoryLaunchSelection } from "./factory/factory-stopped-turns";
 
 export interface FactoryLaunchReservation {
   kind: "turn" | "review";
@@ -53,9 +54,11 @@ export interface FactoryLaunchInput {
 export class FactoryLaunchHeld extends Error {}
 
 export type FactoryLaunchResult =
-  | { status: "deferred"; reason: string }
+  /** Nothing was sent. `until` holds the thread, so a daily limit isn't retried on every observation. */
+  | { status: "deferred"; reason: string; until?: number }
   | { status: "running"; turnId?: string; detail?: string; attempt?: FactoryWorkflowLogEntry["attempt"] }
-  | { status: "blocked"; reason: string }
+  /** `askPerson` keeps a previous range from restarting on its own. */
+  | { status: "blocked"; reason: string; askPerson?: boolean }
   | {
     status: "completed";
     evidence: FactoryWorkflowCompletedStep;
@@ -77,10 +80,14 @@ export interface FactoryAutomaticSchedulerPorts {
   discover(): Promise<FactoryLocalItem[]>;
   /** Synchronous final lease, activity and grant fence. */
   ready(item: FactoryLocalItem, setup?: FactoryProjectSetupSnapshot, reservation?: FactoryLaunchReservation): boolean;
+  /** The operator saw this turn stop and wants Factory to continue. A later turn needs its own decision. */
+  acceptStoppedTurn?(item: FactoryLocalItem, turnId: string): void;
   /** A dispatched turn may already occupy the thread when its ID comes back. */
   ownsClaim?(): boolean;
-  /** Confirm the checkout and activity. A matching failed turn is settlement-only. */
-  confirm(item: FactoryLocalItem, selected: { step: FactoryWorkflowStep; resume: boolean; reconcileOnly: boolean },
+  /** Confirm the checkout and activity. A matching failed turn is settlement-only. Work follows a turn that
+   * didn't complete only if the `operator` asks for this step now or accepted that turn. Asking for a new step
+   * accepts the turn, so the step can finish. Continuing past a gate doesn't. */
+  confirm(item: FactoryLocalItem, selected: FactoryLaunchSelection,
     reservation?: FactoryLaunchReservation): Promise<void | Extract<FactoryLaunchResult, { status: "blocked" }>>;
   store: {
     get(backend: AppServerBackendKind, threadId: string): FactoryWorkflowRun | undefined;
@@ -94,6 +101,14 @@ export interface FactoryAutomaticSchedulerPorts {
 // even if the durable run is identical to the original observation.
 function held(item: FactoryLocalItem, now: number) {
   return (item.snoozedUntil ?? 0) > now || (item.run?.heldUntil ?? 0) > now;
+}
+
+const STOPPED_RECHECK_MS = 10 * 60_000;
+
+/** Pausing and resuming change only the hold, its note and the time. */
+function sameWork(left: FactoryWorkflowRun | undefined, right: FactoryWorkflowRun) {
+  const work = (run: FactoryWorkflowRun) => ({ ...run, heldUntil: undefined, log: undefined, updatedAt: 0 });
+  return Boolean(left) && isDeepStrictEqual(work(left!), work(right));
 }
 
 function launchStep(item: FactoryLocalItem, now: number, approval?: FactoryAdvanceLocalStepRequestPayload) {
@@ -151,13 +166,15 @@ function launchStep(item: FactoryLocalItem, now: number, approval?: FactoryAdvan
     const failed = failure?.stepId === step.id && (!failure.headOid || failure.headOid === item.headOid)
       && (!failure.baseOid || failure.baseOid === git.baseTipCommit)
       && (!failure.policyKey || failure.policyKey === item.policyKey);
+    // A retry is a new claim with its own reservation. It meets the live limits and grants again.
     const retry = approval && failed && current?.status === "blocked" && failure.headOid && failure.baseOid
-      && failure.policyKey && (step.kind === "verify" || step.kind === "open_pr");
+      && failure.policyKey;
+    // Without the operator, a stopped turn is only checked again. The owner refuses until a later one completes.
     if ((!retry && (current?.status !== "current" || failed)) || item.review.status === "running"
-      || (!approval && !disposition.auto)) return;
+      || (!approval && !disposition.auto && !disposition.stoppedTurn)) return;
     if (approval) {
       if (approval.stepId !== step.id || (!retry && (step.kind !== "open_pr" || factoryOpenPrAuthority(step) !== "ask"))) return;
-      approved = step.kind === "open_pr" && factoryOpenPrAuthority(step) === "ask";
+      approved = step.kind !== "open_pr" || factoryOpenPrAuthority(step) === "ask";
     }
     if (step.kind === "open_pr" && run?.done.some((done) => done.stepId === step.id && done.headOid === item.headOid
       && done.baseOid === git.baseTipCommit && done.policyKey === item.policyKey)) return;
@@ -165,7 +182,8 @@ function launchStep(item: FactoryLocalItem, now: number, approval?: FactoryAdvan
   if (!reconcileOnly && step.kind === "open_pr"
     && (step.draft || factoryOpenPrAuthority(step) !== (approved ? "ask" : "auto_ready"))) return;
   return {
-    reconcileOnly, resume: Boolean(claim), gate,
+    // An approval covers the turn that the operator saw. Only Open PR, which starts no turn, keeps it while it runs.
+    reconcileOnly, resume: Boolean(claim), gate, operator: Boolean(approval) || (approved && step.kind === "open_pr"),
     step, approved, headOid: item.headOid, baseOid: git.baseTipCommit,
     policyKey: item.policyKey, branch: item.branch, worktreePath: item.worktreePath,
   };
@@ -249,12 +267,20 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
   let requested = false;
   let pending: Promise<void> | undefined;
   const busy = new Set<string>();
+  /** Rows already checked behind their current stopped turn. A check lists every thread and asks peers and Git. */
+  const refusals = new Map<string, { row: string; at: number }>();
   const read = (item: FactoryLocalItem) => store.get(item.backend, item.threadId);
 
   async function advance(item: FactoryLocalItem, approval?: FactoryAdvanceLocalStepRequestPayload) {
     const selection = launchStep(item, now(), approval);
     if (!selection || disposed || busy.has(item.key) || !ports.ready(item) || !isDeepStrictEqual(read(item), item.run)) return;
     const { step, approved, branch, worktreePath, headOid, baseOid, policyKey } = selection;
+    const stopped = !approval && !selection.reconcileOnly ? item.disposition.stoppedTurn : undefined;
+    const row = stopped && JSON.stringify([stopped.turnId, headOid, baseOid, policyKey, item.lastActivityAt, item.run?.updatedAt]);
+    const last = row ? refusals.get(item.key) : undefined;
+    // The turn's own event ends the wait. A slower recheck finds a turn that another process ran, or a refusal that passed.
+    if (last && last.row === row && now() >= last.at && now() - last.at < STOPPED_RECHECK_MS) return;
+    refusals.delete(item.key);
     const { projectKey, backend, threadId, baseBranch } = item;
     busy.add(item.key);
     try {
@@ -265,8 +291,23 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
       if (selection.reconcileOnly && (!setup.tracked || !setup.ownership.complete || setup.automation.mode !== "live"
         || setup.automation.paused || !setup.eligibleThreadRefs.includes(item.threadRef)
         || setup.automation.excludedThreadRefs.includes(item.threadRef))) return;
-      const failure = await ports.confirm(item, selection);
-      if (failure && !previous) return;
+      const failure = await ports.confirm(item, selection).catch((error: unknown) => {
+        if (row) {
+          if (refusals.size >= 512) refusals.clear();
+          refusals.set(item.key, { row, at: now() });
+        }
+        throw error;
+      });
+      if (failure && !previous) {
+        if (selection.gate) return;
+        // Offer Retry at this range too. The failure recorded at an earlier one no longer applies.
+        const { backend, threadId, workflowId } = item;
+        const base = item.run ?? { backend, threadId, workflowId, done: [], resumedGates: [], updatedAt: now() };
+        store.compareAndSet(item.run, append({ ...base,
+          failed: { stepId: step.id, headOid, baseOid, policyKey, reason: failure.reason, at: now() } },
+        step, "failed", headOid, now(), failure.reason));
+        return failure;
+      }
       if (disposed || held(item, now()) || !ports.ready(item, setup) || !isDeepStrictEqual(read(item), item.run)) return;
       const claim = previous ?? {
         claimId: randomUUID(), projectKey, worktreePath, branch, baseBranch, headOid, baseOid, policyKey, planDigest, approved,
@@ -298,7 +339,16 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
       }
       if (!run || !isDeepStrictEqual(run, read(item))) return;
       const claimed = run;
+      let waiting: FactoryLaunchHeld | undefined;
       const authorize = async (reservation?: FactoryLaunchReservation) => {
+        try {
+          await authorizeStep(reservation);
+        } catch (error) {
+          if (error instanceof FactoryLaunchHeld) waiting = error;
+          throw error;
+        }
+      };
+      const authorizeStep = async (reservation?: FactoryLaunchReservation) => {
         if (selection.reconcileOnly) throw new Error("Only receipt reconciliation is permitted for a previous range.");
         const checkReservation = () => {
           if (!reservation) return;
@@ -313,15 +363,18 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
         checkReservation();
         const live = await owner.readSetup(projectKey);
         checkReservation();
-        if (!authorized(live, item, step, approved) || live.revision !== setup.revision
+        if (!authorized(live, item, step, approved)
           || live.plan.digest !== planDigest || live.owner.instanceId !== setup.owner.instanceId) {
           throw new Error("Factory ownership, plan or grant changed. Refresh the project.");
         }
+        // Still allowed, but planned from older settings, such as a daily limit that was just raised.
+        if (live.revision !== setup.revision) throw new FactoryLaunchHeld("Project settings changed during this step.");
         const blocked = await ports.confirm(item, selection, reservation);
         if (blocked) throw new Error(blocked.reason);
         checkReservation();
-        if (held(item, now())) throw new FactoryLaunchHeld("Factory is on hold. Waiting to start this step.");
-        if (disposed || !ports.ready(item, live, reservation) || !isDeepStrictEqual(read(item), claimed)) {
+        const latest = read(item);
+        if (held({ ...item, run: latest }, now())) throw new FactoryLaunchHeld("Factory was paused during this step.");
+        if (disposed || !ports.ready(item, live, reservation) || !sameWork(latest, claimed)) {
           throw new Error("The thread or its Factory claim changed. Refresh the workflow.");
         }
       };
@@ -337,16 +390,34 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
         : await owner.advance(input));
       // A lost acknowledgement is uncertain. Leave the claim intact for the adapter to reconcile.
       if (disposed || !(ports.ownsClaim?.() ?? ports.ready(item))) return;
+      if (result.status === "blocked" && waiting && step.kind === "verify") {
+        // Verification only reads. Run it again once the pause ends or with the new settings.
+        store.compareAndSet(run, append({ ...run, running: undefined }, step, "note", headOid, now(), waiting.message));
+        return { status: "deferred" as const, reason: waiting.message };
+      }
       if (result.status === "deferred") {
         // Only a fresh, positively unsubmitted provider step can relinquish
         // its claim. Never discard a previous turn or retry an uncertain effect.
-        if (!previous && (step.kind === "prompt" || step.kind === "review")) {
-          store.compareAndSet(run, append({ ...run, running: undefined }, step, "note", headOid, now(), result.reason));
+        // A held review keeps the claim that owns its earlier turns.
+        const fresh = !previous && (step.kind === "prompt" || step.kind === "review");
+        // Losing this write to a pause or resume is safe. A claim that never started is offered again.
+        if (fresh || result.until !== undefined) {
+          store.compareAndSet(run, append({
+            ...run, ...(fresh ? { running: undefined } : {}), ...(result.until !== undefined ? { heldUntil: result.until } : {}),
+          }, step, "note", headOid, now(), result.reason));
         }
-        return;
+        return result;
       }
       if (selection.reconcileOnly) {
         if (result.status === "running") return result;
+        if (result.status === "blocked" && result.askPerson) {
+          // Earlier receipts don't cover this range, so the failure belongs to its first unfinished step.
+          const next = item.plan.find((entry) => entry.step.kind !== "commit" && entry.step.enabled !== false && entry.status !== "done")?.step ?? step;
+          store.compareAndSet(run, append({ ...run, running: undefined,
+            failed: { stepId: next.id, headOid, baseOid, policyKey, reason: result.reason, at: now() } },
+          next, "failed", headOid, now(), result.reason));
+          return result;
+        }
         const done = step.kind === "open_pr" && result.status === "completed" && result.evidence.stepId === step.id
           && result.evidence.policyKey === claim.policyKey && result.evidence.headOid === claim.headOid
           && result.evidence.baseOid === claim.baseOid ? [...run.done, publicationReceipt(result)] : run.done;
@@ -394,13 +465,32 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
     async approve(payload: FactoryAdvanceLocalStepRequestPayload): Promise<FactoryAdvanceLocalStepResultPayload> {
       if (!payload.approval || payload.instanceId || payload.ownerProjectKey && payload.ownerProjectKey !== payload.projectKey
         || (payload.override && payload.override !== "continue_gate") || payload.draft || disposed) throw new Error("A local operator approval is required.");
-      const item = (await ports.discover()).find((entry) => entry.projectKey === payload.projectKey
+      const find = async () => (await ports.discover()).find((entry) => entry.projectKey === payload.projectKey
         && entry.backend === payload.backend && entry.threadId === payload.threadId);
-      const result = item && await advance(item, payload);
+      let item = await find();
+      if (!item) throw new Error("Approval is stale or the thread is no longer eligible. Refresh Factory.");
+      const stopped = item.disposition.stoppedTurn;
+      if (stopped && !payload.override) {
+        const { approval, stepId } = payload;
+        if (item.disposition.nextStep?.step.id !== stepId || approval.headOid !== item.headOid
+          || approval.baseOid !== item.git.baseTipCommit || approval.policyKey !== item.policyKey) {
+          throw new Error("Approval is stale or the thread is no longer eligible. Refresh Factory.");
+        }
+        ports.acceptStoppedTurn?.(item, stopped.turnId);
+        item = await find() ?? item;
+      }
+      const result = await advance(item, stopped ? undefined : payload);
+      // A step that was already claimed can settle without anything left to report. A check that was
+      // already running can also hold or claim the step. The accepted turn lets the next check start it.
+      if (!result && stopped && (item.run?.running || read(item)?.running || busy.has(item.key))) {
+        request();
+        return { ok: true, action: "step_started" };
+      }
       if (!result) throw new Error("Approval is stale or the thread is no longer eligible. Refresh Factory.");
-      if (result.status === "blocked") throw new Error(result.reason);
+      if (result.status === "blocked" || result.status === "deferred") throw new Error(result.reason);
       if (result.status === "gate_resumed") return { ok: true, action: result.status };
       if (payload.stepId === "verify") return { ok: true, action: result.status === "running" ? "verifying" : "verified_locally" };
+      if (item.plan.find((entry) => entry.step.id === payload.stepId)?.step.kind !== "open_pr") return { ok: true, action: "step_started" };
       if (result.status === "running") return { ok: true, action: "opening_pr" };
       return {
         ok: true, action: "opened_pr",

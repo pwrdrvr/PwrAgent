@@ -1,5 +1,5 @@
 import {
-  threadDependencyOperatorHeldIndexes,
+  threadDependencyOperatorHolds,
   type CompactionRecoveryProtection,
   type ThreadDependency,
 } from "@pwragent/shared/contracts/thread-dependencies";
@@ -27,14 +27,9 @@ export class MemoryThreadDependencyStore implements ThreadDependencyStorage {
     return [...seen.values()];
   }
 
-  operatorBlockedConsumers(): Array<{ backend: string; threadId: string }> {
-    const seen = new Map<string, { backend: string; threadId: string }>();
-    for (const item of this.active()) {
-      if (threadDependencyOperatorHeldIndexes(item).length) {
-        seen.set(JSON.stringify([item.backend, item.threadId]), { backend: item.backend, threadId: item.threadId });
-      }
-    }
-    return [...seen.values()];
+  operatorHeldPrerequisites(): ReturnType<ThreadDependencyStorage["operatorHeldPrerequisites"]> {
+    return this.active().flatMap((item) => threadDependencyOperatorHolds(item)
+      .map(({ condition }) => ({ backend: item.backend, threadId: item.threadId, condition })));
   }
 
   activeConsumers(): Array<{ backend: string; threadId: string }> {

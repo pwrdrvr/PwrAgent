@@ -1,9 +1,11 @@
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import type { AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
+import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import {
   approvableSetupGrants, missingSetupInputs, replaceableSetupWorker, setupNeedsInput, setupNextStep,
   type FactorySetupBlocker, type FactorySetupGrant, type FactorySetupRemedy, type SetupDiscovery, type SetupProposal, type SetupProposalRequester,
 } from "@pwragent/shared/setup-proposal";
+import { selectionProperties } from "./factory-model-schema";
 import { redactSecretStringValue } from "../util/redact-mcp-tool-args";
 import { agentToolFailure, agentToolSuccess, type AgentToolCallContext, type AgentToolDefinition } from "./agent-tool-definition";
 
@@ -17,6 +19,17 @@ const projectKey = {
   type: "string", minLength: 1, maxLength: 512, pattern: "^directory:.+",
   description: "Exact linked directory:… key. Optional for discovery when only one project is linked.",
 };
+const preferences = {
+  type: "object", additionalProperties: false,
+  description: "Propose PR Late settings. Only operator-requested USD amounts. No attestation or grants. Merge needs separate opt-in.",
+  properties: {
+    ...selectionProperties,
+    dailyUsd: { type: "number", exclusiveMinimum: 0 },
+    decisionMaxUsd: { type: "number", exclusiveMinimum: 0 },
+    turnMaxUsd: { type: "number", minimum: 0 },
+    semiAuto: { type: "boolean" }, autoMergeLow: { type: "boolean" },
+  },
+};
 const proposalId = {
   type: "string", pattern: "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
 };
@@ -28,6 +41,8 @@ const operations = {
 } as const satisfies Record<`setup_${keyof Pick<SetupProposalRequester, "discover" | "request" | "status">}`, string>;
 
 const allows: Record<FactorySetupGrant, string> = {
+  model_plan: "Save the reviewed role models and options. Changing the plan clears prior cost guarantees",
+  coding_turns: "Confirm the maximum cost per coding turn, including retries and fallback",
   track_project: "Track this project in Factory",
   pr_late: "Use PR Late for eligible linked branches",
   route_jev: "Use Jev for project recovery and risk classifications",
@@ -63,9 +78,10 @@ const nextSteps = {
 function preview(result: SetupDiscovery | SetupProposal) {
   const { plan, worker } = result;
   const proposal = "status" in result ? result : undefined;
-  // An operator who already set a daily limit can change it, but nothing is left to ask for.
+  // A standing offer to edit a positive limit needs no review until a different amount is requested.
   const settled = !plan.requiredGrants.length && !plan.prerequisites.length
-    && !plan.optIns?.some(({ grant, before }) => grant !== "daily_spend" || !before);
+    && !plan.optIns?.some(({ grant, before }) => grant !== "daily_spend" || !before
+      || (plan.preferences?.dailyUsd !== undefined && plan.preferences.dailyUsd !== before));
   // A request made now could not be approved, so the thread must not send one.
   const waiting = worker && !replaceableSetupWorker(worker) ? worker : undefined;
   const next = proposal ? setupNextStep(proposal)
@@ -119,7 +135,7 @@ export function setupTools(bridge?: SetupProposalBridge): AgentToolDefinition[] 
       inputSchema: {
         type: "object", properties: status ? {
           proposalId, version: { type: "integer", minimum: 1, description: "Exact version named by a setup report. Omit for current status." },
-        } : { projectKey },
+        } : { projectKey, preferences },
         required: required ? [field] : [], additionalProperties: false,
       },
       async dispatch(args, context) {
@@ -130,7 +146,7 @@ export function setupTools(bridge?: SetupProposalBridge): AgentToolDefinition[] 
         const caller = { backend, threadId, turnId };
         const provided = Object.hasOwn(args, field);
         const value = provided ? args[field] : undefined;
-        if (Object.keys(args).some(key => key !== field && !(status && key === "version"))
+        if (Object.keys(args).some(key => key !== field && key !== (status ? "version" : "preferences"))
           || ((required || provided) && (typeof value !== "string" || !value || value !== value.trim()))) {
           return agentToolFailure({ code: "invalid_arguments", message: "Expected only " + field + "." });
         }
@@ -152,7 +168,8 @@ export function setupTools(bridge?: SetupProposalBridge): AgentToolDefinition[] 
           const links = bridge.readThread(caller)?.linkedDirectories ?? [];
           const keys = new Set<string>();
           for (const { path } of links) {
-            if (path) keys.add("directory:" + path);
+            const canonical = path ? canonicalizeNavigationPath(path) : "";
+            if (canonical) keys.add("directory:" + canonical);
           }
           const key = value ?? (keys.size === 1 ? keys.values().next().value : undefined);
           if (typeof key !== "string" || key !== key.trim() || key.length > projectKey.maxLength || !keys.has(key)) {
@@ -161,6 +178,14 @@ export function setupTools(bridge?: SetupProposalBridge): AgentToolDefinition[] 
               message: keys.size ? "Select an exact linked projectKey." : "Link a project to this thread first.",
               data: { projectKeys: [...keys] },
             });
+          }
+          if (Object.hasOwn(args, "preferences")) {
+            const { setupPreferences } = await import("./factory-project-setup-validation");
+            const input = setupPreferences.safeParse(args.preferences);
+            if (!input.success) return agentToolFailure({ code: "invalid_arguments", message: input.error.message });
+            return success(name === "setup_request"
+              ? await bridge.requester.request(caller, key, input.data)
+              : await bridge.requester.discover(caller, key, input.data));
           }
           return success(name === "setup_request"
             ? await bridge.requester.request(caller, key)

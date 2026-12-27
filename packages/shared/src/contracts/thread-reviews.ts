@@ -212,6 +212,11 @@ export function threadReviewDisplayTitle(review: Pick<ThreadReview, "title" | "c
 export function threadReviewTodo(review: ThreadReview): ThreadTodo {
   const remaining = review.items.filter((item) => item.status === "open").length;
   const projectPath = review.context?.repositoryPath ?? review.context?.workspacePath;
+  const detail = review.status !== "open"
+    ? review.resolution?.note
+    : review.couldNotRun
+      ? review.couldNotRun.explanation
+      : `${remaining} open ${remaining === 1 ? "finding" : "findings"}${review.summary ? ` · ${review.summary}` : ""}`;
   return {
     id: `review:${review.id}`,
     reviewId: review.id,
@@ -220,11 +225,7 @@ export function threadReviewTodo(review: ThreadReview): ThreadTodo {
     kind: "review",
     status: review.status === "handled" ? "done" : review.status,
     title: threadReviewDisplayTitle(review),
-    detail: review.status !== "open"
-      ? review.resolution?.note
-      : review.couldNotRun
-        ? review.couldNotRun.explanation
-        : `${remaining} open ${remaining === 1 ? "finding" : "findings"}${review.summary ? ` · ${review.summary}` : ""}`,
+    ...(detail !== undefined ? { detail } : {}),
     createdAt: review.createdAt,
     updatedAt: review.updatedAt,
     ...(review.status === "open" ? {} : { resolvedAt: review.updatedAt }),

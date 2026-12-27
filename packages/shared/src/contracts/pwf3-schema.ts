@@ -69,6 +69,39 @@ export function decodeValue<T>(schema: Schema<T>, value: unknown): T {
   return schema.parse(value, "decode", []).value;
 }
 
+// Fields the current projection left out, or undefined while encoding strictly.
+// Parsing is synchronous, so one slot covers a whole nested value.
+let omitted: Set<string> | undefined;
+
+function fieldPath(path: Path) {
+  return path.filter(part => typeof part === "string").join(".");
+}
+
+/**
+ * Encode a value this process already owns, such as a finished command's
+ * result. The local types can carry more than the wire does. A field with no
+ * registered key stays here, and its name is returned so the caller can report
+ * the drift. The bytes always satisfy the closed schema.
+ *
+ * Never use this for a request. Dropping a condition the caller asked for
+ * would change what the owner does, so requests keep failing closed.
+ */
+export function projectValue<T>(schema: Schema<T>, value: unknown): Parsed<T> & { dropped: string[] } {
+  try {
+    return { ...schema.parse(value, "encode", []), dropped: [] };
+  } catch (error) {
+    if (!(error instanceof SchemaError)) throw error;
+  }
+  const outer = omitted;
+  const dropped = new Set<string>();
+  omitted = dropped;
+  try {
+    return { ...schema.parse(value, "encode", []), dropped: [...dropped] };
+  } finally {
+    omitted = outer;
+  }
+}
+
 export function encodeCanonical<T>(codec: CanonicalCodec, schema: Schema<T>, value: NoInfer<T>) {
   const wire = encodeValue(schema, value);
   try {
@@ -276,13 +309,15 @@ export function struct<S extends Shape>(
         }
       } else if (local) {
         for (const key of Object.keys(local)) {
-          if (!Object.hasOwn(shape, key)) fail("unknown", [...path, key], "registered field");
+          if (Object.hasOwn(shape, key)) continue;
+          if (!omitted) fail("unknown", [...path, key], "registered field");
+          if (local[key] !== undefined) omitted.add(fieldPath([...path, key]));
         }
       } else return fail("type", path, "record");
       const value: Record<string, unknown> = {};
       const wire = new Map<number, DetCbor>();
       for (const { name, key, schema } of fields) {
-        if (source ? !source.has(key) : !Object.hasOwn(local!, name)) {
+        if (source ? !source.has(key) : !Object.hasOwn(local!, name) || (omitted && local![name] === undefined)) {
           if (schema.optional) continue;
           return fail("missing", [...path, name], "required field");
         }
@@ -311,13 +346,47 @@ export function union<T extends readonly Schema[]>(...variants: T): Schema<Infer
     describe: () => ({ kind: "union", variants: variants.map(v => v.describe()) }),
     parse(input, mode, path) {
       let best: SchemaError | undefined;
-      for (const schema of variants) {
-        try {
-          return schema.parse(input, mode, path) as Parsed<Infer<T[number]>>;
-        } catch (error) {
-          if (!(error instanceof SchemaError)) throw error;
-          if (!best || error.path.length > best.path.length) best = error;
+      // Several variants can accept a value once fields may be left out. Take
+      // the one that keeps the most. An exact match leaves out nothing. A field
+      // that another variant registers, but whose value it refused, is not
+      // drift: leaving it out would send a different answer.
+      const outer = omitted;
+      let closest: { parsed: Parsed<Infer<T[number]>>; dropped: Set<string> } | undefined;
+      const refused: { error: SchemaError; dropped: Set<string> }[] = [];
+      try {
+        for (const schema of variants) {
+          const dropped = outer && new Set<string>();
+          omitted = dropped;
+          try {
+            const parsed = schema.parse(input, mode, path) as Parsed<Infer<T[number]>>;
+            if (!dropped?.size) return parsed;
+            if (!closest || dropped.size < closest.dropped.size) closest = { parsed, dropped };
+          } catch (error) {
+            if (!(error instanceof SchemaError)) throw error;
+            if (dropped) refused.push({ error, dropped });
+            if (!best || error.path.length > best.path.length) best = error;
+          }
         }
+      } finally {
+        omitted = outer;
+      }
+      if (closest) {
+        const { dropped } = closest;
+        for (const { error, dropped: local } of refused) {
+          // The refused value sits in a field that was left out, at any depth.
+          for (let end = path.length + 1; end <= error.path.length; end++) {
+            if (dropped.has(fieldPath(error.path.slice(0, end)))) throw error;
+          }
+          if (error.issue !== "constraint") continue;
+          // The variant read every field below this record, then refused them
+          // together. Only what it left out itself is unregistered there.
+          const at = fieldPath(error.path);
+          for (const name of dropped) {
+            if ((!at || name.startsWith(at + ".")) && !local.has(name)) throw error;
+          }
+        }
+        for (const name of dropped) outer?.add(name);
+        return closest.parsed;
       }
       throw best ?? new SchemaError("tag", path, "union variant");
     },

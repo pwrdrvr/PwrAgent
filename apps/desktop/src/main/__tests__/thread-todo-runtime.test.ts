@@ -484,7 +484,7 @@ describe("thread to-do project menu", () => {
           await expect(picked).rejects.toThrow(type === "add_forge_hands_off_rule"
             ? "A hands-off rule card adds the rule to its own thread's project."
             : type === "mark_dependency_done"
-            ? "A Waiting on you card marks its own thread's wait done."
+            ? "A Waiting on you card releases its own thread's wait."
             : "A review or merge card runs in its own thread's project.");
           expect(fake.todos.update).not.toHaveBeenCalled();
         } else {

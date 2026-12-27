@@ -1,4 +1,4 @@
-import type { BackendSummary } from "@pwragent/shared/contracts/backend";
+import type { BackendModelOption, BackendSummary } from "@pwragent/shared/contracts/backend";
 import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
 import type { FactoryProjectAutomation } from "@pwragent/shared/factory-workflow";
 import { usageAccountKey } from "../usage-account-identity";
@@ -83,16 +83,31 @@ export function capableCodingModel(model: string | undefined): model is string {
   return Boolean(model?.trim()) && !/(?:^|[-:._])(mini|nano|haiku|flash|jev|luna)(?:$|[-:._])/i.test(model!);
 }
 
-/** Resolve just the two operator-attested slots once, independent of rule count. */
-export function codingTargets(request: CodingRequest, owner: CodingOwner, backends: readonly BackendSummary[], now: number) {
-  const { automation, role, backend, threadId, planDigest } = request;
-  function resolve(slot: Slot): CodingTarget | string {
-    const model = automation.models[slot];
+/** Every cause that leaves this thread without a verified session, not only an ended turn. */
+export const CLAUDE_SESSION_UNVERIFIED = "No live Claude session verifies the account and plan on this thread. "
+  + "Claude closes its session after an ordinary completed turn.";
+
+/** One catalog index serves the approved slots and any model offered as an alternative. */
+export function codingResolver(owner: CodingOwner, backends: readonly BackendSummary[], now: number) {
+  const catalog = new Map<string, { entry: BackendSummary; candidate: BackendModelOption }[]>();
+  for (const entry of backends) {
+    for (const candidate of entry.launchpadOptions?.models ?? []) {
+      const matches = catalog.get(candidate.id);
+      if (matches) matches.push({ entry, candidate });
+      else catalog.set(candidate.id, [{ entry, candidate }]);
+    }
+  }
+  function resolve(
+    request: Pick<CodingRequest, "automation" | "role" | "backend" | "threadId" | "planDigest">, slot: Slot,
+    { model, options }: { model?: string; options?: Options } = {
+      model: request.automation.models[slot], options: request.automation.modelOptions?.[slot],
+    },
+  ): CodingTarget | string {
+    const { role, backend, threadId, planDigest } = request;
     if (!capableCodingModel(model)) {
       return "Choose a capable coding model.";
     }
-    const matches = backends.flatMap(entry => entry.launchpadOptions?.models?.filter(m => m.id === model)
-      .map(candidate => ({ entry, candidate })) ?? []);
+    const matches = catalog.get(model) ?? [];
     if (matches.length !== 1) return "Missing or ambiguous catalog model.";
     const { entry, candidate } = matches[0]!;
     if (!entry.available || entry.discoveryPending || candidate.providerId || codexProviderIdOfModel(model)
@@ -107,22 +122,33 @@ export function codingTargets(request: CodingRequest, owner: CodingOwner, backen
     if (evaluateDesktopProviderAutomationPolicy({ provider: entry.kind, callerOrigin: "factory" }).decision === "require_human_dispatch") {
       return "Provider requires human dispatch.";
     }
-    const options = automation.modelOptions?.[slot];
     const accountRef = factoryCodingAccountRef(entry);
+    if (!accountRef && entry.kind === "claude") return CLAUDE_SESSION_UNVERIFIED;
     if (!accountRef || (options?.accountRef !== undefined && accountRef !== options.accountRef)) return "Account or plan unverified.";
     if (options?.contextWindow !== undefined && (!Number.isSafeInteger(options.contextWindow)
       || options.contextWindow <= 0 || candidate.contextWindow !== options.contextWindow)) return "Context window mismatch.";
     const factoryAccountId = entry.kind === "claude" ? owner.factoryClaudeAccount(threadId, model) : undefined;
     if (entry.kind === "claude" && (!factoryAccountId || !/^[a-f0-9]{64}$/.test(factoryAccountId)
-      || factoryAccountId !== entry.account?.accountId)) return "No matching live Claude session for this model and context.";
+      || factoryAccountId !== entry.account?.accountId)) {
+      if (factoryAccountId) return "The live Claude session belongs to a different account.";
+      return owner.factoryClaudeAccount(threadId) ? "The live Claude session does not match this model's context window."
+        : CLAUDE_SESSION_UNVERIFIED;
+    }
     const reasoningEffort = options?.reasoningEffort ?? factoryReasoningEffort(model)
       ?? (candidate.supportsReasoning ? defaultReasoningEffort(entry.launchpadOptions, candidate) : undefined);
     if (reasoningEffort !== undefined && (!reasoningEffort || !candidate.supportsReasoning
       || !reasoningEffortsForModel(entry.launchpadOptions, candidate).includes(reasoningEffort))) return "Reasoning effort unavailable: " + reasoningEffort;
     return { slot, backend: entry.kind, model, reasoningEffort, accountRef, planDigest, factoryAccountId };
   }
-  const primary = resolve(role);
-  const fallback = automation.models.fallback && resolve("fallback");
+  return { resolve, models: [...catalog.keys()] };
+}
+
+/** Resolve just the two operator-attested slots once, independent of rule count. */
+export function codingTargets(request: CodingRequest, owner: CodingOwner, backends: readonly BackendSummary[], now: number) {
+  const { automation, role } = request;
+  const { resolve } = codingResolver(owner, backends, now);
+  const primary = resolve(request, role);
+  const fallback = automation.models.fallback && resolve(request, "fallback");
   return (member?: FactoryModel): CodingTarget | string => {
     if (!member) return primary;
     let reason = "Model not approved for this role or fallback.";
