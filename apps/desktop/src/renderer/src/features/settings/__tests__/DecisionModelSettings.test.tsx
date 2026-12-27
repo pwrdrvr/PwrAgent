@@ -136,6 +136,7 @@ describe("decision provider screens", () => {
     expect(selectOptionLabels(model)).toEqual([
       "jev-latest (default)",
       "jev-preview",
+      "jev-1.16.0",
       "jev-1.14.0",
       "jev-1.13.0",
       "Other model id…",
@@ -158,6 +159,7 @@ describe("decision provider screens", () => {
       "jev-latest (default)",
       "jev-preview",
       "jev-team-tuned",
+      "jev-1.16.0",
       "jev-1.14.0",
       "jev-1.13.0",
       "Other model id…",

@@ -146,7 +146,7 @@ const DESCRIPTIONS: Record<OpenAIDecisionsToolName, string> = {
   decisions_invoke: [
     "Run a registered decision on new input, or pass definition to run one ad hoc without registering it.",
     "Use definition.preset=factory_pr_review_v1 for a first-party PR or an issue-linked branch. It assesses impact, evidence coverage and regression risk. The assessment is advisory.",
-    "One input returns its answers and token usage with an estimated price when the provider reports validated counts for a priced model; for OpenAI it also returns the request id and response body.",
+    "One input returns answers and token usage with an estimated price when validated counts exist for a priced model. For OpenAI it also returns the request id and response body.",
     "Pass inputs or inputsFile for a batch of up to 500 items, at most 8 at once.",
     "Prefer generating inputsFile with a script instead of reading source text into context and copying it inline.",
     "Pass outputFile so results stay on disk, filter scores by script, and read only flagged source text.",

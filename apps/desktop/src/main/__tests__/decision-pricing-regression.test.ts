@@ -17,7 +17,7 @@ import { SqliteFactoryLaunchSpendStore } from "@pwragent/sqlite-storage/factory-
 import { buildPwrAgentOpenAIDecisionsToolDefinitions } from "../agent-tools/pwragent-openai-decisions-agent-tools";
 import type { GithubPrLiveSnapshot } from "../factory/factory-autopilot-live-pr";
 import { factoryDecisionAuthority } from "../factory/factory-decision-authority";
-import { factoryLaunchSpend, factorySpentTodayUsd } from "../factory/factory-launch-spend";
+import { factoryLaunchSpend } from "../factory/factory-launch-spend";
 import {
   createOpenAIDecisionsReviewPort,
   createSystemOneReviewDecisionPort,
@@ -281,6 +281,8 @@ describe("decision pricing end-to-end fixtures", () => {
   const POST_PROMO_NOW = Date.UTC(2027, 0, 1, 0, 0, 0);
   const QUESTION = { type: "predicate" as const, name: "billing", instructions: "Is this billing?" };
   const OPENAI_KEY = "sk-test-openai-decisions-pricing-key-0123456789";
+  const spentTodayUsd = (store: SqliteFactoryLaunchSpendStore, project: string, now: number) =>
+    store.used(project, Math.floor(now / 86_400_000)) / 1_000_000;
 
   it("prices TypeSafe Jev across promo, post-promo, and US-only endpoints while failing safe on unpriced responses", async () => {
     const scenarios = [
@@ -687,7 +689,7 @@ describe("decision pricing end-to-end fixtures", () => {
       expect(jevPriced.assessment.model).toBe("jev-1.16.0");
       expect(jevPriced.assessment.reservedUsd).toBe(0.05);
       expect(jevPriced.assessment.spendUsd).toBe(0.00000252);
-      expect(factorySpentTodayUsd(spendStore, "project", PROMO_NOW)).toBe(0.000003);
+      expect(spentTodayUsd(spendStore, "project", PROMO_NOW)).toBe(0.000003);
 
       // 2. Ambiguous alias response ("jev-latest") stays unpriced and retains the full $0.05 ceiling.
       const jevAlias = await makeAssessor({
@@ -701,7 +703,7 @@ describe("decision pricing end-to-end fixtures", () => {
       })(riskInput());
       expect(jevAlias.assessment.spendStatus).toBe("unavailable");
       expect(jevAlias.assessment.reservedUsd).toBe(0.05);
-      expect(factorySpentTodayUsd(spendStore, "project", PROMO_NOW)).toBeCloseTo(0.050003, 6);
+      expect(spentTodayUsd(spendStore, "project", PROMO_NOW)).toBeCloseTo(0.050003, 6);
 
       // 3. Pinned jev-1.14.0 rejects jev-1.16.0 response and MUST NOT release reservation downward.
       const pinnedMismatch = await makeAssessor({
@@ -715,7 +717,7 @@ describe("decision pricing end-to-end fixtures", () => {
       })(riskInput());
       expect(pinnedMismatch.assessment.status).toBe("hold");
       expect(pinnedMismatch.assessment.reason).toContain("did not confirm");
-      expect(factorySpentTodayUsd(spendStore, "project", PROMO_NOW)).toBeCloseTo(0.100003, 6);
+      expect(spentTodayUsd(spendStore, "project", PROMO_NOW)).toBeCloseTo(0.100003, 6);
 
       // 4. OpenAI Decisions gpt-6-luna reserves $0.08 and settles once to cache-aware estimate.
       const openaiPriced = await makeAssessor({
@@ -731,7 +733,7 @@ describe("decision pricing end-to-end fixtures", () => {
       expect(openaiPriced.assessment.status).toBe("assessed");
       expect(openaiPriced.assessment.reservedUsd).toBe(OPENAI_FACTORY_DECISION_MAX_USD);
       expect(openaiPriced.assessment.spendUsd).toBe(0.000028);
-      expect(factorySpentTodayUsd(spendStore, "project", PROMO_NOW)).toBeCloseTo(0.100031, 6);
+      expect(spentTodayUsd(spendStore, "project", PROMO_NOW)).toBeCloseTo(0.100031, 6);
 
       // 5. Overrun settles once, reports the overrun reason, and blocks later admissions on the same plan.
       const overrunResult = await makeAssessor({
@@ -870,7 +872,7 @@ describe("decision pricing end-to-end fixtures", () => {
       });
       expect(priced.reserved).toHaveBeenCalledExactlyOnceWith("jev-latest", 0.05);
       expect(priced.out.estimatedUsd).toBe(0.00000252);
-      expect(factorySpentTodayUsd(spendStore, "project", PROMO_NOW)).toBe(0.000003);
+      expect(spentTodayUsd(spendStore, "project", PROMO_NOW)).toBe(0.000003);
 
       // Unpriced response keeps full $0.05 reservation ceiling.
       const unpriced = await runRecovery({
@@ -884,7 +886,7 @@ describe("decision pricing end-to-end fixtures", () => {
         },
       });
       expect(unpriced.out.estimatedUsd).toBeUndefined();
-      expect(factorySpentTodayUsd(spendStore, "project", PROMO_NOW)).toBeCloseTo(0.050003, 6);
+      expect(spentTodayUsd(spendStore, "project", PROMO_NOW)).toBeCloseTo(0.050003, 6);
 
       // Pinned jev-1.14.0 rejects jev-1.16.0 without releasing ceiling downward.
       await expect(runRecovery({
@@ -897,7 +899,7 @@ describe("decision pricing end-to-end fixtures", () => {
           usage: { inputTokens: 120, outputTokens: 12, priceStatus: "estimated", estimatedCostUsd: 0.00000252 },
         },
       })).rejects.toThrow("Decision plan changed.");
-      expect(factorySpentTodayUsd(spendStore, "project", PROMO_NOW)).toBeCloseTo(0.100003, 6);
+      expect(spentTodayUsd(spendStore, "project", PROMO_NOW)).toBeCloseTo(0.100003, 6);
     } finally {
       db.close();
     }
@@ -1036,7 +1038,7 @@ describe("decision pricing end-to-end fixtures", () => {
       const registerDef = defs.find((d) => d.name === "decisions_register")!;
       const invokeDef = defs.find((d) => d.name === "decisions_invoke")!;
       expect(registerDef.description).toContain("1.16");
-      expect(invokeDef.description).toContain("when the provider reports validated counts for a priced model");
+      expect(invokeDef.description).toContain("when validated counts exist for a priced model");
 
       const dispatched = await invokeDef.dispatch(
         { definition: { provider: "jev", questions: [QUESTION] }, input: "invoice" },
