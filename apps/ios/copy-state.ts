@@ -1,6 +1,7 @@
 /**
  * The line under a thread's title: what this iPhone shows, and whether the
- * computer that has the thread stands behind it right now.
+ * computer that has the thread stands behind it right now. What the thread is
+ * doing is on the line above the composer. See turn-state.ts.
  */
 export type CopyState = {
   /** `live` only while the owner answered on this connection and is followed. */
@@ -11,8 +12,6 @@ export type CopyState = {
   machine: string;
   through?: string;
   readOnly?: boolean;
-  /** The owner says that a turn is running. A saved copy never knows. */
-  working?: boolean;
 };
 
 /** The time of a copy: today by the clock, before that with the day. */
@@ -25,12 +24,12 @@ export function savedAt(at: number, now = Date.now()) {
   return date.toLocaleDateString([], day) + ", " + time;
 }
 
-export function copyState({ link, at, machine, through, readOnly, working }: CopyState): { tone: "live" | "working" | "busy" | "away"; text: string } {
+export function copyState({ link, at, machine, through, readOnly }: CopyState): { tone: "live" | "busy" | "away"; text: string } {
   const saved = at === undefined ? "" : "Saved copy from " + savedAt(at);
   const line = (...parts: string[]) => parts.filter(Boolean).join(" · ");
   if (link === "live") {
     const from = machine + (through ? " through " + through : "");
-    return { tone: working ? "working" : "live", text: line(working ? "Working now" : "Up to date", readOnly ? "Read only" : "Encrypted", from) };
+    return { tone: "live", text: line("Up to date", readOnly ? "Read only" : "Encrypted", from) };
   }
   if (link === "offline") return { tone: "away", text: line("Offline", saved, "Reconnecting…") };
   if (link === "away") return { tone: "away", text: line("Offline", machine, saved, "Reconnecting…") };
