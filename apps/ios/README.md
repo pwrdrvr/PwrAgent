@@ -263,6 +263,13 @@ A thread shows what it waits for above its messages: each approval or question
 is one tap from the thread, and answering it comes back to the thread. Its
 to-dos are one line until you open them. A merge card says how its pull request
 stands. What an action did shows at the bottom of whatever screen you are on.
+**Undo** is there for six seconds after a Dismiss, with a bar for what is left. The
+bar stops while VoiceOver or a finger is on it, under a sheet and while the app is
+away, and moves in four steps with Reduce Motion. A second Dismiss goes on top, says
+how many wait, and the earlier Undo comes back for four seconds after it. The
+computer takes back only that dismissal, and says why if it cannot. This needs
+CONNECT v16 on the paired computer and on the one with the to-do. Without it there is
+no Undo.
 A card keeps its question, its error and its command when the list draws again,
 and a repeated command carries the same ID, so it runs at most once.
 

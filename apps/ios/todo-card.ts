@@ -1,14 +1,15 @@
 import {
-  ReadError, todoActionDispatch, todoCheckDispatch, todoDeployDispatch, todoResolveDispatch, tuple,
+  todoActionDispatch, todoCheckDispatch, todoDeployDispatch, todoResolveDispatch, tuple,
   type openViewer,
 } from "../../packages/federation/relay/viewer";
 import { sanitizeUserVisibleErrorText } from "../../packages/shared/src/connect-display-labels";
-import { WireErrorCode, type DetCbor } from "../../packages/shared/src/contracts/pwf3";
+import type { DetCbor } from "../../packages/shared/src/contracts/pwf3";
 import type { Computer, Review, Thread } from "./dashboard";
 import { forgeLink, type ReviewLink } from "./forge-links";
 import { toast } from "./toast";
-import { drawTodo, outdated, requestId, todoState } from "./todo-actions";
-import { refusalText, type ConnectTodo, type ConnectTodoStep } from "./todos";
+import { drawTodo, failureText, madeRevision, outdated, requestId, todoState } from "./todo-actions";
+import { offerUndo, type UndoPort } from "./todo-undo";
+import { type ConnectTodo, type ConnectTodoStep } from "./todos";
 
 type Viewer = Awaited<ReturnType<typeof openViewer>>;
 type Fields = Map<number, DetCbor>;
@@ -103,6 +104,8 @@ export type TodoCardHandlers = {
   here: () => boolean;
   onOpenThread: (host: Computer, thread: Thread, problem?: string) => void;
   onRefresh: () => void;
+  /** Takes back a dismissal. It can be used after this card and its screen are gone. */
+  undo?: UndoPort;
 };
 
 /** One to-do. Its state is shared by every screen that shows it, so drawing it again loses nothing. */
@@ -130,11 +133,7 @@ export function renderTodoCard(todo: ConnectTodo, handlers: TodoCardHandlers): H
       Object.assign(state, { busy: false, message: "" });
       return receipt;
     } catch (error) {
-      const unheard = !(error instanceof ReadError) || error.code === WireErrorCode.ERR_PEER_DISCONNECTED || error.code === WireErrorCode.ERR_DEADLINE_EXCEEDED;
-      Object.assign(state, { busy: false, failed: true, message: unheard && !(error instanceof ReadError && error.detail)
-        // The same ID runs once at most, and never on a card that has changed.
-        ? hostLabel + " didn’t confirm this. It is safe to try again. It won’t run twice."
-        : refusalText(error, hostLabel) ?? hostLabel + " couldn’t do this. Try again." });
+      Object.assign(state, { busy: false, failed: true, message: failureText(error, hostLabel) });
       if (outdated(error)) {
         state.requests.delete(request);
         state.carry = state.updatedAt === todo.updatedAt;
@@ -182,9 +181,14 @@ export function renderTodoCard(todo: ConnectTodo, handlers: TodoCardHandlers): H
   }
 
   async function dismiss() {
-    if (!await send("dismiss", "Dismissing…", id => todoResolveDispatch(owner, thread, id, Date.now(), todo.id, todo.updatedAt))) return;
+    // A finger does not focus a button. VoiceOver and a keyboard do.
+    const focus = card.contains(document.activeElement);
+    const receipt = await send("dismiss", "Dismissing…", id => todoResolveDispatch(owner, thread, id, Date.now(), todo.id, todo.updatedAt));
+    if (!receipt) return;
     settle("Dismissed");
-    toast("Dismissed · " + todo.title);
+    const made = madeRevision(receipt), { undo } = handlers;
+    if (made === undefined || !undo?.link()) return toast("Dismissed · " + todo.title);
+    offerUndo(todo, made, hostLabel, undo, focus);
   }
 
   async function check(step: ConnectTodoStep) {
@@ -194,12 +198,9 @@ export function renderTodoCard(todo: ConnectTodo, handlers: TodoCardHandlers): H
       todoCheckDispatch(owner, thread, id, Date.now(), todo.id + ":" + step.id, todo.updatedAt, checked));
     if (!receipt) return;
     // The answer names the card's next version. Another step can go at once.
-    const result = receipt.get(9), revision = result instanceof Map ? result.get(1) : undefined;
+    const next = madeRevision(receipt);
     step.checked = checked;
-    if (revision instanceof Uint8Array && revision.length === 16) {
-      const next = Number(new DataView(revision.buffer, revision.byteOffset).getBigUint64(0));
-      if (next > todo.updatedAt) todo.updatedAt = state.updatedAt = next;
-    }
+    if (next !== undefined && next > todo.updatedAt) todo.updatedAt = state.updatedAt = next;
     drawTodo(state);
     handlers.onRefresh();
   }

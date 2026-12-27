@@ -7,7 +7,7 @@ import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { codexSpeedSettings, type CodexSpeed } from "@pwragent/shared/codex-speed";
 import { check, decodeCbor, encodeBytes } from "../src/pwf3/cbor-values";
 import { connectKey, hostId } from "../src/connect";
-import { connectActionsVersion, connectActivityVersion, connectCallVersion, connectImageVersion, connectInboxVersion, connectLaunchVersion, connectLinkVersion, connectPictureVersion, connectSteerVersion, connectVoiceVersion, historyActivityField, historyImagesField, historyPicturesField, historyStepsField, historyWorkingField, stepsField, launchFields, turnImagesField, turnSteerField } from "../src/pwf3-transport/connect-route";
+import { connectActionsVersion, connectActivityVersion, connectCallVersion, connectImageVersion, connectInboxVersion, connectLaunchVersion, connectLinkVersion, connectPictureVersion, connectReopenVersion, connectSteerVersion, connectVoiceVersion, historyActivityField, historyImagesField, historyPicturesField, historyStepsField, historyWorkingField, stepsField, launchFields, todoReopenField, turnImagesField, turnSteerField } from "../src/pwf3-transport/connect-route";
 
 export interface Machine {
   id: string;
@@ -295,6 +295,13 @@ export function todoResolveDispatch(owner: string, thread: { id: string; backend
     tuple(itemId, todoRevision(updatedAtMs)));
 }
 
+/** Take back a dismissal (CONNECT v16). `updatedAtMs` is the version that the dismissal made. */
+export function todoReopenDispatch(owner: string, thread: { id: string; backend: string }, id: string,
+  created: number, itemId: string, updatedAtMs: number | bigint) {
+  return commandDispatch("todo.resolve", owner, tuple("thread", tuple(thread.id, thread.backend)), id, created,
+    tuple(itemId, todoRevision(updatedAtMs)).set(todoReopenField, true));
+}
+
 export function todoCheckDispatch(owner: string, thread: { id: string; backend: string }, id: string,
   created: number, itemId: string, updatedAtMs: number | bigint, checked: boolean) {
   return commandDispatch("todo.check", owner, tuple("thread", tuple(thread.id, thread.backend)), id, created,
@@ -357,7 +364,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
   const offered = "sign" in identity ? 5 : 2;
   const offeredTodos = "sign" in identity ? 1 : 0;
   // A thread of the paired computer needs CONNECT too, to open its localhost links.
-  const gateway = "sign" in identity && !identity.pairingNonce ? connectVoiceVersion : 0;
+  const gateway = "sign" in identity && !identity.pairingNonce ? connectReopenVersion : 0;
   const profiles = (navigation: number, todosVer: number, routes: number) => {
     const entries: [number, number][] = [[1, navigation], [2, 1]];
     if (todosVer) entries.push([3, todosVer]);
@@ -824,6 +831,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     get steer() { return !!keys && keys.routes >= connectSteerVersion; },
     /** Whether this gateway can hold a live voice call. */
     get voice() { return !!keys && keys.routes >= connectVoiceVersion; },
+    /** Whether it can carry the taking back of a dismissed to-do. */
+    get reopen() { return !!keys && keys.routes >= connectReopenVersion; },
     get dashboard() { return !!keys && keys.routes >= 3 && keys.navigation >= 3 && (keys.scopes & 3) === 3; },
     closeDashboard() {
       if (!dashboard) return;

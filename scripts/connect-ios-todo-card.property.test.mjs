@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
 import fc from "fast-check";
 import { JSDOM } from "jsdom";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ReadError, todoRevision, tuple } from "../packages/federation/relay/viewer";
 import { WireErrorCode } from "../packages/shared/src/contracts/pwf3";
+import { hideToast, toast } from "../apps/ios/toast";
 import { renderTodoCard } from "../apps/ios/todo-card";
+import { offerUndo } from "../apps/ios/todo-undo";
 
 // A to-do card is drawn again whenever any card or thread changes, on more than
 // one screen, while its command and the computer's own changes are on the way.
@@ -15,17 +17,19 @@ import { renderTodoCard } from "../apps/ios/todo-card";
 //   - one confirmation runs at most once,
 //   - a retry of an unanswered request carries the same ID, and
 //   - when nothing is on its way, the card can be used or says that it is done.
-let dom;
+// One page for the whole file. The app listens to its window once, when it first says something.
+const dom = new JSDOM("", { pretendToBeVisual: true });
+afterAll(() => dom.window.close());
 beforeEach(() => {
   vi.useFakeTimers();
   // A native digest answers on the event loop, after any number of microtasks.
   vi.spyOn(crypto.subtle, "digest").mockImplementation(async (_, bytes) => Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer);
-  dom = new JSDOM("<main></main><aside></aside>");
+  dom.window.document.body.innerHTML = "<main></main><aside></aside>";
   vi.stubGlobal("window", dom.window);
   vi.stubGlobal("document", dom.window.document);
   vi.stubGlobal("CSS", { escape: value => value });
 });
-afterEach(() => { dom.window.close(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
 let cards = 0;
@@ -167,3 +171,164 @@ it.each([
 
 it("runs what was confirmed, once, in any order of taps, redraws, lost answers and changes", () =>
   fc.assert(fc.asyncProperty(fc.array(op, { maxLength: 24, size: "max" }), play), { numRuns: Number(process.env.MBT_RUNS) || 60 }));
+
+// --- Undo
+
+// The offers share one line at the bottom of the screen. The model counts the
+// time that each one could be used: on top, with nothing over it, and nobody
+// holding it. Whatever else is said and in whatever order things happen:
+//   - an offer goes only after that time, or because it was used,
+//   - its button is about the card that its words name,
+//   - every try of one Undo is the same request, and
+//   - news never takes the place of an offer for good.
+const undoMs = 6000, revealMs = 4000;
+class Offers {
+  sent = []; ids = new Map(); used = new Map(); back = new Set(); linked = true;
+  offer(name, focus = false) {
+    const card = { host: { id: "studio" }, id: name, backend: "codex", threadId: "t", title: name };
+    this.used.set(name, 0);
+    this.ids.delete(name);
+    this.back.delete(name);
+    offerUndo(card, 7, "Studio", { link: () => this.linked ? this.viewer : undefined, changed() {} }, focus);
+  }
+  viewer = { read: (_method, request) => new Promise((resolve, reject) => { this.sent.push({ request, resolve, reject }); }) };
+  get line() { return document.querySelector("#toast"); }
+  /** The card that the line on top is about. */
+  get top() { return this.line?.querySelector("span").firstChild.textContent.match(/ · (card-\d)/)?.[1]; }
+  get button() { return this.line?.querySelector("button"); }
+  get waiting() { return Number(this.line?.querySelector("small")?.textContent.match(/^\d+/)?.[0] ?? 0); }
+  async answer(how) {
+    const next = this.sent.shift();
+    if (!next) return;
+    const name = next.request.get(7).get(1), id = next.request.get(3);
+    expect(next.request.get(7).get(3)).toBe(true);
+    expect(Number(new DataView(next.request.get(7).get(2).buffer).getBigUint64(0))).toBe(7);
+    if (this.ids.has(name)) expect(id).toBe(this.ids.get(name));
+    this.ids.set(name, id);
+    if (how === "yes") { this.back.add(name); next.resolve(tuple(id).set(9, tuple(todoRevision(8)))); }
+    else next.reject(new ReadError(how === "lost" ? WireErrorCode.ERR_PEER_DISCONNECTED : WireErrorCode.ERR_CONFLICT, how === "no" ? "Merged" : undefined, false));
+    await settle();
+  }
+}
+
+const offerOp = fc.oneof(
+  { weight: 5, arbitrary: fc.record({ offer: fc.constantFrom("card-1", "card-2", "card-3") }) },
+  { weight: 6, arbitrary: fc.record({ wait: fc.integer({ min: 1, max: 8000 }) }) },
+  { weight: 3, arbitrary: fc.record({ hold: fc.constantFrom("focus", "finger", "sheet", "away"), ms: fc.integer({ min: 1, max: 30_000 }) }) },
+  { weight: 2, arbitrary: fc.constantFrom({ news: true }, { hide: true }) },
+  { weight: 4, arbitrary: fc.constant({ press: true }) },
+  { weight: 4, arbitrary: fc.record({ answer: fc.constantFrom("yes", "lost", "no") }) },
+);
+
+async function playOffers(ops) {
+  document.body.innerHTML = "<div id=said role=status></div><button id=other></button><dialog></dialog>";
+  // Nothing is left of the run before.
+  const offers = new Offers();
+  /** What can still be taken back, and has not been answered for: it is on the line, or waits under it. */
+  const open = new Set();
+  const pass = async ms => {
+    // One step at a time, so that a line is counted only while it is on top.
+    for (let left = ms; left > 0; left -= 50) {
+      const { top, button } = offers;
+      await vi.advanceTimersByTimeAsync(Math.min(50, left));
+      await settle();
+      if (top && button) offers.used.set(top, (offers.used.get(top) ?? 0) + Math.min(50, left));
+      if (top && offers.top !== top && open.has(top) && button) {
+        expect(offers.used.get(top)).toBeGreaterThanOrEqual(revealMs - 50);
+        open.delete(top);
+      }
+    }
+  };
+  for (const step of ops) {
+    if (step.offer) {
+      offers.sent = offers.sent.filter(({ request }) => request.get(7).get(1) !== step.offer);
+      offers.offer(step.offer);
+      open.add(step.offer);
+      expect(offers.top).toBe(step.offer);
+      expect(offers.button.textContent).toBe("Undo");
+    } else if (step.wait) await pass(step.wait);
+    else if (step.hold) {
+      const { line, top, button } = offers;
+      if (step.hold === "focus") (button ?? line)?.focus();
+      if (step.hold === "finger") line?.dispatchEvent(new window.Event("pointerdown", { bubbles: true }));
+      if (step.hold === "sheet") document.querySelector("dialog").setAttribute("open", "");
+      if (step.hold === "away") { Object.defineProperty(document, "hidden", { configurable: true, value: true }); document.dispatchEvent(new window.Event("visibilitychange")); }
+      await settle();
+      const kept = !!top;
+      await vi.advanceTimersByTimeAsync(step.ms);
+      if (kept && open.has(top)) {
+        expect(offers.line).toBe(line);
+        expect(line.classList.contains("held")).toBe(true);
+      }
+      if (step.hold === "focus") document.querySelector("#other").focus();
+      if (step.hold === "finger") window.dispatchEvent(new window.Event("pointerup"));
+      if (step.hold === "sheet") document.querySelector("dialog").removeAttribute("open");
+      if (step.hold === "away") { Object.defineProperty(document, "hidden", { configurable: true, value: false }); document.dispatchEvent(new window.Event("visibilitychange")); }
+      await settle();
+      expect(offers.line?.classList.contains("held") ?? false).toBe(false);
+    } else if (step.news) toast("Sent");
+    else if (step.hide) hideToast();
+    else if (step.press) {
+      const { top, button } = offers;
+      if (!top || !button) continue;
+      const before = offers.sent.length;
+      button.click();
+      button.click();
+      await settle();
+      expect(offers.sent).toHaveLength(before + 1);
+      expect(offers.sent.at(-1).request.get(7).get(1)).toBe(top);
+    } else {
+      const name = offers.sent[0]?.request.get(7).get(1);
+      await offers.answer(step.answer);
+      if (!name) continue;
+      // Every answer is said on top, about its own card.
+      expect(offers.top).toBe(name);
+      expect(offers.line.textContent).toMatch(step.answer === "yes" ? /^Back in/ : step.answer === "no" ? /^Not undone.*Merged/ : /^Not undone.*won’t run twice/);
+      expect(!!offers.button).toBe(step.answer === "lost");
+      if (step.answer !== "lost") open.delete(name);
+      offers.used.set(name, 0);
+    }
+    // News can be on top. Every offer that is left is under it, and counted.
+    if (offers.line && !offers.top) expect(offers.waiting).toBeGreaterThanOrEqual(open.size);
+    else if (open.size) expect(offers.waiting + 1).toBeGreaterThanOrEqual(open.size);
+  }
+  while (offers.sent.length) await offers.answer("yes");
+  await vi.advanceTimersByTimeAsync(120_000);
+  expect(offers.line).toBeNull();
+}
+
+it.each([
+  ["a second dismissal", [{ offer: "card-1" }, { wait: 5900 }, { offer: "card-2" }, { wait: 6000 }, { wait: 3000 }, { press: true }, { answer: "yes" }]],
+  ["news over an offer", [{ offer: "card-1" }, { news: true }, { wait: 5000 }, { press: true }, { answer: "yes" }]],
+  ["a lost answer under another offer", [{ offer: "card-1" }, { press: true }, { offer: "card-2" }, { answer: "lost" }, { press: true }, { answer: "no" }, { wait: 8000 }]],
+  ["the same card twice", [{ offer: "card-1" }, { wait: 5000 }, { offer: "card-1" }, { wait: 5000 }, { press: true }, { answer: "yes" }]],
+])("keeps each Undo until it could be used: %s", (_name, ops) => playOffers(ops));
+
+it("keeps each Undo until it could be used, in any order of dismissals, news, holds and answers", () =>
+  fc.assert(fc.asyncProperty(fc.array(offerOp, { maxLength: 16, size: "max" }), playOffers), { numRuns: Number(process.env.MBT_RUNS) || 40 }), 20_000);
+
+it("gives VoiceOver the Undo when it was on Dismiss, and leaves a finger's focus alone", async () => {
+  document.body.innerHTML = "<div id=said role=status></div><button id=other>Other</button>";
+  const offers = new Offers();
+  offers.offer("card-1", true);
+  expect(document.activeElement).toBe(offers.button);
+  // It stays while VoiceOver is on it, and through the answer.
+  await vi.advanceTimersByTimeAsync(60_000);
+  offers.button.click();
+  await settle();
+  expect(document.activeElement).toBe(offers.line);
+  await offers.answer("yes");
+  expect(document.activeElement).toBe(offers.line);
+  document.querySelector("#other").focus();
+  await settle();
+  // The browser moves the focus on mousedown, unless it is told not to.
+  offers.offer("card-3");
+  for (const part of [offers.line, offers.button]) {
+    expect(part.dispatchEvent(new window.MouseEvent("mousedown", { bubbles: true, cancelable: true }))).toBe(false);
+  }
+  // Someone who went on to something else is not called back.
+  offers.offer("card-2", true);
+  expect(document.activeElement.id).toBe("other");
+  await vi.advanceTimersByTimeAsync(undoMs + revealMs);
+  expect(offers.line).toBeNull();
+});

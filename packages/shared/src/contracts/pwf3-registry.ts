@@ -1850,7 +1850,8 @@ function buildCommands() {
       row({ dependencyMutation })), row({ revision, dependencyReply: opt(dependencyReply) })),
     "todo.write": todos(workScope, row({ ...todoAction, title: label, status: id })),
     "todo.review": todos(workScope, review),
-    "todo.resolve": todos(workScope, row(todoAction)),
+    // CONNECT v16. Take back the dismissal that made this revision.
+    "todo.resolve": todos(workScope, row({ ...todoAction, reopen: opt(lit(true)) })),
     "todo.batch": todos(workScope, row({ items: array(row(todoAction), 200, 1) })),
     "todo.check": todos(workScope, row({ ...todoAction, checked: bool })),
     "todo.project": todos(workScope, row({ ...todoAction, projectKey: id })),
@@ -2815,6 +2816,12 @@ function buildRegistry() {
         // that its owner never received. Computers steer with turn.steer.
         if (gate || attached(v.typedInput)) throw new SchemaError("constraint", ["typedInput"], "one kind of attachment");
         return { additionalProfiles: [[ProfileId.CONNECT, "connectSteer" in v.typedInput ? 12 : 9]] as const,
+          requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client] };
+      }
+      // Only a phone asks this way. Another computer's request would dismiss
+      // the card again on an owner that did not read the field.
+      if (tag === "todo.resolve" && "reopen" in v.typedInput) {
+        return { additionalProfiles: [[ProfileId.CONNECT, 16]] as const,
           requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client] };
       }
       if (tag === "turn.start") {
