@@ -33,8 +33,10 @@ import { belongs, combine, pairedWith, serves, through } from "./combined";
 import { TodoReads } from "./todo-reads";
 import { InboxScreen, type InboxReturn } from "./inbox";
 import { InboxReads, type InboxRoute } from "./inbox-reads";
-import { followStart, LaunchControls, launchState, launchValues, lostAnswer, lostMisses, modelItems, modelValue, parseModelValue, Pick, pickModel, pickSetting, type LaunchPicks, type LaunchPlace } from "./launch";
-import { decodeLaunchTargets, decodeTodos, refusalText, renderTodoCard, type ConnectLaunchTargets, type ConnectTodo } from "./todos";
+import { followStart, LaunchControls, launchState, launchValues, lostAnswer, lostMisses, Pick, pickModel, pickSetting, type LaunchPicks, type LaunchPlace } from "./launch";
+import { ModelPicker } from "./model-picker";
+import { rememberRecent, storedRecents, type Recent } from "./recents";
+import { decodeLaunchTargets, decodeTodos, refusalText, renderTodoCard, type ConnectLaunchOptions, type ConnectLaunchTargets, type ConnectTodo } from "./todos";
 import { keychainItemBytes, PendingReplies, PendingRepliesFull, type Pending } from "./pending-replies";
 
 type Viewer = Awaited<ReturnType<typeof openViewer>>;
@@ -225,6 +227,8 @@ const drafts = new Map<string, string>();
 // Images belong to a draft as its text does, under the same key. Their bytes
 // are files on this iPhone until the message is answered for.
 const draftImages = new Map<string, DraftImages>();
+// What new threads started with, by the paired computer each went through.
+const recents = new Map<string, Recent[]>();
 const receipts = new WeakMap<Computer, PendingReplies>();
 function replies(host: Computer) {
   let store = receipts.get(host);
@@ -382,6 +386,7 @@ async function loadLocal(host: Computer, signal: AbortSignal) {
       ownerNames.set(host, name);
       refreshNames();
     }
+    recents.set(host.id, storedRecents(local.recents));
     const keys: string[] = local.watched.filter((key: string) => JSON.parse(key)[0] === host.id);
     const entries: [string, string][] = local.drafts.filter(([key]: [string, string]) => JSON.parse(key)[0] === host.id);
     for (const key of keys) watched.add(key);
@@ -468,11 +473,11 @@ function saveLocal(host: Computer) {
     drafts: [...drafts].filter(([key]) => belongs(key)),
     ...(images.length && { images }),
   };
-  const ownerName = ownerNames.get(host);
-  let data = JSON.stringify({ ...local, ownerName });
+  const ownerName = ownerNames.get(host), recent = recents.get(host.id);
+  let data = JSON.stringify({ ...local, ownerName, ...(recent?.length && { recents: recent }) });
   // Mirror Vault.write's UTF-8 limit. A display cache must never take
   // space needed by watches, draft edits or delivery transitions.
-  if (ownerName && new TextEncoder().encode(data).byteLength > keychainItemBytes) data = JSON.stringify(local);
+  if ((ownerName || recent?.length) && new TextEncoder().encode(data).byteLength > keychainItemBytes) data = JSON.stringify(local);
   return vault("writeLocal", host.id, data);
 }
 
@@ -1154,14 +1159,41 @@ function openDashboard(returnTo?: ReviewReturn) {
     note.setAttribute("role", "status");
     const photos = photosButton();
     const strip: Strip = { list, note, field: promptInput, photos };
-    const model = new Pick("Model", "model");
-    const controls = new LaunchControls({
-      pick: picks => {
-        userPickedBackend = true;
-        Object.assign(draft, { owner: selected.id, backend });
-        choose(pickSetting(provider()!.launch!, picksOf(), picks));
-        draw();
+    const setting = (picks: LaunchPicks) => {
+      userPickedBackend = true;
+      Object.assign(draft, { owner: selected.id, backend });
+      choose(pickSetting(provider()!.launch!, "access" in picks ? picksOf() : modelPicks(), picks));
+      draw();
+    };
+    const run = (on: string, picks: (options: ConnectLaunchOptions) => LaunchPicks) => {
+      backend = on;
+      Object.assign(draft, { owner: selected.id, backend });
+      userPickedBackend = true;
+      const options = provider()?.launch;
+      if (options) choose(picks(options));
+      void askImages().catch(() => {});
+    };
+    const model = new ModelPicker({
+      model: (on, id) => {
+        // The model on show keeps its level and speed. It only becomes a choice, if it was the computer's default.
+        const same = on === backend && settings()?.model?.id === id;
+        run(on, options => {
+          if (id === undefined) return picksOf();
+          if (same) return { ...modelPicks(), model: id };
+          const picks = pickModel(options, modelPicks(), id);
+          anotherModel();
+          return picks;
+        });
       },
+      // Access is not part of a recent. It stays as it is for the provider.
+      recent: (on, picks) => run(on, () => {
+        anotherModel();
+        return { ...picks, access: picksOf().access };
+      }),
+      setting,
+    }, shownSheet.signal);
+    const controls = new LaunchControls({
+      pick: setting,
       place: place => { putPlace(place); draw(); },
     });
     const submitBtn = button("", () => {});
@@ -1170,7 +1202,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     const dot = element("span", "", "dot");
     submitBtn.append(dot);
     const tools = element("div", "", "new-with");
-    tools.append(photos, model.node, controls.effort.node, controls.speed.node, submitBtn);
+    tools.append(photos, model.node, submitBtn);
     const box = element("div", "", "compose-box");
     box.append(list, note, promptInput, tools);
     const clear = button("Clear", () => {
@@ -1228,22 +1260,24 @@ function openDashboard(returnTo?: ReviewReturn) {
     const provider = () => cachedTargets?.backends.find(({ id }) => id === backend);
     const refusedDefaults = () => draft.refused?.owner === selected.id && draft.refused.backend === backend
       ? draft.refused.defaults : undefined;
+    // After a refusal the sheet keeps showing what was asked for, whatever the
+    // computer opens on by now. One choice must not swap the others.
+    const shownPicks = (): LaunchPicks => {
+      const defaults = refusedDefaults(), picks = picksOf();
+      return defaults ? { model: picks.model ?? defaults.model, effort: picks.effort ?? defaults.effort,
+        speed: picks.speed ?? defaults.speed, access: picks.access ?? defaults.access } : picks;
+    };
+    /** Another model leaves only the access of a refused Start on show. */
+    const anotherModel = () => {
+      const defaults = refusedDefaults();
+      if (defaults) draft.refused!.defaults = { access: defaults.access };
+    };
+    /** The picks that a model, a level or a speed adds to. Access becomes a choice only by itself. */
+    const modelPicks = (): LaunchPicks => ({ ...shownPicks(), access: picksOf().access });
     const settings = (retry?: LaunchPicks & LaunchPlace) => {
       const options = provider()?.launch;
-      const defaults = refusedDefaults(), picks = picksOf();
-      // Changing access alone must not substitute a different model.
-      const local = defaults && !picks.model ? { ...defaults, ...picks, model: defaults.model } : picks;
-      return options && launchState(options, retry ?? local,
+      return options && launchState(options, retry ?? shownPicks(),
         cachedTargets!.projects.find(({ key }) => key === projectSelect.value), retry ?? placeOf());
-    };
-    model.select.onchange = () => {
-      const [picked, id] = parseModelValue(model.select.value);
-      backend = picked;
-      Object.assign(draft, { owner: selected.id, backend });
-      userPickedBackend = true;
-      const options = provider()?.launch;
-      if (options && id !== undefined) choose(pickModel(options, picksOf(), id));
-      void askImages().catch(() => {});
     };
     promptInput.oninput = typed;
 
@@ -1283,7 +1317,8 @@ function openDashboard(returnTo?: ReviewReturn) {
       const now = settings(again ? draft.request?.choice : undefined);
       const state = now && again ? { ...now, gone: [] } : now;
       if (cachedTargets) {
-        model.show(modelItems(cachedTargets.backends), modelValue(backend, state?.model?.id), {
+        model.show({
+          backends: cachedTargets.backends, backend, state, computer: selected.name, recents: [...recents.values()].flat(),
           text: again && !state?.model ? draft.request?.model : undefined,
           lost: backend && (!provider() || state?.gone.includes("model")) ? "Choose a model" : undefined,
         });
@@ -1293,7 +1328,8 @@ function openDashboard(returnTo?: ReviewReturn) {
       const update = cachedTargets && !state && launchNeedsUpdate(selected);
       old.hidden = !update;
       old.textContent = update || "";
-      for (const { select } of [computer, project, model, ...controls.all]) select.disabled = starting;
+      for (const { select } of [computer, project, ...controls.all]) select.disabled = starting;
+      if (starting) model.node.disabled = true;
       submitBtn.setAttribute("aria-label", starting ? "Starting…" : "Start thread");
       submitBtn.setAttribute("aria-busy", String(starting));
       const working = draft.following ? "Setting up on " + draft.following
@@ -1368,11 +1404,6 @@ function openDashboard(returnTo?: ReviewReturn) {
       const viewer = owner.viewer;
       const gen = ++targetLoadGen;
       const current = () => !signal.aborted && !shownSheet.signal.aborted && newThreadSheet.open && gen === targetLoadGen;
-      if (!viewer) {
-        cachedTargets = undefined;
-        draw();
-        return;
-      }
       if (!keepProblem) errorNode.hidden = true;
       const cached = keepProblem ? undefined : owner.targets?.get(remote ?? "");
       if (cached) {
@@ -1380,10 +1411,12 @@ function openDashboard(returnTo?: ReviewReturn) {
       } else if (!keepProblem) {
         cachedTargets = undefined;
         project.show([{ value: "", label: "…" }], "");
-        model.show([{ value: "", label: "Loading models…" }], "");
+        model.wait("Loading models…");
         draw();
       }
       try {
+        // Without a session, the last computer's list must not stay to choose from.
+        if (!viewer) throw new ReadError(WireErrorCode.ERR_PEER_DISCONNECTED);
         const page = await projectTargets(viewer, remote, !launchNeedsUpdate(target));
         if (!current()) return;
         const decoded = decodeLaunchTargets(page);
@@ -1391,7 +1424,10 @@ function openDashboard(returnTo?: ReviewReturn) {
         populateOptions(decoded);
       } catch (error) {
         if (!current() || keepProblem) return;
-        if (!cached) for (const pick of [project, model]) pick.show([{ value: "", label: "—" }], "");
+        if (!cached) {
+          project.show([{ value: "", label: "—" }], "");
+          model.wait("—");
+        }
         errorNode.hidden = false;
         errorNode.textContent = refusalText(error, target.name) ?? "Couldn’t load projects from " + target.name + ".";
       } finally {
@@ -1483,10 +1519,10 @@ function openDashboard(returnTo?: ReviewReturn) {
         list.reconnect(owner.host);
         const thread: Thread = { id: createdThreadId, backend: createdBackend, title: titleHint || "New thread",
           ...(remote && { remote, machine: name }) };
-        if (initialPrompt) {
-          setDraft(route(owner.host, thread), initialPrompt);
-          void saveLocal(owner.host).catch(storageFailure);
-        }
+        if (initialPrompt) setDraft(route(owner.host, thread), initialPrompt);
+        recents.set(owner.host.id, rememberRecent(recents.get(owner.host.id) ?? [],
+          { backend: createdBackend, model: sent && model, effort: sent?.effort, speed: sent?.speed, at: Date.now() }));
+        void saveLocal(owner.host).catch(storageFailure);
         // The new thread's composer owns the message from here. It sends it
         // once, and keeps it if sending fails.
         const images = draft.images.count;
@@ -2884,6 +2920,7 @@ function settings(owners: Owner[], signal: AbortSignal, browse: (id: string) => 
       for (const key of watched) if (JSON.parse(key)[0] === host.id) watched.delete(key);
       for (const key of drafts.keys()) if (JSON.parse(key)[0] === host.id) drafts.delete(key);
       for (const key of draftImages.keys()) if (JSON.parse(key)[0] === host.id) draftImages.delete(key);
+      recents.delete(host.id);
       filter = "";
       if (!signal.aborted) home();
     };
