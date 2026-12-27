@@ -10,7 +10,7 @@ import { randomBytes } from "node:crypto";
 import { basename, join, relative, sep } from "node:path";
 import { readCodexEnvironmentActionRuns } from "@pwragent/shared/codex-environment-action-runs";
 import { authenticateMessageOrigin } from "@pwragent/federation/federation-message-origin";
-import { CommandError, type CommandWork } from "@pwragent/owner-core/pwf3-command-receipts";
+import { CommandError, wallDeadline, type CommandWork } from "@pwragent/owner-core/pwf3-command-receipts";
 import type { CallMcpAppToolRequest, ReadMcpAppRequest } from "@pwragent/shared/contracts/agent";
 import { mcpConnectionsForPeer, type McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
 import type { NavigationLaunchpadAgent } from "@pwragent/shared/contracts/navigation";
@@ -779,7 +779,7 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     async factoryItems(s, c) {
       if (!s.peerQuery) return page((await factory.items(s.projectKey, c)).filter(i => i.projectKey === s.projectKey), s);
       if (s.projectKey !== "fleet" || s.cursor || s.limit) reject(E.ERR_INVALID_REQUEST);
-      const result = await factory.peerItems?.(s.peerQuery, { signal: c.signal, deadlineAt: c.deadlineAt })
+      const result = await factory.peerItems?.(s.peerQuery, { signal: c.signal, deadlineAt: wallDeadline(c) })
         ?? reject(E.ERR_PROFILE_UNSUPPORTED);
       const requested = new Set(s.peerQuery.repositoryKeys
         .map(key => normalizeCanonicalRepositoryKey(key))
@@ -792,7 +792,7 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     async factoryPrStates(s, c) {
       if (!s.peerQuery) return page([...await factory.pulls(s.projectKey, c)], s);
       if (s.projectKey !== "fleet" || s.cursor || s.limit) reject(E.ERR_INVALID_REQUEST);
-      const result = await factory.peerPulls?.(s.peerQuery, { signal: c.signal, deadlineAt: c.deadlineAt })
+      const result = await factory.peerPulls?.(s.peerQuery, { signal: c.signal, deadlineAt: wallDeadline(c) })
         ?? reject(E.ERR_PROFILE_UNSUPPORTED);
       const requested = new Set(s.peerQuery.pullRequests.map(pr => String(pr.number)));
       if (Object.keys(result.states).some(key => !requested.has(key))) reject();
@@ -801,7 +801,7 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     async factoryPolicies(s, c) {
       if (s.repositories) {
         if (s.fleet || s.cursor || s.limit || s.projectKey !== "fleet") reject(E.ERR_INVALID_REQUEST);
-        const peerPolicies = await factory.peerPolicies({ repositoryKeys: s.repositories }, { signal: c.signal, deadlineAt: c.deadlineAt });
+        const peerPolicies = await factory.peerPolicies({ repositoryKeys: s.repositories }, { signal: c.signal, deadlineAt: wallDeadline(c) });
         const requested = new Set(s.repositories
           .map(key => normalizeCanonicalRepositoryKey(key))
           .filter((key): key is string => Boolean(key)));
@@ -1544,21 +1544,21 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       }
       const request = i.factoryAction;
       if (t.projectKey !== request.projectKey) return failed;
-      const factoryReply = omitUndefinedFields(await factory.advance(request, { deadlineAt: c.deadlineAt }));
+      const factoryReply = omitUndefinedFields(await factory.advance(request, { deadlineAt: wallDeadline(c) }));
       return { ...completed, result: { revision: revision(factoryReply), factoryReply } };
     },
     async factoryPr(t, i, c) {
       if (!("factoryAction" in i)) return failed;
       const request = i.factoryAction;
       if (t.projectKey !== request.projectKey) return failed;
-      const factoryReply = omitUndefinedFields(await factory.open(request, { deadlineAt: c.deadlineAt }));
+      const factoryReply = omitUndefinedFields(await factory.open(request, { deadlineAt: wallDeadline(c) }));
       return { ...completed, result: { revision: revision(factoryReply), factoryReply } };
     },
     async factoryContinuation(t, i, c) {
       if (!("factoryAction" in i)) return failed;
       const request = i.factoryAction;
       if (!same(t, request)) return failed;
-      const factoryReply = omitUndefinedFields(await factory.control(request, { deadlineAt: c.deadlineAt }));
+      const factoryReply = omitUndefinedFields(await factory.control(request, { deadlineAt: wallDeadline(c) }));
       return { ...completed, result: { revision: revision(factoryReply), factoryReply } };
     },
     async factoryAutopilot(t, i, c, w) {
@@ -1570,14 +1570,14 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       }
       const request = i.factoryAction;
       if (t.projectKey !== request.repositoryKey) return failed;
-      const factoryReply = omitUndefinedFields(await factory.setMode(request, { deadlineAt: c.deadlineAt }));
+      const factoryReply = omitUndefinedFields(await factory.setMode(request, { deadlineAt: wallDeadline(c) }));
       return { ...completed, result: { revision: revision(factoryReply), factoryReply } };
     },
     async factoryRefinery(t, i, c) {
       if (!("factoryAction" in i)) return failed;
       const request = i.factoryAction;
       if (t.projectKey !== request.assignment.repositoryKey) return failed;
-      const factoryReply = omitUndefinedFields(await factory.sync(request, { deadlineAt: c.deadlineAt }));
+      const factoryReply = omitUndefinedFields(await factory.sync(request, { deadlineAt: wallDeadline(c) }));
       return { ...completed, result: { revision: revision(factoryReply), factoryReply } };
     },
     async researchWork(t, i, c, w) {

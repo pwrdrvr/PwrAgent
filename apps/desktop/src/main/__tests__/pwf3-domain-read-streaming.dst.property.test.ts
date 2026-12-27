@@ -5,9 +5,9 @@ import * as cbor from "@pwragent/federation/pwf3/cbor";
 import { type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import * as nativeRpc from "@pwragent/federation/pwf3-transport/native-rpc";
 import { fields, Session } from "@pwragent/federation/pwf3-transport/session";
-import { type CommandReceiptStore } from "@pwragent/owner-core/pwf3-command-receipts";
+import { commandHash, type CommandReceiptStore, type StoredCommand } from "@pwragent/owner-core/pwf3-command-receipts";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
-import { PeerRole, type DomainRead } from "@pwragent/shared/contracts/pwf3-registry";
+import { PeerRole, type Dispatch, type DomainRead } from "@pwragent/shared/contracts/pwf3-registry";
 import type { ReadUsageActivityResponse } from "@pwragent/shared/contracts/usage-activity";
 import type { ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
 import { DomainDispatcher, type OwnerCommands, type OwnerQueries } from "../app-server/pwf3-domain-dispatch";
@@ -366,6 +366,54 @@ it("a wall-clock jump does not spend the deadline of a read queued at the gatewa
   const order = Array.from({ length: 1000 }, (_, index) => index + 1).filter(task => task !== late);
   order.splice(order.indexOf(21) + 1, 0, late);
   await checkConcurrentReads(fc.schedulerFor(order), true, true, "clock_jump", 2, 29_998);
+});
+
+it.each([
+  { routed: false, wallDelta: 60_000 },
+  { routed: false, wallDelta: -60_000 },
+  { routed: true, wallDelta: 60_000 },
+  { routed: true, wallDelta: -60_000 },
+])("a wall-clock jump during admission does not expire a command (routed $routed, $wallDelta ms)", async ({ routed, wallDelta }) => {
+  const clock = createSimulatedClock();
+  onTestFinished(() => clock.restore());
+  const scheduler = fc.sample(fc.scheduler(), 1)[0]!;
+  const rows = new Map<string, StoredCommand>();
+  const store: CommandReceiptStore = {
+    transaction: run => run(),
+    read: key => rows.get(key),
+    readLegacy: () => undefined,
+    writeLegacy() { throw new Error("unused"); },
+    snapshot: () => ({ epoch: 1n, seq: 1n }),
+    advance: () => ({ epoch: 1n, seq: 2n }),
+    write: (key, row) => { rows.set(key, row); },
+    pruneExpired: () => undefined,
+  };
+  const threadRename = vi.fn(async () => ({ state: "completed" as const, outcome: "completed" as const }));
+  const owner = new DomainDispatcher("owner", store, {} as OwnerQueries, { threadRename } as unknown as OwnerCommands);
+  const dispatch = owner.dispatch.bind(owner);
+  owner.dispatch = (request, context) => {
+    // Dispatch yields to hash the payload, then checks the caller's deadline.
+    const pending = dispatch(request, context);
+    clock.jump(wallDelta);
+    return pending;
+  };
+  const server: DomainServer = { ...createOwnerServer({}).server, owner };
+  const last = await connectScheduled(scheduler, clock, routed ? "gateway" : "viewer", server);
+  const first = routed
+    ? await connectScheduled(scheduler, clock, "viewer", { ...server, local: "gateway", next: () => last.rpc })
+    : last;
+
+  const command: Dispatch = {
+    tag: "thread.rename", owner: "owner", requestId: "rename-1", target: { backend: "codex", threadId: "t" },
+    createdAtMs: BigInt(clock.now()), typedInput: { title: "New" }, payloadHash: new Uint8Array(32),
+  };
+  command.payloadHash = await commandHash(command, cbor.encodeCbor);
+  let done = false;
+  const reply = first.rpc.dispatch(command, 30_000, new AbortController().signal, routed ? route : undefined)
+    .finally(() => { done = true; });
+  await drainSchedulerUntil(scheduler, () => done, 500);
+  expect(await reply).toMatchObject({ ok: true, value: { state: "completed", outcome: "completed" } });
+  expect(threadRename).toHaveBeenCalledOnce();
 });
 
 it("scaling probe: oversized domain.read encodes full payload once (O(1) encodes) and chunks linearly across n, 2n, 4n (direct and routed)", async () => {
