@@ -4,6 +4,7 @@ import type { DurableRequestReceipt } from "@pwragent/owner-core/durable-turn-re
 import {
   hasTransientResult, legacyReceipt, type CommandReceiptStore, type StoredCommand,
 } from "@pwragent/owner-core/pwf3-command-receipts";
+import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { commandSchemas, type Receipt, type ReplayCursor } from "@pwragent/shared/contracts/pwf3-registry";
 import { legacyCommandKey, SqliteDurableTurnRequestStore } from "./durable-turn-request-store";
 import type { StateDb } from "./state-db";
@@ -30,8 +31,8 @@ function metadata(receipt: Receipt) {
 }
 
 // Preserve unsigned 64-bit values and binary digests.
-function serialize(receipt: Receipt) {
-  return JSON.stringify(metadata(receipt), function (key, item) {
+function serialize(receipt: Receipt, connectRefusal?: StoredCommand["connectRefusal"]) {
+  return JSON.stringify({ ...metadata(receipt), connectRefusal }, function (key, item) {
     if (typeof item === "bigint") return { $integer: String(item) };
     // Buffer.toJSON runs before the replacer.
     if (this[key] instanceof Uint8Array) return { $bytes: Buffer.from(this[key]).toString("base64") };
@@ -39,13 +40,17 @@ function serialize(receipt: Receipt) {
   });
 }
 
-function deserialize(json: string): Receipt {
-  const receipt = JSON.parse(json, (_, item) => {
+function deserialize(json: string): Pick<StoredCommand, "receipt" | "connectRefusal"> {
+  const { connectRefusal, ...receipt } = JSON.parse(json, (_, item) => {
     if (typeof item?.$integer === "string") return BigInt(item.$integer);
     if (typeof item?.$bytes === "string") return Uint8Array.from(Buffer.from(item.$bytes, "base64"));
     return item;
-  }) as Receipt;
-  return metadata(receipt) as Receipt;
+  }) as Receipt & { connectRefusal?: unknown };
+  if (connectRefusal !== undefined && connectRefusal !== E.ERR_CONFLICT
+    && connectRefusal !== E.ERR_RESOURCE_NOT_FOUND && connectRefusal !== E.ERR_INVALID_REQUEST) {
+    throw new Error("Invalid Connect refusal");
+  }
+  return { receipt: metadata(receipt) as Receipt, ...(connectRefusal !== undefined && { connectRefusal }) };
 }
 
 function newEpoch() {
@@ -81,7 +86,7 @@ export class SqliteCommandReceiptStore implements CommandReceiptStore, ConnectRe
     if (!row) return undefined;
     return {
       workId: row.work_id, requiredGrants: BigInt(row.required_grants),
-      queued: !!row.queued, receipt: deserialize(row.receipt_json),
+      queued: !!row.queued, ...deserialize(row.receipt_json),
     };
   }
 
@@ -153,7 +158,7 @@ export class SqliteCommandReceiptStore implements CommandReceiptStore, ConnectRe
         (command_key, seq, epoch, expires_at, work_id, required_grants, queued, receipt_json)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `).run(key, seq, String(epoch), receipt.expiresAtMs, record?.workId ?? null,
-      record ? String(record.requiredGrants) : null, record?.queued ? 1 : 0, serialize(receipt));
+      record ? String(record.requiredGrants) : null, record?.queued ? 1 : 0, serialize(receipt, record?.connectRefusal));
     this.reservation = undefined;
   }
 

@@ -6,7 +6,7 @@ import { createdSetupFailureField, lastPlainLaunchField, launchFields, todoReope
 import { record, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { findLocalNavigationThread, type NavigationQueryIndex as Inventory } from "@pwragent/owner-core/navigation-query-projection";
 import { actionIdentity, connectActionTags, connectLifetimeMs, type ConnectActionReceipts, type ConnectActionRequest } from "@pwragent/owner-core/connect-action-receipts";
-import type { CommandWork } from "@pwragent/owner-core/pwf3-command-receipts";
+import type { CommandWork, ConnectRefusal } from "@pwragent/owner-core/pwf3-command-receipts";
 import { commandSchemas, type Receipt } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import type { CollectionSources } from "@pwragent/owner-core/pwf3-collection-service";
@@ -347,12 +347,16 @@ function buildLocalThreadLookup(index: Inventory): (backend: string, threadId: s
   };
 }
 
+function todoRefusal(error: ThreadTodoError): ConnectRefusal {
+  return error.code === "conflict" ? E.ERR_CONFLICT
+    : error.code === "not_found" ? E.ERR_RESOURCE_NOT_FOUND : E.ERR_INVALID_REQUEST;
+}
+
 /** What a caller learns when an action fails. The message is for its operator. */
 export function actionRefusal(error: unknown): { code: E; message?: string } {
   const message = error instanceof Error ? boundedText(error.message, 240) : undefined;
   if (error instanceof ThreadTodoError) {
-    return { message, code: error.code === "conflict" ? E.ERR_CONFLICT
-      : error.code === "not_found" ? E.ERR_RESOURCE_NOT_FOUND : E.ERR_INVALID_REQUEST };
+    return { message, code: todoRefusal(error) };
   }
   if (error instanceof Error && "wireCode" in error && typeof error.wireCode === "number") {
     return { code: error.wireCode as E, message };
@@ -648,6 +652,7 @@ export class ConnectActions {
     const opSignal = AbortSignal.timeout(30_000);
     const acceptedAt = Date.now();
     let work: CommandWork | undefined;
+    let terminalRefusal: ThreadTodoError | undefined;
     const claim = () => {
       if (opSignal.aborted || this.monotonic() >= deadline) throw refusal(E.ERR_DEADLINE_EXCEEDED);
       if (!caller.allows(15n)) throw refusal(E.ERR_SCOPE_DENIED);
@@ -655,7 +660,7 @@ export class ConnectActions {
       if (admission.prior) return recovered(admission.prior);
       work = admission.work;
     };
-    const complete = (result: Map<number, DetCbor>) => recovered(receipts.complete(work!, result));
+    const complete = (result: Map<number, DetCbor>) => recovered(receipts.complete(work!, { result }));
     const execute = async (): Promise<Map<number, DetCbor>> => {
       if (tag === "thread.create") {
         // Target must be this exact owner. Input may only specify backend,
@@ -743,6 +748,17 @@ export class ConnectActions {
         throw Object.assign(new Error("Invalid card revision"), { wireCode: E.ERR_INVALID_REQUEST });
       }
       const todos = this.port.todos!;
+      const run = async <T>(operation: () => Promise<T>) => {
+        try {
+          return await operation();
+        } catch (error) {
+          if (error instanceof ThreadTodoError) {
+            receipts.complete(work!, { refused: todoRefusal(error) });
+            terminalRefusal = error;
+          }
+          throw error;
+        }
+      };
       let result: Map<number, DetCbor>;
       if (tag === "todo.resolve") {
         const reopen = input.get(todoReopenField);
@@ -751,7 +767,9 @@ export class ConnectActions {
         }
         const prior = claim();
         if (prior) return prior;
-        const res = await todos.resolve({ id: itemId, backend: backendRaw, threadId, revision, status: reopen ? "open" : "dismissed" });
+        const res = await run(() => todos.resolve({
+          id: itemId, backend: backendRaw, threadId, revision, status: reopen ? "open" : "dismissed",
+        }));
         result = tuple(todoRevisionBytes(res.updatedAt));
       } else if (tag === "todo.check") {
         const sep = itemId.indexOf(":");
@@ -763,13 +781,13 @@ export class ConnectActions {
         const stepId = itemId.slice(sep + 1);
         const prior = claim();
         if (prior) return prior;
-        const res = await todos.check({ id: todoId, stepId, backend: backendRaw, threadId, revision, checked });
+        const res = await run(() => todos.check({ id: todoId, stepId, backend: backendRaw, threadId, revision, checked }));
         result = tuple(todoRevisionBytes(res.updatedAt));
       } else if (tag === "todo.deploy") {
         const url = string(input.get(3));
         const prior = claim();
         if (prior) return prior;
-        const res = await todos.approveCi({ id: itemId, backend: backendRaw, threadId, revision, url });
+        const res = await run(() => todos.approveCi({ id: itemId, backend: backendRaw, threadId, revision, url }));
         result = tuple(todoRevisionBytes(res.updatedAt));
       } else {
         const actionId = string(input.get(3));
@@ -796,7 +814,7 @@ export class ConnectActions {
         }
         const prior = claim();
         if (prior) return prior;
-        const res = await todos.runAction({ id: itemId, backend: backendRaw, threadId, revision, actionId, start });
+        const res = await run(() => todos.runAction({ id: itemId, backend: backendRaw, threadId, revision, actionId, start }));
         const started = res.startedThread ? tuple(
           res.startedThread.backend,
           res.startedThread.threadId,
@@ -814,7 +832,7 @@ export class ConnectActions {
     const job: RunningCommand = {
       hash: digest, target: targetBytes,
       promise: execute().catch((error: unknown) => {
-        if (work && !(error instanceof ThreadTodoError)) throw unconfirmed();
+        if (work && (!terminalRefusal || error !== terminalRefusal)) throw unconfirmed();
         if (follows && !work) {
           this.refused.set(cacheKey, { hash: digest, error, expires: acceptedAt + connectLifetimeMs });
           if (this.refused.size > 128) this.refused.delete(this.refused.keys().next().value!);

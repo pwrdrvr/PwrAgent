@@ -34,7 +34,11 @@ export type CommandProgress<R = Receipt["result"]> = { result?: R } & (
   | { state: "completed"; outcome: NonNullable<Receipt["outcome"]> }
 );
 
+export type ConnectRefusal = typeof E.ERR_CONFLICT | typeof E.ERR_RESOURCE_NOT_FOUND | typeof E.ERR_INVALID_REQUEST;
+
 export interface StoredCommand {
+  /** Local-only terminal outcome. Never persist the operator-facing error text. */
+  connectRefusal?: ConnectRefusal;
   receipt: Receipt;
   workId: string;
   requiredGrants: bigint;

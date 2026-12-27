@@ -306,7 +306,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
           throw new ThreadTodoError("invalid_arguments", "This deployment gate must be reviewed on GitHub.");
         }
         const updated = await todos.reviewCiDeployment(request);
-        if (updated.error) throw new ThreadTodoError("invalid_arguments", updated.error);
+        if (updated.error) throw new Error("To-do outcome unconfirmed");
         return { updatedAt: updated.updatedAt, result: updated.result };
       },
       runAction: async ({ id, backend, threadId, revision, actionId, start }) => {
@@ -325,18 +325,24 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
           const target = pullRequest
             ? { type: "pullRequest" as const, url: pullRequest }
             : { type: "uncommittedChanges" as const };
-          const submitted = await registry.submitReview({
-            backend,
-            threadId,
-            target,
-            delivery: "inline",
-          });
-          todos.resolveStartedReview({ backend, threadId, id: current.id });
-          const after = todos.get(current.id);
-          return {
-            updatedAt: after.updatedAt,
-            result: submitted.status === "scheduled" ? "Review scheduled" : "Review started",
-          };
+          // Once submission starts, even a typed error finding or resolving
+          // the card cannot establish that the review never began.
+          try {
+            const submitted = await registry.submitReview({
+              backend,
+              threadId,
+              target,
+              delivery: "inline",
+            });
+            todos.resolveStartedReview({ backend, threadId, id: current.id });
+            const after = todos.get(current.id);
+            return {
+              updatedAt: after.updatedAt,
+              result: submitted.status === "scheduled" ? "Review scheduled" : "Review started",
+            };
+          } catch (cause) {
+            throw new Error("Review outcome unconfirmed", { cause });
+          }
         }
         if (actionId === "merge_pull_request" || actionId.startsWith("merge_pull_request:")) {
           if (current.action?.type !== "merge_pull_request") {
@@ -349,7 +355,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
             seenUpdatedAt: revision,
             ...(mergeMethod ? { mergeMethod, rememberMergeMethod: true } : {}),
           });
-          if (updated.error) throw new ThreadTodoError("invalid_arguments", updated.error);
+          if (updated.error) throw new Error("To-do outcome unconfirmed");
           return { updatedAt: updated.updatedAt, result: updated.result };
         }
         if (actionId === "start_thread") {
@@ -371,7 +377,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
             seenExecutionMode: start.executionMode,
             seenNativeAccessMode: start.nativeAccessMode ?? "none",
           });
-          if (updated.error) throw new ThreadTodoError("invalid_arguments", updated.error);
+          if (updated.error) throw new Error("To-do outcome unconfirmed");
           return {
             updatedAt: updated.updatedAt,
             startedThread: updated.startedThread,
@@ -383,7 +389,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
             throw new ThreadTodoError("invalid_arguments", "This action does not match the to-do card.");
           }
           const updated = await todos.runAction(current.id, { seenUpdatedAt: revision });
-          if (updated.error) throw new ThreadTodoError("invalid_arguments", updated.error);
+          if (updated.error) throw new Error("To-do outcome unconfirmed");
           return { updatedAt: updated.updatedAt, result: updated.result };
         }
         throw new ThreadTodoError("invalid_arguments", "Unsupported to-do action.");

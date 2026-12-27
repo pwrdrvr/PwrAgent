@@ -1,7 +1,7 @@
 import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { commands, type Lookup, type Receipt } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, type Schema } from "@pwragent/shared/contracts/pwf3-schema";
-import { CommandError, matchCommand, type CommandReceiptStore, type CommandWork } from "./pwf3-command-receipts";
+import { CommandError, matchCommand, type CommandReceiptStore, type CommandWork, type ConnectRefusal } from "./pwf3-command-receipts";
 
 export const connectLifetimeMs = 3_600_000;
 const skewMs = 5 * 60_000;
@@ -36,9 +36,13 @@ export class ConnectActionReceipts {
   constructor(private readonly store: ConnectReceiptStore, private readonly encode: (value: DetCbor) => Uint8Array) {}
 
   lookup(key: string, request: ConnectActionRequest, hash?: Uint8Array) {
-    const prior = this.store.read(key)?.receipt;
-    if (!prior || prior.expiresAtMs <= BigInt(Date.now())) return;
+    const saved = this.store.read(key);
+    if (!saved || saved.receipt.expiresAtMs <= BigInt(Date.now())) return;
+    const prior = saved.receipt;
     matchCommand(this.encode, request, prior, hash);
+    if (saved.connectRefusal !== undefined && prior.state === "completed" && prior.outcome === "failed") {
+      throw new CommandError(saved.connectRefusal);
+    }
     return prior;
   }
 
@@ -71,17 +75,22 @@ export class ConnectActionReceipts {
     });
   }
 
-  complete(work: CommandWork, wire: DetCbor) {
+  complete(work: CommandWork, outcome: { result: DetCbor } | { refused: ConnectRefusal }) {
     return this.store.transaction(() => {
       const saved = this.store.read(work.key);
       const now = BigInt(Date.now());
       if (!saved || saved.workId !== work.workId || saved.receipt.expiresAtMs <= now
         || saved.receipt.state !== "dispatching") throw new CommandError(E.ERR_RESOURCE_NOT_FOUND);
       const prior = saved.receipt;
-      const result = decodeValue(commands[prior.tag].result as Schema, wire);
-      const receipt = { ...prior, result, state: "completed", outcome: "completed" } as Receipt;
-      receipt.snapshot = this.store.advance(work.key);
-      receipt.updatedAtMs = now > prior.acceptedAtMs ? now : prior.acceptedAtMs;
+      const snapshot = this.store.advance(work.key);
+      const updatedAtMs = now > prior.acceptedAtMs ? now : prior.acceptedAtMs;
+      if ("refused" in outcome) {
+        const receipt = { ...prior, state: "completed", outcome: "failed", updatedAtMs, snapshot } as Receipt;
+        this.store.write(work.key, { ...saved, receipt, connectRefusal: outcome.refused });
+        return receipt;
+      }
+      const result = decodeValue(commands[prior.tag].result as Schema, outcome.result);
+      const receipt = { ...prior, result, state: "completed", outcome: "completed", updatedAtMs, snapshot } as Receipt;
       // Arbitrary action output and setup diagnostics are live-only.
       const durable = structuredClone(receipt);
       if (durable.tag === "todo.action" && durable.result) {

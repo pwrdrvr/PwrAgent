@@ -9,7 +9,8 @@ import { StateDb } from "@pwragent/sqlite-storage/state-db";
 import { attachSqliteWriteMetrics, measureSqliteWrites } from "@pwragent/sqlite-storage/sqlite-write-metrics";
 import { expect, it, onTestFinished } from "vitest";
 import { createThreadDispatch, createThreadLookup, todoActionDispatch } from "../../../../../packages/federation/relay/viewer";
-import { ConnectActions, type ConnectActionsPort } from "../federation/connect-actions";
+import { ThreadTodoError } from "../thread-todos/thread-todo-service";
+import { actionRefusal, ConnectActions, type ConnectActionsPort } from "../federation/connect-actions";
 import { createPwf3ReceiptStore } from "../storage/desktop-pwf3-receipts";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { createSimulatedClock } from "./helpers/dst-kit";
@@ -32,6 +33,9 @@ it("reopens completed starts and interrupted actions without replaying either ef
   const start = record(await createThreadDispatch(owner, id, Date.now(), "codex", "scratch", "model", "private title",
     { access: "auto", effort: "high", environment: "" }));
   const action = record(await todoActionDispatch(owner, target, id, Date.now(), "card", 10, "start_review"));
+  const denied = record(await todoActionDispatch(owner, target, "00000000-0000-4000-8000-000000000002",
+    Date.now(), "gone", 10, "start_review"));
+  let refusals = 0;
   function open() {
     db?.close();
     db = StateDb.open(join(directory, "state.db"));
@@ -45,7 +49,11 @@ it("reopens completed starts and interrupted actions without replaying either ef
         setupFailure: { phase: "setup", message: "private output", worktreeCleanupAvailable: false },
       }),
       todos: {
-        runAction: async () => {
+        runAction: async ({ id }: { id: string }) => {
+          if (id === "gone") {
+            refusals++;
+            throw new ThreadTodoError("not_found", "private refusal detail");
+          }
           actions++;
           throw new Error("Lost result after effect");
         },
@@ -63,8 +71,15 @@ it("reopens completed starts and interrupted actions without replaying either ef
   expectSqliteWriteBudget({ scenario: "connect-action-interrupted", writes: interrupted.writes,
     note: "Phone to-do admitted but no result returned" });
 
+  const refusal = await measureSqliteWrites(() => first.command("todo.action", true, denied, caller).catch(actionRefusal));
+  expect(refusal.result).toEqual({ code: E.ERR_RESOURCE_NOT_FOUND, message: "private refusal detail" });
+  expectSqliteWriteBudget({ scenario: "connect-action-refusal", writes: refusal.writes,
+    note: "Phone to-do claim and terminal refusal code, without error text" });
   const reopened = open();
   const retry = await measureSqliteWrites(async () => {
+    expect(await reopened.command("todo.action", true, denied, caller).catch(actionRefusal))
+      .toEqual({ code: E.ERR_RESOURCE_NOT_FOUND });
+    expect(refusals).toBe(1);
     const result = await reopened.command("thread.create", true, start, caller);
     expect(record(result.get(9)).get(1)).toBe("created-1");
     expect(await reopened.command("thread.create", false, record(createThreadLookup(owner, id)), caller)).toEqual(result);
@@ -72,7 +87,7 @@ it("reopens completed starts and interrupted actions without replaying either ef
   });
   expect(retry.writes.commits).toBe(0);
   const rows = db!.raw.prepare("SELECT receipt_json FROM pwf3_command_events").pluck().all();
-  expect(rows).toHaveLength(3);
+  expect(rows).toHaveLength(5);
   expect(rows.join("")).not.toMatch(/private|typedInput|high|start_review/);
 
   // A different handler sweeps the shared log, then wall time rolls back.
