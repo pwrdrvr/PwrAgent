@@ -7,6 +7,8 @@ import fc from "fast-check";
 import { WebSocket, WebSocketServer } from "ws";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import type { ThreadService } from "@pwragent/shared/contracts/federation-services";
+import { validatePwf3Request, type Dispatch } from "@pwragent/shared/contracts/pwf3-registry";
+import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { body as wireBody } from "@pwragent/federation/pwf3-navigation/wire";
 import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import { LinkPage, loopbackLink, type NativePage } from "../../../../../apps/ios/links";
@@ -456,8 +458,8 @@ describe("a page behind an iPhone's localhost link", () => {
   }, Number(process.env.MBT_RUNS ?? 0) ? 120_000 : undefined);
 });
 
-async function nativeOwner(routed: boolean, version?: number, tcpVersion?: number) {
-  const fixture = await setup();
+async function nativeOwner(routed: boolean, version?: number, tcpVersion?: number, older?: "viewer" | "gateway") {
+  const fixture = await setup({ scopes: 7n });
   const { runtime } = fixture;
   const state: { started: string; running: boolean; startedAt?: number } = { started: "first", running: true };
   const signal = vi.fn(() => { state.running = false; });
@@ -469,14 +471,19 @@ async function nativeOwner(routed: boolean, version?: number, tcpVersion?: numbe
     }]]), startedAt: () => state.startedAt },
   });
   const trace: string[] = [];
+  const declarations: Extract<Dispatch, { tag: "tcp.declareLink" }>[] = [];
   const net = await network(routed, false, undefined, (to, from, frame) => {
     if (frame.lane === 4 && frame.frameType === 4) trace.push(from + "/" + to + "/raw");
     if (frame.lane !== 2 || frame.frameType !== 1) return;
     const fields = wireBody(frame.payload);
     const method = String(fields.get(1));
     const params = fields.get(3);
+    if (to === "owner" && method === "command.dispatch") {
+      const command = validatePwf3Request(method, params!);
+      if (command.tag === "tcp.declareLink") declarations.push(command);
+    }
     trace.push(from + "/" + to + "/" + method + "/" + (params instanceof Map ? params.get(1) : ""));
-  }, version, false, false, undefined, servers, tcpVersion);
+  }, version, false, false, older ? { side: older, tcp: 3 } : undefined, servers, tcpVersion);
   const capabilities = ["service_forward_v1", "service_forward_v2"] as const;
   for (const node of [net.owner, net.viewer, net.gateway]) {
     if (!node) continue;
@@ -494,7 +501,7 @@ async function nativeOwner(routed: boolean, version?: number, tcpVersion?: numbe
   const watch = () => runtime.threadServiceAction(5, { ...target, action: "watch", discover: true });
   const stop = (serverId: string) => runtime.threadServiceAction(5, { ...target, action: "stop_server", serverId, port: 4000 });
   const open = async (port: number) => (await fixture.call(tuple("open", tuple("t", "codex"), "http", "localhost", port, "owner"))).get(1) as number;
-  return { ...fixture, ...net, local, rpcFor, listeners, signal, watch, stop, open, target, trace, process: state };
+  return { ...fixture, ...net, local, rpcFor, listeners, signal, watch, stop, open, target, trace, declarations, process: state };
 }
 
 it.each([false, true])("discovers and stops only the owner's verified server over native RPC (routed %s)", async routed => {
@@ -535,6 +542,145 @@ it.each([false, true])("never sends a remote stop to this machine on a native se
   await expect(h.stop("42:first")).rejects.toThrow();
   expect(h.local.stop).not.toHaveBeenCalled();
   expect(h.signal).not.toHaveBeenCalled();
+});
+
+function declarationKey({ tag, target, owner, requestId }: Extract<Dispatch, { tag: "tcp.declareLink" }>) {
+  return { tag, target, owner, requestId };
+}
+
+it.each([false, true])("recovers native refusals but leaves an identical error after publication uncertain (routed %s)", async routed => {
+  const h = await nativeOwner(routed);
+  const connected = vi.fn();
+  const port = await listen(createHttpServer().on("connection", connected));
+  const original = h.owner.services.declareLink.bind(h.owner.services);
+  const declare = vi.spyOn(h.owner.services, "declareLink");
+  const unmentioned = `This thread has not mentioned port ${port}. Ask its agent to advertise the port, then use Ports.`;
+  const decisions = [
+    ["port_unmentioned", unmentioned],
+    ["forwarding_disabled", "Port forwarding is disabled on the owning machine. Enable Allow port forwarding in its Federation settings."],
+  ] as const;
+  // Neither denial may reach a socket, publish a service or trigger fallback.
+  for (const [reason, message] of decisions) {
+    h.owner.threadNamesPort.mockResolvedValue(reason !== "port_unmentioned");
+    h.owner.allowForwarding.mockReturnValue(reason !== "forwarding_disabled");
+    await expect(h.open(port)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED, message, retryable: false });
+    expect(await h.owner.services.list(h.target)).toEqual([]);
+  }
+  expect(h.owner.threadNamesPort).toHaveBeenCalledTimes(1);
+  expect(connected).not.toHaveBeenCalled();
+
+  // The very same words after the real probe and publication are no evidence of a refusal.
+  h.owner.allowForwarding.mockReturnValue(true);
+  declare.mockImplementationOnce(async (...args) => {
+    await original(...args);
+    throw new Error(unmentioned);
+  });
+  await expect(h.open(port)).rejects.toThrow("could not confirm");
+  expect(connected).toHaveBeenCalledOnce();
+  const [service] = await h.owner.services.list(h.target);
+  expect(service).toMatchObject({ port });
+  expect(h.owner.services.leaseHolders(service!.serviceId)).toEqual([]);
+
+  const commands = [...h.declarations];
+  expect(commands).toHaveLength(3);
+  h.last.disconnect();
+  await h.relinkOwner();
+  const next = h.viewer.engine.client("owner")!;
+  for (const [index, command] of commands.entries()) {
+    const receipt = await next.receipt(declarationKey(command));
+    const refusal = decisions[index];
+    if (refusal) {
+      expect(receipt).toMatchObject({ state: "completed", outcome: "failed", result: { refusalReason: refusal[0] } });
+    } else {
+      expect([receipt.state, receipt.outcome, receipt.result]).toEqual(["uncertain", undefined, undefined]);
+    }
+    expect(await next.command(command)).toEqual(receipt);
+  }
+  expect(declare).toHaveBeenCalledTimes(3);
+  expect(connected).toHaveBeenCalledOnce();
+  expect(await h.owner.services.list(h.target)).toEqual([service]);
+  expect(h.trace.join(" ")).not.toMatch(/tcp\.(services|lease)|raw/);
+  expect(h.rpcFor).not.toHaveBeenCalled();
+  expect(h.legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("withholds a late native refusal after the phone loses send access (routed %s)", async routed => {
+  const h = await nativeOwner(routed);
+  h.owner.threadNamesPort.mockResolvedValue(false);
+  const held = h.first.holdReply();
+  const opening = h.open(4500);
+  const deliver = await held;
+  h.state.sends = false;
+  deliver();
+  await expect(opening).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED, message: "PWF3 read refused" });
+  h.state.sends = true;
+  h.owner.permissions.portForwarding = false;
+  await expect(h.open(4500)).rejects.toMatchObject({ message: "The owner could not confirm opening this link." });
+  await expect(h.client.receipt(declarationKey(h.declarations[0]!))).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(h.owner.threadNamesPort).toHaveBeenCalledOnce();
+  expect(h.rpcFor).not.toHaveBeenCalled();
+});
+
+it.each([
+  [false, "viewer"], [false, "owner"], [true, "viewer"], [true, "gateway"], [true, "owner"],
+] as const)("keeps a plain failed declaration (routed %s, TCP v3 %s)", async (routed, older) => {
+  const h = older === "owner" ? await nativeOwner(routed, undefined, 3) : await nativeOwner(routed, undefined, undefined, older);
+  expect(h.client.tcpVersion()).toBe(3);
+  h.owner.threadNamesPort.mockResolvedValue(false);
+  await expect(h.open(4500)).rejects.toThrow();
+  const [command] = h.declarations;
+  expect(command!.target).toEqual({ backend: "codex", threadId: "t" });
+  const receipt = await h.client.receipt(declarationKey(command!));
+  expect([receipt.state, receipt.outcome, receipt.result]).toEqual(["completed", "failed", undefined]);
+  expect(h.trace.join(" ")).not.toMatch(/tcp\.(services|lease)/);
+  expect(h.legacy).not.toHaveBeenCalled();
+});
+
+it.each([3, 4])("caps downstream TCP support at the live v%s relay session", async version => {
+  const h = await nativeOwner(false, undefined, version);
+  const peer = { id: "downstream", status: "connected" };
+  const advertised = new Map([[2, 17], [11, 4]]);
+  const runtime = Object.assign(h.runtime, {
+    visiblePeers: () => [peer],
+    remotePeerSources: new Map([[peer.id, "owner"]]),
+    remotePeerRoutes: new Map([[peer.id, "owner"]]),
+    remotePeerDirectoriesBySource: new Map([["owner", new Map([[peer.id, peer]])]]),
+    advertisedSupport: new WeakMap([[peer, { domainProfiles: advertised }]]),
+  }) as unknown as { directoryRows(only: Set<string>): Iterable<{ profiles: ReadonlyMap<number, number> }> };
+  const profiles = () => [...runtime.directoryRows(new Set([peer.id]))][0]!.profiles;
+  expect(profiles()).toEqual(new Map([[2, 17], [11, version]]));
+  h.first.disconnect();
+  expect(profiles().has(11)).toBe(false);
+  expect(advertised.get(11)).toBe(4);
+});
+
+it("settles a known denial without detail when authority changes during the owner lookup", async () => {
+  const h = await nativeOwner(true);
+  h.owner.threadNamesPort.mockImplementationOnce(async () => {
+    h.owner.permissions.portForwarding = false;
+    return false;
+  });
+  await expect(h.open(4500)).rejects.toThrow();
+  const [command] = h.declarations;
+  const key = declarationKey(command!);
+  await expect(h.client.receipt(key)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  h.owner.permissions.portForwarding = true;
+  const receipt = await h.client.receipt(key);
+  expect([receipt.state, receipt.outcome, receipt.result]).toEqual(["completed", "failed", undefined]);
+  expect(await h.client.command(command!)).toEqual(receipt);
+  expect(h.owner.threadNamesPort).toHaveBeenCalledOnce();
+});
+
+it("keeps an unexpected port lookup failure private and uncertain", async () => {
+  const h = await nativeOwner(false);
+  h.owner.threadNamesPort.mockRejectedValueOnce(new Error("owner private failure"));
+  await expect(h.open(4500)).rejects.toMatchObject({ message: "The owner could not confirm opening this link." });
+  const [command] = h.declarations;
+  const receipt = await h.client.receipt(declarationKey(command!));
+  expect([receipt.state, receipt.outcome, receipt.result]).toEqual(["uncertain", undefined, undefined]);
+  expect(await h.client.command(command!)).toEqual(receipt);
+  expect(h.owner.threadNamesPort).toHaveBeenCalledOnce();
+  expect(h.legacy).not.toHaveBeenCalled();
 });
 
 it.each([false, true])("uses the gateway's native owner lease for a CONNECT v8 page (routed %s)", async routed => {
