@@ -1,4 +1,5 @@
 import {
+  PWF3_CONNECT_VERSION, Pwf3ConnectVersion, Pwf3ProfileId as Profile,
   PWF3_MAGIC, PWF3_PRE_AUTH_BYTES, PWF3_REKEY_RECORDS, Pwf3CoreFeature, Pwf3FrameType, Pwf3PeerRole, WireErrorCode,
   type DetCbor,
 } from "@pwragent/shared/contracts/pwf3";
@@ -7,7 +8,7 @@ import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { codexSpeedSettings, type CodexSpeed } from "@pwragent/shared/codex-speed";
 import { check, decodeCbor, encodeBytes } from "../src/pwf3/cbor-values";
 import { connectKey, hostId } from "../src/connect";
-import { connectActionsVersion, connectCallVersion, connectImageVersion, connectInboxVersion, connectLaunchVersion, connectLinkVersion, connectSteerVersion, historyImagesField, historyWorkingField, launchFields, turnImagesField, turnSteerField } from "../src/pwf3-transport/connect-route";
+import { connectActionsVersion, connectCallVersion, connectImageVersion, connectInboxVersion, connectLaunchVersion, connectLinkVersion, connectNavigationVersion, connectSteerVersion, historyImagesField, historyWorkingField, launchFields, turnImagesField, turnSteerField } from "../src/pwf3-transport/connect-route";
 
 export interface Machine {
   id: string;
@@ -312,14 +313,14 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
   const ephemeral = await subtle.generateKey("X25519", false, ["deriveBits"]) as CryptoKeyPair;
   const pub = await raw(ephemeral.publicKey);
   const nonce = crypto.getRandomValues(new Uint8Array(32));
-  const offered = "sign" in identity ? 5 : 2;
+  const offered = "sign" in identity ? connectNavigationVersion : 2;
   const offeredTodos = "sign" in identity ? 1 : 0;
   // A thread of the paired computer needs CONNECT too, to open its localhost links.
-  const gateway = "sign" in identity && !identity.pairingNonce ? connectSteerVersion : 0;
+  const gateway = "sign" in identity && !identity.pairingNonce ? PWF3_CONNECT_VERSION : 0;
   const profiles = (navigation: number, todosVer: number, routes: number) => {
-    const entries: [number, number][] = [[1, navigation], [2, 1]];
-    if (todosVer) entries.push([3, todosVer]);
-    if (routes) entries.push([13, routes]);
+    const entries: [number, number][] = [[Profile.NAVIGATION, navigation], [Profile.THREADS_CORE, 1]];
+    if (todosVer) entries.push([Profile.THREAD_TODOS, todosVer]);
+    if (routes) entries.push([Profile.CONNECT, routes]);
     const bytes = new Uint8Array(2 + entries.length * 4);
     bytes[1] = entries.length;
     let offset = 2;
@@ -330,9 +331,9 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
     }
     return bytes;
   };
-  const request = tuple(offered, 1);
-  if (offeredTodos) request.set(3, offeredTodos);
-  if (gateway) request.set(13, gateway);
+  const request: Fields = new Map([[Profile.NAVIGATION, offered], [Profile.THREADS_CORE, 1]]);
+  if (offeredTodos) request.set(Profile.THREAD_TODOS, offeredTodos);
+  if (gateway) request.set(Profile.CONNECT, gateway);
   return {
     init: encodeBytes(tuple(3, pub, nonce, features, request, scopes)),
     async accept(bytes: Uint8Array) {
@@ -358,18 +359,18 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
       const auth = unpack(new Uint8Array(await subtle.decrypt(algorithm, await derive("hs-s2c", "decrypt"), sealed)));
       const key = binary(auth.get(2), 32);
       const selected = fields(auth.get(3));
-      const navigation = selected.get(1);
+      const navigation = selected.get(Profile.NAVIGATION);
       check(typeof navigation === "number" && Number.isInteger(navigation)
-        && (navigation === 2 || (offered === 5 && navigation >= 3 && navigation <= 5)));
-      const todos = selected.get(3) ?? 0;
+        && (navigation === 2 || (offered === connectNavigationVersion && navigation >= 3 && navigation <= offered)));
+      const todos = selected.get(Profile.THREAD_TODOS) ?? 0;
       check(typeof todos === "number" && Number.isInteger(todos) && todos >= 0 && todos <= offeredTodos);
-      const routes = selected.get(13) ?? 0;
+      const routes = selected.get(Profile.CONNECT) ?? 0;
       check(typeof routes === "number" && Number.isInteger(routes) && routes >= 0 && routes <= gateway);
       const granted = auth.get(4);
       check(typeof granted === "number" && Number.isInteger(granted) && granted > 0
         && (granted & ~scopes) === 0 && (granted & 3) === 3);
       check(auth.size === 5 && auth.get(1) === host.id && base64url(key) === host.key
-        && selected.size === 2 + (todos ? 1 : 0) + (routes ? 1 : 0) && selected.get(2) === 1);
+        && selected.size === 2 + (todos ? 1 : 0) + (routes ? 1 : 0) && selected.get(Profile.THREADS_CORE) === 1);
       const pin = await subtle.importKey("raw", key, "Ed25519", false, ["verify"]);
       check(await subtle.verify("Ed25519", pin, binary(auth.get(5), 64),
         join("PWF3-handshake-server-v3\0", th, lp(host.id), key, profiles(navigation, todos, routes), u64(granted))));
@@ -749,7 +750,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     /** The CONNECT version both ends speak. */
     get connect() { return keys?.routes ?? 0; },
     // Whether this gateway can carry reads and replies for another owner.
-    get routing() { return !!keys && keys.routes >= 5; },
+    get routing() { return !!keys && keys.routes >= Pwf3ConnectVersion.threads; },
     // Whether it can also carry to-dos, new threads and review checks.
     get actions() { return !!keys && keys.routes >= connectActionsVersion; },
     // Whether it can carry the pages behind localhost links.

@@ -57,6 +57,21 @@ export interface Schema<T = unknown> {
 }
 export type Infer<S> = S extends Schema<infer T> ? T : never;
 
+// Resolve a projection once when declaring a binding. A spelling change
+// fails type checking and a key change follows the very same record as parse.
+export function recordKeys<T, K extends keyof T & string>(schema: Schema<T>, ...names: K[]): Readonly<Record<K, number>> {
+  let record = schema.describe();
+  while (record.kind === "refine") record = record.type;
+  if (record.kind !== "record") throw TypeError("expected record");
+  const keys = {} as Record<K, number>;
+  for (const name of names) {
+    const field = record.fields.find(field => field.name === name);
+    if (!field) throw RangeError("missing field " + name);
+    keys[name] = field.key;
+  }
+  return keys;
+}
+
 export function serializeSchema(schema: Schema): string {
   return JSON.stringify(schema.describe());
 }

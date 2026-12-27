@@ -17,6 +17,7 @@ import { activityDetail, approvalEvidence, decimal, messageOriginMessaging } fro
 import { CELESTIAL_ICON_IDS } from "./celestial";
 import { fleetConfiguration, fleetConfigured, fleetDispatch, fleetDispatched, fleetRequest, fleetStatus } from "./pwf3-factory-fleet";
 import {
+  Pwf3ConnectVersion as Connect, Pwf3PeerRole, Pwf3ProfileId, PWF3_CONNECT_NAVIGATION_VERSION,
   Pwf3CollectionId as Id, Pwf3CoreFeature as Feature, Pwf3GrantScope, PWF3_CORE_FEATURE_MASK, PWF3_LENS_RANGE_VERSION,
   PWF3_EARLIER_TURNS_VERSION, PWF3_LAUNCH_ORIGIN_VERSION, PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, PWF3_SHORT_LIVED_SERVERS_VERSION,
   PWF3_THREAD_LIST_WATCH_VERSION, WireErrorCode as E, wireRetryable,
@@ -24,7 +25,7 @@ import {
 } from "./pwf3";
 import {
   array, bigint, bool, bytes, decodeValue, dictionary, encodeValue, enumeration as one,
-  u53, integer, literal as lit, optional as opt, pair, refine, SchemaError, struct as row,
+  u53, integer, literal as lit, optional as opt, pair, recordKeys, refine, SchemaError, struct as row,
   tagged, text, u8, u16, u32, u64, union, type Infer, type Schema,
 } from "./pwf3-schema";
 
@@ -41,15 +42,11 @@ import { THREAD_SEARCH_SCOPE_NAMES, THREAD_SEARCH_MATCH_REASON_KINDS } from "./t
 import { inbox, pullRequest, gitWorkingState, backend as nativeBackend, directory as linkedDirectory, desktopEntry, lensMetadata, lensSelector, queueMetadata, queueOptions, selectedSummary, summaryFields, forgeAutomation } from "./pwf3-navigation-fields";
 
 export const CORE_NATIVE = 0x100n;
-export const PeerRole = { client: 1, owner: 2, gateway: 3, dual: 4 } as const;
-export type PeerRole = typeof PeerRole[keyof typeof PeerRole];
+export const PeerRole = Pwf3PeerRole;
+export type PeerRole = Pwf3PeerRole;
 export const GrantScope = Pwf3GrantScope;
-export const ProfileId = {
-  NAVIGATION: 1, THREADS_CORE: 2, THREAD_TODOS: 3, THREAD_DEPENDENCIES: 4,
-  WORKSPACE_GIT: 5, SCHEDULED_ACTIONS: 6, MESSAGING: 7, FACTORY: 8,
-  RESEARCH: 9, REALTIME_PTY: 10, REALTIME_TCP: 11, RESOURCE_CHECKOUTS: 12, CONNECT: 13,
-} as const;
-export type ProfileId = typeof ProfileId[keyof typeof ProfileId];
+export const ProfileId = Pwf3ProfileId;
+export type ProfileId = Pwf3ProfileId;
 export interface OperationSupport {
   profiles: ReadonlyMap<number, number>;
   coreFeatureBits: bigint;
@@ -219,7 +216,8 @@ const searchTargets = [["thread", threadScope], ["project", project]] as const;
 const resourceTarget = tagged("kind", 1, [
   ...searchTargets, ["owner", row({ kind: lit("owner"), owner: peer })],
 ]);
-const workScope = union(threadScope, project, row({ kind: lit("feed"), feedId: id }));
+const todoFeed = row({ kind: lit("feed"), feedId: id });
+const workScope = union(threadScope, project, todoFeed);
 export const route = refine(row({
   destination: peer, path: array(peer, 8, 1), effectiveScopeMask: scopes, delegatedCaller: opt(id),
 }), "simple route", r => new Set(r.path).size === r.path.length && !r.path.includes(r.destination));
@@ -534,9 +532,10 @@ const reviewObservation = row({ observedAtMs: integer(1, 8640000000000000) });
 // supplies neither a list of owner pins nor a delegated caller.
 export const dashboardScope = row({ kind: lit("gateway"), projection: lit("summary") });
 export type DashboardScope = Infer<typeof dashboardScope>;
+const reviewScope = row({ kind: lit("exact"), projection: lit("summary"), selector: threadKey, verify: opt(reviewKey) });
 const listScope = union(baseListScope,
   row({ kind: lit("lens"), projection: lit("summary"), selector: row({ lensId: lit("inventory") }) }),
-  row({ kind: lit("exact"), projection: lit("summary"), selector: threadKey, verify: opt(reviewKey) }),
+  reviewScope,
   dashboardScope,
   row({ kind: lit("connect-owner"), projection: lit("summary"), owner: peer, device: digest }),
 );
@@ -683,10 +682,11 @@ function collection<S, T>(profileId: ProfileId, mask: bigint, scope: Schema<S>, 
   return { profileId, mask, scope, item };
 }
 
+const projectRoots = row({ kind: lit("roots"), launch: opt(lit(true)) });
 export const collections = {
   [Id.THREAD_LIST]: collection(1, 1n, listScope, union(fullRow, compactRow, inventoryRow)),
   [Id.PROJECT_DIRS]: collection(1, 1n, union(
-    row({ kind: lit("roots"), launch: opt(lit(true)) }), row({ kind: lit("children"), projectKey: id }),
+    projectRoots, row({ kind: lit("children"), projectKey: id }),
   ), row({ key: id, label, path: id })),
   [Id.WORKSPACE_DIRS]: collection(5, 17n, threadKey, gitSummary),
   [Id.WORKSPACE_BRANCHES]: collection(5, 17n, directory, row({ name: id, flags: u8, lastCommitAtMs: opt(u64) })),
@@ -1356,6 +1356,7 @@ export type DomainRead = {
 
 const changed = row({ revision });
 interface CommandSpec<T, I, R> {
+  phoneVersion?: number;
   profileId: ProfileId;
   mask: bigint;
   target: Schema<T>;
@@ -1363,11 +1364,11 @@ interface CommandSpec<T, I, R> {
   result: Schema<R>;
 }
 
-function command(profileId: ProfileId, mask: bigint) {
+function command(profileId: ProfileId, mask: bigint, phoneVersion?: number) {
   function define<T, I>(target: Schema<T>, input: Schema<I>): CommandSpec<T, I, Infer<typeof changed>>;
   function define<T, I, R>(target: Schema<T>, input: Schema<I>, result: Schema<R>): CommandSpec<T, I, R>;
-  function define(target: Schema, input: Schema, result: Schema = changed) {
-    return { profileId, mask, target, input, result };
+  function define(target: Schema, input: Schema, result: Schema = changed): CommandSpec<unknown, unknown, unknown> {
+    return { profileId, mask, target, input, result, phoneVersion };
   }
   return define;
 }
@@ -1390,6 +1391,7 @@ function buildCommands() {
   const submit = command(2, 7n);
   const operate = command(2, 4n);
   const todos = command(3, 8n);
+  const phoneTodo = command(3, 8n, Connect.actions);
   const writeGit = command(5, 32n);
   const schedule = command(6, 8n);
   const deliver = command(7, 2048n);
@@ -1515,7 +1517,7 @@ function buildCommands() {
     "directory.seen": place(directory, row({ revision, placementInput: opt(placement.directory) }),
       row({ revision, placementResult: opt(placement.marked) })),
     "attention.release": place(ownerTarget, row({ lease: id })),
-    "thread.create": manage(ownerTarget, row({
+    "thread.create": command(2, 8n, Connect.actions)(ownerTarget, row({
       backend: nativeBackend, projectKey: opt(text(4106, 1)), model: opt(id), title: opt(label), ...launch,
       cwd: opt(text(4096, 1)), codexEnvironmentRuntime: opt(runtime), acpRuntime: opt(acpRuntime),
     }), row({
@@ -1569,7 +1571,7 @@ function buildCommands() {
       row({ revision, collapseResult: opt(row({ backend: nativeBackend, parentThreadId: id, collapsed: bool })) })),
   });
   const turnCommands = () => ({
-    "turn.start": submit(
+    "turn.start": command(2, 7n, Connect.threads)(
       row({
         threadId: id, backend: id, factoryAdmission: opt(lit(true)), durableFiles: opt(lit(true)),
         // THREADS_CORE v10. Ask the owner to keep a queued contact refusal's reason on the receipt.
@@ -1783,18 +1785,18 @@ function buildCommands() {
       row({ dependencyMutation })), row({ revision, dependencyReply: opt(dependencyReply) })),
     "todo.write": todos(workScope, row({ ...todoAction, title: label, status: id })),
     "todo.review": todos(workScope, review),
-    "todo.resolve": todos(workScope, row(todoAction)),
+    "todo.resolve": phoneTodo(workScope, row(todoAction)),
     "todo.batch": todos(workScope, row({ items: array(row(todoAction), 200, 1) })),
-    "todo.check": todos(workScope, row({ ...todoAction, checked: bool })),
+    "todo.check": phoneTodo(workScope, row({ ...todoAction, checked: bool })),
     "todo.project": todos(workScope, row({ ...todoAction, projectKey: id })),
     "todo.access": todos(workScope, row({ ...todoAction, peerId: peer, enabled: bool })),
-    "todo.action": todos(workScope, refine(row({ ...todoAction, actionId: id, start: opt(reviewedStart) }),
+    "todo.action": phoneTodo(workScope, refine(row({ ...todoAction, actionId: id, start: opt(reviewedStart) }),
       "reviewed choices belong to a thread start", v => !v.start || v.actionId === "start_thread"),
       row({ revision, startedThread: opt(row({ backend: id, threadId: id, instanceId: opt(peer), instanceLabel: opt(label),
         setupFailure: opt(label) })), result: opt(body), prelaunchRefusal: opt(bool) })),
     "todo.plan": todos(workScope, row({ ...todoAction, plan: body })),
     "todo.disarm": todos(workScope, row(todoAction)),
-    "todo.deploy": todos(workScope, row({ ...todoAction, environment: id })),
+    "todo.deploy": phoneTodo(workScope, row({ ...todoAction, environment: id })),
     "todo.ack": todos(row({ feedId: id }), row({ seq: u64 })),
     "operator.reply": operate(threadKey, row({ requestId: id, text: body })),
     "notifications.seen": operate(threadKey, request),
@@ -2130,7 +2132,21 @@ interface Gate {
   allowedResponderRoles: readonly PeerRole[];
 }
 
+// First matching case wins. These are routing floors, never permission
+// to act. The receiving leg must still resolve the full request and grants.
+interface PhoneRoute {
+  within?: number;
+  cases: readonly {
+    version: number;
+    equals?: readonly [number, string][];
+    has?: number;
+    after?: number;
+  }[];
+}
+
 export interface Operation extends Gate {
+  phoneRoute?: PhoneRoute;
+  conditional?: boolean;
   method: string;
   variant?: string | number;
   lane: 1 | 2 | 3;
@@ -2142,6 +2158,44 @@ export interface Operation extends Gate {
   errorCodes: readonly E[];
   resolve: (request: DetCbor, navigationVersion?: number) => Operation;
 }
+export const turnCommand = /* @__PURE__ */ commandSchemas("turn.start");
+export const dispatchKeys = /* @__PURE__ */ recordKeys(turnCommand.dispatch, "tag", "owner", "requestId", "payloadHash", "target", "typedInput");
+const lookupKeys = /* @__PURE__ */ recordKeys(turnCommand.lookup, "target");
+const receiptKeys = /* @__PURE__ */ recordKeys(turnCommand.receipt, "requestId", "owner", "payloadHash", "target");
+export const turnKeys = /* @__PURE__ */ recordKeys(commands["turn.start"].input, "connectImages", "connectSteer");
+export const historyKeys = /* @__PURE__ */ recordKeys(history, "images", "working");
+export const workingField = /* @__PURE__ */ recordKeys(workingHistory, "working").working;
+const creationInput = commands["thread.create"].input;
+export const launchFields = {
+  .../* @__PURE__ */ recordKeys(creationInput, "executionMode", "serviceTier", "reasoningEffort", "fastMode", "workMode"),
+  environment: /* @__PURE__ */ recordKeys(creationInput, "codexEnvironmentRuntime").codexEnvironmentRuntime,
+};
+export const lastPlainLaunchField = /* @__PURE__ */ recordKeys(creationInput, "title").title;
+export const createdSetupFailureField = /* @__PURE__ */ recordKeys(commands["thread.create"].result,
+  "codexEnvironmentStartupFailure").codexEnvironmentStartupFailure;
+
+function collectionPhoneRoute(key: Id, request: ReturnType<typeof collectionRequest>): PhoneRoute | undefined {
+  if (key !== Id.PROJECT_DIRS && key !== Id.THREAD_TODOS && key !== Id.THREAD_LIST) return;
+  const { scope: within } = recordKeys(request, "scope");
+  const version = Connect.actions;
+  if (key === Id.PROJECT_DIRS) {
+    const { kind, launch } = recordKeys(projectRoots, "kind", "launch");
+    return { within, cases: [
+      { equals: [[kind, "roots"]], has: launch, version: Connect.launch },
+      { equals: [[kind, "roots"]], version },
+    ] };
+  }
+  if (key === Id.THREAD_TODOS) {
+    const feed = recordKeys(todoFeed, "kind", "feedId");
+    return { within, cases: [
+      { equals: [[recordKeys(threadScope, "kind").kind, "thread"]], version },
+      { equals: [[feed.kind, "feed"], [feed.feedId, "connect"]], version },
+    ] };
+  }
+  const { kind, projection, verify } = recordKeys(reviewScope, "kind", "projection", "verify");
+  return { within, cases: [{ equals: [[kind, "exact"], [projection, "summary"]], has: verify, version }] };
+}
+
 const requesters = [PeerRole.client, PeerRole.owner, PeerRole.dual];
 const owners = [PeerRole.owner, PeerRole.dual];
 const gateways = [PeerRole.gateway, PeerRole.dual];
@@ -2160,7 +2214,7 @@ function buildRegistry() {
       Partial<Gate & Pick<Operation, "responseSchema" | "streamItemSchema" | "allowedCallerRoles">>,
   ) {
     const operation: Operation = {
-      method, lane: 2, streaming: "unary", profileId, profileVersion: 1, additionalProfiles: [],
+      method, conditional: !!specialize, lane: 2, streaming: "unary", profileId, profileVersion: 1, additionalProfiles: [],
       allowedCallerRoles: requesters, allowedResponderRoles: mask === 4096n ? servers : owners,
       requiredGrantScopes: mask, requestSchema, responseSchema, errorCodes: errors, ...options,
       coreFeatureBits: CORE_NATIVE | (options.coreFeatureBits ?? 0n),
@@ -2194,7 +2248,7 @@ function buildRegistry() {
     const { scope, item, profileId, mask } = collections[key];
     const request = collectionRequest<Id, unknown, unknown>(key, scope, key === Id.THREAD_LIST ? threadKey : id);
     register("collection.read", profileId, mask, request, collectionResponse<unknown>(item), {
-      variant: key, additionalProfiles: profileId === 1 ? [] : [[1, 1]],
+      variant: key, phoneRoute: collectionPhoneRoute(key, request), additionalProfiles: profileId === 1 ? [] : [[1, 1]],
       allowedResponderRoles: key === Id.PEER_DIRECTORY ? gateways : owners,
     }, (value, navigationVersion) => {
       let projection: Schema = item;
@@ -2275,17 +2329,17 @@ function buildRegistry() {
             metadata = reviewObservation;
           }
         }
-      } else if (key === Id.PROJECT_DIRS && (navigationVersion ?? 0) >= 5) {
+      } else if (key === Id.PROJECT_DIRS && (navigationVersion ?? 0) >= PWF3_CONNECT_NAVIGATION_VERSION) {
         requiredGrantScopes = 3n;
-        profileVersion = 5;
+        profileVersion = PWF3_CONNECT_NAVIGATION_VERSION;
         const selected = collections[Id.PROJECT_DIRS].scope.parse(value.scope, "encode", []).value;
         if (selected.kind === "roots" && selected.launch) {
-          return { requiredGrantScopes, profileVersion, additionalProfiles: [[ProfileId.CONNECT, 10]] as const,
+          return { requiredGrantScopes, profileVersion, additionalProfiles: [[ProfileId.CONNECT, Connect.launch]] as const,
             responseSchema: collectionResponse(connectLaunchProjectRow, connectLaunchMetadata) };
         }
         projection = connectProjectRow;
         metadata = connectProjectsMetadata;
-      } else if (key === Id.THREAD_TODOS && (navigationVersion ?? 0) >= 5) {
+      } else if (key === Id.THREAD_TODOS && (navigationVersion ?? 0) >= PWF3_CONNECT_NAVIGATION_VERSION) {
         requiredGrantScopes = 3n;
         projection = connectTodoRow;
       } else if (key === Id.PEER_DIRECTORY && (navigationVersion ?? 0) < 2) {
@@ -2327,9 +2381,15 @@ function buildRegistry() {
   }
 
   register("thread.describe", 2, 1n, describe, detail, {}, request => ({ responseSchema: descriptionFor(request) }));
-  register("thread.history", 2, 3n, history, portableHistory, {}, request =>
-    request.working ? { additionalProfiles: [[ProfileId.CONNECT, 12]], responseSchema: workingHistory }
-      : request.images ? { additionalProfiles: [[ProfileId.CONNECT, 9]], responseSchema: imageHistory }
+  register("thread.history", 2, 3n, history, portableHistory, {
+    phoneRoute: { cases: [
+      { has: historyKeys.working, version: Connect.steer },
+      { has: historyKeys.images, version: Connect.images },
+      { version: Connect.threads },
+    ] },
+  }, request =>
+    request.working ? { additionalProfiles: [[ProfileId.CONNECT, Connect.steer]], responseSchema: workingHistory }
+      : request.images ? { additionalProfiles: [[ProfileId.CONNECT, Connect.images]], responseSchema: imageHistory }
       : request.earlierRevision ? { profileVersion: PWF3_EARLIER_TURNS_VERSION, responseSchema: latestHistoryWindow }
       : request.desktop ? { profileVersion: 4, responseSchema: historyWindow } : {});
   register("search.threads", 1, 3n, ownerSearchRequest, ownerSearchSummary, {
@@ -2517,7 +2577,7 @@ function buildRegistry() {
   }
 
   for (const tag of Object.keys(commands) as CommandTag[]) {
-    const { profileId, mask } = commands[tag];
+    const { profileId, mask, phoneVersion } = commands[tag];
     const { dispatch, lookup, receipt } = commandSchemas(tag);
     const additionalProfiles: Gate["additionalProfiles"] =
       tag === "tcp.declareLink" || tag === "tcp.stopServer" || tag === "messaging.unbind"
@@ -2525,6 +2585,7 @@ function buildRegistry() {
       || tag === "notifications.change" || tag === "setup.decide" ? [[2, 5]] : tag === "factory.pr" ? [[5, 1]] : tag === "review.messaging" ? [[7, 1]] : [];
     const shared = {
       variant: tag, additionalProfiles,
+      phoneRoute: phoneVersion ? { cases: [{ version: phoneVersion }] } : undefined,
       ...((tag === "tcp.stopServer" || tag === "messaging.unbind") && { profileVersion: 3 }),
       coreFeatureBits: tag === "pty.reattach" ? relayFeature : 0n,
     };
@@ -2654,7 +2715,7 @@ function buildRegistry() {
         // Only a phone uploads this way. Another caller would name images
         // that its owner never received. Computers steer with turn.steer.
         if (gate || attached(v.typedInput)) throw new SchemaError("constraint", ["typedInput"], "one kind of attachment");
-        return { additionalProfiles: [[ProfileId.CONNECT, "connectSteer" in v.typedInput ? 12 : 9]] as const,
+        return { additionalProfiles: [[ProfileId.CONNECT, "connectSteer" in v.typedInput ? Connect.steer : Connect.images]] as const,
           requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client] };
       }
       if (tag === "turn.start") {
@@ -2678,7 +2739,20 @@ function buildRegistry() {
         additionalProfiles: [...(gate?.additionalProfiles ?? additionalProfiles), [2, 2]],
       };
     };
-    register("command.dispatch", profileId, mask, dispatch, receipt, shared, v => {
+    register("command.dispatch", profileId, mask, dispatch, receipt, {
+      ...shared,
+      phoneRoute: phoneVersion && (tag === "turn.start" || tag === "thread.create") ? {
+        within: dispatchKeys.typedInput,
+        cases: tag === "turn.start" ? [
+          { has: turnKeys.connectSteer, version: Connect.steer },
+          { has: turnKeys.connectImages, version: Connect.images },
+          { version: phoneVersion },
+        ] : [
+          { after: lastPlainLaunchField, version: Connect.launch },
+          { version: phoneVersion },
+        ],
+      } : shared.phoneRoute,
+    }, v => {
       const gate = dispatchGate(v);
       if (tag === "launchpad.materialize" && "pwragentOrigin" in v.typedInput) {
         if ("messageOrigin" in v.typedInput) throw new SchemaError("constraint", ["typedInput"], "one launch origin");
@@ -2776,17 +2850,19 @@ function buildRegistry() {
   // port forwarding and thread checks decide, as they do for a desktop viewer.
   for (const [tag, [request, response]] of Object.entries(linkCalls)) {
     register<unknown>("connect.link", ProfileId.CONNECT, 7n, request, response, {
-      variant: tag, profileVersion: 8, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
+      variant: tag, profileVersion: Connect.link, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
     });
   }
   for (const [tag, [request, response]] of Object.entries(imageCalls)) {
     register<unknown>("connect.image", ProfileId.CONNECT, 7n, request, response, {
-      variant: tag, profileVersion: 9, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
+      variant: tag, profileVersion: Connect.images, phoneRoute: { cases: [{ version: Connect.images }] },
+      requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
     });
   }
   for (const [tag, [request, response]] of Object.entries(inboxCalls)) {
     register<unknown>("connect.inbox", ProfileId.CONNECT, tag === "decide" ? 15n : 3n, request, response, {
-      variant: tag, profileVersion: 11, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
+      variant: tag, profileVersion: Connect.inbox, phoneRoute: { cases: [{ version: Connect.inbox }] },
+      requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
     });
   }
   register("events.subscribe", ProfileId.CONNECT, 3n,
@@ -2888,11 +2964,30 @@ export function getPwf3Operation(method: string, variant?: string | number) {
   };
 }
 
-function operationFor(method: string, request: DetCbor) {
+function findOperation(method: string, request: DetCbor) {
   const key = method === "events.subscribe" || method === "thread.subscribe" ? 2 : 1;
   const tag = request instanceof Map ? request.get(key) : undefined;
-  const op = variants.get(method)?.get(undefined) ?? (typeof tag === "string" || typeof tag === "number"
-    ? getPwf3Operation(method, tag) : undefined);
+  const family = variants.get(method);
+  return family?.get(undefined) ?? (typeof tag === "string" || typeof tag === "number" ? family?.get(tag) : undefined);
+}
+
+export function connectCallVersion(method: unknown, params: DetCbor | undefined) {
+  if (typeof method !== "string" || !(params instanceof Map)) return;
+  const route = findOperation(method, params)?.phoneRoute;
+  if (!route) return;
+  const value = route.within === undefined ? params : params.get(route.within);
+  if (!(value instanceof Map)) return;
+  for (const rule of route.cases) {
+    if (rule.equals?.some(([key, expected]) => value.get(key) !== expected)) continue;
+    if (rule.has !== undefined && !value.has(rule.has)) continue;
+    if (rule.after !== undefined && !Array.from(value.keys()).some(key => Number(key) > rule.after!)) continue;
+    return rule.version;
+  }
+}
+
+function operationFor(method: string, request: DetCbor) {
+  const key = method === "events.subscribe" || method === "thread.subscribe" ? 2 : 1;
+  const op = findOperation(method, request);
   if (!op) throw new SchemaError("tag", [method, key], "registered method and variant");
   return op;
 }
@@ -2937,9 +3032,10 @@ export function validatePwf3Response(method: string, request: DetCbor, response:
   if (request instanceof Map && response instanceof Map) {
     if (method === "command.dispatch" || method === "command.receipt") {
       const dispatch = method === "command.dispatch";
-      if (response.get(1) !== request.get(3) || response.get(2) !== request.get(2)
-        || !sameValue(response.get(12), request.get(dispatch ? 6 : 4))
-        || (dispatch && !sameValue(response.get(3), request.get(5)))) {
+      if (response.get(receiptKeys.requestId) !== request.get(dispatchKeys.requestId)
+        || response.get(receiptKeys.owner) !== request.get(dispatchKeys.owner)
+        || !sameValue(response.get(receiptKeys.target), request.get(dispatch ? dispatchKeys.target : lookupKeys.target))
+        || (dispatch && !sameValue(response.get(receiptKeys.payloadHash), request.get(dispatchKeys.payloadHash)))) {
         throw new SchemaError("constraint", [method], "matching command identity");
       }
     }

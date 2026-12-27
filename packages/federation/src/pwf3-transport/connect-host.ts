@@ -1,4 +1,4 @@
-import { Pwf3PeerRole } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_CONNECT_NAVIGATION_VERSION, PWF3_CONNECT_VERSION, Pwf3PeerRole, Pwf3ProfileId as Profile } from "@pwragent/shared/contracts/pwf3";
 import { createServer, type IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { Socket } from "node:net";
@@ -75,11 +75,13 @@ export type ConnectHostOptions = {
 };
 
 export function phoneOptions(options: ConnectHostOptions, pins: Options["pins"], verifiedAccess = false): Options {
-  const profiles = new Map([[1, options.local ? 5 : 3], [2, 1]]);
-  if (options.local) profiles.set(3, 1);
+  const profiles = new Map<number, number>([
+    [Profile.NAVIGATION, options.local ? PWF3_CONNECT_NAVIGATION_VERSION : 3], [Profile.THREADS_CORE, 1],
+  ]);
+  if (options.local) profiles.set(Profile.THREAD_TODOS, 1);
   const verifiedConnectIngress = verifiedAccess && !!options.local;
   const dashboard = verifiedConnectIngress && !!options.dashboard;
-  if (dashboard) profiles.set(13, 12);
+  if (dashboard) profiles.set(Profile.CONNECT, PWF3_CONNECT_VERSION);
   return {
     // Only the verified dashboard ingress can name another owner.
     identity: options.identity, role: dashboard ? Pwf3PeerRole.dual : Pwf3PeerRole.owner, features: 0x120n, profiles, scopes: options.local ? 15n : 3n,

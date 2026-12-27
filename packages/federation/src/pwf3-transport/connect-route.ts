@@ -1,80 +1,22 @@
-import { Pwf3CollectionId as Id, Pwf3PeerRole, Pwf3ProfileId as Profile, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import {
+  PWF3_CONNECT_NAVIGATION_VERSION, Pwf3ConnectVersion, Pwf3PeerRole, Pwf3ProfileId as Profile, type DetCbor,
+} from "@pwragent/shared/contracts/pwf3";
+import { connectCallVersion, historyKeys, turnKeys } from "@pwragent/shared/contracts/pwf3-registry";
+export { createdSetupFailureField, lastPlainLaunchField, launchFields, workingField } from "@pwragent/shared/contracts/pwf3-registry";
 import type { NativeRoute } from "./native-rpc";
 import type { Session } from "./session";
 
-// §11.3.2 carries a phone's typed calls to another owner behind its gateway.
-// CONNECT v5 added threads. v6 changed only the phone's dashboard. v7 adds
-// to-dos, launch targets, new threads and live review checks.
-export const connectActionsVersion = 7;
-// v8 adds connect.link between the phone and its own gateway. No owner leg
-// changes, so desktop links stay on v7.
-export const connectLinkVersion = 8;
-// v9 carries the images of a message, to any owner, and counts them in a
-// thread's history. An owner on an older build says so before anything is sent.
-export const connectImageVersion = 9;
-// v10 adds what a new thread can run with: each provider's models and settings
-// in the launch targets, and the choices in the request. It changes no older
-// call, so an owner without it still starts threads on its defaults.
-export const connectLaunchVersion = 10;
-// v11 adds connect.inbox, one computer's share of the action inbox, and a
-// count of it in the dashboard. An older owner still sends its to-dos on v7.
-export const connectInboxVersion = 11;
-// v12 lets a reply join the running turn, and says in a thread's history that
-// one is running. An owner without it queues every reply for its own turn.
-export const connectSteerVersion = 12;
-/** Where a turn's input asks to join the running turn. */
-export const turnSteerField = 25;
-/** Where a history read asks for a running turn, and where its page answers. */
-export const historyWorkingField = 7, workingField = 5;
-/** The input fields of a new thread that carry a choice. Anything up to the title is older. */
-export const launchFields = {
-  executionMode: 5, serviceTier: 6, reasoningEffort: 7, fastMode: 8, workMode: 14, environment: 22,
-} as const;
-/** A thread that started although its environment's setup failed says so here. */
-export const createdSetupFailureField = 7;
-export const lastPlainLaunchField = 4;
-/** Where a turn's input names its images, and a history read asks for them. */
-export const turnImagesField = 23, historyImagesField = 6;
-// The phone projections these reads use. A desktop link negotiates an older
-// NAVIGATION profile for its own reads, so CONNECT v7 implies this contract.
-export const connectNavigationVersion = 5;
+export { connectCallVersion };
+export const {
+  actions: connectActionsVersion, link: connectLinkVersion, images: connectImageVersion,
+  launch: connectLaunchVersion, inbox: connectInboxVersion, steer: connectSteerVersion,
+} = Pwf3ConnectVersion;
+export const connectNavigationVersion = PWF3_CONNECT_NAVIGATION_VERSION;
+export const { connectSteer: turnSteerField, connectImages: turnImagesField } = turnKeys;
+export const { working: historyWorkingField, images: historyImagesField } = historyKeys;
 const manage = 8n, operate = 7n;
 /** A phone identity from Connect pairing. Any other route follows §11.3. */
 export const connectDevice = /^device-[A-Za-z0-9_-]{43}$/;
-
-const actions = new Set<DetCbor | undefined>([
-  "thread.create", "todo.action", "todo.resolve", "todo.check", "todo.deploy",
-]);
-
-/** The CONNECT version that lets a phone send this call to another owner. */
-export function connectCallVersion(method: unknown, params: DetCbor | undefined) {
-  if (method === "thread.history") {
-    return !(params instanceof Map) ? 5 : params.has(historyWorkingField) ? connectSteerVersion
-      : params.has(historyImagesField) ? connectImageVersion : 5;
-  }
-  if (method === "connect.image") return connectImageVersion;
-  if (method === "connect.inbox") return connectInboxVersion;
-  if (!(params instanceof Map)) return;
-  const tag = params.get(1);
-  if (method === "command.dispatch" || method === "command.receipt") {
-    const input = params.get(7);
-    if (tag === "turn.start") {
-      return !(input instanceof Map) ? 5 : input.has(turnSteerField) ? connectSteerVersion
-        : input.has(turnImagesField) ? connectImageVersion : 5;
-    }
-    if (tag === "thread.create" && input instanceof Map
-      && [...input.keys()].some(key => Number(key) > lastPlainLaunchField)) return connectLaunchVersion;
-    return actions.has(tag) ? connectActionsVersion : undefined;
-  }
-  const scope = params.get(2);
-  if (method !== "collection.read" || !(scope instanceof Map)) return;
-  const kind = scope.get(1);
-  if (tag === Id.PROJECT_DIRS && kind === "roots" && scope.has(2)) return connectLaunchVersion;
-  return (tag === Id.PROJECT_DIRS && kind === "roots")
-    || (tag === Id.THREAD_TODOS && (kind === "thread" || (kind === "feed" && scope.get(2) === "connect")))
-    || (tag === Id.THREAD_LIST && kind === "exact" && scope.get(2) === "summary" && scope.has(4))
-    ? connectActionsVersion : undefined;
-}
 
 function gateway(role: Pwf3PeerRole | undefined) {
   return role === Pwf3PeerRole.gateway || role === Pwf3PeerRole.dual;
