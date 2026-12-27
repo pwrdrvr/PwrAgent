@@ -16,6 +16,9 @@ import { Pwf3IdentityKeyStore } from "../federation/pwf3-identity-key-store";
 import type { ConnectRegistration } from "../federation/cloudflare-setup-storage";
 import { connectPeerDisplayLabels, connectSessionShowsMismatch, disposeManagedConnect, getManagedConnect } from "../federation/connect-service";
 import { ConnectReads } from "../federation/connect-reads";
+import type { PhoneIngress } from "../federation/pwrdrvr-connect";
+import { PhoneRelay } from "@pwragent/federation/pwf3-transport/phone-relay";
+import { phoneGatewayTag } from "@pwragent/federation/pwr-connect/phone";
 
 const deviceHeaders = { "x-pwragent-device": "1" };
 const desktopUpgrade = vi.fn();
@@ -34,6 +37,7 @@ const state = vi.hoisted(() => ({
   saved: undefined as ConnectRegistration | undefined,
   release: vi.fn(), secure: vi.fn(), load: vi.fn(), boundary: vi.fn(), probe: vi.fn(),
   remote: vi.fn<(listener: (event: object) => void) => () => void>(() => () => {}),
+  ingress: undefined as PhoneIngress | undefined, lease: true,
   version: 1, offline: false, subscribe: vi.fn<(listener: (change: object) => void) => () => void>(() => () => {}),
 }));
 let gateway: FederationGatewayWebSocketServer;
@@ -48,6 +52,7 @@ vi.mock("../federation/federation-runtime", () => ({ getDesktopFederationRuntime
   phoneOmissions: () => state.omissions,
   onPeerLabelsChanged: state.labels,
   onRemoteBackendEvent: state.remote,
+  setPhoneIngress: (ingress?: PhoneIngress) => { state.ingress = ingress; },
 }) }));
 vi.mock("../federation/cloudflare-security-validation", () => ({ validateCloudflareBoundary: state.boundary }));
 vi.mock("../federation/cloudflare-access-sign-in", () => ({ getCloudflareAccessSignIn: () => ({ probe: state.probe }) }));
@@ -55,7 +60,7 @@ vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: ()
 vi.mock("../app-server/navigation-query-source", () => ({ loadLocalNavigationQueryIndex: async () => ({ threads: [] }) }));
 vi.mock("../runtime-lease-manager", () => ({
   getRuntimeLeaseManager: () => ({
-    acquire: () => ({ acquired: true }), release: state.release, snapshot: () => ({ leaseHeld: true }),
+    acquire: () => ({ acquired: true }), release: state.release, snapshot: () => ({ leaseHeld: state.lease }),
   }),
 }));
 vi.mock("../federation/cloudflare-setup-storage", () => ({
@@ -100,6 +105,7 @@ afterEach(async () => {
   await gateway?.stop();
   state.saved = undefined;
   state.offline = false;
+  state.lease = true;
   state.name = "Studio";
   vi.unstubAllGlobals();
   vi.clearAllMocks();
@@ -835,4 +841,119 @@ it("prefers short peer labels and never exposes raw pwr_ instance IDs in Connect
     state.name = "Studio";
     state.peers = [];
   }
+});
+
+const [phoneA, phoneB] = [1, 2].map(byte => Buffer.alloc(32, byte).toString("base64url")) as [string, string];
+
+/** A linked gateway with two approved phones. */
+async function linked() {
+  await prepare();
+  await getManagedConnect().run({ action: "connect-gateway" });
+  await disposeManagedConnect();
+  expect(state.ingress).toBeUndefined();
+  state.saved = { ...state.saved!, devices: [{ key: phoneA, send: true }, { key: phoneB, send: false }] };
+  return getManagedConnect();
+}
+
+it("answers approved phones over PwrDrvr Connect whatever the state of Cloudflare", async () => {
+  const service = await linked();
+  const failures = {
+    "edge down": () => state.boundary.mockResolvedValue(Array.from({ length: 4 }, () => ({ passed: false, transient: true }))),
+    "checks refused": () => state.boundary.mockResolvedValue(Array.from({ length: 4 }, () => ({ passed: false, label: "x" }))),
+    "validator expired": () => {
+      state.load.mockResolvedValue({ ...setup, verifier: { ...setup.verifier, expiresAt: "2020-01-01T00:00:00Z" } });
+      state.boundary.mockResolvedValue([{ id: "https-auth", passed: false }, ...Array.from({ length: 3 }, () => ({ passed: true }))]);
+    },
+    "no listener": () => { state.offline = true; },
+    "no sign-in discovery": () => state.probe.mockRejectedValue(new Error("down")),
+    "DNS pending": () => state.load.mockResolvedValue({ ...setup, dnsCheckAfter: Date.now() + 120_000 }),
+  };
+  for (const [name, fail] of Object.entries(failures)) {
+    fail();
+    await service.run({ action: "restore" });
+    expect(service.status.state, name).not.toBe("online");
+    expect(state.ingress!.keys(), name).toEqual([phoneA, phoneB]);
+    // The operator still sees whom this computer admits.
+    expect(service.status.devices, name).toHaveLength(2);
+    state.load.mockResolvedValue(setup);
+    state.boundary.mockResolvedValue(Array.from({ length: 4 }, () => ({ passed: true })));
+    state.probe.mockResolvedValue(hostname);
+    state.offline = false;
+  }
+  const { ingress } = state;
+  await service.run({ action: "restore" });
+  expect(service.status.state).toBe("online");
+  // Cloudflare coming back does not end the sessions that did not need it.
+  expect(state.ingress).toBe(ingress);
+  const key = Pwf3IdentityKeyStore.fromPem(state.saved!.host, state.saved!.privateKeyPem).key;
+  expect(ingress!.tag).toBe(phoneGatewayTag(key));
+});
+
+it("admits nobody over PwrDrvr Connect once the approvals no longer stand", async () => {
+  const service = await linked();
+  const changes = [
+    { gate: "service-token" }, { verifier: { ...setup.verifier, revoked: true } }, { hostname: "other.example.com" },
+    { applicationId: "another" }, { applicationAud: "another" }, { teamDomain: "another.cloudflareaccess.com" }, { dnsId: undefined },
+  ];
+  for (const change of changes) {
+    state.load.mockResolvedValue(setup);
+    await service.run({ action: "restore" });
+    const { keys } = state.ingress!;
+    expect(keys()).toHaveLength(2);
+    state.load.mockResolvedValue({ ...setup, ...change });
+    await service.run({ action: "restore" });
+    expect(state.ingress).toBeUndefined();
+    expect(keys()).toEqual([]);
+  }
+  state.load.mockResolvedValue(setup);
+  await service.run({ action: "restore" });
+  const { keys } = state.ingress!;
+  // Another process took the profile over.
+  state.lease = false;
+  expect(keys()).toEqual([]);
+  state.lease = true;
+  expect(keys()).toHaveLength(2);
+  // Someone saved another gateway setup. Nothing checked it yet.
+  state.version++;
+  expect(keys()).toEqual([]);
+  await service.run({ action: "restore" });
+  expect(state.ingress!.keys()).toHaveLength(2);
+  const { gateway: _gateway, ...legacy } = state.saved!;
+  state.saved = legacy;
+  await service.run({ action: "restore" });
+  expect(state.ingress).toBeUndefined();
+});
+
+it("removes a phone at once while a check of Cloudflare holds everything else up", async () => {
+  const service = await linked();
+  const checking = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<object[]>();
+  state.boundary.mockImplementationOnce(() => { checking.resolve(); return release.promise; });
+  const restoring = service.run({ action: "restore" });
+  await checking.promise;
+  let pins!: () => readonly { id: string }[];
+  const refreshed = vi.fn();
+  vi.spyOn(PhoneRelay.prototype, "answer").mockImplementation(function (this: PhoneRelay) {
+    const { local } = (this as unknown as { options: { local: { pins: typeof pins; subscribe(run: () => void): void } } }).options;
+    pins = local.pins;
+    local.subscribe(refreshed);
+    return Promise.reject(new Error("not in this test"));
+  });
+  await expect(state.ingress!.answer(phoneA, {} as never, AbortSignal.timeout(1000))).rejects.toThrow();
+  expect(pins()).toHaveLength(2);
+  const removing = service.run({ action: "connect-revoke", key: phoneA });
+  expect(refreshed).toHaveBeenCalledOnce();
+  expect(pins().map(pin => pin.id)).toEqual(["device-" + phoneB]);
+  expect(state.ingress!.keys()).toEqual([phoneB]);
+  // The check began with the older list. Its end must not bring the phone back.
+  release.resolve(Array.from({ length: 4 }, () => ({ passed: false, transient: true })));
+  await restoring;
+  expect(state.ingress!.keys()).toEqual([phoneB]);
+  // Cloudflare is still down, and the removal is saved all the same.
+  await removing;
+  expect(state.saved!.devices).toEqual([{ key: phoneB, send: false }]);
+  expect(service.status.devices).toEqual([{ key: phoneB, send: false }]);
+  await service.run({ action: "connect-unlink" });
+  expect(state.ingress).toBeUndefined();
+  expect(pins).toThrow("not active");
 });

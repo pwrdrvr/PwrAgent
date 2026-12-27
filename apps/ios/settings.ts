@@ -1,5 +1,7 @@
 import type { AppFacts } from "./build";
-import { explain, grant, list, missing, permissions, remote, signedIn, status, when, type Connection, type SavedSignIn, type Tone } from "./connection-facts";
+import {
+  accountProblem, explain, failure, grant, list, missing, permissions, remote, signedIn, status, when, type Connection, type ConnectAccount, type SavedSignIn, type Tone,
+} from "./connection-facts";
 import type { RemoteOwner } from "./gateway";
 import type { Preferences, PreferenceStore } from "./preferences";
 
@@ -50,6 +52,8 @@ export interface SettingsPort {
   signIn(id: string): void;
   signOut(id: string): Promise<void>;
   reconnect(id: string): void;
+  /** The account at PwrDrvr Connect. Signing in opens the browser. It answers with what is so afterwards. */
+  account(action: "status" | "signIn" | "signOut"): Promise<ConnectAccount>;
   /** Fails while the iPhone cannot read what it saved. */
   savedSize(): Promise<SavedSize>;
   clearSaved(): Promise<void>;
@@ -277,6 +281,8 @@ export class SettingsScreen {
   private confirming?: "forget" | "saved";
   /** What the phone saved. The size is absent while it is first read, and null when it could not be. */
   private saved: { size?: SavedSize | null; at: number; clearing?: boolean } = { at: -Infinity };
+  /** The account is absent while it is first read. */
+  private connect: { account?: ConnectAccount; busy?: "signIn" | "signOut"; problem?: string } = {};
   private copied = "";
   /** Says to VoiceOver what a sighted person sees change. */
   private live?: HTMLElement;
@@ -319,6 +325,37 @@ export class SettingsScreen {
       this.groups = new Groups(port.target, [live, head]);
     } else this.groups = new Groups(port.target, [live]);
     this.update();
+    if (root && !this.connect.busy) void this.ask("status");
+  }
+
+  private async ask(action: "status" | "signIn" | "signOut") {
+    const mine = this.connect = { account: this.connect.account, ...(action !== "status" && { busy: action }) };
+    if (mine.busy) this.update();
+    const next = await this.port.account(action).then(account => ({ account }), (error: unknown) =>
+      // What is there now is for the phone to say, whether or not that worked.
+      this.port.account("status").catch(() => mine.account).then(account => ({ account, problem: accountProblem(failure(error)) })));
+    if (this.connect !== mine) return;
+    this.connect = next;
+    this.update();
+    if (action !== "status" && this.live) {
+      this.live.textContent = this.connect.problem ?? (next.account?.signedIn ? "Signed in to PwrDrvr Connect" : "Signed out of PwrDrvr Connect");
+    }
+  }
+
+  private connectAccount(): Section {
+    const { account, busy, problem } = this.connect, on = account?.signedIn;
+    return {
+      key: "connect", title: "PwrDrvr Connect",
+      foot: "A second way to your computers, for when Cloudflare Access has signed this iPhone out. On each computer, sign in to the same account and turn on"
+        + " Settings → Experimental → Direct connections → iPhones without Cloudflare. Signing in here pairs nothing and gives no access by itself.",
+      rows: [
+        problem !== undefined && ["problem", { kind: "text", text: problem, tone: "warn" }],
+        ["account", { kind: "fact", label: "Sign-in", value: !account ? problem ? "Unknown" : "Checking…" : on ? "Signed in" : "Not signed in", tone: on ? "ok" : "",
+          note: on ? "Workspace " + account.workspace + ", since " + when(account.since) + "." : undefined }],
+        ["sign", { kind: "action", label: busy === "signIn" ? "Signing in…" : busy ? "Signing out…" : on ? "Sign out of PwrDrvr Connect" : "Sign in to PwrDrvr Connect",
+          disabled: !!busy || !account && problem === undefined, run: () => void this.ask(on ? "signOut" : "signIn") }],
+      ],
+    };
   }
 
   /** Ask before deleting, or stop asking. The button that was tapped is gone, so its place takes the focus. */
@@ -436,7 +473,7 @@ export class SettingsScreen {
         }),
         ["pair", { kind: "link", label: computers.length ? "Pair another computer" : "Pair a computer", run: () => this.show({ kind: "pair" }) }],
       ],
-    }, {
+    }, ...(computers.length ? [this.connectAccount()] : []), {
       key: "start", title: "New threads",
       foot: "Full Access is not offered as a default. A computer can still open on it, and the new thread shows that before you start.",
       rows: [

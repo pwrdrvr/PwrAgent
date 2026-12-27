@@ -1,6 +1,6 @@
 import { ReadError } from "../../packages/federation/relay/viewer";
-import { WireErrorCode } from "../../packages/shared/src/contracts/pwf3";
-import type { ConnectTodo } from "./todos";
+import { WireErrorCode, type DetCbor } from "../../packages/shared/src/contracts/pwf3";
+import { refusalText, type ConnectTodo } from "./todos";
 
 /** What a card says and does beyond what its computer sent. */
 export type TodoState = {
@@ -86,6 +86,23 @@ export function requestId(state: TodoState, asks: string) {
   let id = state.requests.get(asks);
   if (!id) state.requests.set(asks, id = crypto.randomUUID());
   return id;
+}
+
+/** Why a command has no good answer, in words. The same request can always be sent again. */
+export function failureText(error: unknown, name: string) {
+  const unheard = !(error instanceof ReadError) || error.code === WireErrorCode.ERR_PEER_DISCONNECTED || error.code === WireErrorCode.ERR_DEADLINE_EXCEEDED;
+  return unheard && !(error instanceof ReadError && error.detail)
+    // The same ID runs once at most, and never on a card that has changed.
+    ? name + " didn’t confirm this. It is safe to try again. It won’t run twice."
+    : refusalText(error, name) ?? name + " couldn’t do this. Try again.";
+}
+
+/** The version of the card that a command made, from its receipt. */
+export function madeRevision(receipt: ReadonlyMap<number, DetCbor>) {
+  const result = receipt.get(9), revision = result instanceof Map ? result.get(1) : undefined;
+  if (revision instanceof Uint8Array && revision.length === 16) {
+    return Number(new DataView(revision.buffer, revision.byteOffset).getBigUint64(0));
+  }
 }
 
 /** A refusal that says the card itself is out of date, rather than what went wrong. */

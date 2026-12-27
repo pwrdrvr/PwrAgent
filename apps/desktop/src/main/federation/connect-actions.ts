@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { hostId } from "@pwragent/federation/connect";
 import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
 import type { Read } from "@pwragent/federation/pwf3-navigation/rpc";
-import { createdSetupFailureField, lastPlainLaunchField, launchFields } from "@pwragent/federation/pwf3-transport/connect-route";
+import { createdSetupFailureField, lastPlainLaunchField, launchFields, todoReopenField } from "@pwragent/federation/pwf3-transport/connect-route";
 import { record, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { findLocalNavigationThread, type NavigationQueryIndex as Inventory } from "@pwragent/owner-core/navigation-query-projection";
 import type { CollectionSources } from "@pwragent/owner-core/pwf3-collection-service";
@@ -97,8 +97,9 @@ export interface ConnectTodoPort {
     id: string;
     backend: AppServerBackendKind;
     threadId: string;
+    /** The version that the phone saw. To reopen a card, the one that its dismissal made. */
     revision: number;
-    status: "done" | "dismissed";
+    status: "done" | "dismissed" | "open";
   }): Promise<{ updatedAt: number }>;
   check(request: {
     id: string;
@@ -738,7 +739,11 @@ export class ConnectActions {
       const todos = this.port.todos!;
       let result: Map<number, DetCbor>;
       if (tag === "todo.resolve") {
-        const res = await todos.resolve({ id: itemId, backend: backendRaw, threadId, revision, status: "dismissed" });
+        const reopen = input.get(todoReopenField);
+        if (reopen !== undefined && reopen !== true) {
+          throw Object.assign(new Error("Invalid to-do change"), { wireCode: E.ERR_INVALID_REQUEST });
+        }
+        const res = await todos.resolve({ id: itemId, backend: backendRaw, threadId, revision, status: reopen ? "open" : "dismissed" });
         result = tuple(todoRevisionBytes(res.updatedAt));
       } else if (tag === "todo.check") {
         const sep = itemId.indexOf(":");

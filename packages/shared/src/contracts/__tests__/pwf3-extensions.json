@@ -9,6 +9,7 @@
   "domain.read/tcp.services": "0z5VzNdA+tFAPd+QtDD+vCXDX2GAtwkwMzdrQQ8/Uqk=",
   "collection.read/13": "gP9NZIKfBKvCjg7GXtZc7UqIgS/60jnWMllImdrMoYg=",
   "command.dispatch/turn.start": "eQY7n5ALuHRRmNa41ptqcpkerSAcLjOMI2OhYgBp0VE=",
+  "command.dispatch/todo.resolve": "FsOrQJAmSFBQQ5OLWWQkaIjGooYZ8qhIZ3N0ygWBlfc=",
   "command.dispatch/turn.steer": "pRPa5/3gHTTfHLkI2wX/tchXvAGaGrTuo4dkn/zUvxI=",
   "command.receipt/turn.start": "tVDOHx8Skk2PORDaYHc6CW3oTP+lMpqRIsJWyJxPkQQ=",
   "connect.image/check": "TN/RRbZbSTwcaXSpia4x7FuS6QcX16XQoUUQVU7oJ/4=",

@@ -1,0 +1,28 @@
+# A direct QUIC link for the iPhone app, in process. Xcode builds it only when
+# PWRAGENT_DIRECT_QUIC is YES. See "Direct connections" in ../README.md.
+[workspace]
+
+[package]
+name = "pwragent-link"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+name = "pwragent_link"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+# MIT, by PwrDrvr LLC. Its repository is not public yet.
+pwr-link = { git = "ssh://git@github.com/pwrdrvr/dormer.git", rev = "2bebd644b34e26cf47795e40b6029d8ad8bcfb8f" }
+quinn = { git = "https://github.com/huntharo/quinn.git", rev = "4bdc6f525c34317920075d4620bc7cf697a8e1b3", default-features = false }
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "debuginfo"

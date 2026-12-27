@@ -34,7 +34,7 @@ const questions = { title: "Codex has 2 questions", sections: [],
     { id: "t", label: "What must the release note say?", kind: "text", required: true }] };
 
 /** Two computers with the same work: one paired, and one that is reached through it. */
-function computers() {
+function computers(options) {
   const machine = (id, name) => ({ id, name, todos: [{ ...merge }, { ...follow }],
     items: [
       { item: { key: "ask-" + name, kind: "approval", label: "Approval", title: "Codex wants to run a command", openedAtMs: minutes(4), backend: "codex", threadId: "a", threadTitle: "Checkout on " + name, blocking: true }, request: approval },
@@ -44,7 +44,7 @@ function computers() {
       { id: "a", title: "Checkout on " + name, updatedAt: minutes(4), attention: "approval", project: "storefront", turns: turns(3), reviews: [review({ number: 412, title: "Round cart totals once" })] },
       { id: "b", title: "Queue on " + name, updatedAt: minutes(20), project: "orders", turns: turns(2) },
     ] });
-  return workflowFleet([machine(studio, "Studio"), machine(mini, "Mini")]);
+  return workflowFleet([machine(studio, "Studio"), machine(mini, "Mini")], options);
 }
 const places = [["the paired computer", "Studio", 0], ["a computer behind it", "Mini", 1]];
 
@@ -535,6 +535,198 @@ it("sends a first message once when it went from the thread before the offer to 
   await tick(5000);
   expect(fleet.machines[0].sent).toEqual([{ thread: "new-1", text: "Fix the totals" }]);
   expect($("footer textarea").value).toBe("And then");
+});
+
+// --- Taking back a dismissal
+
+const undo = $ => [...$("#toast")?.querySelectorAll("button") ?? []].find(({ textContent }) => /Undo|Try again/.test(textContent));
+
+it.each(places)("takes back a dismissal on %s from another screen than the card was on", async (_, name, at) => {
+  const { fleet, tick, tab, card, press, open, $, said, main, back } = await phone();
+  await tab("Attention");
+  await press("Dismiss", card("Merge the checkout fix", name));
+  expect(card("Merge the checkout fix", name)).toBeUndefined();
+  await tab("Threads");
+  await open("Checkout on " + name);
+  await tick(100);
+  $(".thread-todos").click();
+  expect(card("Merge the checkout fix")).toBeUndefined();
+  expect(said()).toContain("Dismissed · Merge the checkout fix");
+  undo($).click();
+  await tick(100);
+  expect(said()).toContain("Back in your to-dos · Merge the checkout fix");
+  expect(ran(fleet, at, "todo.resolve")).toHaveLength(2);
+  expect(ran(fleet, 1 - at, "todo.resolve")).toHaveLength(0);
+  // It is back where the person is, and where they came from, and can be used.
+  expect(card("Merge the checkout fix").textContent).toContain("Dismiss");
+  await back();
+  await tab("Attention");
+  await tick(6000);
+  await press("Dismiss", card("Merge the checkout fix", name));
+  expect(ran(fleet, at, "todo.resolve")).toHaveLength(3);
+  expect(main.textContent).not.toContain("couldn’t do this");
+});
+
+it.each(places)("opens a to-do on %s again on the inbox screen that it was closed on", async (_, name, at) => {
+  const fleet = computers();
+  const listed = { id: "merge", backend: "codex", threadId: "a", title: merge.title, kind: "note", updatedAtMs: 1000n };
+  fleet.machines[at].items.push({ item: { key: "todo:merge", kind: "todo", label: "To-do", title: merge.title, openedAtMs: minutes(1), backend: "codex", threadId: "a", threadTitle: "Checkout on " + name },
+    todo: { todo: listed, sections: [] } });
+  const { tick, tab, open, press, detail, said, $ } = await phone(fleet);
+  await tab("Inbox");
+  await tick(500);
+  await open(merge.title, "button");
+  await press("Dismiss", detail);
+  await tick(100);
+  expect(detail.textContent).toContain("This to-do is closed.");
+  undo($).click();
+  await tick(200);
+  expect(said()).toContain("Back in your to-dos");
+  expect(detail.textContent).not.toContain("This to-do is closed.");
+  expect([...detail.querySelectorAll("button")].filter(({ disabled }) => !disabled).map(({ textContent }) => textContent)).toContain("Dismiss");
+});
+
+it("leaves the inbox screen of a closed to-do alone when its Undo is refused for good", async () => {
+  const fleet = computers();
+  const listed = { id: "merge", backend: "codex", threadId: "a", title: merge.title, kind: "note", updatedAtMs: 1000n };
+  fleet.machines[0].items.push({ item: { key: "todo:merge", kind: "todo", label: "To-do", title: merge.title, openedAtMs: minutes(1), backend: "codex", threadId: "a", threadTitle: "Checkout" },
+    todo: { todo: listed, sections: [] } });
+  const { tick, tab, open, press, detail, said, $ } = await phone(fleet);
+  await tab("Inbox");
+  await tick(500);
+  await open(merge.title, "button");
+  await press("Dismiss", detail);
+  await tick(100);
+  const closed = [...detail.querySelectorAll("p")].find(({ textContent }) => textContent.includes("This to-do is closed."));
+  fleet.machines[0].fail = { "todo.resolve": { before: refused("ERR_SCOPE_DENIED") } };
+  undo($).click();
+  await tick(200);
+  expect(said()).toContain("Not undone");
+  expect(closed.isConnected).toBe(true);
+});
+
+it("takes the Undo of a computer away with the computer", async () => {
+  const { tick, tab, card, press, $, said } = await phone();
+  await tab("Attention");
+  await press("Dismiss", card("Merge the checkout fix", "Studio"));
+  $("#settings").click();
+  await tick(50);
+  for (const label of ["Studio", "Forget this computer…", "Forget Studio"]) {
+    expect(said()).toContain("Dismissed");
+    [...document.querySelectorAll("#detail-main .set-row")].find(row => (row.querySelector(".set-label") ?? row).textContent === label).click();
+    await tick(50);
+  }
+  await tick(50);
+  expect(said()).not.toContain("Dismissed");
+});
+
+it("offers no Undo that an older computer or gateway would refuse", async () => {
+  const older = computers();
+  older.machines[1].version = 15;
+  const { fleet, tab, press, card, $, said, tick } = await phone(older);
+  await tab("Attention");
+  await press("Dismiss", card("Merge the checkout fix", "Mini"));
+  expect(said()).toBe("Dismissed · Merge the checkout fix");
+  expect(undo($)).toBeUndefined();
+  await press("Dismiss", card("Merge the checkout fix", "Studio"));
+  expect(undo($)).toBeDefined();
+  await tick(20_000);
+  expect(ran(fleet, 1, "todo.resolve")).toHaveLength(1);
+});
+
+it("offers no Undo through a gateway on CONNECT v15", async () => {
+  const older = computers({ version: 15 });
+  older.machines[1].version = 16;
+  const { tab, press, card, $, said } = await phone(older);
+  await tab("Attention");
+  for (const name of ["Studio", "Mini"]) {
+    await press("Dismiss", card("Merge the checkout fix", name));
+    expect(said()).toBe("Dismissed · Merge the checkout fix");
+    expect(undo($)).toBeUndefined();
+  }
+});
+
+it.each(places)("says why %s does not take a dismissal back, and does not ask again", async (_, name, at) => {
+  const { fleet, tick, tab, card, press, $, said } = await phone();
+  const why = "This pull request is already merged and cannot be reopened as a merge to-do.";
+  await tab("Attention");
+  await press("Dismiss", card("Merge the checkout fix", name));
+  fleet.machines[at].dismissed[0].todo.refusal = why;
+  undo($).click();
+  await tick(100);
+  expect(said()).toBe("Not undone · Merge the checkout fix" + why);
+  expect($("#toast").classList.contains("warn")).toBe(true);
+  expect(undo($)).toBeUndefined();
+});
+
+it.each(places)("asks %s with the same request again when the answer to an Undo is lost", async (_, name, at) => {
+  const { fleet, tick, tab, card, press, $, said } = await phone();
+  await tab("Attention");
+  await press("Dismiss", card("Merge the checkout fix", name));
+  fleet.machines[at].fail = { "todo.resolve": { after: refused("ERR_PEER_DISCONNECTED") } };
+  undo($).click();
+  await tick(100);
+  expect(said()).toContain("didn’t confirm this. It is safe to try again. It won’t run twice.");
+  // The desktop dismisses it again. The Undo that already ran must not take that back.
+  const back = fleet.machines[at].todos.find(({ id }) => id === "merge");
+  back.updatedAt += 5;
+  fleet.machines[at].todos = fleet.machines[at].todos.filter(todo => todo !== back);
+  undo($).click();
+  await tick(100);
+  const [, first, again] = ran(fleet, at, "todo.resolve");
+  expect(again.id).toBe(first.id);
+  expect(fleet.machines[at].todos.map(({ id }) => id)).toEqual(["follow"]);
+});
+
+it("keeps an Undo that could not be sent until its computer is back", async () => {
+  const { fleet, tick, tab, card, press, $, said } = await phone();
+  await tab("Attention");
+  await press("Dismiss", card("Merge the checkout fix", "Mini"));
+  for (const disconnect of fleet.links) disconnect();
+  await tick(50);
+  undo($).click();
+  await tick(50);
+  expect(said()).toContain("Mini isn’t connected. Try again when it reconnects.");
+  fleet.down = false;
+  await tick(8000);
+  undo($).click();
+  await tick(100);
+  expect(said()).toContain("Back in your to-dos");
+  expect(fleet.machines[1].todos.map(({ id }) => id)).toEqual(["merge", "follow"]);
+});
+
+it("keeps the first Undo while a second card is dismissed, and says that it waits", async () => {
+  const { fleet, tick, tab, card, press, $, said } = await phone();
+  await tab("Attention");
+  await press("Dismiss", card("Merge the checkout fix", "Studio"));
+  await tick(3000);
+  await press("Dismiss", card("Start the follow-up", "Mini"));
+  expect(said()).toContain("Dismissed · Start the follow-up1 more after this");
+  // Its time is up. The first one comes back, with time to reach it.
+  await tick(6000);
+  expect(said()).toContain("Dismissed · Merge the checkout fix");
+  expect(said()).not.toContain("more after this");
+  await tick(3500);
+  undo($).click();
+  await tick(100);
+  expect(fleet.machines[0].todos.map(({ id }) => id)).toEqual(["merge", "follow"]);
+  expect(fleet.machines[1].todos.map(({ id }) => id)).toEqual(["merge"]);
+});
+
+it("stops the time of an Undo behind a sheet and while the app is away", async () => {
+  const { tick, tab, card, press, $, said, away } = await phone();
+  await tab("Attention");
+  await press("Dismiss", card("Merge the checkout fix", "Studio"));
+  $("#new-thread").click();
+  await tick(30_000);
+  expect($("#new-thread-sheet").open).toBe(true);
+  expect(said()).toContain("Dismissed");
+  $("#close-new-thread").click();
+  await tick(1000);
+  await away(60_000);
+  expect(undo($)).toBeDefined();
+  await tick(8000);
+  expect(said()).toBe("");
 });
 
 // --- Finding threads

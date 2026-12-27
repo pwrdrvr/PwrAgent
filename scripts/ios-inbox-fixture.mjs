@@ -17,7 +17,7 @@ const seed = (length, value) => new Uint8Array(length).fill(value);
  * `machines[0]` is the paired computer. It carries the others. `answer` takes
  * any call first, for a computer that does more than hold an inbox.
  */
-export function inboxFleet(machines, { version = 11, scopes = 15, answer, steer = version >= 12 } = {}) {
+export function inboxFleet(machines, { version = 11, scopes = 15, answer, steer = version >= 12, reopen = version >= 16 } = {}) {
   for (const machine of machines) Object.assign(machine, { state: "included", access: 7, version, items: [], revision: 1, ...machine });
   const calls = [], decisions = [], listeners = new Set(), updates = [];
   let sequence = 0, hold;
@@ -106,7 +106,7 @@ export function inboxFleet(machines, { version = 11, scopes = 15, answer, steer 
       (fleet.links ??= []).push(disconnect);
       if (fleet.down) throw new Error("Offline");
       return {
-        navigation: 5, todos: 7, scopes, dashboard: true, actions: true, images: true, launch: true, inbox: version >= 11, steer, routing: true,
+        navigation: 5, todos: 7, scopes, dashboard: true, actions: true, images: true, launch: true, inbox: version >= 11, steer, reopen, routing: true,
         checkLiveness() {}, close: () => identity.socket.close(), followThread() {}, followText() {}, closeDashboard() {},
         followDashboard(cursor, listener) {
           if (lost) return;

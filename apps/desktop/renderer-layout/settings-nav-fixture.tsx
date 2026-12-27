@@ -55,7 +55,8 @@ if (baseSnapshot && params.get("gateway") === "off") {
 const directScenario = params.get("direct");
 if (baseSnapshot && directScenario) {
   const { federation } = baseSnapshot;
-  federation.mode = { value: "client", source: "config" };
+  federation.mode = { value: directScenario === "phones" ? "gateway" : "client", source: "config" };
+  if (directScenario === "phones") federation.pwrdrvrConnectPhones = { value: true, source: "config" };
   if (directScenario !== "v3off") federation.protocolMode = { value: "auto", source: "config" };
   if (!["old", "v3off", "off"].includes(directScenario)) federation.directConnections = { value: true, source: "config" };
 }
@@ -340,6 +341,7 @@ function directConnections(state: string): FederationDirectConnectionsStatus {
     wait: { ...signedOut, account: "signing_in" },
     failed: { ...signedOut, notice: "sign_in_expired" },
     in: { ...signedIn, presence: "online" },
+    phones: { ...signedIn, presence: "online" },
     offline: { ...signedIn, presence: "waiting" },
     revoked: { ...signedOut, notice: "device_revoked" },
   };

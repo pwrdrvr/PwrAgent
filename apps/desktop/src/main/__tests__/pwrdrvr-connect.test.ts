@@ -1,8 +1,16 @@
+import { sign } from "node:crypto";
 import { afterEach, expect, it, vi } from "vitest";
+import WebSocket from "ws";
+import { ConnectClient } from "@pwragent/federation/pwr-connect/client";
+import { identityMessage, type Join } from "@pwragent/federation/pwr-connect/contract";
+import { DeviceKey } from "@pwragent/federation/pwr-connect/key";
+import { phoneGatewayTag, phoneOffer } from "@pwragent/federation/pwr-connect/phone";
+import { openViewer } from "../../../../../packages/federation/relay/viewer";
 import type { PwrDrvrConnectAccount } from "../federation/cloudflare-setup-storage";
 import { generateFederationIdentityKeyPair } from "../federation/federation-identity";
-import { PwrDrvrConnect, type PwrDrvrConnectHost } from "../federation/pwrdrvr-connect";
+import { PwrDrvrConnect, type PhoneIngress, type PwrDrvrConnectHost } from "../federation/pwrdrvr-connect";
 import { fakePwrDrvrConnect } from "./fake-pwrdrvr-connect";
+import { computerId, keyPair, phoneGateway } from "./helpers/phone-gateway";
 
 const cleanup: (() => unknown)[] = [];
 afterEach(async () => { for (const step of cleanup.splice(0).reverse()) await step(); });
@@ -136,4 +144,90 @@ it("never sends a login to another service", async () => {
   await connect.attach(host());
   expect(await connect.status()).toMatchObject({ account: "signed_out", origin: other.origin });
   expect(other.requests).toEqual([]);
+}, 15000);
+
+/** An iPhone's steps, with the shipped page client on the relay. */
+async function phoneClient(origin: string) {
+  const [phone, device] = [keyPair(), DeviceKey.generate()];
+  const client = new ConnectClient({ origin, key: device });
+  const { workspace } = await client.signIn({ grant_type: "authorization_code" });
+  await client.enroll({ name: "iPhone", platform: "ios", roles: ["viewer"] });
+  const vouch = (signer = phone) => phoneOffer(sign(null, identityMessage({
+    origin, product: "pwragent", workspace: workspace.id, deviceId: device.id, publicKey: phone.raw.toString("base64url"),
+  }), signer.privateKey));
+  const find = async (key: Buffer) => (await client.devices()).find(entry => entry.capabilities.includes(phoneGatewayTag(key)));
+  async function offer(key: Buffer, capabilities = vouch()) {
+    const { id } = await client.offer((await find(key))!.deviceId, capabilities);
+    return vi.waitFor(async () => {
+      const session = await client.session(id);
+      expect(session.state).not.toBe("pending");
+      return session;
+    });
+  }
+  async function open(join: Join, key: Buffer) {
+    const socket = new WebSocket(join.url, ["pwrconnect.session.v1", "pwrconnect-ticket." + join.ticket]);
+    cleanup.push(() => socket.terminate());
+    const present = Promise.withResolvers<void>();
+    const carrier = Object.assign(new EventTarget(), { protocol: "pwragent-fed.v3", bufferedAmount: 0, close: () => socket.close(),
+      send: (bytes: Uint8Array) => socket.send(bytes) });
+    socket.on("message", (data: Buffer, binary) => {
+      if (!binary) { if ((JSON.parse(data.toString()) as { present?: boolean }).present) present.resolve(); }
+      else carrier.dispatchEvent(data.length === 2 ? new Event("close") : new MessageEvent("message", { data: Uint8Array.from(data).buffer }));
+    });
+    socket.on("close", () => carrier.dispatchEvent(new Event("close")));
+    const closed = vi.fn();
+    await present.promise;
+    const viewer = await openViewer({ id: computerId, label: "Studio", key: key.toString("base64url"),
+      hostname: "gateway.example.com", protocol: 3, provisioned: true },
+    { socket: carrier, key: phone.raw, sign: async data => sign(null, data, phone.privateKey) }, new AbortController().signal, () => {}, closed);
+    return { viewer, closed };
+  }
+  return { phone, client, vouch, find, offer, open };
+}
+
+it("lets an approved iPhone in through the account, and no other device of it", async () => {
+  const { service, connect, online } = await setup();
+  const { computer, approved, ingress, sessions, refresh } = phoneGateway();
+  let phones: PhoneIngress | undefined;
+  await connect.attach({ ...host(), roles: ["host", "viewer"], phones: () => phones });
+  await connect.signIn();
+  await online();
+  const { phone, client, vouch, find, offer, open } = await phoneClient(service.origin);
+  // Without the operator's choice the directory says nothing about phones.
+  expect(await find(computer.raw)).toBeUndefined();
+  phones = ingress;
+  connect.phonesChanged();
+  await vi.waitFor(async () => expect(await find(computer.raw)).toBeDefined());
+
+  // Signed in to the same account, but not approved here.
+  expect(await offer(computer.raw)).toMatchObject({ state: "ended", endedReason: "declined" });
+  approved.push(phone.raw);
+  expect(await offer(computer.raw, vouch(keyPair()))).toMatchObject({ endedReason: "declined" });
+  expect(await offer(computer.raw, ["federation"])).toMatchObject({ endedReason: "declined" });
+  expect(await offer(computer.raw, ["phone"])).toMatchObject({ endedReason: "declined" });
+  expect(sessions).toEqual([]);
+  expect(service.rooms.every(room => !room.sockets.size)).toBe(true);
+
+  const session = await offer(computer.raw);
+  expect(session).toMatchObject({ state: "accepted", granted: ["phone"] });
+  const { viewer, closed } = await open(await client.join(session.id), computer.raw);
+  expect(viewer.scopes).toBe(15);
+  expect(viewer.dashboard).toBe(true);
+  expect(sessions[0]!.authenticatedConnectIngress).toBe(true);
+
+  approved.length = 0;
+  refresh();
+  await vi.waitFor(() => expect(closed).toHaveBeenCalled());
+  expect(await offer(computer.raw)).toMatchObject({ endedReason: "declined" });
+
+  approved.push(phone.raw);
+  const again = await offer(computer.raw);
+  const second = await open(await client.join(again.id), computer.raw);
+  service.end("revoked");
+  await vi.waitFor(() => expect(second.closed).toHaveBeenCalled());
+  expect(sessions[1]!.signal.aborted).toBe(true);
+
+  phones = undefined;
+  connect.phonesChanged();
+  await vi.waitFor(async () => expect(await find(computer.raw)).toBeUndefined());
 }, 15000);
