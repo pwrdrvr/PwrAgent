@@ -550,8 +550,8 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | Offer | Core features | Profiles | Scope ceiling |
 |---|---|---|---:|
 | Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
-| Current desktop | `0x5ed` | `{1:2,2:18,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:3,12:1,13:14}` | 8191 |
-| Verified phone | `0x120` | `{1:5,2:1,3:1,13:15}` | 15 |
+| Current desktop | `0x5ed` | `{1:2,2:18,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:3,12:1,13:16}` | 8191 |
+| Verified phone | `0x120` | `{1:5,2:1,3:1,13:16}` | 15 |
 
 - *Desktop.* Clear bit 0 when compression is disabled (`0x5ec`). Set bit 9 only while a native QUIC link is available (`0x7ed` with compression).
 - *Verified phone.* The iPhone and the gateway's phone ingress each make this offer. The gateway includes profile 13 only after it verifies Cloudflare Access (§11.3.2), and the phone omits it while pairing. The device pin grants read (3) or read and send (15).
