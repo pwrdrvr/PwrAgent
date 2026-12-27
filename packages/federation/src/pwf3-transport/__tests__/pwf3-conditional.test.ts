@@ -38,7 +38,8 @@ function fingerprint(key: string, requests: string[]) {
 }
 
 it("pins conditional admission and selected reply and stream schemas at application revision 1", () => {
-  expect(Object.keys(baseline)).toHaveLength(188);
+  expect(Object.keys(baseline)).toHaveLength(191);
+  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(642);
   for (const [key, [expected, ...requests]] of Object.entries(baseline)) {
     expect(fingerprint(key, requests), key).toBe(expected);
   }
@@ -118,7 +119,7 @@ function discover() {
 
 it.runIf(process.env.PWF3_ADMISSION_SWEEP === "1")("reproduces the conditional witness set from descriptors", () => {
   const { result, nonMinimal } = discover();
-  expect(nonMinimal).toBe(4333);
+  expect(nonMinimal).toBe(4337);
   expect(result).toEqual(baseline);
 });
 
@@ -134,6 +135,41 @@ it("combines view-only reads with nested selection fields during discovery", () 
   ]) {
     expect(generated.has(wire), wire).toBe(true);
     expect(resolve(method, Buffer.from(wire, "hex")).admission).toMatchObject({ features: "256", grants: "1" });
+  }
+  const inspection = "a301a20161740265636f64657802f503a106f5";
+  expect(generated.has(inspection)).toBe(true);
+  expect(resolve(method, Buffer.from(inspection, "hex")).admission).toMatchObject({ features: "2304", grants: "3" });
+});
+
+it("negotiates inspection independently of the thread profile version", () => {
+  const thread = tuple("t", "codex");
+  const plain = tuple(thread, true);
+  const inspection = tuple(thread, true, tuple().set(6, true));
+  for (const version of [15, 17, 18]) {
+    const gate = (request: DetCbor, bits: bigint, grants: bigint) => authorizePwf3Operation(PeerRole.client, {
+      coreFeatureBits: bits, profiles: new Map([[ProfileId.THREADS_CORE, version]]),
+    }, grants, "thread.describe", request);
+    expect(gate(plain, CORE_NATIVE, 1n)).toBeUndefined();
+    expect(gate(inspection, CORE_NATIVE, 3n)).toBe(WireErrorCode.ERR_PROFILE_UNSUPPORTED);
+    expect(gate(inspection, CORE_NATIVE | (1n << 11n), 1n)).toBe(WireErrorCode.ERR_SCOPE_DENIED);
+    expect(gate(inspection, CORE_NATIVE | (1n << 11n), 3n)).toBeUndefined();
+  }
+});
+
+it("keeps unmarked link subscriptions usable when the owner only offers TCP 3", () => {
+  const method = "events.subscribe";
+  for (const marker of [undefined, true] as const) {
+    const target = tuple("x", "x", marker);
+    const lookup = tuple("tcp.declareLink", "x", "x", target);
+    const request = tuple(0, "command", lookup, tuple(0, 0));
+    const bytes = encodeBytes(request);
+    expect(bytes).toHaveLength(marker ? 53 : 51);
+    expect(baseline["events.subscribe/command"]).toContain(Buffer.from(bytes).toString("base64"));
+    const gate = (tcp: number) => authorizePwf3Operation(PeerRole.client, {
+      coreFeatureBits: CORE_NATIVE, profiles: new Map([[ProfileId.REALTIME_TCP, tcp], [ProfileId.THREADS_CORE, 5]]),
+    }, 128n, method, request);
+    expect(gate(3)).toBe(marker ? WireErrorCode.ERR_PROFILE_UNSUPPORTED : undefined);
+    expect(gate(4)).toBeUndefined();
   }
 });
 
