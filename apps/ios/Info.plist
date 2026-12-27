@@ -11,6 +11,8 @@
   <key>CFBundleURLTypes</key><array><dict>
     <key>CFBundleURLSchemes</key><array><string>pwragent-mobile</string></array>
   </dict></array>
+  <key>NSMicrophoneUsageDescription</key><string>PwrAgent uses the microphone only during a voice call that you start.</string>
+  <key>UIBackgroundModes</key><array><string>audio</string></array>
   <key>UILaunchScreen</key><dict/>
   <key>NSAppTransportSecurity</key><dict>
     <key>NSAllowsLocalNetworking</key><true/>

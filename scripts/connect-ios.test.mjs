@@ -6971,7 +6971,8 @@ it("opens a link at the message it names, and comes back to the message that hel
 /** One thread on a computer behind the gateway, whose row and owner a test changes. */
 async function listedThread(reads = []) {
   const owner = "remote-a";
-  const now = { state: "review", owner: "included", updated: 0 };
+  const now = { state: "review", owner: "included", updated: 0, turn: undefined, since: undefined, answers: undefined, fails: undefined };
+  let live;
   let revision = 0;
   const follow = vi.fn((_cursor, listener) => listener.ready());
   const view = await phone({
@@ -6985,14 +6986,22 @@ async function listedThread(reads = []) {
       const read = viewer.read;
       viewer.read = async (method, params, target) => {
         if (!target) return read(method, params);
-        if (method === "thread.history") reads.push(params);
-        return tuple([tuple("m", [tuple("m", "assistant", "Hello", "message", 0)])], undefined, undefined, tuple(1, 0));
+        if (method !== "thread.history") return tuple([], undefined, undefined, tuple(1, 0));
+        reads.push(params);
+        await now.answers;
+        if (now.fails) throw now.fails;
+        const page = tuple([tuple("m", [tuple("m", "assistant", "Hello", "message", 0)])], undefined, undefined, tuple(1, 0));
+        if (now.turn !== undefined) page.set(5, now.turn);
+        return now.since ? page.set(6, tuple(now.since)) : page;
       };
+      viewer.followThread = (_page, apply) => { live = apply; };
     },
   });
   now.updated = Date.now();
   const line = document.getElementById("turn-state");
   return { ...view, now, line,
+    /** What the feed calls a turn: a new message began, or one that is known ended. */
+    turn: fresh => live({ kind: "turn", turnId: "next", fresh }),
     shown: () => line.hidden ? undefined : [line.className, line.querySelector("strong").textContent, line.querySelector("span").textContent],
     async list() {
       revision++;
@@ -7032,6 +7041,53 @@ it("says when the open thread starts and finishes a turn, without rereading its 
   expect(line.querySelector("span").closest("[role=status]")).toBeNull();
   back();
   expect(line.hidden).toBe(true);
+});
+
+it("says that a thread works on one line, once its computer answered on this connection", async () => {
+  const { now, shown, list, open, turn, tick } = await listedThread(), answer = Promise.withResolvers();
+  const top = () => document.getElementById("detail-status").textContent;
+  Object.assign(now, { state: "running", answers: answer.promise });
+  await list();
+  await open();
+  // The list knows, but the text on screen has not been confirmed yet.
+  expect(shown()).toBeUndefined();
+  Object.assign(now, { turn: true, since: Date.now() - 65_000 });
+  answer.resolve();
+  await tick();
+  expect(shown()).toEqual(["working", "Working", "1m 5s"]);
+  expect(top()).toBe("Up to date · Encrypted · Laptop through Studio");
+  // The row comes later than the thread's own feed.
+  now.state = "review";
+  await list();
+  expect(shown()[1]).toBe("Working");
+  // Each message is a turn of its own on the wire. The time goes on.
+  turn(true);
+  expect(shown()).toEqual(["working", "Working", "1m 6s"]);
+  turn(false);
+  expect(shown().slice(0, 2)).toEqual(["idle", "Idle"]);
+  // The next turn does not count from the start of the one before it.
+  turn(true);
+  expect(shown()).toEqual(["working", "Working", ""]);
+  expect(top()).not.toMatch(/Working/);
+});
+
+it("does not go on saying that a thread works when it cannot be read again", async () => {
+  const { now, shown, list, open, tick } = await listedThread();
+  Object.assign(now, { state: "running", turn: true });
+  await list();
+  await open();
+  expect(shown()[1]).toBe("Working");
+  Object.assign(now, { state: "review", turn: false, fails: new ReadError(WireErrorCode.ERR_ITEM_TOO_LARGE) });
+  document.getElementById("refresh").click();
+  await list();
+  expect(document.getElementById("detail-status").textContent).toContain("Message too large");
+  // The list still answers for it.
+  expect(shown()[1]).toBe("Idle");
+  // An older failure says nothing about a page that arrives.
+  Object.assign(now, { turn: true, fails: undefined });
+  document.getElementById("refresh").click();
+  await tick(1000);
+  expect(shown()[1]).toBe("Working");
 });
 
 it("does not say that a thread works because this iPhone saved it that way", async () => {

@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.6.45 - 2026-12-27
+- iPhone Voice - Start a live voice call from the thread list or a thread through a paired computer, and see requests that need your attention during the call.
+- iPhone Threads - Reopen saved threads immediately, see images, links, timestamps, and live text, and keep draft images across app restarts.
+- iPhone Settings - See connection and sign-in status, check how much the app has saved, and clear saved data.
+- Federation and Connect - Deliver live updates over native links and retry Connect when Cloudflare Access expires.
+- Factory - Count only Factory work against the daily budget.
+- Reviews - Ask for the machine name when publishing a review.
+
 ## v1.6.44 - 2026-12-26
 - iPhone Inbox - Review and respond to approvals, questions, and other items that need your attention across connected computers.
 - iPhone Composer - Choose a model, reasoning level, and speed in one picker with recent selections. Steer a reply into a running turn or send another reply after the owner confirms the previous one is queued.

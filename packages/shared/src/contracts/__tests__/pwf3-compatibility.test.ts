@@ -16,11 +16,13 @@ it("preserves v1.6.32 with the three published v1.6.33 Connect changes after rem
     "domain.read/queue.lookup": "Ttt3MAPN4bVx7eGu9IugxaBrMxr0D1jY9xiOOl9cfDM=",
     "search.threads": "PgS8VmcYme+204KZcjSRxvmd2VNIYaXy/bHJua9f3Kg=",
   };
-  // CONNECT v8, v9 and v11 each add a family, and v13 a read. No published operation may join it.
-  const added = pwf3Operations.filter(({ method }) => method === "connect.link" || method === "connect.image" || method === "connect.inbox");
+  // CONNECT v8, v9, v11 and v15 each add a family, and v13 a read. No published operation may join it.
+  const added = pwf3Operations.filter(({ method }) => method === "connect.link" || method === "connect.image" || method === "connect.inbox"
+    || method === "connect.voice");
   expect(added.map(({ method, variant }) => method + "/" + variant)).toEqual([
     "connect.link/open", "connect.link/pull", "connect.link/push", "connect.link/close",
     "connect.image/check", "connect.image/put", "connect.image/get", "connect.inbox/list", "connect.inbox/item", "connect.inbox/decide",
+    "connect.voice/status", "connect.voice/start", "connect.voice/pull", "connect.voice/push", "connect.voice/end",
   ]);
   const serverOps = pwf3Operations.filter(op => op.variant === "tcp.servers" || op.variant === "tcp.stopServer");
   expect(serverOps.map(op => [op.method, op.variant, op.profileId, op.profileVersion, op.requiredGrantScopes])).toEqual([
