@@ -256,7 +256,7 @@ test("picks dispatch settings with the keyboard and remembers them on the raisin
     await expect(app.window.getByRole("tooltip")).toContainText(other);
     await destination.blur();
     expect(await app.getLastStartTurn()).toBeUndefined();
-    await stack.getByRole("button", { name: "Show the whole proposed prompt" }).click();
+    await stack.getByRole("button", { name: "Show prompt in full" }).click();
     await app.window.screenshot({ path: testInfo.outputPath("todo-send-request.png") });
     await stack.getByRole("button", { name: "Handoff options" }).click();
     await app.window.getByRole("menu", { name: "Handoff options" })

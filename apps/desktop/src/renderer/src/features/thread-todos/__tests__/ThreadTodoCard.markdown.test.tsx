@@ -61,17 +61,17 @@ function pasteClipboard(textbox: HTMLElement, clipboard: { text: string; html: s
 describe("to-do prompt Markdown", () => {
   it("renders semantic Markdown outside the expansion button", () => {
     renderCard();
-    fireEvent.click(screen.getByRole("button", { name: "Show the whole proposed prompt" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show prompt in full" }));
     const region = screen.getByRole("region", { name: "Proposed prompt" });
     expect(within(region).getByRole("heading", { name: "Goal" }).closest("button")).toBeNull();
     expect(region.querySelector("strong")?.textContent).toBe("heap usage");
     expect(region.querySelector("pre code")?.textContent).toContain("printf '<fixture>'");
     expect(within(region).getByRole("link", { name: "the guide" }).closest("button")).toBeNull();
-    const collapse = screen.getByRole("button", { name: "Collapse proposed prompt" });
+    const collapse = screen.getByRole("button", { name: "Show less of the proposed prompt" });
     expect(collapse.getAttribute("aria-expanded")).toBe("true");
     expect(collapse.getAttribute("aria-controls")).toBe(region.id);
     fireEvent.click(collapse);
-    expect(screen.getByRole("button", { name: "Show the whole proposed prompt" }).getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByRole("button", { name: "Show prompt in full" }).getAttribute("aria-expanded")).toBe("false");
   });
 
   it.each(["title button", "context menu"])("copies a quoted prompt with semantic HTML from the %s", async (source) => {

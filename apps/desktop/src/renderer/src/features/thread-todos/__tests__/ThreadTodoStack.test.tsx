@@ -1168,7 +1168,7 @@ describe("thread to-do checklists", () => {
     const before = screen.getAllByRole("tab")
       .find((tab) => tab.getAttribute("aria-selected") === "true");
     fireEvent.click(screen.getByRole("tab", { name: /All/ }));
-    const row = screen.getByRole("button", { name: "Open thread: Ship it, in Beta, 1 of 4 steps checked" });
+    const row = screen.getByRole("button", { name: "Open thread: Ship it, 1 of 4, now, in Beta, 1 of 4 steps checked" });
     expect(row.textContent).toContain("1 of 4");
     if (before) fireEvent.click(before);
   });
@@ -1233,10 +1233,10 @@ describe("ThreadTodosPanel", () => {
     showAllTodos("By project");
     // All groups by project; neither card has one.
     const groups = screen.getAllByRole("heading", { level: 4 });
-    expect(groups.map((group) => group.textContent)).toEqual(["No project2"]);
+    expect(groups.map((group) => group.textContent)).toEqual(["No project 2"]);
     // This thread's cards are whole; another thread's are rows.
     expect(screen.getByRole("heading", { level: 3, name: "Mine" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Open thread: Elsewhere, in Beta" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open thread: Elsewhere, now, in Beta" }));
     expect(view.openThread).toHaveBeenCalledWith(other);
   });
 
@@ -1293,14 +1293,14 @@ describe("ThreadTodosPanel", () => {
     );
 
     fireEvent.click(screen.getByRole("tab", { name: /Project/ }));
-    expect(screen.getByRole("tab", { name: /Project/ }).textContent).toBe("Project2");
+    expect(screen.getByRole("tab", { name: /Project/ }).textContent).toBe("Project 2");
     expect(screen.getByText("Adopt the agent API")).toBeTruthy();
     expect(screen.getByText("From PwrGit")).toBeTruthy();
     expect(screen.queryByText("Build it in PwrSnap")).toBeNull();
 
     showAllTodos("By project");
     const groups = screen.getAllByRole("heading", { level: 4 });
-    expect(groups.map((group) => group.textContent)).toEqual(["PwrAgent1", "PwrGit2"]);
+    expect(groups.map((group) => group.textContent)).toEqual(["PwrAgent 1", "PwrGit 2"]);
     // The thread is named once, in its heading; the row keeps the route.
     expect(screen.getAllByRole("heading", { level: 5 }).map((heading) => heading.textContent))
       .toEqual(["AlphaThis thread", "Beta"]);
@@ -1417,9 +1417,9 @@ describe("ThreadTodosPanel waits", () => {
       fireEvent.click(screen.getByRole("tab", { name: /^Thread/ }));
 
       expect(screen.getByRole("tab", { name: /^Thread/ }).getAttribute("aria-label"))
-        .toMatch(/2 open, 2 unread/);
+        .toMatch(/^Thread, 2 unread, 2 open$/);
       expect(screen.getByRole("tab", { name: /^All/ }).getAttribute("aria-label"))
-        .toMatch(/3 open, 3 unread/);
+        .toMatch(/^All, 3 unread, 3 open$/);
       expect(view.markSeen).not.toHaveBeenCalled();
 
       focus.mockReturnValue(true);
@@ -1598,7 +1598,7 @@ describe("federated To-do project scope", () => {
     render(<ThreadTodosPanel view={view} threadKey={projectOwner ? "remote:peer:codex:thread-a" : "codex:thread-a"}
       projectKey={AGENT.key} projectOwner={projectOwner} onStartReview={vi.fn()} />);
     fireEvent.click(screen.getByRole("tab", { name: /^Project,/ }));
-    expect(screen.getByRole("tab", { name: /^Project, 3 open/ })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: /^Project, (\d unread, )?3 open$/ })).toBeTruthy();
     expect(screen.queryByText("Other source")).toBeNull();
     for (const title of projectOwner ? ["Peer source", "Peer target", "Peer question"] : ["Local source", "Local target", "Local question"]) {
       expect(screen.getByText(title)).toBeTruthy();

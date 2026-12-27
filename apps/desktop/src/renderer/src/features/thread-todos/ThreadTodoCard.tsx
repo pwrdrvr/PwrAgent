@@ -525,7 +525,7 @@ function TrackedReviewCard(props: ThreadTodoCardProps) {
                           type="button"
                           className="review-todo__chip"
                           aria-pressed={isSelected}
-                          aria-label={`Select finding: ${item.title}`}
+                          aria-label={`${isSelected ? "Selected" : "Select"} finding: ${item.title}`}
                           onClick={() => toggleSelected(item.id)}
                         >
                           {isSelected ? "Selected" : "Select"}
@@ -1488,7 +1488,7 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
                   className="thread-todo-card__more"
                   aria-expanded={promptExpanded}
                   aria-controls={promptId}
-                  aria-label={promptExpanded ? "Collapse proposed prompt" : "Show the whole proposed prompt"}
+                  aria-label={promptExpanded ? "Show less of the proposed prompt" : "Show prompt in full"}
                   onClick={() => setPromptExpanded((current) => !current)}
                 >
                   {promptExpanded ? <ChevronUpIcon size={11} /> : <ChevronDownIcon size={11} />}
