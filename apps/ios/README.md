@@ -39,6 +39,26 @@ compare the code on the computer. Forks should use their own identity and
 branding. See Apple's [bundle ID guidance](https://developer.apple.com/documentation/bundleresources/information-property-list/cfbundleidentifier)
 and [Xcode configuration files](https://developer.apple.com/documentation/xcode/adding-a-build-configuration-file-to-your-project).
 
+### Direct connections
+
+Over PwrDrvr Connect the app can move from the relay to a direct QUIC link. That
+needs [`link/`](link/), a small Rust library over `pwr-link`. The source of
+`pwr-link` is in a repository that is not public yet, so a build has it only when
+it asks:
+
+1. Install [rustup](https://rustup.rs). It fetches the pinned toolchain and iPhone
+   targets by itself.
+2. Check that `git ls-remote ssh://git@github.com/pwrdrvr/dormer.git` answers.
+3. Add `PWRAGENT_DIRECT_QUIC = YES` to `Signing.local.xcconfig`, or pass it to
+   `xcodebuild`.
+
+Every other build says nothing about direct links and stays on the relay.
+
+The app then has the notices of about 90 libraries in `DirectLinkLicenses.txt`. Run
+`link/notices.sh` after a change of `Cargo.lock`. One of them, `foldhash`, is under
+Zlib, which is not on this repository's [licence list](../../docs/third-party-license-notices.md#changing-the-allowlist).
+PwrDrvr LLC has to approve it before such a build goes to anyone else.
+
 ## Pair a phone
 
 1. Open [PwrAgent.xcodeproj](PwrAgent.xcodeproj) in Xcode. Select the PwrAgent
@@ -442,6 +462,11 @@ against the saved identities and its expiration time.
   a weak network does not end the sign-in.
 * The Connect address is fixed in the app. Its default service is marked for
   testing. Only a Debug build in a Simulator takes another one, on 127.0.0.1.
+* A direct link carries the same encrypted records as the relay, below the same
+  session, so it can grant nothing. Its setup messages hold this iPhone's
+  addresses and go only to the paired computer, inside the session. iOS asks for
+  the local network at the first one. Without it the app still looks for a path
+  over the internet, and otherwise stays on the relay.
 * The gateway requires the configured hostname, a loopback connection from
   cloudflared and a signed Access assertion for its team and application
   audience. Only `pwragent-fed.v3` is accepted on `/v3/fed/ws`. The phone sends
@@ -604,11 +629,17 @@ Settings in 25 states and saves screenshots.
 with the desktop's own Connect client, phone route and page client. The service is
 a local fake that checks proofs and tokens. It covers sign-in, a removed device,
 a wrong clock, a locked Keychain, revocation, and opens, closes and sign-outs in
-random order. `scripts/connect-iphone-relay.test.ts` runs like the other Simulator
+random order, and numbered records both ways while a direct link comes up, fails
+or is lost. The link is a stand-in over TCP. With `PWRAGENT_LINK` set to a folder
+that has `libpwragent_link.a` for this Mac (`cargo build --release` in `link/`) and
+`PWR_LINK_BIN` to the desktop's `pwr-link`, it is QUIC on both ends. `cargo test`
+in `link/` checks the library alone. CI has no access to `pwr-link` and runs none
+of this. `scripts/connect-iphone-relay.test.ts` runs like the other Simulator
 tests, with the real app: no Cloudflare sign-in, a sign-in to Connect in Settings,
 a thread, a cold start and a revocation. Only the browser step is replaced. Both
 also run against the real service: start `pnpm run connect:dev` in a PwrApps
-checkout and set `PWRAPPS_CHECKOUT` to its path. They cannot cover the system's
+checkout and set `PWRAPPS_CHECKOUT` to its path. With `PWR_LINK_BIN` the Simulator
+test also moves the open thread to QUIC, on this Mac's loopback. They cannot cover the system's
 sign-in sheet, a mobile network or a physical iPhone.
 
 The owner storage test measured three

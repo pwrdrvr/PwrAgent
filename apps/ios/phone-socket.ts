@@ -23,12 +23,16 @@ export class PhoneSocket extends EventTarget implements ViewerSocket {
   private closed = false;
   private sent = 0;
   bufferedAmount = 0;
+  /** The path that carries the records now, where it is a direct one. */
+  path?: string;
+  direct?: ViewerSocket["direct"];
+  private signal?: (attempt: number, payload: Uint8Array) => void;
   /** The computer proved who it is and then closed because it removed this iPhone. */
   removed = false;
 
-  constructor(private readonly host: Computer, private readonly signal: AbortSignal) {
+  constructor(private readonly host: Computer, private readonly life: AbortSignal) {
     super();
-    signal.addEventListener("abort", this.close, { once: true });
+    life.addEventListener("abort", this.close, { once: true });
   }
 
   private call(action: string, extra: Record<string, string> = {}) {
@@ -45,7 +49,16 @@ export class PhoneSocket extends EventTarget implements ViewerSocket {
         : { host: hostname, team, interactive: interactive ? "yes" : "no" });
       // Swift may have opened it before it heard that nobody waits any more.
       if (this.closed) void this.call("close").catch(() => {});
-      return state;
+      if (state !== "ready:direct") return state;
+      // Swift looks for the link. Its setup messages go through the session.
+      this.direct = {
+        ready: send => {
+          this.signal = send;
+          void this.call("direct").catch(this.close);
+        },
+        receive: (attempt, payload) => { void this.call("signal", { attempt: String(attempt), data: to64(payload) }).catch(() => {}); },
+      };
+      return "ready";
     }, { interactive, computer: id, refusals, pairing, stopped: () => this.closed });
     return opened !== undefined && !this.closed;
   }
@@ -53,7 +66,7 @@ export class PhoneSocket extends EventTarget implements ViewerSocket {
   close = () => {
     if (this.closed) return;
     this.closed = true;
-    this.signal.removeEventListener("abort", this.close);
+    this.life.removeEventListener("abort", this.close);
     void this.call("close").catch(() => {});
     this.dispatchEvent(new Event("close"));
   };
@@ -74,8 +87,12 @@ export class PhoneSocket extends EventTarget implements ViewerSocket {
     this.reading = true;
     try {
       while (!this.closed) {
-        const data = from64(await this.call("next")).buffer;
-        if (!this.closed) this.dispatchEvent(new MessageEvent("message", { data }));
+        const next = await this.call("next"), [kind, first, second] = next.split(":");
+        if (this.closed) return;
+        if (kind === "direct") this.path = first;
+        // Without a session to carry it, the link gives up by itself.
+        else if (kind === "signal") try { this.signal?.(Number(first), from64(second)); } catch { /* It tries again. */ }
+        else this.dispatchEvent(new MessageEvent("message", { data: from64(next).buffer }));
       }
     } catch (error) {
       // The second message goes out only once the computer's pinned key has

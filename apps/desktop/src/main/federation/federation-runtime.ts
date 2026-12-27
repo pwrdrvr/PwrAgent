@@ -2076,7 +2076,10 @@ export class DesktopFederationRuntime {
         paired: () => this.pinnedIdentities(answers, upstream),
         answer: async (join, signal) => openRelay(join, { ...carrier, identity: await carrier.keys.loadOrCreate() }, signal),
         // Only a gateway has phones. A change of this setting restarts Federation, which ends their sessions.
-        phones: () => answers && pwrdrvrConnectPhones ? this.phoneIngress : undefined,
+        phones: () => {
+          const ingress = answers && pwrdrvrConnectPhones ? this.phoneIngress : undefined;
+          return ingress && { ...ingress, answer: (key, join, signal) => ingress.answer(key, join, signal, carrier.quic) };
+        },
         online: () => {
           if (this.client || this.stopping) return;
           // Signing in can add a route after a Cloudflare-only walk parked.

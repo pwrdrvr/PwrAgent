@@ -21,6 +21,7 @@ import { PwrDrvrConnect } from "../apps/desktop/src/main/federation/pwrdrvr-conn
 import { Pwf3IdentityKeyStore } from "../apps/desktop/src/main/federation/pwf3-identity-key-store";
 import { generateFederationIdentityKeyPair } from "../packages/federation/src/federation-identity";
 import { ConnectBridge } from "../packages/federation/src/pwf3-transport/connect-bridge";
+import type { PipeOutcome } from "../packages/federation/src/pwf3-quic/record-pipe";
 import { PhoneRelay } from "../packages/federation/src/pwf3-transport/phone-relay";
 import { phoneGatewayTag } from "../packages/federation/src/pwr-connect/phone";
 
@@ -33,6 +34,9 @@ type Owner = ConstructorParameters<typeof ConnectReads>[0];
 
 /** A PwrApps checkout with its dependencies: then the real service answers, started there by `pnpm run connect:dev`. */
 const checkout = process.env.PWRAPPS_CHECKOUT;
+
+/** The desktop's `pwr-link`. Then the app is built with its own, and the session has to move to QUIC. */
+const program = process.env.PWR_LINK_BIN;
 
 test("an iPhone without a Cloudflare sign-in reaches its computer through Connect", { timeout: 600000 }, async t => {
   const fake = checkout ? undefined : await fakePwrDrvrConnect();
@@ -67,7 +71,9 @@ test("an iPhone without a Cloudflare sign-in reaches its computer through Connec
   } as unknown as Owner);
   let key: Buffer | undefined, removed = false;
   const refreshers = new Set<() => void>(), life = new AbortController(), keys = () => key && !removed ? [key] : [];
+  const pipes: PipeOutcome[] = [], up = () => pipes.filter(outcome => "path" in outcome).length;
   const relay = new PhoneRelay({
+    observePipe: outcome => { pipes.push(outcome); },
     identity, origin: "null", signal: life.signal, dashboard: true, handle: reads.handle, closed: reads.closed, connected: new ConnectBridge().phone,
     local: {
       pins: () => keys().map(raw => ({ id: "device-" + raw.toString("base64url"), key: raw, scopes: 15n })),
@@ -84,7 +90,7 @@ test("an iPhone without a Cloudflare sign-in reaches its computer through Connec
     name: "Studio", roles: ["host", "viewer"], identityPrivateKeyPem: privateKeyPem, trusted: () => false, paired: () => new Set(),
     answer: () => Promise.reject(new Error("unused")), online() {},
     phones: () => ({ tag: phoneGatewayTag(identity.key), keys: () => keys().map(raw => raw.toString("base64url")),
-      answer: (phone, join, signal) => relay.answer(phone, join, signal) }),
+      answer: (phone, join, signal) => relay.answer(phone, join, signal, program ? { command: [program], loopback: true } : undefined) }),
   });
   await connect.signIn();
 
@@ -146,6 +152,11 @@ test("an iPhone without a Cloudflare sign-in reaches its computer through Connec
         let (answer, _) = try await URLSession.shared.data(from: ask.url!)
         self.settle(.success(String(decoding: answer, as: UTF8.self)))
       }`);
+  if (program) {
+    cpSync("apps/ios/link", join(app, "link"), { recursive: true, filter: source => !source.endsWith("/target") });
+    // Cargo builds it once for all runs.
+    process.env.PWRAGENT_LINK_TARGET = resolve("apps/ios/link/target");
+  }
   if (old) edit("PwrAgent.xcodeproj/project.pbxproj", "IPHONEOS_DEPLOYMENT_TARGET = 18.0", "IPHONEOS_DEPLOYMENT_TARGET = 17.0");
   buildSync({ entryPoints: ["apps/ios/client.ts"], bundle: true, platform: "browser", target: "safari17", outfile: join(app, "Web/client.js"),
     define: { "window.webkit.messageHandlers.phone": "testPhone" },
@@ -199,7 +210,9 @@ test("an iPhone without a Cloudflare sign-in reaches its computer through Connec
     ` } });
   const output = join(dir, "DerivedData");
   tool("xcodebuild", "-quiet", "-project", join(app, "PwrAgent.xcodeproj"), "-scheme", "PwrAgent", "-configuration",
-    "Debug", "-destination", "id=" + device, "-derivedDataPath", output, "-jobs", "4", "build");
+    "Debug", "-destination", "id=" + device, "-derivedDataPath", output, "-jobs", "4",
+    // Both ends are on this Mac, where some new UDP sockets get no traffic between its own addresses.
+    ...(program ? ["PWRAGENT_DIRECT_QUIC=YES", "PWRAGENT_DIRECT_CONDITION_YES=PWRAGENT_DIRECT PWRAGENT_LOOPBACK"] : []), "build");
   const product = join(output, "Build/Products/Debug-iphonesimulator/PwrAgent.app");
   const bundle = tool("plutil", "-extract", "CFBundleIdentifier", "raw", join(product, "Info.plist"));
   sim("install", device, product);
@@ -229,11 +242,28 @@ test("an iPhone without a Cloudflare sign-in reaches its computer through Connec
   // The app ends, and starts again with nothing but its Keychain.
   sim("terminate", device, bundle);
   await sleep(1000);
-  const from = Date.now();
+  const from = Date.now(), before = up();
   start();
   await ask("see", { text: "^[\\s\\S]*Up to date" });
   console.log("Cold start to a current thread through the relay (ms):", Date.now() - from);
   shot("cold-start");
+
+  if (program) {
+    // The session moves below the open thread, which must not notice.
+    const room = fake?.rooms.at(-1);
+    for (let wait = 0; up() === before; wait++) { assert.ok(wait < 200, "no direct link: " + JSON.stringify(pipes)); await sleep(100); }
+    await sleep(1000);
+    const relayed = room?.frames;
+    messages.push({ id: "m6", role: "user", text: "One more step, sent over QUIC." });
+    await ask("back");
+    await ask("open", { title: "Compare the builds" });
+    await ask("see", { text: "One more step, sent over QUIC" });
+    shot("direct");
+    console.log("Direct links:", JSON.stringify(pipes), "relay frames after the move:", (room?.frames ?? 0) - (relayed ?? 0));
+    // The thread has a session of its own. Closing it takes one frame that names the reason.
+    if (room) assert.ok(room.frames <= relayed! + 1);
+    assert.equal(pipes.some(outcome => "failed" in outcome), false);
+  }
 
   // The computer removes this iPhone while it is connected.
   removed = true;

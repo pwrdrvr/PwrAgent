@@ -101,58 +101,153 @@ private final class Straight: NSObject, URLSessionWebSocketDelegate {
 }
 
 /// One session's socket. It carries PWF3 records once both devices are there.
+///
+/// A direct link can take over below the same records, in the way of
+/// `packages/federation/src/pwf3-quic/record-pipe.ts`: the computer moves first
+/// and sends one marker as its last frame here, and then this iPhone does the
+/// same. The session goes on unchanged, so nothing is sent again. The socket
+/// stays open, because only the service can say that a device was removed there.
 @MainActor
 final class ConnectRelay {
+  /// What the page gets, in order.
+  enum Item: Equatable {
+    case record(Data)
+    /// A setup message of one attempt at a direct link. Empty ends the attempt.
+    case signal(Int, Data)
+    /// The direct path in use now.
+    case direct(String)
+  }
+
   nonisolated static let recordLimit = 65559
   private static let keepalive = 30.0
+  private static let marker = Data([1])
+  /// After each failure. UDP that is blocked here stays blocked until the network changes.
+  private static let waits = [1.0, 5, 20, 60, 300]
   /// Runs once, when this side is done with the session.
   var closed: (() -> Void)?
   private let socket: URLSessionWebSocketTask
   private var pace: RelayPace
   private var heard = true
-  private var over: ConnectFailure?
+  private var over: Error?
   private var pings: Task<Void, Never>?
   private let started = clock.now
 
-  init(_ socket: URLSessionWebSocketTask, bytesPerSecond: Double) {
+  private var items: [Item] = []
+  private var reader: CheckedContinuation<Item, Error>?
+  private var reading: Task<Void, Never>?
+
+  private enum Way { case relay, marked, direct }
+  private let direct: StartDirect?
+  private let servers: Data
+  private var link: DirectLink?
+  private var attempt = 0, failures = 0
+  private var trying: Task<Void, Never>?
+  private var allowed = false, up: String?, asked = false, writing = false
+  private var outbound = Way.relay, inbound = Way.relay
+  private var sending: CheckedContinuation<Void, Error>?
+
+  /// `servers`: the service's own, as JSON for the link.
+  init(_ socket: URLSessionWebSocketTask, bytesPerSecond: Double, direct: StartDirect? = nil, servers: Data = Data("[]".utf8)) {
     self.socket = socket
+    self.direct = direct
+    self.servers = servers
     pace = RelayPace(bytesPerSecond: bytesPerSecond, now: 0)
     socket.maximumMessageSize = 131072
     socket.resume()
   }
 
+  /// Whether this build can look for a direct link at all.
+  var offersDirect: Bool { direct != nil }
+
   /// Frames to an absent peer are dropped, so the page may not start before this.
   func ready(within seconds: Double) async throws {
     let deadline = Task { [weak self] in
       try await Task.sleep(for: .seconds(seconds))
-      self?.finish(.noAnswer)
+      self?.finish(ConnectFailure.noAnswer)
     }
     defer { deadline.cancel() }
     try await withTaskCancellationHandler {
       // The computer speaks only after this iPhone has.
       guard try await read(untilPresent: true) == nil else { throw stop(.invalid) }
-    } onCancel: { Task { @MainActor in self.finish(.cancelled) } }
+    } onCancel: { Task { @MainActor in self.finish(ConnectFailure.cancelled) } }
     if let over { throw over }
     pings = Task { [weak self] in
       while true {
         do { try await Task.sleep(for: .seconds(Self.keepalive)) } catch { return }
         guard let self, self.over == nil else { return }
         // A service that went silent could not say that a device was revoked.
-        guard self.heard else { return self.finish(.ended) }
+        guard self.heard else { return self.finish(ConnectFailure.ended) }
         self.heard = false
         self.socket.send(.string("ping")) { _ in }
       }
     }
   }
 
+  // MARK: Records
+
+  /// The page sends one record at a time.
   func send(_ data: Data) async throws {
+    if let over { throw over }
+    guard !writing, sending == nil else { throw stop(.invalid) }
+    if outbound == .direct {
+      return try await withCheckedThrowingContinuation { done in
+        sending = done
+        if link?.send(data) != true { finish(ConnectFailure.ended) }
+      }
+    }
+    writing = true
     let wait = pace.take(data.count, now: (clock.now - started) / .seconds(1))
     if wait > 0 { try await Task.sleep(for: .seconds(wait)) }
     if let over { throw over }
     do { try await socket.send(.data(data)) } catch { throw over ?? error }
+    writing = false
+    move()
   }
 
-  func next() async throws -> Data { try await read(untilPresent: false)! }
+  /// The page asks for one item at a time, which holds the computer back.
+  func next() async throws -> Item {
+    if !items.isEmpty { return items.removeFirst() }
+    if let over { throw over }
+    guard reader == nil else { throw stop(.invalid) }
+    return try await withCheckedThrowingContinuation { done in
+      reader = done
+      pull()
+    }
+  }
+
+  private func give(_ item: Item) {
+    guard over == nil else { return }
+    if let reader {
+      self.reader = nil
+      reader.resume(returning: item)
+    } else { items.append(item) }
+  }
+
+  private func pull() {
+    guard over == nil else { return }
+    if inbound == .direct {
+      if reader != nil, !asked, let link {
+        asked = true
+        link.read()
+      }
+    }
+    // Once the records come another way, only an end can still arrive here.
+    guard reading == nil, reader != nil || inbound != .relay else { return }
+    reading = Task { [weak self] in
+      guard let self else { return }
+      let data: Data
+      do { data = try await self.read(untilPresent: false)! } catch { return self.finish(error) }
+      self.reading = nil
+      if data == Self.marker, self.inbound == .relay {
+        // Its records go on over a link that this side does not have any more.
+        guard self.link != nil else { return self.finish(ConnectFailure.ended) }
+        self.inbound = .marked
+        self.settle()
+      } else if data.count <= Self.marker.count || self.inbound != .relay { return self.finish(ConnectFailure.invalid) }
+      else { self.give(.record(data)) }
+      self.pull()
+    }
+  }
 
   private func read(untilPresent: Bool) async throws -> Data? {
     while true {
@@ -161,8 +256,9 @@ final class ConnectRelay {
         if let over { throw over }
         // 4401 to 4429 are the service's own reasons. Anything else is the network.
         let known = socket.closeCode != .invalid
-        finish(.ended)
-        throw known ? ConnectFailure.ended : error
+        let why: Error = known ? ConnectFailure.ended : error
+        finish(why)
+        throw why
       }
       if let over { throw over }
       heard = true
@@ -188,14 +284,111 @@ final class ConnectRelay {
     }
   }
 
+  // MARK: The direct link
+
+  /// The computer can do it too. The page says so once the session is proved.
+  func allowDirect() {
+    guard !allowed, direct != nil else { return }
+    allowed = true
+    again()
+  }
+
+  /// Another network can have what this one did not.
+  func networkChanged() {
+    failures = 0
+    guard allowed, link == nil else { return }
+    again()
+  }
+
+  func signal(_ from: Int, _ message: Data) {
+    guard from == attempt, let link else { return }
+    // The computer gave this attempt up.
+    if message.isEmpty { lost() } else { link.signal(message) }
+  }
+
+  private func again() {
+    guard over == nil, let direct else { return }
+    trying?.cancel()
+    let wait = Self.waits[min(failures, Self.waits.count - 1)]
+    trying = Task { [weak self] in
+      do { try await Task.sleep(for: .seconds(wait)) } catch { return }
+      guard let self, self.over == nil, self.link == nil else { return }
+      self.attempt += 1
+      let now = self.attempt
+      self.link = direct(self.servers) { [weak self] event in
+        guard let self, self.over == nil, self.attempt == now, self.link != nil else { return }
+        self.handle(event)
+      }
+    }
+  }
+
+  private func handle(_ event: DirectEvent) {
+    switch event {
+    case .signal(let message): give(.signal(attempt, message))
+    case .up(let path):
+      up = path
+      settle()
+    case .path(let path):
+      up = path
+      if inbound == .direct { give(.direct(path)) }
+    case .record(let data):
+      asked = false
+      give(.record(data))
+      pull()
+    case .sent:
+      let done = sending
+      sending = nil
+      done?.resume()
+    case .ended:
+      give(.signal(attempt, Data()))
+      lost()
+    }
+  }
+
+  /// Harmless until a direction has moved. After that, records can be missing.
+  private func lost() {
+    link?.stop()
+    link = nil
+    up = nil
+    if inbound != .relay || outbound != .relay { return finish(ConnectFailure.ended) }
+    failures += 1
+    again()
+  }
+
+  /// The computer sent its last frame here, and the link is up.
+  private func settle() {
+    guard inbound == .marked, let up else { return }
+    inbound = .direct
+    give(.direct(up))
+    pull()
+    move()
+  }
+
+  /// Only between two records. The marker says that no other follows it here.
+  private func move() {
+    guard over == nil, !writing, outbound == .relay, inbound == .direct else { return }
+    outbound = .direct
+    socket.send(.data(Self.marker)) { _ in }
+  }
+
+  // MARK: The end
+
   private func stop(_ why: ConnectFailure) -> ConnectFailure {
     finish(why)
     return why
   }
 
-  private func finish(_ why: ConnectFailure) {
+  private func finish(_ why: Error) {
     guard over == nil else { return }
     over = why
+    items = []
+    trying?.cancel()
+    link?.stop()
+    link = nil
+    reader?.resume(throwing: why)
+    reader = nil
+    sending?.resume(throwing: why)
+    sending = nil
     // A close with a code that lands in the handshake can leave the connection open.
     if let pings {
       pings.cancel()
@@ -205,7 +398,7 @@ final class ConnectRelay {
     closed = nil
   }
 
-  func close() { finish(.cancelled) }
+  func close() { finish(ConnectFailure.cancelled) }
 }
 
 /// This iPhone's one account at the Connect service.
@@ -248,6 +441,8 @@ final class ConnectAccount {
   /// Server time minus this iPhone's.
   private var offset = 0.0
   private var quietUntil = clock.now
+  /// How to look for a direct link. Absent in a build without QUIC.
+  var direct = Direct.start
   /// Told when a session of this account must not go on.
   var signedOut: (() -> Void)?
 
@@ -542,7 +737,8 @@ final class ConnectAccount {
       guard let relay = join["relay"] as? [String: Any], let rate = relay["bytesPerSecond"] as? Double, rate > 0,
         let frame = relay["maxFrameBytes"] as? Int, frame >= ConnectRelay.recordLimit else { throw ConnectFailure.limit }
       try Task.checkCancellation()
-      let socket = ConnectRelay(web.webSocketTask(with: url, protocols: ["pwrconnect.session.v1", "pwrconnect-ticket." + ticket]), bytesPerSecond: rate)
+      let socket = ConnectRelay(web.webSocketTask(with: url, protocols: ["pwrconnect.session.v1", "pwrconnect-ticket." + ticket]), bytesPerSecond: rate,
+        direct: direct, servers: Self.stun(join["iceServers"]))
       do { try await socket.ready(within: Self.offerSeconds) } catch {
         socket.close()
         throw error
@@ -553,6 +749,14 @@ final class ConnectAccount {
       end()
       throw Task.isCancelled ? ConnectFailure.cancelled : error
     }
+  }
+
+  /// The service's servers that only tell this iPhone its own address. Where UDP
+  /// needs a server to forward it, the relay already does that.
+  private static func stun(_ value: Any?) -> Data {
+    let urls = (value as? [[String: Any]] ?? []).flatMap { $0["urls"] as? [String] ?? ($0["urls"] as? String).map { [$0] } ?? [] }
+      .filter { $0.hasPrefix("stun:") }
+    return (try? JSONSerialization.data(withJSONObject: urls.isEmpty ? [] : [["urls": urls]])) ?? Data("[]".utf8)
   }
 
   private func offered(_ tag: String, _ phone: Curve25519.Signing.PrivateKey) async throws -> [String: Any] {
