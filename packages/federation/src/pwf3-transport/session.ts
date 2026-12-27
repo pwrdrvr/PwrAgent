@@ -816,6 +816,11 @@ export class Session {
         } else if (frame.frameType === 2 || frame.frameType === 5) {
           const rpc = this.running.get(frame.streamId);
           if (rpc?.task.signal.aborted) return complete?.(false);
+          if (rpc?.native?.method === "domain.read" && !this.mux.canQueueReadReply(frame.payload.length)) {
+            // Fail this read before Mux.push would close the whole link.
+            complete?.(false);
+            return this.abortReply(frame.streamId, E.ERR_OVERLOADED_BUSY);
+          }
           if (rpc?.native && !responseValid(rpc.native, frame, rpc)) {
             rpc.task.abort();
             complete?.(false);

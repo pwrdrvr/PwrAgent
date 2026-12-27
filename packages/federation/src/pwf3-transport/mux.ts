@@ -327,6 +327,14 @@ export class Mux {
     return this.lanes[3]!.bytes + payloadBytes + PWF3_HEADER_BYTES <= connectionLimit - streamLimit;
   }
 
+  // Concurrent reads can each have a chunk waiting on the same writer.
+  // Leave a window for small siblings and errors, reserving the last
+  // half of that window for terminal errors even under small-read load.
+  canQueueReadReply(payloadBytes: number) {
+    const reserve = payloadBytes > 32 * 1024 ? streamLimit : streamLimit / 2;
+    return this.lanes[2]!.bytes + payloadBytes + PWF3_HEADER_BYTES <= connectionLimit - reserve;
+  }
+
   push(frame: Pwf3Frame, queued: number, required = 0n, complete?: Item["complete"], publication?: AbortSignal, consumed?: () => void, routed?: boolean) {
     if (publication?.aborted) return complete?.(false);
     const bytes = unwrap(Pwf3Codec.encode(frame, this.codec));
