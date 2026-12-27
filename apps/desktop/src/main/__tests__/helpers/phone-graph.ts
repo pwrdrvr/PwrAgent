@@ -4,6 +4,7 @@ import { expect, onTestFinished, vi } from "vitest";
 import type { Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { body } from "@pwragent/federation/pwf3-navigation/wire";
 import { Pwf3PeerRole } from "@pwragent/shared/contracts/pwf3";
+import { DesktopFederationRuntime } from "../../federation/federation-runtime";
 import { ConnectReads } from "../../federation/connect-reads";
 import type { ConnectLinksPort } from "../../federation/connect-links";
 import { connectPhone, phoneIdentity, type PhoneTransport } from "./connect-phone";
@@ -47,11 +48,22 @@ class PhoneWire implements PhoneTransport {
 /** Real viewer, phoneOptions, encrypted Sessions, gateway handlers and owner
  * adapters. Provider effects/receipt storage, the outer Access result and the
  * preview handoff port are controlled. No UI or physical device is exercised. */
-export async function phoneGraph(scheduler: fc.Scheduler, owners = 2) {
+export async function phoneGraph(scheduler: fc.Scheduler, owners = 2, preview = false) {
   const clock = createSimulatedClock();
-  const t = await topology(gatewayId, Array.from({ length: owners }, (_, n) => ownerId(n)));
+  const t = await topology(gatewayId, Array.from({ length: owners }, (_, n) => ownerId(n)), undefined, preview);
   t.reads.dispose();
   const bridge = t.gateway.connectBridge;
+  const runtime = preview ? new DesktopFederationRuntime() : undefined;
+  const legacy = vi.fn(() => { throw new Error("Unexpected legacy RPC"); });
+  const directory = { stale: false };
+  if (runtime) Object.assign(runtime, {
+    application: t.gateway.app, localInstanceId: t.gateway.id, rpcFor: legacy,
+    visiblePeers: () => t.owners.map(owner => ({ id: owner.id, status: "connected",
+      capabilities: owner.preview ? ["service_forward_v1", "service_forward_v2"] : [],
+      receiverPermissions: directory.stale ? undefined : owner.permissions })),
+    viewerCapabilitiesFor: (id: string) => t.owners.find(owner => owner.id === id)?.preview
+      ? ["service_forward_v1", "service_forward_v2"] : [],
+  });
   const openedLinks: string[] = [];
   const openedRequests: Parameters<ConnectLinksPort["open"]>[1][] = [];
   const closedLinks: string[] = [];
@@ -62,6 +74,7 @@ export async function phoneGraph(scheduler: fc.Scheduler, owners = 2) {
       return typeof target !== "string" && (target.grant & 7) === 7;
     },
     async open(device, request, signal) {
+      if (runtime) return runtime.openPhoneLink(device, request, signal);
       await scheduler.schedule(Promise.resolve(), "preview backend admission");
       signal.throwIfAborted();
       openedLinks.push(device);
@@ -175,6 +188,7 @@ export async function phoneGraph(scheduler: fc.Scheduler, owners = 2) {
     for (const active of phones) active.close();
     for (const hop of links) hop.close();
     gatewayReads.dispose();
+    runtime?.stop();
     stopPolicy();
     for (const stop of stops) stop();
     clock.restore();
@@ -182,7 +196,7 @@ export async function phoneGraph(scheduler: fc.Scheduler, owners = 2) {
   onTestFinished(close);
   const phone = await dial();
   return {
-    ...t, phone, phones, links, frames, traffic, reads, clock, settle, until, dial, close, openedLinks, openedRequests, closedLinks,
+    ...t, runtime, legacy, directory, phone, phones, links, frames, traffic, reads, clock, settle, until, dial, close, openedLinks, openedRequests, closedLinks,
     scheduleWith(next: fc.Scheduler) { scheduler = next; },
     async subscribed(active: Phone, owner: string, after = 0) {
       let id = 0;

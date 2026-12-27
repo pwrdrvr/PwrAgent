@@ -22,13 +22,14 @@ ports. The owner oracle is a separate ordered set of accepted request texts;
 after each operation it is compared with the effect log. The receipt table is
 not the durable production database. Each generated invocation, including a
 shrink, resets the oracle, effect log and receipt table after the previous
-case's pending relay work drains. The preview probe uses the real
-`ConnectLinks` handler with a controlled `open` port. It proves request decoding,
-phone-grant enforcement and handoff only. It bypasses
-`DesktopFederationRuntime.openPhoneLink`/`forwardLink`, so it does **not** prove
-owner forwarding permission, named-port validation or a usable localhost
-preview. Those production paths are covered separately by `connect-links.test.ts`;
-combining them with this graph remains a gap. No Agent CLI, live account, native app, physical
+case's pending relay work drains. The original preview handoff probe stays
+separate from `pwf3-phone-preview.test.ts`, which mounts `bindDesktopEngine`,
+`DesktopThreadServices`, a temporary SQLite command-receipt store, the real
+`openPhoneLink`/`forwardLink`, `LinkPage` and a loopback HTTP server. Only the
+Swift listener bridge and backend thread/named-port inventory are controlled.
+The same permission object controls owner command admission and service access.
+The phone mask stays 7 (or read-only 3); only the selected owner/gateway link
+has mask 135, while unrelated links stay 7. No Agent CLI, live account, native app, physical
 phone, Cloudflare path, or owner-process crash is exercised.
 
 `connect-phone.ts` supplies the existing production viewer fixture. Its new
@@ -88,7 +89,7 @@ phone capabilities land; do not add desktop identity or broader grants.
 | Git status | Delegated `domain.read` rejected before send | No Git status screen |
 | Git squash merge | Delegated command rejected before send | A merge to-do action is a different operation |
 | PTY open | Delegated command rejected before send | No terminal screen |
-| Localhost preview gateway handoff only | `connect.link` decodes and reaches a controlled port; read-only pairing denied. Owner forwarding policy is **not tested here** | `LinkPage` exists; no usable-preview claim |
+| Localhost preview | Separate handoff and real HTTP graph results: named port succeeds; unnamed port, shared disabled permission, stale directory authority and read-only phone refuse | Real `LinkPage`; Swift listener is simulated, no WebKit/device claim |
 | Generic TCP open | Delegated command rejected before send | No arbitrary TCP UI |
 
 ## Failure evidence
@@ -143,7 +144,8 @@ Physical-device evidence remains in PWR-913.
 
 ## Verification commands
 
-The default targeted run passed 164 tests across nine files: the three new
+The default targeted run passed 165 tests across ten files: the real preview
+companion and the three new
 phone graph files, the full graph contract gate, `connect-v5-create-and-todos`,
 `connect-computers.oracle`, `connect-dashboard-resume.dst`,
 `connect-threads.oracle`, and `connect-links`.
@@ -154,3 +156,35 @@ Required checks passed: `pnpm lint:property-budget`, `pnpm lint:oxlint`,
 `pnpm lint:oxlint:typed`, `pnpm typecheck` (including iOS), and
 `pnpm lint:boundaries`. CPU checkouts and explicit four-worker/thread budgets
 bounded these runs.
+
+## Production preview extension
+
+The fixed scenario reads the exact 49,152-byte HTTP response, replaces only
+its owner link while the phone stays connected, rejects a valid old-page push,
+and opens a replacement page. Closing the old handle late does not damage the
+new page: three HTTP reads complete, exactly three owner HTTP hits. An unnamed
+port and disabled permission (both directory-visible and stale-directory cases)
+open zero sockets; stale authority never reaches the service declaration.
+The actual base reports 1028 for these preview refusals. PWR-1058 / PR #5919's
+distinct refusal outcomes are deliberately not imported.
+
+After closing pages there are zero lease holders, unrelated owner port checks,
+legacy RPCs, pending relay calls and residual phone socket listeners. The first
+HTTP exchange, excluding page-open setup, used 583 phone bytes up and 49,634
+down. A local `PWR_PHONE_PREVIEW_SCALING=1` sweep varies owner count 2/4/8 and
+HTTP body size 12,288/24,576/49,152 independently and together; CI keeps one
+2-owner, 49,152-byte case. The existing 500-case ordering oracle and seven
+owner/burst notification measurements remain separate results.
+
+The coordinator's three additional lost-answer/step schedules across receipt
+and iOS branches are integration evidence recorded in PWR-1047. They are not
+checked-in coverage here and do not require stacking those unrelated PRs.
+
+Across 2/4/8 owners, a 12,288-byte body cost 465 bytes up and 12,670 down.
+Bodies of 24,576 and 49,152 bytes cost 465/24,958 and 583/49,634 up/down,
+respectively; scaling both dimensions produced the same body-dependent counts.
+Deleting only the production `threadNamesPort` eligibility condition made the
+unnamed-port assertion fail (open resolved instead of refusing). Restoring the
+exact source restored the passing test. Full verification passed 165 tests,
+500 oracle cases, both seven-row scaling sweeps, typecheck, both lint passes,
+property-budget and dependency-boundary checks.
