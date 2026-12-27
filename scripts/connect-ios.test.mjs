@@ -1463,7 +1463,7 @@ it("lists and runs to-dos on the computer that has them, once", async () => {
   expect(card("remote-a").textContent).toContain("Laptop");
   // The gateway may only read this computer, so its card has no controls.
   expect(card("remote-b").querySelector(".todo-act")).toBeNull();
-  expect(card("remote-b").textContent).toContain("Read-only");
+  expect(card("remote-b").textContent).toContain("This iPhone can read this, but not change it.");
   error = new ReadError(WireErrorCode.ERR_PEER_DISCONNECTED, undefined, true);
   card("remote-a").querySelector("button.primary").click();
   await tick(120000);
@@ -1731,7 +1731,8 @@ it.each([false, true])("updates dashboard delivery notices without an owner even
   if (!late) back();
   await tick();
   expect(notice()).toBeUndefined();
-  expect(dispatches(calls)).toBe(late ? 0 : 1);
+  // Leaving while the reply is being saved still sends it.
+  expect(dispatches(calls)).toBe(1);
 });
 
 it("explains a full pending reply store and keeps the next 16 KiB draft unsent", async () => {
@@ -2843,7 +2844,9 @@ it("dates a selected review from the owner, reconciles the list and drops it on 
   main.querySelector(".review").click();
   await tick();
   disconnect(ownerId);
-  expect(detail.querySelector("h1")).toBeNull();
+  // The open review keeps what was checked, and says that it is not live.
+  expect(detail.textContent).toContain("merged");
+  expect(document.getElementById("detail-status").textContent).toContain("Not connected");
   expect(main.textContent).not.toContain(new Date(observed).toLocaleString());
 });
 
@@ -2862,9 +2865,12 @@ it("does not mask a subsequent merge with a checked open observation", async () 
   merged = true;
   invalidate();
   await tick(650);
+  // It stays open, and shows the merge.
+  expect(document.getElementById("detail").hidden).toBe(false);
+  expect(document.getElementById("detail-main").textContent).toContain("merged");
+  document.getElementById("back").click();
   expect(main.textContent).not.toContain("open");
   expect(main.textContent).toContain("merged");
-  expect(main.textContent).toContain("Last check unknown");
 });
 
 it.each(["during", "after"])("shows live failing checks arriving %s verification even on an open review", async timing => {
@@ -2874,7 +2880,7 @@ it.each(["during", "after"])("shows live failing checks arriving %s verification
   const { main, tick, invalidate } = await phone({ navigation: 4, width: 1,
     page: async (page, _, id, key) => {
       if (key) await gate.promise;
-      page.get(6)[0].set(21, [new Map(pr).set(6, key ? "passing" : checks)]);
+      page.get(6)[0].set(21, [new Map(pr).set(6, key && checks === "pending" ? "passing" : checks)]);
       if (key) page.set(10, tuple(100));
       return page;
     } });
@@ -2895,9 +2901,13 @@ it.each(["during", "after"])("shows live failing checks arriving %s verification
   await tick(650);
   gate.resolve();
   await tick();
+  if (timing === "during") {
+    // The review that is open checks again, and shows what it finds.
+    expect(document.getElementById("detail-main").textContent).toContain("failing");
+    document.getElementById("back").click();
+  }
   expect(document.getElementById("title").textContent).toBe("Reviews");
   expect(main.querySelector(".review").textContent).toContain("failing");
-  expect(main.querySelector(".review").textContent).toContain("Last check unknown");
   [...document.querySelectorAll("#filters button")].find(node => node.textContent === "Needs action").click();
   expect(main.querySelector(".review").textContent).toContain("failing");
 });
@@ -3529,6 +3539,30 @@ it.each([WireErrorCode.ERR_SCOPE_DENIED, WireErrorCode.ERR_AUTH_FAILED, WireErro
     await tick(5000);
     expect(opens()).toBe(2);
   });
+
+it("lets a person go on looking through older threads when a short result cannot be scrolled", async () => {
+  const { main, tick, reads } = await phone({ width: 1, page(result, cursor) {
+    result.get(6)[0].set(1, "row-" + cursor).set(4, cursor === 25 ? "Needle" : "Hay " + cursor);
+    return result;
+  } });
+  Object.defineProperties(main, {
+    clientHeight: { value: 600 },
+    scrollHeight: { get: () => main.querySelectorAll(".thread").length * 60 },
+  });
+  const query = document.getElementById("query");
+  query.value = "Needle";
+  query.dispatchEvent(new window.Event("input", { bubbles: true }));
+  const on = () => [...main.querySelectorAll("button")].find(node => node.textContent.startsWith("Look"));
+  await tick(20_000);
+  const before = reads.length;
+  // The list stops looking by itself, but it does not end there.
+  expect([before < 20, on().textContent, on().disabled]).toEqual([true, "Look through older threads", false]);
+  for (let i = 0; i < 4 && !main.querySelector(".thread"); i++) {
+    on().click();
+    await tick(20_000);
+  }
+  expect(main.querySelector(".thread").textContent).toContain("Needle");
+});
 
 it("bounds automatic paging to one wave when an append pushes the anchor down", async () => {
   const { main, tick, reads } = await phone({ multiple: true, page(result, cursor, id) {
@@ -5419,7 +5453,7 @@ it("checks again on Back when the owner's change arrived while Resolve was open"
 });
 
 // The receipt is stored before the reply leaves. These stop it in between.
-async function stopBeforeDispatch(meanwhile, after) {
+async function stopBeforeDispatch(meanwhile, after, goes = ["First"]) {
   // The draft is saved after the receipt and before the dispatch.
   let gate, stored = false;
   const phone = await queueingPhone({ write(action, data) {
@@ -5438,7 +5472,7 @@ async function stopBeforeDispatch(meanwhile, after) {
   await phone.tick();
   await after?.();
   await phone.tick(500);
-  expect(phone.sent().map(({ text }) => text)).toEqual(["First"]);
+  expect(phone.sent().map(({ text }) => text)).toEqual(goes);
   return phone;
 }
 it("says that a stopped reply was not sent when a newer draft keeps it from going back", async () => {
@@ -5471,11 +5505,12 @@ it("keeps one copy of a reply when the operator leaves just before it goes out",
   }, async () => {
     back();
     digest.resolve();
-  });
+    // Leaving does not take it back.
+  }, ["First", "Second"]);
   thread("Task A").click();
   await tick(500);
   const copies = [document.querySelector("footer textarea").value, ...held().map(({ text }) => text)].filter(text => text === "Second");
-  expect({ copies, sent: sent().length }).toEqual({ copies: ["Second"], sent: 1 });
+  expect({ copies, sent: sent().length }).toEqual({ copies: ["Second"], sent: 2 });
 });
 
 it("keeps checking after the iPhone's clock is set back", async () => {

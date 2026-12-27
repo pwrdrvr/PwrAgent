@@ -169,7 +169,9 @@ with your answer, so a computer refuses an answer to a request that changed. The
 computer that has the thread decides and acts. A **Waiting on you** item is a request
 from a thread that another thread waits on. Read it here and reply in its thread.
 Releasing the wait instead is done on a computer. Leaving the app keeps the item
-open and what you filled in, in memory only.
+open and what you filled in, in memory only. So does going back to the list, or
+to the item's thread. An answer stays only with the question it was given to, and
+the phone says when the request changed meanwhile. Secrets are never kept.
 
 The list never passes a computer over in silence. It names each one that is offline,
 did not answer, does not let this iPhone in, or needs an update, and says nothing
@@ -211,7 +213,9 @@ and detail show the owner's observation time in the phone's local time zone.
 The phone keeps up to 100 observations per owner while browsing the dashboard.
 Use Check now to verify again. A failed check can show the prior observation.
 Older owners and unchecked list entries show Last check unknown. Browsing
-the list never polls individual reviews.
+the list never polls individual reviews. An open review stays open. It checks
+again when its pull request changes or the computer reconnects, and a merge
+that waits for you is on it.
 
 On NAVIGATION v5 owners with send access, the phone can start new threads
 (in Scratch or any owner-listed local project) from the dock or Projects
@@ -219,7 +223,18 @@ drawer, and view and act on open PwrAgent To-do cards (Start review, Merge
 PR with confirmation, Approve GitHub Actions deployment gates, Start thread
 with Full Access confirmation, Send message, checklist steps, and Dismiss)
 in Attention and inside each thread. Read-only phones can inspect open to-dos
-without executing actions.
+without executing actions. Attention lists threads that need you before to-dos.
+
+A thread shows what it waits for above its messages: each approval or question
+is one tap from the thread, and answering it comes back to the thread. Its
+to-dos are one line until you open them. A merge card says how its pull request
+stands. What an action did shows at the bottom of whatever screen you are on.
+A card keeps its question, its error and its command when the list draws again,
+and a repeated command carries the same ID, so it runs at most once.
+
+Leaving a thread right after Send, or a new thread before its first message is
+out, still sends the message over the dashboard's connection. A thread with an
+unsent reply is marked **Draft** in the list.
 
 The active screen refreshes on owner
 invalidations, including renames and rewinds. A scrolled transcript requires
@@ -424,6 +439,11 @@ used the retired tunnel without Access and cannot verify this flow.
 Chromium at iPhone sizes and saves screenshots. The page is the real one; only the
 computers are made up. Add `--webkit` to measure in Playwright's WebKit, which is
 closer to the iPhone and finds overflow that Chromium does not.
+
+`node scripts/ios-workflow-geometry.mjs` does the same for every other workflow:
+the lists, a thread, its to-dos, an approval, questions, a review and a merge, with
+larger text, a narrow phone and an open keyboard. It also takes `--webkit`, and
+`--source` measures an older page to compare.
 
 `scripts/connect-iphone-images.test.ts` runs the same way. It fills the
 Simulator's clipboard, sends UIKit's Paste action to the app and checks the

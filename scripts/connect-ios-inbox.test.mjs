@@ -266,7 +266,7 @@ it("repeats a lost answer under the same ID, and sends one answer for two taps",
   approve.click();
   await tick();
   expect(decided(fleet)).toHaveLength(1);
-  expect(detail.textContent).toContain("Couldn’t send your answer to Mini.");
+  expect(detail.textContent).toContain("Mini didn’t confirm your answer. It is safe to send it again.");
   await press("Approve once");
   const ids = decided(fleet).map(({ call }) => call.get(2));
   expect(ids).toHaveLength(2);
@@ -393,7 +393,7 @@ it("comes back to the open request with what was filled in, after the app was aw
   expect(document.getElementById("detail").hidden).toBe(true);
 });
 
-it("does not carry an answer over to a request that changed while the app was away", async () => {
+it("keeps an answer to the same question when its request changed while the app was away, and says so", async () => {
   const fleet = pair();
   const [, box] = fleet.machines, [entry] = box.items;
   entry.request = { ...entry.request, fields: [{ id: "why", label: "Why?", kind: "text" }] };
@@ -407,6 +407,14 @@ it("does not carry an answer over to a request that changed while the app was aw
   entry.version = 2;
   Object.defineProperty(document, "hidden", { configurable: true, value: false });
   document.dispatchEvent(new window.Event("visibilitychange"));
+  await tick(1000);
+  // The words are the person's own, and only they can send them.
+  expect(detail.querySelector("textarea").value).toBe("Old reason");
+  expect(detail.textContent).toContain("This changed while you were away. Read it again before you answer.");
+  // Another question under the same name takes no answer that was given to this one.
+  entry.version = 3;
+  entry.request = { ...entry.request, fields: [{ id: "why", label: "Why not?", kind: "text" }] };
+  fleet.change(box);
   await tick(1000);
   expect(detail.querySelector("textarea").value).toBe("");
 });

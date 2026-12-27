@@ -19,6 +19,7 @@ import {
   connectImageVersion, connectInboxVersion, connectLaunchVersion, connectSteerVersion, createdSetupFailureField, workingField,
 } from "../../packages/federation/src/pwf3-transport/connect-route";
 import type { OpenReview, ReviewLink } from "./forge-links";
+import { operatorTodoItemKey } from "../../packages/shared/src/contracts/operator-requests";
 import { LinkPage, loopbackLink, type LoopbackLink } from "./links";
 import { messageArticle } from "./transcript";
 import { composerCap, grow, pillLabel, receiptLine, SEND_ARC, SEND_ARROW, sendBlocker, type Icon, type Tone } from "./composer";
@@ -33,10 +34,13 @@ import { belongs, combine, pairedWith, serves, through } from "./combined";
 import { TodoReads } from "./todo-reads";
 import { InboxScreen, type InboxReturn } from "./inbox";
 import { InboxReads, type InboxRoute } from "./inbox-reads";
+import { ThreadStrip } from "./thread-strip";
+import { hideToast, toast } from "./toast";
+import { mergeState, renderTodoCard, reviewFor } from "./todo-card";
 import { followStart, LaunchControls, launchState, launchValues, lostAnswer, lostMisses, Pick, pickModel, pickSetting, type LaunchPicks, type LaunchPlace } from "./launch";
 import { ModelPicker } from "./model-picker";
 import { rememberRecent, storedRecents, type Recent } from "./recents";
-import { decodeLaunchTargets, decodeTodos, refusalText, renderTodoCard, type ConnectLaunchOptions, type ConnectLaunchTargets, type ConnectTodo } from "./todos";
+import { decodeLaunchTargets, decodeTodos, refusalText, type ConnectLaunchOptions, type ConnectLaunchTargets, type ConnectTodo } from "./todos";
 import { keychainItemBytes, PendingReplies, PendingRepliesFull, type Pending } from "./pending-replies";
 
 type Viewer = Awaited<ReturnType<typeof openViewer>>;
@@ -211,6 +215,8 @@ type ActiveDashboard = {
   reopenReview(target: ReviewReturn): void;
   openSettings(): void;
   openInbox(from: InboxReturn): void;
+  /** The inbox of one computer, whichever list is on screen. */
+  inboxRoute(host: Computer, remote?: string): InboxRoute | undefined;
   dismissControls(): void;
   currentTab(): Exclude<Tab, "Settings">;
   /** Current access to an owner behind host, or undefined before its list loads. */
@@ -223,6 +229,8 @@ type ActiveDashboard = {
 let activeDashboard: ActiveDashboard | undefined;
 // The open thread follows access changes that the list learns first.
 let remoteAccessChanged: ((host: Computer) => void) | undefined;
+// It also shows what its own computer's inbox holds for it.
+let inboxChanged: (() => void) | undefined;
 const drafts = new Map<string, string>();
 // Images belong to a draft as its text does, under the same key. Their bytes
 // are files on this iPhone until the message is answered for.
@@ -263,6 +271,7 @@ const inUse = (draft: NewThreadDraft) => !!(draft.text.trim() || draft.images.co
 let newThread = emptyThread();
 // What a person was writing when a slow Start failed and its draft came back.
 const shelved: NewThreadDraft[] = [];
+let resumeNewThread = false;
 /** Puts away the sheet that was opened last. Its draft is kept. */
 let leaveNewThread = () => {};
 function bringBack(draft: NewThreadDraft) {
@@ -416,6 +425,52 @@ function imagesOf(host: Computer, key: string) {
   return images;
 }
 
+/**
+ * Send a held reply whose screen is gone, on the dashboard's own link. Leaving
+ * a thread right after Send must not leave the reply behind. It keeps its ID,
+ * so whatever asks about it later finds the same one.
+ */
+async function carry(host: Computer, item: Pending) {
+  const { thread } = item, session = activeDashboard?.viewer(host), owner = thread.remote ?? host.id;
+  const action = { label: "Open", run: () => connect(host, thread) };
+  try {
+    check(!!session && (session.scopes & 7) === 7);
+    const result = await session!.read("command.dispatch", await turnDispatch(owner, tuple(thread.id, thread.backend), item.id, item.created, item.text,
+      item.images?.map(({ digest, type }) => ({ digest: imageBytes(digest), type })), item.steer), thread.remote);
+    check(result.get(1) === item.id && result.get(2) === owner);
+    const state = result.get(4), outcome = result.get(10);
+    if (state === "accepted" && result.has(8)) return toast("Queued · " + thread.title, { action });
+    check(state === "dispatched" || state === "completed" && outcome !== "failed" && outcome !== "cancelled");
+    // Its own screen can be back, and have settled it first.
+    if (replies(host).has(item)) await replies(host).change(item, "release").catch(() => {});
+    if (item.images) void sweepImages(host).catch(() => {});
+    toast("Sent · " + thread.title, { action });
+  } catch {
+    if (replies(host).has(item)) toast("Reply not confirmed · " + thread.title, { action, warn: true });
+  } finally {
+    activeDashboard?.receiptsChanged(host);
+  }
+}
+
+/** Send a new thread's first message after its screen was left. */
+async function sendLeft(host: Computer, thread: Thread, text: string) {
+  const key = route(host, thread), item: Pending = { id: crypto.randomUUID(), created: Date.now(), text, thread, device: host.device, host: host.id };
+  try {
+    check(!!activeDashboard?.viewer(host));
+    await readPending(host);
+    // It was edited, or sent by a screen that opened since.
+    if (drafts.get(key) !== text) return;
+    await replies(host).change(item, "hold");
+    setDraft(key, "");
+    await saveLocal(host);
+  } catch {
+    if (!replies(host).has(item)) {
+      return toast("Your first message wasn’t sent yet.", { action: { label: "Send", run: () => connect(host, thread, undefined, undefined, text) }, warn: true });
+    }
+  }
+  await carry(host, item);
+}
+
 // Delete files that no draft and no unconfirmed reply names. The bridge runs
 // calls in order, so a file written after this one is never in question.
 async function sweepImages(host: Computer) {
@@ -495,8 +550,12 @@ function imagesNeedUpdate(host: Computer, viewer: Viewer | undefined, remote: st
   if (remote && owner && (owner.version ?? 0) < connectImageVersion) return update(name);
 }
 
+/** Whether something written or pasted for a thread was never sent. */
+const drafted = (key: string) => !!drafts.get(key)?.trim() || !!draftImages.get(key)?.count;
 function changeDraft(host: Computer, key: string, value: string) {
+  const before = drafted(key);
   setDraft(key, value);
+  if (before !== drafted(key)) activeDashboard?.receiptsChanged(host);
   clearTimeout(dirtyLocal.get(host));
   dirtyLocal.set(host, setTimeout(() => void saveLocal(host).catch(storageFailure), 400));
 }
@@ -744,15 +803,24 @@ const filters = byId("filters");
 const latest = byId("latest");
 
 type ReviewReturn = {
+  tab: Tab;
   host: Computer;
   threadKey: string;
   reviewKey: string;
   label: string;
   scroll: number;
 };
+/** Where Back goes from a thread that another screen opened. */
+type ReturnTo = ReviewReturn | { label: string; inbox: InboxReturn };
 
 function home() {
   openDashboard();
+}
+
+/** A to-do as its own computer's inbox names it, which keeps all of it. */
+function wholeTodo(todo: ConnectTodo): InboxReturn["item"] {
+  return { key: operatorTodoItemKey(todo.id), kind: "todo", label: "To-do", title: todo.title, openedAtMs: todo.updatedAt,
+    threadId: todo.threadId, backend: todo.backend, ...(todo.threadTitle && { threadTitle: todo.threadTitle }) };
 }
 
 function problemDetail(owner: Owner) {
@@ -874,9 +942,10 @@ function openDashboard(returnTo?: ReviewReturn) {
   const inboxFilter = (route: InboxRoute) => belongs(owners, route, filter);
   const inbox: InboxScreen = new InboxScreen({
     reads: inboxReads, only: inboxFilter, query: () => controls.viewFilter("Inbox").query,
-    viewer: host => byHost.get(host)?.viewer, openThread: (host, thread) => connect(host, thread),
-    push(name, previous, again) {
-      const view = pushView(name, previous, "‹ Inbox");
+    viewer: host => byHost.get(host)?.viewer,
+    openThread: (host, thread, back, problem) => connect(host, thread, undefined, back && { label: back.item.label, inbox: back }, undefined, problem),
+    push(name, previous, again, label) {
+      const view = pushView(name, previous, "‹ " + label);
       rejoin = () => {
         openDashboard();
         activeDashboard?.openInbox(again());
@@ -884,10 +953,14 @@ function openDashboard(returnTo?: ReviewReturn) {
       return view;
     },
     pop: () => popView(),
-    detail: detailContent, status: detailStatus, announce: text => { byId("page-update").textContent = text; },
+    detail: detailContent, status: detailStatus, announce: toast,
+    reopen: from => activeDashboard?.openInbox(from),
   });
+  let inboxes: InboxRoute[] = [];
   let selectionId = 0;
-  let reviewView: { owner: Owner; viewer: Viewer; item: Work; key: string; baseline: string } | undefined;
+  let reviewView: { owner: Owner; viewer?: Viewer; item: Work; key: string; baseline: string; shown: string; back: string;
+    /** What the review on screen says, and when that was checked. */
+    link: Review; observed?: number } | undefined;
   let routes = through(owners);
   let remoteLabels = resolveRemoteLabels(owners, routes);
   const reviewRows = new Map<string, HTMLButtonElement>();
@@ -1071,10 +1144,17 @@ function openDashboard(returnTo?: ReviewReturn) {
   const closeNewThreadBtn = byId("close-new-thread");
   closeNewThreadBtn.addEventListener("click", closeNewThread, { signal: sheetListeners.signal });
   signal.addEventListener("abort", () => {
+    resumeNewThread = newThreadSheet.open && document.hidden;
     if (newThreadSheet.open) newThreadSheet.close();
     newThreadForm.replaceChildren();
   }, { once: true });
 
+  // The open sheet follows the link to the computer it starts on.
+  let followLaunch: (() => void) | undefined;
+  // An iPhone that was locked or put away comes back to the sheet it left.
+  // A tap on New before the first computer has connected waits for it too.
+  let resumeSheet: { project?: string } | undefined = resumeNewThread ? {} : undefined;
+  resumeNewThread = false;
   type LaunchTarget = { owner: Owner; id: string; remote?: string; name: string };
   /** Which computer needs a newer build before a new thread there takes choices. */
   const launchNeedsUpdate = ({ owner, remote, name }: LaunchTarget) => {
@@ -1098,9 +1178,22 @@ function openDashboard(returnTo?: ReviewReturn) {
     return targets;
   };
 
+  /** Why New has nowhere to go. */
+  const cannotCreate = () => {
+    const waiting = owners.filter(({ state }) => !["Live", "Access removed", "Identity changed"].includes(state));
+    if (!waiting.length) return "This iPhone can read here, but not start threads.";
+    return (waiting.length === 1 && owners.length === 1 ? displayName(waiting[0]!.host) + " isn’t connected." : "No computer that can start a thread is connected.")
+      + " Try again when it reconnects.";
+  };
   function openNewThreadSheet(preferredProject?: string) {
     const eligible = launchTargets();
-    if (!eligible.length || signal.aborted) return;
+    if (signal.aborted) return;
+    resumeSheet = undefined;
+    if (!eligible.length) {
+      if (!owners.some(({ state }) => state === "Connecting" || state === "Catching up")) return toast(cannotCreate(), { warn: true });
+      resumeSheet = { project: preferredProject };
+      return toast("Connecting… New thread opens when a computer is ready.");
+    }
     // The browser says a sheet closed only later. It can be opened again first.
     leaveNewThread();
     if (!inUse(newThread)) newThread = shelved.pop() ?? newThread;
@@ -1135,6 +1228,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     const ownerSelect = computer.select, projectSelect = project.select;
     const computersOffered = eligible.map(({ id, name }) => ({ value: id, label: name }));
     computer.show(computersOffered, selected.id, { lost: missing ? "Choose a computer" : undefined });
+    const missingNow = () => ownerSelect.value !== selected.id;
     const confirmedOwner = () => ownerSelect.value === selected.id && draft.owner === selected.id;
     const words = (text: string, pick: Pick) => {
       const node = element("span", text);
@@ -1234,7 +1328,13 @@ function openDashboard(returnTo?: ReviewReturn) {
     reset.type = "button";
     reset.className = "reset-settings";
     reset.hidden = true;
-    newThreadForm.append(box, errorNode, progress, reset, foot);
+    // What stopped the list from loading passes. Asking again must not need another computer to be picked.
+    const reload = button("Try again", () => void loadTargets(selected), "new-thread-retry");
+    reload.hidden = true;
+    const away = element("p", "", "new-thread-away");
+    away.setAttribute("role", "status");
+    away.hidden = true;
+    newThreadForm.append(box, errorNode, reload, away, progress, reset, foot);
 
     let targetLoadGen = 0;
     let cachedTargets: ConnectLaunchTargets | undefined;
@@ -1258,6 +1358,8 @@ function openDashboard(returnTo?: ReviewReturn) {
     const picksOf = (): LaunchPicks => draft.picks?.get(backend) ?? {};
     const choose = (picks: LaunchPicks) => { (draft.picks ??= new Map()).set(backend, picks); };
     const provider = () => cachedTargets?.backends.find(({ id }) => id === backend);
+    const reachable = () => !!selected.owner.viewer
+      && (!selected.remote || selected.owner.window?.owners.get(selected.remote)?.state === "included");
     const refusedDefaults = () => draft.refused?.owner === selected.id && draft.refused.backend === backend
       ? draft.refused.defaults : undefined;
     // After a refusal the sheet keeps showing what was asked for, whatever the
@@ -1337,7 +1439,10 @@ function openDashboard(returnTo?: ReviewReturn) {
       if (progress.textContent !== working) progress.textContent = working;
       progress.hidden = !working;
       dot.replaceChildren(icon("0 0 16 16", starting ? SEND_ARC : SEND_ARROW));
-      submitBtn.disabled = starting || !confirmedOwner() || !provider() || !projectSelect.value || draft.images.waiting || !!blockedImages()
+      const cut = !starting && !missingNow() && !reachable() ? selected.name + " isn’t connected. Your draft is kept, and you can start when it reconnects." : "";
+      if (away.textContent !== cut) away.textContent = cut;
+      away.hidden = !cut;
+      submitBtn.disabled = starting || !!cut || !confirmedOwner() || !provider() || !projectSelect.value || draft.images.waiting || !!blockedImages()
         || !!state?.gone.length;
       grow(promptInput);
       reveal();
@@ -1405,6 +1510,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       const gen = ++targetLoadGen;
       const current = () => !signal.aborted && !shownSheet.signal.aborted && newThreadSheet.open && gen === targetLoadGen;
       if (!keepProblem) errorNode.hidden = true;
+      reload.hidden = true;
       const cached = keepProblem ? undefined : owner.targets?.get(remote ?? "");
       if (cached) {
         populateOptions(cached);
@@ -1430,6 +1536,9 @@ function openDashboard(returnTo?: ReviewReturn) {
         }
         errorNode.hidden = false;
         errorNode.textContent = refusalText(error, target.name) ?? "Couldn’t load projects from " + target.name + ".";
+        reload.hidden = !reachable();
+        // The line about the link says it already.
+        if (!reachable()) errorNode.hidden = true;
       } finally {
         if (gen === targetLoadGen) {
           draw();
@@ -1574,6 +1683,14 @@ function openDashboard(returnTo?: ReviewReturn) {
       }
     };
 
+    let up = reachable();
+    followLaunch = () => {
+      if (shownSheet.signal.aborted || up === reachable()) return;
+      up = !up;
+      // A list that failed on the old link is worth another try on this one.
+      if (up && !draft.starting && confirmedOwner() && (!cachedTargets || !reload.hidden)) void loadTargets(selected);
+      else draw();
+    };
     openModalDialog(newThreadSheet);
     const { problem } = draft;
     draft.problem = undefined;
@@ -1597,7 +1714,8 @@ function openDashboard(returnTo?: ReviewReturn) {
   const controls = listControls(signal, {
     view: () => tab,
     items: all,
-    canCreate: () => launchTargets().length > 0,
+    // A control that comes and goes with the link moves every other one.
+    canCreate: () => launchTargets().length > 0 || owners.some(({ state }) => !["Live", "Access removed", "Identity changed"].includes(state)),
     createThread: projectLabel => openNewThreadSheet(projectLabel),
     beforeFilterChange: () => {
       rememberView();
@@ -1661,6 +1779,7 @@ function openDashboard(returnTo?: ReviewReturn) {
   function show(next: Exclude<Tab, "Settings">, choice = dashboard.choice(next), top = false, saveCurrent = true) {
     controls.dismiss();
     returnTo = undefined;
+    resumeSheet = undefined;
     autoFillWaves = 0;
     if (saveCurrent && !top) rememberView();
     if (reviewView) leaveReview();
@@ -1744,23 +1863,59 @@ function openDashboard(returnTo?: ReviewReturn) {
     if (pop && active) popView();
   }
 
-  async function checkReview(owner: Owner, item: Work, pr: Review, scroll?: number) {
+  let reviewTodoKey = "";
+  const reviewTodo = element("div", "", "review-todo");
+  /** A merge that waits for the person is one tap away from the review it is about. */
+  function drawReviewTodo() {
+    const view = reviewView;
+    if (!view) return;
+    const todo = openTodos().find(todo => todo.action?.type === "merge_pull_request" && todo.host === view.owner.host
+      && todo.remote === view.item.remote && todo.threadId === view.item.id && !!reviewFor(todo, [view.link]));
+    const key = todo ? JSON.stringify(todoFacts(todo)) : "";
+    if (key !== reviewTodoKey) {
+      reviewTodoKey = key;
+      reviewTodo.replaceChildren(...todo ? [cardOf(todo, () => reviewView === view, false)] : []);
+    }
+    const facts = detailContent.querySelector(".facts");
+    if (facts && reviewTodo.nextSibling !== facts) facts.before(reviewTodo);
+  }
+
+  /** A review stays open while its thread lists it. News and a new link check it again. */
+  function followReview(view: NonNullable<typeof reviewView>) {
+    const { owner, item, key } = view, live = owner.items.get(route(item.host, item));
+    const link = live?.reviews.find(review => reviewKey(review) === key);
+    if (owner.state === "Access removed" || owner.state === "Identity changed" || live && !link) {
+      owner.observations.delete(observationKey(item, key));
+      leaveReview();
+      return toast(live ? "That review is no longer linked to its thread." : displayName(owner.host) + " removed access.", { warn: true });
+    }
+    // What an offline computer last said is not kept past its time, here or in the list.
+    if (!owner.viewer && !owner.items.size) return leaveReview();
+    const baseline = link ? reviewBaseline(link) : view.baseline;
+    if (owner.viewer === view.viewer && (baseline === view.baseline || baseline === view.shown)) {
+      view.baseline = baseline;
+      return;
+    }
+    if (baseline !== view.baseline) owner.observations.delete(observationKey(item, key));
+    void checkReview(owner, live ?? item, link ?? view.link);
+  }
+
+  async function checkReview(owner: Owner, item: Work, pr: Review, scroll?: number, back: string = reviewView?.back ?? tab) {
     returnTo = undefined;
     const viewer = owner.viewer;
-    if (!viewer) return;
     const { remote } = item;
     const machine = remote ? nameOf(owner.host, remote) : undefined;
     const key = reviewKey(pr);
     const saved = observationKey(item, key);
     const request = ++selectionId;
-    const link = owner.items.get(route(owner.host, item))?.reviews.find(review => reviewKey(review) === key);
-    if (!link) return;
+    const link = owner.items.get(route(owner.host, item))?.reviews.find(review => reviewKey(review) === key) ?? pr;
     const baseline = reviewBaseline(link);
     rememberView();
-    const fresh = !reviewView;
-    reviewView = { owner, viewer, item, key, baseline };
+    const fresh = !reviewView, last = reviewView?.key === key ? reviewView : undefined;
+    reviewView = { owner, viewer, item, key, baseline, shown: baseline, back, link, observed: last?.observed };
+    const target = (): ReviewReturn => ({ tab, host: owner.host, threadKey: route(owner.host, item), reviewKey: key, label: back, scroll: detailContent.scrollTop });
     if (fresh) {
-      const viewSignal = pushView("Review", () => { leaveReview(); }, "‹ Reviews");
+      const viewSignal = pushView("Review", () => { leaveReview(); }, "‹ " + back);
       viewSignal.addEventListener("abort", () => {
         if (reviewView) {
           reviewView = undefined;
@@ -1768,17 +1923,30 @@ function openDashboard(returnTo?: ReviewReturn) {
         }
       }, { once: true });
     }
+    let place = target();
+    rejoin = () => openDashboard(place);
     const current = () => request === selectionId && !signal.aborted && viewer === owner.viewer && !!reviewView;
     const previous = owner.observations.get(saved);
     const verifying = canCheck(owner, item);
+    let repaint = !fresh;
     const paint = (selected: Work, review: Review, state: Verification, observed?: number) => {
+      const top = detailContent.scrollTop, focused = repaint && detailContent.contains(document.activeElement);
       const threadButton = reviewDetail(selected, review, state, observed,
-        verifying && state !== "checking" ? () => void checkReview(owner, selected, review) : undefined, machine, true);
+        viewer && verifying && state !== "checking" ? () => void checkReview(owner, selected, review) : undefined, machine, tab);
+      if (reviewView) Object.assign(reviewView, { shown: reviewBaseline(review), link: review, observed });
+      drawReviewTodo();
       if (scroll !== undefined && state !== "checking" && state !== "reading") {
         detailContent.scrollTop = scroll;
         threadButton.focus({ preventScroll: true });
+      } else if (repaint) {
+        // The same review, read again. The reader keeps their place in it.
+        detailContent.scrollTop = top;
+        if (focused) (detailContent.querySelector("button") ?? threadButton).focus({ preventScroll: true });
       }
+      repaint = true;
+      place = target();
     };
+    if (!viewer) return paint(item, last?.link ?? previous?.review ?? pr, "offline", last?.observed ?? previous?.observed);
     paint(item, previous?.review ?? pr, verifying ? "checking" : "reading", previous?.observed);
     try {
       const result = await selectedReview(viewer, item, pr, remote);
@@ -1796,6 +1964,7 @@ function openDashboard(returnTo?: ReviewReturn) {
           ...currentItem, reviews: currentItem.reviews.filter(link => reviewKey(link) !== key),
         });
         leaveReview();
+        toast("That review is no longer linked to its thread.", { warn: true });
         void owner.load?.();
         render();
         return;
@@ -1858,18 +2027,19 @@ function openDashboard(returnTo?: ReviewReturn) {
       else owner.reconnect?.();
     },
     openInbox: from => inbox.open(from),
+    inboxRoute: (host, remote) => inboxes.find(entry => remote ? entry.id === remote : entry.host === host && !entry.remote),
     viewer: host => byHost.get(host)?.viewer,
     newThread: () => {
       openNewThreadSheet();
       return newThreadSheet.open;
     },
     reopenReview(target) {
-      if (tab !== "Reviews") return;
+      if (tab !== target.tab) return;
       const owner = byHost.get(target.host);
-      if (!owner || owner.issue || owner.state !== "Live" || !owner.viewer) return;
+      if (!owner) return;
       const item = owner.items.get(target.threadKey);
       const link = item?.reviews.find(review => reviewKey(review) === target.reviewKey);
-      if (item && link) void checkReview(owner, item, link, target.scroll);
+      if (item && link) void checkReview(owner, item, link, target.scroll, tab);
     },
     openSettings,
     dismissControls: () => controls.dismiss(),
@@ -1883,6 +2053,57 @@ function openDashboard(returnTo?: ReviewReturn) {
     row: (host, threadKey) => byHost.get(host)?.items.get(threadKey),
   };
 
+  const lookOlder = button("", () => {
+    autoFillWaves = 0;
+    loadMore();
+    render(true);
+  }, "notice");
+  const labelOf = ({ host, remote }: ConnectTodo) => remote ? nameOf(host, remote) : displayName(host);
+  const openTodos = () => owners.flatMap(owner => [...owner.todos ?? [], ...[...owner.todoReads?.cards.values() ?? []].flat()]);
+  /** The review that a to-do merges, as its thread lists it and as last checked. */
+  const about = (todo: ConnectTodo) => {
+    const owner = byHost.get(todo.host);
+    const item = owner?.items.get(route(todo.host, { id: todo.threadId, backend: todo.backend, title: "", remote: todo.remote }));
+    const link = item && reviewFor(todo, item.reviews);
+    return link && { owner: owner!, item, link, pr: owner!.observations.get(observationKey(item, reviewKey(link)))?.review ?? link };
+  };
+  /** What a card shows beyond its own version. A change of any of it draws the card again. */
+  const todoFacts = (todo: ConnectTodo) => {
+    const owner = byHost.get(todo.host), review = about(todo)?.pr;
+    return [
+      todo.host.id, todo.remote, todo.remote && owner?.window?.owners.get(todo.remote)?.access, labelOf(todo), todo.id, todo.updatedAt, todo.error, todo.running,
+      owner?.viewerGen ?? 0, owner?.viewer?.scopes ?? 0, todo.items.map(s => [s.id, s.checked]), review && mergeState(review),
+    ];
+  };
+  function cardOf(todo: ConnectTodo, here: () => boolean, listed = true) {
+    const owner = byHost.get(todo.host), found = about(todo);
+    const { remote } = todo;
+    const name = labelOf(todo), behind = remote ? owner?.window?.owners.get(remote) : undefined;
+    return renderTodoCard(todo, {
+      hostLabel: name,
+      viewer: owner?.viewer,
+      writable: !remote || behind?.access === 7,
+      reachable: !remote || !!behind,
+      showThreadLink: listed,
+      review: found?.pr,
+      onReview: !found || !listed ? undefined : (() => {
+        const now = about(todo);
+        if (now) void checkReview(now.owner, now.item, now.link);
+      }),
+      onWhole: () => {
+        const inboxOf = activeDashboard?.inboxRoute(todo.host, remote);
+        if (!inboxOf?.read) return toast("Open this to-do on " + name + " to read all of it.", { warn: true });
+        inbox.open({ owner: inboxOf.id, answers: new Map(), item: wholeTodo(todo) });
+      },
+      here: () => !signal.aborted && here(),
+      onOpenThread: (targetHost, thread, problem) => connect(targetHost, remote ? { ...thread, machine: name } : thread, undefined, undefined, undefined, problem),
+      onRefresh: () => {
+        if (remote) owner?.todoReads?.refresh(remote);
+        else void owner?.loadTodos?.();
+        void owner?.load?.();
+      },
+    });
+  }
   let recovery: HTMLElement | undefined;
   let recoveryKey = "";
   let todoSection: HTMLElement | undefined;
@@ -1970,21 +2191,22 @@ function openDashboard(returnTo?: ReviewReturn) {
     if (filter) filter = pairedWith(owners, filter)?.host.id ?? filter;
     remoteLabels = resolveRemoteLabels(owners, routes, filter || undefined);
     for (const owner of owners) if (owner.window) owner.todoReads?.follow(owner.window);
-    const inboxes = inboxRoutes(owners, routes, id => remoteLabels.get(id));
+    inboxes = inboxRoutes(owners, routes, id => remoteLabels.get(id));
     inboxReads.follow(inboxes, tab === "Inbox");
+    inboxChanged?.();
+    followLaunch?.();
+    if (resumeSheet && detailPane.hidden && launchTargets().length) {
+      hideToast();
+      openNewThreadSheet(resumeSheet.project);
+    }
     const waiting = inboxes.reduce((sum, { state, count }) => sum + (state === "live" ? count ?? 0 : 0), 0);
     const inboxTab = byId("inbox");
     if (waiting) inboxTab.dataset.count = waiting > 99 ? "99+" : String(waiting);
     else delete inboxTab.dataset.count;
     inboxTab.setAttribute("aria-label", waiting ? "Inbox, " + waiting + " waiting" : "Inbox");
     if (reviewView) {
-      const { owner, viewer, item, key } = reviewView;
-      const live = owner.items.get(route(item.host, item));
-      const link = live?.reviews.find(review => reviewKey(review) === key);
-      if (owner.viewer !== viewer || !link || reviewBaseline(link) !== reviewView.baseline) {
-        owner.observations.delete(observationKey(item, key));
-        leaveReview();
-      }
+      followReview(reviewView);
+      drawReviewTodo();
     }
     if (settingsOpen) {
       settings(owners, detailLifetime.signal, id => {
@@ -2092,7 +2314,7 @@ function openDashboard(returnTo?: ReviewReturn) {
         version = JSON.stringify([item.title, item.state, item.project, item.updated, item.summary, item.unread]);
         threadVersions.set(item, version);
       }
-      const signature = version + JSON.stringify([label, label || displayName(item.host), watched.has(key), opens]);
+      const signature = version + JSON.stringify([label, label || displayName(item.host), watched.has(key), opens, drafted(key)]);
       let node = mounted.get(key);
       if (!node) {
         node = document.createElement("button");
@@ -2118,37 +2340,24 @@ function openDashboard(returnTo?: ReviewReturn) {
     if (tab === "Attention") {
       choices(["All", "Watched", ...groups.slice(0, 3), "Pinned"]);
       const term = controls.viewFilter("Attention").query.toLowerCase();
-      const openTodos = owners.flatMap(owner => [...owner.todos ?? [], ...[...owner.todoReads?.cards.values() ?? []].flat()]);
-      const shownTodos = openTodos.filter(todo => belongs(owners, todo, filter) && (!term || [todo.title, todo.detail ?? "", todo.threadTitle ?? "", todo.project ?? "", todo.action?.label ?? ""]
+      const threads = (group: typeof groups[number]) => {
+        const rows = visible.filter(item => item.group === group && (scope === "Watched" ? watched.has(route(item.host, item)) : scope === "Pinned"
+          ? item.pinned : group !== "Other" ? scope === "All" || scope === group : !item.state && scope === "All"));
+        if (!rows.length) return;
+        nodes.push(element("h2", (group === "Other" ? "Threads" : group) + " · " + rows.length, "group-label"));
+        rows.forEach(append);
+      };
+      // An agent that stopped for an answer comes before what can wait.
+      threads("Needs you");
+      const shownTodos = openTodos().filter(todo => belongs(owners, todo, filter) && (!term || [todo.title, todo.detail ?? "", todo.threadTitle ?? "", todo.project ?? "", todo.action?.label ?? ""]
           .some(text => text.toLowerCase().includes(term))));
       if (shownTodos.length && scope === "All") {
-        const labelOf = ({ host, remote }: ConnectTodo) => remote ? nameOf(host, remote) : displayName(host);
-        const nextTodoKey = JSON.stringify(shownTodos.map(todo => {
-          const owner = byHost.get(todo.host);
-          return [
-            todo.host.id, todo.remote, todo.remote && owner?.window?.owners.get(todo.remote)?.access, labelOf(todo), todo.id, todo.updatedAt, todo.error, todo.running,
-            owner?.viewerGen ?? 0, owner?.viewer?.scopes ?? 0, todo.items.map(s => [s.id, s.checked]),
-          ];
-        }));
+        const nextTodoKey = JSON.stringify(shownTodos.map(todoFacts));
         if (nextTodoKey !== todoSectionKey || !todoSection) {
           todoSectionKey = nextTodoKey;
           const wrap = element("div", "", "todo-section");
           for (const todo of shownTodos) {
-            const owner = byHost.get(todo.host);
-            const { remote } = todo;
-            const name = labelOf(todo);
-            wrap.append(renderTodoCard(todo, {
-              hostLabel: name,
-              viewer: owner?.viewer,
-              writable: !remote || owner?.window?.owners.get(remote)?.access === 7,
-              showThreadLink: true,
-              onOpenThread: (targetHost, thread) => connect(targetHost, remote ? { ...thread, machine: name } : thread),
-              onRefresh: () => {
-                if (remote) owner?.todoReads?.refresh(remote);
-                else void owner?.loadTodos?.();
-                void owner?.load?.();
-              },
-            }));
+            wrap.append(cardOf(todo, () => detailPane.hidden && tab === "Attention" && !newThreadSheet.open));
           }
           todoSection = wrap;
         }
@@ -2157,13 +2366,7 @@ function openDashboard(returnTo?: ReviewReturn) {
         todoSection = undefined;
         todoSectionKey = "";
       }
-      for (const group of groups) {
-        const rows = visible.filter(item => item.group === group && (scope === "Watched" ? watched.has(route(item.host, item)) : scope === "Pinned"
-          ? item.pinned : group !== "Other" ? scope === "All" || scope === group : !item.state && scope === "All"));
-        if (!rows.length) continue;
-        nodes.push(element("h2", (group === "Other" ? "Threads" : group) + " · " + rows.length, "group-label"));
-        rows.forEach(append);
-      }
+      for (const group of groups) if (group !== "Needs you") threads(group);
     } else if (tab === "Inbox") {
       todoSection = undefined;
       todoSectionKey = "";
@@ -2283,6 +2486,10 @@ function openDashboard(returnTo?: ReviewReturn) {
       reviewRows.clear();
       liveReviews.clear();
     }
+    // A short list cannot be scrolled for more. Say that it still looks, or how to go on.
+    const narrowed = controls.filtered() || scope !== "All" || tab !== "Threads";
+    const older = tab !== "Inbox" && narrowed && included.some(owner => !owner.issue && owner.next && owner.load);
+    const looking = older && included.some(owner => owner.busy || owner.reading?.() || autoFillWaves < 10 && content.scrollHeight <= content.clientHeight);
     if (nodes.length === start && !included.some(owner => owner.coverage)) {
       const name = included.length === 1 ? displayName(included[0]!.host) : undefined;
       const removed = included.every(owner => owner.state === "Access removed");
@@ -2293,6 +2500,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       else if (!included.some(o => o.state === "Live")) empty = included.some(o => o.state === "Connecting")
         ? (name ? "Connecting to " + name + "…" : "Connecting…") : "Check the connection in Settings.";
       else if (included.some(o => o.state === "Live" && !o.depth)) empty = panel ? "" : "Loading threads…";
+      else if (looking) empty = "";
       else if (included.some(o => o.next || o.issue || o.state !== "Live")) empty = "Nothing here in the loaded threads.";
       else {
         const label = scope === "Needs you" ? "Nothing needs you" : scope === "All"
@@ -2301,6 +2509,11 @@ function openDashboard(returnTo?: ReviewReturn) {
       }
       if (empty) nodes.push(element("p", empty));
       if (removed) nodes.push(button("Open Settings", openSettings));
+    }
+    if (older) {
+      lookOlder.textContent = looking ? "Looking through older threads…" : "Look through older threads";
+      lookOlder.disabled = looking;
+      nodes.push(lookOlder);
     }
     filters.hidden = false;
     // Keep filters in place while events arrive, including an open picker.
@@ -2328,19 +2541,18 @@ function openDashboard(returnTo?: ReviewReturn) {
       autoFillWaves++;
       loadMore();
     }
-    // Cached inventory can paint the list, but only this session's first
-    // authorized snapshot can reopen a review. Consume the intent once.
+    // A saved row shows its review at once, and the link then checks it.
+    // Consume the intent once.
     if (returnTo) {
       const target = returnTo;
       const owner = byHost.get(target.host);
-      if (!owner || owner.issue || !["Connecting", "Catching up", "Live"].includes(owner.state)) {
+      const item = owner?.items.get(target.threadKey);
+      const link = item?.reviews.find(review => reviewKey(review) === target.reviewKey);
+      if (!owner || owner.issue || !["Connecting", "Catching up", "Live"].includes(owner.state)) returnTo = undefined;
+      else if (item && link) {
         returnTo = undefined;
-      } else if (owner.state === "Live" && !owner.busy && owner.viewer) {
-        returnTo = undefined;
-        const item = owner.items.get(target.threadKey);
-        const link = item?.reviews.find(review => reviewKey(review) === target.reviewKey);
-        if (item && link) void checkReview(owner, item, link, target.scroll);
-      }
+        void checkReview(owner, item, link, target.scroll, target.tab === "Attention" ? "Attention" : "Reviews");
+      } else if (owner.state === "Live" && !owner.busy && owner.viewer) returnTo = undefined;
     }
     const keys = new Set(items.map(item => route(item.host, item)));
     for (const key of mounted.keys()) if (!keys.has(key)) mounted.delete(key);
@@ -2463,6 +2675,7 @@ function updateWorkButton(node: HTMLButtonElement, item: Work, label: string, of
   }
   if (item.unread) when.append(element("span", "Unread", "unread"));
   const detail = element("small", "", "row-meta");
+  if (drafted(route(item.host, item))) detail.append(element("strong", "Draft", "action"), " · ");
   if (item.state && item.state !== "Recent") {
     detail.append(element("strong", item.state, tone), " · ");
   }
@@ -2499,7 +2712,7 @@ function checkedAt(observed?: number) {
   return observed ? "Last checked " + new Date(observed).toLocaleString() : "Last check unknown";
 }
 
-type Verification = "checking" | "checked" | "failed" | "reading" | "unavailable" | "unknown";
+type Verification = "offline" | "checking" | "checked" | "failed" | "reading" | "unavailable" | "unknown";
 
 function reviewFacts(pr: Review) {
   const summary = element("section", "", "facts");
@@ -2521,13 +2734,14 @@ function reviewFacts(pr: Review) {
 }
 
 function reviewDetail(item: Work, pr: Review, state: Verification, observed: number | undefined,
-  retry?: () => void, machine = displayName(item.host), reopens = false) {
+  retry?: () => void, machine = displayName(item.host), from?: Tab) {
   // Keep the authenticated dashboard session alive and mounted underneath.
   detailContent.replaceChildren();
   detailContent.scrollTop = 0;
   const forge = pr.kind === "gitlab" ? "GitLab" : pr.kind === "github" ? "GitHub" : "forge";
   const messages: Record<Verification, string> = {
     reading: "Reading saved review…",
+    offline: "Not connected · Checks again when it reconnects",
     unavailable: "Couldn’t read saved review",
     checking: "Checking with " + forge + "…",
     failed: "Couldn’t verify with " + forge,
@@ -2541,8 +2755,8 @@ function reviewDetail(item: Work, pr: Review, state: Verification, observed: num
     element("p", repository(pr)), element("p", checkedAt(observed)));
   if (retry) detailContent.append(button(state === "failed" ? "Try again" : "Check now", retry));
   const thread = button(item.title + " ›", () => connect(item.host,
-    threadOf(item, machine), undefined, !reopens ? undefined : {
-      host: item.host, threadKey: route(item.host, item), reviewKey: reviewKey(pr),
+    threadOf(item, machine), undefined, !from ? undefined : {
+      tab: from, host: item.host, threadKey: route(item.host, item), reviewKey: reviewKey(pr),
       label: "Review " + (pr.kind === "gitlab" ? "!" : "#") + pr.number, scroll: detailContent.scrollTop,
     }), "notice");
   detailContent.append(summary, element("h2", "Thread"), thread);
@@ -3121,12 +3335,12 @@ function reviewLink(link: string, initial = false) {
 }
 
 function connect(host: Computer, selected?: Thread, invite?: { expires: number; nonce: string; code: string },
-  returnTo?: ReviewReturn, initialPrompt?: string, problem?: string) {
+  returnTo?: ReturnTo, initialPrompt?: string, problem?: string) {
   const onBack = () => {
-    if (activeDashboard && !activeDashboard.signal.aborted) {
-      popView(returnTo ? () => activeDashboard?.reopenReview(returnTo) : undefined);
-    } else if (returnTo) openDashboard(returnTo);
-    else home();
+    const review = returnTo && "reviewKey" in returnTo ? returnTo : undefined;
+    if (!activeDashboard || activeDashboard.signal.aborted) openDashboard(review);
+    else if (!returnTo || review) return popView(review && (() => activeDashboard?.reopenReview(review)));
+    if (returnTo && "inbox" in returnTo) activeDashboard?.openInbox(returnTo.inbox);
   };
   const backLabel = selected ? "‹ " + (returnTo?.label ?? tab) : "Back";
   const signal = pushView(selected?.title ?? displayName(host), onBack, backLabel);
@@ -3238,7 +3452,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   const hadDashboard = !!activeDashboard;
   rejoin = () => {
     if (hadDashboard) openDashboard();
-    connect(host, selected, pairing, returnTo);
+    connect(host, selected, pairing, returnTo, pendingInitialPrompt);
   };
   // The gateway reads what it carries for another owner, so name it too.
   const online = () => {
@@ -3366,7 +3580,26 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   receipt.onanimationend = () => receipt.classList.remove("pulse");
 
   let pendingInitialPrompt = initialPrompt?.trim();
-  let detailTodosKey = "";
+  signal.addEventListener("abort", () => {
+    const text = pendingInitialPrompt;
+    if (text === undefined || !selected || document.hidden || denied) return;
+    if (!shots?.count) {
+      if (text) void sendLeft(host, selected, text);
+    } else toast("Your first message wasn’t sent yet.", { action: { label: "Send", run: () => connect(host, selected, undefined, undefined, text) }, warn: true });
+  }, { once: true });
+  const strip = selected && new ThreadStrip({
+    node: detailTodos, thread: selected, name: named, signal,
+    route: () => activeDashboard?.inboxRoute(host, remote),
+    waiting: () => activeDashboard?.row(host, draftKey(selected))?.group === "Needs you",
+    open: (owner, item) => activeDashboard?.openInbox({ owner, item, answers: new Map(),
+      back: { label: selected.title, run: () => connect(host, selected, undefined, returnTo) } }),
+  });
+  if (strip) {
+    const follow = () => strip.changed();
+    inboxChanged = follow;
+    signal.addEventListener("abort", () => { if (inboxChanged === follow) inboxChanged = undefined; }, { once: true });
+  }
+  let detailTodosKey: string | undefined;
   let loadingDetailTodos = false;
   let detailTodosQueued = false;
 
@@ -3385,29 +3618,34 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         if (signal.aborted || session !== viewer || !selected) return;
         const cards = decodeTodos(host, page, remote);
         const writable = !remote || replyable();
-        const sig = JSON.stringify(cards.map(c => [c.id, c.updatedAt, c.error, c.running, session.scopes, writable, c.items.map(s => [s.id, s.checked])]));
-        if (sig === detailTodosKey && detailTodos.hidden === !cards.length) continue;
+        const reviews = activeDashboard?.row(host, draftKey(selected))?.reviews;
+        const sig = JSON.stringify(cards.map(c => [c.id, c.updatedAt, c.error, c.running, session.scopes, writable, c.items.map(s => [s.id, s.checked]), reviewFor(c, reviews)]));
+        if (sig === detailTodosKey) continue;
         detailTodosKey = sig;
-        detailTodos.hidden = !cards.length;
-        if (!cards.length) {
-          detailTodos.replaceChildren();
-          continue;
-        }
-        const frag = document.createDocumentFragment();
-        for (const card of cards) {
-          frag.append(renderTodoCard(card, {
+        strip?.showTodos(cards, cards.map(card => {
+          const review = reviewFor(card, reviews);
+          const node = renderTodoCard(card, {
             hostLabel: named(),
             viewer: session,
             writable,
             showThreadLink: false,
-            onOpenThread: (targetHost, thread) => connect(targetHost, remote ? { ...thread, machine: named() } : thread),
+            review,
+            onReview: review && (() => openReview(review, card.action!.pullRequest!, node.querySelector<HTMLButtonElement>(".todo-review")!)),
+            onWhole: () => {
+              const inboxOf = activeDashboard?.inboxRoute(host, remote);
+              if (!inboxOf?.read) return toast("Open this to-do on " + named() + " to read all of it.", { warn: true });
+              activeDashboard?.openInbox({ owner: inboxOf.id, answers: new Map(), item: wholeTodo(card),
+                back: { label: selected.title, run: () => connect(host, selected, undefined, returnTo) } });
+            },
+            here: () => !signal.aborted,
+            onOpenThread: (targetHost, thread, why) => connect(targetHost, remote ? { ...thread, machine: named() } : thread, undefined, undefined, undefined, why),
             onRefresh: () => {
               void refreshDetailTodos(session);
               void load();
             },
-          }));
-        }
-        detailTodos.replaceChildren(frag);
+          });
+          return node;
+        }));
       } while (detailTodosQueued && !signal.aborted && session === viewer && Boolean(selected));
     } catch {
       // Keep current thread to-do strip if a background refresh fails.
@@ -3549,7 +3787,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       const params = submit ? await turnDispatch(owner, target, item.id, item.created, item.text,
         item.images?.map(({ digest, type }) => ({ digest: imageBytes(digest), type })), item.steer)
         : tuple("turn.start", owner, item.id, target);
-      if (signal.aborted) return;
+      if (signal.aborted) {
+        if (submit && !document.hidden) void carry(host, item);
+        return;
+      }
       // Saving the receipt takes time. What let this reply go can have ended.
       if (submit && (stale() || !replyable() || held().some(({ id }) => id !== item.id && !queued.has(id)))) return "unsent";
       if (stale()) return;
@@ -3687,11 +3928,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         return;
       }
       activeDashboard?.receiptsChanged(host);
-      if (signal.aborted) return;
       const key = draftKey(item.thread);
       if (item.images) draftImages.get(key)?.clear();
       if (drafts.get(key) === item.text) setDraft(key, "");
-      if (same(item.thread) && editor.value === item.text) {
+      if (!signal.aborted && same(item.thread) && editor.value === item.text) {
         editor.value = "";
         fit();
       }
@@ -3699,7 +3939,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       // The pending receipt is already durable. Commit the draft transition
       // before dispatch so even a lost reply cannot revive a sent draft.
       await saveLocal(host);
-      if (signal.aborted) return;
+      if (signal.aborted) return document.hidden ? undefined : void carry(host, item);
       const answer = viewer ? await ask(viewer, item, true) : "unsent";
       if (answer) conclude(await applyAnswer(item, answer) ?? showHeld);
     } catch (error) {
@@ -3899,7 +4139,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
 
   const openReview: OpenReview = (link, url, trigger) => {
     const session = viewer;
-    if (reviewSheet || !session || !selected || signal.aborted || !detailContent.contains(trigger)) return;
+    if (reviewSheet || !session || !selected || signal.aborted || !detailPane.contains(trigger)) return;
     const sheet = element("dialog", "", "forge-sheet");
     const thread = selected;
     const current = () => reviewSheet?.dialog === sheet && session === viewer && !signal.aborted;
