@@ -4,10 +4,10 @@ import { ForgeReadError, validateForgeReadArgs } from "../pr-status/forge-tool-c
 import { dependency, dependencyMetadata, dependencyMutation, dependencySelection } from "@pwragent/shared/contracts/pwf3-dependencies";
 import { projectChildSummary } from "../app-server/pwf3-owner-projections";
 import { buildDesktopPlatformServices, readCheckoutViews, type DesktopEngineServices } from "./pwf3-desktop-owner-bindings";
-import { type NavigationRow } from "@pwragent/shared/contracts/navigation";
+import type { FederationNavigationPagePatch, NavigationRow } from "@pwragent/shared/contracts/navigation";
 import { collections, commands, fullRow, queries, scheduleMetadata, type scheduleSelection } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
-import { PWF3_EARLIER_TURNS_VERSION, PWF3_LAUNCH_ORIGIN_VERSION, PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, Pwf3CollectionId as Id } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_EARLIER_TURNS_VERSION, PWF3_LAUNCH_ORIGIN_VERSION, PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, PWF3_PIN_PAGE_VERSION, Pwf3CollectionId as Id } from "@pwragent/shared/contracts/pwf3";
 import { normalizeThreadSearchLimit, type ThreadSearchResponse } from "@pwragent/shared/contracts/thread-search";
 import { Pwf3DesktopNavigation, type Reader } from "./pwf3-desktop-navigation";
 const emptyRev = () => new Uint8Array(16);
@@ -454,6 +454,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   function dispatcher() {
     const ports = buildDesktopPlatformServices({
       owner, desktop: { ...desktop, launchpadAuthority: app.origins }, services: host.services(),
+      workspaceSession: viewer => ingress(viewer)?.signal,
       isThreadServices: (service): service is DesktopThreadServices => service instanceof DesktopThreadServices,
       pty: terminals.ports, leaseTarget,
       input: (caller, thread, text, refs) => refs.every(ref => ref.purpose === "threadFile")
@@ -1637,7 +1638,10 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
       options?: Parameters<Backend["getNavigationQueryPage"]>[1],
     ) {
       const signal = fleetSignal(options, 30000);
-      const load = (completeBaselineRevision?: string) => read({
+      const mounted = request.consumer === "main-sidebar" && request.readReason === "pins"
+        && request.query.kind === "group-members" && !request.query.membershipOnly;
+      const base = mounted && threadsVersion >= PWF3_PIN_PAGE_VERSION ? request.ownerPageBase : undefined;
+      const load = (completeBaselineRevision?: string, ownerPageBase?: string) => read({
         tag: "navigation.workspace",
         selector: queries["navigation.workspace"].selector.parse(omitUndefinedFields({
           pageIdentity: true,
@@ -1651,6 +1655,7 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
           pageSize: request.pageSize,
           cursor: request.cursor,
           completeBaselineRevision,
+          ownerPageBase,
         }), "encode", []).value,
       }, signal);
       // Owners through 1.6.39 refuse their own "unchanged" answer. Ask again
@@ -1658,13 +1663,31 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
       // viewer without access is refused both times. An upgrade restarts the
       // owner, and its new epoch ends the exception.
       const baseline = refusesUnchanged.has(peer) ? undefined : request.completeBaselineRevision;
-      const result = await load(baseline).catch(async (error: unknown) => {
+      const result = await load(baseline, base).catch((error: unknown) => {
+        // A route can change after client creation. An older hop still
+        // understands the ordinary workspace read and complete revision.
+        if (base !== undefined && error instanceof Error && "code" in error && error.code === E.ERR_PROFILE_UNSUPPORTED) {
+          return load(baseline);
+        }
+        throw error;
+      }).catch(async (error: unknown) => {
+        // The compatible read through a downgraded route can itself reach
+        // a legacy owner that refuses unchanged answers.
         if (!baseline || !(error instanceof Error) || !("code" in error) || error.code !== E.ERR_SCOPE_DENIED) throw error;
         const page = await load();
         refusesUnchanged.set(peer, page.ownerEpoch);
         return page;
       });
       if (refusesUnchanged.get(peer) !== result.ownerEpoch) refusesUnchanged.delete(peer);
+      const patch = result.ownerPagePatch;
+      const ownerPagePatch: FederationNavigationPagePatch | undefined = patch && { token: patch.token };
+      if (ownerPagePatch && patch?.delta) {
+        const { base, slots } = patch.delta;
+        ownerPagePatch.base = base;
+        ownerPagePatch.length = slots.length;
+        ownerPagePatch.slots = Object.fromEntries(slots.map((slot, i) => [i, typeof slot === "number" ? slot : slot[0]]));
+        ownerPagePatch.orderKeys = Object.fromEntries(slots.flatMap((slot, i) => typeof slot === "number" ? [] : [[i, slot[1]]]));
+      }
       return {
         protocol: 2 as const,
         ...(result.identity ?? unsupported()),
@@ -1675,7 +1698,10 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
         modelGroups: result.modelGroups,
         ...(result.metadata ?? unsupported()),
         entries: result.threads.map(decodeFullRowEntry),
-        directories: result.directories.map(({ git: _, threadCount: _count, directoryFields, ...row }) =>
+        // A patch with no inserts still describes thread entries. The wire
+        // requires an empty directories array even for a thread-only page.
+        ownerPagePatch,
+        directories: mounted && !result.directories.length ? undefined : result.directories.map(({ git: _, threadCount: _count, directoryFields, ...row }) =>
           ({ ...row, ...(directoryFields ?? unsupported()) })),
         nextCursor: result.nextCursor,
         ...(result.unchanged && { unchanged: true }),
@@ -2835,10 +2861,12 @@ function decodeFullRowEntry(item: Infer<typeof fullRow>) {
     row,
     orderKey: nav?.orderKey ?? "",
     siblingOrder: nav?.siblingOrder,
-    attentionRank: nav?.attentionRank ?? Number(item.attentionRank),
+    // Preserve an unranked entry and absent ancestry on desktop pages.
+    // Adding defaults per row can push a valid page over the byte limit.
+    attentionRank: nav ? nav.attentionRank : Number(item.attentionRank),
     placement: nav?.parent
       ? { kind: "child" as const, parent: nav.parent }
-      : { kind: "root" as const, directoryAncestors: nav?.directoryAncestors ?? [] },
+      : { kind: "root" as const, directoryAncestors: nav ? nav.directoryAncestors : [] },
   };
 }
 

@@ -550,7 +550,7 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | Offer | Core features | Profiles | Scope ceiling |
 |---|---|---|---:|
 | Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
-| Current desktop | `0x5ed` | `{1:2,2:17,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:3,12:1,13:14}` | 8191 |
+| Current desktop | `0x5ed` | `{1:2,2:18,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:3,12:1,13:14}` | 8191 |
 | Verified phone | `0x120` | `{1:5,2:1,3:1,13:15}` | 15 |
 
 - *Desktop.* Clear bit 0 when compression is disabled (`0x5ec`). Set bit 9 only while a native QUIC link is available (`0x7ed` with compression).
@@ -819,6 +819,12 @@ Response key 10 is optional scope-specific metadata on any variant. For inventor
 Read the current authorized projection once. Follow only the owner's fresh cursors. Check each proof against its own authenticated scope, offset and limit. A missing or stale proof can cost a full page. Always return current membership, order, metadata and continuations. Recheck authority before delivery.
 
 Only a reply to key 9 may append key 11, a nonempty prefix of the offered windows in order. Each child is a Page, Delta or RangeUnchanged with the head's collection revision and replay cursor. It inherits key 10 and omits keys 10 and 11. Stop at the end of the collection or before exceeding the single RPC frame budget. The viewer follows the last returned cursor for any remaining pages.
+
+**Mounted group pages (THREADS_CORE v18).** On `domain.read/navigation.workspace`, selector key 11 (`ownerPageBase`, text up to 128 bytes) requires v18 at every hop. Only a main-sidebar `pins` read of full `group-members` rows with `pageIdentity` may offer it. Send the empty string to request a new base or echo a retained page token. The head can also offer its complete revision. Continue only with a fresh owner cursor. An older route uses the existing complete revision and full pages.
+
+The owner reads the authorized page before comparing it to the viewer's base. Only a request with key 11 can receive result key 12 (`ownerPagePatch`). It carries a new token (key 1) and optional delta (key 2). Tokens are opaque nonempty text up to 128 bytes. A token alone accompanies a full page. A delta names the offered base (key 1) and lists one slot per output entry (key 2), up to the requested limit of 100 or fewer. Each `-1` takes the next transmitted thread. Each zero-based prior index reuses a distinct retained entry. A pair of index and order key replaces that entry's order key. Consume every transmitted thread exactly once. All other metadata comes from this response. A complete unchanged acknowledgement carries no patch and preserves the held pages for the same epoch.
+
+Match the requester, session, query, owner epoch, original page offset and requested limit. A change in row size can shift the boundary between pages. For a continuation the viewer may offer the corresponding overlapping continuation from the previous read. The owner checks the token at its original offset and compares only rows in the newly authorized page. A missing or expired base yields a full page. The viewer checks the returned offset against the number of rows already read in the current generation. If the viewer cannot reconstruct a bounded page, retry once without either proof. Reject gaps, overlaps and changes of owner epoch across root batches before publishing any rows.
 
 **NAVIGATION profile 1, version 3.** On a direct authenticated inventory read the owner MAY add key 2 to that metadata for its resolved display name (nonempty trimmed text, at most 64 UTF-16 units, no control or format characters). Connect uses the federation short name, falling back to the instance label. A rename invalidates the summary through the existing subscription. Omit key 2 for older sessions. A name confers no authority and cannot replace a pinned identity, select a route or key any data. No new operation, directory access or grant is required.
 
