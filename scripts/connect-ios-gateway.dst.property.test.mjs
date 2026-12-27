@@ -137,6 +137,18 @@ it("shows each change at once with four pages on screen, and does not read them 
   expect(gateway.shown.items.size).toBe(size * 4);
 });
 
+// Some changes leave time to read every page below before the next one.
+it.each([220, 400, 1000])("reads the pages below now and then when a change comes every %i ms", async every => {
+  const gateway = await scrolled(4);
+  gateway.reads = [];
+  for (let at = 0; at < 30_000; at += every) { gateway.touch(at); await vi.advanceTimersByTimeAsync(every); }
+  // Three pages, no more often than every three seconds.
+  expect(gateway.reads.length).toBeLessThanOrEqual(36);
+  expect(gateway.failed).toBe(0);
+  await gateway.quiet();
+  gateway.whole();
+});
+
 it("goes on past the pages on screen when the end is reached while they are read again", async () => {
   const gateway = await scrolled(3);
   gateway.touch(1);

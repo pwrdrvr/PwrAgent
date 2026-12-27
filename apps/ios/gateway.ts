@@ -13,6 +13,8 @@ type Ranked = { owner: string; time: bigint; item: Work };
 // wait is longer than the gateway takes to send a change that it refused a
 // page for.
 const settleMs = 250, longestSettleMs = 10_000;
+// How long those pages count as fresh enough on a computer that keeps changing.
+const freshMs = 3000;
 // How much waits on the operator there, and a value that moves with it.
 export type OwnerInbox = { count: number; revision: string };
 // Another computer the gateway may show this phone. Without access its
@@ -157,7 +159,7 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
   let depth = 1;
   // The pages below the head are read again after a change. When the next
   // change comes first, wait longer each time.
-  let settling = 0, settleAt = 0;
+  let settling = 0, settleAt = 0, changed = false;
   let settle: ReturnType<typeof setTimeout> | undefined;
   let refused: GatewayWindow | undefined;
 
@@ -188,6 +190,7 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
         // A busy fleet can change again before the pages below are read. The
         // head must not wait for them, or nothing new would ever show.
         const below = !!view.next && view.depth < depth;
+        changed ||= below;
         if (live && port.retained() && (below || reading)) port.publish(below ? above(view) : view, true);
         else withhold(view);
         advance();
@@ -260,9 +263,11 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
         rebuilding = false;
         depth = view.depth;
         settling = 0;
+        if (changed) settleAt = performance.now() + freshMs;
+        changed = false;
         port.publish(view, refreshRequested);
       } else if (!refreshRequested) {
-        const wait = settling ? settleAt - performance.now() : 0;
+        const wait = settleAt - performance.now();
         if (wait > 0) settle = setTimeout(advance, wait);
         else void load(view.next);
       }
@@ -284,7 +289,8 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
     if (cursor && (!live || cursor !== view?.next)) return;
     if (!cursor) {
       generation++;
-      live = false;
+      live = changed = false;
+      settling = settleAt = 0;
       viewer.closeDashboard();
     }
     const current = generation;
@@ -332,7 +338,7 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
         // Asked for already. It goes on by itself when the changes let it.
         if (settling && depth > shown.depth) return;
         depth = Math.max(depth, shown.depth + 1);
-        settling = 0;
+        settling = settleAt = 0;
       }
       return load(cursor);
     },
