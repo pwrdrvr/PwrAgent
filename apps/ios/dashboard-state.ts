@@ -8,24 +8,23 @@ type Range = {
   window?: GatewayWindow;
   updated?: number;
   coverage?: "checking" | "degraded";
+  /** Read from this iPhone's storage. The rows can be shown, but not resumed. */
+  saved?: true;
 };
-type Saved = Range & { expires?: number };
 type Position = { scroll: number; focus?: string };
 
 // Pairing object identity includes both pins. Re-pairing never picks up the
 // old projection, even if it uses the same hostname or instance identifier.
 // Store only the applied gateway window in memory, never a session or grant.
+// A lost connection deletes nothing. Only a refusal, a changed identity or
+// Forget does.
 export class DashboardState {
-  private readonly ranges = new WeakMap<Computer, Saved>();
+  private readonly ranges = new WeakMap<Computer, Range>();
   private readonly positions = new Map<string, Position>();
   private readonly choices = new Map<Tab, { scope: string; filter: string }>();
 
   range(host: Computer) {
     let range = this.ranges.get(host);
-    if (range?.expires !== undefined && range.expires <= Date.now()) {
-      this.purge(host);
-      range = undefined;
-    }
     if (!range) {
       range = { items: new Map(), depth: 0 };
       this.ranges.set(host, range);
@@ -37,12 +36,9 @@ export class DashboardState {
     this.ranges.set(host, { items, depth, updated, coverage, window });
   }
 
-  // A reconnect attempt is not evidence of continued access. Only an
-  // authorized replacement page starts a new lifetime.
-  detach(host: Computer, at = Date.now()) {
-    const range = this.ranges.get(host);
-    if (range?.depth) range.expires = Math.min(range.expires ?? Infinity, at + 90000);
-    return range?.expires;
+  /** Show what an earlier run of the app saved, unless this one has read more. */
+  restore(host: Computer, range: Range) {
+    if (!this.ranges.get(host)?.depth) this.ranges.set(host, { ...range, saved: true });
   }
 
   purge(host: Computer, thread?: string) {
@@ -51,10 +47,7 @@ export class DashboardState {
       range.items.delete(thread);
       range.window = undefined;
     }
-    else {
-      range?.items.clear();
-      this.ranges.delete(host);
-    }
+    else this.ranges.delete(host);
     for (const position of this.positions.values()) {
       if (position.focus && JSON.parse(position.focus)[0] === host.id) position.focus = undefined;
     }

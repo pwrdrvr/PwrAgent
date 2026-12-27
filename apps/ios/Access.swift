@@ -3,7 +3,7 @@ import CryptoKit
 import Network
 import WebKit
 
-private enum AccessError: Error { case invalid, signIn, cancelled }
+enum AccessError: Error { case invalid, signIn, cancelled, removed }
 
 private func encoded(_ bytes: Data) -> String {
   bytes.base64EncodedString().replacingOccurrences(of: "+", with: "-")
@@ -374,8 +374,15 @@ final class Access {
         try await socket.send(.data(data))
         return ""
       }
-      guard case .data(let data) = try await socket.receive(), data.count <= 65559 else { throw AccessError.invalid }
-      return data.base64EncodedString()
+      do {
+        guard case .data(let data) = try await socket.receive(), data.count <= 65559 else { throw AccessError.invalid }
+        return data.base64EncodedString()
+      } catch {
+        // ERR_PEER_REVOKED. The page decides whether the computer had proved
+        // who it is when this arrived.
+        if socket.closeCode == .policyViolation, socket.closeReason == Data("515".utf8) { throw AccessError.removed }
+        throw error
+      }
     }
     guard action == "open", sockets[id] == nil, !opening.contains(id), sockets.count + opening.count < 4,
       let host = input["host"], let team = input["team"],

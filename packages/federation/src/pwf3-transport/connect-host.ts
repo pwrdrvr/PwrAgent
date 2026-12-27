@@ -155,6 +155,8 @@ export function createConnectRoute(options: ConnectHostOptions, access?: Access)
       socket.end("HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\n\r\n");
       return;
     }
+    // An upgrade that arrives to pair may not outlast that pairing.
+    const pairing = !!options.local?.pairing();
     const authorize = async () => {
       if (access) {
         const jwt = request.headers["cf-access-jwt-assertion"];
@@ -165,7 +167,9 @@ export function createConnectRoute(options: ConnectHostOptions, access?: Access)
         }
       }
       await update();
-      if (stopped || signal.aborted || (!pins().length && !options.local?.pairing()) || sessions.size >= 16 || socket.destroyed) return socket.destroy();
+      // Behind Access, the last iPhone to be removed still learns that it was.
+      const expected = pins().length || options.local?.pairing() || options.local && access && !pairing;
+      if (stopped || signal.aborted || !expected || sessions.size >= 16 || socket.destroyed) return socket.destroy();
       socket.setTimeout(0);
       sockets.handleUpgrade(request, socket, head, ws => {
         // Set this only after Access verification.

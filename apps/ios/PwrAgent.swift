@@ -26,6 +26,9 @@ struct PwrAgentPhone: App {
       .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
         bridge.resumeStartup()
       }
+      .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
+        bridge.lockStorage()
+      }
     }
   }
 }
@@ -174,6 +177,7 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
   private var ready = false
   private var linkPage: LinkPage?
   private let photos = PhotoPicker()
+  private let saved = Saved(folder: URL.applicationSupportDirectory.appendingPathComponent("Saved", isDirectory: true))
   private var page: URL { Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "Web")! }
 
   override init() {
@@ -224,6 +228,14 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
 
   func resumeStartup() {
     view?.evaluateJavaScript("window.storageAvailable?.()")
+  }
+
+  func lockStorage() { saved.close() }
+
+  /// The threads and lists kept to show without a connection.
+  private func saved(_ input: [String: String]) async throws -> String {
+    guard UIApplication.shared.isProtectedDataAvailable else { throw Vault.Failure.protectedDataUnavailable }
+    return try await withCheckedThrowingContinuation { done in saved.perform(input) { done.resume(with: $0) } }
   }
 
   private func deliver() {
@@ -349,8 +361,30 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
       }
       return
     }
+    if input["saved"] != nil {
+      Task { @MainActor in
+        do { replyHandler(try await self.saved(input), nil) }
+        catch Vault.Failure.protectedDataUnavailable { replyHandler(nil, "protected-data-unavailable") }
+        catch { replyHandler(nil, "storage-error") }
+      }
+      return
+    }
     if input["action"] == "forget", let slot = input["slot"] {
       connections.removeValue(forKey: slot)?.dispose()
+      // What this computer sent goes first. Without its keys, nothing on
+      // this iPhone would still name the pairing that the rows belong to.
+      Task { @MainActor in
+        do {
+          do { _ = try await self.saved(["saved": "forget", "slot": slot]) }
+          catch Vault.Failure.protectedDataUnavailable { throw Vault.Failure.protectedDataUnavailable }
+          // A cache that cannot be edited can go. The keys must not stay for it.
+          catch { _ = try? await self.saved(["saved": "clear"]) }
+          let done = try Vault.handle(input)
+          replyHandler(done, nil)
+        } catch Vault.Failure.protectedDataUnavailable { replyHandler(nil, "protected-data-unavailable") }
+        catch { replyHandler(nil, "storage-error") }
+      }
+      return
     }
     if input["id"] != nil, let window = view?.window {
       guard let slot = input["slot"], UUID(uuidString: slot) != nil else {
@@ -373,6 +407,7 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
           }
         }
         do { replyHandler(try await access.handle(input, window: window), nil) }
+        catch AccessError.removed { replyHandler(nil, "access-removed") }
         catch { replyHandler(nil, "Cloudflare Access connection failed.") }
       }
       return

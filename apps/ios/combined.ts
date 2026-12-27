@@ -7,7 +7,13 @@ export type View = {
   state: string;
   window?: Pick<GatewayWindow, "local" | "owners">;
   items: ReadonlyMap<string, Work>;
+  /** When its connection was lost. */
+  lost?: number;
 };
+
+/** After this long, a pairing's own rows give way to a gateway that is live. */
+export const awayLimit = 90000;
+const away = (view: View) => view.state !== "Live" && view.lost !== undefined && Date.now() - view.lost >= awayLimit;
 
 /**
  * The computer a paired gateway says it is, when its build can say. A pairing
@@ -31,6 +37,8 @@ function rank(view: View, owner: RemoteOwner | undefined) {
  * One row per thread across every pairing. A pairing with the owner itself
  * comes first, and keeps its rows while it reconnects. Otherwise use the
  * gateway that can do the most, then the order the computers were paired in.
+ * Rows from before a connection was lost stay until something live answers for
+ * their computer. Then they could only bring back what it has removed.
  */
 export function combine(views: readonly View[]): Work[] {
   if (views.length === 1) return [...views[0]!.items.values()];
@@ -39,9 +47,16 @@ export function combine(views: readonly View[]): Work[] {
   // same provider thread, created at the same moment, is the same thread.
   const unnamed = new Set<string>();
   const created = (item: Work) => JSON.stringify([item.backend, item.id, item.created]);
+  const answered = new Set<string>();
   for (const view of views) {
-    const local = identity(view);
+    if (view.state !== "Live") continue;
+    answered.add(identity(view));
+    for (const [id, owner] of view.window?.owners ?? []) if (owner.state === "included") answered.add(id);
+  }
+  for (const view of views) {
+    const local = identity(view), lapsed = away(view);
     for (const item of view.items.values()) {
+      if ((item.remote ? view.state !== "Live" : lapsed) && answered.has(item.remote ?? local)) continue;
       if (!view.window && item.created) unnamed.add(created(item));
       const key = JSON.stringify([item.remote ?? local, item.backend, item.id]);
       const next = item.remote ? rank(view, view.window?.owners.get(item.remote)) : Infinity;

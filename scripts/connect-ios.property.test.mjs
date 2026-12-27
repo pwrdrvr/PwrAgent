@@ -1044,7 +1044,11 @@ it("MBT: to-do cards enforce scope 15, preserve blocked prerequisites after fail
     const primary = () => prereqCard.querySelector("button.primary");
     expect(primary().disabled).toBe(true);
     prereqCard.querySelector("button.todo-dismiss").click();
-    await new Promise(r => setTimeout(r, 10));
+    // Hashing the request takes as long as it takes. The buttons return when it failed.
+    await vi.waitFor(() => {
+      expect(failingViewer.read).toHaveBeenCalledOnce();
+      expect(prereqCard.querySelector("button.todo-dismiss").disabled).toBe(false);
+    });
     expect(primary().disabled).toBe(true);
     expect(prereqCard.textContent).toContain("Check the required steps first.");
 
@@ -1067,11 +1071,13 @@ it("MBT: to-do cards enforce scope 15, preserve blocked prerequisites after fail
     });
     retryCard.querySelector("button.primary").click();
     retryCard.querySelector(".todo-confirm button.primary").click();
-    await new Promise(r => setTimeout(r, 10));
+    await vi.waitFor(() => {
+      expect(seenReqIds).toHaveLength(1);
+      expect(retryCard.querySelector("button.primary").disabled).toBe(false);
+    });
     retryCard.querySelector("button.primary").click();
     retryCard.querySelector(".todo-confirm button.primary").click();
-    await new Promise(r => setTimeout(r, 10));
-    expect(seenReqIds).toHaveLength(2);
+    await vi.waitFor(() => expect(seenReqIds).toHaveLength(2));
     expect(seenReqIds[0]).toBe(seenReqIds[1]);
 
     // Finding #2: truncated start_thread card (promptHash omitted) hides Start button and directs to desktop.
@@ -1161,7 +1167,12 @@ it("property: any set of pairings shows each thread once, by the best route", as
     });
     const truth = (view, row) => row.remote ?? owner(unique[views.findIndex(({ host }) => host === row.host)].computer);
     const shown = combine(views);
-    const listed = new Set(views.flatMap(view => [...view.items.values()].map(row => truth(view, row) + row.id)));
+    // What an unreachable gateway last said about another computer counts only
+    // while nothing live can speak for that computer.
+    const spoken = new Set(views.filter(view => view.state === "Live" && view.window)
+      .flatMap(({ window }) => [window.local, ...window.owners.keys()]));
+    const listed = new Set(views.flatMap(view => [...view.items.values()]
+      .filter(row => !row.remote || view.state === "Live" || !spoken.has(row.remote)).map(row => truth(view, row) + row.id)));
     expect(shown.map(row => truth(undefined, row) + row.id).sort()).toEqual([...listed].sort());
     for (const row of shown) {
       if (!row.remote) continue;

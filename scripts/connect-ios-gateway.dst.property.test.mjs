@@ -9,7 +9,8 @@ import { WireErrorCode } from "../packages/shared/src/contracts/pwf3";
 // change. However often threads change, and whatever else happens:
 //   - a change that arrived shows at once, however many pages are on screen,
 //   - a thread is listed once, and one that left the newest page is gone,
-//   - the reads below it do not grow with the number of changes, nor end the link, and
+//   - the reads below it do not grow with the number of changes, nor end the link,
+//   - a list from storage stays as long as it was until its pages are read again, and
 //   - once it is quiet, the list is exactly what the computer has.
 beforeEach(() => { vi.useFakeTimers(); });
 afterEach(() => { vi.useRealTimers(); });
@@ -80,8 +81,20 @@ class Gateway {
         return answer;
       } };
     this.session = gatewaySession(host, viewer, {
-      active: up, retained: () => this.shown, invalidate: () => { this.shown = undefined; },
+      active: up, retained: () => this.saved ? undefined : this.shown, saved: () => this.saved ? this.shown : undefined,
+      invalidate: () => { this.shown = this.saved = undefined; },
       publish: view => {
+        // A row leaves the screen only because the computer no longer listed it.
+        if (this.shown) {
+          const listed = new Set(this.sorted().map(({ id }) => id));
+          const sent = new Set([...view.items.values()].map(({ id }) => id));
+          const lost = [...this.shown.items.values()].filter(({ id, remote }) => listed.has(id) && !sent.has(id)
+            && (!remote || view.owners.get(remote)?.state === "included"));
+          // Pages end at a row count, so new threads can push old ones over the end.
+          if (view.behind) expect(lost).toEqual([]);
+          else if (view.next) expect(view.items.size).toBeGreaterThanOrEqual(Math.min(this.shown.items.size, view.depth * size));
+        }
+        this.saved = undefined;
         this.shown = view;
         this.published++;
         // Two rows for one thread can only come from two moments.
@@ -91,6 +104,15 @@ class Gateway {
       fail: () => { this.failed++; this.connect(); },
     });
     void this.session.start();
+  }
+
+  /** iOS ended the app. Its next start has the rows of the list, and no place in the feed. */
+  restart() {
+    if (!this.shown) return this.connect();
+    const { items, owners, local } = this.shown;
+    this.shown = { items: new Map(items), owners, local, depth: Math.ceil(items.size / size) || 1 };
+    this.saved = true;
+    this.connect();
   }
 
   change(edit) { edit(); this.leaving ??= setTimeout(() => this.publish(), 100); }
@@ -202,6 +224,30 @@ it("comes back whole when the link drops between a change and the pages below it
   expect(gateway.shown.items.size).toBe(size * 3);
 });
 
+it("puts the current head over a saved list at once, and keeps the rest until it is read", async () => {
+  const gateway = await scrolled(4);
+  // Read while a change was on its way, so these rows are from two moments. They are saved like any others.
+  gateway.touch(6);
+  await vi.advanceTimersByTimeAsync(140);
+  expect(gateway.shown.behind).toBe(true);
+  gateway.session = undefined;
+  gateway.restart();
+  const saved = gateway.shown.items.size;
+  gateway.published = 0;
+  for (let i = 0; i < 100; i++) {
+    gateway.touch(i * 5);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(gateway.shown.items.size).toBeGreaterThanOrEqual(saved);
+    // It is current after a page and the start of the feed, however busy the computer is.
+    if (i > 1) expect(gateway.titles().slice(0, size)).toEqual(gateway.sorted().slice(0, size).map(({ id, time }) => id + "@" + time));
+  }
+  expect(gateway.failed).toBe(0);
+  gateway.settle(9);
+  await gateway.quiet();
+  gateway.whole();
+  expect(gateway.shown.items.size).toBe(size * 4);
+});
+
 const step = fc.oneof(
   { weight: 5, arbitrary: fc.record({ touch: fc.nat(12) }) },
   { weight: 1, arbitrary: fc.record({ settle: fc.nat(12) }) },
@@ -209,18 +255,20 @@ const step = fc.oneof(
   { weight: 2, arbitrary: fc.constant({ more: true }) },
   { weight: 1, arbitrary: fc.constant({ refresh: true }) },
   { weight: 1, arbitrary: fc.constant({ drop: true }) },
+  { weight: 1, arbitrary: fc.constant({ restart: true }) },
   { weight: 4, arbitrary: fc.record({ wait: fc.constantFrom(1, 20, 45, 70, 200, 1200, 11_000) }) },
 );
 it("lists what the computer has, in any order of changes, reads, scrolling and lost links", () =>
   fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 4 }), fc.array(step, { maxLength: 30, size: "max" }), async (pages, steps) => {
     const gateway = await scrolled(pages);
-    for (const { touch, settle, share, more, refresh, drop, wait } of steps) {
+    for (const { touch, settle, share, more, refresh, drop, restart, wait } of steps) {
       if (touch !== undefined) gateway.touch(touch);
       else if (settle !== undefined) gateway.settle(settle);
       else if (share !== undefined) gateway.share(share);
       else if (more) gateway.more();
       else if (refresh) void gateway.session.load();
       else if (drop) gateway.connect();
+      else if (restart) gateway.restart();
       else if (wait) await vi.advanceTimersByTimeAsync(wait);
     }
     await gateway.quiet();

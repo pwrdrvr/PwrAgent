@@ -19,7 +19,7 @@ const seed = (length, value) => new Uint8Array(length).fill(value);
  */
 export function inboxFleet(machines, { version = 11, scopes = 15, answer, steer = version >= 12 } = {}) {
   for (const machine of machines) Object.assign(machine, { state: "included", access: 7, version, items: [], revision: 1, ...machine });
-  const calls = [], decisions = [], listeners = new Set();
+  const calls = [], decisions = [], listeners = new Set(), updates = [];
   let sequence = 0, hold;
   const summary = ({ items, revision, silent }) => silent ? undefined : tuple(items.length, seed(8, revision));
   const metadata = () => tuple(machines.map((machine, i) => {
@@ -83,6 +83,7 @@ export function inboxFleet(machines, { version = 11, scopes = 15, answer, steer 
       sequence++;
       const rows = threads(), order = rows.map(row => tuple(row.get(1), "codex", row.get(2).get(1)));
       const update = tuple(seed(32, sequence), order, rows, metadata());
+      updates.push(update);
       for (const listener of listeners) listener.batch(tuple(1, sequence - 1, sequence, [update], undefined, 9));
     },
     /** Answers wait until the returned function runs. */
@@ -91,26 +92,40 @@ export function inboxFleet(machines, { version = 11, scopes = 15, answer, steer 
       hold = gate.promise;
       return () => { hold = undefined; gate.resolve(); };
     },
-    async openViewer(host, identity, signal, _changed, offline) {
+    async openViewer(host, identity, signal, changed, offline) {
       identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
       let lost = false;
-      identity.socket.addEventListener("close", () => { lost = true; });
-      const disconnect = fleet.disconnect = () => { fleet.down = lost = true; offline(); };
+      const following = [];
+      // Nothing more arrives over a connection that ended.
+      const end = () => { lost = true; for (const listener of following) listeners.delete(listener); };
+      identity.socket.addEventListener("close", end);
+      // The owner says that the thread this connection read last has changed.
+      let reading;
+      (fleet.readers ??= []).push(thread => { if (!lost && !signal.aborted && thread && thread === reading) changed(true); });
+      const disconnect = fleet.disconnect = () => { fleet.down = true; end(); offline(); };
       (fleet.links ??= []).push(disconnect);
       if (fleet.down) throw new Error("Offline");
       return {
         navigation: 5, todos: 7, scopes, dashboard: true, actions: true, images: true, launch: true, inbox: version >= 11, steer, routing: true,
         checkLiveness() {}, close: () => identity.socket.close(), followThread() {}, followText() {}, closeDashboard() {},
-        followDashboard(_cursor, listener) {
+        followDashboard(cursor, listener) {
+          if (lost) return;
+          const from = Number(cursor.get(2));
+          // Too much was missed to send it again.
+          if (sequence - from > (fleet.keeps ?? Infinity)) return listener.reset(new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED));
           listeners.add(listener);
           signal.addEventListener("abort", () => listeners.delete(listener), { once: true });
+          following.push(listener);
+          if (from < sequence) listener.batch(tuple(1, from, sequence, updates.slice(from), undefined, 9));
           listener.ready();
         },
         async read(method, params, remote) {
           // A session that ended answers nothing, whatever still holds it.
           if (lost) throw new Error("Connection lost");
           const owner = machines.find(({ id }) => id === (remote ?? machines[0].id));
+          if (method === "thread.history" && !params.get(3)) reading = (owner.threads ?? []).find(({ id }) => id === params.get(1).get(1));
           const other = await answer?.(owner, method, params, fleet);
+          if (lost) throw new Error("Connection lost");
           if (other) return other;
           if (method === "connect.inbox") return inbox(machines.find(({ id }) => id === (remote ?? machines[0].id)), params);
           if (method === "command.dispatch") {
