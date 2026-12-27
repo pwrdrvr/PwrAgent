@@ -55,22 +55,22 @@ function profile() {
 }
 
 it.each(["cancel", "expire"])("refuses a rename if the caller cancels or times out during hashing (%s)", async event => {
-  const start = Date.now();
-  const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+  const start = performance.now();
+  const clock = vi.spyOn(performance, "now").mockReturnValue(start);
   onTestFinished(() => { clock.mockRestore(); });
   const renameThread = vi.fn();
   const owner = profile()({ threadService: ownerCapabilities({ renameThread }).threads, origin: () => "viewer" });
   const command = await rename();
   const controller = new AbortController();
   const caller = {
-    ...context, signal: controller.signal, deadlineAt: start + 1000,
+    ...context, signal: controller.signal, monotonicDeadline: start + 1000,
     threadAuthority: decideThreadAuthority({ actor: "viewer", directAdmin: false, canOperate: true, fullThreadAccess: true }),
   };
   const { writes } = await measureSqliteWrites(async () => {
     // Dispatch runs synchronously through the first check and yields to the digest.
     const pending = owner.dispatch(command, caller);
     if (event === "cancel") controller.abort();
-    else clock.mockReturnValue(caller.deadlineAt);
+    else clock.mockReturnValue(caller.monotonicDeadline);
     await expect(pending).rejects.toMatchObject({ code: event === "cancel" ? E.ERR_CANCELLED : E.ERR_DEADLINE_EXCEEDED });
   });
   expect(writes.commits).toBe(0);
@@ -92,7 +92,7 @@ it("commits one admission, dispatch and outcome, then rechecks rename authority 
   const owner = open(options);
   await expect(owner.dispatch(command, { ...context, signal: AbortSignal.abort() }))
     .rejects.toMatchObject({ code: E.ERR_CANCELLED });
-  await expect(owner.dispatch(command, { ...context, deadlineAt: Date.now() - 1 }))
+  await expect(owner.dispatch(command, { ...context, monotonicDeadline: performance.now() - 1 }))
     .rejects.toMatchObject({ code: E.ERR_DEADLINE_EXCEEDED });
   expect(() => owner.receipt(lookup, context)).toThrow(expect.objectContaining({ code: E.ERR_RESOURCE_NOT_FOUND }));
   expect(renameThread).not.toHaveBeenCalled();

@@ -17,8 +17,16 @@ export interface OwnerContext {
   readonly principal: string;
   readonly delegatedNamespace?: string;
   readonly route: readonly string[];
+  /** Wall-clock deadline from a local caller or a legacy peer's envelope. */
   readonly deadlineAt?: number;
+  /** PWF3 deadline on the performance.now() clock, which wall-clock changes do not move. */
+  readonly monotonicDeadline?: number;
   readonly signal?: AbortSignal;
+}
+
+function expired({ deadlineAt, monotonicDeadline }: OwnerContext) {
+  return (deadlineAt !== undefined && deadlineAt <= Date.now())
+    || (monotonicDeadline !== undefined && monotonicDeadline <= performance.now());
 }
 
 export interface OwnerOperationContext extends OwnerContext {
@@ -100,7 +108,7 @@ export class OwnerNavigationService {
 
   authorize(context: SidebarContext, git = false) {
     context.signal?.throwIfAborted();
-    if (context.deadlineAt !== undefined && context.deadlineAt <= Date.now()) {
+    if (expired(context)) {
       throw new OwnerOperationError("deadline", "Sidebar deadline expired");
     }
     const grants = context.current();
@@ -113,7 +121,7 @@ export class OwnerNavigationService {
 
   authorizeDetail(context: DetailContext, git = false) {
     context.signal?.throwIfAborted();
-    if (context.deadlineAt !== undefined && context.deadlineAt <= Date.now()) {
+    if (expired(context)) {
       throw new OwnerOperationError("deadline", "Selected detail deadline expired");
     }
     const grants = context.current();
@@ -227,7 +235,7 @@ export function assertPortableTurnInput(input: SubmitDurableTurnRequest["request
 export class OwnerTurns {
   authorize(context: TurnContext, target: Thread, durable = false, attachments = false) {
     context.signal?.throwIfAborted();
-    if (context.deadlineAt !== undefined && context.deadlineAt <= Date.now()) {
+    if (expired(context)) {
       throw new OwnerOperationError("deadline", "Turn deadline expired");
     }
     const access = context.current();
@@ -314,7 +322,7 @@ export function createOwnerCapabilitiesHost(port: ThreadCommandPort & Partial<Tr
 export function createOwnerThreadCommands(port: ThreadCommandPort): Pick<OwnerCapabilitiesHost, "threads" | "turns"> {
   function authorizeRename(context: OwnerOperationContext, target: Thread) {
     context.signal?.throwIfAborted();
-    if (context.deadlineAt !== undefined && context.deadlineAt <= Date.now()) {
+    if (expired(context)) {
       throw new OwnerOperationError("deadline", "Rename deadline expired");
     }
     if (!context.owner || !context.principal || context.route[0] !== context.principal || !context.grants.renameThread) {
