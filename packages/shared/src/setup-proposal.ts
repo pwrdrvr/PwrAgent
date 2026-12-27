@@ -253,7 +253,6 @@ export interface SetupSpendingIssue {
   grant?: FactorySetupGrant;
 }
 
-
 /** The ledger rounds a finer limit down. */
 const limitMicros = (usd: number) => spendMicros(usd) ?? Math.floor(usd * 1_000_000);
 

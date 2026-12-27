@@ -585,6 +585,8 @@ export interface FactoryRun {
   seats?: FactorySeatEvaluation;
   postMerge?: FactoryPostMergeState;
   threads: FactoryRunThreads;
+  /** Threads Factory started for a role before the one in `threads`. Their cost still counts. */
+  replacedThreadRefs?: string[];
   steps: FactoryRunStep[];
   recordedObserveKeys?: string[];
   /**

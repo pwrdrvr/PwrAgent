@@ -160,16 +160,20 @@ export class FactoryDailyLimitReached extends Error {
   readonly until: number;
   /** A higher daily limit admits the request today. `turn` alone exceeds the whole limit, so waiting never helps. */
   readonly dollars?: "spent" | "turn";
-  constructor(message: string, until: number, dollars?: "spent" | "turn") {
+  /** Set when a limit other than Project setup's applies, so raising that one changes nothing. */
+  readonly limitNote?: string;
+  constructor(message: string, until: number, dollars?: "spent" | "turn", limitNote?: string) {
     super(message);
     this.until = until;
     this.dollars = dollars;
+    this.limitNote = limitNote;
   }
 }
 
 /** `then` finishes the advice for a surface that needs one more action after the limit is raised. */
-export function factoryDailyLimitReason({ message, dollars }: FactoryDailyLimitReached, then = ""): string {
+export function factoryDailyLimitReason({ message, dollars, limitNote }: FactoryDailyLimitReached, then = ""): string {
   const never = dollars === "turn";
+  if (dollars && limitNote) return message + "." + (never ? "" : " Continues after 00:00 UTC.") + " " + limitNote;
   return message + "." + (never ? "" : " Continues after 00:00 UTC.")
     + (dollars ? ` ${never ? "R" : "To continue sooner, r"}aise the daily limit in Project setup${then}.` : "");
 }

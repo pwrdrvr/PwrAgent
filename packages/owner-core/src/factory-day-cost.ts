@@ -10,6 +10,8 @@ import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { parseFactoryPolicy } from "./factory-policy";
 
 const DAY_MS = 86_400_000;
+/** The longest a launch turn takes to start after its reservation. */
+const LAUNCH_START_MS = 5 * 60_000;
 
 export const factoryUtcDay = (now: number) => Math.floor(now / DAY_MS);
 export const factoryUtcDayStart = (now: number) => factoryUtcDay(now) * DAY_MS;
@@ -25,7 +27,7 @@ export interface FactoryLaunchCharges {
 }
 
 export interface FactoryCostPorts {
-  /** A dispatch updates its run, so a run untouched since `sinceMs` started nothing since then. */
+  /** Runs that may have started work since `sinceMs`. */
   listRunsUpdatedSince(projectKey: string, sinceMs: number): FactoryRun[];
   readLaunchCharges?(projectKey: string, fromDay: number, toDay: number): FactoryLaunchCharges;
   /** List-price micros of turns started since `sinceMs`, keyed by `factoryThreadKey`. Each usage line counts once. */
@@ -52,8 +54,8 @@ const micros = (usd: number) => Math.round(usd * 1_000_000);
 const dollars = (value: number) => value / 1_000_000;
 
 /** Threads that Factory started for a run. A linked thread is an operator's own and is not one of these. */
-export function factoryRunThreadRefs({ threads }: FactoryRun): string[] {
-  return [...new Set([threads.spec, threads.builder, threads.verifier, threads.reviewer, threads.steward]
+export function factoryRunThreadRefs({ threads, replacedThreadRefs = [] }: FactoryRun): string[] {
+  return [...new Set([threads.spec, threads.builder, threads.verifier, threads.reviewer, threads.steward, ...replacedThreadRefs]
     .filter((ref): ref is string => Boolean(ref)))];
 }
 
@@ -105,6 +107,12 @@ function autopilotMicros(
   return total;
 }
 
+function turnMicrosByKey(charges: FactoryLaunchCharges | undefined): Map<string, number> {
+  const totals = new Map<string, number>();
+  for (const [ref, value] of charges?.turnMicrosByThread ?? []) totals.set(keyOf(ref), (totals.get(keyOf(ref)) ?? 0) + value);
+  return totals;
+}
+
 /**
  * Factory's cost for one project over the last `days` UTC days, today included.
  * Every cap, readback and view reads this. It is derived from dated records on
@@ -114,12 +122,10 @@ export function readFactoryCost(ports: FactoryCostPorts, projectKey: string, now
   const today = factoryUtcDay(now);
   const firstDay = today - days + 1;
   const sinceMs = firstDay * DAY_MS;
-  const runs = ports.listRunsUpdatedSince(projectKey, sinceMs);
+  // A turn can start just after midnight on a run last updated just before it. The dated usage decides the day.
+  const runs = ports.listRunsUpdatedSince(projectKey, sinceMs - DAY_MS);
   const charges = ports.readLaunchCharges?.(projectKey, firstDay, today);
-  const charged = new Map<string, number>();
-  for (const [ref, value] of charges?.turnMicrosByThread ?? []) {
-    charged.set(keyOf(ref), (charged.get(keyOf(ref)) ?? 0) + value);
-  }
+  const charged = turnMicrosByKey(charges);
   const threads = new Map(runs.flatMap(factoryRunThreadRefs).flatMap((ref) => {
     const thread = localThread(ref);
     return thread ? [[factoryThreadKey(thread), thread] as const] : [];
@@ -127,6 +133,16 @@ export function readFactoryCost(ports: FactoryCostPorts, projectKey: string, now
   const usage = threads.size && ports.readThreadUsageMicros
     ? ports.readThreadUsageMicros([...threads.values()], sinceMs)
     : new Map<string, number>();
+  // A turn reserved before midnight belongs to that day, even when it starts moments after.
+  const reservedBefore = usage.size ? turnMicrosByKey(ports.readLaunchCharges?.(projectKey, firstDay - 1, firstDay - 1)) : new Map<string, number>();
+  const crossing = [...threads].filter(([key]) => reservedBefore.has(key) && usage.has(key));
+  if (crossing.length) {
+    const later = ports.readThreadUsageMicros!(crossing.map(([, thread]) => thread), sinceMs + LAUNCH_START_MS);
+    for (const [key] of crossing) {
+      const early = usage.get(key)! - (later.get(key) ?? 0);
+      charged.set(key, (charged.get(key) ?? 0) + Math.min(early, reservedBefore.get(key)!));
+    }
+  }
   const held = charges?.heldMicros ?? 0;
   const spent = (charges?.usedMicros ?? 0) - held + autopilotMicros(runs, sinceMs, usage, charged);
   return {

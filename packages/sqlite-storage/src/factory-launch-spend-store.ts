@@ -39,10 +39,11 @@ export class SqliteFactoryLaunchSpendStore {
     reserved: number; limit: number;
     /** Factory cost today that this ledger does not hold. It uses up the limit but is not a charge here. */
     other?: number;
+    limitNote?: string;
   }) {
-    const { project, day, claim, plan, thread, kind, reserved, limit, other = 0 } = input;
+    const { project, day, claim, plan, thread, kind, reserved, limit, other = 0, limitNote } = input;
     const refused = (message: string, dollars?: "spent" | "turn") =>
-      new FactoryDailyLimitReached(message, (day + 1) * 86_400_000, dollars);
+      new FactoryDailyLimitReached(message, (day + 1) * 86_400_000, dollars, dollars && limitNote);
     this.write(() => {
       if (this.read(project, claim)) throw new Error("Factory charge already claimed");
       // Looking up by project alone scans every past charge before the first overrun.

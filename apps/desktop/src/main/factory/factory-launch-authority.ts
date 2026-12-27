@@ -2,6 +2,7 @@ import type { FactoryConditionalMergeGate } from "@pwragent/shared/factory-autop
 import type { FactoryProjectSetupSnapshot } from "@pwragent/shared/factory-workflow";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
+import { factoryDailyLimitNote } from "@pwragent/shared/factory-budget";
 import { factoryLaunchSpend } from "./factory-launch-spend";
 import type { FactoryThreadHold } from "./factory-recovery-admission";
 
@@ -65,7 +66,8 @@ export function factoryLaunchAuthority(ports: Ports) {
     const current = await readProject(projectKey, threadRef);
     if (!current) return;
     const calls = kind === "decision" ? approvedDecisionCalls(current) : undefined;
-    return calls?.planDigest === planDigest ? calls : confirmedAutomation(current);
+    const authority = calls?.planDigest === planDigest ? calls : confirmedAutomation(current);
+    return authority && { ...authority, limitNote: factoryDailyLimitNote(current.dailyLimits ?? []) };
   }, Date.now, (projectKey) => ports.currentLimitUsd?.(projectKey),
   ports.usedTodayUsd && ((projectKey, now) => ports.usedTodayUsd!(projectKey, now)));
   return {

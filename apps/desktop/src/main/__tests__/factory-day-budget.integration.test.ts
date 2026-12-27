@@ -239,6 +239,41 @@ describe("Factory daily budget", () => {
     expect(m.today().usedUsd).toBe(3);
   });
 
+  it("keeps the cost of a role's earlier threads when a new head replaces them", async () => {
+    const m = machine();
+    cleanups.push(() => m.db.close());
+    await m.attach(1);
+    for (const n of [1, 2, 3]) {
+      m.bind(1, "verifier", "verifier-" + n);
+      m.usage("verifier-" + n, 20);
+      expect(m.today().usedUsd).toBe(20 * n);
+    }
+    await expect(m.reserve("more", 1)).rejects.toThrow("Factory daily budget exceeded");
+  });
+
+  it("puts a turn that starts just after midnight in the right day", async () => {
+    const midnight = Date.UTC(2026, 11, 27);
+    const m = machine(undefined, { now: midnight - 1_000 });
+    cleanups.push(() => m.db.close());
+    await m.attach(1);
+    m.bind(1, "steward", "both");
+    await m.reserve("crossing", 10, "both");
+    m.state.now = midnight + 2_000;
+    m.usage("both", 4);
+    // Yesterday's reservation already holds this turn.
+    expect(m.today().usedUsd).toBe(0);
+    m.usage("both", 3, midnight + HOUR);
+    expect(m.today().usedUsd).toBe(3);
+
+    // The run was last updated yesterday, and this turn has no reservation.
+    m.state.now = midnight - 1_000;
+    await m.attach(2);
+    m.bind(2, "steward", "alone");
+    m.state.now = midnight + 2 * HOUR;
+    m.usage("alone", 5, midnight + 2_000);
+    expect(m.today().usedUsd).toBe(8);
+  });
+
   it("finds today's cost without scanning a project's history", () => {
     const m = machine();
     cleanups.push(() => m.db.close());

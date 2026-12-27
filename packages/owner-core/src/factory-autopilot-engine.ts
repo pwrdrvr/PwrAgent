@@ -286,6 +286,8 @@ export type FactoryRunEvent =
   };
 
 const MAX_TIMELINE_STEPS = 64;
+/** Far more role threads than one run starts in a day. */
+const MAX_REPLACED_THREADS = 256;
 
 export function factoryRunSourceKey(source: FactoryRunSource): string {
   switch (source.kind) {
@@ -2596,6 +2598,11 @@ function finalize(
   observeEntries: FactoryObserveEntry[],
   at: number,
 ): FactoryAutopilotTransitionResult {
+  const replaced = Object.entries(before.threads)
+    .flatMap(([role, ref]) => ref && after.threads[role as keyof FactoryRun["threads"]] !== ref ? [ref] : []);
+  if (replaced.length) {
+    after.replacedThreadRefs = [...new Set([...after.replacedThreadRefs ?? [], ...replaced])].slice(-MAX_REPLACED_THREADS);
+  }
   const beforeComparable = { ...before, revision: 0, updatedAt: 0 };
   const afterComparable = { ...after, revision: 0, updatedAt: 0 };
   const changed = JSON.stringify(beforeComparable) !== JSON.stringify(afterComparable)
