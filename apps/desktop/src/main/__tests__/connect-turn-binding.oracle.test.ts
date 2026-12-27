@@ -13,6 +13,24 @@ import { gatewayId, link, ownerIds, thread, topology } from "./helpers/connect-t
 vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: () => ({}) }));
 vi.mock("../storage/desktop-overlay-store", () => ({ getDesktopOverlayStore: () => ({}) }));
 
+// Independent of the registry. A new tag has to be handled by the named
+// consumer before it can join its family's direct or delegated phone path.
+const phoneConsumers = new Map<string, "direct" | "direct and delegated">([
+  // ConnectLinks opens and operates a socket on the paired gateway.
+  ["connect.link/open", "direct"],
+  ["connect.link/pull", "direct"],
+  ["connect.link/push", "direct"],
+  ["connect.link/close", "direct"],
+  // ConnectDashboard aggregates the owner's summaries on the gateway.
+  ["events.subscribe/dashboard", "direct"],
+  // ConnectImages and ConnectInbox also serve a delegated phone.
+  ["connect.image/check", "direct and delegated"],
+  ["connect.image/put", "direct and delegated"],
+  ["connect.inbox/list", "direct and delegated"],
+  ["connect.inbox/item", "direct and delegated"],
+  ["connect.inbox/decide", "direct and delegated"],
+]);
+
 // Classify the consumer boundary, not the permissions or services installed on
 // a particular machine. Desktop platform handler tests partition the domain
 // ports (including Outpost-only ports) and tier2-dispatch exercises each tag.
@@ -23,13 +41,14 @@ function consumers({ method, variant, phoneRoute, requiresConnectIngress }: Oper
   const native = supportsApplicationMethod(method) || resourceMethods.includes(method)
     || method === "thread.describe" || method === "collection.read" || method === "directory"
     || method === "relay.pty" || method === "relay.tcp";
-  const direct = method === "connect.link" || method === "connect.image" || method === "connect.inbox"
-    || (method === "events.subscribe" && variant === "dashboard");
-  if (!native && !direct) throw Error("no consumer for " + method);
+  const key = method + "/" + variant;
+  const phone = phoneConsumers.get(key);
+  const direct = phone !== undefined;
+  if (!native && !direct) throw Error("no consumer for " + key);
   if (direct !== !!requiresConnectIngress) throw Error("wrong phone ingress");
   const delegated = command ? variant === "turn.start" || isConnectAction(variant)
     : method === "collection.read" ? variant === Id.PROJECT_DIRS || variant === Id.THREAD_LIST || variant === Id.THREAD_TODOS
-    : method === "connect.image" || method === "connect.inbox" || method === "thread.history";
+    : phone === "direct and delegated" || method === "thread.history";
   if (delegated !== !!phoneRoute) throw Error("wrong delegated RPC consumer for " + method + "/" + variant);
   return {
     localOwner: direct ? "verified Connect ingress" : "native owner or transport service",
@@ -41,8 +60,18 @@ function consumers({ method, variant, phoneRoute, requiresConnectIngress }: Oper
 }
 
 it("requires a consumer decision for every registered variant", () => {
+  const ingress = pwf3Operations.filter(op => op.requiresConnectIngress);
+  expect(ingress.map(op => op.method + "/" + op.variant).sort()).toEqual([...phoneConsumers.keys()].sort());
   for (const op of pwf3Operations) consumers(op);
   expect(() => consumers({ ...pwf3Operations[0]!, method: "future.read" })).toThrow("no consumer");
+});
+
+it.each([
+  ["connect.image", "put"], ["connect.link", "open"], ["connect.inbox", "decide"],
+] as const)("requires a consumer for a new tag within %s", (method, tag) => {
+  const known = getPwf3Operation(method, tag)!;
+  expect(() => consumers(known)).not.toThrow();
+  expect(() => consumers({ ...known, variant: "future" })).toThrow("no consumer for " + method + "/future");
 });
 
 it("translates direct and delegated replies and recovers each terminal result through the typed lookup", async () => {

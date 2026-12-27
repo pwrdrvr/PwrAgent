@@ -139,6 +139,22 @@ it("rejects a late result from a different turn even across a structured clone",
   })).rejects.toThrow("matching command identity");
 });
 
+it("recovers only a receipt matching both the requested thread and backend", async () => {
+  const identity = turn(1);
+  const lookup = lookupTurn(identity);
+  const recover = (threadId: string, backend: string) => lookup({
+    async read() {
+      return roundTrip(tuple(identity.requestId, owner, new Uint8Array(32).fill(17), "completed", 1, 2, 3,
+        undefined, undefined, "completed", "turn.start", tuple(threadId, backend), tuple(8, 9)));
+    },
+  });
+  await expect(recover(target.threadId, target.backend)).resolves.toMatchObject({
+    owner, requestId: identity.requestId, target, outcome: "completed",
+  });
+  await expect(recover("another-thread", target.backend)).rejects.toThrow("matching command identity");
+  await expect(recover(target.threadId, "claude")).rejects.toThrow("matching command identity");
+});
+
 it.each(["while hashing", "after preparation"] as const)("keeps the original turn when the caller edits its input %s", async when => {
   const original = { backend: "codex", threadId: "first" };
   const bytes = new Uint8Array(48).fill(17);
