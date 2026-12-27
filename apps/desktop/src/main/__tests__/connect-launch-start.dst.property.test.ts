@@ -1,3 +1,5 @@
+import { memoryActionReceipts } from "./helpers/connect-receipts";
+import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import fc from "fast-check";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
@@ -30,31 +32,40 @@ type Op =
   /** Time passes, or the clock alone is set back or forward. */
   | { kind: "wait" | "jump"; ms: number };
 
-type Start = { state: "running" | "done" | "failed"; thread?: string; runs: number };
+type Start = {
+  state: "running" | "done" | "failed" | "skew" | "timeout";
+  received: number;
+  deadline: number;
+  thread?: string;
+};
 
 async function replay(ops: readonly Op[], s: fc.Scheduler) {
-  const requests = await Promise.all(ids.map(id => createThreadDispatch(owner, id, 1, "codex", undefined, undefined, id, { access: "full-access" })));
+  const created = clock.now();
+  const requests = await Promise.all(ids.map(id => createThreadDispatch(owner, id, created, "codex", undefined, undefined, id, { access: "full-access" })));
   const starts = new Map<number, Start>();
-  const setups: { id: number; settle: (ok: boolean) => void }[] = [];
+  const setups: { start: Start; settle: (ok: boolean) => void }[] = [];
   let made = 0;
   const port = {
     // Each start awaits this before it creates anything.
     backends: s.scheduleFunction(async () => [{ id: "codex", label: "Codex" }]),
-    createThread: ({ title }: { title: string }) => new Promise((resolve, reject) => {
+    actionReceipts: memoryActionReceipts().actionReceipts,
+    prepareThread: ({ title }: { title: string }) => new Promise((resolve, reject) => {
       const id = ids.indexOf(title);
       // Two at once would make two threads for one Start.
-      expect(setups.some(setup => setup.id === id)).toBe(false);
       const start = starts.get(id)!;
-      start.runs++;
-      setups.push({ id, settle: ok => {
-        setups.splice(setups.findIndex(setup => setup.id === id), 1);
-        start.state = ok ? "done" : "failed";
-        if (ok) resolve({ backend: "codex", threadId: start.thread = "t" + ++made, executionMode: "full-access" });
+      expect(setups.some(setup => setup.start === start)).toBe(false);
+      setups.push({ start, settle: ok => {
+        setups.splice(setups.findIndex(setup => setup.start === start), 1);
+        if (start.state === "running") {
+          const skew = Math.max(created, start.received) - clock.now();
+          start.state = !ok ? "failed" : skew > 300_000 ? "skew" : "done";
+        }
+        if (ok) resolve(async () => ({ backend: "codex", threadId: start.thread = "t" + ++made, executionMode: "full-access" }));
         else reject(new Error("The disk is full."));
       } });
     }),
   } as unknown as ConnectActionsPort;
-  const actions = new ConnectActions(port, () => {});
+  const actions = new ConnectActions(port, () => {}, clock.monotonic);
   const caller = { owner, receipts: "phone", allows: () => true };
   type Answer = { page?: Args; error?: ReturnType<typeof actionRefusal>; waited: number };
   const answers: { id: number; answer?: Answer; waited: number }[] = [];
@@ -68,6 +79,8 @@ async function replay(ops: readonly Op[], s: fc.Scheduler) {
   const check = (id: number, { page, error }: Partial<Answer>) => {
     const start = starts.get(id);
     if (!start) return expect(error?.code).toBe(E.ERR_RESOURCE_NOT_FOUND);
+    if (start.state === "timeout") return expect(error).toEqual({ code: E.ERR_DEADLINE_EXCEEDED });
+    if (start.state === "skew") return expect(error).toEqual({ code: E.ERR_INVALID_REQUEST });
     if (start.state === "failed") return expect(error).toEqual({ code: E.ERR_INVALID_REQUEST, message: "The disk is full." });
     expect(error).toBeUndefined();
     expect(page!.get(4)).toBe(start.state === "running" ? "dispatching" : "completed");
@@ -78,7 +91,9 @@ async function replay(ops: readonly Op[], s: fc.Scheduler) {
     if (op.kind === "dispatch") {
       const start = starts.get(op.id);
       // Only a start that made no thread may run again.
-      if (!start || start.state === "failed") starts.set(op.id, { state: "running", runs: start?.runs ?? 0 });
+      if (start?.state !== "running" && start?.state !== "done") {
+        starts.set(op.id, { state: "running", received: clock.now(), deadline: clock.monotonic() + 30_000 });
+      }
       const entry: typeof answers[number] = { id: op.id, waited: 0 };
       answers.push(entry);
       void ask("command.dispatch", requests[op.id]! as Args).then(answer => { entry.answer = { ...answer, waited: entry.waited }; });
@@ -89,16 +104,22 @@ async function replay(ops: readonly Op[], s: fc.Scheduler) {
     } else if (op.kind === "settle") {
       setups[op.at % (setups.length || 1)]?.settle(op.ok);
     } else if ("ms" in op) {
-      clock.jump(op.ms);
-      if (op.kind === "jump") continue;
+      if (op.kind === "jump") {
+        clock.jump(op.ms);
+        continue;
+      }
+      clock.advance(op.ms);
+      for (const start of starts.values()) {
+        if (start.state === "running" && clock.monotonic() >= start.deadline) start.state = "timeout";
+      }
       for (const entry of answers) if (!entry.answer) entry.waited += op.ms;
       vi.advanceTimersByTime(op.ms);
     }
     await turn();
     // No phone waits longer than that, whatever the computer is doing.
     for (const { answer, waited } of answers) if (!answer) expect(waited).toBeLessThan(startAnswerMs);
-    for (const [id, start] of starts) {
-      if (start.state === "done") expect(setups.some(setup => setup.id === id)).toBe(false);
+    for (const start of starts.values()) {
+      if (start.state === "done") expect(setups.some(setup => setup.start === start)).toBe(false);
     }
   }
   while (s.count()) { await s.waitOne(); await turn(); }
@@ -145,25 +166,94 @@ it("starts no more than eight threads at a time, and frees each place when it en
   const settle: ((ok: boolean) => void)[] = [];
   const actions = new ConnectActions({
     backends: async () => [{ id: "codex", label: "Codex" }],
-    createThread: () => new Promise((resolve, reject) => settle.push(ok =>
-      ok ? resolve({ backend: "codex", threadId: "t" + settle.length, executionMode: "default" }) : reject(new Error("No")))),
+    actionReceipts: memoryActionReceipts().actionReceipts,
+    prepareThread: () => new Promise((resolve, reject) => settle.push(ok =>
+      ok ? resolve(async () => ({ backend: "codex", threadId: "t" + settle.length, executionMode: "default" })) : reject(new Error("No")))),
   } as unknown as ConnectActionsPort, () => {});
-  const start = async (n: number) => actions.command("thread.create", true, await createThreadDispatch(owner,
-    `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`, 1, "codex", undefined, undefined, undefined, { access: "default" }) as never,
+  // Hashing can finish out of order. Dispatch in order so each settlement
+  // below refers to the corresponding pending request.
+  const requests = await Promise.all(Array.from({ length: 11 }, (_, n) => createThreadDispatch(owner,
+    `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`, Date.now(), "codex",
+    undefined, undefined, undefined, { access: "default" })));
+  const start = (n: number) => actions.command("thread.create", true, requests[n] as Args,
     { owner, receipts: "phone-" + n, allows: () => true }).then(page => page.get(4), actionRefusal);
-  // Each request is hashed first. A ninth sent before then would take a place.
-  const reached = async (count: number) => {
-    while (settle.length < count) await turn();
-    expect(settle).toHaveLength(count);
-  };
   const running = Array.from({ length: 8 }, (_, n) => start(n));
-  await reached(8);
-  expect(await start(8)).toEqual({ code: E.ERR_OVERLOADED_BUSY, message: "This computer is already starting 8 threads. Try again when one is ready." });
+  await turn();
+  expect(settle).toHaveLength(8);
+  expect(await start(8)).toEqual({ code: E.ERR_OVERLOADED_BUSY, message: "This computer is busy with other actions. Try again shortly." });
   settle[0]!(true);
   settle[1]!(false);
   await turn();
   expect(await running[0]).toBe("completed");
   void start(9);
   void start(10);
-  await reached(10);
+  await turn();
+  expect(settle).toHaveLength(10);
+});
+
+it("frees stalled preparation slots after the deadline and fences late continuations", async () => {
+  const gate = Promise.withResolvers<void>();
+  let effects = 0;
+  const actions = new ConnectActions({
+    backends: () => [{ id: "codex", label: "Codex" }],
+    actionReceipts: memoryActionReceipts().actionReceipts,
+    prepareThread: async ({ title }: { title: string }) => {
+      if (title === "stalled") await gate.promise;
+      return async () => ({ backend: "codex", threadId: "t" + ++effects, executionMode: "default" });
+    },
+  } as unknown as ConnectActionsPort, () => {}, clock.monotonic);
+  const caller = { owner, receipts: "phone", allows: () => true };
+  const requests = await Promise.all(Array.from({ length: 9 }, (_, i) =>
+    createThreadDispatch(owner, crypto.randomUUID(), Date.now(), "codex", undefined, undefined,
+      i < 8 ? "stalled" : "ready", { access: "default" })));
+  const start = (args: typeof requests[number]) => actions.command("thread.create", true, args as Args, caller);
+  const pending = requests.slice(0, 8).map(start);
+  await turn();
+  clock.advance(30_000);
+  vi.advanceTimersByTime(30_000);
+  await turn();
+  for (const answer of await Promise.all(pending)) expect(answer.get(4)).toBe("dispatching");
+  expect((await start(requests[8]!)).get(4)).toBe("completed");
+  gate.resolve();
+  await turn();
+  expect(effects).toBe(1);
+  const lookup = createThreadLookup(owner, requests[0]!.get(3) as string);
+  expect(await actions.command("thread.create", false, lookup as Args, caller).catch(actionRefusal))
+    .toEqual({ code: E.ERR_DEADLINE_EXCEEDED });
+});
+
+it.each([300_000, 300_001])("checks clock skew at claim after a %i ms rollback", ms => replay([
+  { kind: "jump", ms: -ms }, { kind: "dispatch", id: 0 }, step,
+  { kind: "settle", at: 0, ok: true }, { kind: "lookup", id: 0 },
+], fc.sample(fc.scheduler(), 1)[0]!));
+
+it("keeps an admitted start across the preparation timeout and answers with its eventual result", async () => {
+  const gate = Promise.withResolvers<void>();
+  let effects = 0;
+  const actions = new ConnectActions({
+    backends: () => [{ id: "codex", label: "Codex" }],
+    actionReceipts: memoryActionReceipts().actionReceipts,
+    prepareThread: async () => async () => {
+      effects++;
+      await gate.promise;
+      return { backend: "codex", threadId: "started", executionMode: "default" };
+    },
+  } as unknown as ConnectActionsPort, () => {}, clock.monotonic);
+  const caller = { owner, receipts: "phone", allows: () => true };
+  const request = await createThreadDispatch(owner, ids[0]!, Date.now(), "codex", undefined, undefined,
+    undefined, { access: "default" }) as Args;
+  const start = () => actions.command("thread.create", true, request, caller);
+  const pending = start();
+  await turn();
+  expect(effects).toBe(1);
+  clock.advance(30_001);
+  vi.advanceTimersByTime(30_001);
+  await turn();
+  expect((await pending).get(4)).toBe("dispatching");
+  const retry = start();
+  gate.resolve();
+  const receipt = await retry;
+  expect((receipt.get(9) as Args).get(1)).toBe("started");
+  expect(encodeCbor(await start())).toEqual(encodeCbor(receipt));
+  expect(effects).toBe(1);
 });

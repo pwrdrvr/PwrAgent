@@ -56,10 +56,10 @@ const reads = {
 };
 const writes = {
   create: (viewer: Viewer, owner: string, n: number) =>
-    createThreadDispatch(owner, requestId(n), 1, "codex", undefined, undefined, "thread " + n)
+    createThreadDispatch(owner, requestId(n), Date.now(), "codex", undefined, undefined, "thread " + n)
       .then(params => viewer.read("command.dispatch", params, owner)),
   dismiss: (viewer: Viewer, owner: string, n: number) =>
-    todoResolveDispatch(owner, thread, requestId(n), 1, "card", 1).then(params => viewer.read("command.dispatch", params, owner)),
+    todoResolveDispatch(owner, thread, requestId(n), Date.now(), "card", 1).then(params => viewer.read("command.dispatch", params, owner)),
 };
 
 const who = fc.constantFrom(0 as const, 1 as const);
@@ -377,11 +377,35 @@ it("keeps receipts apart when two gateways attest the same phone", async () => {
   expect(await code(lookup(active.viewer, owner!.id, 1))).toBe(0);
 });
 
+it("recovers a card on a replacement link but keeps distinct gateway attestations separate", async () => {
+  const { gateway, owners: [owner], active, links, refresh } = await connected();
+  const other = await topology("00000000-0000-4000-8000-000000000009", []);
+  other.gateway.grants.set(owner!.id, 7);
+  owner!.grants.set(other.gateway.id, 7);
+  await link(other.gateway, owner!, 7);
+  const second = await phone(other.gateway, other.reads, 15n, active.user);
+  const target = tuple("thread", tuple(thread.id, thread.backend));
+  const read = (viewer: Viewer) => viewer.read("command.receipt", tuple("todo.resolve", owner!.id, requestId(1), target), owner!.id);
+  await writes.dismiss(active.viewer, owner!.id, 1);
+  links[0]!.close();
+  await link(gateway, owner!, 7);
+  refresh();
+  expect((await read(active.viewer)).get(4)).toBe("completed");
+  await writes.dismiss(active.viewer, owner!.id, 1);
+  expect(owner!.dismissed).toEqual([owner!.id]);
+  expect(await code(read(second.viewer))).toBe(E.ERR_RESOURCE_NOT_FOUND);
+  await writes.dismiss(second.viewer, owner!.id, 1);
+  expect(owner!.dismissed).toEqual([owner!.id, owner!.id]);
+  owner!.grants.set(gateway.id, 3);
+  refresh();
+  expect(await code(read(active.viewer))).toBe(E.ERR_SCOPE_DENIED);
+});
+
 it("starts a thread at most once when the owner drops, and repeats only the same request", async () => {
   const { gateway, owners: [owner], links, active, refresh } = await connected();
-  const create = owner!.owner.createThread!;
-  owner!.owner.createThread = async request => {
-    const result = await create(request);
+  const prepare = owner!.owner.prepareThread!;
+  owner!.owner.prepareThread = async request => async () => {
+    const result = await (await prepare(request))();
     links[0]!.close();
     return result;
   };
@@ -398,7 +422,7 @@ it("starts a thread at most once when the owner drops, and repeats only the same
 
 it("explains why another computer refused an action, and only to the phone it still serves", async () => {
   const { owners: [owner], active } = await connected();
-  const stale = await todoResolveDispatch(owner!.id, thread, requestId(1), 1, "card", 9);
+  const stale = await todoResolveDispatch(owner!.id, thread, requestId(1), Date.now(), "card", 9);
   await expect(active.viewer.read("command.dispatch", stale, owner!.id))
     .rejects.toMatchObject({ code: E.ERR_CONFLICT, detail: "This to-do changed. Refresh and try again." });
   expect(owner!.dismissed).toEqual([]);

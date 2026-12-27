@@ -56,8 +56,8 @@ async function computer(run: (owner: ReturnType<typeof connectOwnerPort>, seen: 
     await registry.close();
   }
 }
-const start = (owner: ReturnType<typeof connectOwnerPort>, choice: ConnectLaunchChoice) =>
-  owner.createThread!({ backend: "codex", projectKey: key(), projectLabel: "App", cwd: project, choice });
+const start = async (owner: ReturnType<typeof connectOwnerPort>, choice: ConnectLaunchChoice) =>
+  (await owner.prepareThread!({ backend: "codex", projectKey: key(), projectLabel: "App", cwd: project, choice }))();
 
 it("runs a project's setup in a new worktree, though its file is not committed", () => computer(async (owner, { scripts, store }) => {
   expect(await start(owner, { workMode: "worktree", environment: "web" })).toEqual({ backend: "codex", threadId: expect.any(String), executionMode: "default" });

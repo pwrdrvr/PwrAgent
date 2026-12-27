@@ -270,6 +270,7 @@ export class ConnectReads {
           }
           try {
             const receipt = await this.actions.command(tag, dispatch, args, caller);
+            if (!caller.allows(15n)) return refuse(E.ERR_INTERNAL);
             if (!signal.aborted) session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(receipt) });
           } catch (error) {
             const { code, message } = actionRefusal(error);

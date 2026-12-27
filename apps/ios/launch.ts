@@ -123,6 +123,9 @@ export async function followStart<Page extends { get(field: number): unknown }>(
       missed = 0;
       misses = followMisses;
     } catch (error) {
+      // An explicit unconfirmed result is an answer. Keep the original
+      // request and show the owner’s warning instead of reporting silence.
+      if (error instanceof ReadError && error.code === WireErrorCode.ERR_INTERNAL && error.detail) throw error;
       if (!(error instanceof ReadError) || wireRetryable[error.code as WireErrorCode]) continue;
       // It restarted, and cannot say how far it got.
       if (error.code === WireErrorCode.ERR_RESOURCE_NOT_FOUND) break;

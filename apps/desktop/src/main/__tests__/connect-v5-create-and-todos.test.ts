@@ -1,3 +1,4 @@
+import { memoryActionReceipts } from "./helpers/connect-receipts";
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
@@ -176,7 +177,8 @@ function makeFixture(overrides: {
       { id: "codex", label: "Codex", defaultModel: "gpt-5.4" },
       { id: "claude", label: "Claude Code" },
     ],
-    createThread: createdCalls,
+    actionReceipts: memoryActionReceipts().actionReceipts,
+    prepareThread: async request => () => createdCalls(request),
     todos: todosPort,
     index: async () => ({
       threads: overrides.threads ?? [
@@ -610,8 +612,8 @@ describe("Connect v5 thread creation and to-do cards", () => {
     const cB = await connectPair({ reads: createReads, scopes: 15n, host: sharedHost, device: sharedDevice });
     try {
       const reqId = randomUUID();
-      const reqA = await createThreadDispatch(cA.hostId, reqId, 1700000000000, "codex", "scratch");
-      const reqB = await createThreadDispatch(cB.hostId, reqId, 1700000000000, "codex", "scratch");
+      const reqA = await createThreadDispatch(cA.hostId, reqId, Date.now(), "codex", "scratch");
+      const reqB = await createThreadDispatch(cB.hostId, reqId, Date.now(), "codex", "scratch");
       const pA = cA.viewer.read("command.dispatch", reqA).catch(() => "aborted");
       // Wait for request A to enter createThread before retrying on connection B and dropping A.
       await vi.waitFor(() => expect(createThread).toHaveBeenCalledTimes(1));

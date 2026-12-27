@@ -10,6 +10,7 @@ import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import type { WebSocket, WebSocketServer as SocketServer } from "ws";
+import { memoryActionReceipts } from "../apps/desktop/src/main/__tests__/helpers/connect-receipts";
 import { ConnectReads } from "../apps/desktop/src/main/federation/connect-reads";
 import { Pwf3IdentityKeyStore } from "../apps/desktop/src/main/federation/pwf3-identity-key-store";
 import { ConnectBridge } from "../packages/federation/src/pwf3-transport/connect-bridge";
@@ -53,7 +54,8 @@ test("a native Paste reaches a new thread and a reply, and a draft survives a re
     launch: async () => ({ workspace: "local", providers: new Map([["codex", "sees"], ["claude", "blind"]].map(([kind, model]) => [kind, {
       models: [{ id: model, label: model === "sees" ? "Sees images" : "Reads text", effort: "high", efforts: ["low", "high"], speeds: ["standard", "fast"] }],
       more: 0, model, speed: "standard", access: ["default", "auto", "full-access"], opens: "default" }])) }),
-    createThread: async ({ title, choice }: { title?: string; choice?: object }) => {
+    actionReceipts: memoryActionReceipts().actionReceipts,
+    prepareThread: async ({ title, choice }: { title?: string; choice?: object }) => async () => {
       choices.push(choice);
       threads.push({ id: "new", title: title || "New thread" });
       return { backend: "codex", threadId: "new", executionMode: "default" };

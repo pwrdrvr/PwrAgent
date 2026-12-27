@@ -127,7 +127,7 @@ afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 const quiet = ["none", "offline", "late", "dropped"];
 const asks = fc.array(fc.record({
   // What the next ask meets: no session, an unreachable computer, a lost reply, a closed socket, or an answer.
-  meets: fc.constantFrom(...quiet, "working", "working", "done", "refused", "restarted"),
+  meets: fc.constantFrom(...quiet, "working", "working", "done", "refused", "unconfirmed", "restarted"),
   times: fc.constantFrom(1, 2, lostMisses, followMisses - 1, followMisses), locked: fc.nat(100),
 }), { minLength: 1, maxLength: 8, size: "max" });
 
@@ -143,7 +143,7 @@ async function follow(steps, heard = true) {
     if (meets === "none") return undefined;
     if (meets === "working" || meets === "done") return Promise.resolve(new Map([[4, meets === "done" ? "completed" : "dispatching"]]));
     return Promise.reject(meets === "dropped" ? new Error("Disconnected") : new ReadError({ offline: E.ERR_PEER_OFFLINE,
-      late: E.ERR_DEADLINE_EXCEEDED, refused: E.ERR_INVALID_REQUEST, restarted: E.ERR_RESOURCE_NOT_FOUND }[meets], meets));
+      late: E.ERR_DEADLINE_EXCEEDED, refused: E.ERR_INVALID_REQUEST, unconfirmed: E.ERR_INTERNAL, restarted: E.ERR_RESOURCE_NOT_FOUND }[meets], meets));
   };
   // The person's view: every answer resets their patience, and a locked iPhone does not use it.
   let want, silence = 0, count = 0, started = 0, patience = heard ? followMisses : lostMisses;
@@ -151,6 +151,7 @@ async function follow(steps, heard = true) {
     count++;
     if (meets === "done") want = "completed";
     else if (meets === "refused") want = E.ERR_INVALID_REQUEST;
+    else if (meets === "unconfirmed") want = E.ERR_INTERNAL;
     else if (meets === "restarted") want = E.ERR_PEER_DISCONNECTED;
     else if (meets === "working") { silence = 0; patience = followMisses; }
     else if (++silence === patience) want = E.ERR_PEER_DISCONNECTED;
