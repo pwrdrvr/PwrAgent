@@ -2,9 +2,10 @@ import type { AppServerBackendWake } from "@pwragent/shared/contracts/normalized
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 
 type Update = Record<string, unknown>;
-export type ScheduleSnapshot = {
-  wakes: AppServerBackendWake[];
-  summary?: NavigationThreadSummary["scheduledReturn"];
+/** Live owner view. Only detail readers materialize the sorted wake list. */
+export type ScheduleView = {
+  readonly wakes: AppServerBackendWake[];
+  readonly summary?: NavigationThreadSummary["scheduledReturn"];
 };
 
 function scheduleInput(update: Update) {
@@ -28,13 +29,32 @@ export function antigravityScheduleLabel(update: Update): string | undefined {
   return `Scheduled check-in · ${duration}`;
 }
 
+function compareWakes(a: AppServerBackendWake, b: AppServerBackendWake): number {
+  return Number(a.recurring) - Number(b.recurring)
+    || (a.nextFireAt ?? Infinity) - (b.nextFireAt ?? Infinity) || 0;
+}
+
 /** One live ACP session. A prompt may settle before the matching tool update. */
 export class AntigravitySchedules {
   private readonly calls = new Map<string, AppServerBackendWake>();
+  // Indexed min-heap keeps summary updates logarithmic even when calls
+  // complete in deadline order. The map preserves tie order for detail.
+  private readonly heap: AppServerBackendWake[] = [];
+  private readonly positions = new Map<string, number>();
+  private ordered?: AppServerBackendWake[];
+  private current: ScheduleView["summary"];
   private readonly finished = new Set<string>();
   private phase: "active" | "arming" | "waiting" = "active";
 
-  constructor(private readonly publish: (snapshot: ScheduleSnapshot) => void) {}
+  constructor(private readonly publish: (view: ScheduleView, navigationChanged: boolean) => void) {}
+
+  get summary(): ScheduleView["summary"] {
+    return this.current;
+  }
+
+  get wakes(): AppServerBackendWake[] {
+    return this.ordered ??= [...this.calls.values()].sort(compareWakes);
+  }
 
   get pending(): boolean {
     return this.calls.size > 0;
@@ -60,6 +80,11 @@ export class AntigravitySchedules {
       // Sparse completions can precede the rich start. Bound the reorder window.
       this.rememberFinished(id);
       if (this.calls.delete(id)) {
+        const index = this.positions.get(id)!;
+        this.positions.delete(id);
+        const last = this.heap.pop()!;
+        if (index < this.heap.length) this.place(index, last);
+        this.ordered = undefined;
         this.phase = "active";
         this.emit();
       }
@@ -82,6 +107,8 @@ export class AntigravitySchedules {
     if (previous && previous.nextFireAt === wake.nextFireAt && previous.prompt === wake.prompt
       && previous.schedule === wake.schedule) return;
     this.calls.set(id, wake);
+    this.place(this.positions.get(id) ?? this.heap.length, wake);
+    this.ordered = undefined;
     if (!previous && !wake.recurring) this.phase = "arming";
     this.emit();
   }
@@ -96,6 +123,9 @@ export class AntigravitySchedules {
     if (!this.pending) return;
     for (const id of this.calls.keys()) this.rememberFinished(id);
     this.calls.clear();
+    this.positions.clear();
+    this.heap.length = 0;
+    this.ordered = undefined;
     this.phase = "active";
     this.emit();
   }
@@ -105,17 +135,40 @@ export class AntigravitySchedules {
     if (this.finished.size > 128) this.finished.delete(this.finished.values().next().value!);
   }
 
+  private place(index: number, wake: AppServerBackendWake): void {
+    const set = (at: number, item: AppServerBackendWake) => {
+      this.heap[at] = item;
+      this.positions.set(item.id, at);
+    };
+    while (index > 0) {
+      const parent = Math.floor((index - 1) / 2);
+      if (compareWakes(this.heap[parent]!, wake) <= 0) break;
+      set(index, this.heap[parent]!);
+      index = parent;
+    }
+    while (index * 2 + 1 < this.heap.length) {
+      let child = index * 2 + 1;
+      const right = this.heap[child + 1];
+      if (right && compareWakes(right, this.heap[child]!) < 0) child++;
+      if (compareWakes(wake, this.heap[child]!) <= 0) break;
+      set(index, this.heap[child]!);
+      index = child;
+    }
+    set(index, wake);
+  }
+
   private emit(): void {
-    const wakes = [...this.calls.values()].sort((a, b) =>
-      Number(a.recurring) - Number(b.recurring) || (a.nextFireAt ?? Infinity) - (b.nextFireAt ?? Infinity));
-    const first = wakes[0];
-    this.publish({
-      wakes,
-      ...(first ? { summary: {
+    const first = this.heap[0];
+    const previous = this.current;
+    const waiting = this.phase === "waiting" && !first?.recurring;
+    if (!first) this.current = undefined;
+    else if (previous?.at !== first.nextFireAt || previous?.recurring !== first.recurring
+      || previous?.waiting !== waiting) {
+      this.current = {
         ...(first.nextFireAt !== undefined ? { at: first.nextFireAt } : {}),
-        recurring: first.recurring,
-        waiting: this.phase === "waiting" && !first.recurring,
-      } } : {}),
-    });
+        recurring: first.recurring, waiting,
+      };
+    }
+    this.publish(this, previous !== this.current);
   }
 }

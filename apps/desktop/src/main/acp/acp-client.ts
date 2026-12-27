@@ -1,6 +1,6 @@
 import { CompactTurnSteerDeferred } from "@pwragent/owner-core/thread-steer-submission-lifecycle";
 import { acpTurnError } from "./acp-turn-error.js";
-import { AntigravitySchedules, type ScheduleSnapshot } from "./antigravity-schedules.js";
+import { AntigravitySchedules, type ScheduleView } from "./antigravity-schedules.js";
 import { GrokSessionPrompts, GrokTurnTargetChanged, isGrokWakeFailure, isGrokWakePrompt } from "./grok-native-turn.js";
 import { ThreadTurnQueueDispatchBusy } from "@pwragent/owner-core/thread-turn-queue";
 import { createHash, randomUUID } from "node:crypto";
@@ -250,6 +250,7 @@ type AcpIdleSessionCloseOptions = {
 type AcpIdleClosedSession = {
   /** Settles when the session/close request does, whatever its outcome. */
   closed: Promise<void>;
+  closeConfirmed?: boolean;
   /** The session/load in flight, shared by every request that needs it. */
   reopening?: Promise<void>;
   /** Whether the in-flight reopening suppresses transcript replay updates. */
@@ -656,7 +657,7 @@ export type AcpAgentClientOptions = {
   now?: () => number;
   onUnknownModel?: () => void;
   onSessionStartError?: (error: unknown) => Promise<void>;
-  onAntigravitySchedules?: (sessionId: string, snapshot: ScheduleSnapshot) => void;
+  onAntigravitySchedules?: (sessionId: string, view: ScheduleView, navigationChanged: boolean) => void;
   onGrokWakePending?: (sessionId: string, pending: boolean) => void;
   onNativeTurnStarted?: (event: { sessionId: string; turnId: string; startedAt: number }) => Promise<void> | void;
   onTurnStarted?: (event: { sessionId: string; turnId: string; native?: boolean }) => void;
@@ -1786,6 +1787,11 @@ export class AcpAgentClient {
         release();
       }
       this.sessionLastActivityAt.delete(sessionId);
+      idleClosed.closeConfirmed = true;
+      // A final frame can race the close request. Only a successful close
+      // releases those timers, since the worker survives a refused close.
+      this.schedules.get(sessionId)?.cancel();
+      this.schedules.delete(sessionId);
       return true;
     } catch (error) {
       // The agent may still hold the session; keep treating it as loaded.
@@ -6699,11 +6705,12 @@ export class AcpAgentClient {
       else if (this.grokBackgroundSessions.delete(sessionId)) this.resolveReadyTransfer(sessionId);
     }
     if (this.options.backendId !== "acp:antigravity") return;
+    if (this.disposed || this.disconnected || this.idleClosedSessions.get(sessionId)?.closeConfirmed) return;
     let schedules = this.schedules.get(sessionId);
     if (!schedules && (kind === "tool_call" || kind === "tool_call_update")) {
-      schedules = new AntigravitySchedules((snapshot) => {
-        this.options.onAntigravitySchedules?.(sessionId, snapshot);
-        if (!snapshot.wakes.length) this.resolveReadyTransfer(sessionId);
+      schedules = new AntigravitySchedules((view, navigationChanged) => {
+        this.options.onAntigravitySchedules?.(sessionId, view, navigationChanged);
+        if (!view.summary) this.resolveReadyTransfer(sessionId);
       });
       this.schedules.set(sessionId, schedules);
     }

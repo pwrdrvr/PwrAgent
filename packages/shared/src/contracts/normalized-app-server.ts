@@ -3773,7 +3773,8 @@ export type AppServerNotification =
       method: "thread/sessionWakes/updated";
       params: {
         threadId: string;
-        wakes: AppServerBackendWake[];
+        /** Omitted for an invalidation. Read pending wakes on demand. */
+        wakes?: AppServerBackendWake[];
         /** The owner's compact scheduled return also changed, including a clear. */
         navigationChanged?: boolean;
       };

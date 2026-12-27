@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { AntigravitySchedules, type ScheduleSnapshot } from "../acp/antigravity-schedules";
+import { AntigravitySchedules, type ScheduleView } from "../acp/antigravity-schedules";
 import { acpToolUpdateNotifications } from "../acp/acp-live-notifications";
 import { AcpSessionReplayNormalizer } from "../acp/acp-session-normalizer";
 
@@ -12,8 +12,8 @@ const timer = {
 const terminal = { sessionUpdate: "tool_call_update", toolCallId: "check", status: "completed" };
 
 function fixture() {
-  const changes: ScheduleSnapshot[] = [];
-  const tracker = new AntigravitySchedules(snapshot => changes.push(snapshot));
+  const changes: ScheduleView[] = [];
+  const tracker = new AntigravitySchedules(({ summary, wakes }) => changes.push({ summary, wakes }));
   return { tracker, changes, current: () => changes.at(-1) };
 }
 

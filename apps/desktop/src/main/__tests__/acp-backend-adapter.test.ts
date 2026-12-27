@@ -1800,7 +1800,22 @@ describe("AcpBackendAdapter", () => {
       expect(state?.wakes[0]?.prompt).toBe("Check build");
       transport.emitSessionUpdate(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "timer", status: "completed" });
       expect(adapter.antigravitySchedules(sessionId)).toBeUndefined();
-      transport.emitSessionUpdate(sessionId, { ...start, toolCallId: "second" });
+      const offset = events.length;
+      // Later timers change the detail list, but only the first changes the row.
+      const count = 8;
+      for (let i = 1; i <= count; i++) {
+        transport.emitSessionUpdate(sessionId, {
+          ...start, toolCallId: String(i), rawInput: { DurationSeconds: i, Prompt: "Follow up" },
+        });
+      }
+      const notices = events.slice(offset).flatMap(({ notification }) =>
+        notification.method === "thread/sessionWakes/updated" ? [notification.params] : []);
+      expect(notices).toHaveLength(count);
+      expect(notices.filter(notice => notice.navigationChanged)).toHaveLength(1);
+      expect(notices.every(notice => notice.wakes === undefined)).toBe(true);
+      const detail = adapter.antigravitySchedules(sessionId)?.wakes;
+      expect(detail).toHaveLength(count);
+      expect(adapter.antigravitySchedules(sessionId)?.wakes).toBe(detail);
     } finally {
       await adapter.close();
     }
