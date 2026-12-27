@@ -877,3 +877,82 @@ article.streaming > .message-body::after {
 .set-switch > input:checked::before { transform: translateX(20px); }
 .set-switch > input:focus-visible { outline: none; }
 @media (prefers-reduced-motion: reduce) { .set-switch > input, .set-switch > input::before { transition: none; } }
+/* Voice. The strip takes its own space, so nothing can cover that the microphone is on. */
+#talk {
+  position: absolute; right: 14px; bottom: calc(61px + env(safe-area-inset-bottom, 0px)); z-index: 1;
+  width: 56px; height: 56px; padding: 0; border-radius: 50%; color: #120800; background: var(--accent);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 55%);
+}
+:is(#talk, #talk-thread, .voice-mark) svg { display: block; margin: auto; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+#talk svg { width: 27px; height: 27px; }
+#talk-thread { flex: none; width: 44px; padding: 0; color: var(--secondary); }
+#talk-thread svg { width: 22px; height: 22px; }
+/* The last row can scroll clear of the button. */
+#base:has(> #talk:not([hidden])) main { padding-bottom: 76px; }
+#voice-strip {
+  position: relative; z-index: 3; display: flex; align-items: center; gap: 8px; height: 52px; padding: 4px 8px 4px 14px;
+  background: var(--soft); border-bottom: 1px solid #93500f;
+}
+body.has-voice-strip :is(#base, #detail) { height: calc(100dvh - 52px); }
+body.has-voice-strip #detail { top: 52px; }
+.voice-back { flex: 1; min-width: 0; padding: 0; text-align: left; color: inherit; line-height: 1.25; }
+.voice-back b, .voice-back small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.voice-back b { font-size: .95rem; color: var(--bright); }
+.voice-back small { margin: 1px 0 0; }
+button.voice-end { flex: none; padding: 0 16px; border-radius: 24px; color: #ffd8d0; background: #5c1f17; }
+#voice {
+  position: fixed; inset: 0; width: 100%; max-width: none; height: 100dvh; max-height: none; margin: 0; padding: 0;
+  border: 0; color: inherit; background: #000; overflow-wrap: anywhere;
+}
+#voice[open] { display: flex; flex-direction: column; }
+#voice::backdrop { background: #000; }
+.voice-top { flex: none; display: flex; align-items: center; gap: 8px; min-height: 48px; padding: 0 14px 0 4px; }
+.voice-top button { flex: none; width: 44px; padding: 0; color: var(--secondary); }
+.voice-top svg { display: block; width: 22px; height: 22px; margin: auto; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.voice-top small { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.voice-now { flex: none; padding: 4px 20px 14px; text-align: center; border-bottom: 1px solid var(--line); }
+.voice-mark { display: flex; width: 64px; height: 64px; margin: 0 auto 8px; border-radius: 50%; color: var(--secondary); background: #1c1814; }
+.voice-mark svg { width: 30px; height: 30px; }
+.voice-now h1 { margin: 0; font-size: 1.45rem; line-height: 1.25; outline: none; }
+.voice-now p { margin: 4px 0 0; font-size: .9rem; line-height: 1.35; color: var(--secondary); }
+.voice-now p:empty { display: none; }
+.voice-now .voice-microphone { font-size: .82rem; color: var(--muted); }
+.voice-microphone[data-on=true] { color: var(--bright); font-weight: 600; }
+#voice[data-state=listening] .voice-mark { color: #120800; background: var(--accent); }
+#voice[data-state=speaking] .voice-mark { color: var(--bright); background: var(--soft); }
+#voice:is([data-state=thinking], [data-state=tool], [data-state=connecting], [data-state=lost]) .voice-mark { animation: writing 1s ease-in-out infinite alternate; }
+@media (prefers-reduced-motion: reduce) { #voice .voice-mark { animation: none !important; } }
+.voice-feed { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 16px 16px; overscroll-behavior-y: contain; }
+.voice-feed section:empty { display: none; }
+.voice-ask { margin: 8px 0 14px; padding: 12px 14px; white-space: normal; border: 1px solid #93500f; border-radius: 14px; background: #18130d; }
+.voice-ask > small { margin: 0 0 2px; }
+.voice-ask > strong { display: block; line-height: 1.3; }
+.voice-ask-body { font-size: .92rem; }
+.voice-ask-body p { margin: 8px 0; }
+.voice-ask-body .inbox-code { max-height: 30dvh; overflow-y: auto; }
+.voice-ask-choices { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.voice-ask-choices:empty { display: none; }
+.voice-ask-choices button { flex: 1 1 6.5rem; min-height: 46px; padding: 8px 12px; border-radius: 24px; }
+.voice-ask-choices button:not(.primary) { border: 1px solid #363330; }
+.voice-ask-choices button[aria-disabled=true] { opacity: .55; }
+.voice-ask-state { margin: 10px 0 0; font-size: .86rem; line-height: 1.35; color: var(--bright); }
+.voice-ask:is([data-state=allowed], [data-state=declined], [data-state=closed]) { border-color: var(--line); }
+.voice-ask:is([data-state=allowed], [data-state=declined], [data-state=closed]) .voice-ask-body { display: none; }
+/* The request and its buttons need the room more than the state does. */
+#voice[data-asks] .voice-mark { display: none; }
+#voice[data-asks] .voice-now { padding: 0 20px 8px; }
+#voice[data-asks] .voice-now h1 { font-size: 1.15rem; }
+.voice-hints { padding: 10px 6px; text-align: center; }
+.voice-hints p { margin: 10px 0; color: var(--secondary); }
+.voice-threads { margin-bottom: 14px; }
+.voice-thread { display: block; width: 100%; padding: 8px 2px; text-align: left; color: inherit; line-height: 1.3; border-radius: 0; box-shadow: inset 0 -1px var(--line); }
+.voice-thread .row-title { display: block; }
+.voice-thread small { margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.voice-thread[data-waiting] small { color: var(--bright); }
+.voice-more { font-size: .82rem; color: var(--muted); }
+.voice-words p { margin: 8px 0; line-height: 1.4; }
+.voice-words .user { margin-left: 12%; padding: 8px 12px; border-radius: 14px 14px 5px 14px; background: #302115; }
+.voice-controls { flex: none; display: flex; gap: 10px; padding: 10px 16px calc(12px + env(safe-area-inset-bottom, 0px)); border-top: 1px solid var(--line); background: var(--panel); }
+.voice-controls button { flex: 1; min-height: 52px; border-radius: 26px; }
+.voice-controls button:not(.primary, .voice-end) { border: 1px solid #363330; color: inherit; }
+.voice-controls [aria-pressed=true] { color: #120800 !important; background: var(--bright); }

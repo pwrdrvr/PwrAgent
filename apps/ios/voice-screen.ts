@@ -1,0 +1,384 @@
+import type { InboxChoice } from "../../packages/shared/src/action-inbox";
+import type { InboxReply, VoiceAsk, VoiceThread } from "../../packages/shared/src/contracts/pwf3-registry";
+import type { Computer } from "./dashboard";
+import { section } from "./inbox";
+import { PhoneCall, settled, VoiceRefused, type VoiceLine, type VoicePlace, type VoicePlatform, type VoiceState, type VoiceView } from "./voice-call";
+
+export type VoiceScreenPort = {
+  /** The computer to talk through, or why there is none. */
+  computer(): Computer | string;
+  name(host: Computer): string;
+  /** The ID that other computers know it by. */
+  instance(host: Computer): string;
+  dial(host: Computer, signal: AbortSignal, lost: () => void): Promise<VoiceLine>;
+  /** Whether the thread opened. It says why when it did not. */
+  openThread(host: Computer, thread: VoiceThread): string | undefined;
+  openTodo(host: Computer, ask: VoiceAsk, item: InboxReply<"item">["item"]): void;
+  approvals(): boolean;
+};
+type Native = (action: "begin" | "end" | "settings") => Promise<string>;
+
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", className = "") {
+  const node = document.createElement(tag);
+  if (text) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+function press(text: string, run: () => void, className = "") {
+  const node = el("button", text, className);
+  node.type = "button";
+  node.onclick = run;
+  return node;
+}
+
+const STATES: Record<VoiceState, string> = {
+  idle: "", connecting: "Connecting…", listening: "Listening", thinking: "Thinking…", tool: "Working…", speaking: "Speaking",
+  muted: "Muted", paused: "Paused by another app", lost: "Reconnecting…", ended: "Call ended",
+};
+/** What a tool does, in the person's words. A name that is missing here still says that work goes on. */
+const TOOLS: Record<string, string> = {
+  list_waiting: "Checking what waits on you", read_waiting: "Reading a request", ask_for_approval: "Preparing a question", answer_question: "Sending your answer",
+  mark_todo_done: "Closing a to-do", list_attention_threads: "Checking your threads", search_threads: "Looking for a thread", search_federation_threads: "Looking for a thread",
+  read_thread: "Reading the thread", get_thread_status: "Checking the thread", open_thread: "Opening the thread", send_message_to_thread: "Sending your message",
+  steer_thread: "Guiding the thread", create_instance_thread: "Starting a thread", list_instance_projects: "Checking projects", list_federation_instances: "Checking your computers",
+};
+/** A second drop this soon means that the network cannot hold a call. */
+const REDIAL_MS = 60_000;
+const PROBLEM_MS = 6_000;
+
+function defaultPlatform(native: Native): Omit<VoicePlatform, "dial" | "approvals"> {
+  let context: AudioContext | undefined, meters = 0;
+  return {
+    native,
+    peer: () => new RTCPeerConnection(),
+    microphone: () => navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false }),
+    audio: () => new Audio(),
+    meter(stream) {
+      if (typeof AudioContext !== "function") return;
+      context ??= new AudioContext();
+      meters++;
+      void context.resume().catch(() => {});
+      const analyser = context.createAnalyser(), source = context.createMediaStreamSource(stream);
+      analyser.fftSize = 512;
+      // It only measures. Nothing is connected to the speaker.
+      source.connect(analyser);
+      const samples = new Uint8Array(analyser.fftSize);
+      return {
+        read() {
+          analyser.getByteTimeDomainData(samples);
+          let sum = 0;
+          for (const value of samples) sum += ((value - 128) / 128) ** 2;
+          return Math.sqrt(sum / samples.length);
+        },
+        close() {
+          source.disconnect();
+          // Left running, it would keep the phone's audio awake after the call.
+          if (!--meters) void context!.suspend().catch(() => {});
+        },
+      };
+    },
+    hidden: () => document.hidden,
+    now: () => performance.now(),
+  };
+}
+
+/** The call's own page, and the strip that stays on every other page while it runs. */
+export class VoiceScreen {
+  private readonly page = document.getElementById("voice") as HTMLDialogElement;
+  private readonly strip = document.getElementById("voice-strip")!;
+  private readonly starters = [...document.querySelectorAll<HTMLButtonElement>("[data-talk]")];
+  private readonly heading = this.part("state");
+  private readonly detail = this.part("detail");
+  private readonly microphone = this.part("microphone");
+  private readonly feed = this.part("feed");
+  private readonly controls = this.part("controls");
+  private readonly platform: Omit<VoicePlatform, "dial" | "approvals">;
+  private call?: PhoneCall;
+  private host?: Computer;
+  private view?: VoiceView;
+  private place?: { host: Computer; owner?: string; thread: { backend: string; threadId: string } };
+  private redialed = -Infinity;
+  /** `sent` is the person's own tap. After it, nothing that the voice says about this request counts. */
+  private request?: { ask: number; element: HTMLElement; busy: boolean; sent?: { id: string; choice: string } };
+  private drawn: { threads?: unknown; words?: unknown; state?: string } = {};
+  private readonly threads = el("section", "", "voice-threads");
+  private readonly words = el("section", "", "voice-words");
+  private readonly asks = el("section", "", "voice-asks");
+  private readonly hints = el("section", "", "voice-hints");
+  private returnFocus?: HTMLElement;
+  /** Why a thread did not open. It stays long enough to read. */
+  private problem?: string;
+
+  constructor(private readonly port: VoiceScreenPort, private readonly native: Native, platform?: Partial<VoicePlatform>) {
+    this.platform = { ...defaultPlatform(native), ...platform };
+    this.words.setAttribute("role", "log");
+    this.words.setAttribute("aria-label", "What was said");
+    this.hints.append(el("h2", "Try saying"), ...["What needs my attention?", "Open the checkout thread.", "Tell it to run the tests again.", "Start a thread on my laptop."].map(text => el("p", "“" + text + "”")));
+    this.feed.append(this.asks, this.threads, this.hints, this.words);
+    this.part("hide").onclick = () => this.hide();
+    this.page.addEventListener("cancel", event => { event.preventDefault(); this.hide(); });
+    for (const button of this.starters) button.onclick = () => { this.returnFocus = button; this.start(); };
+    document.addEventListener("visibilitychange", () => this.call?.visible(!document.hidden));
+    window.addEventListener("pwragent-audio", event => {
+      const { source, interrupted } = (event as CustomEvent<{ source: string; interrupted: boolean }>).detail;
+      this.call?.interrupt(source, interrupted);
+    });
+    window.addEventListener("pagehide", () => this.call?.end());
+  }
+
+  private part(name: string) { return this.page.querySelector<HTMLElement>(`[data-part=${name}]`)!; }
+  get running() { return !!this.call && !this.call.over; }
+
+  /** Whether the buttons that start a call are there. */
+  offer(on: boolean) {
+    for (const button of this.starters) button.hidden = !on || this.running;
+    this.offered = on;
+  }
+  private offered = false;
+
+  /** What the person looks at, for “this thread”. */
+  viewing(host: Computer, thread: { id: string; backend: string; remote?: string }, signal: AbortSignal) {
+    const place = this.place = { host, ...(thread.remote ? { owner: thread.remote } : {}), thread: { backend: thread.backend, threadId: thread.id } };
+    this.call?.viewing(this.placeNow());
+    signal.addEventListener("abort", () => {
+      if (this.place !== place) return;
+      this.place = undefined;
+      this.call?.viewing({});
+    }, { once: true });
+  }
+
+  /** The gateway names a paired computer that it also reaches by its own ID. */
+  private placeNow(): VoicePlace {
+    const { place, host } = this;
+    if (!place || !host) return {};
+    const owner = place.owner ?? this.port.instance(place.host);
+    return { ...(owner !== this.port.instance(host) ? { owner } : {}), thread: place.thread };
+  }
+
+  /** End the call of a computer that this iPhone no longer knows. */
+  leave(host: Computer) {
+    if (this.host?.id === host.id) this.call?.end();
+  }
+
+  private start(earlier?: Pick<VoiceView, "words" | "muted">) {
+    if (this.running) return this.show();
+    const host = this.port.computer();
+    this.request = this.problem = undefined;
+    this.drawn = {};
+    this.asks.replaceChildren();
+    if (typeof host === "string") {
+      this.call = undefined;
+      this.show();
+      return this.paint({ state: "ended", microphone: "off", muted: false, words: [], reason: host });
+    }
+    this.host = host;
+    const call: PhoneCall = this.call = new PhoneCall({ ...this.platform, dial: (signal, lost) => this.port.dial(host, signal, lost), approvals: this.port.approvals },
+      view => { if (this.call === call) this.changed(view); }, thread => this.open(thread));
+    if (earlier) call.view.words = earlier.words;
+    else this.show();
+    // Only the person turns the microphone on again.
+    if (earlier?.muted) call.mute(true);
+    this.paint(call.view);
+    call.viewing(this.placeNow());
+    void call.start();
+  }
+
+  private changed(view: VoiceView) {
+    if (view.dropped && performance.now() - this.redialed > REDIAL_MS) {
+      this.redialed = performance.now();
+      const note = { role: "assistant" as const, text: "The network changed, so this is a new call. It doesn’t remember what you said before.", done: true };
+      return this.start({ words: [...view.words, note], muted: view.muted });
+    }
+    // An end that the person did not ask for must be seen, not only stop.
+    if (view.state === "ended" && view.reason && !this.page.open) this.show();
+    this.paint(view);
+  }
+
+  private show() {
+    if (!this.page.open) this.page.showModal();
+    this.strip.hidden = true;
+    document.body.classList.remove("has-voice-strip");
+    this.heading.focus({ preventScroll: true });
+  }
+
+  private hide() {
+    this.page.close();
+    if (this.view) this.paint(this.view);
+    if (this.returnFocus?.isConnected && !this.returnFocus.hidden) this.returnFocus.focus({ preventScroll: true });
+  }
+
+  private open(thread: VoiceThread) {
+    const { host } = this;
+    if (!host) return;
+    const problem = this.port.openThread(host, thread);
+    if (!problem) return this.hide();
+    this.problem = problem;
+    if (!this.page.open) this.show();
+    if (this.view) this.paint(this.view);
+    setTimeout(() => {
+      if (this.problem !== problem) return;
+      this.problem = undefined;
+      if (this.view) this.paint(this.view);
+    }, PROBLEM_MS);
+  }
+
+  private paint(view: VoiceView) {
+    this.view = view;
+    const { state, tool } = view, over = state === "ended";
+    const name = this.host ? this.port.name(this.host) : "";
+    this.part("computer").textContent = name && "Through " + name;
+    const label = state === "tool" && tool ? TOOLS[tool.name] ?? STATES.tool : STATES[state];
+    if (this.drawn.state !== label) this.heading.textContent = this.drawn.state = label;
+    this.page.dataset.state = this.strip.dataset.state = state;
+    const about = over ? view.reason ?? "" : state === "tool" ? [tool?.target, tool?.computer].filter(Boolean).join(" · ")
+      : view.acts === false && state === "listening" ? "This iPhone may only read, so it can’t act for you." : "";
+    const shown = this.problem ?? about;
+    if (this.detail.textContent !== shown) this.detail.textContent = shown;
+    // The one line that must never be wrong.
+    this.microphone.textContent = view.microphone === "on" ? "Microphone is on" : view.microphone === "muted" ? "Microphone is off. The call goes on." : over ? "Microphone is off" : "Microphone is off until the call starts";
+    this.microphone.dataset.on = String(view.microphone === "on");
+    this.hints.hidden = over || state === "connecting" || view.words.length > 0 || !!view.ask;
+    this.page.toggleAttribute("data-asks", !!view.ask && !settled(view.ask));
+    this.paintAsk(view.ask);
+    this.paintThreads(view.threads);
+    this.paintWords(view.words);
+    this.paintControls(view);
+    this.paintStrip(view, label);
+    for (const button of this.starters) button.hidden = !this.offered || this.running;
+  }
+
+  private paintControls(view: VoiceView) {
+    const over = view.state === "ended";
+    const key = over ? "over" + String(view.denied) : "live" + String(view.muted);
+    if (this.controls.dataset.key === key) return;
+    const had = this.controls.contains(document.activeElement);
+    this.controls.dataset.key = key;
+    const mute = press(view.muted ? "Unmute" : "Mute", () => this.call?.mute(!this.view?.muted), "voice-mute");
+    mute.setAttribute("aria-pressed", String(view.muted));
+    this.controls.replaceChildren(...over
+      ? [press("Close", () => this.hide()), view.denied ? press("Open Settings", () => void this.native("settings"), "primary") : press("Talk again", () => this.start(), "primary")]
+      : [mute, press("End call", () => { this.call?.end(); this.hide(); }, "voice-end")]);
+    if (had) this.controls.querySelector("button")?.focus({ preventScroll: true });
+  }
+
+  private paintStrip(view: VoiceView, label: string) {
+    const shown = this.running && !this.page.open;
+    this.strip.hidden = !shown;
+    document.body.classList.toggle("has-voice-strip", shown);
+    if (!shown) return;
+    const key = label + view.microphone + (view.ask && !settled(view.ask) ? view.ask.ask : "");
+    if (this.strip.dataset.key === key) return;
+    this.strip.dataset.key = key;
+    const waits = view.ask && !settled(view.ask);
+    const back = press("", () => this.show(), "voice-back");
+    back.append(el("b", waits ? "Needs your answer" : label), el("small", view.microphone === "on" ? "Microphone on" : "Microphone off"));
+    back.setAttribute("aria-label", (waits ? "Needs your answer. " : label + ". ") + (view.microphone === "on" ? "Microphone on." : "Microphone off.") + " Show the call");
+    this.strip.replaceChildren(back, press("End call", () => { this.call?.end(); this.hide(); }, "voice-end"));
+  }
+
+  private paintWords(words: VoiceView["words"]) {
+    if (this.drawn.words === words) return;
+    this.drawn.words = words;
+    const bottom = this.feed.scrollHeight - this.feed.scrollTop - this.feed.clientHeight < 40;
+    words.forEach((entry, at) => {
+      const node = (this.words.children[at] ?? this.words.appendChild(el("p"))) as HTMLElement;
+      node.className = entry.role;
+      const text = entry.text.trim();
+      if (node.textContent !== text) node.textContent = text;
+    });
+    while (this.words.children.length > words.length) this.words.lastElementChild!.remove();
+    // A request that waits stays in sight.
+    if (bottom && !this.page.hasAttribute("data-asks")) this.feed.scrollTop = this.feed.scrollHeight;
+  }
+
+  private paintThreads(threads: VoiceView["threads"]) {
+    if (this.drawn.threads === threads) return;
+    this.drawn.threads = threads;
+    this.threads.replaceChildren(...!threads ? [] : [el("h2", threads.title), ...threads.rows.map(thread => {
+      const row = press("", () => this.open(thread), "voice-thread");
+      const state = thread.waiting ? "Waits on you" : thread.running ? "Running" : thread.unread ? "New" : "";
+      row.append(el("span", thread.title, "row-title"), el("small", [state, thread.computer].filter(Boolean).join(" · ")));
+      if (thread.waiting) row.dataset.waiting = "";
+      return row;
+    }), ...threads.more ? [el("p", "More are in the list.", "voice-more")] : []]);
+  }
+
+  // A request, with the same words and buttons as in the inbox
+
+  private paintAsk(ask: VoiceAsk | undefined) {
+    if (!ask) {
+      if (this.request) this.asks.replaceChildren();
+      this.request = undefined;
+      return;
+    }
+    if (this.request?.ask !== ask.ask) {
+      const element = el("article", "", "voice-ask");
+      const status = el("p", "", "voice-ask-state");
+      status.setAttribute("role", "status");
+      element.append(el("small", ask.computer), el("strong", ask.title), el("div", ask.question, "voice-ask-body"), el("div", "", "voice-ask-choices"), status);
+      this.request = { ask: ask.ask, element, busy: false };
+      this.asks.replaceChildren(element);
+      this.feed.scrollTop = 0;
+      void this.readAsk(ask, this.request);
+    }
+    const { element, sent } = this.request;
+    if (sent) return;
+    element.dataset.state = ask.state;
+    const status = element.querySelector<HTMLElement>(".voice-ask-state")!;
+    const text = ask.note ?? { reading: "Reading it out. Then say yes or no.", listening: "Say yes or no, or tap.", tap: "Tap to answer.", deciding: "Sending your answer…",
+      allowed: "Approved.", declined: "Declined.", closed: "Not answered here. It may still wait on you." }[ask.state];
+    if (status.textContent !== text) status.textContent = text;
+    if (settled(ask)) element.querySelector(".voice-ask-choices")!.replaceChildren();
+  }
+
+  private async readAsk(ask: VoiceAsk, shown: NonNullable<VoiceScreen["request"]>) {
+    const { call } = this;
+    const current = () => this.request === shown && !!this.view?.ask && !settled(this.view.ask);
+    const body = shown.element.querySelector(".voice-ask-body")!, choices = shown.element.querySelector(".voice-ask-choices")!;
+    let detail: InboxReply<"item">;
+    try { detail = await call!.request(ask.owner, { tag: "item", key: ask.key }); }
+    catch {
+      if (current()) choices.replaceChildren(press("Show it again", () => void this.readAsk(ask, shown)));
+      return;
+    }
+    if (!current()) return;
+    const { request, item } = detail;
+    if (request?.sections.length) body.replaceChildren(el("p", request.title), ...request.sections.map(section), ...request.note ? [el("p", request.note, "inbox-note")] : []);
+    const host = this.host!;
+    // A card and a question have more than buttons. They open where they are answered.
+    if (!request || request.fields.length || !request.choices.length) {
+      return choices.replaceChildren(press("Open it", () => { this.hide(); this.port.openTodo(host, ask, item); }, "primary"));
+    }
+    const order: InboxChoice["role"][] = ["decline", "primary", "other"];
+    choices.replaceChildren(...order.flatMap(role => request.choices.filter(choice => choice.role === role)).map(choice =>
+      press(choice.label, () => void this.decide(ask, shown, detail, choice), choice.role === "primary" ? "primary" : "")));
+  }
+
+  private async decide(ask: VoiceAsk, shown: NonNullable<VoiceScreen["request"]>, { digest, item }: InboxReply<"item">, choice: InboxChoice) {
+    const { call } = this;
+    if (shown.busy || !call || !this.view?.ask || (!shown.sent && settled(this.view.ask))) return;
+    shown.busy = true;
+    // The same tap again repeats the same answer, in case the first one arrived.
+    if (shown.sent?.choice !== choice.id) shown.sent = { id: crypto.randomUUID(), choice: choice.id };
+    const status = shown.element.querySelector<HTMLElement>(".voice-ask-state")!;
+    const buttons = [...shown.element.querySelectorAll<HTMLButtonElement>(".voice-ask-choices button")];
+    for (const button of buttons) button.setAttribute("aria-disabled", "true");
+    status.textContent = "Sending your answer…";
+    // The tap is the answer now. Nothing that is said after it counts.
+    call.dismiss(ask.ask);
+    let text: string;
+    try {
+      await call.request(ask.owner, { tag: "decide", requestId: shown.sent.id, key: ask.key, digest, choice: choice.id });
+      text = choice.label + ". " + ask.computer + " has your answer.";
+      shown.element.querySelector(".voice-ask-choices")!.replaceChildren();
+    } catch (error) {
+      const refused = error instanceof VoiceRefused, host = this.host!;
+      text = refused ? error.message : "Couldn’t send your answer to " + ask.computer + ". Check it in the inbox.";
+      // The same answer would be refused again. The inbox has what is true now.
+      if (refused) shown.element.querySelector(".voice-ask-choices")!.replaceChildren(press("Open it", () => { this.hide(); this.port.openTodo(host, ask, item); }, "primary"));
+      for (const button of buttons) button.removeAttribute("aria-disabled");
+      shown.busy = false;
+    }
+    status.textContent = text;
+  }
+}

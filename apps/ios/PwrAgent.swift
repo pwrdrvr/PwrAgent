@@ -192,7 +192,7 @@ enum Vault {
 // Only the app's signed, bundled client can call the bridge. No remote pages,
 // iframes, injected invitation scripts, cloud-synced keys or plaintext logs.
 @MainActor
-private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegate, WKScriptMessageHandlerWithReply {
+private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply {
   // Each paired owner has independent Access refresh and socket state.
   private var connections: [String: Access] = [:]
   private let paths = NWPathMonitor()
@@ -203,6 +203,7 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
   private var linkPage: LinkPage?
   private let photos = PhotoPicker()
   private let saved = Saved(folder: URL.applicationSupportDirectory.appendingPathComponent("Saved", isDirectory: true))
+  private let voice = VoiceAudio()
   private var page: URL { Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "Web")! }
 
   override init() {
@@ -226,10 +227,14 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
   func makeView() -> WKWebView {
     let configuration = WKWebViewConfiguration()
     configuration.websiteDataStore = .nonPersistent()
+    // The voice of a call starts to play when the computer answers, not at the tap.
+    configuration.mediaTypesRequiringUserActionForPlayback = []
+    configuration.allowsInlineMediaPlayback = true
     configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "phone")
     introduce(to: configuration.userContentController)
     let reader = WKWebView(frame: .zero, configuration: configuration)
     reader.navigationDelegate = self
+    reader.uiDelegate = self
     reader.isOpaque = false
     reader.scrollView.backgroundColor = .black
     reader.scrollView.contentInsetAdjustmentBehavior = .never
@@ -294,10 +299,17 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
     connections.removeAll()
     linkPage?.close()
     photos.cancel()
+    voice.end()
     ready = false
     // The page starts again, with the preferences as they are now.
     introduce(to: webView.configuration.userContentController, reloaded: true)
     webView.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
+  }
+
+  /// Only the bundled page, only the microphone, and only during a call that the person started.
+  func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin, initiatedByFrame frame: WKFrameInfo,
+    type: WKMediaCaptureType, decisionHandler: @escaping (WKPermissionDecision) -> Void) {
+    decisionHandler(webView === view && webView.url == page && frame.isMainFrame && type == .microphone && voice.active ? .grant : .deny)
   }
 
   func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
@@ -397,6 +409,10 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
     guard message.frameInfo.isMainFrame, message.webView === view, view?.url == page,
       let input = message.body as? [String: String] else {
       replyHandler(nil, "Invalid local client")
+      return
+    }
+    if let action = input["voice"] {
+      Task { @MainActor in replyHandler(await self.voice.handle(action, in: message.webView!), nil) }
       return
     }
     if let action = input["page"], let window = view?.window {

@@ -624,7 +624,7 @@ class InboxDetail {
   }
 }
 
-function section({ kind, label, text }: InboxSection): HTMLElement {
+export function section({ kind, label, text }: InboxSection): HTMLElement {
   if (kind === "warning") return el("p", text, "inbox-warning");
   if (kind === "text") return el("p", text, "inbox-text");
   if (kind === "fact") {
