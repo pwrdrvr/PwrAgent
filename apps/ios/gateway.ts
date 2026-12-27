@@ -9,6 +9,12 @@ import { hex } from "./inbox-reads";
 type Viewer = Awaited<ReturnType<typeof openViewer>>;
 type Fields = ReturnType<typeof fields>;
 type Ranked = { owner: string; time: bigint; item: Work };
+// How long an interrupted read of the pages below the head waits. The first
+// wait is longer than the gateway takes to send a change that it refused a
+// page for.
+const settleMs = 250, longestSettleMs = 10_000;
+// How long those pages count as fresh enough on a computer that keeps changing.
+const freshMs = 3000;
 // How much waits on the operator there, and a value that moves with it.
 export type OwnerInbox = { count: number; revision: string };
 // Another computer the gateway may show this phone. Without access its
@@ -30,6 +36,8 @@ export type GatewayWindow = {
   head: Ranked[];
   last?: Ranked;
   items: Map<string, Work>;
+  /** The head is current. The rows below it are from before it changed. */
+  behind?: true;
 };
 
 function list(value: DetCbor | undefined): readonly DetCbor[] {
@@ -149,6 +157,16 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
   let refreshRequested = false;
   let rebuilding = false;
   let depth = 1;
+  // The pages below the head are read again after a change. When the next
+  // change comes first, wait longer each time.
+  let settling = 0, settleAt = 0, changed = false;
+  let settle: ReturnType<typeof setTimeout> | undefined;
+  let refused: GatewayWindow | undefined;
+
+  function pause() {
+    settling = Math.min(longestSettleMs, settling * 2 || settleMs);
+    settleAt = performance.now() + settling;
+  }
 
   function follow(start: GatewayWindow, resuming = false) {
     const epoch = start.epoch;
@@ -169,7 +187,12 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
           // Rebuild from the head on a discontinuous or unresolvable batch.
           return rebuild();
         }
-        withhold(view);
+        // A busy fleet can change again before the pages below are read. The
+        // head must not wait for them, or nothing new would ever show.
+        const below = !!view.next && view.depth < depth;
+        changed ||= below;
+        if (live && port.retained() && (below || reading)) port.publish(below ? above(view) : view, true);
+        else withhold(view);
         advance();
       },
       reset(error) {
@@ -192,6 +215,18 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
       items: new Map([...shown.items].filter(([, item]) => listed(item))),
       head: shown.head.filter(({ item }) => listed(item)),
     }, true);
+  }
+
+  // A changed head, over the rows below it that are on screen. A row that
+  // would sort into the head and is not there has left the list, and so has
+  // each row of a computer that is no longer included.
+  function above(head: GatewayWindow): GatewayWindow {
+    const shown = port.retained()!, { last, owners, local } = head, items = new Map(head.items);
+    for (const [id, item] of shown.items) {
+      if (items.has(id) || item.remote && owners.get(item.remote)?.state !== "included") continue;
+      if (last && before(last, { owner: item.remote ?? local, time: BigInt(item.updated), item })) items.set(id, item);
+    }
+    return { ...head, items, depth: shown.depth, behind: true };
   }
 
   function invalidate(error: ReadError) {
@@ -219,6 +254,7 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
   }
 
   function advance() {
+    clearTimeout(settle);
     if (reading || !port.active()) return;
     if (live && view) {
       // Keep the committed range and its applied cursor intact until the
@@ -226,9 +262,14 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
       if (!view.next || view.depth >= depth) {
         rebuilding = false;
         depth = view.depth;
+        settling = 0;
+        if (changed) settleAt = performance.now() + freshMs;
+        changed = false;
         port.publish(view, refreshRequested);
       } else if (!refreshRequested) {
-        void load(view.next);
+        const wait = settleAt - performance.now();
+        if (wait > 0) settle = setTimeout(advance, wait);
+        else void load(view.next);
       }
     }
     if (refreshRequested) {
@@ -248,7 +289,8 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
     if (cursor && (!live || cursor !== view?.next)) return;
     if (!cursor) {
       generation++;
-      live = false;
+      live = changed = false;
+      settling = settleAt = 0;
       viewer.closeDashboard();
     }
     const current = generation;
@@ -256,7 +298,8 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
     reading = true;
     try {
       const page = await viewer.read("collection.read", tuple(1, tuple("gateway", "summary"), cursor, 50));
-      if (!port.active() || current !== generation || prior && prior !== view) return;
+      if (!port.active() || current !== generation) return;
+      if (prior && prior !== view) return;
       view = dashboardPage(host, page, prior);
       if (!prior) {
         withhold(view);
@@ -271,21 +314,41 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
       else if (error instanceof ReadError && error.code === WireErrorCode.ERR_CURSOR_EXPIRED) {
         // The computers changed under a fresh head. Its rows are not current.
         if (!prior) invalidate(error);
-        else if (prior === view) rebuild();
+        else if (prior === view) {
+          if (refused === view) return rebuild();
+          refused = view;
+          pause();
+        }
       } else port.fail(error);
     } finally {
       reading = false;
+      if (prior && current === generation && prior.seq !== view?.seq) {
+        pause();
+      }
       advance();
     }
   }
 
   return {
-    load,
+    async load(cursor?: string | Uint8Array) {
+      // The next page is the one after what is on screen, however often a
+      // change comes first. Pages between that are not current are read on the way.
+      const shown = port.retained();
+      if (cursor && live && shown && cursor === view?.next) {
+        // Asked for already. It goes on by itself when the changes let it.
+        if (settling && depth > shown.depth) return;
+        depth = Math.max(depth, shown.depth + 1);
+        settling = settleAt = 0;
+      }
+      return load(cursor);
+    },
     reading: () => reading,
     start() {
       view = port.retained();
       if (!view) return load();
       depth = view.depth;
+      // Only the head goes with this cursor.
+      if (view.behind) view = { ...view, items: index(view.head), depth: 1, behind: undefined };
       follow(view, true);
     },
   };

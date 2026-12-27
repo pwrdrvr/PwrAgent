@@ -76,7 +76,7 @@ export class TodoReads {
           if (this.cards.delete(id)) this.port.changed();
           continue;
         }
-        this.last.set(id, Date.now());
+        this.last.set(id, performance.now());
         try {
           const cards = await this.port.read(id);
           if (this.signal.aborted) return;
@@ -85,7 +85,7 @@ export class TodoReads {
         } catch {
           // Keep the last cards and leave a failing computer alone for longer.
           if (this.signal.aborted) return;
-          this.last.set(id, Date.now() + failureSpacing - spacing);
+          this.last.set(id, performance.now() + failureSpacing - spacing);
           this.queue.add(id);
         }
       }
@@ -97,7 +97,7 @@ export class TodoReads {
   }
 
   private due(id: string) {
-    return Math.max(0, (this.last.get(id) ?? -spacing) + spacing - Date.now());
+    return Math.max(0, (this.last.get(id) ?? -spacing) + spacing - performance.now());
   }
 
   private next() {

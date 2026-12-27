@@ -13,8 +13,11 @@ const requestOf = ({ title, sections, fields, choices, note }) => set({ title, s
 
 const seed = (length, value) => new Uint8Array(length).fill(value);
 
-/** `machines[0]` is the paired computer. It carries the others. */
-export function inboxFleet(machines, { version = 11, scopes = 15 } = {}) {
+/**
+ * `machines[0]` is the paired computer. It carries the others. `answer` takes
+ * any call first, for a computer that does more than hold an inbox.
+ */
+export function inboxFleet(machines, { version = 11, scopes = 15, answer, steer = version >= 12 } = {}) {
   for (const machine of machines) Object.assign(machine, { state: "included", access: 7, version, items: [], revision: 1, ...machine });
   const calls = [], decisions = [], listeners = new Set();
   let sequence = 0, hold;
@@ -24,8 +27,12 @@ export function inboxFleet(machines, { version = 11, scopes = 15 } = {}) {
     for (const [key, value] of row) if (value === undefined) row.delete(key);
     return row;
   }), 90, machines[0].id).set(4, machines[0].name);
-  const threads = () => machines.flatMap(({ id, state, threads = [] }) => state !== "included" ? [] : threads.map(({ id: thread, title, updatedAt, attention = "recent" }) =>
-    tuple(id, tuple(thread, undefined, undefined, title, undefined, 1, undefined, updatedAt).set(17, "codex").set(18, attention).set(19, false))));
+  const threads = () => machines.flatMap(({ id, state, threads = [] }) => state !== "included" ? [] : threads.map(({ id: thread, title, updatedAt, attention = "recent", unread = false, project, reviews }) => {
+    const row = tuple(thread, undefined, undefined, title, undefined, 1, undefined, updatedAt).set(17, "codex").set(18, attention).set(19, unread);
+    if (project) row.set(20, project);
+    if (reviews) row.set(21, reviews).set(22, reviews.length);
+    return tuple(id, row);
+  }));
 
   function list(machine, call) {
     const oldest = call.get(2) === true, wanted = call.get(3), after = call.get(4), limit = Number(call.get(5) ?? machine.page ?? 50);
@@ -86,10 +93,13 @@ export function inboxFleet(machines, { version = 11, scopes = 15 } = {}) {
     },
     async openViewer(host, identity, signal, _changed, offline) {
       identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
-      fleet.disconnect = () => { fleet.down = true; offline(); };
+      let lost = false;
+      identity.socket.addEventListener("close", () => { lost = true; });
+      const disconnect = fleet.disconnect = () => { fleet.down = lost = true; offline(); };
+      (fleet.links ??= []).push(disconnect);
       if (fleet.down) throw new Error("Offline");
       return {
-        navigation: 5, todos: 7, scopes, dashboard: true, actions: true, images: true, launch: true, inbox: version >= 11,
+        navigation: 5, todos: 7, scopes, dashboard: true, actions: true, images: true, launch: true, inbox: version >= 11, steer, routing: true,
         checkLiveness() {}, close: () => identity.socket.close(), followThread() {}, followText() {}, closeDashboard() {},
         followDashboard(_cursor, listener) {
           listeners.add(listener);
@@ -97,6 +107,11 @@ export function inboxFleet(machines, { version = 11, scopes = 15 } = {}) {
           listener.ready();
         },
         async read(method, params, remote) {
+          // A session that ended answers nothing, whatever still holds it.
+          if (lost) throw new Error("Connection lost");
+          const owner = machines.find(({ id }) => id === (remote ?? machines[0].id));
+          const other = await answer?.(owner, method, params, fleet);
+          if (other) return other;
           if (method === "connect.inbox") return inbox(machines.find(({ id }) => id === (remote ?? machines[0].id)), params);
           if (method === "command.dispatch") {
             calls.push({ machine: remote ?? machines[0].id, tag: "command", call: params });
