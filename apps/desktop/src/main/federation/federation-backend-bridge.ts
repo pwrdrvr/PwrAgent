@@ -12,6 +12,7 @@ import { assertPortableTurnInput, createOwnerThreadCommands } from "@pwragent/ow
 import type { EngineResolver, TurnEngine } from "./federation-coordinator";
 import { FederationCoordinator, type FederationProtocolEngine } from "./federation-coordinator";
 import { singleFlightRpcKey, legacyTurnContext, registerLegacyThreads, type EnvelopeAuthority } from "./legacy-thread-engine";
+import { readNativeThreadMetadata } from "./native-thread-metadata";
 import type { CommandTag, Dispatch, DomainRead, Lookup, Receipt } from "@pwragent/shared/contracts/pwf3-registry";
 import type { QueryResult } from "../app-server/pwf3-domain-dispatch";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
@@ -2831,6 +2832,7 @@ export type DesktopCommand = {
 }[Exclude<CommandTag, `outpost.${string}`>];
 
 export interface DesktopDomainClient {
+  sessionSignal?: AbortSignal;
   peer?: string;
   navigation?: import("./pwf3-desktop-navigation").Reader;
   workspacePage?(request: FederationNavigationPageRequest, options?: FederationRpcRequestOptions): Promise<FederationNavigationPageResult>;
@@ -2917,6 +2919,11 @@ export class FederationRemoteBackendClient extends BoundClient implements Federa
     const client = this.desktop?.();
     if (!client) throw new Error("This operation requires PWF3.");
     return client;
+  }
+
+  async readThreadMetadata(request: { backend: AppServerBackendKind; threadId: string; instanceId: string },
+    options?: FederationRpcRequestOptions) {
+    return readNativeThreadMetadata(this.desktop, request, options);
   }
 
   async readDesktop<Q extends DomainRead>(query: Q, signal?: AbortSignal) {

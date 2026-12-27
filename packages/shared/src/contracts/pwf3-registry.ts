@@ -779,7 +779,9 @@ const header = refine(row({
   selected: opt(selectedSummary), selection: opt(selection),
 }), "inline subset", h => h.inline.length <= h.workspaceCount);
 export const describe = refine(row({ thread: threadKey, viewOnly: bool, selection: opt(selectionRequest) }),
-  "read-only link lookup", request => !request.viewOnly || !request.selection?.probeWorkingStates && !request.selection?.collection);
+  "read-only link lookup", request => request.selection?.inspection
+    ? request.viewOnly && Object.keys(request.selection).length === 1
+    : !request.viewOnly || !request.selection?.probeWorkingStates && !request.selection?.collection);
 export const detail = refine(row({ thread: threadKey, header, snapshot: replayCursor }),
   "matching header thread", v => v.header.threadId === v.thread.threadId);
 export function descriptionFor(request: Infer<typeof describe>) {
@@ -787,6 +789,14 @@ export function descriptionFor(request: Infer<typeof describe>) {
     if (result.thread.backend !== request.thread.backend || result.thread.threadId !== request.thread.threadId) return false;
     const answer = result.header.selection;
     if (!answer || !request.selection) return !answer && !request.selection;
+    if (request.selection.inspection) {
+      if (answer.collectionPage || answer.unchanged || answer.collections || answer.workspaceDirectories) return false;
+      if (answer.identity === "present" || answer.identity === "archived") {
+        return !!answer.configuration && !!answer.inspection && answer.readiness === "ready";
+      }
+      return !answer.configuration && !answer.inspection;
+    }
+    if (answer.inspection) return false;
     const expected = request.selection.collection;
     if (answer.collectionPage) {
       return answer.collectionPage.name === expected?.name && answer.collectionPage.revision === answer.revision
@@ -2386,7 +2396,9 @@ function buildRegistry() {
     });
   }
 
-  register("thread.describe", 2, 1n, describe, detail, {}, request => ({ responseSchema: descriptionFor(request) }));
+  register("thread.describe", 2, 1n, describe, detail, {}, request => ({
+    responseSchema: descriptionFor(request), ...(request.selection?.inspection && { requiredGrantScopes: 3n }),
+  }));
   register("thread.history", 2, 3n, history, portableHistory, {}, request =>
     request.steps ? { additionalProfiles: [[ProfileId.CONNECT, 14]], responseSchema: stepHistory }
       : request.activity ? { additionalProfiles: [[ProfileId.CONNECT, 14]], responseSchema: activityHistory }

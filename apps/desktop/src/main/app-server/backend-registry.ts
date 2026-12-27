@@ -28574,8 +28574,8 @@ export class DesktopBackendRegistry {
   private async validateRemoteMessageTarget(target: ThreadTodoMessageTarget): Promise<ThreadTodoMessageTarget> {
     if (!target.instanceId || !this.federatedThreadInspectionHandler) return target;
     const remote = await this.federatedThreadInspectionHandler({
-      backend: target.backend, threadId: target.threadId, instanceId: target.instanceId, limit: 0, includeTurns: false,
-    }).catch(() => undefined);
+      backend: target.backend, threadId: target.threadId, instanceId: target.instanceId, kind: "metadata",
+    });
     if (remote?.archived === true || remote?.thread.archivedAt !== undefined) {
       throw new ThreadTodoError("invalid_arguments", archivedThreadMessageRefusal(remote.thread));
     }

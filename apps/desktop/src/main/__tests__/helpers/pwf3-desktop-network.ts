@@ -30,7 +30,8 @@ const thread = { backend: "codex", threadId: "t" } as const;
 export async function network(routed: boolean, queued = false, factoryGrant?: boolean,
   observe?: (receiver: string, sender: string, frame: Pwf3Frame) => void, ownerThreadsVersion?: number, peerAdmin = false, gitWrite = false,
   published?: { side: "viewer" | "owner"; connect: 1 | 3 },
-  servers?: Pick<import("../../federation/thread-servers").ThreadServers, "list" | "stop">, ownerTcpVersion?: number) {
+  servers?: Pick<import("../../federation/thread-servers").ThreadServers, "list" | "stop">, ownerTcpVersion?: number,
+  readOnlyScopes?: bigint) {
   const root = mkdtempSync(join(tmpdir(), "pwf3-engine-"));
   const db = StateDb.open(join(root, "db"));
   attachSqliteWriteMetrics({ db: db.raw, dbPath: db.raw.name });
@@ -56,7 +57,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     const { privateKey } = generateKeyPairSync("ed25519");
     const pem = createPublicKey(privateKey).export({ type: "spki", format: "pem" }).toString();
     const key = createPublicKey(privateKey).export({ type: "spki", format: "der" }).subarray(-32);
-    const identity = { id: local, scopes: peerAdmin ? 8191n : 4095n, key, sign: (data: Uint8Array) => sign(null, data, privateKey) };
+    const identity = { id: local, scopes: readOnlyScopes ?? (peerAdmin ? 8191n : 4095n), key, sign: (data: Uint8Array) => sign(null, data, privateKey) };
     const caps: FederationCapability[] = [
       "durable_turn_requests_v1", "gateway_relay", "remote_window", "thread_navigation", "thread_detail", "turn_control", "environment_actions", "remote_project_management_v1",
       "federated_search", "turn_input_blobs", "messaging_route", "messaging_files", "file_pull", "file_push", "pwrsnap_connection",
@@ -268,7 +269,8 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
           features: 0x1e8n,
         }),
         identity: here.identity, pins: () => revoked ? [] : [pin],
-        scopes: dial && grants ? grants.requestScopes : here.carrier.scopes, receiveScopes: here.carrier.receiveScopes,
+        scopes: readOnlyScopes ?? (dial && grants ? grants.requestScopes : here.carrier.scopes),
+        receiveScopes: readOnlyScopes ?? here.carrier.receiveScopes,
         async handle(frame, abort, session) {
           observe?.(here.identity.id, there.identity.id, frame);
           if (frame.lane === 3) methods.push(here.identity.id + ":" + frame.frameType);

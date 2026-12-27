@@ -188,11 +188,11 @@ function makeFleet(options: { roomiest: string; shareHolders?: boolean }) {
     dispatchRemote: createFactoryRemoteDispatch({
       remote: (other) => ({
         dispatchFactoryPeerThread: async (request: FactoryPeerDispatchRequest) => await send(id, other, request),
-        readThread: async ({ threadId }: { threadId: string }) => {
+        readThreadMetadata: async ({ threadId }: { threadId: string }) => {
           if (!linked(id, other)) throw lost();
           const thread = liveThread(threadId);
-          if (!thread) throw new Error("thread not found");
-          return { threadStatus: thread.busy ? "active" : "idle" };
+          if (!thread) return undefined;
+          return { thread: { threadStatus: thread.busy ? "active" : "idle" }, pending: false, assertCurrent() {} };
         },
       }) as never,
       directoryFromKey: (key) => key.replace("directory:", ""),

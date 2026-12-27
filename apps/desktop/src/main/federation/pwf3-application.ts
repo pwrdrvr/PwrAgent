@@ -467,10 +467,13 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       attentionOrder: localAttentionOrder, gitAllowed, queueMode: readPwf3QueueMode, queueGeneration: readPwf3QueueGeneration,
       threadsVersion: () => Math.min(session.profiles?.get(2) ?? 0, peer === hop ? Infinity : host.routedThreadsVersion?.(peer) ?? 0),
       scopeKey: `federation:${peer}`, selected: readPwf3Selection,
-      index: async (signal, backend) => {
+      index: async (signal, backend, settledOnly) => {
         signal.throwIfAborted();
         membership();
-        const index = await loadLocalNavigationQueryIndex({ backend, callerReason: "pwf3-navigation", reuseSettledLive: true, signal });
+        const index = await loadLocalNavigationQueryIndex({
+          backend, callerReason: "pwf3-navigation", reuseSettledLive: true, signal,
+          ...(settledOnly && { onCacheMiss: async () => ({ threads: [], directories: [] }) }),
+        });
         membership();
         return index;
       },

@@ -53,7 +53,11 @@ function buildRuntime(params: {
         fetchedAt: 2_000,
         threads: [],
       }));
-      return [peer.instanceId, { listThreads, readThread, resolveThread }] as const;
+      const readThreadMetadata = vi.fn(async () => peer.ownsThread ? {
+        thread: { ...thread, titleSource: "explicit", inbox: { inInbox: false } }, pending: false, archived: false,
+        assertCurrent: () => {},
+      } : undefined);
+      return [peer.instanceId, { listThreads, readThread, resolveThread, readThreadMetadata }] as const;
     }),
   );
   const selectedDetail = vi.fn<DesktopFederationRuntime["remoteNavigationSelectedDetail"]>(async (_target, request) => {
@@ -145,17 +149,11 @@ describe("federated thread inspection service", () => {
       backend: "codex",
       threadId,
       instanceId: "pwr_owner",
-      limit: 0,
-      includeTurns: false,
+      kind: "metadata",
     })).resolves.toMatchObject({ instanceId: "pwr_owner" });
     expect(backends.get("pwr_other")?.resolveThread).not.toHaveBeenCalled();
-    expect(backends.get("pwr_owner")?.readThread).toHaveBeenCalledWith({
-      backend: "codex",
-      threadId,
-      includeTurns: false,
-      limit: 0,
-      viewOnly: true,
-    });
+    expect(backends.get("pwr_owner")?.readThreadMetadata).toHaveBeenCalledOnce();
+    expect(backends.get("pwr_owner")?.readThread).not.toHaveBeenCalled();
   });
 
   it("includes the enriched owner navigation summary when available", async () => {
@@ -196,8 +194,8 @@ describe("federated thread inspection service", () => {
       backend: "codex",
       threadId,
       instanceId: "pwr_owner",
-      limit: 0,
-      includeTurns: false,
+      limit: 10,
+      includeTurns: true,
     })).resolves.toMatchObject({
       summary: {
         id: threadId,

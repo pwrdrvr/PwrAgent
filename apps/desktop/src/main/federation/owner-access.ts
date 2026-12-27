@@ -86,7 +86,7 @@ export type FactoryFleetFederation = Port<
 > & Remote<"readFactoryPeerStatus" | "configureFactoryPeer">;
 /** What a coordinator may ask one owner while handing it an item. */
 export type FactoryDispatchRemote = Pick<FederationRemoteBackendClient,
-  "readThread" | "startThread" | "startTurn" | "readFactoryPeerLocalItems" | "dispatchFactoryPeerThread">;
+  "readThreadMetadata" | "startThread" | "startTurn" | "readFactoryPeerLocalItems" | "dispatchFactoryPeerThread">;
 
 export type MessagingOwner = Port<
   "consumeMessagingFile" | "knownLocalInstanceId" | "localFederationInstanceId"
@@ -294,7 +294,7 @@ export type ThreadToolsOwner = Port<
   | "readFederationTelemetry" | "remoteNavigationLaunchpadConfig"
   | "remoteNavigationQueryPage" | "remoteNavigationSelectedDetail"
   | "requireThreadFileRoute" | "threadServices"
-> & Remote<keyof ThreadToolBackend> & { localBackend(): ThreadToolBackend };
+> & Remote<keyof ThreadToolBackend | "readThreadMetadata"> & { localBackend(): ThreadToolBackend };
 export const getThreadToolsOwner = (): ThreadToolsOwner => getDesktopFederationRuntime();
 
 export function threadCommands(target: FederationTarget | undefined,
