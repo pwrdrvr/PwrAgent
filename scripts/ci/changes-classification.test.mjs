@@ -126,6 +126,7 @@ const paths = [
   { path: "scripts/connect-ios-settings.dst.property.test.mjs", product: false, ios: true },
   { path: "scripts/connect-iphone-settings.test.ts", product: false, ios: true },
   { path: "scripts/connect-ios-carriers.property.test.mjs", product: false, ios: true },
+  { path: "scripts/connect-ios-recovery.dst.property.test.mjs", product: false, ios: true },
   { path: "scripts/ios-connect.test.mjs", product: false, ios: true },
   { path: "scripts/fixtures/ios-connect-main.swift", product: false, ios: true },
   { path: "scripts/fixtures/ios17-webkit.js", product: false, ios: true },

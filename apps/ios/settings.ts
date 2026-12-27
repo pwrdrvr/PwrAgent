@@ -1,6 +1,6 @@
 import type { AppFacts } from "./build";
 import {
-  accountProblem, explain, failure, grant, list, missing, permissions, remote, signedIn, status, when, type Connection, type ConnectAccount, type SavedSignIn, type Tone,
+  accountProblem, explain, failure, grant, list, missing, permissions, remote, route, signedIn, status, when, type Connection, type ConnectAccount, type SavedSignIn, type Tone,
 } from "./connection-facts";
 import type { RemoteOwner } from "./gateway";
 import type { Preferences, PreferenceStore } from "./preferences";
@@ -258,7 +258,7 @@ export function diagnostics(app: AppFacts, computers: readonly SettingsComputer[
     const { session, problem, until } = connection;
     lines.push("", name, "  Status: " + status(connection, name).value + " (" + connection.state + ")");
     if (session) {
-      lines.push("  Connected since: " + new Date(session.since).toISOString(), "  Access: " + (grant(session.scopes) || "None") + " (" + session.scopes + ")",
+      lines.push("  Connected since: " + new Date(session.since).toISOString(), "  Route: " + route(session.way).value + " (" + session.way + ")", "  Access: " + (grant(session.scopes) || "None") + " (" + session.scopes + ")",
         "  Protocol: CONNECT " + session.connect + ", NAVIGATION " + session.navigation);
     } else if (until) lines.push("  Last connected: " + new Date(until).toISOString());
     lines.push("  Cloudflare Access: " + signedIn(connection).value, "  Address: " + hostname, "  Team: " + team,
@@ -570,6 +570,8 @@ export class SettingsScreen {
         // One from before the last session did not end it.
         why && !session && problem.at >= (connection.until ?? 0) && problem.reason !== "sign-in" && ["problem", { kind: "text", text: why.what + " " + why.todo, tone: "warn" }],
         why && session && ["last", { kind: "fact", label: "Last problem", value: when(problem.at), note: why.what }],
+        // What it really uses now, which can change without a new connection.
+        session && ["route", { kind: "fact", label: "Route", ...route(session.way, name) }],
         ["address", { kind: "fact", label: "Address", value: computer.hostname }],
         ["ids", { kind: "fact", label: "This iPhone’s ID", value: computer.phone, note: "Computer key " + computer.key }],
         // Signing in is the way back in when Access asks for it.

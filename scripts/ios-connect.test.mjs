@@ -286,6 +286,8 @@ describe.skipIf(process.platform !== "darwin")("Connect.swift", () => {
         const one = page(phone, gateway);
         await one.open();
         await one.close();
+        // Its goodbye is a request too, and would take the next refusal.
+        await vi.waitFor(() => expect(service.rooms.every(({ state }) => state === "ended")).toBe(true));
       };
       await vi.waitFor(open, { timeout: 5000 });
       const { device } = JSON.parse(Buffer.from(JSON.parse(await phone.call("store"))["connect.login"], "base64").toString());
@@ -370,6 +372,8 @@ describe.skipIf(process.platform !== "darwin")("Connect.swift", () => {
       expect(service.rooms?.at(-1).frames).toBe(relayed);
       expect(gateway.sessions).toHaveLength(1);
       expect(viewer.scopes).toBe(15);
+      // The link ends first, and only the slower relay says why.
+      if (!checkout) service.relayLagMs = 300;
       gateway.approved.length = 0;
       gateway.refresh();
       expect(await one.closed).toBe("access-removed");

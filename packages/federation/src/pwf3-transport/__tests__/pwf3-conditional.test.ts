@@ -124,7 +124,8 @@ it.runIf(process.env.PWF3_ADMISSION_SWEEP === "1")("reproduces the conditional w
 
 it("combines view-only reads with nested selection fields during discovery", () => {
   const method = "thread.describe";
-  const generated = new Set(Array.from(candidates(getPwf3Operation(method)!), value =>
+  const operation = pwf3Operations.find(op => op.method === method)!;
+  const generated = new Set(Array.from(candidates(operation), value =>
     Buffer.from(encodeBytes(value)).toString("hex")));
   for (const wire of [
     "a201a20161740265636f64657802f5",         // view only

@@ -328,9 +328,27 @@ the phone tests the encrypted session with one outstanding PING. A missing
 PONG closes the session after three seconds. The first reconnect after a
 path change can run immediately. Other transient failures use exponential
 backoff with jitter, capped at 30 seconds. Ten seconds of stable service
-reset the delay. The supervisor never submits a reply. Choose **Filters**
+reset the delay. So does a new network, unless the computer answered on it. The
+gateway says something at least every 20 seconds. After 30 seconds without a
+word the phone asks with a PING, because a dead zone ends a link without telling
+anybody. The supervisor never submits a reply. Choose **Filters**
 then **Recheck dashboard** to bypass the local delay. Requests share a result
 until the refreshed range is applied, the attempt fails or the view closes.
+
+When both ways are set up, the phone tries Cloudflare first and starts
+PwrDrvr Connect beside it as soon as Cloudflare fails or asks for a sign-in, and
+after 2.5 seconds in any case. The first that opens is used and the other is
+closed. Both end at the same handshake with the paired key and give the same
+rights. A Cloudflare address that failed goes second for five minutes. After
+failures of the Connect service itself the phone leaves it alone for 15 seconds,
+and for up to two minutes when they go on, because the service allows 120 offers
+an hour. A new network, **Recheck dashboard** and a return after five seconds
+end these waits, and a try that began on the last network starts again. A
+session does not move from the relay to Cloudflare. It stays until it ends.
+
+A reply that lost its answer is never sent again by the phone. It asks for that
+reply's receipt over whichever way is up, and holds the next one in the thread
+until the computer has answered for the first.
 
 Closing a session drops its authority immediately. Its rows stay as a saved
 copy, and the phone requires a live authorized session to send. A refusal, identity
@@ -387,7 +405,9 @@ Open **Filters**, then **Settings**. Each paired computer has a page of
 its own. It says only what the phone knows:
 
 - **Connection**: whether there is an authenticated session now and since when,
-  the address, and the last problem with what to do about it. **Reconnect**
+  the route that carries it at this moment (**Cloudflare**, **Connect relay** or
+  **Direct QUIC**, there with whether it goes over the same network), the
+  address, and the last problem with what to do about it. **Reconnect**
   drops the session and dials again.
 - **Cloudflare Access**: the team, whether this iPhone keeps a sign-in and when
   you made it. Without a session the page says **Saved**, not Signed in,
@@ -449,7 +469,11 @@ against the saved identities and its expiration time.
   authorization code with S256 PKCE, random state and a temporary loopback
   callback. The browser dismissal link carries no code. Keychain stores the
   host-bound grant. Swift refreshes it before reconnecting and supplies the
-  bearer on the WebSocket upgrade. WebKit never receives the tokens.
+  bearer on the WebSocket upgrade. WebKit never receives the tokens. Swift asks
+  iOS for time to finish a refresh when the app leaves the screen, because the
+  answer holds the only copy of the next refresh token. If the answer is lost on
+  the network all the same, Cloudflare can ask for a new sign-in. PwrDrvr
+  Connect does not depend on it.
 * Through PwrDrvr Connect, the phone signs in by authorization code with S256
   PKCE and a DPoP key ([RFC 9449](https://www.rfc-editor.org/rfc/rfc9449)). The
   browser returns by the app's own scheme, which iOS hands to that one sign-in.
@@ -636,7 +660,10 @@ that has `libpwragent_link.a` for this Mac (`cargo build --release` in `link/`) 
 in `link/` checks the library alone. CI has no access to `pwr-link` and runs none
 of this. `scripts/connect-iphone-relay.test.ts` runs like the other Simulator
 tests, with the real app: no Cloudflare sign-in, a sign-in to Connect in Settings,
-a thread, a cold start and a revocation. Only the browser step is replaced. Both
+a thread, a cold start, a reply whose answer is lost with the relay, twelve seconds
+in the background and a revocation. Only the browser step is replaced.
+`scripts/connect-ios-recovery.dst.property.test.mjs` runs the whole page over a
+network that fails in generated ways, with `MBT_RUNS` for more of them. Both Connect tests
 also run against the real service: start `pnpm run connect:dev` in a PwrApps
 checkout and set `PWRAPPS_CHECKOUT` to its path. With `PWR_LINK_BIN` the Simulator
 test also moves the open thread to QUIC, on this Mac's loopback. They cannot cover the system's

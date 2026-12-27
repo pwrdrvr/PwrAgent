@@ -43,6 +43,7 @@ export async function fakePwrDrvrConnect() {
   let accessSeconds = 900;
   let keepOnline = false;
   let relayAt: string | undefined;
+  let relayLagMs = 0;
   const web = createServer();
   const sockets = new WebSocketServer({ noServer: true, perMessageDeflate: false });
 
@@ -61,8 +62,12 @@ export async function fakePwrDrvrConnect() {
       tell(id, reason === "declined" ? { type: "declined", sessionId: room.id } : { type: "ended", sessionId: room.id, reason });
     }
     for (const socket of room.sockets.values()) {
-      socket.send(JSON.stringify({ type: "ended", reason }));
-      socket.close(closeCodeFor(reason));
+      // Never before a frame that is still on its way.
+      const last = () => {
+        socket.send(JSON.stringify({ type: "ended", reason }));
+        socket.close(closeCodeFor(reason));
+      };
+      if (relayLagMs) setTimeout(last, relayLagMs); else last();
     }
   }
   /** The device that a request's proof names. `undefined` refuses the proof. */
@@ -175,16 +180,20 @@ export async function fakePwrDrvrConnect() {
       const self = request.headers["sec-websocket-protocol"]!.split("pwrconnect-ticket.")[1];
       const other = self === room.host ? room.viewer : room.host;
       const peer = () => room.sockets.get(other);
+      const pass = (data: Buffer | string, binary = false) => {
+        const send = () => { peer()?.send(data, { binary }); };
+        if (relayLagMs) setTimeout(send, relayLagMs); else send();
+      };
       room.sockets.set(self, connection);
       connection.on("message", (data, binary) => {
         if (binary) {
           room.frames++;
-          peer()?.send(data, { binary: true });
+          pass(data as Buffer, true);
         } else connection.send("pong");
       });
       connection.on("close", () => {
         room.sockets.delete(self);
-        peer()?.send(JSON.stringify({ type: "peer", present: false }));
+        pass(JSON.stringify({ type: "peer", present: false }));
       });
       connection.send(JSON.stringify({ type: "peer", present: peer() !== undefined }));
       peer()?.send(JSON.stringify({ type: "peer", present: true }));
@@ -208,6 +217,8 @@ export async function fakePwrDrvrConnect() {
     set keepOnline(on: boolean) { keepOnline = on; },
     /** Names the asking side a relay at another address, as a service that turned bad could. */
     set relayAt(address: string | undefined) { relayAt = address; },
+    /** Makes the relay slower than a direct link. */
+    set relayLagMs(ms: number) { relayLagMs = ms; },
     /** Forgets the access tokens of one device. */
     dropTokens: (id: string) => { for (const [token, device] of tokens) if (device === id) tokens.delete(token); },
     get online() { return online.size; },
