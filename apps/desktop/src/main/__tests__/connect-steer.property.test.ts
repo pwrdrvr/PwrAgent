@@ -184,8 +184,8 @@ it("steers a phone's reply into the running turn and confirms it at once", async
     const receipt = await phone.send(2, true);
     expect(phone.delivered).toEqual([
       { text: "reply 1", how: "start", turn: "turn-1" }, { text: "reply 2", how: "steer", turn: "turn-1" }]);
-    // The phone holds one unconfirmed reply per thread. A steer that still
-    // reads "queued" would block the next one until the turn ends.
+    // The phone keeps a receipt that reads "queued" until it changes. A steer
+    // that joined the turn is delivered, and its receipt says so at once.
     expect(receipt.get(4)).toBe("dispatched");
   } finally { await phone.close(); }
 });
@@ -267,6 +267,25 @@ it.each(["queued reply", "steer"])("says a %s's delivery is unknown when the pro
     // What waits behind it was never tried.
     await phone.send(3, false);
     expect((await phone.look(3)).get(4)).toBe("accepted");
+    expect(phone.delivered.map(({ text }) => text)).toEqual(["reply 1"]);
+  } finally { await phone.close(); }
+});
+
+it("never calls a queued reply delivered when its release fails, and holds the steer behind it", async () => {
+  const phone = await owner({ refuses: (_call, text) => text === "reply 2" && "throws" });
+  try {
+    await phone.send(1, false);
+    const queued = [await phone.send(2, false), await phone.send(3, true)];
+    expect(queued.map(receipt => [receipt.get(1), receipt.get(4), receipt.has(8)]))
+      .toEqual([[requestId(2), "accepted", true], [requestId(3), "accepted", true]]);
+    await phone.finish();
+    await vi.waitFor(async () => {
+      const [failed, steered] = [await phone.look(2), await phone.look(3)];
+      // The provider may have taken it before it threw. The owner does not
+      // guess, and holds its queue until someone retries that turn.
+      expect([failed.get(1), failed.get(4)]).toEqual([requestId(2), "uncertain"]);
+      expect([steered.get(1), steered.get(4)]).toEqual([requestId(3), "accepted"]);
+    }, { timeout: 1000, interval: 1 });
     expect(phone.delivered.map(({ text }) => text)).toEqual(["reply 1"]);
   } finally { await phone.close(); }
 });
