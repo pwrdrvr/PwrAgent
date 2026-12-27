@@ -44,6 +44,11 @@ import type { ProductionPolicy } from "./pwf3-production-policy";
 type Callbacks = Parameters<NonNullable<CarrierConfig["adaptClient"]>>[1];
 type Tunnel = Awaited<ReturnType<FederationServices["openRaw"]>>;
 
+interface WatchObserver {
+  reset(): void;
+  acknowledged?(): void;
+}
+
 interface Host extends NativeHost {
   connectBridge?: import("@pwragent/federation/pwf3-transport/connect-bridge").ConnectBridge;
   resources?: ResourceHost["resources"];
@@ -801,7 +806,31 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     origins,
     history: native.history,
     domain: native.domain,
-    subscriptions: native.subscriptions,
+    subscriptions: {
+      ...native.subscriptions,
+      create<S, T>(view: Parameters<typeof native.subscriptions.create<S, T>>[0]):
+        ReturnType<typeof native.subscriptions.create<S, T>> & { observeWatch?(observer: WatchObserver): void } {
+        if (view.topic !== "owner" && view.topic !== "operator") return native.subscriptions.create(view);
+        // NativeSubscriptionClient handles a reset inside the same stream.
+        // Tell the desktop when the old cursor stops covering this interest,
+        // before the replacement snapshot read can block.
+        let observer: WatchObserver | undefined;
+        let started = false;
+        const stream = native.subscriptions.create<S, T>({
+          ...view,
+          read(signal) {
+            if (started) observer?.reset();
+            started = true;
+            return view.read(signal);
+          },
+          acknowledged() {
+            view.acknowledged?.();
+            observer?.acknowledged?.();
+          },
+        });
+        return Object.assign(stream, { observeWatch(listener: WatchObserver) { observer = listener; } });
+      },
+    },
     refreshNative() {
       native.refresh();
       delegation?.refresh();
