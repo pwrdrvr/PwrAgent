@@ -1,6 +1,7 @@
-import { app, type BrowserWindow } from "electron";
+import { app, type BrowserWindow, type WebContents } from "electron";
 import path from "node:path";
 import { writeHeapSnapshot } from "node:v8";
+import { writeRendererHeapSnapshot } from "./heap-snapshot-file";
 import { getMainLogger } from "../../log";
 import { analyzeStartupCpuProfileSession } from "../../diagnostics/startup-cpu-analysis";
 import {
@@ -37,11 +38,6 @@ type RendererProfiler = {
 };
 
 type WindowTarget = Pick<BrowserWindow, "on" | "webContents">;
-type StartupHeapSnapshotTarget = {
-  isDestroyed?: () => boolean;
-  takeHeapSnapshot?: (filePath: string) => Promise<void>;
-};
-
 type EnabledStartupCpuProfileConfig = Extract<StartupCpuProfileConfig, { enabled: true }>;
 
 type CreateStartupCpuProfileSession = (options: {
@@ -99,7 +95,7 @@ export class StartupCpuProfiler {
   private postLoadStopTimer?: ReturnType<typeof setTimeout>;
   private hardTimeoutTimer?: ReturnType<typeof setTimeout>;
   private disposeEventRecorder?: () => void;
-  private rendererHeapSnapshotTarget?: StartupHeapSnapshotTarget;
+  private rendererHeapSnapshotTarget?: WebContents;
   private stopped = false;
   private stopPromise?: Promise<void>;
   private startPromise?: Promise<void>;
@@ -199,7 +195,7 @@ export class StartupCpuProfiler {
     }
 
     this.attachedWindow = true;
-    this.rendererHeapSnapshotTarget = window.webContents as StartupHeapSnapshotTarget;
+    this.rendererHeapSnapshotTarget = window.webContents;
     recordStartupProfileEvent({
       type: "window-attached",
     });
@@ -397,11 +393,7 @@ export class StartupCpuProfiler {
   }
 
   private async captureRendererHeapSnapshot(): Promise<void> {
-    if (!this.session || !this.rendererHeapSnapshotTarget?.takeHeapSnapshot) {
-      return;
-    }
-
-    if (this.rendererHeapSnapshotTarget.isDestroyed?.()) {
+    if (!this.session || !this.rendererHeapSnapshotTarget) {
       return;
     }
 
@@ -415,9 +407,7 @@ export class StartupCpuProfiler {
           process: "renderer",
         },
       });
-      await this.rendererHeapSnapshotTarget.takeHeapSnapshot(
-        this.session.rendererHeapSnapshotPath,
-      );
+      await writeRendererHeapSnapshot(this.rendererHeapSnapshotTarget, this.session.rendererHeapSnapshotPath);
       await this.session.registerHeapSnapshot(filename);
       recordStartupProfileEvent({
         source: "renderer",

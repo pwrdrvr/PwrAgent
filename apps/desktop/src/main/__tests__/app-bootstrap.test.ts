@@ -65,7 +65,7 @@ vi.mock("../shell/diagnostics/hot-cpu-profiler", () => ({
         get hasActiveProfile() { return hotRendererHasActiveProfile(); },
         start: async () => {
           await options.target.setListingDiagnosticsEnabled?.(true);
-          await hotRendererStart();
+          await hotRendererStart(options.target);
         },
         updateRules: vi.fn(),
         rearmListingDiagnostics: () => options.target.setListingDiagnosticsEnabled?.(true),
@@ -95,7 +95,10 @@ const getCursorScreenPointMock = vi.fn(() => ({ x: 100, y: 100 }));
 const getDisplayNearestPointMock = vi.fn(() => ({
   workArea: { x: 0, y: 0, width: 1920, height: 1080 },
 }));
-const RendererHeapMonitorMock = vi.fn(function RendererHeapMonitor(this: unknown) {
+const RendererHeapMonitorMock = vi.fn(function RendererHeapMonitor(
+  this: unknown,
+  _options: { target: Pick<HotCpuTarget, "takeHeapSnapshot"> },
+) {
   return {
     start: rendererMonitorStartMock,
     stop: rendererMonitorStopMock,
@@ -197,6 +200,8 @@ const BrowserWindowMock = vi.fn(function BrowserWindow(
     webContents: {
       id: BrowserWindowMock.mock.calls.length,
       isDestroyed: () => false,
+      isCrashed: () => false,
+      getOSProcessId: () => 8,
       reload: browserWindowState.reload,
       send: browserWindowState.send,
       on: browserWindowState.webContentsOn,
@@ -215,7 +220,7 @@ const BrowserWindowMock = vi.fn(function BrowserWindow(
         on: vi.fn(),
         off: vi.fn(),
       },
-      takeHeapSnapshot: vi.fn(),
+      takeHeapSnapshot: vi.fn(async () => undefined),
       setWindowOpenHandler: browserWindowState.setWindowOpenHandler
     }
   };
@@ -224,6 +229,7 @@ const BrowserWindowMock = vi.fn(function BrowserWindow(
 vi.mock("electron", () => ({
   BrowserWindow: BrowserWindowMock,
   app: {
+    getAppMetrics: () => [{ pid: 8, cpu: { cumulativeCPUUsage: 0 }, memory: { workingSetSize: 3 * 1024 * 1024 } }],
     getPath: vi.fn((name: string) => `/tmp/${name}`),
     getAppPath: vi.fn(() => "/repo/apps/desktop"),
     getVersion: vi.fn(() => "0.1.0")
@@ -1084,6 +1090,26 @@ describe("createMainWindow", () => {
     expect(hotMainStart).toHaveBeenCalledOnce();
     expect(hotRendererStop).toHaveBeenCalledOnce();
     expect(hotMainStop).toHaveBeenCalledOnce();
+  });
+
+  it("guards both automatic renderer targets before starting a large native snapshot", async () => {
+    resolveHotCpuProfileConfigMock.mockReturnValue({ enabled: true });
+    resolveHeapMonitorConfigMock.mockReturnValue({ enabled: true });
+    createHeapSessionMock.mockResolvedValue({ ok: true, session: { directoryPath: "/fixture/heap" } });
+    const hotStarted = deferDiagnosticWork(undefined);
+    const monitorStarted = deferDiagnosticWork(undefined);
+    hotRendererStart.mockImplementation(async () => hotStarted.release());
+    rendererMonitorStartMock.mockImplementation(async () => monitorStarted.release());
+    const { createMainWindow } = await loadWindowModule();
+    const window = createMainWindow();
+    emitWebContentsEvent("did-finish-load");
+    await Promise.all([hotStarted.promise, monitorStarted.promise]);
+    const hot = hotRendererStart.mock.calls[0]![0] as HotCpuTarget;
+    const monitor = RendererHeapMonitorMock.mock.calls[0]![0].target;
+    for (const target of [hot, monitor]) {
+      await expect.soft(target.takeHeapSnapshot!("/fixture/renderer.heapsnapshot")).rejects.toThrow(/memory/);
+    }
+    expect(window.webContents.takeHeapSnapshot).not.toHaveBeenCalled();
   });
 
   it("starts and stops heap diagnostics when enabled", async () => {

@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import v8 from "node:v8";
-import type { RenderProcessGoneDetails, WebContents } from "electron";
+import type { WebContents } from "electron";
 import type {
   CaptureHeapSnapshotRequest,
   CaptureHeapSnapshotResult,
@@ -11,7 +11,7 @@ import type {
 } from "../../../shared/heap-snapshot";
 import { getMainLogger } from "../../log";
 import { HEAP_CAPTURE_COMPLETION_FILE } from "../../diagnostics/diagnostic-capture-retention";
-import { readAppMetrics } from "./app-metrics";
+import { writeHeapSnapshotFile, writeRendererHeapSnapshot } from "./heap-snapshot-file";
 
 const logger = getMainLogger("pwragent:heap-snapshot");
 
@@ -27,39 +27,6 @@ function formatSessionPrefix(date: Date): string {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-// V8 builds the object graph in native memory before writing any bytes.
-// A ~3 GB renderer grew past 11 GB and died mapping that graph on macOS.
-// This conservative working-set guard is a heuristic, not a V8 heap limit.
-const RENDERER_WORKING_SET_LIMIT_KIB = 2 * 1024 * 1024;
-
-async function writeRendererSnapshot(contents: WebContents | undefined, filePath: string): Promise<void> {
-  if (!contents || contents.isDestroyed() || contents.isCrashed()) {
-    throw new Error("no live window to capture");
-  }
-  const pid = contents.getOSProcessId();
-  const metric = readAppMetrics().metrics.find((entry) => entry.pid === pid);
-  const workingSetKiB = metric?.memory?.workingSetSize;
-  if (workingSetKiB !== undefined && workingSetKiB >= RENDERER_WORKING_SET_LIMIT_KIB) {
-    throw new Error(`skipped to avoid running out of memory (${Math.round(workingSetKiB / 1024)} MiB in use, 2 GiB limit)`);
-  }
-
-  // The WebContents survives automatic reload. Electron's native callback
-  // can disappear with the old renderer, leaving its promise pending forever.
-  const exit = Promise.withResolvers<never>();
-  const onGone = (_event: Electron.Event, details: RenderProcessGoneDetails) => {
-    exit.reject(new Error(`process exited during capture (${details.reason}, exit code ${details.exitCode})`));
-  };
-  const onDestroyed = () => exit.reject(new Error("window closed during capture"));
-  contents.once("render-process-gone", onGone);
-  contents.once("destroyed", onDestroyed);
-  try {
-    await Promise.race([exit.promise, contents.takeHeapSnapshot(filePath)]);
-  } finally {
-    contents.removeListener("render-process-gone", onGone);
-    contents.removeListener("destroyed", onDestroyed);
-  }
 }
 
 export type CaptureHeapSnapshotOptions = CaptureHeapSnapshotRequest & {
@@ -94,26 +61,15 @@ export async function captureHeapSnapshot(
     if (target !== "both" && target !== process) continue;
     const filename = `${process}.heapsnapshot`;
     const filePath = path.join(sessionDirectory, filename);
-    const staging = `${filePath}.partial`;
     try {
-      if (process === "main") {
-        v8.writeHeapSnapshot(staging);
-      } else {
-        await writeRendererSnapshot(options.webContents, staging);
-      }
-      const { size: bytes } = await fs.stat(staging).catch(() => {
-        throw new Error("snapshot file could not be read");
-      });
-      if (bytes === 0) throw new Error("snapshot file was empty");
-      await fs.rename(staging, filePath);
+      const bytes = process === "main"
+        ? await writeHeapSnapshotFile(filePath, (staging) => { v8.writeHeapSnapshot(staging); })
+        : await writeRendererHeapSnapshot(options.webContents, filePath);
       artifacts.push({ process, filename, path: filePath, bytes });
     } catch (error) {
       const message = errorMessage(error);
       errors.push(`${process}: ${message}`);
       logger.warn(`${process}-heap-snapshot-failed`, { error: message });
-      await fs.rm(staging, { force: true }).catch((cleanupError: unknown) => {
-        logger.warn("heap-snapshot-cleanup-failed", { error: errorMessage(cleanupError) });
-      });
     }
   }
 
