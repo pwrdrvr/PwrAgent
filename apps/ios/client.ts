@@ -17,7 +17,7 @@ import {
 import { maxConnectImages } from "../../packages/shared/src/contracts/pwf3-registry";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
 import {
-  activityField, connectActivityVersion, connectImageVersion, connectInboxVersion, connectLaunchVersion, connectPictureVersion, connectSteerVersion, createdSetupFailureField, workingField,
+  activityField, connectActivityVersion, connectImageVersion, connectInboxVersion, connectLaunchVersion, connectPictureVersion, connectReopenVersion, connectSteerVersion, createdSetupFailureField, workingField,
 } from "../../packages/federation/src/pwf3-transport/connect-route";
 import type { OpenReview, ReviewLink } from "./forge-links";
 import { operatorTodoItemKey } from "../../packages/shared/src/contracts/operator-requests";
@@ -51,6 +51,7 @@ import { InboxReads, type InboxRoute } from "./inbox-reads";
 import { ThreadStrip } from "./thread-strip";
 import { hideToast, toast } from "./toast";
 import { mergeState, renderTodoCard, reviewFor } from "./todo-card";
+import { forgetOffers, type UndoPort } from "./todo-undo";
 import { followStart, LaunchControls, launchState, launchValues, lostAnswer, lostMisses, Pick, pickModel, pickSetting, type LaunchPicks, type LaunchPlace } from "./launch";
 import { ModelPicker } from "./model-picker";
 import { recentRows, rememberRecent, storedRecents, type Recent } from "./recents";
@@ -206,6 +207,8 @@ type ActiveDashboard = {
   reopenReview(target: ReviewReturn): void;
   openSettings(page?: SettingsPage): void;
   openInbox(from: InboxReturn): void;
+  /** A to-do is open again. Read it wherever it is listed. */
+  todoReopened(todo: ConnectTodo): void;
   /** The inbox of one computer, whichever list is on screen. */
   inboxRoute(host: Computer, remote?: string): InboxRoute | undefined;
   /** Start again without a computer that is no longer paired. */
@@ -237,6 +240,8 @@ let remoteAccessChanged: ((host: Computer) => void) | undefined;
 let inboxChanged: (() => void) | undefined;
 // It can be open again while a reply that it sent earlier is still on its way.
 let replyCarried: ((thread: Thread) => void) | undefined;
+// It can be the thread of a to-do that was just put back.
+let todoReopened: ((todo: ConnectTodo) => void) | undefined;
 // The list also learns first that the open thread started or finished a turn.
 let listChanged: (() => void) | undefined;
 const drafts = new Map<string, string>();
@@ -539,6 +544,21 @@ async function pickPhotos(images: DraftImages, update: string | undefined) {
     // One it could not read arrives empty, and is left out by name.
     .then(data => (JSON.parse(data || "[]") as { type: string; data: string }[]).map(({ type, data }) => new Blob([imageBytes(data)], { type })))
     .then(all => all.length ? all : "", () => "Photos couldn’t be opened. Try again."), "Adding photos…");
+}
+
+/** Takes back the dismissal of a to-do on host, or on remote behind it, from whatever screen is open by then. */
+function undoPort(host: Computer, remote?: string): UndoPort {
+  return {
+    link() {
+      const viewer = activeDashboard?.viewer(host), owner = remote ? activeDashboard?.remote(host, remote) : undefined;
+      if (!viewer?.reopen || (viewer.scopes & 15) !== 15) return;
+      return !remote || owner?.access === 7 && (owner.version ?? 0) >= connectReopenVersion ? viewer : undefined;
+    },
+    changed(todo) {
+      activeDashboard?.todoReopened(todo);
+      todoReopened?.(todo);
+    },
+  };
 }
 
 async function readPending(host: Computer) {
@@ -1018,7 +1038,7 @@ function openDashboard(returnTo?: ReviewReturn) {
   const inboxFilter = (route: InboxRoute) => belongs(owners, route, filter);
   const inbox: InboxScreen = new InboxScreen({
     reads: inboxReads, only: inboxFilter, query: () => controls.viewFilter("Inbox").query,
-    viewer: host => byHost.get(host)?.viewer,
+    viewer: host => byHost.get(host)?.viewer, undo: undoPort,
     openThread: (host, thread, back, problem) => connect(host, thread, undefined, back && { label: back.item.label, inbox: back }, undefined, problem),
     push(name, previous, again, label) {
       const view = pushView(name, previous, "‹ " + label);
@@ -2178,6 +2198,14 @@ function openDashboard(returnTo?: ReviewReturn) {
       else owner.reconnect?.();
     },
     openInbox: from => inbox.open(from),
+    todoReopened({ host, remote, id }) {
+      const owner = byHost.get(host), listed = activeDashboard?.inboxRoute(host, remote);
+      if (remote) owner?.todoReads?.refresh(remote);
+      else void owner?.loadTodos?.();
+      if (!listed) return;
+      inboxReads.refresh(listed.id);
+      inbox.reopened(listed.id, "todo:" + id);
+    },
     inboxRoute: (host, remote) => inboxes.find(entry => remote ? entry.id === remote : entry.host === host && !entry.remote),
     viewer: host => byHost.get(host)?.viewer,
     gateway: host => {
@@ -2254,6 +2282,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       viewer: owner?.viewer,
       writable: !remote || behind?.access === 7,
       reachable: !remote || !!behind,
+      undo: undoPort(todo.host, remote),
       showThreadLink: listed,
       review: found?.pr,
       onReview: !found || !listed ? undefined : (() => {
@@ -3357,6 +3386,7 @@ async function forgetComputer(host: Computer) {
   dirtyLocal.delete(host);
   dashboard.forget(host);
   voice.leave(host);
+  forgetOffers(host.id);
   retainedRemoteNames.delete(host);
   for (const key of watched) if (JSON.parse(key)[0] === host.id) watched.delete(key);
   for (const key of drafts.keys()) if (JSON.parse(key)[0] === host.id) drafts.delete(key);
@@ -4008,6 +4038,11 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   };
   replyCarried = carried;
   signal.addEventListener("abort", () => { if (replyCarried === carried) replyCarried = undefined; }, { once: true });
+  const reopened = (todo: ConnectTodo) => {
+    if (viewer && todo.host === host && todo.remote === remote && todo.threadId === selected?.id && todo.backend === selected.backend) void refreshDetailTodos(viewer);
+  };
+  todoReopened = reopened;
+  signal.addEventListener("abort", () => { if (todoReopened === reopened) todoReopened = undefined; }, { once: true });
   if (strip) {
     const follow = () => strip.changed();
     inboxChanged = follow;
@@ -4035,6 +4070,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         hostLabel: named(),
         viewer: session,
         writable,
+        undo: undoPort(host, remote),
         showThreadLink: false,
         review,
         onReview: review && (() => openReview(review, card.action!.pullRequest!, node.querySelector<HTMLButtonElement>(".todo-review")!)),

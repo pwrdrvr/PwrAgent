@@ -35,9 +35,14 @@ export const connectActivityVersion = 14;
 /** Where a history read asks for that, or for the steps before one message, and where a page answers. */
 export const historyActivityField = 10, historyStepsField = 11, activityField = 6, stepsField = 7;
 // v15 adds connect.voice between the phone and its own gateway: a live voice
-// call whose audio goes elsewhere. No owner leg changes, so desktop links stay
-// on v14, and a voice call reaches other owners through the calls above.
+// call whose audio goes elsewhere. No owner leg changes, so no other owner has
+// to know it, and a voice call reaches them through the calls above.
 export const connectVoiceVersion = 15;
+// v16 lets a phone take back the dismissal of a to-do, on any owner. The
+// request names the version of the card that the dismissal made.
+export const connectReopenVersion = 16;
+/** Where the input of a dismissal asks to take it back. */
+export const todoReopenField = 3;
 /** The input fields of a new thread that carry a choice. Anything up to the title is older. */
 export const launchFields = {
   executionMode: 5, serviceTier: 6, reasoningEffort: 7, fastMode: 8, workMode: 14, environment: 22,
@@ -77,6 +82,7 @@ export function connectCallVersion(method: unknown, params: DetCbor | undefined)
     }
     if (tag === "thread.create" && input instanceof Map
       && [...input.keys()].some(key => Number(key) > lastPlainLaunchField)) return connectLaunchVersion;
+    if (tag === "todo.resolve" && input instanceof Map && input.has(todoReopenField)) return connectReopenVersion;
     return actions.has(tag) ? connectActionsVersion : undefined;
   }
   const scope = params.get(2);

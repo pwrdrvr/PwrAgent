@@ -103,7 +103,23 @@ export function workflowFleet(machines, options = {}) {
       fleet.change();
       return receipt(tuple(thread, "codex", "default"));
     }
-    const todos = machine.todos ?? [], itemId = input.get(1).split(":")[0], todo = todos.find(({ id }) => id === itemId);
+    const todos = machine.todos ?? [], itemId = input.get(1).split(":")[0];
+    if (tag === "todo.resolve" && input.get(3)) {
+      // The rules of connect-owner.ts: only the version that the dismissal made comes back.
+      if ((machine.version ?? 16) < 16) throw refused("ERR_SCOPE_DENIED");
+      if (todos.some(({ id }) => id === itemId)) throw refused("ERR_CONFLICT", "This to-do is already open.");
+      const closed = (machine.dismissed ?? []).find(({ todo }) => todo.id === itemId), revision = closed && todoRevision(closed.todo.updatedAt);
+      if (!closed || !input.get(2).every((byte, i) => byte === revision[i])) throw refused("ERR_CONFLICT", "This to-do changed after you dismissed it.");
+      if (closed.todo.refusal) throw refused("ERR_CONFLICT", closed.todo.refusal);
+      machine.dismissed = machine.dismissed.filter(other => other !== closed);
+      closed.todo.updatedAt++;
+      machine.todos = [...todos.slice(0, closed.at), closed.todo, ...todos.slice(closed.at)];
+      for (const entry of closed.items) if (entry.todo) entry.todo.todo.updatedAtMs = BigInt(closed.todo.updatedAt);
+      machine.items.push(...closed.items);
+      fleet.change(machine);
+      return receipt(tuple(todoRevision(closed.todo.updatedAt)));
+    }
+    const todo = todos.find(({ id }) => id === itemId);
     if (!todo) throw refused("ERR_RESOURCE_NOT_FOUND", "This to-do is no longer open.");
     const revision = todoRevision(todo.updatedAt ?? 1000);
     if (!input.get(2).every((byte, i) => byte === revision[i])) throw refused("ERR_CONFLICT", "This to-do changed. Look at it again.");
@@ -113,6 +129,10 @@ export function workflowFleet(machines, options = {}) {
       step.checked = input.get(3);
       todo.updatedAt = (todo.updatedAt ?? 1000) + 1;
     } else {
+      if (tag === "todo.resolve") {
+        todo.updatedAt = (todo.updatedAt ?? 1000) + 1;
+        (machine.dismissed ??= []).push({ todo, at: todos.indexOf(todo), items: machine.items.filter(({ item }) => item.key === "todo:" + todo.id) });
+      }
       machine.todos = todos.filter(other => other !== todo);
       machine.items = machine.items.filter(({ item }) => item.key !== "todo:" + todo.id);
       if (tag === "todo.action" && input.get(3) === "start_thread") {
@@ -124,7 +144,7 @@ export function workflowFleet(machines, options = {}) {
     return receipt(tuple(todoRevision(todo.updatedAt ?? 1000), started, tag === "todo.action" ? todo.result : undefined));
   }
 
-  const fleet = inboxFleet(machines, { version: 12, ...options, answer });
+  const fleet = inboxFleet(machines, { version: 16, ...options, answer });
   /** A thread moved, which is what makes the phone read its computer again. */
   fleet.touch = (machine, thread) => {
     if (thread) thread.updatedAt = Date.now();

@@ -256,7 +256,13 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
       resolve: async ({ id, backend, threadId, revision, status }) => {
         const todos = getThreadTodoService();
         const current = todos.findForThread({ backend, threadId, id });
-        if (current.status !== "open" || current.updatedAt !== revision) {
+        if (status === "open") {
+          // Undo takes back one dismissal, and nothing that came after it.
+          if (current.status === "open") throw new ThreadTodoError("conflict", "This to-do is already open.");
+          if (current.status !== "dismissed" || current.updatedAt !== revision) {
+            throw new ThreadTodoError("conflict", "This to-do changed after you dismissed it.");
+          }
+        } else if (current.status !== "open" || current.updatedAt !== revision) {
           throw new ThreadTodoError("conflict", "This to-do changed. Refresh and try again.");
         }
         const updated = todos.resolve({ id: current.id, status, seenUpdatedAt: revision });
