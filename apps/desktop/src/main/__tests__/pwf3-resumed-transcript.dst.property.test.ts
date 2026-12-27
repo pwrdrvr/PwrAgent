@@ -448,19 +448,48 @@ it("does not repopulate the active page cache from a retired read", async () => 
   expect(send.mock.calls.map(([request]) => request.limit)).toEqual([4]);
 });
 
-it("restarts a disconnected history RPC on the replacement gateway", async () => {
+// The owner capture is still pending when the viewer changes gateways.
+// Only an explicit stream retirement cancels recovery on the new route.
+it.each(["none", "before", "after"].flatMap(retire =>
+  [false, true].flatMap(disconnect => [false, true].map(edit => ({ retire, disconnect, edit }))),
+))("handles route refresh with retirement $retire (disconnect $disconnect, edit $edit)", async ({ retire, disconnect, edit }) => {
   const graph = await network(true);
   const replacement = await graph.alternate("other");
-  const gate = Promise.withResolvers<void>();
-  graph.owner.reads.set("t", gate.promise);
-  const reading = graph.openBackend().readThread(thread);
-  await setImmediate();
-  graph.owner.reads.delete("t");
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const capture = vi.fn(() => {
+    started.resolve();
+    return release.promise;
+  });
+  Object.assign(graph.owner.reads, { has: () => true, get: capture });
+  const readers = Promise.allSettled([graph.backend.readThread(thread), graph.openBackend().readThread(thread)]);
+  await started.promise;
+  if (retire === "before") graph.viewer.engine.retireReads("owner");
   replacement.select();
   graph.viewer.engine.refreshNative();
-  gate.resolve();
-  expect((await reading).replay.entries).toEqual(graph.owner.entries);
+  if (retire === "after") graph.viewer.engine.retireReads("owner");
+  if (disconnect) graph.first.disconnect();
+  if (edit) graph.owner.entries.splice(0, graph.owner.entries.length, row("fresh"));
+  release.resolve();
+  for (const result of await readers) {
+    if (retire === "none") {
+      if (result.status === "rejected") throw result.reason;
+      expect(result.value.replay.entries).toEqual(graph.owner.entries);
+    } else {
+      expect(result).toMatchObject({ status: "rejected", reason: { code: E.ERR_CURSOR_EXPIRED } });
+    }
+  }
+  const expected = retire === "none" ? 2 : 1;
+  expect(capture).toHaveBeenCalledTimes(expected);
+  // A later call must still get one independent read on the live route.
+  expect((await graph.openBackend().readThread(thread)).replay.entries).toEqual(graph.owner.entries);
+  expect(capture).toHaveBeenCalledTimes(expected + 1);
   expect(graph.legacy).not.toHaveBeenCalled();
+  // Only the current page cache needs a route lookup after drain. A
+  // retained read group would also be visited on every later retirement.
+  const lookup = vi.spyOn(graph.viewer.routes, "get");
+  graph.viewer.engine.retireReads("owner");
+  expect(lookup.mock.calls).toEqual([["owner"]]);
 });
 
 it("bounds repeated downstream disconnects by the original read budget", async () => {

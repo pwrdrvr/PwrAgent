@@ -1628,7 +1628,10 @@ function historyWatermark() {
 // watermark only while reads overlap, shared across ephemeral backend objects.
 // A retired read can already have its reply and be waiting on the viewer.
 function nativeHistoryReads(ingress: (peer: string) => Session | undefined) {
-  type Group = { peer: string; link: Session; users: number; watermark: ReturnType<typeof historyWatermark>; retired?: boolean };
+  type Group = { key: string; peer: string; link: Session; users: number; watermark: ReturnType<typeof historyWatermark>; retired?: boolean };
+  // A route change detaches the old group from sharing. Until its last
+  // read settles, a stream retirement must still reach its retry guard.
+  const inFlight = new Set<Group>();
   const groups = new Map<string, Group>();
   const pending = new Map<string, { group: Group; baseline: number; read: ThreadRead }>();
   function forPeer(peer: string, link?: Session): HistoryReads {
@@ -1639,7 +1642,8 @@ function nativeHistoryReads(ingress: (peer: string) => Session | undefined) {
       const id = JSON.stringify([peer, federationReadThreadDedupKey(request)]);
       let group = groups.get(key);
       if (!group || group.link !== link) {
-        group = { peer, link, users: 0, watermark: historyWatermark() };
+        group = { key, peer, link, users: 0, watermark: historyWatermark() };
+        inFlight.add(group);
         groups.set(key, group);
       }
       const prior = pending.get(id);
@@ -1666,7 +1670,10 @@ function nativeHistoryReads(ingress: (peer: string) => Session | undefined) {
       try { return await entry.read; }
       finally {
         if (pending.get(id) === entry) pending.delete(id);
-        if (!--group.users && groups.get(key) === group) groups.delete(key);
+        if (!--group.users) {
+          inFlight.delete(group);
+          if (groups.get(key) === group) groups.delete(key);
+        }
       }
     };
     return {
@@ -1680,13 +1687,13 @@ function nativeHistoryReads(ingress: (peer: string) => Session | undefined) {
   return {
     forPeer,
     retire(retired: (peer: string, link: Session) => boolean, reason: "stream" | "refresh" = "stream") {
-      for (const [key, group] of groups) {
+      for (const group of inFlight) {
         if (!retired(group.peer, group.link)) continue;
         // A live replacement route permits a fresh RPC. An explicit
         // stream retirement or loss of access never does.
         const next = ingress(group.peer);
-        group.retired = reason === "stream" || !next || next === group.link;
-        groups.delete(key);
+        group.retired ||= reason === "stream" || !next || next === group.link;
+        if (groups.get(group.key) === group) groups.delete(group.key);
       }
       for (const [id, { group }] of pending) if (reason === "refresh" || retired(group.peer, group.link)) pending.delete(id);
     },
