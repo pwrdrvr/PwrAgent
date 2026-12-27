@@ -18,7 +18,7 @@ export type FederationStartTurnRequest = StartTurnRequest & {
   boundedStart?: BoundedDurableTurnStart;
   factoryBuilderIsolation?: DurableTurnPayload["factoryBuilderIsolation"];
   messageOrigin?: AppServerThreadMessageOrigin;
-  delivery?: "new_turn";
+  delivery?: "new_turn" | "steer";
 };
 
 export type FederationReplaceQueuedMessageRequest = {

@@ -90,7 +90,7 @@ const optionalSuffixes = new Map([
   ["collection.read/6", ["inspect/4", "inspection/10"]],
   ["collection.read/13", ["desktop/6"]],
   ["directory", ["desktop/6"]],
-  ["command.dispatch/turn.start", ["durableFiles/4", "refusalReason/5", "durableFiles/22", "connectImages/23", "messagingOrigin/24", "causalMessagingSource/4", "causalMessagingAmbiguous/5"]],
+  ["command.dispatch/turn.start", ["durableFiles/4", "refusalReason/5", "durableFiles/22", "connectImages/23", "messagingOrigin/24", "connectSteer/25", "causalMessagingSource/4", "causalMessagingAmbiguous/5"]],
   ["command.dispatch/turn.steer", ["messagingOrigin/9", "causalMessagingSource/4", "causalMessagingAmbiguous/5"]],
   ["command.dispatch/turn.queue", ["causalMessagingSource/4", "causalMessagingAmbiguous/5"]],
   ["command.dispatch/queue.edit", ["causalMessagingSource/4", "causalMessagingAmbiguous/5"]],
@@ -344,6 +344,6 @@ const optionalSuffixes = new Map([
   ["thread.describe", ["headCommit/19", "mergeProtectionBlocked/36", "viewerCanMergeAsAdmin/37"]],
   ["search.threads", ["headCommit/19", "mergeProtectionBlocked/36", "viewerCanMergeAsAdmin/37"]],
   ["resource.prepare", ["preview/5", "offset/6", "maxBytes/7", "media/3"]],
-  ["thread.history", ["desktop/5", "images/6"]],
+  ["thread.history", ["desktop/5", "images/6", "working/7"]],
   ["collection.read/2", ["launch/2"]],
 ]);

@@ -7,7 +7,7 @@ import type { DurableTurnPayload, DurableTurnReceipt, GetDurableTurnRequest, Sub
 import type { AppServerReadThreadRequest, AppServerThreadReplay } from "@pwragent/shared/contracts/normalized-app-server";
 import { WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
-import { historyImagesField, turnImagesField } from "@pwragent/federation/pwf3-transport/connect-route";
+import { historyImagesField, historyWorkingField, turnImagesField, turnSteerField, workingField } from "@pwragent/federation/pwf3-transport/connect-route";
 import type { ConnectImageType } from "@pwragent/shared/contracts/pwf3-registry";
 import type { ConnectFeed } from "./connect-feed";
 import { ImageRefusal, type ConnectImageDestination, type ConnectImages, type ConnectImagesPort, type TurnImage } from "./connect-images";
@@ -92,12 +92,16 @@ export async function readConnectHistory(owner: ConnectThreadOwner, args: Fields
   });
   if (!cached && !replay) throw refusal(E.ERR_RESOURCE_NOT_FOUND);
   signal.throwIfAborted();
-  const latest = await inventory(owner, signal);
-  if (!caller.allows(3n) || !findLocalNavigationThread(latest, source, id) || signal.aborted) throw refusal(E.ERR_SCOPE_DENIED);
+  const latest = findLocalNavigationThread(await inventory(owner, signal), source, id);
+  if (!caller.allows(3n) || !latest || signal.aborted) throw refusal(E.ERR_SCOPE_DENIED);
   const page = historyPage(replay, position, limit, args.has(historyImagesField), capture);
   if (!page) throw refusal(E.ERR_CURSOR_EXPIRED);
-  feed.sendPage(key, !!position, page.anchor, page.next,
-    anchor => send(tuple(page.turns, anchor, undefined, tuple(page.cursor.epoch, page.cursor.seq))));
+  feed.sendPage(key, !!position, page.anchor, page.next, anchor => {
+    const answer = tuple(page.turns, anchor, undefined, tuple(page.cursor.epoch, page.cursor.seq));
+    // Only a live turn can take a steer. Work that outlives it cannot.
+    if (args.has(historyWorkingField)) answer.set(workingField, latest.threadStatus === "active");
+    send(answer);
+  });
 }
 
 /** Submit or look up one turn: its text, and images this phone already sent. */
@@ -146,6 +150,7 @@ export async function replyConnect(owner: ConnectThreadOwner, method: "command.d
       const request: DurableTurnPayload = {
         backend: thread.source, threadId: thread.id,
         input: [...(text.trim() ? [{ type: "text" as const, text }] : []), ...attached],
+        ...(input.has(turnSteerField) ? { delivery: "steer" as const } : {}),
       };
       const clientRequest = { version: 1 as const, id: requestId, createdAt };
       const canonical = canonicalDurableTurnRequest(commands.ownerId(), { clientRequest, request });

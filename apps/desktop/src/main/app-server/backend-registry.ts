@@ -13654,7 +13654,7 @@ export class DesktopBackendRegistry {
     reviewFix?: boolean;
     automationRunId?: string;
     messageOrigin?: AppServerThreadMessageOrigin;
-    delivery?: "new_turn";
+    delivery?: "new_turn" | "steer";
     boundedStart?: BoundedDurableTurnStart;
     factoryBuilderIsolation?: typeof FACTORY_BUILDER_ISOLATION;
   }, turnInputSource?: TurnInputSource): Promise<ThreadTurnQueueSubmissionResult> {
@@ -13787,8 +13787,9 @@ export class DesktopBackendRegistry {
       // Agent messages, monitor results and PwrAgent's own wakes join the
       // running turn, or start one when the thread is idle, and share that
       // delivery with whatever waits beside them. An operator's or a
-      // messaging app's send keeps its own turn.
-      const result = await (isSteerableAgentTraffic(entry.messageOrigin) && delivery !== "new_turn" && !hasTurnSettings && !entry.reviewFix
+      // messaging app's send keeps its own turn unless the operator steers it.
+      const joins = delivery === "steer" || (delivery !== "new_turn" && isSteerableAgentTraffic(entry.messageOrigin));
+      const result = await (joins && !hasTurnSettings && !entry.reviewFix
         ? this.threadTurnQueue.submitSteer(prepared, { onAdmission })
         : this.threadTurnQueue.submit(prepared, { onAdmission, queueIndex }));
       if ((turnInputSource === "desktop" || turnInputSource === "federation") && entry.messageOrigin === undefined) {
