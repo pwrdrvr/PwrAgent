@@ -1792,7 +1792,7 @@ it.each([11, 12].flatMap(version => [false, true].flatMap(gateway => [false, tru
   });
 
 it.each([[3, 7], [7, 3]])("offers no choice to a phone that cannot reply (owner access %i, phone scopes %i)", async (grant, scopes) => {
-  const { thread, tick } = await remotePhone({ versions: [11, 5], access: [grant, 7], scopes,
+  const { thread, tick } = await remotePhone({ versions: [12, 5], access: [grant, 7], scopes,
     answer(method, owner) { if (method === "thread.history") return historyPage(owner, true); } });
   thread("Task A").click();
   await tick();
@@ -1823,7 +1823,7 @@ it("drops the choice when the turn ends, and steers several replies into one tur
 
 it("offers no running turn after a reconnect until the owner names one", async () => {
   let page = Promise.resolve();
-  const { thread, tick, disconnect, routed } = await remotePhone({ versions: [11, 5], durableVault: true,
+  const { thread, tick, disconnect, routed } = await remotePhone({ versions: [12, 5], durableVault: true,
     async answer(method, owner) { if (method === "thread.history") { await page; return historyPage(owner, true); } } });
   const reads = () => routed.filter(([method]) => method === "thread.history").length;
   thread("Task A").click();
