@@ -60,7 +60,7 @@ function owner(replay: (request: { before?: string; limit?: number }) => Partial
 }
 
 type Write = { kind: "write"; what: "message" | "thinking"; piece: string };
-type Command = Write | { kind: "wait" | "next" | "tool" | "toolDone" } | { kind: "turn"; id: string }
+type Command = Write | { kind: "wait" | "next" | "tool" | "toolDone" | "reviewed" } | { kind: "turn"; id: string }
   | { kind: "read"; during: Write[]; lag: number };
 /** `joined`: when this owner began to follow the turn, which can be inside a text. `announces`: some providers never say that a text begins or ends. `late`: a finished message reaches history after the next one. */
 type Scenario = [provider: { joined: "start" | "inside" | "between"; announces: boolean; late: boolean }, commands: Command[]];
@@ -133,6 +133,8 @@ async function replayTurn([{ joined, announces, late }, commands]: Scenario) {
       // Tools run beside a text, and a review can start a turn of its own on this thread.
       else if (command.kind === "tool") o.notify("item/started", { turnId: "turn", item: { id: "tool-" + ++tool, type: "commandExecution", command: "ls" } });
       else if (command.kind === "toolDone") o.notify("item/completed", { turnId: "turn", item: { id: "tool-" + tool, type: "commandExecution", command: "ls" } });
+      // Its end says nothing of the turn beside it.
+      else if (command.kind === "reviewed") o.notify("turn/completed", { turnId: "review", turn: { id: "review", status: "completed" } });
       else if (command.kind === "turn") {
         // A turn starts before its text, so an owner that missed the start of one never hears it later.
         if (command.id !== "review" && joined !== "start") continue;
@@ -191,6 +193,8 @@ it.each<[string, Scenario]>([
     { kind: "turn", id: "review" }, say("a"), look()]]],
   ["another turn starts in the middle of a message", [{ joined: "start", announces: true, late: false }, [
     say("a"), { kind: "turn", id: "review" }, say("b"), look()]]],
+  ["a review beside it ends in the middle of a message", [{ joined: "start", announces: false, late: false }, [
+    { kind: "turn", id: "review" }, say("a"), { kind: "reviewed" }, say("b"), look()]]],
   ["a message ends before history lists it", [{ joined: "start", announces: true, late: true }, [
     say("a"), look(), { kind: "next" }, look()]]],
   ["history lists a message, but not the finished one before it", [{ joined: "start", announces: false, late: true }, [
@@ -205,7 +209,7 @@ it("gives a phone exactly the text of a running turn, however reads, pushes and 
   const write = fc.record({ kind: fc.constant("write" as const), what: fc.constantFrom("message" as const, "thinking" as const), piece });
   const command: fc.Arbitrary<Command> = fc.oneof(
     { weight: 6, arbitrary: write },
-    { weight: 3, arbitrary: fc.record({ kind: fc.constantFrom("wait" as const, "next" as const, "tool" as const, "toolDone" as const) }) },
+    { weight: 3, arbitrary: fc.record({ kind: fc.constantFrom("wait" as const, "next" as const, "tool" as const, "toolDone" as const, "reviewed" as const) }) },
     { weight: 1, arbitrary: fc.record({ kind: fc.constant("turn" as const), id: fc.constantFrom("turn", "pending:1", "review") }) },
     { weight: 2, arbitrary: fc.record({ kind: fc.constant("read" as const), during: fc.array(write, { maxLength: 3 }), lag: fc.double({ min: 0, max: 1, noNaN: true }) }) },
   );
@@ -289,6 +293,20 @@ it("says when each message was written, when the turn began and what runs now", 
   expect(page.get(6)).toEqual(tuple(2000, tuple(1, undefined, 4500), [tuple("command", "pnpm test", "in_progress", 4500)]));
   o.notify("item/completed", { item: { id: "call", type: "commandExecution" } });
   expect((await o.read()).page.get(6)).toEqual(tuple(2000));
+  o.stop();
+});
+
+it("shows a call as running until its own turn ends", async () => {
+  const o = owner(() => ({ entries: [said("ask", "user", "Go")] }));
+  const running = async () => list(((await o.read()).page.get(6) as Page | undefined)?.get(3)).map(row => row.get(2));
+  const end = (id: string) => o.notify("turn/completed", { turnId: id, turn: { id, status: "completed" } });
+  o.notify("turn/started", { turn: { id: "turn" } });
+  o.notify("item/started", { turnId: "turn", item: { id: "call", type: "commandExecution", command: "pnpm test" } });
+  o.notify("turn/started", { turn: { id: "review" } });
+  end("review");
+  expect(await running()).toEqual(["pnpm test"]);
+  end("turn");
+  expect(await running()).toEqual([]);
   o.stop();
 });
 

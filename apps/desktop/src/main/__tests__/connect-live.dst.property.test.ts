@@ -13,14 +13,14 @@ vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: ()
 vi.mock("../storage/desktop-overlay-store", () => ({ getDesktopOverlayStore: () => ({}) }));
 
 type Op = { kind: "write"; what: "message" | "thinking"; text: string }
-  | { kind: "finish" | "tool" | "steer" | "refresh" | "change" | "answer" | "end" } | { kind: "wait"; ms: number };
+  | { kind: "finish" | "tool" | "steer" | "refresh" | "change" | "answer" | "end" | "review" | "reviewed" } | { kind: "wait"; ms: number };
 /** `listed`: how much of a message being written the provider's history holds. */
 type Scenario = [setup: { routed: boolean; listed: 0 | 0.5 | 1; missed: boolean }, ops: Op[]];
 
 const op: fc.Arbitrary<Op> = fc.oneof(
   { weight: 6, arbitrary: fc.record({ kind: fc.constant("write" as const), what: fc.constantFrom("message" as const, "message" as const, "thinking" as const),
     text: fc.constantFrom("a", " word", "語", "😀", "x".repeat(900)) }) },
-  { weight: 5, arbitrary: fc.record({ kind: fc.constantFrom("finish" as const, "tool" as const, "steer" as const, "refresh" as const, "change" as const, "answer" as const, "answer" as const, "end" as const) }) },
+  { weight: 5, arbitrary: fc.record({ kind: fc.constantFrom("finish" as const, "tool" as const, "steer" as const, "refresh" as const, "change" as const, "answer" as const, "answer" as const, "end" as const, "review" as const, "reviewed" as const) }) },
   { weight: 3, arbitrary: fc.record({ kind: fc.constant("wait" as const), ms: fc.constantFrom(20, 150, 450) }) },
 );
 const scenario: fc.Arbitrary<Scenario> = fc.tuple(
@@ -31,6 +31,14 @@ const scenario: fc.Arbitrary<Scenario> = fc.tuple(
 /** The shipped phone client, links and owner. Only the provider and the page's own drawing are modeled. */
 async function follow([{ routed, listed, missed }, ops]: Scenario) {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  let encrypting = 0;
+  const { subtle } = globalThis.crypto, ciphers = (["encrypt", "decrypt"] as const).map(name => {
+    const run = subtle[name].bind(subtle);
+    return vi.spyOn(subtle, name).mockImplementation((...args) => {
+      encrypting++;
+      return run(...args).finally(() => { encrypting--; });
+    });
+  });
   const history: AppServerThreadMessage[] = [{ id: "ask", role: "user", text: "Go", createdAt: 1000 }];
   const texts = new Map<string, string>([["ask", "Go"]]);
   let current: { id: string; what: "message" | "thinking"; missed: boolean } | undefined, items = 0, working = true;
@@ -120,8 +128,8 @@ async function follow([{ routed, listed, missed }, ops]: Scenario) {
   phone.changed.mockImplementation(changed);
   const pass = async (ms: number) => {
     await vi.advanceTimersByTimeAsync(ms);
-    // Real encryption finishes in later turns of the event loop.
-    for (let i = 0; i < 12; i++) await new Promise<void>(resolve => { setImmediate(resolve); });
+    // Real encryption takes as long as the machine needs. Wait for all of it.
+    for (let quiet = 0; quiet < 6; quiet = encrypting ? 0 : quiet + 1) await new Promise<void>(resolve => { setImmediate(resolve); });
   };
   const finish = () => {
     if (!current) return;
@@ -159,6 +167,10 @@ async function follow([{ routed, listed, missed }, ops]: Scenario) {
       } else if (op.kind === "refresh") {
         disruptions++;
         void load();
+      } else if (op.kind === "review" || op.kind === "reviewed") {
+        // A review of this thread is a turn of its own, beside any other.
+        emit(op.kind === "review" ? "turn/started" : "turn/completed", { turnId: "review", turn: { id: "review" } });
+        change();
       } else if (op.kind === "change") change();
       else if (op.kind === "answer") waiting.shift()?.();
       else if (op.kind === "wait") await pass(op.ms);
@@ -215,6 +227,7 @@ async function follow([{ routed, listed, missed }, ops]: Scenario) {
     await settle();
   } finally {
     clearTimeout(update);
+    for (const cipher of ciphers) cipher.mockRestore();
     phone.close();
     hop.close();
     vi.useRealTimers();

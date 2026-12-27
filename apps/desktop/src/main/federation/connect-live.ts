@@ -25,10 +25,10 @@ type Thread = {
   bytes: number;
   /** The newest finished message. A provider's history can list it later. */
   ended?: LiveText;
-  /** This owner came in the middle of a turn, so the next text can lack its beginning. */
-  partial: boolean;
-  /** The turn that this owner saw start, unless its agent had not named it yet. */
-  turn?: string;
+  /** Turns that this owner saw start. A review can run one beside another. */
+  turns: Set<string>;
+  /** The turn whose texts this owner follows from one to the next. */
+  writer?: { turn?: string };
   /** The newest text that this owner saw begin. */
   begun?: string;
   /** Items whose beginning this owner missed, or whose text is complete. */
@@ -42,6 +42,8 @@ type Thread = {
 // Thinking can be long, and only its latest part is worth following. A new row
 // takes over from a full one.
 const maxThreads = 64, maxItems = 512, flushMs = 120, stepMs = 300, thinkingUnits = 2000;
+/** Stands for a turn until its agent names it. */
+const pendingTurn = "pending:";
 const liveThreadKey = (backend: string, threadId: string) => JSON.stringify([backend, threadId]);
 
 /** The wire refuses half of a pair. Its replacement has the same length in UTF-8. */
@@ -96,10 +98,9 @@ export class ConnectLive {
     };
   }
 
-  /** The state of a thread. Without `turn/started` its turn was already running. */
-  private open(key: string, partial = true) {
+  private open(key: string) {
     const state: Thread = this.threads.get(key)
-      ?? { sent: 0, bytes: 0, filled: 0, partial, closed: new Set(), running: new Map() };
+      ?? { sent: 0, bytes: 0, filled: 0, turns: new Set(), closed: new Set(), running: new Map() };
     // The least recently active thread goes first.
     this.threads.delete(key);
     this.threads.set(key, state);
@@ -122,17 +123,18 @@ export class ConnectLive {
         // An agent can replace a pending turn with its own, and a review can
         // start one beside it. Neither interrupts the text being written.
         const { turn, turnId = turn?.id } = notification.params as { turnId?: string; turn?: { id: string } };
-        const known = this.threads.has(key), state = this.open(key, false);
-        if (!known && !turnId?.startsWith("pending:")) state.turn = turnId;
-        for (const [id, step] of state.running) if (step.turn !== turnId) state.running.delete(id);
+        const state = this.open(key);
+        if (turnId) state.turns.add(turnId);
+        for (const [id, step] of state.running) if (!step.turn || !state.turns.has(step.turn)) state.running.delete(id);
         return;
       }
       case "turn/completed":
       case "turn/failed":
-      case "turn/cancelled":
-        this.threads.delete(key);
-        this.due.delete(key);
+      case "turn/cancelled": {
+        const { turn, turnId = turn?.id } = notification.params as { turnId?: string; turn?: { id: string } };
+        this.finish(key, turnId);
         return;
+      }
       case "item/started": {
         const { item, startedAtMs, turnId } = notification.params as ItemParams;
         const label = item.command?.trim().split("\n", 1)[0] || item.toolName;
@@ -145,16 +147,13 @@ export class ConnectLive {
         return;
       }
       case "item/completed": {
-        const { id, type } = (notification.params as ItemParams).item;
+        const { item: { id, type }, turnId } = notification.params as ItemParams;
         const text = type === "agentMessage" || type === "reasoning";
         const state = text ? this.open(key) : this.threads.get(key);
         if (!state) return;
         state.running.delete(id);
         // Whatever text comes next, this owner sees it begin.
-        if (text) {
-          state.partial = false;
-          state.turn = undefined;
-        }
+        if (text) state.writer = { turn: turnId };
         if (state.live?.item === id) this.end(key, state);
         return;
       }
@@ -177,10 +176,11 @@ export class ConnectLive {
     const state = this.open(key);
     // The first sight of a thread can be the middle of an item. Nothing says
     // what came before, so that item waits for the provider's history.
-    const missed = state.partial || state.turn !== undefined && turnId !== undefined && state.turn !== turnId;
-    state.partial = false;
-    state.turn = undefined;
-    if (missed && state.begun !== id) state.closed.add(id);
+    if (state.live?.item !== id && (!state.writer || state.writer.turn !== turnId)) {
+      const started = [...state.turns].some(turn => !turnId || turn === turnId || turn.startsWith(pendingTurn));
+      if (!started && state.begun !== id) state.closed.add(id);
+      state.writer = { turn: turnId };
+    }
     if (state.closed.has(id)) return;
     if (state.live?.item !== id) {
       if (state.live) this.end(key, state);
@@ -207,6 +207,26 @@ export class ConnectLive {
       this.timer = undefined;
       for (const thread of [...this.due]) this.flush(thread);
     }, flushMs).unref();
+  }
+
+  /** A turn ended. What another turn of this thread does goes on. */
+  private finish(key: string, turnId: string | undefined) {
+    const state = this.threads.get(key);
+    if (!state) return;
+    const { turns, running, writer } = state;
+    // An agent that never named its turn ends the one that it left pending.
+    if (!turnId || !turns.delete(turnId) || writer?.turn === turnId) {
+      for (const turn of turns) if (turn.startsWith(pendingTurn)) turns.delete(turn);
+    }
+    for (const [id, step] of running) if (!turnId || !step.turn || step.turn === turnId) running.delete(id);
+    if (turnId && writer?.turn && writer.turn !== turnId && !turnId.startsWith(pendingTurn)) return;
+    this.due.delete(key);
+    this.threads.delete(key);
+    if (turnId && (turns.size || running.size)) {
+      const next = this.open(key);
+      for (const turn of turns) next.turns.add(turn);
+      for (const [id, step] of running) next.running.set(id, step);
+    }
   }
 
   /** Refresh once for a burst of calls, and never for one that already ended. */
