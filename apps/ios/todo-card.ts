@@ -42,8 +42,10 @@ export function reviewFor(todo: ConnectTodo, reviews: readonly Review[] = []) {
   const named = todoReview(todo);
   if (!named) return;
   const { link } = named, same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
-  return reviews.find(pr => link ? pr.number === link.number && same(pr.provider, link.provider) && same(pr.org, link.org) && same(pr.repo, link.repo)
+  const found = reviews.filter(pr => link ? pr.number === link.number && same(pr.provider, link.provider) && same(pr.org, link.org) && same(pr.repo, link.repo)
     : named.label === "#" + pr.number);
+  // A number alone can mean a review in each of several repositories.
+  return found.length === 1 ? found[0] : undefined;
 }
 
 /** What stands between a review and its merge, worst first, or that nothing seems to. */

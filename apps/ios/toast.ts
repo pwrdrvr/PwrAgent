@@ -24,7 +24,6 @@ export function toast(text: string, { action, warn = false }: Said = {}) {
   }
   const line = document.createElement("div");
   line.id = "toast";
-  line.setAttribute("role", "status");
   const words = document.createElement("span");
   words.textContent = text;
   line.classList.toggle("warn", warn);
@@ -40,7 +39,8 @@ export function toast(text: string, { action, warn = false }: Said = {}) {
     line.append(press);
   }
   node = line;
-  document.body.append(line);
+  // VoiceOver reads what is added to a region that is already there.
+  (document.getElementById("said") ?? document.body).append(line);
   place();
   // Words and a button to reach need longer than words alone.
   timer = setTimeout(hideToast, action ? shownMs * 2 : shownMs);

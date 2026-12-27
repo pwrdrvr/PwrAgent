@@ -33,6 +33,7 @@ export class ThreadStrip {
   private readonly cards = document.createElement("div");
   private items: WireItem[] = [];
   private open = false;
+  private gone = false;
   private asked?: string;
   private reading = false;
   private again = false;
@@ -56,6 +57,17 @@ export class ThreadStrip {
     this.changed();
   }
 
+  /** This iPhone may not read the thread any more, nor what it asks for. */
+  clear() {
+    this.gone = true;
+    this.items = [];
+    this.asks.hidden = this.todos.hidden = true;
+    this.asks.replaceChildren();
+    this.cards.replaceChildren();
+    this.summary.replaceChildren();
+    this.fold();
+  }
+
   private fold() {
     this.summary.setAttribute("aria-expanded", String(this.open));
     this.cards.hidden = !this.open;
@@ -63,7 +75,7 @@ export class ThreadStrip {
   }
 
   showTodos(todos: ConnectTodo[], nodes: HTMLElement[]) {
-    if (this.port.signal.aborted) return;
+    if (this.port.signal.aborted || this.gone) return;
     this.todos.hidden = !todos.length;
     this.cards.replaceChildren(...nodes);
     const [first] = todos;
@@ -77,7 +89,8 @@ export class ThreadStrip {
   /** The dashboard changed. Read again only if this inbox did, or the last read failed on an older link. */
   changed() {
     const { port } = this, route = port.route();
-    if (port.signal.aborted) return;
+    if (port.signal.aborted || this.gone) return;
+    if (route?.state === "denied") this.items = [];
     if (route?.state === "live" && route.read) {
       if (route.count === 0 && !port.waiting()) { this.asked = route.revision; this.items = []; }
       else if (this.asked === undefined || route.revision !== this.asked || (this.failedOn && this.failedOn !== route.session)) void this.read(route);
@@ -100,7 +113,7 @@ export class ThreadStrip {
         found.push(...reply.items.filter(({ threadId, backend, kind }) => kind !== "todo" && threadId === port.thread.id && backend === port.thread.backend));
         after = reply.next;
       } while (after && ++page < pages && !port.signal.aborted);
-      this.items = found;
+      if (!this.gone) this.items = found;
     } catch {
       this.failedOn = route.session;
       this.retry = setTimeout(() => { this.asked = undefined; this.changed(); }, failureSpacing);
@@ -114,6 +127,7 @@ export class ThreadStrip {
   }
 
   private draw() {
+    if (this.gone) return;
     const { port } = this, route = port.route();
     // An item this iPhone cannot read is still something the thread waits for.
     const unread = !this.items.length && port.waiting() ? route?.state === "update" ? "Update PwrAgent on " + (route.outdated ?? port.name()) + " to answer this thread here."

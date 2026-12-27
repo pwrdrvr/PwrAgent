@@ -231,6 +231,8 @@ let activeDashboard: ActiveDashboard | undefined;
 let remoteAccessChanged: ((host: Computer) => void) | undefined;
 // It also shows what its own computer's inbox holds for it.
 let inboxChanged: (() => void) | undefined;
+// It can be open again while a reply that it sent earlier is still on its way.
+let replyCarried: ((thread: Thread) => void) | undefined;
 const drafts = new Map<string, string>();
 // Images belong to a draft as its text does, under the same key. Their bytes
 // are files on this iPhone until the message is answered for.
@@ -449,6 +451,7 @@ async function carry(host: Computer, item: Pending) {
     if (replies(host).has(item)) toast("Reply not confirmed · " + thread.title, { action, warn: true });
   } finally {
     activeDashboard?.receiptsChanged(host);
+    replyCarried?.(thread);
   }
 }
 
@@ -958,7 +961,7 @@ function openDashboard(returnTo?: ReviewReturn) {
   });
   let inboxes: InboxRoute[] = [];
   let selectionId = 0;
-  let reviewView: { owner: Owner; viewer?: Viewer; item: Work; key: string; baseline: string; shown: string; back: string;
+  let reviewView: { owner: Owner; viewer?: Viewer; item: Work; key: string; baseline: string; shown: string; back: string; verifying: boolean;
     /** What the review on screen says, and when that was checked. */
     link: Review; observed?: number } | undefined;
   let routes = through(owners);
@@ -1144,7 +1147,9 @@ function openDashboard(returnTo?: ReviewReturn) {
   const closeNewThreadBtn = byId("close-new-thread");
   closeNewThreadBtn.addEventListener("click", closeNewThread, { signal: sheetListeners.signal });
   signal.addEventListener("abort", () => {
-    resumeNewThread = newThreadSheet.open && document.hidden;
+    // iOS stops timers, so this can be after the person is back. The sheet covers
+    // everything else that could end the list.
+    resumeNewThread = newThreadSheet.open;
     if (newThreadSheet.open) newThreadSheet.close();
     newThreadForm.replaceChildren();
   }, { once: true });
@@ -1874,7 +1879,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     const key = todo ? JSON.stringify(todoFacts(todo)) : "";
     if (key !== reviewTodoKey) {
       reviewTodoKey = key;
-      reviewTodo.replaceChildren(...todo ? [cardOf(todo, () => reviewView === view, false)] : []);
+      reviewTodo.replaceChildren(...todo ? [cardOf(todo, () => reviewView?.key === view.key, false)] : []);
     }
     const facts = detailContent.querySelector(".facts");
     if (facts && reviewTodo.nextSibling !== facts) facts.before(reviewTodo);
@@ -1891,8 +1896,18 @@ function openDashboard(returnTo?: ReviewReturn) {
     }
     // What an offline computer last said is not kept past its time, here or in the list.
     if (!owner.viewer && !owner.items.size) return leaveReview();
+    // A gateway withdraws the whole row of a thread that this iPhone may not read any more.
+    const behind = item.remote ? owner.window?.owners.get(item.remote) : undefined;
+    const complete = owner.state === "Live" && owner.depth > 0 && !owner.busy && !owner.next && !owner.issue && (!behind || behind.state === "included");
+    if (!live && (complete || behind?.state === "included" && !behind.access)) {
+      owner.observations.delete(observationKey(item, key));
+      leaveReview();
+      return toast("That thread is no longer available here.", { warn: true });
+    }
     const baseline = link ? reviewBaseline(link) : view.baseline;
-    if (owner.viewer === view.viewer && (baseline === view.baseline || baseline === view.shown)) {
+    // The link can be back before its owner takes a check.
+    const sooner = !view.verifying && canCheck(owner, item);
+    if (owner.viewer === view.viewer && !sooner && (baseline === view.baseline || baseline === view.shown)) {
       view.baseline = baseline;
       return;
     }
@@ -1912,9 +1927,13 @@ function openDashboard(returnTo?: ReviewReturn) {
     const baseline = reviewBaseline(link);
     rememberView();
     const fresh = !reviewView, last = reviewView?.key === key ? reviewView : undefined;
-    reviewView = { owner, viewer, item, key, baseline, shown: baseline, back, link, observed: last?.observed };
+    const verifying = canCheck(owner, item);
+    reviewView = { owner, viewer, item, key, baseline, shown: baseline, back, verifying, link, observed: last?.observed };
     const target = (): ReviewReturn => ({ tab, host: owner.host, threadKey: route(owner.host, item), reviewKey: key, label: back, scroll: detailContent.scrollTop });
     if (fresh) {
+      // A card that was off screen has missed what happened to its to-do.
+      reviewTodoKey = "";
+      reviewTodo.replaceChildren();
       const viewSignal = pushView("Review", () => { leaveReview(); }, "‹ " + back);
       viewSignal.addEventListener("abort", () => {
         if (reviewView) {
@@ -1927,7 +1946,6 @@ function openDashboard(returnTo?: ReviewReturn) {
     rejoin = () => openDashboard(place);
     const current = () => request === selectionId && !signal.aborted && viewer === owner.viewer && !!reviewView;
     const previous = owner.observations.get(saved);
-    const verifying = canCheck(owner, item);
     let repaint = !fresh;
     const paint = (selected: Work, review: Review, state: Verification, observed?: number) => {
       const top = detailContent.scrollTop, focused = repaint && detailContent.contains(document.activeElement);
@@ -2030,6 +2048,8 @@ function openDashboard(returnTo?: ReviewReturn) {
     inboxRoute: (host, remote) => inboxes.find(entry => remote ? entry.id === remote : entry.host === host && !entry.remote),
     viewer: host => byHost.get(host)?.viewer,
     newThread: () => {
+      // Asked again and again until it can open. Only a tap deserves an answer in words.
+      if (!launchTargets().length) return false;
       openNewThreadSheet();
       return newThreadSheet.open;
     },
@@ -3594,6 +3614,14 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     open: (owner, item) => activeDashboard?.openInbox({ owner, item, answers: new Map(),
       back: { label: selected.title, run: () => connect(host, selected, undefined, returnTo) } }),
   });
+  const carried = (thread: Thread) => {
+    if (!same(thread) || submitting || !viewer) return;
+    if (held().length) void checkDelivery();
+    else clearLine();
+    updateSend();
+  };
+  replyCarried = carried;
+  signal.addEventListener("abort", () => { if (replyCarried === carried) replyCarried = undefined; }, { once: true });
   if (strip) {
     const follow = () => strip.changed();
     inboxChanged = follow;
@@ -4611,6 +4639,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   function denyRead(threadOnly = false) {
     if (denied || signal.aborted) return;
     denied = true;
+    strip?.clear();
     const purgedThread = threadOnly && selected ? route(host, selected) : undefined;
     // Another owner's summary does not need access to its messages. Its
     // gateway withdraws the row itself when this phone may not list it.

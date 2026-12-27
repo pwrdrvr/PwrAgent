@@ -295,11 +295,46 @@ it.each(places)("keeps a review on %s open when its checks change, the link drop
   expect($("#detail-status").textContent).toContain("Not connected");
   fleet.down = false;
   await tick(5000);
-  expect($("#detail-status").textContent).not.toContain("Not connected");
+  expect($("#detail-status").textContent).toContain("open on GitHub");
   await away();
   await tick(1000);
   expect([title(), detail.hidden]).toEqual(["Review", false]);
   expect($("#back").textContent).toBe("‹ Reviews");
+});
+
+it("closes a review when its computer takes this iPhone's access away", async () => {
+  const { fleet, tick, tab, detail, main, said } = await phone();
+  fleet.machines[0].threads[0].reviews = [];
+  fleet.change();
+  await tab("Reviews");
+  main.querySelector(".review").click();
+  await tick(200);
+  expect(detail.hidden).toBe(false);
+  Object.assign(fleet.machines[1], { access: 0, threads: [] });
+  fleet.change();
+  await tick(1000);
+  expect(detail.hidden).toBe(true);
+  expect(said()).toContain("no longer available here");
+});
+
+it("draws the merge on a review anew each time the review opens", async () => {
+  const { fleet, tick, tab, main, card, body, press, back } = await phone();
+  await tab("Reviews");
+  const review = [...main.querySelectorAll(".review")][0];
+  review.click();
+  await tick(200);
+  await back();
+  await tab("Attention");
+  fleet.machines[0].fail = { "todo.action": { before: refused("ERR_INVALID_REQUEST", "Main is protected.") } };
+  await press("Squash & merge", card("Merge the checkout fix", "Studio"));
+  await press("Squash & merge", card("Merge the checkout fix", "Studio").querySelector(".todo-confirm"));
+  await tick(500);
+  await tab("Reviews");
+  main.querySelector(".review").click();
+  await tick(200);
+  expect(body.textContent).toContain("Main is protected.");
+  await press("Squash & merge", body);
+  expect(body.querySelector(".todo-confirm")).not.toBeNull();
 });
 
 it("merges from the review that a to-do waits on", async () => {
@@ -379,6 +414,41 @@ it("comes back to a new thread that was being written when the iPhone was locked
   await tick(2000);
   expect($("#new-thread-sheet").open).toBe(true);
   expect($("#first-message").value).toBe("Fix the totals");
+});
+
+it("comes back to it after iOS stopped the page, timers and all", async () => {
+  const { tick, $, type } = await phone();
+  $("#new-thread").click();
+  await tick(100);
+  type($("#first-message"), "Fix the totals");
+  const show = hidden => {
+    Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+    document.dispatchEvent(new window.Event("visibilitychange"));
+  };
+  show(true);
+  vi.setSystemTime(Date.now() + 20 * 60_000);
+  show(false);
+  await tick(2000);
+  expect($("#new-thread-sheet").open).toBe(true);
+  expect($("#first-message").value).toBe("Fix the totals");
+});
+
+it("sends a reply once when its thread is left at once, and the open thread knows", async () => {
+  const { fleet, tick, open, type, back, $ } = await phone();
+  await open("Queue on Mini");
+  await tick(100);
+  fleet.machines[1].slow = { "turn.start": 1500 };
+  type($("footer textarea"), "Go on");
+  $("#send").click();
+  $("#back").click();
+  await tick(300);
+  await open("Queue on Mini");
+  await tick(6000);
+  expect(fleet.machines[1].sent).toEqual([{ thread: "b", text: "Go on" }]);
+  expect($("#receipt").textContent).not.toMatch(/not confirmed|Sending|Checking/);
+  type($("footer textarea"), "And then");
+  expect($("#send").getAttribute("aria-disabled")).toBe("false");
+  await back();
 });
 
 // --- Finding threads
