@@ -11,6 +11,7 @@ import { FALLBACK_LOCAL_MACHINE_LABEL, sanitizeMachineDisplayName } from "@pwrag
 import { navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
 import { getDesktopBackendRegistry } from "../app-server/backend-registry";
 import { getMainLogger } from "../log";
+import { voiceServiceBusy, voiceSessions } from "../native-voice/voice-sessions";
 import { getRuntimeLeaseManager } from "../runtime-lease-manager";
 import { getThreadTodoService } from "../thread-todos/thread-todo-runtime";
 import { validateCloudflareBoundary } from "./cloudflare-security-validation";
@@ -363,6 +364,11 @@ class ManagedConnect {
           return typeof threads !== "string" && (threads.grant & 7) === 7;
         },
         open: (device, link, abort) => runtime.openPhoneLink(device, link, abort),
+      },
+      voice: {
+        sessions: voiceSessions, busy: voiceServiceBusy,
+        capability: () => registry.nativeVoiceCapability(),
+        acquire: (emit, director) => registry.acquireDirectorVoiceBackend(emit, director),
       },
       ...connectOwnerPort(registry, runtime),
     });

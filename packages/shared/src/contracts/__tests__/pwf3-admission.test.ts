@@ -28,6 +28,7 @@ it("pins every registered variant's declared and minimum-request admission at ap
     "connect.image": "RxtZexCOJ4kjpqRpbtAVBdbOEJlSor7FUTEzeOkIb6w=",
     "connect.inbox": "uvEiJ/y0NO/okts5rKEZqMqw9Qj3HIszfUwaRfyeRgo=",
     "connect.link": "VcPlIIwV7tzEmcjKH1s4CzOChRlAU5nUS3XZ7qUTH10=",
+    "connect.voice": "dX/vSQNJSMoNwfnuI+pr17BqDVB8mbr/92XMojIObzg=",
     "directory": "ICikzB7Vr9DpGCs/Gu5ST3o4PEqeCrU3J1g3xig6tcs=",
     "domain.read": "pZcXnsWK4VrUQx4jwmG0c0u3Vodwbt9sTEP5n9/S17g=",
     "events.subscribe": "IvO6jDFaEmnaCy5j+6hYNCm/8KenK8JmpTgtpdbi4Yg=",

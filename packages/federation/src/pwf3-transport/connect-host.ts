@@ -1,4 +1,4 @@
-import { PWF3_CONNECT_NAVIGATION_VERSION, PWF3_CONNECT_VERSION, Pwf3PeerRole, Pwf3ProfileId as Profile } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_CONNECT_NAVIGATION_VERSION, PWF3_CONNECT_PHONE_VERSION, Pwf3PeerRole, Pwf3ProfileId as Profile } from "@pwragent/shared/contracts/pwf3";
 import { createServer, type IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { Socket } from "node:net";
@@ -81,14 +81,14 @@ export function phoneOptions(options: ConnectHostOptions, pins: Options["pins"],
   if (options.local) profiles.set(Profile.THREAD_TODOS, 1);
   const verifiedConnectIngress = verifiedAccess && !!options.local;
   const dashboard = verifiedConnectIngress && !!options.dashboard;
-  if (dashboard) profiles.set(Profile.CONNECT, PWF3_CONNECT_VERSION);
+  if (dashboard) profiles.set(Profile.CONNECT, PWF3_CONNECT_PHONE_VERSION);
   return {
     // Only the verified dashboard ingress can name another owner.
     identity: options.identity, role: dashboard ? Pwf3PeerRole.dual : Pwf3PeerRole.owner, features: 0x120n, profiles, scopes: options.local ? 15n : 3n,
     supportsNative: method => method === "collection.read" || method === "thread.history"
       || method === "events.subscribe" || method === "thread.subscribe"
       || (!!options.local && (method === "command.dispatch" || method === "command.receipt"))
-      || (dashboard && (method === "connect.link" || method === "connect.image" || method === "connect.inbox")),
+      || (dashboard && (method === "connect.link" || method === "connect.image" || method === "connect.inbox" || method === "connect.voice")),
     pins, verifiedConnectIngress,
     ready: !dashboard ? options.connected : session => {
       enableSubscriptionRouting(session);

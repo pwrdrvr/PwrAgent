@@ -12,7 +12,7 @@ export { connectCallVersion };
 export const {
   actions: connectActionsVersion, link: connectLinkVersion, images: connectImageVersion,
   launch: connectLaunchVersion, inbox: connectInboxVersion, steer: connectSteerVersion,
-  pictures: connectPictureVersion, activity: connectActivityVersion,
+  pictures: connectPictureVersion, activity: connectActivityVersion, voice: connectVoiceVersion,
 } = Pwf3ConnectVersion;
 export const connectNavigationVersion = PWF3_CONNECT_NAVIGATION_VERSION;
 export const { connectSteer: turnSteerField, connectImages: turnImagesField } = turnKeys;

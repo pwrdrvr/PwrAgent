@@ -34,6 +34,7 @@ CONNECT v12 adds no operation. It adds the optional `connectSteer` field to `tur
 CONNECT v13 adds the `get` variant of `connect.image` and the optional `pictures` field of `thread.history`. The compatibility test removes that field and finds the published signatures.
 
 CONNECT v14 adds no operation. It adds the optional `activity` and `steps` fields to `thread.history`, which the same test removes. [The activity test](../../../apps/desktop/src/main/__tests__/connect-activity.property.test.ts) interleaves reads, pushed text and a provider whose history lags.
+CONNECT v15 adds the `connect.voice` family: `status`, `start`, `pull`, `push` and `end`. Its five signatures are pinned with the extensions. Only a phone and its verified ingress offer v15, so desktop links keep selecting v14.
 
 ## Executable examples
 

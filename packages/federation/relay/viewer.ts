@@ -1,5 +1,5 @@
 import {
-  PWF3_CONNECT_VERSION, Pwf3ConnectVersion, Pwf3ProfileId as Profile,
+  PWF3_CONNECT_PHONE_VERSION, Pwf3ConnectVersion, Pwf3ProfileId as Profile,
   PWF3_MAGIC, PWF3_PRE_AUTH_BYTES, PWF3_REKEY_RECORDS, Pwf3CoreFeature, Pwf3FrameType, Pwf3PeerRole, WireErrorCode,
   type DetCbor,
 } from "@pwragent/shared/contracts/pwf3";
@@ -14,7 +14,7 @@ import { check, decodeCbor, encodeBytes } from "../src/pwf3/cbor-values";
 import { connectKey, hostId } from "../src/connect";
 import {
   connectActionsVersion, connectActivityVersion, connectCallVersion, connectImageVersion, connectInboxVersion, connectLaunchVersion,
-  connectLinkVersion, connectNavigationVersion, connectPictureVersion, connectSteerVersion,
+  connectLinkVersion, connectNavigationVersion, connectPictureVersion, connectSteerVersion, connectVoiceVersion,
   historyActivityField, historyImagesField, historyPicturesField, historyStepsField, historyWorkingField, launchFields, stepsField,
 } from "../src/pwf3-transport/connect-route";
 
@@ -418,7 +418,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
   const offered = "sign" in identity ? connectNavigationVersion : 2;
   const offeredTodos = "sign" in identity ? 1 : 0;
   // A thread of the paired computer needs CONNECT too, to open its localhost links.
-  const gateway = "sign" in identity && !identity.pairingNonce ? PWF3_CONNECT_VERSION : 0;
+  const gateway = "sign" in identity && !identity.pairingNonce ? PWF3_CONNECT_PHONE_VERSION : 0;
   const profiles = (navigation: number, todosVer: number, routes: number) => {
     const entries: [number, number][] = [[Profile.NAVIGATION, navigation], [Profile.THREADS_CORE, 1]];
     if (todosVer) entries.push([Profile.THREAD_TODOS, todosVer]);
@@ -586,7 +586,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   let established = false;
   let stopped = false;
   let keys: Awaited<ReturnType<typeof handshake.accept>> | undefined;
-  let feedCredit = 0, stream = 0, waiting = 0, outbound = 0, linking = 0, imaging = 0;
+  let feedCredit = 0, stream = 0, waiting = 0, outbound = 0, linking = 0, imaging = 0, voicing = 0;
   // Image calls waiting for one of their slots.
   const imageQueue: (() => void)[] = [];
   let sending = Promise.resolve(), receiving = Promise.resolve();
@@ -883,6 +883,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     get inbox() { return !!keys && keys.routes >= connectInboxVersion; },
     /** Whether a reply can join a running turn on this computer. */
     get steer() { return !!keys && keys.routes >= connectSteerVersion; },
+    /** Whether this gateway can hold a live voice call. */
+    get voice() { return !!keys && keys.routes >= connectVoiceVersion; },
     get dashboard() { return !!keys && keys.routes >= 3 && keys.navigation >= 3 && (keys.scopes & 3) === 3; },
     closeDashboard() {
       if (!dashboard) return;
@@ -999,8 +1001,9 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         // A page's own calls are few and one always waits. They take no slot
         // from reads, and a full set of reads never breaks the page.
         // An upload keeps three calls going the same way.
-        const link = method === "connect.link", image = method === "connect.image";
-        check(!stopped && (link ? linking < 4 : image ? imaging < 4 : pending.size - linking - imaging < 8));
+        const link = method === "connect.link", image = method === "connect.image", voice = method === "connect.voice";
+        check(!stopped && (link ? linking < 4 : image ? imaging < 4 : voice ? voicing < 4
+          : pending.size - linking - imaging - voicing < 8));
         check(!owner || caller && keys && keys.routes >= (connectCallVersion(method, params) ?? Infinity));
         const via = (scopes: number) => owner ? tuple(owner, [caller!], scopes) : undefined;
         validatePwf3Request(method, params);
@@ -1024,9 +1027,9 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         // Opening a link searches the thread for its port on the owner. A pull
         // may wait there for 8 seconds, then send 128 KB over a slow network.
         const inbox = method === "connect.inbox";
-        const deadline = (dispatch && "sign" in pair) || link || image || inbox ? 30000 : 10000;
+        const deadline = (dispatch && "sign" in pair) || link || image || inbox || voice ? 30000 : 10000;
         // Another owner can stall on any call. That never ends this session.
-        const phoneRpc = "sign" in pair && (method === "collection.read" || method === "thread.history" || dispatch || link || image || inbox || !!owner
+        const phoneRpc = "sign" in pair && (method === "collection.read" || method === "thread.history" || dispatch || link || image || inbox || voice || !!owner
           || tag === "thread.create");
         // Session can abort a read or command silently at its deadline. Allow an error
         // to cross the wire, then cancel just this RPC and probe liveness
@@ -1042,9 +1045,11 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         }, deadline + 5000) : setTimeout(close, deadline);
         if (link) linking++;
         if (image) imaging++;
+        if (voice) voicing++;
         pending.set(id, (reply, error) => {
           clearTimeout(timeout);
           if (link) linking--;
+          if (voice) voicing--;
           if (image) {
             imaging--;
             for (const free of imageQueue.splice(0)) free();

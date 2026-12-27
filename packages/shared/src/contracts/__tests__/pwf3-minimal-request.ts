@@ -26,6 +26,10 @@ export function sample(d: Descriptor): DetCbor {
       if (d.name === "one destination" && d.type.kind === "record") {
         return new Map([[1, sample(d.type.fields[0].type)], [2, sample(d.type.fields[1].type)]]);
       }
+      // A push names its call and line, and carries one of the optional changes.
+      if (d.name === "one change" && d.type.kind === "record") {
+        return new Map(d.type.fields.slice(0, 4).map(field => [field.key, sample(field.type)]));
+      }
       return d.name === "backend" ? "codex" : sample(d.type);
     case "record": {
       const entries = new Map<number, DetCbor>();

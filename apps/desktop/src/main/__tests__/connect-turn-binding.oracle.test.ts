@@ -21,6 +21,12 @@ const phoneConsumers = new Map<string, "direct" | "direct and delegated">([
   ["connect.link/pull", "direct"],
   ["connect.link/push", "direct"],
   ["connect.link/close", "direct"],
+  // ConnectVoice terminates all five calls at the paired gateway.
+  ["connect.voice/status", "direct"],
+  ["connect.voice/start", "direct"],
+  ["connect.voice/pull", "direct"],
+  ["connect.voice/push", "direct"],
+  ["connect.voice/end", "direct"],
   // ConnectDashboard aggregates the owner's summaries on the gateway.
   ["events.subscribe/dashboard", "direct"],
   // ConnectImages and ConnectInbox also serve a delegated phone.
@@ -68,7 +74,7 @@ it("requires a consumer decision for every registered variant", () => {
 });
 
 it.each([
-  ["connect.image", "put"], ["connect.link", "open"], ["connect.inbox", "decide"],
+  ["connect.image", "put"], ["connect.link", "open"], ["connect.inbox", "decide"], ["connect.voice", "status"],
 ] as const)("requires a consumer for a new tag within %s", (method, tag) => {
   const known = getPwf3Operation(method, tag)!;
   expect(() => consumers(known)).not.toThrow();

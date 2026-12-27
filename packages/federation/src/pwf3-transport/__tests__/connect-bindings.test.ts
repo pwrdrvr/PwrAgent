@@ -1,5 +1,8 @@
 import { expect, it } from "vitest";
-import { PWF3_CONNECT_VERSION, PWF3_CORE_FEATURE_MASK, WireErrorCode } from "@pwragent/shared/contracts/pwf3";
+import {
+  PWF3_CONNECT_DESKTOP_VERSION, PWF3_CONNECT_PHONE_VERSION, PWF3_CORE_FEATURE_MASK, WireErrorCode,
+} from "@pwragent/shared/contracts/pwf3";
+import { sample } from "@pwragent/shared/contracts/__tests__/pwf3-minimal-request";
 import {
   authorizePwf3Operation, describePwf3Operation, getPwf3Operation, PeerRole, ProfileId, pwf3Operations, validatePwf3Response,
 } from "@pwragent/shared/contracts/pwf3-registry";
@@ -11,7 +14,7 @@ import {
 } from "../connect-route";
 
 it("never offers a phone route for an unregistered variant, even in a CONNECT family", () => {
-  for (const method of ["connect.inbox", "connect.image", "command.dispatch", "command.receipt"]) {
+  for (const method of ["connect.inbox", "connect.image", "connect.voice", "command.dispatch", "command.receipt"]) {
     expect(connectCallVersion(method, tuple("future")), method).toBeUndefined();
   }
 });
@@ -56,10 +59,28 @@ it("rejects an older history reply when the phone requested running state", () =
   expect(validatePwf3Response("thread.history", request, page.set(5, false))).toMatchObject({ working: false });
 });
 
-it("advertises the highest implemented CONNECT route", () => {
+it("advertises the implemented CONNECT floors separately for desktop and verified phone links", () => {
   const floors = pwf3Operations.flatMap(op => op.phoneRoute?.cases.map(rule => rule.version) ?? []);
-  expect(PWF3_CONNECT_VERSION).toBe(14);
-  expect(Math.max(...floors)).toBe(PWF3_CONNECT_VERSION);
+  expect(PWF3_CONNECT_DESKTOP_VERSION).toBe(14);
+  expect(Math.max(...floors)).toBe(PWF3_CONNECT_DESKTOP_VERSION);
+  const direct = pwf3Operations.filter(op => op.profileId === ProfileId.CONNECT && op.requiresConnectIngress);
+  expect(PWF3_CONNECT_PHONE_VERSION).toBe(15);
+  expect(Math.max(...direct.map(op => op.profileVersion))).toBe(PWF3_CONNECT_PHONE_VERSION);
+});
+
+it.each(["status", "start", "pull", "push", "end"])("terminates voice %s only on verified v15 phone ingress", tag => {
+  const method = "connect.voice";
+  const request = sample(getPwf3Operation(method, tag)!.requestSchema.describe());
+  const authorize = (version: number, grants: bigint, verified: boolean, caller: PeerRole = PeerRole.client) => authorizePwf3Operation(caller, {
+    coreFeatureBits: PWF3_CORE_FEATURE_MASK, authenticatedConnectIngress: verified,
+    profiles: new Map([[ProfileId.CONNECT, version]]),
+  }, grants, method, request);
+  expect(connectCallVersion(method, request)).toBeUndefined();
+  expect(authorize(14, 3n, true)).toBe(WireErrorCode.ERR_PROFILE_UNSUPPORTED);
+  expect(authorize(15, 3n, false)).toBe(WireErrorCode.ERR_SCOPE_DENIED);
+  expect(authorize(15, 3n, true, PeerRole.gateway)).toBe(WireErrorCode.ERR_SCOPE_DENIED);
+  expect(authorize(15, 1n, true)).toBe(WireErrorCode.ERR_SCOPE_DENIED);
+  expect(authorize(15, 3n, true)).toBeUndefined();
 });
 
 const thread = tuple("thread", "codex");

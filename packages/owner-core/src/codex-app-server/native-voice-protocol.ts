@@ -22,6 +22,8 @@ export type NativeVoiceBackend = {
   start: (params: ThreadRealtimeStartParams) => Promise<void>;
   stop: (threadId: string) => Promise<void>;
   text: (threadId: string, text: string, role?: ThreadRealtimeAppendTextParams["role"]) => Promise<void>;
+  /** Asks the live voice to say a sentence. Only a private worker's session has it. */
+  speak?: (text: string) => Promise<void>;
   onEvent: (listener: (event: NativeVoiceNotification) => void) => () => void;
   onDisconnect: (listener: () => void) => () => void;
   onToolCall?: (listener: (call: NativeVoiceToolCall) => void) => () => void;

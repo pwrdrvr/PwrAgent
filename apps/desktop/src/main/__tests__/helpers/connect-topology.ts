@@ -153,7 +153,8 @@ export const gatewayId = "00000000-0000-4000-8000-000000000000";
 export const ownerIds = ["00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002"] as const;
 
 export async function topology(id = gatewayId, ids: readonly string[] = ownerIds,
-  extend?: (id: string) => Partial<ConnectThreadOwner & ConnectActionsPort>) {
+  extend?: (id: string) => Partial<ConnectThreadOwner & ConnectActionsPort>,
+  extra?: Partial<ConstructorParameters<typeof ConnectReads>[0]>, names?: readonly string[]) {
   const gateway = await computer(id, extend?.(id));
   const owners = await Promise.all(ids.map(owner => computer(owner, extend?.(owner))));
   const { connectBridge: bridge } = gateway;
@@ -163,7 +164,9 @@ export async function topology(id = gatewayId, ids: readonly string[] = ownerIds
       local: () => gateway.id, owners: active => bridge.summaryOwners(active),
       access: active => bridge.threadAccess(active), threads: (active, owner) => bridge.ownerThreads(active, owner),
       version: (active, owner) => bridge.ownerVersion(active, owner),
+      ...(names ? { labels: () => new Map(owners.map(({ id: owner }, i) => [owner, names[i]!])) } : {}),
     },
+    ...extra,
   });
   onTestFinished(() => reads.dispose());
   return { gateway, owners, reads,
