@@ -346,6 +346,87 @@ it("does not reopen a completed command when running status arrives before its a
   expect(screen.pending).toHaveLength(0);
 });
 
+it("applies an uncheck by step ID across a same-revision action change", async () => {
+  const screen = new Screen();
+  screen.steps = [true];
+  screen.read();
+  screen.tap("main", "step:s0");
+  await settle();
+  const changed = screen.todo();
+  changed.action.mergeMethod = "rebase";
+  screen.draw("aside", changed);
+  screen.answer(false);
+  await settle();
+  screen.check();
+  for (const place of ["main", "aside"]) expect(button(place, "primary").disabled).toBe(true);
+  screen.tap("aside", "step:s0");
+  await settle();
+  screen.answer(false);
+  await settle();
+  screen.tap("main", "primary");
+  screen.tap("aside", "confirm");
+  await settle();
+  expect(screen.pending[0].request.get(7).get(3)).toBe("merge_pull_request:rebase");
+  screen.answer(false);
+  await settle();
+  expect(screen.runs).toEqual([{ revision: 3, ready: true }]);
+});
+
+it("recovers a lost send_message across the list preview and the full inbox prompt", async () => {
+  const screen = new Screen(), prompt = "Task ".repeat(300);
+  const send = async (place, text) => {
+    screen.draw(place, { ...screen.todo(), items: [], action: { type: "send_message", prompt: text } });
+    screen.tap(place, "primary");
+    await settle();
+    return screen.pending[0].request;
+  };
+  const first = await send("main", prompt.slice(0, 1000));
+  screen.answer(true);
+  await settle();
+  vi.advanceTimersByTime(1000);
+  const retry = await send("aside", prompt);
+  expect(retry).toEqual(first);
+  screen.answer(false);
+  await settle();
+  expect(screen.ids.size).toBe(1);
+});
+
+it("distinguishes different start inputs while ignoring label changes on retry", async () => {
+  const screen = new Screen();
+  const attempt = async (label, hash) => {
+    const action = { type: "start_thread", label, promptHash: new Uint8Array(32).fill(hash) };
+    screen.draw("main", { ...screen.todo(), items: [], action });
+    screen.tap("main", "primary");
+    await settle();
+    const sent = screen.pending.shift();
+    sent.reject(new ReadError(WireErrorCode.ERR_PEER_DISCONNECTED, undefined, true));
+    await settle();
+    return sent.request;
+  };
+  const first = await attempt("Start", 1);
+  expect(await attempt("Start thread", 1)).toEqual(first);
+  expect((await attempt("Start thread", 2)).get(3)).not.toBe(first.get(3));
+});
+
+it("uses the new pairing for thread links and navigation after a start", async () => {
+  const screen = new Screen(), opened = [];
+  for (const device of ["old", "new"]) {
+    const card = renderTodoCard({ ...screen.todo(), items: [], host: { ...screen.host, device }, threadTitle: "Source",
+      action: { type: "start_thread", promptHash: new Uint8Array(32) } }, {
+      hostLabel: "Studio", viewer: screen.viewer, showThreadLink: true, here: () => true, onRefresh() {},
+      onOpenThread(host, thread) { opened.push([host.device, thread.id]); },
+    });
+    document.querySelector("main").replaceChildren(card);
+  }
+  document.querySelector(".todo-thread-link").click();
+  screen.tap("main", "primary");
+  await settle();
+  const sent = screen.pending.shift();
+  sent.resolve(tuple(sent.request.get(3)).set(9, tuple(todoRevision(2), tuple("codex", "started"))));
+  await settle();
+  expect(opened).toEqual([["new", "t"], ["new", "started"]]);
+});
+
 it.each([
   // Both screens replaced the checked row before the uncheck was acknowledged.
   ["an uncheck across redraws", [

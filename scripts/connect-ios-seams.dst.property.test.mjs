@@ -184,3 +184,17 @@ it("keeps one state for each card of a long list, and none for cards that are go
   // The card on screen, and the one that it took the place of.
   expect(Math.max(...states.map(({ views }) => views.size))).toBeLessThanOrEqual(2);
 });
+
+it("drops detached completed payloads but still blocks stale revisions after a sweep", async () => {
+  const todo = { ...card("long"), updatedAt: 5, action: { type: "send_message", prompt: "a".repeat(20_000) } };
+  const completed = todoState(todo);
+  completed.settled = true;
+  // Cross the sweep threshold even if the preceding long list is still cached.
+  for (let i = 0; i < 1500; i++) todoState(card(i));
+  await Promise.resolve();
+  const stale = todoState({ ...card("long"), updatedAt: 4 });
+  expect(stale.todo.action).toBeUndefined();
+  expect(stale.settled).toBe(true);
+  expect(todoState({ ...card("long"), updatedAt: 5 }).settled).toBe(true);
+  expect(todoState({ ...card("long"), updatedAt: 6 }).settled).toBe(false);
+});

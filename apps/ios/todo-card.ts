@@ -100,6 +100,8 @@ export type TodoCardHandlers = {
   onReview?: () => void;
   /** Opens the whole of a prompt that the list cut. */
   onWhole?: () => void;
+  /** An inbox card shares its revision with the surrounding detail sections. */
+  onRefreshDetail?: () => void;
   /** Whether the person is still where this card is. An action can take minutes. */
   here: () => boolean;
   onOpenThread: (host: Computer, thread: Thread, problem?: string) => void;
@@ -163,16 +165,23 @@ export function renderTodoCard(initial: ConnectTodo, handlers: TodoCardHandlers)
     if (needsSteps(todo) || (confirmation(todo) && state.confirming !== todo)) return;
     const { action } = todo, label = primaryLabel(todo);
     const thread = { id: todo.threadId, backend: todo.backend };
-    void send(todo, ["primary", action], "Working on " + hostLabel + "…", async (id, created) => {
-      const dispatch = (actionId: string, start?: Fields) => todoActionDispatch(owner, thread, id, created, todo.id, todo.updatedAt, actionId, start);
-      if (action?.type === "approve_ci") {
-        return todoDeployDispatch(owner, thread, id, created, todo.id, todo.updatedAt, action.ciApprovals![0]!.url);
-      }
-      if (action?.type === "start_thread") {
-        return dispatch("start_thread", tuple("default", "daybreakBlue", action.promptHash!, action.executionMode ?? "inherit", action.nativeAccessMode ?? "none"));
-      }
-      return dispatch(!action ? "done" : action.type === "merge_pull_request" && action.mergeMethod ? "merge_pull_request:" + action.mergeMethod : action.type);
-    }, receipt => completed(todo, label, receipt));
+    const waiting = "Working on " + hostLabel + "…", accept = (receipt: Fields) => completed(todo, label, receipt);
+    // Retry identity follows the command, even when the inbox supplies a
+    // longer prompt or a different label than the list.
+    if (action?.type === "approve_ci") {
+      const url = action.ciApprovals?.[0]?.url;
+      if (!url) return;
+      void send(todo, ["todo.deploy", url], waiting, (id, created) =>
+        todoDeployDispatch(owner, thread, id, created, todo.id, todo.updatedAt, url), accept);
+      return;
+    }
+    const actionId = !action ? "done" : action.type === "merge_pull_request" && action.mergeMethod
+      ? "merge_pull_request:" + action.mergeMethod : action.type;
+    const start = action?.type === "start_thread"
+      ? tuple("default", "daybreakBlue", action.promptHash!, action.executionMode ?? "inherit", action.nativeAccessMode ?? "none")
+      : undefined;
+    void send(todo, ["todo.action", actionId, start && [...start]], waiting, (id, created) =>
+      todoActionDispatch(owner, thread, id, created, todo.id, todo.updatedAt, actionId, start), accept);
   }
 
   function completed(todo: ConnectTodo, label: string, receipt: Fields) {
@@ -208,12 +217,14 @@ export function renderTodoCard(initial: ConnectTodo, handlers: TodoCardHandlers)
     const thread = { id: todo.threadId, backend: todo.backend }, checked = !step.checked;
     void send(todo, ["step", step.id, checked], "", (id, created) =>
       todoCheckDispatch(owner, thread, id, created, todo.id + ":" + step.id, todo.updatedAt, checked), receipt => {
-      // Apply a delta only to the snapshot it was sent against. A newer
-      // list already knows this step and may have reversed it since.
-      if (state.todo !== todo) return;
+      // A different projection of the same revision can arrive in flight.
+      // Keep its action and apply the receipt to the matching step only.
+      const current = state.todo;
+      if (current.updatedAt !== todo.updatedAt || current.backend !== todo.backend || current.threadId !== todo.threadId
+        || !current.items.some(item => item.id === step.id)) return;
       const next = madeRevision(receipt);
-      if (next !== undefined && next > todo.updatedAt) replaceTodo(state, {
-        ...todo, updatedAt: next, items: todo.items.map(item => item === step ? { ...item, checked } : item),
+      if (next !== undefined && next > current.updatedAt) replaceTodo(state, {
+        ...current, updatedAt: next, items: current.items.map(item => item.id === step.id ? { ...item, checked } : item),
       });
     }, step.id);
   }
@@ -228,10 +239,20 @@ export function renderTodoCard(initial: ConnectTodo, handlers: TodoCardHandlers)
 
   function draw() {
     const { todo } = state;
+    // The provider, model and other inbox sections come from one detail
+    // read. A list refresh alone cannot authorize an action beside old facts.
+    if (handlers.onRefreshDetail && (initial.updatedAt !== todo.updatedAt || initial.threadId !== todo.threadId
+      || initial.backend !== todo.backend || initial.action?.type !== todo.action?.type)) {
+      card.setAttribute("aria-busy", String(state.busy));
+      card.replaceChildren(el("p", "This to-do changed.", "todo-sub"),
+        press("Refresh to-do", handlers.onRefreshDetail, "todo-act", state.busy));
+      return;
+    }
     // Only a view that received the whole prompt may offer Start.
     const preview = todo.action?.type === "start_thread" && initial.action?.type === "start_thread"
       && !initial.action.promptHash && todo.updatedAt === initial.updatedAt;
-    const action = preview ? initial.action : todo.action, idle = !state.busy && !state.settled, why = blocked();
+    const action = preview || (handlers.onRefreshDetail && todo.action?.type === "send_message") ? initial.action : todo.action;
+    const idle = !state.busy && !state.settled, why = blocked();
     const top = el("div", "", "todo-head");
     top.append(el("span", todoBadge(todo), "todo-badge todo-badge-" + (action?.type ?? "note")));
     if (action?.executionMode === "full-access") top.append(el("span", "Full Access", "todo-badge todo-badge-warn"));

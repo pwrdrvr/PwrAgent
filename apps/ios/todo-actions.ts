@@ -25,8 +25,11 @@ export type TodoState = {
 };
 
 const states = new Map<string, TodoState>();
+// A closed card may still turn up in an older list. Keep just the revision
+// after its last view leaves, without retaining the host or prompt.
+const settledThrough = new Map<string, number>();
 let sweepAt = 256, sweeping = false;
-const keyOf = ({ host, remote, id }: ConnectTodo) => JSON.stringify([host.id, remote, id]);
+const keyOf = ({ host, remote, id }: ConnectTodo) => JSON.stringify([host.id, host.device, remote, id]);
 
 /**
  * The one state of a to-do, on every screen that shows it. A list draws its
@@ -44,8 +47,13 @@ export function todoState(todo: ConnectTodo): TodoState {
       sweeping = true;
       queueMicrotask(sweep);
     }
-    states.set(key, state = { todo, busy: false, message: "", failed: false, settled: false, carry: false,
-      requests: new Map(), views: new Set() });
+    const through = settledThrough.get(key);
+    const settled = through !== undefined && todo.updatedAt <= through;
+    state = { todo, busy: false, message: settled ? "Already resolved" : "", failed: false, settled, carry: false,
+      requests: new Map(), views: new Set() };
+    if (settled) return state;
+    settledThrough.delete(key);
+    states.set(key, state);
   }
   // Lists build their replacement nodes before attaching them. Prune once
   // after the batch, not once per mount (which also drops sibling views).
@@ -91,9 +99,11 @@ export function replaceTodo(state: TodoState, todo: ConnectTodo) {
 /** Forget what no card on screen shows, unless the same command could then be sent again. */
 function sweep() {
   sweeping = false;
-  for (const [key, { busy, settled, requests, views }] of states) {
+  for (const [key, { todo, busy, settled, requests, views }] of states) {
     letGo(views);
-    if (!busy && !settled && !requests.size && !views.size) states.delete(key);
+    if (busy || views.size) continue;
+    if (settled) settledThrough.set(key, todo.updatedAt);
+    if (settled || !requests.size) states.delete(key);
   }
   // What is left is in use. Look again only after as many more have come.
   sweepAt = Math.max(256, states.size * 2);
