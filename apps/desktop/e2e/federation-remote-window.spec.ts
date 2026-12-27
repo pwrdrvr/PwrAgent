@@ -1290,10 +1290,13 @@ test.describe("federation remote window", () => {
       await remote.keyboard.type(`echo ${markerToken}>remote-pty-marker.txt`);
       await remote.keyboard.press("Enter");
       const markerPath = path.join(ownerPtyCwd, "remote-pty-marker.txt");
+      // Shell redirection creates the file before echo writes the token.
       await expect
-        .poll(() => existsSync(markerPath), { timeout: 30_000 })
-        .toBe(true);
-      expect((await readFile(markerPath, "utf8")).trim()).toContain(markerToken);
+        .poll(
+          async () => existsSync(markerPath) ? readFile(markerPath, "utf8") : "",
+          { timeout: 30_000 },
+        )
+        .toContain(markerToken);
 
       await remote.keyboard.type(`echo viewer-sees-${markerToken}`);
       await remote.keyboard.press("Enter");
