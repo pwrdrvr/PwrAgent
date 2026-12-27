@@ -83,6 +83,7 @@ export interface Options extends crypto.Negotiation {
   directionalStreams?: boolean;
   /** Separate ceiling for reverse calls into the initiator. Defaults to no access. */
   receiveScopes?: bigint;
+  /** Throws while this host cannot say whom it accepts. */
   pins(): readonly crypto.Pin[];
   observePairing?: (peer: crypto.Peer) => void;
   now(): number;
@@ -501,8 +502,11 @@ export class Session {
 
   refresh() {
     if (!this.keys || this.closed) return;
+    let pins: readonly crypto.Pin[];
+    // A host that cannot say whom it accepts has not revoked anyone.
+    try { pins = this.options.pins(); } catch { return this.close(); }
     try {
-      const next = crypto.pinnedScopes(this.keys.peer, this.options.pins()) & this.localGrant;
+      const next = crypto.pinnedScopes(this.keys.peer, pins) & this.localGrant;
       if (next !== this.localGrant) {
         this.narrow(next, true);
         this.send(control(10, next));

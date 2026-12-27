@@ -396,7 +396,11 @@ class ManagedConnect {
       local: {
         pairing: () => active() && !!this.pairing.current,
         observe: peer => { if (active()) this.pairing.observe(peer); },
-        pins: () => active() ? this.pins : [],
+        // An empty list would tell every iPhone that it was removed.
+        pins: () => {
+          if (!active()) throw new Error("PwrAgent Connect is not active here");
+          return this.pins;
+        },
         subscribe: refresh => {
           this.refresh = refresh;
           return () => { this.refresh = undefined; };
