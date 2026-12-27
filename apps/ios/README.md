@@ -373,6 +373,16 @@ its own. It says only what the phone knows:
   an update for a phone feature. Computers do not tell the phone their app version.
 - **Forget** lists what it deletes before it does.
 
+**PwrDrvr Connect** signs this iPhone in to an account that your computers can
+use too. When Cloudflare Access has signed the phone out, or cannot be reached,
+the phone then goes through that service's relay. The computer has to be signed
+in to the same account and have **Settings → Experimental → Direct connections →
+iPhones without Cloudflare** on. Signing in pairs nothing and gives no access by itself: the
+computer still asks for the key that it approved, and grants what it granted
+before. [What this changes for you](../../docs/federation-quic-carrier.md#iphones-without-cloudflare)
+is in plain words. **Sign out** ends these connections and leaves the
+pairing and the Cloudflare sign-in alone.
+
 **Saved threads** says how many threads are on the phone and how much space they take,
 or that it could not read them. **Delete saved threads** asks first. It deletes what
 is saved from every computer, and keeps pairings, sign-ins, drafts and stars. See
@@ -413,6 +423,18 @@ against the saved identities and its expiration time.
   callback. The browser dismissal link carries no code. Keychain stores the
   host-bound grant. Swift refreshes it before reconnecting and supplies the
   bearer on the WebSocket upgrade. WebKit never receives the tokens.
+* Through PwrDrvr Connect, the phone signs in by authorization code with S256
+  PKCE and a DPoP key ([RFC 9449](https://www.rfc-editor.org/rfc/rfc9449)). The
+  browser returns by the app's own scheme, which iOS hands to that one sign-in.
+  The DPoP key, the refresh token and the pairing keys stay in the Keychain on
+  this device. The access token stays in Swift's memory. WebKit never receives
+  any of them, only whether somebody is signed in, the workspace's name and
+  since when. The approved phone key signs the phone's Connect device in each
+  offer. Swift builds those bytes itself, so the page cannot have others signed.
+  The refresh token does not change when it is used, so an answer that is lost on
+  a weak network does not end the sign-in.
+* The Connect address is fixed in the app. Its default service is marked for
+  testing. Only a Debug build in a Simulator takes another one, on 127.0.0.1.
 * The gateway requires the configured hostname, a loopback connection from
   cloudflared and a signed Access assertion for its team and application
   audience. Only `pwragent-fed.v3` is accepted on `/v3/fed/ws`. The phone sends
@@ -569,7 +591,18 @@ preferences, restarts the app and checks that they hold, reads the version from
 the installed app and the copied diagnostics from the clipboard, and signs out of a
 made-up sign-in in the real Keychain. It cannot cover a real Cloudflare sign-in.
 `node scripts/ios-settings-geometry.mjs`, also with `--webkit`, measures
-Settings in 22 states and saves screenshots.
+Settings in 25 states and saves screenshots.
+
+`scripts/ios-connect.test.mjs` builds `Connect.swift` for this Mac and runs it
+with the desktop's own Connect client, phone route and page client. The service is
+a local fake that checks proofs and tokens. It covers sign-in, a removed device,
+a wrong clock, a locked Keychain, revocation, and opens, closes and sign-outs in
+random order. `scripts/connect-iphone-relay.test.ts` runs like the other Simulator
+tests, with the real app: no Cloudflare sign-in, a sign-in to Connect in Settings,
+a thread, a cold start and a revocation. Only the browser step is replaced. Both
+also run against the real service: start `pnpm run connect:dev` in a PwrApps
+checkout and set `PWRAPPS_CHECKOUT` to its path. They cannot cover the system's
+sign-in sheet, a mobile network or a physical iPhone.
 
 The owner storage test measured three
 commits and 24,752 WAL bytes for one submission, one retry and two lookups.

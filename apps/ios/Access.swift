@@ -14,6 +14,7 @@ func accessFailure(_ error: Error) -> String {
   // The computer closed the door itself. The page checks that it may say so.
   case AccessError.removed: return "access-removed"
   case AccessError.answered(let status): return "access:http-\(status)"
+  case let error as ConnectFailure: return error.word
   // The Keychain is closed while the iPhone is locked.
   case is Vault.Failure: return "access:storage"
   case let error as URLError:
