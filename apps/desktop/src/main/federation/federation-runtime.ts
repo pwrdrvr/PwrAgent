@@ -11546,20 +11546,25 @@ export class DesktopFederationRuntime {
             // Whatever changed before this snapshot was not announced.
             if (stream !== activeStream || !current()) return;
             handle.hasBase = true;
-            retryAttempt = 0;
             this.receiveNativeOperatorChange(peer, { reason: "requests" });
           }, received(({ kind, thread }) =>
             this.receiveNativeOperatorChange(peer, { reason: kind, ...thread })), failed)
           : client.watchOwner(topic, received(event => this.receiveNativeOwnerEvent(peer, event)), failed, acknowledged);
         stream = activeStream;
-        activeStream.onOwnerReset?.(() => {
-          if (stream !== activeStream || !current()) return;
-          // Give a reset one immediate replacement. A second reset before
-          // the ACK must return to the same backoff as a failed open.
-          if (recovering) throw new CommandError(WireErrorCode.ERR_CURSOR_EXPIRED);
-          recovering = true;
-          handle.acknowledged = false;
-          handle.hasBase = false;
+        activeStream.observeWatch?.({
+          // watchOwner already accepts an ACK callback. subscribeChanges only
+          // reports the operator snapshot, which can precede a refused open.
+          acknowledged: topic === "operator" ? acknowledged : undefined,
+          reset: () => {
+            if (stream !== activeStream || !current()) return;
+            // Give a reset one immediate replacement. A second reset before
+            // the ACK must return to the same backoff as a failed open.
+            if (recovering) throw new CommandError(WireErrorCode.ERR_CURSOR_EXPIRED);
+            recovering = true;
+            handle.acknowledged = false;
+            handle.hasBase = false;
+            if (topic === "operator") this.nativePendingRequests.disconnected(peer);
+          },
         });
         void activeStream.resume().catch(failed);
       };

@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
-import { subscriptionReset } from "@pwragent/federation/pwf3-transport/subscriptions";
-import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
+import { eventFields, subscriptionReset } from "@pwragent/federation/pwf3-transport/subscriptions";
+import { Pwf3FrameType, WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { OWNER_INTEREST_VERSIONS, ownerEvent, type OwnerEvent } from "@pwragent/shared/contracts/pwf3-registry";
 import * as navigation from "../app-server/navigation-query-source";
 import { viewer, viewerRuntime } from "./helpers/pwf3-viewer-runtime";
@@ -131,9 +131,15 @@ it("withdraws the live claim during an in-stream reset until the new base and AC
   const session = first.server;
   const send = session.send.bind(session);
   const replies: Array<() => void> = [];
+  const acks: Array<() => void> = [];
   const hold = vi.spyOn(session, "send").mockImplementation((...args) => {
     if (args[0].lane === 2) replies.push(() => send(...args));
     else send(...args);
+  });
+  const sendStream = session.sendStream.bind(session);
+  const holdAcks = vi.spyOn(session, "sendStream").mockImplementation((frame, consumed) => {
+    if (frame.lane !== 3 || frame.frameType !== Pwf3FrameType.EventStream.SUB_ACK) return sendStream(frame, consumed);
+    return new Promise<void>(resolve => acks.push(() => resolve(sendStream(frame, consumed))));
   });
   const { published } = (session as unknown as {
     subscriptions: { published: Map<number, { routed: boolean }> };
@@ -142,11 +148,74 @@ it("withdraws the live claim during an in-stream reset until the new base and AC
     session.send(subscriptionReset(id, WireErrorCode.ERR_CURSOR_EXPIRED), undefined, feed.routed);
   }
   await flush();
-  hold.mockRestore();
-  const during = claims();
+  expect(replies.length).toBeGreaterThan(0);
+  expect(claims()).toBe(false);
   for (const release of replies) release();
   await flush();
-  expect(replies.length).toBeGreaterThan(0);
+  hold.mockRestore();
+  holdAcks.mockRestore();
+  expect(acks).toHaveLength(replies.length);
+  expect(claims(), "the replacement base cannot reuse the old ACK").toBe(false);
+  for (const release of acks) release();
+  await flush();
   expect(claims()).toBe(true);
-  expect(during).toBe(false);
+});
+
+it.each([
+  ["offline", WireErrorCode.ERR_PEER_OFFLINE],
+  ["cursor expiry", WireErrorCode.ERR_CURSOR_EXPIRED],
+] as const)("backs off repeated operator %s until SUB_ACK", async (_label, reason) => {
+  const { runtime, first, owner } = await viewer({ caps: ["operator_requests", "pending_request_control"] });
+  const reads = vi.fn(async () => []);
+  Object.assign(runtime, { requestOperatorQuestionOperation: reads });
+  Object.assign(owner.desktop.questions, { listPending: () => [] });
+  const session = first.server;
+  const send = session.send.bind(session);
+  let opens = 0;
+  let liveId = 0;
+  // Refuse the first two opens after the real operator.state replies.
+  // Let later ones through, so the test can also check recovery after ACK.
+  const stream = session.sendStream.bind(session);
+  const intercept = vi.spyOn(session, "sendStream").mockImplementation(async (frame, consumed) => {
+    if (frame.lane === 3 && frame.frameType === Pwf3FrameType.EventStream.SUB_ACK) {
+      liveId = Number(eventFields(frame).get(1));
+      if (++opens <= 2) return send(subscriptionReset(liveId, reason));
+    }
+    await stream(frame, consumed);
+  });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    runtime.setEventSubscriptions("chat", [{
+      sourceInstanceId: "owner", eventClasses: ["pending_requests"],
+      threadSelection: { kind: "threads", threads: [{ backend: "codex", threadId: "T" }] },
+    }]);
+    await flush();
+    const advance = async (ms: number) => {
+      await vi.advanceTimersByTimeAsync(ms);
+      await flush();
+    };
+    if (reason === WireErrorCode.ERR_PEER_OFFLINE) {
+      expect(opens).toBe(1);
+      await advance(500);
+    }
+    // One immediate retry for cursor expiry, none for an offline owner.
+    expect(opens).toBe(2);
+    expect(reads).toHaveBeenCalledTimes(2);
+    await advance(reason === WireErrorCode.ERR_PEER_OFFLINE ? 999 : 499);
+    expect(opens).toBe(2);
+    await advance(1);
+    expect(opens).toBe(3);
+
+    // Each successful ACK earns the first retry again.
+    for (const expected of [4, 5]) {
+      send(subscriptionReset(liveId, reason));
+      await flush();
+      if (reason === WireErrorCode.ERR_PEER_OFFLINE) await advance(500);
+      expect(opens).toBe(expected);
+    }
+  } finally {
+    runtime.setEventSubscriptions("chat", []);
+    intercept.mockRestore();
+    vi.useRealTimers();
+  }
 });
