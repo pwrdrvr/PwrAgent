@@ -26,6 +26,7 @@ const phoneConsumers = new Map<string, "direct" | "direct and delegated">([
   // ConnectImages and ConnectInbox also serve a delegated phone.
   ["connect.image/check", "direct and delegated"],
   ["connect.image/put", "direct and delegated"],
+  ["connect.image/get", "direct and delegated"],
   ["connect.inbox/list", "direct and delegated"],
   ["connect.inbox/item", "direct and delegated"],
   ["connect.inbox/decide", "direct and delegated"],

@@ -806,8 +806,15 @@ export const history = refine(row({
   working: opt(lit(true)),
   // THREADS_CORE v16. Ask when the turns before the running one last changed.
   earlierRevision: opt(lit(true)),
+  // CONNECT v13. Name and measure the images instead, so the phone can read them.
+  pictures: opt(lit(true)),
+  // CONNECT v14. Also say when each message was written and what a turn did, or
+  // list only the steps before one message.
+  activity: opt(lit(true)), steps: opt(lit(true)),
 }), "one history continuation", v => (v.beforeTurnId === undefined || v.gapCursor === undefined)
-  && !(v.desktop && (v.images || v.working))
+  && !(v.desktop && (v.images || v.working || v.pictures || v.activity || v.steps)) && !(v.images && v.pictures)
+  && (!v.activity || !!v.working && !!v.pictures)
+  && (!v.steps || !!v.beforeTurnId && !(v.images || v.working || v.pictures || v.activity))
   && (!v.earlierRevision || (!!v.desktop && v.beforeTurnId === undefined && v.gapCursor === undefined)));
 const segment = {
   itemId: id, role: one("user", "assistant", "tool", "system", "developer"),
@@ -831,6 +838,40 @@ const workingHistory = row({
   turns: array(row({ ...turnFields, items: array(row({ ...segment, images: opt(integer(1, 255)) }), 512) }), 200),
   earlierTurnId: opt(id), gapCursor: opt(cursor), snapshot: replayCursor, working: bool,
 });
+// A picture's reference is the owner's own name for it. `source` is where its
+// message embeds it, as an absolute address, when the text names a file.
+const picture = row({
+  ref: bytes(16, 16), width: opt(integer(1, 0xffffffff)), height: opt(integer(1, 0xffffffff)),
+  source: opt(text(4096, 1)), alt: opt(text(512, 1)),
+});
+const pictureFields = {
+  turns: array(row({ ...turnFields, items: array(row({ ...segment, pictures: opt(array(picture, 255, 1)) }), 512) }), 200),
+  earlierTurnId: opt(id), gapCursor: opt(cursor), snapshot: replayCursor,
+};
+const pictureHistory = row(pictureFields);
+const pictureWorkingHistory = row({
+  ...pictureFields, working: bool,
+});
+const moment = integer(0, Number.MAX_SAFE_INTEGER);
+/** The steps before a message, without what they did. */
+const stepCount = row({ count: u32, failed: opt(u32), start: opt(moment), end: opt(moment) });
+const step = row({
+  kind: one("thinking", "read", "write", "command"), label: text(640),
+  status: opt(one("in_progress", "completed", "failed", "cancelled")), start: opt(moment), end: opt(moment),
+  text: opt(text(12000, 1)),
+});
+const activityHistory = row({
+  ...pictureFields,
+  turns: array(row({ ...turnFields, items: array(row({
+    ...segment, pictures: opt(array(picture, 255, 1)), at: opt(moment), steps: opt(stepCount),
+  }), 512) }), 200),
+  working: bool,
+  // The steps after the newest message, and the start of a running turn.
+  activity: opt(row({ since: opt(moment), steps: opt(stepCount), latest: opt(array(step, 8, 1)) })),
+});
+const stepHistory = row({
+  turns: array(turn, 0), snapshot: replayCursor, steps: row({ rows: array(step, 200), omitted: opt(u32) }),
+}, { turns: 1, snapshot: 4, steps: 7 });
 const historyWindowFields = {
   turns: array(desktopTurn, 200), earlierTurnId: opt(id), gapCursor: opt(cursor), snapshot: replayCursor,
 };
@@ -2089,6 +2130,25 @@ export function encodeInboxCall(value: InboxCall): DetCbor {
   return encodeValue(inboxCalls[value.tag][0] as unknown as Schema<InboxCall>, value);
 }
 
+// CONNECT v13: a phone reads a picture of a message it can read, in pieces
+// that fit its frames. It names the picture as the history did, never a file.
+const pictureType = one("image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/bmp", "image/svg+xml");
+export type ConnectPictureType = Infer<typeof pictureType>;
+export const connectPictureTypes: ReadonlySet<string> = new Set<ConnectPictureType>([
+  "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/bmp", "image/svg+xml",
+]);
+const pictureCall = [
+  refine(row({
+    tag: lit("get"), thread: threadKey, message: id, ref: bytes(16, 16), size: one("preview", "full"), offset: u32,
+  }), "one aligned piece", v => v.offset % connectImagePiece === 0),
+  refine(row({
+    digest, mediaType: pictureType, length: integer(1, 0xffffffff), data: bytes(connectImagePiece, 1),
+    // A smaller copy. Without it a preview is already the whole picture.
+    reduced: opt(lit(true)),
+  }), "one piece of the picture", v => v.data.length <= v.length),
+] as const;
+export type PictureCall = Infer<(typeof pictureCall)[0]>;
+export type PicturePiece = Infer<(typeof pictureCall)[1]>;
 export type ImageCall = Infer<(typeof imageCalls)["check"][0]> | Infer<(typeof imageCalls)["put"][0]>;
 export const reset = row({ subId: u32, current: replayCursor, reasonCode: u16 });
 export const close = row({ subId: u32, reasonCode: opt(u16) });
@@ -2165,7 +2225,9 @@ export const dispatchKeys = /* @__PURE__ */ recordKeys(turnCommand.dispatch,
 export const lookupKeys = /* @__PURE__ */ recordKeys(turnCommand.lookup, "tag", "owner", "requestId", "target");
 const receiptKeys = /* @__PURE__ */ recordKeys(turnCommand.receipt, "requestId", "owner", "payloadHash", "target");
 export const turnKeys = /* @__PURE__ */ recordKeys(commands["turn.start"].input, "connectImages", "connectSteer");
-export const historyKeys = /* @__PURE__ */ recordKeys(history, "images", "working");
+export const historyKeys = /* @__PURE__ */ recordKeys(history, "images", "working", "pictures", "activity", "steps");
+export const activityField = /* @__PURE__ */ recordKeys(activityHistory, "activity").activity;
+export const stepsField = /* @__PURE__ */ recordKeys(stepHistory, "steps").steps;
 export const workingField = /* @__PURE__ */ recordKeys(workingHistory, "working").working;
 const creationInput = commands["thread.create"].input;
 export const launchFields = {
@@ -2383,17 +2445,29 @@ function buildRegistry() {
   }
 
   register("thread.describe", 2, 1n, describe, detail, {}, request => ({ responseSchema: descriptionFor(request) }));
+  // First match selects both the delegated route floor and the owner's reply.
+  // Activity also asks for pictures and working state, in that order of precedence.
+  const phoneHistory = [
+    { field: "steps", version: Connect.activity, response: stepHistory },
+    { field: "activity", version: Connect.activity, response: activityHistory },
+    { field: "pictures", version: Connect.pictures, response: pictureHistory },
+    { field: "working", version: Connect.steer, response: workingHistory },
+    { field: "images", version: Connect.images, response: imageHistory },
+  ] as const;
   register("thread.history", 2, 3n, history, portableHistory, {
     phoneRoute: { cases: [
-      { has: historyKeys.working, version: Connect.steer },
-      { has: historyKeys.images, version: Connect.images },
+      ...phoneHistory.map(({ field, version }) => ({ has: historyKeys[field], version })),
       { version: Connect.threads },
     ] },
-  }, request =>
-    request.working ? { additionalProfiles: [[ProfileId.CONNECT, Connect.steer]], responseSchema: workingHistory }
-      : request.images ? { additionalProfiles: [[ProfileId.CONNECT, Connect.images]], responseSchema: imageHistory }
-      : request.earlierRevision ? { profileVersion: PWF3_EARLIER_TURNS_VERSION, responseSchema: latestHistoryWindow }
-      : request.desktop ? { profileVersion: 4, responseSchema: historyWindow } : {});
+  }, request => {
+    const selected = phoneHistory.find(({ field }) => request[field]);
+    if (selected) return {
+      additionalProfiles: [[ProfileId.CONNECT, selected.version]] as const,
+      responseSchema: selected.field === "pictures" && request.working ? pictureWorkingHistory : selected.response,
+    };
+    return request.earlierRevision ? { profileVersion: PWF3_EARLIER_TURNS_VERSION, responseSchema: latestHistoryWindow }
+      : request.desktop ? { profileVersion: 4, responseSchema: historyWindow } : {};
+  });
   register("search.threads", 1, 3n, ownerSearchRequest, ownerSearchSummary, {
     profileVersion: 2, additionalProfiles: [[2, 5]], streaming: "server_stream", coreFeatureBits: Feature.CORE_RPC_CANCEL, streamItemSchema: ownerSearchHit,
   });
@@ -2861,6 +2935,11 @@ function buildRegistry() {
       requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
     });
   }
+  // Reading a picture takes what reading its message takes.
+  register<unknown>("connect.image", ProfileId.CONNECT, 3n, ...pictureCall, {
+    variant: "get", profileVersion: Connect.pictures, phoneRoute: { cases: [{ version: Connect.pictures }] },
+    requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
+  });
   for (const [tag, [request, response]] of Object.entries(inboxCalls)) {
     register<unknown>("connect.inbox", ProfileId.CONNECT, tag === "decide" ? 15n : 3n, request, response, {
       variant: tag, profileVersion: Connect.inbox, phoneRoute: { cases: [{ version: Connect.inbox }] },
@@ -3011,6 +3090,11 @@ export function connectCallVersion(method: unknown, params: DetCbor | undefined)
     }
     return rule.version;
   }
+}
+
+/** Image reads and uploads share a method but require different delegated grants. */
+export function connectImageScopes(request: DetCbor) {
+  return operationFor("connect.image", request).requiredGrantScopes;
 }
 
 function operationFor(method: string, request: DetCbor) {

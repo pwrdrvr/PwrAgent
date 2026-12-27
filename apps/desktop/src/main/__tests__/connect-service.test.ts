@@ -252,11 +252,14 @@ it("coalesces local navigation changes and invalidates the watched transcript on
   vi.spyOn(ConnectReads.prototype, "invalidate").mockImplementation(keys => { changes.push(new Set(keys)); });
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   await getManagedConnect().run({ action: "connect-gateway" });
-  const [event] = state.subscribe.mock.calls[0];
-  const emit = (method: string, threadId: string, extra = {}) =>
-    event({ backend: "codex", notification: { method, params: { threadId } }, ...extra });
+  const emit = (method: string, threadId: string, extra = {}, params = {}) => {
+    for (const [event] of state.subscribe.mock.calls) event({ backend: "codex", notification: { method, params: { threadId, ...params } }, ...extra });
+  };
   emit("thread/rewound", "remote", { federationTarget: { scope: "remote" } });
   emit("item/agentMessage/delta", "stream");
+  // Only a phone with the thread open shows a call that starts. ConnectLive
+  // tells it, without rereading every list and dashboard.
+  emit("item/started", "tool", {}, { item: { id: "call", type: "commandExecution", command: "pnpm test" } });
   emit("thread/rewound", "a");
   emit("thread/name/updated", "b");
   emit("thread/archived", "c");

@@ -25,7 +25,7 @@ it("pins every registered variant's declared and minimum-request admission at ap
     "collection.read": "euQ4S76KHFgV2An9p6t4kHG+Pwr44+29L4V6vnhG3Gw=",
     "command.dispatch": "cnn43X5yD3ozPwCqpxYhtT5BsXVJS215fxNMqxwFsQs=",
     "command.receipt": "mnBlUM6PZv1BUi25q1Xoi4pTCyVNJ8dog7KNLquYGrM=",
-    "connect.image": "/hWlEMJawvAMnn7R5fCUFAygKffLSWwZVWVY9P++48k=",
+    "connect.image": "RxtZexCOJ4kjpqRpbtAVBdbOEJlSor7FUTEzeOkIb6w=",
     "connect.inbox": "uvEiJ/y0NO/okts5rKEZqMqw9Qj3HIszfUwaRfyeRgo=",
     "connect.link": "VcPlIIwV7tzEmcjKH1s4CzOChRlAU5nUS3XZ7qUTH10=",
     "directory": "ICikzB7Vr9DpGCs/Gu5ST3o4PEqeCrU3J1g3xig6tcs=",
@@ -41,7 +41,7 @@ it("pins every registered variant's declared and minimum-request admission at ap
     "search.content": "7kkg87Wgi7T4GAhlsuELcULoCuCtF1YjTw2dYtTOmcw=",
     "search.threads": "UnvLeCX00G/T7dMhegJDf+HomHanaAb4pAUiFBWv8pw=",
     "thread.describe": "ohuMp8AH2fq8+xRwLuq7VFXx0Hf0tORnzpFR6WcwaQ4=",
-    "thread.history": "MZU7hsOwzrI4stkKgIqdm8OxlT1No+7cj6As2kPZ0ak=",
+    "thread.history": "u34a+53A+4g3dei//jmQbTJJl56kKt0wh0FXiR/ZE9U=",
     "thread.subscribe": "uAPQ9voTTL0YSlglqAExfdZf8Iu3xoX20A4E8N/beuM=",
   });
 });

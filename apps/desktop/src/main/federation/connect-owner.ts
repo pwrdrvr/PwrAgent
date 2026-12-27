@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { selectableNewThreadBackends } from "@pwragent/shared/backend-selection";
+import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type { CodexEnvironmentOption } from "@pwragent/shared/contracts/navigation";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { findModelOption } from "@pwragent/shared/model-context-variant";
@@ -23,8 +24,12 @@ import {
   admitEnvironment, admitLaunch, describeEnvironments, describeLaunch, maxLaunchBytes,
   type ConnectProjectEnvironments,
 } from "./connect-launch";
+import { ConnectLive } from "./connect-live";
 import type { ConnectThreadOwner } from "./connect-threads";
 import { normalizeFederationImage } from "./federation-image-normalization";
+import { materializeTranscriptImagesForPeer } from "./federation-owner-thread-reads";
+import { readImage } from "./pwf3-desktop-resource-adapter";
+import type { PictureThread } from "./connect-pictures";
 import type { ConnectOwner } from "./owner-access";
 
 /** How long an open New Thread sheet waits for its projects' environments. */
@@ -51,7 +56,9 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
     }
     return read;
   };
+  const pictureThread = ({ backend, threadId }: PictureThread) => ({ backend: backend as AppServerBackendKind, threadId });
   return {
+    live: new ConnectLive(listener => registry.onEvent(listener)),
     canonicalReview: async (pr, signal) => {
       // The overlay owns membership. Consult the status registry without
       // triggering checkout discovery or any additional forge work.
@@ -101,6 +108,19 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
         if (staged.type !== "localImage") throw new Error("Expected an image");
         return staged;
       },
+    },
+    // Another computer sees these images through the same two steps.
+    pictures: {
+      describe: async (thread, messages) => {
+        const key = pictureThread(thread);
+        const { replay } = await materializeTranscriptImagesForPeer(registry, key, {
+          ...key, fetchedAt: Date.now(),
+          replay: { entries: [], messages, pagination: { supportsPagination: false, hasPreviousPage: false } },
+        });
+        return replay.messages;
+      },
+      read: async (thread, url, preview) =>
+        readImage(url, await registry.getThreadTranscriptImageRoots(pictureThread(thread)), preview),
     },
     backends: async () => {
       const { backends } = await registry.listBackends();

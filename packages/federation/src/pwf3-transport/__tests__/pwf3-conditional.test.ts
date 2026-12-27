@@ -37,7 +37,7 @@ function fingerprint(key: string, requests: string[]) {
 }
 
 it("pins conditional admission and selected reply and stream schemas at application revision 1", () => {
-  expect(Object.keys(baseline)).toHaveLength(186);
+  expect(Object.keys(baseline)).toHaveLength(187);
   for (const [key, [expected, ...requests]] of Object.entries(baseline)) {
     expect(fingerprint(key, requests), key).toBe(expected);
   }
@@ -47,6 +47,18 @@ it("pins conditional admission and selected reply and stream schemas at applicat
 // Keep the first witness of each distinct decision per variant, including
 // its minimum for comparison. Do not silently drop a published witness on
 // regeneration. Review changes alongside the application revision.
+function* candidates(op: (typeof pwf3Operations)[number]) {
+  yield* choices(op.requestSchema.describe());
+  // A single-path walk cannot select these history projections. Keep the
+  // published request keys independent of the route implementation.
+  if (op.method === "thread.history") {
+    const thread = tuple("thread", "codex");
+    yield tuple(thread, 10).set(7, true).set(9, true);
+    yield tuple(thread, 10).set(7, true).set(9, true).set(10, true);
+    yield tuple(thread, 1, "earlier").set(11, true);
+  }
+}
+
 function discover() {
   const result: Record<string, string[]> = {};
   let nonMinimal = 0;
@@ -55,7 +67,7 @@ function discover() {
     const key = variant === undefined ? method : method + "/" + variant;
     const seen = new Set<string>();
     const decisions = new Map<string, string>();
-    for (const value of choices(op.requestSchema.describe())) {
+    for (const value of candidates(op)) {
       const bytes = encodeBytes(value);
       const request = Buffer.from(bytes).toString("base64");
       if (seen.has(request)) continue;
@@ -71,7 +83,9 @@ function discover() {
         if (seen.size === 1 || !(error instanceof SchemaError)) throw error;
       }
     }
-    if (decisions.size > 1) {
+    // Picture download shares the image method with writes but selects a
+    // different grant, profile and response even at its minimal request.
+    if (decisions.size > 1 || key === "connect.image/get") {
       const requests = [...decisions.values()];
       result[key] = [fingerprint(key, requests), ...requests];
     }
@@ -81,7 +95,7 @@ function discover() {
 
 it.runIf(process.env.PWF3_ADMISSION_SWEEP === "1")("reproduces the conditional witness set from descriptors", () => {
   const { result, nonMinimal } = discover();
-  expect(nonMinimal).toBe(4301);
+  expect(nonMinimal).toBe(4306);
   expect(result).toEqual(baseline);
 });
 
@@ -91,7 +105,7 @@ it("keeps desktop history at v4 and requires v16 for its earlier revision cursor
   const earlier = resolve("thread.history", encodeBytes(request.set(8, true)));
   expect(desktop.admission.minimum).toBe(4);
   expect(earlier.admission.minimum).toBe(16);
-  expect(hash(earlier)).toBe("foFhZcI/Vlt14fk/8wmgx+md36qAnuzZficbnjgL2Fk=");
+  expect(hash(earlier)).toBe("nX7Zimpkmc5zvwqxuYQDQFLAFQEKIVp8f5I5++MEVXQ=");
 });
 
 it("requires steering admission even when a turn also supplies phone images", () => {

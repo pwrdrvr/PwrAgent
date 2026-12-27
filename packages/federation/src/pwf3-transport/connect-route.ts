@@ -5,15 +5,21 @@ import { connectCallVersion, historyKeys, route as routeSchema, turnKeys } from 
 import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import type { Session } from "./session";
 
-export { createdSetupFailureField, lastPlainLaunchField, launchFields, workingField } from "@pwragent/shared/contracts/pwf3-registry";
+export {
+  activityField, createdSetupFailureField, lastPlainLaunchField, launchFields, stepsField, workingField,
+} from "@pwragent/shared/contracts/pwf3-registry";
 export { connectCallVersion };
 export const {
   actions: connectActionsVersion, link: connectLinkVersion, images: connectImageVersion,
   launch: connectLaunchVersion, inbox: connectInboxVersion, steer: connectSteerVersion,
+  pictures: connectPictureVersion, activity: connectActivityVersion,
 } = Pwf3ConnectVersion;
 export const connectNavigationVersion = PWF3_CONNECT_NAVIGATION_VERSION;
 export const { connectSteer: turnSteerField, connectImages: turnImagesField } = turnKeys;
-export const { working: historyWorkingField, images: historyImagesField } = historyKeys;
+export const {
+  working: historyWorkingField, images: historyImagesField, pictures: historyPicturesField,
+  activity: historyActivityField, steps: historyStepsField,
+} = historyKeys;
 const manage = 8n, operate = 7n;
 /** A phone identity from Connect pairing. Any other route follows §11.3. */
 export const connectDevice = /^device-[A-Za-z0-9_-]{43}$/;
