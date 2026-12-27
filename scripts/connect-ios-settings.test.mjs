@@ -34,7 +34,7 @@ const others = [["not-responding"], ["included", 7, 12], ["included", 3, 7], ["i
  * really so: which computers hold a sign-in, and which have an open session.
  */
 async function phone({ hosts = [studio], preferences, grants = new Map(hosts.map(host => [host.id, { since: 0 }])), scopes = 15, connect = 12, navigation = 5,
-  dashboard = false, local = new Map(), place, kept = { threads: 0, bytes: 0 }, fail, answer, statusFails = false } = {}) {
+  dashboard = false, local = new Map(), place, kept = { threads: 0, bytes: 0 }, reloaded = false, fail, answer, statusFails = false } = {}) {
   dom = new JSDOM(readFileSync(new URL("../apps/ios/Web/index.html", import.meta.url), "utf8"), { pretendToBeVisual: true });
   vi.stubGlobal("window", dom.window);
   vi.stubGlobal("document", window.document);
@@ -80,7 +80,7 @@ async function phone({ hosts = [studio], preferences, grants = new Map(hosts.map
     }
   };
   window.webkit = { messageHandlers: { phone: { postMessage: async message => native(message) } } };
-  window.phoneApp = { version: "0.1.0", build: "7", system: "26.2", preferences };
+  window.phoneApp = { reloaded, version: "0.1.0", build: "7", system: "26.2", preferences };
   openViewer.mockImplementation(async (host, { socket }, signal, _changed, disconnected, reduced) => {
     const close = reason => {
       if (truth.sessions.get(host.id) !== session) return;
@@ -401,6 +401,19 @@ it("says what Forget deletes before it deletes it, and stays in Settings", async
   expect(page.note("Mini")).toBe("Connected · Read and send");
 });
 
+it("does not blame an old problem for a connection that the app itself ended", async () => {
+  const page = await phone({ fail: "access:http-530" });
+  await page.open();
+  expect(page.detail.textContent).toContain("error 530");
+  page.truth.fail = undefined;
+  await page.tap("Try now");
+  expect(page.$(".set-state").textContent).toBe("Connected");
+  page.visible(false);
+  await page.tick(6000);
+  expect(page.$(".set-state").textContent).toBe("Not connected");
+  expect(page.detail.textContent).not.toContain("error 530");
+});
+
 it("says how much is saved here, and what it is again after a while", async () => {
   const page = await phone({ kept: { threads: 12, bytes: 3_440_000 } });
   await page.settings();
@@ -459,10 +472,11 @@ it("says so when the saved threads could not be deleted, and what is still there
 });
 
 it("opens where the person left off, unless they chose a lens", async () => {
-  for (const [opens, shown] of [["last", "Settings"], ["Inbox", ""]]) {
-    const page = await phone({ preferences: JSON.stringify({ opens }), place: { settings: { kind: "root" } } });
+  // A page that iOS ended is not a new start, so it always comes back as it was.
+  for (const [opens, shown, reloaded] of [["last", "Settings"], ["Inbox", ""], ["Inbox", "Settings", true]]) {
+    const page = await phone({ reloaded, preferences: JSON.stringify({ opens }), place: { settings: { kind: "root" } } });
     expect(page.$("#detail").hidden ? "" : page.$("#detail-title").textContent).toBe(shown);
-    expect(page.$("#title").textContent).toBe(opens === "last" ? "Attention" : "Inbox");
+    expect(page.$("#title").textContent).toBe(shown ? "Attention" : "Inbox");
     teardown();
   }
 });

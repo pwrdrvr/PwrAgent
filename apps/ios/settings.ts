@@ -530,7 +530,8 @@ export class SettingsScreen {
       key: "connection", title: "Connection",
       rows: [
         // A plain request to sign in is already the headline.
-        why && !session && problem.reason !== "sign-in" && ["problem", { kind: "text", text: why.what + " " + why.todo, tone: "warn" }],
+        // One from before the last session did not end it.
+        why && !session && problem.at >= (connection.until ?? 0) && problem.reason !== "sign-in" && ["problem", { kind: "text", text: why.what + " " + why.todo, tone: "warn" }],
         why && session && ["last", { kind: "fact", label: "Last problem", value: when(problem.at), note: why.what }],
         ["address", { kind: "fact", label: "Address", value: computer.hostname }],
         ["ids", { kind: "fact", label: "This iPhone’s ID", value: computer.phone, note: "Computer key " + computer.key }],

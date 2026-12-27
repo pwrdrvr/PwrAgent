@@ -10,8 +10,8 @@ export const source = {
   configuration: typeof PWRAGENT_BUILD_CONFIGURATION === "undefined" ? "" : PWRAGENT_BUILD_CONFIGURATION ?? "",
 };
 
-/** What Swift says of the app before the page runs. */
-export type PhoneApp = { version?: string; build?: string; system?: string; preferences?: string };
+/** What Swift says of the app before the page runs. `reloaded` means that only the page starts again. */
+export type PhoneApp = { reloaded?: boolean; version?: string; build?: string; system?: string; preferences?: string };
 
 export type AppFacts = { version: string; commit: string; configuration: string; system: string };
 

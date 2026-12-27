@@ -89,6 +89,12 @@ ${hook}`));
         const report = { restarted, facts: window.phoneApp, size: size(), tab: undefined };
         await until("the computers", () => !q("#dock").hidden);
         report.tab = q("#dock [aria-current]")?.dataset.tab;
+        // Two threads that the app read earlier, in its real database.
+        if (!restarted) {
+          const studio = JSON.parse(await native({ action: "read", slot: "hosts" })).find(host => host.id === "${id}");
+          for (const key of ["1", "2"]) await native({ saved: "put", pairing: studio.id + "." + studio.device, key, data: JSON.stringify({
+            meta: "{}", at: Date.now(), replace: true, remove: [], rows: [[0, "m", JSON.stringify({ text: "x".repeat(20000) })]] }) });
+        }
         q("#settings").click();
         await until("both computers", () => row("Studio") && row("Office"));
         const pick = (label, value) => {
@@ -106,6 +112,12 @@ ${hook}`));
         report.version = row("PwrAgent Mobile").innerText;
         report.commit = row("Source commit").innerText;
         report.enter = row("Return key sends").querySelector("input").checked;
+        report.held = await until("the saved threads", () => /\\d+ (KB|MB)/.test(row("On this iPhone")?.innerText) && row("On this iPhone").innerText);
+        if (restarted) {
+          row("Delete saved threads").click();
+          (await until("the question", () => row("Keep saved threads") && row("Delete saved threads"))).click();
+          report.left = await until("no saved threads", () => /No threads/.test(row("On this iPhone")?.innerText) && row("On this iPhone").innerText);
+        }
         row("Copy diagnostics").click();
         await until("Copied", () => row("Copied"));
         report.copied = await native({ action: "testClipboard" });
@@ -163,6 +175,7 @@ ${hook}`));
   assert.deepEqual(first.office, { saved: true });
   assert.deepEqual(first.saved, { saved: false });
   assert.equal(first.paired, 2);
+  assert.match(first.held, /2 threads · \d+ KB/);
   assert.ok(first.copied.includes("studio.invalid") && first.copied.includes("0123456789"), first.copied);
   assert.ok(!first.copied.includes("SECRET"));
 
@@ -174,4 +187,7 @@ ${hook}`));
   assert.deepEqual(second.saved, { saved: false });
   assert.deepEqual(second.office, { saved: true });
   assert.equal(second.paired, 2);
+  // Signing out kept them. Deleting them kept the pairings and the other sign-in.
+  assert.match(second.held, /2 threads · \d+ KB/);
+  assert.match(second.left, /No threads · \d+ KB/);
 });

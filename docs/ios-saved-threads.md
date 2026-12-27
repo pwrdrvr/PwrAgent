@@ -18,7 +18,8 @@ the reasons for them.
 A saved copy never says that a thread works now. Only the computer knows that.
 
 A lost connection, another app, a locked iPhone, a page that iOS ended and a new
-start of the app all come back to the same screen, thread, message and draft.
+start of the app all come back to the same screen, thread, message and draft. A tab
+chosen under **Settings → Open the app on** replaces that only for a new start.
 
 ## One rule for the transcript
 

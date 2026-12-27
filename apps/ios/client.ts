@@ -3275,7 +3275,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
           changed: render,
         }, signal);
       }
-      owner.deny = () => offline("Access removed");
+      owner.deny = () => offline("Access removed", "wire-ERR_SCOPE_DENIED");
       owner.state = owner.depth ? "Catching up" : "Live";
       if (owner.depth) render();
       if (viewer.dashboard) {
@@ -3513,8 +3513,8 @@ async function start(attempt = 0) {
   const link = invitationLink;
   invitationLink = undefined;
   if (link) reviewLink(link, true);
-  // A chosen lens comes before the place the app was left at.
-  else if (!last || preferences.current.opens !== "last") home();
+  // A chosen lens is for a start of the app. A page that iOS ended comes back as it was.
+  else if (!last || preferences.current.opens !== "last" && !window.phoneApp?.reloaded) home();
   // A place that cannot be opened must not keep the app from starting.
   else try { returnTo(last); } catch { home(); }
 }

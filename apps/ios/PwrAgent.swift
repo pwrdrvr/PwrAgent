@@ -248,10 +248,10 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
 
   /// Tell the page which app it is in and what the person prefers before it
   /// runs, so that nothing is drawn one way and then another.
-  private func introduce(to controller: WKUserContentController) {
+  private func introduce(to controller: WKUserContentController, reloaded: Bool = false) {
     let info = Bundle.main.infoDictionary ?? [:]
     let facts: [String: Any] = [
-      "version": info["CFBundleShortVersionString"] as? String ?? "", "build": info["CFBundleVersion"] as? String ?? "",
+      "reloaded": reloaded, "version": info["CFBundleShortVersionString"] as? String ?? "", "build": info["CFBundleVersion"] as? String ?? "",
       "system": UIDevice.current.systemVersion, "preferences": Preferences.json,
     ]
     guard let data = try? JSONSerialization.data(withJSONObject: facts) else { return }
@@ -296,7 +296,7 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
     photos.cancel()
     ready = false
     // The page starts again, with the preferences as they are now.
-    introduce(to: webView.configuration.userContentController)
+    introduce(to: webView.configuration.userContentController, reloaded: true)
     webView.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
   }
 
