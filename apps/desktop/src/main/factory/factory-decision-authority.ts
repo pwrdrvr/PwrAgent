@@ -36,7 +36,7 @@ export function factoryDecisionAuthority(
     if (!expectedApiKeyId) return { hold: "Bind the selected decision provider to the authorized account." };
     const { planDigest } = automation;
     let settle: ((actualUsd: number) => Promise<void>) | undefined;
-    let settled: { actualUsd: number; overrun?: boolean } | undefined;
+    let settlement: { actualUsd: number; promise: Promise<void> } | undefined;
     let previouslyClaimed = false;
     return {
       ...route,
@@ -65,19 +65,23 @@ export function factoryDecisionAuthority(
       },
       settle: async (actualUsd) => {
         if (!settle) throw new Error("Missing Factory decision reservation.");
-        if (settled !== undefined) {
-          if (settled.actualUsd === actualUsd) {
-            if (settled.overrun) throw new Error("Factory charge exceeded its guaranteed maximum");
-            return;
+        if (settlement !== undefined) {
+          if (settlement.actualUsd !== actualUsd) {
+            throw new Error("Conflicting Factory charge");
           }
-          throw new Error("Conflicting Factory charge");
+          await settlement.promise;
+          return;
         }
+        // Latch the in-flight settlement synchronously before awaiting so
+        // concurrent callers coalesce onto a single underlying settle call.
+        const run = settle(actualUsd);
+        const latched = { actualUsd, promise: run };
+        settlement = latched;
         try {
-          await settle(actualUsd);
-          settled = { actualUsd };
+          await run;
         } catch (error) {
-          if (error instanceof Error && error.message === "Factory charge exceeded its guaranteed maximum") {
-            settled = { actualUsd, overrun: true };
+          if (!(error instanceof Error && error.message === "Factory charge exceeded its guaranteed maximum")) {
+            if (settlement === latched) settlement = undefined;
           }
           throw error;
         }

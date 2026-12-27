@@ -484,16 +484,28 @@ export type TypeSafeJevRegion = {
 
 /**
  * Recognizes only TypeSafe's documented hosted origins (`api.typesafe.ai` and
- * `api.us.typesafe.ai` over HTTPS). Any other host or scheme fails safe.
+ * `api.us.typesafe.ai` over HTTPS), with either no path or the documented
+ * `/v1/systemone` path. Any other host, scheme, port, query, or path fails safe.
  */
 export function resolveTypeSafeJevRegion(endpoint: string | undefined): TypeSafeJevRegion | undefined {
   if (typeof endpoint !== "string") return undefined;
-  const parsed = parseLocalEndpoint(endpoint);
-  if (typeof parsed === "string") return undefined;
-  if (parsed.scheme !== "https") return undefined;
-  if (parsed.port !== undefined && parsed.port !== "443") return undefined;
-  if (parsed.host === "api.typesafe.ai") return { region: "global", origin: DECISION_JEV_ENDPOINT };
-  if (parsed.host === "api.us.typesafe.ai") return { region: "us", origin: DECISION_JEV_US_ENDPOINT };
+  const trimmed = endpoint.trim();
+  const match = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^/?#]*)([^?#]*)([?#].*)?$/.exec(trimmed);
+  if (!match) return undefined;
+  const scheme = match[1]!.toLowerCase();
+  if (scheme !== "https") return undefined;
+  const authority = match[2]!;
+  if (authority.includes("@")) return undefined;
+  const path = match[3] ?? "";
+  if (path !== "" && path !== "/" && path !== DECISION_SYSTEM_ONE_PATH && path !== `${DECISION_SYSTEM_ONE_PATH}/`) {
+    return undefined;
+  }
+  if (match[4]) return undefined;
+  const hostPort = /^([A-Za-z0-9.-]+)(?::(\d{1,5}))?$/.exec(authority);
+  if (!hostPort || (hostPort[2] !== undefined && hostPort[2] !== "443")) return undefined;
+  const host = hostPort[1]!.toLowerCase();
+  if (host === "api.typesafe.ai") return { region: "global", origin: DECISION_JEV_ENDPOINT };
+  if (host === "api.us.typesafe.ai") return { region: "us", origin: DECISION_JEV_US_ENDPOINT };
   return undefined;
 }
 

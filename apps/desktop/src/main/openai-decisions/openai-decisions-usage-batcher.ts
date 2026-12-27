@@ -80,6 +80,7 @@ export class OpenAIDecisionsUsageBatcher {
       line.accountKey ?? null,
       line.model ?? null,
       line.priceStatus,
+      line.priceUnavailableReason ?? null,
       line.pricingRateId ?? null,
       bucket,
     ]);
