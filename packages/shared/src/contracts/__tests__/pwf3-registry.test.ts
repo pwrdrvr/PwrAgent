@@ -146,6 +146,27 @@ function wire(name: string): Map<number, DetCbor> {
   return result;
 }
 
+it.each([15, 17])("gates the inspection marker independently of THREADS_CORE %i", version => {
+  // Frozen wire requests, independent of the current encoder and schema.
+  const profiles = new Map([[ProfileId.THREADS_CORE, version]]);
+  const old = { profiles, coreFeatureBits: 0x7ffn };
+  const current = { profiles, coreFeatureBits: 0xfffn };
+  const check = (session: typeof old, hex: string, scopes = 3n) => {
+    const decoded = codec.decodeCbor(fromHex(hex));
+    if (!decoded.ok) throw Error("Invalid fixture");
+    return authorizePwf3Operation(client, session, scopes, "thread.describe", decoded.value);
+  };
+  for (const request of ["a201a20161740265636f64657802f5", "a301a20161740265636f64657802f503a0"]) {
+    expect(check(old, request, 1n)).toBeUndefined();
+    expect(check(current, request, 1n)).toBeUndefined();
+  }
+  const marker = "a301a20161740265636f64657802f503a106f5";
+  expect(check(old, "a301a20161740265636f64657802f503a107f5")).toBe(E.ERR_INVALID_REQUEST);
+  expect(check(old, marker)).toBe(E.ERR_PROFILE_UNSUPPORTED);
+  expect(check(current, marker)).toBeUndefined();
+  expect(check(current, marker, 1n)).toBe(E.ERR_SCOPE_DENIED);
+});
+
 it.each([0xffffffffn, 0x100000000n])("rechecks receipt capacity after file.push route changes at %s bytes", length => {
   const ref = { purpose: "filePush", length, transferId: "transfer", owner: "owner", lifetime: 60000n,
     digest: Buffer.alloc(32), name: "file.bin", mediaType: "application/octet-stream" };

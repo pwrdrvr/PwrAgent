@@ -522,7 +522,8 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | `8` | `CORE_NATIVE` | Required for all methods, topics, frames and roles after negotiation |
 | `9` | `CORE_CARRIER_UPGRADE` | Move the session to native QUIC (§3.3) |
 | `10` | `CORE_BULK_WINDOW` | Independent Lane 5 credit (§4.3) and large file delivery receipts (§8.7) |
-| `11..63` | Reserved | Send zero and ignore unknown offers during intersection |
+| `11` | `CORE_THREAD_INSPECTION` | View-only thread inspection with owner evidence (§8.5) |
+| `12..63` | Reserved | Send zero and ignore unknown offers during intersection |
 
 **Grant scopes** (`u64`, bit positions)
 
@@ -550,10 +551,10 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | Offer | Core features | Profiles | Scope ceiling |
 |---|---|---|---:|
 | Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
-| Current desktop | `0x5ed` | `{1:2,2:17,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:3,12:1,13:14}` | 8191 |
+| Current desktop | `0xded` | `{1:2,2:17,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:3,12:1,13:14}` | 8191 |
 | Verified phone | `0x120` | `{1:5,2:1,3:1,13:14}` | 15 |
 
-- *Desktop.* Clear bit 0 when compression is disabled (`0x5ec`). Set bit 9 only while a native QUIC link is available (`0x7ed` with compression).
+- *Desktop.* Clear bit 0 when compression is disabled (`0xdec`). Set bit 9 only while a native QUIC link is available (`0xfed` with compression).
 - *Verified phone.* The iPhone and the gateway's phone ingress each make this offer. The gateway includes profile 13 only after it verifies Cloudflare Access (§11.3.2), and the phone omits it while pairing. The device pin grants read (3) or read and send (15).
 - *One protocol.* The phone offer is a subset of the profiles and features above, at the versions listed. It uses the same endpoint, handshake, frames, deterministic CBOR, §6.3 registry, typed errors and intersection rules as a desktop. It is not a separate protocol or method table. With neither `CORE_STREAM_RELAY` nor profiles 10 and 11, it has no Lane 4 stream (§8.8).
 
@@ -910,6 +911,7 @@ Instead of `O(P²)`/`O(P³)` full peer-directory replacement broadcasts on every
 ### 8.5 Detail, history and subscriptions
 
 - `thread.describe {1: ThreadKey, 2: viewOnly (bool)}` returns `{1: ThreadKey, 2: ThreadDetailHeader, 3: snapshot (ReplayCursor)}`. Header keys 1–8 are thread ID, optional model, execution mode, provider state and lease, workspace count, inline summaries and manifest (§8.1). Bind the manifest to authorized collection IDs with count and revision. Omit inaccessible sections including Git. Link lookups require view-only. Reads never mark seen, claim activity, resume a provider or undo automatic archival.
+- The view-only `thread.describe` inspection variant uses key 3 with selection `{6: true}` and requires grants 1 and 2 plus `CORE_THREAD_INSPECTION` on every hop. Without the bit, return `ERR_PROFILE_UNSUPPORTED` before forwarding. On a present or archived identity, selection key 10 supplies the pending-input flag and an optional bounded last error alongside authorized configuration. This bit is independent of the THREADS_CORE version. Other descriptions keep their existing requirements.
 - `thread.history {1: ThreadKey, 2: limit (1..200 turns), 3?: beforeTurnId, 4?: gapCursor}` accepts at most one continuation. Return `{1: turns, 2?: earlierTurnId, 3?: gapCursor, 4: snapshot (ReplayCursor)}`. Page strictly before the anchor in owner order. Each turn carries ID and ordered typed items (item ID, role, text or ResourceRef, origin). Fit the Lane 2 budget with bounded item segments and explicit item offsets. For an oversized turn, preserve the visible ends and mark the missing **interior** with an opaque, snapshot-bound gap cursor. Fetch only that interval, deduplicate by turn/item/offset and never infer history completeness from event replay. Expired gap requires a fresh window.
 
 **Desktop entry projection (THREADS_CORE v4).** An explicitly negotiated desktop reader can append key 5 (`desktop: true`) to the request, including gap fills. Require v4 at each hop and repeat the same projection for a gap. Without this key the original history response schema applies. The subscription schema is unchanged. Desktop viewers that require full entries select compatibility before dispatch when the route lacks this projection. Provider cursors, viewer pagination tokens and wire turn anchors are distinct namespaces.

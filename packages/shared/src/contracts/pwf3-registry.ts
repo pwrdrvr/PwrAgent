@@ -2397,7 +2397,8 @@ function buildRegistry() {
   }
 
   register("thread.describe", 2, 1n, describe, detail, {}, request => ({
-    responseSchema: descriptionFor(request), ...(request.selection?.inspection && { requiredGrantScopes: 3n }),
+    responseSchema: descriptionFor(request),
+    ...(request.selection?.inspection && { requiredGrantScopes: 3n, coreFeatureBits: CORE_NATIVE | Feature.CORE_THREAD_INSPECTION }),
   }));
   register("thread.history", 2, 3n, history, portableHistory, {}, request =>
     request.steps ? { additionalProfiles: [[ProfileId.CONNECT, 14]], responseSchema: stepHistory }

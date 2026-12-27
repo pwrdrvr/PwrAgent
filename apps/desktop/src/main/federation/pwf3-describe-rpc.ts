@@ -4,7 +4,7 @@ import { incomingRoute, outgoingRoute, type CollectionRoute } from "@pwragent/fe
 import { failure } from "@pwragent/federation/pwf3/cbor";
 import { decodeWireError, encodeWireError, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
-import { WireErrorCode as E, wireRetryable, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CoreFeature, WireErrorCode as E, wireRetryable, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { describe, descriptionFor, detail, ProfileId } from "@pwragent/shared/contracts/pwf3-registry";
 import { withPullRequestThreadsVersion } from "@pwragent/shared/contracts/pwf3-navigation-fields";
 import { decodeValue, encodeValue, SchemaError } from "@pwragent/shared/contracts/pwf3-schema";
@@ -21,7 +21,10 @@ function requiredScopes(request: DescribeRequest) {
 function denied(session: Session, scopes: bigint, request: DescribeRequest) {
   const required = requiredScopes(request);
   if ((scopes & required) !== required) return E.ERR_SCOPE_DENIED;
-  if (!session.profiles?.get(ProfileId.THREADS_CORE)) return E.ERR_PROFILE_UNSUPPORTED;
+  if (!session.profiles?.get(ProfileId.THREADS_CORE)
+    || (request.selection?.inspection && !(session.features & Pwf3CoreFeature.CORE_THREAD_INSPECTION))) {
+    return E.ERR_PROFILE_UNSUPPORTED;
+  }
 }
 
 export class DescribeRpc {

@@ -31,7 +31,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
   observe?: (receiver: string, sender: string, frame: Pwf3Frame) => void, ownerThreadsVersion?: number, peerAdmin = false, gitWrite = false,
   published?: { side: "viewer" | "owner"; connect: 1 | 3 },
   servers?: Pick<import("../../federation/thread-servers").ThreadServers, "list" | "stop">, ownerTcpVersion?: number,
-  readOnlyScopes?: bigint) {
+  readOnlyScopes?: bigint, ownerFeatureMask?: bigint) {
   const root = mkdtempSync(join(tmpdir(), "pwf3-engine-"));
   const db = StateDb.open(join(root, "db"));
   attachSqliteWriteMetrics({ db: db.raw, dbPath: db.raw.name });
@@ -257,6 +257,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
         },
       }, {
         ...here.carrier,
+        ...(here === owner && ownerFeatureMask !== undefined && { features: here.carrier.features & ownerFeatureMask }),
         ...(here === owner && (ownerThreadsVersion || ownerTcpVersion) && {
           profiles: new Map([
             ...here.carrier.profiles,
