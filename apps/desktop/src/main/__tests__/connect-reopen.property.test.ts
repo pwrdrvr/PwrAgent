@@ -3,9 +3,11 @@ import { beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import {
-  ReadError, todoActionDispatch, todoReopenDispatch, todoResolveDispatch,
+  ReadError, todoActionDispatch, todoReopenDispatch, todoResolveDispatch, tuple,
 } from "../../../../../packages/federation/relay/viewer";
 import { madeRevision } from "../../../../../apps/ios/todo-actions";
+import { ConnectActions, type ConnectActionsPort } from "../federation/connect-actions";
+import { memoryActionReceipts } from "./helpers/connect-receipts";
 import { connectOwnerPort } from "../federation/connect-owner";
 import { ThreadTodoStore } from "../storage/thread-todo-store";
 import { ThreadTodoService } from "../thread-todos/thread-todo-service";
@@ -59,11 +61,13 @@ function caller(viewer: Viewer, gateway: string, remote?: string) {
       return { code: error.code, detail: error.detail };
     }
   };
-  const owner = remote ?? gateway;
+  // Keep the original creation time on every redelivery. Card revisions
+  // use the service's fixed test clock, admission uses the owner's clock.
+  const owner = remote ?? gateway, createdAt = Date.now();
   return {
-    dismiss: (n: number, { id, updatedAt }: Pick<ThreadTodo, "id" | "updatedAt">) => send(todoResolveDispatch(owner, thread, requestId(n), 1, id, updatedAt)),
-    reopen: (n: number, id: string, made: number) => send(todoReopenDispatch(owner, thread, requestId(n), 1, id, made)),
-    done: (n: number, { id, updatedAt }: ThreadTodo) => send(todoActionDispatch(owner, thread, requestId(n), 1, id, updatedAt, "done")),
+    dismiss: (n: number, { id, updatedAt }: Pick<ThreadTodo, "id" | "updatedAt">) => send(todoResolveDispatch(owner, thread, requestId(n), createdAt, id, updatedAt)),
+    reopen: (n: number, id: string, made: number) => send(todoReopenDispatch(owner, thread, requestId(n), createdAt, id, made)),
+    done: (n: number, { id, updatedAt }: ThreadTodo) => send(todoActionDispatch(owner, thread, requestId(n), createdAt, id, updatedAt, "done")),
   };
 }
 const places = [["the paired computer", false], ["a computer behind it", true]] as const;
@@ -76,12 +80,59 @@ it.each(places)("opens a dismissed card again on %s, once", async (_, behind) =>
   const card = raise({ detail: "Before Friday", items: ["Read the diff"] });
   const { made } = await dismiss(1, card);
   expect(todos.get(card.id)).toMatchObject({ status: "dismissed", updatedAt: made });
+  // The two commands share a tag. Undo must have its own request ID.
+  expect((await reopen(1, card.id, made!)).code).toBe(E.ERR_CONFLICT);
   const back = await reopen(2, card.id, made!);
   expect(todos.get(card.id)).toEqual({ ...card, updatedAt: back.made });
+  expect(back.made).toBeGreaterThan(made!);
+  expect(await dismiss(1, card)).toEqual({ made });
+  expect(todos.get(card.id).status).toBe("open");
   // Its answer was lost, and the desktop dismissed the card meanwhile.
   todos.resolve({ id: card.id, status: "dismissed" });
   expect(await reopen(2, card.id, made!)).toEqual(back);
   expect(todos.get(card.id).status).toBe("dismissed");
+});
+
+it("keeps separate dismissal and Undo receipts after 128 more actions and a cold restart", async () => {
+  const { actionReceipts, counts } = memoryActionReceipts();
+  const owner = "studio", created = Date.now();
+  const caller = { owner, receipts: "phone", allows: () => true };
+  const effects: string[] = [];
+  const open = () => new ConnectActions({
+    actionReceipts,
+    index: async () => ({ threads: [{ id: thread.id, source: backend }] }),
+    todos: {
+      resolve: async ({ id, status }: { id: string; status: string }) => {
+        effects.push(id + ":" + status);
+        return { updatedAt: 10 + effects.length };
+      },
+    },
+  } as unknown as ConnectActionsPort, () => {});
+  const live = open();
+  const dismiss = await todoResolveDispatch(owner, thread, requestId(1), created, "card", 10);
+  const undo = await todoReopenDispatch(owner, thread, requestId(2), created, "card", 11);
+  const send = async (handler: ConnectActions, request: typeof dismiss) =>
+    madeRevision(await handler.command("todo.resolve", true, request, caller));
+  expect(await send(live, dismiss)).toBe(11);
+  expect(await send(live, undo)).toBe(12);
+  expect(effects).toEqual(["card:dismissed", "card:open"]);
+  for (let i = 0; i < 128; i++) {
+    const other = await todoResolveDispatch(owner, thread, requestId(3 + i), created, "other-" + i, 10);
+    expect(await send(live, other)).toBe(13 + i);
+  }
+  const cold = open();
+  for (const handler of [live, cold]) {
+    expect(await send(handler, undo)).toBe(12);
+    expect(await send(handler, dismiss)).toBe(11);
+    expect(effects).toHaveLength(130);
+  }
+  const lookup = (request: typeof dismiss, scope = caller) => cold.command("todo.resolve", false,
+    tuple("todo.resolve", owner, request.get(3), request.get(6)), scope);
+  await expect(lookup(undo, { ...caller, allows: () => false })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  await expect(lookup(undo, { ...caller, receipts: "other" })).rejects.toMatchObject({ code: E.ERR_RESOURCE_NOT_FOUND });
+  expect(madeRevision(await lookup(dismiss))).toBe(11);
+  expect(madeRevision(await lookup(undo))).toBe(12);
+  expect(counts).toEqual({ reads: 3 * 130 + 4 + 3, writes: 2 * 130 });
 });
 
 it.each(places)("says why a dismissal on %s cannot be taken back", async (_, behind) => {
