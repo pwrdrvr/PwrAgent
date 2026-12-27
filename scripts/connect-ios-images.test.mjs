@@ -1045,6 +1045,22 @@ it("keeps a converted paste in its own draft after the person leaves the thread"
   await page.ready(composer, 1);
 });
 
+it("sends a first message of photos alone from the offer that is made when its thread was left", async () => {
+  const net = await network();
+  const page = await launch(net);
+  const message = await page.newThread();
+  page.paste(message, { files: [png(1), png(2)] });
+  await page.ready(form, 2);
+  start(page).click();
+  await vi.waitFor(() => expect(page.$("#detail").hidden).toBe(false), { timeout: 5000, interval: 1 });
+  expect(net.studio.turns).toEqual([]);
+  page.$("#back").click();
+  await vi.waitFor(() => expect(page.$("#toast")?.textContent).toContain("wasn’t sent yet"), 5000);
+  page.$("#toast button").click();
+  await said(page, "Sent");
+  expect(net.studio.turns).toEqual([{ thread: "new-1", text: "", images: [1, 2] }]);
+});
+
 it("sends a new thread’s images only once this iPhone can give them back", async () => {
   const net = await network();
   const { stage } = net.studio.port.images;

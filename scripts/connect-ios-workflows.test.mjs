@@ -158,6 +158,16 @@ it("does not take a card away from under a finger when another one changes", asy
   expect(ran(fleet, 0, "todo.resolve")).toHaveLength(1);
 });
 
+it("shows a thread's new name on its to-do, which did not change itself", async () => {
+  const { fleet, tick, tab, card } = await phone();
+  await tab("Attention");
+  const [box] = fleet.machines;
+  box.todos[0].threadTitle = "Round the totals once";
+  fleet.touch(box, box.threads[0]);
+  await tick(6000);
+  expect(card("Merge the checkout fix", "Studio").textContent).toContain("Round the totals once");
+});
+
 it("does not leave a card stuck when its list cannot be read again", async () => {
   const { fleet, tick, tab, card, press } = await phone();
   await tab("Attention");

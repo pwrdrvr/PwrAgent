@@ -457,7 +457,8 @@ async function carry(host: Computer, item: Pending) {
 
 /** A new thread's first message waits. By the time of the tap, it can have gone from the thread itself. */
 function notSent(host: Computer, thread: Thread, text: string) {
-  const waits = () => drafts.get(route(host, thread)) === text;
+  // Photos alone leave no draft text.
+  const waits = () => (drafts.get(route(host, thread)) ?? "") === text;
   toast("Your first message wasn’t sent yet.", { action: { label: "Send", run: () => connect(host, thread, undefined, undefined, waits() ? text : undefined) }, warn: true });
 }
 
@@ -2095,7 +2096,8 @@ function openDashboard(returnTo?: ReviewReturn) {
   const todoFacts = (todo: ConnectTodo) => {
     const owner = byHost.get(todo.host), review = about(todo)?.pr;
     return [
-      todo.host.id, todo.remote, todo.remote && owner?.window?.owners.get(todo.remote)?.access, labelOf(todo), todo.id, todo.updatedAt, todo.error, todo.running,
+      todo.host.id, todo.remote, !todo.remote || (owner?.window?.owners.get(todo.remote) ?? { access: -1 }).access, labelOf(todo),
+      todo.title, todo.detail, todo.threadTitle, todo.project, todo.action?.label, todo.id, todo.updatedAt, todo.error, todo.running,
       owner?.viewerGen ?? 0, owner?.viewer?.scopes ?? 0, todo.items.map(s => [s.id, s.checked]), review && mergeState(review),
     ];
   };

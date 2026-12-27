@@ -324,11 +324,13 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
   }
 
   return {
-    load(cursor?: string | Uint8Array) {
+    async load(cursor?: string | Uint8Array) {
       // The next page is the one after what is on screen, however often a
       // change comes first. Pages between that are not current are read on the way.
       const shown = port.retained();
       if (cursor && live && shown && cursor === view?.next) {
+        // Asked for already. It goes on by itself when the changes let it.
+        if (settling && depth > shown.depth) return;
         depth = Math.max(depth, shown.depth + 1);
         settling = 0;
       }

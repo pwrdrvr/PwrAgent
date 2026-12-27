@@ -169,6 +169,18 @@ it("takes every row of a computer that no longer shares its threads at once, bel
   gateway.whole();
 });
 
+it("does not start over for each request for a page that it is waiting to read", async () => {
+  const gateway = await scrolled(1);
+  gateway.more();
+  gateway.reads = [];
+  // A short filtered list asks for more each time it is drawn.
+  for (let i = 0; i < 100; i++) { gateway.touch(i); gateway.more(); await vi.advanceTimersByTimeAsync(100); }
+  expect(gateway.reads.length).toBeLessThan(15);
+  await gateway.quiet();
+  gateway.whole();
+  expect(gateway.shown.items.size).toBe(size * 2);
+});
+
 it("comes back whole when the link drops between a change and the pages below it", async () => {
   const gateway = await scrolled(3);
   gateway.touch(5);
