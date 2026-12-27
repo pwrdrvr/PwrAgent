@@ -128,7 +128,8 @@ async function replay(steps, scheduler) {
         await advance();
         expected = expected.filter(({ picture }) => picture);
         for (const { url } of draft.list) urls.delete(url);
-        draft = new DraftImages(store, durable);
+        draft = new DraftImages(store);
+        draft.reopen(durable);
         void draft.load();
       }
       if (step.kind === "send" && started && draft.count && !draft.waiting) {

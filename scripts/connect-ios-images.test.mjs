@@ -9,6 +9,7 @@ import { phoneOptions } from "../packages/federation/src/pwf3-transport/connect-
 import { WireErrorCode } from "../packages/shared/src/contracts/pwf3";
 import { tuple } from "../packages/federation/src/pwf3-navigation/wire";
 import { Session } from "../packages/federation/src/pwf3-transport/session";
+import { savedStore } from "./ios-saved-fixture.mjs";
 import { ConnectImages, ImageRefusal } from "../apps/desktop/src/main/federation/connect-images";
 import { connectOwnerPort } from "../apps/desktop/src/main/federation/connect-owner";
 import { phoneIdentity } from "../apps/desktop/src/main/__tests__/helpers/connect-phone";
@@ -232,7 +233,11 @@ async function launch(net, { frame, version } = {}) {
     }
     posted.push(message);
     if (action === "read") return slot === "hosts" ? JSON.stringify([host]) : keychain.get(slot) ?? "";
-    if (action === "readLocal") return keychain.get("local." + slot) ?? "";
+    if (message.saved) return net.saved?.handle(message) ?? "";
+    if (action === "readLocal") {
+      if (net.refuses?.("readLocal")) throw new Error("protected-data-unavailable");
+      return keychain.get("local." + slot) ?? "";
+    }
     if (action === "write") keychain.set(slot, data);
     if (action === "writeLocal") keychain.set("local." + slot, data);
     if (action === "public") return user.key.toString("base64");
@@ -742,6 +747,58 @@ it("keeps a draft’s images across a restart of the app, for its own thread onl
   await said(page, "Sent");
   expect(net.studio.turns).toEqual([{ thread: "same", text: "Later", images: [1, 2] }]);
   await vi.waitFor(() => expect(net.files.size).toBe(1));
+});
+
+/** The app ends in a thread with text and two images unsent, and starts there again. */
+async function reopened(net) {
+  net.studio.threads.push("other");
+  net.saved = savedStore();
+  let page = await launch(net);
+  let editor = await page.thread("other on " + gatewayId);
+  page.paste(editor, { files: [png(3)] });
+  await page.ready(composer, 1);
+  page.$("#back").click();
+  editor = await page.thread("same on " + gatewayId);
+  page.paste(editor, { files: [png(1), jpeg(2)] });
+  await page.ready(composer, 2);
+  page.type(editor, "Later");
+  Object.defineProperty(page.window.document, "hidden", { configurable: true, value: true });
+  page.window.document.dispatchEvent(new page.window.Event("visibilitychange"));
+  await vi.waitFor(() => expect(net.keychain.get("local." + gatewayId)).toContain("Later"));
+  await vi.waitFor(() => expect(net.saved.handle({ saved: "read", pairing: "app", key: "app" })).toContain("same"));
+  return () => launch(net);
+}
+
+it("keeps a draft’s images when the app starts again in its thread", async () => {
+  const net = await network(), start = await reopened(net);
+  const stored = net.keychain.get("local." + gatewayId);
+  const page = await start(), editor = page.$("footer textarea");
+  await vi.waitFor(() => expect(editor.value).toBe("Later"));
+  // The text is never there without them, or Send would leave them behind.
+  expect(page.shots(composer)).toHaveLength(2);
+  await page.ready(composer, 2);
+  // Reading them is no change, and must not save while the rest is still being read.
+  expect(net.keychain.get("local." + gatewayId)).toBe(stored);
+  await vi.waitFor(() => expect(page.$("#send").getAttribute("aria-disabled")).toBe("false"));
+  page.$("#send").click();
+  await said(page, "Sent");
+  expect(net.studio.turns).toEqual([{ thread: "same", text: "Later", images: [1, 2] }]);
+  await vi.waitFor(() => expect(net.files.size).toBe(1));
+});
+
+it("does not open a composer over drafts that it could not read", async () => {
+  const net = await network(), start = await reopened(net);
+  net.unreachable = true;
+  net.refuses = action => action === "readLocal";
+  const page = await start();
+  await vi.waitFor(() => expect(page.$("#detail-title").textContent).toBe("same on " + gatewayId));
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(page.$("footer").hidden).toBe(true);
+  net.unreachable = false;
+  net.refuses = undefined;
+  await vi.waitFor(() => expect(page.$("footer").hidden).toBe(false), 5000);
+  expect(page.$("footer textarea").value).toBe("Later");
+  await page.ready(composer, 2);
 });
 
 it.each([

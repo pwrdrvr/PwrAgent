@@ -455,7 +455,7 @@ async function readLocal(host: Computer) {
     for (const [key, text] of entries) drafts.set(key, text);
     const images: [string, StoredImage[]][] = local.images ?? [];
     for (const [key, stored] of images) {
-      if (JSON.parse(key)[0] === host.id) draftImages.set(key, new DraftImages(imageStore(host), stored));
+      if (JSON.parse(key)[0] === host.id) imagesOf(host, key).reopen(stored);
     }
   }
   localReady.add(host);
@@ -4745,7 +4745,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     }
     paintLink();
     await loadLocal(host).catch(() => {});
-    if (signal.aborted || denied || connected) return;
+    // An empty composer over drafts that could not be read would save over them.
+    if (signal.aborted || denied || connected || !localReady.has(host)) return;
     connected = true;
     editor.value = drafts.get(draftKey(selected!)) ?? "";
     updateSend();
