@@ -43,7 +43,11 @@ import { hideToast, toast } from "./toast";
 import { mergeState, renderTodoCard, reviewFor } from "./todo-card";
 import { followStart, LaunchControls, launchState, launchValues, lostAnswer, lostMisses, Pick, pickModel, pickSetting, type LaunchPicks, type LaunchPlace } from "./launch";
 import { ModelPicker } from "./model-picker";
-import { rememberRecent, storedRecents, type Recent } from "./recents";
+import { recentRows, rememberRecent, storedRecents, type Recent } from "./recents";
+import { appFacts, type PhoneApp } from "./build";
+import { failure, type ConnectionState, type Problem, type SavedSignIn } from "./connection-facts";
+import { applyTextSize, openingPicks, PreferenceStore } from "./preferences";
+import { SettingsScreen, type SettingsPage, type SettingsPort } from "./settings";
 import { decodeLaunchTargets, decodeTodos, refusalText, type ConnectLaunchOptions, type ConnectLaunchTargets, type ConnectTodo } from "./todos";
 import { keychainItemBytes, PendingReplies, PendingRepliesFull, type Pending } from "./pending-replies";
 
@@ -52,6 +56,8 @@ type Cursor = string | Uint8Array;
 
 declare global {
   interface Window {
+    /** What Swift says before this client runs. */
+    phoneApp?: PhoneApp;
     webkit: { messageHandlers: { phone: { postMessage(body: Record<string, string>): Promise<string> } } };
     pairPhone(url: string): Promise<void>;
     storageAvailable(): void;
@@ -67,6 +73,10 @@ declare global {
 function vault(action: string, slot: string, data = "", extra: Record<string, string> = {}) {
   return window.webkit.messageHandlers.phone.postMessage({ action, slot, data, ...extra });
 }
+
+const preferences = new PreferenceStore(window.phoneApp?.preferences,
+  json => window.webkit.messageHandlers.phone.postMessage({ action: "writePreferences", data: json }));
+applyTextSize(preferences.current.text);
 
 const from64 = (data: string) => Uint8Array.from(atob(data), character => character.charCodeAt(0));
 const to64 = (bytes: Uint8Array) => {
@@ -226,7 +236,8 @@ type LastPlace = {
   tab: Exclude<Tab, "Settings">; scope: string; filter: string; project: string; scroll: number;
   thread?: { host: string; thread: Thread; returnTo?: SavedReturn };
   review?: SavedReturn;
-  settings?: true;
+  /** Builds before the pages had names saved only that Settings was open. */
+  settings?: SettingsPage | true;
 };
 /** Save where the person is. The next start of the app opens there. */
 function keepPlace() {
@@ -250,10 +261,12 @@ type ActiveDashboard = {
   /** Open the sheet, unless no computer can take a new thread just now. */
   newThread(): boolean;
   reopenReview(target: ReviewReturn): void;
-  openSettings(): void;
+  openSettings(page?: SettingsPage): void;
   openInbox(from: InboxReturn): void;
   /** The inbox of one computer, whichever list is on screen. */
   inboxRoute(host: Computer, remote?: string): InboxRoute | undefined;
+  /** Start again without a computer that is no longer paired. */
+  forgotten(host: Computer): void;
   dismissControls(): void;
   /** Its clock stood still while the app was away. */
   refreshAges(): void;
@@ -282,9 +295,14 @@ const draftImages = new Map<string, DraftImages>();
 // What new threads started with, by the paired computer each went through.
 const recents = new Map<string, Recent[]>();
 const receipts = new WeakMap<Computer, PendingReplies>();
+/** Pairings this run forgot. What was still on its way for one must not save it again. */
+const forgotten = new WeakSet<Computer>();
+/** Keep something in the Keychain for a computer, unless it was forgotten meanwhile. */
+const keep = (host: Computer, action: string, data: string, extra?: Record<string, string>) =>
+  forgotten.has(host) ? Promise.resolve("") : vault(action, host.id, data, extra);
 function replies(host: Computer) {
   let store = receipts.get(host);
-  if (!store) receipts.set(host, store = new PendingReplies(host, vault));
+  if (!store) receipts.set(host, store = new PendingReplies(host, (action, _slot, data = "") => keep(host, action, data)));
   return store;
 }
 type NewThreadDraft = {
@@ -296,6 +314,8 @@ type NewThreadDraft = {
   };
   /** Explicit settings follow the provider. Project settings stay on their computer. */
   picks?: Map<string, LaunchPicks>;
+  /** The picks that a preference filled in. They are nobody's choice, so another computer fills them in again. */
+  seed?: LaunchPicks;
   places?: Map<string, LaunchPlace>;
   /** A refused default must be replaced on that computer before starting there. */
   refused?: { owner: string; backend: string; defaults: LaunchPicks };
@@ -441,6 +461,7 @@ function loadLocal(host: Computer) {
 
 async function readLocal(host: Computer) {
   const raw = await vault("readLocal", host.id);
+  if (forgotten.has(host)) return;
   const local = raw ? JSON.parse(raw) : undefined;
   if (local?.device === host.device) {
     const name = safeName(local.ownerName, host.id);
@@ -463,7 +484,7 @@ async function readLocal(host: Computer) {
 
 function imageStore(host: Computer): ImageStore {
   return {
-    write: (image, bytes) => vault("writeImage", host.id, to64(bytes), { image }),
+    write: (image, bytes) => keep(host, "writeImage", to64(bytes), { image }),
     async read(image) {
       const data = await vault("readImage", host.id, "", { image });
       return data ? imageBytes(data) : undefined;
@@ -592,7 +613,7 @@ function saveLocal(host: Computer) {
   // Mirror Vault.write's UTF-8 limit. A display cache must never take
   // space needed by watches, draft edits or delivery transitions.
   if ((ownerName || recent?.length) && new TextEncoder().encode(data).byteLength > keychainItemBytes) data = JSON.stringify(local);
-  return vault("writeLocal", host.id, data);
+  return keep(host, "writeLocal", data);
 }
 
 function setDraft(key: string, value: string) {
@@ -617,6 +638,21 @@ function changeDraft(host: Computer, key: string, value: string) {
   if (before !== drafted(key)) activeDashboard?.receiptsChanged(host);
   clearTimeout(dirtyLocal.get(host));
   dirtyLocal.set(host, setTimeout(() => void saveLocal(host).catch(storageFailure), 400));
+}
+
+/**
+ * Let Return send this message, if the person prefers that. Shift-Return and
+ * an unfinished word never do. WebKit ends a composition before the key that
+ * ended it, and only that key's code of 229 still tells.
+ */
+function returnSends(field: HTMLTextAreaElement, run: () => void) {
+  const sends = preferences.current.enter === "send";
+  field.enterKeyHint = sends ? "send" : "enter";
+  field.onkeydown = !sends ? null : event => {
+    if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    run();
+  };
 }
 
 function flushDrafts() {
@@ -836,7 +872,7 @@ type Owner = {
   window?: GatewayWindow;
   observations: Map<string, Observation>;
   host: Computer;
-  state: "Connecting" | "Catching up" | "Live" | "Offline" | "Sign in" | "Identity changed" | "Storage unavailable" | "Access removed";
+  state: ConnectionState;
   items: Map<string, Work>;
   todos?: ConnectTodo[];
   loadTodos?: () => Promise<void>;
@@ -861,10 +897,23 @@ type Owner = {
   reconnect?: () => void;
   retry?: () => void;
   drop?: () => void;
+  /** End this connection and make a new one now. With the person there, Access may ask them to sign in. */
+  redial?: (interactive?: boolean) => void;
   deny?: () => void;
 };
 
-let tab: Exclude<Tab, "Settings"> = "Threads";
+/**
+ * What Settings says of a computer's connection. It is kept for this run of
+ * the app, across the list being closed and opened again.
+ */
+const connections = new WeakMap<Computer, { since?: number; until?: number; problem?: Problem }>();
+function connectionOf(host: Computer) {
+  let entry = connections.get(host);
+  if (!entry) connections.set(host, entry = {});
+  return entry;
+}
+
+let tab: Exclude<Tab, "Settings"> = preferences.current.opens === "last" ? "Threads" : preferences.current.opens;
 let scope = "All";
 let filter = "";
 const dock = byId("dock");
@@ -982,12 +1031,12 @@ function openDashboard(returnTo?: ReviewReturn) {
     begin("PwrAgent Mobile");
     content.append(element("h1", "Pair a computer"), element("p", "See your work across computers. Your agents and repositories stay on each computer."));
     invitation();
+    content.append(button("Settings", () => openSettingsAlone(), "notice"));
     return;
   }
   const signal = begin(tab);
   let selection = "";
   let picker: HTMLSelectElement | undefined;
-  let settingsOpen = false;
   let autoFillWaves = 0;
   if (filter && !computers.some(host => host.id === filter || dashboard.range(host).window?.owners.has(filter))) filter = "";
   const owners: Owner[] = computers.map(host => {
@@ -1289,7 +1338,8 @@ function openDashboard(returnTo?: ReviewReturn) {
       draft.owner = draft.backend = draft.project = undefined;
     }
     let selected = (kept ? eligible.find(target => target.id === draft.owner) : undefined)
-      ?? (filter ? eligible.find(target => target.id === filter) : undefined) ?? eligible[0]!;
+      ?? (filter ? eligible.find(target => target.id === filter) : undefined)
+      ?? eligible.find(target => target.id === preferences.current.computer?.id) ?? eligible[0]!;
     const missing = !!draft.owner && selected.id !== draft.owner;
     draft.owner ??= selected.id;
     newThreadForm.replaceChildren();
@@ -1429,7 +1479,8 @@ function openDashboard(returnTo?: ReviewReturn) {
     const placeKey = () => JSON.stringify([selected.id, projectSelect.value]);
     const placeOf = (): LaunchPlace => draft.places?.get(placeKey()) ?? {};
     const putPlace = (place: LaunchPlace) => { (draft.places ??= new Map()).set(placeKey(), { ...placeOf(), ...place }); };
-    const picksOf = (): LaunchPicks => draft.picks?.get(backend) ?? {};
+    // A person's own default opens every provider, until they pick for that one.
+    const picksOf = (): LaunchPicks => draft.picks?.get(backend) ?? openingPicks(preferences.current, provider()?.launch?.access);
     const choose = (picks: LaunchPicks) => { (draft.picks ??= new Map()).set(backend, picks); };
     const provider = () => cachedTargets?.backends.find(({ id }) => id === backend);
     const reachable = () => !!selected.owner.viewer
@@ -1456,6 +1507,7 @@ function openDashboard(returnTo?: ReviewReturn) {
         cachedTargets!.projects.find(({ key }) => key === projectSelect.value), retry ?? placeOf());
     };
     promptInput.oninput = typed;
+    returnSends(promptInput, () => { if (!submitBtn.disabled) submitBtn.click(); });
 
     const outdated = () => imagesNeedUpdate(selected.owner.host, selected.owner.viewer, selected.remote,
       selected.owner.window?.owners.get(selected.remote ?? ""), selected.name);
@@ -1569,7 +1621,17 @@ function openDashboard(returnTo?: ReviewReturn) {
       const opens = targets.backends.find(b => b.id === targets.defaultBackend) ?? targets.backends[0];
       const last = draft.request ?? draft.refused;
       const attempted = last?.owner === selected.id && last.backend;
-      backend = !targets.backends.length ? "" : (userPickedBackend && backend) || (mine && draft.backend) || attempted || opens!.id;
+      const asked = (userPickedBackend && backend) || (mine && draft.backend) || attempted;
+      backend = !targets.backends.length ? "" : asked || opens!.id;
+      // A sheet opens on what this iPhone last started with, if the person prefers that.
+      // That is asked again each time, until the person has picked something.
+      if (draft.seed && [...draft.picks?.values() ?? []].every(picks => picks === draft.seed)) draft.picks = undefined;
+      const recent = !asked && !draft.picks?.size && preferences.current.model === "recent"
+        ? recentRows([...recents.values()].flat(), targets.backends)[0] : undefined;
+      if (recent) {
+        backend = recent.backend.id;
+        choose(draft.seed = { ...picksOf(), ...recent.picks });
+      }
       void askImages().catch(() => {});
       if (!backend) {
         errorNode.hidden = false;
@@ -1828,25 +1890,52 @@ function openDashboard(returnTo?: ReviewReturn) {
     content.removeEventListener("scroll", nearEnd);
   }, { once: true });
 
-  function closeSettings() {
-    if (!settingsOpen) return;
-    settingsOpen = false;
-    popView();
-  }
+  const settingsScreen = new SettingsScreen({
+    ...settingsPort,
+    computers: () => owners.map(owner => {
+      const { host, viewer } = owner, { since, until, problem } = connectionOf(host);
+      return {
+        id: host.id, name: displayName(host), hostname: host.hostname, team: host.team,
+        phone: host.device.slice(0, 8), key: host.key.slice(0, 6),
+        connection: {
+          state: owner.state, until, problem,
+          // A viewer is an authenticated session. Nothing else is one.
+          session: viewer && since !== undefined
+            ? { since, scopes: viewer.scopes, connect: viewer.connect ?? 0, navigation: viewer.navigation ?? 0 } : undefined,
+        },
+      };
+    }),
+    others(id) {
+      const { host, window } = owners.find(owner => owner.host.id === id)!;
+      return window && [...window.owners].map(([id, remote]) => ({
+        id, owner: remote, paired: !!pairedWith(owners, id), name: nameOf(host, id),
+      }));
+    },
+    push(name, previous, backLabel, page) {
+      const view = pushView(name, previous, backLabel);
+      openView = { place: () => ({ settings: page }) };
+      keepPlace();
+      return view;
+    },
+    leave: () => popView(),
+    launchable: () => launchTargets(),
+    showThreads(id) {
+      show("Threads", { scope: "All", filter: id });
+    },
+    forget: id => forgetComputer(owners.find(owner => owner.host.id === id)!.host),
+    signIn: id => owners.find(owner => owner.host.id === id)?.redial?.(true),
+    async signOut(id) {
+      await vault("signOut", id);
+      owners.find(owner => owner.host.id === id)?.redial?.();
+    },
+    reconnect: id => owners.find(owner => owner.host.id === id)?.redial?.(),
+  });
 
-  function openSettings() {
-    if (settingsOpen) return;
+  function openSettings(page?: SettingsPage) {
+    if (settingsScreen.open) return;
     rememberView();
     if (reviewView) leaveReview(false);
-    settingsOpen = true;
-    const viewSignal = pushView("Settings", closeSettings, "‹ " + tab);
-    openView = { place: () => ({ settings: true }) };
-    keepPlace();
-    viewSignal.addEventListener("abort", () => { settingsOpen = false; }, { once: true });
-    settings(owners, viewSignal, id => {
-      closeSettings();
-      show("Threads", { scope: "All", filter: id });
-    });
+    settingsScreen.show(page);
   }
 
   function show(next: Exclude<Tab, "Settings">, choice = dashboard.choice(next), top = false, saveCurrent = true) {
@@ -1856,7 +1945,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     autoFillWaves = 0;
     if (saveCurrent && !top) rememberView();
     if (reviewView) leaveReview();
-    if (settingsOpen) closeSettings();
+    if (settingsScreen.open) popView();
     tab = next;
     scope = choice.scope;
     filter = choice.filter;
@@ -1894,7 +1983,7 @@ function openDashboard(returnTo?: ReviewReturn) {
   for (const node of dock.querySelectorAll<HTMLButtonElement>("[data-tab]")) {
     node.onclick = () => {
       const next = node.dataset.tab as Exclude<Tab, "Settings">;
-      if (tab !== next || reviewView || settingsOpen) show(next);
+      if (tab !== next || reviewView || settingsScreen.open) show(next);
     };
   }
 
@@ -2090,6 +2179,14 @@ function openDashboard(returnTo?: ReviewReturn) {
       flushReceipts();
     },
     flushReceipts,
+    forgotten(host) {
+      if (!byHost.has(host)) return;
+      const inSettings = settingsScreen.open;
+      // A thread opened meanwhile stays open over the list.
+      if (!inSettings && !detailPane.hidden) return this.purge(host);
+      home();
+      if (inSettings) activeDashboard?.openSettings();
+    },
     purge(host, threadKey) {
       const owner = byHost.get(host);
       if (!owner) return;
@@ -2304,12 +2401,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       followReview(reviewView);
       drawReviewTodo();
     }
-    if (settingsOpen) {
-      settings(owners, detailLifetime.signal, id => {
-        closeSettings();
-        show("Threads", { scope: "All", filter: id });
-      });
-    }
+    settingsScreen.update();
     title.textContent = tab;
     for (const node of dock.querySelectorAll<HTMLButtonElement>("[data-tab]")) {
       if (node.dataset.tab === tab) node.setAttribute("aria-current", "page");
@@ -2599,7 +2691,7 @@ function openDashboard(returnTo?: ReviewReturn) {
         empty = label + (filter && name ? " on " + name : " right now") + ".";
       }
       if (empty) nodes.push(element("p", empty));
-      if (removed) nodes.push(button("Open Settings", openSettings));
+      if (removed) nodes.push(button("Open Settings", () => openSettings()));
     }
     if (older) {
       lookOlder.textContent = looking ? "Looking through older threads…" : "Look through older threads";
@@ -2903,7 +2995,26 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
     }
   };
   signal.addEventListener("abort", () => { clearTimeout(retry); clearTimeout(update); clearLoadRetry(); });
-  async function dial() {
+  signal.addEventListener("abort", () => ended(), { once: true });
+  const connection = connectionOf(host);
+  /** A session ended. Say until when it was there. */
+  function ended() {
+    if (connection.since === undefined) return;
+    connection.since = undefined;
+    connection.until = Date.now();
+  }
+  let stop: (() => void) | undefined;
+  owner.redial = interactive => {
+    // A connection that is being made has nothing to end, and cannot be made twice.
+    if (signal.aborted || owner.state === "Connecting") return;
+    stop?.();
+    clearTimeout(retry);
+    owner.reconnect = owner.retry = undefined;
+    owner.state = "Connecting";
+    render();
+    supervisor.enqueue(() => dial(interactive));
+  };
+  async function dial(interactive = false) {
     if (signal.aborted) return;
     const socket = new PhoneSocket(host, signal);
     let stopped = false, dirty = false;
@@ -2920,9 +3031,11 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
       owner.updated = owner.lastSeen = owner.coverage = undefined;
       owner.depth = 0;
     }
-    function offline(state: Owner["state"] = "Offline") {
+    function offline(state: Owner["state"] = "Offline", reason?: string) {
       if (signal.aborted || stopped) return;
       stopped = true;
+      ended();
+      if (reason) connection.problem = { at: Date.now(), reason };
       clearTimeout(update);
       update = undefined;
       clearLoadRetry();
@@ -2981,6 +3094,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
       }, 650);
     }
 
+    stop = () => offline();
     async function load(cursor?: Cursor) {
       const viewer = owner.viewer;
       if (signal.aborted || stopped || !viewer) return;
@@ -3040,7 +3154,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
         if (!cursor) void owner.loadTodos?.();
       } catch (error) {
         if (signal.aborted || stopped) return;
-        if (accessDenied(error)) return offline("Access removed");
+        if (accessDenied(error)) return offline("Access removed", failure(error));
         const expired = !!cursor && error instanceof ReadError && error.code === WireErrorCode.ERR_CURSOR_EXPIRED;
         owner.issue = !cursor ? "refresh" : expired ? "expired" : "more";
         if (owner.issue === "more" || owner.issue === "refresh") {
@@ -3078,28 +3192,41 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
     try {
       key = await vault("public", host.id);
       if (signal.aborted || stopped) return;
-      if (token(key) !== host.device) return offline("Identity changed");
+      if (token(key) !== host.device) return offline("Identity changed", "identity");
       // Keep an unreadable vault inside this owner's retry boundary. Never
       // allow edits until its existing drafts and watches are loaded.
       await loadLocal(host);
-    } catch { return offline("Storage unavailable"); }
+    } catch { return offline("Storage unavailable", "storage"); }
     try {
       if (signal.aborted || stopped) return;
-      if (!await socket.open(false)) return offline("Sign in");
+      // The system's sign-in sheet hides this page. Keep the list running under it.
+      if (interactive) signingIn = signal;
+      let ready: boolean;
+      try { ready = await socket.open(interactive); }
+      catch (error) {
+        const reason = failure(error);
+        // The person closed the sign-in. After one that worked, the computer can still be out of reach.
+        return offline(interactive && (reason === "cancelled" || reason === "sign-in") ? "Sign in" : "Offline", reason);
+      } finally { if (interactive && signingIn === signal) signingIn = undefined; }
+      if (!ready) return offline("Sign in", "sign-in");
       const viewer = await openViewer(host, {
         socket, key: from64(key), sign: async data => from64(await vault("sign", host.id, to64(data))),
-      }, signal, changed, reason => offline(accessDenied(reason) || socket.removed ? "Access removed" : "Offline"), scopes => {
-        if ((scopes & 3) !== 3) offline("Access removed");
+      }, signal, changed, reason => {
+        if (socket.removed) offline("Access removed", "wire-ERR_PEER_REVOKED");
+        else offline(accessDenied(reason) ? "Access removed" : "Offline", failure(reason));
+      }, scopes => {
+        if ((scopes & 3) !== 3) offline("Access removed", "wire-ERR_SCOPE_DENIED");
         else if (!stopped && !signal.aborted) render();
       });
       if (signal.aborted || stopped) return;
-      if ((viewer.scopes & 3) !== 3) return offline("Access removed");
+      if ((viewer.scopes & 3) !== 3) return offline("Access removed", "wire-ERR_SCOPE_DENIED");
       let pending: ReadonlyMap<string, Pending>;
       try { pending = await readPending(host); }
-      catch { return offline("Storage unavailable"); }
+      catch { return offline("Storage unavailable", "storage"); }
       if (signal.aborted || stopped) return;
       if ((viewer.scopes & 7) === 7) owner.pending = pending;
       owner.viewer = viewer;
+      connection.since = Date.now();
       owner.viewerGen = (owner.viewerGen ?? 0) + 1;
       owner.load = load;
       if ((viewer.navigation ?? 0) >= 5 && viewer.todos >= 1) {
@@ -3168,7 +3295,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
             owner.state = "Catching up";
             render();
           },
-          fail: error => offline(accessDenied(error) ? "Access removed" : "Offline"),
+          fail: error => offline(accessDenied(error) ? "Access removed" : "Offline", failure(error)),
           publish(view, refreshing) {
             const name = safeName(view.name, view.local);
             if (name && ownerNames.get(host) !== name) {
@@ -3217,67 +3344,63 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
         }
         await load();
       }
-    } catch { offline(socket.removed ? "Access removed" : "Offline"); }
-  }
-  supervisor.enqueue(dial);
-}
-
-function settings(owners: Owner[], signal: AbortSignal, browse: (id: string) => void) {
-  if (detailContent.querySelector("#pairing")) {
-    for (const owner of owners) {
-      const label = byId("computer-" + owner.host.id);
-      if (label) {
-        label.textContent = connectionInfo(owner);
-        const name = label.previousElementSibling;
-        if (name) name.textContent = displayName(owner.host);
-      }
+    } catch (error) {
+      if (socket.removed) offline("Access removed", "wire-ERR_PEER_REVOKED");
+      else offline("Offline", failure(error));
     }
-    return;
   }
-  detailContent.replaceChildren();
-  detailContent.append(element("h1", "Computers"));
-  for (const owner of owners) {
-    const host = owner.host;
-    const row = element("div", "", "row");
-    const choose = button("", () => {
-      if (owner.state === "Sign in") connect(host);
-      else browse(host.id);
-    });
-    const info = element("small", connectionInfo(owner));
-    info.id = "computer-" + host.id;
-    const details = host.hostname + " · Key " + host.key.slice(0, 6) + " · Phone " + host.device.slice(0, 8);
-    choose.append(element("span", displayName(host)), info, element("small", details));
-    const forget = async () => {
-      await remember(computers.filter(item => item.id !== host.id));
-      dashboard.forget(host);
-      await saved.forget(host);
-      retainedRemoteNames.delete(host);
-      await vault("forget", host.id);
-      for (const key of watched) if (JSON.parse(key)[0] === host.id) watched.delete(key);
-      for (const key of drafts.keys()) if (JSON.parse(key)[0] === host.id) drafts.delete(key);
-      for (const key of draftImages.keys()) if (JSON.parse(key)[0] === host.id) draftImages.delete(key);
-      recents.delete(host.id);
-      filter = "";
-      if (!signal.aborted) home();
-    };
-    const remove = button("Forget", () => {
-      row.replaceChildren(element("p", displayName(host) + " · " + details), button("Cancel", () => {
-        detailContent.replaceChildren();
-        settings(owners, signal, browse);
-      }),
-      button("Forget and clear drafts, watches and pending reply", () => void forget().catch(storageFailure)));
-    });
-    remove.className = "forget";
-    row.append(choose, remove);
-    detailContent.append(row);
-  }
-  invitation(detailContent);
+  supervisor.enqueue(() => dial());
 }
 
-function connectionInfo(owner: Owner) {
-  const hint = owner.viewer?.navigation === 2 ? " · Update PwrAgent on this computer for current names" : "";
-  return owner.state + hint + (owner.viewer ? ((owner.viewer.scopes & 7) === 7 ? " · Read and reply" : " · Read only") : "")
-    + (owner.issue ? " · list needs refresh" : "");
+/** Delete everything this iPhone keeps for a computer. The computer still lists the phone. */
+async function forgetComputer(host: Computer) {
+  await remember(computers.filter(item => item.id !== host.id));
+  forgotten.add(host);
+  clearTimeout(dirtyLocal.get(host));
+  dirtyLocal.delete(host);
+  dashboard.forget(host);
+  retainedRemoteNames.delete(host);
+  for (const key of watched) if (JSON.parse(key)[0] === host.id) watched.delete(key);
+  for (const key of drafts.keys()) if (JSON.parse(key)[0] === host.id) drafts.delete(key);
+  for (const key of draftImages.keys()) if (JSON.parse(key)[0] === host.id) draftImages.delete(key);
+  recents.delete(host.id);
+  filter = "";
+  // First end its connection. A retry after the deletion would make a new key for it.
+  activeDashboard?.forgotten(host);
+  await saved.forget(host);
+  await vault("forget", host.id);
+  if (preferences.current.computer?.id === host.id) await preferences.set({ computer: undefined });
+}
+
+/** What Settings needs from this client, whichever computers there are. */
+const settingsPort = {
+  behind: () => computers.length ? tab : "Pair",
+  target: detailContent,
+  preferences,
+  app: appFacts(window.phoneApp),
+  invitation,
+  kept(id: string) {
+    const mine = (key: string) => JSON.parse(key)[0] === id;
+    const host = computers.find(item => item.id === id);
+    const written = new Set([...drafts.keys(), ...[...draftImages].flatMap(([key, { count }]) => count ? [key] : [])].filter(mine));
+    return { drafts: written.size, watched: [...watched].filter(mine).length, replies: host ? receipts.get(host)?.items.size ?? 0 : 0 };
+  },
+  async readSignIn(id: string) {
+    const host = computers.find(item => item.id === id)!;
+    return JSON.parse(await vault("accessStatus", id, "", { host: host.hostname, team: host.team })) as SavedSignIn;
+  },
+  copy: (text: string) => window.webkit.messageHandlers.phone.postMessage({ action: "copy", data: text }),
+  storageFailed: storageFailure,
+} satisfies Partial<SettingsPort>;
+
+/** Settings before any computer is paired. */
+function openSettingsAlone() {
+  const nothing = async () => {};
+  new SettingsScreen({
+    ...settingsPort, computers: () => [], others: () => undefined, launchable: () => [], leave: () => popView(),
+    push: pushView,
+    showThreads() {}, signIn() {}, reconnect() {}, forget: nothing, signOut: nothing,
+  }).show();
 }
 
 function invitation(target: HTMLElement = content) {
@@ -3386,7 +3509,8 @@ async function start(attempt = 0) {
   const link = invitationLink;
   invitationLink = undefined;
   if (link) reviewLink(link, true);
-  else if (!last) home();
+  // A chosen lens comes before the place the app was left at.
+  else if (!last || preferences.current.opens !== "last") home();
   // A place that cannot be opened must not keep the app from starting.
   else try { returnTo(last); } catch { home(); }
 }
@@ -3423,7 +3547,7 @@ function returnTo(last: LastPlace) {
   openDashboard(review(last.review));
   const host = last.thread && at(last.thread.host);
   if (host) connect(host, last.thread!.thread, undefined, review(last.thread!.returnTo));
-  else if (last.settings) activeDashboard?.openSettings();
+  else if (last.settings) activeDashboard?.openSettings(last.settings === true ? undefined : last.settings);
 }
 
 window.storageAvailable = () => {
@@ -3533,7 +3657,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   let connected = false, replyScope = false, derived = false;
   // Whether the owner's last page said a turn is running, and what the
   // operator chose for a reply sent meanwhile.
-  let working = false, choice: "steer" | "queue" = "steer";
+  let working = false, choice = preferences.current.delivery;
   // New message rows and streamed growth that arrived while scrolled away.
   let arrived = 0, grew = false;
   let sentClear: ReturnType<typeof setTimeout> | undefined;
@@ -4760,6 +4884,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     fit();
     updateSend();
   };
+  returnSends(editor, () => send.click());
   send.onclick = () => {
     updateSend();
     const reason = blocker();
@@ -5246,6 +5371,8 @@ document.addEventListener("visibilitychange", () => {
     // Storage was closed while the iPhone was locked.
     void saved.flush();
   }
+  // The person can have changed the iPhone's own text size meanwhile.
+  applyTextSize(preferences.current.text);
   activeDashboard?.refreshAges();
   dashboardSupervisor?.resume();
 });

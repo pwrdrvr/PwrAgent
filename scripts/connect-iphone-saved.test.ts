@@ -136,7 +136,7 @@ test("a thread stays through suspension, a lost web process, the end of the app 
 
   const app = join(dir, "ios");
   mkdirSync(app);
-  for (const name of ["Web", "PwrAgent.swift", "Access.swift", "LinkPage.swift", "Photos.swift", "Saved.swift", "Info.plist", "PwrAgent.xcodeproj", "Signing.xcconfig"]) {
+  for (const name of ["Web", "PwrAgent.swift", "Access.swift", "LinkPage.swift", "Photos.swift", "Saved.swift", "Info.plist", "PwrAgent.xcodeproj", "Signing.xcconfig", "bundle-client.sh"]) {
     if (existsSync(resolve(source, name))) cpSync(resolve(source, name), join(app, name), { recursive: true });
   }
   cpSync("apps/desktop/build/icon.icon", join(dir, "desktop/build/icon.icon"), { recursive: true });

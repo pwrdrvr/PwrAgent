@@ -118,7 +118,7 @@ test("a native Paste reaches a new thread and a reply, and a draft survives a re
 
   const app = join(dir, "ios");
   mkdirSync(app);
-  for (const name of ["Web", "PwrAgent.swift", "Access.swift", "LinkPage.swift", "Photos.swift", "Saved.swift", "Info.plist", "PwrAgent.xcodeproj", "Signing.xcconfig"]) {
+  for (const name of ["Web", "PwrAgent.swift", "Access.swift", "LinkPage.swift", "Photos.swift", "Saved.swift", "Info.plist", "PwrAgent.xcodeproj", "Signing.xcconfig", "bundle-client.sh"]) {
     cpSync(resolve("apps/ios", name), join(app, name), { recursive: true });
   }
   cpSync("apps/desktop/build/icon.icon", join(dir, "desktop/build/icon.icon"), { recursive: true });

@@ -202,6 +202,10 @@ function type(text) {
 // aria-disabled is the presentation of a blocked Send. The button itself
 // stays focusable so VoiceOver can read the reason line.
 const sendBlocked = () => document.getElementById("send").getAttribute("aria-disabled") === "true";
+/** Settings lists each paired computer. Its page holds the details. */
+function openComputer(detail, name) {
+  [...detail.querySelectorAll(".set-link")].find(node => node.querySelector(".set-label").textContent === name).click();
+}
 const readOnly = () => document.querySelector("footer").classList.contains("read-only");
 
 const item = (id, role, text, fresh, origin = "message") => ({ kind: "item", turnId: "live", id, role, origin, text, fresh });
@@ -859,9 +863,10 @@ it("schedules only one reconnect when reading the pending receipt fails and clos
 it("shows both the phone identifier for revocation and the computer key", async () => {
   const { detail } = await phone({ device: "ABCDefgh1234".padEnd(43, "A") });
   document.querySelector("#settings").click();
-  expect(detail.textContent).toContain("Phone ABCDefgh");
+  openComputer(detail, "Owner");
+  expect(detail.textContent).toContain("This iPhone’s IDABCDefgh");
   expect(detail.textContent).not.toContain("ABCDefgh1234");
-  expect(detail.textContent).toContain("Key AAAA");
+  expect(detail.textContent).toContain("Computer key AAAA");
 });
 
 it("renames options without detaching the active computer picker or filter buttons", async () => {
@@ -941,7 +946,8 @@ it.each([2, 3])("keeps the verified name offline and replaces it only from a cur
   const { detail, tick, invalidate } = await phone({ navigation, local, write, label: "Mac-Mini.local",
     page: async result => { await gate.promise; return result.set(10, tuple("complete", name)); } });
   document.querySelector("#settings").click();
-  const input = document.getElementById("pairing");
+  openComputer(detail, "Previous");
+  const input = [...detail.querySelectorAll("button")].find(node => node.textContent === "Show its threads");
   input.focus();
   expect(detail.textContent).toContain("Previous");
   gate.resolve();
