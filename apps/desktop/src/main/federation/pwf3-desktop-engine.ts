@@ -1472,7 +1472,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       const retired = (peer: string, link: Session) => ingress(peer) !== link || !capabilities(peer).includes("thread_detail");
       // Re-evaluate sharing on every grant refresh, even if thread
       // detail remains available through the very same gateway.
-      reads.retire(retired, "all");
+      reads.retire(retired, "refresh");
       for (const { session } of links.values()) {
         const pages = nativeLatestPages.get(session.signal);
         if (pages) for (const [id, page] of pages) if (retired(page.peer, session)) pages.delete(id);
@@ -1628,7 +1628,7 @@ function historyWatermark() {
 // watermark only while reads overlap, shared across ephemeral backend objects.
 // A retired read can already have its reply and be waiting on the viewer.
 function nativeHistoryReads(ingress: (peer: string) => Session | undefined) {
-  type Group = { peer: string; link: Session; users: number; watermark: ReturnType<typeof historyWatermark> };
+  type Group = { peer: string; link: Session; users: number; watermark: ReturnType<typeof historyWatermark>; retired?: boolean };
   const groups = new Map<string, Group>();
   const pending = new Map<string, { group: Group; baseline: number; read: ThreadRead }>();
   function forPeer(peer: string, link?: Session): HistoryReads {
@@ -1652,7 +1652,16 @@ function nativeHistoryReads(ingress: (peer: string) => Session | undefined) {
         }
         group.watermark.commit(baseline, cut, !!request.before, group.users > 1);
       };
-      const entry = { group, baseline, read: load(commit) };
+      const read = load(commit).catch((error: unknown) => {
+        // Retirement can race a disconnect on either side of a gateway.
+        // Check the shared promise before any caller retries.
+        if (error instanceof Error && "code" in error && error.code === E.ERR_PEER_DISCONNECTED
+          && (group.retired || !group.watermark.canJoin(baseline))) {
+          throw new CommandError(E.ERR_CURSOR_EXPIRED);
+        }
+        throw error;
+      });
+      const entry = { group, baseline, read };
       if (pending.size < 32) pending.set(id, entry);
       try { return await entry.read; }
       finally {
@@ -1670,9 +1679,16 @@ function nativeHistoryReads(ingress: (peer: string) => Session | undefined) {
   }
   return {
     forPeer,
-    retire(retired: (peer: string, link: Session) => boolean, unshare: "retired" | "all" = "retired") {
-      for (const [key, group] of groups) if (retired(group.peer, group.link)) groups.delete(key);
-      for (const [id, { group }] of pending) if (unshare === "all" || retired(group.peer, group.link)) pending.delete(id);
+    retire(retired: (peer: string, link: Session) => boolean, reason: "stream" | "refresh" = "stream") {
+      for (const [key, group] of groups) {
+        if (!retired(group.peer, group.link)) continue;
+        // A live replacement route permits a fresh RPC. An explicit
+        // stream retirement or loss of access never does.
+        const next = ingress(group.peer);
+        group.retired = reason === "stream" || !next || next === group.link;
+        groups.delete(key);
+      }
+      for (const [id, { group }] of pending) if (reason === "refresh" || retired(group.peer, group.link)) pending.delete(id);
     },
   };
 }
@@ -3309,10 +3325,11 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
           return await current.shareRead(request, commit => this.readNativeThread(current, request, startedAt, commit));
         } catch (error) {
           // A successful old-session reply fails commit with CURSOR_EXPIRED.
-          // Only a transport disconnect can restart on a replacement link.
+          // An owner link or downstream path can change behind the same
+          // gateway. Re-resolve the peer even if our first hop is intact.
           if (moves >= 2 || !(error instanceof Error && "code" in error && error.code === E.ERR_PEER_DISCONNECTED)) throw error;
           const next = this.native();
-          if (!next?.desktopHistory || next.peer !== current.peer || next.sessionSignal === current.sessionSignal) throw error;
+          if (!next?.desktopHistory || next.peer !== current.peer) throw error;
           current = next;
         }
       }

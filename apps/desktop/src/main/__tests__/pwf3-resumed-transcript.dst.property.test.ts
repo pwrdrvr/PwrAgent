@@ -463,6 +463,45 @@ it("restarts a disconnected history RPC on the replacement gateway", async () =>
   expect(graph.legacy).not.toHaveBeenCalled();
 });
 
+it("bounds repeated downstream disconnects by the original read budget", async () => {
+  const graph = await network(true);
+  const clock = createSimulatedClock(Date.now());
+  const monotonic = vi.spyOn(performance, "now").mockImplementation(clock.monotonic);
+  try {
+    const read = vi.spyOn(graph.client.history, "read").mockImplementation(async () => {
+      clock.advance(8000);
+      throw Object.assign(new Error("disconnected"), { code: E.ERR_PEER_DISCONNECTED });
+    });
+    await expect(reader(graph, graph.client).readThread(thread)).rejects.toMatchObject({ code: E.ERR_PEER_DISCONNECTED });
+    expect(read.mock.calls.map(([, budget]) => budget)).toEqual([30000, 22000, 14000]);
+  } finally {
+    monotonic.mockRestore();
+    clock.restore();
+  }
+});
+
+it.each(["owner", "viewer"])("does not restart retired readers when the %s link disconnects", async link => {
+  const graph = await network(true);
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const capture = vi.fn(() => {
+    started.resolve();
+    return release.promise;
+  });
+  Object.assign(graph.owner.reads, { has: () => true, get: capture });
+  const readers = Promise.allSettled([graph.backend.readThread(thread), graph.openBackend().readThread(thread)]);
+  await started.promise;
+  graph.viewer.engine.retireReads("owner");
+  if (link === "owner") await graph.relinkOwner();
+  else await graph.reconnect();
+  release.resolve();
+  for (const result of await readers) {
+    expect(result).toMatchObject({ status: "rejected", reason: { code: E.ERR_CURSOR_EXPIRED } });
+  }
+  expect(capture).toHaveBeenCalledOnce();
+  expect(graph.legacy).not.toHaveBeenCalled();
+});
+
 it("keeps identical thread and turn IDs separate across two owners on a gateway session", async () => {
   const graph = await network(true);
   const { owner, gateway, viewer } = graph;
