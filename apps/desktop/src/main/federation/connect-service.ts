@@ -29,6 +29,7 @@ import { connectCompatibilityDetail, connectGatewayReadiness, connectReadinessDe
 import { ConnectReads } from "./connect-reads";
 import { getConnectOwner } from "./owner-access";
 import { Pwf3IdentityKeyStore } from "./pwf3-identity-key-store";
+import { observePhonePipe } from "./pwf3-quic-upgrade";
 
 const log = getMainLogger("pwragent:federation-connect");
 
@@ -452,9 +453,10 @@ class ManagedConnect {
     getConnectOwner().setPhoneIngress({
       tag: phoneGatewayTag(identity.key),
       keys: () => open() ? this.pins.map(pin => pin.id.slice("device-".length)) : [],
-      answer: (key, join, attempt) => {
+      answer: (key, join, attempt, quic) => {
         relay ??= new PhoneRelay({
           ...options(), signal,
+          observePipe: observePhonePipe,
           local: {
             pairing: () => false, observe: () => {}, subscribe: this.subscribe,
             pins: () => {
@@ -463,7 +465,7 @@ class ManagedConnect {
             },
           },
         });
-        return relay.answer(key, join, attempt);
+        return relay.answer(key, join, attempt, quic);
       },
     });
     const timer = setInterval(() => {

@@ -15,6 +15,8 @@ interface Room {
   createdAt: number;
   endedReason: EndReason | null;
   sockets: Map<string, WebSocket>;
+  /** Binary frames that this service saw. */
+  frames: number;
 }
 
 /** What the service refuses to carry. */
@@ -102,7 +104,7 @@ export async function fakePwrDrvrConnect() {
       if (!named(capabilities)) return undefined;
       if (!view(targetDeviceId, self.id).online) return { refused: { status: 409, error: "device_offline" } };
       const room: Room = { id: randomBytes(16).toString("hex"), viewer: self.id, host: targetDeviceId, state: "pending",
-        requested: capabilities, granted: [], createdAt: Date.now(), endedReason: null, sockets: new Map() };
+        requested: capabilities, granted: [], createdAt: Date.now(), endedReason: null, sockets: new Map(), frames: 0 };
       rooms.set(room.id, room);
       tell(room.host, { type: "offer", session: session(room, room.host) });
       return session(room, self.id);
@@ -175,8 +177,10 @@ export async function fakePwrDrvrConnect() {
       const peer = () => room.sockets.get(other);
       room.sockets.set(self, connection);
       connection.on("message", (data, binary) => {
-        if (binary) peer()?.send(data, { binary: true });
-        else connection.send("pong");
+        if (binary) {
+          room.frames++;
+          peer()?.send(data, { binary: true });
+        } else connection.send("pong");
       });
       connection.on("close", () => {
         room.sockets.delete(self);

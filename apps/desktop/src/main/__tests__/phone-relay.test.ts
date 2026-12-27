@@ -1,10 +1,16 @@
 import { generateKeyPairSync, sign } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, expect, it, vi } from "vitest";
 import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import WebSocket, { WebSocketServer } from "ws";
 import { openViewer } from "../../../../../packages/federation/relay/viewer";
 import type { Pin } from "@pwragent/federation/pwf3-crypto/index";
+import { openLink, type Link, type SignalChannel } from "@pwragent/federation/pwf3-quic/link-process";
+import { RecordPipe, type PipeOutcome } from "@pwragent/federation/pwf3-quic/record-pipe";
 import { phoneOptions, type ConnectHostOptions } from "@pwragent/federation/pwf3-transport/connect-host";
 import { PhoneRelay } from "@pwragent/federation/pwf3-transport/phone-relay";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
@@ -53,6 +59,7 @@ function gateway(phones: Identity[], scopes = 15n) {
   const connected: Session[] = [];
   const closed: Session[] = [];
   const observed: string[] = [];
+  const pipes: PipeOutcome[] = [];
   const options: ConnectHostOptions & { local: NonNullable<ConnectHostOptions["local"]> } = {
     identity: computer, origin: "null", dashboard: true, signal: stopping.signal, async handle() {},
     connected: session => { connected.push(session); }, closed: session => { closed.push(session); },
@@ -61,7 +68,7 @@ function gateway(phones: Identity[], scopes = 15n) {
       subscribe(refresh) { refreshers.add(refresh); return () => { refreshers.delete(refresh); }; },
     },
   };
-  return { computer, options, relay: new PhoneRelay(options), connected, closed, observed, refreshers, stop: () => stopping.abort(),
+  return { computer, options, relay: new PhoneRelay({ ...options, observePipe: outcome => { pipes.push(outcome); } }), pipes, connected, closed, observed, refreshers, stop: () => stopping.abort(),
     setPins(next: Pin[]) { pins = next; for (const refresh of [...refreshers]) refresh(); } };
 }
 
@@ -174,4 +181,169 @@ it.each(["removed", "revoked", "stopped", "narrowed"] as const)("applies a phone
   expect(host.closed).toEqual([session]);
   await vi.waitFor(() => expect(host.relay.size).toBe(0));
   expect(host.refreshers.size).toBe(0);
+});
+
+const stand = fileURLToPath(new URL("../../../../../packages/federation/src/pwf3-quic/__tests__/fixture-link.mjs", import.meta.url));
+const realLink = process.env.PWR_LINK_BIN;
+const linkOf = (fault?: string) => ({
+  command: (realLink && !fault ? [realLink] : [process.execPath, stand, ...(fault ? [fault] : [])]) as [string, ...string[]], loopback: true,
+});
+
+/** The phone client with a direct link of its own, as the app has it below the page. */
+async function directPhone(host: ReturnType<typeof gateway>, phone: Identity, faults: { gateway?: string; phone?: string } = {}) {
+  const service = await room();
+  const answering = host.relay.answer(phone.name, service.join, signal, linkOf(faults.gateway));
+  const socket = service.dial();
+  socket.on("error", () => {});
+  const stopping = new AbortController();
+  cleanup.push(() => stopping.abort());
+  const over = { relay: 0, notices: [] as number[] };
+  const pipe = new RecordPipe({
+    first: false,
+    relay: (frame, done) => socket.send(frame, { binary: true }, error => { if (!error) done(); }),
+    receive: record => carrier.dispatchEvent(new MessageEvent("message", { data: Uint8Array.from(record).buffer })),
+    broken: () => carrier.close(),
+  });
+  let sending = Promise.resolve();
+  let tell!: (attempt: number, payload: Uint8Array) => void;
+  const allowed = new Promise<void>(resolve => {
+    carrierDirect.ready = send => { tell = send; resolve(); };
+  });
+  const receivers = new Map<number, (payload: Uint8Array) => void>();
+  const carrier = Object.assign(new EventTarget(), {
+    protocol: "pwragent-fed.v3", bufferedAmount: 0, direct: carrierDirect,
+    close() { stopping.abort(); pipe.close(); socket.close(); carrier.dispatchEvent(new Event("close")); },
+    send(bytes: Uint8Array) { sending = sending.then(() => new Promise(done => { pipe.write(bytes, done); })); },
+  });
+  carrierDirect.receive = (attempt, payload) => receivers.get(attempt)?.(payload);
+  const present = new Promise<void>(resolve => {
+    socket.on("message", (data: Buffer, binary) => {
+      if (!binary) { if ((JSON.parse(data.toString()) as { present?: boolean }).present) resolve(); return; }
+      if (data.length === 2) { over.notices.push(data.readUInt16BE()); return carrier.close(); }
+      over.relay++;
+      pipe.frame(data);
+    });
+  });
+  socket.on("close", () => carrier.close());
+  await present;
+  const viewer = await viewerOf(host.computer, phone, carrier);
+  const { session } = await answering;
+  const move = async (attempt: number, fault = faults.phone): Promise<Link> => {
+    await allowed;
+    pipe.open();
+    const early: Uint8Array[] = [];
+    let listener: ((payload: Uint8Array) => void) | undefined;
+    const gone = new AbortController();
+    receivers.set(attempt, payload => {
+      if (!payload.length) gone.abort();
+      else if (listener) listener(payload);
+      else early.push(payload);
+    });
+    const channel: SignalChannel = {
+      signal: gone.signal, send: payload => tell(attempt, payload),
+      listen(receive) { listener = receive; for (const payload of early.splice(0)) receive(payload); },
+    };
+    try {
+      const link = await openLink({ ...linkOf(fault), role: "dial", channel, streams: 1, pathPolicy: "direct" }, stopping.signal);
+      void link.closed.then(() => pipe.lost());
+      pipe.attach(link.streams[0]!);
+      return link;
+    } catch (error) {
+      pipe.lost();
+      tell(attempt, new Uint8Array());
+      throw error;
+    }
+  };
+  return { viewer, session, pipe, move, over, service, allowed };
+}
+const carrierDirect = {
+  ready: (_send: (attempt: number, payload: Uint8Array) => void) => {},
+  receive: (_attempt: number, _payload: Uint8Array) => {},
+};
+const readable = async (viewer: Awaited<ReturnType<typeof openViewer>>) => {
+  // The stand-in gateway answers nothing. A refused read still makes the round trip.
+  viewer.checkLiveness();
+  await new Promise(resolve => { setTimeout(resolve, 60); });
+};
+
+it("moves a phone's session to a direct link, and keeps it the same session", async () => {
+  const folder = mkdtempSync(join(tmpdir(), "phone-link-"));
+  cleanup.push(() => rmSync(folder, { recursive: true, force: true }));
+  const started = join(folder, "start.json");
+  const phone = identity();
+  const host = gateway([phone]);
+  const { viewer, session, pipe, move, over } = await directPhone(host, phone, realLink ? {} : { gateway: "--record-start=" + started });
+  const before = { scopes: viewer.scopes, ingress: session.authenticatedConnectIngress, peer: session.peer };
+  await move(1);
+  await vi.waitFor(async () => { await readable(viewer); expect(pipe.arrived).toBe(true); });
+  const relayed = over.relay;
+  for (let count = 0; count < 3; count++) await readable(viewer);
+  // Nothing but the marker went over the relay since, and the marker was counted before.
+  expect(over.relay).toBe(relayed);
+  expect(host.connected).toEqual([session]);
+  expect(session.signal.aborted).toBe(false);
+  expect({ scopes: viewer.scopes, ingress: session.authenticatedConnectIngress, peer: session.peer }).toEqual(before);
+  // Never through a server that forwards UDP: the relay is there for that.
+  if (!realLink) expect(JSON.parse(readFileSync(started, "utf8"))).toMatchObject({ role: "listen", streams: 1, pathPolicy: "direct" });
+  expect(host.pipes).toEqual([{ path: expect.objectContaining({ kind: "direct-lan" }) }]);
+});
+
+it.each(["removed", "revoked", "narrowed", "stopped"] as const)("applies a phone %s at once on a direct link", async how => {
+  const phone = identity();
+  const host = gateway([phone]);
+  const { viewer, session, pipe, move, over, service } = await directPhone(host, phone);
+  const link = await move(1);
+  await vi.waitFor(async () => { await readable(viewer); expect(pipe.arrived).toBe(true); });
+  if (how === "narrowed") {
+    host.setPins([{ id: phone.id, key: phone.key, scopes: 3n }]);
+    await vi.waitFor(() => expect(viewer.scopes).toBe(3));
+    return;
+  }
+  if (how === "removed") host.setPins([]);
+  else if (how === "stopped") host.stop();
+  else service.end("revoked", 4401);
+  await vi.waitFor(() => expect(session.signal.aborted).toBe(true));
+  await link.closed;
+  if (how === "removed") await vi.waitFor(() => expect(over.notices).toEqual([WireErrorCode.ERR_PEER_REVOKED]));
+  await vi.waitFor(() => expect(host.relay.size).toBe(0));
+});
+
+it.each([["gateway", "no-path"], ["phone", "no-path"], ["gateway", "crash"], ["phone", "crash"]] as const)(
+  "stays on the relay when the %s's link fails with %s, and can try again", async (where, fault) => {
+    const phone = identity();
+    const host = gateway([phone]);
+    const { viewer, session, pipe, move } = await directPhone(host, phone, { [where]: fault });
+    await expect(move(1)).rejects.toThrow();
+    await readable(viewer);
+    expect(session.signal.aborted).toBe(false);
+    expect(pipe.arrived).toBe(false);
+    if (where === "gateway") return;
+    await vi.waitFor(async () => {
+      await move(2 + host.pipes.length, "").catch(() => { throw new Error("busy"); });
+    });
+    await vi.waitFor(async () => { await readable(viewer); expect(pipe.arrived).toBe(true); });
+  });
+
+it("offers no direct link to a phone when the computer has none", async () => {
+  const phone = identity();
+  const host = gateway([phone]);
+  const service = await room();
+  const answering = host.relay.answer(phone.name, service.join, signal);
+  let ready = 0;
+  carrierDirect.ready = () => { ready++; };
+  const socket = service.dial();
+  const carrier = Object.assign(new EventTarget(), {
+    protocol: "pwragent-fed.v3", bufferedAmount: 0, direct: carrierDirect, close: () => socket.close(), send: (bytes: Uint8Array) => socket.send(bytes),
+  });
+  await new Promise<void>(resolve => {
+    socket.on("message", (data: Buffer, binary) => {
+      if (binary) carrier.dispatchEvent(new MessageEvent("message", { data: Uint8Array.from(data).buffer }));
+      else resolve();
+    });
+  });
+  const viewer = await viewerOf(host.computer, phone, carrier);
+  await answering;
+  await readable(viewer);
+  expect(ready).toBe(0);
+  expect(viewer.scopes).toBe(15);
 });

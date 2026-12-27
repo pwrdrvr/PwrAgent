@@ -6,6 +6,7 @@ import { DeviceKey, vouch } from "@pwragent/federation/pwr-connect/key";
 import { vouchedPhone } from "@pwragent/federation/pwr-connect/phone";
 import { ConnectPresence, type PresenceState } from "@pwragent/federation/pwr-connect/presence";
 import { capability, ConnectRendezvous } from "@pwragent/federation/pwr-connect/rendezvous";
+import type { QuicOptions } from "@pwragent/federation/pwf3-quic/upgrade";
 import type { RelayLink } from "@pwragent/federation/pwf3-transport/shared-relay";
 import type { PwrDrvrConnectNotice, PwrDrvrConnectStatus } from "@pwragent/shared/contracts/federation-direct-connections";
 import type { PwrDrvrConnectAccount } from "./cloudflare-setup-storage";
@@ -34,7 +35,7 @@ export interface PhoneIngress {
   tag: string;
   /** Approved phone keys, now. */
   keys: () => readonly string[];
-  answer: (key: string, join: Join, signal: AbortSignal) => Promise<RelayLink>;
+  answer: (key: string, join: Join, signal: AbortSignal, quic?: QuicOptions) => Promise<RelayLink>;
 }
 
 /** The part of the Federation runtime that is running now. */

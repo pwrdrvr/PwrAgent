@@ -65,6 +65,8 @@ export interface LinkOptions {
   command: readonly [string, ...string[]];
   role: LinkRole;
   channel: SignalChannel;
+  /** One for each lane unless the caller has its own use for them. */
+  streams?: number;
   iceServers?: readonly IceServer[];
   pathPolicy?: PathPolicy;
   vpnPreference?: VpnPreference;
@@ -100,7 +102,7 @@ export function parseHelloFeatures(message: Json): { supportsVpnPreference: bool
 
 /** Builds the `start` message, gating optional fields on advertised `hello` features. */
 export function buildStartMessage(
-  options: Pick<LinkOptions, "role" | "iceServers" | "pathPolicy" | "vpnPreference" | "timeoutMs" | "expiresAtMs" | "loopback">,
+  options: Pick<LinkOptions, "role" | "streams" | "iceServers" | "pathPolicy" | "vpnPreference" | "timeoutMs" | "expiresAtMs" | "loopback">,
   params: { certPkcs8: string; peerPin: string; supportsVpnPreference: boolean },
 ): Json {
   return {
@@ -109,8 +111,9 @@ export function buildStartMessage(
     role: options.role,
     alpn,
     exporterLabel,
-    streams: laneCount,
-    streamPriorities,
+    streams: options.streams ?? laneCount,
+    // The program refuses a list of another length.
+    streamPriorities: streamPriorities.slice(0, options.streams ?? laneCount),
     timeoutMs: options.timeoutMs ?? 15000,
     certPkcs8: params.certPkcs8,
     peerPin: params.peerPin,
@@ -203,8 +206,8 @@ function localAddress(value: unknown) {
   return { host: "127.0.0.1", port };
 }
 
-function openStreams(address: ReturnType<typeof localAddress>, token: Buffer, signal: AbortSignal) {
-  return Promise.all(Array.from({ length: laneCount }, (_, index) => new Promise<Socket>((resolve, reject) => {
+function openStreams(address: ReturnType<typeof localAddress>, token: Buffer, count: number, signal: AbortSignal) {
+  return Promise.all(Array.from({ length: count }, (_, index) => new Promise<Socket>((resolve, reject) => {
     const socket = connectSocket(address);
     const fail = () => {
       socket.destroy();
@@ -404,7 +407,7 @@ export async function openLink(options: LinkOptions, signal: AbortSignal): Promi
     const ready = await connected;
     const exporter = bytes(ready.exporter, 32);
     const deadline = AbortSignal.any([setup.signal, AbortSignal.timeout(helloMs)]);
-    sockets = await openStreams(localAddress(ready.socket), bytes(ready.token, 32), deadline);
+    sockets = await openStreams(localAddress(ready.socket), bytes(ready.token, 32), options.streams ?? laneCount, deadline);
     if (reason || signal.aborted) throw new LinkError(reason ?? "aborted");
     lifetime.removeEventListener("abort", abort);
     signal.addEventListener("abort", close, { once: true });

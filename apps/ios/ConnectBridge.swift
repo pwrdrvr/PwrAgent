@@ -104,9 +104,26 @@ final class ConnectBridge: NSObject, ASWebAuthenticationPresentationContextProvi
         data.count <= ConnectRelay.recordLimit else { throw ConnectFailure.invalid }
       try await relay.send(data)
       return ""
+    case "direct":
+      relays[id]?.relay.allowDirect()
+      return ""
+    case "signal":
+      // The session can end while one is on its way.
+      guard let relay = relays[id]?.relay else { return "" }
+      guard let attempt = input["attempt"].flatMap(Int.init), let text = input["data"], text.count <= 12288,
+        let data = Data(base64Encoded: text) else { throw ConnectFailure.invalid }
+      relay.signal(attempt, data)
+      return ""
     case "next":
       guard let relay = relays[id]?.relay else { throw ConnectFailure.invalid }
-      do { return try await relay.next().base64EncodedString() } catch {
+      do {
+        // Base64 has no colon in it.
+        switch try await relay.next() {
+        case .record(let data): return data.base64EncodedString()
+        case .signal(let attempt, let data): return "signal:\(attempt):" + data.base64EncodedString()
+        case .direct(let path): return "direct:" + path
+        }
+      } catch {
         relays[id] = nil
         throw error
       }
@@ -127,7 +144,7 @@ final class ConnectBridge: NSObject, ASWebAuthenticationPresentationContextProvi
         throw ConnectFailure.cancelled
       }
       relays[id] = (slot, relay)
-      return "ready"
+      return relay.offersDirect ? "ready:direct" : "ready"
     default: throw ConnectFailure.invalid
     }
   }

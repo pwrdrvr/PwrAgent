@@ -180,6 +180,31 @@ phones were approved for that one.
 The gateway names itself in the directory with a tag made from its phone key.
 The phone uses it to find the entry. The tag proves nothing.
 
+#### A direct link below the phone's session
+
+A phone on this route can move to native QUIC when **Direct connections** has a
+`pwr-link` to use. A Federation peer gets a new session on the new carrier. A
+phone keeps the one it has, and only the pipe below its records changes
+([`record-pipe.ts`](../packages/federation/src/pwf3-quic/record-pipe.ts) and
+`ConnectRelay` in [`Connect.swift`](../apps/ios/Connect.swift)):
+
+1. The phone starts an attempt a second after the session is up. Its setup
+   messages are `CARRIER_SIGNAL` frames of that session, so the Connect service
+   cannot read an address in them. Both sides use STUN but not TURN: where UDP
+   needs a server in between, the relay already does that work.
+2. The link has one stream. Each record on it follows its length in four bytes.
+   Records keep the session's keys and counters. The link needs no proof of its
+   own, and a swapped certificate gains only what the relay already sees.
+3. The gateway moves first. Between two records it sends a marker of one byte,
+   `01`, as its last frame on the relay, and then writes to the link. The phone
+   reads the link only after that marker. It then does the same in its direction.
+4. A link that fails before a direction moved changes nothing. The phone tries
+   again after 5, 20, 60 and then every 300 seconds, or at once on another
+   network. A link that is lost afterwards ends the session, because a record
+   can be missing. The phone then connects again, first on the relay.
+5. The relay stays open and carries no records. A revocation at the service still
+   arrives there, and its loss ends the session on the link too.
+
 ### VPN preference and mixed peers
 
 PwrAgent passes `vpnPreference` to `pwr-link` on both the dialing and listening

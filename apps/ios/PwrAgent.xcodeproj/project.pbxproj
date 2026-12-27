@@ -15,6 +15,7 @@
 		4D8E1F6A2B7C49E0A5D3C8B2 /* Saved.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8B2C6E4F1A9D47B3A0E5F7C6 /* Saved.swift */; };
 		1F6B3D8E2A5C47B9907E4C31 /* Connect.swift in Sources */ = {isa = PBXBuildFile; fileRef = A4C27E1B9D3F48A6B5E0D217 /* Connect.swift */; };
 		2E8A4F6D1C9B40738D5F0A62 /* ConnectBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = B93D50F2C7A64E18A2F4617C /* ConnectBridge.swift */; };
+		4F9A6C2D8E1B47A3905D7C63 /* Direct.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7D41F8E2A5B4930B6E1D8A2 /* Direct.swift */; };
 		5D2B8E4A71C94F60B3A6E8D1 /* Voice.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1F7A93C4B6842D5A0C8F2B7 /* Voice.swift */; };
 		FAAE85802F96C0278EE744C3 /* Web in Resources */ = {isa = PBXBuildFile; fileRef = 8447C3EBF22B7656A57BF72F /* Web */; };
 /* End PBXBuildFile section */
@@ -31,6 +32,7 @@
 		8B2C6E4F1A9D47B3A0E5F7C6 /* Saved.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Saved.swift; sourceTree = "<group>"; };
 		A4C27E1B9D3F48A6B5E0D217 /* Connect.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Connect.swift; sourceTree = "<group>"; };
 		B93D50F2C7A64E18A2F4617C /* ConnectBridge.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ConnectBridge.swift; sourceTree = "<group>"; };
+		C7D41F8E2A5B4930B6E1D8A2 /* Direct.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Direct.swift; sourceTree = "<group>"; };
 		E1F7A93C4B6842D5A0C8F2B7 /* Voice.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Voice.swift; sourceTree = "<group>"; };
 		E4DF87FCFF176F760C3177C7 /* Info.plist */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -58,6 +60,7 @@
 				8B2C6E4F1A9D47B3A0E5F7C6 /* Saved.swift */,
 				A4C27E1B9D3F48A6B5E0D217 /* Connect.swift */,
 				B93D50F2C7A64E18A2F4617C /* ConnectBridge.swift */,
+				C7D41F8E2A5B4930B6E1D8A2 /* Direct.swift */,
 				E1F7A93C4B6842D5A0C8F2B7 /* Voice.swift */,
 				EBF923DB13C100F00FAF0855 /* Signing.xcconfig */,
 				E4DF87FCFF176F760C3177C7 /* Info.plist */,
@@ -96,6 +99,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = 230C2C8BF96E84ADFDD8745E /* Build configuration list for PBXNativeTarget "PwrAgent" */;
 			buildPhases = (
+				A81E5B3C6D2F4E07B94C1D58 /* Build the direct link */,
 				F3CD0CFD4FCF3BC49424BA9F /* Sources */,
 				9D4A84BD31DC0A4877A4FC0D /* Frameworks */,
 				9054EAF8281C6BCB91E4C0A9 /* Resources */,
@@ -172,6 +176,26 @@
 			shellPath = /bin/sh;
 			shellScript = "exec \"$SRCROOT/bundle-client.sh\"\n";
 		};
+		A81E5B3C6D2F4E07B94C1D58 /* Build the direct link */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Build the direct link";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(BUILT_PRODUCTS_DIR)/libpwragent_link.a",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "if [ \"$PWRAGENT_DIRECT_QUIC\" = YES ]; then exec \"$SRCROOT/link/build.sh\"; fi\n";
+		};
 /* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
@@ -186,6 +210,7 @@
 				4D8E1F6A2B7C49E0A5D3C8B2 /* Saved.swift in Sources */,
 				1F6B3D8E2A5C47B9907E4C31 /* Connect.swift in Sources */,
 				2E8A4F6D1C9B40738D5F0A62 /* ConnectBridge.swift in Sources */,
+				4F9A6C2D8E1B47A3905D7C63 /* Direct.swift in Sources */,
 				5D2B8E4A71C94F60B3A6E8D1 /* Voice.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

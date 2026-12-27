@@ -1,7 +1,8 @@
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { openCarrier, Refusals, refusedMs } from "../apps/ios/carriers";
 import { explain, failure } from "../apps/ios/connection-facts";
+import { PhoneSocket, to64 } from "../apps/ios/phone-socket";
 
 const computer = "00000000-0000-4000-8000-000000000001", other = "00000000-0000-4000-8000-000000000002";
 const permanent = ["access:connect-declined", "access:connect-unlisted"];
@@ -62,4 +63,37 @@ it("explains every way that Connect can fail, in words of its own", () => {
   const said = passing.filter(word => word.includes("connect-")).map(word => explain(failure(new Error(word)), "Studio").what);
   expect(new Set(said).size).toBe(said.length);
   for (const what of said) expect(what).toContain("PwrDrvr Connect");
+});
+
+it("passes a direct link's setup messages through the session, and records only to it", async () => {
+  const calls = [], next = [Promise.withResolvers()], sent = [], records = [];
+  const push = value => { next.at(-1).resolve(value); next.push(Promise.withResolvers()); };
+  let taken = 0;
+  vi.stubGlobal("window", { webkit: { messageHandlers: { phone: { async postMessage(call) {
+    calls.push([call.action, call.attempt, call.data].filter(part => part !== undefined).join(" "));
+    if (call.action === "open") return call.connect ? "ready:direct" : "sign-in";
+    return call.action === "next" ? next[taken++].promise : "";
+  } } } } });
+  try {
+    const life = new AbortController(), socket = new PhoneSocket({ id: computer, key: "key", hostname: "studio.example.com", team: "team" }, life.signal);
+    socket.addEventListener("message", event => records.push([...new Uint8Array(event.data)]));
+    expect(await socket.open(false)).toBe(true);
+    expect([socket.carrier, socket.path]).toEqual(["connect", undefined]);
+    socket.send(Uint8Array.of(1));
+    // One that comes before the session can carry it is dropped. The next attempt has its own.
+    push("signal:1:" + to64(Uint8Array.of(9)));
+    await vi.waitFor(() => expect(taken).toBe(2));
+    socket.direct.ready((attempt, payload) => { if (attempt === 3) throw new Error("full"); sent.push([attempt, ...payload]); });
+    push("signal:2:" + to64(Uint8Array.of(1, 7)));
+    push("signal:2:");
+    push("signal:3:" + to64(Uint8Array.of(1)));
+    push("direct:direct-lan");
+    push(to64(Uint8Array.of(5, 6)));
+    await vi.waitFor(() => expect(records).toEqual([[5, 6]]));
+    expect(sent).toEqual([[2, 1, 7], [2]]);
+    expect(socket.path).toBe("direct-lan");
+    socket.direct.receive(2, new Uint8Array());
+    expect(calls.filter(call => !call.startsWith("next"))).toEqual(["open", "open", "send AQ==", "direct", "signal 2 "]);
+    life.abort();
+  } finally { vi.unstubAllGlobals(); }
 });

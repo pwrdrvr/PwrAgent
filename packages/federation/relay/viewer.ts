@@ -332,6 +332,15 @@ export interface ViewerSocket extends EventTarget {
   readonly bufferedAmount: number;
   close(): void;
   send(data: Uint8Array<ArrayBuffer>): void;
+  /**
+   * A carrier that can add a direct link below the same records. Its setup
+   * messages carry addresses, so they travel encrypted, inside the session.
+   */
+  readonly direct?: {
+    /** The computer can do it too. */
+    ready(send: (attempt: number, payload: Uint8Array) => void): void;
+    receive(attempt: number, payload: Uint8Array): void;
+  };
 }
 
 export interface PhoneIdentity {
@@ -349,7 +358,9 @@ export type DashboardListener = {
 
 async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) {
   const subtle = crypto.subtle;
-  const features = Number(Pwf3CoreFeature.CORE_NATIVE | Pwf3CoreFeature.CORE_RPC_CANCEL);
+  const base = Number(Pwf3CoreFeature.CORE_NATIVE | Pwf3CoreFeature.CORE_RPC_CANCEL);
+  const direct = Number(Pwf3CoreFeature.CORE_CARRIER_UPGRADE);
+  const features = "sign" in identity && identity.socket.direct ? base | direct : base;
   const scopes = "sign" in identity ? 15 : 3;
   const ephemeral = await subtle.generateKey("X25519", false, ["deriveBits"]) as CryptoKeyPair;
   const pub = await raw(ephemeral.publicKey);
@@ -380,12 +391,14 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
     async accept(bytes: Uint8Array) {
       check(bytes.length <= PWF3_PRE_AUTH_BYTES);
       const msg = unpack(bytes);
-      check(msg.size === 5 && msg.get(1) === 3 && msg.get(4) === features);
+      check(msg.size === 5 && msg.get(1) === 3);
+      const chosen = msg.get(4);
+      check(chosen === features || chosen === base);
       const remote = binary(msg.get(2), 32);
       const serverNonce = binary(msg.get(3), 32);
       const sealed = binary(msg.get(5));
       const th = await digest(join("PWF3-transcript-v3\0", Uint8Array.of(3), pub, nonce, u64(features),
-        profiles(offered, offeredTodos, gateway), u64(scopes), remote, serverNonce, u64(features)));
+        profiles(offered, offeredTodos, gateway), u64(scopes), remote, serverNonce, u64(chosen)));
       const server = await subtle.importKey("raw", remote, "X25519", false, []);
       const secret = await subtle.deriveBits({ name: "X25519", public: server }, ephemeral.privateKey, 256);
       const ikm = await subtle.importKey("raw", secret, "HKDF", false, ["deriveKey", "deriveBits"]);
@@ -426,7 +439,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
         encodeBytes(tuple(id, device, new Uint8Array(signature))));
       return {
         finish: encodeBytes(tuple(new Uint8Array(finish))),
-        scopes: granted, navigation, todos, routes,
+        scopes: granted, navigation, todos, routes, direct: (chosen & direct) !== 0,
         tx: await application("app-c2s", "encrypt"), rx: await application("app-s2c", "decrypt"),
       };
     },
@@ -641,6 +654,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       established = true;
       clearTimeout(timer);
       ready.resolve();
+      if (keys.direct) ws.direct!.ready((attempt, payload) => send(1, Pwf3FrameType.Control.CARRIER_SIGNAL, 0, tuple(attempt, payload)));
       return;
     }
     if (required || (lane === 1 && type === 7)) {
@@ -667,6 +681,12 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         check(id === 0 && probe && body.get(1) === probe.timestamp);
         clearTimeout(probe.timeout);
         probe = undefined;
+        return;
+      }
+      if (type === Pwf3FrameType.Control.CARRIER_SIGNAL) {
+        const attempt = body.get(1);
+        check(id === 0 && keys.direct && body.size === 2 && typeof attempt === "number");
+        ws.direct!.receive(attempt, binary(body.get(2)));
         return;
       }
       check(id === 0 && (type === 3 || type === 6 || type === 10));

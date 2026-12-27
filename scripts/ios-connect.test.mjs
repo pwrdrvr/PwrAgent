@@ -6,9 +6,12 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { createRequire } from "node:module";
 import fc from "fast-check";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { openViewer } from "../packages/federation/relay/viewer";
+import { openLink } from "../packages/federation/src/pwf3-quic/link-process";
+import { RecordPipe } from "../packages/federation/src/pwf3-quic/record-pipe";
 import { RelayPace } from "../packages/federation/src/pwf3-transport/shared-relay";
 import { phoneGatewayTag } from "../packages/federation/src/pwr-connect/phone";
 import { fakePwrDrvrConnect } from "../apps/desktop/src/main/__tests__/fake-pwrdrvr-connect";
@@ -16,6 +19,7 @@ import { computerId, keyPair, phoneGateway } from "../apps/desktop/src/main/__te
 import { generateFederationIdentityKeyPair } from "../apps/desktop/src/main/federation/federation-identity";
 import { PwrDrvrConnect } from "../apps/desktop/src/main/federation/pwrdrvr-connect";
 
+const WebSocket = createRequire(new URL("../apps/desktop/package.json", import.meta.url))("ws");
 const path = file => fileURLToPath(new URL(file, import.meta.url));
 const seed = privateKey => privateKey.export({ format: "der", type: "pkcs8" }).subarray(-32).toString("base64");
 
@@ -39,14 +43,16 @@ describe.skipIf(process.platform !== "darwin")("Connect.swift", () => {
     program = join(root, "connect");
     // swiftc takes top-level code only from a file with this name.
     writeFileSync(join(root, "main.swift"), readFileSync(path("fixtures/ios-connect-main.swift")));
-    execFileSync("swiftc", [path("../apps/ios/Connect.swift"), join(root, "main.swift"), "-o", program]);
+    // With PWRAGENT_LINK, the folder of a libpwragent_link.a for this Mac, the shipped QUIC is in it.
+    const link = process.env.PWRAGENT_LINK ? ["-D", "PWRAGENT_DIRECT", "-D", "PWRAGENT_LOOPBACK", "-I", path("../apps/ios/link/include"), "-L", process.env.PWRAGENT_LINK] : [];
+    execFileSync("swiftc", [path("../apps/ios/Connect.swift"), path("../apps/ios/Direct.swift"), join(root, "main.swift"), ...link, "-o", program]);
   }, 120000);
   afterAll(() => rmSync(root, { recursive: true, force: true }));
   afterEach(async () => { for (const step of cleanup.splice(0).reverse()) await step(); });
 
   /** One run of the app. A call answers with its result, or fails with the word that the page would get. */
-  function app(origin) {
-    const child = spawn(program, [origin], { stdio: ["pipe", "pipe", "inherit"] });
+  function app(origin, direct = "") {
+    const child = spawn(program, [origin, direct], { stdio: ["pipe", "pipe", "inherit"] });
     const waiting = new Map();
     let n = 0;
     createInterface({ input: child.stdout }).on("line", line => {
@@ -66,16 +72,16 @@ describe.skipIf(process.platform !== "darwin")("Connect.swift", () => {
     return { call, child, status: async () => JSON.parse(await call("status")) };
   }
 
-  async function signedIn(service) {
-    const phone = app(service.origin);
+  async function signedIn(service, direct) {
+    const phone = app(service.origin, direct);
     expect(await phone.status()).toEqual({ signedIn: false });
     expect(await phone.call("finish", { url: await service.callback(await phone.call("begin")) })).toBe("done");
     return phone;
   }
 
   /** The computer: the shipped Connect client and phone route, with one approved phone. */
-  async function computer(service) {
-    const gateway = phoneGateway(), key = keyPair();
+  async function computer(service, quic, gateway = phoneGateway(quic)) {
+    const key = keyPair();
     gateway.approved.push(key.raw);
     let account;
     const connect = new PwrDrvrConnect({
@@ -104,11 +110,19 @@ describe.skipIf(process.platform !== "darwin")("Connect.swift", () => {
         sending.catch(() => {});
       },
     });
-    let sending = Promise.resolve(), gone = false;
+    let sending = Promise.resolve(), tell, gone = false;
+    const log = [];
     async function read() {
       try {
         for (;;) {
-          const bytes = Buffer.from(await phone.call("next", { id }), "base64");
+          const next = await phone.call("next", { id }), [kind, first, second] = next.split(":");
+          log.push(kind === "direct" || kind === "signal" ? kind + ":" + first : "record");
+          if (kind === "direct") continue;
+          if (kind === "signal") {
+            tell?.(Number(first), new Uint8Array(Buffer.from(second, "base64")));
+            continue;
+          }
+          const bytes = Buffer.from(next, "base64");
           carrier.dispatchEvent(new MessageEvent("message", { data: Uint8Array.from(bytes).buffer }));
         }
       } catch (error) {
@@ -119,7 +133,15 @@ describe.skipIf(process.platform !== "darwin")("Connect.swift", () => {
     }
     return {
       id, closed: closed.promise,
-      open: () => phone.call("open", { id, key: gateway.computer.raw.toString("base64url"), phone: seed(key.privateKey) }),
+      log,
+      async open() {
+        const state = await phone.call("open", { id, key: gateway.computer.raw.toString("base64url"), phone: seed(key.privateKey) });
+        if (state === "ready:direct") carrier.direct = {
+          ready(send) { tell = send; void phone.call("direct", { id }); },
+          receive(attempt, payload) { void phone.call("signal", { id, attempt: String(attempt), data: Buffer.from(payload).toString("base64") }); },
+        };
+        return state;
+      },
       close: () => phone.call("close", { id }),
       view() {
         void read();
@@ -318,4 +340,164 @@ describe.skipIf(process.platform !== "darwin")("Connect.swift", () => {
       expect(service.requests).toHaveLength(asked);
     }, 30000);
   });
+
+  const stand = { command: [process.execPath, path("../packages/federation/src/pwf3-quic/__tests__/fixture-link.mjs")] };
+  // PWR_LINK_BIN is the desktop's own program. Together with PWRAGENT_LINK both ends are what ships.
+  const native = process.env.PWRAGENT_LINK && process.env.PWR_LINK_BIN;
+  const ends = [["stand-in", stand], ...(native ? [["native", { command: [process.env.PWR_LINK_BIN], loopback: true }]] : [])];
+  const trip = async (gateway, viewer) => {
+    // The session's own challenge there and back, however long it takes.
+    const { signal } = gateway.sessions.at(-1);
+    viewer.checkLiveness();
+    await new Promise(done => setTimeout(done, 30));
+    expect(signal.aborted).toBe(false);
+  };
+
+  describe.each(ends)("with a direct link (%s)", (mode, quic) => {
+    it("moves the session to it, and ends at once when this iPhone is removed", async () => {
+      const service = await start();
+      const [phone, gateway] = await Promise.all([signedIn(service, mode), computer(service, quic)]);
+      const one = page(phone, gateway);
+      await vi.waitFor(async () => expect(await one.open()).toBe("ready:direct"), { timeout: 5000 });
+      const viewer = await one.view();
+      await vi.waitFor(async () => {
+        await trip(gateway, viewer);
+        expect(one.log.includes("direct:direct-lan")).toBe(true);
+      }, { timeout: 15000 });
+      const relayed = service.rooms?.at(-1).frames;
+      for (let n = 0; n < 5; n++) await trip(gateway, viewer);
+      // One session, from start to end, and none of its records in the service.
+      expect(service.rooms?.at(-1).frames).toBe(relayed);
+      expect(gateway.sessions).toHaveLength(1);
+      expect(viewer.scopes).toBe(15);
+      gateway.approved.length = 0;
+      gateway.refresh();
+      expect(await one.closed).toBe("access-removed");
+    }, 60000);
+  });
+
+  it("stays on the relay while no direct link comes up, and looks again", async () => {
+    const service = await start();
+    const [phone, gateway] = await Promise.all([signedIn(service, "faults:no-path,no-path"), computer(service, stand)]);
+    const one = page(phone, gateway);
+    await vi.waitFor(async () => expect(await one.open()).toBe("ready:direct"), { timeout: 5000 });
+    const viewer = await one.view();
+    await vi.waitFor(() => expect(gateway.pipes).toHaveLength(1), { timeout: 5000 });
+    expect(gateway.pipes[0]).toHaveProperty("failed");
+    await trip(gateway, viewer);
+    // It does not wait for its pause when the network is another one.
+    for (const attempt of [2, 3]) {
+      await phone.call("network", { id: one.id });
+      await vi.waitFor(async () => {
+        await trip(gateway, viewer);
+        expect(gateway.pipes).toHaveLength(attempt);
+      }, { timeout: 4000 });
+    }
+    await vi.waitFor(async () => { await trip(gateway, viewer); expect(one.log).toContain("direct:direct-lan"); }, { timeout: 4000 });
+    expect(gateway.sessions).toHaveLength(1);
+    await one.close();
+  }, 60000);
+
+  it("ends the session when a link that carried records is lost", async () => {
+    const service = await start();
+    const [phone, gateway] = await Promise.all([signedIn(service, "faults:late"), computer(service, stand)]);
+    const one = page(phone, gateway);
+    await vi.waitFor(async () => expect(await one.open()).toBe("ready:direct"), { timeout: 5000 });
+    await one.view();
+    expect(await one.closed).toBe("access:connect-ended");
+    expect(one.log).toContain("direct:direct-lan");
+    await vi.waitFor(() => expect(gateway.sessions[0].signal.aborted).toBe(true));
+    // The next connection starts on the relay again.
+    const two = page(phone, gateway);
+    await two.open();
+    expect((await two.view()).scopes).toBe(15);
+    await two.close();
+  }, 60000);
+
+  /** A computer that only carries numbered records, over the desktop's own pipe. */
+  function counter(gateway) {
+    const all = [];
+    gateway.ingress.answer = async (_key, join) => {
+      const side = { received: [], broken: false };
+      all.push(side);
+      const socket = new WebSocket(join.url, ["pwrconnect.session.v1", "pwrconnect-ticket." + join.ticket]);
+      const ended = Promise.withResolvers(), life = new AbortController();
+      side.close = () => { life.abort(); side.pipe.close(); socket.close(); ended.resolve("closed"); };
+      side.pipe = new RecordPipe({
+        first: true, relay: (frame, done) => socket.send(frame, { binary: true }, error => { if (!error) done(); }),
+        receive: record => side.received.push(Buffer.from(record)), broken: () => { side.broken = true; side.close(); },
+      });
+      socket.on("message", (data, binary) => { if (binary) side.pipe.frame(data); });
+      socket.on("close", () => side.close());
+      socket.on("error", () => {});
+      const heard = new Map();
+      side.signal = (attempt, payload) => {
+        if (heard.has(attempt)) return heard.get(attempt)(payload);
+        if (!payload.length || !side.pipe.free) return;
+        side.pipe.open();
+        const early = [payload], gone = new AbortController();
+        let listener;
+        heard.set(attempt, next => { if (!next.length) gone.abort(); else if (listener) listener(next); else early.push(next); });
+        openLink({ ...stand, role: "listen", streams: 1, channel: { signal: gone.signal, send: next => side.tell(attempt, next),
+          listen(receive) { listener = receive; early.splice(0).forEach(next => receive(next)); } } }, life.signal).then(link => {
+          side.pipe.attach(link.streams[0]);
+          void link.closed.then(() => side.pipe.lost());
+        }, () => { side.pipe.lost(); side.tell(attempt, new Uint8Array()); });
+      };
+      return { ended: ended.promise, close: side.close };
+    };
+    return all;
+  }
+
+  it("gives and takes every record once and in order, wherever the move or the loss falls", async () => {
+    const service = await start();
+    const key = keyPair(), gateway = phoneGateway();
+    gateway.approved.push(key.raw);
+    const sides = counter(gateway);
+    await computer(service, undefined, gateway);
+    const wait = fc.constantFrom(0, 0, 30, 60, 90);
+    // The relay is paced, so only a few are of full size.
+    const size = fc.oneof({ weight: 20, arbitrary: fc.constantFrom(25, 40, 3000) }, { weight: 1, arbitrary: fc.constant(65559) });
+    const sends = fc.array(fc.tuple(wait, size), { minLength: 30, maxLength: 60, size: "max" });
+    let moved = 0;
+    await fc.assert(fc.asyncProperty(sends, sends, fc.constantFrom("stand-in", "stand-in", "faults:late", "faults:no-path"), async (up, down, mode) => {
+      const phone = await signedIn(service, mode), id = crypto.randomUUID(), got = [];
+      let over = false;
+      const record = (n, length) => { const bytes = Buffer.alloc(length, n); bytes.writeUInt32BE(n); return bytes; };
+      const nap = ms => ms ? new Promise(done => setTimeout(done, ms)) : undefined;
+      await phone.call("open", { id, key: gateway.computer.raw.toString("base64url"), phone: seed(key.privateKey) });
+      const side = sides.at(-1);
+      side.tell = (attempt, payload) => { void phone.call("signal", { id, attempt: String(attempt), data: Buffer.from(payload).toString("base64") }).catch(() => {}); };
+      const reading = (async () => {
+        for (;;) {
+          const next = await phone.call("next", { id }), [kind, first, second] = next.split(":");
+          if (kind === "signal") side.signal(Number(first), Buffer.from(second, "base64"));
+          else if (kind === "direct") moved++;
+          else got.push(Buffer.from(next, "base64"));
+        }
+      })().catch(() => { over = true; });
+      await phone.call("direct", { id });
+      const talking = (async () => { for (const [n, [ms, length]] of up.entries()) { await nap(ms); await phone.call("send", { id, data: record(n, length).toString("base64") }); } })().catch(() => { over = true; });
+      const answering = (async () => {
+        for (const [n, [ms, length]] of down.entries()) {
+          await nap(ms);
+          await new Promise(done => { side.pipe.write(record(n, length), done); void reading.then(done); });
+          if (over) return;
+        }
+      })();
+      await Promise.all([talking, answering]);
+      if (mode !== "faults:late") {
+        await vi.waitFor(() => expect([got.length, side.received.length]).toEqual([down.length, up.length]), { timeout: 5000 });
+        expect(over || side.broken).toBe(false);
+      }
+      for (const [seen, sent] of [[got, down], [side.received, up]]) {
+        expect(seen.length).toBeLessThanOrEqual(sent.length);
+        seen.forEach((bytes, n) => expect(bytes.equals(record(n, sent[n][1]))).toBe(true));
+      }
+      await phone.call("close", { id });
+      await reading;
+      phone.child.kill();
+    }), { numRuns: 5 });
+    expect(moved).toBeGreaterThan(0);
+  }, 40000);
 });
