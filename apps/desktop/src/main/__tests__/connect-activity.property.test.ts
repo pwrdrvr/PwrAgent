@@ -1,4 +1,5 @@
 import fc from "fast-check";
+import { createSimulatedClock, drainSchedulerUntil, dstRunCount, SimulatedEnvelopeQueue } from "./helpers/dst-kit";
 import { expect, it, vi } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type {
@@ -24,15 +25,19 @@ const steps = (id: string, details: Partial<AppServerThreadActivityDetail>[]): A
 const said = (id: string, role: "user" | "assistant", text: string, extra = {}): AppServerThreadMessageEntry => ({ type: "message", id, role, text, ...extra });
 
 /** One owner with one phone on one thread, through the shipped history read and feed. */
-function owner(replay: (request: { before?: string; limit?: number }) => Partial<AppServerThreadReplay> | Promise<Partial<AppServerThreadReplay>>) {
+function owner(replay: (request: { before?: string; limit?: number }) => Partial<AppServerThreadReplay> | Promise<Partial<AppServerThreadReplay>>, scheduler?: fc.Scheduler) {
   let emit: (event: AgentEvent) => void = () => {};
   let grants = 3n;
-  const live = new ConnectLive(listener => { emit = listener; return () => { emit = () => {}; }; }, () => 5000);
+  const detach = vi.fn(() => { emit = () => {}; });
+  const live = new ConnectLive(listener => { emit = listener; return detach; }, () => 5000);
   const feed = new ConnectFeed({ localId: "owner", peer: "phone" } as Session);
   const stop = live.follow({ interested: thread => feed.thread === thread, deliver: (_thread, piece) => feed.push(piece), stepped: () => feed.stepped() });
   const port = {
     live,
-    index: async () => ({ threads: [{ id: threadId, source: backend, threadStatus: "active" }], directories: [] }),
+    index: async () => {
+      if (scheduler) await scheduler.schedule(Promise.resolve(), "inventory");
+      return { threads: [{ id: threadId, source: backend, threadStatus: "active" }], directories: [] };
+    },
     read: async (request: { before?: string; limit?: number }) => {
       const answer = await replay(request), entries = answer.entries ?? [];
       return { replay: { entries, messages: entries.filter(entry => entry.type === "message") as AppServerThreadMessage[],
@@ -51,13 +56,212 @@ function owner(replay: (request: { before?: string; limit?: number }) => Partial
   };
   const target = tuple(threadId, backend);
   return {
-    feed, live, stop,
+    feed, live, stop, detach,
     grant: (next: bigint) => { grants = next; },
     notify: (method: string, params: object) => emit({ backend, notification: { method, params: { threadId, ...params } } } as AgentEvent),
     read: (before?: string) => call(tuple(target, 10, before).set(7, true).set(9, true).set(10, true)),
     steps: async (message: string) => (await call(tuple(target, 1, message).set(11, true))).page.get(7) as Page,
   };
 }
+
+const pageText = (page: Page) => Object.fromEntries(list(page.get(1)).flatMap(turn =>
+  list(turn.get(2)).map(row => {
+    const id = row.get(1), text = row.get(3);
+    if (typeof id !== "string" || typeof text !== "string") throw new Error("Expected a text row");
+    return [id, text] as const;
+  })));
+
+it.each(["reasoning", "agentMessage"])("continues at byte 11 after a parallel %s completes without writing", async type => {
+  const o = owner(() => ({ entries: [] }));
+  const pushes = vi.spyOn(o.feed, "push");
+  try {
+    o.notify("turn/started", { turnId: "A" });
+    o.notify("item/agentMessage/delta", { turnId: "A", itemId: "a", delta: "Alpha 🎯 " });
+    expect(pageText((await o.read()).page)).toEqual({ a: "Alpha 🎯 " });
+    const params = { turnId: "B", item: { id: "b", type } };
+    o.notify("turn/started", { turnId: "B" });
+    o.notify("item/started", params);
+    o.notify("item/completed", params);
+    o.notify("turn/completed", { turnId: "B" });
+    o.notify("item/agentMessage/delta", { turnId: "A", itemId: "a", delta: "Omega" });
+    expect([pageText((await o.read()).page), pushes.mock.calls.map(([piece]) => piece.offset)])
+      .toEqual([{ a: "Alpha 🎯 Omega" }, [0, 11]]);
+  } finally {
+    o.stop();
+  }
+});
+
+it("restores both writers and their finished messages on reconnect before history catches up", async () => {
+  const o = owner(() => ({ entries: [] }));
+  try {
+    const write = (id: string, delta: string) => o.notify("item/agentMessage/delta", { turnId: id[0], itemId: id, delta });
+    const finish = (id: string) => o.notify("item/completed", { turnId: id[0], item: { id, type: "agentMessage" } });
+    for (const turnId of ["A", "B"]) o.notify("turn/started", { turnId });
+    write("A1", "Alpha");
+    write("B1", "Beta");
+    expect(pageText((await o.read()).page)).toEqual({ A1: "Alpha", B1: "Beta" });
+    o.feed.close();
+    write("A1", "🎯");
+    finish("B1");
+    finish("A1");
+    write("B2", "two");
+    write("A2", "one");
+    finish("B1");
+    const restored = pageText((await o.read()).page);
+    expect(restored).toEqual({ A1: "Alpha🎯", A2: "one", B1: "Beta", B2: "two" });
+    expect(Object.keys(restored)).toEqual(["A1", "B1", "B2", "A2"]);
+    o.notify("turn/cancelled", { turnId: "B" });
+    write("A2", "!");
+    expect(pageText((await o.read()).page)).toEqual({ A1: "Alpha🎯", A2: "one!" });
+  } finally {
+    o.stop();
+  }
+});
+
+// Shrunk schedule: B writes first, then its duplicated item completion
+// straddles A's last delta. Cancelling B must leave A's pending flush due.
+it("flushes an unsent suffix after a duplicate completion and cancellation beside it", async () => {
+  const o = owner(() => ({ entries: [] }));
+  const pushes = vi.spyOn(o.feed, "push");
+  try {
+    for (const turnId of ["B", "A"]) {
+      o.notify("turn/started", { turnId });
+      o.notify("item/agentMessage/delta", { turnId, itemId: turnId, delta: "🎯" });
+    }
+    await o.read();
+    const finish = () => o.notify("item/completed", { turnId: "B", item: { id: "B", type: "agentMessage" } });
+    finish();
+    o.notify("item/agentMessage/delta", { turnId: "A", itemId: "A", delta: "Ω" });
+    finish();
+    o.notify("turn/cancelled", { turnId: "B" });
+    expect(pageText((await o.read()).page)).toEqual({ A: "🎯Ω" });
+    expect(pushes.mock.calls.at(-1)?.[0]).toMatchObject({ id: "A", offset: 4, added: "Ω" });
+  } finally {
+    o.stop();
+  }
+});
+
+it("never treats a missed pending turn as proof of its own prefix", async () => {
+  const o = owner(() => ({ entries: [said("a", "assistant", "Unseen. end")] }));
+  const pushes = vi.spyOn(o.feed, "push");
+  try {
+    o.feed.select({ backend, threadId });
+    o.notify("item/agentMessage/delta", { turnId: "pending:1", itemId: "a", delta: "end" });
+    expect(pageText((await o.read()).page)).toEqual({ a: "Unseen. end" });
+    expect(pushes).not.toHaveBeenCalled();
+  } finally {
+    o.stop();
+  }
+});
+
+it("continues a pending writer after the provider names its turn", async () => {
+  const o = owner(() => ({ entries: [] }));
+  try {
+    o.notify("turn/started", { turnId: "pending:1" });
+    o.notify("item/agentMessage/delta", { turnId: "pending:1", itemId: "a", delta: "start" });
+    await o.read();
+    o.notify("turn/started", { turnId: "A" });
+    o.notify("item/agentMessage/delta", { turnId: "A", itemId: "a", delta: " end" });
+    o.notify("turn/completed", { turnId: "pending:1" });
+    expect(pageText((await o.read()).page)).toEqual({ a: "start end" });
+  } finally {
+    o.stop();
+  }
+});
+
+it("keeps active prefixes at the writer limit and leaves overflow to history", async () => {
+  const o = owner(() => ({ entries: [] }));
+  try {
+    for (let i = 0; i < 9; i++) {
+      const turnId = String(i);
+      o.notify("turn/started", { turnId });
+      o.notify("item/agentMessage/delta", { turnId, itemId: turnId, delta: "start" });
+    }
+    expect(Object.keys(pageText((await o.read()).page))).toEqual(["0", "1", "2", "3", "4", "5", "6", "7"]);
+    o.notify("turn/completed", { turnId: "7" });
+    for (const turnId of ["0", "8"]) o.notify("item/agentMessage/delta", { turnId, itemId: turnId, delta: " end" });
+    const page = pageText((await o.read()).page);
+    expect([page["0"], page["8"]]).toEqual(["start end", undefined]);
+  } finally {
+    o.stop();
+  }
+});
+
+// Each producer writes in order. History captures a possibly stale prefix while the
+// two streams race its reply. Only terminal notifications can be lost or replayed.
+it("keeps each push contiguous across scheduled reads, lost completions and reconnects", async () => {
+  const chunks = fc.array(fc.constantFrom("🎯", "a", "語", " é"), { minLength: 1, maxLength: 8, size: "max" });
+  await fc.assert(fc.asyncProperty(fc.scheduler(), chunks, chunks, fc.boolean(), fc.nat(), fc.boolean(),
+    async (scheduler, a, b, missed, pick, lose) => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const clock = createSimulatedClock();
+      let flushed = clock.monotonic();
+      const sent = { A: "", B: "" };
+      const pushed = { A: "", B: "" };
+      const prefix = missed ? "Unseen. " : "";
+      let reads = 0;
+      const o = owner(() => {
+        reads++;
+        return scheduler.schedule(Promise.resolve({ entries: [said("A", "assistant", prefix + sent.A)] }), "history");
+      }, scheduler);
+      const pushes = vi.spyOn(o.feed, "push");
+      const delta = (id: "A" | "B", text: string) => {
+        sent[id] += text;
+        o.notify("item/agentMessage/delta", { turnId: id, itemId: id, delta: text });
+      };
+      try {
+        if (!missed) o.notify("turn/started", { turnId: "A" });
+        o.notify("turn/started", { turnId: "B" });
+        o.feed.select({ backend, threadId });
+        const write = async (id: "A" | "B", parts: string[]) => {
+          for (const part of parts) {
+            await scheduler.schedule(Promise.resolve(), id);
+            delta(id, part);
+            clock.advance(125);
+            vi.advanceTimersByTime(clock.monotonic() - flushed);
+            flushed = clock.monotonic();
+          }
+        };
+        const race = Promise.all([write("A", a), write("B", b), o.read()]);
+        let done = false;
+        void race.then(() => { done = true; }, () => { done = true; });
+        await drainSchedulerUntil(scheduler, () => done);
+        const [, , { page }] = await race;
+        for (const [id, text] of Object.entries(pageText(page))) {
+          const truth = id === "A" ? prefix + a.join("") : b.join("");
+          expect(truth.startsWith(text)).toBe(true);
+        }
+        o.feed.close();
+        clock.jump(-1000);
+        const completions = new SimulatedEnvelopeQueue<string>();
+        completions.enqueue("item/completed");
+        completions.enqueue("turn/cancelled");
+        if (lose) completions.drop(pick);
+        const deliver = (method: string) => o.notify(method, { turnId: "B", item: { id: "B", type: "agentMessage" } });
+        deliver(completions.peek(pick)!);
+        delta("A", "Ω");
+        while (completions.size) deliver(completions.take(pick)!);
+        done = false;
+        const fresh = o.read().finally(() => { done = true; });
+        await drainSchedulerUntil(scheduler, () => done);
+        expect(pageText((await fresh).page).A).toBe(prefix + sent.A);
+        for (const [{ id, offset, added }] of pushes.mock.calls) {
+          const item = id as "A" | "B";
+          expect(offset).toBe(Buffer.byteLength(pushed[item]));
+          pushed[item] += added;
+        }
+        expect(pushed).toEqual({ A: missed ? "" : a.join("") + "Ω", B: b.join("") });
+        expect(reads).toBe(2);
+        o.stop();
+        expect(o.detach).toHaveBeenCalledTimes(1);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        o.stop();
+        clock.restore();
+        vi.useRealTimers();
+      }
+    }), { numRuns: dstRunCount(5) });
+});
 
 type Write = { kind: "write"; what: "message" | "thinking"; piece: string };
 type Command = Write | { kind: "wait" | "next" | "tool" | "toolDone" | "reviewed" } | { kind: "turn"; id: string }

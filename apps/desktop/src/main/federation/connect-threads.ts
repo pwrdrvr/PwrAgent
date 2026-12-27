@@ -15,7 +15,7 @@ import type { ConnectFeed } from "./connect-feed";
 import { ImageRefusal, type ConnectImageDestination, type ConnectImages, type ConnectImagesPort, type TurnImage } from "./connect-images";
 import { liveAuthor, stepsBefore, threadActivity, withLive } from "./connect-activity";
 import { historyPage } from "./connect-history";
-import type { ConnectLive } from "./connect-live";
+import type { ConnectLive, LiveText } from "./connect-live";
 import type { ConnectPictures, ConnectPicturesPort, PictureThread } from "./connect-pictures";
 
 export interface ConnectThreadOwner {
@@ -127,24 +127,40 @@ export async function readConnectHistory(owner: ConnectThreadOwner, args: Fields
   const working = latest.threadStatus === "active";
   // From here to the reply nothing waits, so the page holds exactly the text
   // that was pushed up to its cursor.
-  const { live, ended, running } = (active && !position && owner.live?.read(key)) || { live: undefined, ended: undefined, running: [] };
+  const { texts, running } = (active && !position && owner.live?.read(key)) || { texts: [], running: [] };
   const now = feed.log.current;
-  const listed = replay && withLive(replay, ended, live);
-  const current = listed && withLive(listed, live);
-  const activity = active && current ? threadActivity(current, live, running, working) : undefined;
-  const thinking = live?.kind === "thinking" ? live.text : "";
+  const missing = new Set<string>();
+  let current = replay;
+  // A refresh must seed every active message at the offset of its next push.
+  // The phone shows just the newest thinking row.
+  let thinkingRow: LiveText | undefined, next: LiveText | undefined;
+  for (const row of texts) {
+    if (!current) break;
+    if (row.kind === "thinking") {
+      if (thinkingRow) missing.add(row.id);
+      else thinkingRow = row;
+      continue;
+    }
+    const updated = withLive(current, row, next);
+    if (updated === current) missing.add(row.id);
+    current = updated;
+    next = row;
+  }
+  const activity = active && current ? threadActivity(current, thinkingRow, running, working) : undefined;
+  const thinking = thinkingRow?.text ?? "";
   const shown = historyPage(current, position, limit, args.has(historyImagesField), active && !position && now.epoch === capture.epoch ? now : capture,
     names && { named, rows: names.rows.bind(names) }, activity?.marks, activity && !position ? 1024 + (thinking ? thinking.length + 512 : 0) : 0);
   if (!shown) throw refusal(E.ERR_CURSOR_EXPIRED);
   let { left } = shown;
-  let missing: string | undefined;
-  if (live?.kind === "message" && current === listed) missing = live.id;
-  if (thinking) {
+  for (const row of texts) {
+    if (row.kind === "message" && !shown.turns.some(turn => turn.get(1) === row.id)) missing.add(row.id);
+  }
+  if (thinkingRow) {
     // The rest of the page took the room of an unusually long message.
-    if (left < thinking.length + 512) missing = live!.id;
+    if (left < thinking.length + 512) missing.add(thinkingRow.id);
     else {
       const { role, origin } = liveAuthor.thinking;
-      shown.turns.push(tuple(live!.id, [tuple(live!.id, role, thinking, origin, 0)]));
+      shown.turns.push(tuple(thinkingRow.id, [tuple(thinkingRow.id, role, thinking, origin, 0)]));
       left -= thinking.length + 512;
     }
   }

@@ -16,8 +16,8 @@ export class ConnectFeed {
   thread?: string;
   /** Set once a page has shown this phone what a turn does. */
   private live = false;
-  /** A live row that the page could not hold. The next page brings its text. */
-  private missing?: string;
+  /** Live rows the page could not hold. The next page brings their text. */
+  private missing?: ReadonlySet<string>;
   // Which provider page held the steps before each message it showed.
   private readonly steps = new Map<string, { before?: string; limit: number }>();
   private remove?: ReturnType<NativeSubscriptionServer["register"]>;
@@ -51,13 +51,13 @@ export class ConnectFeed {
   }
 
   /** The newest page now shows a running turn as far as `missing` allows. */
-  follow(missing: string | undefined) {
+  follow(missing: ReadonlySet<string>) {
     this.live = true;
     this.missing = missing;
   }
 
   push({ id, kind, offset, added }: LivePiece) {
-    if (!this.live || id === this.missing) return;
+    if (!this.live || this.missing?.has(id)) return;
     const { role, origin } = liveAuthor[kind];
     this.log.append({ turnId: id, items: [{ itemId: id, role, origin, content: added, offset }] });
   }

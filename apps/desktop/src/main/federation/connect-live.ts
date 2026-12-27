@@ -2,7 +2,7 @@ import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { firstPartId, historyUnits } from "./connect-history";
 
 /** Text of a running turn that its provider is still writing, under the row `id` that shows it. */
-export type LiveText = { item: string; id: string; kind: "message" | "thinking"; text: string };
+export type LiveText = { item: string; id: string; kind: "message" | "thinking"; text: string; order: number };
 /** A tool call that started and has not ended, under the label its provider gave it. */
 export type LiveStep = { id: string; label: string; start: number };
 /** The text that follows the first `offset` bytes of a row. */
@@ -18,27 +18,32 @@ export interface LiveSink {
 type ItemParams = { startedAtMs?: number; turnId?: string; item: { id: string; type?: string; command?: string; toolName?: string } };
 type DeltaParams = { turnId?: string; itemId: string; delta: string; stream?: string; contentIndex?: number; summaryIndex?: number };
 
-type Thread = {
+type Writer = {
+  /** We saw this turn start, or have already crossed its first item boundary. */
+  known: boolean;
   live?: LiveText;
   /** How much of `live.text` the sinks have, in UTF-16 units and in bytes. */
   sent: number;
   bytes: number;
   /** The newest finished message. A provider's history can list it later. */
   ended?: LiveText;
-  /** Turns that this owner saw start. A review can run one beside another. */
-  turns: Set<string>;
-  /** The turn whose texts this owner follows from one to the next. */
-  writer?: { turn?: string };
   /** The newest text that this owner saw begin. */
   begun?: string;
   /** Items whose beginning this owner missed, or whose text is complete. */
   closed: Set<string>;
-  running: Map<string, LiveStep & { turn?: string }>;
   section?: string;
   /** How many thinking rows the current item has filled. */
   filled: number;
 };
 
+type Thread = {
+  writers: Map<string | undefined, Writer>;
+  dirty: Set<Writer>;
+  running: Map<string, LiveStep & { turn?: string }>;
+};
+
+// Bound the number of partial and finished messages retained per thread.
+const maxWriters = 8;
 // Thinking can be long, and only its latest part is worth following. A new row
 // takes over from a full one.
 const maxThreads = 64, maxItems = 512, flushMs = 120, stepMs = 300, thinkingUnits = 2000;
@@ -60,6 +65,7 @@ function rowId(kind: LiveText["kind"], item: string, part: number) {
  * memory, and only while the text is being written.
  */
 export class ConnectLive {
+  private order = 0;
   private readonly threads = new Map<string, Thread>();
   private readonly sinks = new Set<LiveSink>();
   private readonly due = new Set<string>();
@@ -88,19 +94,22 @@ export class ConnectLive {
   }
 
   /** Publish what is pending, then say what the sinks now have. */
-  read(thread: string): { live?: LiveText; ended?: LiveText; running: LiveStep[] } {
+  read(thread: string) {
     this.flush(thread);
-    const { live, sent = 0, ended, running } = this.threads.get(thread) ?? {};
-    return {
-      live: live && sent ? { ...live, text: whole(live.text.slice(0, sent)) } : undefined,
-      ended: ended && { ...ended, text: whole(ended.text) },
-      running: [...running?.values() ?? []],
-    };
+    const state = this.threads.get(thread);
+    const texts: LiveText[] = [];
+    for (const { live, sent, ended } of state?.writers.values() ?? []) {
+      if (ended) texts.push({ ...ended, text: whole(ended.text) });
+      if (live && sent) texts.push({ ...live, text: whole(live.text.slice(0, sent)) });
+    }
+    // Two turns can start writing in a different order than they started.
+    texts.sort((a, b) => b.order - a.order);
+    return { texts, running: [...state?.running.values() ?? []] };
   }
 
-  private open(key: string) {
+  private open(key: string): Thread {
     const state: Thread = this.threads.get(key)
-      ?? { sent: 0, bytes: 0, filled: 0, turns: new Set(), closed: new Set(), running: new Map() };
+      ?? { writers: new Map(), dirty: new Set(), running: new Map() };
     // The least recently active thread goes first.
     this.threads.delete(key);
     this.threads.set(key, state);
@@ -108,8 +117,38 @@ export class ConnectLive {
       const oldest: string = this.threads.keys().next().value!;
       this.threads.delete(oldest);
       this.due.delete(oldest);
+      this.stepped.delete(oldest);
     }
     return state;
+  }
+
+  private writer({ writers }: Thread, turn: string | undefined, item?: string) {
+    const found = writers.get(turn);
+    if (found && (!item || found.live?.item === item || found.closed.has(item))) return found;
+    // A provider can name a pending turn after its first text, or omit
+    // turnId from an item notification. Follow the item across that boundary.
+    if (item) {
+      for (const [id, writer] of writers) {
+        if (turn && id && !id.startsWith(pendingTurn)) continue;
+        if (writer.live?.item !== item && writer.begun !== item) continue;
+        if (turn && !found?.live && !found?.ended) {
+          writers.delete(id);
+          writers.set(turn, writer);
+        }
+        return writer;
+      }
+      if (!turn && writers.size === 1) return writers.values().next().value!;
+    }
+    if (found) return found;
+    if (writers.size >= maxWriters) {
+      // Prefer history for excess turns. Never evict another turn's text for a new start.
+      const idle = [...writers].find(([, writer]) => !writer.live && !writer.ended);
+      if (!idle) return;
+      writers.delete(idle[0]);
+    }
+    const writer: Writer = { known: false, sent: 0, bytes: 0, filled: 0, closed: new Set() };
+    writers.set(turn, writer);
+    return writer;
   }
 
   private observe(event: AgentEvent) {
@@ -124,8 +163,9 @@ export class ConnectLive {
         // start one beside it. Neither interrupts the text being written.
         const { turn, turnId = turn?.id } = notification.params as { turnId?: string; turn?: { id: string } };
         const state = this.open(key);
-        if (turnId) state.turns.add(turnId);
-        for (const [id, step] of state.running) if (!step.turn || !state.turns.has(step.turn)) state.running.delete(id);
+        const writer = this.writer(state, turnId);
+        if (writer) writer.known = true;
+        for (const [id, step] of state.running) if (!step.turn || !state.writers.has(step.turn)) state.running.delete(id);
         return;
       }
       case "turn/completed":
@@ -139,8 +179,10 @@ export class ConnectLive {
         const { item, startedAtMs, turnId } = notification.params as ItemParams;
         const label = item.command?.trim().split("\n", 1)[0] || item.toolName;
         const state = this.open(key);
-        if (!label) state.begun = item.id;
-        else if (state.running.size < maxItems) {
+        if (!label) {
+          const writer = this.writer(state, turnId, item.id);
+          if (writer) writer.begun = item.id;
+        } else if (state.running.size < maxItems) {
           state.running.set(item.id, { id: item.id, label, start: startedAtMs ?? this.now(), turn: turnId });
           this.step(key);
         }
@@ -151,10 +193,14 @@ export class ConnectLive {
         const text = type === "agentMessage" || type === "reasoning";
         const state = text ? this.open(key) : this.threads.get(key);
         if (!state) return;
-        state.running.delete(id);
-        // Whatever text comes next, this owner sees it begin.
-        if (text) state.writer = { turn: turnId };
-        if (state.live?.item === id) this.end(key, state);
+        if (!turnId || state.running.get(id)?.turn === turnId) state.running.delete(id);
+        if (text) {
+          const writer = this.writer(state, turnId, id);
+          if (!writer) return;
+          writer.known = true;
+          if (writer.live?.item === id) this.end(key, state, writer);
+          else this.remember(writer, id);
+        }
         return;
       }
       case "item/agentMessage/delta": {
@@ -173,19 +219,22 @@ export class ConnectLive {
 
   private write(key: string, kind: LiveText["kind"], section: string, { itemId: id, turnId, delta }: DeltaParams) {
     if (!delta) return;
-    const state = this.open(key);
-    // The first sight of a thread can be the middle of an item. Nothing says
-    // what came before, so that item waits for the provider's history.
-    if (state.live?.item !== id && (!state.writer || state.writer.turn !== turnId)) {
-      const started = [...state.turns].some(turn => !turnId || turn === turnId || turn.startsWith(pendingTurn));
-      if (!started && state.begun !== id) state.closed.add(id);
-      state.writer = { turn: turnId };
+    const thread = this.open(key);
+    const state = this.writer(thread, turnId, id);
+    if (!state) return;
+    // On late attach only this turn's first text may be missing its prefix.
+    if (!state.known) {
+      const pending = [...thread.writers].find(([turn, writer]) => turn?.startsWith(pendingTurn)
+        && writer.known && !writer.begun && !writer.live && !writer.ended && !writer.closed.size);
+      if (pending) thread.writers.delete(pending[0]);
+      else if (state.begun !== id) this.remember(state, id);
+      state.known = true;
     }
     if (state.closed.has(id)) return;
     if (state.live?.item !== id) {
-      if (state.live) this.end(key, state);
+      if (state.live) this.end(key, thread, state);
       state.filled = state.sent = state.bytes = 0;
-      state.live = { item: id, kind, id: rowId(kind, id, 0), text: "" };
+      state.live = { item: id, kind, id: rowId(kind, id, 0), text: "", order: ++this.order };
       state.section = section;
     } else if (state.section !== section) {
       // A provider can send both the raw thoughts and their summary. Follow one.
@@ -194,14 +243,15 @@ export class ConnectLive {
       state.live.text += "\n\n";
     }
     if (kind === "thinking" && state.live.text.length + delta.length > thinkingUnits) {
-      this.flush(key);
+      this.publish(key, thread, state);
       state.live = { ...state.live, id: rowId(kind, id, ++state.filled), text: "" };
       state.sent = state.bytes = 0;
       delta = Buffer.from(delta.slice(-thinkingUnits), "utf16le").toString("utf16le").replace(/^[\uDC00-\uDFFF]/, "");
     }
     state.live.text += delta;
     // A longer message has several parts on the wire. Its history brings them.
-    if (state.live.text.length > historyUnits) return this.close(key, state);
+    if (state.live.text.length > historyUnits) return this.close(key, thread, state);
+    thread.dirty.add(state);
     this.due.add(key);
     this.timer ??= setTimeout(() => {
       this.timer = undefined;
@@ -213,20 +263,17 @@ export class ConnectLive {
   private finish(key: string, turnId: string | undefined) {
     const state = this.threads.get(key);
     if (!state) return;
-    const { turns, running, writer } = state;
-    // An agent that never named its turn ends the one that it left pending.
-    if (!turnId || !turns.delete(turnId) || writer?.turn === turnId) {
-      for (const turn of turns) if (turn.startsWith(pendingTurn)) turns.delete(turn);
-    }
+    const { writers, running, dirty } = state;
     for (const [id, step] of running) if (!turnId || !step.turn || step.turn === turnId) running.delete(id);
-    if (turnId && writer?.turn && writer.turn !== turnId && !turnId.startsWith(pendingTurn)) return;
+    if (turnId) {
+      const writer = writers.get(turnId);
+      if (writer) dirty.delete(writer);
+      writers.delete(turnId);
+      if (!dirty.size) this.due.delete(key);
+      if (writers.size || running.size) return;
+    }
     this.due.delete(key);
     this.threads.delete(key);
-    if (turnId && (turns.size || running.size)) {
-      const next = this.open(key);
-      for (const turn of turns) next.turns.add(turn);
-      for (const [id, step] of running) next.running.set(id, step);
-    }
   }
 
   /** Refresh once for a burst of calls, and never for one that already ended. */
@@ -244,24 +291,35 @@ export class ConnectLive {
   }
 
   /** The provider wrote the end of this text. */
-  private end(key: string, state: Thread) {
-    this.flush(key);
+  private end(key: string, thread: Thread, state: Writer) {
+    this.publish(key, thread, state);
     if (state.live?.kind === "message") state.ended = state.live;
-    this.close(key, state);
+    this.close(key, thread, state);
   }
 
-  private close(key: string, state: Thread) {
+  private remember(state: Writer, id: string) {
+    if (state.closed.has(id)) return;
     if (state.closed.size >= maxItems) state.closed.delete(state.closed.values().next().value!);
-    if (state.live) state.closed.add(state.live.item);
+    state.closed.add(id);
+  }
+
+  private close(key: string, thread: Thread, state: Writer) {
+    if (state.live) this.remember(state, state.live.item);
     state.live = undefined;
-    this.due.delete(key);
+    thread.dirty.delete(state);
+    if (!thread.dirty.size) this.due.delete(key);
   }
 
   private flush(key: string) {
     this.due.delete(key);
-    const state = this.threads.get(key);
-    if (!state?.live) return;
+    const thread = this.threads.get(key);
+    if (thread) for (const writer of thread.dirty) this.publish(key, thread, writer);
+  }
+
+  private publish(key: string, thread: Thread, state: Writer) {
+    thread.dirty.delete(state);
     const { live } = state;
+    if (!live) return;
     // Half of a surrogate pair is not text yet.
     const last = live.text.charCodeAt(live.text.length - 1);
     const end = live.text.length - Number(last >= 0xd800 && last <= 0xdbff);
