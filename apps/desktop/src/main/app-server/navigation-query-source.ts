@@ -684,6 +684,8 @@ export function subscribedThreadsMayReferencePullRequest(params: {
 export async function loadLocalNavigationQueryIndex(params: {
   backend?: AppServerBackendScope;
   callerReason: string;
+  /** A point read can supply a bounded source instead of starting a full inventory on a cold owner. */
+  onCacheMiss?: () => Promise<NavigationQueryIndex>;
   /** A page reader requests archive enrichment on whichever index observation serves it. */
   archiveDisplay?: boolean | ArchiveDisplayDemand;
   /** List provider threads afresh rather than from the thread-list cache. */
@@ -748,6 +750,7 @@ export async function loadLocalNavigationQueryIndex(params: {
       }
     }
   }
+  if (params.onCacheMiss) return params.onCacheMiss();
   return readNavigationQueryIndex(params, display);
 }
 

@@ -467,10 +467,13 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       attentionOrder: localAttentionOrder, gitAllowed, queueMode: readPwf3QueueMode, queueGeneration: readPwf3QueueGeneration,
       threadsVersion: () => Math.min(session.profiles?.get(2) ?? 0, peer === hop ? Infinity : host.routedThreadsVersion?.(peer) ?? 0),
       scopeKey: `federation:${peer}`, selected: readPwf3Selection,
-      index: async (signal, backend) => {
+      index: async (signal, backend, settledOnly) => {
         signal.throwIfAborted();
         membership();
-        const index = await loadLocalNavigationQueryIndex({ backend, callerReason: "pwf3-navigation", reuseSettledLive: true, signal });
+        const index = await loadLocalNavigationQueryIndex({
+          backend, callerReason: "pwf3-navigation", reuseSettledLive: true, signal,
+          ...(settledOnly && { onCacheMiss: async () => ({ threads: [], directories: [] }) }),
+        });
         membership();
         return index;
       },
@@ -759,7 +762,9 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   const directionalStreams = carrier.directionalStreams;
   carrier.directionalStreams = true;
   const features = carrier.features;
-  if (features !== undefined) carrier.features |= Pwf3CoreFeature.CORE_BULK_RESUME | Pwf3CoreFeature.CORE_BULK_WINDOW;
+  if (features !== undefined) {
+    carrier.features |= Pwf3CoreFeature.CORE_BULK_RESUME | Pwf3CoreFeature.CORE_BULK_WINDOW | Pwf3CoreFeature.CORE_THREAD_INSPECTION;
+  }
   const supportsNative = carrier.supportsNative;
   const routedNavigation = carrier.routedNavigation;
   carrier.supportsNative = method => method === "thread.describe" || method === "collection.read"

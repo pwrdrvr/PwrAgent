@@ -11726,18 +11726,20 @@ export class CodexAppServerClient {
   /** Positive messaging archive membership from the same indexed listing as
    * navigation, optionally restricted to one page of specific candidates.
    * A superseded observation returns undefined so the owner can retry it. */
-  async readArchivedThreadMembership(candidates: ReadonlySet<string>, diagnostics: JsonRpcObserverDiagnostics): Promise<{
+  async readArchivedThreadMembership(candidates: ReadonlySet<string>, diagnostics: JsonRpcObserverDiagnostics, scopedOnly = false): Promise<{
     threadIds: ReadonlySet<string>;
     coveredThreadIds?: ReadonlySet<string>;
     isCurrent: () => boolean;
   } | undefined> {
     return await this.host.listingDiagnostics.trace("provider", {
       provider: "codex", caller: diagnostics.callerReason, archived: true,
-    }, () => this.loadArchivedThreadMembership(candidates, diagnostics));
+    }, () => this.loadArchivedThreadMembership(candidates, diagnostics, scopedOnly));
   }
 
-  private async loadArchivedThreadMembership(candidates: ReadonlySet<string>, diagnostics: JsonRpcObserverDiagnostics) {
-    await this.ensureInitialized();
+  private async loadArchivedThreadMembership(candidates: ReadonlySet<string>, diagnostics: JsonRpcObserverDiagnostics, scopedOnly: boolean) {
+    if (scopedOnly) {
+      if (!this.initialized || !this.hasAppServerProcess()) return undefined;
+    } else await this.ensureInitialized();
     const server = this.serverGeneration;
     const generation = this.archivedThreadListingGeneration;
     const isCurrent = () => this.initialized && !this.pendingCloses && !this.retired
@@ -11747,12 +11749,12 @@ export class CodexAppServerClient {
     // A compatible display that already owns the full inventory can supply
     // the same evidence. The scoped answer must never populate display metadata.
     if (candidates.size > 0 && candidates.size <= CODEX_THREAD_DISCOVERY_PAGE_SIZE
-      && !this.pendingThreadInventories.has(this.threadInventoryKey(params))
+      && (scopedOnly || !this.pendingThreadInventories.has(this.threadInventoryKey(params)))
       && supportsCodexThreadListIdFilter(this.initializeResult?.userAgent)) {
       const threadIds = await this.tryReadArchivedMembershipPage(candidates, diagnostics);
       if (threadIds && isCurrent()) return { threadIds, coveredThreadIds: candidates, isCurrent };
     }
-    if (!isCurrent()) return undefined;
+    if (scopedOnly || !isCurrent()) return undefined;
     const inventory = await this.readThreadInventory(params, diagnostics).catch((error) => {
       if (isCurrent()) throw error;
       return undefined;
@@ -13090,8 +13092,12 @@ export class CodexAppServerClient {
     return typeof result.thread.name === "string" ? result.thread.name : undefined;
   }
 
-  async readThreadSummary(threadId: string): Promise<AppServerThreadSummary> {
-    await this.ensureInitialized();
+  async readThreadSummary(threadId: string, options?: { ifRunning?: boolean }): Promise<AppServerThreadSummary> {
+    if (options?.ifRunning) {
+      if (!this.initialized || !this.hasAppServerProcess() || this.isAuthenticationRequired()) {
+        throw new Error("Codex is unavailable for inspection.");
+      }
+    } else await this.ensureInitialized();
     const result = await requestWithThreadMetadataReadRetry(async () =>
       await this.connection.request("thread/read", { threadId, includeTurns: false },
         this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS),

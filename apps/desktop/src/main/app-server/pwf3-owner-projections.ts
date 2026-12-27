@@ -1,3 +1,4 @@
+import { latestRecordedFailure, recordedTurnError } from "@pwragent/shared/turn-error";
 import { dependency, dependencyMetadata, type dependencySelection } from "@pwragent/shared/contracts/pwf3-dependencies";
 import {
   desktopEntry, entryFields, lensMetadata, queueMetadata, queueOptions, selectedSummary, summaryFields,
@@ -29,7 +30,7 @@ import {
   readRetainedProjection, readRetainedRanks, retainProjection, retainRanks, type Pwf3CollectionProjection,
 } from "./pwf3-collection-service";
 import { getDesktopNavigationDetailService, orderWorkspaceDirectories } from "./navigation-detail-service";
-import { getDesktopBackendRegistry } from "./backend-registry";
+import { getDesktopBackendRegistry, ThreadInspectionUnavailable } from "./backend-registry";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
 import { NavigationQueryError } from "./navigation-query-store";
 import { workspaceFields, OwnerOperationError, type DetailSource, type OwnerNavigationService, type SidebarContext } from "@pwragent/owner-core/owner-capabilities";
@@ -48,7 +49,7 @@ export interface AuthorizedInventory {
   origin?(backend: string, threadId: string): string | undefined;
   attentionOrder?(index: NavigationQueryIndex, signal: AbortSignal): AttentionRanks | Promise<AttentionRanks>;
   /** Return a new immutable observation when membership or any row changes. */
-  index(signal: AbortSignal, backend?: NavigationThreadSummary["source"]): Promise<NavigationQueryIndex>;
+  index(signal: AbortSignal, backend?: NavigationThreadSummary["source"], settledOnly?: boolean): Promise<NavigationQueryIndex>;
   /** Full cached directory Git status (branches/commits) read on demand when the navigation index holds compacted Git metadata. */
   directoryGitStatus?(directoryKey: string): NavigationDirectoryGitStatus | undefined;
   scopeKey?: string;
@@ -408,11 +409,14 @@ async function describeSelection(owner: AuthorizedInventory, request: DescribeRe
   const git = owner.gitAllowed?.() ?? true;
   const service = owner.sidebar?.service ?? ownerNavigation;
   const context = owner.sidebar?.context ?? localSidebarContext("local");
+  let failure: ReturnType<typeof latestRecordedFailure>;
+  let pending = false;
   let response: NavigationSelectedDetailResponse;
   try {
     response = await service.selectedDetail({
       ...context, signal,
       current: () => {
+        if (options.inspection) owner.authorizeNavigation?.();
         if (owner.authorizeDescription) owner.authorizeDescription();
         else owner.authorizeNavigation?.();
         owner.authorizeDetail?.();
@@ -431,15 +435,53 @@ async function describeSelection(owner: AuthorizedInventory, request: DescribeRe
         if (thread.source !== backend || thread.id !== threadId) return unavailable();
         return true;
       },
-      read: owner.selected, peer: true, scopedRevision: true,
+      read: options.inspection ? async query => {
+        const index = await owner.index(signal, undefined, true);
+        const key = buildThreadIdentityKey(backend, threadId);
+        const position = threadPositions(index, observationFor(owner, index).lookups).get(key);
+        const row = position === undefined ? undefined : index.threads[position];
+        const base = { protocol: 2 as const, ref: query.ref, revision: snapshot.seq.toString() };
+        // A complete active inventory cannot prove absence from the archive.
+        // A cold owner must not enumerate every thread for this point read.
+        const exact = row ? undefined : await getDesktopBackendRegistry().inspectOwnedThread({ backend, threadId });
+        signal.throwIfAborted();
+        const inspected: NavigationThreadSummary | undefined = row ?? exact?.thread;
+        if (!inspected) return { ...base, readiness: "ready", identity: "deleted" };
+        if (inspected.federation || inspected.source !== backend || inspected.id !== threadId) return unavailable();
+        pending = exact?.pending ?? index.inputRequestThreadKeys?.has(key) ?? false;
+        failure = row?.lastTurnFailedAt !== undefined
+          ? await getDesktopBackendRegistry().readOwnedThreadFailure({ backend, threadId })
+          : latestRecordedFailure(inspected.turnFailureLog);
+        signal.throwIfAborted();
+        const { id, source, title, titleSource, threadStatus, createdAt, updatedAt, archivedAt, agent, summary,
+          projectKey, executionMode, model, reasoningEffort, serviceTier, fastMode, gitWorkingState, reactions,
+          linkedDirectories, handoffOrigin, prs, messagingBindings } = inspected;
+        return {
+          ...base, readiness: "ready", identity: (exact?.archived ?? archivedAt !== undefined) ? "archived" : "present",
+          thread: { id, source, title, titleSource, threadStatus, createdAt, updatedAt, archivedAt, agent, summary,
+            projectKey, executionMode, model, reasoningEffort, serviceTier, fastMode, gitWorkingState, reactions,
+            linkedDirectories, handoffOrigin, prs, messagingBindings, inbox: { inInbox: false } },
+        };
+      } : owner.selected, peer: true, scopedRevision: true,
     });
   } catch (error) {
+    if (options.inspection && error instanceof ThreadInspectionUnavailable) {
+      throw Object.assign(error, { code: WireErrorCode.ERR_BACKEND_UNAVAILABLE });
+    }
     if (error instanceof OwnerOperationError) return unavailable();
     throw error;
   }
   const { thread, identity, readiness, collections, collectionPage, unchanged } = response;
   if (git && owner.gitAllowed?.() === false) return unavailable();
+  const error = failure && recordedTurnError(failure);
   const projected = projectReply("thread.selection", selection, defined({
+    inspection: options.inspection && thread ? {
+      pending,
+      lastError: error ? {
+        turnId: error.turnId, message: error.message.slice(0, 4096), occurredAt: error.occurredAt,
+        errorCode: error.errorCode, codexErrorInfo: error.codexErrorInfo, httpStatusCode: error.httpStatusCode,
+      } : undefined,
+    } : undefined,
     identity, readiness, unchanged, revision: response.revision,
     configuration: thread && navigationFields(thread, configurationFields, git),
     collections, collectionPage, workspaceDirectories: response.workspaceDirectories,
