@@ -3,11 +3,13 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
 import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
-import type {
-  FederationNavigationPageRequest, NavigationQueryPage, NavigationQueryRequest, NavigationThreadSummary,
+import {
+  NAVIGATION_QUERY_MAX_RESULT_BYTES, type FederationNavigationPageRequest, type FederationNavigationPageResult,
+  type NavigationQueryPage, type NavigationQueryRequest, type NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
 import { NavigationQueryStore } from "../app-server/navigation-query-store";
 import { readFederationPinnedSnapshot } from "../federation/federation-collection-client";
+import { expandOwnerPage } from "../federation/federation-navigation-page-deltas";
 import { threadListNotice, threadListRefreshNotice } from "../federation/pwf3-thread-list-feed";
 import { RemoteThreadSummaryCache } from "../federation/remote-thread-summary-cache";
 import { network } from "./helpers/pwf3-desktop-network";
@@ -46,9 +48,11 @@ async function mounted(routed: boolean, size: number, version?: number, answer =
     },
   });
   const received: number[] = [];
+  const replies: FederationNavigationPageResult[] = [];
   const backend = {
     async getNavigationQueryPage(request: FederationNavigationPageRequest) {
       const page = await graph.backend.getNavigationQueryPage(request);
+      replies.push(page);
       received.push(page.entries.length);
       return page;
     },
@@ -88,7 +92,7 @@ async function mounted(routed: boolean, size: number, version?: number, answer =
     backend: "codex", sourceMethod: "thread/name/updated", threadId: rows[i]!.id,
   }));
   return {
-    cold, frames, received, rows, notice, check, flush: () => trailing?.(),
+    cold, frames, received, replies, rows, notice, check, flush: () => trailing?.(),
     archived, read: () => cache.readPinnedThreads(pins), reconnect: graph.relinkOwner, gateway: graph.gateway,
     invalidate: () => cache.invalidate("owner"),
     async refresh(i?: number) {
@@ -151,8 +155,20 @@ it("revalidates a changed continuation without retransmitting a stable head or l
   expect(received).toEqual([1, 0]);
 });
 
-it("keeps the unchanged tail when an edit moves the first page's byte boundary", async () => {
-  const { rows, received, frames, refresh } = await mounted(true, 3);
+it.each([false, true])("keeps the unchanged tail when a byte boundary moves (tokenless middle page %s)", async tokenless => {
+  let fillMiddle = tokenless;
+  const { rows, received, frames, replies, refresh } = await mounted(true, 3, undefined, page => {
+    if (fillMiddle && page.rangeStart && !page.complete) {
+      // Fill the last bytes with an opaque order key. The page fits, but
+      // attaching even a single token would exceed the result budget.
+      const padding = NAVIGATION_QUERY_MAX_RESULT_BYTES - Buffer.byteLength(JSON.stringify(page));
+      const entries = page.entries.slice();
+      entries[0] = { ...entries[0]!, orderKey: entries[0]!.orderKey + "x".repeat(padding) };
+      fillMiddle = false;
+      return { ...page, entries };
+    }
+    return page;
+  });
   const directory = { id: "dir", kind: "local" as const, label: "project", path: "/" + "directory/".repeat(241) };
   rows.splice(3, 0, ...Array.from({ length: 160 }, (_, i) => ({
     ...rows[0]!, id: "child-" + i, parentThreadId: "0", title: rows[i % 3]!.title + i,
@@ -162,16 +178,17 @@ it("keeps the unchanged tail when an edit moves the first page's byte boundary",
   const first = received[0]!;
   expect(first).toBeLessThan(100);
   expect(received).toHaveLength(4); // Three pages, then the expanded subscription's check.
+  expect(replies.at(-3)!.ownerPagePatch === undefined).toBe(tokenless);
+  const tailToken = replies.at(-2)!.ownerPagePatch!.token;
   const initial = rows[3]!;
   rows[3] = { ...initial, linkedDirectories: [directory, { ...directory, id: "two" }, { ...directory, id: "three" }] };
   await refresh(3);
-  // The page got shorter. Only the changed row and the row displaced
-  // across each boundary may travel again, without extra round trips.
-  expect(received[0]).toBe(1);
-  expect(received[1]).toBeGreaterThan(0);
-  expect(received.reduce((sum, count) => sum + count, 0)).toBeLessThanOrEqual(3);
-  expect(received).toHaveLength(3);
-  expect(frames.reduce((sum, frame) => sum + frame.bytes, 0)).toBeLessThan(4_096);
+  expect(received).toEqual([1, tokenless ? first : 1, 1]);
+  expect(replies.at(-1)!.ownerPagePatch?.base).toBe(tailToken);
+  expect(frames[2]!.bytes).toBeLessThan(2_048);
+  if (!tokenless) {
+    expect(frames.reduce((sum, frame) => sum + frame.bytes, 0)).toBeLessThan(4_096);
+  }
   await refresh(3);
   expect(received).toEqual([1, 0, 0]);
   rows[3] = initial;
@@ -196,12 +213,23 @@ it("publishes the latest watched title after a burst inside a single mounted ref
 });
 
 it("requires separate archive proof when a patch removes a pin and shifts the surviving rows", async () => {
-  const { rows, received, archived, invalidate, read } = await mounted(true, 6);
+  const projections: NavigationQueryPage[] = [];
+  const { rows, received, replies, archived, invalidate, read } = await mounted(true, 6, undefined, page => {
+    projections.push(page);
+    return page;
+  });
+  const initial = replies.at(-1)!;
+  const prior = expandOwnerPage(initial)!;
   received.length = 0;
   const removed = rows.shift()!;
   invalidate();
   await tick();
   expect(received).toEqual([0]);
+  const fresh = projections.at(-1)!;
+  const moved = expandOwnerPage(replies.at(-1)!, { token: initial.ownerPagePatch!.token, page: prior });
+  const oldKeys = new Map(prior.entries.map(entry => [entry.row.id, entry.orderKey]));
+  expect(fresh.entries.some(entry => oldKeys.get(entry.row.id) !== entry.orderKey)).toBe(true);
+  expect(moved?.entries).toEqual(fresh.entries);
   expect(read().archived).toEqual([]);
   expect(read().threads.map(row => row.id)).toEqual(["0", "1", "2", "3", "4"]);
   archived.push(removed);

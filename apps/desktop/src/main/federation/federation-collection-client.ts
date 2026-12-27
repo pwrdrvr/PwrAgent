@@ -17,7 +17,8 @@ import { expandOwnerPage, expandRangePage, inheritRangePage } from "./federation
 import { FEDERATION_COLLECTION_PAGE_ROWS } from "./federation-collection-reads";
 import { hasFederationErrorCode, type FederationRpcRequestOptions } from "./federation-rpc";
 
-type PinPageBases = Map<number, { token: string; page: NavigationQueryPage }>;
+type PinPageBase = { token: string; page: NavigationQueryPage; pageIndex: number };
+type PinPageBases = Map<number, PinPageBase>;
 
 /** One retained complete baseline of a bounded root query. */
 export type PinnedNavigationBatch = {
@@ -125,24 +126,26 @@ export async function readFederationPinnedSnapshot(
         let batched: FederationNavigationRangePage[] = [];
         let head: NavigationQueryPage | undefined;
         const offer = pageDeltas && state !== undefined;
-        const continuations = offer && baseline?.patchBases
-          ? [...baseline.patchBases].filter(([start]) => start > 0).sort(([a], [b]) => a - b)
-            .map(([start, base]) => ({ start, base }))
-          : [];
-        const ranged = rangeRevalidation
-          ? continuations.slice(0, NAVIGATION_RANGE_REVALIDATION_MAX_PAGES).map(({ base }) => base) : [];
-        let continuationIndex = 0;
-        let bases = [baseline?.patchBases?.get(0)];
+        // A full page can fit without room for a token. Keep its position
+        // empty both in range offers and when following individual cursors.
+        const previous: (PinPageBase | undefined)[] = [];
+        if (offer && baseline?.patchBases) {
+          for (const held of baseline.patchBases.values()) previous[held.pageIndex] = held;
+        }
+        const ranged = rangeRevalidation ? previous.slice(1, NAVIGATION_RANGE_REVALIDATION_MAX_PAGES + 1) : [];
+        let bases = [previous[0]];
         do {
           // Follow only this generation's cursor. If the byte limit moved a
           // page boundary, the corresponding old continuation can still
           // supply rows. The new page must start at the current offset.
           const offset = batchThreads.length;
-          const prior = cursor ? continuations[continuationIndex++] : undefined;
-          const overlaps = prior && prior.start < offset + NAVIGATION_QUERY_MAX_PAGE_ROWS
-            && prior.start + prior.base.page.entries.length > offset;
+          const pageIndex = cursors.size;
+          const prior = previous[pageIndex];
+          const start = prior?.page.rangeStart;
+          const overlaps = prior && start !== undefined && start < offset + NAVIGATION_QUERY_MAX_PAGE_ROWS
+            && start + prior.page.entries.length > offset;
           const base = baseline?.patchBases?.get(offset)
-            ?? (overlaps ? { ...prior.base, pinStart: offset } : undefined);
+            ?? (overlaps ? { ...prior, pinStart: offset } : undefined);
           const request: FederationNavigationPageRequest = {
             protocol: 2, consumer: "main-sidebar", inventory: "owner", readReason: "pins",
             query: { kind: "group-members", roots: batch },
@@ -150,7 +153,7 @@ export async function readFederationPinnedSnapshot(
             ...(cursor ? { cursor } : baseline ? { completeBaselineRevision: baseline.revision } : {}),
             ...(offer && { ownerPageBase: base?.token ?? "" }),
             ...(!cursor && ranged.length && { reuseRangeRows: true,
-              ownerRange: ranged.map(held => ({ pageSize: NAVIGATION_QUERY_MAX_PAGE_ROWS, base: held.token })) }),
+              ownerRange: Array.from(ranged, held => ({ pageSize: NAVIGATION_QUERY_MAX_PAGE_ROWS, base: held?.token ?? "" })) }),
           };
           const index = cursor ? bases.length - batched.length : 0;
           const carried = cursor ? batched.shift() : undefined;
@@ -219,7 +222,7 @@ export async function readFederationPinnedSnapshot(
             throw new Error("Pinned navigation returned an oversized, incomplete or inconsistent collection.");
           }
           revision = pageRevision;
-          if (wire.ownerPagePatch) patchBases.set(offset, { token: wire.ownerPagePatch.token, page });
+          if (wire.ownerPagePatch) patchBases.set(offset, { token: wire.ownerPagePatch.token, page, pageIndex });
           if (state && !batchProof) batchProof = readDirectoryGitProof(page.directoryGitProof);
           batchThreads.push(...page.entries.map(({ row }) => row));
           batchRevision = page.countsRevision;

@@ -466,7 +466,7 @@ function mountedGroup(size: number, negotiated = true, beforeIndex?: () => Promi
   };
   const read = (backend: Pick<FederationRemoteBackendClient, "getNavigationQueryPage"> = viewer.backend, deadlineAt?: number) =>
     readFederationPinnedSnapshot(backend, ["codex:0"], { deadlineAt }, state, negotiated);
-  return { ...viewer, read, edit };
+  return { ...viewer, read, edit, state };
 }
 
 it("refreshes a changed mounted child without resending its siblings and rebaselines on replacement", async () => {
@@ -547,6 +547,8 @@ it("uses a moved continuation only for its authenticated group, session, owner e
 it("rejects a continuation repair that skips a row and keeps the prior complete group", async () => {
   const group = mountedGroup(104);
   const first = await group.read();
+  const retained = structuredClone(group.state);
+  expect(retained.size).toBe(1);
   group.edit("new title");
   let continuations = 0;
   await expect(group.read({ getNavigationQueryPage: async request => {
@@ -556,6 +558,7 @@ it("rejects a continuation repair that skips a row and keeps the prior complete 
     return { ...page, rangeStart: page.rangeStart! + 1, entries: page.entries.slice(1) };
   } })).rejects.toThrow(/inconsistent|invalid page patch/);
   expect(continuations).toBe(2);
+  expect(group.state).toEqual(retained);
   const recovered = await group.read();
   expect(recovered.threads).toEqual(first.threads.map(row =>
     row.id === "1" ? expect.objectContaining({ id: "1", title: "new title" }) : row));
