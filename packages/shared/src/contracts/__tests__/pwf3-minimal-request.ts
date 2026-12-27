@@ -18,6 +18,8 @@ export function sample(d: Descriptor): DetCbor {
     case "tagged": return sample(d.cases[0][1]);
     case "ref":
       if (d.name === "decimal") return "1";
+      if (d.name === "approval evidence") return new Map([[2, []]]);
+      if (d.name === "null") return null;
       throw new Error(d.name);
     case "refine":
       // Both destinations are optional fields, and exactly one is present.

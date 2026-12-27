@@ -1,0 +1,134 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { expect, it } from "vitest";
+import type { DetCbor } from "@pwragent/shared/contracts/pwf3";
+import {
+  connectCallVersion, describePwf3Operation, getPwf3Operation, pwf3Operations, validatePwf3Request,
+} from "@pwragent/shared/contracts/pwf3-registry";
+import { SchemaError } from "@pwragent/shared/contracts/pwf3-schema";
+import { tuple } from "../../pwf3-navigation/wire";
+import { decodeCbor, encodeBytes } from "../../pwf3/cbor-values";
+import { choices } from "./pwf3-admission-corpus";
+
+const baseline: Record<string, string[]> = JSON.parse(
+  readFileSync(new URL("../../../test-vectors/pwf3-conditional-v1.json", import.meta.url), "utf8"),
+);
+
+function hash(value: unknown) {
+  return createHash("sha256").update(JSON.stringify(value)).digest("base64");
+}
+
+function resolve(key: string, bytes: Uint8Array, navigation?: number) {
+  const [method] = key.split("/");
+  const decoded = decodeCbor(bytes);
+  if (!decoded.ok) throw Error("Invalid CBOR witness for " + method);
+  validatePwf3Request(method, decoded.value);
+  const op = getPwf3Operation(method)!.resolve(decoded.value, navigation);
+  if (key !== method && key !== method + "/" + op.variant) throw Error("Witness resolved to another variant for " + key);
+  const { admission, response, stream } = describePwf3Operation(op);
+  return { admission, response, stream, phone: connectCallVersion(method, decoded.value) };
+}
+
+// The first value per variant pins the ordered pairs of canonical CBOR request
+// and decision. The remaining values are those requests, in base64. Replay the
+// approved inputs even if a changed schema would no longer generate them.
+function fingerprint(key: string, requests: string[]) {
+  return hash(requests.map(request => [request, resolve(key, Buffer.from(request, "base64"))]));
+}
+
+it("pins conditional admission and selected reply and stream schemas at application revision 1", () => {
+  expect(Object.keys(baseline)).toHaveLength(186);
+  for (const [key, [expected, ...requests]] of Object.entries(baseline)) {
+    expect(fingerprint(key, requests), key).toBe(expected);
+  }
+});
+
+// Local discovery: PWF3_ADMISSION_SWEEP=1 pnpm test --maxWorkers=4 pwf3-conditional.test.ts
+// Keep the first witness of each distinct decision per variant, including
+// its minimum for comparison. Do not silently drop a published witness on
+// regeneration. Review changes alongside the application revision.
+function discover() {
+  const result: Record<string, string[]> = {};
+  let nonMinimal = 0;
+  for (const op of pwf3Operations) {
+    const { method, variant } = op;
+    const key = variant === undefined ? method : method + "/" + variant;
+    const seen = new Set<string>();
+    const decisions = new Map<string, string>();
+    for (const value of choices(op.requestSchema.describe())) {
+      const bytes = encodeBytes(value);
+      const request = Buffer.from(bytes).toString("base64");
+      if (seen.has(request)) continue;
+      seen.add(request);
+      if (seen.size > 512) throw Error("Review corpus size for " + key);
+      try {
+        const decision = hash(resolve(key, bytes));
+        if (seen.size > 1) nonMinimal++;
+        if (!decisions.has(decision)) decisions.set(decision, request);
+      } catch (error) {
+        // A single path may violate a cross-field constraint. Only discovery
+        // skips invalid combinations. Replay must validate every witness.
+        if (seen.size === 1 || !(error instanceof SchemaError)) throw error;
+      }
+    }
+    if (decisions.size > 1) {
+      const requests = [...decisions.values()];
+      result[key] = [fingerprint(key, requests), ...requests];
+    }
+  }
+  return { result, nonMinimal };
+}
+
+it.runIf(process.env.PWF3_ADMISSION_SWEEP === "1")("reproduces the conditional witness set from descriptors", () => {
+  const { result, nonMinimal } = discover();
+  expect(nonMinimal).toBe(4301);
+  expect(result).toEqual(baseline);
+});
+
+it("keeps desktop history at v4 and requires v16 for its earlier revision cursor", () => {
+  const request = tuple(tuple("thread", "codex"), 10).set(5, true);
+  const desktop = resolve("thread.history", encodeBytes(request));
+  const earlier = resolve("thread.history", encodeBytes(request.set(8, true)));
+  expect(desktop.admission.minimum).toBe(4);
+  expect(earlier.admission.minimum).toBe(16);
+  expect(hash(earlier)).toBe("foFhZcI/Vlt14fk/8wmgx+md36qAnuzZficbnjgL2Fk=");
+});
+
+it("requires steering admission even when a turn also supplies phone images", () => {
+  const input = tuple("hello", undefined, "queue").set(23, [tuple(new Uint8Array(32), "image/png")]);
+  const request = tuple("turn.start", "owner", "request", 123, new Uint8Array(32), tuple("thread", "codex"), input);
+  const images = resolve("command.dispatch", encodeBytes(request));
+  input.set(25, true);
+  const steer = resolve("command.dispatch", encodeBytes(request));
+  expect(images.phone).toBe(9);
+  expect(steer.phone).toBe(12);
+  expect(steer.admission).toMatchObject({ additional: [[13, 12]], connectIngress: true, from: [1] });
+});
+
+it("pins negotiated navigation replies and the stream selected by collection subscriptions", () => {
+  const roots = tuple(2, tuple("roots"));
+  const inventory = tuple(1, tuple("lens", "summary", tuple("inventory")));
+  const subscription = (scope: DetCbor) => tuple(1, "collection", scope, tuple(1, 0));
+  function versions(method: string, request: DetCbor, floor: number) {
+    return [floor - 1, floor].map(version => hash(resolve(method, encodeBytes(request), version)));
+  }
+  expect({
+    directory: versions("directory", tuple("visible"), 2),
+    peers: versions("collection.read", tuple(13, tuple("visible")), 2),
+    inventory: versions("collection.read", inventory, 3),
+    projects: versions("collection.read", roots, 5),
+    launch: versions("collection.read", tuple(2, tuple("roots", true)), 5),
+    todos: versions("collection.read", tuple(11, tuple("feed", "connect")), 5),
+    inventoryStream: versions("events.subscribe", subscription(inventory), 3),
+    projectStream: versions("events.subscribe", subscription(roots), 5),
+  }).toEqual({
+    directory: ["weHC1d+XDcH9Lc44jSY6d29X7KCes7sII+uDTvwVIjA=", "tGRb4MxBI1NHrJh/15Ra3ZzXp8JK6EBuxP97mJKwsiw="],
+    peers: ["oW/wucb+R82CNdL/ip0CesD1MJVXaGZQBZUmdjKk/2U=", "UmpoJWkEta5zA8LGcx1ds16i7yTpr2SiVW/9TdGKfto="],
+    inventory: ["C3duEHfcYg7ueJLk/5/S9AX95sgBkaYtwcj2GgMD3TY=", "TRBCbWkLLXEkR6HHWLJ9fyb/NOGAHSQZWVIOrINOpI4="],
+    projects: ["uD02PKpLRmm3onKPCziYeNKvxJu2G0H27mtS0fcHdzE=", "xa4TcNGDQd061cdG7EMgnj/BmYgYJYYJr3OE8Ktod7k="],
+    launch: ["8zdWLYU+k+F1+Rpb9xhMYgZJth9YPT0Swfu8Er7X+bE=", "8XrhSHzm95HVGyvYzzfCjg+FPzIGObzzHjRNEMVwy1M="],
+    todos: ["nkHUpijKcU1mnT/lY3hsV0heqA1J2MAo+p+ThLliEZ0=", "7GjgH3aYG3UsO2Mi8N1eBdUivaIuKddQK64Y+ffI3YI="],
+    inventoryStream: ["lBJ6rUY7u+XrQQbWnomOuGERv6vd+QlJMCPRF8OJ2VM=", "DLqLqmkfjvgJzgCHJ7CW0ADvoO6rhz0/f8cHBaU+spk="],
+    projectStream: ["vmMuhZOCZDFN4DpIjSNF/p0o/FyMpvqucltFFJd8t4k=", "nn8jft8rvBGr5iPgRRtSE/EHFdxwHHyeYDMAlfD3SoU="],
+  });
+});
