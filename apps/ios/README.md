@@ -203,6 +203,27 @@ scrolls into view, as a smaller copy where that saves enough. Tap it for the ful
 size, then tap or pinch to zoom. Reading the thread is enough to see them. A
 computer on an older build still shows how many images a message has.
 
+On CONNECT v15 tap the microphone over the list, or at the top of a thread, to talk.
+The call runs on a paired computer that is signed in to Codex, and sound goes from
+the iPhone to the voice service. Ask what needs your attention, and the threads it
+names appear on the screen to tap. It can open a thread, read where it stands, reply,
+steer, start a thread, answer an agent’s question and close a to-do. It can do only
+what this iPhone’s pairing allows on each computer.
+
+The voice cannot approve anything itself. It reads one request out, and then your own
+“yes” approves exactly that request. A request that cannot be read out whole, that
+could be hard to undo, or that allows more than one action needs a tap. The request is on the
+screen with the same buttons as in Inbox. A tap always works.
+
+The page says **Microphone is on** only while it is. Hide the call and a strip keeps
+its state and **End call** above every page. The call goes on while the iPhone is
+locked or another app is in front, and it keeps the screen from locking by itself.
+A locked iPhone cannot approve by voice or open a thread. It also cannot sign in again, so
+a call whose connection breaks then ends. A phone call or Siri turns the microphone
+off until it is over. A muted or interrupted call ends 30 seconds after its last
+answer, and a silent one after five minutes. When the network changes, the call
+starts again once by itself, without its earlier conversation.
+
 When a computer connects or disconnects, only its rows come and go. The rest
 of the list stays on screen. This needs CONNECT v6 on both the phone and the
 gateway. With an older one, the list clears and loads again when a computer

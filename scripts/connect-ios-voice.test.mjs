@@ -1,0 +1,308 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { JSDOM } from "jsdom";
+import { afterEach, expect, it, vi } from "vitest";
+import { openViewer } from "../packages/federation/relay/viewer";
+import { decisions, waiting } from "./ios-inbox-fixture.mjs";
+import { phoneSound, voiceFleet } from "./ios-voice-fixture.mjs";
+
+vi.mock("../packages/federation/relay/viewer", async importOriginal => ({ ...await importOriginal(), openViewer: vi.fn() }));
+
+let dom;
+afterEach(() => {
+  dom?.window.close();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.resetModules();
+  vi.clearAllMocks();
+  vi.restoreAllMocks();
+});
+
+const start = Date.UTC(2026, 11, 26, 12), minutes = n => start - n * 60_000;
+const key = "A".repeat(43);
+const studio = "00000000-0000-4000-8000-000000000001", mini = "00000000-0000-4000-8000-000000000002";
+const command = (text = "npm test") => ({ request: { title: "Codex wants to run a command", fields: [], choices: decisions, sections: [{ kind: "code", label: "Command", text }] } });
+const machines = () => [
+  { id: studio, name: "Studio", items: [waiting("s1", "approval", "Run the tests", minutes(3), { thread: "Login page", ...command() })], threads: [{ id: "login", title: "Login page", updatedAt: minutes(1) }] },
+  { id: mini, name: "Mini", items: [waiting("m1", "approval", "Run the build", minutes(5), { thread: "Billing", ...command("npm run build") })], threads: [{ id: "billing", title: "Billing", updatedAt: minutes(2) }] },
+];
+
+/** What the shipped page finds in WebKit, with this test's sound hardware behind it. */
+function webkitSound({ platform }) {
+  const engine = { running: false };
+  vi.stubGlobal("RTCPeerConnection", function() { return platform.peer(); });
+  vi.stubGlobal("Audio", function() { return platform.audio(); });
+  vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: () => platform.microphone() } });
+  vi.stubGlobal("AudioContext", class {
+    async resume() { engine.running = true; }
+    async suspend() { engine.running = false; }
+    createAnalyser() { return { getByteTimeDomainData(samples) { samples.fill(128 + this.meter.read() * 127); } }; }
+    createMediaStreamSource(stream) { return { connect(analyser) { analyser.meter = platform.meter(stream); }, disconnect() {} }; }
+  });
+  return engine;
+}
+
+async function phone({ preferences, ...options } = {}) {
+  const fleet = voiceFleet(machines(), options), sound = phoneSound();
+  const engine = webkitSound(sound);
+  vi.spyOn(crypto.subtle, "digest").mockImplementation(async (_, bytes) => Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer);
+  dom = new JSDOM(readFileSync(new URL("../apps/ios/Web/index.html", import.meta.url), "utf8"), { pretendToBeVisual: true });
+  const { window } = dom, { document } = window;
+  vi.stubGlobal("window", window);
+  vi.stubGlobal("document", document);
+  if (preferences) window.phoneApp = { preferences: JSON.stringify(preferences) };
+  let hidden = false;
+  Object.defineProperty(document, "hidden", { get: () => hidden });
+  window.HTMLDialogElement.prototype.showModal ??= function() { this.open = true; };
+  window.HTMLDialogElement.prototype.close ??= function() { this.open = false; this.dispatchEvent(new window.Event("close")); };
+  vi.useFakeTimers({ now: start, toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "performance"] });
+  const host = { id: studio, hostname: "studio.example.com", label: "Studio", key, team: "team.cloudflareaccess.com", device: key, protocol: 3, provisioned: true };
+  window.webkit = { messageHandlers: { phone: { postMessage: vi.fn(async ({ action, slot, voice }) =>
+    voice ? sound.platform.native(voice) :
+    action === "read" && slot === "hosts" ? JSON.stringify([host]) : action === "public" ? key : action === "open" ? "ready" : action === "accessStatus" ? JSON.stringify({ saved: true }) : "") } } };
+  // Each test loads the app anew, so a refusal must be of the class that its copy knows.
+  const { ReadError } = await import("../packages/federation/relay/viewer");
+  openViewer.mockImplementation(async (...args) => {
+    const viewer = await fleet.openViewer(...args), { read } = viewer;
+    return { ...viewer, read: (...call) => read(...call).catch(error => { throw error.code === undefined ? error : new ReadError(error.code, error.detail); }) };
+  });
+  await import("../apps/ios/client");
+  const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+  await tick();
+  await tick();
+  const at = id => document.getElementById(id);
+  const voice = at("voice"), strip = at("voice-strip"), talk = at("talk");
+  const press = async (text, root = voice) => {
+    [...root.querySelectorAll("button")].find(button => button.textContent === text || button.getAttribute("aria-label") === text).click();
+    await tick();
+  };
+  return {
+    fleet, line: fleet.line, sound, engine, window, document, at, voice, strip, talk, tick, press,
+    state: () => voice.querySelector("[data-part=state]").textContent,
+    microphone: () => voice.querySelector("[data-part=microphone]").textContent,
+    async tell(...events) { fleet.line.tell(...events); await tick(); },
+    async call() {
+      talk.click();
+      await tick();
+      fleet.line.tell({ kind: "answer", sdp: "v=0\r\n" }, { kind: "live" });
+      await tick();
+    },
+    /** Opens Settings and taps its rows. */
+    async settings(...labels) {
+      at("settings").click();
+      await tick();
+      for (const label of labels) {
+        [...document.querySelectorAll("#detail-main .set-row")].find(row => (row.querySelector(".set-label") ?? row).textContent === label).click();
+        await tick();
+      }
+    },
+    async leave(away) {
+      hidden = away;
+      document.dispatchEvent(new window.Event("visibilitychange"));
+      await tick();
+    },
+  };
+}
+const ask = (extra = {}) => ({ kind: "ask", ask: { ask: 1, computer: "Studio", backend: "codex", threadId: "thread-s1", title: "Login page", key: "s1", state: "listening", question: "Should I approve it, yes or no?", ...extra } });
+const decided = ({ fleet }) => fleet.calls.filter(({ tag }) => tag === "decide").map(({ machine, call }) => [machine, call.get(3), call.get(5)]);
+
+it("starts with one tap, and says the truth about the microphone until the call ends", async () => {
+  const page = await phone();
+  expect(page.talk.hidden).toBe(false);
+  page.talk.click();
+  await page.tick();
+  expect([page.state(), page.microphone(), page.sound.opened]).toEqual(["Connecting…", "Microphone is off until the call starts", 0]);
+  await page.tell({ kind: "answer", sdp: "v=0\r\n" }, { kind: "live" });
+  expect([page.state(), page.microphone(), page.sound.live]).toEqual(["Listening", "Microphone is on", 1]);
+  expect(page.line.approvals).toBe(true);
+  await page.press("Mute");
+  expect([page.state(), page.microphone(), page.sound.track.enabled]).toEqual(["Muted", "Microphone is off. The call goes on.", false]);
+  await page.press("Unmute");
+  await page.press("Hide the call");
+  expect(page.voice.open).toBe(false);
+  expect(page.strip.hidden).toBe(false);
+  expect(page.strip.textContent).toContain("Microphone on");
+  expect(page.talk.hidden).toBe(true);
+  expect(page.engine.running).toBe(true);
+  await page.press("End call", page.strip);
+  expect([page.sound.live, page.engine.running, page.strip.hidden, page.talk.hidden]).toEqual([0, false, true, false]);
+  await page.tick(1_000);
+  expect([page.line.ended, page.line.open]).toEqual([true, 0]);
+});
+
+it("asks for no spoken approvals when Settings has them off", async () => {
+  const page = await phone({ preferences: { voiceApproval: "tap" } });
+  await page.call();
+  expect(page.state()).toBe("Listening");
+  expect(page.line.approvals).toBe(false);
+});
+
+it("shows the threads that an answer is about, and opens the one on another computer", async () => {
+  const page = await phone();
+  await page.call();
+  await page.tell({ kind: "tool", use: 1, tool: "list_waiting", state: "running" });
+  expect(page.state()).toBe("Checking what waits on you");
+  await page.tell({ kind: "tool", use: 1, tool: "list_waiting", state: "done" }, { kind: "threads", title: "Waiting on you", threads: [
+    { backend: "codex", threadId: "login", title: "Login page", computer: "Studio", waiting: true }, { owner: mini, backend: "codex", threadId: "billing", title: "Billing", computer: "Mini" }] });
+  const rows = [...page.voice.querySelectorAll(".voice-thread")];
+  expect(rows.map(row => row.textContent)).toEqual(["Login pageWaits on you · Studio", "BillingMini"]);
+  rows[1].click();
+  await page.tick();
+  expect([page.at("detail").hidden, page.at("detail-title").textContent, page.voice.open, page.strip.hidden]).toEqual([false, "Billing", false, false]);
+  expect(page.line.pushes.at(-1)).toEqual({ viewing: { owner: mini, thread: { backend: "codex", threadId: "billing" } } });
+  // The voice can open one too, and then it knows what is on the screen.
+  await page.tell({ kind: "open", thread: { backend: "codex", threadId: "login", title: "Login page", computer: "Studio" } });
+  expect(page.at("detail-title").textContent).toBe("Login page");
+  expect(page.line.pushes.at(-1)).toEqual({ viewing: { thread: { backend: "codex", threadId: "login" } } });
+});
+
+it.each([["its own", studio, "s1", undefined, "npm test"], ["another computer’s", mini, "m1", mini, "npm run build"]])("answers %s request with the same buttons, and stops the voice asking", async (_name, machine, item, owner, text) => {
+  const page = await phone();
+  await page.call();
+  await page.tell(ask({ key: item, ...(owner && { owner }) }));
+  const card = page.voice.querySelector(".voice-ask");
+  expect(card.textContent).toContain(text);
+  expect([...card.querySelectorAll("button")].map(node => node.textContent)).toEqual(["Decline", "Approve once", "Approve for this session"]);
+  expect(decided(page)).toEqual([]);
+  await page.press("Approve once", card);
+  expect(page.line.pushes).toContainEqual({ dismiss: 1 });
+  expect(decided(page)).toEqual([[machine, item, "accept"]]);
+  // What the computer says of its withdrawn question must not hide the answer.
+  await page.tell(ask({ key: item, state: "closed", note: "This was answered." }));
+  expect(card.querySelector(".voice-ask-state").textContent).toBe("Approve once. Studio has your answer.");
+  expect(card.querySelectorAll("button")).toHaveLength(0);
+});
+
+it("takes the buttons away when the voice was answered, and repeats a tap whose answer was lost", async () => {
+  const page = await phone();
+  await page.call();
+  await page.tell(ask());
+  await page.tell(ask({ state: "allowed" }));
+  expect(page.voice.querySelector(".voice-ask").textContent).toContain("Approved.");
+  expect(page.voice.querySelectorAll(".voice-ask button")).toHaveLength(0);
+  page.fleet.machines[0].loses = 1;
+  await page.tell(ask({ ask: 2 }));
+  await page.press("Decline");
+  expect(page.voice.querySelector(".voice-ask-state").textContent).toContain("Couldn’t send your answer");
+  await page.press("Decline");
+  const calls = page.fleet.calls.filter(({ tag }) => tag === "decide").map(({ call }) => call.get(2));
+  expect(calls).toHaveLength(2);
+  expect(calls[0]).toBe(calls[1]);
+});
+
+it("goes on while the phone is locked, and says so to the computer", async () => {
+  const page = await phone();
+  await page.call();
+  await page.press("Hide the call");
+  await page.leave(true);
+  await page.tick(5_000);
+  expect(page.sound.live).toBe(1);
+  expect(page.line.pushes.at(-1)).toEqual({ visible: false });
+  await page.tell({ kind: "said", role: "assistant", text: "Still here.", done: true });
+  await page.leave(false);
+  await page.tick(1_000);
+  expect(page.line.pushes.at(-1)).toEqual({ visible: true });
+  expect(page.strip.hidden).toBe(false);
+  await page.press("Listening. Microphone on. Show the call", page.strip);
+  expect(page.voice.querySelector(".voice-words").textContent).toBe("Still here.");
+});
+
+it("carries on once by itself when the network changed, and asks the second time", async () => {
+  const page = await phone();
+  await page.call();
+  await page.tell({ kind: "said", role: "user", text: "Hello.", done: true });
+  page.sound.peers.at(-1).become("failed");
+  await page.tick(100);
+  await page.tell({ kind: "answer", sdp: "v=0\r\n" }, { kind: "live" });
+  expect(page.state()).toBe("Listening");
+  expect(page.voice.querySelector(".voice-words").textContent).toMatch(/^Hello\.The network changed/u);
+  expect([page.sound.live, page.line.tags.filter(tag => tag === "start").length]).toEqual([1, 2]);
+  page.sound.peers.at(-1).become("failed");
+  await page.tick(100);
+  expect(page.state()).toBe("Call ended");
+  expect(page.sound.live).toBe(0);
+  await page.press("Talk again");
+  expect(page.state()).toBe("Connecting…");
+});
+
+it("stays muted in the call that takes the place of a broken one", async () => {
+  const page = await phone();
+  await page.call();
+  await page.press("Mute");
+  page.sound.peers.at(-1).become("failed");
+  await page.tick(100);
+  await page.tell({ kind: "answer", sdp: "v=0\r\n" }, { kind: "live" });
+  await page.tick(100);
+  expect([page.state(), page.microphone(), page.sound.track.enabled]).toEqual(["Muted", "Microphone is off. The call goes on.", false]);
+  expect(Object.assign({}, ...page.line.pushes).muted).toBe(true);
+});
+
+it("does not open the microphone by itself while another app has the sound", async () => {
+  const page = await phone();
+  await page.call();
+  await page.press("Hide the call");
+  page.window.dispatchEvent(new page.window.CustomEvent("pwragent-audio", { detail: { source: "audio", interrupted: true } }));
+  page.sound.peers.at(-1).become("failed");
+  await page.tick(100);
+  expect([page.state(), page.voice.open, page.sound.live, page.sound.opened]).toEqual(["Call ended", true, 0, 1]);
+  await page.press("Talk again");
+  await page.tell({ kind: "answer", sdp: "v=0\r\n" }, { kind: "live" });
+  expect(page.state()).toBe("Listening");
+});
+
+it.each([["forgets", ["Forget this computer…", "Forget Studio"]], ["signs out of", ["Sign out"]]])("ends the call of a computer that the person %s", async (_name, taps) => {
+  const page = await phone();
+  await page.call();
+  await page.press("Hide the call");
+  await page.settings("Studio", ...taps);
+  await page.tick(100);
+  expect([page.sound.live, page.line.ended, page.strip.hidden]).toEqual([0, true, true]);
+});
+
+it("tells the computer when the person turns spoken approvals off during a call", async () => {
+  const page = await phone();
+  await page.call();
+  await page.press("Hide the call");
+  await page.settings();
+  const approve = page.document.querySelector("[aria-label='Approve by voice']");
+  expect(approve.checked).toBe(true);
+  approve.click();
+  await page.tick(200);
+  expect(page.sound.live).toBe(1);
+  expect(Object.assign({}, ...page.line.pushes).approvals).toBe(false);
+});
+
+it("keeps in sight why a thread did not open", async () => {
+  const page = await phone();
+  await page.call();
+  await page.press("Hide the call");
+  await page.tell({ kind: "open", thread: { owner: "00000000-0000-4000-8000-000000000009", backend: "codex", threadId: "x", title: "Search", computer: "Attic" } });
+  const detail = () => page.voice.querySelector("[data-part=detail]").textContent;
+  expect(page.voice.open).toBe(true);
+  page.sound.voice = .3;
+  await page.tick(1_000);
+  expect([page.state(), detail()]).toEqual(["Speaking", "This iPhone isn’t connected to Attic now."]);
+  await page.tick(6_000);
+  expect(detail()).toBe("");
+});
+
+it("offers the inbox when the request changed before the tap", async () => {
+  const page = await phone();
+  await page.call();
+  await page.tell(ask());
+  page.fleet.machines[0].items[0].version = 2;
+  await page.press("Approve once");
+  const card = page.voice.querySelector(".voice-ask");
+  expect(card.querySelector(".voice-ask-state").textContent).toBe("This request changed. Read it again.");
+  expect([...card.querySelectorAll("button")].map(node => node.textContent)).toEqual(["Open it"]);
+  await page.press("Open it", card);
+  expect([page.voice.open, page.at("detail").hidden]).toEqual([false, false]);
+});
+
+it("names the computer that needs an update", async () => {
+  const page = await phone({ voice: false });
+  page.talk.click();
+  await page.tick();
+  expect(page.voice.textContent).toContain("Update PwrAgent on Studio to use voice.");
+  expect(page.sound.native).toEqual([]);
+});

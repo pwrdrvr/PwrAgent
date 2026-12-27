@@ -1,0 +1,571 @@
+import type { InboxCall, InboxReply, VoiceAsk, VoiceCall, VoiceEvent, VoiceReply, VoiceThread } from "../../packages/shared/src/contracts/pwf3-registry";
+
+/** The encrypted line to the computer that holds the call. */
+export type VoiceLine = {
+  /** Whether that computer knows voice at all. */
+  readonly voice: boolean;
+  call<K extends VoiceCall["tag"]>(call: Extract<VoiceCall, { tag: K }>): Promise<VoiceReply<K>>;
+  /** The same reads and answers as the inbox on this phone. */
+  inbox<K extends InboxCall["tag"]>(owner: string | undefined, call: Extract<InboxCall, { tag: K }>): Promise<InboxReply<K>>;
+  close(): void;
+};
+/** A refusal with the computer's own sentence. Anything else that fails is a lost line. */
+export class VoiceRefused extends Error {}
+/** The line cannot open until the person does something. */
+export class VoiceBlocked extends Error {}
+
+export type VoicePlatform = {
+  /** Opens a new line. `lost` runs once if it breaks later. */
+  dial(signal: AbortSignal, lost: () => void): Promise<VoiceLine>;
+  /** The app around this page. It lets the microphone open only between `begin` and `end`. */
+  native(action: "begin" | "end"): Promise<string>;
+  peer(): RTCPeerConnection;
+  microphone(): Promise<MediaStream>;
+  audio(): HTMLAudioElement;
+  /** How loud a stream is now, from 0 to 1. */
+  meter(stream: MediaStream): { read(): number; close(): void } | undefined;
+  hidden(): boolean;
+  approvals(): boolean;
+  now(): number;
+};
+
+export type VoicePlace = { owner?: string; thread?: { backend: string; threadId: string } };
+export type VoiceWords = { role: "user" | "assistant"; text: string; done: boolean };
+export type VoiceState = "idle" | "connecting" | "listening" | "thinking" | "tool" | "speaking" | "muted" | "paused" | "lost" | "ended";
+export type VoiceView = {
+  state: VoiceState;
+  /** What is true of the microphone, whatever the state says. */
+  microphone: "off" | "on" | "muted";
+  muted: boolean;
+  words: readonly VoiceWords[];
+  tool?: { name: string; target?: string; computer?: string };
+  threads?: { title: string; rows: readonly VoiceThread[]; more: boolean };
+  ask?: VoiceAsk;
+  /** Why the call ended. Without one the person ended it. */
+  reason?: string;
+  /** The person must allow the microphone in Settings first. */
+  denied?: boolean;
+  /** The sound broke in a running call. A new call can carry on. */
+  dropped?: boolean;
+  acts?: boolean;
+};
+
+const ANSWER_MS = 25_000, ICE_MS = 1_500, SOUNDLESS_MS = 5_000, END_MS = 2_000, DIAL_MS = 6_000;
+/** The computer keeps a call this long without its phone. */
+export const LOST_MS = 20_000;
+/** A muted call has nobody to hear. It ends when its last answer is over. */
+export const MUTED_END_MS = 30_000;
+/** Nobody spoke and nothing ran. A phone in a pocket must not listen all day. */
+export const SILENT_END_MS = 5 * 60_000;
+/** A pause in speech is shorter than the end of it. */
+const SPEAKING_END_MS = 800, HEARING_END_MS = 300;
+const SAMPLE_MS = 100, SOUND = 0.02, MAX_WORDS = 40;
+
+const pause = (ms: number, signal: AbortSignal) => new Promise<void>(resolve => {
+  const done = () => { clearTimeout(timer); signal.removeEventListener("abort", done); resolve(); };
+  const timer = setTimeout(done, ms);
+  signal.addEventListener("abort", done, { once: true });
+});
+
+type Change = Omit<Extract<VoiceCall, { tag: "push" }>, "tag" | "call" | "line">;
+
+/**
+ * One live voice call on this iPhone. Sound goes straight to the voice service.
+ * Everything else goes through one encrypted line to the paired computer.
+ *
+ * `end` is the only way out, and every failure leads there. It closes the
+ * microphone first and asks questions later.
+ */
+export class PhoneCall {
+  view: VoiceView = { state: "connecting", microphone: "off", muted: false, words: [] };
+  private readonly life = new AbortController();
+  /** The line outlives the call by one message, which ends it on the computer. */
+  private readonly wire = new AbortController();
+  private readonly id = crypto.randomUUID();
+  private line?: VoiceLine;
+  private peer?: RTCPeerConnection;
+  private sender?: RTCRtpSender;
+  private stream?: MediaStream;
+  private audio?: HTMLAudioElement;
+  private readonly meters: { read(): number; close(): void }[] = [];
+  private after = 0;
+  private live = false;
+  private connected = false;
+  private soundless = false;
+  private lostAt?: number;
+  private opening?: Promise<void>;
+  /** True facts about this phone, which the computer hears in order. */
+  private readonly facts = { speaking: false, hearing: false, muted: false, visible: true, approvals: false };
+  private place: VoicePlace = {};
+  private readonly changes: Change[] = [];
+  private sending = 0;
+  private thinking = false;
+  private readonly tools = new Map<number, NonNullable<VoiceView["tool"]>>();
+  /** Who holds the sound instead: a phone call, or whatever took the audio. */
+  private readonly holders = new Set<string>();
+  private quietSince: number;
+  private readonly heardAt = { speaking: -Infinity, hearing: -Infinity };
+  private readonly timers = new Set<ReturnType<typeof setTimeout>>();
+
+  constructor(private readonly platform: VoicePlatform, private readonly changed: (view: VoiceView) => void,
+    private readonly open: (thread: VoiceThread) => void) {
+    this.quietSince = platform.now();
+  }
+
+  private get interrupted() { return this.holders.size > 0; }
+  get over() { return this.life.signal.aborted; }
+
+  /** Runs from the person's own tap. */
+  async start(): Promise<void> {
+    try {
+      this.facts.visible = !this.platform.hidden();
+      this.facts.approvals = this.platform.approvals();
+      // Ask for the microphone at once, while the line opens.
+      const allowed = this.platform.native("begin");
+      const offered = this.offer();
+      // Both are awaited below. A failure in the first must not leave these unhandled.
+      offered.catch(() => {});
+      const dialed = this.dial();
+      dialed.catch(() => {});
+      if (await allowed !== "granted") {
+        this.finish("PwrAgent can’t use the microphone. Allow it in Settings, then try again.", { denied: true });
+        return;
+      }
+      const line = await dialed;
+      if (this.over) return;
+      if (!line.voice) return this.finish("Update PwrAgent on your computer to use voice.");
+      const status = await line.call({ tag: "status" });
+      if (this.over) return;
+      if (status.state !== "ready") return this.finish(status.detail ?? "Voice isn’t available on that computer.");
+      this.publish({ acts: status.acts === true });
+      const sdp = await offered;
+      if (this.over) return;
+      await line.call({ tag: "start", call: this.id, sdp, ...(this.facts.approvals ? { approvals: true as const } : {}) });
+      if (this.over) return;
+      this.timer(() => { if (!this.live) this.finish("Voice didn’t connect. Check the phone’s connection and try again."); }, ANSWER_MS);
+      this.sample();
+      void this.listen(line);
+      this.resend();
+    } catch (error) {
+      if (!this.over) this.finish(this.sentence(error));
+    }
+  }
+
+  mute(muted: boolean) {
+    if (this.over || this.facts.muted === muted) return;
+    this.facts.muted = muted;
+    this.quietSince = this.platform.now();
+    this.applyMicrophone();
+    this.push({ muted });
+    this.publish({ muted });
+  }
+
+  /** Another app took the audio, such as a phone call or Siri. */
+  interrupt(source: string, on: boolean) {
+    if (this.over || this.holders.has(source) === on) return;
+    const before = this.interrupted;
+    if (on) this.holders.add(source);
+    else this.holders.delete(source);
+    if (this.interrupted === before) return;
+    this.quietSince = this.platform.now();
+    this.applyMicrophone();
+    if (on) {
+      this.heardAt.hearing = this.heardAt.speaking = -Infinity;
+      this.sound("hearing", false);
+      // Its last words may not have been heard, so nothing here counts as read out.
+      this.sound("speaking", false);
+      const { ask } = this.view;
+      if (ask && !settled(ask)) this.dismiss(ask.ask);
+    } else void this.audio?.play().catch(() => {});
+    this.publish({});
+  }
+
+  /** The phone locked, or another app is in front. The call goes on. */
+  visible(visible: boolean) {
+    if (this.over || this.facts.visible === visible) return;
+    this.facts.visible = visible;
+    this.push({ visible });
+  }
+
+  viewing(place: VoicePlace) {
+    this.place = place;
+    this.push({ viewing: place });
+  }
+
+  dismiss(ask: number) { this.push({ dismiss: ask }); }
+
+  /** One waiting request, over this call's own line. */
+  async request<K extends InboxCall["tag"]>(owner: string | undefined, call: Extract<InboxCall, { tag: K }>): Promise<InboxReply<K>> {
+    if (!this.line) throw new Error("Disconnected");
+    return await this.line.inbox(owner, call);
+  }
+
+  end() { this.finish(); }
+
+  private finish(reason?: string, why: Pick<VoiceView, "denied" | "dropped"> = {}) {
+    if (this.over) return;
+    // The microphone goes first. Nothing below can keep it open.
+    this.closeSound();
+    this.life.abort();
+    for (const timer of this.timers) clearTimeout(timer);
+    this.timers.clear();
+    const { line } = this;
+    this.line = undefined;
+    // The computer also ends a call whose phone stays away.
+    void Promise.race([line?.call({ tag: "end", call: this.id }).catch(() => {}), pause(END_MS, this.wire.signal)]).finally(() => {
+      line?.close();
+      this.wire.abort();
+    });
+    void this.platform.native("end").catch(() => {});
+    this.tools.clear();
+    const { ask } = this.view;
+    this.view = { ...this.view, microphone: "off", tool: undefined, ...(ask && !settled(ask) ? { ask: undefined } : {}),
+      ...(reason ? { reason } : {}), ...why };
+    this.publish({});
+  }
+
+  private closeSound() {
+    for (const track of this.stream?.getTracks() ?? []) track.stop();
+    this.stream = undefined;
+    for (const meter of this.meters.splice(0)) meter.close();
+    if (this.audio) {
+      this.audio.pause();
+      this.audio.srcObject = null;
+      this.audio = undefined;
+    }
+    this.peer?.close();
+    this.peer = this.sender = undefined;
+  }
+
+  private sentence(error: unknown) {
+    return error instanceof VoiceRefused || error instanceof VoiceBlocked ? error.message
+      : "Couldn’t reach your computer. Check the phone’s connection and try again.";
+  }
+
+  private timer(run: () => void, ms: number) {
+    const timer = setTimeout(() => {
+      this.timers.delete(timer);
+      if (!this.over) run();
+    }, ms);
+    this.timers.add(timer);
+  }
+
+  private state(): VoiceState {
+    if (this.over) return "ended";
+    if (this.lostAt !== undefined || this.soundless) return "lost";
+    if (!this.live) return "connecting";
+    if (this.interrupted) return "paused";
+    if (this.facts.speaking) return "speaking";
+    if (this.tools.size) return "tool";
+    if (this.thinking) return "thinking";
+    return this.facts.muted ? "muted" : "listening";
+  }
+
+  private publish(change: Partial<VoiceView>) {
+    this.view = { ...this.view, ...change };
+    this.view.state = this.state();
+    this.view.tool = this.over ? undefined : [...this.tools.values()].at(-1);
+    const [track] = this.stream?.getAudioTracks() ?? [];
+    this.view.microphone = !track || track.readyState !== "live" ? "off" : track.enabled ? "on" : "muted";
+    this.changed(this.view);
+  }
+
+  // Sound
+
+  private async offer(): Promise<string> {
+    const peer = this.peer = this.platform.peer();
+    peer.ontrack = ({ streams, track }) => this.play(streams[0] ?? new MediaStream([track]));
+    peer.onconnectionstatechange = () => this.peerChanged(peer);
+    // The voice service expects this channel. Its events come from the computer instead.
+    peer.createDataChannel("oai-events");
+    this.sender = peer.addTransceiver("audio", { direction: "sendrecv" }).sender;
+    await peer.setLocalDescription(await peer.createOffer());
+    if (peer.iceGatheringState !== "complete") {
+      await new Promise<void>(resolve => {
+        const check = () => { if (peer.iceGatheringState === "complete") resolve(); };
+        peer.addEventListener("icegatheringstatechange", check, { signal: this.life.signal });
+        this.life.signal.addEventListener("abort", () => resolve(), { once: true });
+        this.timer(resolve, ICE_MS);
+      });
+    }
+    return peer.localDescription!.sdp;
+  }
+
+  private play(stream: MediaStream) {
+    if (this.over || this.audio) return;
+    const audio = this.audio = this.platform.audio();
+    audio.srcObject = stream;
+    void audio.play().catch(() => {});
+    this.watch("speaking", stream);
+  }
+
+  private peerChanged(peer: RTCPeerConnection) {
+    if (this.over || peer !== this.peer) return;
+    if (peer.connectionState === "connected") {
+      this.connected = true;
+      void this.openMicrophone();
+      const back = this.soundless;
+      this.soundless = false;
+      if (back) this.publish({});
+    } else if (peer.connectionState === "failed" || peer.connectionState === "closed") this.dropped();
+    else if (peer.connectionState === "disconnected" && !this.soundless) {
+      // Wi-Fi changed to cellular, or a short gap. The service offers no way to move a call.
+      this.soundless = true;
+      this.publish({});
+      this.timer(() => { if (this.soundless) this.dropped(); }, SOUNDLESS_MS);
+    }
+  }
+
+  private dropped() {
+    // While another app has the sound, a new call would open the microphone into it.
+    this.finish("The sound connection was lost. Tap to talk again.", this.live && !this.interrupted ? { dropped: true } : {});
+  }
+
+  /** Only once the voice can hear, so the light on the phone never runs ahead of it. */
+  private openMicrophone(): Promise<void> {
+    if (!this.live || !this.connected || this.over) return Promise.resolve();
+    return this.opening ??= (async () => {
+      let stream: MediaStream;
+      try { stream = await this.platform.microphone(); }
+      catch {
+        this.finish("The microphone didn’t open. Another app may be using it.");
+        return;
+      }
+      if (this.over) {
+        for (const track of stream.getTracks()) track.stop();
+        return;
+      }
+      this.stream = stream;
+      const [track] = stream.getAudioTracks();
+      track!.onended = () => this.finish("The microphone stopped. Tap to talk again.");
+      // iOS silences the track when Siri or another app takes the sound.
+      track!.onmute = () => this.interrupt("track", true);
+      track!.onunmute = () => this.interrupt("track", false);
+      // Those only report changes. It may open silenced.
+      if (track!.muted) this.interrupt("track", true);
+      this.applyMicrophone();
+      await this.sender!.replaceTrack(track!);
+      this.watch("hearing", stream);
+      this.quietSince = this.platform.now();
+      this.publish({});
+    })().catch(() => this.finish("The microphone didn’t open. Try again."));
+  }
+
+  private applyMicrophone() {
+    for (const track of this.stream?.getAudioTracks() ?? []) track.enabled = !this.facts.muted && !this.interrupted;
+  }
+
+  private watch(name: "speaking" | "hearing", stream: MediaStream) {
+    const meter = this.platform.meter(stream);
+    if (!meter) return;
+    this.meters.push({
+      close: () => meter.close(),
+      read: () => {
+        const level = meter.read();
+        if (level >= SOUND && !(name === "hearing" && (this.facts.muted || this.interrupted))) this.heardAt[name] = this.platform.now();
+        return level;
+      },
+    });
+  }
+
+  /** The computer trusts these edges when it decides whether a yes was spoken after the question. */
+  private sample() {
+    this.timer(() => {
+      for (const meter of this.meters) meter.read();
+      // Settings can change it during the call.
+      const approvals = this.platform.approvals();
+      if (approvals !== this.facts.approvals) this.push({ approvals: this.facts.approvals = approvals });
+      const now = this.platform.now();
+      this.sound("speaking", now - this.heardAt.speaking < SPEAKING_END_MS && !this.interrupted);
+      this.sound("hearing", now - this.heardAt.hearing < HEARING_END_MS);
+      const busy = this.facts.speaking || this.facts.hearing || this.thinking || this.tools.size > 0;
+      if (busy) this.quietSince = now;
+      const silent = now - this.quietSince;
+      if (this.live && this.lostAt === undefined) {
+        if ((this.facts.muted || this.interrupted) && silent >= MUTED_END_MS) {
+          return this.finish(this.interrupted ? "Another app used the sound, so the call ended." : "The call ended because the microphone was off.");
+        }
+        if (silent >= SILENT_END_MS) return this.finish("The call ended after five quiet minutes.");
+      }
+      this.sample();
+    }, SAMPLE_MS);
+  }
+
+  private sound(name: "speaking" | "hearing", on: boolean) {
+    if (this.facts[name] === on) return;
+    this.facts[name] = on;
+    this.push({ [name]: on });
+    this.publish({});
+  }
+
+  // The line
+
+  /** Numbers each connection, so that the computer can tell an old one's words from a new one's. */
+  private dials = 0;
+  private async dial(attempt?: AbortSignal): Promise<VoiceLine> {
+    let line: VoiceLine | undefined;
+    let broke = false;
+    this.dials++;
+    const lost = () => {
+      broke = true;
+      if (line && line === this.line) this.lostLine(line);
+    };
+    line = await this.platform.dial(attempt ? AbortSignal.any([this.wire.signal, attempt]) : this.wire.signal, lost);
+    if (this.over || broke || attempt?.aborted) {
+      line.close();
+      throw new Error("Disconnected");
+    }
+    return this.line = line;
+  }
+
+  private lostLine(line: VoiceLine) {
+    if (this.over || this.line !== line) return;
+    this.line = undefined;
+    line.close();
+    // Before the start was answered there is no call to return to.
+    if (!this.listening) return this.finish(this.sentence(undefined));
+    this.lostAt = this.platform.now();
+    this.publish({});
+    void this.redial();
+  }
+
+  /** The sound may go on meanwhile. The computer keeps the call for a while. */
+  private async redial() {
+    for (let attempt = 0; !this.over; attempt++) {
+      const left = () => LOST_MS - (this.platform.now() - this.lostAt!);
+      await pause(Math.min(3_000, attempt * 500, left()), this.life.signal);
+      if (this.over) return;
+      if (left() <= 0) break;
+      const tried = new AbortController();
+      try {
+        const line = await Promise.race([this.dial(tried.signal), pause(Math.min(DIAL_MS, left()), this.life.signal)]);
+        if (this.over) return;
+        if (!line) {
+          // It may hang on the network that the phone just left.
+          tried.abort();
+          continue;
+        }
+        this.lostAt = undefined;
+        // The computer may have missed any of these while the line was down.
+        this.resend();
+        this.publish({});
+        void this.listen(line);
+        return;
+      } catch (error) {
+        if (error instanceof VoiceBlocked) return this.finish(error.message);
+      }
+    }
+    this.finish("The connection to your computer was lost. Tap to talk again.");
+  }
+
+  private listening = false;
+  private async listen(line: VoiceLine) {
+    this.listening = true;
+    while (!this.over && line === this.line) {
+      let events: VoiceReply<"pull">["events"];
+      try { ({ events } = await line.call({ tag: "pull", call: this.id, line: this.dials, after: this.after })); }
+      catch (error) {
+        if (this.over || line !== this.line) return;
+        if (error instanceof VoiceRefused) return this.finish(this.sentence(error));
+        return this.lostLine(line);
+      }
+      for (const { seq, event } of events) {
+        if (this.over || line !== this.line) return;
+        // A line that broke can deliver an event again.
+        if (seq <= this.after) continue;
+        this.after = seq;
+        await this.apply(event);
+      }
+    }
+  }
+
+  private async apply(event: VoiceEvent) {
+    switch (event.kind) {
+      case "answer":
+        try { await this.peer!.setRemoteDescription({ type: "answer", sdp: event.sdp }); }
+        catch { if (!this.over) this.finish("Voice didn’t connect. Try again."); }
+        return;
+      case "live":
+        this.live = true;
+        this.quietSince = this.platform.now();
+        void this.openMicrophone();
+        return this.publish({});
+      case "said": return this.said(event);
+      case "thinking":
+        this.thinking = event.active;
+        return this.publish({});
+      case "tool":
+        if (event.state === "running") this.tools.set(event.use, { name: event.tool, ...(event.target ? { target: event.target } : {}), ...(event.computer ? { computer: event.computer } : {}) });
+        else this.tools.delete(event.use);
+        return this.publish({});
+      case "threads": return this.publish({ threads: { title: event.title, rows: event.threads, more: event.more === true } });
+      case "open": return this.open(event.thread);
+      case "ask": return this.publish({ ask: event.ask });
+      case "ended": return this.finish(ENDED[event.reason](event.detail));
+    }
+  }
+
+  private said({ role, text, done }: Extract<VoiceEvent, { kind: "said" }>) {
+    this.quietSince = this.platform.now();
+    const words = [...this.view.words];
+    // The person and the voice can talk at once, so each has its own open line.
+    const open = words.findLastIndex(entry => entry.role === role && !entry.done);
+    if (open < 0) words.push({ role, text, done: done === true });
+    // A finished sentence repeats all of its pieces.
+    else words[open] = { role, text: done ? text : words[open]!.text + text, done: done === true };
+    this.publish({ words: words.slice(-MAX_WORDS) });
+  }
+
+  // What the computer must know about this phone, in the order it happened
+
+  private push(change: Change) {
+    if (this.over) return;
+    // On a slow line only the last of these matters. What was heard keeps its order.
+    const [name] = Object.keys(change) as (keyof Change)[];
+    if (name === "muted" || name === "visible" || name === "viewing" || name === "approvals") {
+      const same = this.changes.findIndex(waiting => name! in waiting);
+      if (same >= 0) this.changes.splice(same, 1);
+    }
+    this.changes.push(change);
+    this.flush();
+  }
+
+  private resend() {
+    // A dismissed question is the person's own act, so it waits. The rest is repeated whole.
+    const own = this.changes.filter(change => change.dismiss !== undefined);
+    const { speaking, hearing, muted, visible, approvals } = this.facts;
+    this.changes.splice(0, Infinity, { approvals }, { visible }, { muted }, { speaking }, { hearing }, { viewing: this.place }, ...own);
+    this.flush();
+  }
+
+  private flush() {
+    const { line } = this;
+    // The one that waits for events keeps the fourth place on this line.
+    while (line && this.listening && this.sending < 3 && this.changes.length) {
+      const change = this.changes.shift()!;
+      this.sending++;
+      void line.call({ tag: "push", call: this.id, line: this.dials, ...change }).catch((error: unknown) => {
+        if (this.over || error instanceof VoiceRefused) return;
+        // The computer may still listen for a yes to this question.
+        if (change.dismiss !== undefined) this.changes.push(change);
+        if (line === this.line) this.lostLine(line);
+      }).finally(() => {
+        this.sending--;
+        this.flush();
+      });
+    }
+  }
+}
+
+export const settled = ({ state }: VoiceAsk) => state === "allowed" || state === "declined" || state === "closed";
+
+const ENDED: Record<Extract<VoiceEvent, { kind: "ended" }>["reason"], (detail?: string) => string | undefined> = {
+  ended: () => undefined,
+  replaced: () => "Voice moved to another call from this iPhone.",
+  "lost-phone": () => "The computer lost this iPhone for too long. Tap to talk again.",
+  service: detail => detail ? "Voice stopped: " + detail : "The voice service stopped. Tap to talk again.",
+  backend: detail => detail ?? "The voice service ended the call. Tap to talk again.",
+  muted: () => "The call ended because the microphone was off.",
+  access: () => "This iPhone’s access to that computer changed, so the call ended.",
+  gateway: () => "PwrAgent closed on the computer, so the call ended.",
+};

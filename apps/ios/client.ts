@@ -23,6 +23,9 @@ import type { OpenReview, ReviewLink } from "./forge-links";
 import { operatorTodoItemKey } from "../../packages/shared/src/contracts/operator-requests";
 import { LinkPage, loopbackLink, type LoopbackLink } from "./links";
 import { bindThreadLinks } from "./thread-links";
+import { VoiceBlocked } from "./voice-call";
+import { voiceLine } from "./voice-line";
+import { VoiceScreen } from "./voice-screen";
 import { parseThreadUrl, type ThreadLinkRef } from "../../packages/shared/src/contracts/thread-link";
 import { messageArticle } from "./transcript";
 import { Pictures, pictures } from "./pictures";
@@ -53,7 +56,7 @@ import { ModelPicker } from "./model-picker";
 import { recentRows, rememberRecent, storedRecents, type Recent } from "./recents";
 import { appFacts, type PhoneApp } from "./build";
 import { failure, type ConnectionState, type Problem, type SavedSignIn } from "./connection-facts";
-import { applyTextSize, openingPicks, PreferenceStore } from "./preferences";
+import { applyTextSize, openingPicks, PreferenceStore, voiceApprovals } from "./preferences";
 import { SettingsScreen, type SettingsPage, type SettingsPort } from "./settings";
 import { decodeLaunchTargets, decodeTodos, refusalText, type ConnectLaunchOptions, type ConnectLaunchTargets, type ConnectTodo } from "./todos";
 import { keychainItemBytes, PendingReplies, PendingRepliesFull, type Pending } from "./pending-replies";
@@ -266,6 +269,8 @@ type ActiveDashboard = {
   reconnect(host: Computer): void;
   /** The live session with a paired computer. */
   viewer(host: Computer): Viewer | undefined;
+  /** Its own ID, and how many other computers it carries for this iPhone. */
+  gateway(host: Computer): { id: string; carries: number };
   /** Open the sheet, unless no computer can take a new thread just now. */
   newThread(): boolean;
   reopenReview(target: ReviewReturn): void;
@@ -851,6 +856,7 @@ function begin(name: string) {
   content.replaceChildren();
   content.scrollTop = 0;
   dock.hidden = filters.hidden = true;
+  voice.offer(false);
   document.body.classList.add("dashboard");
   title.textContent = name;
   status.textContent = "";
@@ -1267,6 +1273,7 @@ function openDashboard(returnTo?: ReviewReturn) {
   const canCheck = (owner: Owner, item: Thread) => owner.state === "Live" && (item.remote
     ? !!owner.viewer?.actions && serves(owner.window?.owners.get(item.remote)) : (owner.viewer?.navigation ?? 0) >= 4);
   dock.hidden = false;
+  voice.offer(true);
   const recheck = supervisor.recheck;
   refresh.onclick = recheck.run;
   const recheckButton = byId("recheck") as HTMLButtonElement;
@@ -1948,8 +1955,11 @@ function openDashboard(returnTo?: ReviewReturn) {
     forget: id => forgetComputer(owners.find(owner => owner.host.id === id)!.host),
     signIn: id => owners.find(owner => owner.host.id === id)?.redial?.(true),
     async signOut(id) {
+      const owner = owners.find(item => item.host.id === id);
+      // A call would lose its line anyway, and then ask for the sign-in again.
+      if (owner) voice.leave(owner.host);
       await vault("signOut", id);
-      owners.find(owner => owner.host.id === id)?.redial?.();
+      owner?.redial?.();
     },
     reconnect: id => owners.find(owner => owner.host.id === id)?.redial?.(),
   });
@@ -2238,6 +2248,10 @@ function openDashboard(returnTo?: ReviewReturn) {
     openInbox: from => inbox.open(from),
     inboxRoute: (host, remote) => inboxes.find(entry => remote ? entry.id === remote : entry.host === host && !entry.remote),
     viewer: host => byHost.get(host)?.viewer,
+    gateway: host => {
+      const reach = byHost.get(host)?.window;
+      return { id: reach?.local ?? host.id, carries: reach?.owners.size ?? 0 };
+    },
     newThread: () => {
       // Asked again and again until it can open. Only a tap deserves an answer in words.
       if (!launchTargets().length) return false;
@@ -3409,6 +3423,7 @@ async function forgetComputer(host: Computer) {
   clearTimeout(dirtyLocal.get(host));
   dirtyLocal.delete(host);
   dashboard.forget(host);
+  voice.leave(host);
   retainedRemoteNames.delete(host);
   for (const key of watched) if (JSON.parse(key)[0] === host.id) watched.delete(key);
   for (const key of drafts.keys()) if (JSON.parse(key)[0] === host.id) drafts.delete(key);
@@ -3430,6 +3445,7 @@ const settingsPort = {
   target: detailContent,
   preferences,
   app: appFacts(window.phoneApp),
+  voice: true,
   invitation,
   kept(id: string) {
     const mine = (key: string) => JSON.parse(key)[0] === id;
@@ -3687,6 +3703,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   };
   const backLabel = opens.back ? "‹ Back" : selected ? "‹ " + (returnTo?.label ?? tab) : "Back";
   const signal = pushView(selected?.title ?? displayName(host), onBack, backLabel);
+  if (selected) voice.viewing(host, selected, signal);
   let viewer: Viewer | undefined;
   let revision = 0, attempts = 0, loading = false, dirty = false, submitting = false;
   let retry: ReturnType<typeof setTimeout> | undefined;
@@ -5655,6 +5672,45 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
 }
 
 let away: { at: number; timer: ReturnType<typeof setTimeout> } | undefined;
+// A call has a line of its own, because the list and an open thread drop theirs
+// when the app leaves the screen.
+const voice = new VoiceScreen({
+  computer() {
+    const live = computers.filter(host => activeDashboard?.viewer(host));
+    const able = live.filter(host => activeDashboard!.viewer(host)!.voice);
+    const [best] = (able.length ? able : live.length ? live : computers).toSorted((left, right) =>
+      (activeDashboard?.gateway(right).carries ?? 0) - (activeDashboard?.gateway(left).carries ?? 0));
+    if (best && live.length && !able.length) return "Update PwrAgent on " + displayName(best) + " to use voice.";
+    return best ?? "Pair a computer first.";
+  },
+  name: displayName,
+  instance: host => activeDashboard?.gateway(host).id ?? host.id,
+  async dial(host, signal, lost) {
+    if (!host.team) throw new VoiceBlocked("Forget " + displayName(host) + " and pair it again to use voice.");
+    const socket = new PhoneSocket(host, signal);
+    try {
+      const key = await vault("public", host.id);
+      check(token(key) === host.device);
+      if (!await socket.open(false)) throw new VoiceBlocked("Sign in to " + displayName(host) + " first. Open it from the list of computers.");
+      return voiceLine(await openViewer(host, { socket, key: from64(key), sign: async data => from64(await vault("sign", host.id, to64(data))) },
+        signal, () => {}, lost));
+    } catch (error) {
+      socket.close();
+      throw error;
+    }
+  },
+  openThread(host, { owner, backend, threadId, title: name, computer }) {
+    const found = activeDashboard?.linked(host, undefined, { threadId, backend: backend as ThreadLinkRef["backend"], ...(owner && { instanceId: owner }) });
+    if (!found) return "This iPhone isn’t connected to " + computer + " now.";
+    if (found.remote && !activeDashboard!.remote(found.host, found.remote)?.access) return "Update PwrAgent on " + computer + " to open its threads here.";
+    connect(found.host, { id: threadId, backend, title: name, ...(found.remote && { remote: found.remote, machine: computer }) });
+  },
+  openTodo(host, { owner }, item) {
+    activeDashboard?.openInbox({ owner: owner ?? activeDashboard.gateway(host).id, item, answers: new Map() });
+  },
+  approvals: voiceApprovals,
+}, action => window.webkit.messageHandlers.phone.postMessage({ voice: action }));
+
 document.addEventListener("visibilitychange", () => {
   if (startup !== "ready") {
     if (document.hidden) clearTimeout(startupTimer);
