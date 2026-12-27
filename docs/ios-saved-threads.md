@@ -18,7 +18,8 @@ the reasons for them.
 A saved copy never says that a thread works now. Only the computer knows that.
 
 A lost connection, another app, a locked iPhone, a page that iOS ended and a new
-start of the app all come back to the same screen, thread, message and draft.
+start of the app all come back to the same screen, thread, message and draft. A tab
+chosen under **Settings → Open the app on** replaces that only for a new start.
 
 ## One rule for the transcript
 
@@ -76,6 +77,7 @@ never written to disk.
 | A computer behind the gateway no longer lets this iPhone read it | What came from that computer |
 | The phone lost read access, was removed, or the computer has another identity | Everything of that pairing |
 | **Forget** | Everything of that computer, before its keys |
+| **Settings → Delete saved threads** | Everything, for every computer. What is open is saved again as it changes |
 
 A computer tells a removed iPhone so when it next connects, after the phone proved who
 it is. The phone believes that only from the computer's pinned key. An older desktop

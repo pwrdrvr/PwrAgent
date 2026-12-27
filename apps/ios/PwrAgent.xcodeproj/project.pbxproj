@@ -157,10 +157,11 @@
 			outputFileListPaths = (
 			);
 			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/Web/client.js",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -eu\ndestination=\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/Web/client.js\"\nif [ -f \"$SRCROOT/client.ts\" ]; then\n  bundler=\"$SRCROOT/../../node_modules/esbuild/bin/esbuild\"\n  if [ ! -x \"$bundler\" ]; then\n    echo \"error: Run pnpm install at the PwrAgent repository root before building for iPhone.\"\n    exit 1\n  fi\n  \"$bundler\" \"$SRCROOT/client.ts\" --platform=browser --target=safari18 --bundle --outfile=\"$destination\"\nfi\ntest -s \"$destination\"\n";
+			shellScript = "exec \"$SRCROOT/bundle-client.sh\"\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 

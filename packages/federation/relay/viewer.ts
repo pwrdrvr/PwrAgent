@@ -746,6 +746,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     checkLiveness: () => checkLiveness(),
     get navigation() { return keys?.navigation; },
     get todos() { return keys?.todos ?? 0; },
+    /** The CONNECT version both ends speak. */
+    get connect() { return keys?.routes ?? 0; },
     // Whether this gateway can carry reads and replies for another owner.
     get routing() { return !!keys && keys.routes >= 5; },
     // Whether it can also carry to-dos, new threads and review checks.

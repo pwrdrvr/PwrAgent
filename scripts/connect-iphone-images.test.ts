@@ -118,7 +118,7 @@ test("a native Paste reaches a new thread and a reply, and a draft survives a re
 
   const app = join(dir, "ios");
   mkdirSync(app);
-  for (const name of ["Web", "PwrAgent.swift", "Access.swift", "LinkPage.swift", "Photos.swift", "Saved.swift", "Info.plist", "PwrAgent.xcodeproj", "Signing.xcconfig"]) {
+  for (const name of ["Web", "PwrAgent.swift", "Access.swift", "LinkPage.swift", "Photos.swift", "Saved.swift", "Info.plist", "PwrAgent.xcodeproj", "Signing.xcconfig", "bundle-client.sh"]) {
     cpSync(resolve("apps/ios", name), join(app, name), { recursive: true });
   }
   cpSync("apps/desktop/build/icon.icon", join(dir, "desktop/build/icon.icon"), { recursive: true });
@@ -371,7 +371,7 @@ enum TestPicture {
         await sleep(1500);
       }
       async function second() {
-        (await until("the thread", () => q("#main button.thread"))).click();
+        // The app opens in the thread that it was left in.
         await until("the saved draft", () => all("#composer .shot").length === 8 && !q("#composer .shot.waiting"));
         if (q("#composer textarea").value !== "And these.") throw Error("Lost the text");
         await shot("restored");

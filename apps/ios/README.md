@@ -303,6 +303,44 @@ them. Without it the phone queues every reply.
 Unsubmitted drafts and watches stay in a separate per-computer entry in
 the unlocked-device-only Keychain. Forgetting the computer clears them.
 
+### Settings
+
+Open **Filters**, then **Settings**. Each paired computer has a page of
+its own. It says only what the phone knows:
+
+- **Connection**: whether there is an authenticated session now and since when,
+  the address, and the last problem with what to do about it. **Reconnect**
+  drops the session and dials again.
+- **Cloudflare Access**: the team, whether this iPhone keeps a sign-in and when
+  you made it. Without a session the page says **Saved**, not Signed in,
+  because only Cloudflare knows whether it still holds. The phone cannot show
+  when it ends for the same reason. **Sign out** deletes the saved sign-in and
+  keeps the pairing, drafts and pending replies.
+- **What this iPhone may do**: what the computer granted. To change it, choose
+  **Revoke** for this iPhone’s ID on the computer and pair again.
+- **Other computers through it**: which ones the gateway reaches, and which need
+  an update for a phone feature. Computers do not tell the phone their app version.
+- **Forget** lists what it deletes before it does.
+
+**Saved threads** says how many threads are on the phone and how much space they take,
+or that it could not read them. **Delete saved threads** asks first. It deletes what
+is saved from every computer, and keeps pairings, sign-ins, drafts and stars. See
+[Saved threads](../../docs/ios-saved-threads.md).
+
+**Copy diagnostics** copies the states, addresses, versions and last problems.
+It never holds a key, a token, a message or a draft.
+
+Preferences are kept in the app’s user defaults, which updates keep. Without a
+saved choice, everything behaves as it did before Settings had them. They cover the
+computer, model and access that a new thread starts on, Steer or Queue, what Return
+does, a tab to open on instead of where you left off, text size, and where web links open. Full Access is not
+offered as a default.
+
+**Source commit** is written into the client by [bundle-client.sh](bundle-client.sh)
+at build time, with “with local changes” when the sources differed from it.
+The script’s output is declared to Xcode, so that every change of the client
+also signs the app again.
+
 The images of an unsent or unconfirmed reply are files in the app's private
 storage. iOS encrypts them while the iPhone is locked and leaves them out of
 backups. The phone deletes them once the computer has the message, when you
@@ -471,6 +509,13 @@ again without a network. Each time it checks the thread, the message in view, th
 what came in below, then the file on disk and that a removed iPhone deletes it. Set
 `PHONE_SOURCE` to another checkout's `apps/ios` to time that build.
 It cannot cover a locked iPhone, a real suspension or a mobile network.
+
+`scripts/connect-iphone-settings.test.ts` runs the same way. It chooses
+preferences, restarts the app and checks that they hold, reads the version from
+the installed app and the copied diagnostics from the clipboard, and signs out of a
+made-up sign-in in the real Keychain. It cannot cover a real Cloudflare sign-in.
+`node scripts/ios-settings-geometry.mjs`, also with `--webkit`, measures
+Settings in 22 states and saves screenshots.
 
 The owner storage test measured three
 commits and 24,752 WAL bytes for one submission, one retry and two lookups.

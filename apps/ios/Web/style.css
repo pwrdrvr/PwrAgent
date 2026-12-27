@@ -41,7 +41,7 @@ main, #detail-main {
   overflow-wrap: anywhere; touch-action: pan-y pinch-zoom;
 }
 #detail:has(> footer:not([hidden])) #detail-main { padding-bottom: 12px; }
-aside { padding: 10px 16px; font-size: .85rem; color: var(--secondary); }
+#detail-status { padding: 10px 16px; font-size: .85rem; color: var(--secondary); }
 #status {
   display: block; width: 100%; text-align: left; min-height: 0; padding: 10px 16px;
   font-size: .85rem; font-weight: normal; color: var(--secondary); border-radius: 0;
@@ -726,3 +726,63 @@ article.streaming > .message-body::after {
 #toast.warn svg { stroke: var(--bright); }
 #toast span { flex: 1; min-width: 0; margin: 4px 0; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; }
 #toast button { flex: none; min-width: 44px; min-height: 44px; padding: 0 8px; }
+
+/* Settings: titled groups of rows, as iOS draws them. A label and its value
+   share a line while they fit and wrap whole when they do not. */
+.set-hero { padding: 18px 2px 0; }
+.set-hero h1 { margin: 0 0 6px; font-size: 1.6rem; line-height: 1.15; }
+.set-state { display: flex; align-items: center; gap: 8px; margin: 0; font-weight: 600; color: var(--secondary); }
+.set-state::before, .set-link > .set-note::before {
+  content: ""; flex: none; width: 9px; height: 9px; border-radius: 50%; border: 2px solid var(--muted);
+}
+.set-state.ok, .set-link > .set-note.ok { color: var(--ready); }
+.set-state.warn, .set-link > .set-note.warn { color: var(--bright); }
+.set-state.ok::before, .set-link > .set-note.ok::before { border-color: var(--ready); background: var(--ready); }
+.set-state.warn::before, .set-link > .set-note.warn::before { border-color: var(--bright); }
+.set-group { margin: 22px 0 0; }
+.set-group h2 { margin: 0 14px 7px; }
+.set-card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
+.set-foot { margin: 7px 14px 0; font-size: .82rem; line-height: 1.4; color: var(--muted); }
+.set-hero .set-foot { margin: 5px 0 0; color: var(--secondary); }
+.set-row {
+  position: relative; display: flex; flex-wrap: wrap; align-items: center; column-gap: 14px; width: 100%; min-height: 48px;
+  margin: 0; padding: 11px 14px; line-height: 1.35; text-align: start; font-weight: normal; color: inherit; border-radius: 0;
+}
+.set-row + .set-row { border-top: 1px solid var(--line); }
+.set-label { flex: 1 1 auto; max-width: 100%; }
+.set-value { max-width: 100%; color: var(--secondary); }
+.set-value.ok { color: var(--ready); }
+.set-value.warn, .set-text.warn { color: var(--bright); }
+.set-note { flex-basis: 100%; margin: 2px 0 0; line-height: 1.4; color: var(--muted); }
+.set-live { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); }
+.set-text { white-space: pre-line; color: var(--secondary); font-size: .92rem; line-height: 1.45; }
+.set-link { padding-inline-end: 34px; }
+.set-link::after {
+  content: ""; position: absolute; inset-inline-end: 16px; top: calc(50% - 5px); width: 8px; height: 8px;
+  border: solid var(--muted); border-width: 2px 2px 0 0; transform: rotate(45deg);
+}
+.set-link > .set-label { font-weight: 550; }
+.set-link > .set-note { display: flex; align-items: center; gap: 7px; color: var(--secondary); }
+.set-link:active, .set-action:active { background: #14110d; }
+.set-action { color: var(--accent); }
+.set-action.danger { color: #ffb0a1; }
+.set-action[aria-disabled=true] { color: var(--muted); }
+/* The whole row opens the iPhone's own menu. */
+.set-choice > select { position: absolute; inset: 0; width: 100%; height: 100%; padding: 0; opacity: 0; font-size: 16px; }
+.set-choice > .set-value { display: flex; align-items: center; gap: 8px; color: var(--bright); }
+.set-choice > .set-value::after {
+  content: ""; flex: none; width: 7px; height: 7px; margin-top: -4px; border: solid currentColor; border-width: 0 2px 2px 0; transform: rotate(45deg);
+}
+.set-choice:has(select:focus-visible), .set-switch:has(input:focus-visible) { outline: 2px solid var(--bright); outline-offset: -2px; }
+.set-switch > .set-label { flex: 1 1 0; }
+.set-switch > input {
+  appearance: none; flex: none; position: relative; width: 50px; min-height: 30px; height: 30px; margin: 0; padding: 0;
+  border-radius: 15px; background: #3a342d; transition: background .15s;
+}
+.set-switch > input::before {
+  content: ""; position: absolute; top: 3px; left: 3px; width: 24px; height: 24px; border-radius: 50%; background: #f7f3eb; transition: transform .15s;
+}
+.set-switch > input:checked { background: var(--accent); }
+.set-switch > input:checked::before { transform: translateX(20px); }
+.set-switch > input:focus-visible { outline: none; }
+@media (prefers-reduced-motion: reduce) { .set-switch > input, .set-switch > input::before { transition: none; } }
