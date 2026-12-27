@@ -19302,6 +19302,33 @@ describe("CodexAppServerClient", () => {
     }
   });
 
+  it.each([
+    ["an older Codex that says nothing", {}, false],
+    ["a Codex that still gives it this machine", { environments: [{ environmentId: "local" }] }, false],
+    ["a Codex that confirms it", { environments: [] }, true],
+  ])("starts a tools-only Director worker only when it has no machine: %s", async (_name, reported, starts) => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient({ command: "codex" });
+    const threadId = "phone-worker";
+    const thread = { id: threadId, ephemeral: true, path: null, status: { type: "idle" }, ...reported };
+    MockTransport.threadStartResult = { thread };
+    MockTransport.readThreadResultByThreadId.set(threadId, { thread });
+    MockTransport.preResponseNotificationsByMethod.set("thread/unsubscribe", [{ method: "thread/closed", params: { threadId } }]);
+    try {
+      const worker = client.startDirectorWorker({ cwd: "/sample/director", toolsOnly: true }, { notify: vi.fn(), request: vi.fn(), idle: vi.fn() });
+      if (starts) await (await worker).speak("Approved.");
+      else await expect(worker).rejects.toThrow("Update Codex");
+      const requests = MockTransport.instances.at(-1)!.sentMessages.map((message) => JSON.parse(message));
+      const start = requests.find(({ method }) => method === "thread/start").params;
+      expect(start).toMatchObject({ environments: [], ephemeral: true, config: { web_search: "disabled", features: { apps: false, image_generation: false } } });
+      expect(start).not.toHaveProperty("toolsOnly");
+      expect(requests.filter(({ method }) => method === "thread/unsubscribe")).toHaveLength(starts ? 0 : 1);
+      expect(requests.filter(({ method }) => method === "thread/realtime/appendSpeech").map(({ params }) => params)).toEqual(starts ? [{ threadId, text: "Approved." }] : []);
+    } finally {
+      await client.close();
+    }
+  });
+
   it("keeps realtime traffic isolated, uses protocol fields, and disconnects voice on close", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
     const client = new CodexAppServerClient();

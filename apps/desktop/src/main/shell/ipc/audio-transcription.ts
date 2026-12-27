@@ -6,6 +6,7 @@ import {
   resolveSpeechTranscriberBinary,
 } from "../../apple-speech-transcription";
 import { AudioDictationSession, type DictationSession } from "../../audio-transcription";
+import { microphoneUse } from "../../native-voice/microphone-use";
 import { getDesktopConfigStore, getDesktopSettingsService } from "../../settings/desktop-settings-singleton";
 import {
   DICTATION_AUDIO_CHANNEL,
@@ -44,6 +45,7 @@ function findOwner(event: IpcMainInvokeEvent, id: string): Owner | undefined {
 function release(owner: Owner, error?: string): void {
   if (active !== owner) return;
   active = undefined;
+  microphoneUse.dictation = false;
   owner.detach();
   owner.connection?.close();
   if (error) publish(owner, { id: owner.id, kind: "error", message: error });
@@ -90,6 +92,7 @@ export function registerAudioTranscriptionIpc(voiceBusy: () => boolean): void {
       sender.removeListener("did-start-navigation", onNavigation);
     } };
     active = owner;
+    microphoneUse.dictation = true;
     sender.once("destroyed", stop);
     sender.once("render-process-gone", stop);
     sender.on("did-start-navigation", onNavigation);

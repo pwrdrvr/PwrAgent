@@ -1,0 +1,588 @@
+import { randomUUID } from "node:crypto";
+import type { InboxCall, InboxReply, InboxWireItem, VoiceAsk, VoiceEvent, VoiceThread } from "@pwragent/shared/contracts/pwf3-registry";
+import { getMainLogger } from "../log";
+import { phoneDirectorInstructions, phoneDirectorSpec, phoneDirectorTools, PHONE_VOICE_LABEL, type PhoneDirector, type PhoneToolCall } from "./phone-director";
+import { SpokenConsent, type ConsentEffect, type PhoneSound } from "./spoken-consent";
+import { planVoiceRequest } from "./voice-request";
+
+const log = getMainLogger("pwragent:phone-voice");
+
+const READ = 3, SEND = 7, MANAGE = 15;
+const TICK_MS = 200;
+/** How often a request on screen is read again, for an answer given elsewhere. */
+const RECHECK_MS = 4_000;
+const OPEN_WAIT_MS = 6_000;
+const MAX_SHOWN = 20;
+const MAX_WAITING = 40;
+const MAX_TEXT = 6_000;
+
+export type PhoneComputer = { owner?: string; label: string };
+/** What this phone may reach right now. Each call checks again. */
+export type PhoneReach = {
+  /** The gateway's own instance ID. */
+  local(): string | undefined;
+  /** This computer first, then each connected one, whether or not the phone may read it. */
+  computers(): PhoneComputer[];
+  /** The phone's live grant on a computer. */
+  access(owner: string | undefined): number | "offline";
+  /** Whether another computer itself lets this phone read its threads. Asks it, and fails closed. */
+  shares(owner: string): Promise<boolean>;
+  inbox<K extends InboxCall["tag"]>(owner: string | undefined, call: Extract<InboxCall, { tag: K }>): Promise<InboxReply<K>>;
+  /** Runs one action of a to-do card, exactly as its button on the phone does. */
+  todo(owner: string | undefined, item: InboxReply<"item">, action: "done" | "run", as: ActionId): Promise<void>;
+};
+
+type Detail = InboxReply<"item">;
+type Asked = {
+  ask: number; owner?: string; computer: string; key: string; digest: Uint8Array; item: InboxWireItem;
+  consent?: SpokenConsent; question: string; checkedAt: number;
+  act(choice: "allow" | "decline"): Promise<void>;
+  what: "request" | "todo";
+};
+const MAYBE = "This may have gone through, but its computer didn’t say. Check it in the inbox.";
+type Place = { owner?: string; backend: string; threadId: string };
+
+/** The arguments each ordinary tool may get from a phone. A file path is never one. */
+const ARGUMENTS: Record<string, readonly string[]> = {
+  list_attention_threads: ["instanceId", "limit"],
+  search_threads: ["query", "backend", "instanceId", "includeArchived", "updatedAfter", "updatedBefore", "contentMode", "limit"],
+  get_thread_status: ["backend", "threadId", "instanceId"],
+  read_thread: ["backend", "threadId", "instanceId", "before", "verbatim", "itemId", "textOffset", "textCursor", "limit"],
+  list_federation_instances: ["query", "limit", "cursor"],
+  list_instance_projects: ["instanceId", "projectKey", "cursor", "limit"],
+  send_message_to_thread: ["backend", "threadId", "instanceId", "prompt", "delivery"],
+  steer_thread: ["backend", "threadId", "instanceId", "prompt", "requestId"],
+  create_instance_thread: ["instanceId", "projectKey", "input", "backend", "model", "reasoningEffort", "fastMode", "workMode", "requiredWorkMode", "branchName", "worktreeBase", "environment"],
+};
+const THREAD_TOOLS = new Set(["get_thread_status", "read_thread", "send_message_to_thread", "steer_thread"]);
+const NEEDS: Record<string, number> = { send_message_to_thread: SEND, steer_thread: SEND, create_instance_thread: MANAGE };
+const HIDDEN_FIELDS = new Set(["path", "checkoutPaths", "cwd", "worktreePath", "hostname"]);
+
+class Refusal extends Error {}
+/** The request may have reached its computer, which never said what came of it. */
+export class UnansweredError extends Error {}
+/** Names one action, so that asking again never runs it twice. */
+export type ActionId = { id: string; at: number };
+
+const units = (text: string, max: number) => text.length <= max ? text : text.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/u, "") + "…";
+const record = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+const reply = (ok: boolean, value: unknown) => ({ success: ok, contentItems: [{ type: "inputText", text: JSON.stringify(ok ? value : { message: value }) }] });
+const placeKey = ({ owner, backend, threadId }: Place) => JSON.stringify([owner ?? null, backend, threadId]);
+const reason = (error: unknown) => units(error instanceof Error && error.message ? error.message : "That computer didn’t answer.", 200);
+
+/**
+ * One phone's voice call: what its tools may do, what it shows, and whose
+ * word approves something. It knows nothing of the wire or of the service.
+ */
+export class PhoneVoiceCall {
+  readonly sound: PhoneSound = { speaking: false, hearing: false, visible: true, working: false };
+  private asked?: Asked;
+  private asks = 0;
+  private uses = 0;
+  private timer?: ReturnType<typeof setInterval>;
+  private ended = false;
+  private viewing?: Place;
+  private spoken: boolean;
+  private readonly watchers = new Set<() => void>();
+  private readonly titles = new Map<string, VoiceThread>();
+  private shown: { title: string; threads: Map<string, VoiceThread> } | undefined;
+  private readonly read = new Map<string, Detail>();
+
+  constructor(private readonly reach: PhoneReach, private readonly port: {
+    emit(event: VoiceEvent): void;
+    /** Has the live voice say a sentence. */
+    speak(text: string): Promise<void>;
+    /** Whether this pairing may act at all. */
+    acts: boolean;
+    /** The person's own switch for spoken approvals, as the call starts. */
+    approvals: boolean;
+    /** Names the phone in the log without its key. */
+    device: string;
+  }) { this.spoken = port.approvals; }
+
+  get name() { return this.port.device; }
+
+  director(): PhoneDirector {
+    const { acts } = this.port;
+    return { instructions: phoneDirectorInstructions(acts), tools: phoneDirectorTools(acts), spec: phoneDirectorSpec(acts),
+      label: PHONE_VOICE_LABEL, call: (call, forward) => this.tool(call, forward) };
+  }
+
+  end() {
+    if (this.ended) return;
+    this.ended = true;
+    this.finish(this.asked?.consent?.withdraw() ?? []);
+    this.asked = undefined;
+    clearInterval(this.timer);
+    for (const watcher of [...this.watchers]) watcher();
+  }
+
+  // What was heard. Only these two reach consent as words.
+  assistant(text: string) { this.finish(this.asked?.consent?.assistant(text, performance.now()) ?? []); }
+  person(text: string) { this.finish(this.asked?.consent?.user(text, performance.now()) ?? []); }
+
+  /** What the phone says about itself. */
+  phone(change: Partial<PhoneSound>) {
+    const before = { ...this.sound };
+    Object.assign(this.sound, change);
+    this.finish(this.asked?.consent?.changed(before, performance.now()) ?? []);
+  }
+
+  /** The person's switch can move during a call. Off also ends a question that waits for a spoken yes. */
+  allowSpoken(on: boolean) {
+    this.spoken = on;
+    if (!on && this.asked?.consent) this.withdraw(this.asked, "Approving by voice is off now. Ask me to read it again, then tap.");
+  }
+
+  working(active: boolean) {
+    // Each request starts its own list. Its tools add to it.
+    if (active && !this.sound.working) this.shown = undefined;
+    this.phone({ working: active });
+    this.port.emit({ kind: "thinking", active });
+  }
+
+  view(place: Place | undefined) {
+    this.viewing = place;
+    for (const watcher of [...this.watchers]) watcher();
+  }
+
+  dismiss(ask: number) {
+    // An answer that is on its way is reported when its computer replies.
+    if (this.asked?.ask !== ask || this.asked.consent?.state === "deciding") return;
+    this.finish(this.asked.consent?.withdraw() ?? []);
+    if (this.asked?.ask === ask) this.close(this.asked, "closed");
+  }
+
+  // Tools
+
+  private async tool({ own, tool, arguments: raw }: PhoneToolCall, forward: (args: unknown) => Promise<unknown>): Promise<unknown> {
+    let args: Record<string, unknown>;
+    try { args = record(typeof raw === "string" ? JSON.parse(raw) : raw); }
+    catch { return reply(false, "The arguments are not valid JSON."); }
+    const use = ++this.uses;
+    const owner = this.owner(args.instanceId);
+    const event = { kind: "tool" as const, use, tool: units(tool, 80), target: this.target(owner, args), computer: owner === undefined ? undefined : units(this.label(owner), 100) };
+    this.port.emit({ ...event, state: "running" });
+    let ok = false;
+    try {
+      if (this.ended) throw new Refusal("The call ended.");
+      if (own) return { ...reply(true, await this.own(tool, args, owner)), ...(ok = true, {}) };
+      if (tool === "open_thread") return { ...reply(true, await this.open(args, owner)), ...(ok = true, {}) };
+      if (tool === "read_operator_focus") return { ...reply(true, this.focus()), ...(ok = true, {}) };
+      const result = await this.ordinary(tool, args, owner, forward);
+      ok = record(result).success === true;
+      return result;
+    } catch (error) {
+      if (!(error instanceof Refusal)) log.warn("phone voice tool failed", { tool, error: reason(error) });
+      return reply(false, reason(error));
+    } finally {
+      this.port.emit({ ...event, state: ok ? "done" : "failed" });
+      const changes = own ? tool !== "list_waiting" && tool !== "read_waiting" : NEEDS[tool] !== undefined;
+      if (changes) log.info("phone voice action", { source: "phone-voice", device: this.port.device, tool, ok, owner: owner ?? "gateway",
+        threadId: typeof args.threadId === "string" ? args.threadId : undefined, key: typeof args.key === "string" ? args.key : undefined });
+    }
+  }
+
+  /** The gateway's own ID and no ID are the same computer. */
+  private owner(value: unknown): string | undefined {
+    return typeof value === "string" && value.trim() && value.trim() !== this.reach.local() ? value.trim() : undefined;
+  }
+
+  private label(owner: string | undefined): string {
+    return this.labels()(owner);
+  }
+
+  /** Reads the computers once, for an answer with many rows. */
+  private labels() {
+    const names = new Map(this.reach.computers().map(({ owner, label }) => [owner, label]));
+    return (owner: string | undefined) => names.get(owner) ?? (owner ? "Another computer" : "This computer");
+  }
+
+  private allow(owner: string | undefined, mask: number) {
+    const access = this.reach.access(owner);
+    if (access === "offline") throw new Refusal(`This phone can’t reach ${this.label(owner)} now.`);
+    if ((access & mask) !== mask) {
+      throw new Refusal(mask === READ ? `This phone can’t read threads on ${this.label(owner)}.` : `This phone may only read on ${this.label(owner)}. It can’t do that.`);
+    }
+  }
+
+  /** An ordinary tool uses this computer's own link, which may see more than a phone may. */
+  private async shared(owner: string | undefined) {
+    if (owner !== undefined && !await this.reach.shares(owner)) throw new Refusal(`${this.label(owner)} doesn’t share its threads with this phone.`);
+  }
+
+  private async ordinary(tool: string, args: Record<string, unknown>, owner: string | undefined, forward: (args: unknown) => Promise<unknown>) {
+    const known = ARGUMENTS[tool];
+    if (!known || !phoneDirectorTools(this.port.acts).includes(tool)) throw new Refusal("This tool is unavailable to a phone’s voice call.");
+    if (args.executionMode !== undefined && args.executionMode !== "default") {
+      throw new Refusal("More access than usual needs a tap. Start this one from New thread on the phone.");
+    }
+    if (args.attachments !== undefined) throw new Refusal("A voice call can’t attach files.");
+    const need = NEEDS[tool] ?? READ;
+    const everywhere = !THREAD_TOOLS.has(tool) && tool !== "create_instance_thread" && tool !== "list_instance_projects" && owner === undefined && args.instanceId === undefined;
+    this.allow(everywhere ? undefined : owner, need);
+    await this.shared(owner);
+    const passed: Record<string, unknown> = Object.fromEntries(known.filter(name => args[name] !== undefined).map(name => [name, args[name]]));
+    if (THREAD_TOOLS.has(tool)) {
+      // Without an owner the tool may find the thread on a computer that this phone may not reach.
+      if (owner === undefined) {
+        delete passed.instanceId;
+        passed.includeRemote = false;
+      } else passed.instanceId = owner;
+    }
+    const result = record(await forward(passed));
+    // Access can end while a computer works. Then nothing it said is passed on.
+    this.allow(everywhere ? undefined : owner, need);
+    return await this.present(tool, result, owner, args);
+  }
+
+  /** Leave out the computers this phone may not read, and keep the threads that are named. */
+  private async present(tool: string, result: Record<string, unknown>, owner: string | undefined, args: Record<string, unknown>) {
+    const items = Array.isArray(result.contentItems) ? result.contentItems : [];
+    const texts = items.map(item => record(item)).filter(({ type, text }) => type === "inputText" && typeof text === "string");
+    const values: unknown[] = [];
+    for (const { text } of texts) {
+      try { values.push(JSON.parse(text as string)); }
+      catch {
+        // Prose cannot be checked row by row, so it passes only when it is about one computer.
+        if (THREAD_TOOLS.has(tool) || result.success !== true) values.push(text);
+        else throw new Refusal("That computer’s answer could not be read.");
+      }
+    }
+    const ids = new Set<string>();
+    const collect = (value: unknown): void => {
+      if (Array.isArray(value)) value.forEach(collect);
+      else if (value && typeof value === "object") {
+        const { instanceId } = value as Record<string, unknown>;
+        if (typeof instanceId === "string") ids.add(instanceId);
+        Object.values(value).forEach(collect);
+      }
+    };
+    collect(values);
+    const shared = new Set<string>();
+    await Promise.all([...ids].map(async id => {
+      const from = this.owner(id);
+      if (from === undefined || await this.reach.shares(from)) shared.add(id);
+    }));
+    // Nothing below waits, so one look at each computer holds for all of its rows.
+    const readable = new Set([...shared].filter(id => {
+      const access = this.reach.access(this.owner(id));
+      return access !== "offline" && (access & READ) === READ;
+    }));
+    const clean = (value: unknown): unknown => {
+      if (Array.isArray(value)) return value.filter(row => typeof record(row).instanceId !== "string" || readable.has(record(row).instanceId as string)).map(clean);
+      if (!value || typeof value !== "object") return value;
+      return Object.fromEntries(Object.entries(value).filter(([name]) => !HIDDEN_FIELDS.has(name)).map(([name, entry]) => [name, clean(entry)]));
+    };
+    const cleaned = values.map(clean);
+    if (result.success === true) this.keep(tool, record(cleaned[0]), owner, args);
+    return { success: result.success === true, contentItems: cleaned.map(value => ({ type: "inputText", text: typeof value === "string" ? value : JSON.stringify(value) })) };
+  }
+
+  private keep(tool: string, data: Record<string, unknown>, owner: string | undefined, args: Record<string, unknown>) {
+    const rows = tool === "list_attention_threads" ? data.threads : tool === "search_threads" ? data.threads ?? data.results : undefined;
+    if (Array.isArray(rows)) {
+      const label = this.labels();
+      this.show(tool === "search_threads" ? "Found" : "Needs attention", rows.flatMap(value => this.row(record(value), label)));
+      return;
+    }
+    if (!THREAD_TOOLS.has(tool) && tool !== "create_instance_thread") return;
+    const row = this.row({ ...data, ...record(data.thread), instanceId: owner ?? data.instanceId, backend: data.backend ?? args.backend, threadId: data.threadId ?? args.threadId,
+      title: data.title ?? record(data.thread).title ?? (tool === "create_instance_thread" ? units(String(args.input ?? "New thread"), 80) : undefined) });
+    if (tool === "create_instance_thread" && row.length) this.show("Started", row);
+  }
+
+  private row(value: Record<string, unknown>, label = this.labels()): VoiceThread[] {
+    const { backend, threadId, title } = value;
+    if (typeof backend !== "string" || !backend || typeof threadId !== "string" || !threadId) return [];
+    const owner = this.owner(value.instanceId);
+    const place = { ...(owner ? { owner } : {}), backend, threadId };
+    const known = this.titles.get(placeKey(place));
+    const thread: VoiceThread = {
+      ...place, computer: units(label(owner), 100), title: units(typeof title === "string" && title.trim() ? title.trim() : known?.title ?? "Untitled thread", 200),
+      ...(value.running === true ? { running: true as const } : {}), ...(value.unread === true ? { unread: true as const } : {}),
+      ...(value.needsInput === true || known?.waiting ? { waiting: true as const } : {}),
+    };
+    this.titles.delete(placeKey(place));
+    this.titles.set(placeKey(place), thread);
+    if (this.titles.size > 400) this.titles.delete(this.titles.keys().next().value!);
+    return [thread];
+  }
+
+  /** The list on the phone holds everything this one answer is about. */
+  private show(title: string, threads: VoiceThread[]) {
+    if (!threads.length || this.ended) return;
+    this.shown ??= { title, threads: new Map() };
+    for (const thread of threads) this.shown.threads.set(placeKey(thread), thread);
+    const all = [...this.shown.threads.values()].sort((left, right) => Number(!!right.waiting) - Number(!!left.waiting));
+    this.port.emit({ kind: "threads", title: this.shown.title, threads: all.slice(0, MAX_SHOWN), ...(all.length > MAX_SHOWN ? { more: true as const } : {}) });
+  }
+
+  private target(owner: string | undefined, args: Record<string, unknown>): string | undefined {
+    if (typeof args.threadId !== "string" || typeof args.backend !== "string") return undefined;
+    const title = this.titles.get(placeKey({ ...(owner ? { owner } : {}), backend: args.backend, threadId: args.threadId }))?.title;
+    return title && units(title, 160);
+  }
+
+  private async open(args: Record<string, unknown>, owner: string | undefined) {
+    const { backend, threadId } = args;
+    if (typeof backend !== "string" || typeof threadId !== "string") throw new Refusal("open_thread needs a backend and a threadId.");
+    this.allow(owner, READ);
+    if (!this.sound.visible) throw new Refusal("The phone is locked or shows another app, so it can’t open a thread now.");
+    const [thread] = this.row({ backend, threadId, instanceId: owner });
+    this.port.emit({ kind: "open", thread: thread! });
+    const shows = () => !!this.viewing && placeKey(this.viewing) === placeKey(thread!);
+    if (!shows()) await new Promise<void>(resolve => {
+      const done = () => {
+        clearTimeout(timer);
+        this.watchers.delete(check);
+        resolve();
+      };
+      const check = () => { if (shows() || this.ended) done(); };
+      const timer = setTimeout(done, OPEN_WAIT_MS);
+      this.watchers.add(check);
+    });
+    if (!shows()) throw new Refusal("The phone did not open that thread. Do not say that it is open.");
+    return { opened: true, title: thread!.title, computer: thread!.computer };
+  }
+
+  private focus() {
+    if (!this.sound.visible) return { visible: false, message: "The phone is locked or shows another app." };
+    if (!this.viewing) return { visible: true, view: "list", message: "No thread is open on the phone." };
+    const known = this.titles.get(placeKey(this.viewing));
+    return { visible: true, view: "thread", thread: { backend: this.viewing.backend, threadId: this.viewing.threadId,
+      instanceId: this.viewing.owner ?? this.reach.local(), computer: this.label(this.viewing.owner), ...(known ? { title: known.title } : {}) } };
+  }
+
+  private async own(tool: string, args: Record<string, unknown>, owner: string | undefined): Promise<unknown> {
+    if (tool === "list_waiting") return await this.waiting();
+    if (typeof args.key !== "string" || !args.key) throw new Refusal("Pass the item’s key from list_waiting.");
+    const { key } = args;
+    if (tool === "read_waiting") {
+      this.allow(owner, READ);
+      return this.describe(await this.item(owner, key), owner);
+    }
+    if (!this.port.acts) throw new Refusal("This phone was paired to read only.");
+    this.allow(owner, MANAGE);
+    if (tool === "ask_for_approval") return await this.askFor(owner, key);
+    const seen = this.read.get(JSON.stringify([owner ?? null, key]));
+    if (!seen) throw new Refusal("Read this item with read_waiting first, and read it to the person.");
+    if (tool === "mark_todo_done") {
+      if (!seen.todo) throw new Refusal("This is not a to-do card.");
+      await this.surely(as => this.reach.todo(owner, seen, "done", as));
+      return { done: true, title: seen.item.title };
+    }
+    if (tool === "answer_question") {
+      if (planVoiceRequest(seen, this.placeOf(seen.item, owner)).by !== "answer") throw new Refusal("This is not a question that words can answer. Ask for an approval instead.");
+      const answers = (Array.isArray(args.answers) ? args.answers : []).map(value => {
+        const { id, values, text } = record(value);
+        return { id: String(id ?? ""), values: Array.isArray(values) ? values.map(String) : [], ...(typeof text === "string" && text.trim() ? { text } : {}) };
+      });
+      if (!answers.length) throw new Refusal("Pass the person’s answer.");
+      const { outcome } = await this.surely(({ id }) => this.reach.inbox(owner, { tag: "decide", requestId: id, key, digest: seen.digest, choice: "submit", answers }));
+      this.read.delete(JSON.stringify([owner ?? null, key]));
+      return { outcome, thread: seen.item.threadTitle ?? "Untitled thread" };
+    }
+    throw new Refusal("This tool is unavailable to a phone’s voice call.");
+  }
+
+  /** A lost answer is asked for once more. Each computer remembers what it did for an ID. */
+  private async surely<T>(act: (as: ActionId) => Promise<T>): Promise<T> {
+    const as = { id: randomUUID(), at: Date.now() };
+    try { return await act(as); }
+    catch (error) {
+      if (!(error instanceof UnansweredError)) throw error;
+    }
+    try {
+      if (!this.ended) return await act(as);
+    } catch { /* A refusal now says nothing of the first time. */ }
+    throw new UnansweredError(MAYBE);
+  }
+
+  private placeOf(item: InboxWireItem, owner: string | undefined) {
+    return { computer: this.label(owner), title: item.threadTitle ?? "Untitled thread" };
+  }
+
+  private async item(owner: string | undefined, key: string) {
+    const detail = await this.reach.inbox(owner, { tag: "item", key });
+    this.read.set(JSON.stringify([owner ?? null, key]), detail);
+    return detail;
+  }
+
+  private async waiting() {
+    const computers = this.reach.computers().filter(({ owner }) => {
+      const access = this.reach.access(owner);
+      return access === "offline" || (access & READ) === READ;
+    });
+    const pages = await Promise.all(computers.map(async ({ owner, label }) => {
+      if (this.reach.access(owner) === "offline") return { owner, label, error: "This phone can’t reach it now." };
+      try { return { owner, label, page: await this.reach.inbox(owner, { tag: "list" }) }; }
+      catch (error) { return { owner, label, error: reason(error) }; }
+    }));
+    const items = pages.flatMap(({ owner, label, page }) => (page?.items ?? []).map(item => ({ owner, label, item })))
+      .sort((left, right) => Number(!!right.item.blocking) - Number(!!left.item.blocking) || right.item.openedAtMs - left.item.openedAtMs);
+    const name = this.labels();
+    this.show("Waiting on you", items.flatMap(({ owner, item }) => this.row({ backend: item.backend, threadId: item.threadId, title: item.threadTitle, instanceId: owner, needsInput: true }, name)));
+    return {
+      total: pages.reduce((sum, { page }) => sum + (page?.total ?? 0), 0),
+      items: items.slice(0, MAX_WAITING).map(({ owner, label, item }) => ({
+        key: item.key, ...(owner ? { instanceId: owner } : {}), computer: label, kind: item.kind, label: item.label, title: item.title, detail: item.detail,
+        thread: item.threadTitle, threadId: item.threadId, backend: item.backend, minutesWaiting: Math.max(0, Math.round((Date.now() - item.openedAtMs) / 60_000)),
+        pausesItsThread: item.blocking, alreadyAnswered: item.answered,
+      })),
+      computers: pages.map(({ label, page, error }) => ({ computer: label, waiting: page?.total ?? 0, ...(error ? { error } : {}),
+        ...(page?.withheld ? { note: "This link may not show its approvals." } : {}) })),
+    };
+  }
+
+  private describe(detail: Detail, owner: string | undefined) {
+    const { item, request, todo } = detail;
+    let left = MAX_TEXT;
+    const cut = (text: string) => {
+      const part = units(text, Math.max(1, Math.min(left, 3_000)));
+      left -= part.length;
+      return part;
+    };
+    const plan = this.plan(detail, owner);
+    return {
+      key: item.key, kind: item.kind, title: item.title, thread: item.threadTitle, computer: this.label(owner),
+      parts: [...(request?.sections ?? []), ...(todo?.sections ?? [])].filter(() => left > 0).map(({ kind, label, text }) => ({ kind, label, text: cut(text) })),
+      ...(todo?.prompt ? { prompt: cut(todo.prompt) } : {}),
+      ...(request ? { questions: request.fields.map(({ id, label, description, kind, options, other }) => ({ id, label, description, kind, other,
+        options: options?.map(({ value, label: name, description: about }) => ({ value, label: name, description: about })) })) } : {}),
+      note: request?.note,
+      how: plan.by === "answer" ? "Send the person’s answer with answer_question." : plan.by === "voice"
+        ? "Call ask_for_approval when the person wants to decide." : plan.why,
+    };
+  }
+
+  /** The card's own action, in the same terms as a request. */
+  private plan(detail: Detail, owner: string | undefined) {
+    if (detail.todo) return planTodo(detail, this.placeOf(detail.item, owner));
+    return planVoiceRequest(detail, this.placeOf(detail.item, owner));
+  }
+
+  // Approvals
+
+  private async askFor(owner: string | undefined, key: string) {
+    const before = this.read.get(JSON.stringify([owner ?? null, key]));
+    const detail = await this.item(owner, key);
+    if (this.ended) throw new Refusal("The call ended.");
+    // A card's title says little about its prompt, which an agent wrote.
+    if (detail.todo && !(before && Buffer.from(before.digest).equals(detail.digest))) {
+      throw new Refusal("Read this card with read_waiting first, and tell the person what it will do. Then ask.");
+    }
+    const plan = this.plan(detail, owner);
+    if (plan.by === "answer") throw new Refusal("This is a question. Read it with read_waiting, then send the person’s answer with answer_question.");
+    const { item, digest } = detail;
+    const voice = plan.by === "voice" && this.spoken && this.sound.visible;
+    const why = plan.by === "tap" ? plan.why : !this.spoken ? "Approving by voice is off on this phone." : "Unlock your phone to approve this.";
+    if (this.asked?.consent?.state === "deciding") throw new Refusal("The app is still sending the last answer. Ask again when it said what happened.");
+    if (this.asked) this.close(this.asked, "closed", "Another request took its place.");
+    const now = performance.now();
+    const question = plan.by === "voice" ? plan.spoken.question : plan.question;
+    const asked: Asked = {
+      ask: ++this.asks, ...(owner ? { owner } : {}), computer: this.label(owner), key, digest, item, question, checkedAt: now, what: detail.todo ? "todo" : "request",
+      ...(voice ? { consent: new SpokenConsent(plan.spoken, this.sound, now) } : {}),
+      act: choice => this.surely(async as => {
+        this.allow(owner, MANAGE);
+        if (detail.todo) {
+          if (choice === "allow") await this.reach.todo(owner, detail, "run", as);
+          return;
+        }
+        const id = plan.by !== "voice" ? undefined : choice === "allow" ? plan.allow : plan.decline;
+        if (!id) throw new Refusal("Use the buttons for this one.");
+        await this.reach.inbox(owner, { tag: "decide", requestId: as.id, key, digest, choice: id });
+      }),
+    };
+    this.asked = asked;
+    this.row({ backend: item.backend, threadId: item.threadId, title: item.threadTitle, instanceId: owner, needsInput: true });
+    this.report(asked, voice ? "reading" : "tap", voice ? undefined : why);
+    this.timer ??= setInterval(() => this.tick(), TICK_MS);
+    this.timer.unref?.();
+    log.info("phone voice request read", { source: "phone-voice", device: this.port.device, owner: owner ?? "gateway", key, by: voice ? "voice" : "tap" });
+    if (!voice) return { needsTap: true, say: `${question}${/[.?!]$/u.test(question) ? "" : "."} ${why}`, note: "The phone shows it with its buttons. Tell the person that, and why." };
+    return { say: question, note: "Make `say` your whole final answer, word for word. The app listens for the yes or no." };
+  }
+
+  private report(asked: Asked, state: VoiceAsk["state"], note?: string) {
+    const { ask, owner, computer, key, item, question } = asked;
+    this.port.emit({ kind: "ask", ask: { ask, ...(owner ? { owner } : {}), computer: units(computer, 100), backend: item.backend, threadId: item.threadId,
+      title: units(item.threadTitle ?? "Untitled thread", 200), key, question: units(question, 2000), state, ...(note ? { note: units(note, 240) } : {}) } });
+  }
+
+  private close(asked: Asked, state: VoiceAsk["state"], note?: string) {
+    if (this.asked !== asked) return;
+    this.asked = undefined;
+    clearInterval(this.timer);
+    this.timer = undefined;
+    this.report(asked, state, note);
+  }
+
+  private say(text: string) { void this.port.speak(text).catch(() => undefined); }
+
+  private finish(effects: ConsentEffect[]) {
+    const { asked } = this;
+    if (!asked) return;
+    for (const effect of effects) {
+      if (effect.kind === "speak") this.say(effect.text);
+      else if (effect.kind === "decide") void this.decide(asked, effect.choice);
+      else if (effect.state === "closed" || effect.state === "allowed" || effect.state === "declined") this.close(asked, effect.state, effect.note);
+      else this.report(asked, effect.state, effect.note);
+    }
+  }
+
+  private async decide(asked: Asked, choice: "allow" | "decline") {
+    let failure: string | undefined, unknown = false;
+    try { await asked.act(choice); }
+    catch (error) {
+      failure = reason(error);
+      unknown = error instanceof UnansweredError;
+    }
+    log.info("phone voice decision", { source: "phone-voice", device: this.port.device, owner: asked.owner ?? "gateway", key: asked.key,
+      backend: asked.item.backend, threadId: asked.item.threadId, what: asked.what, choice, outcome: unknown ? "unknown" : failure ? "refused" : "done" });
+    if (this.asked !== asked) return;
+    this.finish(asked.consent!.decided(!failure, choice, failure));
+    this.say(unknown ? "I don’t know whether that went through. Check it on the screen." : failure ? `That did not go through. ${failure}` : choice === "allow" ? "Approved." : asked.what === "todo" ? "Left as it is." : "Declined.");
+  }
+
+  private tick() {
+    const { asked } = this;
+    if (!asked) return;
+    const now = performance.now();
+    this.finish(asked.consent?.tick(now) ?? []);
+    if (this.asked !== asked || asked.consent?.state === "deciding" || now - asked.checkedAt < RECHECK_MS) return;
+    asked.checkedAt = Infinity;
+    void this.reach.inbox(asked.owner, { tag: "item", key: asked.key }).then(({ digest }) => {
+      if (!Buffer.from(digest).equals(asked.digest)) this.withdraw(asked, "This request changed. Ask me to read it again.");
+    }, error => {
+      // A computer that does not answer has not said that the request is gone.
+      if (/already answered|stopped waiting/u.test(reason(error))) this.withdraw(asked, "This was answered, or its thread stopped waiting.");
+    }).finally(() => { asked.checkedAt = performance.now(); });
+  }
+
+  private withdraw(asked: Asked, note: string) {
+    if (this.asked !== asked || asked.consent?.state === "deciding") return;
+    const effects = asked.consent?.withdraw(note) ?? [];
+    if (effects.length) this.finish(effects);
+    else this.close(asked, "closed", note);
+  }
+}
+
+function planTodo({ item, todo }: Detail, place: { computer: string; title: string }): ReturnType<typeof planVoiceRequest> {
+  const { computer, title } = place;
+  const question = `On ${computer}, the to-do ${item.title}`;
+  const tap = (why: string) => ({ by: "tap" as const, question, why });
+  const { action } = todo!.todo;
+  const kind = action?.type;
+  const what = kind === "start_thread" ? "start its new thread" : kind === "send_message" ? "send its message" : kind === "start_review" ? "start its code review" : undefined;
+  if (!what) return tap(kind === "merge_pull_request" ? "Merging needs a tap." : "Use the to-do’s own buttons.");
+  if (todo!.sections.some(({ kind: section }) => section === "warning")) return tap("This card has a warning to read, so it needs a tap.");
+  // `inherit` can mean the Full Access of the thread that raised the card.
+  if (kind === "start_thread" && (action!.executionMode !== "default" || (action!.nativeAccessMode ?? "none") !== "none")) return tap("This card starts with more access than usual, so it needs a tap.");
+  const exact = `${item.title} ${what}`;
+  return { by: "voice", allow: "run", spoken: {
+    question: `On ${computer}, in the thread ${title}, the to-do ${item.title} wants to ${what}. Should I approve it, yes or no?`,
+    exact, again: `Approve the to-do ${item.title}, to ${what}, yes or no?`,
+  } };
+}
