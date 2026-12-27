@@ -38,7 +38,7 @@ export class PendingReplies {
   async read() {
     const revision = this.revision;
     const stored = JSON.parse(await this.vault("read", this.host.id) || "[]") as Pending | Pending[];
-    while (this.writing) await this.writing;
+    while (this.writing) await this.writing.catch(() => {});
     if (revision !== this.revision) return;
     const current = new Map<string, Pending>();
     for (const item of Array.isArray(stored) ? stored : [stored]) {
@@ -57,7 +57,8 @@ export class PendingReplies {
    * another reply only while its owner confirmed every earlier one as queued.
    */
   async change(item: Pending, action: "hold" | "release", queued?: ReadonlySet<string>) {
-    while (this.writing) await this.writing;
+    // Whoever asked for the write before this one hears that it failed.
+    while (this.writing) await this.writing.catch(() => {});
     const key = this.key(item);
     if (!this.ready || item.host !== this.host.id || item.device !== this.host.device
       || (action === "hold" ? this.items.has(key) || this.held(item.thread).some(({ id }) => !queued?.has(id))

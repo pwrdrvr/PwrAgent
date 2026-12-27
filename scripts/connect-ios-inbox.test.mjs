@@ -31,7 +31,7 @@ async function phone(fleet, ...others) {
   vi.stubGlobal("document", window.document);
   window.HTMLDialogElement.prototype.showModal ??= function() { this.open = true; };
   window.HTMLDialogElement.prototype.close ??= function() { this.open = false; this.dispatchEvent(new window.Event("close")); };
-  vi.useFakeTimers({ now: start, toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  vi.useFakeTimers({ now: start, toFake: ["Date", "performance", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
   const host = { id: studio, hostname: "studio.example.com", label: "Studio", key, team: "team.cloudflareaccess.com", device: key, protocol: 3, provisioned: true };
   window.webkit = { messageHandlers: { phone: { postMessage: vi.fn(async ({ action, slot }) =>
     action === "read" && slot === "hosts" ? JSON.stringify([host, ...others.map(({ machines: [{ id, name: label }] }) => ({ ...host, id, label }))]) : action === "public" ? key : action === "open" ? "ready" : "") } } };

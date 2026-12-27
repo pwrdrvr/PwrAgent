@@ -54,7 +54,7 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
     this.open = false;
     this.dispatchEvent(new window.Event("close"));
   };
-  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
   const host = { id: ownerId, hostname: "test.example.com", label, key: "A".repeat(43), team: "team.cloudflareaccess.com", device, protocol: 3, provisioned: true };
   const opened = [], failures = new Map();
   const hosts = multiple ? [host, { ...host, label: "Office", key: "B".repeat(43), id: officeId }] : [host];
@@ -2595,15 +2595,16 @@ it.each(["update", "resume", "expiry", "failure"])("keeps a complete applied ran
   if (cause === "resume") follow.mock.calls[1][1].ready();
   await tick();
   expect(main.querySelectorAll(".thread")[1]).toBe(anchor);
-  expect(main.textContent).toContain("Original");
+  // A change shows at once. A list that is read anew waits until it is whole.
+  expect(main.textContent).toContain(cause === "expiry" || cause === "resume" ? "Original" : "Updated");
   if (cause === "failure") pending.reject(new Error("offline"));
   else pending.resolve(snapshot(1, [tail]));
   await tick();
   expect(main.querySelectorAll(".thread")[1]).toBe(anchor);
-  expect(main.textContent).toContain(cause === "failure" ? "Original" : "Updated");
+  expect(main.textContent).toContain("Updated");
   if (cause === "failure") {
     await tick(3100);
-    expect(follow.mock.calls.at(-1)[0]).toEqual(tuple(9n, 0n));
+    expect(follow.mock.calls.at(-1)[0]).toEqual(tuple(9n, 1n));
   }
 });
 

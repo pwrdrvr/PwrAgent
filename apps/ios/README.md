@@ -364,8 +364,10 @@ against the saved identities and its expiration time.
 * On a verified direct connection with CONNECT v3 the phone follows the
   gateway dashboard from the last applied epoch and sequence. It stages
   replay up to the acknowledged target before replacing the visible head.
-  A new head invalidates old continuations and the phone repairs the range
-  it had loaded. An expired cursor starts a fresh read. A refusal purges
+  A new head shows at once and invalidates old continuations. The rows below
+  it stay while the phone repairs the range it had loaded, and it waits longer
+  each time another change interrupts that. An expired cursor starts a fresh
+  read. A refusal purges
   the projection. The phone never replays a send during this process.
 * `connect.link` carries the TCP connections of one localhost page. The computer
   that runs the thread decides which port may open, exactly as for a desktop

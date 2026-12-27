@@ -102,7 +102,7 @@ async function mountPhone({ multiple = false, width = 6, page, waapi: enableWaap
       this.dispatchEvent(new dom.window.Event("close"));
     };
   }
-  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
 
   const host = {
     id: ownerId, hostname: "test.example.com", label: "Studio", key: "A".repeat(43),
@@ -1345,7 +1345,7 @@ it("property: live reorders, renames, opaque metadata, and retargeted taps never
       vi.stubGlobal("document", dom.window.document);
       dom.window.HTMLDialogElement.prototype.showModal ??= function () { this.open = true; };
       dom.window.HTMLDialogElement.prototype.close ??= function () { this.open = false; this.dispatchEvent(new dom.window.Event("close")); };
-      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+      vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
       const host = { id: ownerId, hostname: "mini.example.com", label: "Studio Mini", key: "A".repeat(43), team: "team.cloudflareaccess.com", device: phoneKey, protocol: 3, provisioned: true };
       dom.window.webkit = { messageHandlers: { phone: { postMessage: vi.fn(async ({ action, slot }) => {
         if (action === "read" && slot === "hosts") return JSON.stringify([host]);

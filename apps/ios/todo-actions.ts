@@ -22,6 +22,7 @@ export type TodoState = {
 };
 
 const states = new Map<string, TodoState>();
+let sweepAt = 256, sweeping = false;
 const keyOf = ({ host, remote, id }: ConnectTodo) => JSON.stringify([host.id, remote, id]);
 
 /**
@@ -34,10 +35,17 @@ export function todoState(todo: ConnectTodo): TodoState {
   const key = keyOf(todo);
   let state = states.get(key);
   if (!state) {
-    if (states.size >= 256) for (const [old, { busy, requests }] of states) if (!busy && !requests.size) states.delete(old);
+    // The cards of a list are drawn first and shown together. Only then does a
+    // card that is not on the page have no use for its state.
+    if (states.size >= sweepAt && !sweeping) {
+      sweeping = true;
+      queueMicrotask(sweep);
+    }
     states.set(key, state = { updatedAt: todo.updatedAt, busy: false, confirming: false, message: "", failed: false, settled: false, carry: false,
       requests: new Map(), views: new Set() });
   }
+  // A list that was drawn again has let go of its old cards.
+  letGo(state.views);
   if (todo.updatedAt > state.updatedAt) {
     // Another version is another question. An answer to the old one still counts.
     state.updatedAt = todo.updatedAt;
@@ -49,6 +57,21 @@ export function todoState(todo: ConnectTodo): TodoState {
     }
   }
   return state;
+}
+
+/** Forget what no card on screen shows, unless the same command could then be sent again. */
+function sweep() {
+  sweeping = false;
+  for (const [key, { busy, settled, requests, views }] of states) {
+    letGo(views);
+    if (!busy && !settled && !requests.size && !views.size) states.delete(key);
+  }
+  // What is left is in use. Look again only after as many more have come.
+  sweepAt = Math.max(256, states.size * 2);
+}
+
+function letGo(views: TodoState["views"]) {
+  for (const view of views) if (!view.node.isConnected) views.delete(view);
 }
 
 export function drawTodo(state: TodoState) {

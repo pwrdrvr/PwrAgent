@@ -455,6 +455,12 @@ async function carry(host: Computer, item: Pending) {
   }
 }
 
+/** A new thread's first message waits. By the time of the tap, it can have gone from the thread itself. */
+function notSent(host: Computer, thread: Thread, text: string) {
+  const waits = () => drafts.get(route(host, thread)) === text;
+  toast("Your first message wasn’t sent yet.", { action: { label: "Send", run: () => connect(host, thread, undefined, undefined, waits() ? text : undefined) }, warn: true });
+}
+
 /** Send a new thread's first message after its screen was left. */
 async function sendLeft(host: Computer, thread: Thread, text: string) {
   const key = route(host, thread), item: Pending = { id: crypto.randomUUID(), created: Date.now(), text, thread, device: host.device, host: host.id };
@@ -467,9 +473,7 @@ async function sendLeft(host: Computer, thread: Thread, text: string) {
     setDraft(key, "");
     await saveLocal(host);
   } catch {
-    if (!replies(host).has(item)) {
-      return toast("Your first message wasn’t sent yet.", { action: { label: "Send", run: () => connect(host, thread, undefined, undefined, text) }, warn: true });
-    }
+    if (!replies(host).has(item)) return notSent(host, thread, text);
   }
   await carry(host, item);
 }
@@ -2126,8 +2130,10 @@ function openDashboard(returnTo?: ReviewReturn) {
   }
   let recovery: HTMLElement | undefined;
   let recoveryKey = "";
-  let todoSection: HTMLElement | undefined;
-  let todoSectionKey = "";
+  // A card that did not change stays where it is. One that is replaced between
+  // a finger's touch and its release never hears the tap.
+  const todoSection = element("div", "", "todo-section");
+  let todoCards = new Map<string, { facts: string; node: HTMLElement }>();
   let announced = new Set<Owner>();
   const observer = window.ResizeObserver && new window.ResizeObserver(([entry]) => {
     if (entry && recovery && entry.target === recovery) {
@@ -2372,28 +2378,24 @@ function openDashboard(returnTo?: ReviewReturn) {
       const shownTodos = openTodos().filter(todo => belongs(owners, todo, filter) && (!term || [todo.title, todo.detail ?? "", todo.threadTitle ?? "", todo.project ?? "", todo.action?.label ?? ""]
           .some(text => text.toLowerCase().includes(term))));
       if (shownTodos.length && scope === "All") {
-        const nextTodoKey = JSON.stringify(shownTodos.map(todoFacts));
-        if (nextTodoKey !== todoSectionKey || !todoSection) {
-          todoSectionKey = nextTodoKey;
-          const wrap = element("div", "", "todo-section");
-          for (const todo of shownTodos) {
-            wrap.append(cardOf(todo, () => detailPane.hidden && tab === "Attention" && !newThreadSheet.open));
-          }
-          todoSection = wrap;
+        const drawn = new Map<string, { facts: string; node: HTMLElement }>();
+        for (const todo of shownTodos) {
+          const key = JSON.stringify([todo.host.id, todo.remote, todo.id]), facts = JSON.stringify(todoFacts(todo)), kept = todoCards.get(key);
+          drawn.set(key, kept?.facts === facts ? kept
+            : { facts, node: cardOf(todo, () => detailPane.hidden && tab === "Attention" && !newThreadSheet.open) });
         }
+        todoCards = drawn;
+        arrange(todoSection, [...drawn.values()].map(({ node }) => node));
         nodes.push(element("h2", "To-dos · " + shownTodos.length), todoSection);
       } else {
-        todoSection = undefined;
-        todoSectionKey = "";
+        todoCards.clear();
       }
       for (const group of groups) if (group !== "Needs you") threads(group);
     } else if (tab === "Inbox") {
-      todoSection = undefined;
-      todoSectionKey = "";
+      todoCards.clear();
       nodes.push(...inbox.render());
     } else if (tab === "Threads") {
-      todoSection = undefined;
-      todoSectionKey = "";
+      todoCards.clear();
       choices(["All", "Projects", "Drafts", "Unread"]);
       let last: string | undefined;
       for (const item of visible.sort((a, b) => (scope === "Projects" ? a.project.localeCompare(b.project) : 0)
@@ -2407,8 +2409,7 @@ function openDashboard(returnTo?: ReviewReturn) {
         append(item);
       }
     } else {
-      todoSection = undefined;
-      todoSectionKey = "";
+      todoCards.clear();
       choices(["All", "Needs action"]);
       const seen = new Set<string>();
       // Show a shared review once. Prefer a row that can check the forge now,
@@ -2545,13 +2546,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     }
     // Leave unchanged rows attached, including the VoiceOver focus target.
     const restore = restoring ? undefined : preservePosition(content);
-    const retained = new Set(nodes);
-    for (const node of [...content.children]) if (!retained.has(node as HTMLElement)) node.remove();
-    let current = content.firstElementChild;
-    for (const node of nodes) {
-      if (current !== node) content.insertBefore(node, current);
-      else current = current.nextElementSibling;
-    }
+    arrange(content, nodes);
     restore?.();
     if (!atEnd()) inEndZone = false;
     restored();
@@ -2582,6 +2577,17 @@ function openDashboard(returnTo?: ReviewReturn) {
   render();
   // Bound concurrent handshakes. A slow computer cannot serialize the rest.
   for (const owner of owners) watch(owner, signal, render, supervisor, () => routes);
+}
+
+/** Show these nodes in this order. What is there already is not moved, so it keeps its focus and its touch. */
+function arrange(parent: HTMLElement, nodes: readonly HTMLElement[]) {
+  const retained = new Set(nodes);
+  for (const node of [...parent.children]) if (!retained.has(node as HTMLElement)) node.remove();
+  let current = parent.firstElementChild;
+  for (const node of nodes) {
+    if (current !== node) parent.insertBefore(node, current);
+    else current = current.nextElementSibling;
+  }
 }
 
 // Measure at commit time so scrolling during a slow refresh wins. Use the
@@ -3037,6 +3043,11 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
             // Keep existing to-do list across transient refresh failures.
           } finally {
             readingTodos = false;
+            // What asked again during a read that failed still wants an answer.
+            if (todoRefreshQueued) {
+              todoRefreshQueued = false;
+              void owner.loadTodos?.();
+            }
           }
         };
       }
@@ -3605,7 +3616,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (text === undefined || !selected || document.hidden || denied) return;
     if (!shots?.count) {
       if (text) void sendLeft(host, selected, text);
-    } else toast("Your first message wasn’t sent yet.", { action: { label: "Send", run: () => connect(host, selected, undefined, undefined, text) }, warn: true });
+    } else notSent(host, selected, text);
   }, { once: true });
   const strip = selected && new ThreadStrip({
     node: detailTodos, thread: selected, name: named, signal,
@@ -3628,12 +3639,51 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     signal.addEventListener("abort", () => { if (inboxChanged === follow) inboxChanged = undefined; }, { once: true });
   }
   let detailTodosKey: string | undefined;
+  let detailCards: ConnectTodo[] = [];
   let loadingDetailTodos = false;
   let detailTodosQueued = false;
+
+  // A card acts on the link that is up now, or says that there is none.
+  let cardLink: Viewer | undefined;
+  function drawDetailTodos() {
+    if (signal.aborted || !selected) return;
+    const session = away ? undefined : viewer, cards = detailCards;
+    const writable = !remote || replyable();
+    const reviews = activeDashboard?.row(host, draftKey(selected))?.reviews;
+    const sig = JSON.stringify(cards.map(c => [c.id, c.updatedAt, c.error, c.running, session?.scopes, writable, c.items.map(s => [s.id, s.checked]), reviewFor(c, reviews)]));
+    if (sig === detailTodosKey && session === cardLink) return;
+    detailTodosKey = sig;
+    cardLink = session;
+    strip?.showTodos(cards, cards.map(card => {
+      const review = reviewFor(card, reviews);
+      const node = renderTodoCard(card, {
+        hostLabel: named(),
+        viewer: session,
+        writable,
+        showThreadLink: false,
+        review,
+        onReview: review && (() => openReview(review, card.action!.pullRequest!, node.querySelector<HTMLButtonElement>(".todo-review")!)),
+        onWhole: () => {
+          const inboxOf = activeDashboard?.inboxRoute(host, remote);
+          if (!inboxOf?.read) return toast("Open this to-do on " + named() + " to read all of it.", { warn: true });
+          activeDashboard?.openInbox({ owner: inboxOf.id, answers: new Map(), item: wholeTodo(card),
+            back: { label: selected.title, run: () => connect(host, selected, undefined, returnTo) } });
+        },
+        here: () => !signal.aborted,
+        onOpenThread: (targetHost, thread, why) => connect(targetHost, remote ? { ...thread, machine: named() } : thread, undefined, undefined, undefined, why),
+        onRefresh: () => {
+          if (viewer) void refreshDetailTodos(viewer);
+          void load();
+        },
+      });
+      return node;
+    }));
+  }
 
   async function refreshDetailTodos(session: Viewer) {
     if (signal.aborted || !selected || session !== viewer
       || (remote ? !remoteActions() : (session.navigation ?? 0) < 5 || session.todos < 1)) return;
+    drawDetailTodos();
     if (loadingDetailTodos) {
       detailTodosQueued = true;
       return;
@@ -3644,41 +3694,18 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         detailTodosQueued = false;
         const page = await threadTodos(session, selected, remote);
         if (signal.aborted || session !== viewer || !selected) return;
-        const cards = decodeTodos(host, page, remote);
-        const writable = !remote || replyable();
-        const reviews = activeDashboard?.row(host, draftKey(selected))?.reviews;
-        const sig = JSON.stringify(cards.map(c => [c.id, c.updatedAt, c.error, c.running, session.scopes, writable, c.items.map(s => [s.id, s.checked]), reviewFor(c, reviews)]));
-        if (sig === detailTodosKey) continue;
-        detailTodosKey = sig;
-        strip?.showTodos(cards, cards.map(card => {
-          const review = reviewFor(card, reviews);
-          const node = renderTodoCard(card, {
-            hostLabel: named(),
-            viewer: session,
-            writable,
-            showThreadLink: false,
-            review,
-            onReview: review && (() => openReview(review, card.action!.pullRequest!, node.querySelector<HTMLButtonElement>(".todo-review")!)),
-            onWhole: () => {
-              const inboxOf = activeDashboard?.inboxRoute(host, remote);
-              if (!inboxOf?.read) return toast("Open this to-do on " + named() + " to read all of it.", { warn: true });
-              activeDashboard?.openInbox({ owner: inboxOf.id, answers: new Map(), item: wholeTodo(card),
-                back: { label: selected.title, run: () => connect(host, selected, undefined, returnTo) } });
-            },
-            here: () => !signal.aborted,
-            onOpenThread: (targetHost, thread, why) => connect(targetHost, remote ? { ...thread, machine: named() } : thread, undefined, undefined, undefined, why),
-            onRefresh: () => {
-              void refreshDetailTodos(session);
-              void load();
-            },
-          });
-          return node;
-        }));
+        detailCards = decodeTodos(host, page, remote);
+        drawDetailTodos();
       } while (detailTodosQueued && !signal.aborted && session === viewer && Boolean(selected));
     } catch {
       // Keep current thread to-do strip if a background refresh fails.
     } finally {
       loadingDetailTodos = false;
+      // The link can have changed under this read. The next one asked meanwhile.
+      if (detailTodosQueued && viewer) {
+        detailTodosQueued = false;
+        void refreshDetailTodos(viewer);
+      }
     }
   }
 
@@ -4675,6 +4702,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       clearPage();
       detailStatus.textContent = "Offline · " + named() + " · Reconnecting…";
       updateSend();
+      drawDetailTodos();
     }
     clearTimeout(awayRetry);
     awayRetry = setTimeout(() => void load(), Math.min(30000, 2000 * 2 ** Math.min(4, awayAttempts++)));
@@ -4732,6 +4760,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     // Keep the composer and its draft. The line says the reply waits.
     clearLine();
     updateSend();
+    drawDetailTodos();
     if (!pairing) clearPage();
     // Reconnecting recovers an outstanding receipt without submitting again.
     detailStatus.textContent = pairing ? "Waiting for approval…" : "Offline · Reconnecting…";

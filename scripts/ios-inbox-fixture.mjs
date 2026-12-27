@@ -93,7 +93,10 @@ export function inboxFleet(machines, { version = 11, scopes = 15, answer, steer 
     },
     async openViewer(host, identity, signal, _changed, offline) {
       identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
-      fleet.disconnect = () => { fleet.down = true; offline(); };
+      let lost = false;
+      identity.socket.addEventListener("close", () => { lost = true; });
+      const disconnect = fleet.disconnect = () => { fleet.down = lost = true; offline(); };
+      (fleet.links ??= []).push(disconnect);
       if (fleet.down) throw new Error("Offline");
       return {
         navigation: 5, todos: 7, scopes, dashboard: true, actions: true, images: true, launch: true, inbox: version >= 11, steer, routing: true,
@@ -104,6 +107,8 @@ export function inboxFleet(machines, { version = 11, scopes = 15, answer, steer 
           listener.ready();
         },
         async read(method, params, remote) {
+          // A session that ended answers nothing, whatever still holds it.
+          if (lost) throw new Error("Connection lost");
           const owner = machines.find(({ id }) => id === (remote ?? machines[0].id));
           const other = await answer?.(owner, method, params, fleet);
           if (other) return other;

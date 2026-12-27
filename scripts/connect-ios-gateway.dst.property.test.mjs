@@ -1,0 +1,207 @@
+import fc from "fast-check";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { gatewaySession } from "../apps/ios/gateway";
+import { ReadError, tuple } from "../packages/federation/relay/viewer";
+import { WireErrorCode } from "../packages/shared/src/contracts/pwf3";
+
+// The paired computer sends every change of the newest threads. The pages below
+// them belong to one exact revision, so the phone reads them again after each
+// change. However often threads change, and whatever else happens:
+//   - a change that arrived shows at once, however many pages are on screen,
+//   - a thread is listed once, and one that left the newest page is gone,
+//   - the reads below it do not grow with the number of changes, nor end the link, and
+//   - once it is quiet, the list is exactly what the computer has.
+beforeEach(() => { vi.useFakeTimers(); });
+afterEach(() => { vi.useRealTimers(); });
+
+const size = 3, host = { id: "phone" }, rtt = 60;
+const byTime = (a, b) => b.time - a.time || (a.id < b.id ? -1 : 1);
+
+class Gateway {
+  threads = Array.from({ length: size * 4 + 1 }, (_, i) => ({ id: "t" + String(i).padStart(3, "0"), time: 1000 - i, owner: i % 4 === 3 ? "mini" : "studio" }));
+  shares = true; clock = 2000; seq = 0; log = []; reads = []; published = 0; failed = 0; link = 0;
+  sorted() { return this.threads.filter(({ owner }) => this.shares || owner === "studio").sort(byTime); }
+  row({ id, time, owner }) { return tuple(owner, new Map([[1, id], [4, id + "@" + time], [8, BigInt(time)], [17, "codex"]])); }
+  coverage() { return tuple([tuple("studio", "included", 7), tuple("mini", this.shares ? "included" : "unavailable", 7)], undefined, "studio"); }
+  revision() { return Uint8Array.of(this.seq >> 8, this.seq & 255); }
+  cursor(from) { return new TextEncoder().encode(this.seq + ":" + from); }
+
+  /** Changes leave together, a moment after the first. A page asked for in that moment is already refused. */
+  publish() {
+    clearTimeout(this.leaving);
+    if (!this.leaving) return;
+    this.leaving = undefined;
+    this.seq++;
+    const head = this.sorted().slice(0, size);
+    this.log.push(new Map([[2, BigInt(this.seq - 1)], [3, BigInt(this.seq)], [6, 1n], [4, [new Map([
+      [1, this.revision()], [2, head.map(({ id, owner }) => tuple(owner, "codex", id))], [3, head.map(row => this.row(row))], [4, this.coverage()],
+      ...(this.sorted().length > size ? [[5, this.cursor(size)]] : [])])]]]));
+    this.follower?.();
+  }
+
+  connect() {
+    const link = ++this.link, up = () => link === this.link;
+    let open = 0;
+    this.follower = undefined;
+    const viewer = { scopes: 15,
+      closeDashboard: () => { open++; this.follower = undefined; },
+      followDashboard: (cursor, port) => {
+        const mine = ++open, active = () => up() && mine === open;
+        let sent = Number(cursor.get(2));
+        const send = () => {
+          while (sent < this.seq) {
+            const batch = this.log[sent++];
+            setTimeout(() => { if (active()) port.batch(batch); }, rtt / 2);
+          }
+        };
+        setTimeout(() => {
+          if (!active()) return;
+          this.follower = send;
+          setTimeout(() => { if (active()) port.ready(); }, rtt / 2);
+          send();
+        }, rtt / 2);
+      },
+      read: async (_method, params) => {
+        const cursor = params.get(3) && new TextDecoder().decode(params.get(3)).split(":").map(Number);
+        this.reads.push({ at: Date.now(), below: !!cursor });
+        await new Promise(resolve => setTimeout(resolve, rtt / 2));
+        if (!up()) throw new Error("Connection lost");
+        const reply = () => {
+          if (cursor && (cursor[0] !== this.seq || this.leaving)) throw new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED);
+          this.publish();
+          const all = this.sorted(), from = cursor?.[1] ?? 0, rows = all.slice(from, from + size);
+          return new Map([[2, this.revision()], [3, tuple(1, this.seq)], [6, rows.map(row => this.row(row))],
+            ...(from + size < all.length ? [[7, this.cursor(from + size)]] : []), [10, this.coverage()]]);
+        };
+        let answer, error;
+        try { answer = reply(); } catch (cause) { error = cause; }
+        await new Promise(resolve => setTimeout(resolve, rtt / 2));
+        if (!up() || error) throw error ?? new Error("Connection lost");
+        return answer;
+      } };
+    this.session = gatewaySession(host, viewer, {
+      active: up, retained: () => this.shown, invalidate: () => { this.shown = undefined; },
+      publish: view => {
+        this.shown = view;
+        this.published++;
+        // Two rows for one thread can only come from two moments.
+        expect(new Set([...view.items.values()].map(({ id }) => id)).size).toBe(view.items.size);
+      },
+      // The app connects again after a pause, and says Offline until then.
+      fail: () => { this.failed++; this.connect(); },
+    });
+    void this.session.start();
+  }
+
+  change(edit) { edit(); this.leaving ??= setTimeout(() => this.publish(), 100); }
+  touch(at) { this.change(() => { this.sorted()[at % this.sorted().length].time = ++this.clock; }); }
+  share(on) { if (on !== this.shares) this.change(() => { this.shares = on; }); }
+  settle(at) { if (this.sorted().length > 1) this.change(() => { const gone = this.sorted()[at % this.sorted().length]; this.threads = this.threads.filter(row => row !== gone); }); }
+  more() { if (this.shown?.next && !this.session.reading()) void this.session.load(this.shown.next); }
+  titles() { return [...this.shown.items.values()].sort((a, b) => b.updated - a.updated || (a.id < b.id ? -1 : 1)).map(({ title }) => title); }
+  async quiet() { await vi.advanceTimersByTimeAsync(15_000); }
+  whole() {
+    const all = this.sorted().map(({ id, time }) => id + "@" + time), titles = this.titles();
+    expect(titles).toEqual(all.slice(0, titles.length));
+    expect(this.shown.behind).toBeUndefined();
+    expect(!!this.shown.next).toBe(titles.length < all.length);
+  }
+}
+async function scrolled(pages) {
+  const gateway = new Gateway();
+  gateway.connect();
+  await gateway.quiet();
+  for (let page = 1; page < pages; page++) { gateway.more(); await gateway.quiet(); }
+  gateway.whole();
+  expect(gateway.shown.items.size).toBe(size * pages);
+  return gateway;
+}
+
+it("shows each change at once with four pages on screen, and does not read them for each", async () => {
+  const gateway = await scrolled(4);
+  gateway.reads = [];
+  gateway.published = 0;
+  // A busy fleet: a change every 150 ms for thirty seconds.
+  for (let i = 0; i < 200; i++) {
+    gateway.touch(i * 7);
+    const head = gateway.sorted().slice(0, size).map(({ id, time }) => id + "@" + time);
+    await vi.advanceTimersByTimeAsync(145);
+    expect(gateway.titles().slice(0, size)).toEqual(head);
+    await vi.advanceTimersByTimeAsync(5);
+  }
+  // It was more than one for each change, and none of them came to anything.
+  expect(gateway.reads.length).toBeLessThan(20);
+  expect(gateway.failed).toBe(0);
+  await gateway.quiet();
+  gateway.whole();
+  expect(gateway.shown.items.size).toBe(size * 4);
+});
+
+it("goes on past the pages on screen when the end is reached while they are read again", async () => {
+  const gateway = await scrolled(3);
+  gateway.touch(1);
+  await vi.advanceTimersByTimeAsync(140);
+  gateway.touch(2);
+  await vi.advanceTimersByTimeAsync(200);
+  expect(gateway.shown.behind).toBe(true);
+  gateway.more();
+  await gateway.quiet();
+  gateway.whole();
+  expect(gateway.shown.items.size).toBe(size * 4);
+});
+
+it("reaches the next page on a busy computer, and shows changes while it is read", async () => {
+  const gateway = await scrolled(1);
+  gateway.more();
+  gateway.touch(0);
+  await gateway.quiet();
+  gateway.whole();
+  expect(gateway.shown.items.size).toBe(size * 2);
+});
+
+it("takes every row of a computer that no longer shares its threads at once, below the newest page too", async () => {
+  const gateway = await scrolled(4);
+  expect(gateway.shown.items.size).toBe(size * 4);
+  gateway.share(false);
+  await vi.advanceTimersByTimeAsync(100 + rtt / 2 + 1);
+  expect([...gateway.shown.items.values()].filter(({ remote }) => remote)).toEqual([]);
+  await gateway.quiet();
+  gateway.whole();
+});
+
+it("comes back whole when the link drops between a change and the pages below it", async () => {
+  const gateway = await scrolled(3);
+  gateway.touch(5);
+  gateway.connect();
+  await gateway.quiet();
+  gateway.whole();
+  expect(gateway.shown.items.size).toBe(size * 3);
+});
+
+const step = fc.oneof(
+  { weight: 5, arbitrary: fc.record({ touch: fc.nat(12) }) },
+  { weight: 1, arbitrary: fc.record({ settle: fc.nat(12) }) },
+  { weight: 1, arbitrary: fc.record({ share: fc.boolean() }) },
+  { weight: 2, arbitrary: fc.constant({ more: true }) },
+  { weight: 1, arbitrary: fc.constant({ refresh: true }) },
+  { weight: 1, arbitrary: fc.constant({ drop: true }) },
+  { weight: 4, arbitrary: fc.record({ wait: fc.constantFrom(1, 20, 45, 70, 200, 1200, 11_000) }) },
+);
+it("lists what the computer has, in any order of changes, reads, scrolling and lost links", () =>
+  fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 4 }), fc.array(step, { maxLength: 30, size: "max" }), async (pages, steps) => {
+    const gateway = await scrolled(pages);
+    for (const { touch, settle, share, more, refresh, drop, wait } of steps) {
+      if (touch !== undefined) gateway.touch(touch);
+      else if (settle !== undefined) gateway.settle(settle);
+      else if (share !== undefined) gateway.share(share);
+      else if (more) gateway.more();
+      else if (refresh) void gateway.session.load();
+      else if (drop) gateway.connect();
+      else if (wait) await vi.advanceTimersByTimeAsync(wait);
+    }
+    await gateway.quiet();
+    await gateway.quiet();
+    gateway.whole();
+    // Changes alone never cost the link.
+    expect(gateway.failed).toBe(0);
+  }), { numRuns: Number(process.env.MBT_RUNS) || 20 }));

@@ -122,6 +122,8 @@ const paths = [
   { path: "scripts/ios-inbox-fixture.mjs", product: false, ios: true },
   { path: "scripts/connect-ios-workflows.test.mjs", product: false, ios: true },
   { path: "scripts/connect-ios-todo-card.property.test.mjs", product: false, ios: true },
+  { path: "scripts/connect-ios-gateway.dst.property.test.mjs", product: false, ios: true },
+  { path: "scripts/connect-ios-seams.dst.property.test.mjs", product: false, ios: true },
   { path: "scripts/ios-workflow-fixture.mjs", product: false, ios: true },
   { path: "scripts/connect-ios.test.mjs", product: false, ios: true },
   { path: "scripts/connect-ios.property.test.mjs", product: false, ios: true },

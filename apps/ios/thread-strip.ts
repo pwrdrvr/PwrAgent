@@ -8,6 +8,8 @@ import type { ConnectTodo } from "./todos";
 type WireItem = InboxItem["item"];
 /** Reads this many pages of an inbox to find what one thread waits for. */
 const pages = 4;
+/** An inbox moves for every thread on its computer. This one looks no more often than this. */
+const spacing = 1000;
 
 export type ThreadStripPort = {
   node: HTMLElement;
@@ -37,7 +39,8 @@ export class ThreadStrip {
   private asked?: string;
   private reading = false;
   private again = false;
-  private failedOn?: object;
+  private failed?: { session?: object; revision?: string; until: number };
+  private next = 0;
   private retry?: ReturnType<typeof setTimeout>;
   private drawn = "";
 
@@ -86,24 +89,34 @@ export class ThreadStrip {
     this.fold();
   }
 
-  /** The dashboard changed. Read again only if this inbox did, or the last read failed on an older link. */
+  /** The dashboard changed. Read again only if this inbox did, or the last read failed. */
   changed() {
     const { port } = this, route = port.route();
     if (port.signal.aborted || this.gone) return;
-    if (route?.state === "denied") this.items = [];
-    if (route?.state === "live" && route.read) {
-      if (route.count === 0 && !port.waiting()) { this.asked = route.revision; this.items = []; }
-      else if (this.asked === undefined || route.revision !== this.asked || (this.failedOn && this.failedOn !== route.session)) void this.read(route);
+    // Neither of these waits for a read. One that is on its way is out of date.
+    if (route?.state === "denied") { this.asked = this.failed = undefined; this.items = []; }
+    else if (route?.state === "live" && route.read) {
+      if (route.count === 0 && !port.waiting()) { this.asked = route.revision; this.failed = undefined; this.items = []; }
+      else if (this.asked === undefined || route.revision !== this.asked) void this.read(route);
     }
     this.draw();
   }
 
+  /** News, or another link, does not wait for a failed read's next try. */
+  private due({ session, revision }: InboxRoute) {
+    const { failed } = this;
+    return failed && failed.session === session && failed.revision === revision ? failed.until : this.next;
+  }
+
   private async read(route: InboxRoute) {
     if (this.reading) { this.again = true; return; }
-    this.reading = true;
     clearTimeout(this.retry);
-    this.asked = route.revision ?? "";
-    this.failedOn = undefined;
+    const wait = this.due(route) - performance.now();
+    if (wait > 0) { this.retry = setTimeout(() => this.changed(), wait); return; }
+    this.reading = true;
+    const asked = this.asked = route.revision ?? "", { session, revision } = route;
+    this.failed = undefined;
+    this.next = performance.now() + spacing;
     const { port } = this;
     try {
       const found: WireItem[] = [];
@@ -113,16 +126,17 @@ export class ThreadStrip {
         found.push(...reply.items.filter(({ threadId, backend, kind }) => kind !== "todo" && threadId === port.thread.id && backend === port.thread.backend));
         after = reply.next;
       } while (after && ++page < pages && !port.signal.aborted);
-      if (!this.gone) this.items = found;
+      if (!this.gone && this.asked === asked) this.items = found;
     } catch {
-      this.failedOn = route.session;
-      this.retry = setTimeout(() => { this.asked = undefined; this.changed(); }, failureSpacing);
+      if (this.asked === asked) {
+        this.failed = { session, revision, until: performance.now() + failureSpacing };
+        this.asked = undefined;
+        this.again = true;
+      }
     } finally {
       this.reading = false;
-      if (!port.signal.aborted) {
-        if (this.again) { this.again = false; this.changed(); }
-        this.draw();
-      }
+      if (this.again) { this.again = false; this.changed(); }
+      else if (!port.signal.aborted) this.draw();
     }
   }
 
@@ -131,7 +145,7 @@ export class ThreadStrip {
     const { port } = this, route = port.route();
     // An item this iPhone cannot read is still something the thread waits for.
     const unread = !this.items.length && port.waiting() ? route?.state === "update" ? "Update PwrAgent on " + (route.outdated ?? port.name()) + " to answer this thread here."
-      : this.failedOn ? "Couldn’t load what this thread is waiting for. Trying again…" : "" : "";
+      : this.failed ? "Couldn’t load what this thread is waiting for. Trying again…" : "" : "";
     const signature = JSON.stringify([unread, this.items.map(({ key, title, label, answered }) => [key, title, label, answered])]);
     if (signature !== this.drawn) {
       this.drawn = signature;

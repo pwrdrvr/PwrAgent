@@ -57,7 +57,7 @@ async function phone(fleet = computers()) {
   vi.stubGlobal("CSS", { escape: value => value.replace(/["\\]/g, "\\$&") });
   window.HTMLDialogElement.prototype.showModal ??= function() { this.open = true; };
   window.HTMLDialogElement.prototype.close ??= function() { this.open = false; this.dispatchEvent(new window.Event("close")); };
-  vi.useFakeTimers({ now: start, toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  vi.useFakeTimers({ now: start, toFake: ["Date", "performance", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
   const host = { id: studio, hostname: "studio.example.com", label: "Studio", key, team: "team.cloudflareaccess.com", device: key, protocol: 3, provisioned: true };
   const saved = new Map([["read:hosts", JSON.stringify([host])]]);
   window.webkit = { messageHandlers: { phone: { postMessage: vi.fn(async ({ action, slot, data }) => {
@@ -142,6 +142,20 @@ it("keeps a merge question open while another card changes", async () => {
   await tick(6000);
   expect(card("Start another follow-up")).toBeDefined();
   expect(card("Merge the checkout fix", "Studio").querySelector(".todo-confirm:not([hidden])")).not.toBeNull();
+});
+
+it("does not take a card away from under a finger when another one changes", async () => {
+  const { fleet, tick, tab, card } = await phone();
+  await tab("Attention");
+  const [box] = fleet.machines, dismiss = [...card("Merge the checkout fix", "Studio").querySelectorAll("button")].find(node => node.textContent === "Dismiss");
+  Object.assign(box.todos[1], { title: "Start another follow-up", updatedAt: 5000 });
+  fleet.touch(box, box.threads[0]);
+  await tick(6000);
+  expect(card("Start another follow-up")).toBeDefined();
+  expect(dismiss.isConnected).toBe(true);
+  dismiss.click();
+  await tick(1000);
+  expect(ran(fleet, 0, "todo.resolve")).toHaveLength(1);
 });
 
 it("does not leave a card stuck when its list cannot be read again", async () => {
@@ -449,6 +463,68 @@ it("sends a reply once when its thread is left at once, and the open thread know
   type($("footer textarea"), "And then");
   expect($("#send").getAttribute("aria-disabled")).toBe("false");
   await back();
+});
+
+it.each(places)("acts on a to-do in a thread on %s after the link came back, and says why it cannot before", async (_, name, at) => {
+  const { fleet, tick, open, press, card, $ } = await phone();
+  await open("Checkout on " + name);
+  await tick(100);
+  $(".thread-todos").click();
+  expect(card("Merge the checkout fix").textContent).toContain("Dismiss");
+  for (const disconnect of fleet.links) disconnect();
+  await tick(100);
+  expect(card("Merge the checkout fix").textContent).toContain("isn’t connected");
+  expect(card("Merge the checkout fix").querySelector(".todo-act")).toBeNull();
+  fleet.down = false;
+  await tick(20_000);
+  // Nothing about the card changed while the link was away.
+  await press("Dismiss", card("Merge the checkout fix"));
+  await tick(1000);
+  expect(ran(fleet, at, "todo.resolve")).toHaveLength(1);
+  expect($("#toast").textContent).toContain("Dismissed");
+});
+
+it("reads a thread's to-dos again when its link was replaced during a read", async () => {
+  const { fleet, tick, open, card, detail } = await phone();
+  fleet.machines[0].slow = { "collection.read/11": 4000 };
+  await open("Checkout on Studio");
+  await tick(500);
+  for (const disconnect of fleet.links) disconnect();
+  fleet.down = false;
+  await tick(3400);
+  fleet.machines[0].slow = undefined;
+  await tick(30_000);
+  detail.querySelector(".thread-todos").click();
+  expect(card("Merge the checkout fix")).toBeDefined();
+});
+
+it("sends a first message once when it went from the thread before the offer to send it was taken", async () => {
+  const { fleet, tick, $, type, open, back, said } = await phone();
+  fleet.machines[0].slow = { "thread.history": 900 };
+  $("#new-thread").click();
+  await tick(100);
+  type($("#first-message"), "Fix the totals");
+  $("#new-thread-sheet .start").click();
+  await tick(200);
+  for (const disconnect of fleet.links) disconnect();
+  await back();
+  expect(said()).toContain("wasn’t sent yet");
+  const offer = $("#toast button");
+  fleet.down = false;
+  await tick(4000);
+  fleet.machines[0].slow = undefined;
+  await open("Fix the totals");
+  await tick(500);
+  $("#send").click();
+  await tick(500);
+  expect(fleet.machines[0].sent).toHaveLength(1);
+  // The next reply is being written when the old offer is tapped.
+  type($("footer textarea"), "And then");
+  expect(offer.isConnected).toBe(true);
+  offer.click();
+  await tick(5000);
+  expect(fleet.machines[0].sent).toEqual([{ thread: "new-1", text: "Fix the totals" }]);
+  expect($("footer textarea").value).toBe("And then");
 });
 
 // --- Finding threads

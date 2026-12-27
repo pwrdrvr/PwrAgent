@@ -55,6 +55,8 @@ type Entry = {
   session?: object;
   filter: string;
   reading: boolean;
+  /** Answered since the read in progress began, which can still list them. */
+  gone: Set<string>;
   dirty: boolean;
   error?: "failed" | "denied";
   retryAt: number;
@@ -132,6 +134,7 @@ export class InboxReads {
     const entry = this.entries.get(id);
     if (!entry) return;
     entry.items = entry.items.filter(item => item.key !== key);
+    if (entry.reading) entry.gone.add(key);
     this.refresh(id);
     this.changed();
   }
@@ -218,7 +221,7 @@ export class InboxReads {
     if (entry.error === "denied" && !another && !moved && !entry.dirty) return;
     if (entry.loaded && !entry.error && !entry.dirty && !another && !moved) return;
     const backoff = missed && !announced && !entry.dirty ? spacing * (4 ** entry.misses - 1) : 0;
-    return another && !entry.loaded ? 0 : Math.max(0, entry.retryAt + backoff - Date.now());
+    return another && !entry.loaded ? 0 : Math.max(0, entry.retryAt + backoff - performance.now());
   }
 
   private drain() {
@@ -244,6 +247,7 @@ export class InboxReads {
     const current = () => !this.signal.aborted && this.entries.get(route.id) === entry;
     const projects = this.filters()?.(route.id), filter = String(projects);
     entry.reading = true;
+    entry.gone.clear();
     // The next page alone does not answer a refresh that waits for its turn.
     if (!extend) entry.dirty = false;
     const depth = extend ? 0 : entry.items.length, asked = route.revision, { session } = route;
@@ -265,15 +269,15 @@ export class InboxReads {
         items.push(...page.items.filter(({ key }) => !seen.has(key)));
         after = page.next;
       } while (after && items.length < depth);
-      Object.assign(entry, { items, next: after, projects: page.projects, loaded: true, hidden: page.hidden ?? 0, withheld: !!page.withheld,
-        error: undefined, retryAt: Date.now() + spacing,
+      Object.assign(entry, { items: items.filter(({ key }) => !entry.gone.has(key)), next: after, projects: page.projects, loaded: true, hidden: page.hidden ?? 0, withheld: !!page.withheld,
+        error: undefined, retryAt: performance.now() + spacing,
         ...(!extend && { asked, session, filter, revision, misses: revision === asked ? 0 : asked === entry.asked ? entry.misses + 1 : 1 }) });
       return true;
     } catch (error) {
       if (!current()) return false;
       const denied = error instanceof ReadError && error.code === WireErrorCode.ERR_SCOPE_DENIED;
       if (denied) Object.assign(entry, fresh());
-      Object.assign(entry, { error: denied ? "denied" : "failed", asked, session, filter, retryAt: Date.now() + failureSpacing });
+      Object.assign(entry, { error: denied ? "denied" : "failed", asked, session, filter, retryAt: performance.now() + failureSpacing });
       return false;
     } finally {
       this.running--;
@@ -287,5 +291,5 @@ export class InboxReads {
 }
 
 function fresh(): Entry {
-  return { items: [], next: undefined, revision: undefined, misses: 0, projects: [], loaded: false, hidden: 0, withheld: false, filter: "", reading: false, dirty: false, retryAt: 0 };
+  return { items: [], next: undefined, revision: undefined, misses: 0, projects: [], loaded: false, hidden: 0, withheld: false, filter: "", reading: false, gone: new Set(), dirty: false, retryAt: 0 };
 }
