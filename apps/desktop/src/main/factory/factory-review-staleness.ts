@@ -285,11 +285,6 @@ async function gitSafe(cwd: string, args: string[], maxBuffer = 262_144): Promis
 }
 
 /**
- * Inspects `reviewedHeadSha..currentHeadSha` in a local Git checkout with zero
- * network calls. Detects identical trees and rebase-equivalent patches via
- * `git patch-id --stable` when `baseSha` is available.
- */
-/**
  * Parses a unified `git diff --unified=0` output into a per-file normalized patch map,
  * stripping volatile `index <hash>..<hash>` and `@@ -a,b +c,d @@` line-offset headers so
  * rebase-equivalent diffs compare equal in O(1) subprocesses without per-file git spawns.
@@ -346,50 +341,20 @@ export async function readLocalReviewDiff(params: {
   currentHeadSha: string;
   baseSha?: string;
 }): Promise<{ files?: string[]; treeEqual?: boolean; patchEqual?: boolean; truncated?: boolean } | undefined> {
-  const { projectDir, reviewedHeadSha, currentHeadSha, baseSha } = params;
-  if (!isGitObjectId(reviewedHeadSha) || !isGitObjectId(currentHeadSha)) return undefined;
-
-  const [reviewedTree, currentTree] = await Promise.all([
-    gitSafe(projectDir, ["rev-parse", "--verify", "--quiet", `${reviewedHeadSha}^{tree}`]),
-    gitSafe(projectDir, ["rev-parse", "--verify", "--quiet", `${currentHeadSha}^{tree}`]),
-  ]);
-  const rTree = reviewedTree?.trim();
-  const cTree = currentTree?.trim();
-  if (!rTree || !cTree) return undefined;
-  if (rTree === cTree) {
-    return { files: [], treeEqual: true };
-  }
-
-  // If the branch was rebased onto a newer base, the direct diff between
-  // reviewedHeadSha and currentHeadSha includes unrelated base commits.
-  // Compare the PR's normalized patch relative to each merge-base in strictly O(1) subprocesses.
-  if (baseSha && isGitObjectId(baseSha)) {
-    const [reviewedBase, currentBase] = await Promise.all([
-      gitSafe(projectDir, ["merge-base", reviewedHeadSha, baseSha]),
-      gitSafe(projectDir, ["merge-base", currentHeadSha, baseSha]),
-    ]);
-    const rBase = reviewedBase?.trim();
-    const cBase = currentBase?.trim();
-    if (rBase && cBase && rBase !== cBase) {
-      const [rPatch, cPatch] = await Promise.all([
-        gitSafe(projectDir, ["diff", "--no-ext-diff", "--no-textconv", "--unified=0", rBase, reviewedHeadSha], 2_097_152),
-        gitSafe(projectDir, ["diff", "--no-ext-diff", "--no-textconv", "--unified=0", cBase, currentHeadSha], 2_097_152),
-      ]);
-      if (rPatch === undefined || cPatch === undefined) {
-        // Diff exceeded 2 MiB cap or failed -> fail closed as truncated/unknown.
-        return { files: [], truncated: true };
-      }
-      return diffNormalizedPatchMaps(
-        normalizeUnifiedDiffByFile(rPatch),
-        normalizeUnifiedDiffByFile(cPatch),
-      );
-    }
-  }
-
-  const names = await gitSafe(projectDir, ["diff", "--name-only", reviewedHeadSha, currentHeadSha]);
-  if (names === undefined) return undefined;
-  const files = names.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-  return { files };
+  // A direct comparison (even by name only) can attribute target commits
+  // to the author. Use the same evidence as the coverage gate.
+  const delta = await readReviewCoverageDelta({
+    projectDir: params.projectDir,
+    anchorSha: params.reviewedHeadSha,
+    currentHeadSha: params.currentHeadSha,
+    baseSha: params.baseSha,
+  });
+  if (delta.unavailable || delta.truncated) return { truncated: delta.truncated };
+  return {
+    files: delta.files.map((file) => file.path),
+    treeEqual: delta.treeEqual,
+    patchEqual: delta.patchEqual,
+  };
 }
 
 export async function analyzeFactoryReviewStaleness(
@@ -554,19 +519,9 @@ export async function readReviewCoverageDelta(params: {
   if (anchorTree.trim() === currentTree.trim()) {
     return { treeEqual: true, files: [], interdiff: [], ...(currentBase ? { mergeBase: currentBase } : {}) };
   }
-  if (!anchorBase || !currentBase) {
-    // Without both merge bases a direct diff would include unrelated base
-    // commits as if they were PR changes. Report what changed but leave the
-    // reviewed footprint unknown so any logic change fails closed.
-    const direct = await gitSafe(
-      projectDir,
-      ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=0", anchorSha, currentHeadSha],
-      REVIEW_COVERAGE_MAX_PATCH_BYTES,
-    );
-    if (direct === undefined) return { truncated: true, files: [], interdiff: [] };
-    const interdiff = interdiffNormalizedPatchMaps(new Map(), normalizeUnifiedDiffByFile(direct));
-    return { files: toDeltaFiles(interdiff), interdiff };
-  }
+  // The direct diff includes unrelated target commits, even workflow
+  // edits. It proves neither a policy hit nor a safe docs-only change.
+  if (!anchorBase || !currentBase) return unavailable;
 
   const [anchorPatch, currentPatch] = await Promise.all([
     gitSafe(
