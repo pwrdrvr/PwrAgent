@@ -20,11 +20,11 @@ function scheduleInput(update: Update) {
 }
 
 /** History can describe the interval, but replay receipt time is never a new deadline. */
-export function antigravityScheduleLabel(update: Update): string | undefined {
-  if (update.name !== "schedule") return undefined;
+export function antigravityScheduleLabel(update: Update, previous?: { name?: string; label?: string }): string | undefined {
+  if ((update.name ?? previous?.name) !== "schedule") return undefined;
   const { seconds, cron } = scheduleInput(update);
   if (cron) return "Scheduled recurring check-in";
-  if (!seconds) return "Scheduled check-in";
+  if (!seconds) return previous?.name === "schedule" && previous.label ? previous.label : "Scheduled check-in";
   const duration = seconds % 60 === 0 ? `${seconds / 60} min` : `${seconds} sec`;
   return `Scheduled check-in · ${duration}`;
 }
@@ -43,6 +43,7 @@ export class AntigravitySchedules {
   private readonly positions = new Map<string, number>();
   private ordered?: AppServerBackendWake[];
   private current: ScheduleView["summary"];
+  private readonly promptCalls = new Set<string>();
   private readonly finished = new Set<string>();
   private phase: "active" | "arming" | "waiting" = "active";
 
@@ -78,16 +79,8 @@ export class AntigravitySchedules {
     const terminal = update.status === "completed" || update.status === "failed" || update.status === "cancelled";
     if (terminal) {
       // Sparse completions can precede the rich start. Bound the reorder window.
-      this.rememberFinished(id);
-      if (this.calls.delete(id)) {
-        const index = this.positions.get(id)!;
-        this.positions.delete(id);
-        const last = this.heap.pop()!;
-        if (index < this.heap.length) this.place(index, last);
-        this.ordered = undefined;
-        this.phase = "active";
-        this.emit();
-      }
+      this.promptCalls.delete(id);
+      if (this.finish(id)) this.emit();
       return;
     }
     if (!previous && update.name !== "schedule") {
@@ -106,11 +99,37 @@ export class AntigravitySchedules {
     };
     if (previous && previous.nextFireAt === wake.nextFireAt && previous.prompt === wake.prompt
       && previous.schedule === wake.schedule) return;
+    if (!previous) this.promptCalls.add(id);
     this.calls.set(id, wake);
     this.place(this.positions.get(id) ?? this.heap.length, wake);
     this.ordered = undefined;
     if (!previous && !wake.recurring) this.phase = "arming";
     this.emit();
+  }
+
+  beginPrompt(): void {
+    this.promptCalls.clear();
+    this.resume();
+  }
+
+  // A cancelled prompt cannot retire timers carried across from earlier turns.
+  cancelPrompt(): void {
+    if (!this.promptCalls.size) return;
+    for (const id of this.promptCalls) this.finish(id);
+    this.promptCalls.clear();
+    this.emit();
+  }
+
+  private finish(id: string): boolean {
+    this.rememberFinished(id);
+    if (!this.calls.delete(id)) return false;
+    const index = this.positions.get(id)!;
+    this.positions.delete(id);
+    const last = this.heap.pop()!;
+    if (index < this.heap.length) this.place(index, last);
+    this.ordered = undefined;
+    this.phase = "active";
+    return true;
   }
 
   resume(): void {
@@ -122,6 +141,7 @@ export class AntigravitySchedules {
   cancel(): void {
     if (!this.pending) return;
     for (const id of this.calls.keys()) this.rememberFinished(id);
+    this.promptCalls.clear();
     this.calls.clear();
     this.positions.clear();
     this.heap.length = 0;

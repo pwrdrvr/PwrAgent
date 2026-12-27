@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { AntigravitySchedules, type ScheduleView } from "../acp/antigravity-schedules";
-import { acpToolUpdateNotifications } from "../acp/acp-live-notifications";
+import { AcpLiveToolUpdateResolver, acpToolUpdateNotifications } from "../acp/acp-live-notifications";
 import { AcpSessionReplayNormalizer } from "../acp/acp-session-normalizer";
 
 // agy 1.5.19 sends a native timer, assistant message, usage, then the
@@ -59,4 +59,29 @@ it("keeps live and replay labels identical without deriving a new time from repl
   expect(normalizer.replay().entries).toMatchObject([
     { type: "activity", id: "check", status: "completed", summary: "Scheduled check-in · 16 min" },
   ]);
+});
+
+it.each([
+  [{ DurationSeconds: 960 }, "Scheduled check-in · 16 min"],
+  [{ CronExpression: "*/5 * * * *" }, "Scheduled recurring check-in"],
+] as const)("replays late schedule input %j with the live label", (rawInput, label) => {
+  const live = new AcpLiveToolUpdateResolver();
+  const replay = new AcpSessionReplayNormalizer({ antigravity: true });
+  const source = { backendId: "acp:antigravity", threadId: "s" } as const;
+  const frames = [
+    { ...timer, rawInput: undefined },
+    { sessionUpdate: "tool_call_update", toolCallId: "check", status: "in_progress", rawInput },
+    terminal,
+  ];
+  for (const [index, update] of frames.entries()) {
+    const resolved = live.resolve({ ...source, update })!;
+    replay.apply({ sessionId: "s", update, receivedAt: 100 + index });
+    const expected = index === 0 ? "Scheduled check-in" : label;
+    expect(acpToolUpdateNotifications({ ...source, update: resolved })[0]).toMatchObject({
+      params: { item: { command: expected } },
+    });
+    expect(replay.replay().entries).toMatchObject([
+      { id: "check", summary: expected, details: [{ label: expected }] },
+    ]);
+  }
 });

@@ -915,6 +915,7 @@ export class AcpAgentClient {
   async initialize(): Promise<void> {
     this.replayKit = await loadAcpReplayKit();
     this.unsubscribeDisconnect = this.options.transport.onDisconnect?.(() => {
+      this.antigravityBackgroundCommands.clear();
       this.clearSchedules();
       this.failGrokWakes("Grok disconnected during a native turn");
       this.cancelGrokTrustRequests();
@@ -1676,8 +1677,11 @@ export class AcpAgentClient {
 
   private async closeIdleSessionsPass(params: AcpIdleSessionCloseOptions): Promise<string[]> {
     if (this.disposed || this.disconnected || this.hasActiveOperations()) return [];
+    // Only the targeted path above has rechecked Settle. Releasing that
+    // worker stops its native timers, but must still respect other work.
+    const releaseTimers = params.sessionId !== undefined && params.isStillSettled !== undefined;
     const isIdle = (sessionId: string): boolean =>
-      this.sessionIsIdle(sessionId, params.idleMs)
+      this.sessionIsIdle(sessionId, params.idleMs, releaseTimers)
       && params.isSessionBusy?.(sessionId) !== true;
     const limit = params.limit ?? ACP_IDLE_SESSION_CLOSE_LIMIT;
     const candidates: string[] = [];
@@ -1728,7 +1732,7 @@ export class AcpAgentClient {
     return closed;
   }
 
-  private sessionIsIdle(sessionId: string, idleMs: number): boolean {
+  private sessionIsIdle(sessionId: string, idleMs: number, releaseTimers: boolean): boolean {
     const protocolSessionId = this.agentSessionIdsByAppSessionId.get(sessionId) ?? sessionId;
     const idleClosed = this.idleClosedSessions.get(sessionId);
     if (
@@ -1741,7 +1745,7 @@ export class AcpAgentClient {
       || this.pendingPermissionRequests.has(sessionId)
       || this.loadingSessions.has(protocolSessionId)
       || this.suppressedControlPromptSessions.has(protocolSessionId)
-      || this.hasNativeBackgroundWork(sessionId)
+      || this.hasNativeBackgroundWork(sessionId, releaseTimers)
     ) {
       return false;
     }
@@ -1789,9 +1793,8 @@ export class AcpAgentClient {
       this.sessionLastActivityAt.delete(sessionId);
       idleClosed.closeConfirmed = true;
       // A final frame can race the close request. Only a successful close
-      // releases those timers, since the worker survives a refused close.
-      this.schedules.get(sessionId)?.cancel();
-      this.schedules.delete(sessionId);
+      // releases timers and commands, since the worker survives a refused close.
+      this.clearAntigravityWork(sessionId);
       return true;
     } catch (error) {
       // The agent may still hold the session; keep treating it as loaded.
@@ -1953,9 +1956,13 @@ export class AcpAgentClient {
     if (this.grokPrompts.get(sessionId)?.awaited.size) this.options.onGrokWakePending?.(sessionId, false);
     this.grokPrompts.delete(sessionId);
     this.grokBackgroundSessions.delete(sessionId);
+    this.clearAntigravityWork(sessionId);
+  }
+
+  private clearAntigravityWork(sessionId: string): void {
+    this.antigravityBackgroundCommands.delete(sessionId);
     this.schedules.get(sessionId)?.cancel();
     this.schedules.delete(sessionId);
-    this.antigravityBackgroundCommands.delete(sessionId);
   }
 
   sessionSupportsManagedReviewLedger(sessionId: string): boolean {
@@ -3439,7 +3446,7 @@ export class AcpAgentClient {
           receivedAt,
           waitingForAgent: true,
         });
-        this.schedules.get(params.sessionId)?.resume();
+        this.schedules.get(params.sessionId)?.beginPrompt();
         this.options.onTurnStarted?.({ sessionId: params.sessionId, turnId });
         this.appendHistoryUpdate(params.sessionId, receivedAt, {
           kind: "pwragent_user_prompt",
@@ -3503,7 +3510,7 @@ export class AcpAgentClient {
           return;
         }
         const cancelled = promptWasCancelled(result);
-        if (cancelled) this.schedules.get(params.sessionId)?.cancel();
+        if (cancelled) this.schedules.get(params.sessionId)?.cancelPrompt();
         if (activeTurn.pendingSteerHandoff) {
           const handoff = activeTurn.pendingSteerHandoff;
           if (!activeTurn.terminalResponseGraceStarted && isAntigravityPromptEndTurn(result)) {
@@ -3776,8 +3783,9 @@ export class AcpAgentClient {
       });
       if (turn) turn.cancelDelivery = delivery;
       await delivery;
+      // This write ends visible work. Only the prompt response can confirm
+      // cancellation, since an ordinary end_turn can race the write.
       if (turn) turn.cancelDelivered = true;
-      if (this.activeTurns.get(sessionId) === turn) this.schedules.get(sessionId)?.cancel();
     } catch (error) {
       if (turn && this.activeTurns.get(sessionId) === turn) {
         turn.cancelDelivery = undefined;
@@ -6687,10 +6695,10 @@ export class AcpAgentClient {
     this.schedules.clear();
   }
 
-  private hasNativeBackgroundWork(sessionId: string): boolean {
+  private hasNativeBackgroundWork(sessionId: string, releaseTimers = false): boolean {
     const prompts = this.grokPrompts.get(sessionId);
     return Boolean(prompts?.awaited.size || prompts?.schedules.size)
-      || this.schedules.get(sessionId)?.pending === true
+      || (!releaseTimers && this.schedules.get(sessionId)?.pending === true)
       || this.grokBackgroundSessions.has(sessionId) || this.antigravityBackgroundCommands.has(sessionId);
   }
 
@@ -6705,7 +6713,8 @@ export class AcpAgentClient {
       else if (this.grokBackgroundSessions.delete(sessionId)) this.resolveReadyTransfer(sessionId);
     }
     if (this.options.backendId !== "acp:antigravity") return;
-    if (this.disposed || this.disconnected || this.idleClosedSessions.get(sessionId)?.closeConfirmed) return;
+    if (this.disposed || this.disconnected || !this.ownsSession(sessionId)
+      || this.idleClosedSessions.get(sessionId)?.closeConfirmed) return;
     let schedules = this.schedules.get(sessionId);
     if (!schedules && (kind === "tool_call" || kind === "tool_call_update")) {
       schedules = new AntigravitySchedules((view, navigationChanged) => {

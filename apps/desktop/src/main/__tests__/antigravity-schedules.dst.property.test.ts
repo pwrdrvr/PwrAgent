@@ -26,7 +26,9 @@ class Transport extends FakeAcpAgentTransport {
 
 // Model a provider frame already in flight at close. Only an acknowledged
 // close or a lost transport ends ownership. A refused close leaves it live.
-async function replay(outcome: "closed" | "refused" | "disconnected", scheduler: fc.Scheduler, jump: number) {
+async function replay(
+  outcome: "closed" | "refused" | "disconnected", scheduler: fc.Scheduler, jump: number, command = false,
+) {
   const clock = createSimulatedClock();
   const close = Promise.withResolvers<void>();
   const transport = new Transport({
@@ -50,9 +52,10 @@ async function replay(outcome: "closed" | "refused" | "disconnected", scheduler:
     const closing = client.closeIdleSessions({ idleMs: 0 });
     expect(transport.requests.at(-1)?.method).toBe("session/close");
     let startedAt = 0;
-    const frame = scheduler.schedule(Promise.resolve(), "timer").then(() => {
+    const work = command ? { ...start, name: "run_command" } : start;
+    const frame = scheduler.schedule(Promise.resolve(), work.name).then(() => {
       startedAt = clock.advance(3);
-      transport.emitSessionUpdate(sessionId, start);
+      transport.emitSessionUpdate(sessionId, work);
     });
     const response = scheduler.schedule(Promise.resolve(), "close").then(() => {
       clock.jump(jump);
@@ -67,10 +70,10 @@ async function replay(outcome: "closed" | "refused" | "disconnected", scheduler:
     if (outcome === "closed") expect(due).toBeUndefined();
     // A duplicate after settlement cannot reacquire a closed session or
     // reset the original receipt time on one still owned by this process.
-    transport.emitSessionUpdate(sessionId, start);
+    transport.emitSessionUpdate(sessionId, work);
     expect({ closed, due, active: client.hasActiveSessionWork(sessionId) }).toEqual({
       closed: outcome === "closed" ? [sessionId] : [],
-      due: outcome === "refused" ? startedAt + 960_000 : undefined,
+      due: !command && outcome === "refused" ? startedAt + 960_000 : undefined,
       active: outcome === "refused",
     });
   } finally {
@@ -79,6 +82,8 @@ async function replay(outcome: "closed" | "refused" | "disconnected", scheduler:
   }
 }
 
+it("releases a background command that raced a successful idle close", () =>
+  replay("closed", fc.schedulerFor([1, 2]), 0, true));
 it("drops a timer delivered during a successful idle close", () =>
   replay("closed", fc.schedulerFor([1, 2]), -50));
 it("ignores buffered timer frames after disconnect", () =>
@@ -86,7 +91,7 @@ it("ignores buffered timer frames after disconnect", () =>
 it("keeps a racing timer only if the provider still owns the session", async () => {
   await fc.assert(fc.asyncProperty(
     fc.constantFrom("closed" as const, "refused" as const, "disconnected" as const),
-    fc.scheduler(), fc.integer({ min: -1000, max: 1000 }), replay,
+    fc.scheduler(), fc.integer({ min: -1000, max: 1000 }), fc.boolean(), replay,
   ), { numRuns: dstRunCount(5) });
 });
 
