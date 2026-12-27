@@ -1,0 +1,117 @@
+#!/usr/bin/env node
+// Measure every iPhone workflow in a real browser: touch targets, overflow,
+// larger text, a narrow phone and an open keyboard. jsdom has no layout.
+//
+//   node scripts/ios-workflow-geometry.mjs [--webkit] [--source <dir with client.ts and Web/>] [--out <dir>]
+//
+// The page is the real one. Only the computers are made up. `--source`
+// measures an older page, to compare.
+import { mkdirSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { buildPage, openPage, playwright } from "./ios-page.mjs";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const option = (name, fallback) => { const at = process.argv.indexOf(name); return resolve(at < 0 ? fallback : process.argv[at + 1]); };
+const out = option("--out", join(root, ".local/ios-workflow-geometry")), source = option("--source", join(root, "apps/ios"));
+mkdirSync(out, { recursive: true });
+
+/** Everything on the screen that is up which a thumb would miss, or which does not fit. */
+function measure() {
+  const problems = [];
+  const visible = node => { const box = node.getBoundingClientRect(); return box.width && box.height && getComputedStyle(node).visibility !== "hidden" ? box : undefined; };
+  const dialog = [...document.querySelectorAll("dialog[open]")].at(-1);
+  const root = dialog ?? document.getElementById(document.body.classList.contains("has-detail") ? "detail" : "base");
+  for (const node of root.querySelectorAll("button, select, summary, label.inbox-option, textarea, input:not([type=radio], [type=checkbox])")) {
+    const box = visible(node);
+    // While every computer is connected, the status is for VoiceOver only.
+    if (!box || node.id === "status") continue;
+    const name = (node.getAttribute("aria-label") || node.innerText || node.id || node.className).replace(/\s+/g, " ").slice(0, 40);
+    const after = getComputedStyle(node, "::after"), extra = after.position === "absolute" ? Math.max(0, -parseFloat(after.top) || 0) * 2 : 0;
+    if (box.height + extra < 43.5) problems.push(`"${name}" is ${Math.round(box.height + extra)}px high`);
+    if (box.width < 43.5) problems.push(`"${name}" is ${Math.round(box.width)}px wide`);
+    const words = document.createTreeWalker(node, NodeFilter.SHOW_TEXT), range = document.createRange();
+    while (words.nextNode()) {
+      // A long reference may break. A short word on a control may not.
+      for (const { 0: word, index } of words.currentNode.data.matchAll(/[\p{L}’]{2,14}/gu)) {
+        range.setStart(words.currentNode, index);
+        range.setEnd(words.currentNode, index + word.length);
+        if (new Set([...range.getClientRects()].map(({ top }) => Math.round(top))).size > 1) problems.push(`"${name}" breaks inside "${word}"`);
+      }
+    }
+    const scroller = parent => !parent || parent === root ? undefined : /auto|scroll/.test(getComputedStyle(parent).overflowX) && parent.scrollWidth > parent.clientWidth ? parent : scroller(parent.parentElement);
+    if ((box.left < -.5 || box.right > innerWidth + .5) && !scroller(node.parentElement)) problems.push(`"${name}" is off the screen`);
+  }
+  for (const part of ["#main", "#detail-main", "#detail-todos", "dialog[open]"]) {
+    const node = document.querySelector(part);
+    if (node && visible(node) && node.scrollWidth > node.clientWidth + 1) problems.push(`${part} scrolls sideways`);
+  }
+  // The conversation keeps room beside what its thread asks for.
+  const page = document.getElementById("detail-main"), strip = document.getElementById("detail-todos");
+  if (root.id === "detail" && visible(strip) && document.querySelector(".thread-todos[aria-expanded=false]")) {
+    if (page.clientHeight < innerHeight * .4) problems.push(`the conversation has ${page.clientHeight}px of ${innerHeight}`);
+  }
+  return problems;
+}
+
+const lens = name => page => page.locator(`[data-tab=${name}]`).click();
+const thread = text => page => page.locator("#main .thread", { hasText: text }).first().click();
+const item = text => async page => { await lens("Inbox")(page); await page.locator(".inbox-row", { hasText: text }).first().click(); };
+const screens = {
+  async threads() {},
+  attention: lens("Attention"), inbox: lens("Inbox"), reviews: lens("Reviews"),
+  projects: page => page.locator("#projects").click(),
+  filters: page => page.locator("#options").click(),
+  search: page => page.locator("#search").click(),
+  // The narrowest phone starts a thread from Projects.
+  async "new-thread"(page) {
+    if (await page.locator("#new-thread").isVisible()) return page.locator("#new-thread").click();
+    await page.locator("#projects").click();
+    await page.locator("#drawer-new-thread").click();
+  },
+  thread: thread("redesign"), running: thread("retry storm"), "thread-behind-gateway": thread("Mini"),
+  async "thread-to-dos"(page) { await thread("redesign")(page); await page.locator(".thread-todos").click(); },
+  async approval(page) { await item("run a command")(page); await page.locator(".inbox-more summary").click(); },
+  questions: item("region"),
+  async review(page) { await lens("Reviews")(page); await page.locator(".review").first().click(); },
+  async merge(page) {
+    await lens("Attention")(page);
+    const button = page.locator(".todo-card .primary", { hasText: "Squash" }).first(), box = await button.boundingBox();
+    // Two quick taps in one place ask. They do not also answer.
+    await page.mouse.dblclick(box.x + box.width / 2, box.y + box.height / 2);
+    await page.waitForTimeout(300);
+    if (await page.evaluate(() => globalThis.fleet.machines.some(({ commands }) => commands.length))) return "two taps in one place merged without an answer";
+  },
+};
+const sizes = { iphone: [390, 844, 1], small: [320, 568, 1], "large-text": [390, 844, 1.6], keyboard: [390, 510, 1] };
+
+const url = await buildPage(join(out, "page"), join(root, "scripts/ios-workflow-scene.mjs"), source);
+const browser = await playwright[process.argv.includes("--webkit") ? "webkit" : "chromium"].launch();
+const jobs = Object.entries(sizes).flatMap(([size, dimensions]) => Object.entries(screens).map(([name, go]) => [size, dimensions, name, go]));
+const total = jobs.length, problems = [];
+await Promise.all(Array.from({ length: 6 }, async () => {
+  for (let job = jobs.shift(); job; job = jobs.shift()) {
+    const [size, [width, height, text], name, go] = job;
+    const page = await openPage(browser, url, name === "merge" ? "plain" : "scene", { width, height });
+    const add = problem => problems.push(`${size} ${name}: ${problem}`);
+    try {
+      await page.locator("#main .thread").first().waitFor();
+      if (text !== 1) await page.evaluate(scale => { document.documentElement.style.fontSize = 17 * scale + "px"; }, text);
+      const wrong = await go(page);
+      if (wrong) add(wrong);
+      await page.waitForTimeout(450);
+      (await page.evaluate(measure)).forEach(add);
+      page.errors.forEach(add);
+    } catch (error) {
+      add(error.message.split("\n")[0]);
+    }
+    await page.screenshot({ path: join(out, `${size}-${name}.png`) });
+    await page.close();
+  }
+}));
+await browser.close();
+if (problems.length) {
+  console.error([...new Set(problems)].sort().join("\n"));
+  process.exit(1);
+}
+console.log(`${total} screens hold. Screenshots: ${out}`);

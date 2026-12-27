@@ -33,6 +33,8 @@ export class OperatorRequestOwner {
   private readonly toHint = new Map<string, ReturnType<PeerRequestHints["changed"]>[number]>();
   /** Whether each peer showed requests when this owner last gave its own a home. */
   private readonly homed = new Map<string, boolean>();
+  private stopped = false;
+  private knownInstanceId?: string;
 
   constructor(private readonly options: {
     runtime: () => ThreadDependenciesFederationRuntime;
@@ -54,29 +56,34 @@ export class OperatorRequestOwner {
       connected, later: options.later,
       call: async (instanceId) => {
         const change = this.toHint.get(instanceId);
-        return !change || await hintPeerRequestChange(options.runtime(), change, options.localInstanceId());
+        return !change || await hintPeerRequestChange(options.runtime(), change, this.localInstanceId());
       },
     });
     this.peerRequests = new PeerOperatorRequests({
-      localInstanceId: options.localInstanceId,
+      localInstanceId: () => this.localInstanceId(),
       read: (instanceId) => readPeerActiveDependencies(options.runtime(), instanceId),
       changed: (threads) => this.publish(threads),
       connected, later: options.later,
       failed: (error) => options.warn("peer operator requests not applied", { error: String(error) }),
     });
-    this.support = new PeerRequestSupport(() => options.runtime().connectedPeerTargets().map(({ target, capabilities }) => ({
+    this.support = new PeerRequestSupport(() => this.stopped ? [] : options.runtime().connectedPeerTargets().map(({ target, capabilities }) => ({
       instanceId: target.instanceId, supported: capabilities.includes(THREAD_DEPENDENCY_REQUESTS_FEDERATION_CAPABILITY),
     })));
   }
 
-  /** What navigation rows read about peers. */
+  private localInstanceId(): string | undefined {
+    if (!this.stopped) this.knownInstanceId = this.options.localInstanceId();
+    return this.knownInstanceId;
+  }
+
+  /** What one read of the navigation rows sees of peers. */
   scope(): OperatorRequestScope {
     return {
-      shownByPeer: (instanceId) => this.support.has(instanceId), threadsHeldByPeers: () => this.peerRequests.threads(),
+      shownByPeer: this.support.lookup(), threadsHeldByPeers: () => this.peerRequests.threads(),
       requests: () => groupThreadDependencyOperatorRequests([
         ...this.options.active().map((dependency) => ({ dependency })),
         ...this.lastSeen(new Set()).map(({ dependency, owner }) => ({ dependency, instanceId: owner.instanceId })),
-      ], this.options.localInstanceId()).filter(({ instanceId }) => !instanceId),
+      ], this.localInstanceId()).filter(({ instanceId }) => !instanceId),
     };
   }
 
@@ -134,6 +141,17 @@ export class OperatorRequestOwner {
   }
 
   /**
+   * Before the runtime behind the calls goes away: ends them and their
+   * retries, and never reads `runtime` again. Rows and cards still change
+   * while the app server drains, so they go by what was last known of each peer.
+   */
+  stop(): void {
+    this.stopped = true;
+    this.hintCalls.stop();
+    this.peerRequests.stop();
+  }
+
+  /**
    * Once that peer starts or stops showing requests, this owner's waits on it
    * show theirs elsewhere. A peer that only came back changes nothing.
    */
@@ -161,7 +179,7 @@ export class OperatorRequestOwner {
   private async syncCards(dependency: ThreadDependency): Promise<void> {
     try {
       const wanted = () => dependencyHoldCards(this.options.current(dependency) ?? { ...dependency, status: "cancelled" },
-        (instanceId) => this.support.has(instanceId));
+        this.support.lookup());
       const todos = this.options.todos();
       // Only a card still to raise needs the thread's workspace.
       const placement = wanted().some((card) => !todos.findByDependency(card.dependencyId))

@@ -128,8 +128,9 @@ app for long enough to disconnect, and the page stops. When a page cannot open,
 the phone says why. Ports below 1024 do not open.
 
 **New** opens one small composer. Its title names the project and the computer,
-and is how to change them. The words under the message are the model, reasoning
-level, speed, access, workspace and environment; tap one to change it. They open on
+and is how to change them. One pill under the message holds the model, reasoning
+level and speed. Below it are the access, workspace and environment; tap one to
+change it. They open on
 what New Chat on that computer last used, Full Access included. Switching computers
 keeps your explicit provider settings and checks them against the destination.
 An unanswered Start keeps its exact choices for retry on that computer.
@@ -138,6 +139,14 @@ If the destination lacks the selected reasoning level or speed, tap
 Projects, worktrees and environments belong to each computer. The computer
 checks each choice again at Start. If one is gone, the sheet says so and waits for
 another; it never picks one for you.
+
+The pill opens the model picker. **Recent** lists up to six settings that threads
+started with from this iPhone, on any paired computer, and leaves out those that the
+selected computer does not offer. Tap one to use its model, level and speed as they
+are. Each provider has its own tab, and a longer list has a search field. After you
+tap a model the picker stays open, so you can set its level and speed at the bottom.
+Recents are kept in the device Keychain with each computer's drafts, and forgetting
+the computer removes them. Recents from the computer's own New Chat are not shown.
 
 A project with environments in `.codex/environments` shows **Environment**, and its
 setup runs in the new thread’s workspace before the first message goes out. That can
@@ -160,7 +169,9 @@ with your answer, so a computer refuses an answer to a request that changed. The
 computer that has the thread decides and acts. A **Waiting on you** item is a request
 from a thread that another thread waits on. Read it here and reply in its thread.
 Releasing the wait instead is done on a computer. Leaving the app keeps the item
-open and what you filled in, in memory only.
+open and what you filled in, in memory only. So does going back to the list, or
+to the item's thread. An answer stays only with the question it was given to, and
+the phone says when the request changed meanwhile. Secrets are never kept.
 
 The list never passes a computer over in silence. It names each one that is offline,
 did not answer, does not let this iPhone in, or needs an update, and says nothing
@@ -202,7 +213,9 @@ and detail show the owner's observation time in the phone's local time zone.
 The phone keeps up to 100 observations per owner while browsing the dashboard.
 Use Check now to verify again. A failed check can show the prior observation.
 Older owners and unchecked list entries show Last check unknown. Browsing
-the list never polls individual reviews.
+the list never polls individual reviews. An open review stays open. It checks
+again when its pull request changes or the computer reconnects, and a merge
+that waits for you is on it.
 
 On NAVIGATION v5 owners with send access, the phone can start new threads
 (in Scratch or any owner-listed local project) from the dock or Projects
@@ -210,14 +223,25 @@ drawer, and view and act on open PwrAgent To-do cards (Start review, Merge
 PR with confirmation, Approve GitHub Actions deployment gates, Start thread
 with Full Access confirmation, Send message, checklist steps, and Dismiss)
 in Attention and inside each thread. Read-only phones can inspect open to-dos
-without executing actions.
+without executing actions. Attention lists threads that need you before to-dos.
+
+A thread shows what it waits for above its messages: each approval or question
+is one tap from the thread, and answering it comes back to the thread. Its
+to-dos are one line until you open them. A merge card says how its pull request
+stands. What an action did shows at the bottom of whatever screen you are on.
+A card keeps its question, its error and its command when the list draws again,
+and a repeated command carries the same ID, so it runs at most once.
+
+Leaving a thread right after Send, or a new thread before its first message is
+out, still sends the message over the dashboard's connection. A thread with an
+unsent reply is marked **Draft** in the list.
 
 The active screen refreshes on owner
 invalidations, including renames and rewinds. A scrolled transcript requires
 a refresh before sending when the owner reports changes. Updates arrive at
 turn and item boundaries, without token streaming or background push. Paged
 replay returns message text. It omits terminal access, tools, attachments,
-workspace transfers and steering. Approvals are in Inbox.
+workspace transfers. Approvals are in Inbox.
 A phone can save 32 computers. Initial dashboard connections and reconnects
 share four dial slots. Each owner allows up to 16 devices. Opening a thread
 pushes over the mounted dashboard while dashboard subscriptions stay live
@@ -243,11 +267,18 @@ pages retry automatically with backoff. For an expired page or new activity,
 refresh the affected computer to reload the browsed range. The phone replaces
 those pages together only after they all load.
 
-An approved sender can submit one pending reply per thread, with up to
-16 KiB of text. The phone stores each ID and pending reply in the device Keychain before
-transmission. Pending replies for a pairing share 128 KiB including metadata.
-If a new reply would exceed that limit, the draft stays unsent. Use **Check delivery**
-on earlier replies to free space before trying again.
+An approved sender can submit replies with up to 16 KiB of text. The phone
+stores each ID and pending reply in the device Keychain before transmission.
+It takes another reply in the same thread once the computer confirms every
+earlier one there as queued. Each keeps its own receipt, and the computer keeps
+their order. A reply whose delivery is unknown or failed blocks that thread's
+composer until it is resolved. A lost connection, a computer that goes away and
+an access change each end a queued answer, so the phone asks again before it
+sends more. An app version from before this change cannot open a pairing that
+holds two replies for one thread. It keeps them, and shows a storage error until
+the app is updated again. Pending replies for a pairing share 128 KiB including
+metadata. If a new reply would exceed that limit, the draft stays unsent. Use
+**Check delivery** on earlier replies to free space before trying again.
 The computer validates the pinned device, grant and local thread,
 constructs the turn itself and uses its durable request ledger. Only a confirmed
 queue result shows **Queued on computer**. On ambiguous delivery, use **Check
@@ -257,6 +288,13 @@ and thread. Only the matching composer waits for resolution. **Resolve** lets
 you copy the original text or restore
 it to an empty draft before clearing the receipt. Check the thread before
 sending another copy. Clearing the receipt cannot cancel work on the computer.
+While a thread is working, the composer offers **Steer** and **Queue**. Steer
+is selected first and puts the reply into the running turn at its next step.
+Queue holds it for a turn of its own. A steer sent after a queued reply waits
+behind it. If the turn ends first, or the provider
+cannot steer, a steered reply starts or waits for the next turn. Both choices
+need CONNECT v12 on the phone, the thread's computer and any gateway between
+them. Without it the phone queues every reply.
 Unsubmitted drafts and watches stay in a separate per-computer entry in
 the unlocked-device-only Keychain. Forgetting the computer clears them.
 
@@ -326,8 +364,10 @@ against the saved identities and its expiration time.
 * On a verified direct connection with CONNECT v3 the phone follows the
   gateway dashboard from the last applied epoch and sequence. It stages
   replay up to the acknowledged target before replacing the visible head.
-  A new head invalidates old continuations and the phone repairs the range
-  it had loaded. An expired cursor starts a fresh read. A refusal purges
+  A new head shows at once and invalidates old continuations. The rows below
+  it stay while the phone repairs the range it had loaded, and it waits longer
+  each time another change interrupts that. An expired cursor starts a fresh
+  read. A refusal purges
   the projection. The phone never replays a send during this process.
 * `connect.link` carries the TCP connections of one localhost page. The computer
   that runs the thread decides which port may open, exactly as for a desktop
@@ -399,7 +439,13 @@ used the retired tunnel without Access and cannot verify this flow.
 
 `node scripts/ios-new-thread-geometry.mjs` measures the New thread sheet in headless
 Chromium at iPhone sizes and saves screenshots. The page is the real one; only the
-computers are made up.
+computers are made up. Add `--webkit` to measure in Playwright's WebKit, which is
+closer to the iPhone and finds overflow that Chromium does not.
+
+`node scripts/ios-workflow-geometry.mjs` does the same for every other workflow:
+the lists, a thread, its to-dos, an approval, questions, a review and a merge, with
+larger text, a narrow phone and an open keyboard. It also takes `--webkit`, and
+`--source` measures an older page to compare.
 
 `scripts/connect-iphone-images.test.ts` runs the same way. It fills the
 Simulator's clipboard, sends UIKit's Paste action to the app and checks the

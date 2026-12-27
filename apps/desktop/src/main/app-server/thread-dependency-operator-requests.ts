@@ -20,7 +20,7 @@ type ThreadRef = { backend: string; threadId: string };
 
 const threadKey = (thread: ThreadRef): string => JSON.stringify([thread.backend, thread.threadId]);
 
-/** What navigation rows need to know about peers. */
+/** What navigation rows need to know about peers, for one read of the rows. */
 export type OperatorRequestScope = {
   /** Whether that machine shows requests on its own threads. */
   shownByPeer: (instanceId: string) => boolean;
@@ -31,16 +31,16 @@ export type OperatorRequestScope = {
 };
 
 const LOCAL_ONLY: OperatorRequestScope = { shownByPeer: () => false, threadsHeldByPeers: () => [], requests: () => [] };
-let scope = LOCAL_ONLY;
+let scope = (): OperatorRequestScope => LOCAL_ONLY;
 
 /** Registered by the owner composition root; without it only this machine's waits count. */
-export function setOperatorRequestScope(next: OperatorRequestScope | undefined): void {
-  scope = next ?? LOCAL_ONLY;
+export function setOperatorRequestScope(next: (() => OperatorRequestScope | undefined) | undefined): void {
+  scope = () => next?.() ?? LOCAL_ONLY;
 }
 
 /** The requests that this owner's own threads show. */
 export function ownOperatorRequests(): ThreadDependencyOperatorRequest[] {
-  return scope.requests();
+  return scope().requests();
 }
 
 /**
@@ -51,7 +51,7 @@ export function ownOperatorRequests(): ThreadDependencyOperatorRequest[] {
  */
 export function threadsWithOperatorRequests(
   held: readonly (ThreadRef & { condition: ThreadDependencyCondition })[],
-  { shownByPeer, threadsHeldByPeers }: Pick<OperatorRequestScope, "shownByPeer" | "threadsHeldByPeers"> = scope,
+  { shownByPeer, threadsHeldByPeers }: Pick<OperatorRequestScope, "shownByPeer" | "threadsHeldByPeers"> = scope(),
 ): ThreadRef[] {
   const threads = [
     ...held.flatMap(({ backend, threadId, condition }): ThreadRef[] => {
@@ -74,8 +74,20 @@ export class PeerRequestSupport {
   constructor(private readonly peers: () => readonly { instanceId: string; supported: boolean }[]) {}
 
   has(instanceId: string): boolean {
-    for (const peer of this.peers()) this.known.set(peer.instanceId, peer.supported);
-    return this.known.get(instanceId) ?? false;
+    return this.lookup()(instanceId);
+  }
+
+  /**
+   * Answers for one pass over many waits. Listing peers reads storage, so a
+   * pass lists them once, and only if it asks.
+   */
+  lookup(): (instanceId: string) => boolean {
+    let listed = false;
+    return (instanceId) => {
+      if (!listed) for (const peer of this.peers()) this.known.set(peer.instanceId, peer.supported);
+      listed = true;
+      return this.known.get(instanceId) ?? false;
+    };
   }
 
   /** A peer no longer trusted shows nothing, so its requests come back here. */
@@ -153,6 +165,7 @@ type PeerCall = {
  */
 export class PeerCalls {
   private readonly peers = new Map<string, PeerCall>();
+  private stopped = false;
 
   constructor(private readonly options: {
     /** False when the peer did not answer. `wanted` turns false once the peer is forgotten. */
@@ -163,6 +176,7 @@ export class PeerCalls {
 
   /** Resolves when a call that covers this request has ended, without waiting for a retry. Never rejects. */
   request(instanceId: string): Promise<void> {
+    if (this.stopped) return Promise.resolve();
     const peer = this.peers.get(instanceId) ?? { again: false, failures: 0 };
     this.peers.set(instanceId, peer);
     peer.failures = 0;
@@ -172,6 +186,15 @@ export class PeerCalls {
   forget(instanceId: string): void {
     this.peers.get(instanceId)?.cancelRetry?.();
     this.peers.delete(instanceId);
+  }
+
+  /**
+   * The owner is closing its links. A call that is still out ends without
+   * asking whether its peer is connected, and nothing calls a peer again.
+   */
+  stop(): void {
+    this.stopped = true;
+    for (const instanceId of [...this.peers.keys()]) this.forget(instanceId);
   }
 
   private start(instanceId: string, peer: PeerCall): Promise<void> {
@@ -257,6 +280,11 @@ export class PeerOperatorRequests {
   /** Reads one peer again, as `PeerCalls` does. */
   refresh(instanceId: string): Promise<void> {
     return this.reads.request(instanceId);
+  }
+
+  /** Ends the reads. What each peer asked for last stays readable. */
+  stop(): void {
+    this.reads.stop();
   }
 
   /** A peer this owner no longer trusts keeps nothing here. */

@@ -7,17 +7,18 @@ import { buildDesktopPlatformServices, readCheckoutViews, type DesktopEngineServ
 import { type NavigationRow } from "@pwragent/shared/contracts/navigation";
 import { collections, commands, fullRow, queries, scheduleMetadata, type scheduleSelection } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
-import { PWF3_LAUNCH_ORIGIN_VERSION, PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, Pwf3CollectionId as Id } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_EARLIER_TURNS_VERSION, PWF3_LAUNCH_ORIGIN_VERSION, PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, Pwf3CollectionId as Id } from "@pwragent/shared/contracts/pwf3";
 import { normalizeThreadSearchLimit, type ThreadSearchResponse } from "@pwragent/shared/contracts/thread-search";
 import { Pwf3DesktopNavigation, type Reader } from "./pwf3-desktop-navigation";
 const emptyRev = () => new Uint8Array(16);
 import type { EngineResolver, TurnEngine } from "./federation-coordinator";
+import { createHistoryJournal } from "./pwf3-history-journal";
 import { durableFileGrants, durableFileLayout, receiveDurableFiles } from "./pwf3-durable-turn";
 import { ownerCapabilities } from "../app-server/owner-capabilities";
 import { REMOTE_PROJECT_CLONE_CANCELLED_MESSAGE } from "@pwragent/shared/contracts/remote-projects";
 import { steerInputOutcome } from "./turn-input-viewers";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { basename, isAbsolute, join, posix, win32 } from "node:path";
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { checkHostFilePathSafety } from "../host-path-safety";
@@ -51,10 +52,11 @@ import { federationReadThreadDedupKey } from "./federation-thread-read";
 import { unconfirmedCreation } from "./pwf3-command-outcome";
 import { pickFederatedForkThreadIngress, pickFederatedStartThreadIngress, pickFederatedStartTurnIngress } from "./federation-turn-ingress";
 import { prepareDesktopTurnInput, prepareDurableFiles } from "./federation-turn-input-attachments";
-import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
+import { getNavigationDirectorySetAnnouncer, loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { createPwf3CommandReceiptStore } from "../storage/desktop-federation-storage";
 import { bindApplication } from "./pwf3-application";
 import { createDesktopDomainDispatcher, local, omitUndefinedFields, revision, page as desktopPage } from "./pwf3-desktop-domain-adapter";
+import { REPLACEMENT_MAX_PAGES } from "@pwragent/federation/federation-replacement-receiver";
 import { createDesktopEventPublisher } from "./pwf3-desktop-event-publisher";
 import { readImageDimensions } from "../image-dimensions";
 import { parseSupportedImageDataUrl } from "../transcript-images";
@@ -235,22 +237,13 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       && host.permissions().filePull === true && capabilities(viewer).includes("file_pull"),
   };
 
-  // Bound idle journal metadata. An evicted thread gets a fresh epoch so
-  // a still-retained page or gap token can never alias the replacement.
-  const cursors = new Map<string, ReplayCursor>();
   const key = (backend: string, id: string) => JSON.stringify([backend, id]);
-  const epoch = () => randomBytes(8).readBigUInt64BE();
-  const cursor = ({ backend, threadId }: ThreadKey) => {
-    const id = key(backend, threadId);
-    const value = cursors.get(id) ?? { epoch: epoch(), seq: 0n };
-    cursors.delete(id);
-    if (cursors.size >= 512) cursors.delete(cursors.keys().next().value!);
-    cursors.set(id, value);
-    return value;
-  };
+  const journal = createHistoryJournal(thread => registry.getActiveTurnForThread?.(thread)?.turnId);
+  const cursor = (thread: ThreadKey) => journal.cursor(thread);
   const media = desktopHistoryMedia(owner, access);
   const projections = createDesktopHistoryAdapter({
     registry, history: ownerCapabilities(registry).history, cursor, visible, media, retryLive: false,
+    earlierRevision: thread => journal.earlierRevision(thread),
   });
   // Install a viewer-specific producer before the read. Keep the history
   // index's invalidation cursor separate from the subscription replay log.
@@ -1111,56 +1104,6 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     if (!session.peer || links.get(session.peer)?.session !== session) track(session, true);
     return client;
   };
-  // Live streaming deltas and non-transcript metadata updates cannot
-  // invalidate a slow provider snapshot read. Active turns already bypass
-  // the history cache and settle via item/completed or turn/completed.
-  const nonTranscriptHistoryCursorMethods: ReadonlySet<string> = new Set([
-    "item/agentMessage/delta",
-    "item/commandExecution/outputDelta",
-    "item/commandExecution/terminalInteraction",
-    "item/fileChange/outputDelta",
-    "item/fileChange/patchUpdated",
-    "item/reasoning/textDelta",
-    "item/reasoning/summaryTextDelta",
-    "item/reasoning/summaryPartAdded",
-    "item/plan/delta",
-    "item/mcpToolCall/progress",
-    "turn/diff/updated",
-    "turn/plan/updated",
-    "turn/safetyBuffering/updated",
-    "thread/tokenUsage/updated",
-    "thread/contextWindow/updated",
-    "thread/pricing/updated",
-    "thread/toolAccounting/updated",
-    "navigation/thread/seen",
-    "thread/todos/changed",
-    "thread/todoDetails/changed",
-    "thread/todos/delta",
-    "thread/operatorRequests/changed",
-    "thread/operatorRequestDetails/changed",
-    "thread/operatorQuestions/changed",
-    "thread/turnQueue/updated",
-    "thread/turnQueue/reordered",
-    "thread/pullRequests/updated",
-    "thread/prWatches/updated",
-    "thread/prAutoDispatch/updated",
-    "thread/prAutoDispatch/pendingUpdated",
-    "thread/pin/added",
-    "thread/pin/removed",
-    "thread/pin/reordered",
-    "thread/settled/updated",
-    "thread/snooze/updated",
-    "thread/parent/set",
-    "thread/parent/cleared",
-    "thread/subthreadOrder/updated",
-    "thread/subthreadsCollapsed/updated",
-    "thread/lock/updated",
-    "thread/subAgentActivity/updated",
-    "thread/backgroundTasks/updated",
-    "thread/sessionWakes/updated",
-    "thread/taskMonitorWakeGuard/updated",
-    "thread/subAgentFailures/dismissed",
-  ]);
   const unsubscribe = registry.onEvent(({ backend, notification, federationTarget }) => {
     if (federationTarget) return;
     if (!desktop.durableTurns && notification.method === "thread/turnQueue/updated") {
@@ -1169,19 +1112,13 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         desktop.turnViewers.queueEntryChanged({ backend, threadId, queueEntryId, status, turnId: turnId ?? undefined });
       }
     }
-    if (nonTranscriptHistoryCursorMethods.has(notification.method)) return;
-    const params = notification.params;
-    if ("threadId" in params && typeof params.threadId === "string") {
-      if ((notification.method === "item/started" || notification.method === "thread/subAgents/updated")
-        && registry.getActiveTurnForThread?.({ backend, threadId: params.threadId })) {
-        return;
-      }
-      const current = cursors.get(key(backend, params.threadId));
-      if (current) current.seq++;
-    }
+    journal.record(backend, notification);
   });
   const publisher = createDesktopEventPublisher({
     owner, transcripts: ownerCapabilities(registry).transcripts,
+    interestWatched(interest, watched) {
+      if (interest === "directory_set") getNavigationDirectorySetAnnouncer().setWatched(watched, desktop);
+    },
     server: {
       register(viewer, target, source) {
         const unregister = app.subscriptions.register(viewer, target, {
@@ -1253,7 +1190,10 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
             && caps.includes("thread_detail") && caps.includes("pending_request_control");
           if (interest === "thread_dependencies") return caps.includes("thread_detail")
             && caps.includes("thread_dependencies_v1") && caps.includes("turn_control");
-          return caps.includes(interest);
+          // Like the legacy `navigation`, `directory_set` and `star_map`
+          // classes, these need no grant beyond the two checked above.
+          return interest === "thread_list" || interest === "directory_set" || interest === "sub_agent_activity"
+            || interest === "star_map" || caps.includes(interest);
         }
         case "thread": return sessions.get(viewer) === ingress(viewer) && caps.includes("thread_detail")
           && isAppServerBackendKind(target.scope.backend) && !!target.scope.threadId;
@@ -1544,6 +1484,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     // that a pending capture missed. Recovery reads must not join it.
     retireReads(peer: string) {
       for (const [id, entry] of pending) if (entry.peer === peer) pending.delete(id);
+      const session = ingress(peer);
+      const pages = session && nativeLatestPages.get(session.signal);
+      if (pages) for (const [id, page] of pages) if (page.peer === peer) pages.delete(id);
     },
     serviceRouteActive(peer: string, signal: AbortSignal) {
       const session = ingress(peer);
@@ -1751,10 +1694,20 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
         owner: peer, topic: "owner", scope, failed, acknowledged,
         async read(signal) {
           const current = app.domain(peer) ?? unsupported();
-          const result = unwrap(await current.read({ tag: "owner.watch", selector: scope }, 30000, signal));
-          signal.throwIfAborted();
-          install(result.typedState);
-          return { cursor: result.snapshot, state: null };
+          const page = async (after?: string) => {
+            const result = unwrap(await current.read({ tag: "owner.watch", selector: { ...scope, ...(after && { after }) } }, 30000, signal));
+            signal.throwIfAborted();
+            install(result.typedState);
+            return result;
+          };
+          const first = await page();
+          let state = first.typedState;
+          // A card that moves during these reads arrives on the stream that
+          // follows the first page, and the newest move wins in any order.
+          for (let pages = 1; state.interest === "star_map" && state.next && pages < REPLACEMENT_MAX_PAGES; pages++) {
+            state = (await page(state.next)).typedState;
+          }
+          return { cursor: first.snapshot, state: null };
         },
         apply(_state, batch) {
           for (const value of batch.events) install(value);
@@ -2286,13 +2239,16 @@ function contactRefusal(error: unknown, start: boolean) {
 function composerSettings(client: Client, request: Input<"startTurn">) {
   const { backend: _backend, threadId: _thread, queueEntryId: _queue, input: _input,
     acpRuntime, collaborationMode, messageOrigin: _origin, boundedStart: _bounded,
-    factoryBuilderIsolation: _isolation, federationTarget: _target, ...settings } = pickFederatedStartTurnIngress(request, [], undefined);
+    factoryBuilderIsolation: _isolation, federationTarget: _target, delivery, ...settings } = pickFederatedStartTurnIngress(request, [], undefined);
+  // Computers steer with turn.steer. Never turn a steer into a queued turn.
+  if (delivery === "steer") unsupported();
   const origin = request.messageOrigin;
   const mode = collaborationMode?.settings;
   const { developerInstructions, ...modeSettings } = mode ?? {};
   const { configValues, ...runtime } = acpRuntime ?? {};
   return {
     ...settings,
+    ...(delivery && { delivery }),
     ...(request.mountCreatedThreads === false && { mountCreatedThreads: false as const }),
     ...(origin && { messageOrigin: agentOrigin(client, origin) }),
     ...(collaborationMode && { collaborationMode: {
@@ -2676,20 +2632,27 @@ async function readAccounting(client: Client, thread: ThreadKey, signal: AbortSi
 const historyPrefix = "pwf3:turn:";
 const terminalTurnStatuses = new Set(["completed", "failed", "interrupted", "cancelled"]);
 const NATIVE_LATEST_CACHE_MAX_THREADS = 16;
+const NATIVE_LATEST_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 
 type DecodedNativeTurn = {
   turnId: string;
+  bytes: number;
   entries: AppServerThreadEntry[];
   messages: AppServerThreadMessage[];
 };
 
 type CachedNativeLatestPage = {
-  limit: number;
+  peer: string;
   hasPreviousPage: boolean;
   turns: DecodedNativeTurn[];
   trailingActive: boolean;
   prefixSettled: boolean;
+  earlierRevision: ReplayCursor;
 };
+
+// Latest pages of running threads, by the connection they were read on. The
+// runtime makes a new backend and client for each call, so neither can hold them.
+const nativeLatestPages = new WeakMap<AbortSignal, Map<string, CachedNativeLatestPage>>();
 
 function isTerminalTurnMetadata(turn: NonNullable<AppServerThreadEntry["turn"]>): boolean {
   return (turn.status !== undefined && terminalTurnStatuses.has(turn.status))
@@ -2926,7 +2889,6 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
 
   private readonly localId: Args[3];
   private readonly searches = new Map<string, AbortController | null>();
-  private readonly nativeLatestCache = new WeakMap<Client, Map<string, CachedNativeLatestPage>>();
 
   override async remoteProject(request: Input<"remoteProject">): ReturnType<Backend["remoteProject"]> {
     const client = this.native();
@@ -3221,19 +3183,27 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const signal = AbortSignal.timeout(budgetMs);
     const remainingBudgetMs = () => budgetMs - Math.floor(performance.now() - startedAt);
     const limit = request.limit ?? 20;
-    const cacheKey = `${backend}:${request.threadId}`;
-    const cache = !request.before ? this.nativeLatestCache.get(client) : undefined;
+    const cacheKey = JSON.stringify([client.peer, backend, request.threadId]);
+    const cache = !request.before && client.sessionSignal ? nativeLatestPages.get(client.sessionSignal) : undefined;
     const maxRetries = 3;
-    let rawTurns: { turnId: string; items: HistorySegment[] }[] = [];
+    let rawTurns: { turnId: string; items: HistorySegment[]; bytes: number }[] = [];
     let reusedTurns: DecodedNativeTurn[] | undefined;
+    let reusedPage: CachedNativeLatestPage | undefined;
     let before: string | undefined;
+    // An owner on v16 reports when anything before the running turn last
+    // changed. An older one cannot, so every read fetches its full page.
+    let confirmsEarlier = client.threadsVersion >= PWF3_EARLIER_TURNS_VERSION;
+    let earlierRevision: ReplayCursor | undefined;
     for (let attempt = 0; ; attempt++) {
       rawTurns = [];
       reusedTurns = undefined;
+      reusedPage = undefined;
+      earlierRevision = undefined;
       before = request.before?.slice(historyPrefix.length);
       const cached = cache?.get(cacheKey);
       const canProbeLatestTurn = Boolean(
         cached
+        && confirmsEarlier
         && limit > 1
         && cached.trailingActive
         && cached.prefixSettled
@@ -3253,18 +3223,23 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
           const requestLimit = probedLatest ? 1 : limit - rawTurns.length;
           firstPage = false;
           const page = unwrap(await client.history.read({
-            thread, limit: requestLimit, desktop: true, ...(before && { beforeTurnId: before }),
+            thread, limit: requestLimit, desktop: true,
+            ...(before ? { beforeTurnId: before } : confirmsEarlier && { earlierRevision: true as const }),
           }, Math.max(1, remainingBudgetMs()), signal));
           if (snapshot && (snapshot.epoch !== page.snapshot.epoch || snapshot.seq !== page.snapshot.seq)) {
             throw new CommandError(E.ERR_CURSOR_EXPIRED);
           }
           snapshot = page.snapshot;
+          // The latest page is read first. An edit during a later page moves
+          // the revision, so the next refresh rereads.
+          earlierRevision ??= page.earlierRevision;
           for (const turn of page.turns.reverse()) {
             if (seen.has(turn.turnId)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
             seen.add(turn.turnId);
             const items = unwrap(await fillHistoryTurn(page, turn, gapCursor =>
               client.history.read({ thread, limit: 1, desktop: true, gapCursor }, Math.max(1, remainingBudgetMs()), signal)));
             const transfers = new Map<string, ResourceRef>();
+            const bytesBefore = bytes;
             for (const item of items) {
               bytes += 128 + (item.entry?.length ?? 0);
               const ref = item.content;
@@ -3281,7 +3256,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
               }
               if (bytes > 32 * 1024 * 1024) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
             }
-            rawTurns.push({ turnId: turn.turnId, items });
+            rawTurns.push({ turnId: turn.turnId, items, bytes: bytes - bytesBefore });
           }
           before = page.earlierTurnId;
           if (before && before !== page.turns.at(-1)?.turnId) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
@@ -3292,10 +3267,13 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
           // a later turn can start and be rewound, and the owner can still edit a
           // settled turn. A read after the turn ends therefore fetches the full
           // page. Check the status before downloading media that read fetches too.
+          // While it runs, the owner's revision tells whether those turns changed.
           if (probedLatest && cached) {
             const cachedLatest = cached.turns[cached.turns.length - 1]!;
-            if (rawTurns.length === 1 && rawTurns[0]!.turnId === cachedLatest.turnId && before === cachedLatest.turnId) {
-              const { turnId, items } = rawTurns[0]!;
+            const unchanged = earlierRevision?.epoch === cached.earlierRevision.epoch
+              && earlierRevision.seq === cached.earlierRevision.seq;
+            if (unchanged && rawTurns.length === 1 && rawTurns[0]!.turnId === cachedLatest.turnId && before === cachedLatest.turnId) {
+              const { turnId, items, bytes } = rawTurns[0]!;
               const parsed = transcriptItems(turnId, items, true);
               if (inferNativeThreadStatus(parsed.flatMap(({ entry }) => entry ?? [])) === "active") {
                 const latest = await loadTranscript(client, thread, turnId, parsed, signal, true);
@@ -3304,7 +3282,8 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
                 const prefix = cached.turns.slice(startIndex, cached.turns.length - 1);
                 const hasEarlier = startIndex > 0 || cached.hasPreviousPage;
                 before = hasEarlier ? prefix[0]?.turnId : undefined;
-                reusedTurns = [...prefix, { turnId, ...latest }];
+                reusedTurns = [...prefix, { turnId, bytes, ...latest }];
+                reusedPage = cached;
                 break;
               }
             }
@@ -3317,6 +3296,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
               seen.clear();
               bytes = 0;
               snapshot = undefined;
+              earlierRevision = undefined;
               before = undefined;
               restartFullRead = true;
               continue;
@@ -3329,6 +3309,12 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
           error.message = `This history page is too large to load remotely (PWF3 ${error.code}). Open the thread on its owning machine.`;
           throw error;
         }
+        // The read may have moved to a route through an older gateway.
+        if (confirmsEarlier && error instanceof Error && "code" in error && error.code === E.ERR_PROFILE_UNSUPPORTED) {
+          confirmsEarlier = false;
+          cache?.delete(cacheKey);
+          continue;
+        }
         const retryable = error instanceof Error && "code" in error
           && (error.code === E.ERR_CONFLICT || error.code === E.ERR_CURSOR_EXPIRED);
         if (attempt >= maxRetries || signal.aborted || remainingBudgetMs() <= 0 || !retryable) throw error;
@@ -3338,7 +3324,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     if (!reusedTurns) {
       for (const turn of rawTurns) {
         const decoded = await transcript(client, thread, turn.turnId, turn.items, signal, true);
-        turns.push({ turnId: turn.turnId, ...decoded });
+        turns.push({ turnId: turn.turnId, bytes: turn.bytes, ...decoded });
       }
       turns.reverse();
     }
@@ -3351,29 +3337,33 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       : undefined;
     const threadStatus = !request.before ? inferNativeThreadStatus(entries, !!before) : undefined;
     if (!request.before) {
-      if (threadStatus === "active" && turns.length >= 2) {
-        let clientCache = this.nativeLatestCache.get(client);
-        if (!clientCache) {
-          clientCache = new Map();
-          this.nativeLatestCache.set(client, clientCache);
-          client.sessionSignal?.addEventListener("abort", () => {
-            this.nativeLatestCache.delete(client);
-          }, { once: true });
+      const { sessionSignal } = client;
+      if (threadStatus === "active" && turns.length >= 2 && earlierRevision && sessionSignal && !sessionSignal.aborted) {
+        let pages = nativeLatestPages.get(sessionSignal);
+        if (!pages) {
+          nativeLatestPages.set(sessionSignal, pages = new Map());
+          // Others can hold the signal of a closed connection.
+          sessionSignal.addEventListener("abort", () => nativeLatestPages.delete(sessionSignal), { once: true });
         }
-        clientCache.delete(cacheKey);
-        clientCache.set(cacheKey, {
-          limit,
+        pages.delete(cacheKey);
+        // A smaller read keeps the larger page for the reader that asked for it.
+        pages.set(cacheKey, reusedPage ? { ...reusedPage, turns: [...reusedPage.turns.slice(0, -1), turns.at(-1)!] } : {
+          peer: client.peer,
           hasPreviousPage: !!before,
           turns,
           trailingActive: true,
           prefixSettled: turns.slice(0, -1).every(isSettledNativeTurn),
+          earlierRevision,
         });
-        while (clientCache.size > NATIVE_LATEST_CACHE_MAX_THREADS) {
-          const oldest = clientCache.keys().next().value;
-          if (oldest === undefined) break;
-          clientCache.delete(oldest);
+        let retained = 0;
+        for (const page of pages.values()) for (const turn of page.turns) retained += turn.bytes;
+        for (const [oldest, page] of pages) {
+          if (pages.size <= NATIVE_LATEST_CACHE_MAX_THREADS && retained <= NATIVE_LATEST_CACHE_MAX_BYTES) break;
+          pages.delete(oldest);
+          for (const turn of page.turns) retained -= turn.bytes;
         }
-      } else {
+      } else if (threadStatus !== "active" || limit > 1) {
+        // A status read of just the running turn leaves the page in place.
         cache?.delete(cacheKey);
       }
     }
@@ -3432,7 +3422,8 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       ? { ...base, tag: "turn.start", typedInput: { ...composerSettings(client, replyTurn(request as Input<"startTurn">)), input: staged.input, queuePolicy: "queue", ...contact } }
       : { ...base, tag: "turn.steer", typedInput: {
         input: staged.input, expectedTurnId, ...steerRecovery(client, request as Input<"steerTurn">), ...contact,
-        ...("delivery" in request && request.delivery && request.delivery !== "new_turn" && { delivery: request.delivery }),
+        ...("delivery" in request && request.delivery && request.delivery !== "new_turn" && request.delivery !== "steer"
+          && { delivery: request.delivery }),
         ...(request.mountCreatedThreads === false && { mountCreatedThreads: false }),
       } };
     if (!staged.fingerprints.length) return client.command(command, signal);

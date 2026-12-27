@@ -16,7 +16,7 @@ import type { AsyncLocalStorage } from "node:async_hooks";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { lstat, opendir, realpath } from "node:fs/promises";
 import { resolveReadableLocalFilePath } from "@pwragent/agent-tools/local-file-access";
-import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
+import { CommandError, wallDeadline } from "@pwragent/owner-core/pwf3-command-receipts";
 import { isAppServerBackendKind, projectFederatedLaunchpad, redactLaunchpadAgentDraft, type NavigationLaunchpadAgent } from "@pwragent/shared/contracts/navigation";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { rankedThreadFilter, type Dispatch, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
@@ -375,7 +375,7 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
         ...thread, url: request.url, method,
         ...(request.rememberMethod !== undefined && { rememberMethod: request.rememberMethod }),
         ...(bypassChecks && { bypassChecks: true }),
-      }, { deadlineAt: caller.deadlineAt, expectedHeadSha: current.head });
+      }, { deadlineAt: wallDeadline(caller), expectedHeadSha: current.head });
       return { gitMerge: omitUndefinedFields(gitMerge) };
     },
     expectBranch: request => requireFn(backend.updateThreadExpectedBranch)(request),
@@ -920,15 +920,15 @@ function bindFactoryPorts(
   return {
     status(request, caller) {
       return requireFn(desktop.backend.readFactoryPeerStatus)(validated(() => validateFactoryPeerStatusRequest(request)),
-        { signal: caller.signal, deadlineAt: caller.deadlineAt }, caller.authenticatedOrigin);
+        { signal: caller.signal, deadlineAt: wallDeadline(caller) }, caller.authenticatedOrigin);
     },
     dispatch(request, caller) {
       return requireFn(desktop.backend.dispatchFactoryPeerThread)(validateFactoryPeerDispatchRequest(request),
-        { signal: caller.signal, deadlineAt: caller.deadlineAt }, caller.authenticatedOrigin);
+        { signal: caller.signal, deadlineAt: wallDeadline(caller) }, caller.authenticatedOrigin);
     },
     configure(request, caller) {
       return requireFn(desktop.backend.configureFactoryPeer)(validateFactoryPeerConfigureRequest(request),
-        { signal: caller.signal, deadlineAt: caller.deadlineAt }, caller.authenticatedOrigin);
+        { signal: caller.signal, deadlineAt: wallDeadline(caller) }, caller.authenticatedOrigin);
     },
     async items(projectKey, { authenticatedOrigin }) {
       const repository = await project(projectKey, authenticatedOrigin);
@@ -1080,7 +1080,7 @@ export function buildDesktopPlatformServices(params: {
   return {
     ...desktop,
     work: ownerWork(desktop),
-    ownerState: topic => desktop.ownerState?.(topic) ?? unsupported(),
+    ownerState: (topic, after) => desktop.ownerState?.(topic, after) ?? unsupported(),
     input,
     workspacePage: desktop.workspacePage ?? (backend.getNavigationQueryPage
       ? async (selector, caller) => {

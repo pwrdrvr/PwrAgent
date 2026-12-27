@@ -279,8 +279,40 @@ async function launch(net, { frame, version } = {}) {
     },
     menu: name => $(`#new-thread-sheet select[aria-label="${name}"]`),
     /** The words on the sheet, or nothing for a choice it does not show. */
-    shown: name => page.menu(name).parentElement.hidden ? undefined : page.menu(name).parentElement.querySelector("span").textContent,
+    shown(name) {
+      if (name === "Model") return $(".model-pill .name").textContent;
+      if (name === "Reasoning") return $(".model-pill .level > :last-child")?.textContent;
+      if (name === "Speed") return { 1: "Fast", 2: "Ultrafast" }[$$(".model-pill .bolt").length];
+      return page.menu(name).parentElement.hidden ? undefined : page.menu(name).parentElement.querySelector("span").textContent;
+    },
+    /** The model picker, opened as a person does. */
+    async picker() {
+      await vi.waitFor(() => expect($(".model-pill").disabled).toBe(false), 3000);
+      if (!$(".model-sheet").open) $(".model-pill").click();
+      return $(".model-sheet");
+    },
+    tab(name) { $$(".model-tabs button").find(tab => tab.textContent === name)?.click(); },
+    rows: () => $$(".model-row").map(row => row.getAttribute("aria-label") ?? row.querySelector(".name").textContent),
     async pick(name, value) {
+      if (name === "Model") {
+        await page.picker();
+        const [backend] = JSON.parse(value);
+        const row = await vi.waitFor(() => {
+          $$(".model-tabs button").find(tab => tab.dataset.tab === backend)?.click();
+          const row = $$(".model-row").find(row => row.dataset.model === value);
+          expect(row).toBeTruthy();
+          return row;
+        }, 3000);
+        row.click();
+        if ($(".model-sheet").open) $(".model-sheet .sheet-done").click();
+        return;
+      }
+      if (name === "Reasoning" || name === "Speed") {
+        await page.picker();
+        $(`.model-foot .${name === "Speed" ? "speed" : "effort"} input[value="${value}"]`).click();
+        $(".model-sheet .sheet-done").click();
+        return;
+      }
       const select = await vi.waitFor(() => {
         expect([...page.menu(name).options].map(option => option.value)).toContain(value);
         return page.menu(name);
@@ -310,8 +342,7 @@ async function launch(net, { frame, version } = {}) {
       }, 5000);
       $("#new-thread").click();
       if (computer) await page.pick("Computer", computer);
-      await vi.waitFor(() => expect([...page.menu("Model").options].flatMap(({ value, disabled }) => value && !disabled ? JSON.parse(value)[0] : []))
-        .toEqual(expect.arrayContaining(["codex", "claude"])), 3000);
+      await vi.waitFor(() => expect($(".model-pill .name").textContent).not.toMatch(/^(Loading models…|—)?$/), 3000);
       return $("#new-thread-form textarea");
     },
   };
@@ -596,6 +627,60 @@ it("does not repeat a turn whose answer was lost, and then deletes its files", a
   await vi.waitFor(() => expect(net.files.size).toBe(0));
 });
 
+/** Make Studio queue every reply. Returns what became of each, by its text. */
+function queueing(net) {
+  const { replies } = net.studio.port, { submit, get } = replies;
+  const states = new Map(), texts = new Map();
+  const shape = receipt => {
+    const state = states.get(texts.get(receipt.id)) ?? "queued";
+    if (state === "queued") return { ...receipt, state: "accepted", queueEntryId: "entry-" + receipt.id, result: { queueStatus: "queued" } };
+    return state === "failed" ? { ...receipt, state: "completed", outcome: "failed" } : receipt;
+  };
+  replies.submit = async (caller, request, ...rest) => {
+    const receipt = await submit(caller, request, ...rest);
+    texts.set(receipt.id, request.request.input.find(part => part.type === "text").text);
+    return shape(receipt);
+  };
+  replies.get = async (...args) => {
+    const receipt = await get(...args);
+    return receipt && shape(receipt);
+  };
+  return states;
+}
+
+it("keeps the images of two queued replies apart through a restart, a failure and a delivery", async () => {
+  const net = await network();
+  const states = queueing(net);
+  let page = await launch(net), editor = await page.thread("same on " + gatewayId);
+  for (const [n, text] of [[1, "First"], [2, "Second"]]) {
+    page.paste(editor, { files: [png(n)] });
+    await page.ready(composer, 1);
+    page.type(editor, text);
+    page.$("#send").click();
+    await said(page, n === 1 ? "Queued on Studio · First" : "2 replies queued on Studio · First");
+  }
+  const held = () => [JSON.parse(net.keychain.get(gatewayId) || "[]")].flat();
+  const [first, second] = held().map(item => item.images[0].id);
+  expect(held().map(({ text }) => text)).toEqual(["First", "Second"]);
+  expect([...net.files.keys()].sort()).toEqual([first, second].sort());
+  states.set("First", "failed");
+  page = await launch(net);
+  editor = await page.thread("same on " + gatewayId);
+  await said(page, "Turn failed. Draft restored.");
+  await page.ready(composer, 1);
+  expect(editor.value).toBe("First");
+  expect(held().map(({ text }) => text)).toEqual(["Second"]);
+  expect([...net.files.keys()].sort()).toEqual([first, second].sort());
+  states.set("Second", "sent");
+  page = await launch(net);
+  editor = await page.thread("same on " + gatewayId);
+  await said(page, "Sent");
+  await soon(() => expect([...net.files.keys()]).toEqual([first]));
+  await page.ready(composer, 1);
+  expect(held()).toEqual([]);
+  expect(net.studio.turns.map(({ text, images }) => ({ text, images }))).toEqual([{ text: "First", images: [1] }, { text: "Second", images: [2] }]);
+});
+
 it.each(["put", "stage"])("never shows an instance ID from a refusal by %s", async step => {
   const net = await network();
   const page = await launch(net);
@@ -677,6 +762,31 @@ it.each([
   page.$("#send").click();
   await said(page, "Sent");
   expect((owner === boxId ? net.box : net.studio).turns).toEqual([{ thread: "same", text: "Words", images: [] }]);
+});
+
+it("notices what became of a queued reply while a stopped upload held the composer", async () => {
+  const net = await network(), states = queueing(net);
+  let held;
+  const page = await launch(net, { frame: () => puts() ? held?.promise : undefined });
+  const editor = await page.thread("same on " + gatewayId);
+  page.type(editor, "First");
+  page.$("#send").click();
+  await said(page, "Queued on Studio · First");
+  page.paste(editor, { files: [png(1, 300, 200, 400_000)] });
+  await page.ready(composer, 1);
+  held = Promise.withResolvers();
+  page.$("#send").click();
+  await vi.waitFor(() => expect(page.$(composer + " .shot progress")).toBeTruthy());
+  // The owner's last change of the turn lands while the upload is out.
+  states.set("First", "sent");
+  net.studio.changed();
+  await pass(1000);
+  page.$$("#receipt button").find(button => button.textContent === "Stop").click();
+  held.resolve();
+  await soon(() => expect(net.keychain.get(gatewayId)).toBe(""));
+  // "Sent" would read as this message's own.
+  expect(page.$("#receipt").textContent).toContain("Stopped. Nothing was sent.");
+  await page.ready(composer, 1);
 });
 
 it("stops an upload without sending", async () => {
@@ -833,7 +943,7 @@ it.each(["the default model", "nothing"])("finds the thread of an unanswered Sta
   if (changed !== "nothing") net.studio.backends = net.studio.backends.map(backend => ({ ...backend, defaultModel: "newer" }));
   page.$("#close-new-thread").click();
   // The longer it was away, the longer it waits before it connects again.
-  await soon(() => expect(page.$("#new-thread").hidden).toBe(false));
+  await soon(() => expect(page.$("#status").classList.contains("live")).toBe(true));
   await page.newThread();
   await page.ready(form, 1);
   await vi.waitFor(() => expect(start(page).disabled).toBe(false), 3000);
@@ -935,6 +1045,22 @@ it("keeps a converted paste in its own draft after the person leaves the thread"
   await page.ready(composer, 1);
 });
 
+it("sends a first message of photos alone from the offer that is made when its thread was left", async () => {
+  const net = await network();
+  const page = await launch(net);
+  const message = await page.newThread();
+  page.paste(message, { files: [png(1), png(2)] });
+  await page.ready(form, 2);
+  start(page).click();
+  await vi.waitFor(() => expect(page.$("#detail").hidden).toBe(false), { timeout: 5000, interval: 1 });
+  expect(net.studio.turns).toEqual([]);
+  page.$("#back").click();
+  await vi.waitFor(() => expect(page.$("#toast")?.textContent).toContain("wasn’t sent yet"), 5000);
+  page.$("#toast button").click();
+  await said(page, "Sent");
+  expect(net.studio.turns).toEqual([{ thread: "new-1", text: "", images: [1, 2] }]);
+});
+
 it("sends a new thread’s images only once this iPhone can give them back", async () => {
   const net = await network();
   const { stage } = net.studio.port.images;
@@ -1009,7 +1135,7 @@ it.each([["this computer", undefined], ["a computer behind the gateway", boxId]]
   "starts a thread on %s with exactly what the sheet shows, and remembers it there", async (_name, computer) => {
     const net = await network();
     const { page, desk } = await launchSheet(net, { computer });
-    expect(sheetShows(page)).toEqual({ Model: "Fast one", Reasoning: "Medium", Speed: "", Access: "Default Access", Workspace: "Local" });
+    expect(sheetShows(page)).toEqual({ Model: "Fast one", Reasoning: "Medium", Speed: undefined, Access: "Default Access", Workspace: "Local" });
     await page.pick("Reasoning", "high");
     await page.pick("Speed", "fast");
     await page.pick("Access", "auto");
@@ -1098,6 +1224,70 @@ it("requires a new choice when the original computer refuses its implicit model"
   await soon(() => expect(net.studio.created.map(ran)).toMatchObject([{ model: "plain" }]));
 });
 
+it("reads no recents while the picker is closed, as on every keystroke in the message", async () => {
+  await launch(await network());
+  const { ModelPicker } = await import("../apps/ios/model-picker");
+  const picker = new ModelPicker({ model() {}, recent() {}, setting() {} }, new window.AbortController().signal);
+  let reads = 0;
+  const recents = [{ get backend() { reads++; return "codex"; }, at: 1 }];
+  const view = { backends: [{ id: "codex", label: "Codex" }], backend: "codex", recents, computer: "Studio" };
+  for (let i = 0; i < 10; i++) picker.show(view);
+  expect(reads).toBe(0);
+  picker.node.click();
+  expect(reads).toBeGreaterThan(0);
+  expect(picker.sheet.querySelector(".model-row .name").textContent).toBe("Codex");
+});
+
+// The computer refuses Fast one on High, and by now opens on Plain one and Default Access.
+it.each([
+  ["a level", page => page.pick("Reasoning", "low"), { Model: "Fast one", Reasoning: "Low", Speed: "Fast", Access: "Auto" }],
+  ["a speed", page => page.pick("Speed", "standard"), { Model: "Choose reasoning", Speed: undefined, Access: "Auto" }],
+  ["the model on show", page => page.pick("Model", modelValue("codex", "fast")), { Model: "Choose reasoning", Access: "Auto" }],
+  ["another model", page => page.pick("Model", modelValue("codex", "plain")), { Model: "Plain one", Reasoning: "Low", Speed: undefined, Access: "Auto" }],
+])("changes nothing but %s after a refused Start", async (_name, pick, shows) => {
+  const net = await network();
+  net.studio.defaults = { model: "fast", reasoningEffort: "high", fastMode: true, executionMode: "auto" };
+  const { page } = await launchSheet(net);
+  expect(sheetShows(page)).toMatchObject({ Model: "Fast one", Reasoning: "High", Speed: "Fast", Access: "Auto" });
+  const [fast, plain] = catalog[0].models;
+  net.studio.backends = [{ ...catalog[0], defaultModel: "plain", models: [{ ...fast, reasoningEfforts: ["low", "medium"] }, plain] }];
+  net.studio.defaults = undefined;
+  start(page).click();
+  await soon(() => expect(page.shown("Model")).toBe("Choose reasoning"));
+  await pick(page);
+  expect(sheetShows(page)).toMatchObject(shows);
+});
+
+it("keeps the level a chosen model started on when its Start is refused for the speed", async () => {
+  const net = await network();
+  const { page } = await launchSheet(net);
+  await page.pick("Speed", "fast");
+  const [fast, plain] = catalog[0].models;
+  net.studio.backends = [{ ...catalog[0], models: [{ ...fast, supportsFast: false, defaultReasoningEffort: "low" }, plain] }];
+  start(page).click();
+  const reset = await soon(() => {
+    const reset = page.$$(form + " button").find(node => node.textContent === "Reset unavailable settings");
+    expect(reset.hidden).toBe(false);
+    return reset;
+  });
+  reset.click();
+  expect(sheetShows(page)).toMatchObject({ Model: "Fast one", Reasoning: "Medium", Speed: undefined });
+});
+
+it("offers no models of the last computer for one whose connection is gone", async () => {
+  const net = await network();
+  const { page } = await launchSheet(net);
+  net.unreachable = true;
+  page.drop();
+  await pass(200);
+  await page.pick("Computer", boxId);
+  await pass(200);
+  expect(page.$(".model-pill").disabled).toBe(true);
+  expect(page.shown("Model")).toBe("—");
+  expect(page.$(form + " .new-thread-away").textContent).toContain("isn’t connected. Your draft is kept");
+  expect(start(page).disabled).toBe(true);
+});
+
 it("offers a reset when the destination model has no reasoning or speed controls", async () => {
   const net = await network();
   const { page } = await launchSheet(net);
@@ -1141,6 +1331,104 @@ it("cancels the automatic first turn while a photo picker is still open", async 
   expect(page.$("#composer textarea").value).toBe("Include this photo");
   page.$("#send").click();
   await soon(() => expect(net.studio.turns).toEqual([{ thread: "new-1", text: "Include this photo", images: [8] }]));
+});
+
+it("offers what threads started with as recents, on every computer that has it and after a restart", async () => {
+  const net = await network();
+  const { page } = await launchSheet(net);
+  // Nothing has started from this iPhone, so there is no Recent to open on.
+  await page.picker();
+  expect(page.$$(".model-tabs button").map(tab => tab.textContent)).toEqual(["Codex", "Claude"]);
+  page.$(".model-sheet .sheet-done").click();
+  await page.pick("Reasoning", "high");
+  await page.pick("Speed", "fast");
+  start(page).click();
+  await vi.waitFor(() => expect(net.studio.created).toHaveLength(1), 5000);
+  await vi.waitFor(() => expect(JSON.parse(net.keychain.get("local." + gatewayId)).recents).toMatchObject([{ backend: "codex", model: "fast", effort: "high", speed: "fast" }]), 5000);
+
+  const again = await launch(net);
+  await again.newThread(boxId);
+  await again.pick("Model", modelValue("claude", "calm"));
+  await again.pick("Access", "auto");
+  const sheet = await again.picker();
+  expect(again.rows()).toEqual(["Codex, Fast one, High reasoning, Fast"]);
+  // One tap takes the whole setting, and there is nothing left to choose.
+  again.$(".model-row").click();
+  expect(sheet.open).toBe(false);
+  expect(sheetShows(again)).toMatchObject({ Model: "Fast one", Reasoning: "High", Speed: "Fast", Access: "Default Access" });
+  start(again).click();
+  await vi.waitFor(() => expect(net.box.created).toHaveLength(1), 5000);
+  expect(net.box.created.map(ran)).toMatchObject([{ model: "fast", reasoningEffort: "high", fastMode: true, executionMode: "default" }]);
+});
+
+it.each(["recent", "model", "level"])("carries a tapped %s to another computer although it was already on show", async kind => {
+  const net = await network();
+  const { page: first } = await launchSheet(net);
+  start(first).click();
+  await vi.waitFor(() => expect(net.keychain.get("local." + gatewayId)).toContain('"recents"'), 5000);
+  // The other computer opens on something else. Only a choice moves there.
+  net.box.defaults = { model: "plain", reasoningEffort: "high" };
+  const page = await launch(net);
+  await page.newThread();
+  await page.picker();
+  if (kind !== "recent") page.tab("Codex");
+  const row = page.$(".model-row");
+  expect([row.querySelector(".name").textContent, row.getAttribute("aria-pressed")]).toEqual(["Fast one", "true"]);
+  (kind === "level" ? page.$('.model-foot input[value="medium"]') : row).click();
+  expect(sheetShows(page)).toMatchObject({ Model: "Fast one", Reasoning: "Medium", Speed: undefined });
+  if (page.$(".model-sheet").open) page.$(".model-sheet .sheet-done").click();
+  await page.pick("Computer", boxId);
+  await soon(() => expect(start(page).disabled).toBe(false));
+  expect(sheetShows(page)).toMatchObject({ Model: "Fast one", Reasoning: "Medium", Speed: undefined });
+});
+
+it("lets a person choose Persistent where it is the only level left", async () => {
+  const net = await network();
+  const { page } = await launchSheet(net);
+  net.box.backends = [{ ...catalog[0], models: [{ ...catalog[0].models[0], reasoningEfforts: ["persistent"], defaultReasoningEffort: undefined }] }];
+  await page.pick("Reasoning", "high");
+  await page.pick("Computer", boxId);
+  await soon(() => expect(page.shown("Model")).toBe("Choose reasoning"));
+  expect(start(page).disabled).toBe(true);
+  await page.picker();
+  const toggle = page.$(".persistent input");
+  expect([toggle.checked, toggle.disabled]).toEqual([false, false]);
+  toggle.click();
+  // There is no other level to go back to.
+  expect([toggle.checked, toggle.disabled]).toEqual([true, true]);
+  expect(page.shown("Reasoning")).toBe("Persistent");
+  page.$(".model-sheet .sheet-done").click();
+  start(page).click();
+  await soon(() => expect(net.box.created.map(ran)).toMatchObject([{ model: "fast", reasoningEffort: "persistent" }]));
+});
+
+it("records no recent for a Start that made no thread", async () => {
+  const net = await network();
+  const { page } = await launchSheet(net);
+  net.studio.backends = [{ ...catalog[0], models: catalog[0].models.slice(1), defaultModel: "plain" }, catalog[1]];
+  await page.pick("Reasoning", "high");
+  start(page).click();
+  await vi.waitFor(() => expect(page.shown("Model")).toBe("Choose a model"), 5000);
+  await page.picker();
+  expect(page.$$(".model-tabs button").map(tab => tab.textContent)).toEqual(["Codex", "Claude"]);
+});
+
+it("keeps the picker open on a new model while its level is left to choose", async () => {
+  const net = await network();
+  const { page } = await launchSheet(net);
+  const sheet = await page.picker(), row = name => page.$$(".model-row").find(row => row.textContent === name);
+  row("Plain one").click();
+  expect(sheet.open).toBe(true);
+  expect(page.$$(".model-foot .effort input").map(({ value, checked }) => [value, checked])).toEqual([["low", true], ["high", false]]);
+  expect(sheet.querySelector(".model-foot .speed")).toBe(null);
+  // The same model again is no change. It would put its level back.
+  page.$('.model-foot input[value="high"]').click();
+  row("Plain one").click();
+  expect(page.shown("Reasoning")).toBe("High");
+  page.tab("Claude");
+  row("Calm one").click();
+  expect(sheet.open).toBe(false);
+  expect(page.shown("Model")).toBe("Calm one");
 });
 
 it("keeps compatible model choices across computers but leaves the workspace on its computer", async () => {
@@ -1231,7 +1519,7 @@ it.each([
   start(page).click();
   const error = page.$(form + " .new-thread-error");
   await vi.waitFor(() => expect(error.textContent).toContain(says), 5000);
-  await vi.waitFor(() => expect(page.shown(field)).toBe(asks), 5000);
+  await vi.waitFor(() => expect(page.shown("Model")).toBe(asks), 5000);
   // The reason stays while the list is read again.
   expect(error.hidden).toBe(false);
   expect(start(page).disabled).toBe(true);
@@ -1296,7 +1584,15 @@ it.each([["this computer", undefined], ["a computer behind the gateway", boxId]]
   await page.newThread(computer);
   await vi.waitFor(() => expect(page.shown("Model")).toBe("Some long model name 250"), 5000);
   // The rest are on the computer, and the sheet says so.
-  expect([...page.menu("Model").options].filter(option => option.disabled).map(({ text }) => text)).toEqual(["200 more on the computer", "200 more on the computer"]);
+  const sheet = await page.picker();
+  for (const provider of ["Codex", "Claude"]) {
+    page.tab(provider);
+    expect(page.rows()).toHaveLength(100);
+    expect(sheet.querySelector(".model-note").textContent).toMatch(/^200 more on /);
+  }
+  page.type(sheet.querySelector(".model-search"), "claude 97");
+  expect(page.rows()).toEqual(["Some long model name 97"]);
+  expect(sheet.querySelector(".model-note").textContent).toMatch(/^400 more on .* can’t be searched here$/);
 });
 
 /** A project whose `.codex/environments` holds real files. */
@@ -1530,9 +1826,12 @@ it("repeats an unanswered Start exactly, though the computer has dropped its mod
   net.studio.git = { worktreeCreationAvailable: false };
   page.$("#close-new-thread").click();
   // The longer it was away, the longer it waits before it connects again.
-  await soon(() => expect(page.$("#new-thread").hidden).toBe(false));
+  await soon(() => expect(page.$("#status").classList.contains("live")).toBe(true));
   await page.newThread();
-  await vi.waitFor(() => expect([...page.menu("Model").options].map(({ value }) => value)).toContain(modelValue("codex", "other")), 5000);
+  await page.picker();
+  page.tab("Codex");
+  await vi.waitFor(() => expect(page.rows()).toContain("other"), 5000);
+  page.$(".model-sheet .sheet-done").click();
   expect(start(page).disabled).toBe(false);
   start(page).click();
   await said(page, "Sent");

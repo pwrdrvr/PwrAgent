@@ -16,12 +16,7 @@ const open = async (page: Page, query = "") => {
   await expect(page.locator(".thread-todos-panel__coverage")).not.toContainText("Reading");
 };
 
-// The lens tabs and card rows older than this list have names that skip their
-// visible age and count, so that one rule covers only what the list added.
-const violations = async (page: Page) => [
-  ...(await runAxeAudit(page, ".thread-todos-panel")).violations.filter(({ id }) => id !== "label-content-name-mismatch"),
-  ...(await runAxeAudit(page, ".thread-todos-panel__inbox-controls, .inbox-entry__place, .inbox-details, .thread-todos-panel__coverage")).violations,
-];
+const violations = async (page: Page) => (await runAxeAudit(page, ".thread-todos-panel")).violations;
 
 const problems = (page: Page) => page.evaluate(() => {
   const found: string[] = [];
@@ -74,6 +69,30 @@ test("the project choice joins clones by repository and keeps a namesake apart",
   await expect(page.getByRole("option")).toHaveText([/All projects \(6\)/, /orders \(3\)\s*acme\/orders/, /orders \(1\)\s*northwind\/orders/, /storefront \(2\)/]);
   await page.getByRole("option", { name: /orders \(3\)/ }).click();
   await expect(rows(page)).toHaveCount(3);
+});
+
+// Rule `label-content-name-mismatch`: a name holds the painted text, in its
+// order, however many counts and marks a header or row shows.
+test("every name holds its visible text in each lens, open and folded", async ({ page }) => {
+  await page.setViewportSize({ width: 420, height: 900 });
+  await open(page, "thread=l1");
+  await expect(page.locator(".thread-todo-card__progress")).toHaveText("1 of 3");
+  expect(await violations(page), "all").toEqual([]);
+  const headers = page.locator(".thread-todos-panel__group-toggle");
+  const audit = async (lens: string) => {
+    expect(await violations(page), lens).toEqual([]);
+    for (const header of await headers.all()) await header.click();
+    await expect(page.locator('.thread-todos-panel__group-toggle[aria-expanded="true"]')).toHaveCount(0);
+    expect(await violations(page), `${lens}, folded`).toEqual([]);
+  };
+  await page.getByRole("combobox", { name: "Order" }).click();
+  await page.getByRole("option", { name: "By project" }).click();
+  await expect(headers).not.toHaveCount(0);
+  await audit("all by project");
+  await page.getByRole("tab", { name: /^Project/ }).click();
+  await expect(headers.filter({ hasText: "This thread" })).toHaveCount(1);
+  await expect(headers.filter({ hasText: "turn paused" })).toHaveCount(1);
+  await audit("project");
 });
 
 for (const theme of ["dark", "light"] as const) {

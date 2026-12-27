@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.6.44 - 2026-12-26
+- iPhone Inbox - Review and respond to approvals, questions, and other items that need your attention across connected computers.
+- iPhone Composer - Choose a model, reasoning level, and speed in one picker with recent selections. Steer a reply into a running turn or send another reply after the owner confirms the previous one is queued.
+- Desktop To-dos - See items from every connected computer in the All view. Sort by age, group by project, or filter by repository.
+- Continue After - Show pending requests on the thread that made them.
+- Federation History - Load large Connect histories in pages and refresh the full thread page when a remote turn finishes.
+
 ## v1.6.43 - 2026-12-26
 - Factory - See why work is waiting and resume it when eligible. Continue from a setup proposal through to its first Factory PR.
 - Federation - See whether each link uses native QUIC or WebSocket. Stream large file pushes and resume from the last acknowledged byte. Preserve authorized Full Access when launching agents on paired computers.

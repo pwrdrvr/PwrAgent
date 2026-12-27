@@ -3,7 +3,7 @@ import {
   authorizePwf3Operation, getPwf3Operation, PeerRole, route as routeSchema,
   validatePwf3Request, validatePwf3Response, validatePwf3StreamItem,
   type Operation, type Dispatch, type Lookup, type DomainRead, type Receipt,
-  type describe, type detail, type history, type historyWindow,
+  type describe, type detail, type history, type latestHistoryWindow,
 } from "@pwragent/shared/contracts/pwf3-registry";
 import { withPullRequestThreadsVersion } from "@pwragent/shared/contracts/pwf3-navigation-fields";
 import { decodeValue, encodeValue, projectValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
@@ -15,7 +15,7 @@ type Direction = "incoming" | "outgoing";
 export type NativeRoute = Infer<typeof routeSchema>;
 interface Contracts {
   "thread.describe": [Infer<typeof describe>, Infer<typeof detail>];
-  "thread.history": [Infer<typeof history>, Infer<typeof historyWindow>];
+  "thread.history": [Infer<typeof history>, Infer<typeof latestHistoryWindow>];
   "command.dispatch": [Dispatch, Receipt];
   "command.receipt": [Lookup, Receipt];
   "domain.read": [DomainRead, unknown];

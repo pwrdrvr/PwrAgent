@@ -54,7 +54,7 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
     this.open = false;
     this.dispatchEvent(new window.Event("close"));
   };
-  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
   const host = { id: ownerId, hostname: "test.example.com", label, key: "A".repeat(43), team: "team.cloudflareaccess.com", device, protocol: 3, provisioned: true };
   const opened = [], failures = new Map();
   const hosts = multiple ? [host, { ...host, label: "Office", key: "B".repeat(43), id: officeId }] : [host];
@@ -1039,7 +1039,8 @@ it("isolates remote summaries and resumes only the applied dashboard membership"
 
 // Two more computers behind the paired one. calls records each read with the
 // owner it was addressed to, and answer decides what that owner returns.
-async function remotePhone({ access = [7, 7], versions = [5, 5], names = ["Laptop", "Office"], answer, reviews = [], scopes = 7, todos = 0, ...options } = {}) {
+async function remotePhone({ access = [7, 7], versions = [5, 5], names = ["Laptop", "Office"], answer, reviews = [], scopes = 7, todos = 0,
+  steer = versions.some(version => version >= 12), ...options } = {}) {
   const remotes = ["remote-a", "remote-b"];
   const coverage = grants => tuple([tuple("local", "included"),
     ...remotes.map((id, i) => tuple(id, "included", grants[i], names[i], grants[i] && versions[i]))], 90, "local", "Studio");
@@ -1056,6 +1057,7 @@ async function remotePhone({ access = [7, 7], versions = [5, 5], names = ["Lapto
     viewer.routing = true;
     viewer.actions = versions.some(version => version >= 7);
     viewer.scopes = scopes;
+    viewer.steer = steer;
     if (todos) viewer.todos = todos;
     const read = viewer.read, close = viewer.close;
     changed = openViewer.mock.calls.at(-1)[3];
@@ -1461,7 +1463,7 @@ it("lists and runs to-dos on the computer that has them, once", async () => {
   expect(card("remote-a").textContent).toContain("Laptop");
   // The gateway may only read this computer, so its card has no controls.
   expect(card("remote-b").querySelector(".todo-act")).toBeNull();
-  expect(card("remote-b").textContent).toContain("Read-only");
+  expect(card("remote-b").textContent).toContain("This iPhone can read this, but not change it.");
   error = new ReadError(WireErrorCode.ERR_PEER_DISCONNECTED, undefined, true);
   card("remote-a").querySelector("button.primary").click();
   await tick(120000);
@@ -1729,7 +1731,8 @@ it.each([false, true])("updates dashboard delivery notices without an owner even
   if (!late) back();
   await tick();
   expect(notice()).toBeUndefined();
-  expect(dispatches(calls)).toBe(late ? 0 : 1);
+  // Leaving while the reply is being saved still sends it.
+  expect(dispatches(calls)).toBe(1);
 });
 
 it("explains a full pending reply store and keeps the next 16 KiB draft unsent", async () => {
@@ -1752,6 +1755,91 @@ it("explains a full pending reply store and keeps the next 16 KiB draft unsent",
   expect(receipt()).toEqual(pending);
   expect(document.querySelector("footer textarea").value).toBe(text);
   expect(dispatches(calls)).toBe(0);
+});
+
+// Everything that decides whether a reply can join a turn: the owner's build,
+// the gateway's build, a turn to join, and the operator's choice.
+const historyPage = (owner, working) => {
+  const page = tuple([tuple("m", [tuple("m", "assistant", "From " + owner, "message", 0)])], undefined, undefined, tuple(1, 0));
+  return working === undefined ? page : page.set(5, working);
+};
+it.each([11, 12].flatMap(version => [false, true].flatMap(gateway => [false, true].flatMap(running =>
+  ["steer", "queue"].map(choice => [version, gateway, running, choice])))))(
+  "steers only into a running turn both computers can steer (owner v%i, gateway %s, running %s, %s)",
+  async (version, gateway, running, choice) => {
+    const { thread, tick, routed } = await remotePhone({ versions: [version, 5], steer: gateway, durableVault: true,
+      answer(method, owner, params) {
+        if (method === "thread.history") return historyPage(owner, params.has(7) ? running : undefined);
+      } });
+    thread("Task A").click();
+    await tick();
+    const able = version >= 12 && gateway, box = document.getElementById("delivery");
+    // An older computer refuses fields it does not know. Never send one there.
+    expect(routed.filter(([method]) => method === "thread.history").every(([, , params]) => params.has(7) === able)).toBe(true);
+    expect(box.hidden).toBe(!(able && running));
+    if (!box.hidden) {
+      expect(box.querySelector("input:checked").value).toBe("steer");
+      box.querySelector(`input[value=${choice}]`).click();
+      expect(document.getElementById("delivery-note").textContent)
+        .toBe(choice === "steer" ? "Joins the running turn" : "Waits for this turn to end");
+    }
+    type("Change course");
+    document.getElementById("send").click();
+    await tick();
+    const [[, owner, params], ...others] = routed.filter(([method]) => method === "command.dispatch");
+    expect(others).toEqual([]);
+    expect([owner, params.get(1), params.get(7).get(1), params.get(7).get(25)])
+      .toEqual(["remote-a", "turn.start", "Change course", able && running && choice === "steer" ? true : undefined]);
+  });
+
+it.each([[3, 7], [7, 3]])("offers no choice to a phone that cannot reply (owner access %i, phone scopes %i)", async (grant, scopes) => {
+  const { thread, tick } = await remotePhone({ versions: [12, 5], access: [grant, 7], scopes,
+    answer(method, owner) { if (method === "thread.history") return historyPage(owner, true); } });
+  thread("Task A").click();
+  await tick();
+  expect(document.querySelector("footer").classList.contains("read-only")).toBe(true);
+  expect(document.getElementById("delivery").hidden).toBe(true);
+});
+
+it("drops the choice when the turn ends, and steers several replies into one turn", async () => {
+  let running = true;
+  const { thread, tick, routed, receipt, invalidateThread } = await remotePhone({ versions: [12, 5], durableVault: true,
+    answer(method, owner) { if (method === "thread.history") return historyPage(owner, running); } });
+  thread("Task A").click();
+  await tick();
+  const box = document.getElementById("delivery");
+  const send = async text => { type(text); document.getElementById("send").click(); await tick(); };
+  // A steer is confirmed at once, so the next one does not wait for the turn.
+  await send("First");
+  expect(receipt()).toBeUndefined();
+  await send("Second");
+  running = false;
+  invalidateThread();
+  await tick(1000);
+  expect(box.hidden).toBe(true);
+  await send("Third");
+  expect(routed.filter(([method]) => method === "command.dispatch").map(([, , params]) => [params.get(7).get(1), params.get(7).get(25)]))
+    .toEqual([["First", true], ["Second", true], ["Third", undefined]]);
+});
+
+it("offers no running turn after a reconnect until the owner names one", async () => {
+  let page = Promise.resolve();
+  const { thread, tick, disconnect, routed } = await remotePhone({ versions: [12, 5], durableVault: true,
+    async answer(method, owner) { if (method === "thread.history") { await page; return historyPage(owner, true); } } });
+  const reads = () => routed.filter(([method]) => method === "thread.history").length;
+  thread("Task A").click();
+  await tick();
+  const box = document.getElementById("delivery");
+  expect(box.hidden).toBe(false);
+  // The turn may have ended while the phone was away. Only a new page knows.
+  const { promise, resolve } = Promise.withResolvers();
+  page = promise;
+  disconnect(ownerId);
+  await tick(2000);
+  expect([reads(), document.querySelector("footer").classList.contains("read-only"), box.hidden]).toEqual([2, false, true]);
+  resolve();
+  await tick();
+  expect(box.hidden).toBe(false);
 });
 
 it("requires an explicit computer when a reopened draft loses its selected owner", async () => {
@@ -2507,15 +2595,16 @@ it.each(["update", "resume", "expiry", "failure"])("keeps a complete applied ran
   if (cause === "resume") follow.mock.calls[1][1].ready();
   await tick();
   expect(main.querySelectorAll(".thread")[1]).toBe(anchor);
-  expect(main.textContent).toContain("Original");
+  // A change shows at once. A list that is read anew waits until it is whole.
+  expect(main.textContent).toContain(cause === "expiry" || cause === "resume" ? "Original" : "Updated");
   if (cause === "failure") pending.reject(new Error("offline"));
   else pending.resolve(snapshot(1, [tail]));
   await tick();
   expect(main.querySelectorAll(".thread")[1]).toBe(anchor);
-  expect(main.textContent).toContain(cause === "failure" ? "Original" : "Updated");
+  expect(main.textContent).toContain("Updated");
   if (cause === "failure") {
     await tick(3100);
-    expect(follow.mock.calls.at(-1)[0]).toEqual(tuple(9n, 0n));
+    expect(follow.mock.calls.at(-1)[0]).toEqual(tuple(9n, 1n));
   }
 });
 
@@ -2756,7 +2845,9 @@ it("dates a selected review from the owner, reconciles the list and drops it on 
   main.querySelector(".review").click();
   await tick();
   disconnect(ownerId);
-  expect(detail.querySelector("h1")).toBeNull();
+  // The open review keeps what was checked, and says that it is not live.
+  expect(detail.textContent).toContain("merged");
+  expect(document.getElementById("detail-status").textContent).toContain("Not connected");
   expect(main.textContent).not.toContain(new Date(observed).toLocaleString());
 });
 
@@ -2775,9 +2866,12 @@ it("does not mask a subsequent merge with a checked open observation", async () 
   merged = true;
   invalidate();
   await tick(650);
+  // It stays open, and shows the merge.
+  expect(document.getElementById("detail").hidden).toBe(false);
+  expect(document.getElementById("detail-main").textContent).toContain("merged");
+  document.getElementById("back").click();
   expect(main.textContent).not.toContain("open");
   expect(main.textContent).toContain("merged");
-  expect(main.textContent).toContain("Last check unknown");
 });
 
 it.each(["during", "after"])("shows live failing checks arriving %s verification even on an open review", async timing => {
@@ -2787,7 +2881,7 @@ it.each(["during", "after"])("shows live failing checks arriving %s verification
   const { main, tick, invalidate } = await phone({ navigation: 4, width: 1,
     page: async (page, _, id, key) => {
       if (key) await gate.promise;
-      page.get(6)[0].set(21, [new Map(pr).set(6, key ? "passing" : checks)]);
+      page.get(6)[0].set(21, [new Map(pr).set(6, key && checks === "pending" ? "passing" : checks)]);
       if (key) page.set(10, tuple(100));
       return page;
     } });
@@ -2808,9 +2902,13 @@ it.each(["during", "after"])("shows live failing checks arriving %s verification
   await tick(650);
   gate.resolve();
   await tick();
+  if (timing === "during") {
+    // The review that is open checks again, and shows what it finds.
+    expect(document.getElementById("detail-main").textContent).toContain("failing");
+    document.getElementById("back").click();
+  }
   expect(document.getElementById("title").textContent).toBe("Reviews");
   expect(main.querySelector(".review").textContent).toContain("failing");
-  expect(main.querySelector(".review").textContent).toContain("Last check unknown");
   [...document.querySelectorAll("#filters button")].find(node => node.textContent === "Needs action").click();
   expect(main.querySelector(".review").textContent).toContain("failing");
 });
@@ -3442,6 +3540,30 @@ it.each([WireErrorCode.ERR_SCOPE_DENIED, WireErrorCode.ERR_AUTH_FAILED, WireErro
     await tick(5000);
     expect(opens()).toBe(2);
   });
+
+it("lets a person go on looking through older threads when a short result cannot be scrolled", async () => {
+  const { main, tick, reads } = await phone({ width: 1, page(result, cursor) {
+    result.get(6)[0].set(1, "row-" + cursor).set(4, cursor === 25 ? "Needle" : "Hay " + cursor);
+    return result;
+  } });
+  Object.defineProperties(main, {
+    clientHeight: { value: 600 },
+    scrollHeight: { get: () => main.querySelectorAll(".thread").length * 60 },
+  });
+  const query = document.getElementById("query");
+  query.value = "Needle";
+  query.dispatchEvent(new window.Event("input", { bubbles: true }));
+  const on = () => [...main.querySelectorAll("button")].find(node => node.textContent.startsWith("Look"));
+  await tick(20_000);
+  const before = reads.length;
+  // The list stops looking by itself, but it does not end there.
+  expect([before < 20, on().textContent, on().disabled]).toEqual([true, "Look through older threads", false]);
+  for (let i = 0; i < 4 && !main.querySelector(".thread"); i++) {
+    on().click();
+    await tick(20_000);
+  }
+  expect(main.querySelector(".thread").textContent).toContain("Needle");
+});
 
 it("bounds automatic paging to one wave when an append pushes the anchor down", async () => {
   const { main, tick, reads } = await phone({ multiple: true, page(result, cursor, id) {
@@ -4220,17 +4342,19 @@ it("rebinds Attention to-do cards to the new live Viewer after reconnect and pre
   await tick();
   await vi.waitFor(() => expect(gateSecondTargets).toBeTypeOf("function"));
   const projSelect = sheet.querySelector('select[aria-label="Project"]');
-  const backendSelect = sheet.querySelector('select[aria-label="Model"]');
+  const pill = sheet.querySelector(".model-pill");
   const submit = sheet.querySelector("button.start");
   projSelect.value = "proj:abc";
   projSelect.dispatchEvent(new window.Event("change"));
-  backendSelect.value = '["claude"]';
-  backendSelect.dispatchEvent(new window.Event("change"));
+  pill.click();
+  document.querySelector('.model-tabs [data-tab="claude"]').click();
+  document.querySelector(".model-row").click();
+  const chosen = pill.textContent;
   gateSecondTargets();
   await tick();
   // User selections must survive the refresh resolution.
   expect(projSelect.value).toBe("proj:abc");
-  expect(backendSelect.value).toBe('["claude"]');
+  expect(pill.textContent).toBe(chosen);
   expect(submit.disabled).toBe(false);
   submit.click();
   await tick();
@@ -4565,10 +4689,26 @@ it("keeps Send equal to its blockers and converges to the owner's snapshot", asy
 
 // Model: the durable receipt, the owner's view of that reply and the link.
 // The oracle comes from the promises, not the client's state: Send is blocked
-// exactly when the draft is empty or too long, a receipt is still in the
-// Keychain, or the link is down; a blocked non-empty draft always shows its
+// exactly when the draft is empty or too long, the Keychain holds a receipt
+// that this connection has not heard is queued, or the link is down; a blocked non-empty draft always shows its
 // reason; a reply is dispatched at most once per tap; and a failed turn's text
 // is never lost, staying in the composer or in the unresolved receipt.
+// What owners answered on each connection, recorded where the answer enters
+// the page. A late answer to an older connection counts for nothing.
+function hearing() {
+  let sessions = 0, latest = 0, heard = new Map();
+  return {
+    connect: () => ++sessions,
+    hear(session, id, state) {
+      if (session < latest) return;
+      if (session > latest) heard = new Map();
+      latest = session;
+      heard.set(id, state);
+    },
+    queued: (id, session = latest) => session === latest && heard.get(id) === "queued",
+    lost() { latest = sessions + 1; heard = new Map(); },
+  };
+}
 const receiptCommand = fc.oneof(
   fc.record({ op: fc.constant("type"), text: fc.constantFrom("", "Reply", "λ😀 two", "x".repeat(16385)) }),
   fc.record({ op: fc.constant("send"), now: fc.constantFrom("dispatched", "queued", "failed", "lost"), later: fc.constantFrom("dispatched", "queued", "failed", "lost") }),
@@ -4580,29 +4720,35 @@ const receiptCommand = fc.oneof(
 );
 
 async function replayReceipts(commands) {
-  const owner = new Map();
+  const owner = new Map(), wire = hearing();
   let answer = "dispatched";
   const shape = (id, state) => state === "queued"
     ? tuple(id, ownerId, undefined, "accepted", undefined, undefined, undefined, 1)
     : state === "failed"
       ? tuple(id, ownerId, undefined, "completed", undefined, undefined, undefined, undefined, undefined, "failed")
       : tuple(id, ownerId, undefined, state === "lost" ? "accepted" : state);
+  let session = 0;
   dom?.window.close();
   vi.resetModules();
   const fixture = await phone({ durableVault: true, reply(id) {
     owner.set(id, answer.later);
     if (answer.now === "lost") throw new Error("Lost reply");
+    wire.hear(session, id, answer.now);
     return shape(id, answer.now);
   }, configureViewer(viewer) {
     const read = viewer.read;
+    const mine = session = wire.connect();
     viewer.read = async (method, args) => {
       if (method !== "command.receipt") return read(method, args);
       const state = owner.get(args.get(3));
+      // A lookup that finds nothing makes that delivery unknown again.
+      wire.hear(mine, args.get(3), state);
       if (state === undefined || state === "lost") throw new Error("Unknown receipt");
       return shape(args.get(3), state);
     };
   } });
-  const { main, tick, calls, reads, push, disconnect, receipt } = fixture;
+  const { main, tick, calls, reads, push, disconnect } = fixture;
+  const held = () => [fixture.receipt()].flat().filter(Boolean);
   main.querySelector(".thread").click();
   await tick();
   const editor = document.querySelector("footer textarea");
@@ -4614,14 +4760,14 @@ async function replayReceipts(commands) {
   for (const command of commands) {
     if (command.op === "type") {
       // The operator replaces a restored draft on purpose.
-      if (!receipt()) failed.clear();
+      if (!held().some(({ text }) => text === editor.value)) failed.delete(editor.value);
       type(command.text);
     } else if (command.op === "send") {
       answer = command;
       const blocked = sendBlocked();
       const text = editor.value;
       // Resending a restored draft is the operator's choice.
-      if (!blocked) failed.clear();
+      if (!blocked) failed.delete(text);
       document.getElementById("send").click();
       await tick();
       if (!blocked) taps++;
@@ -4632,7 +4778,10 @@ async function replayReceipts(commands) {
       [...line.querySelectorAll("button")].find(node => node.textContent === "Check delivery")?.click();
     } else if (command.op === "rotate") push({ kind: "item", turnId: "live", id: "0", role: "assistant", origin: "message", text: "dup", fresh: true });
     else if (command.op === "offline") {
-      if (!down) disconnect(ownerId);
+      if (!down) {
+        disconnect(ownerId);
+        wire.lost();
+      }
       down = true;
       link = historyReads(reads);
     } else await tick(command.ms);
@@ -4640,19 +4789,20 @@ async function replayReceipts(commands) {
     if (down && historyReads(reads) > link) down = false;
     // The facts: the editor, the Keychain receipt and the link.
     const text = editor.value;
-    const blocked = !text.trim() || new TextEncoder().encode(text).length > 16384 || !!receipt() || down;
+    const blocked = !text.trim() || new TextEncoder().encode(text).length > 16384
+      || held().some(({ id }) => !wire.queued(id)) || down;
     expect({ step: command, blocked: sendBlocked() }).toEqual({ step: command, blocked });
     if (blocked && text.trim()) expect({ step: command, reason: line.textContent }).not.toEqual({ step: command, reason: "" });
     expect(dispatches(calls)).toBeLessThanOrEqual(taps);
     for (const lost of failed) {
-      const kept = editor.value === lost || receipt()?.text === lost;
+      const kept = editor.value === lost || held().some(({ text }) => text === lost);
       expect({ step: command, lost, kept }).toEqual({ step: command, lost, kept: true });
     }
   }
 }
 
 it("models receipts, owner outcomes and reconnects against Send's blockers", async () => {
-  await fc.assert(fc.asyncProperty(fc.array(receiptCommand, { minLength: 4, maxLength: 20 }), replayReceipts), { numRuns: 5 });
+  await fc.assert(fc.asyncProperty(fc.array(receiptCommand, { minLength: 4, maxLength: 20 }), replayReceipts), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
 });
 
 
@@ -4701,7 +4851,7 @@ it.each([[3, 50], [30, 50], [3, 200], [30, 200]])("streams %i-row history with %
 const seamCommand = fc.oneof(
   fc.record({ op: fc.constant("type"), text: fc.constantFrom("", "Reply", "λ😀 two") }),
   fc.record({ op: fc.constant("send"), now: fc.constantFrom("dispatched", "queued", "failed", "lost"), later: fc.constantFrom("dispatched", "queued", "failed") }),
-  fc.record({ op: fc.constant("owner"), state: fc.constantFrom("dispatched", "queued", "failed") }),
+  fc.record({ op: fc.constant("owner"), newest: fc.boolean(), state: fc.constantFrom("dispatched", "queued", "failed") }),
   fc.constant({ op: "check" }),
   fc.constant({ op: "rotate" }),
   fc.constant({ op: "offline" }),
@@ -4711,8 +4861,8 @@ const seamCommand = fc.oneof(
 );
 
 async function replaySeams(commands, scheduler) {
-  const owner = new Map(), sent = new Map(), delivered = new Set();
-  let outcome = { now: "dispatched", later: "dispatched" }, inFlight = 0;
+  const owner = new Map(), sent = new Map(), delivered = new Set(), wire = hearing();
+  let outcome = { now: "dispatched", later: "dispatched" }, inFlight = 0, session = 0;
   const shape = (id, state) => state === "queued"
     ? tuple(id, ownerId, undefined, "accepted", undefined, undefined, undefined, 1)
     : state === "failed"
@@ -4720,38 +4870,44 @@ async function replaySeams(commands, scheduler) {
       : tuple(id, ownerId, undefined, state === "lost" ? "accepted" : state);
   dom?.window.close();
   vi.resetModules();
-  let receipt = () => undefined;
+  let receipts = () => [];
   const fixture = await phone({ durableVault: true,
     write: action => scheduler.schedule(Promise.resolve(), action),
     async reply(id) {
       // A receipt must be durable before its reply leaves the phone.
-      expect(receipt()?.id).toBe(id);
+      const held = receipts().find(item => item.id === id), mine = session;
+      expect(held).toBeDefined();
+      // Nothing is sent past a reply its owner has not confirmed as queued.
+      expect(receipts().filter(item => item !== held && !wire.queued(item.id, mine))).toEqual([]);
       expect(owner.has(id)).toBe(false);
       expect(inFlight).toBe(0);
       inFlight++;
       // The owner answers with now; a lost answer leaves it at later.
       const { now, later } = outcome;
       owner.set(id, now === "lost" ? later : now);
-      sent.set(id, receipt().text);
+      sent.set(id, held.text);
       try {
         await scheduler.schedule(Promise.resolve(), "dispatch");
       } finally { inFlight--; }
       if (now === "lost") throw new Error("Lost reply");
       if (now === "dispatched") delivered.add(id);
+      wire.hear(mine, id, now);
       return shape(id, now);
     },
     configureViewer(viewer) {
-      const read = viewer.read;
+      const read = viewer.read, mine = session = wire.connect();
       viewer.read = async (method, args) => {
         if (method !== "command.receipt") return read(method, args);
         await scheduler.schedule(Promise.resolve(), "receipt");
         const state = owner.get(args.get(3));
         if (state === undefined) throw new Error("Unknown receipt");
         if (state === "dispatched") delivered.add(args.get(3));
+        wire.hear(mine, args.get(3), state);
         return shape(args.get(3), state);
       };
     } });
-  receipt = fixture.receipt;
+  receipts = () => [fixture.receipt()].flat().filter(Boolean);
+  const holds = text => receipts().some(item => item.text === text);
   const { main, tick, calls, reads, push, disconnect } = fixture;
   const drain = async () => {
     for (let round = 0; round < 50; round++) {
@@ -4770,10 +4926,9 @@ async function replaySeams(commands, scheduler) {
   let link = 0, down = false, taps = 0;
   // A "dispatched" answer that reached the phone is final: the owner has the
   // text, and its transcript shows a later failure.
-  const kept = text => editor.value === text || receipt()?.text === text
+  const kept = text => editor.value === text || holds(text)
     || [...sent].some(([id, value]) => value === text && (delivered.has(id) || ["dispatched", "queued"].includes(owner.get(id))));
-  const failed = text => [...sent].some(([id, value]) => value === text && owner.get(id) === "failed");
-  // Tapped text a failed turn put back in the composer, in the operator's view.
+  // Tapped text the page put back in the composer, in the operator's view.
   const tapped = new Set(), restored = new Set();
   const check = command => {
     expect(dispatches(calls)).toBeLessThanOrEqual(taps);
@@ -4784,7 +4939,7 @@ async function replaySeams(commands, scheduler) {
     if (command.op === "type") {
       // The operator replaces a restored draft on purpose, even while its
       // receipt is still being cleared.
-      if (!receipt() || restored.has(shown)) tapped.clear();
+      for (const text of tapped) if (!holds(text) || shown === text && restored.has(text)) tapped.delete(text);
       restored.clear();
       type(command.text);
     } else if (command.op === "send") {
@@ -4793,13 +4948,12 @@ async function replaySeams(commands, scheduler) {
       document.getElementById("send").click();
       if (!blocked) {
         taps++;
-        tapped.clear();
         restored.clear();
         tapped.add(text);
       }
     } else if (command.op === "owner") {
       // Only a reply the phone still holds a receipt for can change state.
-      const held = receipt()?.id;
+      const held = receipts().at(command.newest ? -1 : 0)?.id;
       if (held && owner.has(held)) owner.set(held, command.state);
     } else if (command.op === "check") {
       [...line.querySelectorAll("button")].find(node => node.textContent === "Check delivery")?.click();
@@ -4812,7 +4966,7 @@ async function replaySeams(commands, scheduler) {
       if (scheduler.count()) await scheduler.waitOne();
     } else await tick(command.ms);
     await tick();
-    if (command.op !== "type" && editor.value !== shown && tapped.has(editor.value) && failed(editor.value)) restored.add(editor.value);
+    if (command.op !== "type" && editor.value !== shown && tapped.has(editor.value)) restored.add(editor.value);
     if (down && historyReads(reads) > link) down = false;
     check(command);
   }
@@ -4820,13 +4974,13 @@ async function replaySeams(commands, scheduler) {
   if (down && historyReads(reads) > link) down = false;
   check("quiet");
   const text = editor.value;
-  const blocked = !text.trim() || !!receipt() || down;
+  const blocked = !text.trim() || receipts().some(({ id }) => !wire.queued(id)) || down;
   expect({ quiet: true, blocked: sendBlocked() }).toEqual({ quiet: true, blocked });
   if (blocked && text.trim()) expect(line.textContent).not.toBe("");
 }
 
 it("keeps receipts durable and dispatches once across interleaved Keychain, dispatch and receipt awaits", async () => {
-  await fc.assert(fc.asyncProperty(fc.array(seamCommand, { minLength: 4, maxLength: 20 }), fc.scheduler(), replaySeams), { numRuns: 5 });
+  await fc.assert(fc.asyncProperty(fc.array(seamCommand, { minLength: 4, maxLength: 20 }), fc.scheduler(), replaySeams), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
 });
 
 // Counterexamples from CI seeds 2054181826 and -770884912. The reconnect reads
@@ -4910,14 +5064,15 @@ it("keeps the receipt of a reply tapped while a reconnect's Keychain read is out
 
 // DST across views: the operator taps Back, resolves a reply or opens
 // another thread while the Keychain, dispatch and receipt awaits are
-// still out. Each route can keep one unconfirmed receipt. Other routes
-// remain usable, and a late response must never evict another reply.
+// still out. A route takes another reply only past receipts its owner
+// confirmed as queued. Other routes remain usable, and a late response must
+// never evict another reply.
 const viewCommand = fc.oneof(
   { weight: 2, arbitrary: fc.record({ op: fc.constant("type"), text: fc.constantFrom("", "Reply", "λ😀 two") }) },
   { weight: 2, arbitrary: fc.record({ op: fc.constant("send"), now: fc.constantFrom("dispatched", "queued", "failed", "lost"), later: fc.constantFrom("dispatched", "queued", "failed") }) },
   // Typing and tapping Send in one step reaches a held receipt sooner.
   { weight: 3, arbitrary: fc.record({ op: fc.constant("reply"), text: fc.constantFrom("Reply", "λ😀 two"), now: fc.constantFrom("dispatched", "queued", "failed", "lost"), later: fc.constantFrom("dispatched", "queued", "failed") }) },
-  { weight: 1, arbitrary: fc.record({ op: fc.constant("owner"), state: fc.constantFrom("dispatched", "queued", "failed") }) },
+  { weight: 1, arbitrary: fc.record({ op: fc.constant("owner"), newest: fc.boolean(), state: fc.constantFrom("dispatched", "queued", "failed") }) },
   { weight: 1, arbitrary: fc.constant({ op: "check" }) },
   { weight: 1, arbitrary: fc.constant({ op: "back" }) },
   { weight: 2, arbitrary: fc.record({ op: fc.constant("open"), index: fc.constantFrom(0, 1) }) },
@@ -4931,7 +5086,7 @@ const viewCommand = fc.oneof(
 );
 
 async function replayViews(commands, scheduler) {
-  const owner = new Map(), sent = new Map(), delivered = new Set();
+  const owner = new Map(), sent = new Map(), delivered = new Set(), wire = hearing();
   let outcome = { now: "dispatched", later: "dispatched" };
   const shape = (id, state) => state === "queued"
     ? tuple(id, ownerId, undefined, "accepted", undefined, undefined, undefined, 1)
@@ -4942,7 +5097,8 @@ async function replayViews(commands, scheduler) {
   vi.resetModules();
   const attempts = [];
   let receipts = () => [];
-  const receipt = index => receipts().find(item => item.thread.id === String(index));
+  const held = index => receipts().filter(item => item.thread.id === String(index));
+  const answers = new Map();
   let keychain = Promise.resolve();
   const local = new Map();
   const fixture = await phone({ durableVault: true, local,
@@ -4955,13 +5111,16 @@ async function replayViews(commands, scheduler) {
       await scheduler.schedule(Promise.resolve(), "dispatch");
       if (now === "lost") throw new Error("Lost reply");
       if (now === "dispatched") delivered.add(id);
+      wire.hear(answers.get(id), id, now);
       return shape(id, now);
     },
     configureViewer(viewer) {
-      const read = viewer.read;
+      const read = viewer.read, session = wire.connect();
       viewer.read = async (method, args) => {
         if (method === "command.dispatch") {
-          const id = args.get(3);
+          const id = args.get(3), reply = receipts().find(item => item.id === id);
+          answers.set(id, session);
+          expect(held(reply.thread.id).filter(item => item !== reply && !wire.queued(item.id, session))).toEqual([]);
           attempts.push(structuredClone({ id, owner: args.get(2), target: args.get(6), text: args.get(7).get(1),
             held: receipts().find(item => item.id === id) }));
         }
@@ -4970,6 +5129,7 @@ async function replayViews(commands, scheduler) {
         const state = owner.get(args.get(3));
         if (state === undefined) throw new Error("Unknown receipt");
         if (state === "dispatched") delivered.add(args.get(3));
+        wire.hear(session, args.get(3), state);
         return shape(args.get(3), state);
       };
     } });
@@ -5001,12 +5161,12 @@ async function replayViews(commands, scheduler) {
   await drain();
   // Tapped text and the thread it was tapped in.
   const tapped = new Map();
-  // Tapped text a failed turn put back in this view's composer.
+  // Tapped text that the page put back in this composer: after a failed turn,
+  // a send it stopped, or Restore draft.
   const restored = new Set();
   const kept = text => (view !== undefined && editor.value === text) || receipts().some(item => item.text === text)
     || saved().some(([, value]) => value === text)
     || [...sent].some(([id, value]) => value === text && (delivered.has(id) || ["dispatched", "queued"].includes(owner.get(id))));
-  const failed = text => [...sent].some(([id, value]) => value === text && owner.get(id) === "failed");
   const check = command => {
     // checkDelivery catches transport failures. Assert on the captured wire
     // request here so even a rejected call must match its durable route.
@@ -5017,7 +5177,7 @@ async function replayViews(commands, scheduler) {
       expect(owner).toBe(held.thread.remote ?? held.host);
       expect(target).toEqual(tuple(held.thread.id, held.thread.backend));
     }
-    expect(new Set(receipts().map(item => item.thread.id)).size).toBe(receipts().length);
+    expect(new Set(receipts().map(item => item.id)).size).toBe(receipts().length);
     for (const text of tapped.keys()) expect({ command, text, kept: kept(text) }).toEqual({ command, text, kept: true });
   };
   for (const command of commands) {
@@ -5030,17 +5190,17 @@ async function replayViews(commands, scheduler) {
         // The operator replaces this thread's draft on purpose, even while a
         // restored draft's receipt is still being cleared.
         for (const [text, index] of tapped) {
-          if (index === view && (receipt(view)?.text !== text || shown === text && restored.has(text))) tapped.delete(text);
+          if (index === view && (!held(view).some(item => item.text === text) || shown === text && restored.has(text))) tapped.delete(text);
         }
         restored.clear();
         type(command.text);
       }
       if (sending) {
         outcome = command;
-        const blocked = sendBlocked(), text = editor.value, held = receipt(view)?.id;
+        const blocked = sendBlocked(), text = editor.value, before = receipts();
         document.getElementById("send").click();
-        // A second tap cannot replace this route’s existing receipt.
-        if (held) expect({ command, view, receipt: receipt(view)?.id }).toEqual({ command, view, receipt: held });
+        // A blocked tap changes no receipt.
+        if (blocked) expect({ command, view, receipts: receipts() }).toEqual({ command, view, receipts: before });
         if (!blocked) {
           taps++;
           restored.clear();
@@ -5048,8 +5208,8 @@ async function replayViews(commands, scheduler) {
         }
       }
     } else if (command.op === "owner") {
-      const held = receipt(view)?.id;
-      if (held && owner.has(held)) owner.set(held, command.state);
+      const id = held(view).at(command.newest ? -1 : 0)?.id;
+      if (id && owner.has(id)) owner.set(id, command.state);
     } else if (command.op === "check") {
       [...line.querySelectorAll("button")].find(node => node.textContent === "Check delivery")?.click();
     } else if (command.op === "back") {
@@ -5090,8 +5250,8 @@ async function replayViews(commands, scheduler) {
     else await tick(command.ms);
     await tick();
     if (view === undefined || view !== from) restored.clear();
-    // A reopened thread also loads its saved draft, which no failure restored.
-    else if (!typing && editor.value !== shown && tapped.get(editor.value) === view && failed(editor.value)) restored.add(editor.value);
+    // A reopened thread also loads its saved draft, which was not put back.
+    else if (!typing && editor.value !== shown && tapped.get(editor.value) === view) restored.add(editor.value);
     check(command);
   }
   await drain();
@@ -5099,7 +5259,7 @@ async function replayViews(commands, scheduler) {
   if (view === undefined) return;
   if (opens() > granted) grant = 7;
   const text = editor.value;
-  const blocked = !text.trim() || !!receipt(view) || grant !== 7;
+  const blocked = !text.trim() || held(view).some(({ id }) => !wire.queued(id)) || grant !== 7;
   expect({ quiet: true, view, blocked: sendBlocked() }).toEqual({ quiet: true, view, blocked });
   if (blocked && text.trim() && grant === 7) expect(line.textContent).not.toBe("");
   // Nothing is in flight once quiet, so no line may still claim progress.
@@ -5107,7 +5267,7 @@ async function replayViews(commands, scheduler) {
 }
 
 it("dispatches once and keeps tapped text when the operator leaves or switches threads mid-reply", async () => {
-  await fc.assert(fc.asyncProperty(fc.array(viewCommand, { minLength: 4, maxLength: 24 }), fc.scheduler(), replayViews), { numRuns: 5 });
+  await fc.assert(fc.asyncProperty(fc.array(viewCommand, { minLength: 4, maxLength: 24 }), fc.scheduler(), replayViews), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
 });
 
 // Pinned walks the generator reaches rarely. The first fails if a view
@@ -5124,6 +5284,635 @@ it.each([
   ]],
 ])("keeps the receipt promises when the operator %s", async (_, commands) => {
   await replayViews(commands, fc.sample(fc.scheduler(), 1)[0]);
+});
+
+// One thread can hold several replies that its owner queued. Each keeps its own
+// receipt, and only an owner's queued answer lets the next reply go.
+const ownerAnswer = (id, owner, state) => state === "queued" ? tuple(id, owner, undefined, "accepted", undefined, undefined, undefined, "entry-" + id)
+  : state === "failed" || state === "cancelled" ? tuple(id, owner, undefined, "completed", undefined, undefined, undefined, undefined, undefined, state)
+    // A failed release keeps its queue entry id. The state alone says it is unknown.
+    : state === "unsettled" ? tuple(id, owner, undefined, "uncertain", undefined, undefined, undefined, "entry-" + id) : tuple(id, owner, undefined, "dispatched");
+/** Owners that answer each request ID with the state set for it. */
+async function queueingPhone(options = {}) {
+  const states = new Map(), next = ["queued"];
+  const fixture = await remotePhone({ versions: [12, 12], durableVault: true, ...options,
+    async answer(method, owner, params) {
+      const early = await options.answer?.(method, owner, params);
+      if (early) return early;
+      if (method === "thread.history") return historyPage(owner, params.has(7) ? true : undefined);
+      const id = params.get(3), key = owner + " " + id;
+      if (method === "command.dispatch") {
+        const state = next.shift() ?? "queued";
+        if (state !== "refused") states.set(key, state === "lost" ? "queued" : state);
+        if (state === "lost" || state === "refused") throw new ReadError(WireErrorCode.ERR_PEER_DISCONNECTED);
+      } else if (method !== "command.receipt") return;
+      if (!states.has(key) || states.get(key) === "missing") throw new ReadError(WireErrorCode.ERR_INVALID_REQUEST);
+      return ownerAnswer(id, owner, states.get(key));
+    } });
+  const line = document.getElementById("receipt");
+  return { ...fixture, states, next, line,
+    held: () => [fixture.receipt()].flat().filter(Boolean),
+    sent: () => fixture.routed.filter(([method]) => method === "command.dispatch")
+      .map(([, owner, params]) => ({ owner, id: params.get(3), text: params.get(7).get(1), steer: params.get(7).get(25) === true })),
+    set: (item, state) => states.set((item.thread?.remote ?? item.owner) + " " + item.id, state),
+    async send(text, choice = "steer", state = "queued") {
+      next.splice(0, 1, state);
+      document.querySelector(`#delivery input[value=${choice}]`).click();
+      type(text);
+      document.getElementById("send").click();
+      await fixture.tick();
+    },
+    async boundary() {
+      fixture.push({ kind: "turn", turnId: "live", fresh: true });
+      await fixture.tick(500);
+    },
+    click: name => [...line.querySelectorAll("button")].find(node => node.textContent === name).click(),
+  };
+}
+
+it("steers after a queued reply and settles each receipt by its own id, in any order", async () => {
+  const { thread, tick, send, sent, held, set, boundary, line } = await queueingPhone();
+  thread("Task A").click();
+  await tick();
+  await send("Do this next", "queue");
+  expect(line.textContent).toContain("Queued on Laptop");
+  expect(type("Change course")).toBe(false);
+  await send("Change course", "steer");
+  expect(sent()).toEqual([
+    { owner: "remote-a", id: expect.any(String), text: "Do this next", steer: false },
+    { owner: "remote-a", id: expect.any(String), text: "Change course", steer: true },
+  ]);
+  const [first, second] = held();
+  expect(held().map(({ id, text, steer }) => ({ id, text, steer }))).toEqual([
+    { id: sent()[0].id, text: "Do this next", steer: undefined }, { id: sent()[1].id, text: "Change course", steer: true }]);
+  // The later reply is taken first.
+  set(second, "dispatched");
+  await boundary();
+  expect(held()).toEqual([first]);
+  expect(line.textContent).toBe("Sent");
+  await tick(4000);
+  expect(line.textContent).toContain("Queued on Laptop · Do this next");
+  set(first, "dispatched");
+  await boundary();
+  expect(held()).toEqual([]);
+  expect(sent()).toHaveLength(2);
+});
+
+it.each(["lost", "refused", "unsettled"])("sends nothing more after a reply whose delivery is unknown (%s)", async state => {
+  const { thread, tick, send, sent, held, line } = await queueingPhone();
+  thread("Task A").click();
+  await tick();
+  await send("First", "queue");
+  await send("Second", "steer", state);
+  expect(sent()).toHaveLength(2);
+  expect(line.textContent).toContain("Reply not confirmed");
+  expect(type("Third")).toBe(true);
+  document.getElementById("send").click();
+  await tick();
+  expect(sent()).toHaveLength(2);
+  expect(held().map(({ text }) => text)).toEqual(["First", "Second"]);
+});
+
+it("keeps a queued reply blocking on a new connection until its owner confirms it again", async () => {
+  let held;
+  const { thread, tick, send, sent, disconnect, line, held: receipts } = await queueingPhone({
+    answer: method => method === "command.receipt" ? held?.promise : undefined });
+  thread("Task A").click();
+  await tick();
+  await send("First", "queue");
+  const [{ id }] = sent();
+  held = Promise.withResolvers();
+  disconnect(ownerId);
+  await tick(3100);
+  expect(type("Second")).toBe(true);
+  expect(line.textContent).not.toBe("");
+  held.resolve(ownerAnswer(id, "remote-a", "queued"));
+  held = undefined;
+  await tick();
+  expect(sendBlocked()).toBe(false);
+  await send("Second");
+  expect(sent().map(({ text }) => text)).toEqual(["First", "Second"]);
+  expect(receipts()).toHaveLength(2);
+});
+
+it("returns only the failed one of two queued replies, and never over a newer draft", async () => {
+  const { thread, tick, send, sent, held, set, boundary, line, click } = await queueingPhone();
+  const editor = document.querySelector("footer textarea");
+  thread("Task A").click();
+  await tick();
+  await send("First", "queue");
+  await send("Second", "queue");
+  const [first, second] = held();
+  type("Newer");
+  set(first, "failed");
+  await boundary();
+  expect({ draft: editor.value, held: held(), blocked: sendBlocked() }).toEqual({ draft: "Newer", held: [first, second], blocked: true });
+  expect(line.textContent).toContain("Turn failed");
+  click("Resolve");
+  expect(line.querySelector("textarea").value).toBe("First");
+  expect([...line.querySelectorAll("button")].map(node => node.textContent)).not.toContain("Restore draft");
+  click("Clear local receipt");
+  await tick();
+  expect({ draft: editor.value, held: held(), blocked: sendBlocked() }).toEqual({ draft: "Newer", held: [second], blocked: false });
+  type("");
+  set(second, "failed");
+  await boundary();
+  expect({ draft: editor.value, held: held() }).toEqual({ draft: "Second", held: [] });
+  expect(sent()).toHaveLength(2);
+});
+
+it("takes another reply after a receipt from an older app version, once its owner confirms the queue entry", async () => {
+  const old = { id: "original", created: 1, text: "Older", device: phoneKey, host: ownerId,
+    thread: { id: "same", backend: "codex", title: "Task A", remote: "remote-a", state: "running", group: "Running" } };
+  const { thread, tick, send, sent, held, set, boundary } = await queueingPhone({ pending: old });
+  set(old, "queued");
+  thread("Task A").click();
+  await tick();
+  await send("Newer");
+  expect(held()).toEqual([old, expect.objectContaining({ text: "Newer" })]);
+  set(old, "dispatched");
+  await boundary();
+  // One receipt goes back to the form every version reads.
+  expect(held().map(({ text }) => text)).toEqual(["Newer"]);
+  expect(sent().map(({ text }) => text)).toEqual(["Newer"]);
+});
+
+it("checks again on Back when the owner's change arrived while Resolve was open", async () => {
+  const { thread, tick, send, held, set, invalidateThread, line, click } = await queueingPhone();
+  thread("Task A").click();
+  await tick();
+  await send("First", "queue", "lost");
+  const [first] = held();
+  click("Resolve");
+  set(first, "dispatched");
+  invalidateThread();
+  await tick(500);
+  expect(held()).toEqual([first]);
+  click("Back");
+  await tick();
+  expect({ held: held(), line: line.textContent }).toEqual({ held: [], line: "Sent" });
+});
+
+// The receipt is stored before the reply leaves. These stop it in between.
+async function stopBeforeDispatch(meanwhile, after, goes = ["First"]) {
+  // The draft is saved after the receipt and before the dispatch.
+  let gate, stored = false;
+  const phone = await queueingPhone({ write(action, data) {
+    if (action === "write") stored = data.includes("Second");
+    if (action === "writeLocal" && stored) return gate?.promise;
+  } });
+  phone.thread("Task A").click();
+  await phone.tick();
+  await phone.send("First", "queue");
+  gate = Promise.withResolvers();
+  await phone.send("Second", "queue");
+  expect(phone.held().map(({ text }) => text)).toEqual(["First", "Second"]);
+  await meanwhile(phone);
+  gate.resolve();
+  gate = undefined;
+  await phone.tick();
+  await after?.();
+  await phone.tick(500);
+  expect(phone.sent().map(({ text }) => text)).toEqual(goes);
+  return phone;
+}
+it("says that a stopped reply was not sent when a newer draft keeps it from going back", async () => {
+  const { line, held, click, tick } = await stopBeforeDispatch(async ({ setAccess }) => {
+    type("Newer");
+    await setAccess([3, 7]);
+    await setAccess([7, 7]);
+  });
+  expect(document.querySelector("footer textarea").value).toBe("Newer");
+  expect(held().map(({ text }) => text)).toEqual(["First", "Second"]);
+  expect(line.textContent).toContain("Not sent");
+  click("Resolve");
+  expect(line.textContent).toContain("This reply was not sent.");
+  expect(line.textContent).not.toContain("may have arrived");
+  click("Clear local receipt");
+  await tick();
+  expect(held().map(({ text }) => text)).toEqual(["First"]);
+  expect(sendBlocked()).toBe(false);
+});
+
+it("keeps one copy of a reply when the operator leaves just before it goes out", async () => {
+  const digest = Promise.withResolvers();
+  const { sent, held, thread, tick } = await stopBeforeDispatch(async ({ tick }) => {
+    // The dispatch hashes its request last. Leave during that.
+    vi.spyOn(crypto.subtle, "digest").mockImplementation(async (_, bytes) => {
+      await digest.promise;
+      return Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer;
+    });
+    await tick();
+  }, async () => {
+    back();
+    digest.resolve();
+    // Leaving does not take it back.
+  }, ["First", "Second"]);
+  thread("Task A").click();
+  await tick(500);
+  const copies = [document.querySelector("footer textarea").value, ...held().map(({ text }) => text)].filter(text => text === "Second");
+  expect({ copies, sent: sent().length }).toEqual({ copies: ["Second"], sent: 2 });
+});
+
+it("keeps checking after the iPhone's clock is set back", async () => {
+  const { thread, tick, send, held, set, invalidateThread } = await queueingPhone();
+  thread("Task A").click();
+  await tick();
+  await send("First", "queue");
+  await send("Second", "queue");
+  invalidateThread();
+  await tick(400);
+  vi.setSystemTime(Date.now() - 600_000);
+  for (const item of held()) set(item, "dispatched");
+  invalidateThread();
+  await tick(1200);
+  expect(held()).toEqual([]);
+});
+
+it("lists one dashboard notice for a thread with several held replies", async () => {
+  const { thread, main, tick, send } = await queueingPhone();
+  thread("Task A").click();
+  await tick();
+  await send("First", "queue");
+  await send("Second", "queue");
+  back();
+  await tick();
+  expect([...main.querySelectorAll("button")].map(node => node.textContent).filter(text => text.startsWith("Check delivery")))
+    .toEqual(["Check delivery · Laptop · Task A · 2 replies"]);
+});
+
+it("counts every queued reply in the thread against the Keychain limit", async () => {
+  const text = "λ".repeat(8192);
+  const { thread, tick, send, sent, held, line } = await queueingPhone();
+  thread("Task A").click();
+  await tick();
+  for (let i = 0; i < 7; i++) await send(text, "queue");
+  const before = held();
+  expect(before).toHaveLength(7);
+  await send(text, "queue");
+  expect(held()).toEqual(before);
+  expect(new TextEncoder().encode(JSON.stringify(held())).length).toBeLessThanOrEqual(131072);
+  expect(sent()).toHaveLength(7);
+  expect(line.textContent).toContain("Nothing was sent");
+  expect(document.querySelector("footer textarea").value).toBe(text);
+});
+
+it("does not trust an earlier queued answer after the owner withdraws and restores access", async () => {
+  let held;
+  const { thread, tick, send, sent, setAccess } = await queueingPhone({
+    answer: method => method === "command.receipt" ? held?.promise : undefined });
+  thread("Task A").click();
+  await tick();
+  await send("First", "queue");
+  expect(type("Second")).toBe(false);
+  await setAccess([3, 7]);
+  expect({ readOnly: readOnly(), blocked: sendBlocked() }).toEqual({ readOnly: true, blocked: true });
+  held = Promise.withResolvers();
+  await setAccess([7, 7]);
+  // The owner has not answered since. What it queued may have moved.
+  expect({ readOnly: readOnly(), blocked: sendBlocked() }).toEqual({ readOnly: false, blocked: true });
+  held.resolve(ownerAnswer(sent()[0].id, "remote-a", "queued"));
+  await tick();
+  expect(sendBlocked()).toBe(false);
+  expect(sent()).toHaveLength(1);
+});
+
+it("refuses to store a reply past one whose delivery is unknown, whatever the page believes", async () => {
+  const { PendingReplies } = await import("../apps/ios/pending-replies");
+  let stored = "";
+  const host = { id: ownerId, device: phoneKey };
+  const store = new PendingReplies(host, async (action, _slot, data) => action === "write" ? stored = data : stored);
+  const reply = (id, remote) => ({ id, created: 1, text: id, device: phoneKey, host: ownerId, thread: { id: "same", backend: "codex", title: "Task", remote } });
+  await store.read();
+  await store.change(reply("first", "remote-a"), "hold", new Set());
+  const before = stored;
+  await expect(store.change(reply("second", "remote-a"), "hold", new Set())).rejects.toThrow("Reply receipt changed");
+  await expect(store.change(reply("first", "remote-a"), "hold", new Set(["first"]))).rejects.toThrow("Reply receipt changed");
+  expect(stored).toBe(before);
+  await store.change(reply("second", "remote-a"), "hold", new Set(["first"]));
+  // The same request ID on another computer is another receipt.
+  await store.change(reply("first", "remote-b"), "hold", new Set());
+  await store.change(reply("first", "remote-a"), "release");
+  expect(JSON.parse(stored).map(({ id, thread }) => [thread.remote, id])).toEqual([["remote-a", "second"], ["remote-b", "first"]]);
+});
+
+// Model: two owners with the same thread id, each answering for its own
+// requests. The phone's knowledge is a list per owner. A recheck replaces what
+// it knew with what the owner now says, oldest first. Taken from the promises:
+// Send is open exactly when there is a draft and every held reply was confirmed
+// queued; a receipt leaves the Keychain only when its own owner took it or its
+// text went back to an empty composer; and a tap dispatches once.
+const queuedStep = fc.oneof(
+  { weight: 5, arbitrary: fc.record({ op: fc.constant("send"), choice: fc.constantFrom("steer", "queue"),
+    answer: fc.constantFrom("queued", "queued", "queued", "dispatched", "failed", "lost", "refused") }) },
+  { weight: 4, arbitrary: fc.record({ op: fc.constant("owner"), nth: fc.nat(3),
+    state: fc.constantFrom("dispatched", "dispatched", "failed", "cancelled", "queued", "missing") }) },
+  { weight: 2, arbitrary: fc.constant({ op: "draft" }) },
+  { weight: 3, arbitrary: fc.constant({ op: "boundary" }) },
+  { weight: 1, arbitrary: fc.constant({ op: "reconnect" }) },
+  { weight: 1, arbitrary: fc.constant({ op: "switch" }) },
+);
+async function replayQueued(steps) {
+  dom?.window.close();
+  vi.resetModules();
+  const phone = await queueingPhone();
+  const names = ["Task A", "Task B"], owners = ["remote-a", "remote-b"];
+  const editor = document.querySelector("footer textarea");
+  const model = owners.map(() => ({ draft: "", held: [] }));
+  let at = 0, words = 0, taps = 0;
+  const heard = ({ held }, item) => {
+    const box = model[at];
+    if (item.owner === "dispatched") held.splice(held.indexOf(item), 1);
+    else if (["failed", "cancelled"].includes(item.owner) && !box.draft) {
+      box.draft = item.text;
+      held.splice(held.indexOf(item), 1);
+    } else item.known = item.owner === "queued";
+  };
+  const recheck = () => { for (const item of [...model[at].held]) heard(model[at], item); };
+  phone.thread(names[at]).click();
+  await phone.tick();
+  for (const step of steps) {
+    const box = model[at];
+    if (step.op === "draft") type(box.draft = "Draft " + ++words);
+    else if (step.op === "send") {
+      const text = "Reply " + ++words, open = box.held.every(item => item.known);
+      const before = phone.sent().length;
+      await phone.send(text, step.choice, step.answer);
+      box.draft = text;
+      expect({ step, sent: phone.sent().length - before }).toEqual({ step, sent: open ? 1 : 0 });
+      if (open) {
+        taps++;
+        const last = phone.sent().at(-1);
+        expect(last).toMatchObject({ owner: owners[at], text, steer: step.choice === "steer" });
+        box.draft = "";
+        const item = { id: last.id, text, known: false,
+          owner: step.answer === "lost" ? "queued" : step.answer === "refused" ? "missing" : step.answer };
+        box.held.push(item);
+        if (step.answer !== "lost") heard(box, item);
+      }
+    } else if (step.op === "owner") {
+      const item = box.held[step.nth];
+      // An owner never runs a request it has no record of.
+      if (item && item.owner !== "missing" && item.owner !== "failed" && item.owner !== "cancelled") {
+        item.owner = step.state;
+        phone.set({ id: item.id, owner: owners[at] }, step.state);
+      }
+    } else if (step.op === "boundary") {
+      // A manual check also covers a reply whose delivery is unknown.
+      const button = [...phone.line.querySelectorAll("button")].find(node => node.textContent === "Check delivery");
+      if (button) button.click();
+      else await phone.boundary();
+      recheck();
+    } else if (step.op === "reconnect") {
+      phone.disconnect(ownerId);
+      await phone.tick(3100);
+      recheck();
+    } else {
+      back();
+      await phone.tick();
+      at = 1 - at;
+      phone.thread(names[at]).click();
+      await phone.tick(500);
+      recheck();
+    }
+    await phone.tick(500);
+    const now = model[at];
+    expect({ step, draft: editor.value, blocked: sendBlocked(), held: phone.held().map(item => [item.thread.remote, item.id]).sort() })
+      .toEqual({ step, draft: now.draft, blocked: !now.draft || !now.held.every(item => item.known),
+        held: model.flatMap(({ held }, i) => held.map(item => [owners[i], item.id])).sort() });
+    if (!now.held.every(item => item.known)) expect(phone.line.textContent).not.toBe("");
+    expect(phone.sent()).toHaveLength(taps);
+    expect(new Set(phone.sent().map(({ id }) => id)).size).toBe(taps);
+    for (const [method, owner, params] of phone.routed) {
+      if (method === "command.receipt") expect(phone.sent()).toContainEqual(expect.objectContaining({ owner, id: params.get(3) }));
+    }
+  }
+}
+it("models several queued replies on two computers against their owners' answers", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(queuedStep, { minLength: 6, maxLength: 24, size: "max" }), replayQueued),
+    { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+});
+
+// DST with faults: the Keychain write, each dispatch and each receipt lookup
+// settle in any order, a Keychain write can fail, and the owner can drop the
+// link, go away behind a live gateway, or withdraw and restore access while
+// they are out. Promises: nothing is sent past a reply unless its owner said
+// "queued" to a question asked since the last break; a reply leaves at most
+// once and only with its receipt stored; no tapped text is lost; and once quiet
+// every held reply was asked about again and Send says exactly that.
+const faultStep = fc.oneof(
+  { weight: 5, arbitrary: fc.record({ op: fc.constant("send"), choice: fc.constantFrom("steer", "queue"),
+    answer: fc.constantFrom("queued", "queued", "queued", "dispatched", "failed", "lost", "refused") }) },
+  { weight: 2, arbitrary: fc.constant({ op: "type" }) },
+  { weight: 3, arbitrary: fc.record({ op: fc.constant("owner"), nth: fc.nat(2), state: fc.constantFrom("dispatched", "failed", "missing") }) },
+  { weight: 6, arbitrary: fc.constant({ op: "step" }) },
+  { weight: 2, arbitrary: fc.constant({ op: "settle" }) },
+  { weight: 2, arbitrary: fc.constant({ op: "refresh" }) },
+  { weight: 1, arbitrary: fc.constant({ op: "check" }) },
+  { weight: 1, arbitrary: fc.constant({ op: "resolve" }) },
+  { weight: 1, arbitrary: fc.constant({ op: "keychain" }) },
+  { weight: 2, arbitrary: fc.constant({ op: "link" }) },
+  // Long enough to reconnect while an await is still out.
+  { weight: 1, arbitrary: fc.constant({ op: "wait" }) },
+  { weight: 3, arbitrary: fc.record({ op: fc.constant("away"), away: fc.boolean() }) },
+  { weight: 3, arbitrary: fc.record({ op: fc.constant("access"), access: fc.constantFrom(3, 7) }) },
+);
+async function replayFaults(steps, scheduler) {
+  dom?.window.close();
+  vi.resetModules();
+  const owner = new Map(), sent = new Map(), heard = new Map(), tapped = new Set(), wrong = [];
+  let next = "queued", epoch = 0, away = false, access = 7, broken = false, words = 0, taps = 0, receipts = () => [];
+  const known = id => heard.get(id)?.epoch === epoch && heard.get(id).state === "queued";
+  // An answer to a dead connection never replaces what a newer one heard.
+  const hear = (id, asked, state) => { if (asked >= (heard.get(id)?.epoch ?? 0)) heard.set(id, { epoch: asked, state }); };
+  const fixture = await remotePhone({ versions: [12, 12], durableVault: true,
+    async write(action) {
+      await scheduler.schedule(Promise.resolve(), action);
+      if (action === "write" && broken) {
+        broken = false;
+        throw new Error("storage-error");
+      }
+    },
+    async answer(method, to, params) {
+      if (away) throw new ReadError(WireErrorCode.ERR_PEER_OFFLINE);
+      if (method === "thread.history") return historyPage(to, params.has(7) ? true : undefined);
+      if (!method.startsWith("command.")) return;
+      const id = params.get(3), asked = epoch;
+      let state;
+      if (method === "command.dispatch") {
+        const held = receipts();
+        // Collected, because the page catches what a read throws.
+        if (sent.has(id)) wrong.push("sent twice");
+        if (!held.some(item => item.id === id)) wrong.push("sent without a receipt");
+        for (const item of held) if (item.id !== id && !known(item.id)) wrong.push("sent past " + item.text);
+        state = next;
+        sent.set(id, params.get(7).get(1));
+        owner.set(id, state === "lost" ? "queued" : state === "refused" ? "missing" : state);
+      }
+      await scheduler.schedule(Promise.resolve(), method);
+      // A request that never arrived is unknown to its owner.
+      state ??= owner.get(id) ?? "missing";
+      if (state === "missing" || state === "lost" || state === "refused") {
+        hear(id, asked, "unknown");
+        throw new ReadError(WireErrorCode.ERR_PEER_DISCONNECTED);
+      }
+      hear(id, asked, state);
+      return ownerAnswer(id, to, state);
+    } });
+  receipts = () => [fixture.receipt()].flat().filter(Boolean);
+  const { thread, tick, setAccess, invalidate, disconnect } = fixture;
+  const line = document.getElementById("receipt"), editor = document.querySelector("footer textarea");
+  let dropped = false;
+  const grant = async next => {
+    // The gateway tells a dashboard that is connected. This fixture cannot
+    // keep a change for one that is still on its way back.
+    if (dropped) {
+      await drain();
+      await tick(32000);
+      await drain();
+    }
+    dropped = false;
+    epoch++;
+    await setAccess([access = next, 7]);
+  };
+  const drain = async () => {
+    for (let round = 0; round < 60; round++) {
+      while (scheduler.count()) {
+        await scheduler.waitOne();
+        await tick();
+      }
+      await tick(1100);
+      if (!scheduler.count()) return;
+    }
+  };
+  const write = text => {
+    // The operator replaces what the composer shows on purpose.
+    tapped.delete(editor.value);
+    type(text);
+  };
+  const check = step => {
+    expect({ step, wrong }).toEqual({ step, wrong: [] });
+    if (!sendBlocked()) expect({ step, open: receipts().filter(({ id }) => !known(id)) }).toEqual({ step, open: [] });
+    expect(sent.size).toBeLessThanOrEqual(taps);
+    for (const text of tapped) {
+      const kept = editor.value === text || receipts().some(item => item.text === text)
+        || [...sent].some(([id, value]) => value === text && ["queued", "dispatched"].includes(owner.get(id)));
+      expect({ step, text, kept }).toEqual({ step, text, kept: true });
+    }
+  };
+  thread("Task A").click();
+  await drain();
+  for (const step of steps) {
+    if (step.op === "type") write("Draft " + ++words);
+    else if (step.op === "send") {
+      const text = "Reply " + ++words;
+      write(text);
+      document.querySelector(`#delivery input[value=${step.choice}]`).click();
+      next = step.answer;
+      const blocked = sendBlocked();
+      document.getElementById("send").click();
+      if (!blocked) {
+        taps++;
+        tapped.add(text);
+      }
+    } else if (step.op === "owner") {
+      const id = receipts()[step.nth]?.id;
+      if (owner.get(id) === "queued") owner.set(id, step.state);
+    } else if (step.op === "step") {
+      if (scheduler.count()) await scheduler.waitOne();
+    } else if (step.op === "settle") await drain();
+    else if (step.op === "refresh") {
+      invalidate();
+      await tick(400);
+    } else if (step.op === "check" || step.op === "resolve") {
+      const click = name => [...line.querySelectorAll("button")].find(node => node.textContent === name)?.click();
+      if (step.op === "check") click("Check delivery");
+      else {
+        click("Resolve");
+        click("Restore draft");
+        click("Back");
+      }
+    } else if (step.op === "keychain") broken = true;
+    else if (step.op === "wait") await tick(3100);
+    else if (step.op === "link") {
+      epoch++;
+      dropped = true;
+      disconnect(ownerId);
+    } else if (step.op === "away" && step.away !== away) {
+      away = step.away;
+      epoch++;
+      if (away) invalidate();
+      await tick(away ? 400 : 32000);
+    } else if (step.op === "access" && step.access !== access) await grant(step.access);
+    await tick();
+    check(step);
+  }
+  broken = false;
+  if (away) epoch++;
+  away = false;
+  if (access !== 7) await grant(7);
+  await tick(32000);
+  await drain();
+  check("quiet");
+  const held = receipts();
+  expect({ asked: held.map(({ id }) => heard.get(id)?.epoch) }).toEqual({ asked: held.map(() => epoch) });
+  expect({ readOnly: readOnly(), blocked: sendBlocked(), line: line.textContent }).toEqual({
+    readOnly: false,
+    blocked: !editor.value || !held.every(({ id }) => known(id)), line: held.length ? expect.stringMatching(/[^…]$/) : expect.not.stringMatching(/…$/) });
+}
+it("sends nothing on a stale confirmation while links, access, owners and the Keychain fail", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(faultStep, { minLength: 6, maxLength: 24, size: "max" }), fc.scheduler(), replayFaults),
+    { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+});
+
+// Pinned walks, awaits released in the order they started. Each one failed
+// before its fix: a reply sent past a confirmation that ended while its own
+// receipt was being saved; an answer to a question from before an access change
+// that opened Send after it; and an owner that came back from being away.
+const queuedReply = { op: "send", choice: "queue", answer: "queued" };
+it.each([
+  ["access changes while the next receipt is being saved", [
+    queuedReply, { op: "settle" }, queuedReply, { op: "access", access: 3 }, { op: "access", access: 7 }, { op: "settle" }]],
+  ["the link drops while the next receipt is being saved", [
+    queuedReply, { op: "settle" }, queuedReply, { op: "link" }, { op: "wait" }, { op: "settle" }]],
+  ["a lookup from before an access change answers after it", [
+    queuedReply, { op: "settle" }, { op: "refresh" }, { op: "access", access: 3 }, { op: "access", access: 7 }, { op: "type" }, { op: "step" }]],
+  ["the owner was away behind a live gateway", [
+    queuedReply, { op: "settle" }, { op: "type" }, { op: "away", away: true }, { op: "away", away: false }]],
+])("asks again before it sends more when %s", async (_, steps) => {
+  await replayFaults(steps, inOrder());
+});
+
+// Cost: a refresh follows each change of a busy thread. The lookups of a whole
+// turn must follow its refreshes, not refreshes times queued replies.
+it.each([1, 4, 8].flatMap(replies => [20, 40].map(refreshes => [replies, refreshes])))(
+  "bounds receipt lookups for %i queued replies over %i refreshes", async (replies, refreshes) => {
+    const { thread, tick, send, routed, invalidateThread, held, set } = await queueingPhone();
+    thread("Task A").click();
+    await tick();
+    for (let i = 0; i < replies; i++) await send("Reply " + i, "queue");
+    routed.length = 0;
+    for (let i = 0; i < refreshes; i++) {
+      invalidateThread();
+      await tick(400);
+    }
+    const count = method => routed.filter(([name]) => name === method).length;
+    expect(count("thread.history")).toBe(refreshes);
+    expect(count("command.receipt")).toBeLessThanOrEqual(2 * refreshes + replies);
+    // The last change is still noticed when nothing else follows it.
+    for (const item of held()) set(item, "dispatched");
+    invalidateThread();
+    await tick(400 * (replies + 1));
+    expect(held()).toEqual([]);
+  });
+
+// Found at 300 runs: Restore draft puts the text back, and the operator types
+// over it while its receipt is still being cleared. That is their choice.
+it("lets the operator replace a draft they restored before its receipt clears", async () => {
+  await replayViews([
+    { op: "reply", text: "Reply", now: "dispatched", later: "dispatched" }, { op: "step" }, { op: "open", index: 0 }, { op: "settle" },
+    { op: "resolve" }, { op: "type", text: "λ😀 two" }, { op: "settle" },
+  ], inOrder());
 });
 
 // The iOS keyboard shrinks the visual viewport, not the window. Both the
@@ -5759,6 +6548,17 @@ it("disambiguates colliding remote computer names across paired gateways and avo
   expect(afterDropTexts.join(" ")).not.toMatch(rawLeak);
   const afterDropFolded = afterDropTexts.map(t => t.toLowerCase());
   expect(new Set(afterDropFolded).size).toBe(afterDropFolded.length);
+
+  // A computer that never had a usable name leaves nothing to retain. It still gets words of its own.
+  picker.value = unnamedOnA;
+  picker.onchange();
+  await tick();
+  const lastRows = [droppedRowsA[0]];
+  follow.mock.calls[0][1].batch(tuple(1, 1, 2, [tuple(new Uint8Array(32).fill(3),
+    lastRows.map(r => tuple(r.get(1), "codex", r.get(2).get(1))), lastRows,
+    tuple([tuple(localA, "included")], 90, localA, "Studio Mini"))], undefined, 9));
+  await tick();
+  expect(picker.selectedOptions[0].text).toBe("Unknown computer");
 });
 
 it("scaling: single-row live dashboard updates mutate O(1) DOM row nodes independent of list size", async () => {

@@ -13,7 +13,7 @@ import { ThreadDependencyCoordinator } from "../app-server/thread-dependency-coo
 import { invalidatePeerActiveDependencies, type ThreadDependenciesFederationRuntime } from "../app-server/thread-dependencies-federation";
 import { OperatorRequestOwner } from "../app-server/thread-dependency-operator-request-owner";
 import {
-  PEER_CALL_GAP_MS, PEER_CALL_RETRY_MS, PeerCalls, threadsWithOperatorRequests,
+  PEER_CALL_GAP_MS, PEER_CALL_RETRY_MS, PeerCalls, setOperatorRequestScope, threadsWithOperatorRequests,
 } from "../app-server/thread-dependency-operator-requests";
 import { createSimulatedClock, dstRunCount } from "./helpers/dst-kit";
 import { MemoryThreadDependencyStore } from "./helpers/memory-thread-dependency-store";
@@ -392,6 +392,38 @@ describe("requests to the operator between two machines", () => {
   });
 });
 
+it("lists peers once for one read of the rows, however many prerequisites are held on them", () => {
+  let listings = 0;
+  const owner = new OperatorRequestOwner({
+    runtime: () => ({
+      connectedPeerTargets: () => {
+        listings += 1;
+        return [{ target: TANK, capabilities: [...BASE, THREAD_DEPENDENCY_REQUESTS_FEDERATION_CAPABILITY] }];
+      },
+      remoteTargetSupportsCapability: () => true, remoteBackend: () => ({}),
+    }),
+    localInstanceId: () => "rail", active: () => [], current: () => undefined,
+    todos: () => ({ findByDependency: () => undefined, syncDependencyHoldCards: () => undefined }),
+    placement: async () => ({}), publish: async () => undefined, warn: () => undefined,
+  } as ConstructorParameters<typeof OperatorRequestOwner>[0]);
+  const held = (count: number, target?: FederationRemoteTarget) => Array.from({ length: count }, (_, index) => ({
+    backend: "codex", threadId: `rail-${index}`,
+    condition: { backend: "codex" as const, threadId: `worker-${index}`, when: "marked_done" as const, ...target ? { target } : {} },
+  }));
+  const cost = (rows: ReturnType<typeof held>) => {
+    listings = 0;
+    setOperatorRequestScope(() => owner.scope());
+    try {
+      return { rows: threadsWithOperatorRequests(rows).length, listings };
+    } finally {
+      setOperatorRequestScope(undefined);
+    }
+  };
+  // The peer shows the first ones on its own threads, so no row here does.
+  expect([25, 50, 100].map((count) => cost(held(count, TANK)))).toEqual(Array(3).fill({ rows: 0, listings: 1 }));
+  expect(cost(held(100))).toEqual({ rows: 100, listings: 0 });
+});
+
 describe("calls to one peer", () => {
   function createCalls(answers: boolean[]) {
     const waits: Array<{ ms: number; task: () => void }> = [];
@@ -442,5 +474,150 @@ describe("calls to one peer", () => {
     forgotten.calls.forget("rail");
     expect(await forgotten.retry()).toBeUndefined();
     expect([answered.made(), away.made(), forgotten.made()]).toEqual([2, 1, 1]);
+  });
+
+  it("end with the owner, whatever is still out or waiting", async () => {
+    const step = fc.oneof(
+      { weight: 3, arbitrary: fc.record({ kind: fc.constant("request" as const), peer: fc.constantFrom("rail", "tank") }) },
+      { weight: 3, arbitrary: fc.record({ kind: fc.constant("answer" as const), answered: fc.boolean() }) },
+      { weight: 2, arbitrary: fc.record({ kind: fc.constant("timer" as const) }) },
+    );
+    await fc.assert(fc.asyncProperty(fc.array(step, { maxLength: 12 }), fc.array(step, { maxLength: 12 }), async (before, after) => {
+      let running = true;
+      let made = 0;
+      const out: Array<(answered: boolean) => void> = [];
+      const timers = new Set<{ ms: number; task: () => void }>();
+      const rejections: unknown[] = [];
+      const requests: Promise<unknown>[] = [];
+      const calls = new PeerCalls({
+        call: () => { made += 1; return new Promise((resolve) => { out.push(resolve); }); },
+        // As `getDesktopFederationRuntime` does once the owner disposed of it.
+        connected: () => { if (!running) throw new Error("The runtime is gone"); return true; },
+        later: (ms, task) => {
+          const timer = { ms, task };
+          timers.add(timer);
+          return () => { timers.delete(timer); };
+        },
+      });
+      const take = async (each: (typeof before)[number]) => {
+        if (each.kind === "request") requests.push(calls.request(each.peer).catch((error: unknown) => rejections.push(error)));
+        else if (each.kind === "answer") out.shift()?.(each.answered);
+        else for (const timer of [...timers].slice(0, 1)) { timers.delete(timer); timer.task(); }
+        await new Promise<void>((resolve) => { setImmediate(resolve); });
+      };
+      for (const each of before) await take(each);
+      const standing = made;
+      calls.stop();
+      running = false;
+      for (const each of after) await take(each);
+      while (out.length) await take({ kind: "answer", answered: false });
+      expect([...timers].filter(({ ms }) => ms !== PEER_CALL_GAP_MS), "no retry outlives the owner").toEqual([]);
+      while (timers.size) await take({ kind: "timer" });
+      await Promise.all(requests);
+      expect(rejections).toEqual([]);
+      expect(made, "no call starts after the owner").toBe(standing);
+    }), { numRuns: 100, examples: [
+      // The crash: a read is out when the runtime goes away, and its peer never answers.
+      [[{ kind: "request", peer: "rail" }], [{ kind: "answer", answered: false }]],
+    ] });
+  });
+});
+
+/*
+ * Rule: the owner disposes its Federation runtime before its app server.
+ * Once stopped, an `OperatorRequestOwner` never reads that runtime again,
+ * wherever a call to a peer was, and rows still read what it last knew.
+ */
+describe("an owner that shuts down", () => {
+  type Step = "hint" | "refresh" | "event" | "revoke" | "connect" | "answer" | "refuse" | "time";
+  const step = fc.constantFrom<Step>("hint", "refresh", "event", "revoke", "connect", "answer", "refuse", "time");
+
+  async function replay(before: Step[], after: Step[]) {
+    let gone = false;
+    const waits: Array<() => void> = [];
+    const calls: Array<PromiseWithResolvers<{ dependencies: ThreadDependency[] }>> = [];
+    const rejections: unknown[] = [];
+    const rejected = (error: unknown) => { rejections.push(error); };
+    process.on("unhandledRejection", rejected);
+    const live = <T>(value: T): T => {
+      if (gone) throw new Error("The Federation runtime is disposed.");
+      return value;
+    };
+    const runtime: ThreadDependenciesFederationRuntime = {
+      connectedPeerTargets: () => live([{ target: RAIL, capabilities: [...BASE, THREAD_DEPENDENCY_REQUESTS_FEDERATION_CAPABILITY] }]),
+      remoteTargetSupportsCapability: () => live(true),
+      remoteBackend: () => live({ manageThreadDependencies: () => {
+        const call = Promise.withResolvers<{ dependencies: ThreadDependency[] }>();
+        calls.push(call);
+        return call.promise;
+      } }),
+    };
+    const held = (heldAt: number, instanceId: string): ThreadDependency => {
+      const condition = { backend: "codex" as const, threadId: "worker", when: "marked_done" as const, target: { scope: "remote" as const, instanceId } };
+      return {
+        id: "wait", backend: "codex", threadId: "waiter", mode: "all", status: "waiting", createdAt: 1, updatedAt: heldAt, conditions: [condition],
+        evidence: [{ condition, state: "waiting", reason: "held", observedAt: heldAt,
+          hold: { note: "Look", blockedOn: "operator", heldBy: "agent:codex", heldAt } }],
+      } as unknown as ThreadDependency;
+    };
+    const owner = new OperatorRequestOwner({
+      runtime: () => live(runtime), localInstanceId: () => live("tank"), active: () => [], current: () => undefined,
+      todos: () => ({ findByDependency: () => undefined, syncDependencyHoldCards: () => undefined }),
+      placement: async () => ({}), publish: async () => undefined, warn: () => undefined,
+      later: (_ms, task) => {
+        waits.push(task);
+        return () => { const at = waits.indexOf(task); if (at >= 0) waits.splice(at, 1); };
+      },
+    });
+    owner.seed([]);
+    let holds = 0;
+    const settle = async () => { for (let turn = 0; turn < 3; turn += 1) await new Promise<void>((resolve) => { setImmediate(resolve); }); };
+    const take = async (kind: Step) => {
+      if (kind === "hint") void owner.dependencyChanged(held(++holds, "rail"));
+      else if (kind === "refresh") void owner.refresh("rail");
+      else if (kind === "event") {
+        owner.handlePeerEvent({ backend: "codex", federationTarget: RAIL,
+          notification: { method: "thread/dependencies/updated", params: { threadId: "waiter", dependencyId: "wait" } } });
+      } else if (kind === "revoke") void owner.peerRevoked("rail");
+      else if (kind === "connect") void owner.peerConnected("rail");
+      else if (kind === "answer") calls.shift()?.resolve({ dependencies: [held(++holds, "tank")] });
+      else if (kind === "refuse") calls.shift()?.reject(new Error("closed"));
+      else for (const wait of waits.splice(0)) wait();
+      await settle();
+    };
+    const rows = () => ({ shown: owner.scope().shownByPeer("rail"), held: owner.scope().threadsHeldByPeers(), asked: owner.scope().requests() });
+    try {
+      for (const next of before) await take(next);
+      const known = rows();
+      owner.stop();
+      gone = true;
+      // Closing the app server stops it again.
+      owner.stop();
+      const open = calls.length;
+      expect(rows()).toEqual(known);
+      // Closing the sockets refuses every call that was still open.
+      for (const next of [...after, ...Array.from({ length: open }, () => "refuse" as const), "time" as const, "time" as const]) await take(next);
+      expect(calls).toHaveLength(0);
+      expect(waits).toHaveLength(0);
+      rows();
+      expect(rejections).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", rejected);
+    }
+  }
+
+  it.each<[string, Step[]]>([
+    ["a call is open", ["connect"]],
+    ["a hint is open", ["hint"]],
+    ["a retry waits", ["connect", "refuse"]],
+    ["another change waits for the open call", ["connect", "refresh"]],
+    ["it knows of a request", ["connect", "answer"]],
+  ])("leaves the runtime alone when %s", async (_, before) => {
+    await replay(before, []);
+  });
+
+  it("leaves the runtime alone at any moment", async () => {
+    await fc.assert(fc.asyncProperty(fc.array(step, { maxLength: 8, size: "max" }), fc.array(step, { maxLength: 4 }), replay),
+      { numRuns: dstRunCount(20) });
   });
 });

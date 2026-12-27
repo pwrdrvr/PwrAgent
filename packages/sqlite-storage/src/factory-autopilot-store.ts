@@ -73,6 +73,15 @@ export class SqliteFactoryAutopilotStore implements FactoryAutopilotStore {
     return rows.map((row) => JSON.parse(row.run_json) as FactoryRun);
   }
 
+  listRunsUpdatedSince(projectKey: string, sinceMs: number): FactoryRun[] {
+    const rows = this.state.raw.prepare(`
+      SELECT run_json FROM factory_autopilot_runs
+      WHERE project_key = ? AND updated_at >= ?
+      ORDER BY updated_at DESC
+    `).all(projectKey, sinceMs) as Array<{ run_json: string }>;
+    return rows.map((row) => JSON.parse(row.run_json) as FactoryRun);
+  }
+
   listRunsByPrNumber(prNumber: number, limit = 50, repository?: string): FactoryRun[] {
     if (repository) {
       // Scope before LIMIT. Another repository can have hundreds of newer PRs with the same number.

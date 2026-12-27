@@ -1,5 +1,6 @@
 import type { FederationRemoteTarget } from "./contracts/federation";
 import type { AppServerBackendKind } from "./contracts/normalized-app-server";
+import { factoryDailyLimitSources } from "./factory-budget";
 
 export const factorySetupGrants = [
   "track_project", "pr_late", "route_jev", "observe_merge", "open_ready_pr", "repair_push", "semi_auto",
@@ -258,10 +259,6 @@ export interface SetupSpendingIssue {
   grant?: FactorySetupGrant;
 }
 
-const spendLimitSources: Record<FactorySetupSpending["limits"][number]["source"], string> = {
-  repository: "repository policy", machine: "this machine", fleet: "the fleet share", default: "PwrAgent’s default",
-};
-
 /** The ledger rounds a finer limit down. */
 const limitMicros = (usd: number) => spendMicros(usd) ?? Math.floor(usd * 1_000_000);
 
@@ -286,7 +283,7 @@ function overDailyLimit(
 ) {
   const source = spending.limits.find((entry) => entry.usd === limit)?.source;
   return (current ? "The current maximum of " : "") + formatSpendUsd(usd) + " per " + unit
-    + " exceeds " + formatSpendUsd(limit) + " per day" + (source ? " (set by " + spendLimitSources[source] + ")" : "") + "."
+    + " exceeds " + formatSpendUsd(limit) + " per day" + (source ? " (set by " + factoryDailyLimitSources[source] + ")" : "") + "."
     + (current ? "" : " Enter " + formatSpendUsd(enter) + " or less" + purpose + ".");
 }
 

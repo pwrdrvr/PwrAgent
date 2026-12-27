@@ -5,13 +5,26 @@ import { WireErrorCode, type DetCbor } from "../../packages/shared/src/contracts
 import { fields, ReadError, tuple, type openViewer } from "../../packages/federation/relay/viewer";
 import { age, type Computer, type Thread } from "./dashboard";
 import { failureSpacing, hex, type InboxCoverage, type InboxItem, type InboxReads, type InboxRoute } from "./inbox-reads";
-import { decodeTodos, refusalText, renderTodoCard } from "./todos";
+import { grow } from "./composer";
+import type { Said } from "./toast";
+import { decodeTodos, refusalText } from "./todos";
+import { renderTodoCard } from "./todo-card";
 
 type Viewer = Awaited<ReturnType<typeof openViewer>>;
 
 type Answers = Map<string, { values: string[]; text?: string }>;
+type RequestField = NonNullable<InboxReply<"item">["request"]>["fields"][number];
+/** What was filled in and not sent, by item. Only in memory, and never a secret. */
+const unsent = new Map<string, InboxReturn>();
+const unsentKey = ({ owner, item }: InboxReturn) => JSON.stringify([owner, item.key]);
 /** An open item, with what was filled in for the request that was read. */
-export type InboxReturn = { owner: string; item: InboxItem["item"]; digest?: string; answers: Answers };
+export type InboxReturn = { owner: string; item: InboxItem["item"]; answers: Answers;
+  /** The questions as they were asked. An answer stays only with the same question. */
+  asked?: Map<string, string>;
+  /** The request that was read. */
+  digest?: string;
+  /** The thread it was opened from. Without one, Back is the list. */
+  back?: { label: string; run(): void } };
 
 export type InboxScreenPort = {
   reads: InboxReads;
@@ -20,13 +33,16 @@ export type InboxScreenPort = {
   /** What the search field narrows the loaded items to. */
   query(): string;
   viewer(host: Computer): Viewer | undefined;
-  openThread(host: Computer, thread: Thread): void;
+  /** `back` reopens this item from the thread. */
+  openThread(host: Computer, thread: Thread, back?: InboxReturn, problem?: string): void;
   /** `again` opens the same item after the app was away. */
-  push(title: string, previous: () => void, again: () => InboxReturn): AbortSignal;
+  push(title: string, previous: () => void, again: () => InboxReturn, label: string): AbortSignal;
   pop(): void;
   detail: HTMLElement;
   status: HTMLElement;
-  announce(text: string): void;
+  announce(text: string, more?: Said): void;
+  /** Opens an item from wherever the person is now. */
+  reopen(from: InboxReturn): void;
 };
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", className = "") {
@@ -216,12 +232,20 @@ export class InboxScreen {
   }
 
   open(from: InboxReturn) {
-    const { port } = this;
+    const { port } = this, key = unsentKey(from), kept = unsent.get(key);
+    if (kept && !from.answers.size) from = { ...from, answers: kept.answers, asked: kept.asked, digest: kept.digest };
     let view: InboxDetail | undefined;
-    const lifetime = port.push(from.item.label, () => port.pop(), () => view?.left() ?? from);
+    const lifetime = port.push(from.item.label, () => (from.back?.run ?? port.pop)(), () => view?.left() ?? from, from.back?.label ?? "Inbox");
     view = new InboxDetail(port, from, lifetime);
     this.opened = view;
-    lifetime.addEventListener("abort", () => { if (this.opened === view) this.opened = undefined; }, { once: true });
+    lifetime.addEventListener("abort", () => {
+      if (this.opened === view) this.opened = undefined;
+      unsent.delete(key);
+      const left = view!.left();
+      if (view!.answered || ![...left.answers.values()].some(({ values, text }) => values.length || text)) return;
+      if (unsent.size >= 20) unsent.delete(unsent.keys().next().value!);
+      unsent.set(key, left);
+    }, { once: true });
   }
 }
 
@@ -234,6 +258,7 @@ class InboxDetail {
   private readonly answers: Answers = new Map();
   private readonly feedback = el("p", "", "todo-error");
   private actions = el("div", "", "inbox-actions");
+  private readonly needs = el("p", "", "todo-sub inbox-needs");
   // The same answer keeps its ID, so asking again never answers twice.
   private request?: { id: string; asks: string };
   private revision?: string;
@@ -245,7 +270,10 @@ class InboxDetail {
   private again = false;
   private busy = false;
   private done = false;
+  /** The questions on screen, as they were asked. */
+  private asked = new Map<string, string>();
   private settling = false;
+  private painted = false;
   private item: InboxItem["item"];
   readonly key: string;
   readonly owner: string;
@@ -268,8 +296,14 @@ class InboxDetail {
 
   left(): InboxReturn {
     if (!this.shown) return this.from;
-    return { owner: this.owner, item: this.item, digest: hex(this.shown.reply.digest), answers: this.answers };
+    const secret = new Set(this.shown.reply.request?.fields.filter(field => field.secret).map(({ id }) => id));
+    return { owner: this.owner, item: this.item, answers: new Map([...this.answers].filter(([id]) => !secret.has(id))),
+      asked: this.asked, digest: hex(this.shown.reply.digest), ...(this.from.back && { back: this.from.back }) };
   }
+
+  get answered() { return this.done; }
+
+  private leave() { (this.from.back?.run ?? this.port.pop)(); }
 
   private get route() { return this.port.reads.route(this.owner); }
 
@@ -315,13 +349,14 @@ class InboxDetail {
         if (failed && this.feedback.textContent === failed.text) this.say("");
         return;
       }
-      const changed = !!this.shown;
+      // It can also have changed while the person was in its thread, or the app was away.
+      const open = !!this.shown, changed = open || !!this.from.digest && this.from.digest !== hex(reply.digest);
       this.shown = { reply, raw };
       this.item = reply.item;
       this.request = undefined;
       this.paint();
       if (changed) {
-        this.say("This changed while it was open. Read it again before you answer.");
+        this.say("This changed while " + (open ? "it was open" : "you were away") + ". Read it again before you answer.");
         // A finger already on its way down must not answer the new request.
         this.settling = true;
         this.paintActions();
@@ -349,8 +384,9 @@ class InboxDetail {
     }
   }
 
-  private say(text: string) {
+  private say(text: string, waiting = false) {
     this.feedback.hidden = !text;
+    this.feedback.className = waiting ? "todo-feedback" : "todo-error";
     // Setting the same text again would make VoiceOver repeat it.
     if (this.feedback.textContent !== text) this.feedback.textContent = text;
     // Until the item is read there is only "Loading…" to replace.
@@ -361,7 +397,7 @@ class InboxDetail {
   /** Nothing more can be done here. Leave what was read on screen. */
   private finish(text: string) {
     this.done = true;
-    this.actions.replaceChildren(el("p", text, "todo-feedback"), press("Back to Inbox", () => this.port.pop(), "primary"));
+    this.actions.replaceChildren(el("p", text, "todo-feedback"), press(this.from.back ? "Back to the thread" : "Back to Inbox", () => this.leave(), "primary"));
     this.feedback.hidden = true;
     const { detail } = this.port;
     for (const input of detail.querySelectorAll<HTMLInputElement>("input, textarea, button.todo-act, button.todo-step")) input.disabled = true;
@@ -374,15 +410,19 @@ class InboxDetail {
     const { reply, raw } = this.shown!;
     const { route } = this;
     const target = port.detail;
-    const kept = this.from.digest === hex(reply.digest) ? this.from.answers : undefined;
+    const given = this.painted ? new Map(this.answers) : this.from.answers, asked = this.painted ? this.asked : this.from.asked;
+    this.painted = true;
+    this.asked = new Map((reply.request?.fields ?? []).map(field => [field.id, JSON.stringify(field)]));
+    const kept = (field: RequestField) => asked?.get(field.id) === this.asked.get(field.id) ? given.get(field.id) : undefined;
     this.answers.clear();
     this.feedback.hidden = true;
     port.status.textContent = "Open " + (age(item.openedAtMs) === "Now" ? "less than a minute" : age(item.openedAtMs)) + " · " + (route?.name ?? "");
     const nodes: HTMLElement[] = [];
     const place = press((item.threadTitle ?? "Open its thread") + " ›", () => {
       const now = this.route;
-      if (now) port.openThread(now.host, { id: item.threadId, backend: item.backend, title: item.threadTitle ?? "Thread",
-        ...(now.remote && { remote: now.remote, machine: now.name }) });
+      if (this.from.back) this.leave();
+      else if (now) port.openThread(now.host, { id: item.threadId, backend: item.backend, title: item.threadTitle ?? "Thread",
+        ...(now.remote && { remote: now.remote, machine: now.name }) }, this.left());
     }, "todo-thread-link");
     place.setAttribute("aria-label", "Open thread " + (item.threadTitle ?? ""));
     if (reply.todo) {
@@ -390,7 +430,7 @@ class InboxDetail {
     } else {
       const request = reply.request!;
       nodes.push(el("h1", request.title), place, ...request.sections.map(section),
-        ...request.fields.map(field => this.field(field, kept?.get(field.id))));
+        ...request.fields.map(field => this.field(field, kept(field))));
       if (request.note) nodes.push(el("p", request.note, "inbox-note"));
       this.actions = el("div", "", "inbox-actions");
       nodes.push(this.feedback, this.actions);
@@ -413,7 +453,10 @@ class InboxDetail {
     if (card.action && todo!.prompt) Object.assign(card.action, { prompt: todo!.prompt, promptHash: todo!.promptHash });
     const node = renderTodoCard(card, {
       hostLabel: route.name, viewer: port.viewer(route.host), writable: route.writable && route.state === "live", showThreadLink: false,
-      onOpenThread: (host, thread) => port.openThread(host, thread.remote ? { ...thread, machine: route.name } : thread),
+      here: () => !this.lifetime.aborted,
+      onOpenThread: (host, thread, problem) => {
+        port.openThread(host, thread.remote ? { ...thread, machine: route.name } : thread, undefined, problem);
+      },
       onRefresh: () => {
         port.reads.refresh(route.id);
         void this.read();
@@ -423,7 +466,7 @@ class InboxDetail {
     return node;
   }
 
-  private field(field: InboxReply<"item">["request"] extends infer R | undefined ? R extends { fields: (infer F)[] } ? F : never : never,
+  private field(field: RequestField,
     kept?: { values: string[]; text?: string }) {
     const { kind, id, label, description, options, value } = field as InboxField;
     const box = el("fieldset", "", "inbox-field");
@@ -433,7 +476,10 @@ class InboxDetail {
     this.answers.set(id, answer);
     const typed = (set: (text: string) => void, name: string, initial = "") => {
       const input = field.secret ? Object.assign(el("input"), { type: "password", autocomplete: "off" }) : el("textarea");
-      if (input instanceof window.HTMLTextAreaElement) input.rows = 1;
+      if (input instanceof window.HTMLTextAreaElement) {
+        input.rows = field.options ? 1 : 2;
+        input.addEventListener("input", () => grow(input as HTMLTextAreaElement));
+      }
       input.value = initial;
       input.setAttribute("aria-label", name);
       input.oninput = () => { set(input.value); this.gate(); };
@@ -477,17 +523,24 @@ class InboxDetail {
     return box;
   }
 
-  private complete() {
-    return this.shown?.reply.request?.fields.every(({ id, required }) => {
+  /** How many required questions have no answer yet. */
+  private missing() {
+    return this.shown?.reply.request?.fields.filter(({ id, required }) => {
       const { values, text } = this.answers.get(id) ?? { values: [] };
-      return !required || values.length > 0 || !!text?.trim();
-    });
+      return required && !values.length && !text?.trim();
+    }).length ?? 0;
   }
+
+  private complete() { return !!this.shown?.reply.request && !this.missing(); }
 
   private gate() {
     for (const node of this.actions.querySelectorAll<HTMLButtonElement>("button[data-effect]")) {
       node.disabled = this.busy || this.settling || (node.dataset.effect === "allow" && !this.complete());
     }
+    const open = this.busy ? 0 : this.missing(), all = this.shown?.reply.request?.fields.length ?? 0;
+    const text = !open ? "" : all === 1 ? "Answer the question to send." : "Answer " + plural(open, "more question") + " to send.";
+    this.needs.hidden = !text;
+    if (this.needs.textContent !== text) this.needs.textContent = text;
   }
 
   private paintActions() {
@@ -518,7 +571,7 @@ class InboxDetail {
       if (wasOpen) more.open = true;
       nodes.push(more);
     }
-    this.actions.replaceChildren(...nodes);
+    this.actions.replaceChildren(this.needs, ...nodes);
     this.gate();
   }
 
@@ -535,17 +588,21 @@ class InboxDetail {
     const asks = JSON.stringify([choice.id, answers]);
     if (this.request?.asks !== asks) this.request = { id: crypto.randomUUID(), asks };
     this.busy = true;
-    this.say("");
+    this.say("Sending to " + route.name + "…", true);
     this.gate();
     let taken: InboxReply<"decide"> | undefined;
     try {
       taken = decodeInboxReply("decide", await route.read(encodeInboxCall({ tag: "decide", requestId: this.request.id, key: this.key,
         digest: shown.reply.digest, choice: choice.id, ...(answers.length && { answers }) }) as Map<number, DetCbor>));
     } catch (error) {
-      if (this.lifetime.aborted) return;
       const code = error instanceof ReadError ? error.code : undefined;
       if (code === WireErrorCode.ERR_RESOURCE_NOT_FOUND) this.port.reads.refresh(route.id);
-      this.say(refusalText(error, route.name) ?? "Couldn’t send your answer to " + route.name + ".");
+      const unheard = !(error instanceof ReadError) || code === WireErrorCode.ERR_PEER_DISCONNECTED || code === WireErrorCode.ERR_DEADLINE_EXCEEDED;
+      const why = unheard ? route.name + " didn’t confirm your answer. It is safe to send it again. It won’t count twice."
+        : refusalText(error, route.name) ?? "Couldn’t send your answer to " + route.name + ".";
+      // Someone who has moved on still has to know that the agent has no answer.
+      if (this.lifetime.aborted) return this.port.announce(this.item.title + " · " + why, { action: { label: "Open", run: () => this.port.reopen(this.left()) }, warn: true });
+      this.say(why);
       if (code === WireErrorCode.ERR_CONFLICT || code === WireErrorCode.ERR_RESOURCE_NOT_FOUND) this.revision = undefined;
     } finally {
       this.busy = false;
@@ -555,13 +612,15 @@ class InboxDetail {
       }
     }
     if (!taken) return;
+    this.done = true;
+    unsent.delete(unsentKey(this.from));
     const text = taken.outcome === "dismissed" ? "Dismissed." : taken.outcome === "replied" ? "Your answer is on its way to the thread."
       : choice.effect === "allow" ? choice.label + ". Sent to " + route.name + "." : choice.label + ". " + route.name + " has your answer.";
     // An answer that waits in the thread's queue stays listed until it is read.
     if (taken.outcome === "replied") this.port.reads.refresh(route.id);
     else this.port.reads.answered(route.id, this.key);
+    if (!this.lifetime.aborted) this.leave();
     this.port.announce(text);
-    if (!this.lifetime.aborted) this.port.pop();
   }
 }
 

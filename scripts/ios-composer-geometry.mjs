@@ -3,7 +3,7 @@
 // capture screenshots. jsdom has no layout, so padding, button width,
 // auto-grow and caret visibility are checked here.
 //
-//   node scripts/ios-composer-geometry.mjs [--source <dir with client.ts and Web/>] [--out <dir>] [--no-assert]
+//   node scripts/ios-composer-geometry.mjs [--source <dir with client.ts and Web/>] [--out <dir>] [--no-assert] [--webkit]
 //
 // The page is the real bundle (esbuild, as Xcode builds it). Only the owner
 // is fake: openViewer serves two threads and a short transcript.
@@ -15,7 +15,7 @@ import { build } from "esbuild";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 // Playwright is a desktop development dependency.
-const { chromium } = createRequire(join(root, "apps/desktop/package.json"))("@playwright/test");
+const { chromium, webkit } = createRequire(join(root, "apps/desktop/package.json"))("@playwright/test");
 const args = process.argv.slice(2);
 const option = name => {
   const index = args.indexOf(name);
@@ -42,11 +42,15 @@ export async function openViewer(host, identity, signal, changed, offline) {
   const noop = () => {};
   return {
     navigation: 3, todos: 0, scopes: globalThis.__scopes ?? 7, dashboard: false,
-    checkLiveness: noop, close: () => identity.socket.close(), followThread: noop, followText: noop,
+    steer: true, checkLiveness: noop, close: () => identity.socket.close(), followThread: noop, followText: noop,
     async read(method, params) {
+      if (method === "command.receipt" || (method === "command.dispatch" && globalThis.__queue === true)) {
+        return tuple(params.get(3), host.id, undefined, "accepted", undefined, undefined, undefined, "entry");
+      }
       if (method === "command.dispatch") return tuple(params.get(3), host.id, params.get(5), "dispatched");
       if (method === "thread.history") {
-        return tuple(texts.map(([role, text], i) => tuple("t" + i, [tuple("m" + i, role, text, "message", 0)])), undefined, undefined, tuple(1, 0));
+        return tuple(texts.map(([role, text], i) => tuple("t" + i, [tuple("m" + i, role, text, "message", 0)])), undefined, undefined, tuple(1, 0))
+          .set(5, globalThis.__working === true);
       }
       const scope = params.get(2);
       if (scope.get(1) === "exact") {
@@ -89,7 +93,8 @@ const bridge = `(() => {
 
 const failures = [];
 const expect = (ok, message) => { if (!ok) failures.push(message); };
-const browser = await chromium.launch();
+// The app is a WebKit page. --webkit needs `playwright install webkit`.
+const browser = await (args.includes("--webkit") ? webkit : chromium).launch();
 try {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true });
   await page.addInitScript(bridge);
@@ -147,6 +152,51 @@ try {
   const sent = await measure();
   expect(sent.editor.height <= 46, "field did not shrink after sending: " + sent.editor.height);
   await shot("sent");
+  // A thread that is working offers Steer and Queue above the field.
+  expect(await page.locator("#delivery").isHidden(), "an idle thread offers Steer");
+  for (const width of [320, 390]) {
+    const busy = await browser.newPage({ viewport: { width, height: 844 }, deviceScaleFactor: 2, hasTouch: true });
+    await busy.addInitScript(bridge);
+    await busy.addInitScript("globalThis.__working = true;");
+    await busy.goto(pathToFileURL(join(out, "Web/index.html")).href);
+    await busy.locator(".thread").first().click();
+    await busy.locator("#delivery").waitFor();
+    for (const choice of ["Queue", "Steer"]) {
+      await busy.locator("#delivery label", { hasText: choice }).tap();
+      const row = await busy.evaluate(`(() => {
+        const box = node => { const r = node.getBoundingClientRect(); return { x: r.x, y: r.y, right: r.right, bottom: r.bottom, height: r.height }; };
+        return { labels: [...document.querySelectorAll("#delivery label")].map(box), note: box(document.getElementById("delivery-note")),
+          field: box(document.getElementById("composer")), wide: document.documentElement.scrollWidth,
+          checked: document.querySelector("#delivery input:checked").value };
+      })()`);
+      expect(row.checked === choice.toLowerCase(), choice + " was not chosen by its tap at " + width + "px");
+      expect(row.labels.every(label => label.height >= 44), "tap targets " + JSON.stringify(row.labels));
+      expect(row.labels[0].right <= row.labels[1].x && row.labels[1].right <= row.note.x, "the choices overlap at " + width + "px");
+      expect(row.note.right <= width && row.wide <= width, "the choice overflows " + width + "px");
+      expect(Math.max(row.note.bottom, row.labels[1].bottom) <= row.field.y, "the choice covers the field at " + width + "px");
+      await busy.screenshot({ path: join(out, choice.toLowerCase() + "-" + width + ".png") });
+    }
+    // A queued reply keeps its line, and the next draft can still go.
+    await busy.evaluate("globalThis.__queue = true;");
+    for (const [i, text] of ["Then update the release notes", "Use the shorter title", "Check the links too"].entries()) {
+      await busy.locator("footer textarea").fill(text);
+      expect(await busy.locator("#send").getAttribute("aria-disabled") === "false", "Send is blocked behind " + i + " queued replies");
+      if (i === 2) break;
+      await busy.locator("#send").tap({ force: true });
+      await busy.waitForTimeout(100);
+    }
+    const waiting = await busy.evaluate(`(() => {
+      const box = node => { const r = node.getBoundingClientRect(); return { x: r.x, y: r.y, right: r.right, bottom: r.bottom }; };
+      return { line: box(document.getElementById("receipt")), text: document.getElementById("receipt").textContent,
+        note: box(document.getElementById("delivery-note")), last: box([...document.querySelectorAll("#delivery label")].at(-1)),
+        field: box(document.getElementById("composer")), wide: document.documentElement.scrollWidth };
+    })()`);
+    expect(waiting.text.startsWith("2 replies queued on M4 Mini"), "the queued line reads " + waiting.text);
+    expect(Math.max(waiting.line.right, waiting.note.right, waiting.wide) <= width, "a queued reply overflows " + width + "px");
+    expect(waiting.last.right <= waiting.note.x && waiting.note.bottom <= waiting.field.y, "the note overlaps at " + width + "px");
+    await busy.screenshot({ path: join(out, "queued-" + width + ".png") });
+    await busy.close();
+  }
   writeFileSync(join(out, "heights.json"), JSON.stringify({ empty, heights }, null, 2));
 } finally {
   await browser.close();

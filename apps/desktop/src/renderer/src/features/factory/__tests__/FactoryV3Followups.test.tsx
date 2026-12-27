@@ -210,7 +210,7 @@ describe("Feature 1: Stale To-Do & Plan Checklist tray", () => {
     fireEvent.click(screen.getByRole("tab", { name: /^All,/ }));
 
     // Active lens badge counts ONLY the 1 active card (excluding the 2 stale cards!).
-    expect(screen.getByRole("tab", { name: /All, 1 open/ })).toBeVisible();
+    expect(screen.getByRole("tab", { name: /^All, 1 unread, 1 open$/ })).toBeVisible();
     expect(screen.getByText("Implement metrics endpoint")).toBeVisible();
 
     // Collapsed Likely stale (2) tray appears with 1-click Tidy all stale (2).
@@ -228,7 +228,7 @@ describe("Feature 1: Stale To-Do & Plan Checklist tray", () => {
     // Clicking Keep active on the locked OBE card immediately restores it to the active list!
     const rows = within(tray).getAllByTestId("stale-todo-row");
     fireEvent.click(within(rows[1]!).getByRole("button", { name: "Keep active" }));
-    expect(screen.getByRole("tab", { name: /All, 2 open/ })).toBeVisible();
+    expect(screen.getByRole("tab", { name: /^All, 2 unread, 2 open$/ })).toBeVisible();
     expect(within(tray).getAllByTestId("stale-todo-row")).toHaveLength(1);
 
     // Clicking Tidy all stale (1) calls resolveBatch with suggested resolution "done" + allowOpenItems.

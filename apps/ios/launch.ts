@@ -1,8 +1,8 @@
-import { CODEX_SPEED_LABELS, type CodexSpeed } from "../../packages/shared/src/codex-speed";
+import type { CodexSpeed } from "../../packages/shared/src/codex-speed";
 import { WireErrorCode, wireRetryable } from "../../packages/shared/src/contracts/pwf3";
 import { ReadError, type LaunchChoice } from "../../packages/federation/relay/viewer";
 import { icon } from "./images";
-import type { ConnectBackendOption, ConnectLaunchModel, ConnectLaunchOptions, ConnectProjectTarget } from "./todos";
+import type { ConnectLaunchModel, ConnectLaunchOptions, ConnectProjectTarget } from "./todos";
 
 type Access = NonNullable<LaunchChoice["access"]>;
 type Workspace = NonNullable<LaunchChoice["workspace"]>;
@@ -35,7 +35,7 @@ export type LaunchState = {
 
 const ACCESS: Record<Access, string> = { default: "Default Access", auto: "Auto", "full-access": "Full Access" };
 const WORKSPACE: Record<Workspace, string> = { local: "Local", worktree: "Worktree" };
-const effortLabel = (effort: string) => effort === "xhigh" ? "Extra high" : effort.charAt(0).toUpperCase() + effort.slice(1);
+export const effortLabel = (effort: string) => effort === "xhigh" ? "Extra high" : effort.charAt(0).toUpperCase() + effort.slice(1);
 export const modelLabel = (model: ConnectLaunchModel) => model.label ?? model.id;
 
 /** The settings a sheet shows: the person's picks over what the computer opens on. */
@@ -136,11 +136,11 @@ export async function followStart<Page extends { get(field: number): unknown }>(
 export const lostAnswer = (error: unknown) => !(error instanceof ReadError)
   || error.code === WireErrorCode.ERR_PEER_DISCONNECTED || error.code === WireErrorCode.ERR_DEADLINE_EXCEEDED;
 
-type Item = { value: string; label: string; off?: boolean; group?: string };
+type Item = { value: string; label: string };
 
 /**
- * A choice as a few words that open the iPhone's own menu. The words can be
- * shorter than the menu's, or say that the choice is gone.
+ * A choice as a few words that open the iPhone's own menu. The words can also
+ * say that the choice is gone.
  */
 export class Pick {
   readonly node = document.createElement("label");
@@ -148,15 +148,14 @@ export class Pick {
   private readonly text = document.createElement("span");
   private drawn = "";
 
-  constructor(name: string, private readonly style = "", bolt = false) {
+  constructor(name: string, private readonly style = "") {
     this.select.setAttribute("aria-label", name);
     this.text.setAttribute("aria-hidden", "true");
-    this.node.append(...bolt ? [icon("0 0 16 16", "M9.2 1 3 9.2h4L6.6 15 13 6.6H8.9z", "bolt")] : [], this.text,
-      ...bolt ? [] : [icon("0 0 10 10", "m2 3.6 3 3 3-3")], this.select);
+    this.node.append(this.text, icon("0 0 10 10", "m2 3.6 3 3 3-3"), this.select);
   }
 
   /** Show `items`, or nothing at all without them. `lost` names a choice that has to be made again. */
-  show(items: readonly Item[], value: string | undefined, { text, lost, on }: { text?: string; lost?: string; on?: boolean } = {}) {
+  show(items: readonly Item[], value: string | undefined, { lost }: { lost?: string } = {}) {
     this.node.hidden = !items.length;
     const found = lost === undefined && items.some(item => item.value === value);
     const drawn = JSON.stringify([items, found]);
@@ -169,68 +168,32 @@ export class Pick {
         empty.disabled = true;
         this.select.append(empty);
       }
-      let group: HTMLOptGroupElement | undefined;
-      for (const item of items) {
-        const option = new window.Option(item.label, item.value);
-        option.disabled = !!item.off;
-        if (item.group && group?.label !== item.group) {
-          group = document.createElement("optgroup");
-          group.label = item.group;
-          this.select.append(group);
-        }
-        (item.group ? group! : this.select).append(option);
-      }
+      this.select.append(...items.map(item => new window.Option(item.label, item.value)));
     }
     this.select.value = found ? value! : "";
-    this.text.textContent = lost ?? text ?? items.find(item => item.value === value)?.label ?? value ?? "";
+    this.text.textContent = lost ?? items.find(item => item.value === value)?.label ?? value ?? "";
     this.text.hidden = !this.text.textContent;
-    this.node.className = ["pick", this.style, lost !== undefined && "lost", on && "on"].filter(Boolean).join(" ");
+    this.node.className = ["pick", this.style, lost !== undefined && "lost"].filter(Boolean).join(" ");
   }
 }
 
-/** One menu entry stands for a provider and, where it lists them, its model. */
-export const modelValue = (backend: string, model?: string) => JSON.stringify(model === undefined ? [backend] : [backend, model]);
-export const parseModelValue = (value: string) => JSON.parse(value) as [backend: string, model?: string];
-
-/** Every provider's models in one menu, under the provider's name. */
-export function modelItems(backends: readonly ConnectBackendOption[]): Item[] {
-  return backends.flatMap(({ id, label, launch }): Item[] => {
-    if (!launch?.models.length) return [{ value: modelValue(id), label }];
-    const under = (group?: string) => backends.length > 1 ? label + (group ? " · " + group : "") : group;
-    const last = launch.models.at(-1)!;
-    return [
-      ...launch.models.map(model => ({ value: modelValue(id, model.id), label: modelLabel(model), group: under(model.group) })),
-      ...launch.more ? [{ value: "more:" + id, label: launch.more + " more on the computer", off: true, group: under(last.group) }] : [],
-    ];
-  });
-}
-
-/** What the selected model offers, each as its own short menu. */
+/** What a thread may do and where it runs, each as its own short menu. */
 export class LaunchControls {
-  readonly effort = new Pick("Reasoning");
-  readonly speed = new Pick("Speed", "speed", true);
   readonly access = new Pick("Access");
   readonly workspace = new Pick("Workspace");
   readonly environment = new Pick("Environment", "environment");
 
   constructor(changed: { pick(picks: LaunchPicks): void; place(place: LaunchPlace): void }) {
-    this.effort.select.onchange = () => changed.pick({ effort: this.effort.select.value });
-    this.speed.select.onchange = () => changed.pick({ speed: this.speed.select.value as CodexSpeed });
     this.access.select.onchange = () => changed.pick({ access: this.access.select.value as Access });
     this.workspace.select.onchange = () => changed.place({ workspace: this.workspace.select.value as Workspace });
     this.environment.select.onchange = () => changed.place({ environment: this.environment.select.value.slice(1) });
   }
 
-  get all() { return [this.effort, this.speed, this.access, this.workspace, this.environment]; }
+  get all() { return [this.access, this.workspace, this.environment]; }
 
   show(state: LaunchState | undefined) {
-    const { options, model, gone = [], effort, speed, access, workspace, environment, environments = [] } = state ?? {};
+    const { options, gone = [], access, workspace, environment, environments = [] } = state ?? {};
     const lost = (field: LaunchState["gone"][number], text: string) => gone.includes(field) ? text : undefined;
-    this.effort.show(model?.efforts.map(value => ({ value, label: effortLabel(value) })) ?? [], effort,
-      { text: effort === "xhigh" ? "Extra" : undefined, lost: lost("effort", "Choose reasoning") ?? (model?.efforts.length && !effort ? "Reasoning" : undefined) });
-    this.speed.show(model && model.speeds.length > 1
-      ? model.speeds.map(value => ({ value, label: CODEX_SPEED_LABELS[value] })) : [], speed,
-    { text: speed === "standard" ? "" : undefined, on: speed !== "standard", lost: lost("speed", "Choose a speed") });
     this.access.show(options?.access.map(value => ({ value, label: ACCESS[value] })) ?? [], access,
       { lost: lost("access", "Choose access") });
     this.workspace.show(!workspace ? [] : (gone.includes("workspace") ? ["local" as const] : ["local" as const, "worktree" as const])

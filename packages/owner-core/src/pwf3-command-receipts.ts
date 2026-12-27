@@ -12,8 +12,14 @@ export interface CommandCaller {
   authenticatedOrigin: string;
   callerNamespace?: string;
   grants: bigint;
-  readonly deadlineAt?: number;
+  /** On the performance.now() clock, so a wall-clock change cannot expire live work. */
+  readonly monotonicDeadline?: number;
   readonly signal?: AbortSignal;
+}
+
+/** The same deadline as a wall-clock time, for services that take an absolute `deadlineAt`. Convert at the call. */
+export function wallDeadline({ monotonicDeadline }: Pick<CommandCaller, "monotonicDeadline">) {
+  return monotonicDeadline === undefined ? undefined : Math.floor(Date.now() + monotonicDeadline - performance.now());
 }
 
 export interface CommandWork {
@@ -250,7 +256,7 @@ export class CommandReceipts {
       // Hashing yields to the caller. Check its lifetime at the last point
       // before a fresh admission. Previously accepted work belongs to the owner.
       if (caller.signal?.aborted) throw new CommandError(E.ERR_CANCELLED);
-      if (caller.deadlineAt !== undefined && caller.deadlineAt <= this.now()) {
+      if (caller.monotonicDeadline !== undefined && caller.monotonicDeadline <= performance.now()) {
         throw new CommandError(E.ERR_DEADLINE_EXCEEDED);
       }
       this.save(work, requiredGrantScopes, {

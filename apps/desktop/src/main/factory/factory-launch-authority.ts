@@ -2,6 +2,7 @@ import type { FactoryConditionalMergeGate } from "@pwragent/shared/factory-autop
 import type { FactoryProjectSetupSnapshot } from "@pwragent/shared/factory-workflow";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
+import { factoryDailyLimitNote } from "@pwragent/shared/factory-budget";
 import { factoryLaunchSpend } from "./factory-launch-spend";
 import type { FactoryThreadHold } from "./factory-recovery-admission";
 
@@ -11,6 +12,7 @@ type Ports = {
   primaryRepository(projectKey: string): Promise<string | undefined>;
   store: Parameters<typeof factoryLaunchSpend>[0];
   currentLimitUsd?(projectKey: string): number | undefined;
+  usedTodayUsd?(projectKey: string, now: number): number;
 };
 
 /** What stops Factory for the whole project. The authority refuses exactly when this answers. */
@@ -64,8 +66,10 @@ export function factoryLaunchAuthority(ports: Ports) {
     const current = await readProject(projectKey, threadRef);
     if (!current) return;
     const calls = kind === "decision" ? approvedDecisionCalls(current) : undefined;
-    return calls?.planDigest === planDigest ? calls : confirmedAutomation(current);
-  }, Date.now, (projectKey) => ports.currentLimitUsd?.(projectKey));
+    const authority = calls?.planDigest === planDigest ? calls : confirmedAutomation(current);
+    return authority && { ...authority, limitNote: factoryDailyLimitNote(current.dailyLimits ?? []) };
+  }, Date.now, (projectKey) => ports.currentLimitUsd?.(projectKey),
+  ports.usedTodayUsd && ((projectKey, now) => ports.usedTodayUsd!(projectKey, now)));
   return {
     readAutomation,
     /** One setup read explains `readAutomation` for every thread in the project. It grants nothing. */

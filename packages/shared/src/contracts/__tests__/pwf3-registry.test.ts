@@ -1,5 +1,8 @@
 /// <reference types="node" />
 
+import { NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS, NAVIGATION_SIDEBAR_ENRICHMENT_MAX_ROWS } from "../../navigation-query-events";
+import { THREAD_LIST_NOTICE_LIMITS } from "../pwf3-registry";
+import { SETTLE_DIRECTORY_UNPINNED_MAX_THREADS } from "../thread-settle";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { TextDecoder } from "node:util";
@@ -13,7 +16,7 @@ import {
 } from "../pwf3-schema";
 import {
   authorizePwf3Operation, checkNegotiation, collections, commands, compactRow, CORE_NATIVE,
-  getPwf3Operation, history, PeerRole, ProfileId, pwf3Operations, queries, replayDecision,
+  getPwf3Operation, history, latestHistoryWindow, PeerRole, ProfileId, pwf3Operations, queries, replayDecision,
   selectTranscript, sessionRole, validatePwf3Request, validatePwf3Response, validatePwf3StreamItem, wireError,
 } from "../pwf3-registry";
 import { goldenJson, hex, vectors } from "../pwf3-vectors";
@@ -97,7 +100,7 @@ const examples = vectors(codec, sha256);
 const fromHex = (s: string) => Uint8Array.from(Buffer.from(s, "hex"));
 const support = {
   coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map(Object.values(ProfileId).map(k =>
-    [k, k === ProfileId.NAVIGATION ? 4 : k === ProfileId.CONNECT ? 11 : k === ProfileId.THREADS_CORE ? 11 : k === ProfileId.REALTIME_TCP || k === ProfileId.MESSAGING ? 3 : 2])),
+    [k, k === ProfileId.NAVIGATION ? 4 : k === ProfileId.CONNECT ? 12 : k === ProfileId.THREADS_CORE ? 11 : k === ProfileId.REALTIME_TCP || k === ProfileId.MESSAGING ? 3 : 2])),
 };
 const client = PeerRole.client;
 
@@ -780,6 +783,25 @@ it("requires THREADS_CORE v15 for a PwrAgent launch and rejects competing origin
   expect(authorize(15, { pwragentOrigin: true, messageOrigin: { kind: "agent" } })).toBe(E.ERR_INVALID_REQUEST);
 });
 
+it("answers an earlier-turn revision only for a latest desktop page on THREADS_CORE v16", () => {
+  const operation = getPwf3Operation("thread.history")!;
+  const thread = { backend: "claude", threadId: "t" };
+  const encode = (fields: object) => encodeValue(operation.requestSchema, { thread, limit: 1, ...fields });
+  const authorize = (version: number, fields: object) => authorizePwf3Operation(PeerRole.client,
+    { coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map([[2, version]]) }, 8191n, "thread.history", encode(fields));
+  const asked = { desktop: true, earlierRevision: true };
+  expect(authorize(15, { desktop: true })).toBeUndefined();
+  expect(authorize(15, asked)).toBe(E.ERR_PROFILE_UNSUPPORTED);
+  expect(authorize(16, asked)).toBeUndefined();
+  for (const fields of [{ earlierRevision: true }, { ...asked, working: true }, { ...asked, beforeTurnId: "a" }, { ...asked, gapCursor: new Uint8Array(24) }]) {
+    expect(() => encode(fields)).toThrow();
+  }
+  const snapshot = { epoch: 1n, seq: 4n };
+  const answer = encodeValue(latestHistoryWindow, { turns: [], snapshot, earlierRevision: { epoch: 1n, seq: 2n } });
+  expect(validatePwf3Response("thread.history", encode(asked), answer)).toMatchObject({ earlierRevision: { epoch: 1n, seq: 2n } });
+  expect(() => validatePwf3Response("thread.history", encode({ desktop: true }), answer)).toThrow();
+});
+
 it("gates queued contact refusal reasons on THREADS_CORE v10 and messaging scope", () => {
   const base = { owner: "owner", requestId: "r", createdAtMs: 1n, payloadHash: new Uint8Array(32) };
   const target = { backend: "codex", threadId: "t", refusalReason: true as const };
@@ -851,13 +873,18 @@ it("gates queued contact refusal reasons on THREADS_CORE v10 and messaging scope
   expect(() => validatePwf3Response("command.receipt", withoutOptInLookup, wireWithoutOptIn)).toThrow(SchemaError);
 });
 
-it("refuses thread_dependencies owner watch below THREADS_CORE v9 while preserving v5 interests", () => {
+it("refuses each later owner watch below its THREADS_CORE version while preserving v5 interests", () => {
   const watchRead = getPwf3Operation("domain.read", "owner.watch")!;
   const watchSub = getPwf3Operation("events.subscribe", "owner")!;
   for (const [version, interest, expected] of [
     [5, "scheduled_actions", undefined],
     [8, "thread_dependencies", E.ERR_PROFILE_UNSUPPORTED],
     [9, "thread_dependencies", undefined],
+    [16, "thread_list", E.ERR_PROFILE_UNSUPPORTED],
+    [17, "thread_list", undefined],
+    ...(["directory_set", "sub_agent_activity", "star_map"] as const).flatMap(interest => [
+      [16, interest, E.ERR_PROFILE_UNSUPPORTED], [17, interest, undefined],
+    ] as const),
   ] as const) {
     const negotiated = { coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map([[2, version]]) };
     const readReq = encodeValue(watchRead.requestSchema, { tag: "owner.watch", selector: { owner: "owner", interest } });
@@ -867,4 +894,10 @@ it("refuses thread_dependencies owner watch below THREADS_CORE v9 while preservi
     });
     expect(authorizePwf3Operation(PeerRole.client, negotiated, 8191n, "events.subscribe", subReq)).toBe(expected);
   }
+});
+
+it("bounds a thread-list notice as its producers do", () => {
+  expect(THREAD_LIST_NOTICE_LIMITS).toEqual({
+    directoryKeys: NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS, rows: NAVIGATION_SIDEBAR_ENRICHMENT_MAX_ROWS, threadIds: SETTLE_DIRECTORY_UNPINNED_MAX_THREADS,
+  });
 });

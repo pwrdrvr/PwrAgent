@@ -115,6 +115,7 @@ import {
   useFactoryNarrowWidth,
 } from "./FactoryActionBar";
 import { FactoryActionReceipt, useFactoryActionReceipts } from "./FactoryActionReceipt";
+import { factoryTitlebarSpend } from "./FactoryBudgetSummary";
 import { FactoryAttemptHistory } from "./FactoryAuthoritySummary";
 import { FactoryFirstWork } from "./FactoryFirstWork";
 import { FactoryBacklogView } from "./FactoryBacklogView";
@@ -545,7 +546,7 @@ export function FactoryWindow() {
               <div className="factory-titlebar-status">
                 {anyAutopilotActive && titlebarSnapshot ? (
                   <span className="factory-titlebar-spend" data-testid="factory-titlebar-spend">
-                    Today ${titlebarSnapshot.todaySpendUsd.toFixed(2)} of ${titlebarSnapshot.dailySpendCapUsd.toFixed(0)}
+                    {factoryTitlebarSpend(titlebarSnapshot)}
                   </span>
                 ) : null}
                 {titlebarSetup ? (
