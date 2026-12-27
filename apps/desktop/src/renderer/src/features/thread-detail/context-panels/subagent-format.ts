@@ -190,6 +190,9 @@ export function formatCodexCredits(valueMicros: number): string {
  * At ten cents and up, plain two-decimal cents.
  */
 export function formatUsd(value: number): string {
+  if (value > 0 && value < 0.0005) {
+    return "<$0.001";
+  }
   if (value >= 0.1) {
     return `$${value.toFixed(2)}`;
   }

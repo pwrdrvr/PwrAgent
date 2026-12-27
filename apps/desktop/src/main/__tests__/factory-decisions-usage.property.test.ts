@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { resolveDecisionModelSettings } from "@pwragent/shared/decision-models";
 import {
   OPENAI_DECISIONS_MODEL,
+  OPENAI_DECISIONS_RATES_MICROS_PER_MILLION,
   priceOpenAIDecisionsUsage,
   readOpenAIDecisionsUsage,
 } from "@pwragent/shared/openai-decisions";
@@ -72,7 +73,7 @@ describe("Factory internal Decision Model usage properties", () => {
         let expectedCached = 0;
         let expectedWrites = 0;
         let expectedOutput = 0;
-        let expectedCostMicros = 0;
+        let expectedTotalPicodollars = 0n;
         let expectedBilledCalls = 0;
 
         for (const [index, step] of steps.entries()) {
@@ -134,7 +135,7 @@ describe("Factory internal Decision Model usage properties", () => {
             expectedCached += parsed?.cachedTokens ?? 0;
             expectedWrites += parsed?.cacheWriteTokens ?? 0;
             expectedOutput += parsed?.outputTokens ?? 0;
-            if (priced.status === "priced") expectedCostMicros += priced.totalCostMicros;
+            if (priced.status === "priced") expectedTotalPicodollars += priced.totalCostPicodollars;
           }
         }
 
@@ -144,15 +145,28 @@ describe("Factory internal Decision Model usage properties", () => {
         expect(written.reduce((sum, line) => sum + line.cachedInputTokens, 0)).toBe(expectedCached);
         expect(written.reduce((sum, line) => sum + (line.cacheWriteInputTokens ?? 0), 0)).toBe(expectedWrites);
         expect(written.reduce((sum, line) => sum + line.outputTokens, 0)).toBe(expectedOutput);
-        expect(written.reduce((sum, line) => sum + line.totalCostMicros, 0)).toBe(expectedCostMicros);
         expect(written.reduce((sum, line) => sum + Number(line.sourceItemId!.split(":").at(-1)), 0)).toBe(expectedBilledCalls);
+        const roundPico = (pico: bigint) => pico <= 0n ? 0 : Number((pico + 500_000n) / 1_000_000n);
+        let writtenPicodollars = 0n;
         for (const line of written) {
           expect(line.backend).toBe("system");
           expect(line.threadId).toBe("Factory");
           expect(line.provider).toBe("openai_decisions");
           expect(line.outputCostMicros).toBe(0);
           expect(line.pricingBasis).toBe("decisions-output-uncharged");
+          if (line.priceStatus === "priced") {
+            const mult = BigInt(line.pricingRateId?.includes("gt-272k") ? 2 : 1);
+            const regularUncached = line.uncachedInputTokens - (line.cacheWriteInputTokens ?? 0);
+            const uncachedPico = BigInt(regularUncached) * BigInt(OPENAI_DECISIONS_RATES_MICROS_PER_MILLION.uncachedInput) * mult;
+            const cachedPico = BigInt(line.cachedInputTokens) * BigInt(OPENAI_DECISIONS_RATES_MICROS_PER_MILLION.cachedInput) * mult;
+            const writePico = BigInt(line.cacheWriteInputTokens ?? 0) * BigInt(OPENAI_DECISIONS_RATES_MICROS_PER_MILLION.cacheWriteInput) * mult;
+            const linePico = uncachedPico + cachedPico + writePico;
+            writtenPicodollars += linePico;
+            const expectedLineMicros = roundPico(uncachedPico) + roundPico(cachedPico) + roundPico(writePico);
+            expect(line.totalCostMicros).toBe(linePico > 0n && expectedLineMicros === 0 ? 1 : expectedLineMicros);
+          }
         }
+        expect(writtenPicodollars).toBe(expectedTotalPicodollars);
       },
     ), { numRuns: 30 });
   });

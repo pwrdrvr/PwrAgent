@@ -231,10 +231,16 @@ export function isSpendAmount(usd: unknown): usd is number {
   return typeof usd === "number" && usd > 0 && spendMicros(usd) !== undefined;
 }
 
-/** Whole cents, or every digit of a smaller amount. */
+/** Whole cents, or every digit of a smaller amount without scientific notation. */
 export function formatSpendUsd(usd: number) {
+  if (!Number.isFinite(usd)) return "$" + String(usd);
   const cents = usd.toFixed(2);
-  return "$" + (Number(cents) === usd ? cents : String(usd));
+  if (Number(cents) === usd) return "$" + cents;
+  const text = String(usd);
+  if (!/[eE]/.test(text)) return "$" + text;
+  const decimal = usd.toFixed(12).replace(/\.?0+$/, "");
+  if (usd > 0 && decimal === "0") return "<$0.000000000001";
+  return "$" + decimal;
 }
 
 export function offeredSetupGrants(plan: FactorySetupPlan): FactorySetupGrant[] {

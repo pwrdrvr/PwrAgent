@@ -411,6 +411,9 @@ it("never approves the offered limit unless the operator selects it", () => {
   const section = screen.getByRole("region", { name: "Spending" });
   expect(section).toHaveTextContent("No spending allowed");
   expect(section).toHaveTextContent("resets at 00:00 UTC");
+  expect(section).toHaveTextContent("Each call reserves your maximum before dispatch.");
+  expect(section).toHaveTextContent("settles the reservation to the estimated cost; otherwise the full maximum stays reserved.");
+  expect(section).not.toHaveTextContent("Jev doesn’t report what a call costs");
   expect(screen.getByLabelText("Set a daily limit for this project")).not.toBeChecked();
   expect(screen.getByLabelText("Allow decision calls")).not.toBeChecked();
   fireEvent.click(screen.getByRole("button", { name: "Approve" }));
