@@ -172,7 +172,7 @@ export async function readConnectHistory(owner: ConnectThreadOwner, args: Fields
     if (wire) answer.set(activityField, wire);
     send(answer);
   });
-  if (active && !position) feed.follow(missing);
+  if (active && !position) feed.follow(missing, thinkingRow?.id);
   if (activity) feed.listSteps(activity.ids, { before: position?.before, limit: position?.within?.limit ?? limit });
 }
 

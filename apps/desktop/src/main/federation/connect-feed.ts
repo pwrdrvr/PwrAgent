@@ -18,6 +18,8 @@ export class ConnectFeed {
   private live = false;
   /** Live rows the page could not hold. The next page brings their text. */
   private missing?: ReadonlySet<string>;
+  /** The phone removes its previous thinking row on any fresh row. */
+  private thinking?: string;
   // Which provider page held the steps before each message it showed.
   private readonly steps = new Map<string, { before?: string; limit: number }>();
   private remove?: ReturnType<NativeSubscriptionServer["register"]>;
@@ -51,13 +53,16 @@ export class ConnectFeed {
   }
 
   /** The newest page now shows a running turn as far as `missing` allows. */
-  follow(missing: ReadonlySet<string>) {
+  follow(missing: ReadonlySet<string>, thinking?: string) {
     this.live = true;
     this.missing = missing;
+    this.thinking = thinking;
   }
 
   push({ id, kind, offset, added }: LivePiece) {
     if (!this.live || this.missing?.has(id)) return;
+    if (offset === 0) this.thinking = kind === "thinking" ? id : undefined;
+    else if (kind === "thinking" && id !== this.thinking) return;
     const { role, origin } = liveAuthor[kind];
     this.log.append({ turnId: id, items: [{ itemId: id, role, origin, content: added, offset }] });
   }
@@ -101,6 +106,7 @@ export class ConnectFeed {
   private forget() {
     this.live = false;
     this.missing = undefined;
+    this.thinking = undefined;
     this.steps.clear();
   }
 

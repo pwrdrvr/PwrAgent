@@ -59,7 +59,7 @@ function owner(replay: (request: { before?: string; limit?: number }) => Partial
     feed, live, stop, detach,
     grant: (next: bigint) => { grants = next; },
     notify: (method: string, params: object) => emit({ backend, notification: { method, params: { threadId, ...params } } } as AgentEvent),
-    read: (before?: string) => call(tuple(target, 10, before).set(7, true).set(9, true).set(10, true)),
+    read: (before?: string, limit = 10) => call(tuple(target, limit, before).set(7, true).set(9, true).set(10, true)),
     steps: async (message: string) => (await call(tuple(target, 1, message).set(11, true))).page.get(7) as Page,
   };
 }
@@ -118,26 +118,159 @@ it("restores both writers and their finished messages on reconnect before histor
   }
 });
 
+function replayItems(feed: ConnectFeed, cursor: ConnectFeed["log"]["current"]) {
+  const replay = feed.log.replay(cursor);
+  if (!replay.ok) throw new Error("Unexpected feed reset");
+  return replay.value.flatMap(({ event }) =>
+    (event as { items: { itemId: string; content: string; offset: number }[] }).items
+      .map(({ itemId, content, offset }) => [itemId, content, offset]));
+}
+
+it("does not use a stale pending start to publish another turn's suffix", async () => {
+  const o = owner(() => ({ entries: [said("b", "assistant", "Whole answer")] }));
+  try {
+    await o.read();
+    const cursor = o.feed.log.current;
+    o.notify("turn/started", { turnId: "pending:thread" });
+    o.notify("turn/started", { turnId: "A" });
+    o.notify("turn/completed", { turnId: "A" });
+    o.notify("item/agentMessage/delta", { turnId: "B", itemId: "b", delta: "answer" });
+    expect(pageText((await o.read()).page)).toEqual({ b: "Whole answer" });
+    expect(replayItems(o.feed, cursor)).toEqual([]);
+  } finally {
+    o.stop();
+  }
+});
+
+it("defers ambiguous untagged text to history even after only one possible writer remains", async () => {
+  const o = owner(() => ({ entries: [] }));
+  try {
+    await o.read();
+    const cursor = o.feed.log.current;
+    for (const turnId of ["A", "B"]) o.notify("turn/started", { turnId });
+    o.notify("item/started", { item: { id: "b", type: "agentMessage" } });
+    o.notify("item/agentMessage/delta", { itemId: "b", delta: "cancelled" });
+    o.notify("turn/cancelled", { turnId: "B" });
+    o.notify("item/agentMessage/delta", { itemId: "b", delta: " late" });
+    const during = pageText((await o.read()).page);
+    o.notify("turn/completed", { turnId: "A" });
+    expect([during, pageText((await o.read()).page), replayItems(o.feed, cursor)]).toEqual([{}, {}, []]);
+  } finally {
+    o.stop();
+  }
+});
+
+it("clears a completed tool that started without a turn ID before the refresh timer", async () => {
+  vi.useFakeTimers();
+  const o = owner(() => ({ entries: [] }));
+  try {
+    await o.read();
+    const epoch = o.feed.log.current.epoch;
+    const item = { id: "call", type: "commandExecution", command: "ls" };
+    o.notify("item/started", { item });
+    o.notify("item/completed", { turnId: "A", item });
+    vi.advanceTimersByTime(300);
+    expect([o.live.read(JSON.stringify([backend, threadId])).running, o.feed.log.current.epoch]).toEqual([[], epoch]);
+  } finally {
+    o.stop();
+    vi.useRealTimers();
+  }
+});
+
+it("suppresses both omitted rows until a page seeds their offsets", async () => {
+  vi.useFakeTimers();
+  const o = owner(() => ({ entries: [] }));
+  const write = (delta: string) => {
+    for (const turnId of ["A", "B", "C"]) o.notify("item/agentMessage/delta", { turnId, itemId: turnId, delta });
+    vi.advanceTimersByTime(120);
+  };
+  try {
+    for (const turnId of ["A", "B", "C"]) o.notify("turn/started", { turnId });
+    write("🎯");
+    expect(pageText((await o.read(undefined, 1)).page)).toEqual({ C: "🎯" });
+    const first = o.feed.log.current;
+    write("!");
+    expect(replayItems(o.feed, first)).toEqual([["C", "!", 4]]);
+    expect(pageText((await o.read()).page)).toEqual({ A: "🎯!", B: "🎯!", C: "🎯!" });
+    const next = o.feed.log.current;
+    write("?");
+    expect(replayItems(o.feed, next)).toEqual([["A", "?", 5], ["B", "?", 5], ["C", "?", 5]]);
+  } finally {
+    o.stop();
+    vi.useRealTimers();
+  }
+});
+
+it.each(["thinking", "message"])("suppresses displaced thinking until a refresh after a fresh %s", async kind => {
+  vi.useFakeTimers();
+  const o = owner(() => ({ entries: [] }));
+  const write = (turnId: string, delta: string) => {
+    o.notify(turnId === "B" && kind === "message" ? "item/agentMessage/delta" : "item/reasoning/textDelta",
+      { turnId, itemId: turnId, delta, contentIndex: 0 });
+    vi.advanceTimersByTime(120);
+  };
+  try {
+    for (const turnId of ["A", "B"]) o.notify("turn/started", { turnId });
+    write("A", "one");
+    expect(pageText((await o.read()).page)).toEqual({ "thinking-0-A": "one" });
+    const cursor = o.feed.log.current;
+    write("B", "two");
+    write("A", "!");
+    write("B", "?");
+    const id = kind === "thinking" ? "thinking-0-B" : "B";
+    expect(replayItems(o.feed, cursor)).toEqual([[id, "two", 0], [id, "?", 3]]);
+    o.notify("turn/completed", { turnId: "B" });
+    expect(pageText((await o.read()).page)).toEqual({ "thinking-0-A": "one!" });
+    const next = o.feed.log.current;
+    write("A", "🌙");
+    expect(replayItems(o.feed, next)).toEqual([["thinking-0-A", "🌙", 4]]);
+  } finally {
+    o.stop();
+    vi.useRealTimers();
+  }
+});
+
+it("publishes earlier dirty rows before a later completion, in refreshed page order", async () => {
+  vi.useFakeTimers();
+  const o = owner(() => ({ entries: [] }));
+  try {
+    await o.read();
+    const cursor = o.feed.log.current;
+    for (const turnId of ["B", "A"]) o.notify("turn/started", { turnId });
+    for (const turnId of ["A", "B"]) o.notify("item/agentMessage/delta", { turnId, itemId: turnId, delta: turnId });
+    o.notify("item/completed", { turnId: "B", item: { id: "B", type: "agentMessage" } });
+    vi.advanceTimersByTime(120);
+    const pushed = replayItems(o.feed, cursor).map(([id]) => id);
+    expect([pushed, Object.keys(pageText((await o.read()).page))]).toEqual([["A", "B"], ["A", "B"]]);
+  } finally {
+    o.stop();
+    vi.useRealTimers();
+  }
+});
+
 // Shrunk schedule: B writes first, then its duplicated item completion
 // straddles A's last delta. Cancelling B must leave A's pending flush due.
 it("flushes an unsent suffix after a duplicate completion and cancellation beside it", async () => {
+  vi.useFakeTimers();
   const o = owner(() => ({ entries: [] }));
-  const pushes = vi.spyOn(o.feed, "push");
   try {
     for (const turnId of ["B", "A"]) {
       o.notify("turn/started", { turnId });
       o.notify("item/agentMessage/delta", { turnId, itemId: turnId, delta: "🎯" });
     }
     await o.read();
+    const cursor = o.feed.log.current;
     const finish = () => o.notify("item/completed", { turnId: "B", item: { id: "B", type: "agentMessage" } });
     finish();
     o.notify("item/agentMessage/delta", { turnId: "A", itemId: "A", delta: "Ω" });
     finish();
     o.notify("turn/cancelled", { turnId: "B" });
+    vi.advanceTimersByTime(150);
+    expect(replayItems(o.feed, cursor)).toEqual([["A", "Ω", 4]]);
     expect(pageText((await o.read()).page)).toEqual({ A: "🎯Ω" });
-    expect(pushes.mock.calls.at(-1)?.[0]).toMatchObject({ id: "A", offset: 4, added: "Ω" });
   } finally {
     o.stop();
+    vi.useRealTimers();
   }
 });
 

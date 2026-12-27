@@ -138,6 +138,12 @@ export class ConnectLive {
         return writer;
       }
       if (!turn && writers.size === 1) return writers.values().next().value!;
+      if (!turn && writers.size > 1) {
+        // Nobody can claim the prefix. The last surviving turn must not
+        // publish a later suffix just because it is now the only candidate.
+        for (const writer of writers.values()) this.remember(writer, item);
+        return;
+      }
     }
     if (found) return found;
     if (writers.size >= maxWriters) {
@@ -163,6 +169,13 @@ export class ConnectLive {
         // start one beside it. Neither interrupts the text being written.
         const { turn, turnId = turn?.id } = notification.params as { turnId?: string; turn?: { id: string } };
         const state = this.open(key);
+        if (turnId && !turnId.startsWith(pendingTurn)) {
+          for (const [id, pending] of state.writers) {
+            if (id?.startsWith(pendingTurn) && !pending.begun && !pending.live && !pending.ended && !pending.closed.size) {
+              state.writers.delete(id);
+            }
+          }
+        }
         const writer = this.writer(state, turnId);
         if (writer) writer.known = true;
         for (const [id, step] of state.running) if (!step.turn || !state.writers.has(step.turn)) state.running.delete(id);
@@ -193,7 +206,8 @@ export class ConnectLive {
         const text = type === "agentMessage" || type === "reasoning";
         const state = text ? this.open(key) : this.threads.get(key);
         if (!state) return;
-        if (!turnId || state.running.get(id)?.turn === turnId) state.running.delete(id);
+        const step = state.running.get(id);
+        if (step && (!turnId || !step.turn || step.turn === turnId)) state.running.delete(id);
         if (text) {
           const writer = this.writer(state, turnId, id);
           if (!writer) return;
@@ -224,10 +238,8 @@ export class ConnectLive {
     if (!state) return;
     // On late attach only this turn's first text may be missing its prefix.
     if (!state.known) {
-      const pending = [...thread.writers].find(([turn, writer]) => turn?.startsWith(pendingTurn)
-        && writer.known && !writer.begun && !writer.live && !writer.ended && !writer.closed.size);
-      if (pending) thread.writers.delete(pending[0]);
-      else if (state.begun !== id) this.remember(state, id);
+      // An unrelated pending start is not evidence for this item.
+      if (state.begun !== id) this.remember(state, id);
       state.known = true;
     }
     if (state.closed.has(id)) return;
@@ -243,7 +255,7 @@ export class ConnectLive {
       state.live.text += "\n\n";
     }
     if (kind === "thinking" && state.live.text.length + delta.length > thinkingUnits) {
-      this.publish(key, thread, state);
+      this.flush(key);
       state.live = { ...state.live, id: rowId(kind, id, ++state.filled), text: "" };
       state.sent = state.bytes = 0;
       delta = Buffer.from(delta.slice(-thinkingUnits), "utf16le").toString("utf16le").replace(/^[\uDC00-\uDFFF]/, "");
@@ -292,7 +304,9 @@ export class ConnectLive {
 
   /** The provider wrote the end of this text. */
   private end(key: string, thread: Thread, state: Writer) {
-    this.publish(key, thread, state);
+    // A later writer can finish before the timer publishes the first one.
+    // Publish in the order the texts became dirty, just as the timer would.
+    this.flush(key);
     if (state.live?.kind === "message") state.ended = state.live;
     this.close(key, thread, state);
   }
