@@ -1,3 +1,5 @@
+import { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,6 +11,10 @@ import { fields, type Options, type Session } from "../../pwf3-transport/session
 import { bindLanes } from "../carrier";
 import { openLink, type LinkOptions, type SignalChannel, type VpnPreference } from "../link-process";
 
+vi.mock("node:child_process", async importOriginal => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return { ...actual, spawn: vi.fn(actual.spawn) };
+});
 const fixture = fileURLToPath(new URL("fixture-link.mjs", import.meta.url));
 // Point this at a built pwr-link to run the same tests over real QUIC.
 const real = process.env.PWR_LINK_BIN;
@@ -175,4 +181,13 @@ it.each<[string, VpnPreference | undefined, boolean, VpnPreference | undefined]>
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+it("fails a link alone when no process can start", async () => {
+  // What Node gives back when no file can be opened: no process, no pipes, and an error later.
+  const nothing = new EventEmitter();
+  const [channel] = channels();
+  vi.mocked(spawn).mockReturnValueOnce(nothing as ReturnType<typeof spawn>);
+  await expect(openLink({ command: command(), role: "dial", channel }, owner.signal)).rejects.toMatchObject({ reason: "unavailable" });
+  expect(nothing.emit("error", new Error("spawn EMFILE"))).toBe(true);
 });

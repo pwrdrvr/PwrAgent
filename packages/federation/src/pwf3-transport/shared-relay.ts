@@ -54,6 +54,8 @@ export interface RelayOptions extends Options {
    */
   pipe?: QuicOptions;
   observePipe?: (outcome: PipeOutcome) => void;
+  /** The session ended, also one that never became ready. */
+  closed?: (session: Session) => void;
   /** Pin changes must reach a live session, whichever carrier it uses. */
   subscribePins: (refresh: () => void) => () => void;
 }
@@ -118,7 +120,7 @@ export class RelaySilence {
 
 /** Resolves once both devices are present and the peer is authenticated. */
 export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortSignal, waitMs = 30000): Promise<RelayLink> {
-  const { pin, observeQuic, observePipe, subscribePins, ...sessionOptions } = options;
+  const { pin, observeQuic, observePipe, closed, subscribePins, ...sessionOptions } = options;
   const served = (own: QuicOptions | undefined) => own && { ...own, iceServers: [...own.iceServers ?? [], ...join.iceServers] };
   const quic = served(options.quic), direct = pin ? undefined : served(options.pipe);
   return new Promise((resolve, reject) => {
@@ -166,6 +168,7 @@ export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortS
       for (const pending of timers) clearTimeout(pending);
       signal.removeEventListener("abort", stop);
       session?.close();
+      if (session) closed?.(session);
       pipe?.close();
       for (const next of moved) next.close();
       reject(new RelayError(cause));

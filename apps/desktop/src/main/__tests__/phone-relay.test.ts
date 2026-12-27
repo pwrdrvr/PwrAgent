@@ -11,6 +11,7 @@ import { openViewer } from "../../../../../packages/federation/relay/viewer";
 import type { Pin } from "@pwragent/federation/pwf3-crypto/index";
 import { openLink, type Link, type SignalChannel } from "@pwragent/federation/pwf3-quic/link-process";
 import { RecordPipe, type PipeOutcome } from "@pwragent/federation/pwf3-quic/record-pipe";
+import { connectSessionShowsMismatch } from "../federation/connect-service";
 import { phoneOptions, type ConnectHostOptions } from "@pwragent/federation/pwf3-transport/connect-host";
 import { PhoneRelay } from "@pwragent/federation/pwf3-transport/phone-relay";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
@@ -346,4 +347,67 @@ it("offers no direct link to a phone when the computer has none", async () => {
   await readable(viewer);
   expect(ready).toBe(0);
   expect(viewer.scopes).toBe(15);
+});
+
+it("tells a phone that was removed while it was away, and gives it nothing", async () => {
+  const phone = identity(), other = identity();
+  const host = gateway([other]);
+  const service = await room();
+  await expect(host.relay.answer(phone.name, service.join, signal)).rejects.toThrow("Unknown phone");
+  const answering = new PhoneRelay({ ...host.options, local: { ...host.options.local, removed: key => key === phone.name } })
+    .answer(phone.name, service.join, signal);
+  const refused = expect(answering).rejects.toThrow();
+  const notices: number[] = [], socket = service.dial();
+  const carrier = Object.assign(new EventTarget(), {
+    protocol: "pwragent-fed.v3", bufferedAmount: 0, close: () => socket.close(), send: (bytes: Uint8Array) => socket.send(bytes),
+  });
+  await new Promise<void>(resolve => {
+    socket.on("message", (data: Buffer, binary) => {
+      if (!binary) { if ((JSON.parse(data.toString()) as { present?: boolean }).present) resolve(); }
+      else if (data.length === 2) { notices.push(data.readUInt16BE()); carrier.dispatchEvent(new Event("close")); }
+      else carrier.dispatchEvent(new MessageEvent("message", { data: Uint8Array.from(data).buffer }));
+    });
+  });
+  // The computer proved its key first, so the phone can believe it.
+  await expect(viewerOf(host.computer, phone, carrier)).rejects.toThrow();
+  await refused;
+  expect(notices).toEqual([WireErrorCode.ERR_PEER_REVOKED]);
+  expect(host.connected).toEqual([]);
+});
+
+it("reports a phone of another build that breaks the role exchange", async () => {
+  const phone = identity(), host = gateway([phone]), service = await room();
+  host.relay.answer(phone.name, service.join, signal).catch(() => {});
+  const socket = service.dial();
+  await new Promise<void>(resolve => {
+    socket.on("message", (data: Buffer, binary) => { if (!binary && (JSON.parse(data.toString()) as { present?: boolean }).present) resolve(); });
+  });
+  let writes = 0;
+  const pin = { id: computerId, key: host.computer.key, scopes: 15n };
+  const client = new Session({ pause() {}, resume() {}, close() {}, write(bytes, done) {
+    socket.send(++writes < 3 ? bytes : Buffer.alloc(60, 7));
+    done();
+  } }, { identity: phone, role: 1, features: 0x120n, scopes: 15n, profiles: new Map([[1, 5], [2, 1], [3, 1], [13, 16]]), pins: () => [pin],
+    now: () => performance.now(), async handle() {} }, pin);
+  cleanup.push(() => client.close());
+  socket.on("message", (data: Buffer, binary) => { if (binary && data.length > 2) client.receive(data); });
+  await vi.waitFor(() => expect(host.closed.map(connectSessionShowsMismatch)).toEqual([true]));
+});
+
+// Links that a lost network left behind take up to 40 seconds to be noticed.
+it("lets one phone's dead links take no other phone's place", async () => {
+  const flapping = identity(), other = identity(), host = gateway([flapping, other]);
+  const tries = [];
+  for (let n = 0; n < 40; n++) tries.push(host.relay.answer(flapping.name, (await room()).join, signal).catch(() => "ended"));
+  expect(host.relay.size).toBe(6);
+  const service = await room(), answering = host.relay.answer(other.name, service.join, signal);
+  const { viewer } = await phoneIn(service, host.computer, other);
+  expect(viewer.scopes).toBe(15);
+  const { session } = await answering;
+  expect(session.signal.aborted).toBe(false);
+  // The newest of the first phone are the ones that stayed.
+  const settled = await Promise.race([Promise.all(tries.slice(0, 34)), new Promise(resolve => setTimeout(resolve, 2000, "late"))]);
+  expect(settled).toEqual(Array(34).fill("ended"));
+  host.stop();
+  await Promise.all(tries);
 });

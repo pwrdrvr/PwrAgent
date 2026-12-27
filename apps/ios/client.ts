@@ -3122,6 +3122,10 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
         if (supervisor.hiddenAt === undefined) {
           retry = setTimeout(reconnect, wake ? 0 : delay);
         }
+      } else if (state === "Sign in") {
+        // The computer can let this iPhone in through Connect later, such as when it has started.
+        const wait = ways.askAgain(host.id);
+        if (wait !== undefined && supervisor.hiddenAt === undefined) retry = setTimeout(reconnect, wait);
       }
     }
     function changed() {
@@ -3704,7 +3708,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   const signal = pushView(selected?.title ?? displayName(host), onBack, backLabel);
   if (selected) voice.viewing(host, selected, signal);
   let viewer: Viewer | undefined;
-  let revision = 0, attempts = 0, loading = false, dirty = false, submitting = false;
+  let revision = 0, attempts = 0, dials = 0, loading = false, dirty = false, submitting = false;
   let retry: ReturnType<typeof setTimeout> | undefined;
   let update: ReturnType<typeof setTimeout> | undefined;
   // Every reply this iPhone still answers for in this thread, oldest first.
@@ -5509,7 +5513,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   function wake() {
     if (signal.aborted || document.hidden || suspended) return;
     if (!viewer) {
-      if (!pairing) attempts = 0;
+      if (!pairing) attempts = dials = 0;
       if (retry !== undefined) redial();
       return;
     }
@@ -5535,7 +5539,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     resume() {
       if (!suspended) return wake();
       suspended = false;
-      attempts = 0;
+      attempts = dials = 0;
       redial();
     },
   };
@@ -5562,10 +5566,15 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (suspended) return;
     const soon = Date.now() - prompt < 4000;
     prompt = 0;
+    dialIn(pairing ? 1500 : soon ? 0 : Math.min(30000, 1000 * 2 ** Math.min(5, Math.max(0, attempts - 1))));
+  }
+  function dialIn(ms: number) {
     retry = setTimeout(() => {
+      // Nobody looks, and iOS ends what opens now. Coming back dials.
+      if (outside()) return;
       retry = undefined;
       void dial();
-    }, pairing ? 1500 : soon ? 0 : Math.min(30000, 1000 * 2 ** Math.min(5, attempts)));
+    }, ms);
   }
   function signInRequired() {
     if (signal.aborted) return;
@@ -5585,7 +5594,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       detailStatus.textContent = "This link needs Cloudflare Access. Forget this computer and pair again.";
       return;
     }
-    // Signing in can overtake a try that is still on its way.
+    // Signing in can overtake a try that is still on its way, or one that waits.
+    clearTimeout(retry);
+    retry = undefined;
+    attempts++;
     connection.abort();
     const own = connection = new AbortController();
     const socket = new PhoneSocket(host, own.signal);
@@ -5604,6 +5616,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (!ready) {
         socket.close();
         signInRequired();
+        const wait = pairing || interactive ? undefined : ways.askAgain(host.id);
+        if (wait !== undefined) dialIn(wait);
         return;
       }
       if (pairing && Date.now() >= pairing.expires) {
@@ -5615,7 +5629,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         socket,
         key: from64(key),
         sign: async data => from64(await vault("sign", host.id, to64(data))),
-        pairingNonce: attempts++ % 4 === 0 ? pairing?.nonce : undefined,
+        pairingNonce: dials++ % 4 === 0 ? pairing?.nonce : undefined,
       };
       if (own.signal.aborted) return;
       const opened = await openViewer(host, identity, own.signal, changed, reason => {
@@ -5660,7 +5674,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (held().length) pendingInitialPrompt = undefined;
       // A reply tapped during the read is still sending and shows its own line.
       if (held().length && (busy || !submitting) && (viewer.scopes & 7) === 7) showHeld();
-      attempts = 0;
+      attempts = dials = 0;
       refresh.hidden = false;
       paintLink("reading");
       editor.value = drafts.get(draftKey(selected)) ?? "";
@@ -5678,7 +5692,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       socket.close();
       if (own.signal.aborted) return;
       if (refused) denyRead();
-      else if (interactive && attempts === 0) signInRequired();
+      else if (interactive && dials === 0) signInRequired();
       else offline();
     }
   }
@@ -5688,6 +5702,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
 }
 
 let away: { at: number; timer: ReturnType<typeof setTimeout> } | undefined;
+/** The person left the app. The system's sign-in sheet hides the page too, and is not that. */
+function outside() { return !!away; }
 // A call has a line of its own, because the list and an open thread drop theirs
 // when the app leaves the screen.
 const voice = new VoiceScreen({

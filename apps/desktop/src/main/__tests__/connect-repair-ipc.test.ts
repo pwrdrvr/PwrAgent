@@ -180,3 +180,37 @@ it.each(["audit", "validate"] as const)("checks a closed phone route again after
   await invoke({ action });
   expect(ipc.recheck).toHaveBeenCalledOnce();
 });
+
+// PwrDrvr Connect goes on admitting a phone while Cloudflare is checked, and a
+// repair waits for a browser. A lost phone must not stay in for as long.
+it.each([
+  [{ action: "connect-retry" }, { action: "connect-revoke", key: "A".repeat(43) }],
+  [{ action: "connect-gateway" }, { action: "connect-unlink" }],
+])("takes phones away while another operation runs: %o", async (running, removal) => {
+  const check = Promise.withResolvers<void>();
+  ipc.run.mockImplementation((asked: { action: string }) => asked.action === running.action ? check.promise : Promise.resolve());
+  registerCloudflareSetupIpc();
+  const ask = (body: object, event: object = { sender: { id: 1 } }) => ipc.handlers.get(FEDERATION_CLOUDFLARE_SETUP_CHANNEL)!(event, body);
+  const checking = ask(running);
+  await ask(removal);
+  expect(ipc.run).toHaveBeenLastCalledWith(removal);
+  // Only here, and nothing else gets past the operation that runs.
+  await expect(ask(removal, {})).rejects.toThrow("local window");
+  await expect(ask({ action: "connect-pair" })).rejects.toThrow("already running");
+  check.resolve();
+  await checking;
+});
+
+it("ends a repair that waits for its sign-in when the operator unlinks", async () => {
+  vi.spyOn(CloudflareSetupService.prototype, "status").mockResolvedValue(status({ connected: false, accessVerification: missing }));
+  ipc.authorize.mockImplementation((_open: unknown, signal: AbortSignal) => new Promise((_, reject) => {
+    signal.addEventListener("abort", () => reject(new Error("cancelled")), { once: true });
+  }));
+  registerCloudflareSetupIpc();
+  const repair = invoke({ action: "connect-repair" });
+  await vi.waitFor(() => expect(ipc.authorize).toHaveBeenCalled());
+  await ipc.handlers.get(FEDERATION_CLOUDFLARE_SETUP_CHANNEL)!({ sender: { id: 1 } }, { action: "connect-unlink" });
+  await repair;
+  // It would have linked this computer again.
+  expect(ipc.run.mock.calls.map(([asked]) => (asked as { action: string }).action)).toEqual(["connect-unlink"]);
+});

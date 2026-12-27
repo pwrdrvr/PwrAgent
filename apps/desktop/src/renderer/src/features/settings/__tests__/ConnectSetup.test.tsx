@@ -386,3 +386,23 @@ it("names each computer missing from iPhones once, with its own remedy", async (
     unmount();
   }), { numRuns: 5 });
 });
+
+it("can take a phone away while a check runs", async () => {
+  const check = Promise.withResolvers<void>();
+  let devices = [phone];
+  const connect = () => ({ ...linked, connect: { linked: true as const, state: "failed" as const, hostname: "gateway.example.com", devices } });
+  const configure = vi.fn(async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+    if (request.action === "connect-retry") await check.promise;
+    if (request.action === "connect-revoke") devices = [];
+    return connect();
+  });
+  render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Retry Connect" }));
+  expect(screen.getByRole("button", { name: "Retry Connect" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: /Revoke/ }));
+  await waitFor(() => expect(screen.queryByRole("button", { name: /Revoke/ })).not.toBeInTheDocument());
+  // The check goes on.
+  expect(screen.getByRole("button", { name: "Retry Connect" })).toBeDisabled();
+  check.resolve();
+  await waitFor(() => expect(screen.getByRole("button", { name: "Retry Connect" })).toBeEnabled());
+});

@@ -8,6 +8,7 @@ import { SettingsPendingIndicator } from "./SettingsLayout";
 
 type Request = Extract<CloudflareSetupRequest, { action: `connect-${string}` }>;
 type Action = Request["action"];
+type Removal = { action: "connect-unlink" } | { action: "connect-revoke"; key: string };
 type Status = NonNullable<CloudflareSetupStatus["connect"]>;
 type Repair = NonNullable<CloudflareSetupStatus["connectRepair"]>;
 type Step = NonNullable<Repair["step"]>;
@@ -218,6 +219,27 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
       setStep(undefined);
     }
   }, [busy, configure, onRepaired, reach]);
+  // A phone can be lost during a check or a repair, so taking one away does not wait for either.
+  const [removing, setRemoving] = useState<string>();
+  const remove = async (request: Removal) => {
+    if (!configure || removing) return;
+    setRemoving("key" in request ? request.key : request.action);
+    setError(undefined);
+    // Nobody asked for a new pairing code after this.
+    if (request.action === "connect-unlink") generation.current++;
+    try {
+      setStatus((await configure(request)).connect);
+      setConfirmUnlink(false);
+    } catch {
+      setError("Connect could not complete that change. Check the connection and try again.");
+    } finally {
+      setRemoving(undefined);
+    }
+  };
+  const removal = (label: string, request: Removal) => (
+    <button type="button" className="button button--secondary" disabled={!configure || !status || !!removing}
+      aria-busy={removing === ("key" in request ? request.key : request.action) || undefined} onClick={() => void remove(request)}>{label}</button>
+  );
   const open = (request: CloudflareSetupRequest) => {
     void configure?.(request).catch(() => setError("Could not open Cloudflare. Check the connection and try again."));
   };
@@ -342,7 +364,7 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
         {status.devices?.length ? <div className="connect-devices">
           {status.devices.map(({ key, send }) => <div key={key} className="cloudflare-setup__client">
             <span>iPhone · {key.slice(0, 8)} · {send ? "Read and send" : "Read only"}</span>
-            {button("Revoke " + key.slice(0, 8), { action: "connect-revoke", key })}
+            {removal("Revoke " + key.slice(0, 8), { action: "connect-revoke", key })}
           </div>)}
         </div> : null}
         {status.devices?.length ? <p>A paired iPhone also opens threads on your other connected computers, with the same access it has here.</p> : null}
@@ -374,12 +396,12 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
         {confirmUnlink && <>
           <p>Disconnect and forget all phones? The Federation gateway will keep running.</p>
           <div className="settings-button-row">
-            {button("Stop and unlink", { action: "connect-unlink" })}
+            {removal("Stop and unlink", { action: "connect-unlink" })}
             <button type="button" className="button button--secondary" onClick={() => setConfirmUnlink(false)}>Keep linked</button>
           </div>
         </>}
       </>}
-      <SettingsPendingIndicator pending={!!busy && !repairing} label={busy === "connect-gateway" ? "Checking Cloudflare Access…" : "Updating Connect…"} />
+      <SettingsPendingIndicator pending={!!removing || (!!busy && !repairing)} label={busy === "connect-gateway" ? "Checking Cloudflare Access…" : "Updating Connect…"} />
       {status?.detail && !showRepair && <p role="status">{status.detail}</p>}
       {status?.compatibility && <p role="note">{status.compatibility.detail}</p>}
       {error && <p role="alert" className="cloudflare-setup__error">{error}</p>}

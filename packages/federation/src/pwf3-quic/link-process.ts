@@ -252,6 +252,12 @@ export async function openLink(options: LinkOptions, signal: AbortSignal): Promi
     env: { TMPDIR: tmpdir(), ...(process.platform === "win32" && { SystemRoot: process.env.SystemRoot }) },
   });
 
+  // Without a process there can be no pipes either, such as when no file can be opened.
+  if (child.pid === undefined) {
+    child.on("error", () => {});
+    throw new LinkError("unavailable");
+  }
+
   let settleClosed!: (reason: CloseReason) => void;
   const closed = new Promise<CloseReason>(resolve => { settleClosed = resolve; });
   let connect!: (message: Json) => void;
@@ -408,7 +414,7 @@ export async function openLink(options: LinkOptions, signal: AbortSignal): Promi
     const exporter = bytes(ready.exporter, 32);
     const deadline = AbortSignal.any([setup.signal, AbortSignal.timeout(helloMs)]);
     sockets = await openStreams(localAddress(ready.socket), bytes(ready.token, 32), options.streams ?? laneCount, deadline);
-    if (reason || signal.aborted) throw new LinkError(reason ?? "aborted");
+    if (reason || kill || signal.aborted) throw new LinkError(reason ?? "aborted");
     lifetime.removeEventListener("abort", abort);
     signal.addEventListener("abort", close, { once: true });
     void closed.then(() => signal.removeEventListener("abort", close));

@@ -35,6 +35,8 @@ export interface PhoneIngress {
   tag: string;
   /** Approved phone keys, now. */
   keys: () => readonly string[];
+  /** Keys that were approved once. Their handshake ends with the removal, and nothing is granted. */
+  removed?: () => readonly string[];
   answer: (key: string, join: Join, signal: AbortSignal, quic?: QuicOptions) => Promise<RelayLink>;
 }
 
@@ -75,6 +77,8 @@ interface SigningIn {
 interface Active {
   /** Tells the service again what this computer offers, if that changed. */
   describe: () => void;
+  /** Leaves no such attempt waiting. */
+  stop: () => void;
   client: ConnectClient;
   presence: ConnectPresence;
   rendezvous: ConnectRendezvous<RelayLink>;
@@ -169,6 +173,7 @@ export class PwrDrvrConnect {
     const { active } = this;
     this.active = undefined;
     this.computers = [];
+    active?.stop();
     active?.presence.stop();
     active?.rendezvous.close();
   }
@@ -182,14 +187,17 @@ export class PwrDrvrConnect {
     let telling: Promise<void> | undefined;
     let again: ReturnType<typeof setTimeout> | undefined;
     const tell = async () => {
-      const tag = host.phones?.()?.tag;
-      if (told && told.tag === tag) return;
-      await client.enroll({
-        name: host.name, platform: platforms[process.platform] ?? process.platform, roles: host.roles,
-        visibility: "private", capabilities: tag ? [capability, tag] : [capability],
-        identity: vouch(host.identityPrivateKeyPem, client.key.id, { origin: client.origin, workspace: workspace.id }),
-      });
-      told = { tag };
+      // The gateway can open or change while the service is being told.
+      for (;;) {
+        const tag = host.phones?.()?.tag;
+        if (told && (told.tag === tag || this.active !== active)) return;
+        await client.enroll({
+          name: host.name, platform: platforms[process.platform] ?? process.platform, roles: host.roles,
+          visibility: "private", capabilities: tag ? [capability, tag] : [capability],
+          identity: vouch(host.identityPrivateKeyPem, client.key.id, { origin: client.origin, workspace: workspace.id }),
+        });
+        told = { tag };
+      }
     };
     const enrolled = () => {
       const next = telling ? telling.then(tell) : tell();
@@ -204,6 +212,7 @@ export class PwrDrvrConnect {
       enrolled().catch(error => {
         this.deps.log?.("PwrDrvr Connect could not be told about the phone route", { code: codeOf(error) });
         // Phones cannot find this computer until the service knows.
+        clearTimeout(again);
         if (this.active === active) again = setTimeout(describe, error instanceof ConnectError && error.retryAfterMs || describeMs);
       });
     };
@@ -235,7 +244,8 @@ export class PwrDrvrConnect {
       phones: {
         admit: session => {
           const scope = { origin: client.origin, workspace: workspace.id };
-          return vouchedPhone(session, host.phones?.()?.keys() ?? [], scope);
+          const phones = host.phones?.();
+          return phones && vouchedPhone(session, [...phones.keys(), ...phones.removed?.() ?? []], scope);
         },
         answer: async (key, join, signal) => {
           const phones = host.phones?.();
@@ -245,7 +255,7 @@ export class PwrDrvrConnect {
       },
       failed: code => this.deps.log?.("PwrDrvr Connect offer was not answered", { code }),
     });
-    const active: Active = { client, presence, rendezvous, describe };
+    const active: Active = { client, presence, rendezvous, describe, stop: () => clearTimeout(again) };
     this.active = active;
     presence.start();
   }

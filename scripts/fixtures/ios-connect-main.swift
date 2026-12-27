@@ -178,6 +178,16 @@ struct Locked: Error {}
         return pace.take(Int(step[0]), now: now) * 1000
       }
       return String(decoding: try JSONSerialization.data(withJSONObject: waits), as: UTF8.self)
+    case "budget":
+      // For each time in milliseconds, whether an offer may go out then.
+      let times = try JSONSerialization.jsonObject(with: Data(call["data"]!.utf8)) as! [Double]
+      var budget = OfferBudget(now: 0)
+      let answers = times.map { time in
+        guard budget.ready(now: time / 1000) else { return false }
+        budget.spend()
+        return true
+      }
+      return String(decoding: try JSONSerialization.data(withJSONObject: answers), as: UTF8.self)
     default: throw Locked()
     }
   }

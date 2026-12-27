@@ -341,10 +341,17 @@ after 2.5 seconds in any case. The first that opens is used and the other is
 closed. Both end at the same handshake with the paired key and give the same
 rights. A Cloudflare address that failed goes second for five minutes. After
 failures of the Connect service itself the phone leaves it alone for 15 seconds,
-and for up to two minutes when they go on, because the service allows 120 offers
-an hour. A new network, **Recheck dashboard** and a return after five seconds
-end these waits, and a try that began on the last network starts again. A
-session does not move from the relay to Cloudflare. It stays until it ends.
+and for up to two minutes when they go on. A new network, **Recheck dashboard**
+and a return after five seconds end these waits, and a try that began on the
+last network starts again. A computer that refuses is asked again after 15
+seconds, a minute and then every five minutes: one that is starting refuses
+until its phone gateway is open.
+
+The service allows 120 offers an hour and then refuses for the rest of that
+hour. Each connection is one offer, and the list and an open thread have one
+each. Swift keeps a budget for all computers and views: 60 at once, and one more
+every 72 seconds. Nothing resets it, so a bumpy ride costs short waits and not
+the rest of the hour. A session does not move from the relay to Cloudflare. It stays until it ends.
 
 A reply that lost its answer is never sent again by the phone. It asks for that
 reply's receipt over whichever way is up, and holds the next one in the thread

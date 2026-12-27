@@ -24,6 +24,8 @@ enum ConnectFailure: Error, Equatable {
   case noAnswer
   /// The account may not use the relay now, or asked too often.
   case limit
+  /// This iPhone made many connections, and keeps the rest of what the service allows for later.
+  case waiting
   /// The service, or the computer, ended the connection.
   case ended
   /// The computer closed because it no longer knows this iPhone.
@@ -41,6 +43,7 @@ enum ConnectFailure: Error, Equatable {
     case .declined: return "access:connect-declined"
     case .noAnswer: return "access:connect-no-answer"
     case .limit: return "access:connect-limit"
+    case .waiting: return "access:connect-waiting"
     case .ended: return "access:connect-ended"
     case .removed: return "access-removed"
     case .invalid, .refused: return "access:connect-failed"
@@ -92,6 +95,27 @@ struct RelayPace {
     at = now
     return tokens >= 0 ? 0 : -tokens / rate
   }
+}
+
+/// Keeps this iPhone below the service's 120 offers an hour. The service counts
+/// in fixed hours and refuses everything after the last one, for up to an hour.
+/// A bad network or many short visits to the app would get there. So a burst is
+/// free, and after it a new connection waits a little: at most 60 + 50 in any hour.
+struct OfferBudget {
+  static let burst = 60.0, perHour = 50.0
+  private var left = burst
+  private var at: Double
+
+  init(now: Double) { at = now }
+
+  mutating func ready(now: Double) -> Bool {
+    left = min(Self.burst, left + max(0, now - at) * Self.perHour / 3600)
+    at = now
+    return left >= 1
+  }
+  mutating func spend() { left -= 1 }
+  /// The service never counted it.
+  mutating func restore() { left = min(Self.burst, left + 1) }
 }
 
 /// Refuses redirects: a proof and a token are for one address.
@@ -454,6 +478,9 @@ final class ConnectAccount {
   /// Server time minus this iPhone's.
   private var offset = 0.0
   private var quietUntil = clock.now
+  private let started = clock.now
+  /// One for all computers and views, and nothing resets it: the service counts them all.
+  private var offers = OfferBudget(now: 0)
   /// How to look for a direct link. Absent in a build without QUIC.
   var direct = Direct.start
   /// Told when a session of this account must not go on.
@@ -731,10 +758,15 @@ final class ConnectAccount {
     }
   }
 
+  /// The request that failed can not have left this iPhone.
+  private static let unsent: Set<URLError.Code> = [.notConnectedToInternet, .dataNotAllowed, .internationalRoamingOff, .callIsActive,
+    .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost]
+
   /// Opens a relay to the computer whose key this iPhone pinned. `phone` is the key that it approved.
   func open(gateway: String, phone: Curve25519.Signing.PrivateKey) async throws -> ConnectRelay {
     guard let pinned = bytes(base64url: gateway), pinned.count == 32 else { throw ConnectFailure.invalid }
     let tag = Self.tag(gateway: pinned)
+    guard mayOffer() else { throw ConnectFailure.waiting }
     if !(try credentials().0.enrolled) { try await enroll() }
     let session = try await offered(tag, phone)
     guard let id = session["id"] as? String, matches(id, "[A-Za-z0-9_-]{1,128}") else { throw ConnectFailure.invalid }
@@ -760,7 +792,11 @@ final class ConnectAccount {
       return socket
     } catch {
       end()
-      throw Task.isCancelled ? ConnectFailure.cancelled : error
+      if Task.isCancelled { throw ConnectFailure.cancelled }
+      // It may have moved to another installation that is online too. The next try asks the directory.
+      if let why = error as? ConnectFailure, [.declined, .noAnswer].contains(why) { places[tag] = nil }
+      // The offer is spent. It is not the same as a network that never let it out.
+      throw error is URLError ? ConnectFailure.ended : error
     }
   }
 
@@ -772,22 +808,32 @@ final class ConnectAccount {
     return (try? JSONSerialization.data(withJSONObject: urls.isEmpty ? [] : [["urls": urls]])) ?? Data("[]".utf8)
   }
 
+  private func mayOffer() -> Bool { offers.ready(now: (clock.now - started) / .seconds(1)) }
+
   private func offered(_ tag: String, _ phone: Curve25519.Signing.PrivateKey) async throws -> [String: Any] {
     var enrolled = false, known = places[tag]
     while true {
       let device: String
       if let place = known { device = place } else { device = try await find(tag) }
       let names = try offer(phone, try credentials().0)
+      guard mayOffer() else { throw ConnectFailure.waiting }
+      offers.spend()
       // Not cancelled half way: its answer names the session that has to end.
       let made = Task { @MainActor in try await call("POST", "/v1/sessions", ["targetDeviceId": device, "capabilities": names]) }
       do {
         let session = try await made.value
         guard (session["peer"] as? [String: Any])?["deviceId"] as? String == device else { throw ConnectFailure.invalid }
         return session
+      } catch let error as URLError {
+        guard Self.unsent.contains(error.code) else { throw ConnectFailure.noAnswer }
+        offers.restore()
+        throw error
       } catch ConnectFailure.refused(_, "device_required") where !enrolled {
+        offers.restore()
         enrolled = true
         try await enroll()
       } catch ConnectFailure.refused(_, let code) where ["not_found", "device_offline"].contains(code) {
+        offers.restore()
         places[tag] = nil
         // It can have moved: another installation of the same computer.
         guard known != nil else { throw ConnectFailure.noComputer }

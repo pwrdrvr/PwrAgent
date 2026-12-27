@@ -16,6 +16,7 @@ export const keyPair = () => {
 export function phoneGateway(quic?: QuicOptions) {
   const computer = keyPair();
   const approved: Buffer[] = [];
+  const removed: Buffer[] = [];
   const refreshers = new Set<() => void>();
   const sessions: Session[] = [];
   const stopping = new AbortController();
@@ -26,13 +27,14 @@ export function phoneGateway(quic?: QuicOptions) {
     observePipe: outcome => { pipes.push(outcome); },
     local: {
       pins: () => approved.map(key => ({ id: "device-" + key.toString("base64url"), key, scopes: 15n })),
-      pairing: () => false, observe() {},
+      pairing: () => false, observe() {}, removed: name => removed.some(key => key.toString("base64url") === name),
       subscribe(refresh) { refreshers.add(refresh); return () => { refreshers.delete(refresh); }; },
     },
   });
   const ingress: PhoneIngress = {
     tag: phoneGatewayTag(computer.raw), keys: () => approved.map(key => key.toString("base64url")),
+    removed: () => removed.map(key => key.toString("base64url")),
     answer: (key, join, signal) => relay.answer(key, join, signal, quic),
   };
-  return { computer, approved, ingress, sessions, pipes, refresh: () => { for (const run of [...refreshers]) run(); } };
+  return { computer, approved, removed, ingress, sessions, pipes, refresh: () => { for (const run of [...refreshers]) run(); } };
 }

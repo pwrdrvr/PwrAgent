@@ -80,6 +80,8 @@ export function explain(reason: string, name: string): { what: string; todo: str
     case "connect-no-answer": return { what: name + " did not answer through PwrDrvr Connect in time.", todo: awake };
     case "connect-limit": return { what: "PwrDrvr Connect allows no more connections for now.",
       todo: "Sign in to Cloudflare Access, or wait a few minutes." };
+    case "connect-waiting": return { what: "This iPhone made many connections through PwrDrvr Connect, which limits them.",
+      todo: "PwrAgent tries again by itself in a minute or two. Signing in to Cloudflare Access is sooner." };
     case "connect-failed": return { what: "PwrDrvr Connect could not make the connection.",
       todo: "PwrAgent tries again by itself. You can also sign in to Cloudflare Access." };
     case "failed": return { what: "The connection could not be made.", todo: awake };
