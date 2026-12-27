@@ -27,7 +27,7 @@ test("opens the update restart banner until Electron is closed manually", async 
   });
 
   try {
-    await app.window.getByRole("button", { name: "Replay smoke thread" }).click();
+    await app.window.getByRole("button", { name: "Replay smoke thread", exact: true }).click();
 
     const downloadedStatus: AppUpdateStatus = {
       status: "downloaded",

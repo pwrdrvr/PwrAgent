@@ -1187,7 +1187,7 @@ test.describe("federation remote window", () => {
       // loses its federation target, the renderer cannot match the mounted
       // remote row and stays here.
       await window
-        .getByRole("button", { name: "Local control thread" })
+        .getByRole("button", { name: "Local control thread", exact: true })
         .click();
       await expect(window.getByText("Local thread is ready.")).toBeVisible();
       await setQuitConfirmation(window, true);
@@ -1437,6 +1437,7 @@ test.describe("federation remote window", () => {
         .click();
       const remoteKimiParent = remote.getByRole("button", {
         name: "Remote Kimi parent",
+        exact: true,
       });
       await expect(remoteKimiParent).toBeVisible();
       await rightClickThreadRow(remote, "Remote Kimi parent");
@@ -1729,7 +1730,7 @@ test.describe("federation remote window", () => {
       const remote = await remoteWindowPromise;
       await remote.waitForLoadState("domcontentloaded");
       await expect(
-        remote.getByRole("button", { name: "Remote Kimi parent" }),
+        remote.getByRole("button", { name: "Remote Kimi parent", exact: true }),
       ).toBeVisible({ timeout: 30_000 });
 
       const settings = remote.getByLabel("New thread settings");
@@ -1853,7 +1854,7 @@ test.describe("federation remote window", () => {
       const remote = await remoteWindowPromise;
       await remote.waitForLoadState("domcontentloaded");
       await expect(
-        remote.getByRole("button", { name: "Remote shared thread" }),
+        remote.getByRole("button", { name: "Remote shared thread", exact: true }),
       ).toBeVisible({ timeout: 30_000 });
 
       const draftRequest = {
