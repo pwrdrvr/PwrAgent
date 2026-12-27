@@ -58,6 +58,27 @@ it("keeps a duration to two units that never add up to more than passed", () => 
 it("sums up steps and a running turn in a few words", () => {
   expect(stepSummary({ count: 1, failed: 0 })).toBe("1 step");
   expect(stepSummary({ count: 14, failed: 2, start: 1000, end: 131_000 })).toBe("Worked 2m 10s · 14 steps · 2 failed");
-  expect(turnState({ state: "Running", updated: 1 }, Date.now() - 42_500)).toEqual({ tone: "working", label: "Working", when: "42s" });
-  expect(turnState({ state: "Review", updated: Date.now() }, 1).when).toBe("Updated just now");
+  expect(turnState({ state: "Running", updated: 1 }, false, Date.now() - 42_500)).toEqual({ tone: "working", label: "Working", when: "42s" });
+  expect(turnState({ state: "Review", updated: Date.now() }, false, 1).when).toBe("Updated just now");
+});
+
+it.each([
+  // The list's row, whether the open thread says that a turn runs, and the line.
+  [undefined, false, undefined],
+  [undefined, true, "Working"],
+  ["Running", false, "Working"],
+  ["Running", true, "Working"],
+  // A turn that waits for the person says so. It would not go on by itself.
+  ["Approval needed", true, "Approval needed"],
+  ["Input needed", true, "Input needed"],
+  ["Open question", true, "Open question"],
+  // These are from before the turn that runs now.
+  ["Turn failed", true, "Working"],
+  ["Message held", true, "Working"],
+  ["Review", true, "Working"],
+  ["Recent", true, "Working"],
+  ["Turn failed", false, "Turn failed"],
+  ["Review", false, "Idle"],
+])("with a row of %s and a turn %s the line says %s", (state, turn, label) => {
+  expect(turnState(state && { state, updated: Date.now() }, turn)?.label).toBe(label);
 });

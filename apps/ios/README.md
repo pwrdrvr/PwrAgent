@@ -271,10 +271,11 @@ out, still sends the message over the dashboard's connection. A thread with an
 unsent reply is marked **Draft** in the list.
 
 A line above the composer says whether the open thread is working, idle, waiting
-for you or failed, and when it was last updated. It comes from the thread's row
-in the live list, so it disappears while that list, or the computer that owns the
-thread, is not current. A snoozed or settled thread shows only the time, because
-its row does not say whether a turn still runs.
+for you or failed, and when it was last updated. It comes from the open thread
+and from its row in the live list, so it stays hidden until the thread's computer
+answers, and disappears when that computer is away. A snoozed or settled thread
+shows only the time while no turn runs, because its row does not say whether other
+work does.
 
 The active screen refreshes on owner
 invalidations, including renames and rewinds. A scrolled transcript requires

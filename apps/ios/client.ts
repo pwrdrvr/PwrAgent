@@ -3731,9 +3731,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   // Composer facts beyond the receipt itself. A view shows its composer once
   // it has connected; offline keeps the draft and the last known scope.
   let connected = false, replyScope = false, derived = false;
-  // Whether the owner's last page said a turn is running, and what the
-  // operator chose for a reply sent meanwhile.
-  let working = false, choice = preferences.current.delivery;
+  // Whether the owner's last page said a turn is running, whether a read of a
+  // newer one failed since, and what the operator chose for a reply meanwhile.
+  let working = false, unread = false, choice = preferences.current.delivery;
   // New message rows and streamed growth that arrived while scrolled away.
   let arrived = 0, grew = false;
   let sentClear: ReturnType<typeof setTimeout> | undefined;
@@ -3847,9 +3847,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (signal.aborted || denied) return;
     // The gateway reads what it carries for another owner, so name it too.
     const { tone, text } = copyState({ link, at: selected && confirmed, machine: named(),
-      through: remote && displayName(host), readOnly: !!viewer && !replyable(), working });
+      through: remote && displayName(host), readOnly: !!viewer && !replyable() });
     if (detailStatus.textContent !== text) detailStatus.textContent = text;
     detailStatus.dataset.tone = tone;
+    paintTurn();
   }
   const say = (text: string) => {
     detailStatus.textContent = text;
@@ -4005,11 +4006,12 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     else if (derived) uncover();
     paintTurn();
   }
-  // Say whether the thread is working. A connection that is down cannot know.
+  // Say whether the thread is working. Only an owner that answered on this
+  // connection knows. A saved copy does not, and nor does a list alone.
   function paintTurn() {
     if (signal.aborted) return;
-    const state = selected && viewer && !denied && !away && !pairing
-      ? turnState(activeDashboard?.currentRow(host, draftKey(selected)), since) : undefined;
+    const state = selected && viewer && link === "live" && !denied && !away && !pairing
+      ? turnState(activeDashboard?.currentRow(host, draftKey(selected)), working && !unread, since) : undefined;
     const label = turnLine.querySelector("strong")!, when = turnLine.querySelector("span")!;
     const was = turnLine.hidden, pinned = was === !!state && nearBottom();
     turnLine.hidden = !state;
@@ -4947,6 +4949,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       // A turn boundary is a reason to ask about the exact queued requests,
       // never proof that the owner took them.
       if (queued.size || submitting) void checkDelivery();
+      // Each message is a turn of its own here. The time goes on with the next one.
+      if (!change.fresh || !working) since = undefined;
       working = change.fresh;
       confirmed = Date.now();
       paintLink();
@@ -5253,7 +5257,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       const page = await readHistory(session, thread, cursor, images, takesSteer(session),
         session.activity && carries >= connectActivityVersion).catch(handleRefusal);
       if (signal.aborted || revision !== version) return;
-      if (!cursor) working = page.get(workingField) === true;
+      if (!cursor) {
+        working = page.get(workingField) === true;
+        unread = false;
+      }
       away = false;
       awayAttempts = 0;
       const rows = transcriptItems(page.get(1));
@@ -5298,7 +5305,6 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
           if (latest.length) recent.node.append(stepList(latest, done.count - latest.length));
           else recent.node.append(element("p", stepSummary(done), "steps-note"));
         }
-        paintTurn();
       }
       if (!cursor && !dirty) {
         session.followThread(page, change =>
@@ -5358,12 +5364,15 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         closing = 0;
         climbing = false;
         stalled = !received;
+        // The thread changed and could not say how. Only the list knows now.
+        if (!cursor && !received) unread = true;
         const kept = link === "live" || confirmed === undefined ? "" : " · Saved copy from " + savedAt(confirmed);
         say((received ? "Couldn’t update the title · Try again"
           : expired ? "History changed · Refresh to continue"
           : code === WireErrorCode.ERR_ITEM_TOO_LARGE ? "Message too large · Update the owning computer"
           : code === WireErrorCode.ERR_DEADLINE_EXCEEDED ? "History timed out · Try again"
           : "Couldn’t load these messages · Try again") + kept);
+        paintTurn();
         if (copy.rows.some(row => row.gap)) draw();
         if (!received && error instanceof ReadError) {
           const offline = !!remote && error.code === WireErrorCode.ERR_PEER_OFFLINE;

@@ -238,6 +238,8 @@ const articles = () => [...pane().querySelectorAll(":scope > article:not(.thinki
 const opened = () => !document.getElementById("detail").hidden && /^Thread ([ab])$/.exec(document.getElementById("detail-title").textContent)?.[1];
 const thinking = () => !!pane().querySelector(":scope > .thinking");
 const status = () => document.getElementById("detail-status").textContent;
+/** The line above the composer. There is no list here, so only the thread itself can say that it works. */
+const doing = () => { const line = document.getElementById("turn-state"); return line.hidden ? "" : line.querySelector("strong").textContent; };
 const number = text => Number(/m(\d+)/.exec(text)[1]);
 /** What the person is reading: the message at the top of the view, and how far in. */
 const reading = () => {
@@ -303,13 +305,11 @@ async function replay(steps, delays) {
     if (!pane().querySelector(":scope > .gap")) expect(places, name + ": in order").toEqual([...places].sort((a, b) => a - b));
     if (/Saved copy/.test(status())) expect(thinking(), name + ": a saved copy never thinks").toBe(false);
     // Only a connection can vouch for it, and only the computer can say it works.
-    if (/^(Up to date|Working now)/.test(status())) expect(computer.sessions.size, name + ": " + status()).toBeGreaterThan(0);
-    if (/^Working now/.test(status())) expect([...computer.sessions].some(session => session.bound?.id !== id)
-      || computer.threads[id].working, name + ": working").toBe(true);
-    if (/^Up to date/.test(status())) {
-      const bound = [...computer.sessions].some(session => session.bound?.id === id);
-      if (bound) expect(status(), "it says so when it works").toBe(
-        "Up to date · Encrypted · Studio");
+    const live = /^Up to date/.test(status());
+    if (live) expect(computer.sessions.size, name + ": " + status()).toBeGreaterThan(0);
+    else expect(doing(), name + ": " + status()).toBe("");
+    if (live && [...computer.sessions].some(session => session.bound?.id === id)) {
+      expect(doing(), name + ": whether it works").toBe(computer.threads[id].working ? "Working" : "");
     }
   };
 
@@ -423,7 +423,8 @@ async function replay(steps, delays) {
     expect(nodes.map(node => [node.querySelector(".day")?.textContent, node.querySelector(".worked button")?.textContent, node.querySelector("time")?.textContent]))
       .toEqual(items.map(({ n }, i) => [marks[i].above, n % 5 ? undefined : n + " steps", marks[i].below]));
     expect(thinking()).toBe(!!computer.threads[id].thought);
-    expect(status()).toBe((working ? "Working now" : "Up to date") + " · Encrypted · Studio");
+    expect(status()).toBe("Up to date · Encrypted · Studio");
+    expect(doing()).toBe(working ? "Working" : "");
     await tick(10000);
     const copy = [...store.copies.values()].find(({ key }) => key.includes('"' + id + '"'));
     expect([...copy.rows].sort((x, y) => x[1].at - y[1].at).map(([, { body }]) => JSON.parse(body).text))
