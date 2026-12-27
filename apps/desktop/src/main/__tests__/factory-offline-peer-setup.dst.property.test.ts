@@ -146,7 +146,7 @@ describe("offline peer ownership DST and scaling (pure in-memory)", () => {
           resetAppServerServiceForTests();
           vi.spyOn(factoryAdmissionStorage, "createFactoryLaunchSpendStorage").mockReturnValue({
             used: () => 0,
-            charges: () => ({ usedMicros: 0, heldMicros: 0, turnMicrosByThread: new Map() }),
+            charges: () => ({ usedMicros: 0, heldMicros: 0, turns: [] }),
           } as unknown as ReturnType<typeof factoryAdmissionStorage.createFactoryLaunchSpendStorage>);
           vi.spyOn(factoryAdmissionStorage, "createFactoryAutopilotStorage").mockReturnValue({
             listRunsUpdatedSince: () => [],

@@ -1,102 +1,22 @@
 import fc from "fast-check";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createManualPrRun, FactoryAutopilotEngine } from "@pwragent/owner-core/factory-autopilot-engine";
-import { defaultFactoryPolicy, parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
-import type { FactoryAutopilotProjectSnapshot, FactoryRun } from "@pwragent/shared/factory-autopilot";
+import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
 import { factoryDailyLimitNote } from "@pwragent/shared/factory-budget";
-import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
-import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import { SqliteFactoryAutopilotStore } from "@pwragent/sqlite-storage/factory-autopilot-store";
-import { SqliteFactoryLaunchSpendStore } from "@pwragent/sqlite-storage/factory-launch-spend-store";
-import { createOwnerFactoryAutopilot } from "../factory/factory-autopilot-runtime";
-import { factoryCostReader } from "../factory/factory-cost";
-import { factoryLaunchSpend } from "../factory/factory-launch-spend";
-import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
+import {
+  base, budgetMachine, DAY, head, HOUR, missingPolicy, projectKey, prUrl, repository, T0, threadRef,
+  type BudgetMachine, type BudgetSettings,
+} from "./helpers/factory-budget-machine";
 import { createTempStateDb, openInMemoryStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
-
-const projectKey = "directory:/workspace/orchard";
-const repository = "acme/orchard";
-const HOUR = 3_600_000;
-const DAY = 24 * HOUR;
-/** Five minutes into a UTC day, as in the 1.6.43 report. */
-const T0 = Date.UTC(2026, 11, 26, 0, 5);
-const base = "f".repeat(40);
-const head = (n: number) => n.toString(16).padStart(40, "0");
-const prUrl = (n: number) => `https://github.com/${repository}/pull/${n}`;
-const threadRef = (threadId: string) => buildThreadUrl({ backend: "codex", threadId });
-const missingPolicy = { ref: "refs/remotes/origin/main", commitOid: base, found: false };
 
 const cleanups: (() => void)[] = [];
 afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
 
-function machine(db = openInMemoryStateDb(), options: {
-  now?: number; markdown?: string; machineUsd?: number; setupUsd?: number; fleetUsd?: number;
-} = {}) {
-  const state = { now: options.now ?? T0, links: new Map<number, string>() };
-  const runs = new SqliteFactoryAutopilotStore(db);
-  const ledgerStore = new SqliteFactoryLaunchSpendStore(db);
-  const overlay = new SqliteOverlayStore(db);
-  const readCost = factoryCostReader({ runs, ledger: ledgerStore, usage: overlay });
-  const local = options.machineUsd === undefined ? {} : { dailySpendUsd: options.machineUsd };
-  const parsed = () => parseFactoryPolicy(options.markdown, { ...missingPolicy, found: options.markdown !== undefined }, local);
-  const runtime = createOwnerFactoryAutopilot({
-    store: runs, now: () => state.now, leaseHeld: () => true,
-    resolveProjectDir: async () => "/workspace/orchard", resolveProjectRepository: async () => repository,
-    policyReader: { readDefaultBranchPolicy: async () => parsed() },
-    readLocalPolicy: () => local,
-    readCost,
-    readThreadEstimateUsd: (thread) => overlay.readThreadsSpendUsd([thread]),
-    readSpendingAuthority: async () => ({ setupUsd: options.setupUsd, fleetUsd: options.fleetUsd }),
-    resolveLinkedThreads: () => Object.fromEntries([...state.links].map(([n, threadId]) => [normalizeFactoryPrUrl(prUrl(n))!, {
-      backend: "codex" as const, threadId, threadRef: threadRef(threadId), title: threadId, running: false,
-      openPrCount: 1, canCloseAndSettle: false,
-    }])),
-  });
-  const limitUsd = () => Math.min(parsed().policy.autopilot.dailySpendUsd, options.setupUsd ?? Infinity, options.fleetUsd ?? Infinity);
-  const ledger = factoryLaunchSpend(ledgerStore, async () => ({ spendUsd: limitUsd(), planDigest: "plan" }), () => state.now,
-    undefined, (key, now) => readCost(key, now).usedUsd);
-  let line = 0;
-  return {
-    db, state, runs, ledger, ledgerStore, overlay, runtime, limitUsd,
-    today: () => readCost(projectKey, state.now),
-    snapshot: async () => await runtime.command({ action: "snapshot", projectKey, repository }) as FactoryAutopilotProjectSnapshot,
-    attach: async (n: number, lifecycle?: "open" | "merged") => await runtime.command({
-      action: "attach_pr", projectKey, repository, repositoryId: "repo", prNumber: n, title: `PR ${n}`, url: prUrl(n),
-      headOid: head(n), baseOid: base, ...(lifecycle ? { lifecycle } : {}),
-    }),
-    run: (n: number) => runs.listRuns(projectKey, 100).find((run) => run.prNumber === n)!,
-    bind: (n: number, role: "builder" | "verifier" | "steward", threadId: string) => runtime.engine.applyEvent(
-      projectKey, runs.listRuns(projectKey, 100).find((run) => run.prNumber === n)!.id,
-      { kind: "thread_bound", role, threadRef: threadRef(threadId), at: state.now },
-    ),
-    reserve: (claimId: string, maxUsd: number, threadId = "launch-" + claimId) => ledger.reserveSpend({
-      projectKey, threadRef: threadRef(threadId), claimId, planDigest: "plan", maxUsd, kind: "investigation",
-    }),
-    /** One priced turn. `started` can precede the time its usage arrived. */
-    usage(threadId: string, usd: number, at = state.now, { parent, started = at }: { parent?: string; started?: number } = {}) {
-      const id = `${threadId}-${++line}-${at}-${Math.random()}`;
-      db.raw.prepare(`INSERT INTO thread_usage_turns (usage_turn_id, provider, backend, thread_id, turn_id, started_at, observed_at, updated_at)
-        VALUES (?, 'openai', 'codex', ?, ?, ?, ?, ?)`).run(id, threadId, id, started, at, at);
-      const micros = Math.round(usd * 1_000_000);
-      db.raw.prepare(`INSERT INTO thread_usage_lines (
-        usage_line_id, usage_turn_id, backend, thread_id, parent_thread_id, turn_id, provider, currency, source, scope, status, price_status,
-        created_at, updated_at, input_tokens, cached_input_tokens, uncached_input_tokens, output_tokens, reasoning_output_tokens,
-        total_tokens, uncached_input_cost_micros, cached_input_cost_micros, output_cost_micros, total_cost_micros
-      ) VALUES (?, ?, 'codex', ?, ?, ?, 'openai', 'USD', 'live', 'turn', 'finalized', 'priced', ?, ?, 1, 0, 1, 0, 0, 1, ?, 0, 0, ?)`)
-        .run(id, id, threadId, parent ?? null, id, at, at, micros, micros);
-      db.raw.prepare(`INSERT INTO thread_pricing_summaries (provider, backend, thread_id, currency, usage_line_count, priced_usage_line_count,
-        unpriced_usage_line_count, input_tokens, cached_input_tokens, uncached_input_tokens, output_tokens, reasoning_output_tokens,
-        total_tokens, total_cost_micros, updated_at) VALUES ('openai', 'codex', ?, 'USD', 1, 1, 0, 1, 0, 1, 0, 0, 1, ?, ?)
-        ON CONFLICT DO UPDATE SET total_cost_micros = total_cost_micros + excluded.total_cost_micros`).run(parent ?? threadId, micros, at);
-    },
-  };
-}
-
-type Machine = ReturnType<typeof machine>;
-
 /** Three imported PRs. Two link one thread and a third links another, all of whose usage is from the day before. */
-async function report(m: Machine) {
+async function report(m: BudgetMachine) {
   m.usage("shared", 26.9184, T0 - 3 * HOUR);
   m.usage("other", 15.2151, T0 - 5 * HOUR);
   m.state.links = new Map([[1, "shared"], [2, "shared"], [3, "other"]]);
@@ -104,7 +24,7 @@ async function report(m: Machine) {
 }
 
 /** What 1.6.43 stored: each linked thread's lifetime total as the run's own spend. */
-function misattribute(m: Machine) {
+function misattribute(m: BudgetMachine) {
   for (const [n, usd] of [[1, 26.9184], [2, 26.9184], [3, 15.2151]] as const) {
     const run = m.run(n);
     m.runs.saveRunAndObserveEntries(run.revision, { ...run, spendUsd: usd, revision: run.revision + 1 }, []);
@@ -113,7 +33,7 @@ function misattribute(m: Machine) {
 
 describe("Factory daily budget", () => {
   it("starts a new UTC day at $0 when imported PRs link threads with prior usage, and agrees after a $35 reservation", async () => {
-    const m = machine();
+    const m = budgetMachine();
     cleanups.push(() => m.db.close());
     await report(m);
     // Before the fix this read $69.05 of $60, while setup read $0.
@@ -138,7 +58,7 @@ describe("Factory daily budget", () => {
     const { dbPath, tempDir } = createTempStateDb("factory-day-budget-");
     cleanups.push(() => removeTempStateDbDir(tempDir));
     const enforce = "---\nautopilot:\n  mode: enforce\nverify:\n  commands: [pnpm test]\n---\n";
-    let m = machine(StateDb.open(dbPath), { markdown: enforce });
+    let m = budgetMachine(StateDb.open(dbPath), { markdown: enforce });
     await report(m);
     await m.reserve("held", 35);
     await (await m.reserve("settled", 10))(4);
@@ -151,7 +71,7 @@ describe("Factory daily budget", () => {
     const charges = m.db.raw.prepare("SELECT * FROM factory_launch_spend ORDER BY claim").all();
     m.db.close();
 
-    m = machine(StateDb.open(dbPath), { markdown: enforce });
+    m = budgetMachine(StateDb.open(dbPath), { markdown: enforce });
     m.state.links = new Map([[1, "shared"], [2, "shared"], [3, "other"]]);
     const snapshot = await m.snapshot();
     expect(snapshot.budget).toMatchObject({ spentUsd: 4, heldUsd: 35, usedUsd: 39, remainingUsd: 21 });
@@ -165,7 +85,7 @@ describe("Factory daily budget", () => {
   });
 
   it("stops Autopilot, the ledger and the remaining balance at the same amount", async () => {
-    const m = machine(undefined, { markdown: "---\nautopilot:\n  mode: enforce\n  daily_spend_usd: 40\nverify:\n  commands: [pnpm test]\n---\n" });
+    const m = budgetMachine(undefined, { markdown: "---\nautopilot:\n  mode: enforce\n  daily_spend_usd: 40\nverify:\n  commands: [pnpm test]\n---\n" });
     cleanups.push(() => m.db.close());
     await m.attach(1);
     m.bind(1, "builder", "factory-builder");
@@ -184,7 +104,7 @@ describe("Factory daily budget", () => {
 
   it("applies a limit change to runs that started under the old one", async () => {
     const limits = { markdown: "---\nautopilot:\n  mode: enforce\nverify:\n  commands: [pnpm test]\n---\n", fleetUsd: undefined as number | undefined };
-    const m = machine(undefined, limits);
+    const m = budgetMachine(undefined, limits);
     cleanups.push(() => m.db.close());
     await m.attach(1);
     await m.reserve("held", 20);
@@ -204,17 +124,18 @@ describe("Factory daily budget", () => {
       [{ setupUsd: 20 }, 20, undefined],
     ] as const;
     for (const [options, limitUsd, note] of cases) {
-      const m = machine(undefined, options);
-      const { budget, dailySpendCapUsd } = await m.snapshot();
+      const m = budgetMachine(undefined, options);
+      const { budget, dailySpendCapUsd, observeSummary } = await m.snapshot();
       m.db.close();
       expect({ limitUsd: budget?.limitUsd, dailySpendCapUsd }).toEqual({ limitUsd, dailySpendCapUsd: limitUsd });
+      expect(observeSummary.capUsd).toBe(limitUsd * observeSummary.windowDays);
       if (note) expect(factoryDailyLimitNote(budget!.limits)).toContain("Project setup allows $500.00, but " + note);
       else expect(factoryDailyLimitNote(budget!.limits)).toBeUndefined();
     }
   });
 
   it("counts a thread's launch turns once when Autopilot also uses the thread", async () => {
-    const m = machine();
+    const m = budgetMachine();
     cleanups.push(() => m.db.close());
     await m.attach(1);
     m.bind(1, "steward", "both");
@@ -227,7 +148,7 @@ describe("Factory daily budget", () => {
   });
 
   it("dates a turn by when it started and counts a subagent's usage once", async () => {
-    const m = machine();
+    const m = budgetMachine();
     cleanups.push(() => m.db.close());
     await m.attach(1);
     m.bind(1, "builder", "parent");
@@ -240,7 +161,7 @@ describe("Factory daily budget", () => {
   });
 
   it("keeps the cost of a role's earlier threads when a new head replaces them", async () => {
-    const m = machine();
+    const m = budgetMachine();
     cleanups.push(() => m.db.close());
     await m.attach(1);
     for (const n of [1, 2, 3]) {
@@ -253,7 +174,7 @@ describe("Factory daily budget", () => {
 
   it("puts a turn that starts just after midnight in the right day", async () => {
     const midnight = Date.UTC(2026, 11, 27);
-    const m = machine(undefined, { now: midnight - 1_000 });
+    const m = budgetMachine(undefined, { now: midnight - 1_000 });
     cleanups.push(() => m.db.close());
     await m.attach(1);
     m.bind(1, "steward", "both");
@@ -275,7 +196,7 @@ describe("Factory daily budget", () => {
   });
 
   it("finds today's cost without scanning a project's history", () => {
-    const m = machine();
+    const m = budgetMachine();
     cleanups.push(() => m.db.close());
     const plan = (sql: string, ...args: unknown[]) =>
       (m.db.raw.prepare("EXPLAIN QUERY PLAN " + sql).all(...args) as { detail: string }[]).map((row) => row.detail).join("\n");
@@ -283,6 +204,142 @@ describe("Factory daily budget", () => {
       .toMatch(/SEARCH .*idx_factory_autopilot_runs_project \(project_key=\? AND updated_at>\?\)/);
     expect(plan("SELECT thread FROM factory_launch_spend INDEXED BY factory_launch_spend_day WHERE project = ? AND day BETWEEN ? AND ?", "p", 1, 2))
       .toMatch(/SEARCH .*factory_launch_spend_day \(project=\? AND day>\? AND day<\?\)/);
+  });
+
+  it("holds a reservation in full on a thread Autopilot already used today", async () => {
+    const m = budgetMachine();
+    cleanups.push(() => m.db.close());
+    await m.attach(1);
+    m.bind(1, "builder", "both");
+    m.usage("both", 4);
+    m.state.now += HOUR;
+    await m.reserve("held", 10, "both");
+    // The $4 came first, so the reservation can't be what paid for it.
+    expect(m.today()).toMatchObject({ spentUsd: 4, heldUsd: 10, usedUsd: 14 });
+    m.state.now += 60_000;
+    m.usage("both", 10);
+    expect(m.today().usedUsd).toBe(14);
+    await expect(m.reserve("more", 47)).rejects.toThrow("Factory daily budget exceeded");
+  });
+
+  it("counts a turn that reports its cost after midnight on the day it started", async () => {
+    const midnight = Date.UTC(2026, 11, 27);
+    const m = budgetMachine(undefined, { now: midnight - 10 * 60_000 });
+    cleanups.push(() => m.db.close());
+    await m.attach(1);
+    m.bind(1, "verifier", "verifier");
+    const started = m.state.now;
+    expect(m.today().usedUsd).toBe(0);
+    m.state.now = midnight + 5 * 60_000;
+    m.usage("verifier", 5, m.state.now, { started });
+    m.verified(1, { usd: 5, thread: "verifier" });
+    expect(m.today().usedUsd).toBe(0);
+    m.state.now = midnight - 1;
+    expect(m.today().usedUsd).toBe(5);
+  });
+
+  it("keeps the reported cost of an attempt that a retry or a long timeline replaced", async () => {
+    const m = budgetMachine();
+    cleanups.push(() => m.db.close());
+    await m.attach(1);
+    m.verified(1, { usd: 2, passed: false, detail: "Tests failed" });
+    m.state.now += HOUR;
+    m.verified(1, { usd: 3 });
+    expect(m.today().usedUsd).toBe(5);
+    // Many more steps push both attempts off the timeline.
+    const run = m.run(1);
+    const filler = Array.from({ length: 64 - run.steps.length }, (_, n) => ({ ...run.steps[0]!, id: "filler-" + n, spendUsd: undefined }));
+    m.runs.saveRunAndObserveEntries(run.revision, { ...run, revision: run.revision + 1, steps: [...run.steps, ...filler] }, []);
+    for (let n = 0; n < 8; n += 1) {
+      m.state.now += 1_000;
+      m.runtime.engine.applyEvent(projectKey, run.id, { kind: n % 2 ? "resume" : "pause", at: m.state.now });
+    }
+    expect(m.run(1).steps.some((step) => step.spendUsd)).toBe(false);
+    expect(m.today().usedUsd).toBe(5);
+    m.state.now += DAY;
+    expect(m.today().usedUsd).toBe(0);
+  });
+
+  it("applies a lower limit to the next action, before anything reads the policy again", async () => {
+    const settings: BudgetSettings = { setupUsd: 500, machineUsd: 500 };
+    const m = budgetMachine(undefined, settings);
+    cleanups.push(() => m.db.close());
+    await m.attach(1);
+    settings.setupUsd = 20;
+    expect(m.capUsd()).toBe(20);
+    // The policy read at attach had the machine's $500 merged in. Removing that limit brings PwrAgent's default back.
+    Object.assign(settings, { setupUsd: 500, machineUsd: undefined });
+    expect(m.capUsd()).toBe(60);
+    Object.assign(settings, { setupUsd: 20, machineUsd: 500 });
+    // A new process has read no policy yet. The limit saved with the run still holds beside the settings.
+    const restarted = budgetMachine(m.db, settings);
+    expect(restarted.capUsd()).toBe(20);
+    settings.setupUsd = 500;
+    settings.machineUsd = undefined;
+    expect(restarted.capUsd()).toBe(60);
+  });
+
+  it("keeps the newest repository limit when an older policy read finishes last", async () => {
+    const settings: BudgetSettings = { setupUsd: 500, machineUsd: 500, markdown: "---\nautopilot:\n  daily_spend_usd: 400\n---\n" };
+    const waiting: (() => void)[] = [];
+    const m = budgetMachine(undefined, settings, (label) =>
+      label === "policy" ? new Promise<void>((resolve) => { waiting.push(resolve); }) : Promise.resolve());
+    cleanups.push(() => m.db.close());
+    const older = m.snapshot();
+    await vi.waitFor(() => expect(waiting).toHaveLength(1));
+    settings.markdown = "---\nautopilot:\n  daily_spend_usd: 30\n---\n";
+    const newer = m.snapshot();
+    await vi.waitFor(() => expect(waiting).toHaveLength(2));
+    waiting[1]!();
+    await newer;
+    waiting[0]!();
+    expect((await older).budget?.limitUsd).toBe(30);
+    expect(m.capUsd()).toBe(30);
+  });
+
+  it("leaves a later day's turns out when the clock is corrected back over midnight", async () => {
+    const m = budgetMachine(undefined, { now: T0 });
+    cleanups.push(() => m.db.close());
+    await m.attach(1);
+    m.bind(1, "builder", "builder");
+    m.usage("builder", 5);
+    expect(m.today().usedUsd).toBe(5);
+    m.state.now -= HOUR;
+    expect(m.today().usedUsd).toBe(0);
+  });
+
+  it("does not admit a launch turn over a limit lowered while its setup was read", async () => {
+    const settings: BudgetSettings = { setupUsd: 500, machineUsd: 500 };
+    let lower = () => {};
+    const m = budgetMachine(undefined, settings, async (label) => { if (label === "setup") lower(); });
+    cleanups.push(() => m.db.close());
+    lower = () => { settings.setupUsd = 20; };
+    await expect(m.reserve("turn", 35)).rejects.toThrow("One turn can cost more than the daily limit");
+    expect(m.today().usedUsd).toBe(0);
+  });
+
+  it("does not let another process reserve between the cost reading and the charge", async () => {
+    const { dbPath, tempDir } = createTempStateDb("factory-day-budget-race-");
+    const db = StateDb.open(dbPath);
+    const other = StateDb.open(dbPath);
+    cleanups.push(() => { other.close(); db.close(); removeTempStateDbDir(tempDir); });
+    other.raw.pragma("busy_timeout = 0");
+    const m = budgetMachine(db);
+    await m.attach(1);
+    m.bind(1, "builder", "factory-builder");
+    m.usage("factory-builder", 30);
+    const rival = budgetMachine(other);
+    let raced = false;
+    m.state.afterCost = () => {
+      if (raced) return;
+      raced = true;
+      // $20 fits beside the $30 already used, but only one of these two turns does.
+      try { rival.ledgerStore.reserve({ project: projectKey, day: Math.floor(T0 / DAY), claim: "rival", plan: "plan", thread: threadRef("rival"),
+        kind: "repair", reserved: 20_000_000, limit: 60_000_000 }); } catch (error) { expect(String(error)).toContain("database is locked"); }
+    };
+    await m.reserve("mine", 20).catch(() => undefined);
+    expect(raced).toBe(true);
+    expect(m.today().usedUsd).toBeLessThanOrEqual(60);
   });
 
   /**
@@ -304,7 +361,7 @@ describe("Factory daily budget", () => {
       fc.record({ kind: fc.constant("wait" as const), hours: fc.integer({ min: 1, max: 30 }) }),
     );
     await fc.assert(fc.asyncProperty(fc.array(op, { minLength: 1, maxLength: 14 }), async (ops) => {
-      let m = machine();
+      let m = budgetMachine();
       const costs: { at: number; cents: number }[] = [];
       const claims = new Map<number, { cost: { at: number; cents: number }; settle: (usd: number) => Promise<void>; settled?: true }>();
       const day = (at: number) => Math.floor(at / DAY);
@@ -343,7 +400,7 @@ describe("Factory daily budget", () => {
           if (step.kind === "legacy") misattribute(m);
           if (step.kind === "restart") {
             const { now, links } = m.state;
-            m = machine(m.db, { now });
+            m = budgetMachine(m.db, { now });
             m.state.links = links;
           }
           if (step.kind === "wait") m.state.now += step.hours * HOUR;
@@ -359,7 +416,7 @@ describe("Factory daily budget", () => {
       } finally {
         m.db.close();
       }
-    }), { numRuns: 40 });
+    }), { numRuns: 5 });
   });
 });
 

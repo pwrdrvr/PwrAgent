@@ -456,8 +456,10 @@ export interface FactoryAutopilotRuntimeOptions {
   readCost?: (projectKey: string, now: number, days?: number) => FactoryDayCost;
   /** A thread's lifetime list price. For display only. */
   readThreadEstimateUsd?: (thread: FactoryCostThread) => number;
-  /** The amount in Project setup and this machine's fleet share. */
-  readSpendingAuthority?: (projectKey: string) => Promise<{ setupUsd?: number; fleetUsd?: number }>;
+  /** The amount in Project setup and this machine's fleet share, from the settings as they are now. */
+  readSpendingAuthority?: (projectKey: string, repositoryKey?: string) => { setupUsd?: number; fleetUsd?: number };
+  /** The repository a fleet share is keyed by. Undefined when the project is not in a fleet. */
+  resolveFleetRepositoryKey?: (projectKey: string) => Promise<string | undefined>;
   snoozeThread?: (params: { threadRef: string; snoozedUntil: number | null }) => Promise<void>;
   closePrAndSettle?: (params: {
     projectKey: string;
@@ -1253,11 +1255,27 @@ function mapMergeState(state: string | undefined): FactoryPrMergeableState | und
 export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOptions): FactoryAutopilotRuntime {
   const store = options.store ?? createFactoryAutopilotStorage();
   const now = options.now ?? Date.now;
-  // The limits behind the last policy read, so a cap and the views beside it use the same amount.
-  const dailyLimits = new Map<string, FactoryDailyLimit[]>();
+  // The newest policy read. The limits in settings are read again at each use, so a change applies at once.
+  const policyReads = new Map<string, { read: number; policy: FactoryPolicy; repositoryKey?: string }>();
+  let policyReadCount = 0;
+  function dailyLimits(projectKey: string, savedUsd = Infinity): FactoryDailyLimit[] {
+    const known = policyReads.get(projectKey);
+    const { setupUsd, fleetUsd } = options.readSpendingAuthority?.(projectKey, known?.repositoryKey) ?? {};
+    const machineUsd = options.readLocalPolicy?.(projectKey)?.dailySpendUsd;
+    return [
+      // $0 in setup authorizes no launch turns. It was never a limit on Autopilot.
+      ...setupUsd ? [{ source: "setup" as const, usd: setupUsd }] : [],
+      ...known ? factoryPolicyDailyLimits(known.policy, machineUsd, fleetUsd) : [
+        // No policy was read since the app started, so the limit saved with the run stands in for it.
+        { source: "repository" as const, usd: savedUsd },
+        ...machineUsd !== undefined ? [{ source: "machine" as const, usd: machineUsd }] : [],
+        ...fleetUsd !== undefined ? [{ source: "fleet" as const, usd: fleetUsd }] : [],
+      ],
+    ];
+  }
   const engine = new FactoryAutopilotEngine(store, {
     now, operatorLandingOnly: true, readCost: options.readCost,
-    dailySpendCapUsd: (projectKey) => effectiveFactoryDailyLimit(dailyLimits.get(projectKey) ?? [])?.usd,
+    dailySpendCapUsd: (projectKey, savedUsd) => effectiveFactoryDailyLimit(dailyLimits(projectKey, savedUsd))?.usd ?? savedUsd,
   });
   const resolveProjectDir = options.resolveProjectDir ?? registeredFactoryProject;
   const resolveProjectRepository = options.resolveProjectRepository ?? (async (projectKey: string) => {
@@ -1284,18 +1302,15 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
   }
 
   async function readPolicy(projectKey: string): Promise<ParsedFactoryPolicy> {
-    const [result, shared, authority] = await Promise.all([
+    const read = ++policyReadCount;
+    const [result, shared, repositoryKey] = await Promise.all([
       readProjectPolicy(projectKey),
       // An unreadable project must not lose its isolation.
       options.isSharedProject?.(projectKey).catch(() => true),
-      options.readSpendingAuthority?.(projectKey),
+      options.resolveFleetRepositoryKey?.(projectKey),
     ]);
-    const { setupUsd, fleetUsd } = authority ?? {};
-    dailyLimits.set(projectKey, [
-      // $0 in setup authorizes no launch turns. It was never a limit on Autopilot.
-      ...setupUsd ? [{ source: "setup" as const, usd: setupUsd }] : [],
-      ...factoryPolicyDailyLimits(result.policy, options.readLocalPolicy?.(projectKey)?.dailySpendUsd, fleetUsd),
-    ]);
+    // Reads can finish out of order. An older one must not bring back an older limit.
+    if (read > (policyReads.get(projectKey)?.read ?? 0)) policyReads.set(projectKey, { read, policy: result.policy, repositoryKey });
     return shared ? { ...result, policy: requireSharedProjectIsolation(result.policy) } : result;
   }
 
@@ -1354,7 +1369,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
       policyWarnings: warnings,
     });
     const snapshot: FactoryAutopilotProjectSnapshot = {
-      ...read, budget: factoryDayBudget(cost, dailyLimits.get(projectKey) ?? []),
+      ...read, budget: factoryDayBudget(cost, dailyLimits(projectKey)),
     };
     // An action may target a run from a previous origin. Keep inventory-only
     // links for the repository the board last requested or synchronized.

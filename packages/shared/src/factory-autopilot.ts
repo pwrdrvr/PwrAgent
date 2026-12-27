@@ -587,6 +587,8 @@ export interface FactoryRun {
   threads: FactoryRunThreads;
   /** Threads Factory started for a role before the one in `threads`. Their cost still counts. */
   replacedThreadRefs?: string[];
+  /** Costs reported by steps that are no longer in `steps`: a retry replaced them, or the timeline dropped them. */
+  earlierCosts?: { at: number; usd: number; threadRef?: string }[];
   steps: FactoryRunStep[];
   recordedObserveKeys?: string[];
   /**

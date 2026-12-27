@@ -6813,17 +6813,18 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   }
 
   /**
-   * List-price micros of turns that started since `sinceMs`, by `backend:threadId`.
-   * Subagent usage rolls up to its parent thread. Each usage line counts once,
-   * for its own thread when both are requested. A turn belongs to the time it
-   * started, as a launch reservation does, even when its usage arrives later.
+   * List-price micros of turns that started since `sinceMs`, oldest first, by
+   * `backend:threadId`. Subagent usage rolls up to its parent thread. Each
+   * usage line counts once, for its own thread when both are requested. A turn
+   * belongs to the time it started, even when its usage arrives later.
    */
-  readThreadsUsageMicrosSince(
+  readThreadsUsageSince(
     threads: readonly { backend: AppServerBackendKind; threadId: string }[], sinceMs: number,
-  ): Map<string, number> {
-    const totals = new Map<string, number>();
+  ): Map<string, { at: number; micros: number }[]> {
+    const usage = new Map<string, { at: number; micros: number }[]>();
     const counted = new Set<string>();
-    const columns = `SELECT line.usage_line_id AS id, line.total_cost_micros AS micros FROM thread_usage_lines line`;
+    const columns = `SELECT line.usage_line_id AS id, line.total_cost_micros AS micros,
+      COALESCE(turn.started_at, line.created_at) AS at FROM thread_usage_lines line`;
     const started = `LEFT JOIN thread_usage_turns turn ON turn.usage_turn_id = line.usage_turn_id`;
     const priced = `line.created_at >= ? AND line.status != 'superseded' AND line.price_status = 'priced'
       AND line.currency = 'USD' AND COALESCE(turn.started_at, line.created_at) >= ?`;
@@ -6834,14 +6835,17 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     for (const statement of [own, children]) {
       for (const { backend, threadId } of threads) {
         const key = `${backend}:${threadId}`;
-        for (const row of statement.all(backend, threadId, sinceMs, sinceMs) as { id: string; micros: number }[]) {
-          if (counted.has(row.id)) continue;
-          counted.add(row.id);
-          totals.set(key, (totals.get(key) ?? 0) + row.micros);
+        for (const { id, at, micros } of statement.all(backend, threadId, sinceMs, sinceMs) as { id: string; at: number; micros: number }[]) {
+          if (counted.has(id)) continue;
+          counted.add(id);
+          const turns = usage.get(key);
+          if (turns) turns.push({ at, micros });
+          else usage.set(key, [{ at, micros }]);
         }
       }
     }
-    return totals;
+    for (const turns of usage.values()) turns.sort((a, b) => a.at - b.at);
+    return usage;
   }
 
   /**
@@ -16920,7 +16924,7 @@ export type OverlayStoreLike = Pick<
   readLocalThreadAttachmentsForPr?: SqliteOverlayStore["readLocalThreadAttachmentsForPr"];
   listLocalThreadPullRequestAttachments?: SqliteOverlayStore["listLocalThreadPullRequestAttachments"];
   readThreadsSpendUsd?: SqliteOverlayStore["readThreadsSpendUsd"];
-  readThreadsUsageMicrosSince?: SqliteOverlayStore["readThreadsUsageMicrosSince"];
+  readThreadsUsageSince?: SqliteOverlayStore["readThreadsUsageSince"];
   markThreadsSeen?: SqliteOverlayStore["markThreadsSeen"];
   setThreadsPin?: SqliteOverlayStore["setThreadsPin"];
   setThreadsLock?: SqliteOverlayStore["setThreadsLock"];

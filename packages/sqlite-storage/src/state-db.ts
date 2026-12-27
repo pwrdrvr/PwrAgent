@@ -3358,6 +3358,7 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
         day INTEGER NOT NULL,
         reserved INTEGER NOT NULL CHECK (reserved >= 0),
         actual INTEGER CHECK (actual >= 0),
+        reserved_at INTEGER,
         PRIMARY KEY (project, claim)
       ) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS factory_launch_overrun ON factory_launch_spend(project, plan)
@@ -3374,6 +3375,10 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
         updated_at INTEGER NOT NULL
       );
     `);
+    // Rows written before this column have only their UTC day.
+    if (!tableColumnExists(db, "factory_launch_spend", "reserved_at")) {
+      db.exec("ALTER TABLE factory_launch_spend ADD COLUMN reserved_at INTEGER");
+    }
     if (!tableColumnExists(db, "factory_publications", "creation_state")) {
       db.exec(`ALTER TABLE factory_publications ADD COLUMN creation_state TEXT NOT NULL DEFAULT 'none'
         CHECK (creation_state IN ('none', 'pending', 'returned', 'fenced', 'refused'))`);
@@ -5079,6 +5084,7 @@ function tableColumnExists(
     | "automation_pruned_run_costs"
     | "automation_runs"
     | "automations"
+    | "factory_launch_spend"
     | "factory_publications"
     | "factory_standing_jobs"
     | "factory_workflow_runs"
@@ -5199,6 +5205,7 @@ function readTableInfo(
     | "automation_pruned_run_costs"
     | "automation_runs"
     | "automations"
+    | "factory_launch_spend"
     | "factory_publications"
     | "factory_standing_jobs"
     | "factory_workflow_runs"
@@ -5246,6 +5253,8 @@ function readTableInfo(
       }>;
     case "automations":
       return db.prepare("PRAGMA table_info(automations)").all() as Array<{ name: string }>;
+    case "factory_launch_spend":
+      return db.prepare("PRAGMA table_info(factory_launch_spend)").all() as Array<{ name: string }>;
     case "factory_publications":
       return db.prepare("PRAGMA table_info(factory_publications)").all() as Array<{ name: string }>;
     case "factory_standing_jobs":
