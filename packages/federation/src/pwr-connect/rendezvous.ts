@@ -1,6 +1,7 @@
 import type { ConnectClient } from "./client";
 import type { Device, Join, Session } from "./contract";
 import { ConnectError } from "./errors";
+import { phoneCapability } from "./phone";
 import type { ConnectPresence } from "./presence";
 
 /** The only capability name PwrAgent uses. Real rights come from Federation. */
@@ -35,6 +36,14 @@ function attach(api: Api, id: string, expiresAt: number, link: RendezvousLink, d
   });
 }
 
+/** The approved iPhones this computer answers. They are not Federation peers. */
+export interface PhoneAdmission<Link> {
+  /** The approved key that vouches for the device behind this offer. */
+  admit: (session: Session) => string | undefined;
+  /** Opens the answering side for that one key. */
+  answer: (key: string, join: Join, signal: AbortSignal) => Promise<Link>;
+}
+
 /**
  * Turns directory entries and offers into links between Federation peers.
  * Signing in grants nothing: both directions need an identity that this
@@ -51,8 +60,22 @@ export class ConnectRendezvous<Link extends RendezvousLink = RendezvousLink> {
     trusted: (identity: string) => boolean;
     /** Opens the answering side of a session. */
     answer: (join: Join, signal: AbortSignal) => Promise<Link>;
+    phones?: PhoneAdmission<Link>;
     failed?: (code: string) => void;
   }) {}
+
+  /** What to grant and how to answer, or nothing for a stranger. */
+  private admit(session: Session) {
+    const { api, trusted, answer, phones } = this.options;
+    // One offer takes one route. A paired computer cannot ask for the phone's, nor a phone for Federation.
+    if (session.requested.includes(phoneCapability)) {
+      const phone = phones?.admit(session);
+      return phone === undefined ? undefined
+        : { granted: phoneCapability, open: (join: Join, signal: AbortSignal) => phones!.answer(phone, join, signal) };
+    }
+    const identity = api.identityOf(session.peer);
+    return identity && trusted(identity) && session.requested.includes(capability) ? { granted: capability, open: answer } : undefined;
+  }
 
   /** Reaches the peer that owns `identity`. `open` starts the calling side. */
   async dial(identity: string, open: (join: Join, signal: AbortSignal) => Promise<Link>, signal: AbortSignal) {
@@ -66,16 +89,16 @@ export class ConnectRendezvous<Link extends RendezvousLink = RendezvousLink> {
 
   /** Answers one offer. The service may repeat an offer it already sent. */
   async offered(session: Session) {
-    const { api, trusted, answer, failed } = this.options;
+    const { api, failed } = this.options;
     const { id } = session;
     if (session.role !== "host" || this.answering.has(id) || this.links.has(id)) return;
     const stopping = new AbortController();
     this.answering.set(id, stopping);
     try {
-      const identity = api.identityOf(session.peer);
-      if (!identity || !trusted(identity) || !session.requested.includes(capability)) return await api.decline(id);
-      await api.accept(id, [capability]);
-      await this.open(id, answer, stopping.signal);
+      const admitted = this.admit(session);
+      if (!admitted) return await api.decline(id);
+      await api.accept(id, [admitted.granted]);
+      await this.open(id, admitted.open, stopping.signal);
     } catch (error) {
       failed?.(error instanceof ConnectError ? error.code : "link");
     } finally {

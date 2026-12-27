@@ -63,6 +63,9 @@ const scenes = {
   "root-saved-unknown": { names: long, unreadable: true, to: "Saved threads", width: 320, height: 568, preferences: { text: "largest" } },
   "root-long": { names: long, width: 320, height: 568 },
   "root-large-text": { names: ["Studio", "Office"], others, preferences: { text: "largest" }, width: 375, height: 667 },
+  "connect-signed-out": { names: ["Studio"], signedOut: true, to: "PwrDrvr Connect" },
+  "connect-signed-in": { names: ["Studio"], account: "Harold’s very long workspace name for all of the computers", to: "PwrDrvr Connect" },
+  "connect-problem": { names: ["Studio"], signedOut: true, joins: true, to: "PwrDrvr Connect" },
   connected: { names: ["Studio"], others, open: "Studio" },
   "connected-others": { names: ["Studio"], others, open: "Studio", to: "Other computers through Studio" },
   "sign-in": { names: ["Studio"], signedOut: true, open: "Studio" },
@@ -93,7 +96,10 @@ async function run(name, scene) {
     const signedAt = Date.now() - 2 * 86400000;
     window.phoneApp = { version: "0.1.0", build: "1", system: "26.2", preferences: JSON.stringify(scene.preferences ?? {}) };
     const waits = {};
-    window.webkit = { messageHandlers: { phone: { postMessage: async ({ action, slot, id, saved }) => {
+    window.webkit = { messageHandlers: { phone: { postMessage: async ({ action, slot, id, saved, connect }) => {
+      if (connect === "relay") throw new Error("access:connect-sign-in");
+      if (connect === "signIn") throw new Error("access:no-internet");
+      if (connect) return JSON.stringify(scene.account ? { signedIn: true, workspace: scene.account, since: signedAt } : { signedIn: false });
       if (saved === "size" && !scene.unreadable) return JSON.stringify({ threads: 47, bytes: 6_240_000 });
       if (action === "read") return slot === "hosts" ? JSON.stringify(hosts) : "";
       if (action === "readLocal" && scene.forget) return JSON.stringify({ device: hosts[0].device, watched: [JSON.stringify([slot, "codex", "1"])], drafts: [[JSON.stringify([slot, "codex", "1"]), "x"], [JSON.stringify([slot, "codex", "2"]), "y"]] });
@@ -117,6 +123,7 @@ async function run(name, scene) {
   if (scene.pair) await page.locator(".set-link", { hasText: "Pair another" }).click();
   if (scene.clear) await page.locator(".set-action.danger", { hasText: "Delete saved threads" }).click();
   if (scene.forget) await page.locator(".set-action.danger").click();
+  if (scene.joins) await page.locator(".set-action", { hasText: "Sign in to PwrDrvr Connect" }).click();
   await page.waitForTimeout(150);
   const target = page.locator(scene.names.length || scene.alone ? "#detail-main" : "#main");
   // Everything below measures whatever is on the screen, so say what that must be.

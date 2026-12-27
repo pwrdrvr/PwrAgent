@@ -6477,6 +6477,7 @@ export class DesktopSettingsService {
         value: federation?.pwrdrvrConnectRoute ?? "fallback",
         source: federation?.pwrdrvrConnectRoute === undefined ? "default" : "config",
       } satisfies DesktopSettingsValue<DesktopPwrDrvrConnectRoute>,
+      pwrdrvrConnectPhones: this.resolveConfigBoolean(federation?.pwrdrvrConnectPhones, false),
       vpnPreference: {
         value: federation?.vpnPreference ?? "avoid",
         source: federation?.vpnPreference === undefined ? "default" : "config",

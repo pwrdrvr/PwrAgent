@@ -808,13 +808,24 @@ article.streaming > .message-body::after {
   position: fixed; z-index: 40; bottom: calc(24px + env(safe-area-inset-bottom)); left: 14px; right: 14px; margin: 0 auto; max-width: 460px;
   display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 6px 8px 6px 14px;
   border: 1px solid #45413c; border-radius: 14px; background: #1c1a17; box-shadow: 0 8px 28px #000c;
-  font-size: .88rem; line-height: 1.35;
+  font-size: .88rem; line-height: 1.35; overflow: hidden;
 }
+#toast:focus { outline: none; }
+#toast:focus-visible { outline: 2px solid var(--bright); outline-offset: -2px; }
 #toast svg { flex: none; width: 16px; height: 16px; stroke: var(--ready); stroke-width: 2; fill: none; stroke-linecap: round; stroke-linejoin: round; }
 #toast.warn { border-color: #593514; }
 #toast.warn svg { stroke: var(--bright); }
-#toast span { flex: 1; min-width: 0; margin: 4px 0; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; }
+#toast > div { flex: 1; min-width: 0; margin: 4px 0; overflow-wrap: anywhere; }
+#toast p { margin: 2px 0 0; color: var(--secondary); }
+#toast span { overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; }
+#toast small { display: block; color: var(--secondary); font-size: .78rem; }
 #toast button { flex: none; min-width: 44px; min-height: 44px; padding: 0 8px; }
+/* What is left of the time to take something back. */
+#toast > i { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: var(--accent); transform-origin: left; animation: toast-left linear both; }
+#toast.held > i { animation-play-state: paused; }
+@keyframes toast-left { to { transform: scaleX(0); } }
+/* It still says how much is left, in a few still pictures. */
+@media (prefers-reduced-motion: reduce) { #toast > i { animation-timing-function: steps(4, end); } }
 
 /* Settings: titled groups of rows, as iOS draws them. A label and its value
    share a line while they fit and wrap whole when they do not. */

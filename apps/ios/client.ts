@@ -12,12 +12,12 @@ import {
 } from "../../packages/shared/src/connect-display-labels";
 import {
   ReadError, createThreadDispatch, createThreadLookup, imageRefusal, inventory, openViewer, projectTargets, readHistory, readPicture, readSteps, selectedReview, selectedRow,
-  sendImage, threadTodos, transcriptItems, turnDispatch, tuple, type LiveChange, type PhoneIdentity, type ViewerSocket,
+  sendImage, threadTodos, transcriptItems, turnDispatch, tuple, type LiveChange, type PhoneIdentity,
 } from "../../packages/federation/relay/viewer";
 import { maxConnectImages } from "../../packages/shared/src/contracts/pwf3-registry";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
 import {
-  activityField, connectActivityVersion, connectImageVersion, connectInboxVersion, connectLaunchVersion, connectPictureVersion, connectSteerVersion, createdSetupFailureField, workingField,
+  activityField, connectActivityVersion, connectImageVersion, connectInboxVersion, connectLaunchVersion, connectPictureVersion, connectReopenVersion, connectSteerVersion, createdSetupFailureField, workingField,
 } from "../../packages/federation/src/pwf3-transport/connect-route";
 import type { OpenReview, ReviewLink } from "./forge-links";
 import { operatorTodoItemKey } from "../../packages/shared/src/contracts/operator-requests";
@@ -51,14 +51,16 @@ import { InboxReads, type InboxRoute } from "./inbox-reads";
 import { ThreadStrip } from "./thread-strip";
 import { hideToast, toast } from "./toast";
 import { mergeState, renderTodoCard, reviewFor } from "./todo-card";
+import { forgetOffers, type UndoPort } from "./todo-undo";
 import { followStart, LaunchControls, launchState, launchValues, lostAnswer, lostMisses, Pick, pickModel, pickSetting, type LaunchPicks, type LaunchPlace } from "./launch";
 import { ModelPicker } from "./model-picker";
 import { recentRows, rememberRecent, storedRecents, type Recent } from "./recents";
 import { appFacts, type PhoneApp } from "./build";
-import { failure, type ConnectionState, type Problem, type SavedSignIn } from "./connection-facts";
+import { failure, type ConnectAccount, type ConnectionState, type Problem, type SavedSignIn } from "./connection-facts";
 import { applyTextSize, openingPicks, PreferenceStore, voiceApprovals } from "./preferences";
 import { SettingsScreen, type SettingsPage, type SettingsPort } from "./settings";
 import { decodeLaunchTargets, decodeTodos, refusalText, type ConnectLaunchOptions, type ConnectLaunchTargets, type ConnectTodo } from "./todos";
+import { from64, PhoneSocket, refusals, to64 } from "./phone-socket";
 import { keychainItemBytes, PendingReplies, PendingRepliesFull, type Pending } from "./pending-replies";
 
 type Viewer = Awaited<ReturnType<typeof openViewer>>;
@@ -88,13 +90,6 @@ const preferences = new PreferenceStore(window.phoneApp?.preferences,
   json => window.webkit.messageHandlers.phone.postMessage({ action: "writePreferences", data: json }));
 applyTextSize(preferences.current.text);
 
-const from64 = (data: string) => Uint8Array.from(atob(data), character => character.charCodeAt(0));
-const to64 = (bytes: Uint8Array) => {
-  // A photograph has more bytes than one call can take as arguments.
-  let text = "";
-  for (let at = 0; at < bytes.length; at += 32768) text += String.fromCharCode(...bytes.subarray(at, at + 32768));
-  return btoa(text);
-};
 // The one page open behind a localhost link. Swift numbers its connections
 // and shows it over this client, which carries their bytes.
 let localhost: { id: string; page: LinkPage } | undefined;
@@ -118,70 +113,6 @@ function closeLocalhost() {
   localhost = undefined;
   page.close();
   void localhostPage("close", id).catch(() => {});
-}
-
-// Only Swift can open the protected WebSocket. PWF3 records cross this
-// bridge in order, with one outstanding receive and a bounded send queue.
-class PhoneSocket extends EventTarget implements ViewerSocket {
-  readonly protocol = "pwragent-fed.v3";
-  private readonly id = crypto.randomUUID();
-  private sending = Promise.resolve();
-  private closed = false;
-  private sent = 0;
-  bufferedAmount = 0;
-  /** The computer proved who it is and then closed because it removed this iPhone. */
-  removed = false;
-
-  constructor(private readonly host: Computer, private readonly signal: AbortSignal) {
-    super();
-    signal.addEventListener("abort", this.close, { once: true });
-  }
-
-  private call(action: string, extra: Record<string, string> = {}) {
-    return window.webkit.messageHandlers.phone.postMessage({ slot: this.host.id, id: this.id, action, ...extra });
-  }
-
-  async open(interactive: boolean) {
-    const state = await this.call("open", {
-      host: this.host.hostname, team: this.host.team, interactive: interactive ? "yes" : "no",
-    });
-    return state === "ready" && !this.closed;
-  }
-
-  close = () => {
-    if (this.closed) return;
-    this.closed = true;
-    this.signal.removeEventListener("abort", this.close);
-    void this.call("close").catch(() => {});
-    this.dispatchEvent(new Event("close"));
-  };
-
-  send(bytes: Uint8Array) {
-    if (this.closed || bytes.length > 65559 || this.bufferedAmount + bytes.length > 262144) return this.close();
-    this.sent++;
-    this.bufferedAmount += bytes.length;
-    this.sending = this.sending.then(async () => {
-      if (!this.closed) await this.call("send", { data: to64(bytes) });
-      this.bufferedAmount -= bytes.length;
-    }).catch(this.close);
-    if (!this.reading) void this.receive();
-  }
-
-  private reading = false;
-  private async receive() {
-    this.reading = true;
-    try {
-      while (!this.closed) {
-        const data = from64(await this.call("next")).buffer;
-        if (!this.closed) this.dispatchEvent(new MessageEvent("message", { data }));
-      }
-    } catch (error) {
-      // The second message goes out only once the computer's pinned key has
-      // signed this handshake. Before that, anyone could be answering.
-      this.removed = this.sent > 1 && String(error instanceof Error ? error.message : error).includes("access-removed");
-      this.close();
-    }
-  }
 }
 
 const token = (base64: string) => base64.replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
@@ -276,6 +207,8 @@ type ActiveDashboard = {
   reopenReview(target: ReviewReturn): void;
   openSettings(page?: SettingsPage): void;
   openInbox(from: InboxReturn): void;
+  /** A to-do is open again. Read it wherever it is listed. */
+  todoReopened(todo: ConnectTodo): void;
   /** The inbox of one computer, whichever list is on screen. */
   inboxRoute(host: Computer, remote?: string): InboxRoute | undefined;
   /** Start again without a computer that is no longer paired. */
@@ -283,6 +216,8 @@ type ActiveDashboard = {
   dismissControls(): void;
   /** Its clock stood still while the app was away. */
   refreshAges(): void;
+  /** Dial every computer that waits, also one that asked for a sign-in. */
+  retry(): void;
   place(): LastPlace;
   currentTab(): Exclude<Tab, "Settings">;
   /** Current access to an owner behind host, or undefined before its list loads. */
@@ -305,6 +240,8 @@ let remoteAccessChanged: ((host: Computer) => void) | undefined;
 let inboxChanged: (() => void) | undefined;
 // It can be open again while a reply that it sent earlier is still on its way.
 let replyCarried: ((thread: Thread) => void) | undefined;
+// It can be the thread of a to-do that was just put back.
+let todoReopened: ((todo: ConnectTodo) => void) | undefined;
 // The list also learns first that the open thread started or finished a turn.
 let listChanged: (() => void) | undefined;
 const drafts = new Map<string, string>();
@@ -607,6 +544,21 @@ async function pickPhotos(images: DraftImages, update: string | undefined) {
     // One it could not read arrives empty, and is left out by name.
     .then(data => (JSON.parse(data || "[]") as { type: string; data: string }[]).map(({ type, data }) => new Blob([imageBytes(data)], { type })))
     .then(all => all.length ? all : "", () => "Photos couldn’t be opened. Try again."), "Adding photos…");
+}
+
+/** Takes back the dismissal of a to-do on host, or on remote behind it, from whatever screen is open by then. */
+function undoPort(host: Computer, remote?: string): UndoPort {
+  return {
+    link() {
+      const viewer = activeDashboard?.viewer(host), owner = remote ? activeDashboard?.remote(host, remote) : undefined;
+      if (!viewer?.reopen || (viewer.scopes & 15) !== 15) return;
+      return !remote || owner?.access === 7 && (owner.version ?? 0) >= connectReopenVersion ? viewer : undefined;
+    },
+    changed(todo) {
+      activeDashboard?.todoReopened(todo);
+      todoReopened?.(todo);
+    },
+  };
 }
 
 async function readPending(host: Computer) {
@@ -1086,7 +1038,7 @@ function openDashboard(returnTo?: ReviewReturn) {
   const inboxFilter = (route: InboxRoute) => belongs(owners, route, filter);
   const inbox: InboxScreen = new InboxScreen({
     reads: inboxReads, only: inboxFilter, query: () => controls.viewFilter("Inbox").query,
-    viewer: host => byHost.get(host)?.viewer,
+    viewer: host => byHost.get(host)?.viewer, undo: undoPort,
     openThread: (host, thread, back, problem) => connect(host, thread, undefined, back && { label: back.item.label, inbox: back }, undefined, problem),
     push(name, previous, again, label) {
       const view = pushView(name, previous, "‹ " + label);
@@ -2246,6 +2198,14 @@ function openDashboard(returnTo?: ReviewReturn) {
       else owner.reconnect?.();
     },
     openInbox: from => inbox.open(from),
+    todoReopened({ host, remote, id }) {
+      const owner = byHost.get(host), listed = activeDashboard?.inboxRoute(host, remote);
+      if (remote) owner?.todoReads?.refresh(remote);
+      else void owner?.loadTodos?.();
+      if (!listed) return;
+      inboxReads.refresh(listed.id);
+      inbox.reopened(listed.id, "todo:" + id);
+    },
     inboxRoute: (host, remote) => inboxes.find(entry => remote ? entry.id === remote : entry.host === host && !entry.remote),
     viewer: host => byHost.get(host)?.viewer,
     gateway: host => {
@@ -2269,6 +2229,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     openSettings,
     dismissControls: () => controls.dismiss(),
     refreshAges,
+    retry() { for (const owner of owners) owner.retry?.(); },
     place: () => ({ tab, scope, filter, project: controls.viewFilter(tab).project, scroll: content.scrollTop }),
     currentTab: () => tab,
     remote: (host, id) => byHost.get(host)?.window?.owners.get(id),
@@ -2321,6 +2282,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       viewer: owner?.viewer,
       writable: !remote || behind?.access === 7,
       reachable: !remote || !!behind,
+      undo: undoPort(todo.host, remote),
       showThreadLink: listed,
       review: found?.pr,
       onReview: !found || !listed ? undefined : (() => {
@@ -3424,6 +3386,7 @@ async function forgetComputer(host: Computer) {
   dirtyLocal.delete(host);
   dashboard.forget(host);
   voice.leave(host);
+  forgetOffers(host.id);
   retainedRemoteNames.delete(host);
   for (const key of watched) if (JSON.parse(key)[0] === host.id) watched.delete(key);
   for (const key of drafts.keys()) if (JSON.parse(key)[0] === host.id) drafts.delete(key);
@@ -3461,6 +3424,19 @@ const settingsPort = {
   clearSaved: () => saved.clear(),
   copy: (text: string) => window.webkit.messageHandlers.phone.postMessage({ action: "copy", data: text }),
   storageFailed: storageFailure,
+  async account(action: "status" | "signIn" | "signOut") {
+    // The system's sign-in sheet hides this page, as it does for Cloudflare Access.
+    const sheet = new AbortController();
+    if (action === "signIn") signingIn = sheet.signal;
+    try {
+      const account = JSON.parse(await window.webkit.messageHandlers.phone.postMessage({ connect: action })) as ConnectAccount;
+      if (action === "signIn") {
+        refusals.clear();
+        activeDashboard?.retry();
+      }
+      return account;
+    } finally { sheet.abort(); }
+  },
 } satisfies Partial<SettingsPort>;
 
 /** Settings before any computer is paired. */
@@ -4062,6 +4038,11 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   };
   replyCarried = carried;
   signal.addEventListener("abort", () => { if (replyCarried === carried) replyCarried = undefined; }, { once: true });
+  const reopened = (todo: ConnectTodo) => {
+    if (viewer && todo.host === host && todo.remote === remote && todo.threadId === selected?.id && todo.backend === selected.backend) void refreshDetailTodos(viewer);
+  };
+  todoReopened = reopened;
+  signal.addEventListener("abort", () => { if (todoReopened === reopened) todoReopened = undefined; }, { once: true });
   if (strip) {
     const follow = () => strip.changed();
     inboxChanged = follow;
@@ -4089,6 +4070,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         hostLabel: named(),
         viewer: session,
         writable,
+        undo: undoPort(host, remote),
         showThreadLink: false,
         review,
         onReview: review && (() => openReview(review, card.action!.pullRequest!, node.querySelector<HTMLButtonElement>(".todo-review")!)),
@@ -5591,7 +5573,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (confirmed === undefined) say("Connecting through Cloudflare Access…");
       else paintLink("connecting");
       if (interactive) signingIn = own.signal;
-      const ready = await socket.open(interactive).finally(() => {
+      const ready = await socket.open(interactive, !!pairing).finally(() => {
         if (signingIn === own.signal) signingIn = undefined;
       });
       if (own.signal.aborted) return;
@@ -5743,7 +5725,11 @@ document.addEventListener("visibilitychange", () => {
     const elapsed = Date.now() - away.at;
     clearTimeout(away.timer);
     away = undefined;
-    if (elapsed < 0 || elapsed >= hiddenGrace) openView?.suspend?.();
+    if (elapsed < 0 || elapsed >= hiddenGrace) {
+      openView?.suspend?.();
+      // The person may have turned the other way on meanwhile.
+      refusals.clear();
+    }
     openView?.resume?.();
     // Storage was closed while the iPhone was locked.
     void saved.flush();

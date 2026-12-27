@@ -59,7 +59,7 @@ import { openRelay, RelayError, type RelayLink } from "@pwragent/federation/pwf3
 import { ConnectError } from "@pwragent/federation/pwr-connect/errors";
 import { identityKeyOf } from "@pwragent/federation/pwr-connect/key";
 import { DormerLinkFinder } from "./dormer-link";
-import { PWRDRVR_CONNECT_ENDPOINT, PWRDRVR_CONNECT_ORIGIN, PwrDrvrConnect } from "./pwrdrvr-connect";
+import { PWRDRVR_CONNECT_ENDPOINT, PWRDRVR_CONNECT_ORIGIN, PwrDrvrConnect, type PhoneIngress } from "./pwrdrvr-connect";
 import { readRetainedTranscriptAudio } from "../app-server/transcript-audio";
 import { parseTranscriptImageUrl } from "@pwragent/shared/transcript-image-sources";
 import { deliverFileChangeDeltaParts } from "@pwragent/shared/file-change-delta-parts";
@@ -2050,10 +2050,19 @@ export class DesktopFederationRuntime {
     return identities;
   }
 
+  private phoneIngress?: PhoneIngress;
+
+  /** PwrAgent Connect's phone gateway, from when it opens until it closes or changes. */
+  setPhoneIngress(ingress: PhoneIngress | undefined) {
+    this.phoneIngress = ingress;
+    this.pwrdrvrConnect.phonesChanged();
+  }
+
   /** Adds PwrDrvr Connect as another route. A failure leaves every other route as it was. */
   private async attachPwrDrvrConnect(mode: DesktopFederationMode, label: string, answers: boolean) {
     const carrier = this.productionCarrier;
-    if (!getDesktopSettingsService().readFederationConfig().directConnections) return;
+    const { directConnections, pwrdrvrConnectPhones } = getDesktopSettingsService().readFederationConfig();
+    if (!directConnections) return;
     if (!carrier || carrier !== this.activeCarrier()) return;
     const upstream = mode === "client" || mode === "dual";
     try {
@@ -2066,6 +2075,11 @@ export class DesktopFederationRuntime {
         trusted: identity => this.pinnedIdentities(answers, false).has(identity),
         paired: () => this.pinnedIdentities(answers, upstream),
         answer: async (join, signal) => openRelay(join, { ...carrier, identity: await carrier.keys.loadOrCreate() }, signal),
+        // Only a gateway has phones. A change of this setting restarts Federation, which ends their sessions.
+        phones: () => {
+          const ingress = answers && pwrdrvrConnectPhones ? this.phoneIngress : undefined;
+          return ingress && { ...ingress, answer: (key, join, signal) => ingress.answer(key, join, signal, carrier.quic) };
+        },
         online: () => {
           if (this.client || this.stopping) return;
           // Signing in can add a route after a Cloudflare-only walk parked.

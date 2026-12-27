@@ -44,6 +44,7 @@ async function renderSettings(
     on?: boolean;
     protocol?: DesktopFederationProtocolMode;
     mode?: DesktopFederationMode;
+    phones?: boolean;
     vpnPreference?: DesktopFederationVpnPreference;
     vpnSource?: "default" | "config";
   } = {},
@@ -55,6 +56,7 @@ async function renderSettings(
       mode: { value: options.mode ?? "client", source: "config" },
       protocolMode: { value: options.protocol ?? "auto", source: "config" },
       directConnections: { value: options.on ?? true, source: "config" },
+      pwrdrvrConnectPhones: { value: options.phones ?? false, source: "config" },
       vpnPreference: {
         value: options.vpnPreference ?? "avoid",
         source: options.vpnSource ?? "default",
@@ -193,6 +195,23 @@ describe("DirectConnectionsSettings", () => {
     client.unmount();
     await renderSettings(status({ connect: signedIn }), { mode: "gateway" });
     expect(screen.queryByRole("radiogroup", { name: "Use PwrDrvr Connect" })).toBeNull();
+  });
+
+  it("offers iPhones the route only on a gateway that is signed in, and can always turn it off", async () => {
+    const name = { name: "iPhones without Cloudflare" };
+    for (const [mode, connect] of [["client", signedIn], ["gateway", signedOut]] as const) {
+      const view = await renderSettings(status({ connect }), { mode });
+      expect(screen.queryByRole("switch", name)).toBeNull();
+      view.unmount();
+    }
+    const gateway = await renderSettings(status({ connect: signedIn }), { mode: "gateway" });
+    expect(screen.getByRole("switch", name)).not.toBeChecked();
+    fireEvent.click(screen.getByRole("switch", name));
+    await waitFor(() => expect(gateway.onWriteConfig).toHaveBeenCalledWith({ federation: { pwrdrvrConnectPhones: true } }));
+    gateway.unmount();
+    const on = await renderSettings(status({ connect: signedOut }), { mode: "dual", phones: true });
+    fireEvent.click(screen.getByRole("switch", name));
+    await waitFor(() => expect(on.onWriteConfig).toHaveBeenCalledWith({ federation: { pwrdrvrConnectPhones: false } }));
   });
 
   it("lets the operator switch between Prefer direct and Prefer VPN on both client and gateway", async () => {

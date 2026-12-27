@@ -16,9 +16,14 @@ export function phoneIdentity() {
 
 type Gateway = { id: string; identity: ReturnType<typeof Pwf3IdentityKeyStore.fromPem>; connectBridge: ConnectBridge };
 
+export interface PhoneTransport {
+  deliver(direction: "up" | "down", bytes: Uint8Array, receive: (bytes: Uint8Array) => void): void;
+  now?: () => number;
+}
+
 /** The shipped phone client over the shipped verified ingress. */
 export async function connectPhone(gateway: Gateway, reads: ConnectReads, scopes: bigint, user = phoneIdentity(), verified = true,
-  version?: number) {
+  version?: number, transport?: PhoneTransport) {
   const abort = new AbortController();
   const pin = { id: user.id, key: user.key, scopes };
   const changed = vi.fn(), closed = vi.fn();
@@ -26,7 +31,11 @@ export async function connectPhone(gateway: Gateway, reads: ConnectReads, scopes
   const socket = Object.assign(new EventTarget(), {
     protocol: "pwragent-fed.v3", bufferedAmount: 0,
     close() { session.close(); },
-    send(bytes: Uint8Array) { queueMicrotask(() => session.receive(Buffer.from(bytes))); },
+    send(bytes: Uint8Array) {
+      const receive = (data: Uint8Array) => session.receive(Buffer.from(data));
+      if (transport) transport.deliver("up", bytes, receive);
+      else queueMicrotask(() => receive(bytes));
+    },
   });
   const options = phoneOptions({
     identity: gateway.identity, origin: "null", signal: abort.signal, dashboard: true,
@@ -36,14 +45,17 @@ export async function connectPhone(gateway: Gateway, reads: ConnectReads, scopes
   }, () => [pin], verified);
   // An older build on either end negotiates its own CONNECT version.
   if (version) options.profiles = new Map(options.profiles).set(13, version);
+  if (transport?.now) options.now = transport.now;
   const session: Session = new Session({
     pause() {}, resume() {},
     close() { socket.dispatchEvent(new Event("close")); },
     write(bytes: Buffer, done: () => void) {
-      queueMicrotask(() => {
-        socket.dispatchEvent(new MessageEvent("message", { data: Uint8Array.from(bytes).buffer }));
+      const receive = (data: Uint8Array) => {
+        socket.dispatchEvent(new MessageEvent("message", { data: Uint8Array.from(data).buffer }));
         done();
-      });
+      };
+      if (transport) transport.deliver("down", bytes, receive);
+      else queueMicrotask(() => receive(bytes));
     },
   }, options);
   const viewer = await openViewer({
@@ -55,5 +67,5 @@ export async function connectPhone(gateway: Gateway, reads: ConnectReads, scopes
   }, abort.signal, changed, closed);
   // The phone is ready before the gateway has read its role frame.
   await bound.promise;
-  return { viewer, session, changed, closed, user, pin, close: () => abort.abort() };
+  return { viewer, session, socket, changed, closed, user, pin, close: () => abort.abort() };
 }
