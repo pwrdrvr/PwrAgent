@@ -643,9 +643,18 @@ export class PrReviewOfferCoordinator {
       return headContentId;
     };
     const coverage: PrReviewCoverage[] = [];
-    let substantialChecked = false;
     let pending = false;
-    for (const review of reviews) {
+    // Match Factory's anchor order. A pending or negative answer, or new
+    // findings on a moved head, cannot fall through to an older approval.
+    let candidates = reviews;
+    if (this.ports.substantialCoverage) {
+      const eligible = reviews.filter((review) => review.status !== "dismissed");
+      const exact = eligible.filter((review) =>
+        review.context?.headCommit?.toLowerCase() === head || review.fixedThroughCommit?.toLowerCase() === head);
+      const anchor = exact.find((review) => openFindingCount(review) > 0) ?? exact[0] ?? eligible[0];
+      candidates = anchor ? [anchor] : [];
+    }
+    for (const review of candidates) {
       const reviewed = review.context!.headCommit!;
       const covered = [reviewed, review.fixedThroughCommit]
         .filter((sha): sha is string => Boolean(sha))
@@ -653,10 +662,12 @@ export class PrReviewOfferCoordinator {
       // A review of uncommitted changes also covers the working tree it read.
       const subjects: Array<{ sha: string; tree?: string }> = [
         ...(review.context?.reviewedTree ? [{ sha: reviewed, tree: review.context.reviewedTree }] : []),
-        ...covered.map((sha) => ({ sha })),
+        // The shared evaluator owns commit equivalence, including strict
+        // mode. Only the uncommitted working tree needs separate identity.
+        ...(this.ports.substantialCoverage ? [] : covered.map((sha) => ({ sha }))),
       ];
       let coversHead = covered.includes(head);
-      if (!coversHead) {
+      if (!coversHead && subjects.length) {
         const current = await headChange();
         if (current) {
           for (const subject of subjects) {
@@ -670,12 +681,10 @@ export class PrReviewOfferCoordinator {
       // Only the newest settled review is asked about substantial coverage.
       if (
         !coversHead
-        && !substantialChecked
         && review.status === "handled"
         && openFindingCount(review) === 0
         && this.ports.substantialCoverage
       ) {
-        substantialChecked = true;
         const substantial = await this.ports.substantialCoverage(thread, pr, review).catch(() => false);
         pending = substantial === "pending";
         coversHead = substantial === true;

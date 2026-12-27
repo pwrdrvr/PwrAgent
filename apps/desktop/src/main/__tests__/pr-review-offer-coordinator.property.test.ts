@@ -980,6 +980,36 @@ describe("PR review and merge offers", () => {
     }
   });
 
+  it("does not let patch identity override the shared exact-head requirement", async () => {
+    const harness = createHarness(undefined, undefined, undefined, undefined, async () => false);
+    try {
+      await reviewChanged(harness, recordReview(harness.world, 0));
+      await push(harness, harness.world.changeOf.get(harness.world.head)!);
+      harness.world.ci = "passing";
+      await transition(harness, CI_GREEN);
+      expect(openOfferCards(harness.todos).map((card) => card.action?.type)).toEqual(["start_review"]);
+      await expect(harness.coordinator.mergeOfferRefusal(THREAD, PR_KEY)).resolves.toEqual(expect.any(String));
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("never lets an older handled review override new findings after another push", async () => {
+    const harness = createHarness(undefined, undefined, undefined, undefined, async () => true);
+    try {
+      await reviewChanged(harness, recordReview(harness.world, 0));
+      await push(harness, harness.world.newChange());
+      await reviewChanged(harness, recordReview(harness.world, 1));
+      await push(harness, harness.world.newChange());
+      harness.world.ci = "passing";
+      await transition(harness, CI_GREEN);
+      expect(openOfferCards(harness.todos)).toEqual([]);
+      await expect(harness.coordinator.mergeOfferRefusal(THREAD, PR_KEY)).resolves.toEqual(expect.any(String));
+    } finally {
+      harness.close();
+    }
+  });
+
   it("asks the shared coverage evaluator about the newest settled review only, so thread chips match Factory", async () => {
     const asked: string[] = [];
     let covers = true;
