@@ -371,7 +371,7 @@ enum TestPicture {
         await sleep(1500);
       }
       async function second() {
-        (await until("the thread", () => q("#main button.thread"))).click();
+        // The app opens in the thread that it was left in.
         await until("the saved draft", () => all("#composer .shot").length === 8 && !q("#composer .shot.waiting"));
         if (q("#composer textarea").value !== "And these.") throw Error("Lost the text");
         await shot("restored");

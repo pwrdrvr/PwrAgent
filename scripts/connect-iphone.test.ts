@@ -719,7 +719,8 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
           return;
         }
         const editor = q("#composer textarea");
-        if (sent && q("#detail-status").textContent.includes("Offline") && !q("#detail-main article")) notify("revoked");
+        // The computer said so itself. A lost link would keep the thread on the screen.
+        if (sent && q("#detail-status").textContent.includes("removed access") && !q("#detail-main article")) notify("revoked");
         if (q("footer").hidden || q("footer").classList.contains("read-only")) return;
         if (step === 0 && q("#detail-main article")) {
           if (q("#detail-main article small").textContent !== "Automation") return notify("error/message-origin");
