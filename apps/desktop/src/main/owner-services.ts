@@ -199,6 +199,7 @@ import {
   flushOpenAIDecisionsUsage,
   getOpenAIDecisionsRail,
   recordOpenAIDecisionsAttemptsUsage,
+  recordSystemOneDecisionUsage,
 } from "./openai-decisions/openai-decisions-runtime";
 import { readDecisionProvidersReadiness } from "./openai-decisions/decision-provider-targets";
 import { readyDecisionProviders } from "@pwragent/shared/decision-models";
@@ -1523,6 +1524,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           settings,
           preference: run.policy.review.tier1Provider,
           recordUsage: recordOpenAIDecisionsAttemptsUsage,
+          recordSystemOneUsage: recordSystemOneDecisionUsage,
         });
         return await runTwoTierReviewTriage({
           engine: factoryAutopilot.engine,

@@ -348,12 +348,17 @@ describe("small USD formatting", () => {
   it("never prints scientific notation or rounds small positive costs away to zero", () => {
     expect(formatExactDecisionUsd(0)).toBe("$0.00");
     expect(formatExactDecisionUsd(0.08)).toBe("$0.08");
+    expect(formatExactDecisionUsd(0.1 + 0.2)).toBe("$0.30");
+    expect(formatExactDecisionUsd(0.1 + 0.2 + 0.3)).toBe("$0.60");
     expect(formatExactDecisionUsd(2)).toBe("$2.00");
     expect(formatExactDecisionUsd(0.00000252)).toBe("$0.00000252");
     expect(formatExactDecisionUsd(0.00000021)).toBe("$0.00000021");
     expect(formatExactDecisionUsd(1e-13)).toBe("<$0.000000000001");
     expect(formatSpendUsd(0.00000021)).toBe("$0.00000021");
     expect(formatSpendUsd(1e-13)).toBe("<$0.000000000001");
+    expect(usdToPicodollars(4.99e-13)).toBe(0n);
+    expect(usdToPicodollars(5e-13)).toBe(1n);
+    expect(usdToPicodollars(9.99e-13)).toBe(1n);
     expect(usdToPicodollars(0.00000021)).toBe(210_000n);
     expect(usdToPicodollars(10_000.021)).toBe(10_000_021_000_000_000n);
     expect(formatReviewTriageUsd(0)).toBe("$0.000");

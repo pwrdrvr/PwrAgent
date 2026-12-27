@@ -327,7 +327,7 @@ describe("batches", () => {
     });
     await service.flushUsage();
     expect(usage.reduce((sum, line) => sum + line.inputTokens, 0)).toBe(120_000);
-    expect(usage.reduce((sum, line) => sum + line.totalCostMicros, 0)).toBe(120 * 67);
+    expect(usage.reduce((sum, line) => sum + line.totalCostMicros, 0)).toBe(7_980);
     expect(usage.length).toBeLessThanOrEqual(3);
   });
 });

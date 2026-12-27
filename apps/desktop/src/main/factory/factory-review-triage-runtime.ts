@@ -33,6 +33,7 @@ import {
   type FactoryReviewTriageSnapshot,
 } from "@pwragent/shared/factory-review-triage";
 import {
+  picodollarsToUsd,
   priceSystemOneDecisionUsage,
   readSystemOneDecisionUsage,
   resolveDecisionModelSettings,
@@ -52,7 +53,10 @@ import {
   type DecisionSettingsReader,
 } from "../openai-decisions/decision-provider-targets";
 import { postOpenAIDecision } from "../openai-decisions/openai-decisions-client";
-import type { OpenAIDecisionsUsageRecorder } from "../openai-decisions/openai-decisions-service";
+import type {
+  OpenAIDecisionsUsageRecorder,
+  SystemOneDecisionUsageRecorder,
+} from "../openai-decisions/openai-decisions-service";
 import { FACTORY_DECISIONS_USAGE_CALLER } from "./factory-review-coverage-runtime";
 
 export const FACTORY_REVIEW_TRIAGE_USAGE_DECISION_ID = "system:factory-review-triage";
@@ -75,6 +79,8 @@ export interface ReviewTriageDecisionPort {
   provider: FactoryReviewTriageProvider;
   modelLabel: string;
   estimateCallUsd: number;
+  /** Exact cumulative observed spend across priced calls plus fallback for unpriced calls. */
+  estimateTotalUsd?: (calls: number) => number;
   tagUnit(unit: FactoryDiffUnit): Promise<FactoryReviewHunkCategory | undefined>;
   scoreBatch(input: {
     category: FactoryReviewHunkCategory;
@@ -237,6 +243,7 @@ export async function resolveTier1DecisionPort(options: {
   fetchImpl?: typeof globalThis.fetch;
   openAIEndpoint?: string;
   recordUsage?: OpenAIDecisionsUsageRecorder;
+  recordSystemOneUsage?: SystemOneDecisionUsageRecorder;
 }): Promise<ReviewTriageDecisionPort> {
   const preference = options.preference ?? "auto";
   const resolvedModels = resolveDecisionModelSettings(options.settings.resolveDecisionModelSettings());
@@ -265,6 +272,7 @@ export async function resolveTier1DecisionPort(options: {
       target,
       estimateCallUsd: ESTIMATED_USD_PER_JEV_CALL,
       fetchImpl: options.fetchImpl,
+      ...(options.recordSystemOneUsage ? { recordSystemOneUsage: options.recordSystemOneUsage } : {}),
     });
   };
 
@@ -318,6 +326,8 @@ export function createOpenAIDecisionsReviewPort(options: {
   recordUsage?: OpenAIDecisionsUsageRecorder;
 }): ReviewTriageDecisionPort {
   let lastObservedCallUsd = ESTIMATED_USD_PER_OPENAI_CALL;
+  let observedPricedPicodollars = 0n;
+  let pricedCalls = 0;
 
   async function askOpenAI(
     questions: readonly OpenAIDecisionQuestion[],
@@ -354,6 +364,8 @@ export function createOpenAIDecisionsReviewPort(options: {
     const price = priceOpenAIDecisionsUsage(usage);
     if (price.status === "priced" && Number.isFinite(price.estimatedCostUsd) && price.estimatedCostUsd >= 0) {
       lastObservedCallUsd = price.estimatedCostUsd;
+      observedPricedPicodollars += price.totalCostPicodollars;
+      pricedCalls += 1;
     }
     const rawAnswers = result.body.answers;
     return Array.isArray(rawAnswers)
@@ -366,6 +378,10 @@ export function createOpenAIDecisionsReviewPort(options: {
     modelLabel: "OpenAI Decisions",
     get estimateCallUsd() {
       return lastObservedCallUsd;
+    },
+    estimateTotalUsd(calls: number) {
+      const unpricedCalls = Math.max(0, calls - pricedCalls);
+      return picodollarsToUsd(observedPricedPicodollars) + unpricedCalls * ESTIMATED_USD_PER_OPENAI_CALL;
     },
 
     async tagUnit(unit): Promise<FactoryReviewHunkCategory | undefined> {
@@ -420,8 +436,11 @@ export function createSystemOneReviewDecisionPort(options: {
   estimateCallUsd: number;
   fetchImpl?: typeof globalThis.fetch;
   now?: () => number;
+  recordSystemOneUsage?: SystemOneDecisionUsageRecorder;
 }): ReviewTriageDecisionPort {
   let lastObservedCallUsd = options.estimateCallUsd;
+  let observedPricedPicodollars = 0n;
+  let pricedCalls = 0;
 
   async function ask(state: unknown, questions: Record<string, unknown>): Promise<Record<string, unknown>> {
     const response = await postSystemOne(
@@ -434,15 +453,33 @@ export function createSystemOneReviewDecisionPort(options: {
     }
     const body = await response.json() as Record<string, unknown>;
     if (options.provider === "typesafe_jev") {
+      const at = (options.now ?? Date.now)();
+      const responseModel = typeof body.model === "string" ? body.model : undefined;
+      if (options.target.apiKey && "usage" in body) {
+        const requestId = response.headers.get("x-request-id") ?? undefined;
+        options.recordSystemOneUsage?.({
+          caller: FACTORY_DECISIONS_USAGE_CALLER,
+          decisionId: FACTORY_REVIEW_TRIAGE_USAGE_DECISION_ID,
+          version: 1,
+          endpoint: options.target.endpoint,
+          apiKey: options.target.apiKey,
+          ...(responseModel !== undefined ? { model: responseModel } : {}),
+          ...(requestId ? { requestId } : {}),
+          usage: body.usage,
+          at,
+        });
+      }
       const price = priceSystemOneDecisionUsage({
         provider: "jev",
-        model: typeof body.model === "string" ? body.model : undefined,
+        model: responseModel,
         endpoint: options.target.endpoint,
         usage: readSystemOneDecisionUsage(body.usage),
-        at: (options.now ?? Date.now)(),
+        at,
       });
       if (price.status === "priced" && Number.isFinite(price.estimatedCostUsd) && price.estimatedCostUsd >= 0) {
         lastObservedCallUsd = price.estimatedCostUsd;
+        observedPricedPicodollars += price.inputCostPicodollars;
+        pricedCalls += 1;
       }
     }
     return (body.answers && typeof body.answers === "object" && !Array.isArray(body.answers)
@@ -455,6 +492,10 @@ export function createSystemOneReviewDecisionPort(options: {
     modelLabel: options.modelLabel,
     get estimateCallUsd() {
       return lastObservedCallUsd;
+    },
+    estimateTotalUsd(calls: number) {
+      const unpricedCalls = Math.max(0, calls - pricedCalls);
+      return picodollarsToUsd(observedPricedPicodollars) + unpricedCalls * options.estimateCallUsd;
     },
 
     async tagUnit(unit): Promise<FactoryReviewHunkCategory | undefined> {
@@ -758,7 +799,9 @@ export async function runTwoTierReviewTriage(
   });
 
   const tier1DurationMs = Math.max(0, now() - startedAt);
-  const tier1EstimatedUsd = tier1Calls * decision.estimateCallUsd;
+  const tier1EstimatedUsd = decision.estimateTotalUsd
+    ? decision.estimateTotalUsd(tier1Calls)
+    : tier1Calls * decision.estimateCallUsd;
 
   // 6. Selective Tier-2 agent review ONLY for flagged `agent` batches (capped by maxAgentBatches).
   const allFindings: FactoryReviewTriageFinding[] = [];

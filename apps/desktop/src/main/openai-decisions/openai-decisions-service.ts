@@ -369,6 +369,14 @@ export class OpenAIDecisionsService {
     enqueueOpenAIDecisionsAttemptsUsage(this.usage, params, this.now());
   }
 
+  /**
+   * Records usage from an internal TypeSafe Jev System One HTTP call (such as
+   * Factory Tier-1 review triage) through the shared usage batcher.
+   */
+  recordSystemOneUsage(params: SystemOneDecisionUsageRecord): void {
+    enqueueSystemOneDecisionUsage(this.usage, params, params.at ?? this.now());
+  }
+
   /** At owner shutdown: writes pending usage, then writes later usage at once. */
   async closeUsage(): Promise<void> {
     await this.usage.close();
@@ -2098,24 +2106,20 @@ export class OpenAIDecisionsService {
         result.status ? { status: result.status } : undefined,
       );
     }
-    if (provider === "jev" && target.apiKey && parsedUsage?.status === "ok" && price) {
-      const origin = price.status === "priced"
-        ? price.origin
-        : resolveTypeSafeJevRegion(target.endpoint)?.origin ?? target.endpoint;
-      this.usage.add(
-        { decisionId: record.decisionId, version: record.version },
-        buildSystemOneDecisionUsageLine({
+    if (provider === "jev" && target.apiKey && result.usage !== undefined && price) {
+      enqueueSystemOneDecisionUsage(
+        this.usage,
+        {
           caller,
           decisionId: record.decisionId,
           version: record.version,
-          model: result.model,
-          requestId: result.requestId,
-          usage: parsedUsage.usage,
-          price,
-          accountKey: codexModelProviderAccountKey(origin, target.apiKey),
-          now,
-          fallbackId: randomUUID(),
-        }),
+          endpoint: target.endpoint,
+          apiKey: target.apiKey,
+          ...(result.model !== undefined ? { model: result.model } : {}),
+          ...(result.requestId ? { requestId: result.requestId } : {}),
+          usage: result.usage,
+        },
+        now,
       );
     }
     return {
@@ -2390,6 +2394,8 @@ export function enqueueOpenAIDecisionsAttemptsUsage(
   if (billedAttempts.length === 0) return;
   const accountKey = codexModelProviderAccountKey(OPENAI_DECISIONS_ORIGIN, params.apiKey);
   for (const attempt of billedAttempts) {
+    const usage = readOpenAIDecisionsUsage(attempt.usage);
+    const price = priceOpenAIDecisionsUsage(usage);
     batcher.add(
       { decisionId: params.decisionId, version: params.version },
       buildOpenAIDecisionsUsageLine({
@@ -2401,8 +2407,80 @@ export function enqueueOpenAIDecisionsAttemptsUsage(
         now,
         fallbackId: randomUUID(),
       }),
+      price.status === "priced"
+        ? {
+            uncachedInput: price.uncachedInputCostPicodollars,
+            cachedInput: price.cachedInputCostPicodollars,
+            cacheWriteInput: price.cacheWriteInputCostPicodollars,
+          }
+        : undefined,
     );
   }
+}
+
+export type SystemOneDecisionUsageRecord = {
+  caller: OpenAIDecisionCaller;
+  decisionId: string;
+  version: number;
+  endpoint: string;
+  apiKey: string;
+  model?: string;
+  requestId?: string;
+  usage: unknown;
+  at?: number;
+};
+
+export type SystemOneDecisionUsageRecorder = (params: SystemOneDecisionUsageRecord) => void;
+
+/**
+ * Enqueues a TypeSafe Jev System One HTTP response that carried a `usage`
+ * payload (validated or malformed) onto the shared usage batcher. Missing
+ * `usage` is omitted; malformed `usage` writes an unpriced ledger row with
+ * `priceUnavailableReason: "insufficient-token-breakdown"` matching OpenAI Decisions.
+ */
+export function enqueueSystemOneDecisionUsage(
+  batcher: OpenAIDecisionsUsageBatcher,
+  params: SystemOneDecisionUsageRecord,
+  now = Date.now(),
+): void {
+  if (params.usage === undefined || !params.apiKey) return;
+  const parsed = readSystemOneDecisionUsage(params.usage);
+  if (parsed.status === "missing") return;
+  const price = priceSystemOneDecisionUsage({
+    provider: "jev",
+    model: params.model,
+    endpoint: params.endpoint,
+    usage: parsed,
+    at: now,
+  });
+  const origin = price.status === "priced"
+    ? price.origin
+    : resolveTypeSafeJevRegion(params.endpoint)?.origin ?? params.endpoint;
+  const normalizedModel = price.status === "priced"
+    ? price.model
+    : params.model?.trim() || undefined;
+  batcher.add(
+    { decisionId: params.decisionId, version: params.version },
+    buildSystemOneDecisionUsageLine({
+      caller: params.caller,
+      decisionId: params.decisionId,
+      version: params.version,
+      ...(normalizedModel ? { model: normalizedModel } : {}),
+      ...(params.requestId ? { requestId: params.requestId } : {}),
+      usage: parsed.status === "ok" ? parsed.usage : { inputTokens: 0, outputTokens: 0 },
+      price,
+      accountKey: codexModelProviderAccountKey(origin, params.apiKey),
+      now,
+      fallbackId: randomUUID(),
+    }),
+    price.status === "priced"
+      ? {
+          uncachedInput: price.inputCostPicodollars,
+          cachedInput: 0n,
+          cacheWriteInput: 0n,
+        }
+      : undefined,
+  );
 }
 
 export function buildOpenAIDecisionsUsageLine(params: {
@@ -2471,6 +2549,7 @@ export function buildSystemOneDecisionUsageLine(params: {
 }): ThreadUsageLineRecord {
   const sourceItemId = `${params.decisionId}:${params.version}:${params.requestId ?? params.fallbackId}`;
   const priced = params.price.status === "priced" ? params.price : undefined;
+  const normalizedModel = priced ? priced.model : params.model?.trim() || undefined;
   return {
     usageLineId: `${TYPESAFE_JEV_PROVIDER}:${sourceItemId}`,
     provider: TYPESAFE_JEV_PROVIDER,
@@ -2484,7 +2563,7 @@ export function buildSystemOneDecisionUsageLine(params: {
     status: "finalized",
     createdAt: params.now,
     completedAt: params.now,
-    ...(params.model ? { model: params.model } : {}),
+    ...(normalizedModel ? { model: normalizedModel } : {}),
     inputTokens: params.usage.inputTokens,
     cachedInputTokens: 0,
     cacheWriteInputTokens: 0,

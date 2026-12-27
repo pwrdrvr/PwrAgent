@@ -18,7 +18,11 @@ import { buildPwrAgentOpenAIDecisionsToolDefinitions } from "../agent-tools/pwra
 import type { GithubPrLiveSnapshot } from "../factory/factory-autopilot-live-pr";
 import { factoryDecisionAuthority } from "../factory/factory-decision-authority";
 import { factoryLaunchSpend, factorySpentTodayUsd } from "../factory/factory-launch-spend";
-import { createOpenAIDecisionsReviewPort, createSystemOneReviewDecisionPort } from "../factory/factory-review-triage-runtime";
+import {
+  createOpenAIDecisionsReviewPort,
+  createSystemOneReviewDecisionPort,
+  resolveTier1DecisionPort,
+} from "../factory/factory-review-triage-runtime";
 import { createFactoryRiskAssessor, type FactoryRiskInput } from "../factory/factory-risk-assessment";
 import { createRecoveryClassifier } from "../factory-recovery-classifier";
 import { batchUsage, batchWakeupText } from "../openai-decisions/decision-batches";
@@ -371,14 +375,34 @@ describe("decision pricing end-to-end fixtures", () => {
         expectedMicros: 0,
       },
       {
-        label: "malformed usage fails safe without fabricating tokens or ledger writes",
+        label: "malformed usage records an unpriced ledger row without fabricating token counts",
         provider: "jev" as const,
         endpoint: DECISION_JEV_ENDPOINT,
         now: PROMO_NOW,
         body: { model: "jev-1.16.0", answers: { billing: { type: "noul", noul: 0.9 } }, usage: { input_tokens: -5, output_tokens: 1.5 } },
         expectedUsage: { priceStatus: "unavailable", priceUnavailableCode: "usage-malformed" },
-        expectLedger: false,
+        expectLedger: true,
         expectedMicros: 0,
+      },
+      {
+        label: "whitespace-only model fails safe without persisting whitespace into ledger model",
+        provider: "jev" as const,
+        endpoint: DECISION_JEV_ENDPOINT,
+        now: PROMO_NOW,
+        body: { model: "   ", answers: { billing: { type: "noul", noul: 0.9 } }, usage: { input_tokens: 100, output_tokens: 10 } },
+        expectedUsage: { inputTokens: 100, outputTokens: 10, priceStatus: "unavailable", priceUnavailableCode: "missing-model" },
+        expectLedger: true,
+        expectedMicros: 0,
+      },
+      {
+        label: "padded model id trims cleanly in priced ledger row",
+        provider: "jev" as const,
+        endpoint: DECISION_JEV_ENDPOINT,
+        now: PROMO_NOW,
+        body: { model: "  jev-1.16.0  ", answers: { billing: { type: "noul", noul: 0.9 } }, usage: { input_tokens: 1_000_000, output_tokens: 5 } },
+        expectedUsage: { inputTokens: 1_000_000, outputTokens: 5, priceStatus: "estimated", estimatedCostUsd: 0.021 },
+        expectLedger: true,
+        expectedMicros: 21_000,
       },
     ];
 
@@ -412,6 +436,15 @@ describe("decision pricing end-to-end fixtures", () => {
           expect(lines[0]!.provider, scenario.label).toBe(TYPESAFE_JEV_PROVIDER);
           expect(lines[0]!.totalCostMicros, scenario.label).toBe(scenario.expectedMicros);
           expect(lines[0]!.outputCostMicros, scenario.label).toBe(0);
+          if (lines[0]!.model !== undefined) {
+            expect(lines[0]!.model, scenario.label).toBe(lines[0]!.model.trim());
+            expect(lines[0]!.model.length, scenario.label).toBeGreaterThan(0);
+          }
+          if (scenario.expectedUsage.priceUnavailableCode === "usage-malformed") {
+            expect(lines[0]!.priceStatus).toBe("unpriced");
+            expect(lines[0]!.priceUnavailableReason).toBe("insufficient-token-breakdown");
+            expect(lines[0]!.totalTokens).toBe(0);
+          }
         } else {
           expect(lines, scenario.label).toHaveLength(0);
         }
@@ -482,6 +515,61 @@ describe("decision pricing end-to-end fixtures", () => {
         priceStatus: "priced",
       });
       expect(ledger.summaries.map((summary) => summary.provider).sort()).toEqual(["openai_decisions", "typesafe_jev"]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("accumulates exact picodollars in OpenAIDecisionsUsageBatcher so 50 tiny calls do not inflate by 1 micro each", async () => {
+    const db = openInMemoryStateDb();
+    try {
+      const overlay = new SqliteOverlayStore(db);
+      const service = new OpenAIDecisionsService({
+        store: new OpenAIDecisionStore(db),
+        readApiKey: async () => OPENAI_KEY,
+        readSystemOneTarget: async (provider) => provider === "jev"
+          ? { endpoint: DECISION_JEV_ENDPOINT, model: "jev-latest", apiKey: JEV_KEY }
+          : undefined,
+        readAccountSettings: () => ({}),
+        profileId: () => "test-profile",
+        recordUsageLines: async (lines) => { await overlay.upsertThreadUsageLines({ lines }); },
+        usageFlushCount: 100,
+        now: () => PROMO_NOW,
+        fetch: async (url) => {
+          if (String(url).includes("typesafe.ai")) {
+            return Response.json({
+              model: "jev-1.16.0",
+              answers: { billing: { type: "noul", noul: 0.95 } },
+              usage: { input_tokens: 10, output_tokens: 2 },
+            });
+          }
+          return Response.json({
+            id: "resp_small_batch",
+            model: OPENAI_DECISIONS_MODEL,
+            answers: [{ type: "predicate", name: "billing", value: true, confidence: 0.9 }],
+            usage: { input_tokens: 10, input_tokens_details: { cached_tokens: 10 }, output_tokens: 2 },
+          });
+        },
+      });
+
+      // 50 x 10 tokens @ $0.021/M = 500 * 21_000 = 10_500_000 picodollars -> 11 micros (NOT 50 micros!)
+      for (let i = 0; i < 50; i += 1) {
+        await service.invoke(CALLER, { definition: { provider: "jev", questions: [QUESTION] }, input: `j-${i}` });
+      }
+      // 50 x 10 cached tokens @ $0.01/M = 500 * 10_000 = 5_000_000 picodollars -> 5 micros (NOT 50 micros!)
+      for (let i = 0; i < 50; i += 1) {
+        await service.invoke(CALLER, { definition: { provider: "openai", questions: [QUESTION] }, input: `o-${i}` });
+      }
+      await service.flushUsage();
+
+      const ledger = await overlay.readThreadPricing(CALLER);
+      const jevLine = ledger.lines.find((line) => line.provider === TYPESAFE_JEV_PROVIDER)!;
+      const openaiLine = ledger.lines.find((line) => line.provider === "openai_decisions")!;
+      expect(jevLine.inputTokens).toBe(500);
+      expect(jevLine.totalCostMicros).toBe(11);
+      expect(openaiLine.inputTokens).toBe(500);
+      expect(openaiLine.cachedInputTokens).toBe(500);
+      expect(openaiLine.totalCostMicros).toBe(5);
     } finally {
       db.close();
     }
@@ -815,49 +903,114 @@ describe("decision pricing end-to-end fixtures", () => {
     }
   });
 
-  it("observes measured Jev and exact OpenAI cache-aware costs in review triage ports", async () => {
-    const unit = {
-      id: "u1",
-      path: "src/app.ts",
-      header: "@@ -1,1 +1,2 @@",
-      kind: "hunk" as const,
-      additions: 1,
-      deletions: 0,
-      hunks: 1,
-      diff: "@@ -1,1 +1,2 @@\n+if (!x) return;",
-    };
-    const jevPort = createSystemOneReviewDecisionPort({
-      provider: "typesafe_jev",
-      modelLabel: "Jev",
-      target: { endpoint: DECISION_JEV_US_ENDPOINT, model: "jev-latest", apiKey: JEV_KEY },
-      estimateCallUsd: 0.0003,
-      now: () => PROMO_NOW,
-      fetchImpl: async () => Response.json({
-        model: "jev-1.16.0",
-        answers: { category: { type: "choice", choice: "logic", probability: 0.9 } },
-        usage: { input_tokens: 1_000_000, output_tokens: 40 },
-      }),
-    });
-    const jevCategory = await jevPort.tagUnit(unit);
-    expect(jevCategory).toBe("logic");
-    expect(jevPort.estimateCallUsd).toBe(0.0231);
+  it("observes cumulative Jev and OpenAI costs in review triage ports and records Jev triage usage in the ledger", async () => {
+    const db = openInMemoryStateDb();
+    try {
+      const overlay = new SqliteOverlayStore(db);
+      const service = new OpenAIDecisionsService({
+        store: new OpenAIDecisionStore(db),
+        readApiKey: async () => OPENAI_KEY,
+        readAccountSettings: () => ({}),
+        profileId: () => "test-profile",
+        recordUsageLines: async (lines) => { await overlay.upsertThreadUsageLines({ lines }); },
+        now: () => PROMO_NOW,
+      });
 
-    const openaiPort = createOpenAIDecisionsReviewPort({
-      apiKey: OPENAI_KEY,
-      fetchImpl: async () => Response.json({
-        id: "resp_triage",
-        model: OPENAI_DECISIONS_MODEL,
-        answers: [{ type: "choice", name: "category", choice: "logic", confidence: 0.9 }],
-        usage: {
-          input_tokens: 500,
-          input_tokens_details: { cached_tokens: 400, cache_write_tokens: 0 },
-          output_tokens: 15,
+      const unit = {
+        id: "u1",
+        path: "src/app.ts",
+        header: "@@ -1,1 +1,2 @@",
+        kind: "hunk" as const,
+        additions: 1,
+        deletions: 0,
+        hunks: 1,
+        diff: "@@ -1,1 +1,2 @@\n+if (!x) return;",
+      };
+
+      // Simulate one small tagUnit call ($0.0000231) and one large scoreBatch call ($0.0231)
+      // plus one unpriced call (fallback $0.0003). Total must be cumulative, not 3 * lastCall!
+      let jevCall = 0;
+      const jevPort = createSystemOneReviewDecisionPort({
+        provider: "typesafe_jev",
+        modelLabel: "Jev",
+        target: { endpoint: DECISION_JEV_US_ENDPOINT, model: "jev-latest", apiKey: JEV_KEY },
+        estimateCallUsd: 0.0003,
+        now: () => PROMO_NOW,
+        recordSystemOneUsage: (entry) => service.recordSystemOneUsage(entry),
+        fetchImpl: async () => {
+          jevCall += 1;
+          if (jevCall === 1) {
+            return Response.json({
+              model: "jev-1.16.0",
+              answers: { category: { type: "choice", choice: "logic", probability: 0.9 } },
+              usage: { input_tokens: 1_000, output_tokens: 10 },
+            });
+          }
+          if (jevCall === 2) {
+            return Response.json({
+              model: "jev-1.16.0",
+              answers: { category: { type: "choice", choice: "logic", probability: 0.9 } },
+              usage: { input_tokens: 1_000_000, output_tokens: 40 },
+            });
+          }
+          return Response.json({
+            model: "jev-latest",
+            answers: { category: { type: "choice", choice: "logic", probability: 0.9 } },
+            usage: { input_tokens: 500, output_tokens: 5 },
+          });
         },
-      }),
-    });
-    const openaiCategory = await openaiPort.tagUnit(unit);
-    expect(openaiCategory).toBe("logic");
-    expect(openaiPort.estimateCallUsd).toBe(0.000014);
+      });
+      expect(await jevPort.tagUnit(unit)).toBe("logic");
+      expect(await jevPort.tagUnit(unit)).toBe("logic");
+      expect(await jevPort.tagUnit(unit)).toBe("logic");
+      // 1,000 tokens ($0.0000231) + 1,000,000 tokens ($0.0231) + 1 unpriced fallback ($0.0003) = $0.0234231
+      expect(jevPort.estimateTotalUsd!(3)).toBeCloseTo(0.0234231, 10);
+
+      // Verify resolveTier1DecisionPort wires recordSystemOneUsage for typesafe_jev.
+      const resolvedJev = await resolveTier1DecisionPort({
+        settings: {
+          resolveDecisionModelSettings: () => ({ model: "jev", jev: { enabled: true, model: "jev-latest" }, local: { enabled: false } }),
+          resolveOpenAIDecisionsSettings: () => ({ enabled: false }),
+          resolveOpenAIDecisionsApiKey: async () => undefined,
+          resolveDecisionApiKey: async () => JEV_KEY,
+          hasOpenAIDecisionsApiKey: async () => false,
+          hasDecisionApiKey: async () => true,
+        },
+        preference: "typesafe_jev",
+        recordSystemOneUsage: (entry) => service.recordSystemOneUsage(entry),
+        fetchImpl: async () => Response.json({
+          model: "jev-1.14.0",
+          answers: { category: { type: "choice", choice: "logic", probability: 0.9 } },
+          usage: { input_tokens: 100_000, output_tokens: 20 },
+        }),
+      });
+      expect(await resolvedJev.tagUnit(unit)).toBe("logic");
+
+      await service.flushUsage();
+      const factoryLedger = await overlay.readThreadPricing({ backend: "system" as never, threadId: "Factory" });
+      const jevRows = factoryLedger.lines.filter((line) => line.provider === TYPESAFE_JEV_PROVIDER);
+      expect(jevRows.length).toBeGreaterThanOrEqual(2);
+      expect(jevRows.reduce((sum, row) => sum + row.inputTokens, 0)).toBe(1_101_500);
+
+      const openaiPort = createOpenAIDecisionsReviewPort({
+        apiKey: OPENAI_KEY,
+        fetchImpl: async () => Response.json({
+          id: "resp_triage",
+          model: OPENAI_DECISIONS_MODEL,
+          answers: [{ type: "choice", name: "category", choice: "logic", confidence: 0.9 }],
+          usage: {
+            input_tokens: 500,
+            input_tokens_details: { cached_tokens: 400, cache_write_tokens: 0 },
+            output_tokens: 15,
+          },
+        }),
+      });
+      expect(await openaiPort.tagUnit(unit)).toBe("logic");
+      expect(openaiPort.estimateCallUsd).toBe(0.000014);
+      expect(openaiPort.estimateTotalUsd!(1)).toBe(0.000014);
+    } finally {
+      db.close();
+    }
   });
 
   it("exposes validated Jev usage and updated contract text through decisions agent tools and setup skill", async () => {

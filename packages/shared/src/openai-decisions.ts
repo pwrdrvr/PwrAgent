@@ -903,6 +903,9 @@ export type OpenAIDecisionsPrice =
       cacheWriteInputCostMicros: number;
       outputCostMicros: 0;
       totalCostMicros: number;
+      uncachedInputCostPicodollars: bigint;
+      cachedInputCostPicodollars: bigint;
+      cacheWriteInputCostPicodollars: bigint;
       totalCostPicodollars: bigint;
       estimatedCostUsd: number;
     }
@@ -962,6 +965,9 @@ export function priceOpenAIDecisionsUsage(usage: OpenAIDecisionsUsage | undefine
     cacheWriteInputCostMicros,
     outputCostMicros: 0,
     totalCostMicros,
+    uncachedInputCostPicodollars: uncachedPico,
+    cachedInputCostPicodollars: cachedPico,
+    cacheWriteInputCostPicodollars: cacheWritePico,
     totalCostPicodollars,
     estimatedCostUsd: picodollarsToUsd(totalCostPicodollars),
   };

@@ -31,11 +31,54 @@ export const OPENAI_DECISIONS_USAGE_BUCKET_MS = 15 * 60_000;
 
 export type OpenAIDecisionsUsageGroup = { decisionId: string; version: number };
 
+export type DecisionUsageComponentPicodollars = {
+  uncachedInput: bigint;
+  cachedInput: bigint;
+  cacheWriteInput: bigint;
+};
+
 type PendingGroup = {
   group: OpenAIDecisionsUsageGroup;
   line: ThreadUsageLineRecord;
   requests: number;
+  picodollars?: DecisionUsageComponentPicodollars;
 };
+
+function roundPicodollarsToMicros(picodollars: bigint): number {
+  if (picodollars <= 0n) return 0;
+  return Number((picodollars + 500_000n) / 1_000_000n);
+}
+
+function finalizePicodollarCosts(
+  line: ThreadUsageLineRecord,
+  picodollars: DecisionUsageComponentPicodollars,
+): ThreadUsageLineRecord {
+  const totalPicodollars = picodollars.uncachedInput + picodollars.cachedInput + picodollars.cacheWriteInput;
+  let uncachedInputCostMicros = roundPicodollarsToMicros(picodollars.uncachedInput);
+  let cachedInputCostMicros = roundPicodollarsToMicros(picodollars.cachedInput);
+  let cacheWriteInputCostMicros = roundPicodollarsToMicros(picodollars.cacheWriteInput);
+  let totalCostMicros = uncachedInputCostMicros + cachedInputCostMicros + cacheWriteInputCostMicros;
+  // Apply the 1-micro positive floor once per flushed merged group rather than
+  // per request so batched small inputs never inflate ledger spend.
+  if (totalPicodollars > 0n && totalCostMicros === 0) {
+    if (picodollars.uncachedInput >= picodollars.cacheWriteInput && picodollars.uncachedInput >= picodollars.cachedInput) {
+      uncachedInputCostMicros = 1;
+    } else if (picodollars.cacheWriteInput >= picodollars.cachedInput) {
+      cacheWriteInputCostMicros = 1;
+    } else {
+      cachedInputCostMicros = 1;
+    }
+    totalCostMicros = 1;
+  }
+  return {
+    ...line,
+    uncachedInputCostMicros,
+    cachedInputCostMicros,
+    cacheWriteInputCostMicros,
+    outputCostMicros: 0,
+    totalCostMicros,
+  };
+}
 
 const SUMMED_FIELDS = [
   "inputTokens",
@@ -69,7 +112,11 @@ export class OpenAIDecisionsUsageBatcher {
   }) {}
 
   /** Adds one request's usage line. Nothing is written yet. */
-  add(group: OpenAIDecisionsUsageGroup, line: ThreadUsageLineRecord): void {
+  add(
+    group: OpenAIDecisionsUsageGroup,
+    line: ThreadUsageLineRecord,
+    picodollars?: DecisionUsageComponentPicodollars,
+  ): void {
     const bucket = Math.floor(line.createdAt / OPENAI_DECISIONS_USAGE_BUCKET_MS);
     const key = JSON.stringify([
       line.provider,
@@ -92,8 +139,22 @@ export class OpenAIDecisionsUsageBatcher {
       merged.completedAt = Math.max(merged.completedAt ?? merged.createdAt, line.completedAt ?? line.createdAt);
       existing.line = merged;
       existing.requests += 1;
+      if (existing.picodollars && picodollars) {
+        existing.picodollars = {
+          uncachedInput: existing.picodollars.uncachedInput + picodollars.uncachedInput,
+          cachedInput: existing.picodollars.cachedInput + picodollars.cachedInput,
+          cacheWriteInput: existing.picodollars.cacheWriteInput + picodollars.cacheWriteInput,
+        };
+      } else {
+        existing.picodollars = undefined;
+      }
     } else {
-      this.pending.set(key, { group, line: { ...line }, requests: 1 });
+      this.pending.set(key, {
+        group,
+        line: { ...line },
+        requests: 1,
+        ...(picodollars ? { picodollars: { ...picodollars } } : {}),
+      });
     }
     this.pendingRequests += 1;
     if (
@@ -133,11 +194,14 @@ export class OpenAIDecisionsUsageBatcher {
     this.pending = new Map();
     this.pendingRequests = 0;
     const batchId = (this.options.newBatchId ?? randomUUID)();
-    const lines = groups.map(({ group, line, requests: groupRequests }, index) => ({
-      ...line,
-      usageLineId: `${line.provider}:${batchId}:${index}`,
-      sourceItemId: `${group.decisionId}:${group.version}:batch:${batchId}:${groupRequests}`,
-    }));
+    const lines = groups.map(({ group, line, requests: groupRequests, picodollars }, index) => {
+      const finalized = picodollars ? finalizePicodollarCosts(line, picodollars) : line;
+      return {
+        ...finalized,
+        usageLineId: `${finalized.provider}:${batchId}:${index}`,
+        sourceItemId: `${group.decisionId}:${group.version}:batch:${batchId}:${groupRequests}`,
+      };
+    });
     this.writing = this.writing.then(async () => {
       try {
         await this.options.write(lines);

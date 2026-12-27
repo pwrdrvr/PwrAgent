@@ -731,6 +731,9 @@ describe("MBT: Usage ledger, batcher, and batch summary conservation across prov
         });
         itemSummaries.push({ index, ok: true, usage: out.usage as Record<string, unknown> });
 
+        if (op.usageValid === "malformed" && op.provider === "jev") {
+          expectedJevUnpricedCalls += 1;
+        }
         if (op.usageValid === "ok") {
           if (op.provider === "jev") {
             expectedJevRowsTokens += op.inputTokens + op.outputTokens;

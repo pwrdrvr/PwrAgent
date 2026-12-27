@@ -183,6 +183,9 @@ describe("usage and price", () => {
       cacheWriteInputCostMicros: 13, // 100 × $0.125/1M = 12.5, rounded like the shared pricer
       outputCostMicros: 0, // output, including 7 reasoning tokens, is not charged
       totalCostMicros: 67,
+      uncachedInputCostPicodollars: 50_000_000n,
+      cachedInputCostPicodollars: 4_000_000n,
+      cacheWriteInputCostPicodollars: 12_500_000n,
       totalCostPicodollars: 66_500_000n,
       estimatedCostUsd: 0.0000665,
     });

@@ -507,9 +507,9 @@ describe("invoke", () => {
       pricingRateId: "gpt-6-luna-decisions-input-lte-272k",
       uncachedInputCostMicros: 100,
       cachedInputCostMicros: 8,
-      cacheWriteInputCostMicros: 26,
+      cacheWriteInputCostMicros: 25,
       outputCostMicros: 0,
-      totalCostMicros: 134,
+      totalCostMicros: 133,
       accountKey: codexModelProviderAccountKey("https://api.openai.com", TEST_KEY),
     });
     expect(line!.sourceItemId).toMatch(/^decision-1:1:batch:/);
@@ -547,7 +547,7 @@ describe("invoke", () => {
     await service.invoke(CODEX, { name: "route_support_ticket", input: { ticket: "c" } });
     await service.flushUsage();
     expect(usageBatches).toBe(1);
-    expect(usageLines[0]).toMatchObject({ inputTokens: 3000, totalCostMicros: 201 });
+    expect(usageLines[0]).toMatchObject({ inputTokens: 3000, totalCostMicros: 200 });
   });
 });
 

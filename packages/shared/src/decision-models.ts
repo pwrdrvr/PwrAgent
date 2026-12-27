@@ -562,8 +562,8 @@ export function usdToPicodollars(usd: number): bigint {
     return BigInt(digits) * (10n ** BigInt(shift));
   }
   const cut = digits.length + shift;
-  if (cut <= 0) return 0n;
-  const truncated = BigInt(digits.slice(0, cut));
+  if (cut < 0) return 0n;
+  const truncated = cut === 0 ? 0n : BigInt(digits.slice(0, cut));
   const roundDigit = digits.charCodeAt(cut) - 48;
   return roundDigit >= 5 ? truncated + 1n : truncated;
 }
@@ -589,7 +589,8 @@ export function formatExactDecisionUsd(usd: number): string {
   if (usd >= 0.01 && Number(cents) === usd) return `$${cents}`;
   const decimal = usd.toFixed(12).replace(/\.?0+$/, "");
   if (decimal === "0") return "<$0.000000000001";
-  return `$${decimal.includes(".") ? decimal : `${decimal}.00`}`;
+  if (!decimal.includes(".")) return `$${decimal}.00`;
+  return /\.\d$/.test(decimal) ? `$${decimal}0` : `$${decimal}`;
 }
 
 /**
