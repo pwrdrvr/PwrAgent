@@ -75,6 +75,21 @@ async function graph(routed: boolean, version = 16, olderOwner = false) {
     stall(block: Promise<void>) { stalled = block; } };
 }
 
+it.each([false, true])("recovers a busy phone window without changing the route or page (routed=%s)", async routed => {
+  const { open, rows, full, physical } = await graph(routed);
+  rows.push(message(0), message(1), message(2));
+  const busy = { kind: "unavailable", reason: "busy" } as const;
+  physical.mockResolvedValueOnce(busy);
+  const current = await open();
+  expect(current.entries.map(row => row.id)).toEqual(["m1", "m2"]);
+  expect(current.before).toBeTruthy();
+  physical.mockResolvedValueOnce(busy);
+  const previous = await open(current.before);
+  expect(previous.entries.map(row => row.id)).toEqual(["m0"]);
+  expect(physical).toHaveBeenCalledTimes(4);
+  expect(full).not.toHaveBeenCalled();
+});
+
 it.each([false, true])("reads a bounded verified phone screen through the shipping session (routed=%s)", async routed => {
   const { open, rows, full, physical, phone, hop } = await graph(routed);
   expect(phone.session.features & Feature.CORE_HISTORY_WINDOW).toBe(Feature.CORE_HISTORY_WINDOW);

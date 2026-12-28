@@ -59,6 +59,46 @@ it.each([false, true])("chooses full history before dispatch on an older owner l
   expect(graph.legacy).not.toHaveBeenCalled();
 });
 
+it.each([false, true])("survives a busy owner once per screen without changing operation (relay=%s)", async routed => {
+  const graph = await network(routed);
+  const tail = vi.mocked(graph.owner.desktop.registry.readHistoryTail);
+  const source = Array.from({ length: 12 }, (_, i) => message(i));
+  graph.owner.entries.splice(0, graph.owner.entries.length, ...source);
+  const busy = { kind: "unavailable", reason: "busy" } as const;
+  tail.mockResolvedValueOnce(busy);
+  const [first, joined] = await Promise.all([graph.backend.readThread(view), graph.openBackend().readThread(view)]);
+  expect(first.replay.entries).toEqual(source.slice(6));
+  expect(joined.replay.entries).toEqual(first.replay.entries);
+  expect(tail).toHaveBeenCalledTimes(2);
+  const before = first.replay.pagination.previousCursor;
+  expect(before).toBeTruthy();
+  tail.mockResolvedValueOnce(busy);
+  const older = await graph.backend.readThread({ ...view, before });
+  expect(older.replay.entries).toEqual(source.slice(0, 6));
+  expect(tail).toHaveBeenCalledTimes(4);
+  // The fixture counts each received RPC, once on every traversed link.
+  expect(graph.methods.filter(method => method === "thread.window")).toHaveLength(routed ? 8 : 4);
+  expect(graph.methods).not.toContain("thread.history");
+  expect(graph.legacy).not.toHaveBeenCalled();
+});
+
+it("does not reissue a busy viewport from a retired subscription on the same link", async () => {
+  const graph = await network(true);
+  const { client, viewer } = graph;
+  const reader = new DesktopRemoteBackend(() => client, () => [], new FederationRpcEndpoint({
+    localInstanceId: "viewer", remoteInstanceId: client.peer, sendEnvelope: graph.legacy,
+  }));
+  const read = vi.spyOn(client.history, "window").mockImplementationOnce(async () => {
+    viewer.engine.retireReads("owner");
+    return { ok: false, error: { code: E.ERR_OVERLOADED_BUSY, retryable: true } };
+  });
+  await expect(reader.readThread(view)).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  expect(read).toHaveBeenCalledOnce();
+  await expect(reader.readThread(view)).resolves.toHaveProperty("replay");
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(graph.legacy).not.toHaveBeenCalled();
+});
+
 it("does not treat an invalid handle as permission to restart a read on another protocol", async () => {
   const graph = await network(true);
   await expect(graph.backend.readThread({ ...view, before: "pwf3:window:stale" })).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });

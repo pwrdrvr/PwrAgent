@@ -18,7 +18,7 @@ import { countHistory } from "./pwf3-telemetry";
 import { durableFileGrants, durableFileLayout, receiveDurableFiles } from "./pwf3-durable-turn";
 import { ownerCapabilities } from "../app-server/owner-capabilities";
 import { readOwnerWindow } from "./pwf3-owner-window";
-import { ViewerHistory } from "@pwragent/federation/pwf3-client/history";
+import { requestHistoryWindow, ViewerHistory } from "@pwragent/federation/pwf3-client/history";
 import type { VerifiedWindow } from "@pwragent/federation/pwf3-client/history";
 import { REMOTE_PROJECT_CLONE_CANCELLED_MESSAGE } from "@pwragent/shared/contracts/remote-projects";
 import { steerInputOutcome } from "./turn-input-viewers";
@@ -1616,6 +1616,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     // that a pending capture missed. Recovery reads must not join it.
     retireReads(peer: string) {
       reads.retire(owner => owner === peer);
+      windows.interrupt(peer);
       const session = ingress(peer);
       const pages = session && nativeLatestPages.get(session.signal);
       if (pages) for (const [id, page] of pages) if (page.peer === peer) pages.delete(id);
@@ -3608,7 +3609,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       for (let moves = 0; ; moves++) {
         try {
           return await current.shareRead(request, commit => bounded
-            ? this.readViewport(current, request, startedAt, commit)
+            ? this.readViewport(current, request, startedAt, retries, commit)
             : this.readNativeThread(current, request, startedAt, retries, commit));
         } catch (error) {
           if (error instanceof Error && "code" in error) {
@@ -3628,7 +3629,8 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     };
   }
 
-  private async readViewport(client: Client, request: Input<"readThread">, startedAt: number, commit?: CommitRead): ThreadRead {
+  private async readViewport(client: Client, request: Input<"readThread">, startedAt: number,
+    retries: { used: number }, commit?: CommitRead): ThreadRead {
     const thread = { backend: request.backend ?? "codex", threadId: request.threadId };
     const binding = client.viewport?.();
     if (!binding || !binding.current()) throw new CommandError(E.ERR_SCOPE_DENIED);
@@ -3641,7 +3643,16 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const budget = 30000 - Math.floor(performance.now() - startedAt);
     if (budget <= 0) throw new CommandError(E.ERR_DEADLINE_EXCEEDED);
     const signal = AbortSignal.timeout(budget);
-    const reply = unwrap(await client.history.window(pending.request, budget, signal));
+    const reply = await requestHistoryWindow({
+      deadline: startedAt + 30000, retries, current: pending.current,
+      signal: client.sessionSignal ? AbortSignal.any([signal, client.sessionSignal]) : signal,
+      stopped: code => new CommandError(client.sessionSignal?.aborted ? E.ERR_PEER_DISCONNECTED
+        : signal.aborted ? E.ERR_DEADLINE_EXCEEDED : code),
+      async read(remaining, repeated) {
+        if (repeated) countHistory("viewer.retry");
+        return unwrap(await client.history.window(pending.request, remaining, signal));
+      },
+    });
     const verified = await pending.verify(reply).catch(() => {
       throw new CommandError(pending.current() ? E.ERR_PROTOCOL_VIOLATION : E.ERR_CURSOR_EXPIRED);
     });

@@ -24,7 +24,7 @@ import { bindDecision, decideOperator, type DecisionAttempt, type InboxAnswer } 
 import { messageCommand } from "../src/pwf3-client/messages";
 import { codexSpeedSettings, type CodexSpeed } from "@pwragent/shared/codex-speed";
 import { windowThread, windowRequest, windowReply } from "@pwragent/shared/contracts/pwf3-history-window";
-import type { HistoryFocus, SavedText, ViewerHistory, VerifiedWindow } from "../src/pwf3-client/history";
+import { requestHistoryWindow, type HistoryFocus, type SavedText, type ViewerHistory, type VerifiedWindow } from "../src/pwf3-client/history";
 import { check, decodeCbor, encodeBytes } from "../src/pwf3/cbor-values";
 import { connectKey, hostId } from "../src/connect";
 import {
@@ -675,7 +675,7 @@ function cipher(counter: Uint8Array, epoch: number) {
 }
 
 export class ReadError extends Error {
-  constructor(readonly code: number, readonly detail?: string, readonly retryable = false) {
+  constructor(readonly code: number, readonly detail?: string, readonly retryable = false, readonly retry_after_ms?: number) {
     super(detail || "PWF3 read refused");
   }
 }
@@ -1057,7 +1057,9 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       } else if (type === 2) pendingCall.finish(fields(body.get(1)));
       else {
         const detail = body.get(5);
-        pendingCall.finish(undefined, new ReadError(Number(body.get(1)), typeof detail === "string" ? detail : undefined, body.get(2) === true));
+        const hint = body.get(3);
+        pendingCall.finish(undefined, new ReadError(Number(body.get(1)), typeof detail === "string" ? detail : undefined,
+          body.get(2) === true, typeof hint === "number" && Number.isInteger(hint) && hint >= 0 && hint <= 0xffffffff ? hint : undefined));
       }
     }
     // Only lane 3 stream 0 persists. Even a maximum frame fits the
@@ -1199,24 +1201,30 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     },
     get services() { return keys && !stopped && (keys.scopes & 7) === 7 ? keys.services & keys.scopes : 0; },
     async readWindow(cache: ViewerHistory, target: { id: string; backend: string; remote?: string }, before: string | undefined,
-      access: () => number, saved?: readonly SavedText[], focus?: HistoryFocus): Promise<VerifiedWindow> {
+      access: () => number, saved?: readonly SavedText[], point?: HistoryFocus): Promise<VerifiedWindow> {
       const grant = access();
       const scopes = keys?.scopes;
       const { remote, id: threadId, backend } = target;
       if (!keys || !caller || !this.historyWindow || stopped || (grant & 3) !== 3
         || (keys.scopes & 3) !== 3 || (remote && !this.routing)) throw new ReadError(WireErrorCode.ERR_SCOPE_DENIED);
       const thread = { threadId, backend };
-      const head = !before && !focus;
+      const head = !before && !point;
       const selected = head ? ++generation : generation;
       const identity = { viewer: caller, profile: host.id, owner: remote ?? host.id, grants: JSON.stringify([scopes, grant]) };
       const authorized = () => !stopped && !signal.aborted && generation === selected && keys?.scopes === scopes && access() === grant;
-      const pending = cache.prepare(identity, thread, "compact", before, authorized, focus);
+      const pending = cache.prepare(identity, thread, "compact", before, authorized, point);
       if (head) selecting = selected;
       try {
         if (saved?.length) await pending.restore(saved);
         if (!pending.current()) throw new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED);
-        const reply = await this.read("thread.window", fields(encodeValue(windowRequest, pending.request)), remote);
-        const verified = await pending.verify(decodeValue(windowReply, reply)).catch(() => {
+        const params = fields(encodeValue(windowRequest, pending.request));
+        const selectedSignal = focus ? AbortSignal.any([signal, focus.abort.signal]) : signal;
+        const reply = await requestHistoryWindow({
+          deadline: performance.now() + 10000, retries: { used: 0 }, current: pending.current, signal: selectedSignal,
+          stopped: code => new ReadError(code),
+          read: async budget => decodeValue(windowReply, await this.read("thread.window", params, remote, selectedSignal, budget)),
+        });
+        const verified = await pending.verify(reply).catch(() => {
           throw new ReadError(pending.current() ? WireErrorCode.ERR_PROTOCOL_VIOLATION : WireErrorCode.ERR_CURSOR_EXPIRED);
         });
         if (!verified.commit()) throw new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED);
@@ -1342,8 +1350,9 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         allowed: () => !!(this.services & Number(phoneScope.attachments)) && (!remote || this.routing),
       }, remote ?? host.id, remote);
     },
-    read(method: string, params: Fields, owner?: string, cancel?: AbortSignal): Promise<Fields> {
+    read(method: string, params: Fields, owner?: string, cancel?: AbortSignal, windowBudget?: number): Promise<Fields> {
       if (cancel?.aborted) return Promise.reject(new ReadError(WireErrorCode.ERR_CANCELLED));
+      if (method === "thread.window" && windowBudget !== undefined) check(Number.isInteger(windowBudget) && windowBudget > 0);
       if (focus && (method === "thread.window" || method === "thread.history")) {
         cancel = cancel ? AbortSignal.any([cancel, focus.abort.signal]) : focus.abort.signal;
       }
@@ -1384,7 +1393,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         if (service === 15n) check(this.decisions && (this.scopes & 15) === 15);
         if (service && !resource) check((BigInt(this.services) & service) === (service & phoneExtras));
         const attachment = dispatch && tag === "turn.start" && fields(params.get(dispatchKeys.typedInput)).has(turnKeys.resources);
-        const deadline = (dispatch && "sign" in pair) || link || image || inbox || voice || resource ? 30000 : 10000;
+        const deadline = method === "thread.window" ? Math.min(10000, windowBudget ?? 10000)
+          : (dispatch && "sign" in pair) || link || image || inbox || voice || resource ? 30000 : 10000;
         // Another owner can stall on any call. That never ends this session.
         const phoneRpc = "sign" in pair && (method === "collection.read" || history || method === "thread.window" || dispatch || link || image || inbox || voice || resource || !!service || !!owner
           || tag === "thread.create");

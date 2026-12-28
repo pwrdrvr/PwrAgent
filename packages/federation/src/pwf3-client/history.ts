@@ -1,8 +1,56 @@
+import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import {
   historyClaimLimit, historyDisplaySlot, historyPieceSize, validWindowReply, windowBounds,
   type WindowAddress, type WindowClaim, type WindowMessage, type WindowPiece,
   type WindowReply, type WindowRequest,
 } from "@pwragent/shared/contracts/pwf3-history-window";
+
+const windowClock = {
+  now: () => performance.now(),
+  jitter: () => Math.random(),
+  pause: (delay: number, signal: AbortSignal) => new Promise<void>(resolve => {
+    const finish = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, delay);
+    signal.addEventListener("abort", finish, { once: true });
+  }),
+};
+
+/** Keep the same authorized position, including a point read or earlier
+ * page. The selection owns the deadline and retry count across rereads. */
+export async function requestHistoryWindow(port: {
+  readonly deadline: number;
+  readonly retries: { used: number };
+  readonly signal: AbortSignal;
+  current(): boolean;
+  stopped(code: E): Error;
+  read(budget: number, repeated: boolean): Promise<WindowReply>;
+}, clock = windowClock) {
+  const { signal, retries, deadline } = port;
+  const first = retries.used;
+  for (;;) {
+    if (signal.aborted) throw port.stopped(E.ERR_CANCELLED);
+    if (!port.current()) throw port.stopped(E.ERR_CURSOR_EXPIRED);
+    const budget = Math.ceil(deadline - clock.now());
+    if (budget <= 0) throw port.stopped(E.ERR_DEADLINE_EXCEEDED);
+    try {
+      return await port.read(budget, retries.used !== first);
+    } catch (error) {
+      if (!(error instanceof Error) || !("code" in error) || error.code !== E.ERR_OVERLOADED_BUSY
+        || !("retryable" in error) || error.retryable !== true || retries.used >= 3) throw error;
+      if (signal.aborted) throw port.stopped(E.ERR_CANCELLED);
+      if (!port.current()) throw port.stopped(E.ERR_CURSOR_EXPIRED);
+      const hint = "retry_after_ms" in error && typeof error.retry_after_ms === "number" ? error.retry_after_ms : 0;
+      const delay = Math.ceil(Math.max(hint, 250 * 2 ** retries.used) * (1 + clock.jitter() / 2));
+      if (delay >= deadline - clock.now()) throw error;
+      retries.used++;
+      await clock.pause(delay, signal);
+    }
+  }
+}
 
 export interface HistoryIdentity {
   // Non-secret identifiers supplied by the authenticated connection adapter.
@@ -99,6 +147,12 @@ export class ViewerHistory {
   constructor(private readonly perViewBytes = 2 * 1024 * 1024) {}
 
   clear() { this.inventories.clear(); }
+
+  // A stream replacement retires work in progress. A fresh authorized
+  // read can still revalidate the bytes we already received.
+  interrupt(owner: string) {
+    for (const view of this.inventories.values()) if (view.scope.owner === owner) view.generation++;
+  }
 
   retire(revoked: (scope: Readonly<HistoryIdentity>) => boolean) {
     for (const [key, view] of this.inventories) if (revoked(view.scope)) this.inventories.delete(key);

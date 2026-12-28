@@ -149,6 +149,27 @@ Run `pwf3-history-busy.test.ts` for the same race on the original history
 operation, including simultaneous windows with different turn limits and
 the cases where the owner must refuse the read.
 
+## Busy viewport reads
+
+Run the following with a CPU checkout to check the negotiated operation.
+
+```sh
+MBT_RUNS=500 pnpm exec vitest run --config vitest.workspace.mts --maxWorkers=2 \
+  history-window-retry.dst.property.test.ts pwf3-desktop-window.test.ts pwf3-phone-window.test.ts
+```
+
+A retryable 772 on `thread.window` allows up to three retries of the same
+position. The next request waits at least the owner's hint and the current
+backoff, starting at 250 ms and doubling with each retry. Jitter spreads
+the requests. The desktop keeps one 30-second budget across route changes.
+The phone sends the remaining portion of its 10-second request budget.
+The client checks time, selection and authority before sending again.
+
+The desktop case opens two windows, then requests one earlier page. With
+one refusal for each page the owner sees four requests. The routed case
+also delivers four to the gateway. The phone case checks both pages and
+both routes. Neither client switches to full history on a busy response.
+
 ## Provider observations
 
 On December 28, 2026 I exercised Codex App Server 0.180.0 with an isolated
