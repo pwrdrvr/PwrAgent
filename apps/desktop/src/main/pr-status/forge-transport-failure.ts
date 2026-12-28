@@ -8,6 +8,9 @@ export type ForgeTransportFailure = {
   retryable: boolean;
 };
 
+/** How messages name the storage GitHub redirects logs and artifacts to. Its real host adds nothing for the operator. */
+export const FORGE_DOWNLOAD_SERVER = "GitHub's download server";
+
 const MAX_CAUSE_DEPTH = 5;
 const CODE_PATTERN = /^[A-Z][A-Z0-9_]{1,63}$/;
 const TIMEOUT_CODES = new Set(["ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"]);
@@ -32,7 +35,7 @@ export function transportErrorCode(error: unknown): string | undefined {
 }
 
 /** Undefined when the error is not a transport failure, such as a bug or a refused request. */
-export function describeForgeTransportFailure(error: unknown, host: string, timeoutMs: number): ForgeTransportFailure | undefined {
+export function describeForgeTransportFailure(error: unknown, host: string, timeoutMs = 30_000): ForgeTransportFailure | undefined {
   if (!(error instanceof Error)) return undefined;
   if (error.name === "TimeoutError") {
     return { message: `${host} did not finish answering within ${Math.round(timeoutMs / 1000)} seconds.`, retryable: true };

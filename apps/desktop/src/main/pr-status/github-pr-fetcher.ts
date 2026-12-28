@@ -137,6 +137,15 @@ export function ghServerErrorStatus(message: string): string | undefined {
   return match[2] ? `${match[1]} ${match[2]}` : match[1];
 }
 
+/**
+ * Whether gh lost its connection rather than got an answer: Go words every
+ * failed request as `Post "https://…": reason`, and gh a failed lookup as
+ * "error connecting to". GitHub may already have acted on the request.
+ */
+export function isGhTransportFailure(line: string): boolean {
+  return /\b(?:Get|Head|Post|Put|Patch|Delete) "https?:\/\/[^"\s]+": \S/.test(line) || /^error connecting to \S/i.test(line);
+}
+
 /** Drops an HTML response body gh appended to a failure line. */
 export function withoutHtmlBody(message: string): string {
   return message.replace(/\s*body:\s*"\s*<[\s\S]*$/i, "");
@@ -612,7 +621,8 @@ export class GithubPrFetcher {
     const serverError = ghServerErrorStatus(firstLine);
     const unsettled = serverError
       ? `GitHub returned ${serverError} while merging ${label}`
-      : err.killed ? killed : undefined;
+      : err.killed ? killed
+        : isGhTransportFailure(firstLine) ? `The connection to GitHub was lost while merging ${label}` : undefined;
     if (unsettled) {
       // One read through the client PR status polls with; no other route.
       const ref = parsePrRefFromUrl(reference.url);
