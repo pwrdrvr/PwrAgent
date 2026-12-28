@@ -1,4 +1,4 @@
-import { PWF3_CONNECT_NAVIGATION_VERSION, PWF3_CONNECT_PHONE_VERSION, PWF3_GIT_WORKSPACE_VERSION, Pwf3CoreFeature, Pwf3PeerRole, Pwf3ProfileId as Profile } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CoreFeature, Pwf3PeerRole, pwf3ProfileOffers } from "@pwragent/shared/contracts/pwf3";
 import { createServer, type IncomingMessage } from "node:http";
 import { isResourceMethod } from "@pwragent/shared/contracts/pwf3-registry";
 import { phoneExtras } from "@pwragent/shared/contracts/pwf3-phone";
@@ -80,20 +80,11 @@ export type ConnectHostOptions = {
 
 /** `verified`: this carrier passed the Access check, or the PwrDrvr Connect check in `phone-relay.ts`. */
 export function phoneOptions(options: ConnectHostOptions, pins: Options["pins"], verified = false): Options {
-  const profiles = new Map<number, number>([
-    [Profile.NAVIGATION, options.local ? PWF3_CONNECT_NAVIGATION_VERSION : 3], [Profile.THREADS_CORE, 1],
-  ]);
-  if (options.local) profiles.set(Profile.THREAD_TODOS, 1);
   const verifiedConnectIngress = verified && !!options.local;
   const dashboard = verifiedConnectIngress && !!options.dashboard;
-  if (dashboard) profiles.set(Profile.CONNECT, PWF3_CONNECT_PHONE_VERSION);
   const window = dashboard && options.historyWindow;
   const services = dashboard && options.services;
-  if (services) {
-    profiles.set(Profile.THREADS_CORE, 2);
-    profiles.set(Profile.WORKSPACE_GIT, PWF3_GIT_WORKSPACE_VERSION);
-    profiles.set(Profile.REALTIME_PTY, 1);
-  }
+  const profiles = pwf3ProfileOffers(services ? "services" : dashboard ? "gateway" : options.local ? "local" : "relay");
   return {
     // Only the verified dashboard ingress can name another owner.
     identity: options.identity, role: dashboard ? Pwf3PeerRole.dual : Pwf3PeerRole.owner, profiles, scopes: services ? 15n | phoneExtras : options.local ? 15n : 3n,
