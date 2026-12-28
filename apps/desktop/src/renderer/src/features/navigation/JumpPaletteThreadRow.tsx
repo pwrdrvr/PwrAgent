@@ -108,12 +108,13 @@ export function JumpPaletteThreadRow(props: {
 
 /**
  * The sidebar row's age label, so a match from an hour ago and one from last
- * spring no longer look alike. Hover gives the full date with its year.
+ * spring no longer look alike. Hover gives the full date with its year. The
+ * composer's `#` picker prints the same label in its own `className`.
  */
-export function JumpPaletteRowTime(props: { timestamp: number }): ReactElement {
+export function JumpPaletteRowTime(props: { timestamp: number; className?: string }): ReactElement {
   return (
     <span
-      className="jump-palette__row-time tooltip-target"
+      className={`${props.className ?? "jump-palette__row-time"} tooltip-target`}
       data-tooltip={formatFullTimestamp(props.timestamp)}
     >
       {formatRelativeTime(props.timestamp)}

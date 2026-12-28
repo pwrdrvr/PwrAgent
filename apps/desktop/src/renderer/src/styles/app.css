@@ -33605,6 +33605,11 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
   text-overflow: ellipsis;
 }
 
+/* The label gives way to a long title, never the kind icon. */
+.compact-composer__mention-title > svg {
+  flex: none;
+}
+
 /* One line, clipped: a thread title or a skill description is free text
    and an unbounded row would be the only row the operator can see. */
 .compact-composer__mention-meta {
@@ -68264,14 +68269,43 @@ button.stepped-bar__tick:focus-visible {
   white-space: nowrap;
 }
 
-/* The kind badge is the row's only classifier, so it never shrinks — the
-   title label absorbs the width instead. The auto margin pins it to the
+/* An Agent or pull-request badge never shrinks — the title label absorbs the
+   width instead. A plain thread row has none: its icon says what it is, and
+   the edge shows the thread's age. The auto margin pins it to the
    row's right edge: the label shrink-wraps, so without it a short title
    left the badge one gap after its last word while a clamped one put it
    flush right. It resolves to zero once the label overflows. */
 .composer__autocomplete--hash-references :is(.composer__autocomplete-source, .chip--agent) {
   flex: none;
   margin-left: auto;
+}
+
+/* A `#` thread row's age, the jump palette's time column at this picker's
+   size, in both composers. The minimum keeps the ages in one column beside an
+   Agent badge, and the title gives way first. */
+.composer__autocomplete-time {
+  flex: none;
+  min-width: 3.5em;
+  margin-left: auto;
+  color: var(--text-muted);
+  font-size: calc(11px + var(--menu-text-offset));
+  font-variant-numeric: tabular-nums;
+  font-weight: var(--font-weight-medium);
+  text-align: right;
+  white-space: nowrap;
+}
+
+/* The Agent badge already took the free space. */
+.chip--agent + .composer__autocomplete-time {
+  margin-left: 0;
+}
+
+/* `--text-muted` falls under the text floor on the active row's tint. The
+   hovered row lifts the same way, as the `@` picker's path does. */
+.composer__autocomplete-option:hover:not(:disabled) .composer__autocomplete-time,
+.composer__autocomplete-option.is-active .composer__autocomplete-time,
+.compact-composer__mention-option.is-active .composer__autocomplete-time {
+  color: var(--text-secondary);
 }
 
 .composer__autocomplete--hash-references .chip--agent {

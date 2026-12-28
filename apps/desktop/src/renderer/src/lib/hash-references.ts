@@ -9,6 +9,7 @@ import { graphemePrefix } from "@pwragent/shared/text-graphemes";
 import {
   createThreadJumpMatcher,
   parseCanonicalPrNumberQuery,
+  sortThreadJumpMatches,
   threadHasExactPrNumberMatch,
   type ThreadJumpCandidate,
 } from "@pwragent/shared/thread-jump-match";
@@ -278,7 +279,11 @@ function collectCurrentThreadRepoNames(
 
 /**
  * The inline sibling of Cmd+K: filter the same thread population with the
- * shared matcher, then add repository-scoped PR choices when the query is
+ * shared matcher and list it in the shared order (an exact PR match, then the
+ * most recently updated), so one query never ranks two ways. Owners and peers
+ * answer with pages already cut in that order; a rank of our own here would
+ * only reshuffle whichever threads made the page.
+ * Then add repository-scoped PR choices when the query is
  * a canonical positive number (`1`–`9999999`). A PR attached to several threads
  * appears once.
  */
@@ -289,36 +294,9 @@ export function filterHashReferenceCandidates(
   options?: HashReferenceFilterOptions,
 ): HashReferenceCandidates {
   const trimmed = query.trim();
-  const normalized = trimmed.toLowerCase();
   const matchingThreads = ownerMatched || !trimmed
-    ? [...threads] : threads.filter(createThreadJumpMatcher(trimmed));
-  const threadCandidates = matchingThreads
-    .sort((left, right) => {
-      const exactPrDifference =
-        Number(threadHasExactPrNumberMatch(right, trimmed))
-        - Number(threadHasExactPrNumberMatch(left, trimmed));
-      if (exactPrDifference !== 0) {
-        return exactPrDifference;
-      }
-
-      const titleDifference =
-        threadTitleMatchRank(left.title, normalized)
-        - threadTitleMatchRank(right.title, normalized);
-      if (titleDifference !== 0) {
-        return titleDifference;
-      }
-
-      const timeDifference =
-        (right.updatedAt ?? right.createdAt ?? 0)
-        - (left.updatedAt ?? left.createdAt ?? 0);
-      if (timeDifference !== 0) {
-        return timeDifference;
-      }
-
-      return hashReferenceThreadIdentity(left).localeCompare(
-        hashReferenceThreadIdentity(right),
-      );
-    })
+    ? threads : threads.filter(createThreadJumpMatcher(trimmed));
+  const threadCandidates = sortThreadJumpMatches(matchingThreads, trimmed)
     .slice(0, THREAD_CANDIDATE_LIMIT);
 
   const canonicalNumber = parseCanonicalPrNumberQuery(trimmed);
@@ -585,21 +563,4 @@ export function buildHashReferenceOptions(params: {
     ...remoteThreadOptions,
     ...remoteSubstringPrs,
   ];
-}
-
-function threadTitleMatchRank(title: string, query: string): number {
-  if (!query) {
-    return 0;
-  }
-  const normalizedTitle = title.toLowerCase();
-  if (normalizedTitle === query) {
-    return 0;
-  }
-  if (normalizedTitle.startsWith(query)) {
-    return 1;
-  }
-  if (normalizedTitle.includes(query)) {
-    return 2;
-  }
-  return 3;
 }
