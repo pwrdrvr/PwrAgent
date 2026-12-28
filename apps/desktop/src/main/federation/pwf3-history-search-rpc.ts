@@ -19,6 +19,7 @@ import {
 import { reportDropped } from "../app-server/pwf3-reply-drift";
 import { remainingBudget, validPath } from "./pwf3-stream-relay";
 import { countHistory } from "./pwf3-telemetry";
+import { windowBounds, type WindowRequest, type WindowReply } from "@pwragent/shared/contracts/pwf3-history-window";
 
 import type { OwnerSearchRequest, OwnerSearchHit, OwnerSearchSummary } from "@pwragent/shared/contracts/pwf3-registry";
 
@@ -27,6 +28,7 @@ type RankedResult = Pwf3IpcResult<OwnerSearchSummary>;
 type HistoryResult = Pwf3IpcResult<HistoryWindow>;
 export interface HistorySearchOwner {
   history: Pick<HistoryProjection, "read">;
+  window?(request: WindowRequest, signal: AbortSignal): Promise<Pwf3IpcResult<WindowReply>>;
   search: ReturnType<typeof searchProjection>;
   threads?(request: OwnerSearchRequest, signal: AbortSignal, consume: ConsumeThread): Promise<RankedResult>;
 }
@@ -46,7 +48,7 @@ export interface HistorySearchRelay {
 }
 
 export function supportsHistorySearch(method: string) {
-  return method === "thread.history" || method === "search.content" || method === "search.threads";
+  return method === "thread.history" || method === "thread.window" || method === "search.content" || method === "search.threads";
 }
 
 function errorCode(error: unknown) {
@@ -73,6 +75,12 @@ export class HistorySearchRpc {
 
   close() {
     for (const rpc of this.pending.values()) rpc.stop(this.session.closeCode ?? E.ERR_PEER_DISCONNECTED);
+  }
+
+  window(request: WindowRequest, budget: number, signal: AbortSignal, route?: CollectionRoute): Promise<Pwf3IpcResult<WindowReply>> {
+    const call = encodeNativeRequest(this.session, "thread.window", request);
+    if (!call.ok) return Promise.resolve(call);
+    return this.call(call.value, budget, signal, route, wire => decodeNativeResponse(call.value, wire));
   }
 
   read(request: HistoryRequest, budget: number, signal: AbortSignal, route?: CollectionRoute): Promise<HistoryResult> {
@@ -238,11 +246,17 @@ export class HistorySearchRpc {
     let payload: Buffer;
     try {
       payload = result.ok ? fields(result.value) : encodeWireError(result.error);
+      if (result.ok && method === "thread.window" && decoded.ok
+        && payload.length + 256 > windowBounds((decoded.value.request as WindowRequest).screen).record) {
+        countHistory("tooLarge.response");
+        result = failure(E.ERR_ITEM_TOO_LARGE);
+        payload = encodeWireError(result.error);
+      }
     } catch (error) {
       // Encoding runs before send. An aggregate that exceeded the response
       // budget has published no bytes and can still fail just this RPC.
       if (!result.ok || !(error instanceof CborSizeError)) throw error;
-      if (method === "thread.history") countHistory("tooLarge.response");
+      if (method === "thread.history" || method === "thread.window") countHistory("tooLarge.response");
       result = failure(E.ERR_ITEM_TOO_LARGE);
       payload = encodeWireError(result.error);
     }
@@ -290,8 +304,12 @@ export class HistorySearchRpc {
     const remaining = remainingBudget(started, budget);
     if (!remaining) return failure(E.ERR_DEADLINE_EXCEEDED);
     if (!owner && !next) return failure(E.ERR_PROFILE_UNSUPPORTED);
-    let result: HistoryResult | SearchResult | RankedResult;
-    if (call.method === "thread.history") {
+    let result: HistoryResult | SearchResult | RankedResult | Pwf3IpcResult<WindowReply>;
+    if (call.method === "thread.window") {
+      const request = call.request as WindowRequest;
+      result = next ? await next.window(request, remaining, active, onward)
+        : await owner!.window?.(request, active) ?? failure(E.ERR_PROFILE_UNSUPPORTED);
+    } else if (call.method === "thread.history") {
       const request = call.request as HistoryRequest;
       result = next ? await next.read(request, remaining, active, onward) : await owner!.history.read(request, active);
     } else {

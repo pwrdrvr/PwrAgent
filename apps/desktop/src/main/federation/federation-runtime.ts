@@ -7332,6 +7332,14 @@ export class DesktopFederationRuntime {
               },
             },
             routedThreadsVersion: peer => this.routedProfileVersion(peer, Pwf3ProfileId.THREADS_CORE),
+            routedHistory: (peer, via) => {
+              if (this.remotePeerRoutes.get(peer) !== via || this.remotePeerSources.get(peer) !== via) return;
+              const row = this.remotePeerDirectoriesBySource.get(via)?.get(peer);
+              if (!row || row.status !== "connected") return;
+              const revision = this.advertisedRevision.get(row);
+              const features = this.advertisedSupport.get(row)?.coreFeatures;
+              if (revision && features !== undefined) return { revision, features };
+            },
             routedTcpVersion: (peer, via) => this.routedProfileVersion(peer, Pwf3ProfileId.REALTIME_TCP, via),
             routing: {
               local: localInstanceId,
@@ -9943,7 +9951,13 @@ export class DesktopFederationRuntime {
       }
       yield {
         peer, via, source, routeRevision, carrier: link ? link.wireVersion : undefined,
-        features: support?.features ?? remote?.coreFeatures ?? 0n,
+        // A downstream owner can implement the viewport through an old
+        // relay that cannot forward it. Intersect this optional bit on each
+        // hop without changing the advertised meaning of unrelated bits.
+        features: support?.features ?? ((remote?.coreFeatures ?? 0n) & (
+          via && via === source && ((this.application?.directorySupport(via)?.features ?? 0n) & Pwf3CoreFeature.CORE_HISTORY_WINDOW)
+            ? -1n : ~Pwf3CoreFeature.CORE_HISTORY_WINDOW
+        )),
         profiles,
       };
     }

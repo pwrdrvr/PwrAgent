@@ -8061,6 +8061,7 @@ export function useThreadSessionState(params: {
   loadingMore: boolean;
   loadOlder: () => Promise<void>;
   reload: () => Promise<void>;
+  loadDetails: () => Promise<void>;
   /**
    * Reads a thread's transcript ahead of selection, as a sidebar hover does,
    * so opening it draws the transcript at once. Does nothing for the selected
@@ -8434,7 +8435,7 @@ export function useThreadSessionState(params: {
   const initialHistoryLimit = params.initialHistoryLimit;
 
   const loadLatest = useCallback(
-    async (targetThread: NavigationThreadSummary): Promise<void> => {
+    async (targetThread: NavigationThreadSummary, details = false): Promise<void> => {
       if (suspended) {
         return;
       }
@@ -8488,7 +8489,7 @@ export function useThreadSessionState(params: {
           backend: targetThread.source,
           threadId: targetThread.id,
         });
-        const previousResponse = conditionalReadsRef.current.get(targetThreadKey);
+        const previousResponse = details ? undefined : conditionalReadsRef.current.get(targetThreadKey);
         const federationTarget = targetThread.federation?.ref.target ?? readRendererFederationTarget();
         const hydrationStartedAt = performance.now();
         const fetchedResponse = await readThread({
@@ -8496,7 +8497,7 @@ export function useThreadSessionState(params: {
             resource: "transcript",
             deferReasoningBodies: true,
             ...(targetThread.source === "codex" && initialHistoryLimit !== undefined ? { deferCommandOutput: true } : {}),
-            ...(federationTarget?.scope === "remote" ? { deferActivityDetails: true } : {}),
+            ...(!details && federationTarget?.scope === "remote" ? { deferActivityDetails: true } : {}),
           },
           backend: targetThread.source,
           ...(initialHistoryLimit !== undefined
@@ -8601,13 +8602,18 @@ export function useThreadSessionState(params: {
           // whose live row was pruned once it completed. Live rows matching
           // the page prove nothing: they are not a provider page. Restart the
           // history from this page's own cursor instead.
-          const skipsProviderTurns = bridgesRetainedRows
-            && response.replay.pagination.supportsPagination
+          // A viewport can start anywhere in one long turn. A turn ID
+          // alone cannot connect its predecessor to the new window. Never
+          // bridge a gap or reuse a cursor from another projection.
+          const oldWindow = current.response?.replay.pagination.window;
+          const newWindow = response.replay.pagination.window;
+          const unprovenWindow = oldWindow?.membership !== newWindow?.membership;
+          const skipsProviderTurns = bridgesRetainedRows && (unprovenWindow || (response.replay.pagination.supportsPagination
             && response.replay.pagination.hasPreviousPage
             && (lostRetiredPageBridge
               || (!current.loadedHistory && !previousPageTurnIds?.size && pageTurnIds.size > 0)
               || (previousPageTurnIds && previousPageTurnIds.size > 0
-                && ![...previousPageTurnIds].some((turnId) => pageTurnIds.has(turnId))));
+                && ![...previousPageTurnIds].some((turnId) => pageTurnIds.has(turnId))))));
           if (skipsProviderTurns) {
             delete loadedHistoryIndexesRef.current[targetThreadKey];
           }
@@ -8623,7 +8629,7 @@ export function useThreadSessionState(params: {
               if (seenAfterRead) {
                 return true;
               }
-              if (lostRetiredPageBridge) {
+              if (unprovenWindow || lostRetiredPageBridge) {
                 return false;
               }
               // History restarted from this page's previousCursor, so pre-read
@@ -9029,6 +9035,10 @@ export function useThreadSessionState(params: {
     if (thread) {
       await loadLatest(thread);
     }
+  }, [loadLatest, thread]);
+
+  const loadDetails = useCallback(async (): Promise<void> => {
+    if (thread) await loadLatest(thread, true);
   }, [loadLatest, thread]);
 
   const prefetchInFlightRef = useRef<string | undefined>(undefined);
@@ -11913,7 +11923,7 @@ export function useThreadSessionState(params: {
 
       // Closed pages carry their owner-prepared totals into the history
       // segment. Streaming rows in the tail never reprocess those pages.
-      if (olderResponse.display && reconciledOlderResponse.replay.entries.length > 0) {
+      if (olderResponse.display && !olderResponse.replay.pagination.window && reconciledOlderResponse.replay.entries.length > 0) {
         const base = reconciledOlderResponse.replay.entries;
         const activities = await readThreadUsageDisplay({
           readThread: desktopApi.readThread, thread, target: federationTarget, entries: base,
@@ -12757,7 +12767,8 @@ export function useThreadSessionState(params: {
     if (threadKey) tailUsageDisplayRef.current = { threadKey, revision: selectedSession?.response?.display?.revision, entries };
   }, [threadKey, selectedSession?.response?.display?.revision]);
   const tailDisplayEntries = useThreadUsageDisplay({
-    desktopApi, thread, entries: reviewPresentation.tailEntries, response: selectedSession?.response, suspended,
+    desktopApi, thread, entries: reviewPresentation.tailEntries, response: selectedSession?.response,
+    suspended: suspended || !!selectedSession?.response?.replay.pagination.window,
     onResolved: retainTailUsage,
   });
   // Locate live optimistic entries in the bounded warm `tailDisplayEntries` by
@@ -13073,6 +13084,7 @@ export function useThreadSessionState(params: {
     loadingMore: selectedSession?.loadingMore ?? false,
     loadOlder,
     reload,
+    loadDetails,
     prefetch,
     messages,
     autoCompaction,

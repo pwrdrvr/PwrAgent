@@ -1109,6 +1109,7 @@ export type ThreadViewProps = {
   titleRename?: ThreadTitleRenameControls;
   onRefreshNavigation?: () => Promise<void>;
   onReloadThread?: () => Promise<void>;
+  onLoadThreadDetails?: () => Promise<void>;
   onLiveTranscriptEntry?: (entry: AppServerThreadEntry) => void;
   pendingLaunchpadCreation?: PendingLaunchpadCreation;
   pendingThreadStart?: PendingLaunchpadCreation;
@@ -3813,6 +3814,7 @@ export function ThreadView(props: ThreadViewProps) {
                 ? selectedThread?.federation?.instanceLabel ?? props.activeFederationOwnerLabel
                 : undefined}
               onRetryLoad={props.onReloadThread}
+              onLoadDetails={props.onLoadThreadDetails}
               loadingMore={props.loadingMore}
               linkedTurnId={delegationJump.linked?.turnId ?? props.linkedTurnId}
               linkedMessageId={delegationJump.linked?.messageId ?? props.linkedMessageId}

@@ -612,8 +612,9 @@ type ThreadSubClient = {
     thread: ThreadKey,
     changed: (turn: ThreadEvent) => void,
     failed: (error: unknown) => void,
-    install?: () => void,
-    acknowledged?: () => void,
+    install: () => void,
+    acknowledged: () => void,
+    mode: "invalidate",
   ): { suspend(): void; resume(): Promise<void> };
 };
 
@@ -717,6 +718,7 @@ export class NativeEventSubscriptionManager {
         () => {
           if (this.peers.get(peerId) === existing && existing.get(key) === sub) this.hooks.onStreamReady(peerId);
         },
+        "invalidate",
       );
       existing.set(key, sub);
       void sub.resume().catch(() => {

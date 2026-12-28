@@ -15,6 +15,8 @@ import { appendAssistantText } from "../src/renderer/src/lib/assistant-text-stre
 import { ThreadMarkdown } from "../src/renderer/src/features/thread-detail/ThreadMarkdown";
 import { ThreadFindBar } from "../src/renderer/src/features/thread-detail/ThreadFindBar";
 
+import { checkInteractiveHitTests, checkNoHorizontalOverflow, checkFocusRingContainment } from "./ui-invariants";
+
 const panel = createRef<HTMLElement>();
 let findOpen = false;
 let pending: AppServerThreadMessageEntry | undefined;
@@ -82,6 +84,7 @@ const defaultTranscript = {
   entries: [first, ...captures, final, ...tail],
   loading: false,
   loadingMore: false,
+  gap: false,
   runningTurnUsageText: undefined as string | undefined,
   restoredViewport: undefined as ThreadViewportState | undefined,
   pendingStatusText: "Working",
@@ -160,7 +163,12 @@ function draw() {
                 index,
               });
             }}
-            onLoadOlder={async () => undefined}
+            pagination={transcript.gap ? {
+              supportsPagination: true, hasPreviousPage: true, previousCursor: "pwf3:window:older",
+              window: { membership: "now", deferred: true, fragments: [] },
+            } : undefined}
+            onLoadDetails={async () => { requests.push("details"); }}
+            onLoadOlder={async () => { requests.push("older"); }}
           />
         )}
       </section>
@@ -179,7 +187,18 @@ const fixtureEntries = {
   navigation: navigationMessages,
 };
 
+const requests: string[] = [];
 const transcriptLayout = {
+  reads: () => requests,
+  controls() {
+    const root = panel.current!.querySelector(".transcript-list__gaps")!;
+    const surface = "Remote transcript gaps";
+    return {
+      overflow: checkNoHorizontalOverflow(root, { surface }),
+      hits: checkInteractiveHitTests(root, { surface, selector: "button" }),
+      focus: checkFocusRingContainment(document.activeElement as HTMLElement, root, { surface, alreadyFocused: true }),
+    };
+  },
   find(open: boolean) {
     findOpen = open;
     draw();
@@ -233,6 +252,7 @@ const transcriptLayout = {
       rewind?: { disabledReason?: string; messageIds: string[] };
       theme?: "dark" | "light";
       useWindow?: boolean;
+      gap?: boolean;
     } = {},
   ) {
     flushSync(() => root.render(null));
@@ -252,6 +272,7 @@ const transcriptLayout = {
     threadId = "acp:grok:fixture";
     transcript = {
       ...defaultTranscript,
+      gap: !!options.gap,
       activeTurnId: options.activeTurnId,
       activeTurnStartedAt: options.activeTurnStartedAt,
       entries,

@@ -39286,6 +39286,16 @@ button.inbox-entry__thread:focus-visible {
   overflow: hidden;
 }
 
+.transcript-list__gaps {
+  display: flex;
+  flex-wrap: wrap;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 4px;
+}
+
 .transcript-list > .transcript-error {
   /* Restore the lateral / top breathing room the wrapper used to
      provide for error rows above the items. */

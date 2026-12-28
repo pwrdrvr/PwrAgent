@@ -523,7 +523,8 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | `9` | `CORE_CARRIER_UPGRADE` | Move the session to native QUIC (§3.3) |
 | `10` | `CORE_BULK_WINDOW` | Independent Lane 5 credit (§4.3) and large file delivery receipts (§8.7) |
 | `11` | `CORE_THREAD_INSPECTION` | View-only thread inspection with owner evidence (§8.5) |
-| `12..63` | Reserved | Send zero and ignore unknown offers during intersection |
+| `12` | `CORE_HISTORY_WINDOW` | Read an authenticated bounded transcript viewport (§8.5) |
+| `13..63` | Reserved | Send zero and ignore unknown offers during intersection |
 
 **Grant scopes** (`u64`, bit positions)
 
@@ -610,6 +611,7 @@ T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demons
 | 2 THREADS_CORE | — | 1 / 3 | `collection.read` | R→O | queue summary, subagents / audit, queue entry → page variants |
 | 2 THREADS_CORE | — | 1 / 3 | `thread.describe` / `thread.history` | R→O | §8.5 header / history window |
 | 2 THREADS_CORE v4 | — | 3 | `thread.history` | R→O | §8.5 optional desktop entries |
+| 2 THREADS_CORE | — | 3 | `thread.window` | R→O | feature bit 12, newest screen or one earlier interval |
 | 2 THREADS_CORE | — | 3 | `thread.subscribe` | R→O | transcript scope → §8.5 stream |
 | Topic's profile | — | source mask | `events.subscribe` | R→O/G | §8.5 typed topic → stream |
 | 2 THREADS_CORE | — | 1, 3 or 4 / 4, 7 or 8 | Q / D | R→O | thread metadata or sensitive read / operate, submit or manage (§8.6) |
@@ -897,6 +899,13 @@ Instead of `O(P²)`/`O(P³)` full peer-directory replacement broadcasts on every
 - `thread.describe {1: ThreadKey, 2: viewOnly (bool)}` returns `{1: ThreadKey, 2: ThreadDetailHeader, 3: snapshot (ReplayCursor)}`. Header keys 1–8 are thread ID, optional model, execution mode, provider state and lease, workspace count, inline summaries and manifest (§8.1). Bind the manifest to authorized collection IDs with count and revision. Omit inaccessible sections including Git. Link lookups require view-only. Reads never mark seen, claim activity, resume a provider or undo automatic archival.
 - The view-only `thread.describe` inspection variant uses key 3 with selection `{6: true}` and requires grants 1 and 2 plus `CORE_THREAD_INSPECTION` on every hop. Without the bit, return `ERR_PROFILE_UNSUPPORTED` before forwarding. On a present or archived identity, selection key 10 supplies the pending-input flag and an optional bounded last error alongside authorized configuration. This bit is independent of the THREADS_CORE version. Other descriptions keep their existing requirements.
 - `thread.history {1: ThreadKey, 2: limit (1..200 turns), 3?: beforeTurnId, 4?: gapCursor}` accepts at most one continuation. Return `{1: turns, 2?: earlierTurnId, 3?: gapCursor, 4: snapshot (ReplayCursor)}`. Page strictly before the anchor in owner order. Each turn carries ID and ordered typed items (item ID, role, text or ResourceRef, origin). Fit the Lane 2 budget with bounded item segments and explicit item offsets. For an oversized turn, preserve the visible ends and mark the missing **interior** with an opaque, snapshot-bound gap cursor. Fetch only that interval, deduplicate by turn/item/offset and never infer history completeness from event replay. Expired gap requires a fresh window.
+
+**Bounded viewport (CORE_HISTORY_WINDOW).** Require bit 12 and both read grants on every hop before selecting `thread.window`. A route without that proof selects its existing history operation before dispatch. A denial, malformed response or expired position never triggers an automatic downgrade. The owner checks the current caller, projection, route and provider revision again before publishing.
+
+- Request keys are 1 thread, 2 screen, 3 optional earlier position, 4 optional coverage array, 5 optional known membership and 6 optional cursor-only install. A cursor-only read has no position, coverage or membership claim. Each claim names one piece, its SHA-256 digest and a verified UTF-8 prefix length. Limit hints to 32 distinct pieces, at most 16 KiB each. Never accept a prefix inside a code point.
+- Reply keys are 1 result kind, 2 ordered membership digest, 3 optional earlier position, 4 live cut on newest reads only, 5 ordered entries and 6 optional working state on newest reads. Every result carries the current manifest. A replacement supplies all visible text. A delta identifies exactly how many bytes to retain in each covered piece. An unchanged result requires an identical known membership and sends zero body bytes. Verify assembled content before publishing any cursor. Empty coverage can require retransmission even when the membership still matches.
+- A compact screen admits 8 entries and 32 KiB of text within 48 KiB decoded. A wide screen admits 16 entries and 96 KiB of text within 128 KiB decoded. A sliced item retains its provider ID, turn and writer. Its earlier pieces carry trailing byte counts. A deferred activity or attachment requires explicit detail demand. A short page says nothing about absent rows beyond its edge. Only an authorized fresh head installs a live cut. A cursor-only install carries no entries.
+- The [shared runtime schema](../../packages/shared/src/contracts/pwf3-history-window.ts) defines ordering, optional fields and response checks. Provider positions stay with the owner. Treat viewer body bytes as disposable and scoped to the authenticated client. Revalidate membership after a route change even when digests match.
 
 **Desktop entry projection (THREADS_CORE v4).** An explicitly negotiated desktop reader can append key 5 (`desktop: true`) to the request, including gap fills. Require v4 at each hop and repeat the same projection for a gap. Without this key the original history response schema applies. The subscription schema is unchanged. Desktop viewers that require full entries select compatibility before dispatch when the route lacks this projection. Provider cursors, viewer pagination tokens and wire turn anchors are distinct namespaces.
 

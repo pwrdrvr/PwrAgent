@@ -8,7 +8,7 @@ const known = new Set([
   "collection.read", "collection.subscribe", "thread.describe",
   "resource.prepare", "resource.open", "resource.status", "resource.commit", "resource.abort",
   "domain.read", "command.dispatch", "command.receipt", "events.subscribe", "thread.subscribe",
-  "relay.tcp", "relay.pty", "lane4", "lane5", "rpc", "thread.history",
+  "relay.tcp", "relay.pty", "lane4", "lane5", "rpc", "thread.history", "thread.window",
   "search.content", "search.threads", "navigation.read", "navigation/invalidated", "response", "error",
 ]);
 
@@ -35,6 +35,7 @@ function add(map: Map<string, number>, key: string, amount = 1) {
 // provider string, cursor or exception as a dimension.
 type HistoryCounter =
   | `${"head" | "earlier" | "gap"}.${"pages" | "textBytes" | "entryBytes"}`
+  | `window.${"latest" | "earlier" | "unchanged" | "delta" | "replace" | "kept" | "items" | "replay" | "indexed" | "cut"}`
   | `tooLarge.${"provider" | "raw" | "header" | "record" | "index" | "page" | "gap" | "viewer" | "media" | "response"}`
   | "provider.calls" | "provider.rows" | "capture.live" | "capture.cached" | "capture.busy"
   | "viewer.latest" | "viewer.earlier" | "viewer.cold" | "viewer.warm" | "viewer.joined"

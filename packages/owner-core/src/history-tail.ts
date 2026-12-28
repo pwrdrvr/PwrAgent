@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { historyPieceSize } from "@pwragent/shared/contracts/pwf3-history-window";
 import type {
   AppServerBackendKind, AppServerThreadEntry, AppServerThreadTurnStatus, AppServerTranscriptPhase,
 } from "@pwragent/shared/contracts/normalized-app-server";
@@ -41,7 +42,7 @@ interface Identity {
   readonly createdAt?: number;
 }
 
-type Candidate = Identity & ({
+export type TailCandidate = Identity & ({
   readonly type: "message";
   readonly role: "user" | "assistant";
   readonly text: string;
@@ -55,7 +56,7 @@ type Candidate = Identity & ({
 
 // start and length locate a slice within a JS string. Body budgets and
 // transport fragment offsets are in UTF-8 bytes, never string indices.
-export type TailRow = Candidate & {
+export type TailRow = TailCandidate & {
   readonly start: number;
   readonly length: number;
   readonly bytes: number;
@@ -72,7 +73,7 @@ export type TailResult =
     readonly textBytes: number;
   };
 
-export const tailPieceBytes = 16 * 1024;
+export const tailPieceBytes = historyPieceSize;
 export const tailMaxItems = 32;
 export const tailMaxBytes = 96 * 1024;
 
@@ -83,7 +84,7 @@ export function checkTailBounds({ items, bytes, signal, threadId, backend }: Tai
     || !Number.isInteger(bytes) || bytes < 4 || bytes > tailMaxBytes) throw new RangeError("Invalid history tail budget");
 }
 
-export function tailCandidate(row: AppServerThreadEntry): Candidate {
+export function tailCandidate(row: AppServerThreadEntry): TailCandidate {
   const id = {
     id: row.id, turnId: row.turn?.id ?? row.id,
     ...(row.turn?.rootTurnId && { rootTurnId: row.turn.rootTurnId }),
@@ -102,11 +103,23 @@ export function tailCandidate(row: AppServerThreadEntry): Candidate {
 // Never encode or retain the parent of a small substring. Starting one
 // code unit inside a surrogate pair must not insert a replacement character.
 function suffix(text: string, end: number, bytes: number) {
-  let first = Math.max(0, end - bytes);
-  if (first && (text.charCodeAt(first) & 0xfc00) === 0xdc00) first++;
+  // Align from the start of a fixed-size block. Subdivide the block
+  // forward at UTF-8 boundaries. An append then extends one fragment or
+  // starts the next, without scanning the whole prefix or sliding a window.
+  const aligned = bytes === tailPieceBytes && end > 0;
+  let first = aligned ? Math.floor((end - 1) / bytes) * bytes : Math.max(0, end - bytes);
+  if (first && (text.charCodeAt(first) & 0xfc00) === 0xdc00) first += aligned ? -1 : 1;
   const encoded = Buffer.from(text.slice(first, end));
-  let offset = Math.max(0, encoded.length - bytes);
-  while ((encoded[offset] & 0xc0) === 0x80) offset++;
+  let offset = 0;
+  if (aligned) {
+    while (encoded.length - offset > bytes) {
+      offset += bytes;
+      while ((encoded[offset] & 0xc0) === 0x80) offset--;
+    }
+  } else {
+    offset = Math.max(0, encoded.length - bytes);
+    while ((encoded[offset] & 0xc0) === 0x80) offset++;
+  }
   const body = encoded.toString("utf8", offset);
   return { body, start: end - body.length, size: encoded.length - offset };
 }
@@ -119,7 +132,7 @@ type TailSourcePage = {
   source: "items" | "replay" | "indexed";
   // Newest first. A lazy lookup keeps unselected details and media cold.
   length: number;
-  at(index: number): Candidate | undefined;
+  at(index: number): TailCandidate | undefined;
   before(index: number, last?: TailRow): TailPosition | undefined;
 };
 

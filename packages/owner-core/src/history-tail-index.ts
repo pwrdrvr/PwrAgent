@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { tailDigest, type OwnerHistoryTail, type TailPosition, type TailRequest, type TailResult, type TailRow } from "./history-tail";
+import { selectTail, tailDigest, type OwnerHistoryTail, type TailCandidate, type TailPosition, type TailRequest, type TailResult, type TailRow } from "./history-tail";
 
 type Page = Extract<TailResult, { kind: "page" }>;
 type Refusal = Exclude<TailResult, Page>;
@@ -10,6 +10,9 @@ export type HistoryWindowRequest = Omit<TailRequest, "before"> & { readonly befo
 // subject includes the authenticated end peer even on a multiplexed route.
 export interface HistoryWindowScope {
   readonly session: AbortSignal;
+  // Join a viewer's committed live text after the passive read. Subsequent
+  // provider pages never seed a producer or advance the applied live cut.
+  join?(rows: readonly TailRow[]): { entries: readonly TailCandidate[]; cut: string } | undefined;
   current(): {
     readonly subject: string;
     readonly generation: string;
@@ -31,7 +34,8 @@ type WindowResult = IndexedTailPage | Refusal;
 
 type Projections<T> = { text: T; transcript: T };
 type Piece = Projections<IndexedTailRow> & { metadata: string; cost: number };
-type Cursor = { scope: string; position: TailPosition; expires: number; cost: number };
+type OverlayPosition = { page: TailPosition; cut: string };
+type Cursor = { scope: string; position?: TailPosition; overlay?: OverlayPosition; expires: number; cost: number };
 
 const maxPieces = 256;
 const maxPieceStorage = 1024 * 1024;
@@ -89,15 +93,40 @@ export class OwnerTailIndex {
     };
     // A replacement just before admission must not read a successor cut
     // with a position from the old one.
-    const page = await this.source.read({ backend, threadId, items, bytes, before: cursor?.position, signal },
+    let page = await this.source.read({ backend, threadId, items, bytes, before: cursor?.position, signal },
       () => current() === revision ? revision : undefined);
     signal.throwIfAborted();
     const cut = current();
     if (cut === undefined) return { kind: "unavailable", reason: "denied" };
     if (cut !== revision) return { kind: "unavailable", reason: "changed" };
     if (page.kind !== "page") return page;
-    const token = page.before && this.remember(binding, page.before);
-    if (page.before && !token) return { kind: "unavailable", reason: "unsupported" };
+    let overlay: OverlayPosition | undefined;
+    if (!before || cursor?.overlay) {
+      const joined = scope.join?.(page.entries);
+      if (cursor?.overlay && cursor.overlay.cut !== joined?.cut) return { kind: "unavailable", reason: "changed" };
+      if (joined && joined.entries !== page.entries) {
+        const prior = cursor?.overlay?.page;
+        const end = prior?.index ?? joined.entries.length;
+        if (end > joined.entries.length) return { kind: "unavailable", reason: "changed" };
+        // A committed writer may precede its first provider row or cause
+        // visible provider rows to spill. Page those rows before consuming
+        // the provider continuation. Keep only a position, never live text.
+        const part = selectTail({ backend, threadId, items, bytes, signal, before: prior }, {
+          source: page.source, length: end, at: i => joined.entries[end - i - 1],
+          before: i => i < end ? { index: end - i } : undefined,
+        });
+        if (part.kind !== "page") return part;
+        if (part.before) overlay = { page: part.before, cut: joined.cut };
+        const head = page.entries[0];
+        const first = part.entries[0];
+        // A provider's giant first item may itself already be a suffix.
+        const entries = head?.start && first?.turnId === head.turnId && first.id === head.id
+          && joined.entries[0] === head && !overlay ? [head, ...part.entries.slice(1)] : part.entries;
+        page = { ...part, entries, before: page.before };
+      }
+    }
+    const token = (overlay || page.before) && this.remember(binding, overlay ? undefined : page.before, overlay);
+    if ((overlay || page.before) && !token) return { kind: "unavailable", reason: "unsupported" };
     let windows = this.windows.get(page);
     if (!windows) {
       const rows = page.entries.map(row => this.index(backend, threadId, row));
@@ -146,15 +175,15 @@ export class OwnerTailIndex {
     return piece;
   }
 
-  private remember(scope: string, position: TailPosition): string | undefined {
+  private remember(scope: string, position?: TailPosition, overlay?: OverlayPosition): string | undefined {
     // Cursors can contain machine-local details. A random short handle is
     // the only thing a viewer can present. No session or transcript is held.
-    if ((position.page?.length ?? 0) > maxPositionBytes || (position.items?.length ?? 0) > maxPositionBytes) return;
-    const cost = Buffer.byteLength(JSON.stringify(position));
+    if ((position?.page?.length ?? 0) > maxPositionBytes || (position?.items?.length ?? 0) > maxPositionBytes) return;
+    const cost = Buffer.byteLength(JSON.stringify([position, overlay]));
     if (cost > maxPositionBytes) return;
     const token = randomUUID();
     const now = this.now();
-    this.cursors.set(token, { scope, position, expires: now + cursorLifetimeMs, cost });
+    this.cursors.set(token, { scope, position, overlay, expires: now + cursorLifetimeMs, cost });
     this.cursorBytes += cost;
     while (this.cursors.size) {
       const oldest = oldestKey(this.cursors);

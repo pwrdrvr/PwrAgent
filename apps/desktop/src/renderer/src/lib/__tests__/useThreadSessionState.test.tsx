@@ -854,6 +854,44 @@ describe("useThreadSessionState", () => {
     });
   });
 
+  it("treats two windows of a single turn as separate reads with explicit holes", async () => {
+    const target = { scope: "remote" as const, instanceId: "owner" };
+    const thread: NavigationThreadSummary = {
+      ...buildThread({ id: "thread-1", updatedAt: 100 }),
+      federation: { instanceLabel: "Owner", ref: { backend: "codex", threadId: "thread-1", target } },
+    };
+    function page(id: string, createdAt: number) {
+      const result = readThreadResponse({
+        entries: [{ ...messageEntry({ id, createdAt, text: id }), turn: { id: "one-turn", status: "completed" } }],
+        hasPreviousPage: true, previousCursor: "pwf3:window:" + id,
+      });
+      result.replay.pagination.window = { membership: id, deferred: id === "new", fragments: [] };
+      return result;
+    }
+    const readThread = vi.fn()
+      .mockResolvedValueOnce(page("new", 301))
+      .mockResolvedValueOnce(page("older", 102))
+      .mockResolvedValueOnce(page("jump", 600))
+      .mockResolvedValueOnce(readThreadResponse({ entries: [messageEntry({ id: "full", createdAt: 601, text: "full" })],
+        hasPreviousPage: false }));
+    const desktopApi: DesktopApi = { onAgentEvent: () => () => undefined, readThread };
+    const { result } = renderHook(() => useThreadSessionState({ desktopApi, thread }));
+    await waitForThreadHydration(result);
+    expect(readThread.mock.calls[0]?.[0].display.deferActivityDetails).toBe(true);
+    expect(readThread).toHaveBeenCalledTimes(1);
+    await act(async () => { await result.current.loadOlder(); });
+    expect(result.current.entries.map(e => e.id)).toEqual(["older", "new"]);
+    expect(readThread.mock.calls[1]?.[0].before).toBe("pwf3:window:new");
+    expect(result.current.response?.replay.pagination.window?.deferred).toBe(true);
+    await act(async () => { await result.current.reload(); });
+    expect(result.current.entries.map(e => e.id)).toEqual(["jump"]);
+    expect(result.current.response?.replay.pagination.previousCursor).toBe("pwf3:window:jump");
+    await act(async () => { await result.current.loadDetails(); });
+    expect(readThread.mock.calls[3]?.[0].display.deferActivityDetails).toBeUndefined();
+    expect(result.current.entries.map(e => e.id)).toEqual(["full"]);
+    expect(readThread).toHaveBeenCalledTimes(4);
+  });
+
   it("preserves loaded older transcript pages across limited refreshes", async () => {
     const initialTail = readThreadResponse({
       entries: [

@@ -18,6 +18,7 @@ import { encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema"
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import type { QueryResult } from "../app-server/pwf3-domain-dispatch";
 import { historySegments, type HistorySnapshot, type HistoryWindow } from "../app-server/pwf3-history-projection";
+import type { TailRow } from "@pwragent/owner-core/history-tail";
 import { getMainLogger } from "../log";
 import type { OwnerQueueEvents } from "../owner-queue-services";
 import type { FederationPtyExitParams } from "./federation-pty-service";
@@ -435,15 +436,25 @@ export function createDesktopEventPublisher({
       closed = true;
       clearPendingMidTurnRotate();
     });
+    function writer(turnId?: string) {
+      const dirty = transcripts?.stream.pendingText(scope.backend, scope.threadId);
+      const liveTurnId = turnId && turnId !== ended ? turnId : undefined;
+      active ??= dirty?.turnId ?? liveTurnId;
+      // Text that waits to replace the placeholder is not committed yet.
+      const current = replaces(dirty?.turnId) ? dirty?.turnId : active;
+      return { current, pending: dirty?.turnId && dirty.turnId !== current ? undefined : dirty };
+    }
     return {
       ...registration,
+      join(rows: readonly TailRow[], turnId?: string) {
+        const { current, pending } = writer(turnId);
+        const snapshot = log.current;
+        return { entries: current ? window.join(rows, current, pending) : rows, snapshot, working: !!current,
+          cut: String(snapshot.epoch) + "/" + snapshot.seq };
+      },
       capture(view: HistorySnapshot, turnId?: string) {
-        const dirty = transcripts?.stream.pendingText(scope.backend, scope.threadId);
-        const liveTurnId = turnId && turnId !== ended ? turnId : undefined;
-        active ??= dirty?.turnId ?? liveTurnId;
-        // Text that waits to replace the placeholder is not committed yet.
-        const current = replaces(dirty?.turnId) ? dirty?.turnId : active;
-        return window.capture(view, log.current, current, dirty?.turnId && dirty.turnId !== current ? undefined : dirty);
+        const { current, pending } = writer(turnId);
+        return window.capture(view, log.current, current, pending);
       },
     };
   }

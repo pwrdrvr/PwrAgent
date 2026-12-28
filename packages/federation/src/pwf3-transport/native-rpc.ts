@@ -10,12 +10,14 @@ import { decodeValue, encodeValue, projectValue, type Infer } from "@pwragent/sh
 import { failure } from "../pwf3/cbor";
 import { connectLeg, connectLinkScopes, connectNavigationVersion } from "./connect-route";
 import type { Session } from "./session";
+import type { WindowRequest, WindowReply } from "@pwragent/shared/contracts/pwf3-history-window";
 
 type Direction = "incoming" | "outgoing";
 export type NativeRoute = Infer<typeof routeSchema>;
 interface Contracts {
   "thread.describe": [Infer<typeof describe>, Infer<typeof detail>];
   "thread.history": [Infer<typeof history>, Infer<typeof latestHistoryWindow>];
+  "thread.window": [WindowRequest, WindowReply];
   "command.dispatch": [Dispatch, Receipt];
   "command.receipt": [Lookup, Receipt];
   "domain.read": [DomainRead, unknown];
@@ -110,6 +112,7 @@ function decodeConnect(session: Session, direction: Direction, method: string, p
   const code = connect === "phone" ? authorizeNative(session, direction, method, params)
     : session.features & Pwf3CoreFeature.CORE_NATIVE ? undefined : E.ERR_UNSUPPORTED_VERSION;
   if (code) return failure(code);
+  if (resolved.coreFeatureBits & ~session.features) return failure(E.ERR_PROFILE_UNSUPPORTED);
   if ((grants & scopes) !== scopes) return failure(E.ERR_SCOPE_DENIED);
   const operation = connect === "phone" ? resolved : {
     ...resolved, profileId: Pwf3ProfileId.CONNECT, profileVersion: version, additionalProfiles: [],

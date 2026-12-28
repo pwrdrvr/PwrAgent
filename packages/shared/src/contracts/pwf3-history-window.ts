@@ -1,0 +1,86 @@
+import {
+  array, bool, enumeration as one, integer, literal, optional as opt, refine, struct as row, tagged, text,
+  u32, u53, u64, type Infer,
+} from "./pwf3-schema";
+
+const id = text(512, 1);
+export const windowThread = row({ threadId: id, backend: id });
+export const windowCursor = row({ epoch: u64, seq: u64 });
+const digest = refine(text(43, 43), "base64url SHA-256", value => /^[a-zA-Z0-9_-]+$/.test(value));
+const handle = text(64, 1);
+export const historyPieceSize = 16384;
+export const historyClaimLimit = 32;
+const claim = row({ key: digest, digest, bytes: integer(1, historyPieceSize) });
+const claims = refine(array(claim, historyClaimLimit, 1), "distinct pieces",
+  list => new Set(list.map(item => item.key)).size === list.length);
+
+// Older positions are short-lived owner handles. The membership proof is
+// independent of both the applied live cut and the viewer's surviving bytes.
+export const windowRequest = refine(row({
+  thread: windowThread, screen: one("compact", "wide"), before: opt(handle),
+  coverage: opt(claims), known: opt(digest), cursorOnly: opt(literal(true)),
+}), "live feed installation has no page or coverage", request =>
+  !request.cursorOnly || (!request.before && !request.coverage && !request.known));
+
+const identity = {
+  id, turnId: id, rootTurnId: opt(id),
+  status: opt(one("in_progress", "completed", "failed", "cancelled", "interrupted")), createdAt: opt(u53),
+};
+const message = row({
+  type: literal("message"), ...identity, role: one("user", "assistant"),
+  phase: opt(one("commentary", "partial", "final")), attachments: opt(one("deferred", "unknown")),
+  key: digest, digest, bytes: integer(0, historyPieceSize), trailingBytes: u53,
+  partial: opt(literal(true)), kept: opt(integer(1, historyPieceSize)), body: opt(text(historyPieceSize, 1)),
+});
+const deferred = row({
+  type: literal("deferred"), ...identity, kind: one("activity", "review", "plan", "reasoning", "message"), count: u32,
+});
+const piece = tagged("type", 1, [["message", message], ["deferred", deferred]] as const);
+export const windowReply = row({
+  kind: one("replace", "delta", "unchanged"), membership: digest, before: opt(handle), snapshot: opt(windowCursor),
+  entries: array(piece, 16), working: opt(bool),
+});
+export type WindowRequest = Infer<typeof windowRequest>;
+export type WindowReply = Infer<typeof windowReply>;
+export type WindowPiece = Infer<typeof piece>;
+export type WindowMessage = Infer<typeof message>;
+export type WindowClaim = Infer<typeof claim>;
+
+// These caps include room for the largest legal UTF-8 identifiers, digests,
+// envelope, handles and cut. The transport still checks actual encoded size.
+const compact = { items: 8, bytes: 32 * 1024, record: 48 * 1024 };
+const wide = { items: 16, bytes: 96 * 1024, record: 128 * 1024 };
+export const windowBounds = (screen: WindowRequest["screen"]) => screen === "compact" ? compact : wide;
+
+const encoder = new TextEncoder();
+export function validWindowReply(request: WindowRequest, reply: WindowReply): boolean {
+  const bounds = windowBounds(request.screen);
+  if (request.cursorOnly && (reply.entries.length || reply.before || reply.kind !== "replace")) return false;
+  if ((request.before !== undefined) === (reply.snapshot !== undefined)
+    || (request.before && reply.working !== undefined)
+    || reply.entries.length > bounds.items || (reply.before && !reply.entries.length)) return false;
+  const offered = new Map(request.coverage?.map(c => [c.key, c]));
+  const seen = new Set<string>();
+  const keys = new Set<string>();
+  let bytes = 0, kept = 0, sent = 0;
+  for (const item of reply.entries) {
+    const identity = JSON.stringify([item.turnId, item.id]);
+    if (seen.has(identity)) return false;
+    seen.add(identity);
+    if (item.type !== "message") continue;
+    if (keys.has(item.key) || (item.partial && (!reply.before || seen.size > 1))
+      || (item.trailingBytes && (!request.before || item !== reply.entries.at(-1)))) return false;
+    keys.add(item.key);
+    const reuse = item.kept ?? 0;
+    const claim = offered.get(item.key);
+    if (reuse && (claim?.bytes !== reuse || (reuse === item.bytes && claim.digest !== item.digest))) return false;
+    const body = item.body ? encoder.encode(item.body).byteLength : 0;
+    if (body + reuse !== item.bytes) return false;
+    bytes += item.bytes;
+    kept += reuse;
+    sent += body;
+  }
+  if (bytes > bounds.bytes) return false;
+  if (reply.kind === "unchanged") return !sent && request.known === reply.membership;
+  return reply.kind === (kept ? "delta" : "replace");
+}

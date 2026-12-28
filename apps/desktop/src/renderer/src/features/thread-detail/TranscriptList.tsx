@@ -249,6 +249,7 @@ type TranscriptListProps = {
   loadingKey?: string;
   /** Re-reads the transcript when a cold open has stalled. */
   onRetryLoad?: () => void | Promise<void>;
+  onLoadDetails?: () => Promise<void>;
   loadingMore: boolean;
   linkedTurnId?: string;
   linkedMessageId?: string;
@@ -759,6 +760,10 @@ export function TranscriptList(props: TranscriptListProps) {
   const linkedMessageRequestKey = props.linkedMessageRequestKey;
   const onLinkedMessageHandled = props.onLinkedMessageHandled;
   const onLoadOlder = props.onLoadOlder;
+  // Short replies can underfill the viewport indefinitely. Leave network
+  // gaps explicit, while retaining the normal expansion of local rows.
+  const windowedHistory = props.pagination?.window;
+  const explicitGap = !!windowedHistory && !props.pagination?.localHiddenCount;
   useEffect(() => {
     olderPageRequestGenerationRef.current += 1;
     olderPageRequestPendingRef.current = false;
@@ -816,7 +821,7 @@ export function TranscriptList(props: TranscriptListProps) {
     return true;
   }, [canRequestOlderPage, onLoadOlder]);
   const requestOlderPageIfUnderflowing = useCallback(() => {
-    if (!canRequestOlderPage()) {
+    if (explicitGap || !canRequestOlderPage()) {
       return;
     }
     const container = scrollContainerRef.current;
@@ -841,6 +846,7 @@ export function TranscriptList(props: TranscriptListProps) {
     }
   }, [
     canRequestOlderPage,
+    explicitGap,
     props.pagination?.previousCursor,
     props.entries,
     props.threadId,
@@ -2033,12 +2039,12 @@ export function TranscriptList(props: TranscriptListProps) {
     const { cursors } = turnLookup.current;
     const hidden = props.pagination?.localHiddenCount;
     const cursor = hidden ? "local:" + hidden : props.pagination?.previousCursor && "server:" + props.pagination.previousCursor;
-    if (!canLoadOlder || !cursor || cursors.size >= 5 || cursors.has(cursor)) {
+    if (explicitGap || !canLoadOlder || !cursor || cursors.size >= 5 || cursors.has(cursor)) {
       if (!olderPageRequestPendingRef.current) setTurnMiss(turnRequest);
       return;
     }
     if (requestOlderPage()) cursors.add(cursor);
-  }, [turnRequest, linkedMessageId, loading, loadingMore, canLoadOlder, props.pagination?.previousCursor,
+  }, [turnRequest, linkedMessageId, loading, loadingMore, canLoadOlder, explicitGap, props.pagination?.previousCursor,
     props.pagination?.localHiddenCount,
     requestOlderPage, olderPageRequestSettledKey]);
 
@@ -2076,6 +2082,7 @@ export function TranscriptList(props: TranscriptListProps) {
     }
     if (
       props.pagination?.hasPreviousPage
+      && !explicitGap
       && !loading
       && !loadingMore
     ) {
@@ -2098,6 +2105,7 @@ export function TranscriptList(props: TranscriptListProps) {
     loading,
     loadingMore,
     onLinkedMessageHandled,
+    explicitGap,
     props.pagination?.hasPreviousPage,
     props.pagination?.previousCursor,
     readingAnchor,
@@ -2455,7 +2463,7 @@ export function TranscriptList(props: TranscriptListProps) {
         onWheel={(event) => {
           if (event.deltaY < 0) {
             disableBottomGlue();
-            if (canRequestOlderPage() && event.currentTarget.scrollTop <= LOAD_OLDER_THRESHOLD_PX) {
+            if (!explicitGap && canRequestOlderPage() && event.currentTarget.scrollTop <= LOAD_OLDER_THRESHOLD_PX) {
               requestOlderPage();
             }
           }
@@ -2469,11 +2477,28 @@ export function TranscriptList(props: TranscriptListProps) {
           }
           if (!isGluedToBottomRef.current) readingAnchor.restore(event.currentTarget);
           syncScrollState({ fromScrollEvent: true });
-          if (canRequestOlderPage() && event.currentTarget.scrollTop <= LOAD_OLDER_THRESHOLD_PX) {
+          if (!explicitGap && canRequestOlderPage() && event.currentTarget.scrollTop <= LOAD_OLDER_THRESHOLD_PX) {
             requestOlderPage();
           }
         }}
       >
+        {windowedHistory && (canLoadOlder || (windowedHistory.deferred && props.onLoadDetails)) && (
+          <div className="transcript-list__gaps" role="listitem">
+            {canLoadOlder && <button className="button button--secondary" type="button" disabled={loading || loadingMore}
+              onClick={() => {
+                disableBottomGlue();
+                scrollContainerRef.current?.focus({ preventScroll: true });
+                requestOlderPage();
+              }}>Load earlier</button>}
+            {windowedHistory.deferred && props.onLoadDetails && (
+              <button className="button button--ghost" type="button" disabled={loading || loadingMore}
+                title="Read recent turns with activities and attachments" onClick={() => {
+                  scrollContainerRef.current?.focus({ preventScroll: true });
+                  void props.onLoadDetails?.();
+                }}>Load details</button>
+            )}
+          </div>
+        )}
         {/*
           role="presentation" on the inner scroll wrapper removes it
           from the accessibility tree, letting the role="listitem"

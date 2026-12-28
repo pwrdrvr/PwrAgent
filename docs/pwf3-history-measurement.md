@@ -31,6 +31,28 @@ reopen starts a fresh measurement. The settled run uses a separate graph.
 * `lastReadMs` measures the last backend call through reconstruction. It does
   not measure screen paint, mobile radio delay or how often a UI refreshes.
 
+## Encrypted viewport and full replay control
+
+The same command runs the original full read as a comparison and selects
+`thread.window` for an ordinary deferred desktop view. Look for
+`"viewport":true` in the report. The test counts the returned text inside
+decoded replies independently of owner counters. It also checks record
+writes on each encrypted leg. A forwarded byte crosses two links.
+
+| Workload | Cumulative full text | Cumulative viewport text |
+| --- | ---: | ---: |
+| 16 appends | 2.125 MiB | 256 KiB |
+| 32 appends | 8.25 MiB | 512 KiB |
+| 64 appends | 32.5 MiB | 1 MiB |
+| Reopen the verified active or settled head | | 0 |
+
+These bounds apply to message bodies. At 64 appends one variable ASCII
+sample used 1,110,497 bytes of decoded Lane 2 payload and 913,243 encrypted
+return bytes per link. Metadata and compression affect the totals. The
+1,024-message case requests every hole explicitly. Its six-message first
+screen takes one request and all 16 MiB take 171 pages. The 32 MiB item
+case requests four consecutive 16 KiB pieces, then stops.
+
 ## Passive owner window
 
 To measure the owner independently of the wire, reserve CPU as above and run
@@ -112,6 +134,9 @@ Use an isolated workload if you need attribution. Older hosts omit this group.
 | `viewer.disconnect`, `viewer.deadline` | Desktop read attempts returning 770 or 260 |
 | `provider.calls`, `provider.rows` | Owner snapshot calls and rows in the accepted provider pages, before filtering, including lookbehind |
 | `capture.live`, `capture.cached`, `capture.busy` | Live owner builds, satisfied index lookups and concurrent capture budget refusals |
+| `window.latest`, `window.earlier`, `window.cut` | Bounded head, explicit hole and body-free subscription installs |
+| `window.replace`, `window.delta`, `window.unchanged`, `window.kept` | Viewport outcomes and retained UTF-8 bytes proved by the owner |
+| `window.items`, `window.indexed`, `window.replay` | Provider selection through a page, an ordered index or an existing replay |
 | `head.*`, `earlier.*`, `gap.*` | Owner projection counts for latest, earlier and interior pages. `textBytes` counts UTF-8 content and `entryBytes` counts encoded entry metadata. These count selections before transport admission. |
 | `tooLarge.*` | Local 1026 guard at provider, raw row reservation, entry header or record, turn index, page selection, response encoding, gap assembly, viewer accumulation or media |
 

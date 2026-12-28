@@ -1,5 +1,6 @@
 import { inboxLimits } from "../action-inbox";
 import { nil } from "./pwf3-history-entry";
+import { validWindowReply, windowCursor, windowReply, windowRequest, windowThread, type WindowReply, type WindowRequest } from "./pwf3-history-window";
 import * as ownerWork from "./pwf3-owner-work";
 import { forgeRead, forgeReply } from "./pwf3-forge-reads";
 import * as observations from "./pwf3-host-observations";
@@ -114,7 +115,7 @@ export const wireError = refine(row({
 }), "registered retry policy", e => wireRetryable[e.code] === e.retryable
   && (e.retryable || e.retryAfterMs === undefined));
 
-export const threadKey = row({ threadId: id, backend: id });
+export const threadKey = windowThread;
 export type ThreadKey = Infer<typeof threadKey>;
 const project = row({ kind: lit("project"), projectKey: text(4106, 1) });
 const ownerTarget = row({ owner: peer });
@@ -707,7 +708,7 @@ export const collections = {
   [Id.PEER_DIRECTORY]: collection(1, 1n, row({ kind: lit("visible") }), peerSummary),
 } satisfies Record<Id, ReturnType<typeof collection>>;
 
-export const replayCursor = row({ epoch: u64, seq: u64 });
+export const replayCursor = windowCursor;
 export type ReplayCursor = Infer<typeof replayCursor>;
 const paging = {
   cursor: opt(cursor), pageLimit: opt(limit),
@@ -2556,6 +2557,9 @@ function buildRegistry() {
     responseSchema: descriptionFor(request),
     ...(request.selection?.inspection && { requiredGrantScopes: 3n, coreFeatureBits: CORE_NATIVE | Feature.CORE_THREAD_INSPECTION }),
   }));
+  register("thread.window", ProfileId.THREADS_CORE, 3n, windowRequest, windowReply, {
+    coreFeatureBits: Feature.CORE_HISTORY_WINDOW, phoneRoute: { cases: [{ version: Connect.threads }] },
+  });
   // First match selects both the delegated route floor and the owner's reply.
   // Activity also asks for pictures and working state, in that order of precedence.
   const phoneHistory = [
@@ -3239,6 +3243,7 @@ export function validatePwf3Request(method: "command.dispatch", request: DetCbor
 export function validatePwf3Request(method: "command.receipt", request: DetCbor): Lookup;
 export function validatePwf3Request(method: "domain.read", request: DetCbor): DomainRead;
 export function validatePwf3Request(method: "thread.describe", request: DetCbor): Infer<typeof describe>;
+export function validatePwf3Request(method: "thread.window", request: DetCbor): WindowRequest;
 export function validatePwf3Request(method: "thread.history", request: DetCbor): Infer<typeof history>;
 export function validatePwf3Request(method: string, request: DetCbor): unknown;
 export function validatePwf3Request(method: string, request: DetCbor) {
@@ -3258,6 +3263,7 @@ function sameValue(a: DetCbor, b: DetCbor): boolean {
   return a === b;
 }
 
+export function validatePwf3Response(method: "thread.window", request: DetCbor, response: DetCbor, features: bigint): WindowReply;
 export function validatePwf3Response(
   method: "command.dispatch" | "command.receipt", request: DetCbor, response: DetCbor, features?: bigint,
 ): Receipt;
@@ -3268,6 +3274,10 @@ export function validatePwf3Response(method: string, request: DetCbor, response:
     && !(features & Feature.CORE_PEER_DIR_DELTA);
   const op = operation.resolve(request, portableDirectory ? undefined : navigationVersion);
   const result = decodeValue(op.responseSchema, response);
+  if (method === "thread.window" && (!(features & Feature.CORE_HISTORY_WINDOW)
+    || !validWindowReply(decodeValue(windowRequest, request), result as WindowReply))) {
+    throw new SchemaError("constraint", [method], "negotiated window matching the request and coverage");
+  }
   if (request instanceof Map && response instanceof Map) {
     if (method === "command.dispatch" || method === "command.receipt") {
       const dispatch = method === "command.dispatch";

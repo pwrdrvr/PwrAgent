@@ -1,0 +1,185 @@
+import { expect, it, vi } from "vitest";
+import { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
+import { DesktopRemoteBackend } from "../federation/pwf3-desktop-engine";
+import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { body } from "@pwragent/federation/pwf3-navigation/wire";
+import { network } from "./helpers/pwf3-desktop-network";
+import { NativeEventSubscriptionManager } from "../federation/pwf3-desktop-remote-services";
+import { ownerCapabilities } from "../app-server/owner-capabilities";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import { setImmediate } from "node:timers/promises";
+import { resetPwf3Telemetry, snapshotPwf3Telemetry } from "../federation/pwf3-telemetry";
+
+const view = { threadId: "t", backend: "codex", readReason: "thread-view", display: {
+  resource: "transcript", deferActivityDetails: true, deferReasoningBodies: true,
+} } as const;
+const size = 16384;
+const message = (id: number, text = String(id).padStart(size, "x")) => ({
+  type: "message" as const, role: "assistant" as const, id: String(id), text,
+  turn: { id: "active", rootTurnId: "root", status: "in_progress" as const },
+});
+
+it.each([false, true])("bounds real encrypted refreshes, reopens and user-driven holes (relay=%s)", async routed => {
+  const calls: unknown[] = [];
+  const graph = await network(routed, false, undefined, (receiver, _, frame) => {
+    if (receiver === "owner" && frame.lane === 2 && frame.frameType === 1) calls.push(body(frame.payload).get(1));
+  });
+  const { owner, openBackend, legacy } = graph;
+  const full = vi.spyOn(owner.desktop.registry, "readThread");
+  const source = Array.from({ length: 12 }, (_, i) => message(i));
+  owner.entries.splice(0, owner.entries.length);
+  for (const [i, item] of source.entries()) {
+    owner.entries.push(item);
+    const { replay } = await openBackend().readThread(view);
+    expect(replay.entries.map(e => e.id)).toEqual(source.slice(Math.max(0, i - 5), i + 1).map(e => e.id));
+    expect(replay.pagination.hasPreviousPage).toBe(i >= 6);
+  }
+  expect(snapshotPwf3Telemetry().history["head.textBytes"]).toBe(source.length * size);
+  expect(calls).toEqual(source.map(() => "thread.window"));
+  resetPwf3Telemetry();
+  const latest = await openBackend().readThread(view);
+  expect(latest.replay.entries).toEqual(source.slice(-6));
+  expect(snapshotPwf3Telemetry().history["head.textBytes"] ?? 0).toBe(0);
+  expect(snapshotPwf3Telemetry().history["window.unchanged"]).toBe(1);
+  const older = await openBackend().readThread({ ...view, before: latest.replay.pagination.previousCursor });
+  expect(older.replay.entries).toEqual(source.slice(0, 6));
+  expect(older.replay.pagination.hasPreviousPage).toBe(false);
+  expect(snapshotPwf3Telemetry().history["earlier.textBytes"] ?? 0).toBe(0);
+  expect(full).not.toHaveBeenCalled();
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("chooses full history before dispatch on an older owner leg (relay=%s)", async routed => {
+  const calls: unknown[] = [];
+  const graph = await network(routed, false, undefined, (receiver, _, frame) => {
+    if (receiver === "owner" && frame.lane === 2 && frame.frameType === 1) calls.push(body(frame.payload).get(1));
+  }, undefined, false, false, undefined, undefined, undefined, undefined, 0xfffn);
+  expect((await graph.backend.readThread(view)).replay.entries.map(e => e.id)).toEqual(["msg"]);
+  expect(calls).toEqual(["thread.history"]);
+  expect(graph.legacy).not.toHaveBeenCalled();
+});
+
+it("does not treat an invalid handle as permission to restart a read on another protocol", async () => {
+  const graph = await network(true);
+  await expect(graph.backend.readThread({ ...view, before: "pwf3:window:stale" })).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  expect(graph.legacy).not.toHaveBeenCalled();
+});
+
+type Graph = Awaited<ReturnType<typeof network>>;
+function emit(graph: Graph, method: string, params: object) {
+  const event = { backend: "codex", notification: { method, params: { threadId: "t", ...params } } } as AgentEvent;
+  for (const listener of graph.owner.listeners) void listener(event);
+  ownerCapabilities(graph.owner.desktop.registry).transcripts.stream.flush();
+}
+
+it.each([false, true])("installs a body-free cut, reconciles a late start and fills a spill (relay=%s)", async routed => {
+  const graph = await network(routed);
+  const { owner, client, backend } = graph;
+  const rows = Array.from({ length: 6 }, (_, i) => message(i));
+  owner.entries.splice(0, owner.entries.length, ...rows);
+  const full = vi.spyOn(owner.desktop.registry, "readThread");
+  const ready = Promise.withResolvers<void>();
+  const events: AgentEvent[] = [];
+  const watch = new NativeEventSubscriptionManager({
+    onEvent: event => events.push(event), onStreamReady: () => ready.resolve(),
+    onStreamCleared: () => ready.reject(new Error("unexpected reset")),
+  });
+  watch.sync("owner", client, { eventClasses: new Set(["transcript"]),
+    threadSelection: { kind: "threads", threads: [{ backend: "codex", threadId: "t" }] } });
+  try {
+    await ready.promise;
+    expect(full).not.toHaveBeenCalled();
+    expect(snapshotPwf3Telemetry().history["window.cut"]).toBe(1);
+    expect(snapshotPwf3Telemetry().history["head.textBytes"]).toBeUndefined();
+    expect((await backend.readThread(view)).replay.entries).toEqual(rows);
+    const delta = (text: string) => emit(graph, "item/agentMessage/delta", { turnId: "active", itemId: "new", delta: text });
+    delta("λ");
+    emit(graph, "turn/started", { turn: { id: "active" } });
+    delta("🪟");
+    await setImmediate();
+    const result = await backend.readThread(view);
+    const last = result.replay.messages.at(-1);
+    expect(last).toMatchObject({ id: "new", text: "λ🪟" });
+    expect(events.filter(e => e.notification.method === "item/agentMessage/delta")).toHaveLength(2);
+    expect(result.replay.entries.map(item => item.id)).toEqual(["1", "2", "3", "4", "5", "new"]);
+    const earlier = await backend.readThread({ ...view, before: result.replay.pagination.previousCursor });
+    expect(earlier.replay.entries).toEqual(rows.slice(0, 1));
+    expect(earlier.threadStatus).toBeUndefined();
+    expect(earlier.replay.pagination.previousCursor).toBeUndefined();
+    delta("!");
+    await setImmediate();
+    expect((await backend.readThread(view)).replay.messages.at(-1)?.text).toBe("λ🪟!");
+    expect(full).not.toHaveBeenCalled();
+  } finally {
+    watch.clearAll();
+  }
+});
+
+it.each(["relink", "promotion", "refresh", "renew"])("fences a decrypted screen across %s and revalidates the next read", async kind => {
+  const graph = await network(true);
+  const { client, owner, viewer } = graph;
+  const installed = await graph.backend.readThread(view);
+  const pending = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const send = client.history.window.bind(client.history);
+  const stale = message(2, "never authorized on the replacement route");
+  owner.entries.push(stale);
+  const delay = vi.spyOn(client.history, "window").mockImplementation(async (...args) => {
+    const reply = await send(...args);
+    pending.resolve();
+    await resume.promise;
+    return reply;
+  });
+  const reader = new DesktopRemoteBackend(() => client, () => [], new FederationRpcEndpoint({
+    localInstanceId: "viewer", remoteInstanceId: client.peer, sendEnvelope: graph.legacy,
+  }));
+  const late = reader.readThread(view);
+  await pending.promise;
+  owner.entries.pop();
+  if (kind === "relink") {
+    graph.last.disconnect();
+    await graph.relinkOwner();
+    expect(graph.first.client.signal.aborted).toBe(false);
+  } else if (kind === "promotion") {
+    const path = await graph.alternate("backup");
+    path.select();
+  } else if (kind === "refresh") {
+    viewer.engine.retireReads("owner");
+  } else {
+    const index = viewer.caps.indexOf("thread_detail");
+    expect(index).toBeGreaterThanOrEqual(0);
+    viewer.caps.splice(index, 1);
+    viewer.engine.refreshNative();
+    viewer.caps.push("thread_detail");
+    viewer.engine.refreshNative();
+  }
+  resume.resolve();
+  await expect(late).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  expect(delay).toHaveBeenCalledTimes(1);
+  resetPwf3Telemetry();
+  const replacement = await graph.openBackend().readThread(view);
+  expect(replacement.replay.entries).toEqual(installed.replay.entries);
+  expect(snapshotPwf3Telemetry().history["head.textBytes"] ?? 0).toBe(kind === "renew"
+    ? Buffer.byteLength(installed.replay.messages[0]!.text) : 0);
+  expect(graph.legacy).not.toHaveBeenCalled();
+});
+
+it("delivers a long message through individually addressable pieces without losing the original ID", async () => {
+  const graph = await network(true);
+  const value = "💬".repeat(12000) + "tail";
+  graph.owner.entries.splice(0, graph.owner.entries.length, message(33, value));
+  const first = await graph.backend.readThread(view);
+  const pieces = [first.replay.entries[0]!];
+  let cursor = first.replay.pagination.previousCursor;
+  while (cursor) {
+    const part = await graph.backend.readThread({ ...view, before: cursor });
+    expect(part.replay.pagination.window?.fragments[0]).toMatchObject({ id: "33", turnId: "active" });
+    pieces.unshift(part.replay.entries[0]!);
+    cursor = part.replay.pagination.previousCursor;
+    expect(pieces.length).toBeLessThanOrEqual(4);
+  }
+  expect(pieces.at(-1)!.id).toBe("33");
+  expect(new Set(pieces.map(x => x.id)).size).toBe(pieces.length);
+  expect(pieces.map(x => x.type === "message" && x.text).join("")).toBe(value);
+  expect(graph.legacy).not.toHaveBeenCalled();
+});

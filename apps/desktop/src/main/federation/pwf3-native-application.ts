@@ -10,6 +10,7 @@ import type { FederationCapability } from "@pwragent/shared/contracts/federation
 import { Pwf3GrantScope, WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { PeerRole, type Dispatch, type DomainRead, type Lookup } from "@pwragent/shared/contracts/pwf3-registry";
 import { HistoryProjection, type CaptureHistory, type HistoryRequest } from "../app-server/pwf3-history-projection";
+import type { WindowRequest } from "@pwragent/shared/contracts/pwf3-history-window";
 import { searchProjection, type ConsumeHit, type SearchIndex, type SearchRequest } from "../app-server/pwf3-search-projection";
 import { ConnectCalls } from "./connect-calls";
 import { deviceCallerNamespace, threadAuthority } from "./pwf3-thread-authority";
@@ -25,7 +26,9 @@ export interface NativeHost {
   capabilities(peer: string, upstream: boolean): FederationCapability[] | undefined;
   // Capture the cursor, immutable turn view and anchor index together. The
   // index must constrain project searches at the producer for this viewer.
-  historySearch?(viewer: string): { capture: CaptureHistory; index: SearchIndex; threads?: HistorySearchOwner["threads"] } | undefined;
+  historySearch?(viewer: string): {
+    capture: CaptureHistory; index: SearchIndex; threads?: HistorySearchOwner["threads"]; window?: HistorySearchOwner["window"];
+  } | undefined;
   domain?: DomainServer["owner"];
   allowThreadManage?(peer: string): boolean;
   nativeScopes?(viewer: string, target: string, capabilities: FederationCapability[]): bigint;
@@ -186,7 +189,8 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
       if (!projections) return;
       value = {
         path,
-        projection: { history: new HistoryProjection(projections.capture), search: searchProjection(projections.index), threads: projections.threads },
+        projection: { history: new HistoryProjection(projections.capture), window: projections.window,
+          search: searchProjection(projections.index), threads: projections.threads },
       };
     }
     owners.delete(viewer);
@@ -306,7 +310,7 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
       const resolve = (path: string[], target: string) => {
         const current = access(session, path, target);
         const allowed = (value: typeof current) => !!value && (value.grants & 3n) === 3n
-          && (method === "thread.history" || value.caps.includes("federated_search"));
+          && (method === "thread.history" || method === "thread.window" || value.caps.includes("federated_search"));
         if (!current || !allowed(current)) return failure(E.ERR_SCOPE_DENIED);
         const { onward } = current;
         authorized = () => {
@@ -341,6 +345,13 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
             check();
             return page;
           },
+        },
+        async window(input, abort) {
+          if (!direct) return failure(error);
+          if (!direct.window) return failure(E.ERR_PROFILE_UNSUPPORTED);
+          const page = await direct.window(input, abort);
+          check();
+          return page;
         },
         async threads(input, abort, consume) {
           if (!direct) return failure(error);
@@ -403,6 +414,8 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
     };
     return {
       history: {
+        window: (request: WindowRequest, budget: number, signal: AbortSignal) =>
+          guard(signal, active => history.window(request, budget, active, route)),
         read: (request: HistoryRequest, budget: number, signal: AbortSignal) =>
           guard(signal, active => history.read(request, budget, active, route)),
         readTurnAssistantReply: (request: Parameters<typeof history.readTurnAssistantReply>[0], budget: number, signal: AbortSignal) =>

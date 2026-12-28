@@ -52,6 +52,17 @@ function reconstruct(texts: string[], bytes: number, items: number) {
   expect(received).toEqual(texts);
 }
 
+it("keeps the open fragment stable across tiny appends to a giant UTF-8 row", () => {
+  // An end-aligned suffix slides by one byte on every keystroke. Its
+  // digest never validates the previous response as a reusable prefix.
+  for (const prefix of ["x".repeat(16384), "中".repeat(17000), "x".repeat(16383) + "🪟"]) {
+    const read = (suffix: string) =>
+      page(replayTail({ ...request, bytes: 32768 }, [message(prefix + suffix)])).entries[0]!;
+    expect(read("secondx").start).toBe(read("second").start);
+    reconstruct([prefix + "secondx"], 32768, 8);
+  }
+});
+
 it("pages across a surrogate pair and an empty message without a skipped byte", () =>
   reconstruct(["A🪟x⛄", "", "λ🪟λ"], 4, 2));
 

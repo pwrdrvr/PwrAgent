@@ -4825,6 +4825,7 @@ function DesktopAppShell(props: {
           && (!activeFederationTarget || navigation.selectedThread.federation?.capabilities?.includes("turn_control"))
           ? handleRestoreArchivedThread : undefined,
         onLoadOlder: session.loadOlder,
+        onLoadThreadDetails: session.loadDetails,
         onLiveTranscriptEntry: session.upsertLiveTranscriptEntry,
         onCancelLaunchpad: handleCancelLaunchpad,
         launchpadCancelRequest,
