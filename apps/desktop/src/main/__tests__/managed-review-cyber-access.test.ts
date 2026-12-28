@@ -8,6 +8,7 @@ import { scheduledRow } from "../app-server/pwf3-owner-projections";
 import { createOverlayStoreMock, MockBackendClient } from "./helpers/backend-registry-fixture";
 
 const eligible = { cyber: ["standard", "daybreakBlue"] as CyberAccessProgram[], daybreakAvailability: "available" as const };
+const refused = { cyber: [] as CyberAccessProgram[], daybreakAvailability: "unavailableForModel" as const };
 
 function setup(threadProgram: CyberAccessProgram | undefined, confirmed = true) {
   const codexClient = new MockBackendClient({
@@ -15,7 +16,7 @@ function setup(threadProgram: CyberAccessProgram | undefined, confirmed = true) 
     models: [
       { id: "blue", label: "Blue model", current: true, ...(confirmed ? { availableAccessPrograms: eligible } : {}) },
       { id: "blue-2", label: "Other Blue model", availableAccessPrograms: eligible },
-      { id: "plain", label: "Plain model" },
+      { id: "plain", label: "Plain model", availableAccessPrograms: refused },
     ],
   });
   const overlayStore = createOverlayStoreMock({
@@ -81,19 +82,20 @@ describe("review Cyber access", () => {
     }
   });
 
-  it("fails rather than dropping Daybreak when the thread's model is unconfirmed or cannot run the choice", async () => {
+  it("requests the thread's Daybreak while the catalog has no answer, and fails a choice the model refuses", async () => {
     const unconfirmed = setup("daybreakBlue", false);
-    await expect(unconfirmed.registry.startReview({
+    await unconfirmed.registry.startReview({
       backend: "codex", threadId: "thread-parent", target: { type: "uncommittedChanges" },
-    })).rejects.toThrow(/Cyber access option is unavailable/);
+    });
     expect(unconfirmed.codexClient.lastStartReviewParams).toBeUndefined();
+    expect(unconfirmed.codexClient.startTurnCalls).toMatchObject([{ cyberAccessProgram: "daybreakBlue" }]);
     await unconfirmed.registry.close();
 
     const unsupported = setup(undefined);
     await expect(unsupported.registry.startReview({
       backend: "codex", reviewBackend: "codex", threadId: "thread-parent", target: { type: "uncommittedChanges" },
       model: "plain", cyberAccessProgram: "daybreakBlue",
-    })).rejects.toThrow(/Cyber access option is unavailable/);
+    })).rejects.toThrow(/Cyber access option Daybreak Blue is unavailable for/);
     await unsupported.registry.close();
   });
 

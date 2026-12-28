@@ -1,5 +1,5 @@
 import { pwrSuiteInstallOptions, removePwrSuiteInstalls } from "./helpers/pwrsuite-install-fixture";
-import schema from "@agentclientprotocol/sdk/schema/schema.json";
+import schema from "@agentclientprotocol/sdk/schema/v1/schema.json";
 import Ajv2020 from "ajv/dist/2020.js";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
 import { afterEach, describe, expect, it } from "vitest";
