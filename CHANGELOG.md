@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.6.46 - 2026-12-28
+- iPhone Connect - Reach approved computers through the PwrDrvr Connect relay, switch to native QUIC when available, and see which route is in use. Reconnect through either route after a drop.
+- iPhone To-dos - Undo a dismissal and keep confirmations tied to the current card and its blocking steps.
+- Antigravity - Show scheduled check-ins and keep their sessions open while they wait.
+- Factory - Keep review decisions stable across CI updates and rebases.
+- Federation - Recover remote thread history after route changes and keep links responsive when large replies stall.
+- Diagnostics - Report partial renderer heap snapshots when a capture is interrupted.
+
 ## v1.6.45 - 2026-12-27
 - iPhone Voice - Start a live voice call from the thread list or a thread through a paired computer, and see requests that need your attention during the call.
 - iPhone Threads - Reopen saved threads immediately, see images, links, timestamps, and live text, and keep draft images across app restarts.
