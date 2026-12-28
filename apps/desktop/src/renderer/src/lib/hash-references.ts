@@ -8,7 +8,9 @@ import { federatedThreadIdentityKey } from "@pwragent/shared/contracts/federatio
 import { graphemePrefix } from "@pwragent/shared/text-graphemes";
 import {
   createThreadJumpMatcher,
+  indexThreadJumpRows,
   parseCanonicalPrNumberQuery,
+  refreshThreadJumpRows,
   sortThreadJumpMatches,
   threadHasExactPrNumberMatch,
   type ThreadJumpCandidate,
@@ -460,20 +462,22 @@ export function buildHashReferenceOptions(params: {
   const attachedKeys = new Set(attachedPullRequests.map(buildPullRequestStatusKey));
   const hasQuery = Boolean(query.trim());
   const matchesQuery = createThreadJumpMatcher(query);
-  const localMatches = localThreads.filter((thread) => !isCurrentThread(thread)
-    && (!hasQuery || params.localOwnerMatched || matchesQuery(thread)));
-  const localThreadKeys = new Set(localMatches.map(hashReferenceThreadIdentity));
-  // Use rows already visible on this owner while its bounded search page
-  // catches up. Keep bare `#` on the owner's recent-results page.
+  const live = indexThreadJumpRows<ThreadJumpCandidate>(params.loadedThreads ?? []);
+  const localMatches = refreshThreadJumpRows(localThreads.filter((thread) => !isCurrentThread(thread)
+    && (!hasQuery || params.localOwnerMatched || matchesQuery(thread))), live);
+  const localMatchKeys = new Set(localMatches.map(hashReferenceThreadIdentity));
+  // Rows the window already holds answer before any search does, a peer's
+  // included, and rank with this owner's as they do in ⌘K. Keep bare `#` on
+  // the owner's recent-results page.
   if (hasQuery && params.loadedThreads) {
     for (const thread of params.loadedThreads) {
-      const target = thread.federation?.ref.target;
-      const instanceId = target?.scope === "remote" ? target.instanceId : undefined;
-      if (instanceId !== params.viewerInstanceId || thread.archivedAt !== undefined
+      // A viewer's link must name its owner: never offer an unqualified row there.
+      if ((params.viewerInstanceId !== undefined && thread.federation?.ref.target.scope !== "remote")
+        || thread.archivedAt !== undefined
         || thread.codexNativeSubAgent !== undefined) continue;
       const key = hashReferenceThreadIdentity(thread);
-      if (key === currentThreadKey || localThreadKeys.has(key) || !matchesQuery(thread)) continue;
-      localThreadKeys.add(key);
+      if (key === currentThreadKey || localMatchKeys.has(key) || !matchesQuery(thread)) continue;
+      localMatchKeys.add(key);
       localMatches.push(thread);
     }
   }
@@ -481,20 +485,25 @@ export function buildHashReferenceOptions(params: {
     excludePrKeys: attachedKeys,
     preferredRepoNames,
   });
+  // Only a row listed above is a duplicate below. One the cap cut may still
+  // be among a peer's best matches.
+  const localThreadKeys = new Set(localCandidates.threads.map(hashReferenceThreadIdentity));
   const localPullRequestKeys = new Set(
     [...attachedKeys, ...localCandidates.pullRequests.map(buildPullRequestStatusKey)],
   );
+  // Match on the row the peer returned, then show the live copy of it.
+  const remoteMatches = (params.remoteThreads ?? []).filter(
+    (thread) =>
+      hasQuery
+      && thread.federation?.ref.target.scope === "remote"
+      && !isCurrentThread(thread)
+      && !localThreadKeys.has(hashReferenceThreadIdentity(thread))
+      && (params.remoteOwnerMatched || matchesQuery(thread)),
+  );
   const remoteCandidates = filterHashReferenceCandidates(
-    (params.remoteThreads ?? []).filter(
-      (thread) =>
-        thread.federation?.ref.target.scope === "remote"
-        && !isCurrentThread(thread)
-        && !localThreadKeys.has(
-          hashReferenceThreadIdentity(thread),
-        ),
-    ),
+    refreshThreadJumpRows(remoteMatches, live),
     query,
-    params.remoteOwnerMatched,
+    true,
     { excludePrKeys: localPullRequestKeys, preferredRepoNames },
   );
 
