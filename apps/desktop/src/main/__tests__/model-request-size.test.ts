@@ -29,6 +29,7 @@ import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { DesktopSettingsService } from "../settings/desktop-settings-service";
 import { MemoryDesktopSecretStore } from "../settings/desktop-secret-store";
 import * as desktopSettings from "../settings/desktop-settings-singleton";
+import { runHarnessCase } from "./helpers/harness-case";
 import { waitForWorkspaceTurn } from "./helpers/model-request-workspace-turn";
 import { createPhaseTimings, type PhaseTimings } from "./helpers/phase-timings";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
@@ -542,8 +543,9 @@ type BenchmarkOptions = {
     workspaces: Record<string, string | undefined>;
     launchRows: string[];
     signal: AbortSignal;
-    timings: PhaseTimings;
   };
+  timings?: PhaseTimings;
+  stop?: AbortSignal;
   comparison?: Comparison;
   extraAcpExecutable?: string;
   largeMcpCatalog?: "measure" | "exercise" | "reuse";
@@ -1319,7 +1321,7 @@ async function captureModelRequests(
   codexExecutable: string,
   antigravityExecutable: string,
   { agentToolsViaMcp, comparison, extraAcpExecutable, largeMcpCatalog, projectInstructionsCwd, workspaceIsolation, capabilities,
-    legacyCodexCatalog }: BenchmarkOptions = {},
+    legacyCodexCatalog, timings = createPhaseTimings(), stop }: BenchmarkOptions = {},
 ): Promise<Capture[]> {
   const provider = harness(scenario);
   const fixture = openCodeFixture(scenario);
@@ -1383,7 +1385,7 @@ async function captureModelRequests(
     if (provider === "claude") {
       const bundled = await resolveBundledClaudeExecutable();
       if (!bundled) throw new Error("The benchmark requires the pinned Claude SDK binary");
-      await copyFile(bundled, claude);
+      await timings.time("copy the Claude executable", () => copyFile(bundled, claude));
       await chmod(claude, 0o755);
     }
     if (provider === antigravity) {
@@ -1587,6 +1589,10 @@ async function captureModelRequests(
         } }),
       },
     });
+    // The finally block below awaits the same close and reports its errors.
+    const closeOnStop = () => { void registry!.close().catch(() => {}); };
+    stop?.throwIfAborted();
+    stop?.addEventListener("abort", closeOnStop, { once: true });
     const startThread = (workspace: string | undefined, persona: string | null = instructions) => registry!.startThread({
       backend: provider, cwd: workspace, ...codexPolicy,
       ...(mcp ? { mcpConnectionIds: mcp.connectionIds } : {}),
@@ -1615,7 +1621,6 @@ async function captureModelRequests(
         turns.push(notification.method);
         terminal.set(threadId, turns);
       });
-      const { timings } = workspaceIsolation;
       const sessions = await Promise.all(Object.entries(workspaceIsolation.workspaces).map(async ([name, workspace]) =>
         ({ name, ...(await timings.time(`${scenario} start ${name}`, () =>
           startThread(workspace, provider === "codex" && !workspace ? null : `fixture-persona-${name}`))) })));
@@ -1627,8 +1632,10 @@ async function captureModelRequests(
         workspaceLaunches.clear();
         if (phase === "post-compact") {
           const { threadId } = sessions[0]!;
-          await registry.compactThread({ backend: provider, threadId });
-          await waitForWorkspaceTurn(registry, { backend: provider, threadId }, terminal, index);
+          await timings.time(`${scenario} compact`, async () => {
+            await registry!.compactThread({ backend: provider, threadId });
+            await waitForWorkspaceTurn(registry!, { backend: provider, threadId }, terminal, index);
+          });
           terminal.get(threadId)!.pop();
         }
         const turns = sessions.map(({ name, threadId }) => ({ name, text: workspacePrompt(name, phase), threadId }));
@@ -1670,10 +1677,10 @@ async function captureModelRequests(
         }
         captures.push({ metrics: turnMetrics(requests, turns[0]!.text), requests });
         if (phase === "first" && provider === antigravity) {
-          await registry.whenThreadTitleGenerationSettledForTests();
+          await timings.time(`${scenario} titles`, () => registry!.whenThreadTitleGenerationSettledForTests());
           expect(acpTransports).toHaveLength(frontCount);
           for (const transport of acpTransports) expect(transport.antigravityPlain).toBe(Boolean(scopedAntigravity));
-          await Promise.all(acpTransports.map((transport) => transport.close()));
+          await timings.time(`${scenario} close for reload`, () => Promise.all(acpTransports.map((transport) => transport.close())));
           aliasesBySession.clear();
         }
       }
@@ -1690,8 +1697,10 @@ async function captureModelRequests(
         const turn = async (threadId: string, text: string) => {
           const completed = terminal.get(threadId)?.length ?? 0;
           const first = endpoint.requests.length;
-          await registry!.startTurn({ backend: antigravity, threadId, input: [{ type: "text", text }] });
-          await waitForWorkspaceTurn(registry!, { backend: antigravity, threadId }, terminal, completed);
+          await timings.time(`${scenario} scoped turn: ${text}`, async () => {
+            await registry!.startTurn({ backend: antigravity, threadId, input: [{ type: "text", text }] });
+            await waitForWorkspaceTurn(registry!, { backend: antigravity, threadId }, terminal, completed);
+          });
           return endpoint.requests.slice(first);
         };
         const toolPrompt = "Check the scoped PwrAgent tools.";
@@ -1707,7 +1716,8 @@ async function captureModelRequests(
         endpoint.assertScript();
         expect(discovery.some(({ body }) => body.contents?.at(-1)?.parts?.some(({ functionResponse }) =>
           functionResponse?.response.output?.includes("read_tool_guide")))).toBe(true);
-        await backend.syncSessionAdditionalDirectories(antigravity, orchard.threadId, [workspaceIsolation.workspaces.garden!]);
+        await timings.time(`${scenario} add a root`, () =>
+          backend.syncSessionAdditionalDirectories(antigravity, orchard.threadId, [workspaceIsolation.workspaces.garden!]));
         const peerPrompt = "Reply OK from the original single-root workspace.";
         const extraPrompt = "Reply OK from the thread with an extra root.";
         const extra = firstProjectRequest(await turn(orchard.threadId, extraPrompt), extraPrompt);
@@ -1716,7 +1726,8 @@ async function captureModelRequests(
         const peerRequest = firstProjectRequest(await turn(peer.threadId, peerPrompt), peerPrompt);
         antigravityLazyServer(peerRequest);
         expect(JSON.stringify(peerRequest)).not.toContain("garden-instruction-marker");
-        await backend.syncSessionAdditionalDirectories(antigravity, orchard.threadId, []);
+        await timings.time(`${scenario} remove the root`, () =>
+          backend.syncSessionAdditionalDirectories(antigravity, orchard.threadId, []));
         const source = backend.getSession(antigravity, orchard.threadId)!;
         backend.upsertSession({ ...source, cwd: workspaceIsolation.workspaces.garden!, requiresAgentSessionRebind: true });
         const movedPrompt = "Reply OK from the destination workspace.";
@@ -1728,8 +1739,8 @@ async function captureModelRequests(
 
         const archived = backend.getSession(antigravity, peer.threadId)!;
         backend.upsertSession({ ...archived, archivedAt: Date.now() });
-        await backend.prepareWorktreeArchive(antigravity, peer.threadId);
-        await backend.restoreWorktreeSession(antigravity, peer.threadId);
+        await timings.time(`${scenario} archive`, () => backend.prepareWorktreeArchive(antigravity, peer.threadId));
+        await timings.time(`${scenario} restore`, () => backend.restoreWorktreeSession(antigravity, peer.threadId));
         const { archivedAt: _archivedAt, ...restored } = backend.getSession(antigravity, peer.threadId)!;
         backend.upsertSession(restored);
         const restoredPrompt = "Reply OK after restoring the original workspace.";
@@ -1740,7 +1751,7 @@ async function captureModelRequests(
       }
       return captures;
     }
-    const { threadId } = await startThread(cwd);
+    const { threadId } = await timings.time(`${scenario} start`, () => startThread(cwd));
     const terminal: Array<{ method: string; params: unknown }> = [];
     registry.onEvent(({ backend, notification }) => {
       if (backend === provider && (notification.method === "turn/completed" || notification.method === "turn/failed")
@@ -1751,11 +1762,13 @@ async function captureModelRequests(
     let checkedReplies = 0;
     async function measureTurn(index: number, text: string): Promise<Capture> {
       const start = endpoint.requests.length;
-      await registry!.startTurn({ backend: provider, threadId, ...codexPolicy, input: [{ type: "text", text }] });
-      await vi.waitFor(() => expect(terminal[index]).toBeDefined(), { timeout: 15_000 });
+      await timings.time(`${scenario} accept turn ${index + 1}`, () =>
+        registry!.startTurn({ backend: provider, threadId, ...codexPolicy, input: [{ type: "text", text }] }));
+      await timings.time(`${scenario} turn ${index + 1}`, () =>
+        vi.waitFor(() => expect(terminal[index]).toBeDefined(), { timeout: 15_000 }));
       if (capabilities) endpoint.assertScript();
       expect(terminal[index]!.method, JSON.stringify({ terminal: terminal[index], paths: endpoint.paths })).toBe("turn/completed");
-      await registry!.whenThreadTitleGenerationSettledForTests();
+      await timings.time(`${scenario} titles after turn ${index + 1}`, () => registry!.whenThreadTitleGenerationSettledForTests());
       const requests = endpoint.requests.slice(start);
       if (fixture || scenario === portableCodex) {
         const expectedRoute = fixture ? fixture.route + "/chat/completions" : portableRoute + "/responses";
@@ -1898,9 +1911,8 @@ async function captureModelRequests(
     }
     return [first, next];
   } finally {
-    const closeRegistry = async () => { await registry?.close(); };
     try {
-      await (workspaceIsolation ? workspaceIsolation.timings.time(`${scenario} close`, closeRegistry) : closeRegistry());
+      await timings.time(`${scenario} close`, async () => { await registry?.close(); });
     } finally {
       restoreSettings?.();
       codexTurns?.mockRestore();
@@ -2477,12 +2489,11 @@ describe.runIf(checkProjectRules)("keeps owner and sibling instructions and skil
   });
 
   it.for([...projectProviders.map((provider) => [provider, undefined] as const), ...additionalProjects])(
-    "%s", { timeout: 45_000 }, async ([provider, extraAcpExecutable], { signal, onTestFailed }) => {
-      const timings = createPhaseTimings();
-      onTestFailed(() => console.info(`### ${provider} workspace isolation phases\n\n${timings.report()}`));
+    "%s", { timeout: 45_000 }, async ([provider, extraAcpExecutable], { signal, onTestFailed }) => runHarnessCase(`${provider} workspace isolation`, onTestFailed, async ({ timings, stop }) => {
       const pinnedVersion = process.env.PWRAGENT_MODEL_BENCH_AGY_VERSION;
       if (pinnedVersion && provider === antigravity) {
-        const { stdout } = await promisify(execFile)(antigravityExecutable!, ["--version"], { signal });
+        const { stdout } = await timings.time("version probe", () =>
+          promisify(execFile)(antigravityExecutable!, ["--version"], { signal }));
         expect(stdout.trim()).toBe(pinnedVersion);
       }
       const workspaces = {
@@ -2495,13 +2506,12 @@ describe.runIf(checkProjectRules)("keeps owner and sibling instructions and skil
       try {
         for (const alias of aliases) await symlink("AGENTS.md", alias);
         const captures = await captureModelRequests(provider, codexExecutable ?? "codex", antigravityExecutable ?? "agy", {
-          extraAcpExecutable,
+          extraAcpExecutable, timings, stop,
           workspaceIsolation: {
             ownerCwd: path.join(fixture, "owner"),
             workspaces,
             launchRows,
             signal,
-            timings,
           },
         });
         for (const [index, capture] of captures.entries()) {
@@ -2530,7 +2540,7 @@ describe.runIf(checkProjectRules)("keeps owner and sibling instructions and skil
       } finally {
         for (const alias of aliases) await rm(alias, { force: true });
       }
-    },
+    }),
   );
 });
 
@@ -2590,7 +2600,7 @@ describe.runIf(checkProjectRules)("measures nested project instructions in the f
     if (project) await rm(project, { recursive: true, force: true });
   });
 
-  it.each([
+  it.for([
     ...projectProviders.map((provider) => ({ provider, files: "AGENTS.md", alias: undefined, extraAcpExecutable: undefined })),
     ...additionalProjects.map(([provider, extraAcpExecutable]) => {
       const alias = provider === geminiCli ? "GEMINI.md" : undefined;
@@ -2599,12 +2609,14 @@ describe.runIf(checkProjectRules)("measures nested project instructions in the f
     ...(projectProviders.length
       ? [{ provider: "claude" as const, alias: "CLAUDE.md", files: "AGENTS.md + CLAUDE.md symlinks", extraAcpExecutable: undefined }]
       : []),
-  ])("$provider with $files", async ({ provider, files, alias, extraAcpExecutable }) => {
+  ])("$provider with $files", { timeout: 30_000 }, async (
+    { provider, files, alias, extraAcpExecutable }, { onTestFailed },
+  ) => runHarnessCase(`${provider} nested instructions`, onTestFailed, async ({ timings, stop }) => {
     const aliases = alias ? [project, cwd].map((dir) => path.join(dir, alias)) : [];
     try {
       for (const link of aliases) await symlink("AGENTS.md", link);
       const [capture] = await captureModelRequests(provider, codexExecutable ?? "codex", antigravityExecutable ?? "agy", {
-        projectInstructionsCwd: cwd, extraAcpExecutable,
+        projectInstructionsCwd: cwd, extraAcpExecutable, timings, stop,
       });
       const first = firstProjectRequest(capture!.requests);
       const delivered = projectRulesInRequest(first, { root, child });
@@ -2616,5 +2628,5 @@ describe.runIf(checkProjectRules)("measures nested project instructions in the f
     } finally {
       for (const link of aliases) await rm(link, { force: true });
     }
-  }, 30_000);
+  }));
 });

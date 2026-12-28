@@ -22,7 +22,8 @@ function hostCpu(): HostCpu {
  * Records how long each named phase of a long test takes. A phase that has not
  * settled is reported as running, so a timeout names what it was waiting for.
  * Host CPU use tells a starved phase (near 100%) from one that waited on a
- * timer, a retry or the network.
+ * timer, a retry or the network. A disk wait can look busy on Linux, because
+ * Node leaves I/O wait out of the times this divides by.
  */
 export function createPhaseTimings(
   now: () => number = () => performance.now(),

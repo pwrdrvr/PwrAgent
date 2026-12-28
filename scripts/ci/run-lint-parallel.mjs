@@ -36,10 +36,21 @@ function runCommand(label, command, args, envOverrides = {}) {
   });
 }
 
+// Print each check as it completes. If the step is cancelled at its time limit,
+// the log still holds every finished check.
+async function runCheck(label, command, args, envOverrides) {
+  const result = await runCommand(label, command, args, envOverrides);
+  const statusLabel = result.status === 0 ? "PASS" : `FAIL(${result.status})`;
+  console.log(`\n::group::[${statusLabel}] ${label} (${(result.ms / 1000).toFixed(1)}s)`);
+  if (result.output) process.stdout.write(result.output);
+  console.log("::endgroup::");
+  return result;
+}
+
 async function runSequence(name, steps) {
   const results = [];
   for (const step of steps) {
-    const result = await runCommand(step.label, step.command, step.args, step.env);
+    const result = await runCheck(step.label, step.command, step.args, step.env);
     results.push(result);
     if (result.status !== 0 && !step.continueOnError) {
       if (step.onFailure) await step.onFailure(result);
@@ -101,7 +112,7 @@ async function runModelBenchmark() {
     ["Native ACP benchmark (Qwen)", "node", ["scripts/ci/native-acp-model-request-benchmark.mjs", `${modelRuntimeDir}/node_modules/.bin/qwen`]],
     ["Native ACP benchmark (Grok)", "node", ["scripts/ci/native-acp-model-request-benchmark.mjs", `${modelRuntimeDir}/node_modules/.bin/grok`, "grok"]],
   ]) {
-    const result = await runCommand(label, command, args, stepEnv);
+    const result = await runCheck(label, command, args, stepEnv);
     results.push(result);
     if (result.status !== 0) status = result.status;
   }
@@ -122,7 +133,7 @@ async function runFederationHydrationBudget() {
   if (process.env.GITHUB_EVENT_NAME === "pull_request") {
     env.PWRAGENT_MODEL_BENCH_BASE_SHA = require("./model-request-report.cjs").testedMergeBase();
   }
-  return await runCommand(
+  return await runCheck(
     "Federation transcript hydration budgets",
     "pnpm",
     [
@@ -219,12 +230,6 @@ if (outputPath) {
 
 let exitCode = 0;
 for (const track of tracks) {
-  for (const result of track.results) {
-    const statusLabel = result.status === 0 ? "PASS" : `FAIL(${result.status})`;
-    console.log(`\n::group::[${statusLabel}] ${result.label} (${(result.ms / 1000).toFixed(1)}s)`);
-    if (result.output) process.stdout.write(result.output);
-    console.log("::endgroup::");
-  }
   if (track.status !== 0) exitCode = track.status;
 }
 
