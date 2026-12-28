@@ -198,7 +198,7 @@ overrides:
   "brace-expansion@5": "5.0.12"
   "cross-spawn@7": "7.1.2"
   "dompurify": "3.4.17"
-  "esbuild": "0.28.1"
+  "esbuild@<0.28.2": "0.28.2"
   "fast-uri": "3.1.9"
   "form-data": "4.0.6"
   # Keep glob 7 for callback consumers; its parser compatibility is patched.
@@ -211,8 +211,10 @@ overrides:
   "katex@<0.18.2": "0.18.2"
   "minimatch": "11.0.10"
   "postcss": "8.5.23"
-  "prosemirror-model": "1.25.9"
-  "prosemirror-view": "1.42.3"
+  # Keep older transitive ranges above the previous pins without rewriting
+  # the desktop's own view range during lockfile-only updates.
+  "prosemirror-model@<1.25.12": "^1.25.12"
+  "prosemirror-view@<1.44.4": "^1.44.4"
   "protobufjs": "7.6.5"
   "qs": "6.16.1"
   "rollup": "4.61.1"
@@ -229,19 +231,17 @@ overrides:
   # Socket Mode also supports undici 8. Keep the v7 security floor without
   # collapsing its dual-major peer range to v7.
   "@slack/socket-mode@3.1.1>undici": "^7.30.1 || ^8.0.0"
-  "ws@8": "8.23.0"
+  "ws@>=8 <8.23.4": "8.23.4"
 
 patchedDependencies:
   # Preserve legacy packaging APIs when adopting minimatch's named exports
   # and non-RegExp parser results. The patches also support current versions.
   "@electron/asar@3.4.1": "patches/@electron__asar@3.4.1.patch"
-  "@sigstore/core@4.0.1": "patches/@sigstore__core@4.0.1.patch"
-  "@tufjs/models@5.0.0": "patches/@tufjs__models@5.0.0.patch"
   "dir-compare@4.2.0": "patches/dir-compare@4.2.0.patch"
   "glob@7.2.3": "patches/glob@7.2.3.patch"
   "khroma@2.1.0": "patches/khroma@2.1.0.patch"
-  "playwright@1.63.0": "patches/playwright@1.63.0.patch"
-  "playwright-core@1.63.0": "patches/playwright-core@1.63.0.patch"
+  "playwright@1.66.1": "patches/playwright@1.66.1.patch"
+  "playwright-core@1.66.1": "patches/playwright-core@1.66.1.patch"
   # Incremental content-cache extraction from upstream PR #1137 (f26eb25a).
   dependency-cruiser@18.9.1: patches/dependency-cruiser@18.9.1.patch
   # Finish hashing downloaded headers before tar 8 extracts them.

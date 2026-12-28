@@ -1,8 +1,8 @@
 diff --git a/lib/coreBundle.js b/lib/coreBundle.js
-index 8ed8bb5de1b12c7c050191123b22a119298826bb..7e05995baa038ab3a1af175a72820f250d227e33 100644
+index cd5de244e6eab5f89c904f92904d8c87a4591fb9..a485a8aeae05634b12e99e494bdfc815fc048bcb 100644
 --- a/lib/coreBundle.js
 +++ b/lib/coreBundle.js
-@@ -9323,13 +9323,16 @@ async function launchProcess(options) {
+@@ -10453,13 +10453,16 @@ async function launchProcess(options) {
      stdio
    };
    const spawnedProcess = childProcess.spawn(options.command, options.args || [], spawnOptions);
@@ -19,7 +19,7 @@ index 8ed8bb5de1b12c7c050191123b22a119298826bb..7e05995baa038ab3a1af175a72820f25
      options.log(`[pid=${spawnedProcess.pid || "N/A"}] finished temporary directories cleanup`);
    };
    spawnedProcess.on("error", () => {
-@@ -9378,16 +9381,21 @@ async function launchProcess(options) {
+@@ -10508,16 +10511,21 @@ async function launchProcess(options) {
    killSet.add(killProcessAndCleanup);
    let gracefullyClosing = false;
    async function gracefullyClose() {
@@ -41,7 +41,7 @@ index 8ed8bb5de1b12c7c050191123b22a119298826bb..7e05995baa038ab3a1af175a72820f25
      options.log(`[pid=${spawnedProcess.pid}] <gracefully close end>`);
    }
    function killProcess() {
-@@ -9425,6 +9433,7 @@ async function launchProcess(options) {
+@@ -10549,6 +10557,7 @@ async function launchProcess(options) {
          options.log(`[pid=${spawnedProcess.pid || "N/A"}] exception while removing ${dir}: ${e}`);
        }
      }
@@ -49,14 +49,12 @@ index 8ed8bb5de1b12c7c050191123b22a119298826bb..7e05995baa038ab3a1af175a72820f25
      options.log(`[pid=${spawnedProcess.pid || "N/A"}] finished temporary directories cleanup`);
    }
    function killAndWait() {
-@@ -44277,9 +44286,9 @@
+@@ -46997,7 +47006,7 @@ var init_electron = __esm({
            electronArguments.unshift("-r", libPath("server", "electron", "loader.js"));
          }
          let shell = false;
 -        if (process.platform === "win32") {
 +        if (process.platform === "win32" && /\.(cmd|bat)$/i.test(command)) {
            shell = true;
-           command = [command, ...electronArguments].map((arg) => `"${escapeDoubleQuotes(arg)}"`).join(" ");
+           command = [command, ...electronArguments].map((arg2) => `"${escapeDoubleQuotes(arg2)}"`).join(" ");
            electronArguments = [];
-         }
-         delete env.NODE_OPTIONS;
