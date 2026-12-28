@@ -33,9 +33,14 @@ export class SqliteMessagingRequestStore<InboundEvent> implements MessagingReque
     private readonly db: Database.Database,
     private readonly projectEvent: (event: InboundEvent) => MessagingRequestProjection<InboundEvent> | undefined,
   ) {
-    // Setup is outside the feature write budget; concurrent profile users share it.
-    db.prepare("INSERT OR IGNORE INTO messaging_request_owner(singleton, owner_id) VALUES (1, ?)").run(randomUUID());
-    const persistedOwner = (db.prepare("SELECT owner_id FROM messaging_request_owner WHERE singleton = 1").get() as { owner_id: string }).owner_id;
+    const readOwner = db.prepare("SELECT owner_id FROM messaging_request_owner WHERE singleton = 1");
+    // Every messaging start opens a store, including each reconnect attempt of an
+    // outage. Even an ignored insert commits, so write only when the row is missing.
+    if (!readOwner.get()) {
+      // Concurrent profile users share the row; the first insert wins.
+      db.prepare("INSERT OR IGNORE INTO messaging_request_owner(singleton, owner_id) VALUES (1, ?)").run(randomUUID());
+    }
+    const persistedOwner = (readOwner.get() as { owner_id: string }).owner_id;
     // Copying a profile database must not copy its messaging authority into a
     // different profile. Processes opening this same file still share identity.
     this.ownerId = digest([persistedOwner, db.name === ":memory:" ? db.name : realpathSync(db.name)]);

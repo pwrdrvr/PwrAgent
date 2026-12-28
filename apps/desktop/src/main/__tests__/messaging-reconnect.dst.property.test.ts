@@ -397,8 +397,13 @@ describe("a platform whose start failed", () => {
   });
 
   it("leaves other platforms alone and writes nothing to SQLite per attempt", async () => {
-    vi.useFakeTimers();
+    // Metrics attach when the database opens, so open a fresh one under them.
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    await prepareMessagingRuntimeStore("pwragent-messaging-reconnect-writes-");
+    // Opening it also schedules one expiry sweep, which no attempt causes.
+    const { getAppStateDb } = await import("../state/app-state");
+    getAppStateDb().stopGc();
+    vi.useFakeTimers();
     const starts = { discord: 0, telegram: 0 };
     const { DesktopMessagingRuntime: Runtime } = await import("../messaging/messaging-runtime");
     const runtime = new Runtime({
@@ -416,7 +421,9 @@ describe("a platform whose start failed", () => {
       config: configFor(true),
     });
     try {
-      await runtime.start();
+      // The first start creates the profile's owner row: proof that this counts.
+      const first = await measureSqliteWrites(async () => runtime.start());
+      expect(first.writes.commits).toBeGreaterThan(0);
       const { writes } = await measureSqliteWrites(async () => {
         await vi.advanceTimersByTimeAsync(10 * 60_000);
       });
