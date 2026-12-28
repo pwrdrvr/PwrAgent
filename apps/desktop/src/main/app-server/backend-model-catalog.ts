@@ -130,6 +130,21 @@ export class BackendModelCatalog {
     if (state.snapshot) state.snapshot = { ...state.snapshot, models: withoutAccountAccess(state.snapshot.models) };
   }
 
+  /** Taken before a read whose result is published after other replies arrive. */
+  accountMark(): number {
+    return this.accountRevision;
+  }
+
+  /** What a finished read may still claim if the account changed since `mark`. */
+  modelsForAccount(
+    backend: BackendModelCatalogBackend,
+    models: BackendModelOption[],
+    mark: number,
+  ): BackendModelOption[] {
+    if (mark === this.accountRevision) return models;
+    return this.readSnapshot(backend)?.models ?? withoutAccountAccess(models);
+  }
+
   /** A config change or another refresh owns the cache if the snapshot moved. */
   replaceSnapshot(
     backend: BackendModelCatalogBackend,

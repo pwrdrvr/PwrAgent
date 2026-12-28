@@ -21,6 +21,9 @@ type Command =
   | { kind: "tokenRefresh" }
   | { kind: "wait"; minutes: number }
   | { kind: "settingsRefresh" }
+  // Discovery has the model list and still waits on the account when the
+  // sign-in lands, so its own list belongs to the previous account.
+  | { kind: "discoveryAcrossLogin"; account: Account }
   // The next reply is computed now and delivered at `deliver`.
   | { kind: "hold" }
   | { kind: "deliver" };
@@ -32,6 +35,7 @@ const command: fc.Arbitrary<Command> = fc.oneof(
   fc.constant({ kind: "tokenRefresh" as const }),
   fc.record({ kind: fc.constant("wait" as const), minutes: fc.constantFrom(1, 3, 12, 61) }),
   fc.constant({ kind: "settingsRefresh" as const }),
+  fc.record({ kind: fc.constant("discoveryAcrossLogin" as const), account: fc.constantFrom<Account>("eligible", "ineligible") }),
   fc.constant({ kind: "hold" as const }),
   fc.constant({ kind: "deliver" as const }),
 );
@@ -68,6 +72,7 @@ async function replay({ online: startOnline, account: startAccount, commands }: 
   let account = startAccount;
   let holding = false;
   let release: Array<() => void> = [];
+  let accountGate: PromiseWithResolvers<void> | undefined;
   let notify: ((notification: unknown) => unknown) | undefined;
   let reads = 0;
   let minutes = 0;
@@ -83,7 +88,10 @@ async function replay({ online: startOnline, account: startAccount, commands }: 
     listModels: reply,
     listModelsIfRunning: reply,
     hasAppServerProcess: () => true,
-    readAccount: async () => ({ type: "chatgpt", planType: "pro" }),
+    readAccount: async () => {
+      if (accountGate) await accountGate.promise;
+      return { type: "chatgpt", planType: "pro" };
+    },
     readRateLimits: async () => [],
     listThreads: async () => [],
     close: async () => undefined,
@@ -123,6 +131,12 @@ async function replay({ online: startOnline, account: startAccount, commands }: 
   // Whether this account's own catalog has reached the owner since login.
   let confirmed = startOnline;
   const truth = () => account === "eligible" ? "offered" : "denied";
+  const announce = async () => {
+    announcements += 1;
+    confirmed = false;
+    await notify?.({ method: "account/updated", params: { authMode: "chatgpt", planType: "pro" } });
+    await settle();
+  };
   const check = async (label: string) => {
     const options = await registry.constructionPorts().getBackendLaunchpadOptions("codex", "thread-admission");
     let admitted = true;
@@ -145,9 +159,17 @@ async function replay({ online: startOnline, account: startAccount, commands }: 
       if (next.kind === "network") online = next.up;
       else if (next.kind === "login" || next.kind === "tokenRefresh") {
         if (next.kind === "login") account = next.account;
-        announcements += 1;
-        confirmed = false;
-        await notify?.({ method: "account/updated", params: { authMode: "chatgpt", planType: "pro" } });
+        await announce();
+      } else if (next.kind === "discoveryAcrossLogin") {
+        await deliver();
+        accountGate = Promise.withResolvers<void>();
+        const discovery = registry.listBackends({ refreshModels: "codex" }, issueProviderDiscoveryPermit("settings-user-action"));
+        await settle();
+        account = next.account;
+        await announce();
+        accountGate.resolve();
+        accountGate = undefined;
+        await discovery;
         await settle();
       } else if (next.kind === "wait") {
         for (let minute = 0; minute < next.minutes; minute += 1) {
@@ -163,6 +185,11 @@ async function replay({ online: startOnline, account: startAccount, commands }: 
       } else if (next.kind === "hold") holding = true;
       else await deliver();
       if (!holding) await check(`${step}: ${next.kind}`);
+      // Windows act on what is published even while the next read is pending.
+      else if (truth() === "offered") {
+        const label = `${step}: ${next.kind}, reply held`;
+        expect({ label, picker: await published() }).not.toEqual({ label, picker: "denied" });
+      }
     }
     // Recovery: the network is back, and nobody opens Settings.
     await deliver();
@@ -196,6 +223,14 @@ it("does not hold the old account's refusal against a new login", () => replay({
 // and windows kept the old refusal until the next heartbeat.
 it("drops the old account's refusal when a token refresh came just before the login", () => replay({
   online: true, account: "ineligible", commands: [{ kind: "tokenRefresh" }, { kind: "login", account: "eligible" }],
+}));
+
+it("drops the old account's refusal before the new account's catalog arrives", () => replay({
+  online: true, account: "ineligible", commands: [{ kind: "hold" }, { kind: "login", account: "eligible" }],
+}));
+
+it("does not republish the old account's refusal from a discovery that spans the login", () => replay({
+  online: true, account: "ineligible", commands: [{ kind: "discoveryAcrossLogin", account: "eligible" }],
 }));
 
 it("keeps the account's catalog when the hourly read finds no network", () => replay({

@@ -136,8 +136,34 @@ describe("the live Codex model catalog", () => {
       await vi.advanceTimersByTimeAsync(minute);
       expect(await fixture.readModels()).toMatchObject([sol]);
       expect(fixture.listModelsIfRunning.mock.calls.length).toBeLessThanOrEqual(2);
-      // One update drops the old answer, one publishes the new one.
-      expect(fixture.statusUpdate.mock.calls.length).toBeLessThanOrEqual(2);
+      // Each read costs two updates: drop the old answer, publish the new one.
+      expect(fixture.statusUpdate.mock.calls.length).toBeLessThanOrEqual(2 * fixture.listModelsIfRunning.mock.calls.length);
+    } finally {
+      await fixture.registry.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not republish the old account's access from a promotion that spans the login", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
+    const refused = { ...sol, availableAccessPrograms: { cyber: ["standard" as const], daybreakAvailability: "enrollmentRequired" as const } };
+    const fixture = await createFixture([], [refused]);
+    try {
+      const handshake = Promise.withResolvers<Awaited<ReturnType<typeof fixture.getInitializeResult>>>();
+      const initialized = await fixture.getInitializeResult();
+      fixture.getInitializeResult.mockReturnValueOnce(handshake.promise);
+      fixture.registry.constructionPorts().handleCodexAppServerGenerationPromoted({ generation: 2, reason: "selection-changed" });
+      await vi.advanceTimersByTimeAsync(0);
+      fixture.setModels([sol]);
+      await fixture.announceAccount();
+      expect((await fixture.readModels())?.[0]?.availableAccessPrograms).toBeUndefined();
+      const updates = fixture.statusUpdate.mock.calls.length;
+      handshake.resolve(initialized);
+      await vi.advanceTimersByTimeAsync(0);
+      expect((await fixture.readModels())?.[0]?.availableAccessPrograms).toBeUndefined();
+      expect(fixture.statusUpdate.mock.calls.length).toBeGreaterThan(updates);
+      await vi.advanceTimersByTimeAsync(minute);
+      expect(await fixture.readModels()).toMatchObject([sol]);
     } finally {
       await fixture.registry.close();
       vi.useRealTimers();

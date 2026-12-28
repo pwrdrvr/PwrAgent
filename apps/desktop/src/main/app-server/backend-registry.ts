@@ -23690,6 +23690,7 @@ export class DesktopBackendRegistry {
     }
     this.invalidateCodexModelCatalog();
     const catalogRevision = this.codexModelCatalogRevision;
+    const accountMark = this.modelCatalog.accountMark();
     const result = await this.modelCatalog.readModels("codex", reread ? "settings-refresh" : "provider-catalog-retry", {
       retainOnFailure: this.codexSummaryDiscovered,
     }).then(
@@ -23705,13 +23706,14 @@ export class DesktopBackendRegistry {
       || catalogRevision !== this.codexModelCatalogRevision
     ) return { states, published: false };
     if ("error" in result) throw result.error;
-    this.rememberDiscoveredCodexModels(result.models);
+    const models = this.modelCatalog.modelsForAccount("codex", result.models, accountMark);
+    this.rememberDiscoveredCodexModels(models);
     // A refresh from Settings that finds a provider down arms the automatic
     // retry. The retry's own refresh is ignored here; it observes on return.
     this.observeProviderCatalogs(states);
     if (!this.codexBackendSummary) return { states, published: false };
     const { codexModelProviders: previousStates, ...summary } = this.codexBackendSummary;
-    const launchpadOptions = this.buildCodexLaunchpadOptions(result.models);
+    const launchpadOptions = this.buildCodexLaunchpadOptions(models);
     const changed = JSON.stringify([summary.launchpadOptions, previousStates ?? []])
       !== JSON.stringify([launchpadOptions, states]);
     this.codexBackendSummary = {
@@ -23943,9 +23945,9 @@ export class DesktopBackendRegistry {
    * Access programs belong to an account. After a change they are unknown
    * until Codex answers for the new one, so ask now rather than at the hour.
    * Codex also announces a refreshed token this way; the floor keeps a reply
-   * that causes another announcement from repeating without end. While the
-   * floor or an older read defers the question, windows drop the old answer:
-   * an open thread would turn its saved program off on the strength of it.
+   * that causes another announcement from repeating without end. Windows drop
+   * the old answer first, however long the new one takes: an open thread would
+   * turn its saved program off on the strength of it.
    */
   private rereadCodexAccountAccess(): void {
     this.modelCatalog.forgetAccountAccess("codex");
@@ -23954,21 +23956,20 @@ export class DesktopBackendRegistry {
     }
     this.resetCodexModelRevalidation();
     this.codexModelRevalidationRetryAt = this.codexModelRevalidationStartedAt + CODEX_ACCOUNT_REREAD_FLOOR_MS;
-    void (this.codexModelRevalidationRunning || performance.now() < this.codexModelRevalidationRetryAt
-      ? this.publishCodexModelSnapshot()
-      : this.revalidateLiveCodexModelCatalog()
-    ).catch((error: unknown) => {
+    void Promise.all([
+      this.publishCodexModels(withoutAccountAccess(this.codexBackendSummary?.launchpadOptions?.models ?? [])),
+      this.revalidateLiveCodexModelCatalog(),
+    ]).catch((error: unknown) => {
       backendRegistryLog.warn("Codex account access refresh failed", {
         error: error instanceof Error ? error.message : String(error),
       });
     });
   }
 
-  /** Publishes the current catalog snapshot when windows hold a different one. */
-  private async publishCodexModelSnapshot(): Promise<void> {
+  /** Publishes a model list when windows hold a different one. */
+  private async publishCodexModels(models: BackendModelOption[] | undefined): Promise<void> {
     const summary = this.codexBackendSummary;
-    const models = this.modelCatalog.readSnapshot("codex")?.models;
-    if (!summary || !models) return;
+    if (!summary || !models?.length) return;
     const launchpadOptions = this.buildCodexLaunchpadOptions(models);
     if (JSON.stringify(launchpadOptions) === JSON.stringify(summary.launchpadOptions)) return;
     this.codexBackendSummary = { ...summary, launchpadOptions };
@@ -24011,7 +24012,7 @@ export class DesktopBackendRegistry {
       const models = [...ownModels, ...providerModels];
       if (!this.modelCatalog.replaceSnapshot("codex", snapshot, models)) return;
       this.lastDiscoveredCodexOwnModels = ownModels;
-      await this.publishCodexModelSnapshot();
+      await this.publishCodexModels(models);
     } catch (error) {
       if (stillRunning() && this.modelCatalog.readSnapshot("codex") === snapshot) {
         const retryMinutes = [5, 10, 20, 40, 60];
@@ -24021,9 +24022,6 @@ export class DesktopBackendRegistry {
         backendRegistryLog.warn("Codex live model catalog revalidation failed", {
           error: error instanceof Error ? error.message : String(error),
         });
-        // After an account change the snapshot no longer claims the old
-        // account's access; windows must not keep acting on it either.
-        await this.publishCodexModelSnapshot();
       }
     } finally {
       this.codexModelRevalidationRunning = false;
@@ -25078,6 +25076,7 @@ export class DesktopBackendRegistry {
     const backendGeneration = this.codexBackendGeneration;
     const refreshRevision = ++this.codexSummaryRefreshRevision;
     const providerRevision = this.codexModelProviderRevision;
+    const accountMark = this.modelCatalog.accountMark();
     const beforeSnapshot = this.codexSummaryBroadcastBaseline ?? JSON.stringify(this.readCodexBackendSummary());
     const work = (async () => {
       const { lastKnownGood } = this.readCodexProvider();
@@ -25113,7 +25112,9 @@ export class DesktopBackendRegistry {
       const modelsSucceeded = defaultModelsResult.status === "fulfilled";
       const launchpadAndProviders = modelsSucceeded
         ? {
-            launchpadOptions: this.buildCodexLaunchpadOptions(defaultModelsResult.value),
+            launchpadOptions: this.buildCodexLaunchpadOptions(
+              this.modelCatalog.modelsForAccount("codex", defaultModelsResult.value, accountMark),
+            ),
             ...this.codexModelProviderCatalogStates(),
           }
         : this.preDiscoveryCodexModelOptions();
@@ -25161,7 +25162,8 @@ export class DesktopBackendRegistry {
         }
       }
       const afterSnapshot = JSON.stringify(this.readCodexBackendSummary());
-      if (beforeSnapshot !== afterSnapshot) {
+      // An account change published its own summary since `beforeSnapshot`.
+      if (beforeSnapshot !== afterSnapshot || accountMark !== this.modelCatalog.accountMark()) {
         await this.emitCodexProviderStatusUpdated();
       } else {
         this.codexSummaryBroadcastBaseline = undefined;
@@ -25576,6 +25578,7 @@ export class DesktopBackendRegistry {
     this.codexLiveSummaryRefresh = undefined;
     const providerRevision = this.codexModelProviderRevision;
     const accountRevision = this.codexAccountRevision;
+    const accountMark = this.modelCatalog.accountMark();
     const rateLimitsSince = this.planLimits.mark("codex");
     const { lastKnownGood } = this.readCodexProvider();
     const usageAccountGroup = this.resolveUsageAccountGroupsFn().codex;
@@ -25616,7 +25619,9 @@ export class DesktopBackendRegistry {
     const available = successful.length > 0;
     const launchpadAndProviders = defaultModelsResult.status === "fulfilled"
       ? {
-          launchpadOptions: this.buildCodexLaunchpadOptions(defaultModelsResult.value),
+          launchpadOptions: this.buildCodexLaunchpadOptions(
+            this.modelCatalog.modelsForAccount("codex", defaultModelsResult.value, accountMark),
+          ),
           ...this.codexModelProviderCatalogStates(),
         }
       : this.preDiscoveryCodexModelOptions();
