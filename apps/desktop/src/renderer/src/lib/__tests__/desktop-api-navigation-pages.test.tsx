@@ -1,4 +1,4 @@
-import { navigationBridgeReads } from "../../../../shared/navigation-ipc-result";
+import { navigationBridgeReads, withTranscriptRead } from "../../../../shared/navigation-ipc-result";
 import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { afterEach, expect, it, vi } from "vitest";
 import type { PlanStreamFrame } from "@pwragent/shared/plan-step-stream";
@@ -120,6 +120,33 @@ it.each(["getNavigationQueryPage", "getNavigationSelectedDetail", "getNavigation
   const api = getDesktopApi()!;
   expect(api[key]).toBe(api[key]);
   await expect(api[key]!(request as never)).rejects.toMatchObject({ ...error, instanceId: "peer" });
+});
+
+it("preserves transcript failures and raw pages after the frozen bridge", async () => {
+  const error = { code: WireErrorCode.ERR_CURSOR_EXPIRED, message: "Not busy", retryable: true, retry_after_ms: 7 };
+  const raw = { backend: "codex", threadId: "t", fetchedAt: 1, replay: {
+    entries: [], messages: [], pagination: { supportsPagination: false, hasPreviousPage: false },
+  } };
+  const readThread = vi.fn()
+    .mockResolvedValueOnce(Object.freeze(structuredClone({ ok: false, error, instanceId: "peer" })))
+    .mockResolvedValueOnce(raw);
+  const preload = withTranscriptRead(navigationBridgeReads(vi.fn()), readThread);
+  const direct = vi.fn(preload.readThread);
+  expose(Object.freeze({ ...preload, readThread: direct, navigationResults: Object.freeze(preload.navigationResults) }));
+  const api = getDesktopApi()!;
+  expect(api.readThread).toBe(api.readThread);
+  const target = { scope: "remote" as const, instanceId: "peer" };
+  const scoped = scopeDesktopApiToFederationTarget(api, target)!;
+  // Transcript reads explicitly include the selection's owner.
+  const request = { backend: "codex" as const, threadId: "t", viewOnly: true, federationTarget: target };
+  await expect(scoped.readThread!(request)).rejects.toMatchObject({ ...error, instanceId: "peer" });
+  expect(await scoped.readThread!(request)).toBe(raw);
+  expect(readThread).toHaveBeenCalledTimes(2);
+  expect(readThread.mock.calls).toEqual([[request], [request]]);
+  expect(direct).not.toHaveBeenCalled();
+  readThread.mockResolvedValueOnce({ ok: false, error }).mockResolvedValueOnce(raw);
+  await expect(preload.readThread(request)).rejects.toMatchObject(error);
+  expect(await preload.readThread(request)).toBe(raw);
 });
 
 it("unwraps successful pages before expanding remote owner fields", async () => {

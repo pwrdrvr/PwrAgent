@@ -278,7 +278,7 @@ import type { PrActivitySnapshot } from "@pwragent/shared/contracts/pr-activity"
 import { subscribeHeapSnapshot } from "./heap-snapshot";
 import { subscribeBundledGitLfsAdvisory } from "./bundled-git-lfs-advisory";
 import { subscribeGithubPrAuthenticationFailure } from "./github-pr-authentication-notice";
-import { unwrapNavigationRead } from "../shared/navigation-ipc-result";
+import { unwrapNavigationRead, withTranscriptRead } from "../shared/navigation-ipc-result";
 import {
   KEYBINDINGS_CHANGED_CHANNEL,
   KEYBINDINGS_READ_CHANNEL,
@@ -570,8 +570,6 @@ import type {
   AppServerListThreadsRequest,
   AppServerListThreadsResponse,
   AppServerPendingThreadStartReport,
-  AppServerReadThreadRequest,
-  AppServerReadThreadResponse,
   GetThreadFileDiffRequest,
   GetThreadFileDiffResponse,
   PersistThreadUsageActivityRequest,
@@ -3312,14 +3310,6 @@ const desktopApi = Object.freeze({
       ipcRenderer.off(INTEGRATED_TERMINAL_REVEAL_CHANNEL, listener);
     };
   },
-  readThread: async (
-    request: AppServerReadThreadRequest
-  ): Promise<AppServerReadThreadResponse> =>
-    await invokeWithStartupProfileTiming(
-      "readThread",
-      APP_SERVER_READ_THREAD_CHANNEL,
-      request,
-    ),
   scriptWorkbench: (request: import("@pwragent/shared/script-workbench").ScriptWorkbenchRequest) =>
     ipcRenderer.invoke(SCRIPT_WORKBENCH_CHANNEL, request),
   workflow: async (request: import("@pwragent/shared/workflow-setup").WorkflowDesktopRequest) => await ipcRenderer.invoke(WORKFLOW_CHANNEL, request),
@@ -3970,7 +3960,8 @@ const desktopApi = Object.freeze({
     ),
   readCollection,
   describePwf3Thread,
-  ...desktopNavigationReads(),
+  ...withTranscriptRead(desktopNavigationReads(), request =>
+    invokeWithStartupProfileTiming("readThread", APP_SERVER_READ_THREAD_CHANNEL, request)),
   releaseNavigationQuery: async (consumerId: string): Promise<void> =>
     await ipcRenderer.invoke(NAVIGATION_QUERY_RELEASE_CHANNEL, consumerId),
   getNavigationProjectProof: async (view: string, token: string): Promise<readonly string[] | undefined> =>

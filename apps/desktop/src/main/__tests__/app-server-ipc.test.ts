@@ -10149,6 +10149,27 @@ describe("app server ipc", () => {
     expect(remoteCall.federationTarget).toBeUndefined();
   });
 
+  it("keeps typed owner read refusals intact without classifying a provider message as a wire code", async () => {
+    const { APP_SERVER_READ_THREAD_CHANNEL } = await import("../../shared/ipc");
+    const owner = federationMock.remoteBackend.readThread.mockReset();
+    registerAppServerIpcHandlers();
+    const read = () => handlers.get(APP_SERVER_READ_THREAD_CHANNEL)!({}, {
+      backend: "codex", threadId: "busy", viewOnly: true,
+      federationTarget: { scope: "remote", instanceId: "peer-1" },
+    });
+    for (const code of [WireErrorCode.ERR_OVERLOADED_BUSY, WireErrorCode.ERR_CONFLICT,
+      WireErrorCode.ERR_DEADLINE_EXCEEDED, WireErrorCode.ERR_CURSOR_EXPIRED, WireErrorCode.ERR_SCOPE_DENIED]) {
+      const message = "Owner read failed";
+      owner.mockRejectedValueOnce(Object.assign(new Error(message), { code, instanceId: "peer-1", retry_after_ms: 17 }));
+      await expect(read()).resolves.toEqual({
+        ok: false, instanceId: "peer-1", error: { code, message, retryable: wireRetryable[code], retry_after_ms: 17 },
+      });
+    }
+    owner.mockRejectedValueOnce(new Error("PWF3 request failed (1025)"));
+    await expect(read()).rejects.toThrow("PWF3 request failed (1025)");
+    expect(owner).toHaveBeenCalledTimes(6);
+  });
+
   it("revalidates a local display page against the viewer's known revision", async () => {
     const { APP_SERVER_READ_THREAD_CHANNEL } = await import("../../shared/ipc");
     const page = {

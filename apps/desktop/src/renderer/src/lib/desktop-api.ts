@@ -2987,6 +2987,7 @@ function withExpandedTransportData(api: DesktopApi): DesktopApi {
         ? Reflect.get(results, key) : Reflect.get(api, key);
       if (typeof value !== "function") return value;
       if (key === "getNavigationQueryPage") return filledNavigationRead(value as NavigationPageRead);
+      if (key === "readThread" && results && Object.hasOwn(results, key)) return rendererNavigationRead(value as BridgeRead);
       if (key === "getNavigationLaunchpadConfig" || key === "getNavigationSelectedDetail"
         || key === "getNavigationQueueProjection") return rendererNavigationRead(value as BridgeRead);
       return value;
