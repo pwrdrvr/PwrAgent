@@ -93,6 +93,7 @@ import {
   verbatimElicitRequestSchema,
 } from "./mcp-upstream-elicitation";
 import { gatewayToolRevision, validateGatewayArguments, type McpGatewayCatalog, type McpGatewayTool, type McpGatewayInvocation } from "./mcp-gateway-catalog";
+import { McpGatewayCatalogCache, type GatewayCatalogPayload } from "./mcp-gateway-catalog-cache";
 import { findMcpAccessReportTool, mayReadMcpAccessUnasked, parseMcpAccessReport } from "./mcp-connection-access";
 import {
   PWRSNAP_MCP_CONNECTION_ID,
@@ -233,6 +234,7 @@ import {
   scanAgentMcpConfigs as scanExternalAgentMcpConfigs,
 } from "./agent-mcp-import";
 import {
+  MCP_GATEWAY_CATALOG_TTL_MS,
   MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS,
   MCP_CONNECTION_PROBE_TIMEOUT_MS,
   MCP_CONNECTION_TOOL_LIST_TIMEOUT_MS,
@@ -910,6 +912,8 @@ export class McpConnectionGatewayService {
   // Inventory eviction must discard stale Settings reads without changing
   // the schema/consent revisions of unrelated live thread sessions.
   private readonly toolInventoryCacheGenerations = new Map<string, number>();
+  /** In-memory, session-scoped gateway catalog cache and in-flight coalescer. */
+  private readonly gatewayCatalogCache = new McpGatewayCatalogCache();
   // Settings' compare-for-change signal (`discovery.revision`). Moved only by
   // a real change to what a connection reaches, never by a plain refresh, so
   // a "Test connection" cannot make every window re-read in turn.
@@ -3140,12 +3144,44 @@ export class McpConnectionGatewayService {
 
   private invalidateConnectionTools(connectionId: string, options: { revise?: boolean } = {}): void {
     this.evictConnectionToolInventory(connectionId);
+    this.evictGatewayCatalogsForConnection(connectionId);
     this.toolInventoryGenerations.set(
       connectionId,
       (this.toolInventoryGenerations.get(connectionId) ?? 0) + 1,
     );
     if (options.revise !== false) {
       this.catalogRevisions.set(connectionId, (this.catalogRevisions.get(connectionId) ?? 0) + 1);
+    }
+  }
+
+  private evictGatewayCatalogsForConnection(connectionId: string): void {
+    for (const [token, session] of this.upstreamSessions) {
+      if (this.grants.get(token)?.connectionId === connectionId) {
+        this.gatewayCatalogCache.evictToken(session.client, token);
+      }
+    }
+    const relay = this.relayPools.get(connectionId);
+    if (relay) {
+      for (const client of relay.pool.list()) {
+        this.gatewayCatalogCache.evictClient(client);
+      }
+    }
+  }
+
+  private evictGatewayCatalogForToken(token: string, connectionId?: string, client?: Client): void {
+    if (client) this.gatewayCatalogCache.evictToken(client, token);
+    const sessionClient = this.upstreamSessions.get(token)?.client;
+    if (sessionClient && sessionClient !== client) {
+      this.gatewayCatalogCache.evictToken(sessionClient, token);
+    }
+    const resolvedConnectionId = connectionId ?? this.grants.get(token)?.connectionId;
+    if (resolvedConnectionId) {
+      const relay = this.relayPools.get(resolvedConnectionId);
+      if (relay) {
+        for (const relayClient of relay.pool.list()) {
+          if (relayClient !== client) this.gatewayCatalogCache.evictToken(relayClient, token);
+        }
+      }
     }
   }
 
@@ -3484,6 +3520,7 @@ export class McpConnectionGatewayService {
 
   private removeGrant(token: string): string | undefined {
     const grant = this.grants.get(token);
+    this.evictGatewayCatalogForToken(token, grant?.connectionId);
     if (grant) this.removeRegistration(token, grant);
     this.grants.delete(token);
     this.relayGrantEpochs.delete(token);
@@ -4707,6 +4744,7 @@ export class McpConnectionGatewayService {
           },
         },
         onClose: (client) => {
+          this.gatewayCatalogCache.evictClient(client);
           if (!pool.has(client)) return;
           pool.remove(client);
           this.pwrSnapMediaLinks.forgetSession(client);
@@ -4740,6 +4778,7 @@ export class McpConnectionGatewayService {
   private async closeRelayPool(connectionId: string): Promise<void> {
     const entry = this.relayPools.get(connectionId);
     if (!entry) return;
+    for (const client of entry.pool.list()) this.gatewayCatalogCache.evictClient(client);
     this.relayPools.delete(connectionId);
     await entry.pool.close();
   }
@@ -4858,6 +4897,7 @@ export class McpConnectionGatewayService {
       // in-flight request on this token the first time one of them was
       // cancelled or answered with an ordinary JSON-RPC error.
       onClose: (client) => {
+        this.gatewayCatalogCache.evictClient(client);
         if (this.upstreamSessions.get(token)?.client === client) {
           this.upstreamSessions.delete(token);
           this.pwrSnapMediaLinks.forget(token);
@@ -5633,6 +5673,7 @@ export class McpConnectionGatewayService {
     this.upstreamStarts.delete(token);
     start?.controller.abort(new DOMException("MCP session closed.", "AbortError"));
     const session = this.upstreamSessions.get(token);
+    this.evictGatewayCatalogForToken(token, connectionId, session?.client);
     this.upstreamSessions.delete(token);
     this.pwrSnapMediaLinks.forget(token);
     if (!preserveBridge) {
@@ -6377,6 +6418,75 @@ export class McpConnectionGatewayService {
     if (denied) throw new Error("This connection is no longer selected for the calling thread.");
   }
 
+  private async requireGatewaySelectionForToken(token: string, grant: BridgeGrant, client?: Client): Promise<void> {
+    try {
+      await this.requireGatewaySelection(grant);
+    } catch (error) {
+      this.evictGatewayCatalogForToken(token, grant.connectionId, client);
+      throw error;
+    }
+  }
+
+  private async fetchGatewayToolList(
+    grant: BridgeGrant,
+    connection: McpConnectionRecord,
+    client: Client,
+    generation: number,
+    sessionKey: string,
+    consentEpoch: string | undefined,
+    scriptIdentity: string,
+    signal: AbortSignal,
+    setPage: (page: number) => void,
+  ): Promise<GatewayCatalogPayload> {
+    const readDiscovery = new McpDiscovery(
+      connection.id,
+      Date.now() + MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS,
+      signal,
+      { threadId: grant.threadId, operation: "gateway/tools/list" },
+    );
+    try {
+      return await mcpRequestSignalContext.run(signal, async () => {
+        const tools: McpGatewayTool[] = [];
+        const names = new Set<string>();
+        const cursors = new Set<string>();
+        let cursor: string | undefined;
+        let bytes = 0;
+        for (let page = 0; page < MAX_TOOL_LIST_PAGES; page += 1) {
+          setPage(page + 1);
+          const result = await readDiscovery.phase("tools/list", async () => await client.listTools(
+            cursor ? { cursor } : undefined, { signal: readDiscovery.signal, timeout: readDiscovery.remaining() },
+          ), page + 1);
+          for (const definition of result.tools) {
+            bytes += Buffer.byteLength(JSON.stringify(definition));
+            if (bytes > 2 * 1024 * 1024 || tools.length >= 2_000) {
+              throw new Error("The MCP catalog exceeds the discovery size limit.");
+            }
+            if (names.has(definition.name)) throw new Error("The MCP server returned duplicate tool names.");
+            names.add(definition.name);
+            tools.push({
+              connectionId: connection.id,
+              serverName: connection.displayName,
+              toolName: definition.name,
+              schemaRevision: gatewayToolRevision(sessionKey, generation, definition),
+              scriptSchemaRevision: "script-v1:" + gatewayToolRevision(scriptIdentity, 0, definition),
+              consentRevision: gatewayToolRevision(JSON.stringify([this.consentEpoch, connection.id, consentEpoch]), generation, definition),
+              definition,
+            });
+          }
+          cursor = result.nextCursor;
+          if (!cursor) break;
+          if (cursors.has(cursor) || page === MAX_TOOL_LIST_PAGES - 1) {
+            throw new Error("The MCP catalog could not be completely paged.");
+          }
+          cursors.add(cursor);
+        }
+        return { tools, names: [...names] };
+      });
+    } finally {
+      readDiscovery.close();
+    }
+  }
+
   private async readGatewayCatalog(
     token: string,
     grant: BridgeGrant,
@@ -6393,43 +6503,57 @@ export class McpConnectionGatewayService {
     // Pin the configured target. Selection, approval and session changes
     // are checked live and don't change which tool the author reviewed.
     const scriptIdentity = scriptConnectionIdentity(connection);
+    const sessionKey = JSON.stringify([token, this.sessionRevisionKey(token, connection.id, client)]);
     const tools: McpGatewayTool[] = [];
     const names = new Set<string>();
-    const cursors = new Set<string>();
-    let cursor: string | undefined;
-    let bytes = 0;
     const capabilities = client.getServerCapabilities?.();
     const contextMethods = mcpContextMethods(capabilities);
     const listsTools = serverListsTools(capabilities);
+    const listChanged = capabilities?.tools?.listChanged === true;
+    let fromCache = false;
     let toolListError: string | undefined;
     try {
-      for (let page = 0; listsTools && page < MAX_TOOL_LIST_PAGES; page += 1) {
-        const result = await discovery.phase("tools/list", async () => await client.listTools(
-          cursor ? { cursor } : undefined, { signal: discovery.signal, timeout: discovery.remaining() },
-        ), page + 1);
-        for (const definition of result.tools) {
-          bytes += Buffer.byteLength(JSON.stringify(definition));
-          if (bytes > 2 * 1024 * 1024 || tools.length >= 2_000) {
-            throw new Error("The MCP catalog exceeds the discovery size limit.");
-          }
-          if (names.has(definition.name)) throw new Error("The MCP server returned duplicate tool names.");
-          names.add(definition.name);
-          tools.push({
-            connectionId: connection.id,
-            serverName: connection.displayName,
-            toolName: definition.name,
-            schemaRevision: gatewayToolRevision(JSON.stringify([token, this.sessionRevisionKey(token, connection.id, client)]), generation, definition),
-            scriptSchemaRevision: "script-v1:" + gatewayToolRevision(scriptIdentity, 0, definition),
-            consentRevision: gatewayToolRevision(JSON.stringify([this.consentEpoch, connection.id, consentEpoch]), generation, definition),
-            definition,
-          });
-        }
-        cursor = result.nextCursor;
-        if (!cursor) break;
-        if (cursors.has(cursor) || page === MAX_TOOL_LIST_PAGES - 1) {
-          throw new Error("The MCP catalog could not be completely paged.");
-        }
-        cursors.add(cursor);
+      if (listsTools) {
+        const result = await this.gatewayCatalogCache.read(
+          client,
+          token,
+          {
+            generation,
+            sessionKey,
+            consentEpoch,
+            displayName: connection.displayName,
+            scriptIdentity,
+            listChanged,
+          },
+          {
+            ttlMs: MCP_GATEWAY_CATALOG_TTL_MS,
+            fetch: async (readSignal, setPage) => await this.fetchGatewayToolList(
+              grant,
+              connection,
+              client,
+              generation,
+              sessionKey,
+              consentEpoch,
+              scriptIdentity,
+              readSignal,
+              setPage,
+            ),
+            canStore: () => this.grants.get(token) === grant
+              && generation === (this.toolInventoryGenerations.get(connection.id) ?? 0)
+              && this.isCurrentUpstream(token, client)
+              && this.gatewayEnabled()
+              && this.registry.get(connection.id)?.enabled === true,
+            wait: async (promise, getPage) => await discovery.phase(
+              "tools/list",
+              async () => await waitForMcp(promise, discovery.signal),
+              getPage,
+              true,
+            ),
+          },
+        );
+        fromCache = result.cached;
+        tools.push(...result.entry.tools);
+        for (const name of result.entry.names) names.add(name);
       }
     } catch (error) {
       if (!skills?.contextOnToolListError || !usesManagedAcpConnectionGateway(scope.backend) || scope.delegation || !contextMethods.length
@@ -6454,7 +6578,7 @@ export class McpConnectionGatewayService {
         this.skillsSearchFailures.set(client, Date.now());
       }))
       : undefined;
-    await this.requireGatewaySelection(grant);
+    await this.requireGatewaySelectionForToken(token, grant, client);
     // A list may have spent the discovery budget. The caller's RPC grace
     // period can still carry capabilities already negotiated at initialize.
     if (toolListError === undefined) discovery.remaining();
@@ -6463,9 +6587,10 @@ export class McpConnectionGatewayService {
     if (this.grants.get(token) !== grant
       || generation !== (this.toolInventoryGenerations.get(connection.id) ?? 0)
       || !this.isCurrentUpstream(token, client)) {
+      this.evictGatewayCatalogForToken(token, connection.id, client);
       throw new Error("The MCP connection changed during discovery. Search again.");
     }
-    if (toolListError === undefined) this.recordDiscoverySuccess(connection.id, [...names]);
+    if (toolListError === undefined && !fromCache) this.recordDiscoverySuccess(connection.id, [...names]);
     const serverIdentity = {
       serverInfo: client.getServerVersion?.(), metadata: this.initializations.get(client)?._meta,
     };
@@ -6667,7 +6792,7 @@ export class McpConnectionGatewayService {
           await this.requireGatewaySelection(grant);
         }
         if (operation === "gateway/tools/list" || operation === "gateway/tools/call") {
-          await this.requireGatewaySelection(grant);
+          await this.requireGatewaySelectionForToken(token, grant);
           signal?.throwIfAborted();
         }
         const delegated = grant.threadId?.startsWith("[\"gateway\"") && this.gatewaySelectionScope(grant).delegation;

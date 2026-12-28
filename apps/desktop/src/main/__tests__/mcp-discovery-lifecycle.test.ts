@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { McpGatewayTool } from "../mcp-connections/mcp-gateway-catalog";
 import { McpError } from "@modelcontextprotocol/sdk/types.js";
+import { MCP_GATEWAY_CATALOG_TTL_MS } from "../mcp-connections/mcp-connection-timeouts";
 import { McpConnectionGatewayService } from "../mcp-connections/mcp-connection-gateway-service";
 import { McpDiscovery, mcpDiscoveryContext } from "../mcp-connections/mcp-discovery";
 import { McpConnectionRegistry } from "../mcp-connections/mcp-connection-registry";
@@ -226,6 +227,8 @@ describe("MCP discovery lifecycle with the real SDK and a fake HTTP endpoint", (
     const discovery = f.service.requestGatewayToolOperation({ ...base, operation: "gateway/tools/list" }).then((result) => { tools = result as McpGatewayTool[]; });
     await vi.waitFor(() => expect(tools).toBeDefined());
     await discovery;
+    // Expire the non-listChanged catalog cache so the call revalidates upstream.
+    await vi.advanceTimersByTimeAsync(MCP_GATEWAY_CATALOG_TTL_MS);
     f.configure({ listMs: 10_000, callMs: 90_000 });
     const listCount = f.posts.filter((post) => post.method === "tools/list").length;
     let result: unknown;
@@ -255,6 +258,8 @@ describe("MCP discovery lifecycle with the real SDK and a fake HTTP endpoint", (
     const discovery = f.service.requestGatewayToolOperation({ ...base, operation: "gateway/tools/list" }).then((result) => { tools = result as McpGatewayTool[]; });
     await vi.waitFor(() => expect(tools).toBeDefined());
     await discovery;
+    // Expire the non-listChanged catalog cache so the call must revalidate upstream.
+    await vi.advanceTimersByTimeAsync(MCP_GATEWAY_CATALOG_TTL_MS);
     f.configure({ listMs: 65_000, callMs: 0 });
     const listCount = f.posts.filter((post) => post.method === "tools/list").length;
     let error: unknown;

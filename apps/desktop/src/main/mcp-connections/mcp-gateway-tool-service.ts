@@ -9,6 +9,7 @@ import {
   MCP_CONNECTION_TOOL_MAX_TOTAL_TIMEOUT_MS,
   MCP_CONNECTION_TOOL_TIMEOUT_MS,
   MCP_DISCOVERY_RESPONSE_GRACE_MS,
+  MCP_GATEWAY_MULTI_SEARCH_CONNECTION_TIMEOUT_MS,
   MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS,
   progressExtendedTimeout,
 } from "./mcp-connection-timeouts";
@@ -223,16 +224,38 @@ export class McpGatewayToolService {
         : context.backend === "claude"
           ? { listTool: "ListMcpResourcesTool" as const, readTool: "ReadMcpResourceTool" as const }
           : undefined;
+      const perConnectionTimeoutMs = !args.connectionId && ids.length > 1
+        ? MCP_GATEWAY_MULTI_SEARCH_CONNECTION_TIMEOUT_MS
+        : MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS;
+      const boundPerConnection = perConnectionTimeoutMs < MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS;
       // Bounded fan-out; one slow server must not consume every socket.
       let next = 0;
       await Promise.all(Array.from({ length: Math.min(4, ids.length) }, async () => {
         while (next < ids.length) {
           const connectionId = ids[next++];
+          let connectionTimer: ReturnType<typeof setTimeout> | undefined;
           try {
             await this.requireSelected(connectionId, context, signal);
+            const connectionDeadlineAt = boundPerConnection
+              ? Math.min(deadlineAt, Date.now() + perConnectionTimeoutMs)
+              : deadlineAt;
+            let connectionSignal = signal;
+            if (boundPerConnection) {
+              const controller = new AbortController();
+              const timeoutMs = Math.max(1, connectionDeadlineAt - Date.now() + MCP_DISCOVERY_RESPONSE_GRACE_MS);
+              connectionTimer = setTimeout(() => {
+                controller.abort(new DOMException(
+                  `Discovery timed out after ${Math.round(perConnectionTimeoutMs / 1_000)}s during multi-connection search. Specify connectionId to search with the full timeout.`,
+                  "TimeoutError",
+                ));
+              }, timeoutMs);
+              connectionTimer.unref();
+              connectionSignal = AbortSignal.any([signal, controller.signal]);
+            }
             const listed = await this.options.connections.requestGatewayToolOperation({
-              connectionId, scopeKey: this.scopeKey(context), operation: "gateway/tools/list", signal, deadlineAt,
-              onSignInRequired: this.signInElicitation(connectionId, context, signal),
+              connectionId, scopeKey: this.scopeKey(context), operation: "gateway/tools/list",
+              signal: connectionSignal, deadlineAt: connectionDeadlineAt,
+              onSignInRequired: this.signInElicitation(connectionId, context, connectionSignal),
               // A skill is a resource, so only a backend with a resource reader asks.
               ...(resourceTools || readsContext ? { skills: true } : {}),
               ...(readsContext ? { contextOnToolListError: true } : {}),
@@ -264,6 +287,8 @@ export class McpGatewayToolService {
           } catch (error) {
             signal.throwIfAborted();
             unavailable.push({ connectionId, message: (error instanceof Error ? error.message : String(error)).slice(0, 180) });
+          } finally {
+            clearTimeout(connectionTimer);
           }
         }
       }));
