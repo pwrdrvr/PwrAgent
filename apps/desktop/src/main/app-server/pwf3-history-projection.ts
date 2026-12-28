@@ -38,6 +38,10 @@ export interface HistorySelection {
   beforeTurnId?: string;
   desktop?: boolean;
   gap?: boolean;
+  /** Owner-local permission for the last live attempt, never a wire field. */
+  completing?: () => boolean;
+  /** A continuation may use this exact cached index, never extend it. */
+  retained?: Pick<HistorySnapshot, "snapshot" | "snapshotId">;
 }
 export type CaptureHistory = (thread: ThreadKey, signal: AbortSignal, latestLimit?: number, selection?: HistorySelection) => Promise<HistorySnapshot | undefined>;
 

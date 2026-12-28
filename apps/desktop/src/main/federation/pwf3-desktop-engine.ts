@@ -266,7 +266,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   type Producer = ThreadFeed & {
     users: number;
     liveEdge?: { epoch: ReplayCursor["epoch"]; turnId: string; previous: string };
-    lastCut?: { cursor: ReplayCursor; history: ReplayCursor };
+    lastCut?: { cursor: ReplayCursor; history: ReplayCursor; snapshotId: string; active?: string };
   };
   type Producers = { all: Map<string, Producer>; idle: Set<string> };
   const feeds = new Map<string, Producers>();
@@ -354,24 +354,39 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         if (!lease || !isAppServerBackendKind(thread.backend)) return failure(E.ERR_SCOPE_DENIED);
         const { link, group, feed, id, release } = lease;
         const { backend, threadId } = thread;
-        const epoch = feed.cursor().epoch;
-        const revision = () => {
-          const value = cursor(thread);
-          return String(value.epoch) + "/" + value.seq + "/" + feed.cursor().epoch;
-        };
+        const turn = () => registry.getActiveTurnForThread?.({ backend, threadId })?.turnId;
         try {
-          return await readOwnerWindow(ownerCapabilities(registry).history.windows, request, signal, {
-            session: link.signal,
-            current() {
-              if (ingress(viewer) !== link || !visible(viewer, thread) || group.all.get(id) !== feed
-                || (link.receiveScopes & 3n) !== 3n) return;
-              return { subject: viewer, generation: String(link.receiveScopes), projection: "transcript", revision: revision() };
-            },
-            join(rows) {
-              if (feed.cursor().epoch !== epoch) throw new CommandError(E.ERR_CURSOR_EXPIRED);
-              return feed.join(rows, registry.getActiveTurnForThread?.({ backend, threadId })?.turnId);
-            },
-          });
+          for (let attempt = 0; ; attempt++) {
+            const epoch = feed.cursor().epoch;
+            const start = cursor(thread);
+            const active = !request.before && !request.at && turn();
+            const finish = attempt === 1 && active ? feed.finishRead(active) : undefined;
+            const completes = () => !!active && turn() === active && journal.completionsOnly(thread, start, active);
+            try {
+              const result = await readOwnerWindow(ownerCapabilities(registry).history.windows, request, signal, {
+                session: link.signal,
+                current() {
+                  if (ingress(viewer) !== link || !visible(viewer, thread) || group.all.get(id) !== feed
+                    || (link.receiveScopes & 3n) !== 3n) return;
+                  // Name the cut we actually read. A later completion must
+                  // never make a continuation valid for the new revision.
+                  const value = finish && completes() ? start : cursor(thread);
+                  const currentEpoch = feed.cursor().epoch;
+                  const revision = String(value.epoch) + "/" + value.seq + "/" + (currentEpoch === finish?.epoch ? epoch : currentEpoch);
+                  return { subject: viewer, generation: String(link.receiveScopes), projection: "transcript", revision };
+                },
+                join(rows) {
+                  if (feed.cursor().epoch !== (finish?.epoch ?? epoch)) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+                  return feed.join(rows, turn());
+                },
+              });
+              if (!attempt && !result.ok && result.error.code === E.ERR_CURSOR_EXPIRED && !signal.aborted
+                && !link.signal.aborted && cursor(thread).seq !== start.seq && completes()) continue;
+              return result;
+            } finally {
+              finish?.release();
+            }
+          }
         } finally {
           release();
         }
@@ -385,15 +400,32 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           for (let attempt = 0; ; attempt++) {
             const snapshot = feed.cursor();
             const historyBefore = { ...cursor(thread) };
-            const live = !selection?.beforeTurnId && !selection?.gap
-              && Boolean(registry.getActiveTurnForThread?.({ backend: thread.backend, threadId: thread.threadId }));
+            const key = { backend: thread.backend, threadId: thread.threadId };
+            const active = registry.getActiveTurnForThread?.(key)?.turnId;
+            const continuation = selection?.beforeTurnId || selection?.gap;
+            const live = !!active && !continuation;
+            const finish = attempt === maxLiveRetries && latestLimit && live ? feed.finishRead(active) : undefined;
+            const completes = (since: ReplayCursor) => !!active && journal.completionsOnly(thread, since, active)
+              && registry.getActiveTurnForThread?.(key)?.turnId === active;
+            const cut = continuation && feed.lastCut;
+            const retained = cut && cut.active === active && cut.cursor.epoch === snapshot.epoch && completes(cut.history)
+              ? { snapshot: cut.history, snapshotId: cut.snapshotId } : undefined;
+            const options = finish ? { ...selection, completing: () => completes(historyBefore) }
+              : retained ? { ...selection, retained } : selection;
             const edge = feed.liveEdge?.epoch === snapshot.epoch && feed.liveEdge.turnId === selection?.beforeTurnId
               ? feed.liveEdge : undefined;
             let result: HistorySnapshot | undefined;
             try {
               result = edge
                 ? await source.capture(thread, signal, latestLimit && latestLimit + 1, { ...selection, beforeTurnId: undefined })
-                : await source.capture(thread, signal, latestLimit, selection);
+                : await source.capture(thread, signal, latestLimit, options);
+              if (result) {
+                const latest = cursor(thread);
+                const fromCut = retained && cut === feed.lastCut && retained.snapshotId === result.snapshotId
+                  && retained.snapshot.epoch === result.snapshot.epoch && retained.snapshot.seq === result.snapshot.seq;
+                if (latest.epoch !== result.snapshot.epoch || (latest.seq !== result.snapshot.seq
+                  && !((finish || fromCut) && completes(result.snapshot)))) throw new CommandError(E.ERR_CONFLICT);
+              }
             } catch (error) {
               const isConflict = error instanceof Error && "code" in error && error.code === E.ERR_CONFLICT;
               const historyAfter = cursor(thread);
@@ -406,11 +438,13 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
                 continue;
               }
               throw error;
+            } finally {
+              finish?.release();
             }
             signal.throwIfAborted();
             if (link.signal.aborted || ingress(viewer) !== link || group.all.get(id) !== feed || !result
               || !visible(viewer, thread) || !isAppServerBackendKind(thread.backend)) return;
-            if (feed.cursor().epoch !== snapshot.epoch) {
+            if (feed.cursor().epoch !== (finish?.epoch ?? snapshot.epoch)) {
               if (live && attempt < maxLiveRetries && !signal.aborted) continue;
               throw new CommandError(E.ERR_CURSOR_EXPIRED);
             }
@@ -433,9 +467,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
             // Re-read the active turn after source.capture so a turn that ended
             // while reading is never resurrected in the thread feed.
             const currentActive = registry.getActiveTurnForThread?.({ backend: thread.backend, threadId: thread.threadId })?.turnId;
-            const joined = feed.capture(result, currentActive);
+            const joined = feed.capture(result, currentActive, result.snapshot.seq !== cursor(thread).seq);
             if (!selection?.gap) {
-              feed.lastCut = { cursor: { ...joined.snapshot }, history: { ...result.snapshot } };
+              feed.lastCut = { cursor: { ...joined.snapshot }, history: { ...result.snapshot }, snapshotId: result.snapshotId, active: currentActive };
             }
             if (result.length && joined.length > result.length) {
               feed.liveEdge = { epoch: joined.snapshot.epoch, turnId: joined.at(result.length).turnId,

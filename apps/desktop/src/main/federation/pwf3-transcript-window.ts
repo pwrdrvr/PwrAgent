@@ -6,7 +6,7 @@ import type { ReplayCursor } from "@pwragent/shared/contracts/pwf3-registry";
 import { historySegments, type HistorySegment, type HistorySnapshot } from "../app-server/pwf3-history-projection";
 
 type Pending = { itemId: string };
-type Item = { offset: number; chunks?: string[]; prefix?: "missing" | "recovered"; finished?: true; seeded?: true };
+type Item = { offset: number; chunks?: string[]; prefix?: "missing" | "recovered"; finished?: true; seeded?: true | "provisional" };
 
 // A provider page may contain some, all or none of the dirty run. Expose
 // only committed bytes. The very next log record then starts at precisely
@@ -109,9 +109,9 @@ export class TranscriptWindow {
     }
   }
 
-  private seed(id: string, text: string) {
+  private seed(id: string, text: string, provisional = false) {
     this.store(id, text);
-    this.items.get(id)!.seeded = true;
+    this.items.get(id)!.seeded = provisional ? "provisional" : true;
   }
 
   // A viewport contains only the newest owner rows. A provider-only
@@ -164,7 +164,7 @@ export class TranscriptWindow {
     return joined ?? rows;
   }
 
-  capture(view: HistorySnapshot, snapshot: ReplayCursor, turnId?: string, pending?: Pending): HistorySnapshot {
+  capture(view: HistorySnapshot, snapshot: ReplayCursor, turnId?: string, pending?: Pending, provisional = false): HistorySnapshot {
     if (!turnId) return { ...view, snapshot };
     this.checkPrefix(pending);
     const position = view.indexOf(turnId);
@@ -179,10 +179,14 @@ export class TranscriptWindow {
       parts.push(item.content);
       provider.set(item.itemId, parts);
     }
-    // A first read can join an already-running turn. Seed its byte offsets
-    // exactly once. Subsequent reads never advance a live cursor.
+    // A completion can overtake the last provider read. Treat those
+    // draft offsets as provisional until the next observation. A pending
+    // or committed delta always owns its offset, even on a lagging page.
+    for (const [id, item] of this.items) {
+      if (item.seeded === "provisional" && id !== pending?.itemId) this.complete(id);
+    }
     for (const [id, parts] of provider) {
-      if (!this.items.has(id)) this.seed(id, pending?.itemId === id ? "" : parts.join(""));
+      if (!this.items.has(id)) this.seed(id, pending?.itemId === id ? "" : parts.join(""), provisional);
     }
     this.anchored = true;
 

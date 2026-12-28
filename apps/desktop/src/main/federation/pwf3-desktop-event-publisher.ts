@@ -247,6 +247,7 @@ export function createDesktopEventPublisher({
     let ended: string | undefined;
     let lastMidTurnRotateAt: number | undefined;
     let pendingMidTurnRotate = false;
+    let finishing: { readers: number; completions: number; published: boolean; epoch: bigint } | undefined;
     let pendingMidTurnTimer: ReturnType<typeof setTimeout> | undefined;
     let closed = false;
     const admitted = "pending:" + scope.threadId;
@@ -256,6 +257,7 @@ export function createDesktopEventPublisher({
         pendingMidTurnTimer = undefined;
       }
       pendingMidTurnRotate = false;
+      finishing = undefined;
     }
     function rotateImmediate() {
       clearPendingMidTurnRotate();
@@ -278,16 +280,54 @@ export function createDesktopEventPublisher({
         return;
       }
       pendingMidTurnRotate = true;
-      if (pendingMidTurnTimer === undefined) {
-        const delay = Math.max(1, midTurnRotateCoalesceMs - elapsed);
-        pendingMidTurnTimer = setTimeout(() => {
-          pendingMidTurnTimer = undefined;
-          if (closed || disposed || signal.aborted || !pendingMidTurnRotate) return;
-          pendingMidTurnRotate = false;
-          lastMidTurnRotateAt = Date.now();
-          log.rotate();
-        }, delay);
-      }
+      if (pendingMidTurnTimer === undefined) scheduleRotation(midTurnRotateCoalesceMs - elapsed);
+    }
+    function scheduleRotation(delay: number) {
+      pendingMidTurnTimer = setTimeout(() => {
+        pendingMidTurnTimer = undefined;
+        if (closed || disposed || signal.aborted || !pendingMidTurnRotate) return;
+        const group = finishing;
+        if (group && !group.published) return;
+        pendingMidTurnRotate = false;
+        lastMidTurnRotateAt = Date.now();
+        log.rotate();
+        // Later readers cannot postpone this refresh indefinitely. Only
+        // this scheduled rotation can carry a still-running cut across it.
+        if (group && group === finishing) {
+          group.epoch = log.current.epoch;
+          group.published = false;
+          if (!group.readers) finishing = undefined;
+        }
+      }, Math.max(1, delay));
+    }
+    // A read that already lost one race gets one provider cut. Completions
+    // still update the journal and text offsets. Coalesce the invalidation
+    // *after* that cut so followers must fetch the remaining tool rows.
+    // A replacement, rewind or turn end still invalidates synchronously.
+    function finishRead(turn: string) {
+      if (closed || disposed || signal.aborted || ended === turn) return;
+      // The registry may have admitted this writer before turn/started.
+      active ??= turn;
+      if (active !== turn) return;
+      const group = finishing ??= { readers: 0, completions: 0, published: false, epoch: log.current.epoch };
+      const before = group.completions;
+      group.readers++;
+      return {
+        get epoch() { return group.epoch; },
+        release() {
+          if (finishing !== group || closed || disposed || signal.aborted) return;
+          group.readers--;
+          if (before !== group.completions) pendingMidTurnRotate = true;
+          if (!pendingMidTurnRotate) {
+            if (!group.readers) finishing = undefined;
+            return;
+          }
+          if (group.published) return;
+          group.published = true;
+          if (pendingMidTurnTimer !== undefined) clearTimeout(pendingMidTurnTimer);
+          scheduleRotation(midTurnRotateCoalesceMs);
+        },
+      };
     }
     function start(turnId: string) {
       const rotate = pendingMidTurnRotate;
@@ -391,6 +431,11 @@ export function createDesktopEventPublisher({
             return;
           }
           window.complete(item.id, text);
+          if (finishing && active && active === turnId) {
+            finishing.completions++;
+            pendingMidTurnRotate = true;
+            return;
+          }
           if (text !== undefined) return rotateImmediate();
           return rotateMidTurn();
         }
@@ -459,15 +504,16 @@ export function createDesktopEventPublisher({
     }
     return {
       ...registration,
+      finishRead,
       join(rows: readonly TailRow[], turnId?: string) {
         const { current, pending } = writer(turnId);
         const snapshot = log.current;
         return { entries: current ? window.join(rows, current, pending) : rows, snapshot, working: !!current,
           cut: String(snapshot.epoch) + "/" + snapshot.seq };
       },
-      capture(view: HistorySnapshot, turnId?: string) {
+      capture(view: HistorySnapshot, turnId?: string, provisional = false) {
         const { current, pending } = writer(turnId);
-        return window.capture(view, log.current, current, pending);
+        return window.capture(view, log.current, current, pending, provisional);
       },
     };
   }

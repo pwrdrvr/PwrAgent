@@ -66,26 +66,53 @@ async function pending<T>(read: Promise<T>, signal: AbortSignal) {
 // A history lookup and its continuations can race other RPCs on a cold
 // index. Share the provider walk, but let each caller cancel independently.
 function concurrentCaptures() {
+  type Result = Promise<HistorySnapshot | undefined>;
+  type Build = (signal: AbortSignal, limit?: number) => Result;
   const active = new Map<string, {
     controller: AbortController;
-    result: Promise<HistorySnapshot | undefined>;
+    result: Result;
     readers: number;
+    limit?: number;
+    pending?: Array<{ signal: AbortSignal; limit: number }>;
   }>();
-  return async (key: string, signal: AbortSignal, limit: number | undefined, build: (signal: AbortSignal) => Promise<HistorySnapshot | undefined>) => {
+  return async function share(key: string, signal: AbortSignal, limit: number | undefined, build: Build, live = false): Result {
     // A whole-history capture already in progress satisfies a smaller read.
-    if (limit && !active.has(key)) key += ":" + limit;
-    let entry = active.get(key);
+    const id = !limit || active.has(key) ? key : key + (live ? ":live" : ":" + limit);
+    let entry = active.get(id);
+    if (entry?.limit && limit && limit > entry.limit && !entry.pending) entry = undefined;
     if (!entry) {
       const controller = new AbortController();
-      entry = { controller, result: build(controller.signal), readers: 0 };
-      active.set(key, entry);
+      // A subscription and an open window can request different depths
+      // in the same turn of the event loop. Take one cut at the larger
+      // requested depth. Each projection still enforces its own limit.
+      const pending = live ? new Array<{ signal: AbortSignal; limit: number }>() : undefined;
+      const group = { controller, readers: 0, limit, pending };
+      const result = pending ? new Promise<void>(resolve => process.nextTick(resolve)).then(() => {
+        group.pending = undefined;
+        let depth = 0;
+        for (const reader of pending) if (!reader.signal.aborted) depth = Math.max(depth, reader.limit);
+        if (!depth) return;
+        group.limit = depth;
+        return build(controller.signal, depth);
+      }) : build(controller.signal, limit);
+      entry = Object.assign(group, { result });
+      active.set(id, entry);
     }
     entry.readers++;
+    if (limit) entry.pending?.push({ signal, limit });
     try {
       return await pending(entry.result, signal);
+    } catch (error) {
+      // A wide read can exceed the budget solely because of older rows
+      // the smaller reader never requested. Try its own bound once.
+      if (live && limit && entry.limit && limit < entry.limit && !signal.aborted && error instanceof Error
+        && "code" in error && (error.code === E.ERR_ITEM_TOO_LARGE || error.code === E.ERR_OVERLOADED_BUSY)) {
+        return share(key, signal, limit, build);
+      }
+      throw error;
     } finally {
       if (--entry.readers === 0) {
-        active.delete(key);
+        if (active.get(id) === entry) active.delete(id);
         entry.controller.abort();
       }
     }
@@ -106,6 +133,7 @@ interface Cached {
   scope: string;
   view: HistorySnapshot;
   adjacent?: string;
+  discarded: boolean;
   pendingNotes: AppServerThreadEntry[];
   bytes: number;
   expires: number;
@@ -165,7 +193,10 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
           for (const [id, cached] of cache) {
             if (cached.scope !== scope) continue;
             const previous = cached.view.snapshot;
-            if (previous.epoch !== snapshot.epoch || previous.seq !== snapshot.seq || cached.expires <= Date.now()) {
+            const cut = selection?.retained;
+            const same = previous.epoch === snapshot.epoch && previous.seq === snapshot.seq;
+            if (cached.expires <= Date.now() || (!same && (!cut || cut.snapshotId !== cached.view.snapshotId
+              || cut.snapshot.epoch !== previous.epoch || cut.snapshot.seq !== previous.seq))) {
               remove(id);
               continue;
             }
@@ -178,13 +209,24 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
               if (history) countHistory("capture.cached");
               return cached.view;
             }
+            // Never splice old and new provider positions, or walk past
+            // a discarded lookbehind row when extending a suffix.
+            if (!same || cached.discarded) continue;
             if (!suffix || index > end) {
               suffix = cached;
               end = index;
             }
           }
         }
-        const build = async (signal: AbortSignal) => {
+        const current = () => {
+          const latest = options.cursor(thread);
+          return latest.epoch === snapshot.epoch && (latest.seq === snapshot.seq
+            || (live && history && limit !== undefined && selection?.completing?.()));
+        };
+        const build = async (signal: AbortSignal, depth = limit) => {
+          signal.throwIfAborted();
+          if (!visible() || (media && !media.canRead(viewer, thread))) return;
+          if (!current()) conflict();
           if (live && history) countHistory("capture.live");
           let reserved = 0;
           const reserve = (row: AppServerThreadEntry) => {
@@ -199,18 +241,18 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
           };
           try {
             return await read({ backend, threadId }, snapshot, signal, visible, media,
-              scope, key, limit, selection, suffix, end, reserve);
+              scope, key, depth, selection, suffix, end, reserve, current);
           } finally {
             inFlight -= reserved;
           }
         };
         try {
           if (!key) return await build(signal);
-          const result = await share(JSON.stringify([key, String(snapshot.epoch), String(snapshot.seq)]), signal, limit, build);
+          const group = JSON.stringify([key, String(snapshot.epoch), String(snapshot.seq), !!selection?.completing]);
+          const result = await share(group, signal, limit, build, live && history && !!limit && !!selection?.desktop);
           signal.throwIfAborted();
           if (!visible() || (media && !media.canRead(viewer, thread))) return;
-          const latest = options.cursor(thread);
-          if (snapshot.epoch !== latest.epoch || snapshot.seq !== latest.seq) conflict();
+          if (!current()) conflict();
           return result;
         } catch (error) {
           const isConflict = error instanceof Error && "code" in error && error.code === E.ERR_CONFLICT;
@@ -230,7 +272,7 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
     async function read(thread: { backend: AppServerBackendKind; threadId: string }, snapshot: ReplayCursor,
       signal: AbortSignal, visible: () => boolean, media: Options["media"], scope: string,
       key: string | undefined, limit: number | undefined, selection: HistorySelection | undefined,
-      suffix: Cached | undefined, end: number, reserve: (row: AppServerThreadEntry) => void) {
+      suffix: Cached | undefined, end: number, reserve: (row: AppServerThreadEntry) => void, current: () => boolean | undefined) {
       const { backend, threadId } = thread;
       const anchor = selection?.beforeTurnId;
       let expires = Math.min(Date.now() + 300000, suffix?.expires ?? Infinity);
@@ -296,8 +338,7 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
         }
         signal.throwIfAborted();
         if (!visible() || page.backend !== backend || page.threadId !== threadId) return;
-        const current = options.cursor(thread);
-        if (current.epoch !== snapshot.epoch || current.seq !== snapshot.seq) conflict();
+        if (!current()) conflict();
         const { entries, messages, pagination } = page.replay;
         if (limit) countHistory("provider.rows", entries.length || messages.length);
         for (let i = (entries.length || messages.length) - 1; i >= 0; i--) {
@@ -374,8 +415,7 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
       }
       signal.throwIfAborted();
       if (!visible() || (media && !media.canRead(viewer, thread))) return;
-      const current = options.cursor(thread);
-      if (current.epoch !== snapshot.epoch || current.seq !== snapshot.seq) conflict();
+      if (!current()) conflict();
       const positions = new Map<string, number>();
       const digest = createHash("sha256");
       let bytes = 0;
@@ -439,10 +479,10 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
         indexOf: (turnId: string) => positions.get(turnId) ?? -1,
         at: (index: number) => turns[index]!,
       };
-      if (key && !discarded && bytes <= budget) {
+      if (key && bytes <= budget) {
         remove(key);
         while (retained + bytes > budget || cache.size >= 16) remove(cache.keys().next().value!);
-        cache.set(key, { scope, view, adjacent, pendingNotes, edge, bytes, expires });
+        cache.set(key, { scope, view, adjacent, pendingNotes: discarded ? [] : pendingNotes, edge, bytes, expires, discarded });
         retained += bytes;
       }
       return view;

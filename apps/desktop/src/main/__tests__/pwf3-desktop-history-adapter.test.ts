@@ -428,3 +428,34 @@ it("emits the cross-language desktop window, keeping message text outside its en
   const example = vectors({ encodeCbor, decodeCbor }, revision).find(v => v.name === "thread.history.window")!;
   expect(encodeCbor(encodeValue(historyWindow, result.value))).toEqual(encodeCbor(encodeValue(example.schema, example.expected)));
 });
+
+it("keeps a small live read available when only a wider sibling exceeds the budget", async () => {
+  const page = response("latest");
+  page.replay.entries.unshift({ type: "message", id: "huge", turn: { id: "prior" }, role: "user",
+    text: "x".repeat(16 * 1024 * 1024) });
+  const readThread = vi.fn(async () => page);
+  const owner = createDesktopHistoryAdapter({
+    registry: { readThread, getActiveTurnForThread: () => ({ ...thread, turnId: "latest" }) },
+    cursor: () => ({ epoch: 1n, seq: 0n }), visible: () => true,
+  })("viewer")!;
+  const history = new HistoryProjection(owner.capture);
+  const [small, wide] = await Promise.all([1, 2].map(limit => history.read({ thread, limit, desktop: true }, signal)));
+  expect(small).toMatchObject({ ok: true, value: { turns: [{ turnId: "latest" }] } });
+  expect(wide).toMatchObject({ ok: false, error: { code: E.ERR_ITEM_TOO_LARGE } });
+  expect(readThread.mock.calls.length).toBeLessThanOrEqual(2);
+});
+
+it("drops withdrawn demand before choosing the shared live depth", async () => {
+  const readThread = vi.fn(async (_: { limit?: number }) => response("latest"));
+  const owner = createDesktopHistoryAdapter({
+    registry: { readThread, getActiveTurnForThread: () => ({ ...thread, turnId: "latest" }) },
+    cursor: () => ({ epoch: 1n, seq: 0n }), visible: () => true,
+  })("viewer")!;
+  const abort = new AbortController();
+  const abandoned = owner.capture(thread, abort.signal, 150, { desktop: true });
+  const small = owner.capture(thread, signal, 1, { desktop: true });
+  abort.abort();
+  await expect(abandoned).rejects.toBe(abort.signal.reason);
+  expect((await small)?.length).toBe(1);
+  expect(readThread.mock.calls.map(([request]) => request.limit)).toEqual([2]);
+});
