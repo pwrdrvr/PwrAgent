@@ -623,6 +623,28 @@ enough, the platform reports errored ("Waiting for the previous connection
 to shut down") and starts by itself once the earlier adapter is down. A
 start that never settles keeps the platform closed.
 
+A start that failed because the network or the provider was unavailable is
+repeated for as long as the platform stays switched on: after 5, 10, 20 and
+40 seconds, then every minute, or later when the provider named a longer
+wait. The platform reports `errored` with a `reconnecting` degradation reason
+that carries `nextAttemptAt`. Switching the platform or messaging off, saving
+settings, losing the messaging lease and quitting all cancel the wait. The
+renderer's `online` event ends it early.
+
+`isTransientMessagingConnectionError` in `@pwragent/messaging-interface`
+decides which failures qualify, and anything it cannot read does not. A
+rejected credential or an identity mismatch stays down until the operator
+acts. An adapter that replaces the original error, for example to keep a
+token out of it, throws `MessagingConnectionError` for an outage. An error
+built from a response keeps its HTTP status. A start that ran past its
+deadline counts as an outage.
+
+`onRuntimeError` never triggers a restart. The adapter owns reconnecting after
+it has started, and reports a fatal exit there. Telegram's polling loop
+retries network failures itself and exits only for a revoked token (401) or
+another process polling the same bot (409). Starting again after a 409 would
+make the two take the bot from each other in turn.
+
 So every adapter must:
 
 - check after each await in `start()` whether `stop()` ran meanwhile, and
@@ -720,7 +742,8 @@ event kind and rejection reason, never actor or conversation identifiers.
 
 The runtime reports a platform as `degraded` while a rate-limit or reconnect
 reason is active. `degraded` means connected but constrained. Fatal startup or
-runtime failures still report `errored`.
+runtime failures still report `errored`, with a `reconnecting` reason while
+the runtime plans another start.
 
 Workspace handoff is expressed with the same generic status, single-select,
 confirmation, and error intents as other messaging workflows. Adapters should

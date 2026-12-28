@@ -645,9 +645,14 @@ it.each([false, true])("returns only owner-observed application, capture, load a
   };
   const platforms = [{ platform: "slack", health: "degraded", changedAt: 24, degradationReasons: [
     { key: "warning", kind: "rate-limited", startedAt: 20, expiresAt: 85, retryAfterMs: 45 },
+  ] }, { platform: "telegram", health: "errored", changedAt: 25, degradationReasons: [
+    { key: "start", kind: "reconnecting", startedAt: 20, attemptCount: 3 },
   ] }];
+  // The planned time stays on the owner: no released viewer has a key for it.
+  const observed = structuredClone(platforms);
+  Object.assign(observed[1].degradationReasons[0], { nextAttemptAt: 60 });
   Object.assign(owner.desktop.admin!, { readApplications: async () => snapshot, getLoadStatus: async () => load });
-  Object.assign(owner.desktop, { messagingPlatforms: async () => platforms });
+  Object.assign(owner.desktop, { messagingPlatforms: async () => observed });
   Object.assign(owner.desktop.backend, { readPwrSnapConnectionStatus: async () => capture });
   expect(await backend.getLoadStatus()).toEqual(load);
   expect(await backend.readApplications()).toEqual(snapshot);

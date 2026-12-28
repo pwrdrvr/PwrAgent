@@ -1,3 +1,4 @@
+import { isTransientMessagingConnectionError } from "@pwragent/messaging-interface";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
 import { Client4, ClientError, type WebSocketClient } from "@mattermost/client";
@@ -294,5 +295,17 @@ describe("installMattermostRateLimitInterceptor", () => {
       ),
       { numRuns: 100 },
     );
+  });
+
+  it("keeps the HTTP status of a proxy that answers for a stopped server", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("<h1>Bad Gateway</h1>", {
+      headers: { "content-type": "text/html" }, status: 502,
+    })));
+    const client = new Client4();
+    client.setUrl(config.serverUrl);
+    installMattermostRateLimitInterceptor(client, () => NOW);
+    const failure = await client.getMe().catch((error: unknown) => error);
+    expect(isTransientMessagingConnectionError(failure)).toBe(true);
+    vi.unstubAllGlobals();
   });
 });

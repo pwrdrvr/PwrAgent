@@ -10,6 +10,7 @@ import type {
   MessagingPlatformActivitySummary,
   MessagingPlatformHealth,
   MessagingPlatformStatus,
+  MessagingReconnectingDegradationReason,
 } from "@pwragent/shared/contracts/messaging";
 import {
   formatMessagingPlatformName,
@@ -25,6 +26,7 @@ import { useFederationPeerConnectivity } from "../../lib/useFederationPeerConnec
 import { messagingAcknowledgmentPatch } from "../settings/guided-setup/messaging-acknowledgment";
 import { SettingsIcon } from "../../icons/SettingsIcon";
 import { useMessagingPlatformStatuses } from "./useMessagingPlatformStatuses";
+import { plannedReconnect } from "../../lib/messaging-platform-reconnect";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { statusPulseRef } from "../../lib/status-pulse";
 
@@ -608,7 +610,9 @@ function PlatformGlyph(props: {
 }) {
   const { status, active, forcedOff = false } = props;
   const Icon = MESSAGING_PLATFORM_ICONS[status.platform];
-  const effectiveHealth = forcedOff ? "suspended" : status.health;
+  const effectiveHealth = forcedOff
+    ? "suspended"
+    : plannedReconnect(status) ? "degraded" : status.health;
   const blink = !forcedOff && (active || isConnecting(status));
   return (
     <span
@@ -665,7 +669,7 @@ function PlatformStatusRow(props: {
     : platformEnabled === false ? "Off" : platformHealthLabel(status);
   const stateHealth = forcedOff || platformEnabled === false
     ? "suspended"
-    : status.health;
+    : plannedReconnect(status) ? "degraded" : status.health;
   const subline = forcedOff
     ? props.disabledReason ?? "Globally disabled"
     : formatPlatformSubline(status, now);
@@ -679,7 +683,7 @@ function PlatformStatusRow(props: {
       : undefined,
     ...formatPlatformActivity(props.activity, now),
     status.reason !== subline ? status.reason : undefined,
-    ...formatDegradationReasons(status.degradationReasons ?? [], now),
+    ...formatPlatformReasons(status, now),
   ]
     .filter((line): line is string => Boolean(line));
 
@@ -869,6 +873,7 @@ function isConnecting(status: DisplayPlatformStatus): boolean {
 }
 
 function platformHealthLabel(status: DisplayPlatformStatus): string {
+  if (plannedReconnect(status)) return "Reconnecting";
   return status.health === "unknown" && status.runtimeStatusMissing
     ? "Status unavailable"
     : HEALTH_LABEL[status.health];
@@ -912,10 +917,13 @@ function buildStatusSummary(
   if (!messagingOn) {
     return `${statuses.length} configured platform${statuses.length === 1 ? "" : "s"} off`;
   }
+  const reconnecting = statuses.filter((status) => plannedReconnect(status)).length;
+  const errored = counts.errored - reconnecting;
   const parts = [
     counts.enabled > 0 ? `${counts.enabled} online` : undefined,
     counts.degraded > 0 ? `${counts.degraded} degraded` : undefined,
-    counts.errored > 0 ? `${counts.errored} errored` : undefined,
+    reconnecting > 0 ? `${reconnecting} reconnecting` : undefined,
+    errored > 0 ? `${errored} errored` : undefined,
     counts.suspended > 0 ? `${counts.suspended} suspended` : undefined,
     statuses.some(isConnecting) ? "Connecting" : undefined,
     statuses.some((status) => status.health === "unknown" && status.runtimeStatusMissing)
@@ -941,6 +949,8 @@ function formatPlatformSubline(
       ? formatDegradationReason(firstReason, now)
       : status.reason ?? "Temporarily constrained";
   }
+  const reconnect = plannedReconnect(status);
+  if (reconnect) return formatPlannedReconnect(reconnect, now);
   if (status.health === "errored") {
     return status.reason ?? "Connection error";
   }
@@ -948,6 +958,29 @@ function formatPlatformSubline(
     return status.reason ?? "Configured, currently suspended";
   }
   return status.runtimeStatusMissing ? "No runtime status reported" : "Connecting";
+}
+
+/** The reasons below a platform's first line, which names a planned retry. */
+function formatPlatformReasons(status: DisplayPlatformStatus, now: number): string[] {
+  const reconnect = plannedReconnect(status);
+  const reasons = (status.degradationReasons ?? []).filter((reason) => reason !== reconnect);
+  return [
+    ...(reconnect
+      ? [`Down since ${formatClockTime(reconnect.startedAt)}${formatAttempt(reconnect.attemptCount)}`]
+      : []),
+    ...formatDegradationReasons(reasons, now),
+  ];
+}
+
+function formatPlannedReconnect(
+  reason: MessagingReconnectingDegradationReason,
+  now: number,
+): string {
+  // Another machine's status names no time: its clock is not this one.
+  if (reason.nextAttemptAt === undefined) return "Reconnecting";
+  return reason.nextAttemptAt > now
+    ? `Reconnecting, next try in ${formatRemaining(reason.nextAttemptAt, now)}`
+    : "Reconnecting now";
 }
 
 function formatDegradationReasons(

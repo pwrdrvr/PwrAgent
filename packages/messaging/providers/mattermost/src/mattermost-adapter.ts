@@ -204,7 +204,8 @@ export function installMattermostRateLimitInterceptor(
     throw new ClientError(client.getUrl(), {
       message: data.message || "",
       server_error_id: data.id,
-      status_code: data.status_code,
+      // A proxy in front of a stopped server answers without a JSON status.
+      status_code: data.status_code ?? result.response.status,
       detailed_error: data.detailed_error,
       url,
     });

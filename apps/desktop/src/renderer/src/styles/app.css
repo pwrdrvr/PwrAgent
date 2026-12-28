@@ -4155,6 +4155,12 @@ textarea,
   font-size: calc(10px + var(--menu-text-offset));
 }
 
+/* `.settings-switch` aligns itself to the start. Under a label wider than the
+   switch, that puts it out of line with the other rows. */
+.messaging-status-popover__row-actions .messaging-status-popover__platform-switch {
+  align-self: flex-end;
+}
+
 .messaging-status-popover__activity {
   width: 100%;
   padding: 10px 12px 4px;

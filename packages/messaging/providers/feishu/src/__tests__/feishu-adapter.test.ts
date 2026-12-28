@@ -1,3 +1,4 @@
+import { isTransientMessagingConnectionError } from "@pwragent/messaging-interface";
 import { createCipheriv, createHash } from "node:crypto";
 import { IncomingMessage, ServerResponse } from "node:http";
 import { Socket, type AddressInfo } from "node:net";
@@ -1095,6 +1096,16 @@ describe("FeishuAdapter", () => {
         resourceType: "image",
       },
     ]);
+  });
+
+  it.each([
+    ["a gateway error page", () => new Response("<h1>Bad Gateway</h1>", { status: 502 }), true],
+    ["a refused app secret", () => Response.json({ code: 10014, msg: "app secret invalid" }), false],
+  ])("tells %s apart when it reads the bot", async (_name, answer, transient) => {
+    vi.stubGlobal("fetch", vi.fn(async () => answer()));
+    const failure = await createFeishuApi(baseConfig).getBotInfo().catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(Error);
+    expect(isTransientMessagingConnectionError(failure)).toBe(transient);
   });
 
   it("calls the Feishu message resource endpoint with type when downloading", async () => {

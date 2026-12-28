@@ -586,6 +586,18 @@ function queueProgress(registry: Registry, update: DomainDispatcher["receipts"][
 
 // Desktop services can explicitly set optional fields to undefined. Wire
 // structs require omission, and must still reject undeclared fields.
+/**
+ * The wire has no key for the planned time, and a viewer on an older build
+ * would refuse the whole reply over one. It still reads "Reconnecting".
+ */
+function withoutNextAttempt(status: MessagingPlatformStatus): MessagingPlatformStatus {
+  return {
+    ...status,
+    degradationReasons: status.degradationReasons?.map((reason) =>
+      reason.kind === "reconnecting" ? { ...reason, nextAttemptAt: undefined } : reason),
+  };
+}
+
 export function omitUndefinedFields<T extends object>(result: T): T {
   const copy = structuredClone(result);
   function omit(value: object) {
@@ -1382,7 +1394,7 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
   if (options.messagingPlatforms) {
     const platforms = options.messagingPlatforms;
     reads.messagingPlatforms = async selector => selector.observation
-      ? { items: [], platforms: omitUndefinedFields(await platforms()) }
+      ? { items: [], platforms: omitUndefinedFields((await platforms()).map(withoutNextAttempt)) }
       : page((await platforms()).map(({ platform, health, changedAt }) => ({
         id: platform, status: health, revision: revision([platform, health, changedAt]),
       })), selector);

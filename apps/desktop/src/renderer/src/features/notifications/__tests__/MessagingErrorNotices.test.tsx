@@ -12,6 +12,32 @@ afterEach(() => {
 });
 
 describe("MessagingErrorNotices", () => {
+  it("raises a notice only once a platform is no longer trying to reconnect", async () => {
+    let emitStatus: ((event: MessagingPlatformStatusEvent) => void) | undefined;
+    render(
+      <MessagingErrorNotices
+        desktopApi={{
+          onMessagingPlatformStatusEvent: (listener) => {
+            emitStatus = listener;
+            return () => undefined;
+          },
+        }}
+      />,
+    );
+    const failed = {
+      kind: "health-changed", platform: "telegram", health: "errored", at: 1, reason: "offline",
+    } as const;
+    act(() => emitStatus?.({
+      ...failed,
+      degradationReasons: [{
+        key: "telegram:reconnecting:start", kind: "reconnecting", startedAt: 1, nextAttemptAt: 5_001,
+      }],
+    }));
+    expect(screen.queryByText("Telegram messaging failed")).not.toBeInTheDocument();
+    act(() => emitStatus?.({ ...failed, at: 2, reason: "token revoked", degradationReasons: [] }));
+    expect(await screen.findByText("Telegram messaging failed")).toBeInTheDocument();
+  });
+
   it("publishes notice changes to a shared stack without rendering duplicates", async () => {
     let emitStatus: ((event: MessagingPlatformStatusEvent) => void) | undefined;
     const onNoticeChanged = vi.fn();
