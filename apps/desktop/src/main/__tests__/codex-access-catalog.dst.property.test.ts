@@ -202,6 +202,10 @@ it("keeps the account's catalog when the hourly read finds no network", () => re
   online: true, account: "eligible", commands: [{ kind: "network", up: false }, { kind: "wait", minutes: 61 }],
 }));
 
+it("keeps the account's catalog when a Settings refresh finds no network", () => replay({
+  online: true, account: "eligible", commands: [{ kind: "network", up: false }, { kind: "settingsRefresh" }],
+}));
+
 it("lets only the signed-in account's own catalog refuse a saved program", async () => {
   await fc.assert(fc.asyncProperty(scenario, replay), { numRuns: dstRunCount(5) });
 });
