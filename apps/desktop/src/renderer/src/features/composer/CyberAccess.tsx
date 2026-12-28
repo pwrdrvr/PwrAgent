@@ -162,9 +162,10 @@ export function useAccessReset(
     <AccessNotice
       delayed={Boolean(current)}
       title={`${cyberLabel(program)} unavailable`}
-      detail={enrollment
+      detail={(enrollment
         ? `This thread uses ${cyberLabel(program)}, but the signed-in account doesn’t have access to it.`
-        : `This thread uses ${cyberLabel(program)}, but ${label} doesn’t offer it. Turn it off, or choose another model below.`}
+        : `This thread uses ${cyberLabel(program)}, but ${label} doesn’t offer it.`)
+        + (!reset ? "" : enrollment ? " Turn it off to send." : " Turn it off to send, or choose another model below.")}
       action={reset ? { label: `Turn off ${cyberLabel(program)}`, run: reset } : undefined}
     />
   ) : current && program === undefined ? (

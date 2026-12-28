@@ -14,7 +14,6 @@ const hour = 60 * minute;
 // Rows from an account's own catalog name its access programs. Codex's
 // built-in list, its answer before it has fetched one, names none.
 const eligible = { cyber: ["standard" as const, "daybreakBlue" as const], daybreakAvailability: "available" as const };
-const ineligible = { cyber: ["standard" as const], daybreakAvailability: "enrollmentRequired" as const };
 const sol = { id: "gpt-6.2-sol", current: true, reasoningEfforts: ["medium", "high"], availableAccessPrograms: eligible };
 // Contrived catalog row, not an observation of Astra on Codex 0.177.0.
 const astra = {
