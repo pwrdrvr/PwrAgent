@@ -236,16 +236,21 @@ export class McpGatewayToolService {
           let connectionTimer: ReturnType<typeof setTimeout> | undefined;
           try {
             await this.requireSelected(connectionId, context, signal);
+            const now = Date.now();
             const connectionDeadlineAt = boundPerConnection
-              ? Math.min(deadlineAt, Date.now() + perConnectionTimeoutMs)
+              ? Math.min(deadlineAt, now + perConnectionTimeoutMs)
               : deadlineAt;
             let connectionSignal = signal;
             if (boundPerConnection) {
+              const remainingMs = Math.max(0, connectionDeadlineAt - now);
+              const cappedByMultiSearch = now + perConnectionTimeoutMs <= deadlineAt;
               const controller = new AbortController();
-              const timeoutMs = Math.max(1, connectionDeadlineAt - Date.now() + MCP_DISCOVERY_RESPONSE_GRACE_MS);
+              const timeoutMs = Math.max(1, remainingMs + MCP_DISCOVERY_RESPONSE_GRACE_MS);
               connectionTimer = setTimeout(() => {
                 controller.abort(new DOMException(
-                  `Discovery timed out after ${Math.round(perConnectionTimeoutMs / 1_000)}s during multi-connection search. Specify connectionId to search with the full timeout.`,
+                  cappedByMultiSearch
+                    ? `Discovery timed out after ${Math.round(perConnectionTimeoutMs / 1_000)}s during multi-connection search. Specify connectionId to search with the full timeout.`
+                    : "Discovery deadline expired during search.",
                   "TimeoutError",
                 ));
               }, timeoutMs);

@@ -93,7 +93,11 @@ import {
   verbatimElicitRequestSchema,
 } from "./mcp-upstream-elicitation";
 import { gatewayToolRevision, validateGatewayArguments, type McpGatewayCatalog, type McpGatewayTool, type McpGatewayInvocation } from "./mcp-gateway-catalog";
-import { McpGatewayCatalogCache, type GatewayCatalogPayload } from "./mcp-gateway-catalog-cache";
+import {
+  McpGatewayCatalogCache,
+  isGatewayCatalogInvalidatedError,
+  type GatewayCatalogPayload,
+} from "./mcp-gateway-catalog-cache";
 import { findMcpAccessReportTool, mayReadMcpAccessUnasked, parseMcpAccessReport } from "./mcp-connection-access";
 import {
   PWRSNAP_MCP_CONNECTION_ID,
@@ -6482,6 +6486,11 @@ export class McpConnectionGatewayService {
         }
         return { tools, names: [...names] };
       });
+    } catch (error) {
+      if (isGatewayCatalogInvalidatedError(signal.reason)) {
+        throw new Error("The MCP connection changed during discovery. Search again.");
+      }
+      throw error;
     } finally {
       readDiscovery.close();
     }
@@ -6499,13 +6508,26 @@ export class McpConnectionGatewayService {
     const generation = this.toolInventoryGenerations.get(connection.id) ?? 0;
     const scope = this.gatewaySelectionScope(grant);
     const owner = scope.delegation?.selectionOwner ?? scope;
-    const consentEpoch = this.threadConsentEpochs.get(JSON.stringify([connection.id, owner.backend, owner.threadId]));
+    const consentKey = JSON.stringify([connection.id, owner.backend, owner.threadId]);
+    const consentEpoch = this.threadConsentEpochs.get(consentKey);
     // Pin the configured target. Selection, approval and session changes
     // are checked live and don't change which tool the author reviewed.
     const scriptIdentity = scriptConnectionIdentity(connection);
     const sessionKey = JSON.stringify([token, this.sessionRevisionKey(token, connection.id, client)]);
+    const matchesCurrentState = (): boolean => {
+      const current = this.registry.get(connection.id);
+      return Boolean(current?.enabled)
+        && this.gatewayEnabled()
+        && this.grants.get(token) === grant
+        && generation === (this.toolInventoryGenerations.get(connection.id) ?? 0)
+        && this.isCurrentUpstream(token, client)
+        && current!.displayName === connection.displayName
+        && scriptConnectionIdentity(current!) === scriptIdentity
+        && JSON.stringify([token, this.sessionRevisionKey(token, connection.id, client)]) === sessionKey
+        && this.threadConsentEpochs.get(consentKey) === consentEpoch;
+    };
     const tools: McpGatewayTool[] = [];
-    const names = new Set<string>();
+    let toolNames: readonly string[] = [];
     const capabilities = client.getServerCapabilities?.();
     const contextMethods = mcpContextMethods(capabilities);
     const listsTools = serverListsTools(capabilities);
@@ -6538,11 +6560,7 @@ export class McpConnectionGatewayService {
               readSignal,
               setPage,
             ),
-            canStore: () => this.grants.get(token) === grant
-              && generation === (this.toolInventoryGenerations.get(connection.id) ?? 0)
-              && this.isCurrentUpstream(token, client)
-              && this.gatewayEnabled()
-              && this.registry.get(connection.id)?.enabled === true,
+            canStore: matchesCurrentState,
             wait: async (promise, getPage) => await discovery.phase(
               "tools/list",
               async () => await waitForMcp(promise, discovery.signal),
@@ -6553,7 +6571,7 @@ export class McpConnectionGatewayService {
         );
         fromCache = result.cached;
         tools.push(...result.entry.tools);
-        for (const name of result.entry.names) names.add(name);
+        toolNames = result.entry.names;
       }
     } catch (error) {
       if (!skills?.contextOnToolListError || !usesManagedAcpConnectionGateway(scope.backend) || scope.delegation || !contextMethods.length
@@ -6584,13 +6602,11 @@ export class McpConnectionGatewayService {
     if (toolListError === undefined) discovery.remaining();
     else skills?.signal?.throwIfAborted();
     this.requireAvailableConnection(grant.connectionId);
-    if (this.grants.get(token) !== grant
-      || generation !== (this.toolInventoryGenerations.get(connection.id) ?? 0)
-      || !this.isCurrentUpstream(token, client)) {
+    if (!matchesCurrentState()) {
       this.evictGatewayCatalogForToken(token, connection.id, client);
       throw new Error("The MCP connection changed during discovery. Search again.");
     }
-    if (toolListError === undefined && !fromCache) this.recordDiscoverySuccess(connection.id, [...names]);
+    if (toolListError === undefined && !fromCache) this.recordDiscoverySuccess(connection.id, [...toolNames]);
     const serverIdentity = {
       serverInfo: client.getServerVersion?.(), metadata: this.initializations.get(client)?._meta,
     };

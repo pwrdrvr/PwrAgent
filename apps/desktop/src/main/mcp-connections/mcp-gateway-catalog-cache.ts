@@ -1,6 +1,17 @@
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { McpGatewayTool } from "./mcp-gateway-catalog";
 
+export class GatewayCatalogInvalidatedError extends Error {
+  constructor() {
+    super("The MCP connection changed during discovery. Search again.");
+    this.name = "GatewayCatalogInvalidatedError";
+  }
+}
+
+export function isGatewayCatalogInvalidatedError(error: unknown): error is GatewayCatalogInvalidatedError {
+  return error instanceof GatewayCatalogInvalidatedError;
+}
+
 export type GatewayCatalogCacheKey = {
   generation: number;
   sessionKey: string;
@@ -82,6 +93,9 @@ export class McpGatewayCatalogCache {
     }
     if (cached) {
       clientEntries?.delete(token);
+      if (clientEntries && clientEntries.size === 0) {
+        this.entries.delete(client);
+      }
     }
 
     let clientReads = this.pendingReads.get(client);
@@ -91,6 +105,10 @@ export class McpGatewayCatalogCache {
     }
     let pending = clientReads.get(token);
     if (!pending || pending.evicted || !sameCacheKey(pending.key, key)) {
+      if (pending && !pending.evicted) {
+        pending.evicted = true;
+        pending.controller.abort(new GatewayCatalogInvalidatedError());
+      }
       const controller = new AbortController();
       const created: PendingGatewayCatalogRead = {
         key,
@@ -109,7 +127,12 @@ export class McpGatewayCatalogCache {
           key,
           fetchedAt: this.now(),
         };
-        if (!created.evicted && !controller.signal.aborted && options.canStore()) {
+        if (
+          !created.evicted
+          && !controller.signal.aborted
+          && this.pendingReads.get(client)?.get(token) === created
+          && options.canStore()
+        ) {
           let map = this.entries.get(client);
           if (!map) {
             map = new Map();
@@ -122,6 +145,9 @@ export class McpGatewayCatalogCache {
         const active = this.pendingReads.get(client);
         if (active?.get(token) === created) {
           active.delete(token);
+          if (active.size === 0) {
+            this.pendingReads.delete(client);
+          }
         }
       });
       // Waiters may detach early on cancel/deadline; prevent unhandled rejections.
@@ -140,31 +166,53 @@ export class McpGatewayCatalogCache {
         const active = this.pendingReads.get(client);
         if (active?.get(token) === pending) {
           active.delete(token);
+          if (active.size === 0) {
+            this.pendingReads.delete(client);
+          }
         }
         pending.evicted = true;
-        pending.controller.abort(new DOMException("All MCP catalog discovery waiters left.", "AbortError"));
+        if (!pending.controller.signal.aborted) {
+          pending.controller.abort(new DOMException("All MCP catalog discovery waiters left.", "AbortError"));
+        }
       }
     }
   }
 
-  /** Evict all cached catalogs and fence in-flight reads for a `Client`. */
+  /** Evict all cached catalogs and abort/fence in-flight reads for a `Client`. */
   evictClient(client: Client): void {
     this.entries.delete(client);
     const reads = this.pendingReads.get(client);
     if (reads) {
-      for (const read of reads.values()) read.evicted = true;
       this.pendingReads.delete(client);
+      for (const read of reads.values()) {
+        read.evicted = true;
+        if (!read.controller.signal.aborted) {
+          read.controller.abort(new GatewayCatalogInvalidatedError());
+        }
+      }
     }
   }
 
-  /** Evict cached catalog and fence in-flight read for one `(client, token)`. */
+  /** Evict cached catalog and abort/fence in-flight read for one `(client, token)`. */
   evictToken(client: Client, token: string): void {
-    this.entries.get(client)?.delete(token);
+    const clientEntries = this.entries.get(client);
+    if (clientEntries) {
+      clientEntries.delete(token);
+      if (clientEntries.size === 0) {
+        this.entries.delete(client);
+      }
+    }
     const reads = this.pendingReads.get(client);
     const read = reads?.get(token);
     if (read) {
-      read.evicted = true;
       reads?.delete(token);
+      if (reads && reads.size === 0) {
+        this.pendingReads.delete(client);
+      }
+      read.evicted = true;
+      if (!read.controller.signal.aborted) {
+        read.controller.abort(new GatewayCatalogInvalidatedError());
+      }
     }
   }
 }

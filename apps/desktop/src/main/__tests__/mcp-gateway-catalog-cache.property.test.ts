@@ -220,7 +220,7 @@ describe("McpGatewayCatalogCache properties", () => {
           expect(maxConcurrentFetches).toBe(1);
 
           const allCancelled = cancelledCount === waiterCount;
-          if (allCancelled) {
+          if (allCancelled || evictMidFlight) {
             expect(producerSignal?.aborted).toBe(true);
           } else {
             // Every uncancelled waiter resolved cleanly without being aborted by cancelled siblings.
