@@ -1,0 +1,209 @@
+import { setImmediate } from "node:timers/promises";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { ViewerHistory } from "@pwragent/federation/pwf3-client/history";
+import { fields, tuple } from "../../../../../packages/federation/relay/viewer";
+import { OwnerTailIndex } from "@pwragent/owner-core/history-tail-index";
+import { OwnerHistoryTail, replayTail, type TailRequest } from "@pwragent/owner-core/history-tail";
+import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import { Pwf3CoreFeature as Feature, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { windowRequest, type WindowReply } from "@pwragent/shared/contracts/pwf3-history-window";
+import { ConnectLive } from "../federation/connect-live";
+import { connectPhone } from "./helpers/connect-phone";
+import { gatewayId, link, ownerIds, thread, topology } from "./helpers/connect-topology";
+
+// The desktop dashboard also reads the provider inventory through a
+// separate global adapter. Keep it local to this encrypted graph.
+vi.mock("../app-server/navigation-query-source", () => ({
+  loadLocalNavigationQueryIndex: async () => ({ directories: [], threads: [{
+    id: thread.id, source: thread.backend, title: "History", linkedDirectories: [], inbox: { inInbox: false },
+  }] }),
+}));
+
+const size = 16384;
+const target = { backend: thread.backend, threadId: thread.id };
+const message = (n: number, text = String(n).padStart(size, "x")): AppServerThreadEntry => ({
+  type: "message", id: "m" + n, role: "assistant", text, turn: { id: "a", status: "in_progress" },
+});
+const bytes = (reply: WindowReply) => reply.entries.reduce((sum, row) =>
+  sum + (row.type === "message" ? Buffer.byteLength(row.body ?? "") : 0), 0);
+
+async function graph(routed: boolean, version = 16, olderOwner = false) {
+  const remote = routed ? ownerIds[0] : undefined;
+  const rows: AppServerThreadEntry[] = [];
+  let stalled: Promise<void> | undefined;
+  const physical = vi.fn(async (request: TailRequest) => {
+    await stalled;
+    return replayTail(request, rows);
+  });
+  const windows = new OwnerTailIndex(new OwnerHistoryTail({ readHistoryTail: physical }));
+  const full = vi.fn(async () => { throw Error("Unexpected whole replay"); });
+  let publish: (event: AgentEvent) => void = () => {};
+  const live = new ConnectLive(listener => { publish = listener; return () => {}; });
+  const topologyGraph = await topology(gatewayId, [ownerIds[0]], id => ({
+    windows: olderOwner && id === remote ? undefined : windows, ...(id === (remote ?? gatewayId) && { live }), read: full,
+  }));
+  const { gateway, owners, reads } = topologyGraph;
+  const owner = owners[0]!;
+  gateway.grants.set(owner.id, 7);
+  owner.grants.set(gateway.id, 7);
+  const hop = await link(gateway, owner, version);
+  const phone = await connectPhone(gateway, reads, 15n);
+  onTestFinished(() => { phone.close(); hop.close(); });
+  const cache = new ViewerHistory();
+  const open = (before?: string) => phone.viewer.readWindow(cache, { ...thread, remote }, before,
+    () => remote ? 7 : 15);
+  const emit = (method: string, params: object) => {
+    publish({ backend: "codex", notification: { method, params: { threadId: thread.id, turnId: "a", ...params } } } as AgentEvent);
+  };
+  return { ...topologyGraph, phone, remote, owner, hop, open, emit, cache, full, rows, live, physical,
+    stall(block: Promise<void>) { stalled = block; } };
+}
+
+it.each([false, true])("reads a bounded verified phone screen through the shipping session (routed=%s)", async routed => {
+  const { open, rows, full, physical, phone, hop } = await graph(routed);
+  expect(phone.session.features & Feature.CORE_HISTORY_WINDOW).toBe(Feature.CORE_HISTORY_WINDOW);
+  if (routed) expect(hop.client.features & Feature.CORE_HISTORY_WINDOW).toBe(Feature.CORE_HISTORY_WINDOW);
+  expect(phone.viewer.historyWindow).toBe(true);
+  let total = 0;
+  for (let i = 1; i <= 64; i++) {
+    rows.push(message(i));
+    const page = await open();
+    total += bytes(page);
+    expect(page.entries.map(row => row.id)).toEqual(rows.slice(-2).map(row => row.id));
+    expect(page.entries.map(row => row.type === "message" && row.text)).toEqual(rows.slice(-2).map(row => row.type === "message" && row.text));
+    if ([16, 32, 64].includes(i)) expect(total).toBe(size * i);
+  }
+  const same = await open();
+  expect(same.kind).toBe("unchanged");
+  expect(bytes(same)).toBe(0);
+  const earlier = await open(same.before);
+  expect(earlier.snapshot).toBeUndefined();
+  expect(earlier.entries.map(row => row.id)).toEqual(["m61", "m62"]);
+  expect(bytes(earlier)).toBe(0);
+  expect(physical).toHaveBeenCalledTimes(66);
+  expect(full).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("denies a withdrawn thread and never retries it on another protocol (routed=%s)", async routed => {
+  const g = await graph(routed);
+  g.rows.push(message(1, "private"));
+  const unblock = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const prior = g.physical.getMockImplementation()!;
+  g.physical.mockImplementation(async req => { entered.resolve(); return prior(req); });
+  g.stall(unblock.promise);
+  const result = g.open();
+  await entered.promise;
+  (routed ? g.owner : g.gateway).state.listed = false;
+  unblock.resolve();
+  await expect(result).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(g.cache.pressure().bytes).toBe(0);
+  expect(g.physical).toHaveBeenCalledOnce();
+  expect(g.full).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("admits only the phone projection and joins the selected writer (routed=%s)", async routed => {
+  const g = await graph(routed);
+  g.rows.push(message(1, "before"));
+  const forbidden = encodeValue(windowRequest, { thread: target, screen: "wide" });
+  if (!(forbidden instanceof Map)) throw new Error();
+  await expect(g.phone.viewer.read("thread.window", forbidden, g.remote)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(g.physical).not.toHaveBeenCalled();
+  await g.open();
+  g.emit("turn/started", {});
+  g.emit("item/started", { item: { type: "agentMessage", id: "growing" } });
+  const delta = (delta: string) => g.emit("item/agentMessage/delta", { itemId: "growing", delta });
+  delta("λ");
+  const page = await g.open();
+  expect(page.entries.at(-1)).toMatchObject({ type: "message", id: "growing", text: "λ" });
+  const changes: string[] = [];
+  const ready = Promise.withResolvers<void>();
+  g.phone.viewer.followThread(page, change => {
+    if (change.kind === "item") { changes.push(change.text); ready.resolve(); }
+    return true;
+  });
+  await setImmediate();
+  delta("🪟");
+  g.live.read(JSON.stringify([thread.backend, thread.id]));
+  await ready.promise;
+  expect(changes).toEqual(["🪟"]);
+  const replay = await g.open();
+  expect(bytes(replay)).toBe(4);
+  expect(replay.entries.at(-1)).toMatchObject({ text: "λ🪟" });
+  expect(g.full).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("captures a first live writer during final visibility validation (routed=%s)", async routed => {
+  const g = await graph(routed);
+  g.rows.push(message(1, "before"));
+  const selected = routed ? g.owner : g.gateway;
+  let published = false;
+  selected.state.indexed = async () => {
+    if (published || !g.physical.mock.calls.length) return;
+    published = true;
+    g.emit("turn/started", {});
+    g.emit("item/started", { item: { type: "agentMessage", id: "new" } });
+    g.emit("item/agentMessage/delta", { itemId: "new", delta: "first" });
+    g.live.read(JSON.stringify([thread.backend, thread.id]));
+  };
+  const page = await g.open();
+  expect(published).toBe(true);
+  expect(page.entries.at(-1)).toMatchObject({ type: "message", id: "new", text: "first" });
+  expect(g.physical).toHaveBeenCalledOnce();
+  expect(g.full).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("follows a multibyte writer beyond the first displayed fragment (routed=%s)", async routed => {
+  const g = await graph(routed);
+  await g.open();
+  g.emit("turn/started", {});
+  g.emit("item/started", { item: { type: "agentMessage", id: "growing" } });
+  const delta = (delta: string) => g.emit("item/agentMessage/delta", { itemId: "growing", delta });
+  const initial = "λ".repeat(9000);
+  delta(initial);
+  const page = await g.open();
+  expect(page.entries).toMatchObject([{ type: "message", id: "growing", partial: true, liveEnd: Buffer.byteLength(initial) }]);
+  const changes: string[] = [];
+  const applied = Promise.withResolvers<void>();
+  g.phone.viewer.followThread(page, change => {
+    if (change.kind === "item") { changes.push(change.text); applied.resolve(); }
+    return true;
+  });
+  await setImmediate();
+  delta("🪟");
+  g.live.read(JSON.stringify([thread.backend, thread.id]));
+  await applied.promise;
+  // A suffix is one visible piece, but subsequent appends use the writer's
+  // entire UTF-8 length. Missing messages remain behind an explicit gap.
+  expect(changes).toEqual(["🪟"]);
+  const refreshed = await g.open();
+  expect(bytes(refreshed)).toBe(4);
+  const earlier = await g.open(refreshed.before);
+  const text = [earlier, refreshed].flatMap(p => p.entries.map(row => row.type === "message" ? row.text : "")).join("");
+  expect(text).toBe(initial + "🪟");
+});
+
+it.each([false, true])("offers a routed viewport only on a supporting owner session (older=%s)", async older => {
+  const g = await graph(true, 16, older);
+  const result = await g.phone.viewer.read("collection.read", tuple(1, tuple("gateway", "summary"), undefined, 50));
+  const coverage = fields(result.get(10)).get(1);
+  if (!Array.isArray(coverage)) throw Error("Missing coverage");
+  const entry = coverage.map(fields).find(row => row.get(1) === g.owner.id);
+  expect(entry?.get(3)).toBe(7);
+  expect(entry?.get(7)).toBe(older ? undefined : true);
+  expect(g.physical).not.toHaveBeenCalled();
+  expect(g.full).not.toHaveBeenCalled();
+});
+
+it("never enables the compact operation on an unverified ingress", async () => {
+  const g = await graph(false);
+  const unverified = await connectPhone(g.gateway, g.reads, 15n, undefined, false);
+  onTestFinished(() => unverified.close());
+  expect(unverified.viewer.historyWindow).toBe(false);
+  await expect(unverified.viewer.readWindow(g.cache, thread, undefined, () => 15))
+    .rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(g.physical).not.toHaveBeenCalled();
+  expect(g.full).not.toHaveBeenCalled();
+});

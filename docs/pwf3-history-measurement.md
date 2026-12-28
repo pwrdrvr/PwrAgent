@@ -53,6 +53,26 @@ return bytes per link. Metadata and compression affect the totals. The
 screen takes one request and all 16 MiB take 171 pages. The 32 MiB item
 case requests four consecutive 16 KiB pieces, then stops.
 
+## Verified phone viewport
+
+Run the following after checking out local CPU capacity.
+
+```sh
+pnpm exec vitest run --config vitest.workspace.mts --maxWorkers=4 \
+  pwf3-phone-window.test.ts scripts/connect-ios.test.mjs
+```
+
+The first fixture runs the shipped viewer, encrypted sessions, gateway
+and owner with a synthetic provider. On both paths it checks 256 KiB,
+512 KiB and 1 MiB of cumulative body bytes at 16, 32 and 64 appends,
+one provider read per request and zero body bytes for the verified reopen.
+It also checks an earlier page after the reopen, removal during a read,
+new text during the final inventory check, a multibyte live writer, a
+previous-generation owner and unverified ingress. The second fixture
+checks the screen separately in a DOM. One explicit tap loads one page,
+including when that page contains only work. Neither fixture measures
+WebKit paint or cellular network performance.
+
 ## Passive owner window
 
 To measure the owner independently of the wire, reserve CPU as above and run

@@ -8,6 +8,7 @@ import { actionRefusal, ConnectActions, deniedSources, isConnectAction, type Con
 import { ConnectDashboard, type DashboardGateway } from "./connect-dashboard";
 import { DashboardStreams } from "./connect-dashboard-streams";
 import { ConnectFeed } from "./connect-feed";
+import { readPhoneWindow } from "./connect-window";
 import { ConnectImages, ImageRefusal } from "./connect-images";
 import { ConnectInbox, InboxRefusal } from "./connect-inbox";
 import { ConnectPictures } from "./connect-pictures";
@@ -46,6 +47,8 @@ export class ConnectReads {
   private readonly inbox?: ConnectInbox;
   private readonly stopLive?: () => void;
   private readonly voice?: ConnectVoice;
+
+  get historyWindow() { return !!this.owner.windows; }
 
   constructor(private readonly owner: Owner) {
     const { gateway } = owner;
@@ -182,7 +185,7 @@ export class ConnectReads {
     // A page keeps one call waiting. It must not use up a slot for reads.
     if (method === "connect.link" && this.links) return this.links.handle(frame, signal, session);
     if (method === "connect.voice" && this.voice) return this.voice.handle(frame, signal, session);
-    if (method !== "collection.read" && method !== "thread.history"
+    if (method !== "collection.read" && method !== "thread.history" && method !== "thread.window"
       && method !== "command.dispatch" && method !== "command.receipt"
       && !(method === "connect.image" && (this.images || this.pictures))
       && !(method === "connect.inbox" && this.inbox)) return refuse(E.ERR_SCOPE_DENIED);
@@ -190,6 +193,12 @@ export class ConnectReads {
     this.busy++;
     try {
       const caller = this.caller(session);
+      if (method === "thread.window") {
+        if (!session.authenticatedConnectIngress) return refuse(E.ERR_SCOPE_DENIED);
+        return await readPhoneWindow(this.owner, envelope.get(3)!, feed, caller, session, signal, page => {
+          session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(page) });
+        });
+      }
       if (await this.rpc.handle(session, frame, signal, async (request, abort, page) => {
         const scope = request.scope_params;
 

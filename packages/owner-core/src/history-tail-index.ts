@@ -10,6 +10,9 @@ export type HistoryWindowRequest = Omit<TailRequest, "before"> & { readonly befo
 // subject includes the authenticated end peer even on a multiplexed route.
 export interface HistoryWindowScope {
   readonly session: AbortSignal;
+  // Reacquire asynchronous inventory grants before sampling the producer.
+  // The synchronous grant below must still hold across both reads.
+  revalidate?(): Promise<void>;
   // Join a viewer's committed live text after the passive read. Subsequent
   // provider pages never seed a producer or advance the applied live cut.
   join?(rows: readonly TailRow[]): { entries: readonly TailCandidate[]; cut: string } | undefined;
@@ -96,6 +99,10 @@ export class OwnerTailIndex {
     let page = await this.source.read({ backend, threadId, items, bytes, before: cursor?.position, signal },
       () => current() === revision ? revision : undefined);
     signal.throwIfAborted();
+    if (scope.revalidate && page.kind === "page") {
+      await scope.revalidate();
+      signal.throwIfAborted();
+    }
     const cut = current();
     if (cut === undefined) return { kind: "unavailable", reason: "denied" };
     if (cut !== revision) return { kind: "unavailable", reason: "changed" };

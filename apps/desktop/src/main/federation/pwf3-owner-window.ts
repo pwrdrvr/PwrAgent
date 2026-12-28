@@ -30,7 +30,7 @@ export async function readOwnerWindow(windows: OwnerTailIndex, request: WindowRe
   if (!grant || scope.session.aborted) return failure(E.ERR_SCOPE_DENIED);
   let live: LiveCut | undefined;
   const page = await windows.open({ backend, threadId, signal, bytes, items, before: request.before }, {
-    session: scope.session, current: () => scope.current(),
+    session: scope.session, current: () => scope.current(), revalidate: scope.revalidate,
     join(rows) {
       const joined = scope.join(rows);
       if (!request.before) live = { snapshot: { ...joined.snapshot }, ...(joined.working !== undefined && { working: joined.working }) };

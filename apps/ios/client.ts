@@ -39,6 +39,7 @@ import { DashboardState, type Tab } from "./dashboard-state";
 import { stepCount, stepList, stepRows, stepsBefore, stepSummary } from "./steps";
 import { timeMarks } from "./times";
 import { turnState } from "./turn-state";
+import { ViewerHistory, type VerifiedWindow } from "../../packages/federation/src/pwf3-client/history";
 import { gatewaySession, type GatewayWindow, type RemoteOwner } from "./gateway";
 import { age, groups, route, work, type Computer, type Review, type Thread, type Work } from "./dashboard";
 import { awayLimit, belongs, combine, linked, pairedWith, serves, through } from "./combined";
@@ -163,6 +164,27 @@ let signingIn: AbortSignal | undefined;
 let dashboardSupervisor: DashboardSupervisor | undefined;
 /** What this iPhone shows without a connection. */
 const saved = new Saved();
+// These verified fragments live only while the paired app is active. The
+// protected saved-copy store retains its own smaller per-thread policy.
+const historyWindows = new ViewerHistory();
+function dropWindows(host: Computer, owner?: string) {
+  historyWindows.retire(scope => scope.profile === host.id && (!owner || scope.owner === owner));
+}
+
+function compactRows(page: VerifiedWindow): Row[] {
+  const rows: Row[] = [];
+  for (const item of page.entries) {
+    if (item.type !== "message") continue;
+    // Live writers address the tail by its real item identity. The older
+    // parts of a giant message use distinct display keys.
+    rows.push({
+      key: item.trailingBytes ? "pwf3:piece:" + item.key : item.id,
+      role: item.origin === "thinking" ? "tool" : item.role,
+      origin: item.origin, text: item.text, at: item.createdAt,
+    });
+  }
+  return rows;
+}
 /** What covers the list, as it needs to know that the app went away and came back. */
 type OpenView = {
   /** Enough to open it again after iOS ends the app. */
@@ -3106,6 +3128,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
       // expired sign-in does not.
       if (state === "Access removed" || state === "Identity changed") {
         purgeProjection();
+        dropWindows(host);
         void saved.drop(host);
       } else if (owner.depth) armLapse(owner, render);
       owner.state = state;
@@ -3372,7 +3395,9 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
             for (const [id, remote] of view.owners) {
               cache.record(id, remote.name);
               // It is still there, and no longer lets this iPhone read it.
-              if (remote.state === "included" && !remote.access && owner.window?.owners.get(id)?.access) void saved.drop(host, id);
+              const previous = owner.window?.owners.get(id);
+              if (previous?.access && remote.access !== previous.access) dropWindows(host, id);
+              if (remote.state === "included" && !remote.access && previous?.access) void saved.drop(host, id);
             }
             // A computer that left takes its live results along with its rows.
             for (const [key, { remote }] of owner.observations) {
@@ -3433,6 +3458,7 @@ async function forgetComputer(host: Computer) {
   recents.delete(host.id);
   filter = "";
   // Ask for this first, so that a page that opens now counts what is left.
+  dropWindows(host);
   const deleted = saved.forget(host);
   // First end its connection. A retry after the deletion would make a new key for it.
   activeDashboard?.forgotten(host);
@@ -3460,7 +3486,7 @@ const settingsPort = {
     return JSON.parse(await vault("accessStatus", id, "", { host: host.hostname, team: host.team })) as SavedSignIn;
   },
   savedSize: () => saved.size(),
-  clearSaved: () => saved.clear(),
+  clearSaved: () => { historyWindows.clear(); return saved.clear(); },
   copy: (text: string) => window.webkit.messageHandlers.phone.postMessage({ action: "copy", data: text }),
   storageFailed: storageFailure,
   async account(action: "status" | "signIn" | "signOut") {
@@ -3786,6 +3812,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   // Pages to read without being asked, to close a gap or check what is in
   // view, and whether the person asked for what is above the first message.
   let closing = gapPages, climbing = false;
+  let windowed = false, offerDetails = false, manualPages = false;
   // An older page failed. The same read again would most likely fail as well,
   // so it waits for the person, or for something else to succeed.
   let stalled = false;
@@ -5052,6 +5079,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     detailContent.replaceChildren();
   }
 
+  // An explicit request can still show the provider's work and pictures.
+  // A refresh of the head returns to the compact projection.
+  const details = button("Load details", () => { if (!loading) void load(undefined, true); });
   const more = button("Earlier messages", () => {
     climbing = true;
     void load(copy.next);
@@ -5077,7 +5107,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     const last = copy.rows.findLastIndex(isAnswer);
     const nodes: HTMLElement[] = [], next = new Map<string, MessageEntry>();
     if (copy.earlier && !from) nodes.push(more);
-    more.disabled = !viewer || away;
+    if (offerDetails) nodes.push(details);
+    details.disabled = more.disabled = !viewer || away;
     for (const [i, row] of copy.rows.entries()) {
       if (i < from) continue;
       if (row.gap) nodes.push(gapNote());
@@ -5090,7 +5121,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       next.set(row.key, entry);
       nodes.push(entry.node);
     }
-    if (!copy.rows.length && !copy.earlier && confirmed !== undefined) nodes.push(element("p", "No messages yet.", "empty-transcript"));
+    if (!copy.rows.length && !copy.earlier && !offerDetails && confirmed !== undefined) nodes.push(element("p", "No messages yet.", "empty-transcript"));
     if (recent && !nodes.includes(recent.node)) nodes.push(recent.node);
     if (signInNote.isConnected) nodes.push(signInNote);
     displayed = next;
@@ -5118,6 +5149,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     const note = element("div", "", "gap");
     note.setAttribute("role", "note");
     if (!viewer || away) note.append(element("span", "Messages are missing here. They load when " + named() + " is back."));
+    else if (manualPages) note.append(button("Load missing messages", () => void load(copy.next)));
     else if (closing > 0) note.append(element("span", "Loading missing messages…"));
     else note.append(button("Load missing messages", () => {
       closing = gapPages;
@@ -5133,7 +5165,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
    * messages that are in view, and to reach what the person asked for.
    */
   function readInView() {
-    if (loading || stalled || !viewer || away || copy.next === undefined || signal.aborted) return;
+    if (manualPages || loading || stalled || !viewer || away || copy.next === undefined || signal.aborted) return;
     const gap = closing > 0 && copy.rows.some(row => row.gap);
     const top = copy.fresh > 0 ? inView() : undefined;
     const unchecked = top && copy.rows.findIndex(row => row.key === top.key) < copy.fresh;
@@ -5226,7 +5258,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     replyImages.photos.onclick = () => void pickPhotos(shots, imagesNeedUpdate(host, viewer, remote, behind(), named()));
   }
 
-  async function load(cursor?: Cursor) {
+  async function load(cursor?: Cursor, showDetails = false) {
     if (signal.aborted || !viewer || !selected || route(host, selected) !== expectedKey) return;
     if (loading) {
       // A second tap on the in-flight cursor must not reset paged history.
@@ -5240,6 +5272,13 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     const version = ++revision;
     const thread = selected;
     const session = viewer;
+    const compact = cursor ? windowed : !showDetails && session.historyWindow && (!remote || !!behind()?.historyWindow);
+    const access = () => {
+      if (signal.aborted || revision !== version || session !== viewer || denied) return 0;
+      if (!remote) return session.scopes;
+      const target = behind();
+      return target?.historyWindow ? target.access ?? 0 : 0;
+    };
     let received = false;
     // Promise.all reports only the first rejection. A later refusal from
     // either read still revokes this snapshot, even after a transient error.
@@ -5269,22 +5308,25 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       const carries = remote ? behind()?.version ?? 0 : connectActivityVersion;
       const images = session.pictures && carries >= connectPictureVersion ? "name"
         : session.images && carries >= connectImageVersion ? "count" : undefined;
-      const page = await readHistory(session, thread, cursor, images, takesSteer(session),
-        session.activity && carries >= connectActivityVersion).catch(handleRefusal);
+      if (compact && cursor instanceof Uint8Array) throw new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED);
+      const page = await (compact
+        ? session.readWindow(historyWindows, thread, typeof cursor === "string" ? cursor : undefined, access)
+        : readHistory(session, thread, cursor, images, takesSteer(session),
+          session.activity && carries >= connectActivityVersion)).catch(handleRefusal);
       if (signal.aborted || revision !== version) return;
       if (!cursor) {
-        working = page.get(workingField) === true;
+        working = page instanceof Map ? page.get(workingField) === true : page.working === true;
         unread = false;
       }
       away = false;
       awayAttempts = 0;
-      const rows = transcriptItems(page.get(1));
+      const rows = page instanceof Map ? transcriptItems(page.get(1)) : [];
       await restored;
       if (signal.aborted || revision !== version) return;
       received = true;
       stalled = false;
       retryPage = undefined;
-      const seen = new Set<string>(), fresh: Row[] = [];
+      const seen = new Set<string>(), fresh: Row[] = page instanceof Map ? [] : compactRows(page);
       for (const row of rows) {
         const key = String(row.get(1)), origin = row.get(4), images = row.get(6), at = row.get(7), steps = stepCount(row.get(8));
         if (seen.has(key)) continue;
@@ -5294,10 +5336,14 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
           ...(Array.isArray(images) ? { images: pictures(key, images) } : typeof images === "number" && { images }),
           ...(at !== undefined && { at: Number(at) }), ...(steps && { steps }) });
       }
-      const next = page.get(2) as Cursor | undefined;
+      const next = page instanceof Map ? page.get(2) as Cursor | undefined : page.before;
       const shown = new Set(displayed.keys()), above = copy.fresh;
       if (cursor) copy.older(fresh, next);
       else {
+        // Never send a continuation to a different operation family.
+        if (windowed !== !!compact) copy.disconnect();
+        offerDetails = windowed = !!compact;
+        manualPages = windowed || showDetails;
         const gaps = new Set(copy.rows.filter(({ gap }) => gap).map(({ key }) => key));
         copy.head(fresh, next, stick ? mostRows : undefined);
         // Follow a new gap to where the saved copy ends, within reason. A busy
@@ -5311,7 +5357,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       // draw() measures immediately before it commits the response.
       if (!cursor && !stick && shown.size) arrived += fresh.filter(({ key }) => !shown.has(key)).length;
       if (!cursor) {
-        const activity = page.get(activityField) as ReadonlyMap<number, DetCbor> | undefined, done = stepCount(activity?.get(2));
+        const activity = (page instanceof Map ? page.get(activityField) : undefined) as ReadonlyMap<number, DetCbor> | undefined;
+        const done = stepCount(activity?.get(2));
         const latest = stepRows(activity?.get(3)), started = activity?.get(1);
         since = started === undefined ? undefined : Number(started);
         recent = undefined;
@@ -5388,7 +5435,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
           : code === WireErrorCode.ERR_DEADLINE_EXCEEDED ? "History timed out · Try again"
           : "Couldn’t load these messages · Try again") + kept);
         paintTurn();
-        if (copy.rows.some(row => row.gap)) draw();
+        if (compact && !cursor && code === WireErrorCode.ERR_PROFILE_UNSUPPORTED) offerDetails = true;
+        if (offerDetails || copy.rows.some(row => row.gap)) draw();
         if (!received && error instanceof ReadError) {
           const offline = !!remote && error.code === WireErrorCode.ERR_PEER_OFFLINE;
           // Reread only the newest page, and only after a passing failure. A
@@ -5429,6 +5477,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   function denyRead(threadOnly = false, update?: string) {
     if (denied || signal.aborted) return;
     denied = true;
+    dropWindows(host, threadOnly ? remote : undefined);
     strip?.clear();
     // It said that this iPhone may not read this. An old build said nothing.
     if (!update) void (threadOnly && selected ? saved.drop(host, remote, draftKey(selected)) : saved.drop(host));
@@ -5539,6 +5588,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     suspend() {
       if (suspended || denied) return;
       suspended = true;
+      historyWindows.clear();
       connection.abort();
       offline();
     },

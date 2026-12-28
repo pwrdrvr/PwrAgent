@@ -1075,10 +1075,10 @@ it("isolates remote summaries and resumes only the applied dashboard membership"
 // Two more computers behind the paired one. calls records each read with the
 // owner it was addressed to, and answer decides what that owner returns.
 async function remotePhone({ access = [7, 7], versions = [5, 5], names = ["Laptop", "Office"], answer, reviews = [], scopes = 7, todos = 0,
-  steer = versions.some(version => version >= 12), ...options } = {}) {
+  steer = versions.some(version => version >= 12), windowReader, advertised = [], ...options } = {}) {
   const remotes = ["remote-a", "remote-b"];
   const coverage = grants => tuple([tuple("local", "included"),
-    ...remotes.map((id, i) => tuple(id, "included", grants[i], names[i], grants[i] && versions[i]))], 90, "local", "Studio");
+    ...remotes.map((id, i) => tuple(id, "included", grants[i], names[i], grants[i] && versions[i], undefined, advertised[i]))], 90, "local", "Studio");
   const row = (owner, title, time) => tuple(owner, tuple("same", undefined, undefined, title, undefined, 1, undefined, time)
     .set(17, "codex").set(18, "recent").set(19, false).set(21, owner === "local" ? [] : reviews));
   const rows = [row("remote-a", "Task A", 3), row("remote-b", "Task B", 2), row("local", "Task L", 1)];
@@ -1091,6 +1091,10 @@ async function remotePhone({ access = [7, 7], versions = [5, 5], names = ["Lapto
   const result = await phone({ page, followDashboard: follow, ...options, configureViewer(viewer) {
     viewer.routing = true;
     viewer.actions = versions.some(version => version >= 7);
+    if (windowReader) {
+      viewer.historyWindow = true;
+      viewer.readWindow = windowReader;
+    }
     viewer.scopes = scopes;
     viewer.steer = steer;
     if (todos) viewer.todos = todos;
@@ -7195,3 +7199,61 @@ it("never says a thread works, or rests, unless its owner says so now", async ()
     [[{ state: "recent" }]],
   ] });
 }, 60_000);
+
+const compactPage = (id, text, before) => ({
+  kind: "replace", entries: [
+    { type: "deferred", id: "work-" + id, count: 3, kind: "activity" },
+    { type: "message", role: "assistant", text, id, trailingBytes: 0 },
+  ], before,
+});
+
+it.each([false, true])("uses one bounded window per user request, including empty pages (routed=%s)", async routed => {
+  const windowReader = vi.fn(async (_cache, thread, before, access) => {
+    expect(thread.remote).toBe(routed ? "remote-a" : undefined);
+    expect(access()).toBe(7);
+    if (before === "work") return { entries: [{ type: "deferred", kind: "activity" }], before: "earlier" };
+    if (before === "earlier") return compactPage("first", "Earlier text");
+    return compactPage("last", "Last text", "work");
+  });
+  const app = routed ? await remotePhone({ windowReader, advertised: [true] }) : await phone({
+    configureViewer(viewer) { viewer.historyWindow = true; viewer.readWindow = windowReader; },
+  });
+  (routed ? app.thread("Task A") : app.main.querySelector(".thread")).click();
+  await app.tick(500);
+  expect(app.detail.textContent).toContain("Last text");
+  const button = name => [...app.detail.querySelectorAll("button")].find(node => node.textContent === name);
+  expect(windowReader).toHaveBeenCalledOnce();
+  button("Earlier messages").click();
+  button("Earlier messages").click();
+  await app.tick(500);
+  expect(windowReader).toHaveBeenCalledTimes(2);
+  expect(app.detail.textContent).toContain("Last text");
+  button("Earlier messages").click();
+  await app.tick(500);
+  expect(windowReader.mock.calls.map(args => args[2])).toEqual([undefined, "work", "earlier"]);
+  expect([...app.detail.querySelectorAll("article")].map(node => node.dataset.key)).toEqual(["first", "last"]);
+  const count = () => (app.routed ?? app.reads).filter(([method]) => method === "thread.history").length;
+  expect(count()).toBe(0);
+  button("Load details").click();
+  await app.tick(500);
+  expect(count()).toBe(1);
+});
+
+it("chooses the older reader before dispatch when an owner lacks the feature", async () => {
+  const windowReader = vi.fn();
+  const app = await remotePhone({ windowReader, advertised: [true, false] });
+  app.thread("Task B").click();
+  await app.tick();
+  expect(windowReader).not.toHaveBeenCalled();
+  expect(app.routed.map(([method, owner]) => [method, owner])).toEqual([["thread.history", "remote-b"]]);
+});
+
+it("never retries an unsupported provider automatically", async () => {
+  const windowReader = vi.fn(async () => { throw new ReadError(WireErrorCode.ERR_PROFILE_UNSUPPORTED); });
+  const app = await remotePhone({ windowReader, advertised: [true] });
+  app.thread("Task A").click();
+  await app.tick(500);
+  expect(windowReader).toHaveBeenCalledOnce();
+  expect(app.routed).toHaveLength(0);
+  expect(app.detail.textContent).toContain("Load details");
+});

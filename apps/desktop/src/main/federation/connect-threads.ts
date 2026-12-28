@@ -19,6 +19,7 @@ import type { ConnectLive, LiveText } from "./connect-live";
 import type { ConnectPictures, ConnectPicturesPort, PictureThread } from "./connect-pictures";
 
 export interface ConnectThreadOwner {
+  windows?: import("@pwragent/owner-core/history-tail-index").OwnerTailIndex;
   index(signal: AbortSignal): Promise<Inventory>;
   read(request: AppServerReadThreadRequest & { preserveAutomaticArchive: true }): Promise<{ replay?: AppServerThreadReplay }>;
   replies?: {

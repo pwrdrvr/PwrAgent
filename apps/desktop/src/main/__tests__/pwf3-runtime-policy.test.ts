@@ -164,6 +164,7 @@ it("makes the desktop and verified phone offers listed in RFC 6.1", async () => 
   }, "host", directory, [], pin => pin)!;
   const app = bindApplication(policy, config, {
     originRoot: join(directory, "origins"), capabilities: () => undefined, callbacks: () => ({}), directory: () => [],
+    historySearch: () => { throw new Error("An offer cannot read history"); },
   } as unknown as Parameters<typeof bindApplication>[2]);
   try {
     expect(offer(config)).toEqual(listed["Current desktop"]);
@@ -171,14 +172,14 @@ it("makes the desktop and verified phone offers listed in RFC 6.1", async () => 
 
     const identity = Pwf3IdentityKeyStore.fromPem(randomUUID(), keys.privateKeyPem);
     const ingress = (verified: boolean) => phoneOptions({
-      identity, origin: "null", signal: abort.signal, dashboard: true, handle: async () => {},
+      identity, origin: "null", signal: abort.signal, dashboard: true, historyWindow: true, handle: async () => {},
       local: { pins: () => [], pairing: () => false, observe() {}, subscribe: () => () => {} },
     }, () => [], verified);
     expect(offer(ingress(true))).toEqual(listed["Verified phone"]);
-    // Without verified Access the gateway withholds CONNECT alone.
+    // Verified ingress is required for delegated reads and negotiated windows.
     const unverified = new Map(listed["Verified phone"].profiles);
     unverified.delete(13);
-    expect(offer(ingress(false))).toEqual({ ...listed["Verified phone"], profiles: unverified });
+    expect(offer(ingress(false))).toEqual({ ...listed["Verified phone"], profiles: unverified, features: 0x120n });
 
     const sent = Promise.withResolvers<Uint8Array>();
     const phone = phoneIdentity();

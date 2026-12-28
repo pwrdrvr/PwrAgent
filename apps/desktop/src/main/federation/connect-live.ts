@@ -94,13 +94,16 @@ export class ConnectLive {
   }
 
   /** Publish what is pending, then say what the sinks now have. */
-  read(thread: string) {
+  read(thread: string, committed?: Map<string, number>) {
     this.flush(thread);
     const state = this.threads.get(thread);
     const texts: LiveText[] = [];
-    for (const { live, sent, ended } of state?.writers.values() ?? []) {
+    for (const { live, sent, bytes, ended } of state?.writers.values() ?? []) {
       if (ended) texts.push({ ...ended, text: whole(ended.text) });
-      if (live && sent) texts.push({ ...live, text: whole(live.text.slice(0, sent)) });
+      if (live && sent) {
+        committed?.set(live.id, bytes);
+        texts.push({ ...live, text: whole(live.text.slice(0, sent)) });
+      }
     }
     // Two turns can start writing in a different order than they started.
     texts.sort((a, b) => b.order - a.order);

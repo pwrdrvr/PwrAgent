@@ -31,6 +31,8 @@ const message = row({
   phase: opt(one("commentary", "partial", "final")), attachments: opt(one("deferred", "unknown")),
   key: digest, digest, bytes: integer(0, historyPieceSize), trailingBytes: u53,
   partial: opt(literal(true)), kept: opt(integer(1, historyPieceSize)), body: opt(text(historyPieceSize, 1)),
+  origin: opt(one("agent", "automation", "messaging", "pwragent", "sub-agent", "thinking")),
+  liveEnd: opt(u53),
 });
 const deferred = row({
   type: literal("deferred"), ...identity, kind: one("activity", "review", "plan", "reasoning", "message"), count: u32,
@@ -70,6 +72,7 @@ export function validWindowReply(request: WindowRequest, reply: WindowReply): bo
     if (item.type !== "message") continue;
     if (keys.has(item.key) || (item.partial && (!reply.before || seen.size > 1))
       || (item.trailingBytes && (!request.before || item !== reply.entries.at(-1)))) return false;
+    if (item.liveEnd !== undefined && (request.before || !item.partial || item.liveEnd <= item.bytes)) return false;
     keys.add(item.key);
     const reuse = item.kept ?? 0;
     const claim = offered.get(item.key);

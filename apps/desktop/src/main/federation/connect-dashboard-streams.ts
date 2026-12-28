@@ -6,7 +6,7 @@ import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { eventFields, subscriptionReset, type SubscriptionOpen } from "@pwragent/federation/pwf3-transport/subscriptions";
 import { WireErrorCode as E, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
 import { validatePwf3Request, type DashboardChange } from "@pwragent/shared/contracts/pwf3-registry";
-import { removable, sameAccess, type Binding, type ConnectDashboard } from "./connect-dashboard";
+import { removable, sameAccess, sameAuthority, type Binding, type ConnectDashboard } from "./connect-dashboard";
 import { DashboardHistory } from "./connect-dashboard-history";
 
 type View = {
@@ -120,7 +120,7 @@ export class DashboardStreams {
   private settle(view: View, phone = view.phone) {
     const prior = view.binding;
     const now = phone ? this.aggregate.binding(phone) : this.aggregate.retained(view.device, prior);
-    if (!now || now.local !== prior.local || now.grants !== prior.grants || now.profile !== prior.profile) {
+    if (!now || !sameAuthority(now, prior)) {
       this.drop(view, true);
       return false;
     }

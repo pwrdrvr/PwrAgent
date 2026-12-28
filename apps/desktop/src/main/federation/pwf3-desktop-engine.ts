@@ -2924,8 +2924,10 @@ function displayViewport(page: VerifiedWindow) {
       // the provider ID for event reconciliation. Its earlier slices have
       // stable local keys and carry the original ID in the page descriptor.
       const displayId = trailingBytes ? "pwf3:piece:" + item.key : id;
-      entries.push({ type: "message", id: displayId, role, text, turn, ...times, ...(phase && { phase }) });
-      messages.push({ id: displayId, role, text, ...times });
+      const origin = item.origin && item.origin !== "thinking" ? { kind: item.origin } : undefined;
+      const message = { id: displayId, role, text, ...times, ...(origin && { origin }) };
+      entries.push({ type: "message", ...message, turn, ...(phase && { phase }) });
+      messages.push(message);
       if (item.attachments) deferred = true;
       if (item.partial || trailingBytes) fragments.push({ id, turnId, bytes, trailingBytes, partial: !!item.partial });
     } else {

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { historyPieceSize } from "@pwragent/shared/contracts/pwf3-history-window";
 import type {
-  AppServerBackendKind, AppServerThreadEntry, AppServerThreadTurnStatus, AppServerTranscriptPhase,
+  AppServerBackendKind, AppServerThreadEntry, AppServerThreadMessageOriginKind, AppServerThreadTurnStatus, AppServerTranscriptPhase,
 } from "@pwragent/shared/contracts/normalized-app-server";
 
 // These positions belong to the provider. They never cross an owner boundary.
@@ -48,6 +48,9 @@ export type TailCandidate = Identity & ({
   readonly text: string;
   readonly phase?: AppServerTranscriptPhase;
   readonly attachments?: "deferred" | "unknown";
+  readonly origin?: AppServerThreadMessageOriginKind | "thinking";
+  /** Absolute UTF-8 offset for an attached writer whose visible tail is a suffix. */
+  readonly liveEnd?: number;
 } | {
   readonly type: "deferred";
   readonly kind: "activity" | "review" | "plan" | "reasoning" | "message";
@@ -97,7 +100,7 @@ export function tailCandidate(row: AppServerThreadEntry): TailCandidate {
   const attachments = row.parts && row.parts.length > tailMaxItems ? "unknown"
     : row.parts?.some(part => part.type !== "text") ? "deferred" : undefined;
   return { ...id, type: "message", role: row.role, text: row.text, ...(row.phase && { phase: row.phase }),
-    ...(attachments && { attachments }) };
+    ...(attachments && { attachments }), ...(row.origin?.kind && { origin: row.origin.kind }) };
 }
 
 // Never encode or retain the parent of a small substring. Starting one

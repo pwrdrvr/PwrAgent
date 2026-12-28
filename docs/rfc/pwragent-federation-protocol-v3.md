@@ -552,11 +552,11 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | Offer | Core features | Profiles | Scope ceiling |
 |---|---|---|---:|
 | Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
-| Current desktop | `0xded` | `{1:2,2:19,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:4,12:1,13:16}` | 8191 |
-| Verified phone | `0x120` | `{1:5,2:1,3:1,13:16}` | 15 |
+| Current desktop | `0x1ded` | `{1:2,2:19,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:4,12:1,13:16}` | 8191 |
+| Verified phone | `0x1120` | `{1:5,2:1,3:1,13:16}` | 15 |
 
-- *Desktop.* Clear bit 0 when compression is disabled (`0xdec`). Set bit 9 only while a native QUIC link is available (`0xfed` with compression).
-- *Verified phone.* The iPhone and the gateway's phone ingress each make this offer. The gateway includes profile 13 only after it verifies Cloudflare Access (§11.3.2), and the phone omits it while pairing. The device pin grants read (3) or read and send (15).
+- *Desktop.* Clear bit 0 when compression is disabled (`0x1dec`). Set bit 9 only while a native QUIC link is available (`0x1fed` with compression).
+- *Verified phone.* The iPhone and the gateway's phone ingress each make this offer. The gateway includes profile 13 only after it verifies Cloudflare Access (§11.3.2), and the phone omits it while pairing. Unverified ingress and initial pairing omit bit 12. Dashboard coverage key 7 is true only for a reachable, authorized thread owner when both legs negotiate bit 12. The device pin grants read (3) or read and send (15).
 - *One protocol.* The phone offer is a subset of the profiles and features above, at the versions listed. It uses the same endpoint, handshake, frames, deterministic CBOR, §6.3 registry, typed errors and intersection rules as a desktop. It is not a separate protocol or method table. With neither `CORE_STREAM_RELAY` nor profiles 10 and 11, it has no Lane 4 stream (§8.8).
 
 ### 6.1.1 THREADS_CORE v2 — desktop thread inbox
@@ -906,6 +906,8 @@ Instead of `O(P²)`/`O(P³)` full peer-directory replacement broadcasts on every
 - Reply keys are 1 result kind, 2 ordered membership digest, 3 optional earlier position, 4 live cut on newest reads only, 5 ordered entries and 6 optional working state on newest reads. Every result carries the current manifest. A replacement supplies all visible text. A delta identifies exactly how many bytes to retain in each covered piece. An unchanged result requires an identical known membership and sends zero body bytes. Verify assembled content before publishing any cursor. Empty coverage can require retransmission even when the membership still matches.
 - A compact screen admits 8 entries and 32 KiB of text within 48 KiB decoded. A wide screen admits 16 entries and 96 KiB of text within 128 KiB decoded. A sliced item retains its provider ID, turn and writer. Its earlier pieces carry trailing byte counts. A deferred activity or attachment requires explicit detail demand. A short page says nothing about absent rows beyond its edge. Only an authorized fresh head installs a live cut. A cursor-only install carries no entries.
 - The [shared runtime schema](../../packages/shared/src/contracts/pwf3-history-window.ts) defines ordering, optional fields and response checks. Provider positions stay with the owner. Treat viewer body bytes as disposable and scoped to the authenticated client. Revalidate membership after a route change even when digests match.
+- A verified phone uses this same operation with the compact projection. For another owner it also requires that owner's authenticated dashboard coverage key 7. A replaced link must supply a fresh offer. An unverified ingress never advertises this operation. Read grants stay unchanged.
+- Recheck inventory after the provider read and before sampling the writer. A live suffix can name the writer's absolute committed UTF-8 byte count in `liveEnd`. It must exceed the displayed fragment size, and is legal only on a sliced head. Compare the next offset against that count. Earlier pages cannot change the subscription. A new request for detailed activity or pictures is a separate user action.
 
 **Desktop entry projection (THREADS_CORE v4).** An explicitly negotiated desktop reader can append key 5 (`desktop: true`) to the request, including gap fills. Require v4 at each hop and repeat the same projection for a gap. Without this key the original history response schema applies. The subscription schema is unchanged. Desktop viewers that require full entries select compatibility before dispatch when the route lacks this projection. Provider cursors, viewer pagination tokens and wire turn anchors are distinct namespaces.
 

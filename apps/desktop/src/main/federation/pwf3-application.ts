@@ -764,7 +764,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   const features = carrier.features;
   if (features !== undefined) {
     carrier.features |= Pwf3CoreFeature.CORE_BULK_RESUME | Pwf3CoreFeature.CORE_BULK_WINDOW | Pwf3CoreFeature.CORE_THREAD_INSPECTION;
-    if (host.historySearch) carrier.features |= Pwf3CoreFeature.CORE_HISTORY_WINDOW;
+    if (host.historySearch || host.connectThreads?.threads.windows) carrier.features |= Pwf3CoreFeature.CORE_HISTORY_WINDOW;
   }
   const supportsNative = carrier.supportsNative;
   const routedNavigation = carrier.routedNavigation;

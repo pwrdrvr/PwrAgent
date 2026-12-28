@@ -28,6 +28,7 @@ import {
   type ConnectProjectEnvironments,
 } from "./connect-launch";
 import { ConnectLive } from "./connect-live";
+import { ownerHistory } from "../app-server/owner-capabilities";
 import type { ConnectThreadOwner } from "./connect-threads";
 import { normalizeFederationImage } from "./federation-image-normalization";
 import { materializeTranscriptImagesForPeer } from "./federation-owner-thread-reads";
@@ -62,6 +63,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
   const pictureThread = ({ backend, threadId }: PictureThread) => ({ backend: backend as AppServerBackendKind, threadId });
   return {
     live: new ConnectLive(listener => registry.onEvent(listener)),
+    windows: ownerHistory(registry).windows,
     canonicalReview: async (pr, signal) => {
       // The overlay owns membership. Consult the status registry without
       // triggering checkout discovery or any additional forge work.

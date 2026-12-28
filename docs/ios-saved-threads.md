@@ -36,12 +36,15 @@ them on this connection. Above it they are a saved copy.
 
 A page joins the copy at the first message that both have. If the two are not
 known to be neighbours, the lower message carries `gap`, and the phone says
-**Messages are missing here**. It reads up to ten pages by itself to close that gap,
-and then asks. A row that did not change keeps its node, so nothing flashes and
+**Messages are missing here**. With a verified compact history window, each tap on
+**Load missing messages** or **Earlier messages** reads one page. **Load details**
+requests the activity and pictures separately. A compatible older owner can
+still use the previous reader, which reads up to ten pages to close a gap.
+A row that did not change keeps its node, so nothing flashes and
 the message in view stays where it is.
 
-Saved messages above the newest page can be out of date. The phone reads them again
-as they come into view. A message that was edited or removed above the newest page
+Saved messages above the newest page can be out of date. The older reader checks
+them as they come into view. A message that was edited or removed above the newest page
 while the thread is open and connected is corrected the next time the thread opens or
 connects.
 

@@ -17,7 +17,7 @@ function retained(row: Message, digest: string, claim?: WindowClaim): number {
   return tailDigest(bytes.toString("utf8", 0, claim.bytes)) === claim.digest ? claim.bytes : 0;
 }
 
-function describe(row: IndexedTailRow): WindowPiece {
+function describe(row: IndexedTailRow, head: boolean): WindowPiece {
   const { id, turnId, rootTurnId, status, createdAt } = row;
   const identity = { id, turnId, ...(rootTurnId && { rootTurnId }), ...(status && { status }),
     ...(createdAt !== undefined && { createdAt }) };
@@ -27,16 +27,17 @@ function describe(row: IndexedTailRow): WindowPiece {
   const key = tailDigest(JSON.stringify([turnId, rootTurnId, id, row.role, row.start]));
   return {
     type: row.type, ...identity, role: row.role, ...(row.phase && { phase: row.phase }),
-    ...(row.attachments && { attachments: row.attachments }),
+    ...(row.attachments && { attachments: row.attachments }), ...(row.origin && { origin: row.origin }),
     key, digest: row.bodyDigest ?? tailDigest(row.text), bytes: row.bytes, trailingBytes: row.trailingBytes,
     ...(row.start && { partial: true as const }),
+    ...(head && row.start && row.liveEnd && !row.trailingBytes && { liveEnd: row.liveEnd }),
   };
 }
 
 export function projectHistoryWindow(request: WindowRequest, page: Pick<IndexedTailPage, "entries" | "before">,
   live?: { snapshot: ReplayCursor; working?: boolean }): WindowReply {
   const claims = new Map(request.coverage?.map(item => [item.key, item]));
-  const entries = page.entries.map(describe);
+  const entries = page.entries.map(row => describe(row, !request.before));
   // The live cursor can advance without any visible change, and the
   // provider can edit rows without advancing the live cursor at all.
   const membership = tailDigest(JSON.stringify([!!page.before, live?.working, entries]));

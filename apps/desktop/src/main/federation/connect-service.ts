@@ -150,7 +150,7 @@ interface Service {
   identity: ReturnType<typeof Pwf3IdentityKeyStore.fromPem>;
   current: () => boolean;
   /** What both routes share, so that neither can grant more than the other. */
-  options: () => Pick<ConnectHostOptions, "identity" | "origin" | "connected" | "dashboard" | "handle" | "closed">;
+  options: () => Pick<ConnectHostOptions, "identity" | "origin" | "connected" | "dashboard" | "historyWindow" | "handle" | "closed">;
   stop: () => void;
 }
 
@@ -446,7 +446,7 @@ class ManagedConnect {
     const options: Service["options"] = () => {
       const answers = reads ??= this.read(open, signal);
       return {
-        identity, origin: "null", connected: getConnectOwner().connectBridge?.phone, dashboard: true,
+        identity, origin: "null", connected: getConnectOwner().connectBridge?.phone, dashboard: true, historyWindow: answers.historyWindow,
         // Requests arrive only after the session role exchange, so the phone
         // making one is running a compatible build. It speaks for no other phone.
         handle: (frame, abort, session) => {

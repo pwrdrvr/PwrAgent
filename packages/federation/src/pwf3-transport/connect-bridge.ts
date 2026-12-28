@@ -7,7 +7,7 @@ import type { Session } from "./session";
 
 type SummaryReader = ((phone: Session, limit: number, cursor: Uint8Array | undefined,
   signal: AbortSignal, knownRev?: Uint8Array) => Promise<Pwf3IpcResult<CollectionResponse>>)
-  & { readonly supportsKnownRev?: boolean };
+  & { readonly supportsKnownRev?: boolean; readonly historyWindow?: boolean };
 
 // One attempt on this link with parameters the caller already validated. The
 // session checks the reply against the same operation. Never retried here.
@@ -62,6 +62,7 @@ export class ConnectBridge {
     const connectVersion = session.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0;
     const reader = summaries && Object.assign((...args: Parameters<SummaryReader>) => summaries(...args), {
       supportsKnownRev: connectVersion >= 3,
+      historyWindow: !!(session.features & Pwf3CoreFeature.CORE_HISTORY_WINDOW),
     });
     if (!connectVersion || session.signal.aborted) return;
     const link: Link = { session, summaries: reader, threads,

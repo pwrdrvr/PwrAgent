@@ -11,6 +11,7 @@ import { route as routeSchema } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import { actionRefusal, ConnectActions, isConnectAction, type ConnectActionsPort } from "./connect-actions";
 import { ConnectFeed } from "./connect-feed";
+import { readPhoneWindow } from "./connect-window";
 import { ConnectImages, ImageRefusal } from "./connect-images";
 import { ConnectInbox, InboxRefusal } from "./connect-inbox";
 import { ConnectPictures } from "./connect-pictures";
@@ -168,11 +169,15 @@ export class ConnectDelegation {
       }
       const args = record(envelope.get(3));
       const tag = args.get(1);
-      if (method === "thread.history") {
+      if (method === "thread.history" || method === "thread.window") {
         if (!caller.allows(3n)) throw refusal(E.ERR_SCOPE_DENIED);
         const target = record(args.get(1));
         const feed = this.feed(session, principal.caller, [String(target.get(2)), String(target.get(1))]);
-        await readConnectHistory(this.port.threads, args, feed, caller, signal, page => reply(2, fields(page)), this.pictures);
+        if (method === "thread.window") {
+          await readPhoneWindow(this.port.threads, args, feed, caller, session, signal, page => reply(2, fields(page)));
+        } else {
+          await readConnectHistory(this.port.threads, args, feed, caller, signal, page => reply(2, fields(page)), this.pictures);
+        }
       } else if (isConnectAction(tag)) {
         try {
           const receipt = await this.actions.command(tag, method === "command.dispatch", args, caller);

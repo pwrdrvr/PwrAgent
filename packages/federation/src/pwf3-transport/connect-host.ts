@@ -1,4 +1,4 @@
-import { PWF3_CONNECT_NAVIGATION_VERSION, PWF3_CONNECT_PHONE_VERSION, Pwf3PeerRole, Pwf3ProfileId as Profile } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_CONNECT_NAVIGATION_VERSION, PWF3_CONNECT_PHONE_VERSION, Pwf3CoreFeature, Pwf3PeerRole, Pwf3ProfileId as Profile } from "@pwragent/shared/contracts/pwf3";
 import { createServer, type IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { Socket } from "node:net";
@@ -68,6 +68,7 @@ export type ConnectHostOptions = {
   };
   handle: Options["handle"];
   dashboard?: boolean;
+  historyWindow?: boolean;
   connected?: (session: Session) => void;
   closed?: (session: Session) => void;
   signal: AbortSignal;
@@ -83,10 +84,12 @@ export function phoneOptions(options: ConnectHostOptions, pins: Options["pins"],
   const verifiedConnectIngress = verified && !!options.local;
   const dashboard = verifiedConnectIngress && !!options.dashboard;
   if (dashboard) profiles.set(Profile.CONNECT, PWF3_CONNECT_PHONE_VERSION);
+  const window = dashboard && options.historyWindow;
   return {
     // Only the verified dashboard ingress can name another owner.
-    identity: options.identity, role: dashboard ? Pwf3PeerRole.dual : Pwf3PeerRole.owner, features: 0x120n, profiles, scopes: options.local ? 15n : 3n,
-    supportsNative: method => method === "collection.read" || method === "thread.history"
+    identity: options.identity, role: dashboard ? Pwf3PeerRole.dual : Pwf3PeerRole.owner, profiles, scopes: options.local ? 15n : 3n,
+    features: Pwf3CoreFeature.CORE_NATIVE | Pwf3CoreFeature.CORE_RPC_CANCEL | (window ? Pwf3CoreFeature.CORE_HISTORY_WINDOW : 0n),
+    supportsNative: method => method === "collection.read" || method === "thread.history" || (!!window && method === "thread.window")
       || method === "events.subscribe" || method === "thread.subscribe"
       || (!!options.local && (method === "command.dispatch" || method === "command.receipt"))
       || (dashboard && (method === "connect.link" || method === "connect.image" || method === "connect.inbox" || method === "connect.voice")),

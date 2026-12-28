@@ -10,6 +10,8 @@ import {
 } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import { codexSpeedSettings, type CodexSpeed } from "@pwragent/shared/codex-speed";
+import { windowThread, windowRequest, windowReply } from "@pwragent/shared/contracts/pwf3-history-window";
+import type { ViewerHistory, VerifiedWindow } from "../src/pwf3-client/history";
 import { check, decodeCbor, encodeBytes } from "../src/pwf3/cbor-values";
 import { connectKey, hostId } from "../src/connect";
 import {
@@ -428,7 +430,8 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
   const subtle = crypto.subtle;
   const base = Number(Pwf3CoreFeature.CORE_NATIVE | Pwf3CoreFeature.CORE_RPC_CANCEL);
   const direct = Number(Pwf3CoreFeature.CORE_CARRIER_UPGRADE);
-  const features = "sign" in identity && identity.socket.direct ? base | direct : base;
+  const features = base | ("sign" in identity && identity.socket.direct ? direct : 0)
+    | ("sign" in identity && !identity.pairingNonce ? Number(Pwf3CoreFeature.CORE_HISTORY_WINDOW) : 0);
   const scopes = "sign" in identity ? 15 : 3;
   const ephemeral = await subtle.generateKey("X25519", false, ["deriveBits"]) as CryptoKeyPair;
   const pub = await raw(ephemeral.publicKey);
@@ -461,7 +464,8 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
       const msg = unpack(bytes);
       check(msg.size === 5 && msg.get(1) === 3);
       const chosen = msg.get(4);
-      check(chosen === features || chosen === base);
+      check(typeof chosen === "number" && Number.isSafeInteger(chosen) && chosen >= base && chosen <= features
+        && (chosen & features) === chosen && (chosen & base) === base);
       const remote = binary(msg.get(2), 32);
       const serverNonce = binary(msg.get(3), 32);
       const sealed = binary(msg.get(5));
@@ -507,7 +511,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
         encodeBytes(tuple(id, device, new Uint8Array(signature))));
       return {
         finish: encodeBytes(tuple(new Uint8Array(finish))),
-        scopes: granted, navigation, todos, routes, direct: (chosen & direct) !== 0,
+        scopes: granted, navigation, todos, routes, direct: (chosen & direct) !== 0, features: BigInt(chosen),
         tx: await application("app-c2s", "encrypt"), rx: await application("app-s2c", "decrypt"),
       };
     },
@@ -600,7 +604,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   let acknowledged = false;
   let applied: ReplayCursor | undefined;
   let generation = 0;
-  let currentPage: Fields | undefined;
+  let currentPage: Fields | VerifiedWindow | undefined;
   let appendText: ((batch: Fields) => boolean) | undefined;
   // The selection of a thread's newest page that is still being read.
   let selecting: number | undefined;
@@ -910,6 +914,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     close,
     checkLiveness: () => checkLiveness(),
     get navigation() { return keys?.navigation; },
+    get historyWindow() { return !!keys && !!(keys.features & Pwf3CoreFeature.CORE_HISTORY_WINDOW); },
     get todos() { return keys?.todos ?? 0; },
     /** The CONNECT version both ends speak. */
     get connect() { return keys?.routes ?? 0; },
@@ -954,6 +959,48 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       send(3, 2, 0, feed);
     },
     get scopes() { return keys?.scopes ?? 0; },
+    async readWindow(cache: ViewerHistory, target: { id: string; backend: string; remote?: string }, before: string | undefined,
+      access: () => number): Promise<VerifiedWindow> {
+      const grant = access();
+      const scopes = keys?.scopes;
+      const { remote, id: threadId, backend } = target;
+      if (!keys || !caller || !this.historyWindow || dashboard || stopped || (grant & 3) !== 3
+        || (keys.scopes & 3) !== 3 || (remote && !this.routing)) throw new ReadError(WireErrorCode.ERR_SCOPE_DENIED);
+      const thread = { threadId, backend };
+      const selected = before ? generation : ++generation;
+      const identity = { viewer: caller, profile: host.id, owner: remote ?? host.id, grants: JSON.stringify([scopes, grant]) };
+      const authorized = () => !stopped && !signal.aborted && generation === selected && keys?.scopes === scopes && access() === grant;
+      const pending = cache.prepare(identity, thread, "compact", before, authorized);
+      if (!before) selecting = selected;
+      try {
+        const reply = await this.read("thread.window", fields(encodeValue(windowRequest, pending.request)), remote);
+        const verified = await pending.verify(decodeValue(windowReply, reply)).catch(() => {
+          throw new ReadError(pending.current() ? WireErrorCode.ERR_PROTOCOL_VIOLATION : WireErrorCode.ERR_CURSOR_EXPIRED);
+        });
+        if (!verified.commit()) throw new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED);
+        const { page } = verified;
+        if (page.snapshot) {
+          // Commit the verified projection before publishing its cut. Never
+          // let a hole read replace the selected subscription.
+          if (feed) send(3, 4, 0, tuple(subscription));
+          applied = page.snapshot;
+          currentPage = page;
+          appendText = undefined;
+          feed = tuple(++subscription, "thread", encodeValue(windowThread, thread), encodeValue(replayCursor, applied),
+            remote ? tuple(remote, [caller], 3) : undefined);
+          acknowledged = false;
+          send(3, 2, 0, feed);
+        }
+        return page;
+      } catch (error) {
+        if (error instanceof ReadError && error.code === WireErrorCode.ERR_SCOPE_DENIED) {
+          cache.retire(scope => scope.viewer === caller && scope.owner === identity.owner && scope.profile === identity.profile);
+        }
+        throw error;
+      } finally {
+        if (!before && selecting === selected) selecting = undefined;
+      }
+    },
     // Bind only after the matching page is installed. Until then a change
     // invalidates the read instead of appending to a previous selection.
     followText(page: Fields, append: (id: string, text: string, fresh: boolean) => boolean) {
@@ -991,21 +1038,34 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     // items at offset 0 in any role, contiguous UTF-8 appends, and turn
     // boundaries. Any other shape (gap, resource, new item in an older turn,
     // mismatched offset) returns false, and the caller recovers with one snapshot read.
-    followThread(page: Fields, apply: (change: LiveChange) => boolean) {
-      if (!feed || currentPage !== page || stopped || page.has(3)) return;
-      const turns = page.get(1);
-      check(Array.isArray(turns));
+    followThread(page: Fields | VerifiedWindow, apply: (change: LiveChange) => boolean) {
+      if (!feed || currentPage !== page || stopped) return;
       const known = new Set<unknown>();
-      for (const turn of turns) known.add(fields(turn).get(1));
-      const last = turns.length ? fields(turns.at(-1)) : undefined;
-      let turnId = last?.get(1);
+      let turnId: unknown;
       const offsets = new Map<string, number>();
-      for (const value of turns.flatMap(turn => (fields(turn).get(2) ?? []) as DetCbor[])) {
-        const item = fields(value);
-        const id = String(item.get(1)), text = item.get(3), offset = Number(item.get(5));
-        // A resource segment ends a text run. It cannot be extended here.
-        const end = typeof text === "string" ? offset + encoder.encode(text).length : -1;
-        offsets.set(id, offsets.get(id) === -1 || end < 0 ? -1 : Math.max(offsets.get(id) ?? 0, end));
+      if (page instanceof Map) {
+        if (page.has(3)) return;
+        const turns = page.get(1);
+        check(Array.isArray(turns));
+        for (const turn of turns) {
+          turnId = fields(turn).get(1);
+          known.add(turnId);
+          for (const value of (fields(turn).get(2) ?? []) as DetCbor[]) {
+            const item = fields(value);
+            const id = String(item.get(1)), text = item.get(3), offset = Number(item.get(5));
+            // A resource segment ends a text run. It cannot be extended here.
+            const end = typeof text === "string" ? offset + encoder.encode(text).length : -1;
+            offsets.set(id, offsets.get(id) === -1 || end < 0 ? -1 : Math.max(offsets.get(id) ?? 0, end));
+          }
+        }
+      } else {
+        for (const item of page.entries) {
+          if (item.type !== "message") continue;
+          // ConnectFeed keys each independently growing writer by its item.
+          turnId = item.id;
+          known.add(turnId);
+          offsets.set(item.id, item.partial ? item.liveEnd ?? -1 : item.bytes);
+        }
       }
       appendText = body => {
         const events = body.get(4);
@@ -1079,7 +1139,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         const inbox = method === "connect.inbox";
         const deadline = (dispatch && "sign" in pair) || link || image || inbox || voice ? 30000 : 10000;
         // Another owner can stall on any call. That never ends this session.
-        const phoneRpc = "sign" in pair && (method === "collection.read" || method === "thread.history" || dispatch || link || image || inbox || voice || !!owner
+        const phoneRpc = "sign" in pair && (method === "collection.read" || history || method === "thread.window" || dispatch || link || image || inbox || voice || !!owner
           || tag === "thread.create");
         // Session can abort a read or command silently at its deadline. Allow an error
         // to cross the wire, then cancel just this RPC and probe liveness
@@ -1108,7 +1168,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
           if (revision !== undefined && revision === selecting) selecting = undefined;
           if (!reply) return reject(error ?? new Error("Disconnected"));
           try {
-            validatePwf3Response(method, params, reply, Pwf3CoreFeature.CORE_NATIVE, keys?.navigation);
+            validatePwf3Response(method, params, reply, keys?.features ?? Pwf3CoreFeature.CORE_NATIVE, keys?.navigation);
             if (revision === generation) {
               check(!dashboard);
               applied = decodeValue(replayCursor, reply.get(history ? 4 : 3)!);
