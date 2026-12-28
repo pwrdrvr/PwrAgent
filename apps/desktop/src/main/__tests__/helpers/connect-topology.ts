@@ -7,6 +7,7 @@ import { onTestFinished, vi } from "vitest";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { DurableTurnReceipt } from "@pwragent/shared/contracts/durable-turn-requests";
 import type { PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
@@ -137,7 +138,19 @@ export async function computer(id: string, extend: Partial<ConnectThreadOwner & 
     routing: { local: id, next: (peer: string) => peer, source: () => [], revoked: () => false },
   } as unknown as Parameters<typeof bindApplication>[2];
   const backend = {};
-  const registry = { onEvent: () => () => {}, resolveThread: async () => ({ id: thread.id, source: thread.backend, linkedDirectories: [] }) };
+  const events = new Set<(event: AgentEvent) => void>();
+  const registry = {
+    onEvent(fn: (event: AgentEvent) => void) {
+      events.add(fn);
+      return () => events.delete(fn);
+    },
+    resolveThread: async () => ({ id: thread.id, source: thread.backend, linkedDirectories: [] }),
+  };
+  const changedWorkspace = (worktreePath: string) => {
+    for (const fn of events) fn({ backend: "codex", notification: {
+      method: "navigation/threadGitWorkingState/updated", params: { worktreePath, gitWorkingState: null, fetchedAt: Date.now() },
+    } });
+  };
   const app = preview ? bindDesktopEngine(policy, carrier, { ...host, desktop: {
     store: new SqliteCommandReceiptStore(db!), backend, overlay: {}, registry,
   } } as unknown as Parameters<typeof bindDesktopEngine>[2]) : bindApplication(policy, carrier, host);
@@ -154,7 +167,7 @@ export async function computer(id: string, extend: Partial<ConnectThreadOwner & 
     await stop();
     if (!saved) rmSync(root, { recursive: true, force: true });
   });
-  return { id, app, carrier, preview, db, permissions, services, namedPorts, namesPort, paired, connectBridge, grants, owner, receipts, submitted, created, dismissed, state, backend, registry,
+  return { id, app, carrier, preview, db, permissions, services, namedPorts, namesPort, paired, connectBridge, grants, owner, receipts, submitted, created, dismissed, state, backend, registry, changedWorkspace,
     identity: await carrier.keys.loadOrCreate(), stop, profile: { root, keys, paired } };
 }
 export type Computer = Awaited<ReturnType<typeof computer>>;

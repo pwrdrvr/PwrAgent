@@ -9,7 +9,7 @@ import { fields, type Session } from "@pwragent/federation/pwf3-transport/sessio
 import { WireErrorCode as E, wireRetryable, type DetCbor, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { isResourceMethod, route as routeSchema } from "@pwragent/shared/contracts/pwf3-registry";
-import { phoneTerminal } from "@pwragent/shared/contracts/pwf3-phone";
+import { phoneGit, phoneTerminal } from "@pwragent/shared/contracts/pwf3-phone";
 import type { ConnectOperations } from "./connect-operations";
 import { deviceCallerNamespace } from "./pwf3-thread-authority";
 
@@ -165,7 +165,7 @@ export class ConnectRelay {
         localId: local,
         authorize: (session, path, { owner, topic }) => {
           if (session !== phone || path.length !== 1 || path[0] !== phone.peer) return;
-          const required = topic === "terminal" ? phoneTerminal : topic === "thread" ? 3n : 0n;
+          const required = topic === "terminal" ? phoneTerminal : topic === "git" ? phoneGit : topic === "thread" ? 3n : 0n;
           const target = required && owner !== local ? this.live(phone, owner) : "denied";
           return { caller, grants: target === "denied" ? 0n : target === "offline" ? 3n : BigInt(target.grant) & required };
         },

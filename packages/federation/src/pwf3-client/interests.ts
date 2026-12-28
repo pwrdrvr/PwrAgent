@@ -1,11 +1,12 @@
 import { Pwf3FrameType, wireRetryable, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import {
-  getPwf3Operation, replayDecision, reset, resolvePwf3Stream, validatePwf3Response, type ReplayCursor,
+  getPwf3Operation, replayDecision, reset, resolvePwf3Stream, validatePwf3Response, type ReplayCursor, type SubscriptionChange, type ThreadKey,
 } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import type { QueryResult } from "./operations";
 
 type Topics = {
+  git: { scope: { thread: ThreadKey; owner: string; selected: true }; event: SubscriptionChange["git"] };
   terminal: { scope: { sessionId: string; lease: string }; event: QueryResult<"pty.state">["typedState"] };
 };
 type Wire = Map<number, DetCbor>;

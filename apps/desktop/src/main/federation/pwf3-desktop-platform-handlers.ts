@@ -735,6 +735,7 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
       return { items: [], worktreeCommits: omitUndefinedFields(worktreeCommits) };
     },
     async gitDiff(s, c) {
+      if ("selected" in s) reject(E.ERR_PROFILE_UNSUPPORTED);
       if (!s.unpublished) return page([...await git.diff(s.dirId, s.base, s.head, c)], s);
       const { thread, ...bounds } = s.unpublished;
       const worktreeDiff = await git.patch({ ...local(thread), worktreePath: s.dirId, commitSha: s.head, path: s.base, ...bounds });

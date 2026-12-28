@@ -1,8 +1,14 @@
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
+import { workspacePatchLimit, type ViewerWorkspace } from "@pwragent/shared/contracts/pwf3-registry";
+import * as executable from "../app-server/git-executable";
+import { runIsolatedGit } from "./helpers/isolated-git";
 import { measureSqliteWrites } from "@pwragent/sqlite-storage/sqlite-write-metrics";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { deviceScopes, phoneGit, phoneMerge } from "@pwragent/shared/contracts/pwf3-phone";
+import { tuple } from "../../../../../packages/federation/relay/viewer";
 import { phoneIdentity, connectPhone, type PhoneTransport } from "./helpers/connect-phone";
 import { gatewayId, link, ownerIds, topology } from "./helpers/connect-topology";
 import { GitLabPrFetcher } from "../pr-status/gitlab-pr-fetcher";
@@ -230,4 +236,240 @@ it("binds GitLab to the current target tip and the current head pipeline, includ
   pipeline = sha;
   expect(await dispatch()).toBe(true);
   expect(writes).toEqual([mr + "/merge"]);
+});
+
+async function workspace(routed: boolean, scopes = phoneGit, version = 17) {
+  const { phone, gateway, owner, local, distant, reads } = await graph(scopes, version);
+  const [selected, unrelated] = routed ? [owner, gateway] : [gateway, owner];
+  const root = selected.profile.root;
+  const path = join(root, "work");
+  vi.stubEnv("GIT_CONFIG_GLOBAL", join(root, "empty-config"));
+  vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
+  vi.stubEnv("GIT_ALLOW_PROTOCOL", "file");
+  onTestFinished(() => { vi.unstubAllEnvs(); });
+  await runIsolatedGit(root, ["init", "--template=", "-b", "main", path]);
+  const cmd = (...args: string[]) => runIsolatedGit(path, args);
+  await cmd("config", "user.name", "Test owner");
+  await cmd("config", "user.email", "owner@example.invalid");
+  const edit = (text: string) => writeFileSync(join(path, "tracked"), text);
+  edit("old\n");
+  await cmd("add", "tracked");
+  await cmd("commit", "-m", "old");
+  edit("new\n");
+  writeFileSync(join(path, "private"), "untracked secret");
+  const state = (routed ? distant : local).state;
+  const resolve = vi.fn(async () => ({ path, prs: [state.pr], morePulls: false }));
+  const other = vi.fn();
+  Object.assign(selected.registry, { readViewerWorkspace: resolve });
+  Object.assign(unrelated.registry, { readViewerWorkspace: other });
+  const git = phone.viewer.git(routed ? owner.id : undefined);
+  const show = () => {
+    const views: ViewerWorkspace[] = [];
+    const errors: unknown[] = [];
+    const watch = git.watch(mergeTarget.gitThread, new AbortController().signal, {
+      apply(view) { views.push(view); },
+      failed(error) { errors.push(error); },
+    });
+    onTestFinished(() => watch.close());
+    return { views, errors, watch };
+  };
+  return { phone, git, gateway, reads, path, edit, cmd, selected, unrelated, local, distant, resolve, other, show };
+}
+
+it.each([false, true])("watches only the selected workspace with a read-only Git grant (routed %s)", async routed => {
+  const { phone, git, path, edit, cmd, selected, unrelated, local, distant, resolve, other, show } = await workspace(routed);
+  const { views, errors, watch } = show();
+  const rendered = async (length: number) => vi.waitFor(() => {
+    expect(errors).toEqual([]);
+    expect(views).toHaveLength(length);
+  }, { timeout: 3000, interval: 10 });
+  await rendered(1);
+  expect(views[0]).toMatchObject({
+    branch: "main", staged: 0, unstaged: 1, untracked: 1, conflicts: 0, partial: false,
+    pulls: [{ url: mergeTarget.url, number: 7, title: "Work" }], morePulls: false,
+  });
+  expect(JSON.stringify(views)).not.toContain(path);
+  const thread = mergeTarget.gitThread;
+  const diff = await git.diff(thread, views[0]!);
+  expect(diff.patch).toContain("-old\n+new");
+  expect(diff.patch).not.toContain("untracked secret");
+  expect(diff.truncated).toBe(false);
+  const count = resolve.mock.calls.length;
+  edit("🐙".repeat(40000));
+  await cmd("add", "tracked");
+  unrelated.changedWorkspace(path);
+  selected.changedWorkspace(path + "-elsewhere");
+  for (let n = 0; n < 16; n++) selected.changedWorkspace(path);
+  await rendered(2);
+  expect(resolve.mock.calls.length - count).toBe(2);
+  expect(views[1]).toMatchObject({ staged: 1, unstaged: 0 });
+  await expect(git.diff(thread, views[0]!)).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+  const giant = await git.diff(thread, views[1]!);
+  expect(giant.truncated).toBe(true);
+  expect(giant.patch).toContain("🐙");
+  expect(Buffer.byteLength(giant.patch)).toBeLessThanOrEqual(workspacePatchLimit);
+  expect(giant.patch).not.toContain("\uFFFD");
+  expect(views).toHaveLength(2);
+  expect(other).not.toHaveBeenCalled();
+  expect([local, distant].map(host => host.refresh.mock.calls.length)).toEqual([0, 0]);
+  phone.pin.scopes = 7n;
+  phone.session.refresh();
+  selected.changedWorkspace(path);
+  await vi.waitFor(() => expect(errors).toHaveLength(1));
+  watch.close();
+  await expect(git.status(thread)).rejects.toThrow();
+  expect(views).toHaveLength(2);
+});
+
+it("refuses an older hop before reading the workspace or admitting an interest", async () => {
+  const { git, resolve } = await workspace(true, phoneGit, 16);
+  await expect(git.status(mergeTarget.gitThread)).rejects.toThrow();
+  expect(resolve).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("converges through successive invalidations while status is running (routed %s)", async routed => {
+  const { edit, path, selected, show } = await workspace(routed);
+  const run = executable.runGitCommand;
+  let scans = 0;
+  const spy = vi.spyOn(executable, "runGitCommand").mockImplementation(async (...args) => {
+    const result = await run(...args);
+    if (args[1].includes("status") && ++scans <= 2) {
+      edit(scans === 1 ? "intermediate\n" : "old\n");
+      for (let i = 0; i < 8; i++) selected.changedWorkspace(path);
+    }
+    return result;
+  });
+  onTestFinished(() => spy.mockRestore());
+  const { views, errors } = show();
+  await vi.waitFor(() => expect({ errors, painted: views.map(row => row.unstaged), scans })
+    .toEqual({ errors: [], painted: [0], scans: 3 }), { timeout: 2000, interval: 10 });
+});
+
+it.each([false, true])("cannot publish a patch invalidated before its final binding check (routed %s)", async routed => {
+  const { git, edit, path, selected } = await workspace(routed);
+  const { workspace: before } = await git.status(mergeTarget.gitThread);
+  const run = executable.runGitCommand;
+  const spy = vi.spyOn(executable, "runGitCommand").mockImplementation(async (...args) => {
+    const result = await run(...args);
+    if (args[1].includes("diff")) {
+      // The status code is still .M. The patch bytes, however, have changed.
+      edit("later\n");
+      selected.changedWorkspace(path);
+    }
+    return result;
+  });
+  onTestFinished(() => spy.mockRestore());
+  await expect(git.diff(mergeTarget.gitThread, before)).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+  spy.mockRestore();
+  const current = await git.status(mergeTarget.gitThread);
+  expect((await git.diff(mergeTarget.gitThread, current.workspace)).patch).toContain("+later");
+});
+
+it.each([
+  [2, 2, 2, 2], [4, 2, 2, 2], [8, 2, 2, 2], [2, 4, 2, 2], [2, 8, 2, 2],
+  [2, 2, 4, 2], [2, 2, 8, 2], [2, 2, 2, 4], [2, 2, 2, 8], [4, 4, 4, 4], [8, 8, 8, 8],
+])("starts one concurrent Git scan per wave for %i viewers, %i other repos, %i branches and %i updates",
+  async (viewers, repos, branches, bursts) => {
+    const { phone, gateway, reads, cmd, selected, local, distant, path, resolve, other } = await workspace(true);
+    const root = selected.profile.root;
+    const others = Array.from({ length: repos }, (_, n) => join(root, "other-" + n));
+    for (const repo of others) await runIsolatedGit(root, ["init", "--template=", "-b", "other", repo]);
+    for (let n = 0; n < branches; n++) await cmd("branch", "extra-" + n);
+    const phones = [phone];
+    while (phones.length < viewers) {
+      const peer = await connectPhone(gateway, reads, phoneGit);
+      onTestFinished(() => peer.close());
+      phones.push(peer);
+    }
+    // Hold the shared OS process until every authorized viewer has arrived.
+    // This measures *overlap*, independent of how long any one machine takes.
+    const run = executable.runGitCommand;
+    let release = Promise.withResolvers<void>();
+    const spy = vi.spyOn(executable, "runGitCommand").mockImplementation(async (...args) => {
+      await release.promise;
+      return run(...args);
+    });
+    onTestFinished(() => { release.resolve(); spy.mockRestore(); });
+    const errors: unknown[] = [];
+    const watchers = phones.map(peer => {
+      let draws = 0;
+      const watch = peer.viewer.git(selected.id).watch(mergeTarget.gitThread, new AbortController().signal, {
+        apply() { draws++; },
+        failed(reason) { errors.push(reason); },
+      });
+      onTestFinished(() => watch.close());
+      return { watch, draws: () => draws };
+    });
+    const wave = async (index: number) => {
+      await vi.waitFor(() => expect(resolve).toHaveBeenCalledTimes((2 * index - 1) * viewers), { interval: 5 });
+      expect(spy).toHaveBeenCalledTimes(index);
+      release.resolve();
+      await vi.waitFor(() => {
+        expect(errors).toEqual([]);
+        expect(watchers.map(w => w.draws())).toEqual(Array(viewers).fill(index));
+      }, { interval: 5 });
+    };
+    await wave(1);
+    release = Promise.withResolvers<void>();
+    for (let n = 0; n < bursts; n++) {
+      for (const other of others) selected.changedWorkspace(other);
+      selected.changedWorkspace(path);
+    }
+    await wave(2);
+    for (const watcher of watchers) watcher.watch.close();
+    selected.changedWorkspace(path);
+    // An independent gateway round trip is a barrier after every SUB_CLOSE.
+    for (const peer of phones) {
+      await peer.viewer.read("collection.read", tuple(1, tuple("gateway", "summary"), undefined, 50));
+    }
+    expect(resolve).toHaveBeenCalledTimes(4 * viewers);
+    expect(spy.mock.calls.map(([cwd]) => cwd)).toEqual([path, path]);
+    expect(watchers.map(w => w.draws())).toEqual(Array(viewers).fill(2));
+    expect(other).not.toHaveBeenCalled();
+    expect([local, distant].map(host => host.refresh.mock.calls.length)).toEqual([0, 0]);
+  });
+
+it("reads the selected checkout even with a different inherited Git directory", async () => {
+  const { path, git, selected } = await workspace(false);
+  const other = join(selected.profile.root, "other");
+  await runIsolatedGit(selected.profile.root, ["init", "--template=", "-b", "other", other]);
+  vi.stubEnv("GIT_DIR", join(other, ".git"));
+  vi.stubEnv("GIT_WORK_TREE", other);
+  expect(path).not.toBe(other);
+  const { workspace: view } = await git.status(mergeTarget.gitThread);
+  expect(view).toMatchObject({ branch: "main", unstaged: 1, untracked: 1 });
+});
+
+it.each([false, true])("retires the prior checkout when a selected thread moves (routed %s)", async routed => {
+  const { path, resolve, selected, show } = await workspace(routed);
+  const next = join(selected.profile.root, "next");
+  await runIsolatedGit(selected.profile.root, ["init", "--template=", "-b", "replacement", next]);
+  const { views, errors, watch } = show();
+  const states = async (branches: string[]) => vi.waitFor(() => {
+    expect(errors).toEqual([]);
+    expect(views.map(row => row.branch)).toEqual(branches);
+  }, { timeout: 2000, interval: 10 });
+  await states(["main"]);
+  resolve.mockResolvedValue({ path: next, prs: [], morePulls: false });
+  selected.changedWorkspace(path);
+  await states(["main", "replacement"]);
+  expect(views[1]!.head).toBeUndefined();
+  const count = resolve.mock.calls.length;
+  selected.changedWorkspace(path);
+  selected.changedWorkspace(next);
+  await states(["main", "replacement", "replacement"]);
+  expect(resolve.mock.calls.length - count).toBe(2);
+  watch.close();
+});
+
+it("never asks either owner for a checkout without device Git read approval", async () => {
+  const { phone, owner, gateway } = await graph(7n);
+  const inspect = vi.fn();
+  Object.assign(gateway.registry, { readViewerWorkspace: inspect });
+  Object.assign(owner.registry, { readViewerWorkspace: inspect });
+  for (const remote of [undefined, owner.id]) {
+    const git = phone.viewer.git(remote);
+    await expect(git.status(mergeTarget.gitThread)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  }
+  expect(inspect).not.toHaveBeenCalled();
 });

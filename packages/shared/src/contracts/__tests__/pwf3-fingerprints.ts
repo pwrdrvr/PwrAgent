@@ -40,6 +40,12 @@ export function fingerprints(operations: readonly Operation[], portable = false)
       if (value?.kind === "union" && value.variants.length === 2
         && value.variants[1].fields?.[0]?.name === "authorityOutcome"
         && (key.includes("/checkout.") || key === "events.subscribe/command")) return value.variants[0];
+      if ((key === "domain.read/git.workingState" || key === "domain.read/git.diff" || key === "events.subscribe/git")
+        && value?.kind === "union" && value.variants.length === 2) {
+        const fields = value.variants[1].fields;
+        if (fields?.[1]?.name === "selected" || fields?.[0]?.name === "workspace" || fields?.[0]?.name === "patch"
+          || (key === "events.subscribe/git" && fields?.[2]?.name === "thread")) return value.variants[0];
+      }
       if (key === "domain.read/git.preflight" && value?.kind === "union"
         && (value.variants[1]?.type?.fields?.[0]?.name === "gitThread"
           || (value.variants.length === 3 && value.variants[2]?.fields?.[1]?.name === "proposal"))) return value.variants[0];
@@ -106,6 +112,7 @@ const optionalSuffixes = new Map([
   ["command.receipt/turn.start", ["durableFiles/4", "refusalReason/5"]],
   ["domain.read/git.status", ["directoryRefresh/2"]],
   ["domain.read/git.pullRequests", ["refreshIntent/4", "pullRefresh/3"]],
+  ["events.subscribe/git", []],
   ["domain.read/git.workingState", ["refreshTrigger/4", "scheduled/3"]],
   ["domain.read/git.forge", ["forgeRead/4", "forgeReply/3"]],
   ["domain.read/git.commits", ["unpublished/4", "worktreeCommits/3"]],

@@ -194,7 +194,7 @@ export class ConnectReads {
       if (envelope.has(5) && this.relay && frame.frameType === Pwf3FrameType.EventStream.SUB_OPEN) {
         return this.relay.open(frame, signal, session);
       }
-      if (!envelope.has(5) && envelope.get(2) === "terminal" && frame.frameType === Pwf3FrameType.EventStream.SUB_OPEN) {
+      if (!envelope.has(5) && (envelope.get(2) === "terminal" || envelope.get(2) === "git") && frame.frameType === Pwf3FrameType.EventStream.SUB_OPEN) {
         const operations = this.owner.operations?.();
         if (operations) {
           await operations.subscribe(frame, signal, session, this.caller(session).receipts);

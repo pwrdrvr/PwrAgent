@@ -271,7 +271,7 @@ function endpoint(id: NodeId, root: string, trace: Trace, services?: Pick<Federa
       snapshot: log.current, typedState: { dirId, path: "/repo", headShaShort: head, gitFlags: 1,
         ahead: 1, behind: 0, branchCount: 1, commitCount: 2, gitRev: revision },
     }),
-    gitDiff: async ({ base }) => ({ items: base === "large"
+    gitDiff: async selection => ({ items: "base" in selection && selection.base === "large"
       ? Array.from({ length: 3 }, (_, i) => ({ path: String(i), patch: "+".repeat(30000) }))
       : [{ path: "file", patch: "+" + head }] }),
     ptySnapshot: async () => ({ session: shell, screen: Buffer.alloc(0), reset: false }),
@@ -1020,7 +1020,7 @@ async function busyOwner({ g1, b, trace }: Graph) {
       b.emit(rounds + 1, Buffer.from(value));
       const status = ok(await domain.read({ tag: "git.status", selector: { dirId: "dir" } }, budget, signal));
       const diff = ok(await domain.read({ tag: "git.diff", selector: { dirId: "dir", base: "base", head: value } }, budget, signal));
-      if (statusHead(status) !== value || diff.items[0]?.patch !== "+" + value) throw new Error("B Git mismatch");
+      if (!("items" in diff) || statusHead(status) !== value || diff.items[0]?.patch !== "+" + value) throw new Error("B Git mismatch");
       rounds++;
       await delay(5);
     }
@@ -1043,6 +1043,7 @@ async function features({ a, phone }: Graph, { domain, send }: Client) {
   const status = () => domain.read({ tag: "git.status", selector: { dirId: "dir" } }, budget, signal);
   const head = statusHead(ok(await status()))!;
   const diff = ok(await domain.read({ tag: "git.diff", selector: { dirId: "dir", base: "base", head } }, budget, signal));
+  if (!("items" in diff)) throw Error("Expected directory diff");
   expect(diff.items).toEqual([{ path: "file", patch: "+head" }]);
   const squash = (expectedHead: string) => send({
     tag: "git.squashMerge", target: { repository: "repo", pr: 1 }, typedInput: { expectedBase: "base", expectedHead, strategy: "squash" },
@@ -1309,6 +1310,7 @@ it("keeps cancellation readable across five stalled TCP relays", async () => {
     const diff = ok(await net.phone.app.domain("A")!.read({
       tag: "git.diff", selector: { dirId: "dir", base: "large", head: "head" },
     }, budget, signal));
+    if (!("items" in diff)) throw Error("Expected directory diff");
     expect(diff.items).toHaveLength(3);
     await until(() => viewer["pending"] === 31 * 64 * KiB, "ordinary response consumed");
     expect(viewer["paused"]).toBe(false);

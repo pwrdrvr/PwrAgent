@@ -7,7 +7,7 @@ import type { NavigationQueryIndex as Inventory } from "@pwragent/owner-core/nav
 import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
 import { eventFields, subscriptionReset } from "@pwragent/federation/pwf3-transport/subscriptions";
 import { Pwf3CollectionId as Id, Pwf3FrameType, Pwf3PeerRole, Pwf3ProfileId, WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
-import { phoneTerminal } from "@pwragent/shared/contracts/pwf3-phone";
+import { phoneGit, phoneTerminal } from "@pwragent/shared/contracts/pwf3-phone";
 import { isResourceMethod, route as routeSchema } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import { ConnectActions, type ConnectActionsPort } from "./connect-actions";
@@ -243,8 +243,9 @@ export class ConnectDelegation {
       return true;
     };
     const principal = this.admit(session, decodeValue(routeSchema, params.get(5)!));
-    if (principal && params.get(2) === "terminal") {
-      if ((principal.grants() & phoneTerminal) !== phoneTerminal) return refuse(E.ERR_SCOPE_DENIED);
+    if (principal && (params.get(2) === "terminal" || params.get(2) === "git")) {
+      const required = params.get(2) === "git" ? phoneGit : phoneTerminal;
+      if ((principal.grants() & required) !== required) return refuse(E.ERR_SCOPE_DENIED);
       const operations = this.port.operations?.();
       if (!operations) return refuse(E.ERR_PROFILE_UNSUPPORTED);
       return operations.subscribe(frame, signal, session, principal.caller + "@" + session.peer);

@@ -8,7 +8,7 @@ import { eventFields, subscriptionReset } from "@pwragent/federation/pwf3-transp
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import type { FederationCapability } from "@pwragent/shared/contracts/federation";
 import { WireErrorCode as E, type DetCbor, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
-import { phoneMerge, phoneOperations, phoneTerminal } from "@pwragent/shared/contracts/pwf3-phone";
+import { phoneGit, phoneMerge, phoneOperations, phoneTerminal } from "@pwragent/shared/contracts/pwf3-phone";
 import { threadAuthority } from "./pwf3-thread-authority";
 import {
   PeerRole, phoneService, route as routeSchema, validatePwf3Request, type ThreadKey,
@@ -25,6 +25,7 @@ type Actor = {
   caller: string;
   server: NativeSubscriptionServer;
   allowed: Map<bigint, () => boolean>;
+  gitAuthority?: OwnerContext["threadAuthority"];
 };
 
 function value<T>(result: Pwf3IpcResult<T>) {
@@ -63,7 +64,7 @@ export class ConnectOperations {
     return !!context.currentAccess && this.issued.get(context.currentAccess) === context.authenticatedOrigin && !!context.currentAccess();
   }
 
-  private actor(session: Session, identity: ConnectCaller, device: string) {
+  private actor(session: Session, identity: ConnectCaller, device: string): Actor {
     const viewer = principal(identity.receipts);
     const prior = this.actors.get(viewer);
     if (prior) {
@@ -75,9 +76,10 @@ export class ConnectOperations {
     const server = new NativeSubscriptionServer({
       localId: identity.owner,
       authorize: (link, path, target) => {
+        const required = target.topic === "terminal" ? phoneTerminal : target.topic === "git" ? phoneGit : undefined;
         if (session !== link || path[0] !== device || path.length !== (session.authenticatedConnectIngress ? 1 : 2)
-          || target.owner !== identity.owner || target.topic !== "terminal" || !allowed.get(phoneTerminal)?.()) return;
-        return { caller: "phone:" + device, grants: phoneTerminal };
+          || target.owner !== identity.owner || !required || !allowed.get(required)?.()) return;
+        return { caller: "phone:" + device, grants: required };
       },
     });
     const actor = { session, caller: "phone:" + device, server, allowed };
@@ -103,7 +105,8 @@ export class ConnectOperations {
   async subscribe(frame: Pwf3Frame, signal: AbortSignal, session: Session, receipts: string) {
     const params = eventFields(frame);
     const actor = this.actors.get(principal(receipts));
-    if (!actor || actor.session !== session || !actor.allowed.get(phoneTerminal)?.()) {
+    const required = params.get(2) === "git" ? phoneGit : phoneTerminal;
+    if (!actor || actor.session !== session || !actor.allowed.get(required)?.()) {
       if (!signal.aborted) session.send(subscriptionReset(Number(params.get(1)), E.ERR_SCOPE_DENIED));
       return true;
     }
@@ -167,7 +170,7 @@ export class ConnectOperations {
     if (route === undefined ? !session.authenticatedConnectIngress : call.connect !== "owner") throw refusal(E.ERR_SCOPE_DENIED);
     const device = route === undefined ? session.peer : decodeValue(routeSchema, route).path[0];
     const required = phoneService(method, params);
-    if (!device || (required !== phoneTerminal && required !== phoneMerge)) throw refusal(E.ERR_SCOPE_DENIED);
+    if (!device || (required !== phoneTerminal && required !== phoneMerge && required !== phoneGit)) throw refusal(E.ERR_SCOPE_DENIED);
     const viewer = principal(identity.receipts);
     const allows = () => !session.signal.aborted && identity.allows(required) && (required !== phoneTerminal || this.port.shells())
       && (phoneOperations(required, session.features, session.profiles) | 7n) === required;
@@ -177,18 +180,20 @@ export class ConnectOperations {
     const actor = this.actor(session, identity, device);
     actor.allowed.set(required, allows);
     const caps: FederationCapability[] = required === phoneTerminal ? ["remote_pty"]
-      : ["thread_navigation", "thread_detail", "turn_control", "thread_git_actions_v1", "thread_pull_request_merge_v1"];
+      : required === phoneGit ? ["thread_navigation", "thread_detail"]
+        : ["thread_navigation", "thread_detail", "turn_control", "thread_git_actions_v1", "thread_pull_request_merge_v1"];
     const deviceAuthority = threadAuthority(session.peer, required, { actor: device });
-    // Explicit merge permission covers the selected owner's ordinary threads.
+    // Explicit Git permission covers the selected owner's ordinary threads.
     // A stamped thread still requires its original device. Neither the phone
     // nor its gateway can claim another principal's work or change the stamp.
-    const authority: OwnerContext["threadAuthority"] = required === phoneMerge ? {
+    const authority: OwnerContext["threadAuthority"] = required === phoneMerge || required === phoneGit ? {
       creationOrigin: deviceAuthority.creationOrigin,
       allows(origins) {
         const selected = [...origins()];
         return selected.length === 1 && (selected[0] === undefined || deviceAuthority.allows(() => selected));
       },
     } : undefined;
+    if (required === phoneGit) actor.gitAuthority = authority;
     const currentAccess = () => this.actors.get(viewer) === actor && allows()
       ? { caps, grants: required, threadAuthority: authority } : undefined;
     this.issued.set(currentAccess, viewer);
@@ -205,7 +210,9 @@ export class ConnectOperations {
       answer = this.reserve(session, Number(record(params).get(1)), viewer, allows);
     } else if (method === "domain.read") {
       const query = validatePwf3Request(method, params);
-      if (query.tag === "git.preflight" && "gitThread" in query.selector && query.selector.proposal) {
+      if ((query.tag === "git.workingState" || query.tag === "git.diff") && "selected" in query.selector) {
+        await visible(query.selector.thread);
+      } else if (query.tag === "git.preflight" && "gitThread" in query.selector && query.selector.proposal) {
         await visible(query.selector.gitThread);
       } else if (query.tag === "pty.list") {
         if (!query.selector.thread || query.selector.background) throw refusal(E.ERR_SCOPE_DENIED);

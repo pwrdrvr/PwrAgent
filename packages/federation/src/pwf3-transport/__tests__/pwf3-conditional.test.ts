@@ -38,17 +38,23 @@ function fingerprint(key: string, requests: string[]) {
 }
 
 it("pins conditional admission and selected reply and stream schemas at application revision 1", () => {
-  expect(Object.keys(baseline)).toHaveLength(191);
-  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(650);
+  expect(Object.keys(baseline)).toHaveLength(192);
+  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(654);
+  // Only the route descriptor is new for these published selectors.
+  const legacyRoutes = new Map<string, [number, string]>([
+    ["domain.read/git.preflight", [3, "ghKpGXWiCqL+L1eOvZSUDbxO6rCrkKahWsVbTXUbNdU="]],
+    ["domain.read/git.diff", [2, "MR3Bu2FEFxk/9PYevNxR2s2AEF48IRwhxvF+MpqHRe0="]],
+    ["domain.read/git.workingState", [2, "6vBlWyAsRXho17qVaX7W1kK/LZBAk5ArTKm8ANoqk7w="]],
+  ]);
   for (const [key, [expected, ...requests]] of Object.entries(baseline)) {
-    if (key === "domain.read/git.preflight") {
-      // Only the route descriptor is new for the three published selectors.
-      const published = requests.slice(0, 3).map(request => {
+    const legacy = legacyRoutes.get(key);
+    if (legacy) {
+      const published = requests.slice(0, legacy[0]).map(request => {
         const previous = resolve(key, Buffer.from(request, "base64"));
         expect(previous.phone).toBeUndefined();
         return [request, { ...previous, admission: { ...previous.admission, phone: undefined } }];
       });
-      expect(hash(published)).toBe("ghKpGXWiCqL+L1eOvZSUDbxO6rCrkKahWsVbTXUbNdU=");
+      expect(hash(published)).toBe(legacy[1]);
     }
     expect(fingerprint(key, requests), key).toBe(expected);
   }
@@ -131,7 +137,7 @@ function discover() {
 
 it.runIf(process.env.PWF3_ADMISSION_SWEEP === "1")("reproduces the conditional witness set from descriptors", () => {
   const { result, nonMinimal } = discover();
-  expect(nonMinimal).toBe(4355);
+  expect(nonMinimal).toBe(4358);
   expect(result).toEqual(baseline);
 });
 

@@ -768,9 +768,10 @@
     "ogFrZ2l0LmNvbW1pdHMCogFheAShAaIBYXgCYXg="
   ],
   "domain.read/git.diff": [
-    "MR3Bu2FEFxk/9PYevNxR2s2AEF48IRwhxvF+MpqHRe0=",
+    "GIKzb4VqVmQYsacB0yUwPkaVA2kl8TUh3yG0hdIQIC4=",
     "ogFoZ2l0LmRpZmYCowFheAJheANheA==",
-    "ogFoZ2l0LmRpZmYCpAFheAJheANheAahAaIBYXgCYXg="
+    "ogFoZ2l0LmRpZmYCpAFheAJheANheAahAaIBYXgCYXg=",
+    "ogFoZ2l0LmRpZmYCowGiAWF4AmF4AvUDUAAAAAAAAAAAAAAAAAAAAAA="
   ],
   "domain.read/git.drift": [
     "K3MegIt+GuDSpIG1jiPOiLNMK3Qv2HJUlVzaon4ag9c=",
@@ -815,9 +816,10 @@
     "ogFqZ2l0LnN0YXR1cwKiAWF4AqEBgA=="
   ],
   "domain.read/git.workingState": [
-    "6vBlWyAsRXho17qVaX7W1kK/LZBAk5ArTKm8ANoqk7w=",
+    "1rl+cfGoGgDXXjboACgzgl6uc4WIccGMyxnV3wtRfCI=",
     "ogFwZ2l0LndvcmtpbmdTdGF0ZQKhAaIBYXgCYXg=",
-    "ogFwZ2l0LndvcmtpbmdTdGF0ZQKiAaIBYXgCYXgEaXNjaGVkdWxlZA=="
+    "ogFwZ2l0LndvcmtpbmdTdGF0ZQKiAaIBYXgCYXgEaXNjaGVkdWxlZA==",
+    "ogFwZ2l0LndvcmtpbmdTdGF0ZQKiAaIBYXgCYXgC9Q=="
   ],
   "domain.read/launchpad.status": [
     "aSMBOdbq7jxUA1MZ7cJfeWGPcKAA+IcSPPXj3hJXwkY=",
@@ -1161,6 +1163,11 @@
     "pAEAAmdjb21tYW5kA6QBcG1lc3NhZ2luZy51bmJpbmQCYXgDYXgEogFheAJheASiAQACAA==",
     "pAEAAmdjb21tYW5kA6QBbHNldHVwLmRlY2lkZQJheANheAShAWF4BKIBAAIA",
     "pAEAAmdjb21tYW5kA6QBaWdpdC5tZXJnZQJheANheASiAaIBYXgCYXgCYXgEogEAAgA="
+  ],
+  "events.subscribe/git": [
+    "TDT5TXN1kpG9FzX/RtnK0UkB6FDtvEkt76eMHeFbjnE=",
+    "pAEAAmNnaXQDoQFheASiAQACAA==",
+    "pAEAAmNnaXQDowGiAWF4AmF4AvUDYXgEogEAAgA="
   ],
   "events.subscribe/owner": [
     "v03WhPZlkykAnww74hEKtin5Ag/LeyONwY8vVvtix9k=",

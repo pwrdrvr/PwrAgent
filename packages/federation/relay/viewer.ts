@@ -9,7 +9,7 @@ import {
   turnCommand, validatePwf3Request, validatePwf3Response, validatePwf3StreamItem, type ConnectImageType, type DomainRead, type ReplayCursor,
 } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
-import { phoneExtras, phoneOperations, phoneScope, phoneTerminal, phoneUpload } from "@pwragent/shared/contracts/pwf3-phone";
+import { phoneExtras, phoneGit, phoneOperations, phoneScope, phoneTerminal, phoneUpload } from "@pwragent/shared/contracts/pwf3-phone";
 import { backend as nativeBackend } from "@pwragent/shared/contracts/pwf3-navigation-fields";
 import { deliverCommand, prepareCommand, threadCreation, type CommandAnswer, type Foreground } from "../src/pwf3-client/commands";
 import type { QueryResult } from "../src/pwf3-client/operations";
@@ -1146,7 +1146,17 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       };
     },
     git(remote?: string) {
-      return gitOperations(this.operations(remote), code => new ReadError(code));
+      return gitOperations(this.operations(remote), code => new ReadError(code), (scope, resume, signal, listener) => {
+        if (!caller || !(this.services & Number(phoneScope.git)) || (remote && !this.routing)) {
+          throw new ReadError(WireErrorCode.ERR_SCOPE_DENIED);
+        }
+        interests.watch({
+          topic: "git", scope, resume,
+          ...(remote && { route: { destination: remote, path: [caller], effectiveScopeMask: phoneGit } }),
+        }, phoneGit, signal, {
+          ready: () => listener.ready(), apply: () => listener.changed(), reset: code => listener.reset(new ReadError(code)),
+        });
+      });
     },
     operations(remote?: string): GitClient {
       return viewerOperations(this, host.id, remote);

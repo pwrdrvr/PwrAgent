@@ -33,7 +33,9 @@ import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { deliverCommand, prepareCommand, threadCreation } from "@pwragent/federation/pwf3-client/commands";
 import { messageCommand, messageDecision, type Delivery } from "@pwragent/federation/pwf3-client/messages";
-import { gitOperations } from "@pwragent/federation/pwf3-client/git";
+import { phoneGit } from "@pwragent/shared/contracts/pwf3-phone";
+import { viewerWorkspaces } from "./pwf3-git-workspace";
+import { gitOperations, type GitInterest } from "@pwragent/federation/pwf3-client/git";
 import { terminalOperations } from "@pwragent/federation/pwf3-client/terminal";
 import { CommandError, commandHash, type CommandReceiptStore } from "@pwragent/owner-core/pwf3-command-receipts";
 import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
@@ -635,7 +637,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     handlers.reads.ptyState = async ({ sessionId, lease }, context) =>
       terminals.ports.state(context.authenticatedOrigin, sessionId, lease);
     return createDesktopDomainDispatcher({
-      ...ports, ...handlers, owner, capabilities, gitRefresh: desktop.backend,
+      ...ports, ...handlers, owner, capabilities, gitRefresh: desktop.backend, workspaceGit,
       threadService: ownerCapabilities(desktop.registry).threads,
       turnService: ownerCapabilities(desktop.registry).turns,
       accepted: (...args) => desktop.turnViewers.accepted(...args),
@@ -735,7 +737,12 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           if (context.callerNamespace || !caps.includes("thread_detail") || projectKey !== forgeRead.threadId
             || limit !== undefined || cursor !== undefined || !visible(context.authenticatedOrigin, forgeRead)) return false;
         }
-        if ((request.tag === "git.commits" || request.tag === "git.diff") && request.selector.unpublished
+        if ((request.tag === "git.workingState" || request.tag === "git.diff") && "selected" in request.selector) {
+          const { thread } = request.selector;
+          if (context.callerNamespace || !isAppServerBackendKind(thread.backend) || !caps.includes("thread_detail")
+            || !canWatchGit(context.authenticatedOrigin, thread)) return false;
+        }
+        if ((request.tag === "git.commits" || request.tag === "git.diff") && "unpublished" in request.selector && request.selector.unpublished
           && (context.callerNamespace || !visible(context.authenticatedOrigin, request.selector.unpublished.thread))) return false;
         if ((request.tag === "mcp.call" || request.tag === "mcp.app") && (!caps.includes("thread_detail") || context.callerNamespace)) return false;
         if (request.tag === "mcp.configure" && context.callerNamespace) return false;
@@ -1158,8 +1165,13 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     if (!session.peer || links.get(session.peer)?.session !== session) track(session, true);
     return client;
   };
-  const unsubscribe = registry.onEvent(({ backend, notification, federationTarget }) => {
+  const unsubscribe = registry.onEvent(event => {
+    const { backend, notification, federationTarget } = event;
     if (federationTarget) return;
+    if (notification.method === "navigation/threadGitWorkingState/updated" && typeof notification.params.worktreePath === "string") {
+      workspaceGit.invalidate(notification.params.worktreePath);
+    }
+    publisher.gitChanged(event);
     if (!desktop.durableTurns && notification.method === "thread/turnQueue/updated") {
       const { threadId, queueEntryId, status, turnId } = notification.params;
       if (typeof queueEntryId === "string" && typeof threadId === "string" && typeof status === "string") {
@@ -1168,6 +1180,14 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     }
     journal.record(backend, notification);
   });
+  function canWatchGit(viewer: string, thread: ThreadKey) {
+    if (!isAppServerBackendKind(thread.backend)) return false;
+    const actor = app.operations.source(viewer);
+    if (actor) return !!actor.allowed.get(phoneGit)?.()
+      && !!actor.gitAuthority?.allows(() => [app.origins.get(thread.backend, thread.threadId)]);
+    return host.full(viewer) && !routing.revoked(viewer) && visible(viewer, thread)
+      && capabilities(viewer).includes("thread_navigation");
+  }
   const publisher = createDesktopEventPublisher({
     owner, transcripts: ownerCapabilities(registry).transcripts,
     interestWatched(interest, watched) {
@@ -1270,10 +1290,14 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           && host.allowPeerAdmin?.(viewer, owner) === true;
         case "factory":
         case "checkout": return caps.includes("factory_federation_v2");
+        case "git": return target.scope.owner === owner && canWatchGit(viewer, target.scope.thread);
         case "terminal": return caps.includes("remote_pty") && host.permissions().remoteShells
           && terminals.canReplay(viewer, target.scope.sessionId, target.scope.lease);
       }
     },
+  });
+  const workspaceGit = viewerWorkspaces({
+    owner, registry, publisher, lifetime: viewer => (app.operations.source(viewer)?.session ?? ingress(viewer))?.signal,
   });
   // Different desktop windows obtain different backend objects. Coalesce
   // only outstanding reads on this engine and authenticated route.
@@ -1785,10 +1809,11 @@ function nativeHistoryReads(ingress: (peer: string) => Session | undefined) {
 }
 
 type HostLifecycle = QueryResult<"admin.shutdown">["typedState"];
+type StateChangeTopic = Exclude<keyof SubscriptionChange, "git">;
 type ChangeInterest = {
-  [K in keyof SubscriptionChange]: { topic: K } & (K extends "factory" ? { projectKey: string }
+  [K in StateChangeTopic]: { topic: K } & (K extends "factory" ? { projectKey: string }
     : K extends "checkout" ? { resourceId: string } : object)
-}[keyof SubscriptionChange];
+}[StateChangeTopic];
 
 // A read has no effects. When its link is replaced, or its peer moves to a
 // better path, ask again on the route that is there now. A new connection can
@@ -2017,6 +2042,22 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
         },
       });
     },
+    watchGit: ((scope, snapshot, signal, listener) => {
+      let initial = true;
+      const watch = app.subscriptions.create<null, SubscriptionChange["git"]>({
+        owner: peer, topic: "git", scope,
+        async read() {
+          if (!initial) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+          initial = false;
+          return { cursor: snapshot, state: null };
+        },
+        failed: reason => listener.reset(reason),
+        caughtUp: () => listener.ready(),
+        apply() { listener.changed(); return null; },
+      });
+      signal.addEventListener("abort", () => watch.suspend(), { once: true });
+      void watch.resume().catch(reason => listener.reset(reason));
+    }) satisfies GitInterest,
     subscribeTerminal(scope: { sessionId: string; lease: string },
       changed: (state: TerminalState) => void, failed: (error: unknown) => void) {
       return app.subscriptions.create<TerminalState, TerminalState>({
@@ -5372,7 +5413,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.refreshThreadGitWorkingState(request);
     const result = await client.read({ tag: "git.workingState", selector: { thread: identity(request), refreshTrigger: request.trigger } });
-    if (result.scheduled === undefined) unsupported();
+    if (!("scheduled" in result) || result.scheduled === undefined) unsupported();
     return { scheduled: result.scheduled };
   }
 
@@ -5395,7 +5436,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const result = await client.read({ tag: "git.diff", selector: {
       dirId: worktreePath, base: path, head: commitSha, unpublished: omitUndefinedFields({ thread: { backend, threadId }, maxBytes }),
     } });
-    return result.worktreeDiff ?? unsupported();
+    return "worktreeDiff" in result ? result.worktreeDiff ?? unsupported() : unsupported();
   }
 
   override async handoffThreadWorkspace(request: Input<"handoffThreadWorkspace">) {

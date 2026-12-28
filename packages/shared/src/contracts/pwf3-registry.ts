@@ -203,6 +203,7 @@ const ownerInterestGate = (interest: OwnerEvent["interest"]) => {
 const factoryScope = row({ owner: peer, projectKey: id });
 const checkoutScope = row({ owner: peer, resourceId: id });
 export const subscriptionChanges = {
+  git: row({ owner: peer, kind: lit("updated"), thread: threadKey }),
   operator: row({ owner: peer, kind: one("requests", "questions", "seen"), thread: opt(threadKey) }),
   notifications: row({ owner: peer, kind: lit("updated"), thread: opt(threadKey) }),
   factory: row({ owner: peer, projectKey: id, kind: one("items", "prStates", "policies") }),
@@ -955,6 +956,32 @@ const mergeSummary = row({
   fallback: prMethod, remembered: opt(prMethod), neverMergeProject: opt(label), mergeBranches: opt(array(label, 256)),
 });
 const mergeOutcome = union(row({ ok: lit(true), summary: body, queued: opt(bool) }), row({ ok: lit(false), message: body }));
+const selectedWorkspace = row({ thread: threadKey, selected: lit(true) });
+const selectedDiff = row({ thread: threadKey, selected: lit(true), revision });
+const workspaceScope = row({ thread: threadKey, selected: lit(true), owner: peer });
+const workspaceScopes = Pwf3GrantScope.SCOPE_NAV_READ | Pwf3GrantScope.SCOPE_TRANSCRIPT_READ | Pwf3GrantScope.SCOPE_GIT_READ;
+const workspaceOffer = row({
+  workspace: row({
+    revision, branch: opt(id), head: opt(id), upstream: opt(id), ahead: opt(u32), behind: opt(u32),
+    staged: u32, unstaged: u32, untracked: u32, conflicts: u32, partial: bool,
+    pulls: array(row({ url: text(1024, 1), number: integer(1, 0xffffffff), title: text(512) }), 8), morePulls: bool,
+  }),
+  snapshot: replayCursor,
+});
+export type ViewerWorkspace = Infer<typeof workspaceOffer>["workspace"];
+export const workspacePatchLimit = 48 * 1024;
+const selectedPatch = row({ patch: text(workspacePatchLimit), truncated: bool, revision });
+const previousWorkingState = row({ items: array(gitSummary, 200), nextCursor: opt(cursor), scheduled: opt(bool) });
+const previousDiff = row({ items: array(row({ path: id, patch: body }), 200), nextCursor: opt(cursor),
+  worktreeDiff: opt(row({ detail: opt(activityDetail) })) });
+const workspaceRoute = (within: number) => ({
+  within, cases: [{ version: Connect.viewer, equals: [[recordKeys(selectedWorkspace, "selected").selected, true] as const] }],
+});
+
+export function workspaceInterestKey(owner: string, thread: ThreadKey) {
+  return JSON.stringify([owner, thread.backend, thread.threadId]);
+}
+
 const previousPreflight = [
   row({ head: id, base: id, mergeable: bool, checksPassed: bool }),
   row({ gitPolicy: mergeSummary, snapshot: opt(row({ repository: id, pr: u32, head: id, base: id, ready: bool })) }),
@@ -1277,12 +1304,12 @@ function buildQueries() {
       row({ items: array(pr, 200), nextCursor: opt(cursor), pullRefresh: opt(pullRefresh) })),
     "git.status": git(row({ dirId: text(4106, 1), directoryRefresh: opt(row({ additional: array(pickerKey, 511), force: opt(bool) })) }),
       union(atomic(gitSummary), row({ scheduledCount: u32 }))),
-    "git.workingState": git(row({ thread: threadKey, ...page, refreshTrigger: opt(one("scheduled", "user")) }),
-      row({ items: array(gitSummary, 200), nextCursor: opt(cursor), scheduled: opt(bool) })),
+    "git.workingState": git(union(row({ thread: threadKey, ...page, refreshTrigger: opt(one("scheduled", "user")) }),
+      selectedWorkspace), union(previousWorkingState, workspaceOffer)),
     "git.commits": git(row({ dirId: id, ...page, unpublished: opt(row({ thread: threadKey, maxCommits: opt(u32), maxFilesPerCommit: opt(u32) })) }),
       row({ items: array(commit, 200), nextCursor: opt(cursor), worktreeCommits: opt(worktreeCommits) })),
-    "git.diff": git(row({ dirId: id, base: id, head: id, ...page, unpublished: opt(row({ thread: threadKey, maxBytes: opt(u32) })) }),
-      row({ items: array(row({ path: id, patch: body }), 200), nextCursor: opt(cursor), worktreeDiff: opt(row({ detail: opt(activityDetail) })) })),
+    "git.diff": git(union(row({ dirId: id, base: id, head: id, ...page, unpublished: opt(row({ thread: threadKey, maxBytes: opt(u32) })) }),
+      selectedDiff), union(previousDiff, selectedPatch)),
     "git.lock": git(union(directory, row({ gitThread: threadKey, worktreePath: id })),
       union(row({ holder: opt(threadKey), revision }), row({ gitResult: lockState }))),
     "pty.state": query(10, 64n)(terminalScope, atomic(terminalState)),
@@ -2374,7 +2401,7 @@ interface PhoneRoute {
   within?: number;
   cases: readonly {
     version: number;
-    equals?: readonly (readonly [number, string])[];
+    equals?: readonly (readonly [number, string | boolean])[];
     has?: number;
     after?: number;
   }[];
@@ -2735,10 +2762,24 @@ function buildRegistry() {
         selector.forgeRead ? { requiredGrantScopes: q.mask | 2n, additionalProfiles: [[2, 5]] } : {});
       continue;
     }
-    if (tag === "git.status" || tag === "git.pullRequests" || tag === "git.workingState" || tag === "git.commits" || tag === "git.diff") {
+    if (tag === "git.workingState" || tag === "git.diff") {
+      const request = queryRequest(tag);
+      register("domain.read", q.profileId, q.mask, request, q.result, {
+        variant: tag, phoneRoute: workspaceRoute(recordKeys(request, "selector").selector),
+      }, ({ selector }) => "selected" in selector ? {
+        profileVersion: PWF3_GIT_WORKSPACE_VERSION, requiredGrantScopes: workspaceScopes,
+        responseSchema: tag === "git.workingState" ? workspaceOffer : selectedPatch,
+      } : {
+        responseSchema: tag === "git.workingState" ? previousWorkingState : previousDiff,
+        ...("unpublished" in selector ? { requiredGrantScopes: q.mask | 2n, additionalProfiles: [[2, 5]] as const }
+          : "refreshTrigger" in selector ? { additionalProfiles: [[2, 5]] as const } : {}),
+      });
+      continue;
+    }
+    if (tag === "git.status" || tag === "git.pullRequests" || tag === "git.commits") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
         "unpublished" in selector ? { requiredGrantScopes: q.mask | 2n, additionalProfiles: [[2, 5]] }
-          : "refreshIntent" in selector || "refreshTrigger" in selector || "directoryRefresh" in selector
+          : "refreshIntent" in selector || "directoryRefresh" in selector
             ? { additionalProfiles: [[2, 5]] } : {});
       continue;
     }
@@ -3193,7 +3234,17 @@ function buildRegistry() {
     streamItemSchema: eventBatch(refine(ownerEvent, "matching owner interest", event => event.interest === request.scope.interest)),
   }));
   subscribe("thread", 2, 3n, threadKey, threadEvent);
-  subscribe("git", 5, 17n, directory, gitSummary, (scope, event) => event.dirId === scope.dirId);
+  const gitOpen = subscription("git", union(directory, workspaceScope));
+  register("events.subscribe", 5, 17n, gitOpen, ack, {
+    variant: "git", lane: 3, streaming: "server_stream", phoneRoute: workspaceRoute(recordKeys(gitOpen, "scope").scope),
+    streamItemSchema: eventBatch(union(gitSummary, subscriptionChanges.git)),
+  }, ({ scope }) => "selected" in scope ? {
+    profileVersion: PWF3_GIT_WORKSPACE_VERSION, requiredGrantScopes: workspaceScopes,
+    streamItemSchema: eventBatch(refine(subscriptionChanges.git, "matching workspace", change =>
+      change.owner === scope.owner && change.thread.backend === scope.thread.backend && change.thread.threadId === scope.thread.threadId)),
+  } : {
+    streamItemSchema: eventBatch(refine(gitSummary, "matching subscription scope", event => event.dirId === scope.dirId)),
+  });
   subscribe("terminal", 10, 64n, terminalScope, terminalState, (scope, event) => event.sessionId === scope.sessionId);
   subscribe("research", 9, 3n, run, researchItem, (scope, event) => event.runId === scope.runId);
   const operator = queries["operator.state"];
@@ -3474,8 +3525,14 @@ export function authorizePwf3Operation(
   }
   if (interest && method === "events.subscribe" && request instanceof Map) {
     const scope = request.get(3);
-    if (scope instanceof Map && ((op.variant === "git" && !interest.watchedWorkspaces.has(scope.get(1)))
-      || (op.variant === "terminal" && !interest.attachedTerminals.has(scope.get(1))))) return E.ERR_SCOPE_DENIED;
+    if (scope instanceof Map && op.variant === "git") {
+      const selected = decodeValue(union(directory, workspaceScope), scope);
+      if ("selected" in selected) {
+        if (selected.owner !== authenticatedOwner
+          || !interest.watchedWorkspaces.has(workspaceInterestKey(selected.owner, selected.thread))) return E.ERR_SCOPE_DENIED;
+      } else if (!interest.watchedWorkspaces.has(selected.dirId)) return E.ERR_SCOPE_DENIED;
+    }
+    if (scope instanceof Map && op.variant === "terminal" && !interest.attachedTerminals.has(scope.get(1))) return E.ERR_SCOPE_DENIED;
   }
   if (grants < 0n || grants > 8191n || (op.requiredGrantScopes & ~grants)) return E.ERR_SCOPE_DENIED;
 }

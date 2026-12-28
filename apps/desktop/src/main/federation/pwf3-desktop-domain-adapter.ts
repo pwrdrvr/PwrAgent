@@ -346,6 +346,10 @@ export type DesktopDomainOptions = Policy & {
   messagingPlatforms?: () => Promise<MessagingPlatformStatus[]>;
   factoryProjects?: (viewer: string, request?: import("@pwragent/shared/factory-projection").FactoryPeerProjectsRequest) => Promise<FactoryPeerProjectsResponse>;
   // An immutable, viewer-filtered navigation observation and its owner cursor.
+  workspaceGit?: {
+    working(thread: ThreadKey, context: Parameters<OwnerQueries["gitWorkingState"]>[1]): ReturnType<OwnerQueries["gitWorkingState"]>;
+    patch(thread: ThreadKey, revision: Uint8Array, context: Parameters<OwnerQueries["gitDiff"]>[1]): ReturnType<OwnerQueries["gitDiff"]>;
+  };
   gitRefresh?: Partial<Pick<import("./federation-backend-bridge").FederationBackendOperations,
     "refreshDirectoryGitStatuses" | "refreshThreadGitWorkingState" | "refreshThreadPullRequests">>;
   inventory?(viewer: string, signal: AbortSignal): Promise<{
@@ -880,6 +884,7 @@ function bindGit(options: DesktopDomainOptions, reads: Partial<OwnerQueries>) {
     return { typedState: summary(directory), snapshot };
   };
   reads.gitWorkingState = async (selector, context) => {
+    if ("selected" in selector) return options.workspaceGit?.working(selector.thread, context) ?? deny(E.ERR_PROFILE_UNSUPPORTED);
     if (selector.refreshTrigger) {
       if (!options.gitRefresh?.refreshThreadGitWorkingState) deny(E.ERR_PROFILE_UNSUPPORTED);
       const { scheduled } = await options.gitRefresh.refreshThreadGitWorkingState({
@@ -1408,6 +1413,10 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
   const ownsLease = options.tcp && bindTcp(options.tcp, reads, writes);
   if (options.pty) bindPty(options.pty, writes);
   Object.assign(reads, options.reads);
+  const compare = reads.gitDiff;
+  reads.gitDiff = async (selector, context) => "selected" in selector
+    ? options.workspaceGit?.patch(selector.thread, selector.revision, context) ?? deny(E.ERR_PROFILE_UNSUPPORTED)
+    : compare?.(selector, context) ?? unsupported();
   Object.assign(writes, options.writes);
   const handlers = Object.fromEntries(Object.values(queryBindings).map(([method]) =>
     [method, reads[method] ?? unsupported])) as OwnerQueries;

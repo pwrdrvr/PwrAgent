@@ -5594,6 +5594,25 @@ export class DesktopBackendRegistry {
     return this.setupApprovalKeys.has(buildThreadIdentityKey(ref.backend, ref.threadId)) || !!this.getPendingRequestForThread(ref);
   }
 
+  /** A viewer selects a thread, never a path, repository or Git ref.
+   * Resolve just its active checkout and authoritative attachments, even
+   * before the navigation index is warm. No provider listing or forge read. */
+  async readViewerWorkspace(ref: { backend: AppServerBackendKind; threadId: string }) {
+    const observed = this.getCachedNavigationThread(ref);
+    const result = observed
+      ? { thread: observed, overlay: await this.overlayStore.getThreadOverlayState(ref) }
+      : await this.readOwnedSummary(ref, true);
+    if (!result || result.overlay?.archiveTombstonedAt !== undefined) return;
+    const { thread, overlay } = result;
+    if (thread.id !== ref.threadId || thread.source !== ref.backend) return;
+    const paths = threadWorkspacePaths(thread, overlay?.extraLinkedDirectories);
+    const path = matchThreadWorkspacePath(paths, resolveThreadWorkingStatePath(thread) ?? paths[0]);
+    if (!path) return;
+    const attached = overlay?.prs ?? [];
+    const prs = attached.length ? await this.canonicalizeNavigationPullRequests(attached.slice(0, 8), undefined, false) : [];
+    return { path, prs, morePulls: attached.length > prs.length };
+  }
+
   async inspectOwnedThread(ref: { backend: AppServerBackendKind; threadId: string }, git: boolean) {
     const result = await this.readOwnedSummary(ref, true);
     if (!result) return undefined;

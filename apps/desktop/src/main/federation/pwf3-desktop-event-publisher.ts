@@ -39,6 +39,7 @@ type Terminal = { sessionId: string; lease: string };
 type Research = QueryResult<"research.readItem">;
 type Inbox = "operator" | "notifications";
 export type ChangeTarget =
+  | { topic: "git"; scope: { thread: ThreadKey; owner: string; selected: true }; path: string }
   | { topic: "owner"; scope: { owner: string; interest: OwnerEvent["interest"] } }
   | { topic: "shutdown" | "update"; scope: { owner: string } }
   | { topic: Inbox; scope: { owner: string }; thread?: ThreadKey }
@@ -91,10 +92,13 @@ export function createDesktopEventPublisher({
     stopped: AbortController;
     users: number;
     opened: boolean;
+    gitPath?: string;
+    expire?: ReturnType<typeof setTimeout>;
     cursor(): ReplayCursor;
   };
   type Feed = { capture?: Capture; deny(): void; close(): void; emit(value: unknown): void };
   const feeds = new Map<string, Feed>();
+  let gitFeeds = 0;
   let disposed = false;
 
   const checkoutScopes = new Map<string, number>();
@@ -126,6 +130,7 @@ export function createDesktopEventPublisher({
   function dependency(target: Target) {
     if (target.topic === "owner") return "owner:" + target.scope.interest;
     if (target.topic === "thread") return threadKey("thread", target.scope);
+    if (target.topic === "git") return threadKey("git", target.scope.thread);
     if (target.topic === "operator" || target.topic === "notifications"
       || target.topic === "shutdown" || target.topic === "update") return target.topic;
     if (target.topic === "factory") return changeKey(target.topic, target.scope.projectKey);
@@ -156,10 +161,11 @@ export function createDesktopEventPublisher({
         const capture = feed.capture;
         if (capture && !abort.aborted) {
           capture.users++;
+          clearTimeout(capture.expire);
           abort.addEventListener("abort", () => {
             // The owner rebuilds its index for this watch alone, so it ends
             // with its last viewer instead of waiting for one to resume.
-            if (!--capture.users && target.topic === "owner" && target.scope.interest === "directory_set") close();
+            if (!--capture.users && (target.topic === "git" || (target.topic === "owner" && target.scope.interest === "directory_set"))) close();
           }, { once: true });
         }
         return source.follow(after, abort, ack, deliver, expired);
@@ -174,6 +180,10 @@ export function createDesktopEventPublisher({
       signal.removeEventListener("abort", close);
       onClose?.();
       if (unindex) unindex();
+      if (unindexPath) {
+        unindexPath();
+        gitFeeds--;
+      }
       if (target.topic === "thread") transcripts?.forget(target.scope.backend, target.scope.threadId);
       if (target.topic === "factory") {
         const { projectKey } = target.scope;
@@ -189,6 +199,7 @@ export function createDesktopEventPublisher({
       }
       feeds.delete(id);
       if (feed.capture) {
+        clearTimeout(feed.capture.expire);
         const group = captures.get(viewer);
         group?.delete(id);
         if (!group?.size) captures.delete(viewer);
@@ -221,6 +232,8 @@ export function createDesktopEventPublisher({
     }
     feeds.set(id, feed);
     const unindex = topic && index(topic, viewer, feed);
+    const unindexPath = target.topic === "git" ? index("git:" + target.path, viewer, feed) : undefined;
+    if (unindexPath) gitFeeds++;
     signal.addEventListener("abort", close, { once: true });
     return { close, cursor: () => source.current };
   }
@@ -485,10 +498,13 @@ export function createDesktopEventPublisher({
   function changes(viewer: string, target: ChangeTarget, signal: AbortSignal, explicit = true) {
     type Marker = OwnerEvent | SubscriptionChange[keyof SubscriptionChange] | Infer<typeof lifecycle>;
     const log = new ReplayLog<Marker, null>(null, () => null, 64);
-    const visible = (event: Marker) => !("thread" in event) || !event.thread
+    const visible = (event: Marker) => target.topic === "git"
+      ? "thread" in event && event.thread?.backend === target.scope.thread.backend && event.thread?.threadId === target.scope.thread.threadId
+      : !("thread" in event) || !event.thread
       || ((target.topic === "operator" || target.topic === "notifications")
         && authorized(viewer, { ...target, thread: event.thread }));
-    const registered = install<Marker, Marker>(viewer, target, signal, log, event => {
+    const registered = install<Marker, Marker>(viewer, target, signal, log, value => {
+      const event: Marker = target.topic === "git" ? { owner, kind: "updated", thread: target.scope.thread } : value;
       if (!visible(event)) return;
       // Validate before committing a cursor, including while disconnected.
       const schema = target.topic === "owner" ? ownerEvent : target.topic === "shutdown" || target.topic === "update" ? lifecycle : subscriptionChanges[target.topic];
@@ -517,7 +533,7 @@ export function createDesktopEventPublisher({
       feed?.deny();
       throw new CommandError(E.ERR_SCOPE_DENIED);
     }
-    if (feed?.capture && feed.capture.lifetime !== lifetime) {
+    if (feed?.capture && (feed.capture.lifetime !== lifetime || (target.topic === "git" && feed.capture.gitPath !== target.path))) {
       feed.close();
       feed = undefined;
     }
@@ -530,6 +546,7 @@ export function createDesktopEventPublisher({
       }
       changes(viewer, target, lifetime, false);
       feed = feeds.get(id)!;
+      if (target.topic === "git") feed.capture!.gitPath = target.path;
     }
     const handle = feed.capture;
     if (!handle) throw new CommandError(E.ERR_CONFLICT);
@@ -555,14 +572,27 @@ export function createDesktopEventPublisher({
       }
       const typedState = structuredClone(state);
       const after = handle.cursor();
-      if (feeds.get(id) !== feed || snapshot.epoch !== after.epoch || snapshot.seq !== after.seq) {
+      // Git publishes only invalidations. Retain the pre-read cursor so a
+      // racing change is replayed and forces one more read before display.
+      // A projection with actual deltas still requires a stable snapshot.
+      if (feeds.get(id) !== feed || snapshot.epoch !== after.epoch || (target.topic !== "git" && snapshot.seq !== after.seq)) {
         throw new CommandError(E.ERR_CURSOR_EXPIRED);
       }
       handle.opened = true;
       return { typedState, snapshot };
     } finally {
       stop.removeEventListener("abort", cancel);
-      if (!--handle.users && !handle.opened) feed.close();
+      if (!--handle.users) {
+        if (!handle.opened) feed.close();
+        else if (target.topic === "git") {
+          // Bound the read-to-subscribe gap even for viewers that disappear
+          // on a surviving gateway connection before sending SUB_OPEN.
+          clearTimeout(handle.expire);
+          const pending = feed;
+          handle.expire = setTimeout(() => { if (!handle.users) pending.close(); }, 15000);
+          handle.expire.unref?.();
+        }
+      }
     }
   }
 
@@ -592,6 +622,31 @@ export function createDesktopEventPublisher({
 
   const subAgents = new SubAgentActivityFeed(marker => publish(undefined, "owner:sub_agent_activity", marker),
     () => interests.has("owner:sub_agent_activity"));
+
+  // Coalesce the producer before visiting its observers. A worktree event
+  // never walks the thread list, network or other checkout subscriptions.
+  const dirty = new Set<string>();
+  function invalidate(topic: string) {
+    if (!interests.has(topic) || dirty.has(topic)) return;
+    dirty.add(topic);
+    queueMicrotask(() => {
+      if (dirty.delete(topic) && !disposed) publish(undefined, topic, undefined);
+    });
+  }
+  function gitChanged({ backend, federationTarget, federationLocalOnly, notification }: AgentEvent) {
+    if (!gitFeeds || federationTarget || federationLocalOnly) return;
+    const { method, params } = notification;
+    if (method === "navigation/threadGitWorkingState/updated" && typeof params.worktreePath === "string") {
+      invalidate("git:" + params.worktreePath);
+    }
+    if (method === "navigation/threadDirectories/updated" && Array.isArray(params.threadIds)) {
+      for (const threadId of params.threadIds) if (typeof threadId === "string") invalidate(threadKey("git", { backend, threadId }));
+    }
+    if (method === "thread/pullRequests/updated" || method === "turn/completed" || method === "turn/failed"
+      || method === "turn/cancelled") {
+      if (typeof params.threadId === "string") invalidate(threadKey("git", { backend, threadId: params.threadId }));
+    }
+  }
 
   function agent(event: AgentEvent, viewer?: string) {
     if (event.federationLocalOnly || event.federationTarget) return;
@@ -685,6 +740,7 @@ export function createDesktopEventPublisher({
 
   return {
     thread,
+    gitChanged,
     transcript(viewer: string, scope: ThreadKey, turn: HistoryWindow["turns"][number]) {
       publishThread(viewer, scope, turn);
     },
