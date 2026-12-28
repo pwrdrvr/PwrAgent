@@ -1657,7 +1657,9 @@ function nativeHistoryReads(ingress: (peer: string) => Session | undefined) {
   // read settles, a stream retirement must still reach its retry guard.
   const inFlight = new Set<Group>();
   const groups = new Map<string, Group>();
-  const pending = new Map<string, { group: Group; baseline: number; read: ThreadRead }>();
+  // "from" is the generation the returned page was requested in.
+  type SharedRead = Promise<{ response: Awaited<ThreadRead>; from: number }>;
+  const pending = new Map<string, { group: Group; baseline: number; read: SharedRead }>();
   function forPeer(peer: string, link?: Session): HistoryReads {
     const threadKey = (thread: { backend?: string; threadId: string }) => JSON.stringify([peer, thread.backend ?? "codex", thread.threadId]);
     const shareRead: HistoryReads["shareRead"] = async (request, load) => {
@@ -1671,7 +1673,13 @@ function nativeHistoryReads(ingress: (peer: string) => Session | undefined) {
         groups.set(key, group);
       }
       const prior = pending.get(id);
-      if (prior?.group === group && group.watermark.canJoin(prior.baseline)) return prior.read;
+      if (prior?.group === group && group.watermark.canJoin(prior.baseline)) {
+        // This may join a reread that falls back to its first page, which
+        // the owner captured before this caller asked. Ask again then.
+        const asked = prior.baseline;
+        const { response, from } = await prior.read;
+        return from >= asked ? response : shareRead(request, load);
+      }
       const baseline = group.watermark.generation;
       group.users++;
       const current = () => !link.signal.aborted && ingress(peer) === link && groups.get(key) === group;
@@ -1684,36 +1692,41 @@ function nativeHistoryReads(ingress: (peer: string) => Session | undefined) {
       });
       // Reread a page the thread has moved past. Hold the group throughout,
       // so a retired reader still fails closed instead of asking again.
-      const read = attempt(baseline, false).catch(async (error: unknown) => {
+      const read: SharedRead = attempt(baseline, false).then(response => ({ response, from: baseline }), async (error: unknown) => {
         let moved: HistoryMoved | undefined;
+        let from = baseline;
+        let movedFrom = from;
         for (let rereads = 0; ; rereads++) {
-          if (error instanceof HistoryMoved) moved = error;
+          if (error instanceof HistoryMoved) {
+            moved = error;
+            movedFrom = from;
+          }
           // A busy owner can refuse the reread after answering the first one.
           else if (moved && current() && error instanceof Error && "code" in error && (error.code === E.ERR_CONFLICT
             || error.code === E.ERR_CURSOR_EXPIRED || error.code === E.ERR_OVERLOADED_BUSY || error.code === E.ERR_DEADLINE_EXCEEDED)) {
             const response = moved.accept();
-            if (response) return response;
+            if (response) return { response, from: movedFrom };
             throw error;
           } else throw error;
           if (rereads >= 3) throw error;
-          const from = group.watermark.generation;
+          from = group.watermark.generation;
           const entry = pending.get(id);
           if (entry?.read === read) entry.baseline = from;
-          try { return await attempt(from, true); }
+          try { return { response: await attempt(from, true), from }; }
           catch (next) { error = next; }
         }
       }).catch((error: unknown) => {
         // Retirement can race a disconnect on either side of a gateway.
-        // Check the shared promise before any caller retries.
-        if (error instanceof Error && "code" in error && error.code === E.ERR_PEER_DISCONNECTED
-          && (group.retired || !group.watermark.canJoin(baseline))) {
+        // Check the shared promise before any caller retries. Newer stream
+        // text alone is no reason to stop: the next route reads past it.
+        if (error instanceof Error && "code" in error && error.code === E.ERR_PEER_DISCONNECTED && group.retired) {
           throw new CommandError(E.ERR_CURSOR_EXPIRED);
         }
         throw error;
       });
       const entry = { group, baseline, read };
       if (pending.size < 32) pending.set(id, entry);
-      try { return await entry.read; }
+      try { return (await entry.read).response; }
       finally {
         if (pending.get(id) === entry) pending.delete(id);
         if (!--group.users) {
@@ -3402,10 +3415,13 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         throw new CommandError(E.ERR_INVALID_REQUEST);
       }
       const startedAt = performance.now();
+      // One budget for the whole read, so rereads and routes cannot multiply
+      // the retries sent to an owner that is already struggling.
+      const retries = { used: 0 };
       let current = client;
       for (let moves = 0; ; moves++) {
         try {
-          return await current.shareRead(request, commit => this.readNativeThread(current, request, startedAt, commit));
+          return await current.shareRead(request, commit => this.readNativeThread(current, request, startedAt, retries, commit));
         } catch (error) {
           // A successful old-session reply fails commit with CURSOR_EXPIRED.
           // An owner link or downstream path can change behind the same
@@ -3419,7 +3435,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     };
   }
 
-  private async readNativeThread(client: Client, request: Input<"readThread">, startedAt: number, commit?: CommitRead): ThreadRead {
+  private async readNativeThread(client: Client, request: Input<"readThread">, startedAt: number, retries: { used: number }, commit?: CommitRead): ThreadRead {
     const backend = request.backend ?? "codex";
     const thread = { threadId: request.threadId, backend };
     const remainingBudgetMs = () => 30000 - Math.floor(performance.now() - startedAt);
@@ -3439,7 +3455,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     let confirmsEarlier = client.threadsVersion >= PWF3_EARLIER_TURNS_VERSION;
     let earlierRevision: ReplayCursor | undefined;
     let snapshot: ReplayCursor | undefined;
-    for (let attempt = 0; ; attempt++) {
+    for (;;) {
       rawTurns = [];
       reusedTurns = undefined;
       reusedPage = undefined;
@@ -3561,7 +3577,8 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         const busy = error instanceof Error && "code" in error && error.code === E.ERR_OVERLOADED_BUSY;
         const retryable = busy || (error instanceof Error && "code" in error
           && (error.code === E.ERR_CONFLICT || error.code === E.ERR_CURSOR_EXPIRED));
-        if (attempt >= maxRetries || signal.aborted || remainingBudgetMs() <= 0 || !retryable) throw error;
+        if (retries.used >= maxRetries || signal.aborted || remainingBudgetMs() <= 0 || !retryable) throw error;
+        const attempt = retries.used++;
         if (busy) {
           // Give the owner room, and spread out viewers it refused together.
           const hint = "retry_after_ms" in error && typeof error.retry_after_ms === "number" ? error.retry_after_ms : 0;
@@ -3598,8 +3615,8 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         pagination: { supportsPagination: true, hasPreviousPage: !!before, previousCursor: before && historyPrefix + before },
       },
     });
-    commit?.({ snapshot: snapshot!, earlier: earlierRevision, turns }, response);
-    if (!request.before) {
+    const remember = () => {
+      if (request.before) return;
       const { sessionSignal } = client;
       if (threadStatus === "active" && turns.length >= 2 && earlierRevision && sessionSignal && !sessionSignal.aborted) {
         let pages = nativeLatestPages.get(sessionSignal);
@@ -3629,7 +3646,16 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         // A status read of just the running turn leaves the page in place.
         cache?.delete(cacheKey);
       }
+    };
+    try {
+      commit?.({ snapshot: snapshot!, earlier: earlierRevision, turns }, response);
+    } catch (error) {
+      // An overtaken page still saves the reread its earlier turns. The owner
+      // confirms their revision before they are used again.
+      if (error instanceof HistoryMoved) remember();
+      throw error;
     }
+    remember();
     return response;
   }
 
