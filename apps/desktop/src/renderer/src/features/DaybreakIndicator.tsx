@@ -1,7 +1,7 @@
 import { createContext, useContext } from "react";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { BackendModelOption } from "@pwragent/shared/contracts/backend";
-import { isDaybreak, modelCyberPrograms, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
+import { cyberProgramLabel, cyberProgramStanding, isDaybreak, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 
 export function DaybreakIcon({ size = 13 }: { size?: number }) {
   return (
@@ -11,9 +11,7 @@ export function DaybreakIcon({ size = 13 }: { size?: number }) {
   );
 }
 
-export function cyberLabel(program: CyberAccessProgram): string {
-  return program === "standard" ? "Standard" : program === "daybreakBlue" ? "Daybreak Blue" : "Daybreak Red";
-}
+export const cyberLabel = cyberProgramLabel;
 
 // Sidebar rows can belong to different owners in the same window.
 export const SidebarModelCatalog = createContext<((thread: NavigationThreadSummary) =>
@@ -48,7 +46,10 @@ export function DaybreakIndicator({ program, compact, model, models }: {
   model?: string;
   models?: readonly BackendModelOption[];
 }) {
-  if (!isDaybreak(program) || !modelCyberPrograms(indicatorModel(models, model)).includes(program)) {
+  // The thread keeps requesting its saved program while the catalog has no
+  // answer, so hiding the mark then would read as Daybreak having been lost.
+  if (!isDaybreak(program) || !models
+    || cyberProgramStanding(program, indicatorModel(models, model)) === "denied") {
     return null;
   }
   const label = cyberLabel(program);

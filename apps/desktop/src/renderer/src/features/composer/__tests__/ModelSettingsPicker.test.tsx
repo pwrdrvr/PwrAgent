@@ -63,8 +63,10 @@ describe("Cyber access", () => {
     expect(reads).toBeLessThanOrEqual(2 * (size + 3 * count));
   });
 
-  it.each([true, false])("withdraws the saved indicator until the owner confirms access (compact %s)", (compact) => {
-    const indicator = (daybreakAvailability?: "available" | "enrollmentRequired") => (
+  // Codex names no programs until it has fetched the account's catalog. The
+  // thread still requests its saved program then, so the mark must not vanish.
+  it.each([true, false])("withdraws the saved indicator only when the owner refuses access (compact %s)", (compact) => {
+    const indicator = (daybreakAvailability?: "available" | "enrollmentRequired" | "default") => (
       <DaybreakIndicator compact={compact} model="a" program="daybreakBlue" models={[{
         id: "a", availableAccessPrograms: { cyber: ["standard", "daybreakBlue"], daybreakAvailability },
       }]} />
@@ -73,11 +75,37 @@ describe("Cyber access", () => {
     expect(screen.getByRole("img", { name: "Daybreak Blue on" })).toBeInTheDocument();
     view.rerender(indicator("enrollmentRequired"));
     expect(view.container).toBeEmptyDOMElement();
-    view.rerender(indicator());
+    for (const unknown of [undefined, "default"] as const) {
+      view.rerender(indicator(unknown));
+      expect(screen.getByRole("img", { name: "Daybreak Blue on" })).toBeInTheDocument();
+    }
+    view.rerender(<DaybreakIndicator compact={compact} model="a" program="daybreakBlue" />);
     expect(view.container).toBeEmptyDOMElement();
   });
 
-  it.each(["enrollmentRequired", "unavailableForModel", "default", undefined] as const)(
+  it("keeps an unconfirmed saved program visible and lets it be turned off, but never offers another", () => {
+    const onSelect = vi.fn();
+    const onReset = vi.fn();
+    const picker = (program?: CyberAccessProgram) => (
+      <ModelSettingsPicker model={{
+        value: "a", label: "Model A", kind: "codex", cyber: { program, onSelect, onReset }, onChange: vi.fn(),
+        models: [{ id: "a", label: "Model A" }],
+      }} />
+    );
+    const view = render(picker("daybreakBlue"));
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings.*Daybreak Blue on/ }));
+    const toggle = screen.getByRole("button", { name: "Daybreak Blue" });
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    expect(toggle).toHaveAttribute("aria-description", expect.stringContaining("hasn’t confirmed"));
+    expect(screen.queryByRole("button", { name: "Daybreak Red" })).toBeNull();
+    fireEvent.click(toggle);
+    expect(onReset).toHaveBeenCalledOnce();
+    expect(onSelect).not.toHaveBeenCalled();
+    view.rerender(picker());
+    expect(screen.queryByRole("button", { name: /Daybreak/ })).toBeNull();
+  });
+
+  it.each(["enrollmentRequired", "unavailableForModel"] as const)(
     "removes all access hints on a %s refresh, including stale saved choices",
     (availability) => {
       const onSelect = vi.fn();

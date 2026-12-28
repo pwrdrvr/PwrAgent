@@ -259,6 +259,32 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
     }
   });
 
+  test("a refused Daybreak choice explains itself in one compact row", async ({ page }) => {
+    await page.goto("/ui-invariants-workbench.html");
+    await page.waitForFunction(() => document.body.dataset.workbenchReady === "true");
+    const notice = page.locator(".composer__access-notice");
+    for (const width of [650, 1440]) {
+      await page.setViewportSize({ width, height: 760 });
+      for (const [savedAccess, label] of [["refusedHeld", "Turn off Daybreak Blue"], ["refused", "Dismiss"]] as const) {
+        await page.evaluate((state) => window.uiInvariantsWorkbench!.mount({
+          savedAccess: state, composerMode: "thread", sidebarHidden: true,
+        }), savedAccess);
+        const action = notice.getByRole("button", { name: label });
+        await expect(action).toBeVisible();
+        const [row, button] = [(await notice.boundingBox())!, (await action.boundingBox())!];
+        // The action used to stretch across the whole composer.
+        expect(button.width).toBeLessThan(row.width / 2);
+        expect(row.height).toBeLessThan(90);
+        expect(button.x + button.width).toBeLessThanOrEqual(row.x + row.width);
+      }
+    }
+    await page.evaluate(() => window.uiInvariantsWorkbench!.mount({
+      savedAccess: "unconfirmed", composerMode: "thread", sidebarHidden: true,
+    }));
+    await expect(page.getByTestId("composer-model-settings")).toHaveAccessibleName(/Daybreak Blue on/);
+    await expect(notice).toHaveCount(0);
+  });
+
   test("universal layout, overflow, hit-test, and layout-box laws hold across 650px-1440px", async ({ page }) => {
     const pageErrors: string[] = [];
     page.on("pageerror", (error) => pageErrors.push(error.stack ?? error.message));

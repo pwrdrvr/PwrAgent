@@ -9331,7 +9331,7 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
-  it.each(["daybreakBlue", "standard"] as const)("resets stored %s when Codex no longer advertises access programs", async (program) => {
+  it.each(["daybreakBlue", "standard"] as const)("resets stored %s on request while Codex advertises no access programs", async (program) => {
     const db = openInMemoryStateDb();
     const overlayStore = new SqliteOverlayStore(db);
     const codexClient = new MockBackendClient({ models: [{ id: "sol" }, { id: "terra" }] });
@@ -9339,7 +9339,6 @@ describe("DesktopBackendRegistry", () => {
     const identity = { backend: "codex" as const, threadId: "lost-catalog" };
     try {
       await overlayStore.setThreadModelSettings({ ...identity, model: "sol", cyberAccessProgram: program });
-      await expect(registry.startTurn({ ...identity, input: [{ type: "text", text: "Blocked" }] })).rejects.toThrow(/Cyber/);
       const metadata = vi.spyOn(codexClient, "updateThreadMetadata");
       const updates: unknown[] = [];
       registry.onEvent(({ notification }) => {
@@ -9366,6 +9365,25 @@ describe("DesktopBackendRegistry", () => {
       await registry.startTurn({ ...identity, input: [{ type: "text", text: "Recovered" }] });
       expect(codexClient.lastStartTurnParams?.model).toBe("terra");
       expect(codexClient.lastStartTurnParams).not.toHaveProperty("cyberAccessProgram");
+    } finally {
+      await registry.close();
+      db.close();
+    }
+  });
+
+  // Codex answers from a built-in list that names no programs until it has
+  // fetched the account's catalog, as after a start with no network.
+  it("requests the saved program while Codex advertises no access programs, and keeps it saved", async () => {
+    const db = openInMemoryStateDb();
+    const overlayStore = new SqliteOverlayStore(db);
+    const codexClient = new MockBackendClient({ models: [{ id: "sol" }] });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore });
+    const identity = { backend: "codex" as const, threadId: "offline-start" };
+    try {
+      await overlayStore.setThreadModelSettings({ ...identity, model: "sol", cyberAccessProgram: "daybreakBlue" });
+      await registry.startTurn({ ...identity, input: [{ type: "text", text: "Continue" }] });
+      expect(codexClient.lastStartTurnParams).toMatchObject({ model: "sol", cyberAccessProgram: "daybreakBlue" });
+      expect((await overlayStore.getThreadOverlayState(identity))?.cyberAccessProgram).toBe("daybreakBlue");
     } finally {
       await registry.close();
       db.close();

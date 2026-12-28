@@ -50,7 +50,7 @@ review instructions.
   saved to the thread or to recent reviewers. Without it, a Codex review
   inherits the program the thread has when the review starts, as a queued
   message does. A model keeps an inherited program only if it offers it, except
-  that the thread's own model fails the review if Daybreak cannot be confirmed.
+  that the thread’s own model fails the review if Codex refuses Daybreak for it.
   Factory launch reviews follow the same rule. Editing a scheduled review keeps
   its choice while the reviewer's provider and model stay the same.
 - Federation does not carry `cyberAccessProgram`. A viewer offers no choice for
