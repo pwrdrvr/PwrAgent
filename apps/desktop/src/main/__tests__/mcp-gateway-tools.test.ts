@@ -3,6 +3,10 @@ import { McpError, type CallToolResult } from "@modelcontextprotocol/sdk/types.j
 import type { AgentToolCallContext } from "../agent-tools/agent-tool-definition";
 import { AgentToolRouter } from "../agent-tools/agent-tool-router";
 import { buildMcpGatewayToolDefinitions } from "../agent-tools/pwragent-mcp-gateway-tools";
+import {
+  MCP_GATEWAY_MULTI_SEARCH_CONNECTION_TIMEOUT_MS,
+  MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS,
+} from "../mcp-connections/mcp-connection-timeouts";
 import { McpGatewayToolService } from "../mcp-connections/mcp-gateway-tool-service";
 import { gatewayCatalogRevision, gatewayToolRequiresApproval, gatewayToolRevision, validateGatewayArguments, type McpGatewayTool } from "../mcp-connections/mcp-gateway-catalog";
 import { gatewayInvocationName } from "../mcp-connections/mcp-gateway-attribution";
@@ -265,8 +269,8 @@ describe("fixed MCP gateway tools", () => {
     f.selected.set("thread-a", ["one", "stalled"]);
     const startedAt = Date.now();
     f.requestGatewayToolOperation.mockImplementation(async ({ connectionId, deadlineAt, signal }) => {
-      expect(deadlineAt).toBeGreaterThanOrEqual(startedAt + 60_000);
-      expect(deadlineAt).toBeLessThanOrEqual(Date.now() + 60_000);
+      expect(deadlineAt).toBeGreaterThanOrEqual(startedAt + MCP_GATEWAY_MULTI_SEARCH_CONNECTION_TIMEOUT_MS);
+      expect(deadlineAt).toBeLessThanOrEqual(Date.now() + MCP_GATEWAY_MULTI_SEARCH_CONNECTION_TIMEOUT_MS);
       expect(signal.aborted).toBe(false);
       if (connectionId === "one") return [tool()];
       throw new McpError(-32000, "stalled: initialize — discovery deadline expired (discovery fixture).");
@@ -274,6 +278,17 @@ describe("fixed MCP gateway tools", () => {
     const result = await f.service.search({ query: "lookup" }, context);
     expect(result.tools).toMatchObject([{ connectionId: "one" }]);
     expect(result.unavailable).toEqual([{ connectionId: "stalled", message: expect.stringContaining("initialize — discovery deadline expired") }]);
+
+    // A targeted single-connection search keeps the full 60-second discovery budget.
+    const targetedStart = Date.now();
+    f.requestGatewayToolOperation.mockImplementationOnce(async ({ deadlineAt, signal }) => {
+      expect(deadlineAt).toBeGreaterThanOrEqual(targetedStart + MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS);
+      expect(deadlineAt).toBeLessThanOrEqual(Date.now() + MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS);
+      expect(signal.aborted).toBe(false);
+      return [tool("stalled")];
+    });
+    const targeted = await f.service.search({ query: "lookup", connectionId: "stalled" }, context);
+    expect(targeted.tools).toMatchObject([{ connectionId: "stalled" }]);
   });
 
   it("rejects stale schemas, invalid arguments and denied approvals before dispatch", async () => {

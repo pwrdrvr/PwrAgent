@@ -9,7 +9,10 @@ import { mcpConnectionsForPeer } from "@pwragent/shared/contracts/mcp-connection
 import { pwrSuiteInstall, removePwrSuiteInstalls } from "./helpers/pwrsuite-install-fixture";
 import { McpConnectionRegistry } from "../mcp-connections/mcp-connection-registry";
 import * as appState from "../state/app-state";
-import { MCP_CONNECTION_TOOL_LIST_TIMEOUT_MS } from "../mcp-connections/mcp-connection-timeouts";
+import {
+  MCP_CONNECTION_TOOL_LIST_TIMEOUT_MS,
+  MCP_GATEWAY_CATALOG_TTL_MS,
+} from "../mcp-connections/mcp-connection-timeouts";
 import { McpConnectionBrokerDiscovery } from "../mcp-connections/mcp-connection-broker-discovery";
 import { PwrGitConnectionService } from "../mcp-connections/pwrgit-connection-service";
 import { McpError } from "@modelcontextprotocol/sdk/types.js";
@@ -468,10 +471,15 @@ describe("McpConnectionGatewayService", () => {
     expect(first[0].schemaRevision).not.toEqual(other[0].schemaRevision);
     // Both threads share one PwrSnap session.
     expect(connectUpstreamClient).toHaveBeenCalledTimes(1);
+    let nowOffset = 0;
+    const realNow = Date.now;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + nowOffset);
+    onTestFinished(() => clock.mockRestore());
     const invocation = { ...first[0], arguments: { id: "fixture" } };
     await service.requestGatewayToolOperation({ ...base, operation: "gateway/tools/call", invocation });
     expect(callTool).toHaveBeenCalledOnce();
     requiredType = "number";
+    nowOffset += MCP_GATEWAY_CATALOG_TTL_MS + 1;
     const stale = service.requestGatewayToolOperation({ ...base, operation: "gateway/tools/call", invocation });
     await expect(stale).rejects.toThrow("schema or authorization changed");
     await expect(stale.catch(isStaleGatewayTool)).resolves.toBe(true);
@@ -482,6 +490,7 @@ describe("McpConnectionGatewayService", () => {
     await expect(service.requestGatewayToolOperation({ ...base, operation: "gateway/tools/call", invocation: { ...updated[0], arguments: { id: 4 } } })).rejects.toMatchObject({ code: -32042, data: { retry: false } });
     let selected = true;
     Object.assign(service, { readGatewaySelection: async () => selected ? ["pwrsnap"] : [] });
+    nowOffset += MCP_GATEWAY_CATALOG_TTL_MS + 1;
     listTools.mockImplementationOnce(async () => { selected = false; return { tools: [] }; });
     const beforeRevocation = callTool.mock.calls.length;
     await expect(service.requestGatewayToolOperation({ ...base, operation: "gateway/tools/call", invocation: { ...updated[0], arguments: { id: 4 } } })).rejects.toThrow("no longer selected");

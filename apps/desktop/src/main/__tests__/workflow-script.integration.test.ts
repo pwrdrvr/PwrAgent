@@ -3,6 +3,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { expect, it, onTestFinished, vi } from "vitest";
+import { MCP_GATEWAY_CATALOG_TTL_MS } from "../mcp-connections/mcp-connection-timeouts";
 import { WorkflowEngine, workflowSummary } from "@pwragent/owner-core/workflow-graph-engine";
 import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
 import { AGENT_NOTIFICATION_LIMITS_DEFAULT } from "@pwragent/shared/contracts/scheduled-thread-actions";
@@ -565,15 +566,24 @@ it("executes a pinned script through the stdio gateway across restart and counts
   expect(await call("workflow_setup", args)).toMatchObject({ connectors: [{ grants: [{ state: "not_selected" }] }] });
   await trigger("refused");
   selected.push(connectionId);
-  writeFileSync(path.join(tempDir, "changed"), "");
-  expect((await search()).scriptSchemaRevision).not.toBe(initial.scriptSchemaRevision);
-  await trigger("refused");
-  unlinkSync(path.join(tempDir, "changed"));
-  for (const override of [{ toolName: "unlisted_probe" }, { connectionId: "other" }, { schemaRevision: current.schemaRevision }]) {
-    await trigger("refused", override);
+  let nowOffset = 0;
+  const realNow = Date.now;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + nowOffset);
+  try {
+    writeFileSync(path.join(tempDir, "changed"), "");
+    nowOffset += MCP_GATEWAY_CATALOG_TTL_MS + 1;
+    expect((await search()).scriptSchemaRevision).not.toBe(initial.scriptSchemaRevision);
+    await trigger("refused");
+    unlinkSync(path.join(tempDir, "changed"));
+    nowOffset += MCP_GATEWAY_CATALOG_TTL_MS + 1;
+    for (const override of [{ toolName: "unlisted_probe" }, { connectionId: "other" }, { schemaRevision: current.schemaRevision }]) {
+      await trigger("refused", override);
+    }
+    expect(probe().calls()).toHaveLength(2);
+    await trigger("verified");
+  } finally {
+    clock.mockRestore();
   }
-  expect(probe().calls()).toHaveLength(2);
-  await trigger("verified");
   expect(probe().calls().every(call => call.ok)).toBe(true);
   const { writes } = await measureSqliteWrites(async () => {
     expect(await call("workflow_setup", args)).toEqual(preview);

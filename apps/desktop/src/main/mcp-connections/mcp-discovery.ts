@@ -81,23 +81,41 @@ export class McpDiscovery {
     return Math.max(1, this.deadlineAt - Date.now());
   }
 
-  async phase<T>(phase: McpDiscoveryPhase, operation: () => Promise<T>, page?: number, preserveError = false): Promise<T> {
+  async phase<T>(
+    phase: McpDiscoveryPhase,
+    operation: () => Promise<T>,
+    page?: number | (() => number | undefined),
+    preserveError = false,
+  ): Promise<T> {
     const startedAt = Date.now();
-    const fields = { connectionId: this.connectionId, discoveryId: this.id, ...this.context, phase, ...(page === undefined ? {} : { page }) };
+    const resolvePage = (): number | undefined => (typeof page === "function" ? page() : page);
+    const initialPage = resolvePage();
+    const fields = { connectionId: this.connectionId, discoveryId: this.id, ...this.context, phase, ...(initialPage === undefined ? {} : { page: initialPage }) };
     log.debug("MCP discovery phase started", fields);
     try {
       this.remaining();
       const result = await waitForMcp(mcpDiscoveryContext.run(this, async () =>
-        await mcpDiscoveryPhaseContext.run({ phase, page }, operation)), this.signal);
+        await mcpDiscoveryPhaseContext.run({ phase, page: initialPage }, operation)), this.signal);
       this.remaining();
       const elapsedMs = Date.now() - startedAt;
       const level = elapsedMs >= MCP_SLOW_DIAGNOSTIC_MS ? "info" : "debug";
-      log[level]("MCP discovery phase completed", { ...fields, elapsedMs });
+      const completedPage = resolvePage();
+      log[level]("MCP discovery phase completed", {
+        ...fields,
+        ...(completedPage === undefined ? {} : { page: completedPage }),
+        elapsedMs,
+      });
       return result;
     } catch (error) {
       // A nested phase already has the useful attribution.
       if (isMcpDiscoveryError(error)) throw error;
-      const diagnostic = { ...fields, ...discoveryFailure(error, this.signal), elapsedMs: Date.now() - this.startedAt };
+      const failedPage = resolvePage();
+      const diagnostic = {
+        ...fields,
+        ...(failedPage === undefined ? {} : { page: failedPage }),
+        ...discoveryFailure(error, this.signal),
+        elapsedMs: Date.now() - this.startedAt,
+      };
       log.warn("MCP discovery phase failed", diagnostic);
       if (preserveError && !this.signal.aborted) throw error;
       // These messages originate locally and contain no upstream content.
@@ -114,7 +132,7 @@ export class McpDiscovery {
         : diagnostic.status ? `upstream HTTP ${diagnostic.status}`
         : diagnostic.networkCode ? `upstream connection failed (${diagnostic.networkCode})` : "upstream request failed";
       const McpDiscoveryError = await discoveryErrorClass.load();
-      throw new McpDiscoveryError(isMcpError(error) ? error.code : -32000, localMessage ?? `${this.connectionId}: ${phase}${page === undefined ? "" : ` page ${page}`} — ${detail} (discovery ${this.id}).`, diagnostic);
+      throw new McpDiscoveryError(isMcpError(error) ? error.code : -32000, localMessage ?? `${this.connectionId}: ${phase}${failedPage === undefined ? "" : ` page ${failedPage}`} — ${detail} (discovery ${this.id}).`, diagnostic);
     }
   }
 
