@@ -8,6 +8,7 @@ import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { historySegments, type HistorySegment, type HistorySelection, type HistorySnapshot } from "../app-server/pwf3-history-projection";
 import { entrySegments, replayImages } from "./pwf3-history-entry";
+import { countHistory } from "./pwf3-telemetry";
 import type { desktopHistoryMedia } from "./pwf3-desktop-resource-adapter";
 import type { NativeHost } from "./pwf3-native-application";
 
@@ -111,7 +112,8 @@ interface Cached {
 }
 
 const budget = 32 * 1024 * 1024;
-function tooLarge(): never {
+function tooLarge(stage: "raw" | "index"): never {
+  countHistory(`tooLarge.${stage}`);
   throw Object.assign(new Error("History window exceeds capture budget"), { code: E.ERR_ITEM_TOO_LARGE });
 }
 
@@ -119,10 +121,10 @@ function tooLarge(): never {
 // activity payloads. This is a logical budget, not a V8 heap measurement.
 function charge(value: unknown, available: number): number {
   available -= typeof value === "string" ? 32 + 2 * value.length : 32;
-  if (available < 0) tooLarge();
-  if (value && typeof value === "object") {
+  if (available >= 0 && value && typeof value === "object") {
     for (const key in value) {
       if (Object.hasOwn(value, key)) available = charge(Reflect.get(value, key), available);
+      if (available < 0) break;
     }
   }
   return available;
@@ -173,6 +175,7 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
             if ((!cached.view.previousCursor && !cached.view.hasEarlier) || (limit && index >= limit)) {
               cache.delete(id);
               cache.set(id, cached);
+              if (history) countHistory("capture.cached");
               return cached.view;
             }
             if (!suffix || index > end) {
@@ -182,10 +185,13 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
           }
         }
         const build = async (signal: AbortSignal) => {
+          if (live && history) countHistory("capture.live");
           let reserved = 0;
           const reserve = (row: AppServerThreadEntry) => {
             const total = budget - charge(row, budget - reserved);
+            if (total > budget) tooLarge("raw");
             if (inFlight + total - reserved > budget) {
+              countHistory("capture.busy");
               throw Object.assign(new Error("Concurrent history captures exceed budget"), { code: E.ERR_OVERLOADED_BUSY });
             }
             inFlight += total - reserved;
@@ -239,13 +245,12 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
       let discarded = false;
       function carry(entry: AppServerThreadEntry) {
         if (discarded) return;
-        try {
-          spare = charge(entry, spare);
-        } catch (error) {
-          if (!(error instanceof Error && "code" in error && error.code === E.ERR_ITEM_TOO_LARGE)) throw error;
+        const remaining = charge(entry, spare);
+        // A large lookbehind disables reuse, but did not reject this read.
+        if (remaining < 0) {
           discarded = true;
           edge.length = 0;
-        }
+        } else spare = remaining;
       }
       // A turnless overlay between two items of one turn belongs at that
       // position, without manufacturing a parent on the normalized entry.
@@ -278,14 +283,23 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
       // entries as we seek. For sequential reads resume at the cached edge
       // and carry only the part older than the requested anchor.
       while (!edge.length && !discarded && (!suffix || before)) {
-        const page: AppServerReadThreadResponse = await pending(provider.snapshot({
-          backend, threadId, before, ...(pageLimit && { limit: pageLimit }),
-        }), signal);
+        let page: AppServerReadThreadResponse;
+        if (limit) countHistory("provider.calls");
+        try {
+          page = await pending(provider.snapshot({
+            backend, threadId, before, ...(pageLimit && { limit: pageLimit }),
+          }), signal);
+        } catch (error) {
+          if (limit && !signal.aborted && error instanceof Error && "code" in error
+            && error.code === E.ERR_ITEM_TOO_LARGE) countHistory("tooLarge.provider");
+          throw error;
+        }
         signal.throwIfAborted();
         if (!visible() || page.backend !== backend || page.threadId !== threadId) return;
         const current = options.cursor(thread);
         if (current.epoch !== snapshot.epoch || current.seq !== snapshot.seq) conflict();
         const { entries, messages, pagination } = page.replay;
+        if (limit) countHistory("provider.rows", entries.length || messages.length);
         for (let i = (entries.length || messages.length) - 1; i >= 0; i--) {
           const row: AppServerThreadEntry = entries.length ? entries[i]! : { ...messages[i]!, type: "message" };
           const id = row.turn?.id ?? row.id;
@@ -343,7 +357,13 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
             let refs = images.get(id);
             if (!refs) images.set(id, refs = new Map());
             if (!refs.has(image.url)) {
-              refs.set(image.url, await pending(resolve(id, entry.id, index, image.url), signal));
+              try {
+                refs.set(image.url, await pending(resolve(id, entry.id, index, image.url), signal));
+              } catch (error) {
+                if (!signal.aborted && error instanceof Error && "code" in error
+                  && error.code === E.ERR_ITEM_TOO_LARGE) countHistory("tooLarge.media");
+                throw error;
+              }
             }
             const ref = refs.get(image.url);
             if (!ref) continue;
@@ -385,7 +405,7 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
         positions.set(turnId, turns.length);
         const turn = indexTurn(turnId, items);
         bytes += turn.size;
-        if (limit && bytes > budget) tooLarge();
+        if (limit && bytes > budget) tooLarge("index");
         turns.push(turn);
       }
       if (suffix) {
@@ -411,7 +431,7 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
         bytes += turn.size;
         digest.update(turn.revision);
       }
-      if (limit && bytes > budget) tooLarge();
+      if (limit && bytes > budget) tooLarge("index");
       bytes += edgeLimit - spare;
       const snapshotId = digest.digest("hex");
       const view: HistorySnapshot = {

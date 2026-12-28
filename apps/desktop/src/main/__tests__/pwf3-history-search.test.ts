@@ -7,6 +7,7 @@ import { body } from "@pwragent/federation/pwf3-navigation/wire";
 import { Session, type Port } from "@pwragent/federation/pwf3-transport/session";
 import { WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { HistoryProjection, historySegments, type HistorySegment, type HistoryWindow } from "../app-server/pwf3-history-projection";
+import { resetPwf3Telemetry, snapshotPwf3Telemetry } from "../federation/pwf3-telemetry";
 import { searchProjection, type SearchIndex, type SearchRequest } from "../app-server/pwf3-search-projection";
 import {
   HistorySearchRpc, supportsHistorySearch, type HistorySearchOwner, type HistorySearchRelay,
@@ -160,6 +161,22 @@ async function network(routed: boolean, index: SearchIndex, scopes = 3n, history
     revoke: () => gateway.abort(), revokeOwner: () => destination.abort(),
   };
 }
+
+it.each([false, true])("contains an oversized owner reply to the history request (routed %s)", async routed => {
+  const { history } = fixture();
+  const { rpc, route } = await network(routed, matches, 3n, history);
+  // Each item is legal. A projection that underestimated its final envelope
+  // must not disconnect every other reader using this link.
+  const items = Array.from({ length: 10 }, (_, i) => item(String(i), "x".repeat(32768)));
+  vi.spyOn(history, "read").mockResolvedValueOnce({ ok: true, value: {
+    turns: [{ turnId: "new", items }], snapshot,
+  } });
+  resetPwf3Telemetry();
+  const read = () => rpc.read({ thread, limit: 1 }, 5000, signal, route);
+  expect(await read()).toMatchObject(denied(E.ERR_ITEM_TOO_LARGE));
+  expect(snapshotPwf3Telemetry().history["tooLarge.response"]).toBe(1);
+  expect(await read()).toMatchObject({ ok: true, value: { turns: [{ turnId: "new" }] } });
+});
 
 async function* matches() {
   for (let i = 0; i < 201; i++) yield hit(i);

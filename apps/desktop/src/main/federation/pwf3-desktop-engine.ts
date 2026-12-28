@@ -13,6 +13,7 @@ import { Pwf3DesktopNavigation, type Reader } from "./pwf3-desktop-navigation";
 const emptyRev = () => new Uint8Array(16);
 import type { EngineResolver, TurnEngine } from "./federation-coordinator";
 import { createHistoryJournal } from "./pwf3-history-journal";
+import { countHistory } from "./pwf3-telemetry";
 import { durableFileGrants, durableFileLayout, receiveDurableFiles } from "./pwf3-durable-turn";
 import { ownerCapabilities } from "../app-server/owner-capabilities";
 import { REMOTE_PROJECT_CLONE_CANCELLED_MESSAGE } from "@pwragent/shared/contracts/remote-projects";
@@ -1492,6 +1493,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     // A new event-stream epoch on the same session can follow owner changes
     // that a pending capture missed. Recovery reads must not join it.
     retireReads(peer: string) {
+      countHistory("viewer.reset");
       reads.retire(owner => owner === peer);
       const session = ingress(peer);
       const pages = session && nativeLatestPages.get(session.signal);
@@ -1658,7 +1660,10 @@ function nativeHistoryReads(ingress: (peer: string) => Session | undefined) {
         groups.set(key, group);
       }
       const prior = pending.get(id);
-      if (prior?.group === group && group.watermark.canJoin(prior.baseline)) return prior.read;
+      if (prior?.group === group && group.watermark.canJoin(prior.baseline)) {
+        countHistory("viewer.joined");
+        return prior.read;
+      }
       const baseline = group.watermark.generation;
       group.users++;
       const commit: CommitRead = cut => {
@@ -2955,7 +2960,10 @@ async function loadTranscript(client: Client, thread: ThreadKey, turnId: string,
     for (const [slot, ref] of resources) {
       let url = downloaded.get(ref.transferId);
       if (!url) {
-        const { bytes } = await client.transfers.transcriptMedia(thread, turnId, ref, signal);
+        const { bytes } = await client.transfers.transcriptMedia(thread, turnId, ref, signal).catch((error: unknown) => {
+          if (error instanceof Error && "code" in error && error.code === E.ERR_ITEM_TOO_LARGE) countHistory("tooLarge.media");
+          throw error;
+        });
         url = "data:" + ref.mediaType + ";base64," + Buffer.from(bytes).toString("base64");
         downloaded.set(ref.transferId, url);
       }
@@ -3366,18 +3374,24 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       if (request.limit !== undefined && (!Number.isInteger(request.limit) || request.limit < 1 || request.limit > 200)) {
         throw new CommandError(E.ERR_INVALID_REQUEST);
       }
+      countHistory(anchored ? "viewer.earlier" : "viewer.latest");
       const startedAt = performance.now();
       let current = client;
       for (let moves = 0; ; moves++) {
         try {
           return await current.shareRead(request, commit => this.readNativeThread(current, request, startedAt, commit));
         } catch (error) {
+          if (error instanceof Error && "code" in error) {
+            if (error.code === E.ERR_DEADLINE_EXCEEDED) countHistory("viewer.deadline");
+            if (error.code === E.ERR_PEER_DISCONNECTED) countHistory("viewer.disconnect");
+          }
           // A successful old-session reply fails commit with CURSOR_EXPIRED.
           // An owner link or downstream path can change behind the same
           // gateway. Re-resolve the peer even if our first hop is intact.
           if (moves >= 2 || !(error instanceof Error && "code" in error && error.code === E.ERR_PEER_DISCONNECTED)) throw error;
           const next = this.native();
           if (!next?.desktopHistory || next.peer !== current.peer) throw error;
+          countHistory("viewer.reconnect");
           current = next;
         }
       }
@@ -3394,6 +3408,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const limit = request.limit ?? 20;
     const cacheKey = JSON.stringify([client.peer, backend, request.threadId]);
     const cache = !request.before && client.sessionSignal ? nativeLatestPages.get(client.sessionSignal) : undefined;
+    if (!request.before) countHistory(cache?.has(cacheKey) ? "viewer.warm" : "viewer.cold");
     const maxRetries = 3;
     let rawTurns: { turnId: string; items: HistorySegment[]; bytes: number }[] = [];
     let reusedTurns: DecodedNativeTurn[] | undefined;
@@ -3464,7 +3479,10 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
                   throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
                 }
               }
-              if (bytes > 32 * 1024 * 1024) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+              if (bytes > 32 * 1024 * 1024) {
+                countHistory("tooLarge.viewer");
+                throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+              }
             }
             rawTurns.push({ turnId: turn.turnId, items, bytes: bytes - bytesBefore });
           }
@@ -3526,6 +3544,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         const retryable = error instanceof Error && "code" in error
           && (error.code === E.ERR_CONFLICT || error.code === E.ERR_CURSOR_EXPIRED);
         if (attempt >= maxRetries || signal.aborted || remainingBudgetMs() <= 0 || !retryable) throw error;
+        countHistory("viewer.retry");
       }
     }
     const turns: DecodedNativeTurn[] = reusedTurns ?? [];

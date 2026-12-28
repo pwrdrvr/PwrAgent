@@ -8,6 +8,7 @@ import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { expect, it, vi } from "vitest";
 import { DesktopRemoteBackend, type DesktopNativeClient } from "../federation/pwf3-desktop-engine";
+import { resetPwf3Telemetry, snapshotPwf3Telemetry } from "../federation/pwf3-telemetry";
 import { network } from "./helpers/pwf3-desktop-network";
 import { ownerCapabilities } from "../app-server/owner-capabilities";
 import { createSimulatedClock, drainSchedulerUntil, dstRunCount, SimulatedEnvelopeQueue } from "./helpers/dst-kit";
@@ -128,6 +129,7 @@ it("bounds owner work by the running turn across fresh backends", async () => {
     cost();
     await read();
     const cold = cost();
+    resetPwf3Telemetry();
     for (let i = 1; i <= updates; i++) {
       clock.advance(800);
       entries[settled] = progress(i);
@@ -135,6 +137,13 @@ it("bounds owner work by the running turn across fresh backends", async () => {
       await read();
     }
     const warm = cost();
+    // The settled prefix contains messages and media. Only a tool changes,
+    // so replaying even one message body on refresh violates the cut.
+    const work = snapshotPwf3Telemetry().history;
+    expect(work["viewer.warm"]).toBe(updates);
+    expect(work["head.textBytes"] ?? 0).toBe(0);
+    expect(work["head.entryBytes"]).toBeGreaterThan(0);
+    expect(work["gap.pages"] ?? 0).toBe(0);
     graph.first.disconnect();
     await graph.reconnect();
     await read();

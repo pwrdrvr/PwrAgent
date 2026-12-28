@@ -241,6 +241,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
   type Node = ReturnType<typeof node>;
   async function link(a: Node, b: Node) {
     let revoked = false;
+    let returnBytes = 0;
     let capture: ((deliver: () => void) => void) | undefined;
     let dispatch: number | undefined;
     const receive = vi.fn((envelope: FederationProtocolEnvelope): void => legacy(envelope));
@@ -253,6 +254,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
       return new Session({
         pause() {}, resume() {}, close() {},
         write(data, done) {
+          if (!dial) returnBytes += data.length;
           const deliver = () => { remote().receive(data); done(); };
           if (!dial && capture) {
             const hold = capture;
@@ -321,7 +323,8 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
       revoked = true;
       server.refresh();
     }
-    return { server, client, receive, holdReply, disconnect, revoke, transport: transport!, pin: a.identity, send: vi.spyOn(client, "sendStream") };
+    return { server, client, receive, holdReply, disconnect, revoke, transport: transport!, pin: a.identity,
+      returnBytes: () => returnBytes, send: vi.spyOn(client, "sendStream") };
   }
   const viewer = node("viewer");
   const owner = node("owner");

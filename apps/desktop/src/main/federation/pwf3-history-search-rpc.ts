@@ -1,6 +1,6 @@
 import { incomingRoute, outgoingRoute, type CollectionRoute } from "@pwragent/federation/pwf3-navigation/rpc";
 import { body, uint } from "@pwragent/federation/pwf3-navigation/wire";
-import { failure } from "@pwragent/federation/pwf3/cbor";
+import { CborSizeError, failure } from "@pwragent/federation/pwf3/cbor";
 import { decodeWireError, encodeWireError, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import {
   authorizeNative, decodeNativeRequest, decodeNativeResponse, encodeNativeRequest, encodeNativeResponse,
@@ -18,6 +18,7 @@ import {
 } from "../app-server/pwf3-search-projection";
 import { reportDropped } from "../app-server/pwf3-reply-drift";
 import { remainingBudget, validPath } from "./pwf3-stream-relay";
+import { countHistory } from "./pwf3-telemetry";
 
 import type { OwnerSearchRequest, OwnerSearchHit, OwnerSearchSummary } from "@pwragent/shared/contracts/pwf3-registry";
 
@@ -233,10 +234,19 @@ export class HistorySearchRpc {
     } catch (error) {
       result = failure(errorCode(error));
     }
-    if (!signal.aborted) this.session.send({
-      lane: 2, streamId: frame.streamId, flags: 0, frameType: result.ok ? 2 : 3,
-      payload: result.ok ? fields(result.value) : encodeWireError(result.error),
-    });
+    if (signal.aborted) return true;
+    let payload: Buffer;
+    try {
+      payload = result.ok ? fields(result.value) : encodeWireError(result.error);
+    } catch (error) {
+      // Encoding runs before send. An aggregate that exceeded the response
+      // budget has published no bytes and can still fail just this RPC.
+      if (!result.ok || !(error instanceof CborSizeError)) throw error;
+      if (method === "thread.history") countHistory("tooLarge.response");
+      result = failure(E.ERR_ITEM_TOO_LARGE);
+      payload = encodeWireError(result.error);
+    }
+    this.session.send({ lane: 2, streamId: frame.streamId, flags: 0, frameType: result.ok ? 2 : 3, payload });
     return true;
   }
 
@@ -338,7 +348,10 @@ export async function fillHistoryTurn(page: HistoryWindow, turn: HistoryWindow["
     if (turns.length !== 1 || !inside || inside.turnId !== turn.turnId || !inside.items.length) return failure(E.ERR_INVALID_REQUEST);
     for (const item of inside.items) {
       bytes += 128 + (item.entry?.length ?? 0) + (typeof item.content === "string" ? 2 * item.content.length : 256);
-      if (bytes > 32 * 1024 * 1024) return failure(E.ERR_ITEM_TOO_LARGE);
+      if (bytes > 32 * 1024 * 1024) {
+        countHistory("tooLarge.gap");
+        return failure(E.ERR_ITEM_TOO_LARGE);
+      }
     }
     items.push(...inside.items);
     cursor = fill.value.gapCursor;

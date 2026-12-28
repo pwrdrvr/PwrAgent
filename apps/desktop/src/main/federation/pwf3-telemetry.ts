@@ -15,6 +15,7 @@ const known = new Set([
 // Independent bounded dimensions. Never retain caller strings, identifiers, frames or errors.
 function counters() {
   return {
+    history: new Map<string, number>(),
     selections: new Map<string, number>(),
     emissions: new Map<string, number>(),
     profiles: new Map<string, number>(),
@@ -28,6 +29,19 @@ let counts = counters();
 
 function add(map: Map<string, number>, key: string, amount = 1) {
   map.set(key, (map.get(key) ?? 0) + amount);
+}
+
+// Count intent, work and output separately. Never use a peer, request value,
+// provider string, cursor or exception as a dimension.
+type HistoryCounter =
+  | `${"head" | "earlier" | "gap"}.${"pages" | "textBytes" | "entryBytes"}`
+  | `tooLarge.${"provider" | "raw" | "header" | "record" | "index" | "page" | "gap" | "viewer" | "media" | "response"}`
+  | "provider.calls" | "provider.rows" | "capture.live" | "capture.cached" | "capture.busy"
+  | "viewer.latest" | "viewer.earlier" | "viewer.cold" | "viewer.warm" | "viewer.joined"
+  | "viewer.reset" | "viewer.reconnect" | "viewer.retry" | "viewer.deadline" | "viewer.disconnect";
+
+export function countHistory(metric: HistoryCounter, amount = 1) {
+  if (amount > 0) add(counts.history, metric, amount);
 }
 
 function label(method: string) {
