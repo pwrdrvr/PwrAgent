@@ -1774,7 +1774,11 @@ function historyWatermark() {
       if (latest && latest.epoch !== snapshot.epoch) invalidate();
       if (!latest || latest.epoch !== snapshot.epoch || latest.seq < snapshot.seq) latest = snapshot;
       for (const turn of turns) {
-        bytes += turn.bytes - (rows.get(turn.turnId)?.turn.bytes ?? 0);
+        const prior = rows.get(turn.turnId);
+        // An older anchored page may match the current rows. Keep the
+        // newer observation to fence replies from between those cuts.
+        if (prior && snapshot.seq < prior.seq) continue;
+        bytes += turn.bytes - (prior?.turn.bytes ?? 0);
         rows.set(turn.turnId, { generation, seq: snapshot.seq, earlier, turn });
       }
       // One slow reader must not pin every page of a long scroll.

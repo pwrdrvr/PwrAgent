@@ -399,6 +399,34 @@ it.each([undefined, 15].flatMap(version => [
   }
 });
 
+// Replies arrive newest, oldest, middle. The first and last owner
+// decisions match, so accepting the oldest page is safe only if it
+// cannot lower the revision used to judge the middle one.
+it.each([undefined, 15])("does not roll back an approval after an identical older page lands (version %s)", async version => {
+  const clock = createSimulatedClock(Date.now());
+  try {
+    const { graph, decide, read, cursor } = await decisions(version);
+    const advance = (delta: string) => {
+      emit(graph.owner, "item/agentMessage/delta", { turnId: "active", itemId: "m", delta });
+      ownerCapabilities(graph.owner.desktop.registry).transcripts.stream.flush();
+    };
+    const first = await holdPage(graph, 1, cursor);
+    decide("denied");
+    advance("a");
+    const middle = await holdPage(graph, 2, cursor);
+    decide("approved");
+    advance("b");
+    expect((await read(3, cursor)).replay.entries).toEqual([approval("approved")]);
+    first.deliver();
+    expect((await first.late).replay.entries).toEqual([approval("approved")]);
+    middle.deliver();
+    // The stale denial must trigger the viewer's bounded reread.
+    expect((await middle.late).replay.entries).toEqual([approval("approved")]);
+  } finally {
+    clock.restore();
+  }
+});
+
 it("retains an updated shared suffix when a shorter latest page arrives on v15", async () => {
   const clock = createSimulatedClock(Date.now());
   try {
