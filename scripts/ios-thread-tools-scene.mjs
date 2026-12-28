@@ -7,7 +7,27 @@ export function terminal(kit) {
   machine.writes = [];
   machine.sizes = [];
   machine.tools = {
-    services: 64, scopes: 79,
+    services: 80, scopes: 95,
+    git() {
+      return {
+        watch(_thread, signal, listener) {
+          const refresh = () => listener.apply({
+            branch: "feat/account-settings", head: "a47d5ce396d4".padEnd(40, "0"),
+            upstream: "origin/feat/account-settings", ahead: 2, behind: 0, staged: 2, unstaged: 1, untracked: 3, conflicts: 0,
+            pulls: [{ number: 87, title: "Keep the shipping address in sync", url: "https://github.com/example/storefront/pull/87" }],
+          });
+          signal.addEventListener("abort", () => { machine.gitClosed = true; }, { once: true });
+          refresh();
+          return { refresh, close() {} };
+        },
+        async diff() {
+          return {
+            patch: "diff --git a/src/shipping.ts b/src/shipping.ts\n@@ -25,3 +25,3 @@\n   const key = account.id;\n-  await save(address);\n+  await save(key, address);\n   return address;\n",
+            truncated: false,
+          };
+        },
+      };
+    },
     terminals() {
       return {
         async list() { return []; },

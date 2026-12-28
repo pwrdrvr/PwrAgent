@@ -17,6 +17,26 @@ try {
       await page.locator("#main .thread").first().waitFor();
       if (scale !== 1) await page.evaluate(value => { document.documentElement.style.fontSize = 17 * value + "px"; }, scale);
       await page.locator("#main .thread").first().click();
+      const git = page.locator("#thread-git");
+      await git.tap();
+      await page.locator(".git-show").tap();
+      await page.locator(".git-patch").waitFor({ state: "attached" });
+      await capture("git");
+      assert.equal(await page.locator(".git-branch").innerText(), "feat/account-settings");
+      const sheetErrors = await page.evaluate(() => {
+        const failed = [];
+        for (const button of document.querySelectorAll(".git-top button, .git-show, #thread-git, #thread-terminal")) {
+          const rect = button.getBoundingClientRect();
+          if (rect.width < 44 || rect.height < 44 || rect.left < 0 || rect.right > innerWidth + .5) failed.push(button.id || button.className);
+        }
+        for (const item of document.querySelectorAll(".git-sheet, .git-body, .git-review, .git-branch, .git-patch")) {
+          if (item.scrollWidth > item.clientWidth + 1) failed.push("overflow " + item.className);
+        }
+        return failed;
+      });
+      assert.deepEqual(sheetErrors, []);
+      await page.locator(".git-done").tap();
+      await page.waitForFunction(() => fleet.machines[0].gitClosed);
       await page.locator("#thread-terminal").tap();
       await page.locator(".shell-new").tap();
       const field = page.locator(".shell-keyboard");

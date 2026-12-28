@@ -260,3 +260,117 @@ it("dispatches only foreground keyboard input and discards late failures across 
     expect(root.childElementCount).toBe(0);
   }), { numRuns: Number(process.env.MBT_RUNS) || 20 });
 });
+
+it("retires a Git patch on a new snapshot, suspension or replacement even with the same revision", async () => {
+  const { openGit } = await import("../apps/ios/git-view");
+  window.HTMLDialogElement.prototype.showModal ??= function() { this.open = true; };
+  window.HTMLDialogElement.prototype.close ??= function() { this.open = false; };
+  const step = fc.constantFrom("diff", "publish", "change", "stale", "swap", "late", "hide", "restore");
+  const $ = selector => document.querySelector(selector);
+  await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 1, maxLength: 20 }), async steps => {
+    const pending = [], snapshots = [];
+    const panel = openGit(thread, "Studio", () => {});
+    let expected, request, generation = 0;
+    function connect() {
+      expected = request = undefined;
+      const id = ++generation;
+      panel.connection({
+        git: () => ({
+          watch(_target, signal, listener) {
+            snapshots.push({ id, signal, listener });
+            return { close() {} };
+          },
+          diff() {
+            const reply = Promise.withResolvers();
+            pending.push({ id, reply });
+            return reply.promise;
+          },
+        }),
+      });
+    }
+    const snapshot = id => ({
+      revision: new Uint8Array(16), branch: "b" + id, head: "a".repeat(40), pulls: [],
+      staged: 1, unstaged: 0, untracked: 0, conflicts: 0,
+    });
+    connect();
+    const trace = [];
+    for (const action of ["publish", "diff", ...steps, "swap", "late"]) {
+      const selected = snapshots.at(-1);
+      if (action === "swap") connect();
+      else if (action === "hide") {
+        expected = request = undefined;
+        panel.connection(undefined);
+      } else if (action === "restore" && selected.signal.aborted) connect();
+      else if (action === "change" || action === "publish") {
+        if (action === "change") selected.listener.invalidated();
+        else selected.listener.apply(snapshot(selected.id));
+        expected = request = undefined;
+      } else if (action === "stale") {
+        const old = snapshots.find(row => row.signal.aborted);
+        old?.listener.apply(snapshot(old.id));
+        old?.listener.invalidated();
+      } else if (action === "diff" && !$(".git-show").hidden) {
+        const count = pending.length;
+        $(".git-show").click();
+        request = count === pending.length ? undefined : pending.at(-1);
+        expected = undefined;
+      } else if (action === "late") {
+        const next = pending.shift();
+        if (next) {
+          const text = "body-" + next.id;
+          next.reply.resolve({ patch: text });
+          if (request === next) expected = text;
+        }
+      }
+      await Promise.resolve();
+      const branch = $(".git-branch")?.textContent;
+      if (branch && (snapshots.at(-1).signal.aborted || branch !== "b" + generation)) trace.push("stale row");
+      if ($(".git-patch")?.textContent !== expected) trace.push("wrong patch");
+      if (snapshots.filter(row => !row.signal.aborted).length > 1) trace.push("duplicate");
+    }
+    panel.dismiss();
+    for (const { reply } of pending) reply.resolve({ patch: "late reply" });
+    await Promise.resolve();
+    expect(trace).toEqual([]);
+    expect(snapshots.every(row => row.signal.aborted)).toBe(true);
+    expect($(".git-sheet")).toBeNull();
+  }), { numRuns: Number(process.env.MBT_RUNS) || 16 });
+});
+
+it("keeps all diff text with a bounded number of styled runs and releases it on collapse", async () => {
+  const { openGit } = await import("../apps/ios/git-view");
+  window.HTMLDialogElement.prototype.showModal ??= function() { this.open = true; };
+  window.HTMLDialogElement.prototype.close ??= function() { this.open = false; };
+  const rendered = [];
+  for (const lines of [1024, 2048, 4096]) {
+    const patch = "+a\n-b\n".repeat(lines);
+    const view = openGit(thread, "Studio", () => {});
+    let reads = 0;
+    view.connection({
+      git: () => ({
+        watch(_thread, _signal, listener) {
+          listener.apply({
+            head: "a".repeat(40), branch: "CaseSensitive", staged: 1, unstaged: 0, conflicts: 0,
+            untracked: 0, partial: true, morePulls: true, pulls: [],
+          });
+          return { close() {} };
+        },
+        async diff() { reads++; return { patch, truncated: true }; },
+      }),
+    });
+    const show = document.querySelector(".git-show");
+    expect(reads).toBe(0);
+    show.click();
+    await Promise.resolve();
+    const pre = document.querySelector(".git-patch");
+    expect(pre.textContent).toBe(patch);
+    rendered.push(pre.childNodes.length);
+    expect(document.querySelector(".git-note").textContent).toContain("Partial");
+    expect(document.querySelector(".git-diff").textContent).toContain("Partial");
+    show.click();
+    expect(document.querySelector(".git-diff").childNodes).toHaveLength(0);
+    expect(reads).toBe(1);
+    view.dismiss();
+  }
+  expect(rendered).toEqual([257, 257, 257]);
+});

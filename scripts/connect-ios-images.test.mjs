@@ -14,6 +14,8 @@ import { ConnectImages, ImageRefusal } from "../apps/desktop/src/main/federation
 import { connectOwnerPort } from "../apps/desktop/src/main/federation/connect-owner";
 import { ConnectLive } from "../apps/desktop/src/main/federation/connect-live";
 import { memoryActionReceipts } from "../apps/desktop/src/main/__tests__/helpers/connect-receipts";
+import { runIsolatedGit } from "../apps/desktop/src/main/__tests__/helpers/isolated-git";
+import * as gitRunner from "../apps/desktop/src/main/app-server/git-executable";
 import { ownerPty } from "../apps/desktop/src/main/__tests__/helpers/phone-terminal";
 import { phoneIdentity } from "../apps/desktop/src/main/__tests__/helpers/connect-phone";
 import { gatewayId, link, topology } from "../apps/desktop/src/main/__tests__/helpers/connect-topology";
@@ -145,9 +147,9 @@ function desk(id) {
   return desk;
 }
 
-async function network({ box = 14, attachments = false, shells = false } = {}) {
+async function network({ box = 14, attachments = false, shells = false, git = false } = {}) {
   const desks = { [gatewayId]: desk(gatewayId), [boxId]: desk(boxId) };
-  const t = await topology(gatewayId, [boxId], id => desks[id].port, undefined, undefined, shells);
+  const t = await topology(gatewayId, [boxId], id => desks[id].port, undefined, undefined, shells || git);
   const terminals = shells && [ownerPty(t.gateway), ownerPty(t.owners[0])];
   desks[gatewayId].changed = () => t.reads.invalidate();
   desks[boxId].changed = () => t.owners[0].state.changed();
@@ -164,6 +166,7 @@ async function network({ box = 14, attachments = false, shells = false } = {}) {
       .set(17, "codex").set(18, "recent").set(19, false)),
   } })), threads);
   t.gateway.state.files = t.owners[0].state.files = attachments;
+  t.gateway.state.git = t.owners[0].state.git = git;
   if (box) await link(t.gateway, t.owners[0], box);
   return { ...t, terminals, studio: desks[gatewayId], box: desks[boxId], user: phoneIdentity(), scopes: 15n, keychain: new Map(), files: new Map(), clipboard: [] };
 }
@@ -2547,3 +2550,119 @@ it("phone terminal closes a live shell only after confirmation and never resubmi
   expect($(".shell-session")).toBeNull();
   expect(host.history.save).not.toHaveBeenCalled();
 });
+
+async function workspacePage(routed, options = {}) {
+  const net = await network({ box: 17, git: true, ...options });
+  net.scopes = 23n;
+  const [owner, other] = routed ? [net.owners[0], net.gateway] : [net.gateway, net.owners[0]];
+  const root = owner.profile.root;
+  const path = join(root, "checkout");
+  const file = join(path, "readme");
+  const cmd = (...args) => runIsolatedGit(path, args);
+  await runIsolatedGit(root, ["init", "--template=", "-b", "work", path]);
+  await cmd("config", "user.name", "Test owner");
+  await cmd("config", "user.email", "owner@example.invalid");
+  await writeFile(file, "base\n");
+  await cmd("add", "readme");
+  await cmd("commit", "-m", "base");
+  await writeFile(file, "private-change <script> me\n");
+  const pr = { url: "https://github.com/demo/repo/pull/9", title: "Fix navigation" };
+  const inspect = vi.fn(async () => ({ path, prs: [pr], morePulls: false }));
+  const unrelated = vi.fn();
+  Object.assign(owner.registry, { readViewerWorkspace: inspect });
+  Object.assign(other.registry, { readViewerWorkspace: unrelated });
+  const run = vi.spyOn(gitRunner, "runGitCommand");
+  onTestFinished(() => run.mockRestore());
+  const page = await launch(net);
+  const composer = await page.thread("same on " + (routed ? boxId : gatewayId));
+  const starts = () => run.mock.calls.filter(([cwd, args]) => cwd === path && args.includes("status")).length;
+  const patches = () => run.mock.calls.filter(([cwd, args]) => cwd === path && args.includes("diff")).length;
+  return { net, page, composer, starts, patches, owner, other, path, file, inspect, unrelated };
+}
+
+it.each([false, true])("phone Git paints only a selected workspace and explicitly requested diff (routed %s)", async routed => {
+  const { page, composer, owner, other, file, path, unrelated, net, starts, patches } = await workspacePage(routed);
+  const { $, window } = page;
+  page.type(composer, "my local draft");
+  expect($("#thread-git")?.hidden).toBe(false);
+  expect($("#thread-terminal").hidden).toBe(true);
+  expect(starts()).toBe(0);
+  $("#thread-git").click();
+  await vi.waitFor(() => expect($(".git-branch")?.textContent).toBe("work"), 4000);
+  expect($(".git-counts").textContent).toContain("Unstaged1");
+  expect($(".git-review").textContent).toContain("#9 Fix navigation");
+  expect([starts(), patches()]).toEqual([1, 0]);
+  $(".git-show").click();
+  await vi.waitFor(() => expect($(".git-patch")?.textContent).toContain("+private-change <script> me"), 4000);
+  expect($(".git-patch script")).toBeNull();
+  expect($(".git-sheet").textContent).not.toContain(path);
+  other.changedWorkspace(path);
+  owner.changedWorkspace(path + "-outside");
+  await pass(200);
+  expect([starts(), patches()]).toEqual([2, 1]);
+  await writeFile(file, "edited again\n");
+  for (let n = 0; n < 8; n++) owner.changedWorkspace(path);
+  await vi.waitFor(() => expect($(".git-patch")).toBeNull());
+  await vi.waitFor(() => expect($(".git-branch")?.textContent).toBe("work"), 4000);
+  expect([starts(), patches()]).toEqual([3, 1]);
+  $(".git-show").click();
+  await vi.waitFor(() => expect($(".git-patch")?.textContent).toContain("+edited again"), 4000);
+  const hide = hidden => {
+    Object.defineProperty(document, "hidden", { value: hidden, configurable: true });
+    document.dispatchEvent(new window.Event("visibilitychange"));
+  };
+  hide(true);
+  await pass(250);
+  expect($(".git-patch")).toBeNull();
+  expect($(".git-review")).toBeNull();
+  owner.changedWorkspace(path);
+  await pass(250);
+  expect([starts(), patches()]).toEqual([4, 2]);
+  hide(false);
+  await vi.waitFor(() => expect($(".git-branch")?.textContent).toBe("work"), 4000);
+  expect($(".git-patch")).toBeNull();
+  $(".git-done").click();
+  await pass(250);
+  expect($(".git-sheet")).toBeNull();
+  expect(document.activeElement).toBe($("#thread-git"));
+  owner.changedWorkspace(path);
+  await pass(250);
+  expect([starts(), patches()]).toEqual([5, 2]);
+  expect(unrelated).not.toHaveBeenCalled();
+  expect(composer.value).toBe("my local draft");
+  expect([...net.keychain.values()].join(" ")).not.toContain("private-change");
+});
+
+it.each([false, true])("phone Git drops a lost link and erases all rows at grant removal (routed %s)", async routed => {
+  const { page, net, patches, owner, path, starts } = await workspacePage(routed);
+  const { $ } = page;
+  $("#thread-git").click();
+  await vi.waitFor(() => expect($(".git-branch")).toBeTruthy(), 4000);
+  $(".git-show").click();
+  await vi.waitFor(() => expect($(".git-patch")).toBeTruthy(), 4000);
+  page.drop();
+  await pass(2000);
+  await vi.waitFor(() => expect($(".git-branch")?.textContent).toBe("work"), 4000);
+  expect($(".git-patch")).toBeNull();
+  const stale = $(".git-show");
+  net.scopes = 7n;
+  page.refresh();
+  await vi.waitFor(() => expect($(".git-sheet")).toBeNull());
+  expect($("#thread-git").hidden).toBe(true);
+  const count = starts();
+  stale.click();
+  owner.changedWorkspace(path);
+  await pass(500);
+  expect(starts()).toBe(count);
+  expect(patches()).toBe(1);
+});
+
+it.each([[16, 23n, true], [17, 7n, true], [17, 23n, false]])(
+  "phone Git requires version, device and owner coverage (%i, %s, %s)", async (box, scopes, git) => {
+    const net = await network({ box, git });
+    net.scopes = scopes;
+    const page = await launch(net);
+    await page.thread("same on " + boxId);
+    expect(page.$("#thread-git")?.hidden).toBe(true);
+  },
+);
