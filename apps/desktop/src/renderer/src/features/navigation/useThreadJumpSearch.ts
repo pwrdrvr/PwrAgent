@@ -1,9 +1,7 @@
 import { useMemo } from "react";
 import {
   createThreadJumpMatcher,
-  indexThreadJumpRows,
   parseThreadJumpQuery,
-  refreshThreadJumpRows,
   sortThreadJumpMatches,
 } from "@pwragent/shared/thread-jump-match";
 import { type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
@@ -61,14 +59,13 @@ export function useThreadJumpSearch(params: {
     } : undefined,
   });
 
-  const live = useMemo(() => indexThreadJumpRows(params.threads), [params.threads]);
   const results = useMemo(() => {
     if (!trimmed) {
       // The Updated lens covers the full inventory without floating pins.
       // Loaded rows give an immediate first paint while that page arrives.
       const page = recentThreads.state?.request.query.kind === "lens"
         ? recentThreads.state.page : undefined;
-      const candidates = page ? refreshThreadJumpRows<NavigationThreadSummary>(page.entries.map(({ row }) => row), live)
+      const candidates = page ? page.entries.map(({ row }) => row)
         : params.threads.filter((thread) => thread.codexNativeSubAgent === undefined);
       const unique = new Map(candidates
         .filter((thread) => thread.archivedAt === undefined)
@@ -83,7 +80,7 @@ export function useThreadJumpSearch(params: {
     }
     const matches = createThreadJumpMatcher(threadQuery);
     const mergedByKey = new Map<string, NavigationThreadSummary>();
-    for (const row of refreshThreadJumpRows<NavigationThreadSummary>(ownerSearch.rows, live)) {
+    for (const row of ownerSearch.rows) {
       mergedByKey.set(threadSummaryIdentityKey(row), row);
     }
     for (const thread of params.threads) {
@@ -97,7 +94,7 @@ export function useThreadJumpSearch(params: {
     }
     return sortThreadJumpMatches([...mergedByKey.values()], threadQuery)
       .slice(0, JUMP_MAX_RESULTS);
-  }, [trimmed, threadQuery, params.threads, live, ownerSearch.rows, recentThreads.state]);
+  }, [trimmed, threadQuery, params.threads, ownerSearch.rows, recentThreads.state]);
 
   const remote = useFederatedThreadSearch({
     query: threadQuery,
@@ -114,12 +111,12 @@ export function useThreadJumpSearch(params: {
     const matches = remote.settledQuery === threadQuery
       ? undefined
       : createThreadJumpMatcher(threadQuery);
-    return sortThreadJumpMatches(refreshThreadJumpRows(remote.results.filter(
+    return remote.results.filter(
       (thread) =>
         !localKeys.has(threadSummaryIdentityKey(thread))
         && (!matches || matches(thread)),
-    ), live), threadQuery);
-  }, [threadQuery, live, remote.results, remote.settledQuery, results]);
+    );
+  }, [threadQuery, remote.results, remote.settledQuery, results]);
 
   return { jumpText, results, remoteRows, ownerSearch, recentThreads, remote };
 }

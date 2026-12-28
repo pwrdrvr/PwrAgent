@@ -209,29 +209,6 @@ export function rankThreadJumpMatches<T extends ThreadJumpCandidate>(
   return sortThreadJumpMatches(threads.filter(createThreadJumpMatcher(query)), query);
 }
 
-/** The live rows a window holds, for `refreshThreadJumpRows`. */
-export function indexThreadJumpRows<T extends ThreadJumpCandidate>(
-  threads: readonly T[],
-): ReadonlyMap<string, T> {
-  return new Map(threads.map((thread) => [threadJumpIdentityKey(thread), thread]));
-}
-
-/**
- * A search page is a snapshot, and a thread keeps running after it is read.
- * Show the window's live copy of a row wherever that copy is newer, so a
- * picker neither prints an older age than the sidebar nor sorts by one. The
- * search still decides which threads match.
- */
-export function refreshThreadJumpRows<T extends ThreadJumpCandidate>(
-  rows: readonly T[],
-  live: ReadonlyMap<string, T>,
-): T[] {
-  return rows.map((row) => {
-    const held = live.get(threadJumpIdentityKey(row));
-    return held && (held.updatedAt ?? 0) > (row.updatedAt ?? 0) ? held : row;
-  });
-}
-
 /** Merge owner-matched results without re-filtering their compact display data. */
 export function sortThreadJumpMatches<T extends ThreadJumpCandidate>(
   threads: readonly T[],

@@ -105,7 +105,11 @@ function useHashPicker(api: DesktopApi, query: string, loaded: readonly Navigati
 const threadRows = (options: readonly HashReferenceOption[]) =>
   options.flatMap((option) => option.kind === "thread" ? [option] : []);
 
-async function replay(initial: WorldThread[], commands: Command[]) {
+async function replay(
+  initial: WorldThread[],
+  commands: Command[],
+  onCommit?: (hash: readonly HashReferenceOption[], jump: readonly NavigationThreadSummary[]) => void,
+) {
   resetComposerMentionSourcesCache();
   const sim = simulate(initial);
   const commits: Array<{ query: string; options: HashReferenceOption[] }> = [];
@@ -113,6 +117,7 @@ async function replay(initial: WorldThread[], commands: Command[]) {
     const hash = useHashPicker(sim.api, query, loaded);
     const jump = useThreadJumpSearch({ query, threads: loaded, desktopApi: sim.api });
     commits.push({ query, options: hash.options });
+    onCommit?.(hash.options, jump.results);
     return { hash, jump };
   }, { initialProps: { query: "audit", loaded: sim.loaded() } });
   const type = async (query: string) => {
@@ -120,17 +125,15 @@ async function replay(initial: WorldThread[], commands: Command[]) {
     await act(async () => { view.result.current.hash.ensureLoaded(query); });
   };
   let query = "audit";
+  let moved = false;
   try {
     await type(query);
     for (const command of commands) {
       if (command.kind === "type") await type(query = command.query);
       else if (command.kind === "wait") await act(async () => { await vi.advanceTimersByTimeAsync(command.ms); });
       else if (command.kind === "update") {
-        // Only a row the window holds is live. The two surfaces read their pages
-        // at different moments, so an unheld thread's change may reach one only.
-        const index = command.thread % initial.length;
-        if (!initial[index]!.loaded) continue;
-        sim.bump(index);
+        moved = true;
+        sim.bump(command.thread % initial.length);
         view.rerender({ query, loaded: sim.loaded() });
       } else if (sim.pendingCount() > 0) {
         await act(async () => { sim[command.kind](command.pick); });
@@ -159,15 +162,11 @@ async function replay(initial: WorldThread[], commands: Command[]) {
     }
     const { hash, jump } = view.result.current;
     const rows = threadRows(hash.options);
-    // A row the window holds live never shows an older age than the sidebar beside it.
-    const live = new Map(sim.loaded().map((thread) => [keyOf(thread), thread.updatedAt!]));
-    for (const { thread } of rows) {
-      const updatedAt = live.get(keyOf(thread));
-      if (updatedAt !== undefined) expect({ id: thread.id, updatedAt: thread.updatedAt }).toEqual({ id: thread.id, updatedAt });
-    }
     // The same rows as ⌘K, section by section. A bare `#` lists this owner's
     // recent threads only, where an empty ⌘K also lists mounted peers'.
-    if (!query) return;
+    // A thread that moved meanwhile may be newer on one surface: each keeps its
+    // page's rows still until its next read, and they read at different moments.
+    if (!query || moved) return;
     expect({
       top: rows.filter((option) => !option.remote).map(({ thread }) => keyOf(thread)),
       other: rows.filter((option) => option.remote).map(({ thread }) => keyOf(thread)),
@@ -207,11 +206,6 @@ const partial: Command[] = [{ kind: "wait", ms: 200 }, ...Array.from({ length: 6
 it.each<[string, WorldThread[], Command[]]>([
   ["ranks a peer's thread the window already holds with this machine's, before any search answers",
     [thread(), thread({ peer: "mini", loaded: true, updatedAt: NOW - 1 })], []],
-  ["shows the live age of a thread that moved after its page was read",
-    [thread({ loaded: true }), thread({ updatedAt: NOW - 5 })], [...settle, { kind: "update", thread: 0 }]],
-  ["shows the live age of a peer's thread that only its owner could match",
-    [thread({ peer: "mini", title: "Notes", secret: true, loaded: true })],
-    [{ kind: "type", query: SECRET }, ...settle, { kind: "update", thread: 0 }]],
   ["never lists a cancelled search's progress as an earlier query's answer",
     [thread({ peer: "mini" }), thread({ peer: "mini", title: "Fix" })],
     [...settle, { kind: "type", query: "fix" }, ...partial, { kind: "type", query: "audit" }]],
@@ -222,11 +216,22 @@ it.each<[string, WorldThread[], Command[]]>([
       thread({ peer: "mini", loaded: true, updatedAt: NOW - 100 })], settle],
 ])("%s", (_name, world, commands) => replay(world, commands));
 
+it("holds a page's rows still while its threads keep running", async () => {
+  // `updatedAt` moves with every streamed item. Following it would trade rows
+  // under the pointer, and under an untouched ⌘K highlight that Enter opens.
+  const world = [thread({ loaded: true, updatedAt: NOW - 1 }), thread({ loaded: true, updatedAt: NOW - 2 })];
+  const orders = new Set<string>();
+  await replay(world, [...settle, { kind: "update", thread: 1 }, { kind: "update", thread: 0 }], (hash, jump) => {
+    orders.add(JSON.stringify([threadRows(hash).map((row) => row.thread.id), jump.map((row) => row.id)]));
+  });
+  expect([...orders]).toEqual([JSON.stringify([["t0", "t1"], ["t0", "t1"]])]);
+});
+
 it("lists what ⌘K lists, in ⌘K's order, under any reply order", async () => {
   await fc.assert(fc.asyncProperty(
     fc.array(threadArb, { minLength: 1, maxLength: 16, size: "max" }),
     fc.array(commandArb, { maxLength: 14, size: "max" }),
-    replay,
-    // Raise locally to search; 1,500 runs take about two seconds.
+    (world, commands) => replay(world, commands),
+    // Raise locally to search. About 500 runs fit the default timeout.
   ), { numRuns: 5 });
 });

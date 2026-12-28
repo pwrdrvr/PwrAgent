@@ -8,9 +8,7 @@ import { federatedThreadIdentityKey } from "@pwragent/shared/contracts/federatio
 import { graphemePrefix } from "@pwragent/shared/text-graphemes";
 import {
   createThreadJumpMatcher,
-  indexThreadJumpRows,
   parseCanonicalPrNumberQuery,
-  refreshThreadJumpRows,
   sortThreadJumpMatches,
   threadHasExactPrNumberMatch,
   type ThreadJumpCandidate,
@@ -462,9 +460,11 @@ export function buildHashReferenceOptions(params: {
   const attachedKeys = new Set(attachedPullRequests.map(buildPullRequestStatusKey));
   const hasQuery = Boolean(query.trim());
   const matchesQuery = createThreadJumpMatcher(query);
-  const live = indexThreadJumpRows<ThreadJumpCandidate>(params.loadedThreads ?? []);
-  const localMatches = refreshThreadJumpRows(localThreads.filter((thread) => !isCurrentThread(thread)
-    && (!hasQuery || params.localOwnerMatched || matchesQuery(thread))), live);
+  // A page's row wins over the window's live copy, as in ⌘K. `updatedAt` moves
+  // with every streamed item, and a list that followed it would trade rows
+  // under the pointer while threads run.
+  const localMatches = localThreads.filter((thread) => !isCurrentThread(thread)
+    && (!hasQuery || params.localOwnerMatched || matchesQuery(thread)));
   const localMatchKeys = new Set(localMatches.map(hashReferenceThreadIdentity));
   // Rows the window already holds answer before any search does, a peer's
   // included, and rank with this owner's as they do in ⌘K. Keep bare `#` on
@@ -491,19 +491,19 @@ export function buildHashReferenceOptions(params: {
   const localPullRequestKeys = new Set(
     [...attachedKeys, ...localCandidates.pullRequests.map(buildPullRequestStatusKey)],
   );
-  // Match on the row the peer returned, then show the live copy of it.
-  const remoteMatches = (params.remoteThreads ?? []).filter(
-    (thread) =>
-      hasQuery
-      && thread.federation?.ref.target.scope === "remote"
-      && !isCurrentThread(thread)
-      && !localThreadKeys.has(hashReferenceThreadIdentity(thread))
-      && (params.remoteOwnerMatched || matchesQuery(thread)),
-  );
+  // Peers are never asked about a bare `#`. Rows left from the query before it
+  // are not its answer.
   const remoteCandidates = filterHashReferenceCandidates(
-    refreshThreadJumpRows(remoteMatches, live),
+    (hasQuery ? params.remoteThreads ?? [] : []).filter(
+      (thread) =>
+        thread.federation?.ref.target.scope === "remote"
+        && !isCurrentThread(thread)
+        && !localThreadKeys.has(
+          hashReferenceThreadIdentity(thread),
+        ),
+    ),
     query,
-    true,
+    params.remoteOwnerMatched,
     { excludePrKeys: localPullRequestKeys, preferredRepoNames },
   );
 
