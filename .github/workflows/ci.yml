@@ -621,6 +621,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
         timeout-minutes: 10
+        with:
+          # The first parent of the tested merge supplies the published PWF3 contract.
+          fetch-depth: 2
 
       - name: Install Node.js and dependencies
         id: lint-toolchain
@@ -688,6 +691,12 @@ jobs:
           tar -xOzf "$runtime/antigravity-plain.tar.gz" antigravity > "$runtime/agy-plain"
           chmod +x "$runtime/agy-plain"
           rm -f "$runtime/antigravity-plain.tar.gz"
+
+      - name: Check cumulative PWF3 profiles against the tested merge parent
+        if: github.event_name == 'pull_request'
+        env:
+          PWF3_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: bash scripts/ci/check-pwf3-profiles.sh
 
       - name: Enforce native PWF3 cutover and wire compatibility
         run: >-
