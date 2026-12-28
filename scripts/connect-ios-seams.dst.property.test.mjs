@@ -3,6 +3,7 @@ import { JSDOM } from "jsdom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { InboxReads } from "../apps/ios/inbox-reads";
 import { PendingReplies } from "../apps/ios/pending-replies";
+import { terminalPane } from "../apps/ios/terminal-pane";
 import { ThreadStrip } from "../apps/ios/thread-strip";
 import { todoRequest, todoState } from "../apps/ios/todo-actions";
 import { TodoReads } from "../apps/ios/todo-reads";
@@ -197,4 +198,65 @@ it("drops detached completed payloads but still blocks stale revisions after a s
   expect(stale.settled).toBe(true);
   expect(todoState({ ...card("long"), updatedAt: 5 }).settled).toBe(true);
   expect(todoState({ ...card("long"), updatedAt: 6 }).settled).toBe(false);
+});
+
+it("dispatches only foreground keyboard input and discards late failures across terminal swaps", async () => {
+  const root = document.querySelector("main");
+  window.requestAnimationFrame = () => 1;
+  window.cancelAnimationFrame = () => {};
+  const event = fc.constantFrom("letter", "control", "delete", "composition", "arrow", "swap", "stale", "reject");
+  await fc.assert(fc.asyncProperty(fc.array(event, { minLength: 1, maxLength: 24 }), async steps => {
+    const written = [], errors = [], waiting = [], expected = [], expectedErrors = [];
+    let generation = 0, ctrl = false;
+    function attach() {
+      const id = ++generation;
+      ctrl = false;
+      const pane = terminalPane(root, () => errors.push(id));
+      pane.bind({
+        input(bytes) {
+          written.push([id, new TextDecoder().decode(bytes)]);
+          const { promise, reject } = Promise.withResolvers();
+          waiting.push({ id, reject });
+          return promise;
+        },
+      });
+      return { pane, input: root.querySelector("textarea") };
+    }
+    let selected = attach(), retired;
+    const type = (field, inputType, composing = false) => {
+      field.value = "c";
+      field.dispatchEvent(new window.InputEvent("input", { inputType, isComposing: composing }));
+    };
+    for (const step of steps) {
+      const field = selected.input;
+      if (step === "swap") {
+        retired = field;
+        selected.pane.dispose();
+        selected = attach();
+      } else if (step === "stale") {
+        if (retired) type(retired, "insertText");
+      } else if (step === "composition") {
+        type(field, "insertCompositionText", true);
+      } else if (step === "control") {
+        root.querySelector(".shell-ctrl").click();
+        ctrl = !ctrl;
+      } else if (step === "reject") {
+        const next = waiting.shift();
+        if (next?.id === generation) expectedErrors.push(generation);
+        next?.reject(new Error("Dropped"));
+        await Promise.resolve();
+      } else {
+        const bytes = step === "letter" ? ctrl ? "\x03" : "c" : step === "arrow" ? "\x1b[A" : "\x7f";
+        expected.push([generation, bytes]);
+        ctrl = false;
+        if (step === "arrow") root.querySelector("[aria-label=ArrowUp]").click();
+        else type(field, step === "letter" ? "insertText" : "deleteContentBackward");
+      }
+    }
+    selected.pane.dispose();
+    for (const next of waiting) next.reject(new Error("After disposal"));
+    await Promise.resolve();
+    expect([written, errors]).toEqual([expected, expectedErrors]);
+    expect(root.childElementCount).toBe(0);
+  }), { numRuns: Number(process.env.MBT_RUNS) || 20 });
 });

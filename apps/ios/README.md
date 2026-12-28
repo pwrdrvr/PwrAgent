@@ -308,8 +308,21 @@ The active screen refreshes on owner
 invalidations, including renames and rewinds. A scrolled transcript requires
 a refresh before sending when the owner reports changes. Updates arrive at
 turn and item boundaries, without token streaming or background push. Paged
-replay returns message text. It omits terminal access, tools, attachments,
-workspace transfers. Approvals are in Inbox.
+replay returns message text. Approvals are in Inbox. Terminal access and
+file transfers have separate pairing grants and do not ride transcript reads.
+
+On a verified CONNECT 17 route with Terminal access, the selected thread
+shows **Terminal**. Nothing starts just from viewing a thread. The sheet
+lists that phone's shells for the exact owner and thread. **New shell**
+starts one on the owner. **Detach** or **Done** lets go of its stream.
+**End** asks for confirmation. The phone neither offers a terminal service
+nor sends a shell path. The owner's remote shell policy still applies.
+
+The keyboard sends input immediately. Ctrl applies to the next character.
+Paste accepts one line without control characters. A backgrounded sheet
+releases the stream. On return it can resume the same session during the
+owner's grace period. A dropped connection cannot replay keystrokes or
+start another shell. Phone screens stay in memory only.
 A phone can save 32 computers. Initial dashboard connections and reconnects
 share four dial slots. Each owner allows up to 16 devices. Opening a thread
 pushes over the mounted dashboard while dashboard subscriptions stay live

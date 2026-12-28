@@ -14,6 +14,7 @@ import { ConnectImages, ImageRefusal } from "../apps/desktop/src/main/federation
 import { connectOwnerPort } from "../apps/desktop/src/main/federation/connect-owner";
 import { ConnectLive } from "../apps/desktop/src/main/federation/connect-live";
 import { memoryActionReceipts } from "../apps/desktop/src/main/__tests__/helpers/connect-receipts";
+import { ownerPty } from "../apps/desktop/src/main/__tests__/helpers/phone-terminal";
 import { phoneIdentity } from "../apps/desktop/src/main/__tests__/helpers/connect-phone";
 import { gatewayId, link, topology } from "../apps/desktop/src/main/__tests__/helpers/connect-topology";
 
@@ -144,9 +145,10 @@ function desk(id) {
   return desk;
 }
 
-async function network({ box = 14, attachments = false } = {}) {
+async function network({ box = 14, attachments = false, shells = false } = {}) {
   const desks = { [gatewayId]: desk(gatewayId), [boxId]: desk(boxId) };
-  const t = await topology(gatewayId, [boxId], id => desks[id].port);
+  const t = await topology(gatewayId, [boxId], id => desks[id].port, undefined, undefined, shells);
+  const terminals = shells && [ownerPty(t.gateway), ownerPty(t.owners[0])];
   desks[gatewayId].changed = () => t.reads.invalidate();
   desks[boxId].changed = () => t.owners[0].state.changed();
   t.gateway.grants.set(boxId, 7);
@@ -163,7 +165,7 @@ async function network({ box = 14, attachments = false } = {}) {
   } })), threads);
   t.gateway.state.files = t.owners[0].state.files = attachments;
   if (box) await link(t.gateway, t.owners[0], box);
-  return { ...t, studio: desks[gatewayId], box: desks[boxId], user: phoneIdentity(), scopes: 15n, keychain: new Map(), files: new Map(), clipboard: [] };
+  return { ...t, terminals, studio: desks[gatewayId], box: desks[boxId], user: phoneIdentity(), scopes: 15n, keychain: new Map(), files: new Map(), clipboard: [] };
 }
 
 /** The page, on one launch of the app. Swift's storage outlives it. */
@@ -293,6 +295,7 @@ async function launch(net, { frame, version } = {}) {
   const page = {
     $, $$, posted, urls, blobs, window,
     drop: () => { for (const socket of sockets.values()) socket.session.close(); },
+    refresh: () => { for (const socket of sockets.values()) socket.session.refresh(); },
     /** What WebKit dispatches: one file per clipboard item, then its text. */
     paste(target, { files = [], text = "", uri = "" }) {
       const types = [...(files.length ? ["Files"] : []), ...(text ? ["text/plain"] : []), ...(uri ? ["text/uri-list"] : [])];
@@ -2408,4 +2411,139 @@ it.each([[16, 527n], [17, 15n]])("hides the file picker if owner v%s or phone gr
   await page.thread("same on " + boxId);
   expect(page.$("#composer button.add-files").hidden).toBe(true);
   expect(page.$("#photos").hidden).toBe(false);
+});
+
+it.each([false, true])("phone terminal belongs to one foreground attachment through a real route (routed %s)", async routed => {
+  const net = await network({ box: 17, shells: true });
+  net.scopes = 79n;
+  const page = await launch(net);
+  const { $, window } = page;
+  const command = net.terminals[Number(routed)];
+  const untouched = net.terminals[Number(!routed)];
+  const composer = await page.thread("same on " + (routed ? boxId : gatewayId));
+  page.type(composer, "draft stays here");
+  expect($("#thread-terminal").hidden).toBe(false);
+  $("#thread-terminal").click();
+  await vi.waitFor(() => expect($(".shell-new")?.disabled).toBe(false), 4000);
+  expect(command.processes).toHaveLength(0);
+  $(".shell-new").click();
+  await vi.waitFor(() => expect($(".shell-keyboard")?.disabled).toBe(false), 4000);
+  const child = command.processes[0];
+  const input = $(".shell-keyboard");
+  const key = value => input.dispatchEvent(new window.KeyboardEvent("keydown", { key: value, cancelable: true }));
+  input.focus();
+  input.value += "pwd";
+  input.dispatchEvent(new window.InputEvent("input", { inputType: "insertText" }));
+  key("Enter");
+  $(".shell-keys [aria-label=Ctrl-C]").click();
+  await vi.waitFor(() => expect(child.pty.write.mock.calls).toEqual([["pwd"], ["\r"], ["\x03"]]));
+  child.output("\x1b[31mhello\x1b[0m 💡\x1b[6n");
+  await vi.waitFor(() => expect($(".shell-output").textContent).toContain("hello 💡"), 4000);
+  expect($(".shell-output span[style*='color']")).toBeTruthy();
+  expect(child.pty.write).toHaveBeenCalledTimes(3);
+  const display = $(".shell-output");
+  Object.defineProperties(display, { clientWidth: { value: 640 }, clientHeight: { value: 540 } });
+  window.dispatchEvent(new window.Event("resize"));
+  await vi.waitFor(() => expect(child.pty.resize).toHaveBeenCalledWith(80, 30));
+  const hide = hidden => {
+    Object.defineProperty(document, "hidden", { value: hidden, configurable: true });
+    document.dispatchEvent(new window.Event("visibilitychange"));
+  };
+  hide(true);
+  await pass(300);
+  expect($(".shell-output")).toBeNull();
+  child.output("background");
+  key("Enter");
+  hide(false);
+  await vi.waitFor(() => expect($(".shell-output")?.textContent).toContain("background"), 4000);
+  await vi.waitFor(() => expect($(".shell-keyboard")?.disabled).toBe(false));
+  expect(child.pty.write).toHaveBeenCalledTimes(3);
+  expect(command.processes).toHaveLength(1);
+  $(".shell-end").click();
+  expect(child.pty.kill).not.toHaveBeenCalled();
+  expect($(".shell-live").hasAttribute("inert")).toBe(true);
+  $(".shell-cancel").click();
+  expect($(".shell-live").hasAttribute("inert")).toBe(false);
+  $(".shell-done").click();
+  await vi.waitFor(() => expect($(".shell-sheet")).toBeNull());
+  expect(composer.value).toBe("draft stays here");
+  expect(command.history.save).not.toHaveBeenCalled();
+  expect(untouched.processes).toHaveLength(0);
+  expect(command.notifications).not.toHaveBeenCalled();
+});
+
+it.each([[17, 15n, gatewayId], [17, 15n, boxId], [16, 79n, boxId]])(
+  "phone terminal requires owner support and a separate pairing grant (%i, %s, %s)", async (version, scopes, owner) => {
+    const net = await network({ box: version, shells: true });
+    net.scopes = scopes;
+    const page = await launch(net);
+    await page.thread("same on " + owner);
+    expect(page.$("#thread-terminal").hidden).toBe(true);
+    expect(net.terminals.flatMap(host => host.processes)).toEqual([]);
+  },
+);
+
+it.each([false, true])("phone terminal reclaims only the chosen process and clears the pane on revocation (routed %s)", async routed => {
+  const net = await network({ box: 17, shells: true });
+  net.scopes = 79n;
+  const page = await launch(net);
+  const { $, window } = page;
+  await page.thread("same on " + (routed ? boxId : gatewayId));
+  $("#thread-terminal").click();
+  const host = net.terminals[Number(routed)];
+  await vi.waitFor(() => expect($(".shell-new")).toBeTruthy());
+  const start = $(".shell-new");
+  start.click();
+  start.click();
+  await vi.waitFor(() => expect($(".shell-keyboard")?.disabled).toBe(false), 5000);
+  const child = host.processes[0];
+  const stale = $(".shell-keyboard");
+  child.output("retained once");
+  await vi.waitFor(() => expect($(".shell-output").textContent).toContain("retained once"));
+  page.drop();
+  await pass(2000);
+  await vi.waitFor(() => expect($(".shell-keyboard")?.disabled).toBe(false), 5000);
+  expect($(".shell-keyboard")).not.toBe(stale);
+  await vi.waitFor(() => expect($(".shell-output").textContent.split("retained once")).toHaveLength(2));
+  expect(host.processes).toHaveLength(1);
+  const active = $(".shell-keyboard");
+  page.type(stale, "stale");
+  page.paste(active, { text: "command 1\ncommand 2" });
+  page.type(active, "valid");
+  await vi.waitFor(() => expect(child.pty.write.mock.calls).toEqual([["valid"]]));
+  net.scopes = 15n;
+  page.refresh();
+  await vi.waitFor(() => expect($(".shell-sheet")).toBeNull());
+  expect($("#thread-terminal").hidden).toBe(true);
+  active.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter" }));
+  await pass(500);
+  expect(child.pty.write.mock.calls).toEqual([["valid"]]);
+  expect($("footer").hidden).toBe(false);
+});
+
+it("phone terminal closes a live shell only after confirmation and never resubmits that close", async () => {
+  const net = await network({ box: 17, shells: true });
+  net.scopes = 79n;
+  const page = await launch(net);
+  const { $ } = page;
+  await page.thread("same on " + boxId);
+  $("#thread-terminal").click();
+  await vi.waitFor(() => expect($(".shell-new")).toBeTruthy());
+  $(".shell-new").click();
+  await vi.waitFor(() => expect($(".shell-keyboard")?.disabled).toBe(false), 4000);
+  const host = net.terminals[1];
+  const close = vi.spyOn(host.service, "close");
+  $(".shell-end").click();
+  expect($(".shell-confirm").hidden).toBe(false);
+  expect($(".shell-live").hasAttribute("inert")).toBe(true);
+  expect(close).not.toHaveBeenCalled();
+  const end = $(".shell-terminate");
+  end.click();
+  expect($(".shell-confirm").hidden).toBe(true);
+  end.click();
+  await vi.waitFor(() => expect($(".shell-new")).toBeTruthy(), 4000);
+  expect(close).toHaveBeenCalledTimes(1);
+  expect(close.mock.calls[0][1].retainHistory).toBe(false);
+  expect($(".shell-session")).toBeNull();
+  expect(host.history.save).not.toHaveBeenCalled();
 });

@@ -145,6 +145,10 @@ export function workflowFleet(machines, options = {}) {
   }
 
   const fleet = inboxFleet(machines, { version: 16, ...options, answer });
+  if (machines[0].tools) {
+    const open = fleet.openViewer;
+    fleet.openViewer = async (...args) => Object.assign(await open(...args), machines[0].tools);
+  }
   /** A thread moved, which is what makes the phone read its computer again. */
   fleet.touch = (machine, thread) => {
     if (thread) thread.updatedAt = Date.now();

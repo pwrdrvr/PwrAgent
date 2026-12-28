@@ -34,6 +34,7 @@ import { composerCap, grow, pillLabel, receiptLine, SEND_ARC, SEND_ARROW, sendBl
 import { attachmentCount, DraftImages, drawImages, filePicker, icon, imageBytes, imageCount, insertText, pasted, photosButton,
   type ImageStore, type StoredAttachment, type Strip } from "./images";
 import { canAttach, confirmFiles, draftFiles } from "./draft-files";
+import { threadTools } from "./thread-tools";
 import type { Asset } from "../../packages/federation/src/pwf3-client/resources";
 import { connectKey, hostId } from "../../packages/federation/src/connect";
 import { bindBack, bindSheetDismiss, chooseProject, listControls, openModalDialog, reducedMotion } from "./list-controls";
@@ -3848,6 +3849,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   const takesSteer = (session = viewer) => !!session?.steer && (!remote || (behind()?.version ?? 0) >= connectSteerVersion);
   const steerable = () => working && !away && replyScope && takesSteer();
   const fileAccess = () => canAttach(viewer, remote, behind());
+  const tools = selected && threadTools(selected, named, signal, () => ({
+    session: connected && !pairing && !away ? viewer : undefined, owner: behind(), denied: denied || refused,
+  }));
   const blockedImages = () => !shots?.count ? undefined
     : shots.stored.some(item => item.name) && !fileAccess() ? "This computer doesn’t allow attachments. Your files are still on this iPhone."
     : fileAccess() ? undefined : imagesNeedUpdate(host, viewer, remote, behind(), named())
@@ -4054,6 +4058,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   // freshness. aria-disabled is presentation; send.onclick re-checks.
   function updateSend() {
     if (signal.aborted) return;
+    tools?.update();
     if (viewer) replyScope = replyable();
     const open = !denied && !!selected && !pairing && connected;
     footer.hidden = !open;
@@ -5581,6 +5586,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         paintLink();
         updateSend();
       }
+      // Services such as a terminal can change independently of reply access.
+      tools?.update();
       if (!owner || next === access && !refused) return;
       const before = replyable();
       access = next;
@@ -5625,8 +5632,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   }, { once: true });
   openView = {
     place: () => selected && !pairing ? { thread: { host: host.id, thread: selected, returnTo: returnTo && "reviewKey" in returnTo ? savedReturn(returnTo) : undefined } } : {},
-    hide() { keepCopy(0); },
-    leave() { keepCopy(0); },
+    hide() { tools?.hide(); keepCopy(0); },
+    leave() { tools?.hide(); keepCopy(0); },
     suspend() {
       if (suspended || denied) return;
       suspended = true;
@@ -5634,6 +5641,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       offline();
     },
     resume() {
+      tools?.resume();
       if (!suspended) return wake();
       suspended = false;
       attempts = dials = 0;

@@ -967,3 +967,49 @@ button.voice-end { flex: none; padding: 0 16px; border-radius: 24px; color: #ffd
 .voice-controls button { flex: 1; min-height: 52px; border-radius: 26px; }
 .voice-controls button:not(.primary, .voice-end) { border: 1px solid #363330; color: inherit; }
 .voice-controls [aria-pressed=true] { color: #120800 !important; background: var(--bright); }
+
+/* Thread tools share the status line. Leave room for the thread name and
+   global actions above it, including at large accessibility text sizes. */
+#thread-context { display: flex; align-items: center; flex-wrap: wrap; }
+#thread-context > #detail-status { flex: 1 1 9rem; min-width: 0; overflow-wrap: anywhere; }
+#thread-context > button { display: inline-flex; align-items: center; gap: 5px; padding: 6px 12px; font-size: .87rem; }
+#thread-context svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; }
+.shell-sheet {
+  position: fixed; inset: 0; margin: 0; padding: 0 0 env(safe-area-inset-bottom); border: 0;
+  background: #000; color: inherit; width: 100%; height: 100dvh; max-width: none; max-height: none;
+}
+.shell-sheet[open] { display: flex; flex-direction: column; }
+.shell-sheet::backdrop { background: #000; }
+.shell-top {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  padding: max(4px, env(safe-area-inset-top)) 12px 4px; gap: 0 10px; border-bottom: 1px solid var(--line);
+}
+.shell-top strong { flex: 1; min-width: 0; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.shell-top button { padding-inline: 4px; min-width: 44px; }
+.shell-status { color: var(--secondary); padding: 8px 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: .84rem; }
+.shell-end, .shell-terminate { color: #ff968a; }
+.shell-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: 0 12px; padding: 8px 14px; background: var(--panel); }
+.shell-list { flex: 1; min-height: 0; overflow-y: auto; padding: 6px 14px 12px; }
+.shell-session { display: block; width: 100%; text-align: left; padding: 12px 0; border-bottom: 1px solid var(--line); border-radius: 0; overflow-wrap: anywhere; }
+.shell-session span { display: block; margin-top: 4px; color: var(--secondary); font-weight: normal; font-size: .82rem; }
+.shell-new { margin-top: 16px; }
+.shell-live { flex: 1; min-height: 0; padding: 0 6px 6px; display: flex; flex-direction: column; }
+.shell-output {
+  flex: 1 1 auto; min-height: 0; overflow: auto; white-space: pre; position: relative;
+  font: 13px/18px ui-monospace, Menlo, monospace; font-variant-ligatures: none; direction: ltr;
+  overflow-anchor: none; user-select: text; -webkit-user-select: text;
+}
+.shell-cell { position: absolute; visibility: hidden; }
+.shell-output div > span { display: inline-block; vertical-align: top; unicode-bidi: isolate; }
+.shell-output .bold { font-weight: bold; }
+.shell-output .italic { font-style: italic; }
+.shell-output .underline { text-decoration: underline; }
+.shell-output .dim { opacity: .65; }
+.shell-output .caret { box-shadow: inset 0 -2px var(--bright); }
+.shell-keys { display: flex; flex: none; overflow-x: auto; border-top: 1px solid var(--line); }
+.shell-keys button { flex: 1 0 44px; font-size: 16px; font-weight: 600; }
+.shell-input { display: flex; gap: 4px; align-items: center; }
+.shell-ctrl { min-width: 52px; font-size: 16px; }
+.shell-ctrl[aria-pressed=true] { background: var(--soft); outline: 1px solid var(--accent); outline-offset: -1px; }
+.shell-keyboard { font-size: max(16px, .95rem); min-height: 44px; }
+.shell-keyboard:focus { outline: 1px solid var(--accent); outline-offset: -1px; }
