@@ -6536,6 +6536,9 @@ export class McpConnectionGatewayService {
     let toolListError: string | undefined;
     try {
       if (listsTools) {
+        if (discovery.signal.aborted || Date.now() >= discovery.deadlineAt) {
+          await discovery.phase("tools/list", async () => { discovery.remaining(); }, 1);
+        }
         const result = await this.gatewayCatalogCache.read(
           client,
           token,
@@ -6561,12 +6564,20 @@ export class McpConnectionGatewayService {
               setPage,
             ),
             canStore: matchesCurrentState,
-            wait: async (promise, getPage) => await discovery.phase(
-              "tools/list",
-              async () => await waitForMcp(promise, discovery.signal),
-              getPage,
-              true,
-            ),
+            wait: async (promise, getPage) => {
+              try {
+                const entry = await waitForMcp(promise, discovery.signal);
+                discovery.remaining();
+                return entry;
+              } catch (error) {
+                if (!discovery.signal.aborted) throw error;
+                return await discovery.phase(
+                  "tools/list",
+                  async () => { throw error; },
+                  getPage,
+                );
+              }
+            },
           },
         );
         fromCache = result.cached;

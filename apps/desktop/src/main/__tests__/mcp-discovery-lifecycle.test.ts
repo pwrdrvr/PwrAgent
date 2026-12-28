@@ -300,4 +300,51 @@ describe("MCP discovery lifecycle with the real SDK and a fake HTTP endpoint", (
     expect(JSON.stringify(logs.debug.mock.calls)).not.toContain(secret);
     expect(f.internals.upstreamStarts.size).toBe(0);
   });
+
+  it.each(["expired", "aborted"] as const)(
+    "does not dispatch upstream tools/list when caller discovery is already %s",
+    async (mode) => {
+      const f = fixture();
+      // Open the upstream session first via describe so tools/list has not been called yet.
+      await expect(f.run("describe")).resolves.toMatchObject({ tools: true });
+      expect(f.posts.filter((post) => post.method === "tools/list")).toHaveLength(0);
+      const client = (f.internals.upstreamSessions.get("fixture") as { client: unknown }).client;
+      const controller = new AbortController();
+      if (mode === "aborted") controller.abort(new DOMException("Cancelled.", "AbortError"));
+      const deadlineAt = mode === "expired" ? Date.now() - 1 : Date.now() + 60_000;
+      const discovery = new McpDiscovery(grant.connectionId, deadlineAt, controller.signal);
+      try {
+        const readGatewayCatalog = (f.service as unknown as {
+          readGatewayCatalog: (token: string, bridgeGrant: typeof grant, c: unknown, d: McpDiscovery) => Promise<unknown>;
+        }).readGatewayCatalog.bind(f.service);
+        const error = await readGatewayCatalog("fixture", grant, client, discovery).catch((cause: unknown) => cause);
+        expect(error).toMatchObject({
+          data: { kind: mode === "expired" ? "deadline" : "cancelled", phase: "tools/list", page: 1 },
+        });
+        expect(f.posts.filter((post) => post.method === "tools/list")).toHaveLength(0);
+      } finally {
+        discovery.close();
+      }
+    },
+  );
+
+  it("does not log local catalog invalidation or validation errors as upstream_error warnings", async () => {
+    const f = fixture();
+    await expect(f.run("describe")).resolves.toMatchObject({ tools: true });
+    const session = f.internals.upstreamSessions.get("fixture") as {
+      client: { listTools: () => Promise<{ tools: Array<{ name: string; inputSchema: { type: string } }> }> };
+    };
+    vi.spyOn(session.client, "listTools").mockResolvedValueOnce({
+      tools: [
+        { name: "dup", inputSchema: { type: "object" } },
+        { name: "dup", inputSchema: { type: "object" } },
+      ],
+    });
+    logs.warn.mockClear();
+    const first = f.run("gateway/tools/list");
+    const second = f.run("gateway/tools/list");
+    await expect(first).rejects.toThrow("duplicate tool names");
+    await expect(second).rejects.toThrow("duplicate tool names");
+    expect(logs.warn.mock.calls.some(([, fields]) => (fields as { kind?: string } | undefined)?.kind === "upstream_error")).toBe(false);
+  });
 });
