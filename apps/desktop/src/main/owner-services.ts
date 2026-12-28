@@ -2148,6 +2148,8 @@ wireOwnerRendererEvents();
   getDesktopBackendRegistry().setMessagingAgentToolService(messagingRuntime);
   if (bootMode === "active-profile") registry.setMessagingWorkingUpdatesSettings(settings);
   wireOwnerMessagingServices(messagingRuntime);
+  // Quitting releases the messaging lease before the runtime has stopped.
+  ownerSubscriptions.add(() => messagingRuntime.endStartRetries());
   if (host.updates.subscribeToNotices && bootMode === "active-profile") {
     ownerSubscriptions.add(wireMessagingAppUpdates({ host, registry, messagingRuntime,
       subscribe: host.updates.subscribeToNotices, readMachine: () => config.read("federation").instanceLabel }));

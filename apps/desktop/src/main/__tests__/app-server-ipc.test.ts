@@ -1506,6 +1506,24 @@ describe("app server ipc", () => {
     }
   });
 
+  it("retries failed messaging starts when a window reports the network is back", async () => {
+    registerAppServerIpcHandlers();
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const { NAVIGATION_PROBE_PR_POLLING_AFTER_RECONNECT_CHANNEL } = await import("../../shared/ipc");
+    const messaging = await import("../messaging/messaging-runtime");
+    const retry = vi.spyOn(messaging.initializeDesktopMessagingRuntime(), "retryFailedStartsNow");
+    const probe = vi.spyOn(appServerService, "probePullRequestPollingAfterReconnect").mockResolvedValue();
+    try {
+      await handlers.get(NAVIGATION_PROBE_PR_POLLING_AFTER_RECONNECT_CHANNEL)!({}, undefined);
+      expect(retry).toHaveBeenCalledOnce();
+      expect(probe).toHaveBeenCalledOnce();
+    } finally {
+      retry.mockRestore();
+      probe.mockRestore();
+      messaging.resetDesktopMessagingRuntimeForTests();
+    }
+  });
+
   it("binds collection.read to the federation window's owner", async () => {
     registerAppServerIpcHandlers();
     const request = { collection_id: Pwf3CollectionId.THREAD_LIST, scope_params: null, page_limit: 12 };

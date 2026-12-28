@@ -35,6 +35,11 @@ export {
   type MessageTextMeasure,
 } from "./text-splitting";
 export { readAttachmentResponse } from "./attachment-download";
+export {
+  MessagingConnectionError,
+  isTransientMessagingConnectionError,
+  messagingConnectionRetryAfterMs,
+} from "./connection-errors";
 export { evictStaleStreamAnchors } from "./stream-anchors";
 export {
   MessagingRateLimitGate,

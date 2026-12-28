@@ -207,6 +207,40 @@ describe("MessagingStatusBar", () => {
     expect(popover).toHaveTextContent("Account detail: api.telegram.org");
   });
 
+  it.each([
+    ["counts down to the next try", 30_000, "Reconnecting, next try in 30s"],
+    ["does not count below zero", -1_000, "Reconnecting now"],
+    ["names no time for another machine", undefined, "Reconnecting"],
+  ])("%s", async (_name, inMs, line) => {
+    const now = Date.now();
+    const status: MessagingPlatformStatus = {
+      changedAt: now,
+      degradationReasons: [{
+        attemptCount: 3,
+        key: "telegram:reconnecting:start",
+        kind: "reconnecting",
+        lastFailureReason: "Network request for 'getWebhookInfo' failed!",
+        nextAttemptAt: inMs === undefined ? undefined : now + inMs,
+        startedAt: now - 60_000,
+      }],
+      health: "errored",
+      platform: "telegram",
+      reason: "Network request for 'getWebhookInfo' failed!",
+    };
+    render(<MessagingStatusBar desktopApi={{
+      getMessagingPlatformStatuses: vi.fn(async () => [status]),
+      onMessagingPlatformStatusEvent: vi.fn(() => () => {}),
+    }} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /1 reconnecting/ }));
+
+    const popover = await screen.findByRole("dialog", { name: "Messaging platforms" });
+    expect(popover.querySelector(".messaging-status-popover__row-sub")).toHaveTextContent(line);
+    expect(popover).toHaveTextContent("Network request for 'getWebhookInfo' failed!");
+    expect(popover).toHaveTextContent("(attempt 3)");
+    expect(popover).not.toHaveTextContent("Errored");
+  });
+
   it("keeps credential identity visible when messaging is suspended", async () => {
     const statuses = [
       {
