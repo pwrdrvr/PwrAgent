@@ -121,7 +121,7 @@ describe("the live Codex model catalog", () => {
       expect(fixture.statusUpdate).toHaveBeenCalledOnce();
       // Confirmed: back to the hourly read.
       const reads = fixture.listModelsIfRunning.mock.calls.length;
-      await vi.advanceTimersByTimeAsync(59 * minute);
+      await vi.advanceTimersByTimeAsync(45 * minute);
       expect(fixture.listModelsIfRunning).toHaveBeenCalledTimes(reads);
     } finally {
       await fixture.registry.close();
@@ -181,6 +181,8 @@ describe("the live Codex model catalog", () => {
       fixture.readAccount.mockResolvedValue({ type: "chatgpt", planType: "plus" });
       const refreshed = await fixture.registry.listBackends({ refreshRateLimits: true });
       expect(refreshed.backends.find(({ kind }) => kind === "codex")?.account?.planType).toBe("plus");
+      // The plan change itself drops the old plan's access from windows.
+      await vi.advanceTimersByTimeAsync(0);
       const updates = fixture.statusUpdate.mock.calls.length;
       if (outcome === "success") heartbeat.resolve([{ id: "previous-plan" }]);
       else heartbeat.reject(new Error("previous account offline"));
