@@ -11,6 +11,8 @@ const THREAD_FORK_BEFORE_TURN_MIN_VERSION = [0, 159, 2] as const;
 
 export type CodexProtocolCompatibility = {
   supportsPersistentEffort: boolean;
+  /** `turn/start` takes `cyberAccessProgram`. An older Codex ignores the field and runs without it. */
+  supportsCyberAccessProgram: boolean;
   supportsAnswerModeration: boolean;
   supportsAutoReview: boolean;
   dynamicToolFormat: "flat" | "namespaced";
@@ -86,6 +88,8 @@ export function resolveCodexProtocolCompatibility(
 
   return {
     supportsPersistentEffort: isAtLeast([0, 151, 0]),
+    // Only a version known to predate the field is certain to drop it.
+    supportsCyberAccessProgram: version === undefined || isAtLeast([0, 151, 0]),
     supportsAnswerModeration: isAtLeast([0, 174, 0]),
     // Conservative floor: the tested protocol supports live reviewer updates.
     supportsAutoReview: isAtLeast([0, 153, 0]),

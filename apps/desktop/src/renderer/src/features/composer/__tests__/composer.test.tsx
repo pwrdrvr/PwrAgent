@@ -22457,38 +22457,64 @@ describe("Composer", () => {
     expect(reset).toHaveBeenCalledTimes(1);
   });
 
-  it.each(["standard", "daybreakBlue"] as const)("holds Send for unconfirmed %s without exposing stale controls", (cyberAccessProgram) => {
+  // Codex names no programs until it has fetched the account's catalog, as
+  // after a start with no network. The owner passes the saved choice through.
+  it.each(["standard", "daybreakBlue"] as const)("sends with unconfirmed %s and leaves the saved choice alone", async (cyberAccessProgram) => {
     const onSetThreadModelSettings = vi.fn();
+    const startTurn = vi.fn(async () => ({ backend: "codex" as const, threadId: "lost", turnId: "turn" }));
     const composer = (backend: BackendSummary) => <Composer skills={[]} backends={[backend]}
       onSetThreadModelSettings={onSetThreadModelSettings}
+      desktopApi={{ startTurn, onAgentEvent: () => () => undefined }}
       thread={{ id: "lost", title: "Lost catalog", titleSource: "explicit", source: "codex", model: "sol",
         cyberAccessProgram, linkedDirectories: [], inbox: { inInbox: false } }} />;
     const view = render(composer(backendSummary("codex")));
-    expect(screen.getByText("Loading models…")).toBeInTheDocument();
-    expect(screen.queryByText("Use default settings")).toBeNull();
-    view.rerender(composer(backendSummary("codex", { models: [{
-      id: "sol", current: true, availableAccessPrograms: cyberAccessProgram === "standard"
-        ? undefined : { daybreakAvailability: "default", cyber: ["daybreakBlue"] },
-    }] })));
     fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "Hello" } });
-    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
-    expect(screen.queryByText("Loading models…")).toBeNull();
-    expect(screen.queryByText(/Daybreak|Cyber setting/)).toBeNull();
+    const catalogs = [undefined, { daybreakAvailability: "default" as const, cyber: ["daybreakBlue" as const] }];
+    for (const availableAccessPrograms of catalogs) {
+      view.rerender(composer(backendSummary("codex", { models: [{ id: "sol", current: true, availableAccessPrograms }] })));
+      expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
+      expect(view.container.querySelector(".composer__access-notice")).toBeNull();
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(startTurn).toHaveBeenCalledOnce());
     expect(onSetThreadModelSettings).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Use default settings" }));
-    expect(onSetThreadModelSettings).toHaveBeenCalledExactlyOnceWith({ cyberAccessProgram: undefined });
   });
 
-  it("clears a revoked selection once without showing an enrollment prompt", () => {
+  it("turns a refused program off once and says what happened and why", () => {
     const onSetThreadModelSettings = vi.fn();
-    const view = render(<Composer skills={[]} backends={[backendSummary("codex", { models: [{
-      id: "sol", current: true, availableAccessPrograms: { cyber: ["standard"], daybreakAvailability: "enrollmentRequired" },
-    }] })]} onSetThreadModelSettings={onSetThreadModelSettings}
-      thread={{ id: "revoked", title: "Thread", titleSource: "explicit", source: "codex", model: "sol",
-        cyberAccessProgram: "daybreakBlue", linkedDirectories: [], inbox: { inInbox: false } }} />);
+    const composer = (cyberAccessProgram?: "daybreakBlue", id = "revoked") => <Composer skills={[]}
+      backends={[backendSummary("codex", { models: [{ id: "sol", label: "GPT-6-Sol", current: true,
+        availableAccessPrograms: { cyber: ["standard"], daybreakAvailability: "enrollmentRequired" } }] })]}
+      onSetThreadModelSettings={onSetThreadModelSettings}
+      thread={{ id, title: "Thread", titleSource: "explicit", source: "codex", model: "sol",
+        cyberAccessProgram, linkedDirectories: [], inbox: { inInbox: false } }} />;
+    const view = render(composer("daybreakBlue"));
     fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "Hello" } });
-    expect(view.container.innerHTML).not.toMatch(/daybreak|cyber|trusted access/i);
     expect(onSetThreadModelSettings).toHaveBeenCalledExactlyOnceWith({ cyberAccessProgram: undefined });
+    // The change has not landed, or it failed: the thread is held, and the
+    // operator can turn the program off themselves.
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    expect(screen.getByText("Daybreak Blue unavailable")).toBeInTheDocument();
+    expect(screen.getByText(/signed-in account doesn’t have access/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Turn off Daybreak Blue" }));
+    expect(onSetThreadModelSettings).toHaveBeenCalledTimes(2);
+
+    view.rerender(composer());
+    expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
+    expect(screen.getByText("Daybreak Blue turned off")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(view.container.innerHTML).not.toMatch(/daybreak/i);
+    expect(onSetThreadModelSettings).toHaveBeenCalledTimes(2);
+  });
+
+  it("names the model when the account has access but the model does not", () => {
+    render(<Composer skills={[]} backends={[backendSummary("codex", { models: [{ id: "sol", label: "GPT-6.2-Sol", current: true,
+      availableAccessPrograms: { cyber: ["standard"], daybreakAvailability: "unavailableForModel" } }] })]}
+      thread={{ id: "peer", title: "Peer", titleSource: "explicit", source: "codex", model: "sol",
+        cyberAccessProgram: "daybreakBlue", linkedDirectories: [], inbox: { inInbox: false } }} />);
+    expect(screen.getByText(/GPT-6\.2-Sol doesn’t offer it/)).toBeInTheDocument();
+    // This window cannot change the thread, so it offers no dead button.
+    expect(screen.queryByRole("button", { name: /Turn off/ })).toBeNull();
   });
 
   it("keeps /lock and /goal local while a retired Daybreak alias blocks model turns", async () => {

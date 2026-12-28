@@ -31,6 +31,7 @@ describe("Codex App Server protocol compatibility", () => {
         supportsTurnAncestry: false,
         supportsDeferredCommandOutput: false,
         supportsPersistentEffort: false,
+        supportsCyberAccessProgram: true,
       },
     },
     {
@@ -51,6 +52,7 @@ describe("Codex App Server protocol compatibility", () => {
         supportsTurnAncestry: false,
         supportsDeferredCommandOutput: false,
         supportsPersistentEffort: false,
+        supportsCyberAccessProgram: false,
       },
     },
     {
@@ -71,6 +73,7 @@ describe("Codex App Server protocol compatibility", () => {
         supportsTurnAncestry: false,
         supportsDeferredCommandOutput: false,
         supportsPersistentEffort: false,
+        supportsCyberAccessProgram: false,
       },
     },
     {
@@ -91,6 +94,7 @@ describe("Codex App Server protocol compatibility", () => {
         supportsTurnAncestry: false,
         supportsDeferredCommandOutput: false,
         supportsPersistentEffort: false,
+        supportsCyberAccessProgram: false,
       },
     },
     {
@@ -112,6 +116,7 @@ describe("Codex App Server protocol compatibility", () => {
         supportsTurnAncestry: false,
         supportsDeferredCommandOutput: false,
         supportsPersistentEffort: false,
+        supportsCyberAccessProgram: false,
       },
     },
     {
@@ -133,6 +138,7 @@ describe("Codex App Server protocol compatibility", () => {
         supportsTurnAncestry: false,
         supportsDeferredCommandOutput: false,
         supportsPersistentEffort: false,
+        supportsCyberAccessProgram: false,
       },
     },
     { version: "0.150.1", features: { supportsPersistentEffort: false } },
