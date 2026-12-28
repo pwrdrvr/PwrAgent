@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import { resetPwf3Telemetry, snapshotPwf3Telemetry } from "../federation/pwf3-telemetry";
 import { network } from "./helpers/pwf3-desktop-network";
 
 const thread = { backend: "codex", threadId: "t" } as const;
@@ -56,9 +57,13 @@ function flood({ owner }: Graph, options: Workload = {}) {
 it.each([[false, 1], [true, 1], [false, 20], [true, 20]] as const)(
   "finishes a large live thread while completions outpace every provider read (routed %s, limit %i)", async (routed, limit) => {
     const graph = await network(routed);
+    resetPwf3Telemetry();
     const run = flood(graph);
     const result = await graph.backend.readThread({ ...thread, limit }).finally(run.stop);
     expect(run.calls()).toBe(2);
+    expect(snapshotPwf3Telemetry().historyTiming).toMatchObject({
+      "capture.started": 2, "capture.finished": 2, "snapshot.started": 2, "snapshot.finished": 2,
+    });
     expect(result.replay.entries.map(entry => entry.id)).toEqual([
       ...Array.from({ length: limit - 1 }, (_, i) => "id-" + (1024 - limit + i)),
       "live", "response-1-0", "response-1-1", "response-1-2", "response-1-3",
@@ -144,9 +149,13 @@ const view = { ...thread, readReason: "thread-view", display: {
 
 it.each([false, true])("cuts a busy window without claiming later completions (routed %s)", async routed => {
   const graph = await network(routed);
+  resetPwf3Telemetry();
   const run = floodWindow(graph);
   const page = await graph.backend.readThread(view).finally(run.stop);
   expect(run.calls()).toBe(2);
+  expect(snapshotPwf3Telemetry().historyTiming).toMatchObject({
+    "tail.started": 2, "tail.finished": 2, "window.started": 2, "window.finished": 2,
+  });
   expect(page.replay.entries.map(entry => entry.id)).toContain("response-1-3");
   expect(graph.methods.filter(method => method === "thread.history")).toHaveLength(0);
   const current = await graph.backend.readThread(view);

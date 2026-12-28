@@ -6,7 +6,7 @@ import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { windowBounds, type WindowRequest, type WindowReply } from "@pwragent/shared/contracts/pwf3-history-window";
 import type { ReplayCursor } from "@pwragent/shared/contracts/pwf3-registry";
-import { countHistory } from "./pwf3-telemetry";
+import { countHistory, timeHistory } from "./pwf3-telemetry";
 
 type Join = NonNullable<HistoryWindowScope["join"]>;
 type LiveCut = { snapshot: ReplayCursor; working?: boolean };
@@ -30,14 +30,15 @@ export async function readOwnerWindow(windows: OwnerTailIndex, request: WindowRe
   const grant = scope.current();
   if (!grant || scope.session.aborted) return failure(E.ERR_SCOPE_DENIED);
   let live: LiveCut | undefined;
-  const page = await windows.open({ backend, threadId, signal, bytes, items, before: request.before, at: request.at }, {
+  const position = { backend, threadId, signal, bytes, items, before: request.before, at: request.at };
+  const page = await timeHistory("window", () => windows.open(position, {
     session: scope.session, current: () => scope.current(), revalidate: scope.revalidate,
     join(rows) {
       const joined = scope.join(rows);
       if (head) live = { snapshot: { ...joined.snapshot }, ...(joined.working !== undefined && { working: joined.working }) };
       return joined;
     },
-  });
+  }));
   signal.throwIfAborted();
   const current = scope.current();
   if (scope.session.aborted || !current || grant.subject !== current.subject || grant.generation !== current.generation

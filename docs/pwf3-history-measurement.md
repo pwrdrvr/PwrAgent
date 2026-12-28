@@ -182,3 +182,31 @@ The two endpoints can have different evidence. A viewer can see a 1026
 reply before it receives a page. Check the owner counters to distinguish raw
 capture from indexing. A cached owner projection can avoid a provider read
 while still sending a full page. The counters create no durable writes.
+
+### Locating a slow or refused owner read
+
+`pwf3Counters.historyTiming` separates provider latency from time spent
+constructing the owner result. Compare the owner's counters around an
+isolated direct or routed read. The gateway and the viewer have their own
+process totals. Each stage exposes `.started`, `.finished`, `.totalUs`
+and `.maxUs`. Missing keys are zero on hosts with this group.
+
+| Stage | Timed work |
+| --- | --- |
+| `snapshot` | One history provider page, including a rejected page |
+| `capture` | A physical history build including its provider pages, reservation and indexing. Cache hits and shared waiters do not count again. |
+| `tail` | A physical request to the bounded provider tail |
+| `window` | One attempt to open the owner window, including selection, freshness checks and any shared tail wait |
+
+Divide the difference in total microseconds by the difference in finished
+attempts for the interval mean. The maximum is since reset. Durations nest
+and can overlap. A cancelled caller can leave a provider running, so
+`.started` may exceed `.finished`. Late finishes stay in the epoch that
+started the work. No timing includes the return trip to the viewer.
+
+During a burst of completions on the same active turn, the first strict read
+can lose the race. The second may return a consistent earlier cut while the
+stream catches up. A distinct turn, old-item edit, reset or permission change
+invalidates that exception. Check `capture.busy` before attributing 772 to the
+owner budget. A viewer's 772 alone cannot distinguish that from admission
+on either hop.

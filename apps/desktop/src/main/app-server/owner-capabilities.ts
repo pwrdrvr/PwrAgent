@@ -1,6 +1,7 @@
 import { decideThreadAuthority } from "@pwragent/owner-core/thread-origin";
 import type { DurableTurnRequestService } from "@pwragent/owner-core/durable-turn-request-service";
 import type { FederationProtocolEngine, TurnEngine } from "../federation/owner-operations";
+import { timeHistory } from "../federation/pwf3-telemetry";
 import { getDesktopNavigationQueryStore } from "./navigation-query-store";
 import { isExplicitSettledPrRequest, navigationPullRequestProjection } from "./navigation-query-source";
 import { createOwnerCapabilitiesHost, OwnerHistory, OwnerNavigationService, type SidebarContext, type SidebarSource, type OwnerCapabilitiesHost } from "@pwragent/owner-core/owner-capabilities";
@@ -33,7 +34,8 @@ export function ownerHistory(registry: HistoryPort) {
   if (!service) {
     service = new OwnerHistory({
       async readHistoryTail(request) {
-        return registry.readHistoryTail?.(request) ?? { kind: "unavailable", reason: "unsupported" };
+        if (!registry.readHistoryTail) return { kind: "unavailable", reason: "unsupported" };
+        return timeHistory("tail", () => registry.readHistoryTail!(request));
       },
       readThread(request) {
         if (!registry.readThread) throw new Error("Missing owner history port");

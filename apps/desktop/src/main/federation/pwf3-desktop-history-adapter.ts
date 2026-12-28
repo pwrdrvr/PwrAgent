@@ -8,7 +8,7 @@ import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { historySegments, type HistorySegment, type HistorySelection, type HistorySnapshot } from "../app-server/pwf3-history-projection";
 import { entrySegments, replayImages } from "./pwf3-history-entry";
-import { countHistory } from "./pwf3-telemetry";
+import { countHistory, timeHistory } from "./pwf3-telemetry";
 import type { desktopHistoryMedia } from "./pwf3-desktop-resource-adapter";
 import type { NativeHost } from "./pwf3-native-application";
 
@@ -240,8 +240,9 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
             reserved = total;
           };
           try {
-            return await read({ backend, threadId }, snapshot, signal, visible, media,
+            const capture = () => read({ backend, threadId }, snapshot, signal, visible, media,
               scope, key, depth, selection, suffix, end, reserve, current);
+            return await (history && depth ? timeHistory("capture", capture) : capture());
           } finally {
             inFlight -= reserved;
           }
@@ -328,9 +329,10 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
         let page: AppServerReadThreadResponse;
         if (limit) countHistory("provider.calls");
         try {
-          page = await pending(provider.snapshot({
+          const snapshotPage = () => provider.snapshot({
             backend, threadId, before, ...(pageLimit && { limit: pageLimit }),
-          }), signal);
+          });
+          page = await pending(limit ? timeHistory("snapshot", snapshotPage) : snapshotPage(), signal);
         } catch (error) {
           if (limit && !signal.aborted && error instanceof Error && "code" in error
             && error.code === E.ERR_ITEM_TOO_LARGE) countHistory("tooLarge.provider");

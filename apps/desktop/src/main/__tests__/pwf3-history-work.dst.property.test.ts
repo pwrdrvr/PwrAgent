@@ -1,5 +1,5 @@
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { HistoryProjection } from "../app-server/pwf3-history-projection";
@@ -102,8 +102,56 @@ it("accounts for one shared provider read and only the readers that survived can
       else expect(result.error.code).toBe(E.ERR_CANCELLED);
     }
     const published = results.filter(r => r.ok).length;
+    expect(snapshotPwf3Telemetry().historyTiming).toMatchObject({
+      "capture.started": 1, "capture.finished": 1, "snapshot.started": 1, "snapshot.finished": 1,
+    });
     expect(snapshotPwf3Telemetry().history).toMatchObject({
       "provider.calls": 1, "provider.rows": 1, "head.pages": published, "head.textBytes": 12 * published,
     });
   }), { numRuns: dstRunCount(6) });
+});
+
+it("times physical attempts including refusals without recording diagnostics", async () => {
+  let now = 100;
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+  try {
+    let failed = false;
+    const { projection } = fixture([message("a", "private-text")], async () => {
+      now += failed ? 7.5 : 3.25;
+      if (!failed) {
+        failed = true;
+        throw Object.assign(new Error("private-refusal"), { code: E.ERR_OVERLOADED_BUSY });
+      }
+    });
+    expect(await projection.read(request, signal)).toMatchObject({ ok: false, error: { code: E.ERR_OVERLOADED_BUSY } });
+    expect(await projection.read(request, signal)).toMatchObject({ ok: true });
+    expect(snapshotPwf3Telemetry().historyTiming).toEqual({
+      "capture.started": 2, "capture.finished": 2, "capture.totalUs": 10750, "capture.maxUs": 7500,
+      "snapshot.started": 2, "snapshot.finished": 2, "snapshot.totalUs": 10750, "snapshot.maxUs": 7500,
+    });
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it("separates cancelled capture time from a provider that finishes later across a telemetry reset", async () => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const { projection } = fixture([message("a", "late")], () => {
+    entered.resolve();
+    return release.promise;
+  });
+  const controller = new AbortController();
+  const page = projection.read(request, controller.signal);
+  await entered.promise;
+  controller.abort();
+  expect(await page).toMatchObject({ ok: false, error: { code: E.ERR_CANCELLED } });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const timing = snapshotPwf3Telemetry().historyTiming;
+  expect(timing).toMatchObject({ "capture.finished": 1, "snapshot.started": 1 });
+  expect(timing["snapshot.finished"]).toBeUndefined();
+  resetPwf3Telemetry();
+  release.resolve();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(snapshotPwf3Telemetry().historyTiming).toEqual({});
 });

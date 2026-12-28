@@ -16,6 +16,7 @@ const known = new Set([
 function counters() {
   return {
     history: new Map<string, number>(),
+    historyTiming: new Map<string, number>(),
     selections: new Map<string, number>(),
     emissions: new Map<string, number>(),
     profiles: new Map<string, number>(),
@@ -44,6 +45,29 @@ type HistoryCounter =
 
 export function countHistory(metric: HistoryCounter, amount = 1) {
   if (amount > 0) add(counts.history, metric, amount);
+}
+
+// Time physical work at its source. In particular a caller can stop waiting
+// before the provider settles. Keep the original promise and telemetry epoch.
+export function timeHistory<T>(stage: "capture" | "snapshot" | "window" | "tail", start: () => Promise<T>): Promise<T> {
+  const map = counts.historyTiming;
+  add(map, stage + ".started");
+  const since = performance.now();
+  const finish = () => {
+    const us = Math.max(0, Math.round((performance.now() - since) * 1000));
+    add(map, stage + ".finished");
+    add(map, stage + ".totalUs", us);
+    const key = stage + ".maxUs";
+    map.set(key, Math.max(map.get(key) ?? 0, us));
+  };
+  try {
+    const task = start();
+    void task.then(finish, finish);
+    return task;
+  } catch (error) {
+    finish();
+    throw error;
+  }
 }
 
 function label(method: string) {
