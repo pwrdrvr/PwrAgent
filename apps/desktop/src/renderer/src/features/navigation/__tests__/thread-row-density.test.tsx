@@ -96,6 +96,21 @@ describe("ThreadRow density", () => {
     expect(onSetReaction).toHaveBeenCalledWith(reacted, "\u{1F440}", false);
   });
 
+  // Minimal hides the check-in chip, and the scanner yields to it: without
+  // this clock a thread that waits for its timer would look idle.
+  it("marks a check-in with a clock before the title only in Minimal", () => {
+    const row = { ...thread, threadStatus: "active" as const, scheduledReturn: { recurring: false, waiting: true } };
+    for (const density of ["mission-control", "compact"] as const) {
+      const { container, unmount } = renderRow(density, row);
+      expect(container.querySelector(".thread-row__title-check-in")).toBeNull();
+      unmount();
+    }
+    const { container } = renderRow("minimal", row);
+    const mark = container.querySelector(".thread-row__heading .thread-row__title-check-in");
+    expect(mark).toHaveAttribute("aria-label", "Check-in scheduled");
+    expect(mark).toHaveAttribute("data-card-fact", "checkIn");
+  });
+
   it("marks an unsent draft with a pencil before the title only in Minimal", () => {
     const drafts = { [threadSummaryIdentityKey(thread)]: true };
     for (const density of ["mission-control", "compact"] as const) {

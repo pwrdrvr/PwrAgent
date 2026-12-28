@@ -17,6 +17,7 @@ import { ThreadMetaChips } from "../navigation/ThreadMetaChips";
 import { createRepoPrefixMatcher } from "../pr-status/thread-pr-repository";
 import { indexStackMemberships } from "../stacks/stack-pr-data";
 import {
+  getThreadRowMark,
   getThreadRowStatus,
   isThreadRemoteWorkHere,
   ThreadRowStatus,
@@ -221,9 +222,9 @@ const StarMapThreadCardContent = memo(function StarMapThreadCardContent(
   const thread = props.thread;
   const threadKey = buildThreadIdentityKey(thread.source, thread.id);
   const inStack = Boolean(thread.stackMemberships?.length || thread.stacks?.length);
-  const status = getThreadRowStatus(
+  const status = getThreadRowMark(
     thread,
-    props.sessionKeys?.thinkingThreadKeys,
+    getThreadRowStatus(thread, props.sessionKeys?.thinkingThreadKeys),
   );
   // Cards live inside the clipped, transformed canvas, and a native
   // `title` cannot be styled, times out differently per platform, and

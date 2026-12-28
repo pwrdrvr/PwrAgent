@@ -11,12 +11,14 @@ import {
 } from "../../thread-dependencies/useThreadDependencyIndicators";
 import { ThreadInfoCard } from "../../thread-detail/ThreadInfoCard";
 import {
+  threadCheckIn,
   threadInfoFacts,
   threadInfoMarkFacts,
   threadInfoRowFacts,
 } from "../../thread-detail/thread-info";
 import { ThreadRow } from "../ThreadRow";
 import { ThreadRowDensityContext } from "../thread-row-density";
+import { formatRelativeTime } from "../thread-time";
 
 // The sidebar row's card took over its chips' tooltips: a chip under the
 // pointer marks its card row instead (`data-card-fact`). The rule, for every
@@ -32,7 +34,7 @@ const HOUR = 60 * 60 * 1000;
 const KEY = "codex:thread-card-marks";
 
 /** Card rows that answer for a row mark (not the folder/branch/Git facts). */
-const MARK_FACTS = ["continueAfter", "queue", "draft", "woke", "lock", "moved"] as const;
+const MARK_FACTS = ["continueAfter", "queue", "checkIn", "draft", "woke", "lock", "moved"] as const;
 
 const MARKS = [
   ".thread-row__chip",
@@ -40,10 +42,12 @@ const MARKS = [
   ".thread-row__moved",
   ".thread-row__agent-command",
   ".thread-row__title-draft",
+  ".thread-row__title-check-in",
 ].join(", ");
 
 type MarkState = {
   queue?: ThreadQueuedMessageState;
+  checkIn?: "timed" | "untimed" | "recurring";
   draft: boolean;
   dependency: boolean;
   snooze?: "snoozed" | "woke";
@@ -76,6 +80,15 @@ function threadFor(state: MarkState): NavigationThreadSummary {
     inbox: { inInbox: false, lastSeenAt: NOW - 3 * HOUR },
     ...(state.snooze === "snoozed" ? { snoozedUntil: NOW + 2 * HOUR } : {}),
     ...(state.snooze === "woke" ? { snoozedUntil: NOW - HOUR } : {}),
+    ...(state.checkIn
+      ? {
+          scheduledReturn: {
+            ...(state.checkIn === "timed" ? { at: NOW + HOUR } : {}),
+            recurring: state.checkIn === "recurring",
+            waiting: true,
+          },
+        }
+      : {}),
     ...(state.command ? { hasAgentCommands: true } : {}),
     ...(state.lockNote !== undefined || state.moved
       ? {
@@ -132,7 +145,9 @@ function renderRowAndCard(state: MarkState) {
       draft: state.draft,
       commandRunning: state.command,
     }),
-    ...threadInfoMarkFacts(thread, { dependency: state.dependency ? dependency : undefined, now: NOW }),
+    ...threadInfoMarkFacts(thread, {
+      dependency: state.dependency ? dependency : undefined, checkIn: threadCheckIn(thread, NOW), now: NOW,
+    }),
   };
   const card = render(
     <ThreadInfoCard
@@ -164,6 +179,9 @@ function checkRule(state: MarkState): void {
     const cardFacts = new Set(
       [...card.querySelectorAll<HTMLElement>("[data-fact]")].map((element) => element.dataset.fact),
     );
+    expect(named.has("checkIn")).toBe(state.checkIn !== undefined);
+    // The time lane always says when the thread last changed, whatever it waits for.
+    expect(row.querySelector(".thread-row__time")).toHaveTextContent(formatRelativeTime(NOW - HOUR));
     // Rule 2: every named card row is there.
     for (const fact of named) expect(cardFacts, `card row for ${fact}`).toContain(fact);
     // Rule 3: a mark's card row shows only with its mark.
@@ -176,6 +194,7 @@ function checkRule(state: MarkState): void {
 }
 
 const everything: Omit<MarkState, "queue" | "snooze" | "density"> = {
+  checkIn: "timed",
   draft: true,
   dependency: true,
   lockNote: "Waiting on the audit fixes",
@@ -215,6 +234,7 @@ describe("thread row marks and the row's card", () => {
       fc.property(
         fc.record({
           queue: fc.constantFrom(undefined, "held", "scheduled", "queued"),
+          checkIn: fc.constantFrom(undefined, "timed", "untimed", "recurring"),
           draft: fc.boolean(),
           dependency: fc.boolean(),
           snooze: fc.constantFrom(undefined, "snoozed", "woke"),

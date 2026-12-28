@@ -1587,21 +1587,25 @@
    least ready PR's state. Reactions move to the title line too
    (`.thread-row__title-reactions`); there are rarely more than two, and the
    title ellipsizes to make room. An unsent draft becomes the Draft chip's
-   pencil before the title (`.thread-row__title-draft`). The row X-ray lifts
+   pencil before the title (`.thread-row__title-draft`), and a check-in its
+   chip's clock (`.thread-row__title-check-in`). The row X-ray lifts
    gets its full Mission Control chips back; its title-line copies hide
    again because the chips they stand for are back in the flow. */
 .thread-row__pr-rollup,
 .thread-row__title-reactions,
+.thread-row__title-check-in,
 .thread-row__title-draft {
   display: none;
 }
 
-:root[data-density="minimal"] .thread-row__title-draft:not(:is(.density-preview, [data-xray-target]) *),
-.density-preview--minimal .thread-row__title-draft {
+:root[data-density="minimal"] :is(.thread-row__title-check-in, .thread-row__title-draft):not(:is(.density-preview, [data-xray-target]) *),
+.density-preview--minimal :is(.thread-row__title-check-in, .thread-row__title-draft) {
   display: inline-flex;
   flex: 0 0 auto;
   align-items: center;
   margin-right: 4px;
+  /* The title's line box has a 2px descender pad: the status mark's nudge. */
+  translate: 0 -1px;
   color: var(--text-secondary);
   pointer-events: auto;
 }
@@ -10392,7 +10396,9 @@ button.stack-display__thread,
   font-weight: 700;
 }
 
-/* An actively snoozed thread's wake time readout. */
+/* When an agent's own timer resumes the thread, and an actively snoozed
+   thread's wake time. Neutral: both are waits that end by themselves. */
+.thread-row__chip--check-in,
 .thread-row__chip--snoozed {
   border: 1px solid var(--border-subtle);
   background: transparent;
@@ -10401,6 +10407,7 @@ button.stack-display__thread,
   font-weight: 600;
 }
 
+.thread-row__chip--check-in .thread-row__chip-icon,
 .thread-row__chip--snoozed .thread-row__chip-icon {
   color: var(--text-muted);
 }

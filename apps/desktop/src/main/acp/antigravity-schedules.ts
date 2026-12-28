@@ -45,6 +45,8 @@ export class AntigravitySchedules {
   private current: ScheduleView["summary"];
   private readonly promptCalls = new Set<string>();
   private readonly finished = new Set<string>();
+  /** Other tools this prompt started and has not finished. */
+  private readonly running = new Set<string>();
   private phase: "active" | "arming" | "waiting" = "active";
 
   constructor(private readonly publish: (view: ScheduleView, navigationChanged: boolean) => void) {}
@@ -62,14 +64,22 @@ export class AntigravitySchedules {
   }
 
   observe(kind: string | undefined, update: Update, now: number): void {
-    if (kind === "usage_update" && this.phase === "arming") {
-      // agy sends the assistant's status message before this model-step boundary.
+    if (kind === "usage_update") {
+      // agy ends each model step with this. After its words or a new timer,
+      // and with no other tool running, only a timer continues the turn.
+      if (this.phase !== "arming" || this.running.size) return;
       this.phase = "waiting";
       this.emit();
       return;
     }
-    if (kind === "agent_thought_chunk" || (kind === "agent_message_chunk" && this.phase === "waiting")) {
+    if (kind === "agent_thought_chunk") {
       this.resume();
+      return;
+    }
+    if (kind === "agent_message_chunk") {
+      this.resume();
+      const next = this.heap[0];
+      if (next && !next.recurring) this.phase = "arming";
       return;
     }
     if (kind !== "tool_call" && kind !== "tool_call_update") return;
@@ -80,11 +90,15 @@ export class AntigravitySchedules {
     if (terminal) {
       // Sparse completions can precede the rich start. Bound the reorder window.
       this.promptCalls.delete(id);
+      this.running.delete(id);
       if (this.finish(id)) this.emit();
       return;
     }
     if (!previous && update.name !== "schedule") {
-      if (kind === "tool_call") this.resume();
+      if (kind === "tool_call" && !this.finished.has(id)) {
+        this.running.add(id);
+        this.resume();
+      }
       return;
     }
     if (this.finished.has(id)) return;
@@ -109,6 +123,7 @@ export class AntigravitySchedules {
 
   beginPrompt(): void {
     this.promptCalls.clear();
+    this.running.clear();
     this.resume();
   }
 
@@ -139,6 +154,7 @@ export class AntigravitySchedules {
   }
 
   cancel(): void {
+    this.running.clear();
     if (!this.pending) return;
     for (const id of this.calls.keys()) this.rememberFinished(id);
     this.promptCalls.clear();

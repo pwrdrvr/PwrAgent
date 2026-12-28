@@ -264,6 +264,16 @@ describe("sidebar thread card", () => {
     }
   });
 
+  it("turns a check-in due while the card stays open", () => {
+    const at = Date.now() + 5 * 60_000;
+    renderSidebar({ threads: [thread("alpha", { scheduledReturn: { at, recurring: false, waiting: true } })] });
+    const fact = () => hoverCard.querySelector("[data-fact='checkIn']")?.textContent;
+    const hoverCard = hoverOpen("alpha");
+    expect(fact()).toMatch(/^Check-in around /);
+    act(() => { vi.advanceTimersByTime(5 * 60_000); });
+    expect(fact()).toMatch(/^Check-in due since /);
+  });
+
   it("updates a visible meter only for the hovered identity and reads earlier events on open", () => {
     const contextWindows = new NavigationContextWindows();
     const observe = (id: string, usedTokens: number) => act(() => contextWindows.observe(`codex:${id}`, "codex", {
