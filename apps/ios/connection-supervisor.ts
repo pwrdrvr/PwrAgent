@@ -1,25 +1,3 @@
-// A successful handshake alone says nothing about a flapping route. Count
-// stability from the first applied snapshot and never reset it on updates.
-export class RetrySchedule {
-  private failures = 0;
-  private liveSince?: number;
-
-  applied() {
-    this.liveSince ??= Date.now();
-  }
-
-  /** The network is another one now, so earlier failures say nothing about it. */
-  forget() { this.failures = 0; }
-
-  failed() {
-    if (this.liveSince !== undefined && Date.now() - this.liveSince >= 10000) this.failures = 0;
-    this.liveSince = undefined;
-    const ceiling = Math.min(30000, 1000 * 2 ** Math.min(this.failures, 5));
-    this.failures++;
-    return Math.floor(ceiling * (1 + Math.random()) / 2);
-  }
-}
-
 type Route = {
   state: string;
   issue?: string;

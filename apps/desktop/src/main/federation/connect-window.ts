@@ -55,7 +55,7 @@ export async function readPhoneWindow(owner: ConnectThreadOwner, params: DetCbor
   };
   let selected = await visible();
   if (!head && feed.thread !== key) throw refusal(E.ERR_CURSOR_EXPIRED);
-  const { epoch } = head ? feed.select(thread) : feed.log.current;
+  const { epoch } = head ? feed.select(thread, true, signal) : feed.log.current;
   const current = () => feed.thread === key && feed.log.current.epoch === epoch;
   let writers: readonly LiveText[] = [];
   const result = await readOwnerWindow(owner.windows, request, signal, {

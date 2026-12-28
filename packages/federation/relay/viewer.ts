@@ -5,8 +5,8 @@ import {
 } from "@pwragent/shared/contracts/pwf3";
 import {
   commands, commandSchemas, connectImagePiece, connectImageScopes, connectImageType, dispatchKeys, getPwf3Operation, isResourceMethod, lookupKeys, phoneService, turnKeys,
-  replayCursor, replayDecision, reset, sessionRole,
-  turnCommand, validatePwf3Request, validatePwf3Response, validatePwf3StreamItem, type ConnectImageType, type DomainRead, type ReplayCursor,
+  replayCursor, sessionRole,
+  turnCommand, validatePwf3Request, validatePwf3Response, type ConnectImageType, type DomainRead, type ReplayCursor,
 } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import { phoneExtras, phoneGit, phoneOperations, phoneScope, phoneTerminal, phoneUpload } from "@pwragent/shared/contracts/pwf3-phone";
@@ -16,7 +16,7 @@ import type { QueryResult } from "../src/pwf3-client/operations";
 import { gitOperations, type GitClient } from "../src/pwf3-client/git";
 import { terminalOperations } from "../src/pwf3-client/terminal";
 import { ViewerTerminals } from "../src/pwf3-client/terminal-streams";
-import { ViewerInterests } from "../src/pwf3-client/interests";
+import { inventoryRequest, ViewerInterests } from "../src/pwf3-client/interests";
 import { ViewerBulk } from "../src/pwf3-client/bulk";
 import { references, turnAttachments } from "../src/pwf3-client/turn-attachments";
 import type { Asset } from "../src/pwf3-client/resources";
@@ -713,8 +713,8 @@ function browserSocket(hostname: string) {
 // How long a phone waits without a word before it asks whether the link lives.
 const quietMs = 30000;
 
-// The viewer subscribes to one invalidation feed and has at most eight
-// bounded reads in flight. Serialize WebCrypto so counters cannot race.
+// The dashboard, selected thread and tool interests share one connection.
+// Bound ordinary calls to eight and serialize WebCrypto to preserve record order.
 export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdentity, signal: AbortSignal,
   changed: (refreshThread?: boolean) => void, disconnected: (reason?: ReadError) => void, grantReduced?: (scopes: number, close: () => void) => void) {
   check(host.protocol === 3 && host.provisioned && hostId.test(host.id) && connectKey.test(host.key)
@@ -724,18 +724,16 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   signal.throwIfAborted();
   const caller = "sign" in pair ? "device-" + base64url(pair.key) : undefined;
   const ws: ViewerSocket = "sign" in pair ? pair.socket : browserSocket(host.hostname);
-  let lastSubscription = 0, subscription = 0;
-  const nextFeed = () => subscription = ++lastSubscription;
-  let feed: Fields | undefined;
-  let acknowledged = false;
-  let applied: ReplayCursor | undefined;
+  let lastSubscription = 0;
+  let feed: { abort: AbortController; thread: boolean } | undefined;
+  let focus: { abort: AbortController; changed(): void; reduced(scopes: number): void } | undefined;
   let generation = 0;
   let currentPage: Fields | VerifiedWindow | undefined;
   let appendText: ((batch: Fields) => boolean) | undefined;
   // The selection of a thread's newest page that is still being read.
   let selecting: number | undefined;
-  let dashboard: { listener: DashboardListener; epoch: bigint; applied: bigint; target?: bigint;
-    timeout?: ReturnType<typeof setTimeout> } | undefined;
+  let missed = false;
+  let dashboard: AbortController | undefined;
   let established = false;
   let stopped = false;
   let keys: Awaited<ReturnType<typeof handshake.accept>> | undefined;
@@ -766,7 +764,9 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   }
   const bulk = new ViewerBulk((type, id, payload, current) => send(5, type, id, payload, current));
   const interests = new ViewerInterests({
+    owner: host.id, grants: () => BigInt(keys?.scopes ?? 0),
     next: () => ++lastSubscription, features: () => keys?.features ?? 0n,
+    navigation: () => keys?.navigation,
     send: (type, body) => { if (!stopped) send(3, type, 0, body); },
   });
   const terminals = new ViewerTerminals({
@@ -775,10 +775,87 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     credit: (id, size) => { if (!stopped) send(1, 6, 0, tuple(4, id, size)); },
   });
   function close() { stop(); }
+  function retireFeed() {
+    const old = feed;
+    missed = false;
+    feed = currentPage = appendText = undefined;
+    old?.abort.abort();
+  }
+
+  function endSelection(revision: number) {
+    if (revision !== selecting) return;
+    selecting = undefined;
+    // Publishing a replacement cut retires the prior feed and clears
+    // missed. A failed refresh must not swallow intervening text.
+    if (missed && !stopped && revision === generation) {
+      retireFeed();
+      if (focus) focus.changed();
+      else changed(true);
+    }
+  }
+
+  function watchPage(
+    request: { topic: "thread"; scope: Infer<typeof windowThread> } | { topic: "collection"; scope: Infer<typeof inventoryRequest> },
+    resume: ReplayCursor, owner?: string, page?: Fields | VerifiedWindow,
+  ) {
+    retireFeed();
+    const thread = request.topic === "thread";
+    const active = feed = { abort: new AbortController(), thread };
+    currentPage = page;
+    const refresh = () => thread && focus ? focus.changed() : changed(thread);
+    try {
+      interests.watch({
+        ...request, resume,
+        ...(owner && { route: { destination: owner, path: [caller!], effectiveScopeMask: 3n } }),
+      }, thread ? 3n : 1n, active.abort.signal, {
+        ready() {},
+        apply(_events, _cursor, packet) {
+          // A pending selection will bring its own cut. A missed append
+          // retires this feed before scheduling a single replacement read.
+          if (feed !== active) return;
+          if (selecting !== undefined) {
+            missed = true;
+            return;
+          }
+          if (appendText?.(packet)) return;
+          if (appendText) retireFeed();
+          currentPage = undefined;
+          refresh();
+        },
+        reset(code) {
+          if (feed !== active || stopped) return;
+          retireFeed();
+          // Grant loss is handled by grantReduced, never by a fresh read.
+          const mask = thread ? 3 : 1;
+          if (code === WireErrorCode.ERR_SCOPE_DENIED && ((keys?.scopes ?? 0) & mask) !== mask) return;
+          // A routed failure belongs only to this owner. Keep the gateway
+          // and its other projections alive, then reread this selection.
+          if (!owner && (!focus || !thread) && code !== WireErrorCode.ERR_CURSOR_EXPIRED
+            && !(thread && code === WireErrorCode.ERR_RESOURCE_NOT_FOUND)) return stop(new ReadError(code));
+          refresh();
+        },
+      });
+    } catch (error) {
+      retireFeed();
+      throw error;
+    }
+  }
+
+  function deselect() {
+    generation++;
+    selecting = undefined;
+    retireFeed();
+    const old = focus;
+    focus = undefined;
+    old?.abort.abort();
+  }
+
   function stop(refusal?: ReadError) {
     if (stopped) return;
     stopped = true;
-    currentPage = appendText = feed = undefined;
+    deselect();
+    dashboard?.abort();
+    dashboard = undefined;
     keys = undefined;
     bulk.revoke();
     terminals.narrow(true);
@@ -791,8 +868,6 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     clearTimeout(timer);
     clearTimeout(silence);
     clearTimeout(probe?.timeout);
-    clearTimeout(dashboard?.timeout);
-    dashboard = undefined;
     ws.close();
     for (const call of pending.values()) call.finish();
     if (!established) ready.reject(new Error("Could not authenticate computer"));
@@ -950,6 +1025,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
           if ((BigInt(next) & phoneUpload) !== phoneUpload) bulk.revoke();
           if ((BigInt(next) & phoneTerminal) !== phoneTerminal) terminals.narrow();
           interests.narrow(BigInt(next));
+          focus?.reduced(next);
           grantReduced?.(next, close);
         }
       }
@@ -959,77 +1035,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     if (lane === 3) {
       const subId = body.get(1);
       check(id === 0 && typeof subId === "number" && subId > 0 && subId <= lastSubscription);
+      // A closed feed's last packet may cross a replacement SUB_OPEN.
       interests.receive(subId, type, body);
-      // A closed feed's last update may cross the replacement SUB_OPEN.
-      if (feed && subId === subscription) {
-        const method = feed.get(2) === "thread" ? "thread.subscribe" : "events.subscribe";
-        if (type === 5) {
-          const { reasonCode } = decodeValue(reset, body);
-          const routed = feed.has(5);
-          currentPage = appendText = feed = undefined;
-          if (dashboard) {
-            const previous = dashboard;
-            clearTimeout(previous.timeout);
-            dashboard = undefined;
-            previous.listener.reset(new ReadError(reasonCode));
-          } else {
-            // Another owner's refusal ends its feed, never this gateway
-            // session. The reread reports the exact reason for that thread.
-            if (!routed && reasonCode !== WireErrorCode.ERR_CURSOR_EXPIRED
-              && !(method === "thread.subscribe" && reasonCode === WireErrorCode.ERR_RESOURCE_NOT_FOUND)) {
-              return stop(new ReadError(reasonCode));
-            }
-            changed(method === "thread.subscribe");
-          }
-        } else if (type === 3) {
-          check(!acknowledged);
-          validatePwf3Response(method, feed, body);
-          acknowledged = true;
-          if (dashboard) {
-            const current = fields(body.get(2));
-            dashboard.target = BigInt(current.get(2) as bigint);
-            check(dashboard.epoch === BigInt(current.get(1) as bigint) && dashboard.target >= dashboard.applied);
-          }
-        } else {
-          check(acknowledged && type === 1);
-          const batch = validatePwf3StreamItem(method, feed, body, keys.features, keys.navigation) as {
-            epoch: bigint; baseSeq: bigint; newSeq: bigint;
-          };
-          if (dashboard) {
-            const active = dashboard;
-            check(active.epoch === BigInt(body.get(6) as bigint) && active.applied === BigInt(body.get(2) as bigint));
-            active.listener.batch(body);
-            active.applied = BigInt(body.get(3) as bigint);
-          } else {
-            const decision = replayDecision(applied, batch);
-            if (decision === "reset") {
-              send(3, 4, 0, tuple(subscription));
-              currentPage = appendText = feed = undefined;
-              changed(method === "thread.subscribe");
-            } else if (decision === "apply") {
-              // The page on its way brings this text, or its own feed does.
-              // Asking again for each push would never let that page land.
-              if (selecting === undefined && !appendText?.(body)) {
-                // Stop the failed text binding before recovery. Late batches
-                // cannot keep superseding a slower replacement history read.
-                if (appendText) {
-                  send(3, 4, 0, tuple(subscription));
-                  feed = undefined;
-                }
-                currentPage = appendText = undefined;
-                changed(method === "thread.subscribe");
-              }
-              applied = { epoch: batch.epoch, seq: batch.newSeq };
-            }
-          }
-        }
-        // ACK identifies the replay target. Only applied batches close the gap.
-        if (dashboard && dashboard.target !== undefined && dashboard.applied >= dashboard.target) {
-          clearTimeout(dashboard.timeout);
-          dashboard.target = undefined;
-          dashboard.listener.ready();
-        }
-      }
     } else {
       const pendingCall = pending.get(id);
       check(lane === 2 && (type === 2 || type === 3));
@@ -1077,6 +1084,17 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   await ready.promise;
   return {
     close,
+    // The dashboard owns the socket. The foreground view owns its calls
+    // and live projection, even across A–B–A on the same physical link.
+    focusThread(signal: AbortSignal, changed: () => void, reduced: (scopes: number) => void) {
+      signal.throwIfAborted();
+      check(!stopped && this.dashboard);
+      deselect();
+      const active = focus = { abort: new AbortController(), changed, reduced };
+      const leave = () => { if (focus === active) deselect(); };
+      signal.addEventListener("abort", leave, { once: true });
+      active.abort.signal.addEventListener("abort", () => signal.removeEventListener("abort", leave), { once: true });
+    },
     checkLiveness: () => checkLiveness(),
     get navigation() { return keys?.navigation; },
     get historyWindow() { return !!keys && !!(keys.features & Pwf3CoreFeature.CORE_HISTORY_WINDOW); },
@@ -1107,21 +1125,30 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     get reopen() { return !!keys && keys.routes >= connectReopenVersion; },
     get dashboard() { return !!keys && keys.routes >= 3 && keys.navigation >= 3 && (keys.scopes & 3) === 3; },
     closeDashboard() {
-      if (!dashboard) return;
-      clearTimeout(dashboard.timeout);
+      dashboard?.abort();
       dashboard = undefined;
-      feed = undefined;
-      if (!stopped) send(3, 4, 0, tuple(subscription));
     },
     followDashboard(cursor: Fields, listener: DashboardListener) {
-      check(!stopped && !!keys && keys.routes >= 3 && keys.navigation >= 3 && (keys.scopes & 3) === 3 && !feed);
-      const request = tuple(nextFeed(), "dashboard", tuple("gateway", "summary"), cursor);
-      validatePwf3Request("events.subscribe", request);
-      feed = request;
-      acknowledged = false;
-      dashboard = { epoch: BigInt(cursor.get(1) as bigint), applied: BigInt(cursor.get(2) as bigint),
-        listener, timeout: setTimeout(close, 15000) };
-      send(3, 2, 0, feed);
+      check(!stopped && !!keys && this.dashboard && !dashboard);
+      const active = dashboard = new AbortController();
+      try {
+        interests.watch({
+          topic: "dashboard", scope: { kind: "gateway", projection: "summary" },
+          resume: decodeValue(replayCursor, cursor),
+        }, 3n, active.signal, {
+          ready: () => listener.ready(),
+          apply: (_changes, _cursor, packet) => listener.batch(packet),
+          reset(code) {
+            if (active !== dashboard) return;
+            dashboard = undefined;
+            listener.reset(new ReadError(code));
+          },
+        });
+      } catch (error) {
+        if (active === dashboard) dashboard = undefined;
+        active.abort();
+        throw error;
+      }
     },
     get scopes() { return keys?.scopes ?? 0; },
     terminals(remote?: string) {
@@ -1167,7 +1194,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       const grant = access();
       const scopes = keys?.scopes;
       const { remote, id: threadId, backend } = target;
-      if (!keys || !caller || !this.historyWindow || dashboard || stopped || (grant & 3) !== 3
+      if (!keys || !caller || !this.historyWindow || stopped || (grant & 3) !== 3
         || (keys.scopes & 3) !== 3 || (remote && !this.routing)) throw new ReadError(WireErrorCode.ERR_SCOPE_DENIED);
       const thread = { threadId, backend };
       const head = !before && !focus;
@@ -1188,14 +1215,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         if (page.snapshot) {
           // Commit the verified projection before publishing its cut. Never
           // let a hole read replace the selected subscription.
-          if (feed) send(3, 4, 0, tuple(subscription));
-          applied = page.snapshot;
-          currentPage = page;
-          appendText = undefined;
-          feed = tuple(nextFeed(), "thread", encodeValue(windowThread, thread), encodeValue(replayCursor, applied),
-            remote ? tuple(remote, [caller], 3) : undefined);
-          acknowledged = false;
-          send(3, 2, 0, feed);
+          watchPage({ topic: "thread", scope: thread }, page.snapshot, remote, page);
         }
         return page;
       } catch (error) {
@@ -1204,7 +1224,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         }
         throw error;
       } finally {
-        if (head && selecting === selected) selecting = undefined;
+        if (head) endSelection(selected);
       }
     },
     // Bind only after the matching page is installed. Until then a change
@@ -1315,6 +1335,9 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     },
     read(method: string, params: Fields, owner?: string, cancel?: AbortSignal): Promise<Fields> {
       if (cancel?.aborted) return Promise.reject(new ReadError(WireErrorCode.ERR_CANCELLED));
+      if (focus && (method === "thread.window" || method === "thread.history")) {
+        cancel = cancel ? AbortSignal.any([cancel, focus.abort.signal]) : focus.abort.signal;
+      }
       // A stopped upload can still hold every slot on a slow network. The next
       // one waits for its answers instead of failing.
       if (method === "connect.image" && imaging >= 4) {
@@ -1336,10 +1359,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         const revision = selection ? ++generation : undefined;
         if (selection) {
           // Invalidation-only readers can also have an outstanding feed.
-          if (feed?.get(2) === "thread" && !currentPage) {
-            send(3, 4, 0, tuple(subscription));
-            feed = undefined;
-          }
+          if (feed?.thread && !currentPage) retireFeed();
           currentPage = appendText = undefined;
         }
         if (history) selecting = revision ?? selecting;
@@ -1389,22 +1409,19 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
             for (const free of imageQueue.splice(0)) free();
           }
           pending.delete(id);
-          if (revision !== undefined && revision === selecting) selecting = undefined;
-          if (!reply) return reject(error ?? new Error("Disconnected"));
+          if (!reply) {
+            if (revision !== undefined) endSelection(revision);
+            return reject(error ?? new Error("Disconnected"));
+          }
           try {
             validatePwf3Response(method, params, reply, keys?.features ?? Pwf3CoreFeature.CORE_NATIVE, keys?.navigation);
             if (revision === generation) {
-              check(!dashboard);
-              applied = decodeValue(replayCursor, reply.get(history ? 4 : 3)!);
-              currentPage = history ? reply : undefined;
-              // Subscribe to exactly the snapshot we received. A missed
-              // change between read and subscription forces an explicit reset.
-              if (feed) send(3, 4, 0, tuple(subscription));
-              feed = tuple(nextFeed(), history ? "thread" : "collection",
-                history ? params.get(1) : params, reply.get(history ? 4 : 3), via(3));
-              acknowledged = false;
-              send(3, 2, 0, feed);
+              // Subscribe from exactly the cut on the installed page.
+              const resume = decodeValue(replayCursor, reply.get(history ? 4 : 3)!);
+              if (history) watchPage({ topic: "thread", scope: decodeValue(windowThread, params.get(1)) }, resume, owner, reply);
+              else watchPage({ topic: "collection", scope: decodeValue(inventoryRequest, params) }, resume, owner);
             }
+            if (revision !== undefined) endSelection(revision);
             resolve(reply);
           } catch (cause) { reject(cause); close(); }
         };

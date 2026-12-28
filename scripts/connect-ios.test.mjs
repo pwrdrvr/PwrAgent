@@ -115,14 +115,27 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
       signal.addEventListener("abort", () => set.delete(fn), { once: true });
     };
     addListener(failures, offline);
-    addListener(changes, invalidate);
-    invalidated = invalidate;
+    let foreground;
+    addListener(changes, () => {
+      invalidate();
+      foreground?.changed();
+    });
+    invalidated = () => (foreground?.changed ?? invalidate)(true);
     downgrade = (scopes = 3) => {
       active.scopes = scopes;
+      foreground?.reduced(scopes);
       grantReduced(scopes, offline);
     };
     identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
     active = {
+      invalidateThread: invalidated,
+      focusThread(lifetime, changed, reduced) {
+        const selected = foreground = { changed, reduced };
+        lifetime.addEventListener("abort", () => {
+          if (foreground !== selected) return;
+          foreground = live = undefined;
+        }, { once: true });
+      },
       // Like the viewer, a refused change stops the binding and invalidates.
       followThread(_page, apply) { live = apply; },
       // The previous binding: one assistant append at a time, anything else
@@ -1099,7 +1112,7 @@ async function remotePhone({ access = [7, 7], versions = [5, 5], names = ["Lapto
     viewer.steer = steer;
     if (todos) viewer.todos = todos;
     const read = viewer.read, close = viewer.close;
-    changed = openViewer.mock.calls.at(-1)[3];
+    changed = viewer.invalidateThread;
     viewer.close = () => { closes.push(1); close(); };
     viewer.read = async (method, params, owner) => {
       if (method === "collection.read" && !owner && params.get(1) !== 11) return read(method, params);
@@ -5745,8 +5758,15 @@ async function replayQueued(steps) {
       else await phone.boundary();
       recheck();
     } else if (step.op === "reconnect") {
+      const follows = phone.follow.mock.calls.length;
       phone.disconnect(ownerId);
-      await phone.tick(3100);
+      expect(sendBlocked()).toBe(true);
+      // The detail now shares the gateway's flapping-link backoff. Observe
+      // the next dashboard subscription within its 30 s retry ceiling.
+      for (let ms = 0; phone.follow.mock.calls.length === follows && ms < 30000; ms += 500) {
+        await phone.tick(500);
+      }
+      expect(phone.follow.mock.calls).toHaveLength(follows + 1);
       recheck();
     } else {
       back();
@@ -5769,6 +5789,12 @@ async function replayQueued(steps) {
     }
   }
 }
+it("rechecks queued replies on the shared route after repeated short connections", async () => {
+  await replayQueued([
+    { op: "send", choice: "queue", answer: "queued" }, { op: "draft" },
+    ...Array(5).fill({ op: "reconnect" }), { op: "send", choice: "steer", answer: "dispatched" },
+  ]);
+});
 it("models several queued replies on two computers against their owners' answers", async () => {
   await fc.assert(fc.asyncProperty(fc.array(queuedStep, { minLength: 6, maxLength: 24, size: "max" }), replayQueued),
     { numRuns: Number(process.env.MBT_RUNS ?? 5) });
@@ -5952,6 +5978,9 @@ it("sends nothing on a stale confirmation while links, access, owners and the Ke
 // that opened Send after it; and an owner that came back from being away.
 const queuedReply = { op: "send", choice: "queue", answer: "queued" };
 it.each([
+  ["the owner returns before a link drops during a receipt write", [
+    { op: "send", choice: "steer", answer: "dispatched" }, { op: "owner", nth: 0, state: "missing" },
+    { op: "away", away: true }, { op: "away", away: false }, { op: "link" }, { op: "step" }]],
   ["access changes while the next receipt is being saved", [
     queuedReply, { op: "settle" }, queuedReply, { op: "access", access: 3 }, { op: "access", access: 7 }, { op: "settle" }]],
   ["the link drops while the next receipt is being saved", [

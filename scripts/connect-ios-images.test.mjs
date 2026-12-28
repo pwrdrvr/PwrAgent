@@ -297,6 +297,7 @@ async function launch(net, { frame, version } = {}) {
   const $$ = selector => [...window.document.querySelectorAll(selector)];
   const page = {
     $, $$, posted, urls, blobs, window,
+    dials: () => sockets.size,
     drop: () => { for (const socket of sockets.values()) socket.session.close(); },
     refresh: () => { for (const socket of sockets.values()) socket.session.refresh(); },
     /** What WebKit dispatches: one file per clipboard item, then its text. */
@@ -2666,3 +2667,22 @@ it.each([[16, 23n, true], [17, 7n, true], [17, 23n, false]])(
     expect(page.$("#thread-git")?.hidden).toBe(true);
   },
 );
+
+it("uses one gateway connection across A–B–A, including identical thread ids and a hidden edit", async () => {
+  const net = await network();
+  const write = (desk, text) => desk.messages.set("same", [{ id: "answer", role: "assistant", text }]);
+  write(net.studio, "Studio before");
+  write(net.box, "Other desk");
+  const page = await launch(net);
+  const open = async (owner, message) => {
+    await page.thread("same on " + owner);
+    await vi.waitFor(() => expect(page.$$("#detail-main .message-body").map(el => el.textContent)).toEqual([message]), 5000);
+  };
+  await open(gatewayId, "Studio before");
+  page.$("#back").click();
+  await open(boxId, "Other desk");
+  write(net.studio, "Changed off screen");
+  page.$("#back").click();
+  await open(gatewayId, "Changed off screen");
+  expect(page.dials()).toBe(1);
+}, 20000);

@@ -19,6 +19,7 @@ const { SUB_ACK, SUB_OPEN } = Pwf3FrameType.EventStream;
 function wire() {
   let next = 0;
   const interests = new ViewerInterests({
+    owner: "gateway", grants: () => 71n,
     next: () => ++next,
     features: () => 0x51a0n,
     send(type, request) {

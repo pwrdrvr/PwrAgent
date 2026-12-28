@@ -8,7 +8,7 @@ import { ConnectActions, deniedSources, type ConnectActionsPort } from "./connec
 import { viewerCommand } from "./viewer-command";
 import { ConnectDashboard, type DashboardGateway } from "./connect-dashboard";
 import { DashboardStreams } from "./connect-dashboard-streams";
-import { ConnectFeed } from "./connect-feed";
+import { ConnectFeed, ConnectReaders } from "./connect-feed";
 import { readPhoneWindow } from "./connect-window";
 import { ConnectImages, ImageRefusal } from "./connect-images";
 import { ConnectInbox, InboxRefusal } from "./connect-inbox";
@@ -40,6 +40,7 @@ export class ConnectReads {
   private readonly collections = createCollectionService();
   private readonly rpc = new CollectionRpc(() => { throw new Error("Owner cannot initiate viewer requests"); });
   private readonly feeds = new Map<Session, ConnectFeed>();
+  private readonly readers = new ConnectReaders();
   private readonly actions: ConnectActions;
   private sequence = 1n;
   private busy = 0;
@@ -64,15 +65,7 @@ export class ConnectReads {
       local: () => gateway.local(), threads: (phone, target) => gateway.threads!(phone, target), resources: () => owner.resources?.(),
       operations: () => owner.operations?.(),
     });
-    this.stopLive = owner.live?.follow({
-      interested: thread => [...this.feeds.values()].some(feed => feed.thread === thread),
-      deliver: (thread, piece) => {
-        for (const feed of this.feeds.values()) if (feed.thread === thread) feed.push(piece);
-      },
-      stepped: thread => {
-        for (const feed of this.feeds.values()) if (feed.thread === thread) feed.stepped();
-      },
-    });
+    this.stopLive = owner.live?.follow(this.readers);
     if (owner.images) this.images = new ConnectImages(owner.images);
     if (owner.pictures) this.pictures = new ConnectPictures(owner.pictures);
     if (owner.inbox && owner.todos) this.inbox = new ConnectInbox(owner.inbox, owner.todos, signal => this.inventory(signal));
@@ -153,12 +146,15 @@ export class ConnectReads {
     this.aggregate?.dispose();
     this.links?.dispose();
     this.stopLive?.();
+    for (const feed of this.feeds.values()) feed.close();
+    this.feeds.clear();
     this.voice?.dispose();
     this.images?.dispose();
     this.pictures?.dispose();
   }
 
   closed = (session: Session) => {
+    this.feeds.get(session)?.close();
     this.feeds.delete(session);
     this.relay?.closed(session);
     this.aggregate?.closed(session);
@@ -183,7 +179,7 @@ export class ConnectReads {
     const envelope = body(frame.payload);
     let feed = this.feeds.get(session);
     if (!feed) {
-      feed = new ConnectFeed(session);
+      feed = new ConnectFeed(session, undefined, this.readers);
       this.feeds.set(session, feed);
     }
     if (frame.lane === 3) {
@@ -327,6 +323,7 @@ export class ConnectReads {
         session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(page) });
       }, this.pictures);
     } catch (error) {
+      feed.abandon(signal);
       refuse(refusalCode(error), error instanceof ImageRefusal || error instanceof InboxRefusal ? error.message : undefined);
     } finally {
       this.busy--;

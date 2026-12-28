@@ -1369,6 +1369,7 @@ it("property: live reorders, renames, opaque metadata, and retargeted taps never
         return {
           navigation: 5, todos: 0, scopes: 7, routing: true, actions: true, dashboard: true,
           checkLiveness() {}, close: () => identity.socket.close(), followThread() {}, followText() {}, closeDashboard() {},
+          focusThread() {},
           followDashboard(_cursor, l) { listener = l; l.ready(); },
           async read(method, params, owner) {
             if (method === "collection.read" && !owner && params.get(2).get(1) === "gateway") return page();

@@ -116,7 +116,9 @@ export async function readConnectHistory(owner: ConnectThreadOwner, args: Fields
   if (args.has(3) && !position) throw refusal(E.ERR_CURSOR_EXPIRED);
   const thread = findLocalNavigationThread(await inventory(owner, signal), source, id);
   if (!thread) throw refusal(E.ERR_SCOPE_DENIED);
-  const capture = feed.select({ threadId: id, backend: source });
+  signal.throwIfAborted();
+  if (position && feed.thread !== key) throw refusal(E.ERR_CURSOR_EXPIRED);
+  const capture = feed.select({ threadId: id, backend: source }, !position, signal);
   const limit = Math.min(10, Number(args.get(2)));
   const active = args.has(historyActivityField);
   const cached = position?.cache;
@@ -128,6 +130,7 @@ export async function readConnectHistory(owner: ConnectThreadOwner, args: Fields
   signal.throwIfAborted();
   const latest = findLocalNavigationThread(await inventory(owner, signal), source, id);
   if (!caller.allows(3n) || !latest || signal.aborted) throw refusal(E.ERR_SCOPE_DENIED);
+  if (feed.thread !== key) throw refusal(E.ERR_CURSOR_EXPIRED);
   const working = latest.threadStatus === "active";
   // From here to the reply nothing waits, so the page holds exactly the text
   // that was pushed up to its cursor.

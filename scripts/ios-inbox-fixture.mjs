@@ -101,14 +101,22 @@ export function inboxFleet(machines, { version = 11, scopes = 15, answer, steer 
       const end = () => { lost = true; for (const listener of following) listeners.delete(listener); };
       identity.socket.addEventListener("close", end);
       // The owner says that the thread this connection read last has changed.
-      let reading;
-      (fleet.readers ??= []).push(thread => { if (!lost && !signal.aborted && thread && thread === reading) changed(true); });
+      let reading, foreground;
+      (fleet.readers ??= []).push(thread => {
+        if (!lost && !signal.aborted && thread && thread === reading) (foreground?.changed ?? changed)(true);
+      });
       const disconnect = fleet.disconnect = () => { fleet.down = true; end(); offline(); };
       (fleet.links ??= []).push(disconnect);
       if (fleet.down) throw new Error("Offline");
       return {
         navigation: 5, todos: 7, scopes, dashboard: true, actions: true, images: true, launch: true, inbox: version >= 11, steer, reopen, routing: true,
         checkLiveness() {}, close: () => identity.socket.close(), followThread() {}, followText() {}, closeDashboard() {},
+        focusThread(lifetime, changed) {
+          const selected = foreground = { changed };
+          lifetime.addEventListener("abort", () => {
+            if (foreground === selected) foreground = reading = undefined;
+          }, { once: true });
+        },
         followDashboard(cursor, listener) {
           if (lost) return;
           const from = Number(cursor.get(2));

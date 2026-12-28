@@ -3515,24 +3515,31 @@ export function authorizePwf3Operation(
     || op.additionalProfiles.some(([key, version]) => !((support.profiles.get(key) ?? 0) >= version))) {
     return E.ERR_PROFILE_UNSUPPORTED;
   }
+  if (interest && !matchesPwf3Interest(method, op.variant, request, interest, authenticatedOwner)) return E.ERR_SCOPE_DENIED;
+  if (grants < 0n || grants > 8191n || (op.requiredGrantScopes & ~grants)) return E.ERR_SCOPE_DENIED;
+}
+
+export function matchesPwf3Interest(
+  method: string, variant: string | number | undefined, request: DetCbor, interest: SubscriptionInterestPolicy, authenticatedOwner?: string,
+): boolean {
   // Transport support and grants can be checked independently at setup.
   // Supply the current viewer's interest again at delivery time.
-  if (interest && method === "thread.subscribe" && request instanceof Map) {
+  if (method === "thread.subscribe" && request instanceof Map) {
     const thread = decodeValue(threadKey, request.get(3));
     if (!authenticatedOwner || !interest.liveTranscriptsLru.some(live =>
       live.owner === authenticatedOwner && live.thread.threadId === thread.threadId
-      && live.thread.backend === thread.backend)) return E.ERR_SCOPE_DENIED;
+      && live.thread.backend === thread.backend)) return false;
   }
-  if (interest && method === "events.subscribe" && request instanceof Map) {
+  if (method === "events.subscribe" && request instanceof Map) {
     const scope = request.get(3);
-    if (scope instanceof Map && op.variant === "git") {
+    if (scope instanceof Map && variant === "git") {
       const selected = decodeValue(union(directory, workspaceScope), scope);
       if ("selected" in selected) {
         if (selected.owner !== authenticatedOwner
-          || !interest.watchedWorkspaces.has(workspaceInterestKey(selected.owner, selected.thread))) return E.ERR_SCOPE_DENIED;
-      } else if (!interest.watchedWorkspaces.has(selected.dirId)) return E.ERR_SCOPE_DENIED;
+          || !interest.watchedWorkspaces.has(workspaceInterestKey(selected.owner, selected.thread))) return false;
+      } else if (!interest.watchedWorkspaces.has(selected.dirId)) return false;
     }
-    if (scope instanceof Map && op.variant === "terminal" && !interest.attachedTerminals.has(scope.get(1))) return E.ERR_SCOPE_DENIED;
+    if (scope instanceof Map && variant === "terminal" && !interest.attachedTerminals.has(scope.get(1))) return false;
   }
-  if (grants < 0n || grants > 8191n || (op.requiredGrantScopes & ~grants)) return E.ERR_SCOPE_DENIED;
+  return true;
 }

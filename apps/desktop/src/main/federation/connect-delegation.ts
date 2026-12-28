@@ -13,7 +13,7 @@ import { decodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema"
 import { ConnectActions, type ConnectActionsPort } from "./connect-actions";
 import { viewerService, type ConnectOperations } from "./connect-operations";
 import { viewerCommand } from "./viewer-command";
-import { ConnectFeed } from "./connect-feed";
+import { ConnectFeed, ConnectReaders } from "./connect-feed";
 import { readPhoneWindow } from "./connect-window";
 import { ConnectImages, ImageRefusal } from "./connect-images";
 import { ConnectInbox, InboxRefusal } from "./connect-inbox";
@@ -46,6 +46,7 @@ function originates(value: DetCbor | undefined) {
  */
 export class ConnectDelegation {
   private readonly feeds = new Map<Session, Map<string, ConnectFeed>>();
+  private readonly readers = new ConnectReaders();
   private readonly changed = new Set<string>();
   private all = false;
   private pending?: NodeJS.Timeout;
@@ -67,23 +68,11 @@ export class ConnectDelegation {
     decides(session: Session): boolean;
   }) {
     this.actions = new ConnectActions(port.threads, (...thread) => this.invalidate(...thread));
-    this.stopLive = port.threads.live?.follow({
-      interested: thread => [...this.open()].some(feed => feed.thread === thread),
-      deliver: (thread, piece) => {
-        for (const feed of this.open()) if (feed.thread === thread) feed.push(piece);
-      },
-      stepped: thread => {
-        for (const feed of this.open()) if (feed.thread === thread) feed.stepped();
-      },
-    });
+    this.stopLive = port.threads.live?.follow(this.readers);
     if (port.threads.images) this.images = new ConnectImages(port.threads.images);
     if (port.threads.pictures) this.pictures = new ConnectPictures(port.threads.pictures);
     const { inbox, todos } = port.threads;
     if (inbox && todos) this.inbox = new ConnectInbox(inbox, todos, signal => port.threads.index(signal));
-  }
-
-  private *open() {
-    for (const feeds of this.feeds.values()) yield* feeds.values();
   }
 
   private admit(session: Session, route: Route) {
@@ -120,7 +109,7 @@ export class ConnectDelegation {
       if (!admitted) return;
       const { backend, threadId } = scope as { backend: string; threadId: string };
       return { caller, grants: backend === thread[0] && threadId === thread[1] ? admitted.grants() : 0n };
-    } });
+    } }, this.readers);
     feeds.delete(key);
     feeds.set(key, feed);
     if (feeds.size > maxFeeds) {
@@ -145,6 +134,7 @@ export class ConnectDelegation {
       return true;
     }
     this.active++;
+    let selection: ConnectFeed | undefined;
     try {
       const method = envelope.get(1);
       const version = connectCallVersion(method, envelope.get(3));
@@ -192,7 +182,7 @@ export class ConnectDelegation {
       if (method === "thread.history" || method === "thread.window") {
         if (!caller.allows(3n)) throw refusal(E.ERR_SCOPE_DENIED);
         const target = record(args.get(1));
-        const feed = this.feed(session, principal.caller, [String(target.get(2)), String(target.get(1))]);
+        const feed = selection = this.feed(session, principal.caller, [String(target.get(2)), String(target.get(1))]);
         if (method === "thread.window") {
           await readPhoneWindow(this.port.threads, args, feed, caller, session, signal, page => reply(2, fields(page)));
         } else {
@@ -208,6 +198,7 @@ export class ConnectDelegation {
         } else reply(2, fields(answer.receipt));
       } else throw refusal(E.ERR_SCOPE_DENIED);
     } catch (error) {
+      selection?.abandon(signal);
       const code = refusalCode(error);
       reply(3, encodeWireError({ code, retryable: wireRetryable[code], ...((error instanceof ImageRefusal || error instanceof InboxRefusal) && { message: error.message }) }));
     } finally {
@@ -272,9 +263,7 @@ export class ConnectDelegation {
       const changed = new Set(this.changed);
       this.changed.clear();
       this.all = false;
-      for (const feeds of this.feeds.values()) for (const feed of feeds.values()) {
-        if (feed.thread && (all || changed.has(feed.thread))) feed.log.rotate();
-      }
+      this.readers.invalidate(all ? undefined : changed);
     }, 300).unref();
   }
 

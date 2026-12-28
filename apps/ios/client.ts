@@ -39,7 +39,8 @@ import type { Asset } from "../../packages/federation/src/pwf3-client/resources"
 import { connectKey, hostId } from "../../packages/federation/src/connect";
 import { bindBack, bindSheetDismiss, chooseProject, listControls, openModalDialog, reducedMotion } from "./list-controls";
 import type { Way } from "./carriers";
-import { DashboardSupervisor, hiddenGrace, RetrySchedule } from "./connection-supervisor";
+import { DashboardSupervisor, hiddenGrace } from "./connection-supervisor";
+import { ViewerRoute } from "../../packages/federation/src/pwf3-client/session";
 import { DashboardState, type Tab } from "./dashboard-state";
 import { stepCount, stepList, stepRows, stepsBefore, stepSummary } from "./steps";
 import { timeMarks } from "./times";
@@ -229,6 +230,8 @@ type ActiveDashboard = {
   flushReceipts(): void;
   purge(host: Computer, threadKey?: string): void;
   reconnect(host: Computer): void;
+  route(host: Computer): ViewerRoute<Viewer> | undefined;
+  signIn(host: Computer): void;
   /** The live session with a paired computer. */
   viewer(host: Computer): Viewer | undefined;
   /** Its own ID, and how many other computers it carries for this iPhone. */
@@ -905,6 +908,7 @@ function accessDenied(error: unknown) {
 }
 
 type Owner = {
+  route: ViewerRoute<Viewer>;
   window?: GatewayWindow;
   observations: Map<string, Observation>;
   host: Computer;
@@ -1094,7 +1098,7 @@ function openDashboard(returnTo?: ReviewReturn) {
   if (filter && !computers.some(host => host.id === filter || dashboard.range(host).window?.owners.has(filter))) filter = "";
   const owners: Owner[] = computers.map(host => {
     const range = dashboard.range(host);
-    return { host, state: "Connecting", ...range, observations: new Map(),
+    return { host, route: new ViewerRoute<Viewer>(), state: "Connecting", ...range, observations: new Map(),
       ...(range.depth && { lost: Date.now(), lastSeen: range.updated }) };
   });
   const supervisor = dashboardSupervisor = new DashboardSupervisor(signal, owners);
@@ -2272,6 +2276,8 @@ function openDashboard(returnTo?: ReviewReturn) {
       inbox.reopened(listed.id, "todo:" + id);
     },
     inboxRoute: (host, remote) => inboxes.find(entry => remote ? entry.id === remote : entry.host === host && !entry.remote),
+    route: host => byHost.get(host)?.route.shared(),
+    signIn: host => byHost.get(host)?.redial?.(true),
     viewer: host => byHost.get(host)?.viewer,
     gateway: host => {
       const reach = byHost.get(host)?.window;
@@ -3075,7 +3081,7 @@ function listLive(owner: Owner) {
 function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor: DashboardSupervisor,
   routes: () => ReturnType<typeof through<Owner>>) {
   const { host } = owner;
-  const schedule = new RetrySchedule();
+  const { schedule } = owner.route;
   let changes = ways.changes;
   let retry: ReturnType<typeof setTimeout> | undefined;
   let update: ReturnType<typeof setTimeout> | undefined;
@@ -3103,6 +3109,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
     clearTimeout(retry);
     owner.reconnect = owner.retry = undefined;
     owner.state = "Connecting";
+    owner.route.publish({ kind: "connecting" });
     render();
     supervisor.enqueue(() => dial(interactive));
   };
@@ -3153,6 +3160,8 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
         void saved.drop(host);
       } else if (owner.depth) armLapse(owner, render);
       owner.state = state;
+      owner.route.publish({ kind: state === "Access removed" || state === "Identity changed" ? "removed"
+        : state === "Sign in" ? "signin" : "offline" });
       supervisor.recheck.settle(owner);
       socket.close();
       render();
@@ -3161,6 +3170,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
         clearTimeout(retry);
         owner.reconnect = owner.retry = undefined;
         owner.state = "Connecting";
+        owner.route.publish({ kind: "connecting" });
         render();
         supervisor.enqueue(dial);
       };
@@ -3400,6 +3410,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
             return range.saved && range.window && range;
           },
           invalidate() {
+            owner.route.publish({ kind: "connecting" });
             purgeProjection();
             owner.state = "Catching up";
             render();
@@ -3429,6 +3440,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
             }
             owner.window = view;
             remoteAccessChanged?.(host);
+            owner.route.publish({ kind: "ready", viewer });
             owner.items = view.items;
             owner.depth = view.depth;
             owner.coverage = view.partial ? "degraded" : undefined;
@@ -3446,6 +3458,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
         owner.reading = session.reading;
         await session.start();
       } else {
+        owner.route.publish({ kind: "legacy" });
         if (owner.window) {
           dashboard.purge(host);
           owner.window = undefined;
@@ -3766,6 +3779,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   const backLabel = opens.back ? "‹ Back" : selected ? "‹ " + (returnTo?.label ?? tab) : "Back";
   const signal = pushView(selected?.title ?? displayName(host), onBack, backLabel);
   if (selected) voice.viewing(host, selected, signal);
+  let shared = selected && !invite ? activeDashboard?.route(host) : undefined;
   let viewer: Viewer | undefined;
   let revision = 0, attempts = 0, dials = 0, loading = false, dirty = false, submitting = false;
   let retry: ReturnType<typeof setTimeout> | undefined;
@@ -5549,7 +5563,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     // A thread refusal still permits local recovery. No network actions remain.
     forget();
     if (threadOnly && held().length && viewer && (viewer.scopes & 7) === 7) showHeld();
-    viewer?.close();
+    if (shared) connection.abort();
+    else viewer?.close();
     viewer = undefined;
   }
   // This phone still reaches the gateway. Only the thread's owner is away, so
@@ -5588,6 +5603,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       }
       // Services such as a terminal can change independently of reply access.
       tools?.update();
+      if (owner?.state === "included" && !owner.access && activeDashboard?.viewer(host)?.routing) return denyRead(true);
       if (!owner || next === access && !refused) return;
       const before = replyable();
       access = next;
@@ -5668,7 +5684,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     // Reconnecting recovers an outstanding receipt without submitting again.
     if (pairing) say("Waiting for approval…");
     else paintLink("offline");
-    if (suspended) return;
+    if (suspended || shared) return;
     const soon = Date.now() - prompt < 4000;
     prompt = 0;
     dialIn(pairing ? 1500 : soon ? 0 : Math.min(30000, 1000 * 2 ** Math.min(5, Math.max(0, attempts - 1))));
@@ -5687,10 +5703,87 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     detailContent.append(signInNote);
     if (stick) toBottom();
   }
+  async function readSelection(own: AbortController, opened: Viewer) {
+    if (!selected) return;
+    // The store keeps the receipt of a submission around this read. The stored
+    // copy can predate its write or its clearing, and never replaces it.
+    const busy = submitting;
+    await Promise.all([loadLocal(host), readPending(host), restored]);
+    if (own.signal.aborted || viewer !== opened) return;
+    if (held().length) pendingInitialPrompt = undefined;
+    // A reply tapped during the read is still sending and shows its own line.
+    if (held().length && (busy || !submitting) && (viewer.scopes & 7) === 7) showHeld();
+    attempts = dials = 0;
+    refresh.hidden = false;
+    paintLink("reading");
+    editor.value = drafts.get(draftKey(selected)) ?? "";
+    // The composer does not wait for the transcript read.
+    connected = true;
+    updateSend();
+    fit();
+    void load();
+    if (shots?.count) {
+      void shots.load();
+      void askImages().catch(() => {});
+    }
+  }
+
+  function observeRoute(state: ReturnType<ViewerRoute<Viewer>["state"]>) {
+    if (!shared || signal.aborted || denied) return;
+    if (state.kind === "removed") return denyRead();
+    if (suspended) return;
+    if (state.kind === "legacy") {
+      // A pre-dashboard peer dedicates the live subscription to the lens.
+      shared = undefined;
+      void dial();
+      return;
+    }
+    if (state.kind !== "ready") {
+      connection.abort();
+      if (viewer || state.kind === "offline") offline();
+      if (state.kind === "signin") signInRequired();
+      if (state.kind === "connecting") {
+        // Protected data can become available before the next handshake.
+        void openDraft();
+        paintLink("connecting");
+      }
+      return;
+    }
+    const opened = state.viewer;
+    if (viewer === opened) return;
+    connection.abort();
+    clearTimeout(retry);
+    retry = undefined;
+    const own = connection = new AbortController();
+    if ((opened.scopes & 3) !== 3) return denyRead();
+    if (remote && !opened.routing) return denyRead(true, "Update PwrAgent on " + displayName(host) + " to open this thread");
+    const owner = behind();
+    if (owner?.state === "included" && !owner.access) return denyRead(true);
+    if (remote) access = owner?.access ?? 0;
+    viewer = opened;
+    signInNote.remove();
+    opened.focusThread(own.signal, changed, scopes => {
+      if ((scopes & 3) !== 3) denyRead();
+      else changed();
+    });
+    void readSelection(own, opened).catch(() => {
+      if (own.signal.aborted || viewer !== opened) return;
+      connection.abort();
+      offline();
+      // Protected local storage can be briefly unavailable after waking.
+      // Retry this view without redialling the healthy gateway.
+      dialIn(2000);
+    });
+  }
   // Until the computer's owner approves it, a new iPhone is also not known there.
   const removed = (socket: PhoneSocket) => socket.removed && !pairing;
   async function dial(interactive = false) {
     if (signal.aborted) return;
+    if (shared) {
+      if (interactive) activeDashboard?.signIn(host);
+      else observeRoute(shared.state());
+      return;
+    }
     if (pairing && Date.now() >= pairing.expires) {
       detailStatus.textContent = "Pairing expired. Scan a new code.";
       return;
@@ -5771,27 +5864,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         home();
         return;
       }
-      // The store keeps the receipt of a submission around this read. The stored
-      // copy can predate its write or its clearing, and never replaces it.
-      const busy = submitting;
-      await Promise.all([loadLocal(host), readPending(host), restored]);
-      if (own.signal.aborted || !viewer) return;
-      if (held().length) pendingInitialPrompt = undefined;
-      // A reply tapped during the read is still sending and shows its own line.
-      if (held().length && (busy || !submitting) && (viewer.scopes & 7) === 7) showHeld();
-      attempts = dials = 0;
-      refresh.hidden = false;
-      paintLink("reading");
-      editor.value = drafts.get(draftKey(selected)) ?? "";
-      // The composer does not wait for the transcript read.
-      connected = true;
-      updateSend();
-      fit();
-      void load();
-      if (shots?.count) {
-        void shots.load();
-        void askImages().catch(() => {});
-      }
+      await readSelection(own, opened);
     } catch {
       const refused = removed(socket);
       socket.close();
@@ -5803,7 +5876,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   }
   if (selected) paintLink("connecting");
   else say("Connecting…");
-  void dial(!selected);
+  if (shared) {
+    shared.observe(signal, observeRoute);
+  } else void dial(!selected);
 }
 
 let away: { at: number; timer: ReturnType<typeof setTimeout> } | undefined;

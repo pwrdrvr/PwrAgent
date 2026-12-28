@@ -1,12 +1,13 @@
 import { setImmediate } from "node:timers/promises";
 import { expect, it, onTestFinished, vi } from "vitest";
+import { ViewerInterests } from "@pwragent/federation/pwf3-client/interests";
 import { ViewerHistory } from "@pwragent/federation/pwf3-client/history";
 import { fields, tuple } from "../../../../../packages/federation/relay/viewer";
 import { OwnerTailIndex } from "@pwragent/owner-core/history-tail-index";
 import { OwnerHistoryTail, replayTail, type TailRequest } from "@pwragent/owner-core/history-tail";
 import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
-import { Pwf3CoreFeature as Feature, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CoreFeature as Feature, Pwf3FrameType, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { windowRequest, type WindowReply } from "@pwragent/shared/contracts/pwf3-history-window";
 import { ConnectLive } from "../federation/connect-live";
@@ -41,6 +42,7 @@ async function graph(routed: boolean, version = 16, olderOwner = false) {
   const full = vi.fn(async () => { throw Error("Unexpected whole replay"); });
   let publish: (event: AgentEvent) => void = () => {};
   const live = new ConnectLive(listener => { publish = listener; return () => {}; });
+  const watchers = vi.spyOn(live, "follow");
   const topologyGraph = await topology(gatewayId, [ownerIds[0]], id => ({
     windows: olderOwner && id === remote ? undefined : windows, ...(id === (remote ?? gatewayId) && { live }), read: full,
   }));
@@ -58,6 +60,7 @@ async function graph(routed: boolean, version = 16, olderOwner = false) {
     publish({ backend: "codex", notification: { method, params: { threadId: thread.id, turnId: "a", ...params } } } as AgentEvent);
   };
   return { ...topologyGraph, phone, remote, owner, hop, open, emit, cache, full, rows, live, physical,
+    interested: () => watchers.mock.calls.some(([sink]) => sink.interested(JSON.stringify([thread.backend, thread.id]))),
     stall(block: Promise<void>) { stalled = block; } };
 }
 
@@ -266,4 +269,142 @@ it.each([false, true])("renews a single saved item without moving the live subsc
   g.live.read(JSON.stringify([thread.backend, thread.id]));
   expect(await applied.promise).toBe("still live");
   expect(g.full).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("keeps one dashboard and the selected live transcript on the same connection (routed=%s)", async routed => {
+  const g = await graph(routed);
+  const { viewer, closed } = g.phone;
+  const initial = await viewer.read("collection.read", tuple(1, tuple("gateway", "summary"), undefined, 50));
+  const listener = { ready: vi.fn(), batch: vi.fn(), reset: vi.fn() };
+  const follow = () => viewer.followDashboard(fields(initial.get(3)), listener);
+  follow();
+  await vi.waitFor(() => expect(listener.ready).toHaveBeenCalledTimes(1), { interval: 5 });
+  g.emit("turn/started", {});
+  g.emit("item/started", { item: { type: "agentMessage", id: "growing" } });
+  const delta = (delta: string) => {
+    g.emit("item/agentMessage/delta", { itemId: "growing", delta });
+    g.live.read(JSON.stringify([thread.backend, thread.id]));
+  };
+  delta("A");
+  const page = await g.open();
+  const text: string[] = [];
+  viewer.followThread(page, change => {
+    if (change.kind === "item") text.push(change.text);
+    return true;
+  });
+  // Replacing the dashboard and reopening it from the saved cursor must
+  // leave a different subscription's acknowledgement and reducer intact.
+  viewer.closeDashboard();
+  follow();
+  await vi.waitFor(() => expect(listener.ready).toHaveBeenCalledTimes(2), { interval: 5 });
+  delta("B");
+  await vi.waitFor(() => expect(text).toEqual(["B"]), { interval: 5 });
+  viewer.closeDashboard();
+  delta("C");
+  await vi.waitFor(() => expect(text).toEqual(["B", "C"]), { interval: 5 });
+  expect(g.physical).toHaveBeenCalledTimes(1);
+  expect(closed).not.toHaveBeenCalled();
+  expect(listener.reset).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("releases the producer when the phone closes only its transcript (routed=%s)", async routed => {
+  const g = await graph(routed);
+  const { viewer, closed } = g.phone;
+  const start = new AbortController();
+  const changed = vi.fn();
+  viewer.focusThread(start.signal, changed, vi.fn());
+  g.rows.push(message(1, "first"));
+  g.emit("turn/started", {});
+  g.emit("item/started", { item: { type: "agentMessage", id: "next" } });
+  const delta = () => {
+    g.emit("item/agentMessage/delta", { itemId: "next", delta: "." });
+    g.live.read(JSON.stringify([thread.backend, thread.id]));
+  };
+  const page = await g.open();
+  const seen = vi.fn(() => true);
+  viewer.followThread(page, seen);
+  delta();
+  await vi.waitFor(() => expect(seen).toHaveBeenCalled(), { interval: 5 });
+  const before = seen.mock.calls.length;
+  expect(g.interested()).toBe(true);
+  start.abort();
+  await vi.waitFor(() => expect(g.interested()).toBe(false), { interval: 5 });
+  delta();
+  const next = new AbortController();
+  viewer.focusThread(next.signal, changed, vi.fn());
+  const reopened = await g.open();
+  expect(reopened.entries.at(-1)).toMatchObject({ text: ".." });
+  expect(seen).toHaveBeenCalledTimes(before);
+  expect(changed).not.toHaveBeenCalled();
+  expect(closed).not.toHaveBeenCalled();
+  next.abort();
+  await vi.waitFor(() => expect(g.interested()).toBe(false), { interval: 5 });
+});
+
+it.each([false, true])("cancels a pending producer before a hidden screen can attach (routed=%s)", async routed => {
+  const g = await graph(routed);
+  const start = new AbortController();
+  g.phone.viewer.focusThread(start.signal, vi.fn(), vi.fn());
+  const gate = Promise.withResolvers<void>();
+  g.stall(gate.promise);
+  g.rows.push(message(1, "in flight"));
+  try {
+    const pending = g.open();
+    await vi.waitFor(() => expect(g.physical).toHaveBeenCalledOnce(), { interval: 5 });
+    expect(g.interested()).toBe(true);
+    start.abort();
+    await expect(pending).rejects.toMatchObject({ code: E.ERR_CANCELLED });
+    await vi.waitFor(() => expect(g.interested()).toBe(false), { interval: 5 });
+    expect(g.cache.pressure().bytes).toBe(0);
+    expect(g.phone.closed).not.toHaveBeenCalled();
+  } finally { gate.resolve(); }
+});
+
+it.each([false, true])("recovers live text skipped by a failed head refresh exactly once (routed=%s)", async routed => {
+  const g = await graph(routed);
+  g.rows.push(message(1, "start"));
+  const start = new AbortController();
+  const changed = vi.fn();
+  g.phone.viewer.focusThread(start.signal, changed, vi.fn());
+  g.emit("turn/started", {});
+  g.emit("item/started", { item: { type: "agentMessage", id: "next" } });
+  const page = await g.open();
+  const pieces: string[] = [];
+  g.phone.viewer.followThread(page, change => {
+    if (change.kind === "item") pieces.push(change.text);
+    return true;
+  });
+  const delta = (delta: string) => {
+    g.emit("item/agentMessage/delta", { itemId: "next", delta });
+    g.live.read(JSON.stringify([thread.backend, thread.id]));
+  };
+  delta("A");
+  await vi.waitFor(() => expect(pieces).toEqual(["A"]), { interval: 5 });
+  const gate = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  g.physical.mockImplementationOnce(async () => {
+    entered.resolve();
+    await gate.promise;
+    throw new Error("provider temporarily unavailable");
+  });
+  const pending = g.open();
+  await entered.promise;
+  const deliveries = vi.spyOn(ViewerInterests.prototype, "receive");
+  try {
+    delta("B");
+    delta("C");
+    // Deliberately deliver through both encrypted hops before rejecting
+    // the outstanding provider read. No timing or cross-lane assumptions.
+    await vi.waitFor(() => expect(deliveries.mock.calls.filter(([, type]) =>
+      type === Pwf3FrameType.EventStream.EVENT_BATCH)).toHaveLength(2), { interval: 5 });
+  } finally {
+    deliveries.mockRestore();
+    gate.resolve();
+  }
+  await expect(pending).rejects.toBeTruthy();
+  await vi.waitFor(() => expect(changed).toHaveBeenCalledTimes(1), { interval: 5 });
+  expect(pieces).toEqual(["A"]);
+  expect((await g.open()).entries.at(-1)).toMatchObject({ text: "ABC" });
+  expect(g.phone.closed).not.toHaveBeenCalled();
+  start.abort();
 });
