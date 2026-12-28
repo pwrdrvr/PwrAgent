@@ -1,7 +1,7 @@
 import {
   DURABLE_TURN_REQUEST_RETENTION_MS, durableFederationCallerScope,
 } from "@pwragent/shared/contracts/durable-turn-requests";
-import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CoreFeature, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import {
   commands, commandSchemas, dispatchHashInput, getPwf3Operation, staleDispatchMs, type Dispatch, type Lookup, type Receipt, type ReplayCursor,
 } from "@pwragent/shared/contracts/pwf3-registry";
@@ -210,7 +210,14 @@ export class CommandReceipts {
     return this.store.transaction(() => {
       const prior = this.existing(key, scope, request, BigInt(this.now()), caller.grants);
       if (!prior) throw new CommandError(E.ERR_RESOURCE_NOT_FOUND);
-      return prior.receipt;
+      const { receipt, saved } = prior;
+      // Earlier builds exposed the reserved work ID while the operation
+      // was still unclaimed. It is not evidence of queue insertion.
+      if (receipt.tag === "turn.start" && receipt.state === "accepted" && saved && !saved.queued && !receipt.result) {
+        const { queueEntryId: _reservation, ...unclaimed } = receipt;
+        return unclaimed;
+      }
+      return receipt;
     });
   }
 
@@ -218,7 +225,10 @@ export class CommandReceipts {
     const request = structuredClone(input);
     const { key, scope } = this.identity(caller, request);
     const wire = encodeValue(commandSchemas(request.tag).dispatch, request);
-    const { requiredGrantScopes } = getPwf3Operation("command.dispatch", request.tag)!.resolve(wire);
+    // Ingress has already checked negotiation. Retain all native grants,
+    // including the blob grant on a join, for subsequent receipt lookups.
+    const { requiredGrantScopes } = getPwf3Operation("command.dispatch", request.tag)!.resolve(wire, undefined,
+      Pwf3CoreFeature.CORE_NATIVE | Pwf3CoreFeature.CORE_JOIN_RUNNING);
     if (requiredGrantScopes & ~caller.grants) throw new CommandError(E.ERR_SCOPE_DENIED);
     const hash = await commandHash(request, this.encode);
     const admission = this.store.transaction(() => {
@@ -230,7 +240,7 @@ export class CommandReceipts {
         // Join only the durable work incarnation that is still dispatching.
         if (saved && prior.state === "dispatching") return { prior: this.pending.get(saved.workId) ?? prior };
         if (!saved || prior.state !== "accepted" || saved.queued || prior.result) return { prior };
-        return { work: { key, workId: saved.workId, queueEntryId: prior.queueEntryId } };
+        return { work: { key, workId: saved.workId, queueEntryId: prior.tag === "turn.start" ? saved.workId : prior.queueEntryId } };
       }
       if (!equal(hash, request.payloadHash)) throw new CommandError(E.ERR_INVALID_REQUEST);
       const created = request.createdAtMs < now ? request.createdAtMs : now;
@@ -258,7 +268,7 @@ export class CommandReceipts {
       this.save(work, requiredGrantScopes, {
         tag, target, owner, requestId, payloadHash: hash, state: "accepted",
         acceptedAtMs: now, updatedAtMs: now, expiresAtMs,
-        ...(queued ? { queueEntryId: workId } : {}),
+        ...(queued && tag !== "turn.start" ? { queueEntryId: workId } : {}),
         snapshot: this.store.advance(key, now),
       } as Receipt);
       return { work, nextPruneAt: expiresAtMs < nextPruneAt ? expiresAtMs : nextPruneAt };
@@ -292,6 +302,7 @@ export class CommandReceipts {
       }
       this.save(work, saved.requiredGrants, {
         ...prior, state: "dispatching", updatedAtMs: now > prior.updatedAtMs ? now : prior.updatedAtMs,
+        ...(prior.tag === "turn.start" && { queueEntryId: work.workId }),
         snapshot: this.store.advance(work.key),
       });
     });

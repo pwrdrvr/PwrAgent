@@ -1745,13 +1745,14 @@ export class DesktopFederationRuntime {
     request: SubmitDurableTurnRequest,
     target?: FederationRemoteTarget,
     nativePayloadHash?: string,
+    current?: () => boolean,
   ): Promise<DurableTurnReceipt> {
     if (target) {
       this.assertDurableTurnPeer(target);
       return this.remoteBackend(target).submitTurnRequest({ ...request, callerScope });
     }
     return localEngine(this.ensureLocalInstanceId(), ownerCapabilities(getDesktopBackendRegistry()), undefined, {
-      inbox: this.durableTurnRequestService(), nativePayloadHash,
+      inbox: this.durableTurnRequestService(), nativePayloadHash, current,
     }).turns.submit({ ...request, callerScope });
   }
 

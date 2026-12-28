@@ -15,6 +15,7 @@ import {
   lookupTurn, prepareTurn, sendImage, threadTodos, transcriptItems, tuple, type LiveChange, type PhoneIdentity,
 } from "../../packages/federation/relay/viewer";
 import { maxConnectImages } from "../../packages/shared/src/contracts/pwf3-registry";
+import { messageDecision } from "../../packages/federation/src/pwf3-client/messages";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
 import {
   activityField, connectActivityVersion, connectImageVersion, connectInboxVersion, connectLaunchVersion, connectPictureVersion, connectReopenVersion, connectSteerVersion, workingField,
@@ -486,11 +487,24 @@ function pendingTurn(host: Computer, { thread, id }: Pending) {
   };
 }
 
+const preparedReplies = new WeakMap<Pending, ReturnType<typeof prepareTurn>>();
+
 function prepareReply(host: Computer, item: Pending) {
-  return prepareTurn({
-    ...pendingTurn(host, item), created: item.created, text: item.text, steer: item.steer,
-    images: item.images?.map(({ digest, type }) => ({ digest: imageBytes(digest), type })),
-  });
+  check(item.device === host.device && item.host === host.id);
+  let prepared = preparedReplies.get(item);
+  if (!prepared) {
+    prepared = prepareTurn({
+      ...pendingTurn(host, item), created: item.created, text: item.text, steer: item.steer,
+      images: item.images?.map(({ digest, type }) => ({ digest: imageBytes(digest), type })),
+    });
+    preparedReplies.set(item, prepared);
+  }
+  return prepared;
+}
+
+async function recoverReply(host: Computer, item: Pending) {
+  const hash = item.payloadHash === undefined ? (await prepareReply(host, item)).payloadHash : from64(item.payloadHash);
+  return lookupTurn(pendingTurn(host, item), hash);
 }
 
 /**
@@ -504,9 +518,10 @@ async function carry(host: Computer, item: Pending) {
   try {
     check(!!session && (session.scopes & 7) === 7);
     const send = await prepareReply(host, item);
-    const { state, outcome, queueEntryId } = await send(session, thread.remote);
-    if (state === "accepted" && queueEntryId !== undefined) return toast("Queued · " + thread.title, { action });
-    check(state === "dispatched" || state === "completed" && outcome !== "failed" && outcome !== "cancelled");
+    check(activeDashboard?.viewer(host) === session && (session.scopes & 7) === 7);
+    const { kind } = messageDecision(await send(session, thread.remote));
+    if (kind === "queued") return toast("Queued · " + thread.title, { action });
+    check(kind === "sent" || kind === "completed");
     // Its own screen can be back, and have settled it first.
     if (replies(host).has(item)) await replies(host).change(item, "release").catch(() => {});
     if (item.images) void sweepImages(host).catch(() => {});
@@ -532,6 +547,7 @@ async function sendLeft(host: Computer, thread: Thread, text: string) {
   try {
     check(!!activeDashboard?.viewer(host));
     await readPending(host);
+    item.payloadHash = to64((await prepareReply(host, item)).payloadHash);
     // It was edited, or sent by a screen that opened since.
     if (drafts.get(key) !== text) return;
     await replies(host).change(item, "hold");
@@ -4302,7 +4318,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   async function ask(session: Viewer, item: Pending, submit: boolean): Promise<Answer | undefined> {
     const stale = () => signal.aborted || viewer !== session || (session.scopes & 7) !== 7;
     try {
-      const call = submit ? await prepareReply(host, item) : lookupTurn(pendingTurn(host, item));
+      const call = submit ? await prepareReply(host, item) : await recoverReply(host, item);
       if (signal.aborted) {
         if (submit) void carry(host, item);
         return;
@@ -4311,11 +4327,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (submit && (stale() || !replyable() || held().some(({ id }) => id !== item.id && !queued.has(id)))) return "unsent";
       if (stale()) return;
       const asked = era;
-      const { state, outcome, queueEntryId } = await call(session, item.thread.remote);
+      const { kind } = messageDecision(await call(session, item.thread.remote));
       if (stale()) return;
-      if (state === "completed" && (outcome === "failed" || outcome === "cancelled")) return outcome;
-      if (state === "dispatched" || state === "completed") return "sent";
-      if (state !== "accepted" || queueEntryId === undefined) return "unknown";
+      if (kind !== "queued") return kind === "completed" ? "sent" : kind;
       if (asked === era) return "queued";
       askAgain = true;
       return "unknown";
@@ -4431,6 +4445,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     try {
       check(item.device === host.device && item.host === host.id);
       try {
+        item.payloadHash = to64((await prepareReply(host, item)).payloadHash);
         await replies(host).change(item, "hold", queued);
       } catch (error) {
         if (!signal.aborted) {

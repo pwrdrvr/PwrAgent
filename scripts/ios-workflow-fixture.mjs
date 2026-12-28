@@ -92,7 +92,7 @@ export function workflowFleet(machines, options = {}) {
       const thread = machine.threads.find(({ id }) => id === params.get(6).get(1));
       machine.sent.push({ thread: thread.id, text: input.get(1) });
       (thread.turns ??= []).push({ id: "sent-" + machine.sent.length, items: [{ id: "u" + machine.sent.length, role: "user", text: input.get(1) }] });
-      const made = receipt(undefined, "dispatched");
+      const made = receipt(tuple(thread.turns.at(-1).id), "dispatched");
       fleet.touch(machine, thread);
       return made;
     }

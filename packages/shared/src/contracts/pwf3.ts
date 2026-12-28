@@ -85,8 +85,10 @@ export const Pwf3CoreFeature = {
   CORE_THREAD_INSPECTION: 2048n,
   // Optional bounded text viewport, independent of full replay support.
   CORE_HISTORY_WINDOW: 4096n,
+  // Native use of the existing join-at-admission choice on computer links.
+  CORE_JOIN_RUNNING: 8192n,
 } as const;
-export const PWF3_CORE_FEATURE_MASK = 8191n;
+export const PWF3_CORE_FEATURE_MASK = 16383n;
 export type Pwf3CoreFeature = typeof Pwf3CoreFeature[keyof typeof Pwf3CoreFeature];
 
 export const Pwf3PeerRole = { client: 1, owner: 2, gateway: 3, dual: 4 } as const;

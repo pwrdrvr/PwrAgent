@@ -763,7 +763,8 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   carrier.directionalStreams = true;
   const features = carrier.features;
   if (features !== undefined) {
-    carrier.features |= Pwf3CoreFeature.CORE_BULK_RESUME | Pwf3CoreFeature.CORE_BULK_WINDOW | Pwf3CoreFeature.CORE_THREAD_INSPECTION;
+    carrier.features |= Pwf3CoreFeature.CORE_BULK_RESUME | Pwf3CoreFeature.CORE_BULK_WINDOW
+      | Pwf3CoreFeature.CORE_THREAD_INSPECTION | Pwf3CoreFeature.CORE_JOIN_RUNNING;
     if (host.historySearch || host.connectThreads?.threads.windows) carrier.features |= Pwf3CoreFeature.CORE_HISTORY_WINDOW;
   }
   const supportsNative = carrier.supportsNative;

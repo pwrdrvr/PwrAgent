@@ -7304,3 +7304,39 @@ it("reuses only saved transcript rows on a cold compact open and drops them afte
   expect(next.detail.querySelectorAll("article")).toHaveLength(0);
   expect(onDisk(store)).not.toContain("pwf3:window");
 });
+
+it("keeps the original pending steer through a lost answer and a different payload for the same target", async () => {
+  let accepted, matching = false, live = true;
+  const { thread, tick, receipt, routed, invalidateThread } = await remotePhone({ versions: [12, 12], durableVault: true,
+    answer(method, owner, params) {
+      if (method === "thread.history") return historyPage(owner, live);
+      if (method === "command.dispatch") {
+        accepted = params;
+        throw Error("Lost reply");
+      }
+      if (method === "command.receipt") {
+        expect(owner).toBe("remote-a");
+        const answer = turnReceipt(accepted, owner, "dispatched");
+        return matching ? answer : answer.set(3, new Uint8Array(32).fill(42));
+      }
+    } });
+  thread("Task A").click();
+  await tick();
+  type("Only join A");
+  document.getElementById("send").click();
+  await tick();
+  const pending = receipt();
+  expect(pending.id).toBe(accepted.get(3));
+  expect(accepted.get(7).get(25)).toBe(true);
+  live = false;
+  invalidateThread();
+  await tick(400);
+  expect(routed.filter(([method]) => method === "command.receipt")).toHaveLength(1);
+  expect(receipt()).toEqual(pending);
+  expect(document.getElementById("receipt").textContent).toContain("Reply not confirmed");
+  matching = true;
+  invalidateThread();
+  await tick(400);
+  expect(receipt()).toBeUndefined();
+  expect(commands(routed)).toEqual([["turn.start", "remote-a", "remote-a"]]);
+});

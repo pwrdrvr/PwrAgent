@@ -77,10 +77,12 @@ export function localEngine(owner: string, host: OwnerCapabilitiesHost, source?:
   inbox?: DurableTurnRequestService;
   start?: TurnEngine["start"];
   nativePayloadHash?: string;
+  /** A paired or delegated writer can lose its authority inside inbox admission. */
+  current?: () => boolean;
 }): FederationProtocolEngine {
   const context = (delegatedNamespace?: string) => ({
     owner, principal: owner, route: [owner], delegatedNamespace, allows: () => true,
-    current: () => ({ control: true, durable: true, attachments: true }),
+    current: () => ports?.current && !ports.current() ? undefined : { control: true, durable: true, attachments: true },
   });
   return {
     history: request => host.history.readThread(request),

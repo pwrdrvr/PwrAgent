@@ -8,6 +8,7 @@ export function turnReceipt(dispatch, owner, state, id = dispatch.get(3)) {
   // A failed release keeps its queue entry id, but its delivery is uncertain.
   const entry = state === "queued" || state === "unsettled" ? "entry-" + id : undefined;
   const status = outcome ? "completed" : state === "queued" ? "accepted" : state === "unsettled" ? "uncertain" : state;
-  return tuple(id, owner, dispatch.get(5), status, 1, 2, 3, entry, undefined, outcome,
+  const result = status === "dispatched" ? tuple("turn-" + id) : undefined;
+  return tuple(id, owner, dispatch.get(5), status, 1, 2, 3, entry, result, outcome,
     dispatch.get(1), dispatch.get(6), tuple(1n, 0n));
 }

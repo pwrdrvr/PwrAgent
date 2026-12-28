@@ -109,7 +109,7 @@ async function replay(scheduler: fc.Scheduler, faults: (typeof fault extends fc.
       expect(receipts.size).toBe(sent.size);
       for (const n of sent) {
         const { requestId } = turn(n);
-        const recovered = await lookupTurn(turn(n))(viewer);
+        const recovered = await lookupTurn(turn(n), calls[n]!.payloadHash)(viewer);
         const expected = receipts.get(requestId)!;
         expect(recovered).toMatchObject({ owner, requestId, target, outcome: expected.outcome,
           state: expected.state, updatedAtMs: BigInt(expected.updatedAt) });
@@ -141,7 +141,7 @@ it("rejects a late result from a different turn even across a structured clone",
 
 it("recovers only a receipt matching both the requested thread and backend", async () => {
   const identity = turn(1);
-  const lookup = lookupTurn(identity);
+  const lookup = lookupTurn(identity, new Uint8Array(32).fill(17));
   const recover = (threadId: string, backend: string) => lookup({
     async read() {
       return roundTrip(tuple(identity.requestId, owner, new Uint8Array(32).fill(17), "completed", 1, 2, 3,

@@ -524,7 +524,8 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | `10` | `CORE_BULK_WINDOW` | Independent Lane 5 credit (§4.3) and large file delivery receipts (§8.7) |
 | `11` | `CORE_THREAD_INSPECTION` | View-only thread inspection with owner evidence (§8.5) |
 | `12` | `CORE_HISTORY_WINDOW` | Read an authenticated bounded transcript viewport (§8.5) |
-| `13..63` | Reserved | Send zero and ignore unknown offers during intersection |
+| `13` | `CORE_JOIN_RUNNING` | Use the same join-at-admission choice on authenticated computer routes (§8.6) |
+| `14..63` | Reserved | Send zero and ignore unknown offers during intersection |
 
 **Grant scopes** (`u64`, bit positions)
 
@@ -552,7 +553,7 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | Offer | Core features | Profiles | Scope ceiling |
 |---|---|---|---:|
 | Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
-| Current desktop | `0x1ded` | `{1:2,2:19,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:4,12:1,13:16}` | 8191 |
+| Current desktop | `0x3ded` | `{1:2,2:19,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:4,12:1,13:16}` | 8191 |
 | Verified phone | `0x1120` | `{1:5,2:1,3:1,13:16}` | 15 |
 
 - *Desktop.* Clear bit 0 when compression is disabled (`0x1dec`). Set bit 9 only while a native QUIC link is available (`0x1fed` with compression).
@@ -956,6 +957,10 @@ Receipt  = {1: requestId, 2: owner, 3: payloadHash, 4: state, 5: acceptedAtMs,
             6: updatedAtMs, 7: expiresAtMs, 8?: queueEntryId, 9?: result,
             10?: outcome, 11: tag, 12: target, 13: snapshot (ReplayCursor)}
 ```
+
+**Message delivery.** Both viewers freeze the owner, target, request ID, creation time, delivery, content and attachment order before sending. The existing command tags distinguish receipt namespaces. A submit uses `turn.start` with a busy policy. A join sets key 25 on the same command. An exact `turn.steer` requires the expected turn and an explicit fallback. The fallback is an owner decision within that command. Queue-only commands retain `turn.queue`. Client recovery verifies the original target and payload digest by `command.receipt`, even after route replacement. It never issues a fresh start on a later turn.
+
+A computer route requires bit 13 at each hop for a join. The ordinary thread grants still apply. Staged resources also require THREADS_CORE 2 and blob write. A join carries no model change, access change, contact override, Factory admission or durable file layout. The verified device uses the established CONNECT 12 admission rules on each leg. The digest and old pending replies survive the field rename. A reserved work ID alone cannot acknowledge queue insertion. An accepted queue entry, confirmed backend dispatch, terminal answer and unknown outcome have distinct effects on the composer.
 
 **Desktop V1 durable file variant (THREADS_CORE v3).** Append optional true `durableFiles` to the turn.start target for both submit and lookup. Append a corresponding optional record to typedInput with key 1 optional zero-based text position and key 2 ordered kinds (1–8 entries, each file, sizedFile, image or namedImage). Supply exactly one committed turnInput ref per kind and at most one text item. Omitted text position requires empty input. An unnamed image uses resource name `image`. Only queue policy queue, optional model, clientUserMessageId and new_turn delivery are supported. No Factory or delegated target. Every hop requires mask 519, turn_control, durable_turn_requests_v1 and turn_input_blobs, including receipt reads. Select compatibility before staging for an older first hop or a different V1 input shape. Probe a routed v3 lookup before upload and refuse an unsupported onward link.
 
@@ -1555,7 +1560,7 @@ Offsets are multiples of 60 KiB, and only the last piece is shorter. `turn.start
 **Steering from a phone (CONNECT ≥12, verified phone ingress).** A reply can join the turn that is running. It adds no operation.
 
 * *Offer.* `thread.history` accepts field 7, `working: true`. The page then has field 5, a boolean that says whether a turn is running. Sub-agents and background tasks that outlive a turn do not count, because no turn is left to join.
-* *Request.* `turn.start` adds input field 25, `connectSteer: true`. The command hash covers it, and `queuePolicy` stays `queue`. The receipt, its lookup and its retention are those of any other `turn.start`.
+* *Request.* `turn.start` adds input field 25, `joinRunning: true` (formerly called `connectSteer`). The command hash covers it, and `queuePolicy` stays `queue`. The receipt, its lookup and its retention are those of any other `turn.start`.
 * *Meaning.* The reply enters the thread's queue in order. At the head it joins the running turn, or starts one if none runs. It therefore needs no expected turn, and a turn that ends on the way cannot lose it. Where the provider cannot steer, or while the turn compacts, it waits like a queued reply.
 * *Answer.* The owner waits up to 2 seconds for the running turn to take the reply. The receipt is then `dispatched` and names that turn. Otherwise it is `accepted` and names the queue entry.
 * *Versions.* Links between computers offer v12 or later. A caller never sends either field on a lower version, and the phone then queues every reply.

@@ -32,6 +32,7 @@ import { FederationServices } from "./federation-services";
 import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { deliverCommand, prepareCommand, threadCreation } from "@pwragent/federation/pwf3-client/commands";
+import { messageCommand, messageDecision, type Delivery } from "@pwragent/federation/pwf3-client/messages";
 import { CommandError, commandHash, type CommandReceiptStore } from "@pwragent/owner-core/pwf3-command-receipts";
 import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import { canonicalDurableSteerRequest, canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
@@ -2479,8 +2480,8 @@ function composerSettings(client: Client, request: Input<"startTurn">) {
   const { backend: _backend, threadId: _thread, queueEntryId: _queue, input: _input,
     acpRuntime, collaborationMode, messageOrigin: _origin, boundedStart: _bounded,
     factoryBuilderIsolation: _isolation, federationTarget: _target, delivery, ...settings } = pickFederatedStartTurnIngress(request, [], undefined);
-  // Computers steer with turn.steer. Never turn a steer into a queued turn.
-  if (delivery === "steer") unsupported();
+  // A join has its own admission rule. Callers must select it before projecting settings.
+  if (delivery === "steer") throw new CommandError(E.ERR_INVALID_REQUEST);
   const origin = request.messageOrigin;
   const mode = collaborationMode?.settings;
   const { developerInstructions, ...modeSettings } = mode ?? {};
@@ -2501,6 +2502,23 @@ function composerSettings(client: Client, request: Input<"startTurn">) {
       ...runtime, ...(configValues && { configValues: Object.entries(configValues).map(([key, value]) => ({ key, value })) }),
     } }),
   };
+}
+
+function startDelivery(client: Client, request: Input<"startTurn">,
+  contact?: ReturnType<typeof contactOrigin>): Extract<Delivery, { kind: "join" | "submit" }> {
+  if (request.delivery === "steer") {
+    const { mountCreatedThreads, ...settings } = composerSettings(client, { ...request, delivery: undefined });
+    if (contact || request.boundedStart || request.factoryBuilderIsolation || Object.values(settings).some(value => value !== undefined)) {
+      throw new CommandError(E.ERR_INVALID_REQUEST);
+    }
+    return { kind: "join", mountCreatedThreads };
+  }
+  return { kind: "submit", busy: request.boundedStart ? "reject" : "queue", settings: {
+    ...composerSettings(client, request),
+    ...(contact && { messagingOrigin: contact }),
+    ...(request.boundedStart && { boundedStart: request.boundedStart }),
+    ...(request.factoryBuilderIsolation && { factoryBuilderIsolation: request.factoryBuilderIsolation }),
+  } };
 }
 
 function steerRecovery(client: Client, request: Input<"steerTurn">) {
@@ -2772,11 +2790,10 @@ async function submitFiles(client: Client, submission: Input<"submitTurnRequest"
     const resources = await staged.upload(client.resources, client.peer, identity(request));
     try {
       client.fileSession?.();
-      const command: Dispatch = {
-        owner: client.peer, requestId: id, payloadHash: Buffer.from(payloadHash, "hex"),
-        createdAtMs: BigInt(createdAt), target: { ...identity(request), durableFiles: true },
-        tag: "turn.start", typedInput: { ...composerSettings(client, request), input: text, queuePolicy: "queue", resources, durableFiles },
-      };
+      const command = messageCommand({
+        owner: client.peer, requestId: id, createdAtMs: BigInt(createdAt), target: { ...identity(request), durableFiles: true },
+      }, { input: text, resources }, { kind: "submit", busy: "queue", settings: { ...composerSettings(client, request), durableFiles } });
+      command.payloadHash = Buffer.from(payloadHash, "hex");
       if (!saved) await client.digests.save(record, payloadHash, command);
       client.fileSession?.();
       return await client.command(command, deadline);
@@ -2834,13 +2851,9 @@ async function submitDurable(client: Client, submission: Durable) {
     ...identity(request), ...(callerScope === FACTORY_ADMISSION_CALLER_SCOPE && { factoryAdmission: true as const }),
   },
     ...(callerScope !== undefined && { callerScope }) };
-  const command: Dispatch = "expectedTurnId" in request
-    ? { ...key, tag: "turn.steer", typedInput: { input: item.text, expectedTurnId: request.expectedTurnId, fallback: "none" } }
-    : { ...key, tag: "turn.start", typedInput: {
-      ...composerSettings(client, request), input: item.text, queuePolicy: request.boundedStart ? "reject" : "queue",
-      ...(request.boundedStart && { boundedStart: request.boundedStart }),
-      ...(request.factoryBuilderIsolation && { factoryBuilderIsolation: request.factoryBuilderIsolation }),
-    } };
+  const command = "expectedTurnId" in request
+    ? messageCommand(key, { input: item.text }, { kind: "steer", expectedTurnId: request.expectedTurnId, fallback: "none" })
+    : messageCommand(key, { input: item.text }, startDelivery(client, request));
   try {
     const key = client.digests.key(command);
     const shared = command.tag === "turn.start" && callerScope === undefined;
@@ -3761,22 +3774,23 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const contact = messagingOrigin && { messagingOrigin };
     const signal = AbortSignal.timeout(expectedTurnId === undefined ? START_TURN_TIMEOUT_MS : 60000);
     const sender = this.localId?.();
-    const staged = await prepareDesktopTurnInput(request.input.map(item =>
-      sender && item.type === "text" ? { ...item, text: qualifyThreadUrlsInText(item.text, sender) } : item), this.roots(), signal);
     const threadTarget = identity(request);
     const target = {
       ...threadTarget,
       ...(expectedTurnId === undefined && messagingOrigin && client.threadsVersion >= 10 && { refusalReason: true as const }),
     };
     const base = { ...admission(client, requestId), target };
-    const command: Dispatch = expectedTurnId === undefined
-      ? { ...base, tag: "turn.start", typedInput: { ...composerSettings(client, replyTurn(request as Input<"startTurn">)), input: staged.input, queuePolicy: "queue", ...contact } }
-      : { ...base, tag: "turn.steer", typedInput: {
-        input: staged.input, expectedTurnId, ...steerRecovery(client, request as Input<"steerTurn">), ...contact,
+    const staged = await prepareDesktopTurnInput(request.input.map(item =>
+      sender && item.type === "text" ? { ...item, text: qualifyThreadUrlsInText(item.text, sender) } : item), this.roots(), signal);
+    const body = { input: staged.input };
+    const command = expectedTurnId === undefined
+      ? messageCommand(base, body, startDelivery(client, replyTurn(request as Input<"startTurn">), messagingOrigin))
+      : messageCommand(base, body, {
+        kind: "steer", expectedTurnId, ...steerRecovery(client, request as Input<"steerTurn">), ...contact,
         ...("delivery" in request && request.delivery && request.delivery !== "new_turn" && request.delivery !== "steer"
           && { delivery: request.delivery }),
         ...(request.mountCreatedThreads === false && { mountCreatedThreads: false }),
-      } };
+      });
     if (!staged.fingerprints.length) return client.command(command, signal);
     const upload = async () => {
       command.typedInput.resources = await staged.upload(client.resources, client.peer, threadTarget);
@@ -3807,7 +3821,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
 
   protected override nativeTurns(client: Client, _legacy: TurnEngine): TurnEngine {
     return {
-      start: request => this.nativeStart(client, request),
+      start: request => this.nativeStart(client, structuredClone(request)),
       submit: async input => {
         const request = structuredClone(input);
         const layout = client.fileSession && durableFileLayout(request);
@@ -3888,11 +3902,11 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     if (contact && result.outcome === "failed") {
       throw new Error("The machine that owns this thread refused the message. Check the thread's access there, then send the message again.");
     }
-    const turnId = result.tag === "turn.start" && result.result && "turnId" in result.result
-      ? result.result.turnId : undefined;
-    if (result.tag !== "turn.start" || result.outcome === "failed" || result.outcome === "cancelled"
-      || (!turnId && !(result.state === "accepted" && result.queueEntryId))) throw new Error("Turn submission was not confirmed.");
-    if (contact && !turnId && result.state === "accepted" && result.queueEntryId && result.target.refusalReason) {
+    if (result.tag !== "turn.start") throw new Error("Turn submission was not confirmed.");
+    const decision = messageDecision(result);
+    const turnId = "turnId" in decision ? decision.turnId : undefined;
+    if (!turnId && decision.kind !== "queued") throw new Error("Turn submission was not confirmed.");
+    if (contact && decision.kind === "queued" && result.target.refusalReason) {
       client.watchContactQueue(result);
     }
     return { backend: request.backend, threadId: request.threadId, turnId: turnId ?? "",
@@ -3902,6 +3916,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async steerTurn(request: Input<"steerTurn"> & { messageOrigin?: AppServerThreadMessageOrigin }): ReturnType<Backend["steerTurn"]> {
     const client = this.native();
     if (!client) return super.steerTurn(request);
+    request = structuredClone(request);
     const result = await this.submitInput(client, request, request.requestId, request.expectedTurnId).catch((error: unknown) => {
       throw request.messageOrigin?.kind === "messaging" ? contactRefusal(error, false) : error;
     });

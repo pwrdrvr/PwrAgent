@@ -7,6 +7,7 @@ import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { turnDispatch } from "../../../../../packages/federation/relay/viewer";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
+import { localEngine, ownerCapabilities } from "../app-server/owner-capabilities";
 import { replyConnect, type ConnectThreadOwner } from "../federation/connect-threads";
 import { bindOwnerTurnInbox } from "../federation/owner-turn-inbox";
 import { TurnInputViewers } from "../federation/turn-input-viewers";
@@ -31,6 +32,8 @@ function memoryStorage(): DurableTurnRequestStorage {
 /** What a test makes of each provider call. Nothing: it is taken at once. */
 interface Provider {
   before?: (call: "start" | "steer") => Promise<void>;
+  resolve?: () => void;
+  allowed?: () => boolean;
   /** Refuses input for now, or fails and leaves unknown what became of it. */
   refuses?: (call: "start" | "steer", text: string) => boolean | "throws";
   after?: (call: "start" | "steer", text: string) => Promise<void>;
@@ -66,7 +69,10 @@ async function owner(provider: Provider = {}) {
     return { threadId: params.threadId, turnId: params.expectedTurnId } as never;
   });
   const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore: createOverlayStoreMock() });
-  vi.spyOn(registry, "resolveThread").mockResolvedValue({} as never);
+  vi.spyOn(registry, "resolveThread").mockImplementation(async () => {
+    provider.resolve?.();
+    return {} as never;
+  });
   const submitTurn = registry.submitTurn.bind(registry);
   vi.spyOn(registry, "submitTurn").mockImplementation(async (...args) => {
     const result = await submitTurn(...args);
@@ -82,13 +88,16 @@ async function owner(provider: Provider = {}) {
     read: async () => ({}),
     replies: {
       ownerId: () => ownerId,
-      submit: (caller: string, request: SubmitDurableTurnRequest, digest: string) => service.submit(scope(caller), request, digest),
+      submit: (caller: string, request: SubmitDurableTurnRequest, digest: string, current: () => boolean) =>
+        localEngine(ownerId, ownerCapabilities(registry), undefined, { inbox: service, nativePayloadHash: digest, current })
+          .turns.submit({ ...request, callerScope: caller }),
       get: (caller: string, lookup: GetDurableTurnRequest) => service.get(scope(caller), lookup),
     },
   } as unknown as ConnectThreadOwner;
   const created = Date.now(), target = tuple(thread.threadId, thread.backend);
   const call = (method: "command.dispatch" | "command.receipt", params: ReturnType<typeof tuple>) =>
-    replyConnect(port, method, record(params), { owner: ownerId, receipts: "phone", allows: () => true }, new AbortController().signal);
+    replyConnect(port, method, record(params), { owner: ownerId, receipts: "phone", allows: provider.allowed ?? (() => true) },
+      new AbortController().signal);
   return {
     delivered,
     pause: (queueEntryId: string, paused = true) => registry.setQueuedTurnPaused({ queueEntryId, paused }),
@@ -412,4 +421,16 @@ it("answers every send and tells the truth about it while the provider answers l
     await fc.assert(fc.asyncProperty(fc.array(seam, { minLength: 4, maxLength: 20, size: "max" }), fc.scheduler(), interleave),
       { numRuns: Number(process.env.MBT_RUNS ?? 5) });
   } finally { vi.useRealTimers(); }
+});
+
+it("fences a phone join when access ends inside owner admission before the durable claim", async () => {
+  let granted = true;
+  const phone = await owner({ allowed: () => granted, resolve: () => { granted = false; } });
+  try {
+    await expect(phone.send(5, true)).rejects.toThrow();
+    expect(phone.delivered).toEqual([]);
+    expect(phone.entries()).toEqual([]);
+    granted = true;
+    await expect(phone.look(5)).rejects.toThrow();
+  } finally { await phone.close(); }
 });

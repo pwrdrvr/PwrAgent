@@ -1522,7 +1522,7 @@ function buildCommands() {
     connectImages: opt(array(row({ digest, mediaType: connectImageType }), maxConnectImages, 1)),
     messagingOrigin: opt(messagingOrigin),
     // CONNECT v12. Join the running turn, or start one when none runs.
-    connectSteer: opt(lit(true)),
+    joinRunning: opt(lit(true)),
   });
   const pushedFile = (sizeBytes: Schema<number>) => row({ path: text(4096, 1), sizeBytes, sha256: text(64, 64) });
   const receiveHandoff = command(2, Pwf3GrantScope.SCOPE_THREAD_MANAGE | Pwf3GrantScope.SCOPE_THREAD_OPERATE
@@ -2342,7 +2342,7 @@ export const dispatchKeys = /* @__PURE__ */ recordKeys(turnCommand.dispatch,
 export const lookupKeys = /* @__PURE__ */ recordKeys(turnCommand.lookup, "tag", "owner", "requestId", "target");
 const receiptKeys = /* @__PURE__ */ recordKeys(turnCommand.receipt, "requestId", "owner", "payloadHash", "target");
 export const todoReopenField = /* @__PURE__ */ recordKeys(commands["todo.resolve"].input, "reopen").reopen;
-export const turnKeys = /* @__PURE__ */ recordKeys(commands["turn.start"].input, "connectImages", "connectSteer");
+export const turnKeys = /* @__PURE__ */ recordKeys(commands["turn.start"].input, "connectImages", "joinRunning");
 export const historyKeys = /* @__PURE__ */ recordKeys(history, "images", "working", "pictures", "activity", "steps");
 export const activityField = /* @__PURE__ */ recordKeys(activityHistory, "activity").activity;
 export const stepsField = /* @__PURE__ */ recordKeys(stepHistory, "steps").steps;
@@ -2902,7 +2902,7 @@ function buildRegistry() {
         || "recoverNow" in v.typedInput || "compactDetails" in v.typedInput) return { profileVersion: 5 };
       if ("messagingOrigin" in v.typedInput) {
         if (["messageOrigin", "followUp", "executionMode", "approvalPolicy", "sandbox", "boundedStart", "factoryBuilderIsolation",
-          "durableFiles", "connectImages", "connectSteer"].some(key => key in v.typedInput)
+          "durableFiles", "connectImages", "joinRunning"].some(key => key in v.typedInput)
           // A steer that starts a turn would skip the access check of turn.start.
           || ("fallback" in v.typedInput && v.typedInput.fallback !== "none")
           || "factoryAdmission" in v.target || "durableFiles" in v.target) {
@@ -2915,11 +2915,11 @@ function buildRegistry() {
         };
       }
       const gate = turnGate(v.target);
-      if ("connectImages" in v.typedInput || "connectSteer" in v.typedInput) {
-        // Only a phone uploads this way. Another caller would name images
-        // that its owner never received. Computers steer with turn.steer.
+      if ("connectImages" in v.typedInput || "joinRunning" in v.typedInput) {
+        // Previous paired sessions authorize key 25 under CONNECT 12. Their
+        // staged images remain private to the authenticated device.
         if (gate || attached(v.typedInput)) throw new SchemaError("constraint", ["typedInput"], "one kind of attachment");
-        return { additionalProfiles: [[ProfileId.CONNECT, "connectSteer" in v.typedInput ? Connect.steer : Connect.images]] as const,
+        return { additionalProfiles: [[ProfileId.CONNECT, "joinRunning" in v.typedInput ? Connect.steer : Connect.images]] as const,
           requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client] };
       }
       // Only a phone asks this way. Another computer's request would dismiss
@@ -2950,7 +2950,7 @@ function buildRegistry() {
       };
     };
     const inputFloors: PhoneRoute["cases"] = tag === "turn.start" ? [
-      { has: turnKeys.connectSteer, version: Connect.steer },
+      { has: turnKeys.joinRunning, version: Connect.steer },
       { has: turnKeys.connectImages, version: Connect.images },
     ] : tag === "thread.create" ? [
       { after: lastPlainLaunchField, version: Connect.launch },
@@ -2963,7 +2963,18 @@ function buildRegistry() {
         within: dispatchKeys.typedInput,
         cases: [...inputFloors, { version: phoneVersion }],
       } : shared.phoneRoute,
-    }, v => {
+    }, (v, _navigation, features = CORE_NATIVE) => {
+      if ("joinRunning" in v.typedInput && !("connectImages" in v.typedInput) && (features & Feature.CORE_JOIN_RUNNING)) {
+        // No mode changes, attributed contacts, durable-file or Factory targets
+        // can turn a join into an ordinary queued start under different access.
+        if (v.typedInput.queuePolicy !== "queue" || turnGate(v.target) || "refusalReason" in v.target
+          || Object.keys(v.typedInput).some(k => !["input", "resources", "queuePolicy", "joinRunning", "mountCreatedThreads"].includes(k))) {
+          throw new SchemaError("constraint", ["typedInput"], "join without changes to turn settings");
+        }
+        return { coreFeatureBits: CORE_NATIVE | Feature.CORE_JOIN_RUNNING, ...attached(v.typedInput) && {
+          requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_BLOB_WRITE, additionalProfiles: [[2, 2]] as const,
+        } };
+      }
       const gate = dispatchGate(v);
       if (tag === "launchpad.materialize" && "pwragentOrigin" in v.typedInput) {
         if ("messageOrigin" in v.typedInput) throw new SchemaError("constraint", ["typedInput"], "one launch origin");
@@ -3253,6 +3264,7 @@ function resolveOperation(method: string, request: DetCbor, navigationVersion?: 
 
 export function validatePwf3Request(method: "command.dispatch", request: DetCbor): Dispatch;
 export function validatePwf3Request(method: "command.receipt", request: DetCbor): Lookup;
+export function validatePwf3Request(method: "command.dispatch" | "command.receipt", request: DetCbor): Dispatch | Lookup;
 export function validatePwf3Request(method: "domain.read", request: DetCbor): DomainRead;
 export function validatePwf3Request(method: "thread.describe", request: DetCbor): Infer<typeof describe>;
 export function validatePwf3Request(method: "thread.window", request: DetCbor): WindowRequest;
@@ -3354,7 +3366,7 @@ export function authorizePwf3Operation(
   if (!(support.coreFeatureBits & CORE_NATIVE)) return E.ERR_UNSUPPORTED_VERSION;
   let op: Operation;
   try {
-    op = resolveOperation(method, request);
+    op = resolveOperation(method, request, undefined, support.authenticatedConnectIngress ? undefined : support.coreFeatureBits);
   } catch (error) {
     if (error instanceof SchemaError) return E.ERR_INVALID_REQUEST;
     throw error;

@@ -132,9 +132,9 @@ it("translates direct and delegated replies and recovers each terminal result th
           acceptedAtMs: 17n, updatedAtMs: 38n, expiresAtMs: 9999n });
         expect(receipt.result).toEqual(steer ? { turnId: "turn-47" } : undefined);
         expect(receipt.queueEntryId).toBeUndefined();
-        expect(await lookupTurn(identity)(phone.viewer, via)).toEqual(receipt);
+        expect(await lookupTurn(identity, send.payloadHash)(phone.viewer, via)).toEqual(receipt);
       }
-      await expect(lookupTurn({ target, owner, requestId: requestId(97) })(phone.viewer, via)).rejects.toBeInstanceOf(ReadError);
+      await expect(lookupTurn({ target, owner, requestId: requestId(97) }, new Uint8Array(32))(phone.viewer, via)).rejects.toBeInstanceOf(ReadError);
     }
     expect(delivered).toHaveLength(6);
   } finally {
@@ -179,4 +179,60 @@ it("preserves every phone launch setting including explicit false and the enviro
   } });
   expect(connectCallVersion("command.dispatch", launch)).toBe(10);
   expect(connectCallVersion("command.dispatch", await createThreadDispatch("owner", "req", 456, "codex"))).toBe(7);
+});
+
+it.each([false, true])("follows a join by digest after a new selection, lost answer and replacement, routed %s", async routed => {
+  const graph = await topology();
+  const { gateway, owners: [first, other], reads } = graph;
+  const owner = routed ? first! : gateway;
+  const remote = routed ? owner.id : undefined;
+  const connect = async (peer: typeof gateway) => {
+    gateway.grants.set(peer.id, 7);
+    peer.grants.set(gateway.id, 7);
+    const connection = await link(gateway, peer, 12);
+    graph.refresh();
+    return connection;
+  };
+  let original = await connect(first!);
+  const sibling = await connect(other!);
+  let phone = await connectPhone(gateway, reads, 15n);
+  const old = phone;
+  const requestId = "10000000-0000-4000-8000-000000000001";
+  const target = { threadId: thread.id, backend: thread.backend };
+  const identity = { owner: owner.id, target, requestId };
+  const decision = vi.spyOn(owner.owner.replies!, "submit");
+  try {
+    const send = await prepareTurn({ ...identity, created: Date.now(), text: "original", steer: true });
+    // Drop only the final response to the viewer. The owner has run.
+    await expect(send({ async read(method, params, via) {
+      const reply = await old.viewer.read(method, params, via);
+      expect(reply.get(4)).toBe("dispatched");
+      throw new ReadError(WireErrorCode.ERR_PEER_DISCONNECTED);
+    } }, remote)).rejects.toMatchObject({ code: WireErrorCode.ERR_PEER_DISCONNECTED });
+    expect(decision).toHaveBeenCalledOnce();
+    expect(decision.mock.calls[0]![1].request.delivery).toBe("steer");
+    const hash = send.payloadHash.slice();
+    // No receipt at an unrelated owner with the same conversation ID.
+    await expect(lookupTurn({ ...identity, owner: other!.id }, hash)(phone.viewer, other!.id))
+      .rejects.toMatchObject({ code: WireErrorCode.ERR_RESOURCE_NOT_FOUND });
+    if (routed) {
+      original.close();
+      original = await connect(first!);
+      expect(phone.session.signal.aborted).toBe(false);
+    } else {
+      phone.close();
+      phone = await connectPhone(gateway, reads, 15n, old.user);
+    }
+    const check = lookupTurn(identity, hash);
+    hash.fill(0);
+    const proof = await check(phone.viewer, remote);
+    expect(proof).toMatchObject({ ...identity, payloadHash: send.payloadHash, result: { turnId: "turn" } });
+    expect(decision).toHaveBeenCalledOnce();
+    expect(other!.submitted).toEqual([]);
+    expect(owner.submitted).toEqual(["original"]);
+  } finally {
+    phone.close();
+    original.close();
+    sibling.close();
+  }
 });

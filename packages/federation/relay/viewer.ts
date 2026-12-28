@@ -4,13 +4,14 @@ import {
   type DetCbor,
 } from "@pwragent/shared/contracts/pwf3";
 import {
-  commands, commandSchemas, connectImagePiece, connectImageScopes, connectImageType, dispatchHashInput, dispatchKeys, lookupKeys,
+  commands, commandSchemas, connectImagePiece, connectImageScopes, connectImageType, dispatchKeys, lookupKeys,
   replayCursor, replayDecision, reset, sessionRole,
   turnCommand, validatePwf3Request, validatePwf3Response, validatePwf3StreamItem, type ConnectImageType, type ReplayCursor,
 } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import { backend as nativeBackend } from "@pwragent/shared/contracts/pwf3-navigation-fields";
 import { deliverCommand, prepareCommand, threadCreation, type CommandAnswer, type Foreground } from "../src/pwf3-client/commands";
+import { messageCommand } from "../src/pwf3-client/messages";
 import { codexSpeedSettings, type CodexSpeed } from "@pwragent/shared/codex-speed";
 import { windowThread, windowRequest, windowReply } from "@pwragent/shared/contracts/pwf3-history-window";
 import type { HistoryFocus, SavedText, ViewerHistory, VerifiedWindow } from "../src/pwf3-client/history";
@@ -162,50 +163,46 @@ type TurnMethod = "command.dispatch" | "command.receipt";
 type TurnReader = { read(method: TurnMethod, params: Fields, remote?: string): Promise<Fields> };
 export type TurnReceipt = Infer<typeof turnCommand.receipt>;
 
-async function encodeTurn({ owner, target, requestId, created, text, images, steer }: PhoneTurn) {
+async function prepareReplyCommand({ owner, target, requestId, created, text, images, steer }: PhoneTurn) {
   check(Number.isSafeInteger(created));
-  // Own the target and each digest before hashing. A caller can reuse a
-  // backing buffer both during the digest await and before sending.
-  const typedInput: TurnDispatch["typedInput"] = {
-    input: text, queuePolicy: "queue",
-    ...(images?.length && { connectImages: images.map(({ digest, type }) => {
+  return prepareCommand(messageCommand({ owner, target, requestId, createdAtMs: BigInt(created) }, {
+    input: text, previousImages: images?.map(({ digest, type }) => {
       check(digest instanceof Uint8Array);
       return { digest: new Uint8Array(digest), mediaType: type };
-    }) }),
-    ...(steer && { connectSteer: true }),
-  };
-  const payload = { tag: "turn.start" as const, owner, target: { ...target }, typedInput };
-  const payloadHash = await digest(encodeBytes(dispatchHashInput(payload)));
-  return fields(encodeValue(turnCommand.dispatch, { ...payload, requestId, createdAtMs: BigInt(created), payloadHash }));
+    }),
+  }, steer ? { kind: "join" } : { kind: "submit", busy: "queue" }));
 }
 
-// A prepared call holds its exact request across the transport await. Validate
-// identity, hash (dispatch only), target and lifecycle before exposing a result.
-function bindTurn(method: TurnMethod, params: Fields) {
+// The caller can move to another thread or lose the route while awaiting a
+// result. Never accept a different command's receipt, including on recovery.
+function bindTurn(method: TurnMethod, params: Fields, digest: Uint8Array) {
+  const expected = digest.slice();
   return async (viewer: TurnReader, remote?: string): Promise<TurnReceipt> => {
     const response = await viewer.read(method, structuredClone(params), remote);
     const receipt = validatePwf3Response(method, params, response);
-    check(receipt.tag === "turn.start");
+    check(receipt.tag === "turn.start" && expected.length === 32 && expected.every((b, i) => receipt.payloadHash[i] === b));
     return receipt;
   };
 }
 
 /** Keep the send separate so a viewer can recheck its session after hashing. */
 export async function prepareTurn(input: PhoneTurn) {
-  return bindTurn("command.dispatch", await encodeTurn(input));
+  const request = await prepareReplyCommand(input);
+  const send = bindTurn("command.dispatch", fields(encodeValue(turnCommand.dispatch, request)), request.payloadHash);
+  return Object.assign(send, { payloadHash: request.payloadHash.slice() });
 }
 
-export function lookupTurn({ owner, requestId, target }: TurnIdentity) {
-  return bindTurn("command.receipt", fields(encodeValue(turnCommand.lookup, { tag: "turn.start", owner, requestId, target })));
+export function lookupTurn({ owner, requestId, target }: TurnIdentity, payloadHash: Uint8Array) {
+  return bindTurn("command.receipt", fields(encodeValue(turnCommand.lookup, { tag: "turn.start", owner, requestId, target })), payloadHash);
 }
 
 /** Wire fixtures also exercise the expanded form a CBOR reader hands to the owner. */
 export async function turnDispatch(owner: string, target: Fields, id: string, created: number, text: string,
   images: readonly WireImage[] = [], steer = false) {
-  const params = await encodeTurn({
+  const params = fields(encodeValue(turnCommand.dispatch, await prepareReplyCommand({
     owner, target: decodeValue(commands["turn.start"].target, target), requestId: id, created, text, steer,
     images: images.map(({ digest, type }) => ({ digest, type: decodeValue(connectImageType, type) })),
-  });
+  })));
   return params.set(dispatchKeys.createdAtMs, created);
 }
 

@@ -746,9 +746,10 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
         }
       };
       const { queuePolicy, input: _text, resources: _refs, messageOrigin: claimed, messagingOrigin, mountCreatedThreads: _mount,
-        acpRuntime, clearDeveloperInstructions, collaborationMode, ...rest } = message;
+        acpRuntime, clearDeveloperInstructions, collaborationMode, joinRunning, ...rest } = message;
       const settings = {
         ...rest,
+        ...(joinRunning && { delivery: "steer" as const }),
         ...(collaborationMode && { collaborationMode: clearDeveloperInstructions ? {
           mode: collaborationMode.mode, settings: { ...collaborationMode.settings, developerInstructions: null },
         } : collaborationMode }),
@@ -837,7 +838,8 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
           ...target, messageOrigin, input: request.input, origin, queueEntryId: work.workId,
         }, turnInputSource));
         return queued.status === "queued"
-          ? { state: "accepted", result: { turnId: "", disposition: "queued", queueEntryId: queued.entry.id } }
+          // The queue ID is the provisional turn identity, as in local queue admission.
+          ? { state: "accepted", result: { turnId: queued.entry.id, disposition: "queued", queueEntryId: queued.entry.id } }
           : { state: "dispatched", result: { turnId: queued.turnId, disposition: "started" } };
       }
     },

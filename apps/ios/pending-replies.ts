@@ -5,6 +5,8 @@ export type Pending = {
   id: string; created: number; text: string; images?: StoredImage[]; thread: Thread; device: string; host: string;
   /** Join the running turn instead of waiting for one of its own. */
   steer?: true;
+  /** Previous receipts can reconstruct this from the stored text, images and delivery. */
+  payloadHash?: string;
 };
 
 // Vault.write bounds each Keychain item by its encoded byte count.

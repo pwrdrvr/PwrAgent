@@ -91,7 +91,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
     replies: {
       ownerId: () => runtime.localFederationInstanceId(),
       get: (scope, lookup) => runtime.getDurableTurnRequest(scope, lookup),
-      submit: (scope, request, digest) => runtime.submitDurableTurnRequest(scope, request, undefined, digest),
+      submit: (scope, request, digest, current) => runtime.submitDurableTurnRequest(scope, request, undefined, digest, current),
     },
     images: {
       // The composer's rule: a model or agent has to say it cannot see images.

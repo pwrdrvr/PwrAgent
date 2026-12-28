@@ -155,6 +155,8 @@ it("keeps creation and receipt recovery in the portable operation package", () =
     const source = read(file);
     expect(source).toContain("deliverCommand(");
     expect(source).toContain("threadCreation(");
+    expect(source).toContain("messageCommand(");
+    expect(source).not.toMatch(/tag: "turn\.(?:start|steer|queue)"(?: as const)?, typedInput:/);
     expect(source).not.toMatch(/(?:tuple|commandDispatch)\("thread\.create"/);
   }
   expect(read("apps/ios/client.ts")).not.toMatch(/\.read\("command\.(dispatch|receipt)"/);

@@ -15,7 +15,7 @@ export const {
   pictures: connectPictureVersion, activity: connectActivityVersion, voice: connectVoiceVersion, reopen: connectReopenVersion,
 } = Pwf3ConnectVersion;
 export const connectNavigationVersion = PWF3_CONNECT_NAVIGATION_VERSION;
-export const { connectSteer: turnSteerField, connectImages: turnImagesField } = turnKeys;
+export const { joinRunning: turnSteerField, connectImages: turnImagesField } = turnKeys;
 export const {
   working: historyWorkingField, images: historyImagesField, pictures: historyPicturesField,
   activity: historyActivityField, steps: historyStepsField,

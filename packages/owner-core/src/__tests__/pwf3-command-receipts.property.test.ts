@@ -486,3 +486,25 @@ it("never fails, repeats or misreports a creation while retries and restarts rac
     fc.array(fc.constantFrom<LaunchStep>("dispatch", "lookup", "restart", "step"), { maxLength: 12, size: "max" }), replayLaunch),
   { numRuns: Number(process.env.MBT_RUNS ?? 5) });
 });
+
+it("publishes a start queue identity only after the owner confirms enqueue, including crash recovery", async () => {
+  const f = fixture("accepted");
+  const request: Dispatch = { ...await command(), tag: "turn.start", typedInput: { input: "join", joinRunning: true, queuePolicy: "queue" } };
+  request.payloadHash = await commandHash(request, encode);
+  const key = { ...lookup, tag: "turn.start" as const };
+  const enqueue = vi.fn(async (_work: CommandWork) => ({ state: "accepted" } as const));
+  await expect(f.engine.dispatch(caller, request, enqueue)).rejects.toThrow("crash after commit");
+  expect(enqueue).not.toHaveBeenCalled();
+  const reopened = f.restart();
+  const saved = [...f.rows.values()][0]!;
+  expect(f.events[0]?.queueEntryId).toBeUndefined();
+  // A previous binary wrote its internal work ID on initial acceptance.
+  saved.receipt.queueEntryId = saved.workId;
+  const admission = reopened.lookup(caller, key);
+  expect(admission.state).toBe("accepted");
+  expect(admission.queueEntryId).toBeUndefined();
+  const queued = await reopened.dispatch(caller, request, enqueue);
+  expect(enqueue).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ workId: saved.workId }), request);
+  expect(queued).toMatchObject({ state: "accepted", queueEntryId: saved.workId });
+  expect(reopened.lookup(caller, key).queueEntryId).toBe(saved.workId);
+});

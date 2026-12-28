@@ -134,7 +134,8 @@ export function decodeNativeRequest(session: Session, direction: Direction, meth
     if (connect) return connect;
     const navigationVersion = wireRoute === undefined ? session.profiles?.get(1) : undefined;
     const threadsVersion = session.profiles?.get(Pwf3ProfileId.THREADS_CORE) ?? 0;
-    const operation = family(method)?.resolve(params, navigationVersion);
+    const operation = family(method)?.resolve(params, navigationVersion,
+      session.authenticatedConnectIngress ? undefined : session.features);
     if (operation?.lane !== 2) return failure(E.ERR_INVALID_REQUEST);
     if (wireRoute !== undefined && (operation.requiresConnectIngress || operation.requiresConnectOwner)) return failure(E.ERR_SCOPE_DENIED);
     const route = wireRoute !== undefined && domainMethod(method) ? decodeValue(routeSchema, wireRoute) : undefined;

@@ -3,7 +3,7 @@ import { ThreadNamingLifecycle } from "@pwragent/owner-core/thread-naming-lifecy
 import type { RenameThreadRequest } from "@pwragent/shared/contracts/normalized-app-server";
 import { createHash } from "node:crypto";
 import { expect, it, vi } from "vitest";
-import { canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
+import { canonicalDurableSteerRequest, canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
 import { DURABLE_TURN_REQUEST_RETENTION_MS, durableFederationCallerScope } from "@pwragent/shared/contracts/durable-turn-requests";
 import { measureSqliteWrites } from "@pwragent/sqlite-storage/sqlite-write-metrics";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
@@ -554,5 +554,42 @@ it.each([false, true])("recovers a created thread across a route switch with one
   expect(owner.desktop.registry.startThread).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
     backend: "codex", executionMode: "auto", reasoningEffort: "high", rejectExecutionModePromotion: true,
   }));
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("answers an exact steer after turn change and link loss by the original lookup alone, routed %s", async routed => {
+  const graph = await network(routed);
+  const { first, last, owner, backend, methods, submitTurn, legacy } = graph;
+  const replacement = await graph.alternate("backup");
+  const steer = vi.spyOn(owner.desktop.registry, "steerTurn");
+  const clientRequest = { version: 1 as const, createdAt: Date.now(), id: requestId, payloadHash: "" };
+  const request = { ...thread, input: [{ type: "text" as const, text: "original" }], expectedTurnId: "active" };
+  const submission = { request, clientRequest };
+  clientRequest.payloadHash = createHash("sha256").update(canonicalDurableSteerRequest("owner", submission)).digest("hex");
+  const held = first.holdReply();
+  const pending = backend.submitSteerRequest(submission);
+  const deliver = await held;
+  expect(steer).toHaveBeenCalledOnce();
+  // The viewer owns a different thread with the same backend and ID.
+  const localSteer = vi.spyOn(graph.viewer.desktop.registry, "steerTurn");
+  expect(graph.viewer.desktop.registry.getActiveTurnForThread(thread)).toMatchObject({ turnId: "active" });
+  request.expectedTurnId = "next";
+  request.input[0]!.text = "different";
+  Object.assign(owner.desktop.registry, { getActiveTurnForThread: () => ({ turnId: "next" }) });
+  replacement.select();
+  first.disconnect();
+  last.disconnect();
+  const receipt = await pending;
+  deliver();
+  expect(receipt).toMatchObject({ id: requestId, payloadHash: clientRequest.payloadHash,
+    result: { disposition: "steered", turnId: "active" } });
+  expect(steer).toHaveBeenCalledOnce();
+  expect(submitTurn).not.toHaveBeenCalled();
+  expect(localSteer).not.toHaveBeenCalled();
+  expect(methods.filter(m => m === "command.dispatch")).toHaveLength(routed ? 2 : 1);
+  expect(methods.filter(m => m === "command.receipt")).toHaveLength(2);
+  await expect(graph.openBackend().getSteerRequest({ ...thread, id: requestId })).resolves.toMatchObject({
+    nativePayloadHash: receipt.nativePayloadHash, payloadHash: clientRequest.payloadHash, result: { turnId: "active" },
+  });
   expect(legacy).not.toHaveBeenCalled();
 });
