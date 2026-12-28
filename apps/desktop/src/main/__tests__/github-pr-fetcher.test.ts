@@ -1181,6 +1181,25 @@ describe("a merge GitHub answers with a 5xx", () => {
     }), { numRuns: 10 });
   });
 
+  it("reads the state before reporting a merge whose connection was lost", async () => {
+    // GitHub can merge and then lose the connection, so gh's error alone never proves the merge failed.
+    const reasons = ["EOF", "read tcp 10.0.0.2:50000->140.82.114.5:443: read: connection reset by peer", "net/http: TLS handshake timeout",
+      "dial tcp: lookup api.github.com: no such host", "context deadline exceeded (Client.Timeout exceeded while awaiting headers)"];
+    const lines = [...reasons.map((reason) => `Post "https://api.github.com/graphql": ${reason}`), "error connecting to api.github.com"];
+    await fc.assert(fc.asyncProperty(fc.constantFrom(...lines), afterwards, async (line, state) => {
+      const merges: string[][] = [];
+      const merge = fetcherFor(line, state, merges).mergePullRequest({ pullRequest: url, method: "squash" });
+      if (state === "MERGED") {
+        await expect(merge).resolves.toMatchObject({ mergedUrl: url });
+      } else {
+        await expect(merge).rejects.toThrow(state === "OPEN"
+          ? /^The connection to GitHub was lost while merging #3631, and it had not merged when checked/
+          : /^The connection to GitHub was lost while merging #3631, and its state could not be checked/);
+      }
+      expect(merges).toHaveLength(1);
+    }), { numRuns: 40 });
+  });
+
   it("reports the failure once the state read passes its deadline", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
