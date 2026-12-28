@@ -124,8 +124,30 @@ An activity with 100,000 details permitted only a count lookup.
 charges serialized provider positions. The index is memory-only and bounds
 both bytes and entry counts. These counters exclude JS object overhead and
 the provider's own storage. A source call in this test is one replay lookup.
-It says nothing about encoded network bytes. Keep the encrypted probe above
-as a separate control until viewers negotiate the window.
+Use the encrypted viewport probe above to measure network bytes separately.
+
+## A busy Codex owner
+
+Run the following with a CPU checkout to count individual App Server calls
+through the production Codex client and a controlled transport.
+
+```sh
+PWRAGENT_MEASURE_HISTORY=1 pnpm exec vitest run --config vitest.workspace.mts \
+  --maxWorkers=2 codex-client.test.ts -t 'bounds Codex RPCs'
+```
+
+The fixture starts with 1,024 messages in one live turn and adds 256 after
+each provider page is captured, before returning it to the owner. Each
+message contains 16 KiB. On both direct and routed links, two attempts
+issue two descending turn queries without items and two queries for the
+newest 16 items. The first screen ends at message 1,791. After the burst,
+one more query pair brings the screen to message 2,047. The first read
+never claims the later completions. The fixture tests ordering and work
+counts. It cannot measure the latency of a running App Server.
+
+Run `pwf3-history-busy.test.ts` for the same race on the original history
+operation, including simultaneous windows with different turn limits and
+the cases where the owner must refuse the read.
 
 ## Provider observations
 

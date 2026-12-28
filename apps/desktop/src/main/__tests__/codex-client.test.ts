@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { buildAgentMemoryContext } from "@pwragent/shared/contracts/agent-memory";
 import {
   buildProviderResponseBlockEntry,
@@ -8077,6 +8078,61 @@ describe("CodexAppServerClient", () => {
 
     await client.close();
   });
+
+  it.runIf(process.env.PWRAGENT_MEASURE_HISTORY === "1").each([false, true])(
+    "bounds Codex RPCs when completions overtake every provider response (routed %s)", async routed => {
+      const { network } = await import("./helpers/pwf3-desktop-network");
+      const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+      const { owner, backend, methods } = await network(routed);
+      const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
+      vi.mocked(owner.desktop.registry.readHistoryTail).mockImplementation(request => client.readHistoryTail(request));
+      const view = { backend: "codex", threadId: "t", readReason: "thread-view", display: {
+        resource: "transcript", deferActivityDetails: true, deferReasoningBodies: true,
+      } } as const;
+      const turn = { id: "active", items: [], itemsView: "notLoaded", status: "inProgress" };
+      const message = (i: number) => ({ type: "agentMessage", id: "m" + i, text: String(i).padEnd(16384, "x") });
+      const items = Array.from({ length: 1024 }, (_, i) => message(i));
+      const pair = ["thread/turns/list", "thread/items/list"];
+      const calls: string[] = [];
+      let burst = 256;
+      try {
+        await client.listModels();
+        const transport = MockTransport.instances.at(-1)!;
+        transport.respond = (method, params) => {
+          calls.push(method);
+          if (calls.length > 6) throw new Error("Busy read exceeded both attempts and the follow-up read");
+          if (!pair.includes(method)) return undefined;
+          const turns = method === "thread/turns/list";
+          if (turns) expect(params).toEqual({ threadId: "t", limit: 1, sortDirection: "desc", itemsView: "notLoaded" });
+          else expect(params).toEqual({ threadId: "t", turnId: turn.id, limit: 16, sortDirection: "desc",
+            deferOutput: { commandExecution: true } });
+          // Freeze the provider page before notifying the owner. No read sees a quiet interval.
+          const result = turns ? { data: [turn], nextCursor: null } : {
+            data: items.slice(-16).reverse().map(item => ({ turnId: turn.id, item })), nextCursor: "older",
+          };
+          for (let i = 0; i < burst; i++) {
+            const item = message(items.length);
+            items.push(item);
+            const notification = { method: "item/completed", params: { threadId: "t", turnId: turn.id, item } };
+            for (const notify of owner.listeners) void notify({ backend: "codex", notification } as AgentEvent);
+          }
+          return { result };
+        };
+        const page = await backend.readThread(view);
+        expect(calls).toEqual([...pair, ...pair]);
+        const cut = 1024 + 3 * burst;
+        const lastScreen = (end: number) => items.slice(end - 6, end).map(item => item.id);
+        expect(page.replay.entries.map(entry => entry.id)).toEqual(lastScreen(cut));
+        burst = 0;
+        const fresh = await backend.readThread(view);
+        expect(fresh.replay.entries.map(entry => entry.id)).toEqual(lastScreen(items.length));
+        expect(calls.slice(4)).toEqual(pair);
+        expect(methods).not.toContain("thread.history");
+      } finally {
+        await client.close();
+      }
+    },
+  );
 
   it("serves only the empty head while a local start is waiting for its first turn", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
