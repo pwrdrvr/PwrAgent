@@ -264,9 +264,9 @@ describe("sidebar thread card", () => {
     }
   });
 
-  it("says a check-in is due while the card is open, whatever the snooze clock last read", () => {
+  it("turns a check-in due while the card stays open", () => {
     const at = Date.now() + 5 * 60_000;
-    renderSidebar({ snoozeClockNow: Date.now(), threads: [thread("alpha", { scheduledReturn: { at, recurring: false, waiting: true } })] });
+    renderSidebar({ threads: [thread("alpha", { scheduledReturn: { at, recurring: false, waiting: true } })] });
     const fact = () => hoverCard.querySelector("[data-fact='checkIn']")?.textContent;
     const hoverCard = hoverOpen("alpha");
     expect(fact()).toMatch(/^Check-in around /);

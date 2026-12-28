@@ -1604,6 +1604,8 @@
   flex: 0 0 auto;
   align-items: center;
   margin-right: 4px;
+  /* The title's line box has a 2px descender pad: the status mark's nudge. */
+  translate: 0 -1px;
   color: var(--text-secondary);
   pointer-events: auto;
 }
