@@ -54,7 +54,7 @@ import {
   extractThreadWorkProgress,
   resolveHeldValue,
 } from "./thread-row-work-progress";
-import { folderListTruncated } from "../thread-detail/thread-info";
+import { folderListTruncated, threadCheckIn } from "../thread-detail/thread-info";
 
 const NO_WAITS: OperatorWait[] = [];
 
@@ -278,6 +278,7 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
   const dependencyTooltipText = dependency
     ? openContinueAfter ? `${dependency.tooltip}\nClick to manage` : dependency.tooltip
     : "";
+  const checkIn = threadCheckIn(thread);
   const openItemCount = openTodos.length + waits.length;
   // With one wait and no cards, the wait chip already names the only open
   // item. The count chip would repeat it, so the wait chip carries the item's
@@ -665,6 +666,23 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
             <ContinueAfterIcon size={12} />
           </span>
           <span className="thread-row__chip-label">{dependency.label}</span>
+        </span>
+      ) : null}
+
+      {/* The agent's own timer. "Scheduled" above is a message waiting to send. */}
+      {checkIn ? (
+        <span
+          aria-label={checkIn.detail}
+          role="img"
+          className="thread-row__chip thread-row__chip--check-in thread-row__chip--persistent"
+          data-card-fact="checkIn"
+          onMouseEnter={(event) => showCardFactTooltip(event, () => checkIn.detail)}
+          onMouseLeave={leaveTooltip}
+        >
+          <span aria-hidden="true" className="thread-row__chip-icon">
+            <ClockIcon size={12} />
+          </span>
+          <span className="thread-row__chip-label">{checkIn.label}</span>
         </span>
       ) : null}
 

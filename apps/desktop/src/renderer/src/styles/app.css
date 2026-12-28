@@ -10392,7 +10392,9 @@ button.stack-display__thread,
   font-weight: 700;
 }
 
-/* An actively snoozed thread's wake time readout. */
+/* When an agent's own timer resumes the thread, and an actively snoozed
+   thread's wake time. Neutral: both are waits that end by themselves. */
+.thread-row__chip--check-in,
 .thread-row__chip--snoozed {
   border: 1px solid var(--border-subtle);
   background: transparent;
@@ -10401,6 +10403,7 @@ button.stack-display__thread,
   font-weight: 600;
 }
 
+.thread-row__chip--check-in .thread-row__chip-icon,
 .thread-row__chip--snoozed .thread-row__chip-icon {
   color: var(--text-muted);
 }

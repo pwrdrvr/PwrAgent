@@ -62,14 +62,38 @@ it("leaves the owner's running-command flag to the scanner during a turn", () =>
   expect(screen.queryByRole("img", { name: "Agent command running" })).toBeNull();
 });
 
-it("puts the owner's return time in the existing time lane without hiding the actions", () => {
-  const at = new Date(2026, 11, 26, 22, 4).getTime();
+it("shows the owner's return time as a chip and keeps the last update in the time lane", () => {
+  const at = new Date().setHours(22, 4, 0, 0);
   renderRow({ row: {
     source: "acp:antigravity", threadStatus: "active", scheduledReturn: { at, recurring: false, waiting: true },
   } });
   expect(screen.queryByRole("img", { name: "Thinking" })).toBeNull();
   const time = new Date(at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
-  const clock = screen.getByRole("img", { name: `Check-in scheduled around ${time}` });
-  expect(clock.closest(".thread-row__time-lane")).toHaveTextContent(time);
+  const clock = screen.getByRole("img", { name: `Check-in around ${time}` });
+  expect(clock.closest(".thread-row__chips")).not.toBeNull();
+  expect(clock).toHaveTextContent(`Check-in ${time}`);
+  expect(clock).toHaveClass("thread-row__chip--persistent");
+  expect(document.querySelector(".thread-row__time-lane")).not.toHaveTextContent(time);
   expect(screen.getByRole("button", { name: "Open thread actions" })).toBeInTheDocument();
+});
+
+it.each([
+  [{ recurring: false, waiting: false }, "Check-in scheduled"],
+  [{ recurring: true, waiting: false }, "Recurring check-in scheduled"],
+])("names a check-in without a time (%o)", (scheduledReturn, name) => {
+  renderRow({ row: { source: "acp:antigravity", scheduledReturn } });
+  expect(screen.getByRole("img", { name })).toHaveClass("thread-row__chip--check-in");
+});
+
+it("shows no check-in for a peer that is not connected", () => {
+  renderRow({ row: {
+    source: "acp:antigravity",
+    scheduledReturn: { at: Date.now() + 60_000, recurring: false, waiting: true },
+    federation: {
+      ref: { backend: "acp:antigravity", threadId: "remote", target: { scope: "remote", instanceId: "peer" } },
+      instanceLabel: "Studio Mac",
+      peerStatus: "disconnected",
+    },
+  } });
+  expect(document.querySelector(".thread-row__chip--check-in")).toBeNull();
 });

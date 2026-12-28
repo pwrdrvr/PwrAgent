@@ -22,6 +22,7 @@ import {
   type BindingCardFact,
 } from "../../lib/messaging-binding-display";
 import { getThreadNamedBranch, getThreadPrimaryDirectory } from "../../lib/subthread-launchpads";
+import { formatTranscriptTime } from "../../lib/transcript-time";
 import { resolveThreadLeadPr } from "../stacks/stack-pr-data";
 export { readThreadInfoRow } from "../../lib/thread-link-rows";
 
@@ -255,6 +256,8 @@ export type ThreadInfoRowFacts = {
   };
   /** The thread's next message waits to send, or is held for the operator. */
   queue?: ThreadQueuedMessageState;
+  /** The agent set a timer to resume its own work. */
+  checkIn?: string;
   /** This window's composer holds text not yet sent. */
   draft?: boolean;
   /**
@@ -286,6 +289,7 @@ export type ThreadInfoFact =
   | "moved"
   | "continueAfter"
   | "queue"
+  | "checkIn"
   | "draft"
   | "woke";
 
@@ -300,6 +304,27 @@ export type ThreadInfoContext = NonNullable<NavigationThreadSummary["contextWind
   /** Compaction threshold as a percent of the effective window, when an auto-compaction rule applies. */
   compactAtPercent?: number;
 };
+
+/**
+ * When the agent's own timer resumes the thread: the row chip's text, and the
+ * full phrase for its name, its tooltip and the row's card. A peer that is not
+ * connected cannot vouch for its timer, so its rows show none.
+ */
+export function threadCheckIn(
+  thread: Pick<NavigationThreadSummary, "federation" | "scheduledReturn">,
+  now = Date.now(),
+): { label: string; detail: string } | undefined {
+  const scheduled = thread.scheduledReturn;
+  const peerStatus = thread.federation?.peerStatus;
+  if (!scheduled || (peerStatus && peerStatus !== "connected")) return undefined;
+  if (scheduled.at !== undefined) {
+    const time = formatTranscriptTime(scheduled.at, now);
+    return { label: `Check-in ${time}`, detail: `Check-in around ${time}` };
+  }
+  return scheduled.recurring
+    ? { label: "Recurring check-in", detail: "Recurring check-in scheduled" }
+    : { label: "Check-in", detail: "Check-in scheduled" };
+}
 
 export function threadInfoRowFacts(
   thread: NavigationThreadSummary,
@@ -342,6 +367,7 @@ export function threadInfoRowFacts(
   const upstreamBehind = !landedPr && git?.upstreamBranch ? git.upstreamBehindCommitCount ?? 0 : 0;
   const unpushed = landedPr ? 0 : (git?.unpushedCommits ?? 0);
   const detached = (thread.observedGitBranch?.trim() || thread.gitBranch?.trim()) === "HEAD";
+  const checkIn = threadCheckIn(thread);
   const model = thread.model
     ? [thread.model, thread.reasoningEffort, thread.fastMode ? "Fast" : undefined].filter(Boolean).join(" · ")
     : undefined;
@@ -399,6 +425,7 @@ export function threadInfoRowFacts(
       ? { movedTo: thread.lock.continuation.instanceLabel?.trim() || "another machine" }
       : {}),
     ...(options.queue ? { queue: options.queue } : {}),
+    ...(checkIn ? { checkIn: checkIn.detail } : {}),
     ...(options.draft ? { draft: true } : {}),
     ...(options.commandRunning ? { commandRunning: true } : {}),
   };

@@ -20,7 +20,7 @@ import {
 } from "@pwragent/shared/contracts/navigation";
 import { messagingUnbindOffered } from "@pwragent/shared/contracts/messaging-binding-revoke";
 import { isKeptAtTopThread } from "@pwragent/shared/thread-pins";
-import { ClockIcon, DraftIcon, LockIcon, MoreVerticalIcon, PinIcon, SmileyIcon } from "../../icons";
+import { DraftIcon, LockIcon, MoreVerticalIcon, PinIcon, SmileyIcon } from "../../icons";
 import { InstanceGlyph } from "../federation/InstanceGlyph";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
 import { isFederationViewerWindow } from "../../lib/federation-window";
@@ -234,8 +234,6 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
     && props.thread.federation.peerStatus !== "connected",
   );
   const scheduled = isRemoteOffline ? undefined : props.thread.scheduledReturn;
-  const scheduledTime = scheduled?.at === undefined ? undefined
-    : new Date(scheduled.at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
   const status = getThreadRowStatus(props.thread, props.thinkingThreadKeys);
   const agentCommandRunning = isAgentCommandRunning(
     props.thread,
@@ -821,15 +819,7 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
 
             <span className="thread-row__time-lane">
               <span className="thread-row__time">
-                {scheduled ? (
-                  <span
-                    role="img"
-                    aria-label={scheduledTime ? `Check-in scheduled around ${scheduledTime}`
-                      : scheduled.recurring ? "Recurring check-in scheduled" : "Check-in scheduled"}
-                  >
-                    <ClockIcon size={12} /> {scheduledTime ?? (scheduled.recurring ? "Recurring" : "Scheduled")}
-                  </span>
-                ) : formatRelativeTime(props.thread.updatedAt)}
+                {formatRelativeTime(props.thread.updatedAt)}
               </span>
               <button
                 aria-expanded={props.actionsMenuOpen === true}
