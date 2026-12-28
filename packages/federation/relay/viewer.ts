@@ -11,7 +11,7 @@ import {
 import { decodeValue, encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import { codexSpeedSettings, type CodexSpeed } from "@pwragent/shared/codex-speed";
 import { windowThread, windowRequest, windowReply } from "@pwragent/shared/contracts/pwf3-history-window";
-import type { ViewerHistory, VerifiedWindow } from "../src/pwf3-client/history";
+import type { HistoryFocus, SavedText, ViewerHistory, VerifiedWindow } from "../src/pwf3-client/history";
 import { check, decodeCbor, encodeBytes } from "../src/pwf3/cbor-values";
 import { connectKey, hostId } from "../src/connect";
 import {
@@ -960,19 +960,22 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     },
     get scopes() { return keys?.scopes ?? 0; },
     async readWindow(cache: ViewerHistory, target: { id: string; backend: string; remote?: string }, before: string | undefined,
-      access: () => number): Promise<VerifiedWindow> {
+      access: () => number, saved?: readonly SavedText[], focus?: HistoryFocus): Promise<VerifiedWindow> {
       const grant = access();
       const scopes = keys?.scopes;
       const { remote, id: threadId, backend } = target;
       if (!keys || !caller || !this.historyWindow || dashboard || stopped || (grant & 3) !== 3
         || (keys.scopes & 3) !== 3 || (remote && !this.routing)) throw new ReadError(WireErrorCode.ERR_SCOPE_DENIED);
       const thread = { threadId, backend };
-      const selected = before ? generation : ++generation;
+      const head = !before && !focus;
+      const selected = head ? ++generation : generation;
       const identity = { viewer: caller, profile: host.id, owner: remote ?? host.id, grants: JSON.stringify([scopes, grant]) };
       const authorized = () => !stopped && !signal.aborted && generation === selected && keys?.scopes === scopes && access() === grant;
-      const pending = cache.prepare(identity, thread, "compact", before, authorized);
-      if (!before) selecting = selected;
+      const pending = cache.prepare(identity, thread, "compact", before, authorized, focus);
+      if (head) selecting = selected;
       try {
+        if (saved?.length) await pending.restore(saved);
+        if (!pending.current()) throw new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED);
         const reply = await this.read("thread.window", fields(encodeValue(windowRequest, pending.request)), remote);
         const verified = await pending.verify(decodeValue(windowReply, reply)).catch(() => {
           throw new ReadError(pending.current() ? WireErrorCode.ERR_PROTOCOL_VIOLATION : WireErrorCode.ERR_CURSOR_EXPIRED);
@@ -998,7 +1001,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         }
         throw error;
       } finally {
-        if (!before && selecting === selected) selecting = undefined;
+        if (head && selecting === selected) selecting = undefined;
       }
     },
     // Bind only after the matching page is installed. Until then a change

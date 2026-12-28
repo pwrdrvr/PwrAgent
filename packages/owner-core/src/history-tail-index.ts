@@ -36,7 +36,11 @@ export type IndexedTailPage = {
 type WindowResult = IndexedTailPage | Refusal;
 
 type Projections<T> = { text: T; transcript: T };
-type Piece = Projections<IndexedTailRow> & { metadata: string; cost: number };
+type Piece = Projections<IndexedTailRow> & { metadata: string; cost: number; position?: TailPosition };
+
+function address(backend: string, threadId: string, row: { turnId: string; rootTurnId?: string; id: string }, start?: number) {
+  return JSON.stringify([backend, threadId, row.turnId, row.rootTurnId, row.id, start]);
+}
 type OverlayPosition = { page: TailPosition; cut: string };
 type Cursor = { scope: string; position?: TailPosition; overlay?: OverlayPosition; expires: number; cost: number };
 
@@ -76,7 +80,8 @@ export class OwnerTailIndex {
   }
 
   async open(request: HistoryWindowRequest, scope: HistoryWindowScope): Promise<WindowResult> {
-    const { backend, threadId, before, bytes, items } = request;
+    const { backend, threadId, before, at, bytes, items } = request;
+    if (at && before) return { kind: "unavailable", reason: "changed" };
     const signal = AbortSignal.any([scope.session, request.signal]);
     signal.throwIfAborted();
     const grant = scope.current();
@@ -96,7 +101,8 @@ export class OwnerTailIndex {
     };
     // A replacement just before admission must not read a successor cut
     // with a position from the old one.
-    let page = await this.source.read({ backend, threadId, items, bytes, before: cursor?.position, signal },
+    const position = at ? this.pieces.get(address(backend, threadId, at))?.position : cursor?.position;
+    let page = await this.source.read({ backend, threadId, items: at ? 1 : items, bytes, before: position, at, signal },
       () => current() === revision ? revision : undefined);
     signal.throwIfAborted();
     if (scope.revalidate && page.kind === "page") {
@@ -107,8 +113,13 @@ export class OwnerTailIndex {
     if (cut === undefined) return { kind: "unavailable", reason: "denied" };
     if (cut !== revision) return { kind: "unavailable", reason: "changed" };
     if (page.kind !== "page") return page;
+    if (at) {
+      const [item] = page.entries;
+      if (page.entries.length !== 1 || !item || item.id !== at.id || item.turnId !== at.turnId
+        || item.rootTurnId !== at.rootTurnId || item.trailingBytes) return { kind: "unavailable", reason: "changed" };
+    }
     let overlay: OverlayPosition | undefined;
-    if (!before || cursor?.overlay) {
+    if ((!at && !before) || cursor?.overlay) {
       const joined = scope.join?.(page.entries);
       if (cursor?.overlay && cursor.overlay.cut !== joined?.cut) return { kind: "unavailable", reason: "changed" };
       if (joined && joined.entries !== page.entries) {
@@ -136,7 +147,8 @@ export class OwnerTailIndex {
     if ((overlay || page.before) && !token) return { kind: "unavailable", reason: "unsupported" };
     let windows = this.windows.get(page);
     if (!windows) {
-      const rows = page.entries.map(row => this.index(backend, threadId, row));
+      const positions = page.positions;
+      const rows = page.entries.map((row, i) => this.index(backend, threadId, row, positions?.[i]));
       windows = {
         transcript: Object.freeze(rows.map(piece => piece.transcript)),
         text: Object.freeze(rows.map(piece => piece.text)),
@@ -147,11 +159,15 @@ export class OwnerTailIndex {
       textBytes: page.textBytes, ...(token && { before: token }) });
   }
 
-  private index(backend: string, threadId: string, row: TailRow): Piece {
-    const key = JSON.stringify([backend, threadId, row.turnId, row.rootTurnId, row.id, row.start]);
+  private index(backend: string, threadId: string, row: TailRow, position?: TailPosition): Piece {
+    const key = address(backend, threadId, row, row.trailingBytes ? row.start : undefined);
+    // Charge even a provider's opaque pagination token against the existing
+    // owner cap. Oversized hints are disposable, never viewer credentials.
+    if (position && ((position.page?.length ?? 0) > maxPositionBytes || (position.items?.length ?? 0) > maxPositionBytes
+      || Buffer.byteLength(JSON.stringify(position)) > maxPositionBytes)) position = undefined;
     const prior = this.pieces.get(key);
     const sameBody = prior?.transcript.type === "message" && row.type === "message" && prior.transcript.text === row.text;
-    const metadata = JSON.stringify(row.type === "message" ? { ...row, text: undefined } : row);
+    const metadata = JSON.stringify([row.type === "message" ? { ...row, text: undefined } : row, position]);
     if (prior) {
       this.pieces.delete(key);
       if (prior.metadata === metadata && (sameBody || row.type === "deferred")) {
@@ -170,7 +186,7 @@ export class OwnerTailIndex {
       text = row.attachments ? Object.freeze(display) : transcript;
     }
     const cost = Buffer.byteLength(key) + Buffer.byteLength(metadata) + row.bytes;
-    const piece = { metadata, cost, text, transcript };
+    const piece = { metadata, cost, text, transcript, position };
     this.materialized++;
     this.pieces.set(key, piece);
     this.pieceBytes += cost;

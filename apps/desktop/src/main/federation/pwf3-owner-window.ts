@@ -26,14 +26,15 @@ export async function readOwnerWindow(windows: OwnerTailIndex, request: WindowRe
   const { backend, threadId } = request.thread;
   if (!isAppServerBackendKind(backend)) return failure(E.ERR_INVALID_REQUEST);
   const { items, bytes } = windowBounds(request.screen);
+  const head = !request.before && !request.at;
   const grant = scope.current();
   if (!grant || scope.session.aborted) return failure(E.ERR_SCOPE_DENIED);
   let live: LiveCut | undefined;
-  const page = await windows.open({ backend, threadId, signal, bytes, items, before: request.before }, {
+  const page = await windows.open({ backend, threadId, signal, bytes, items, before: request.before, at: request.at }, {
     session: scope.session, current: () => scope.current(), revalidate: scope.revalidate,
     join(rows) {
       const joined = scope.join(rows);
-      if (!request.before) live = { snapshot: { ...joined.snapshot }, ...(joined.working !== undefined && { working: joined.working }) };
+      if (head) live = { snapshot: { ...joined.snapshot }, ...(joined.working !== undefined && { working: joined.working }) };
       return joined;
     },
   });
@@ -42,18 +43,18 @@ export async function readOwnerWindow(windows: OwnerTailIndex, request: WindowRe
   if (scope.session.aborted || !current || grant.subject !== current.subject || grant.generation !== current.generation
     || grant.projection !== current.projection) return failure(E.ERR_SCOPE_DENIED);
   if (page.kind !== "page") return failure(refusals[page.reason]);
-  if (current.revision !== page.revision || (!request.before && !live)) return failure(E.ERR_CURSOR_EXPIRED);
+  if (current.revision !== page.revision || (head && !live)) return failure(E.ERR_CURSOR_EXPIRED);
   const reply = projectHistoryWindow(request, page, live);
   countHistory(`window.${page.source}`);
   if (request.cursorOnly) countHistory("window.cut");
   else {
-    countHistory(request.before ? "window.earlier" : "window.latest");
+    countHistory(head ? "window.latest" : request.at ? "window.point" : "window.earlier");
     countHistory(`window.${reply.kind}`);
-    countHistory(request.before ? "earlier.pages" : "head.pages");
+    countHistory(head ? "head.pages" : "earlier.pages");
     for (const item of reply.entries) if (item.type === "message") {
       const kept = item.kept ?? 0;
       countHistory("window.kept", kept);
-      countHistory(request.before ? "earlier.textBytes" : "head.textBytes", item.bytes - kept);
+      countHistory(head ? "head.textBytes" : "earlier.textBytes", item.bytes - kept);
     }
   }
   return { ok: true, value: reply };

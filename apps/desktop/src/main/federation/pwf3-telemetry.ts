@@ -35,7 +35,7 @@ function add(map: Map<string, number>, key: string, amount = 1) {
 // provider string, cursor or exception as a dimension.
 type HistoryCounter =
   | `${"head" | "earlier" | "gap"}.${"pages" | "textBytes" | "entryBytes"}`
-  | `window.${"latest" | "earlier" | "unchanged" | "delta" | "replace" | "kept" | "items" | "replay" | "indexed" | "cut"}`
+  | `window.${"latest" | "earlier" | "point" | "unchanged" | "delta" | "replace" | "kept" | "items" | "replay" | "indexed" | "cut"}`
   | `tooLarge.${"provider" | "raw" | "header" | "record" | "index" | "page" | "gap" | "viewer" | "media" | "response"}`
   | "provider.calls" | "provider.rows" | "capture.live" | "capture.cached" | "capture.busy"
   | "viewer.latest" | "viewer.earlier" | "viewer.cold" | "viewer.warm" | "viewer.joined"

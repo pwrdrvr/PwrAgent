@@ -1,6 +1,6 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { storable, ThreadCopy } from "../apps/ios/thread-copy";
+import { newest, storable, ThreadCopy } from "../apps/ios/thread-copy";
 import { Saved } from "../apps/ios/saved";
 import { savedStore } from "./ios-saved-fixture.mjs";
 
@@ -227,4 +227,40 @@ it("writes nothing more for a computer that the person forgot", async () => {
   saved.list({ id: "h", device: "new" }).keep(content, 0);
   await saved.flush();
   expect(store.copies.size).toBe(1);
+});
+
+it("limits a saved thread to 500 rows and two MiB of UTF-8 text, including a growing emoji row", () => {
+  const limit = 2 * 1024 * 1024;
+  const row = (id, text) => ({ key: String(id), role: "assistant", text });
+  const bound = rows => {
+    let bytes = 0, count = 0;
+    for (const entry of [...rows].reverse()) {
+      bytes += Buffer.byteLength(entry.text);
+      if (bytes > limit || count === 500) break;
+      count++;
+    }
+    const saved = newest(rows);
+    expect(saved.rows.length).toBe(count);
+    expect(saved.more).toBe(count < rows.length);
+    expect(saved.rows[0]).toBe(rows[rows.length - count]);
+  };
+  const copy = new ThreadCopy();
+  copy.restore([row(0, "λ"), row(1, "🪟".repeat(limit / 4 - 1))], false);
+  bound(copy.rows);
+  for (const text of ["λ", "\uD83E", "\uDE9F", "!", "終"]) {
+    copy.grow("1", text);
+    bound(copy.rows);
+  }
+  bound(Array.from({ length: 501 }, (_, i) => row(i, "text")));
+});
+
+it("reuses immutable text lengths across appends and saved-copy checks at independent sizes", () => {
+  for (const old of [16, 32, 64]) for (const updates of [2, 4, 8]) {
+    let reads = 0;
+    const rows = Array.from({ length: old }, (_, i) => ({
+      key: String(i), role: "assistant", get text() { reads++; return "unchanged"; },
+    }));
+    for (let i = 0; i < updates; i++) newest([...rows, { key: "last", role: "assistant", text: "λ".repeat(i) }]);
+    expect(reads).toBe(old);
+  }
 });

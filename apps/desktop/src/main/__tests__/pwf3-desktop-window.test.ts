@@ -183,3 +183,24 @@ it("delivers a long message through individually addressable pieces without losi
   expect(pieces.map(x => x.type === "message" && x.text).join("")).toBe(value);
   expect(graph.legacy).not.toHaveBeenCalled();
 });
+
+it.each([false, true])("renews a single saved item and refuses a stale position (relay=%s)", async routed => {
+  const { owner, openBackend, legacy } = await network(routed, false);
+  owner.entries.splice(0, owner.entries.length, message(27, "unchanged"));
+  const first = (await openBackend().readThread(view)).replay;
+  const before = first.pagination.window?.points?.[0]?.cursor;
+  expect(before).toBeTruthy();
+  for (let i = 28; i <= 103; i++) owner.entries.push(message(i, "message " + i));
+  await openBackend().readThread(view);
+  resetPwf3Telemetry();
+  const point = () => openBackend().readThread({ ...view, before });
+  const checked = (await point()).replay;
+  expect(checked.messages).toMatchObject([{ id: "27", text: "unchanged" }]);
+  expect(snapshotPwf3Telemetry().history["earlier.textBytes"] ?? 0).toBe(0);
+  owner.entries[0] = message(27, "edited");
+  expect((await point()).replay.messages).toMatchObject([{ id: "27", text: "edited" }]);
+  expect(snapshotPwf3Telemetry().history["earlier.textBytes"]).toBe(6);
+  owner.entries.shift();
+  await expect(point()).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  expect(legacy).not.toHaveBeenCalled();
+});

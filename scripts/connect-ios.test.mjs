@@ -7257,3 +7257,28 @@ it("never retries an unsupported provider automatically", async () => {
   expect(app.routed).toHaveLength(0);
   expect(app.detail.textContent).toContain("Load details");
 });
+
+it("reuses only saved transcript rows on a cold compact open and drops them after refusal", async () => {
+  const store = savedStore();
+  const first = await phone({ store });
+  first.main.querySelector(".thread").click();
+  await first.tick(10);
+  type("Private unsent draft");
+  visibility(true);
+  await first.tick(10);
+  resetPage();
+  const reader = vi.fn(async () => compactPage("2", "2", "work"));
+  const next = await phone({ store, configureViewer(viewer) { viewer.historyWindow = true; viewer.readWindow = reader; } });
+  await next.tick(10);
+  expect(reader).toHaveBeenCalledOnce();
+  const [cache, , , , saved] = reader.mock.calls[0];
+  expect(saved.map(row => row.text)).toEqual(["0", "1", "2"]);
+  expect(JSON.stringify(saved)).not.toContain("Private unsent draft");
+  const retire = vi.spyOn(cache, "retire");
+  reader.mockRejectedValueOnce(new ReadError(WireErrorCode.ERR_SCOPE_DENIED));
+  next.invalidate();
+  await next.tick(500);
+  expect(retire).toHaveBeenCalled();
+  expect(next.detail.querySelectorAll("article")).toHaveLength(0);
+  expect(onDisk(store)).not.toContain("pwf3:window");
+});

@@ -8,9 +8,14 @@ export const windowThread = row({ threadId: id, backend: id });
 export const windowCursor = row({ epoch: u64, seq: u64 });
 const digest = refine(text(43, 43), "base64url SHA-256", value => /^[a-zA-Z0-9_-]+$/.test(value));
 const handle = text(64, 1);
+const address = row({ turnId: id, id, rootTurnId: opt(id) });
+export type WindowAddress = Infer<typeof address>;
 export const historyPieceSize = 16384;
 export const historyClaimLimit = 32;
-const claim = row({ key: digest, digest, bytes: integer(1, historyPieceSize) });
+// A saved view may have display IDs but no provider handles, current turn
+// metadata or live cursor. Its hashes are byte hints only, never membership.
+export const historyDisplaySlot = (id: string, role: string) => JSON.stringify(["display-v1", id, role]);
+const claim = row({ key: digest, digest, bytes: integer(1, historyPieceSize), display: opt(literal(true)) });
 const claims = refine(array(claim, historyClaimLimit, 1), "distinct pieces",
   list => new Set(list.map(item => item.key)).size === list.length);
 
@@ -18,9 +23,10 @@ const claims = refine(array(claim, historyClaimLimit, 1), "distinct pieces",
 // independent of both the applied live cut and the viewer's surviving bytes.
 export const windowRequest = refine(row({
   thread: windowThread, screen: one("compact", "wide"), before: opt(handle),
-  coverage: opt(claims), known: opt(digest), cursorOnly: opt(literal(true)),
-}), "live feed installation has no page or coverage", request =>
-  !request.cursorOnly || (!request.before && !request.coverage && !request.known));
+  coverage: opt(claims), known: opt(digest), cursorOnly: opt(literal(true)), at: opt(address),
+}), "choose one history interval or a bare live cut", request => request.cursorOnly
+  ? !request.before && !request.at && !request.coverage && !request.known
+  : !(request.before && request.at));
 
 const identity = {
   id, turnId: id, rootTurnId: opt(id),
@@ -32,7 +38,7 @@ const message = row({
   key: digest, digest, bytes: integer(0, historyPieceSize), trailingBytes: u53,
   partial: opt(literal(true)), kept: opt(integer(1, historyPieceSize)), body: opt(text(historyPieceSize, 1)),
   origin: opt(one("agent", "automation", "messaging", "pwragent", "sub-agent", "thinking")),
-  liveEnd: opt(u53),
+  liveEnd: opt(u53), savedKey: opt(digest),
 });
 const deferred = row({
   type: literal("deferred"), ...identity, kind: one("activity", "review", "plan", "reasoning", "message"), count: u32,
@@ -58,8 +64,14 @@ const encoder = new TextEncoder();
 export function validWindowReply(request: WindowRequest, reply: WindowReply): boolean {
   const bounds = windowBounds(request.screen);
   if (request.cursorOnly && (reply.entries.length || reply.before || reply.kind !== "replace")) return false;
-  if ((request.before !== undefined) === (reply.snapshot !== undefined)
-    || (request.before && reply.working !== undefined)
+  if (request.at) {
+    const [item] = reply.entries;
+    if (reply.entries.length !== 1 || !item || item.id !== request.at.id || item.turnId !== request.at.turnId
+      || item.rootTurnId !== request.at.rootTurnId) return false;
+  }
+  const head = !request.before && !request.at;
+  if (head !== (reply.snapshot !== undefined)
+    || (!head && reply.working !== undefined)
     || reply.entries.length > bounds.items || (reply.before && !reply.entries.length)) return false;
   const offered = new Map(request.coverage?.map(c => [c.key, c]));
   const seen = new Set<string>();
@@ -72,11 +84,13 @@ export function validWindowReply(request: WindowRequest, reply: WindowReply): bo
     if (item.type !== "message") continue;
     if (keys.has(item.key) || (item.partial && (!reply.before || seen.size > 1))
       || (item.trailingBytes && (!request.before || item !== reply.entries.at(-1)))) return false;
-    if (item.liveEnd !== undefined && (request.before || !item.partial || item.liveEnd <= item.bytes)) return false;
+    if (item.liveEnd !== undefined && (!head || !item.partial || item.liveEnd <= item.bytes)) return false;
     keys.add(item.key);
     const reuse = item.kept ?? 0;
-    const claim = offered.get(item.key);
-    if (reuse && (claim?.bytes !== reuse || (reuse === item.bytes && claim.digest !== item.digest))) return false;
+    const claim = offered.get(item.savedKey ?? item.key);
+    if (item.savedKey && (!reuse || item.trailingBytes || !claim?.display)) return false;
+    if (reuse && (claim?.bytes !== reuse || !!item.savedKey !== !!claim.display
+      || (reuse === item.bytes && claim.digest !== item.digest))) return false;
     const body = item.body ? encoder.encode(item.body).byteLength : 0;
     if (body + reuse !== item.bytes) return false;
     bytes += item.bytes;

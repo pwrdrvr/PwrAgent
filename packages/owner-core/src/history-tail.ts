@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { historyPieceSize } from "@pwragent/shared/contracts/pwf3-history-window";
+import { historyPieceSize, type WindowAddress } from "@pwragent/shared/contracts/pwf3-history-window";
 import type {
   AppServerBackendKind, AppServerThreadEntry, AppServerThreadMessageOriginKind, AppServerThreadTurnStatus, AppServerTranscriptPhase,
 } from "@pwragent/shared/contracts/normalized-app-server";
@@ -29,6 +29,7 @@ export interface TailRequest {
   readonly backend: AppServerBackendKind;
   readonly threadId: string;
   readonly before?: TailPosition;
+  readonly at?: WindowAddress;
   readonly items: number;
   readonly bytes: number;
   readonly signal: AbortSignal;
@@ -71,6 +72,8 @@ export type TailResult =
     readonly kind: "page";
     readonly source: "items" | "replay" | "indexed";
     readonly entries: readonly TailRow[];
+    /** Private bounded re-seek hints parallel to entries, never projected. */
+    readonly positions?: readonly (TailPosition | undefined)[];
     readonly before?: TailPosition;
     readonly visited: number;
     readonly textBytes: number;
@@ -142,6 +145,7 @@ type TailSourcePage = {
 export function selectTail(request: TailRequest, page: TailSourcePage): TailResult {
   checkTailBounds(request);
   const entries: TailRow[] = [];
+  const positions: (TailPosition | undefined)[] = [];
   const seen = new Set<string>();
   let textBytes = 0;
   let visited = 0;
@@ -186,6 +190,9 @@ export function selectTail(request: TailRequest, page: TailSourcePage): TailResu
     // bytes as the provider's text or use them in a continuation.
     if (piece.body !== text.slice(piece.start, end)) return { kind: "unavailable", reason: "unsupported" };
     textBytes += piece.size;
+    // A position has no authority. Recheck the exact item, turn and root
+    // after every seek. Do not let an interior slice replace the tail hint.
+    positions.push(trailingBytes ? undefined : page.before(i));
     entries.push(Object.freeze({ ...row, ...(row.type === "message" && { text: piece.body }),
       start: piece.start, length: text.length, bytes: piece.size, trailingBytes }));
     if (piece.start) {
@@ -200,6 +207,7 @@ export function selectTail(request: TailRequest, page: TailSourcePage): TailResu
   next ??= page.before(entries.length, entries.at(-1));
   return Object.freeze({
     kind: "page", source: page.source, entries: Object.freeze(entries.reverse()), visited, textBytes,
+    positions: Object.freeze(positions.reverse()),
     ...(next && { before: Object.freeze(next) }),
   });
 }
@@ -250,15 +258,15 @@ export class OwnerHistoryTail {
     const cut = current();
     if (cut === undefined) return { kind: "unavailable", reason: "denied" };
     if (!this.provider.readHistoryTail) return { kind: "unavailable", reason: "unsupported" };
-    const { backend, threadId, before, items, bytes, signal } = request;
-    const key = JSON.stringify([backend, threadId, cut, before, items, bytes]);
+    const { backend, threadId, before, at, items, bytes, signal } = request;
+    const key = JSON.stringify([backend, threadId, cut, before, at, items, bytes]);
     let flight = this.flights.get(key);
     if (!flight) {
       // A cancelled provider call may still occupy the underlying transport.
       // Keep it charged until the physical operation actually returns.
       if (this.running >= 16) return { kind: "unavailable", reason: "busy" };
       const stop = new AbortController();
-      const work = this.provider.readHistoryTail({ backend, threadId, before, items, bytes, signal: stop.signal });
+      const work = this.provider.readHistoryTail({ backend, threadId, before, ...(at && { at }), items, bytes, signal: stop.signal });
       this.running++;
       const release = () => {
         this.running--;

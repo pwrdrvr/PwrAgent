@@ -43,7 +43,8 @@ export async function readPhoneWindow(owner: ConnectThreadOwner, params: DetCbor
   if (!owner.windows || !(session.features & Pwf3CoreFeature.CORE_HISTORY_WINDOW)) throw refusal(E.ERR_PROFILE_UNSUPPORTED);
   const request = decodeValue(windowRequest, params);
   if (request.screen !== "compact" || request.cursorOnly || !caller.allows(3n)) throw refusal(E.ERR_SCOPE_DENIED);
-  const { thread, before } = request;
+  const { thread } = request;
+  const head = !request.before && !request.at;
   const key = JSON.stringify([thread.backend, thread.threadId]);
   const visible = async () => {
     const index = await owner.index(signal);
@@ -53,8 +54,8 @@ export async function readPhoneWindow(owner: ConnectThreadOwner, params: DetCbor
     return selected;
   };
   let selected = await visible();
-  if (before && feed.thread !== key) throw refusal(E.ERR_CURSOR_EXPIRED);
-  const { epoch } = before ? feed.log.current : feed.select(thread);
+  if (!head && feed.thread !== key) throw refusal(E.ERR_CURSOR_EXPIRED);
+  const { epoch } = head ? feed.select(thread) : feed.log.current;
   const current = () => feed.thread === key && feed.log.current.epoch === epoch;
   let writers: readonly LiveText[] = [];
   const result = await readOwnerWindow(owner.windows, request, signal, {
@@ -68,7 +69,7 @@ export async function readPhoneWindow(owner: ConnectThreadOwner, params: DetCbor
       writers = owner.live?.read(key, committed).texts ?? [];
       // Arm the producer at the cut, after inventory authorization. A
       // subsequent delta now lives in the replay log even if SUB_OPEN is late.
-      if (!before) feed.follow(new Set(), writers.find(writer => writer.kind === "thinking")?.id);
+      if (head) feed.follow(new Set(), writers.find(writer => writer.kind === "thinking")?.id);
       const snapshot = { ...feed.log.current };
       return { entries: joinWriters(rows, writers, committed), cut: String(snapshot.epoch) + "/" + snapshot.seq,
         snapshot, working: selected.threadStatus === "active" };
@@ -79,7 +80,7 @@ export async function readPhoneWindow(owner: ConnectThreadOwner, params: DetCbor
   if (!caller.allows(3n) || session.signal.aborted) throw refusal(E.ERR_SCOPE_DENIED);
   const page = result.value;
   send(encodeValue(windowReply, page));
-  if (!before) {
+  if (head) {
     const missing = new Set<string>();
     for (const writer of writers) {
       if (!page.entries.some(row => row.id === writer.id && row.type === "message" && (!row.partial || row.liveEnd))) {

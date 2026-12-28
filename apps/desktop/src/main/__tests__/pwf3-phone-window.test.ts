@@ -207,3 +207,63 @@ it("never enables the compact operation on an unverified ingress", async () => {
   expect(g.physical).not.toHaveBeenCalled();
   expect(g.full).not.toHaveBeenCalled();
 });
+
+it.each([false, true])("rebuilds bounded coverage from the paired saved copy after restart (routed=%s)", async routed => {
+  const g = await graph(routed);
+  const saved = Array.from({ length: 500 }, (_, i) => ({ key: "m" + i, role: "assistant", text: String(i) }));
+  // Restored message IDs are display locators. A match still needs an
+  // authorized owner read and a digest of the complete surviving prefix.
+  g.rows.push(message(496, "496"), message(497, "edited"), message(498, "498"), message(499, "499🪟"));
+  const cache = new ViewerHistory();
+  const read = g.phone.viewer.readWindow(cache, { ...thread, remote: g.remote }, undefined,
+    () => routed ? 7 : 15, saved);
+  const answer = await read;
+  expect(bytes(answer)).toBe(Buffer.byteLength("edited🪟"));
+  expect(answer.entries.map(item => item.type === "message" && item.text)).toEqual(["496", "edited", "498", "499🪟"]);
+  expect(answer.kind).toBe("delta");
+  expect(g.physical).toHaveBeenCalledOnce();
+  const next = await g.phone.viewer.readWindow(cache, { ...thread, remote: g.remote }, undefined, () => routed ? 7 : 15);
+  expect(bytes(next)).toBe(0);
+  expect(next.kind).toBe("unchanged");
+  expect(g.full).not.toHaveBeenCalled();
+});
+
+it("keeps a stale saved projection out of a revoked in-flight selection", async () => {
+  const g = await graph(true);
+  g.rows.push(message(1, "origin"));
+  let allowed = 7;
+  const saved = [{ key: "m1", role: "assistant", text: "origin" }];
+  const answer = g.phone.viewer.readWindow(g.cache, { ...thread, remote: g.remote }, undefined, () => allowed, saved);
+  allowed = 0;
+  await expect(answer).rejects.toBeDefined();
+  expect(g.physical).not.toHaveBeenCalled();
+  expect(g.cache.pressure().bytes).toBe(0);
+});
+
+it.each([false, true])("renews a single saved item without moving the live subscription (routed=%s)", async routed => {
+  const g = await graph(routed);
+  g.rows.push(message(27, "unchanged"));
+  const [focus] = (await g.open()).entries;
+  if (focus?.type !== "message") throw Error();
+  g.rows.push(message(103, "newest"));
+  const current = await g.open();
+  const point = () => g.phone.viewer.readWindow(g.cache, { ...thread, remote: g.remote }, undefined,
+    () => routed ? 7 : 15, undefined, focus);
+  const only = await point();
+  expect(only.snapshot).toBeUndefined();
+  expect(only.entries).toMatchObject([{ id: "m27", text: "unchanged" }]);
+  expect(bytes(only)).toBe(0);
+  g.rows[0] = message(27, "edited");
+  expect(bytes(await point())).toBe(6);
+  const applied = Promise.withResolvers<string>();
+  g.phone.viewer.followThread(current, change => {
+    if (change.kind === "item") applied.resolve(change.text);
+    return true;
+  });
+  g.emit("turn/started", {});
+  g.emit("item/started", { item: { type: "agentMessage", id: "next" } });
+  g.emit("item/agentMessage/delta", { itemId: "next", delta: "still live" });
+  g.live.read(JSON.stringify([thread.backend, thread.id]));
+  expect(await applied.promise).toBe("still live");
+  expect(g.full).not.toHaveBeenCalled();
+});

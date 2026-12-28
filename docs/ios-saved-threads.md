@@ -72,7 +72,7 @@ never written to disk.
   version of the app, is replaced by an empty one, and the phone reads again.
 * It keeps at most 200 threads, 64 MB and 30 days since the computer last confirmed a
   copy. The thread that was open longest ago goes first. One thread keeps its newest
-  500 messages or 2 MB of text. A list keeps its newest 200 rows.
+  500 messages or 2 MiB of UTF-8 text. A list keeps its newest 200 rows.
 * Images, open Inbox items and answers, and to-do cards are not saved. A message still says how
   many images it has, when it was sent, and how many steps came before it. The steps are
   read from the computer when the person opens them.
@@ -100,6 +100,21 @@ nothing. Its copy then goes after 30 days.
 
 A computer whose Connect is stopping, or that cannot read its list of iPhones, only
 closes the connection. It never says that a phone was removed.
+
+## Verifying a compact window
+
+On an authorized connection, up to eight nearby saved messages can supply
+fresh hashes of the text on the phone. A hash alone conveys no position,
+delivery or membership. The owner checks the prefix against its current
+projection and returns the order, current metadata and missing bytes. The
+phone validates the response before it can become a live page. A prompt
+that has never been sent stays in the composer and supplies no hash.
+
+Only the active process keeps the history proof cache. Forgetting a
+pairing, losing access or clearing saved data drops the corresponding
+proofs. Suspension clears them. The protected copy still follows the
+existing age, space and lock rules. No cursor, bearer handle or new table
+is written. Unchanged immutable messages reuse their measured byte size.
 
 ## Writes
 

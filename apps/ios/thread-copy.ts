@@ -103,7 +103,16 @@ export class ThreadCopy {
   grow(key: string, text: string) {
     const at = this.rows.findLastIndex(row => row.key === key);
     if (at < 0) return;
-    const row = { ...this.rows[at]!, text: this.rows[at]!.text + text };
+    const previous = this.rows[at]!;
+    const row = { ...previous, text: previous.text + text };
+    const prior = measured.get(previous);
+    if (prior !== undefined) {
+      // Separately encoded surrogate halves each cost three bytes.
+      // Joining the pair changes that to four.
+      const pair = (previous.text.charCodeAt(previous.text.length - 1) & 0xfc00) === 0xd800
+        && (text.charCodeAt(0) & 0xfc00) === 0xdc00;
+      measured.set(row, prior + byteLength(text) - (pair ? 2 : 0));
+    }
     this.rows = this.rows.with(at, row);
     return row;
   }
@@ -131,10 +140,27 @@ export const gapPages = 10;
 /** How many messages of a saved copy to draw at once, before and after the first paint. */
 export const firstRows = 30, moreRows = 40;
 
+const measured = new WeakMap<Row, number>();
+const encoder = new TextEncoder();
+
+function byteLength(text: string) {
+  // No need to allocate an encoded copy for an oversized row.
+  return text.length > mostText ? mostText + 1 : encoder.encode(text).length;
+}
+
+function textBytes(row: Row) {
+  let bytes = measured.get(row);
+  if (bytes === undefined) {
+    bytes = byteLength(row.text);
+    measured.set(row, bytes);
+  }
+  return bytes;
+}
+
 /** The newest rows that fit, and whether there were more. */
 export function newest(rows: readonly Row[]) {
   let at = rows.length, size = 0;
-  while (at > 0 && rows.length - at < mostRows && (size += rows[at - 1]!.text.length) <= mostText) at--;
+  while (at > 0 && rows.length - at < mostRows && (size += textBytes(rows[at - 1]!)) <= mostText) at--;
   return { rows: at ? rows.slice(at) : rows, more: at > 0 };
 }
 

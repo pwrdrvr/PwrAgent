@@ -73,6 +73,24 @@ checks the screen separately in a DOM. One explicit tap loads one page,
 including when that page contains only work. Neither fixture measures
 WebKit paint or cellular network performance.
 
+## Sparse history and restart
+
+`pwf3-viewer-window.dst.property.test.ts` holds only messages 1–25, 27,
+57–100 and four 16 KiB pieces of message 103. The next open sends
+16 KiB for an 80 KiB answer. It checks 27 independently, changes that item,
+rewinds and attempts to publish a delayed reply. The 1,000-range case
+restarts the owner cache around a live Claude index. Reading one, two or
+four selected points visits one, two or four source rows. Requests stay
+under 8 KiB and at most 32 hints. A lost private seek hint on a provider
+without a matching row returns an expired position. The caller must leave
+that region unconfirmed.
+
+`pwf3-desktop-window.test.ts` and `pwf3-phone-window.test.ts` exercise
+point reads through encrypted sessions. Neither moves the head. For a
+fresh phone cache, 500 available saved rows produce at most one compact
+screen of claims. The four-message example transfers 10 of 19 UTF-8
+bytes after a six-byte edit and a four-byte append.
+
 ## Passive owner window
 
 To measure the owner independently of the wire, reserve CPU as above and run

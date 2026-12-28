@@ -290,7 +290,7 @@ export class ClaudeTranscriptHistory {
       extra.push(entry);
     }
     const rowAt = (i: number) => i < this.rows.length ? this.rows[i]! : extra[i - this.rows.length]!;
-    const resume = request.before?.partial?.id;
+    const resume = request.at?.id ?? request.before?.partial?.id;
     const anchor = resume ?? request.before?.beforeItem;
     let end = this.rows.length + extra.length;
     if (anchor !== undefined) {

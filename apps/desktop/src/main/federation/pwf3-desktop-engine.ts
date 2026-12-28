@@ -2908,11 +2908,13 @@ async function readAccounting(client: Client, thread: ThreadKey, signal: AbortSi
 
 const historyPrefix = "pwf3:turn:";
 const windowPrefix = "pwf3:window:";
+const pointPrefix = windowPrefix + "point:";
 
 function displayViewport(page: VerifiedWindow) {
   const entries: AppServerThreadEntry[] = [];
   const messages: AppServerThreadMessage[] = [];
   const fragments: { id: string; turnId: string; bytes: number; trailingBytes: number; partial: boolean }[] = [];
+  const points: { id: string; turnId: string; cursor: string }[] = [];
   let deferred = false;
   for (const item of page.entries) {
     const { id, turnId, rootTurnId, status, createdAt } = item;
@@ -2929,6 +2931,7 @@ function displayViewport(page: VerifiedWindow) {
       entries.push({ type: "message", ...message, turn, ...(phase && { phase }) });
       messages.push(message);
       if (item.attachments) deferred = true;
+      if (!trailingBytes && bytes) points.push({ id, turnId, cursor: pointPrefix + item.key });
       if (item.partial || trailingBytes) fragments.push({ id, turnId, bytes, trailingBytes, partial: !!item.partial });
     } else {
       deferred = true;
@@ -2937,7 +2940,7 @@ function displayViewport(page: VerifiedWindow) {
       entries.push({ type: "activity", id, turn, ...times, summary, details: [] });
     }
   }
-  return { entries, messages, window: { membership: page.membership, deferred, fragments } };
+  return { entries, messages, window: { membership: page.membership, deferred, fragments, points } };
 }
 const terminalTurnStatuses = new Set(["completed", "failed", "interrupted", "cancelled"]);
 const NATIVE_LATEST_CACHE_MAX_THREADS = 16;
@@ -3521,10 +3524,12 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const thread = { backend: request.backend ?? "codex", threadId: request.threadId };
     const binding = client.viewport?.();
     if (!binding || !binding.current()) throw new CommandError(E.ERR_SCOPE_DENIED);
-    const before = request.before?.slice(windowPrefix.length);
-    if (request.before && !before) throw new CommandError(E.ERR_CURSOR_EXPIRED);
-    const pending = binding.windows.prepare(binding.identity, thread, "wide", before, binding.current);
-    if (!before) countHistory(pending.request.coverage ? "viewer.warm" : "viewer.cold");
+    const point = request.before?.startsWith(pointPrefix);
+    const at = point ? binding.windows.focus(binding.identity, thread, "wide", request.before!.slice(pointPrefix.length)) : undefined;
+    const before = point ? undefined : request.before?.slice(windowPrefix.length);
+    if (request.before && !before && !at) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+    const pending = binding.windows.prepare(binding.identity, thread, "wide", before, binding.current, at);
+    if (!request.before) countHistory(pending.request.coverage ? "viewer.warm" : "viewer.cold");
     const budget = 30000 - Math.floor(performance.now() - startedAt);
     if (budget <= 0) throw new CommandError(E.ERR_DEADLINE_EXCEEDED);
     const signal = AbortSignal.timeout(budget);

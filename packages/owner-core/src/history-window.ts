@@ -1,5 +1,5 @@
 import {
-  validWindowReply, type WindowClaim, type WindowPiece, type WindowReply, type WindowRequest,
+  historyDisplaySlot, validWindowReply, type WindowClaim, type WindowPiece, type WindowReply, type WindowRequest,
 } from "@pwragent/shared/contracts/pwf3-history-window";
 import type { ReplayCursor } from "@pwragent/shared/contracts/pwf3-registry";
 import { tailDigest } from "./history-tail";
@@ -37,7 +37,8 @@ function describe(row: IndexedTailRow, head: boolean): WindowPiece {
 export function projectHistoryWindow(request: WindowRequest, page: Pick<IndexedTailPage, "entries" | "before">,
   live?: { snapshot: ReplayCursor; working?: boolean }): WindowReply {
   const claims = new Map(request.coverage?.map(item => [item.key, item]));
-  const entries = page.entries.map(row => describe(row, !request.before));
+  const saved = request.coverage?.some(item => item.display);
+  const entries = page.entries.map(row => describe(row, !request.before && !request.at));
   // The live cursor can advance without any visible change, and the
   // provider can edit rows without advancing the live cursor at all.
   const membership = tailDigest(JSON.stringify([!!page.before, live?.working, entries]));
@@ -46,7 +47,17 @@ export function projectHistoryWindow(request: WindowRequest, page: Pick<IndexedT
   for (const [i, item] of entries.entries()) {
     const row = page.entries[i]!;
     if (row.type !== "message" || item.type !== "message") continue;
-    const reuse = retained(row, item.digest, claims.get(item.key));
+    const claim = claims.get(item.key);
+    let reuse = claim?.display ? 0 : retained(row, item.digest, claim);
+    if (saved && !row.trailingBytes && reuse < row.bytes) {
+      const slot = tailDigest(historyDisplaySlot(item.id, item.role));
+      const hint = claims.get(slot);
+      const length = hint?.display ? retained(row, item.digest, hint) : 0;
+      if (length > reuse) {
+        item.savedKey = slot;
+        reuse = length;
+      }
+    }
     if (reuse) {
       item.kept = reuse;
       kept = true;

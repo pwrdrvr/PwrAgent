@@ -1,5 +1,6 @@
 import {
-  historyClaimLimit, validWindowReply, type WindowClaim, type WindowMessage, type WindowPiece,
+  historyClaimLimit, historyDisplaySlot, historyPieceSize, validWindowReply, windowBounds,
+  type WindowAddress, type WindowClaim, type WindowMessage, type WindowPiece,
   type WindowReply, type WindowRequest,
 } from "@pwragent/shared/contracts/pwf3-history-window";
 
@@ -10,7 +11,9 @@ export interface HistoryIdentity {
   owner: string;
   grants: string;
 }
-type Piece = WindowClaim & { text: string };
+export type SavedText = Readonly<{ key: string; role: string; text: string; origin?: string }>;
+export type HistoryFocus = WindowAddress & { key?: string };
+type Piece = WindowClaim & { text: string; address?: WindowAddress };
 type Location = { membership: string; keys: string[] };
 type Inventory = {
   scope: HistoryIdentity;
@@ -50,7 +53,22 @@ function remember(inventory: Inventory, item: Piece, max: number) {
   }
 }
 
-function coverage(inventory: Inventory, location: string) {
+// Only the owner's already displayed messages can seed a reopened view.
+// No author, draft, path, attachment, continuation or saved database key
+// crosses the transport. Verify actual surviving bytes again on each cold use.
+async function savedPiece(row: SavedText): Promise<Piece | undefined> {
+  const { key: id, text, role, origin } = row;
+  if (origin === "thinking" || (role !== "assistant" && role !== "user")
+    || typeof text !== "string" || !text || text.length > historyPieceSize || /[\uD800-\uDFFF]/u.test(text)
+    || typeof id !== "string" || !id || id.length > 512) return;
+  const bytes = encoder.encode(text).length;
+  if (bytes > historyPieceSize) return;
+  const earlier = /^pwf3:piece:([A-Za-z0-9_-]{43})$/.exec(id)?.[1];
+  const [key, digest] = await Promise.all([earlier ?? historyDigest(historyDisplaySlot(id, role)), historyDigest(text)]);
+  return { key, digest, bytes, text, ...(!earlier && { display: true as const }) };
+}
+
+function coverage(inventory: Inventory, location: string, focus?: HistoryFocus) {
   const previous = inventory.pages.get(location);
   const claims = new Map<string, Piece>();
   const offer = (key: string) => {
@@ -59,10 +77,11 @@ function coverage(inventory: Inventory, location: string) {
   };
   // Visit only this seam and the last committed viewport. Never enumerate
   // the inventory. Guesses about overlap do not establish membership.
+  if (focus?.key) offer(focus.key);
   previous?.keys.forEach(offer);
   // A growing last item can displace the former head into the very
   // first gap. Keep a bounded set of neighbours even across a rewind.
-  inventory.recent.forEach(offer);
+  if (!focus) inventory.recent.forEach(offer);
   return { previous, claims };
 }
 
@@ -95,30 +114,58 @@ export class ViewerHistory {
     return { bytes, pieces, pages, views: this.inventories.size };
   }
 
-  prepare(identity: HistoryIdentity, thread: WindowRequest["thread"], screen: WindowRequest["screen"],
-    before: string | undefined, authorized: () => boolean) {
-    if (!authorized()) throw new Error("Retired history route");
-    const key = JSON.stringify([1, identity.profile, identity.viewer, identity.owner, identity.grants,
+  private scope(identity: HistoryIdentity, thread: WindowRequest["thread"], screen: WindowRequest["screen"]) {
+    return JSON.stringify([1, identity.profile, identity.viewer, identity.owner, identity.grants,
       screen, thread.backend, thread.threadId]);
+  }
+
+  focus(identity: HistoryIdentity, thread: WindowRequest["thread"], screen: WindowRequest["screen"], key: string) {
+    const address = this.inventories.get(this.scope(identity, thread, screen))?.pieces.get(key)?.address;
+    return address && { ...address, key };
+  }
+
+  prepare(identity: HistoryIdentity, thread: WindowRequest["thread"], screen: WindowRequest["screen"],
+    before: string | undefined, authorized: () => boolean, focus?: HistoryFocus) {
+    if (before && focus) throw new Error("Conflicting history locations");
+    if (!authorized()) throw new Error("Retired history route");
+    const key = this.scope(identity, thread, screen);
     const inventory: Inventory = this.inventories.get(key) ?? {
       scope: { ...identity }, generation: 0, pieces: new Map(), pages: new Map(), positions: new Map(), bytes: 0, recent: [],
     };
     retain(this.inventories, key, inventory, 4);
-    const generation = before ? inventory.generation : ++inventory.generation;
+    const generation = before || focus ? inventory.generation : ++inventory.generation;
     const current = () => this.inventories.get(key) === inventory && inventory.generation === generation && authorized();
-    const location = before ? inventory.positions.get(before) : "live";
-    const { previous, claims } = coverage(inventory, location ?? "");
+    // A point validation owns its own membership and has no live cut.
+    // Project only the logical address, even when given an entire UI row.
+    const at = focus && { turnId: focus.turnId, id: focus.id, ...(focus.rootTurnId && { rootTurnId: focus.rootTurnId }) };
+    const location = at ? "point:" + JSON.stringify(at) : before ? inventory.positions.get(before) : "live";
+    const { previous, claims } = coverage(inventory, location ?? "", focus);
     const request: WindowRequest = {
-      thread, screen, ...(before && { before }), ...(previous && { known: previous.membership }),
+      thread, screen, ...(at && { at }), ...(before && { before }), ...(previous && { known: previous.membership }),
       ...(claims.size && { coverage: Array.from(claims.values(), ({ key, digest, bytes }) => ({ key, digest, bytes })) }),
     };
     return {
       request, current,
+      // Add only hints next to the requested gap. Nothing enters the
+      // shared cache until this generation receives a matching owner page.
+      restore: async (rows: readonly SavedText[]) => {
+        const end = rows.length;
+        const count = Math.min(windowBounds(screen).items, historyClaimLimit - claims.size);
+        if (!count || !current()) return;
+        const pieces = await Promise.all(rows.slice(Math.max(0, end - count)).map(savedPiece));
+        if (!current()) return;
+        for (const piece of pieces) if (piece && !claims.has(piece.key)) claims.set(piece.key, piece);
+        if (claims.size) request.coverage = Array.from(claims.values(), ({ key, digest, bytes, display }) =>
+          ({ key, digest, bytes, ...(display && { display }) }));
+      },
       verify: async (reply: WindowReply) => {
         if (!current() || !validWindowReply(request, reply)) throw new Error("Stale or inconsistent history response");
         const entries = await Promise.all(reply.entries.map(async (item): Promise<VerifiedEntry> => {
           if (item.type !== "message") return item;
-          const prior = item.kept ? claims.get(item.key) : undefined;
+          const prior = item.kept ? claims.get(item.savedKey ?? item.key) : undefined;
+          if (item.savedKey && item.savedKey !== await historyDigest(historyDisplaySlot(item.id, item.role))) {
+            throw new Error("Wrong saved history slot");
+          }
           const text = (prior?.text ?? "") + (item.body ?? "");
           if (prior?.digest !== item.digest || item.body) {
             if (encoder.encode(text).length !== item.bytes || await historyDigest(text) !== item.digest) {
@@ -136,7 +183,9 @@ export class ViewerHistory {
           for (const item of entries) {
             if (item.type !== "message" || !item.bytes) continue;
             const { key, text, bytes, digest } = item;
-            remember(inventory, { key, text, bytes, digest }, this.perViewBytes);
+            const { id, turnId, rootTurnId } = item;
+            const address = item.trailingBytes ? undefined : { id, turnId, ...(rootTurnId && { rootTurnId }) };
+            remember(inventory, { key, text, bytes, digest, address }, this.perViewBytes);
             keys.push(key);
           }
           inventory.recent = Array.from(new Set([...keys, ...inventory.recent])).slice(0, historyClaimLimit);

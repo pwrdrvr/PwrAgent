@@ -39,6 +39,7 @@ import { DashboardState, type Tab } from "./dashboard-state";
 import { stepCount, stepList, stepRows, stepsBefore, stepSummary } from "./steps";
 import { timeMarks } from "./times";
 import { turnState } from "./turn-state";
+import { windowBounds } from "../../packages/shared/src/contracts/pwf3-history-window";
 import { ViewerHistory, type VerifiedWindow } from "../../packages/federation/src/pwf3-client/history";
 import { gatewaySession, type GatewayWindow, type RemoteOwner } from "./gateway";
 import { age, groups, route, work, type Computer, type Review, type Thread, type Work } from "./dashboard";
@@ -3812,7 +3813,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   // Pages to read without being asked, to close a gap or check what is in
   // view, and whether the person asked for what is above the first message.
   let closing = gapPages, climbing = false;
-  let windowed = false, offerDetails = false, manualPages = false;
+  let windowed = false, offerDetails = false, manualPages = false, changedBytes = true;
   // An older page failed. The same read again would most likely fail as well,
   // so it waits for the person, or for something else to succeed.
   let stalled = false;
@@ -4983,6 +4984,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   // Apply one pushed change in place. Returning false asks the viewer to
   // stop this binding and recover with a single coalesced snapshot read.
   function applyLive(change: LiveChange) {
+    if (change.kind === "item") changedBytes = true;
     const follow = stick;
     if (change.kind === "turn") {
       // Turn boundaries complete every streamed message: render Markdown.
@@ -5309,8 +5311,15 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       const images = session.pictures && carries >= connectPictureVersion ? "name"
         : session.images && carries >= connectImageVersion ? "count" : undefined;
       if (compact && cursor instanceof Uint8Array) throw new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED);
+      // Rehash only a screen of displayed messages, never the composer,
+      // attachments, other saved threads or any old provider cursor.
+      const end = cursor ? copy.fresh : copy.rows.length;
+      const savedRows = compact && end && (cursor || changedBytes || !windowed || link !== "live")
+        ? copy.rows.slice(Math.max(0, end - windowBounds("compact").items), end)
+          .map(({ key, role, text, origin }) => ({ key, role, text, origin }))
+        : undefined;
       const page = await (compact
-        ? session.readWindow(historyWindows, thread, typeof cursor === "string" ? cursor : undefined, access)
+        ? session.readWindow(historyWindows, thread, typeof cursor === "string" ? cursor : undefined, access, savedRows)
         : readHistory(session, thread, cursor, images, takesSteer(session),
           session.activity && carries >= connectActivityVersion)).catch(handleRefusal);
       if (signal.aborted || revision !== version) return;
@@ -5344,6 +5353,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         if (windowed !== !!compact) copy.disconnect();
         offerDetails = windowed = !!compact;
         manualPages = windowed || showDetails;
+        changedBytes = false;
         const gaps = new Set(copy.rows.filter(({ gap }) => gap).map(({ key }) => key));
         copy.head(fresh, next, stick ? mostRows : undefined);
         // Follow a new gap to where the saved copy ends, within reason. A busy
@@ -5588,7 +5598,6 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     suspend() {
       if (suspended || denied) return;
       suspended = true;
-      historyWindows.clear();
       connection.abort();
       offline();
     },
@@ -5817,7 +5826,10 @@ document.addEventListener("visibilitychange", () => {
     openView?.hide?.();
     void saved.flush();
     dashboardSupervisor?.hide();
-    away = { at: Date.now(), timer: setTimeout(() => openView?.suspend?.(), hiddenGrace) };
+    away = { at: Date.now(), timer: setTimeout(() => {
+      historyWindows.clear();
+      openView?.suspend?.();
+    }, hiddenGrace) };
     return;
   }
   if (away) {
@@ -5825,6 +5837,7 @@ document.addEventListener("visibilitychange", () => {
     clearTimeout(away.timer);
     away = undefined;
     if (elapsed < 0 || elapsed >= hiddenGrace) {
+      historyWindows.clear();
       openView?.suspend?.();
       // The person may have turned the other way on meanwhile.
       ways.clear();
