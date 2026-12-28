@@ -12,6 +12,8 @@ it.each([
   ["packages/pwragent", "devDependencies", "esbuild"],
   ["apps/desktop", "dependencies", "ws"],
   ["packages/federation", "dependencies", "ws"],
+  ["apps/desktop", "dependencies", "tar"],
+  ["packages/federation", "dependencies", "tar"],
   ["apps/desktop", "dependencies", "prosemirror-view"],
 ])("%s keeps its %s specifier for %s when pnpm updates the lockfile", (dir, section, name) => {
   const manifest = JSON.parse(readFileSync(new URL(`${dir}/package.json`, root), "utf8"));
