@@ -318,6 +318,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   const native = nativeApplication(host, byPeer);
   const connectGrants = new WeakMap<Session, () => number>();
   const delegation = host.connectThreads && new ConnectDelegation({
+    resources: () => resources,
     threads: host.connectThreads.threads, grant: session => connectGrants.get(session)?.() ?? 0,
     decides: session => !!session.peer && !!host.capabilities(session.peer, get(session).upstream)?.includes("pending_request_control"),
   });
@@ -626,7 +627,8 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       if (disposed || byPeer.get(peer) !== session || !host.full(peer) || host.routing?.revoked(peer)) return 0;
       const grants = host.capabilities(peer, upstream);
       if (!grants?.includes("gateway_relay") || !grants.includes("thread_navigation") || !grants.includes("thread_detail")) return 0;
-      return grants.includes("turn_control") ? 15 : 3;
+      if (!grants.includes("turn_control")) return 3;
+      return 15 | (grants.includes("turn_input_blobs") ? Number(Pwf3GrantScope.SCOPE_BLOB_WRITE) : 0);
     };
     connectGrants.set(session, connectGrant);
     const current = () => !session.signal.aborted && byPeer.get(peer) === session && !host.routing?.revoked(peer)
@@ -765,6 +767,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   if (features !== undefined) {
     carrier.features |= Pwf3CoreFeature.CORE_BULK_RESUME | Pwf3CoreFeature.CORE_BULK_WINDOW
       | Pwf3CoreFeature.CORE_THREAD_INSPECTION | Pwf3CoreFeature.CORE_JOIN_RUNNING;
+    if (host.connectThreads && host.routing) carrier.features |= Pwf3CoreFeature.CORE_PHONE_OPERATIONS;
     if (host.historySearch || host.connectThreads?.threads.windows) carrier.features |= Pwf3CoreFeature.CORE_HISTORY_WINDOW;
   }
   const supportsNative = carrier.supportsNative;

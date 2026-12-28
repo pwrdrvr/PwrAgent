@@ -553,12 +553,16 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | Offer | Core features | Profiles | Scope ceiling |
 |---|---|---|---:|
 | Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
-| Current desktop | `0x3ded` | `{1:2,2:19,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:4,12:1,13:16}` | 8191 |
-| Verified phone | `0x1120` | `{1:5,2:1,3:1,13:16}` | 15 |
+| Current desktop | `0x7ded` | `{1:2,2:19,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:4,12:1,13:17}` | 8191 |
+| Verified phone | `0x5120` | `{1:5,2:2,3:1,13:17}` | 527 |
 
-- *Desktop.* Clear bit 0 when compression is disabled (`0x1dec`). Set bit 9 only while a native QUIC link is available (`0x1fed` with compression).
-- *Verified phone.* The iPhone and the gateway's phone ingress each make this offer. The gateway includes profile 13 only after it verifies Cloudflare Access (§11.3.2), and the phone omits it while pairing. Unverified ingress and initial pairing omit bit 12. Dashboard coverage key 7 is true only for a reachable, authorized thread owner when both legs negotiate bit 12. The device pin grants read (3) or read and send (15).
+- *Desktop.* Clear bit 0 when compression is disabled (`0x7dec`). Set bit 9 only while a native QUIC link is available (`0x7fed` with compression).
+- *Verified phone.* The iPhone and the gateway's phone ingress each make this offer. The gateway includes profile 13 only after it verifies Cloudflare Access (§11.3.2), and the phone omits it while pairing. Unverified ingress and initial pairing omit bits 12 and 14 and offer THREADS_CORE 1 with a scope ceiling of 15. Dashboard coverage key 7 is true only for a reachable, authorized thread owner when both legs negotiate bit 12. Each device starts with read (3) or read and send (15). The offered mask is a ceiling. Only a local operator on the paired computer can add optional permissions to a sending phone.
 - *One protocol.* The phone offer is a subset of the profiles and features above, at the versions listed. It uses the same endpoint, handshake, frames, deterministic CBOR, §6.3 registry, typed errors and intersection rules as a desktop. It is not a separate protocol or method table. With neither `CORE_STREAM_RELAY` nor profiles 10 and 11, it has no Lane 4 stream (§8.8).
+
+**CONNECT 17 viewer operations.** Feature bit 14 (`CORE_PHONE_OPERATIONS`) allows a verified phone to receive dashboard coverage key 8. This optional field carries the approved extra scope bits for that owner. It requires thread access 7 and CONNECT 17 on both links. The gateway intersects the device approval with both directions of the current owner link and the corresponding owner policy and profile versions. Missing coverage never authorizes an operation. Narrow live grants immediately. Wider grants require a new session.
+
+For a turn attachment, require scope 512 in addition to 7 and THREADS_CORE 2. Only `resource.prepare` for a visible thread and purpose `turnInput`, its matching open, status, commit, abort and the corresponding `turn.start` references are available. A device cannot request a path, a download, a file push or an inbox import through this permission. Follow §8.7, with up to two phone uploads and one outstanding 48 KiB chunk per upload. The gateway transfers consumption credit only after owner acknowledgement. Verify the final barrier separately. Earlier pairings retain the bounded CONNECT 9 image path.
 
 ### 6.1.1 THREADS_CORE v2 — desktop thread inbox
 
@@ -1063,7 +1067,9 @@ Desktop reserves up to 1 GiB and 1,024 directories per profile across local and 
 
 **File delivery.** For `filePush`, the desktop hashes an open source file before preparation and streams from that handle. The owner reserves disk capacity and stages the data on the destination volume. An ACK covers only contiguous written bytes. A reconnect can rewind to a proven prefix under the same authenticated caller and reference. After digest verification, `resource.commit` seals the stage for one authorized `file.push` claim. Publication must be atomic and preserve existing destinations. Abort, release of an unclaimed stage, grant loss and expiry clean up private files. Results carry an exact nonnegative integer byte count through `2^53 - 1`. Transfers above `2^32 - 1` bytes require bit 10 on every hop at preparation because earlier implementations validate receipts as u32.
 
-**One exception: images in a phone message.** The verified phone offer stops at THREADS_CORE v1, which has no `resource.*` methods (§6.1). With CONNECT ≥9 the phone sends these images in bounded `connect.image` Lane 2 calls instead, and with CONNECT ≥11 it reads the pictures of a message the same way, including to another owner through its gateway (§11.3.2). The exception covers no other file and no other device.
+**Phone turn attachments (§6.1).** A verified phone with the additional attachment permission uploads a mixed batch through Lane 5. On this device a single draft entry must fit the existing protected 5 MiB vault limit. A message has at most eight entries. The owner validates the destination thread at preparation, rechecks policy at redemption, checks image support and materializes only its own paths. The draft retains the picked bytes on the device. It binds each pending transfer to the current pairing, gateway, owner, thread and source digest. A retry first asks for the status of that same reference. Only a committed result for the whole resource permits sending without a new transfer. A change of owner never reuses a reservation. An accepted message keeps its original order even if the transfers finish out of order.
+
+**Existing image clients.** On an older connection, or without the added permission, CONNECT ≥9 can still send photos using bounded `connect.image` Lane 2 calls (§11.3.2). CONNECT ≥11 can read transcript pictures this way. The adapter accepts no other kind of file.
 
 ### 8.8 Terminal and service streams
 
@@ -1485,7 +1491,7 @@ A stream change is `{stream: u32, data?: bstr 1–32768, end?, reset?, hold?}`. 
 * *Consent.* The voice cannot approve. It can only have one request read out. [Phone voice](../native-live-voice.md#phone-voice) gives the rules for the spoken yes.
 * *Versions.* Desktop links never carry `connect.voice`, whatever version they select. A phone on v15 that finds an older gateway says that PwrAgent on the computer needs an update.
 
-**Images in a message (CONNECT ≥9, verified phone ingress).** A phone sends the images of one message ahead of it, then names them in the turn. This is the only exception to the Lane 5 rule in §8.7. `connect.image` (mask 7, routed like the CONNECT v7 calls) has two variants:
+**Image compatibility (CONNECT ≥9, verified phone ingress).** When the turn attachment path in §8.7 is unavailable, a phone sends images ahead of the message and names them in the turn. This is the image exception to Lane 5. `connect.image` (mask 7, routed like the CONNECT v7 calls) has two variants:
 
 | Tag | Params | Result |
 | --- | --- | --- |

@@ -93,6 +93,11 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
       get: (scope, lookup) => runtime.getDurableTurnRequest(scope, lookup),
       submit: (scope, request, digest, current) => runtime.submitDurableTurnRequest(scope, request, undefined, digest, current),
     },
+    stageFile: async (data, name, mimeType) => {
+      const staged = await stageTurnInputAttachment({ type: "localFile", data, name, mimeType });
+      if (staged.type !== "localFile") throw new Error("Expected a file");
+      return staged;
+    },
     images: {
       // The composer's rule: a model or agent has to say it cannot see images.
       refusal: async ({ backend, threadId, model }) => {

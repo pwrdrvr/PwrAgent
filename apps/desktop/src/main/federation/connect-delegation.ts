@@ -7,7 +7,7 @@ import type { NavigationQueryIndex as Inventory } from "@pwragent/owner-core/nav
 import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
 import { eventFields, subscriptionReset } from "@pwragent/federation/pwf3-transport/subscriptions";
 import { Pwf3CollectionId as Id, Pwf3FrameType, Pwf3PeerRole, Pwf3ProfileId, WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
-import { route as routeSchema } from "@pwragent/shared/contracts/pwf3-registry";
+import { isResourceMethod, route as routeSchema } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import { ConnectActions, type ConnectActionsPort } from "./connect-actions";
 import { viewerCommand } from "./viewer-command";
@@ -57,6 +57,7 @@ export class ConnectDelegation {
 
   constructor(private readonly port: {
     threads: ConnectThreadOwner & ConnectActionsPort;
+    resources?(): import("./pwf3-resource-rpc").ResourceRpc;
     /** This owner's live policy for the gateway link, before its wire grants. */
     grant(session: Session): number;
     /** Whether that policy also lets the gateway answer requests. */
@@ -156,6 +157,13 @@ export class ConnectDelegation {
         allows: mask => (principal.grants() & mask) === mask,
       };
       if (method === "collection.read") return await this.read(frame, envelope, signal, session, caller);
+      if (isResourceMethod(method)) {
+        const resources = this.port.resources?.();
+        if (!resources) throw refusal(E.ERR_PROFILE_UNSUPPORTED);
+        reply(2, fields(await resources.phoneRequest(session, caller, method, envelope.get(3)!, envelope.get(5), signal,
+          imageDestination(this.port.threads, signal))));
+        return true;
+      }
       if (method === "connect.image") {
         const params = envelope.get(3)!, reads = record(params).get(1) === "get";
         if (reads ? !this.pictures : !this.images) throw refusal(E.ERR_SCOPE_DENIED);
@@ -180,7 +188,8 @@ export class ConnectDelegation {
           await readConnectHistory(this.port.threads, args, feed, caller, signal, page => reply(2, fields(page)), this.pictures);
         }
       } else if (method === "command.dispatch" || method === "command.receipt") {
-        const answer = await viewerCommand({ ingress: "delegated", threads: this.port.threads, actions: this.actions, images: this.images },
+        const answer = await viewerCommand({ ingress: "delegated", threads: this.port.threads,
+          actions: this.actions, images: this.images, resources: this.port.resources?.() },
           caller, session, signal, method, args);
         if (answer.refused) {
           const { code, message } = answer.refused;

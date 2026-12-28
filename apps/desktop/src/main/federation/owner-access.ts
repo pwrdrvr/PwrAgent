@@ -272,7 +272,7 @@ export type MaintenanceOwner = Port<
 export const getMaintenanceOwner = (): MaintenanceOwner => getDesktopFederationRuntime();
 
 export type ConnectOwner = Port<
-  "connectBridge" | "connectGateway" | "connectedPeerTargets" | "getDurableTurnRequest"
+  "connectBridge" | "connectGateway" | "connectedPeerTargets" | "phoneResources" | "getDurableTurnRequest"
   | "localFederationDisplayName" | "localFederationInstanceId" | "onPeerLabelsChanged"
   | "onRemoteBackendEvent" | "openPhoneLink" | "phoneOmissions" | "setEventSubscriptions" | "setPhoneIngress"
   | "submitDurableTurnRequest"

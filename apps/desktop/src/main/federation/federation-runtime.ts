@@ -3278,6 +3278,7 @@ export class DesktopFederationRuntime {
   }
 
   readonly connectBridge = new ConnectBridge();
+  phoneResources() { return this.application?.resources; }
 
   connectGateway(listenPort: number) {
     if (this.stopping || this.loopbackListenPort() !== listenPort

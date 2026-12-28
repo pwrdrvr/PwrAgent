@@ -34,6 +34,18 @@ const IDLE_MS = 10 * 60_000;
 /** A header can promise far more pixels than its bytes. Decode none of those. */
 const MAX_PIXELS = 50_000_000;
 
+/** Apply the same pixel, media and decoding rules after either transfer. */
+export async function stagePhoneImage(port: ConnectImagesPort, data: Buffer, type: ConnectImageType, authorize?: () => void) {
+  const unreadable = () => new ImageRefusal(E.ERR_INVALID_REQUEST, "An image could not be read on that computer. Remove it and send again.");
+  const mark = type === "image/png" ? [0x89, 0x50, 0x4e, 0x47] : [0xff, 0xd8, 0xff];
+  if (!mark.every((byte, i) => data[i] === byte)) throw unreadable();
+  const dimensions = await readImageDimensions(async (offset, length) => data.subarray(offset, offset + length));
+  if (!dimensions || dimensions.width * dimensions.height > MAX_PIXELS) throw unreadable();
+  authorize?.();
+  try { return await port.stage(data, type); }
+  catch { throw unreadable(); }
+}
+
 const key = (caller: string, digest: Uint8Array) => caller + "/" + Buffer.from(digest).toString("hex");
 
 /**
@@ -128,13 +140,7 @@ export class ConnectImages {
     for (const upload of uploads) upload.usedAt = this.now();
     const items = [];
     for (const { data, type } of uploads) {
-      const unreadable = () => new ImageRefusal(E.ERR_INVALID_REQUEST, "An image could not be read on that computer. Remove it and send again.");
-      const mark = type === "image/png" ? [0x89, 0x50, 0x4e, 0x47] : [0xff, 0xd8, 0xff];
-      if (!mark.every((byte, i) => data[i] === byte)) throw unreadable();
-      const dimensions = await readImageDimensions(async (offset, length) => data.subarray(offset, offset + length));
-      if (!dimensions || dimensions.width * dimensions.height > MAX_PIXELS) throw unreadable();
-      try { items.push(await this.port.stage(data, type)); }
-      catch { throw unreadable(); }
+      items.push(await stagePhoneImage(this.port, data, type));
     }
     return items;
   }

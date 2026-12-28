@@ -1,6 +1,7 @@
 import {
   Pwf3ConnectVersion, Pwf3CoreFeature, Pwf3PeerRole, Pwf3ProfileId, type DetCbor, type Pwf3IpcResult, type CollectionResponse,
 } from "@pwragent/shared/contracts/pwf3";
+import { phoneOperations } from "@pwragent/shared/contracts/pwf3-phone";
 import type { NativeRoute } from "./native-rpc";
 import { connectActionsVersion, connectGrants } from "./connect-route";
 import type { Session } from "./session";
@@ -15,7 +16,15 @@ export type ThreadCall = (method: string, params: DetCbor, budget: number, signa
   route: NativeRoute) => Promise<Pwf3IpcResult<DetCbor>>;
 
 /** What a phone may do on one owner, and the CONNECT version both legs share. */
-export type OwnerThreads = { session: Session; grant: number; version: number; call: ThreadCall };
+export type OwnerThreads = {
+  session: Session;
+  grant: number;
+  version: number;
+  call: ThreadCall;
+  /** Re-evaluate both grants without walking other links. Undefined
+   * means membership or policy changed and requires full resolution. */
+  currentGrant?: () => number | undefined;
+};
 
 type Link = {
   summaries?: SummaryReader;
@@ -35,6 +44,7 @@ function supported({ session: { profiles, features, role, peerRole } }: Link, ve
 // here reaches: every one directly connected to this gateway.
 export class ConnectBridge {
   private readonly summaryListeners = new Set<() => void>();
+  private generation = 0;
 
   onSummaryPolicyChanged(listener: () => void) {
     this.summaryListeners.add(listener);
@@ -43,6 +53,7 @@ export class ConnectBridge {
 
   /** A link, its grant or this gateway's policy changed. */
   refresh() {
+    this.generation++;
     for (const listener of this.summaryListeners) listener();
   }
 
@@ -66,7 +77,11 @@ export class ConnectBridge {
     });
     if (!connectVersion || session.signal.aborted) return;
     const link: Link = { session, summaries: reader, threads,
-      grant: () => session.signal.aborted ? 0 : policy() & Number(session.receiveScopes & session.peerReceiveScopes & 7n) };
+      grant: () => {
+        if (session.signal.aborted) return 0;
+        const grants = BigInt(policy()) & session.receiveScopes & session.peerReceiveScopes;
+        return Number((grants & 7n) | phoneOperations(grants, session.features ?? 0n, session.profiles));
+      } };
     this.peers.add(link);
     session.signal.addEventListener("abort", () => {
       this.peers.delete(link);
@@ -93,14 +108,14 @@ export class ConnectBridge {
   private phoneGrant(phone: Session) {
     if (!phone.authenticatedConnectIngress || (phone.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) < Pwf3ConnectVersion.threads
       || phone.signal.aborted || !this.phones.has(phone)) return 0;
-    return Number(phone.receiveScopes & 15n);
+    return Number((phone.receiveScopes & 15n) | phoneOperations(phone.receiveScopes, phone.features ?? 0n, phone.profiles));
   }
 
   private threadGrant(link: Link) {
     if (!link.threads || !link.summaries || !supported(link, Pwf3ConnectVersion.threads)) return 0;
     const grant = link.grant();
-    if (grant !== 7 && grant !== 3) return 0;
-    return supported(link, connectActionsVersion) ? Number(connectGrants(BigInt(grant))) : grant;
+    if ((grant & 7) !== 7 && grant !== 3) return 0;
+    return supported(link, connectActionsVersion) ? Number(connectGrants(BigInt(grant))) : grant & 7;
   }
 
   /** The CONNECT version a phone's calls to this owner can use, end to end. */
@@ -124,7 +139,15 @@ export class ConnectBridge {
     const link = links[0]!;
     const grant = links.length === 1 ? this.threadGrant(link) & allowed : 0;
     if ((grant & 3) !== 3) return "denied";
-    return { session: link.session, grant, version: this.version(phone, link), call: link.threads! };
+    const generation = this.generation;
+    return {
+      session: link.session, grant, version: this.version(phone, link), call: link.threads!,
+      currentGrant: () => {
+        if (this.generation !== generation || link.session.signal.aborted) return;
+        const current = this.threadGrant(link) & this.phoneGrant(phone);
+        if (this.generation === generation) return current;
+      },
+    };
   }
 
   threadAccess(phone: Session) {
@@ -133,7 +156,7 @@ export class ConnectBridge {
     const listed = this.summaryLinks();
     if ((allowed & 3) === 3) for (const link of this.peers) {
       // The manage bit follows the phone's own pairing, which it already knows.
-      const grant = this.threadGrant(link) & allowed & 7;
+      const grant = this.threadGrant(link) & allowed & ~8;
       if (link.session.peer && listed?.has(link.session.peer) && (grant & 3) === 3) access.set(link.session.peer, grant);
     }
     return access;

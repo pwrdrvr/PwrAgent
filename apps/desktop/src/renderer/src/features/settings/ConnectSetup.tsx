@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from "react";
 import { QRCodeSVG } from "qrcode.react";
 import type { CloudflareSetupRequest, CloudflareSetupStatus, ConnectOmission } from "@pwragent/shared/contracts/federation-cloudflare";
+import { phonePermissions, type PhonePermission } from "@pwragent/shared/contracts/pwf3-phone";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { PendingSpinner } from "../../components/PendingSpinner";
 import { SettingsCopyButton } from "./SettingsCopyValue";
@@ -8,7 +9,11 @@ import { SettingsPendingIndicator } from "./SettingsLayout";
 
 type Request = Extract<CloudflareSetupRequest, { action: `connect-${string}` }>;
 type Action = Request["action"];
-type Removal = { action: "connect-unlink" } | { action: "connect-revoke"; key: string };
+type Removal = { action: "connect-unlink" } | { action: "connect-revoke"; key: string }
+  | { action: "connect-permission"; key: string; permission: PhonePermission; allow: false };
+const permissionNames: Record<PhonePermission, string> = {
+  attachments: "Attach files to messages",
+};
 type Status = NonNullable<CloudflareSetupStatus["connect"]>;
 type Repair = NonNullable<CloudflareSetupStatus["connectRepair"]>;
 type Step = NonNullable<Repair["step"]>;
@@ -362,12 +367,24 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
           </div>
         </>}
         {status.devices?.length ? <div className="connect-devices">
-          {status.devices.map(({ key, send }) => <div key={key} className="cloudflare-setup__client">
-            <span>iPhone · {key.slice(0, 8)} · {send ? "Read and send" : "Read only"}</span>
+          {status.devices.map(({ key, send, permissions }) => <div key={key} className="cloudflare-setup__client">
+            <div>
+              <span>iPhone · {key.slice(0, 8)} · {send ? "Read and send" : "Read only"}</span>
+              {send && phonePermissions.map(permission => {
+                const checked = !!permissions?.includes(permission);
+                const change = { action: "connect-permission", permission, key } as const;
+                return <small key={permission}><label>
+                  <input type="checkbox" checked={checked} aria-label={permissionNames[permission] + " on iPhone " + key.slice(0, 8)}
+                    disabled={!configure || !!removing || (!checked && (!enabled || !!busy || status.state !== "online"))}
+                    onChange={() => checked ? void remove({ ...change, allow: false }) : void run({ ...change, allow: true })} />
+                  {" "}{permissionNames[permission]}
+                </label></small>;
+              })}
+            </div>
             {removal("Revoke " + key.slice(0, 8), { action: "connect-revoke", key })}
           </div>)}
         </div> : null}
-        {status.devices?.length ? <p>A paired iPhone also opens threads on your other connected computers, with the same access it has here.</p> : null}
+        {status.devices?.length ? <p>A paired iPhone also opens threads on your other connected computers, with the same access it has here. Reconnect the iPhone to use new permissions. Removing a permission takes effect immediately.</p> : null}
         {status.omitted?.length ? <Omitted computers={status.omitted} /> : null}
         {!enabled && status.invite && !checkingQr && <p role="status">Pairing is paused until gateway checks pass.</p>}
         {(checkingQr || (invite && !candidate)) && <>

@@ -39,7 +39,7 @@ function fingerprint(key: string, requests: string[]) {
 
 it("pins conditional admission and selected reply and stream schemas at application revision 1", () => {
   expect(Object.keys(baseline)).toHaveLength(191);
-  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(642);
+  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(648);
   for (const [key, [expected, ...requests]] of Object.entries(baseline)) {
     expect(fingerprint(key, requests), key).toBe(expected);
   }

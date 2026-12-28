@@ -5,7 +5,8 @@ import { actionRefusal, isConnectAction, type ConnectActions } from "./connect-a
 import type { ConnectImages } from "./connect-images";
 import { refusal, replyConnect, type ConnectCaller, type ConnectThreadOwner } from "./connect-threads";
 
-type ViewerPorts = { ingress: "paired" | "delegated"; threads: ConnectThreadOwner; actions: ConnectActions; images?: ConnectImages };
+type ViewerPorts = { ingress: "paired" | "delegated"; threads: ConnectThreadOwner; actions: ConnectActions;
+  images?: ConnectImages; resources?: import("./pwf3-resource-rpc").ResourceRpc };
 
 /** Both ingresses have authenticated the caller. Admission and receipt ownership live at the destination. */
 export async function viewerCommand(ports: ViewerPorts, caller: ConnectCaller, session: Session, signal: AbortSignal,
@@ -26,5 +27,6 @@ export async function viewerCommand(ports: ViewerPorts, caller: ConnectCaller, s
     }
   }
   if (tag !== "turn.start") throw refusal(E.ERR_SCOPE_DENIED);
-  return { receipt: await replyConnect(ports.threads, method, args, caller, signal, ports.images) };
+  return { receipt: await replyConnect(ports.threads, method, args, caller, signal, ports.images,
+    ports.resources && { rpc: ports.resources, session }) };
 }

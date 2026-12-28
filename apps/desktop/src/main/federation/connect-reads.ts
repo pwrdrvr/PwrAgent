@@ -19,6 +19,7 @@ import { ConnectVoice, type ConnectVoicePort } from "./connect-voice";
 import { phoneReach } from "./connect-voice-reach";
 import { imageDestination, readConnectHistory, readConnectPicture, refusalCode, type ConnectCaller, type ConnectThreadOwner } from "./connect-threads";
 import { body, record, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
+import { connectCallVersion, isResourceMethod } from "@pwragent/shared/contracts/pwf3-registry";
 import { connectInboxVersion } from "@pwragent/federation/pwf3-transport/connect-route";
 import { fields, type Options, type Session } from "@pwragent/federation/pwf3-transport/session";
 import { findLocalNavigationThread, type NavigationQueryIndex as Inventory } from "@pwragent/owner-core/navigation-query-projection";
@@ -28,6 +29,7 @@ interface Owner extends ConnectThreadOwner, ConnectActionsPort {
   ownerName?(): string;
   gateway?: DashboardGateway;
   links?: ConnectLinksPort;
+  resources?(): import("./pwf3-resource-rpc").ResourceRpc | undefined;
   voice?: ConnectVoicePort;
 }
 
@@ -50,13 +52,14 @@ export class ConnectReads {
   private readonly voice?: ConnectVoice;
 
   get historyWindow() { return !!this.owner.windows; }
+  get services() { return !!this.owner.resources?.(); }
 
   constructor(private readonly owner: Owner) {
     const { gateway } = owner;
     this.actions = new ConnectActions(owner, (backend, threadId) =>
       this.invalidate(backend && threadId ? new Set([JSON.stringify([backend, threadId])]) : undefined));
     if (gateway?.threads) this.relay = new ConnectRelay({
-      local: () => gateway.local(), threads: (phone, target) => gateway.threads!(phone, target),
+      local: () => gateway.local(), threads: (phone, target) => gateway.threads!(phone, target), resources: () => owner.resources?.(),
     });
     this.stopLive = owner.live?.follow({
       interested: thread => [...this.feeds.values()].some(feed => feed.thread === thread),
@@ -99,7 +102,9 @@ export class ConnectReads {
     owner: session.localId, origin: session.peer, receipts: `phone:${session.peer}`,
     allows(mask) {
       session.refresh();
-      return !!session.peer && (session.scopes & mask) === mask;
+      // Closing a session retires the authority of delayed callbacks too.
+      // Its last negotiated mask remains available for diagnostics.
+      return !session.signal.aborted && !!session.peer && (session.scopes & mask) === mask;
     },
   });
 
@@ -162,6 +167,11 @@ export class ConnectReads {
       if (!signal.aborted) session.send({ lane: 2, flags: 0, streamId, frameType: 3,
         payload: encodeWireError({ code, retryable: wireRetryable[code], ...(message ? { message } : {}) }) });
     };
+    if (frame.lane === 5) {
+      const resources = this.owner.resources?.();
+      if (!resources) return session.close();
+      return resources.phoneBytes(session, frame, signal);
+    }
     const envelope = body(frame.payload);
     let feed = this.feeds.get(session);
     if (!feed) {
@@ -189,11 +199,22 @@ export class ConnectReads {
     if (method !== "collection.read" && method !== "thread.history" && method !== "thread.window"
       && method !== "command.dispatch" && method !== "command.receipt"
       && !(method === "connect.image" && (this.images || this.pictures))
-      && !(method === "connect.inbox" && this.inbox)) return refuse(E.ERR_SCOPE_DENIED);
+      && !isResourceMethod(method) && !(method === "connect.inbox" && this.inbox)) return refuse(E.ERR_SCOPE_DENIED);
     if (this.busy >= 8) return refuse(E.ERR_OVERLOADED_BUSY);
     this.busy++;
     try {
       const caller = this.caller(session);
+      if (isResourceMethod(method)) {
+        // The same restricted subset as a delegated call, even for a
+        // gateway-local owner. A desktop resource type is not phone access.
+        if (!connectCallVersion(method, envelope.get(3)!)) return refuse(E.ERR_SCOPE_DENIED);
+        const resources = this.owner.resources?.();
+        if (!resources) return refuse(E.ERR_PROFILE_UNSUPPORTED);
+        const reply = await resources.phoneRequest(session, caller, method, envelope.get(3)!, undefined,
+          signal, imageDestination(this.owner, signal));
+        if (!signal.aborted) session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(reply) });
+        return;
+      }
       if (method === "thread.window") {
         if (!session.authenticatedConnectIngress) return refuse(E.ERR_SCOPE_DENIED);
         return await readPhoneWindow(this.owner, envelope.get(3)!, feed, caller, session, signal, page => {
@@ -271,7 +292,8 @@ export class ConnectReads {
       }
       const args = record(envelope.get(3));
       if (method === "command.dispatch" || method === "command.receipt") {
-        const answer = await viewerCommand({ ingress: "paired", threads: this.owner, actions: this.actions, images: this.images },
+        const answer = await viewerCommand({ ingress: "paired", threads: this.owner, actions: this.actions,
+          images: this.images, resources: this.owner.resources?.() },
           caller, session, signal, method, args);
         if (answer.refused) return refuse(answer.refused.code, answer.refused.message);
         if (!signal.aborted) session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(answer.receipt) });

@@ -69,6 +69,7 @@ export type CloudflareSignInStatus = {
 };
 
 export type CloudflareSetupRequest =
+  | { action: "connect-permission"; key: string; permission: import("./pwf3-phone").PhonePermission; allow: boolean }
   | { action: "connect-status" | "connect-unlink" | "connect-retry" | "connect-pair" | "connect-dismiss" }
   | { action: "connect-gateway" }
   /**
@@ -230,7 +231,7 @@ export type CloudflareSetupStatus = {
      */
     compatibility?: { observedAt: number; detail: string };
     hostname?: string;
-    devices?: { key: string; send: boolean }[];
+    devices?: import("./pwf3-phone").ConnectDevice[];
     /**
      * Connected computers whose threads a phone paired here cannot list, or
      * can list but not open. For this computer's settings only: a phone never

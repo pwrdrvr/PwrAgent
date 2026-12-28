@@ -31,7 +31,10 @@ import { parseThreadUrl, type ThreadLinkRef } from "../../packages/shared/src/co
 import { messageArticle } from "./transcript";
 import { Pictures, pictures } from "./pictures";
 import { composerCap, grow, pillLabel, receiptLine, SEND_ARC, SEND_ARROW, sendBlocker, type Icon, type Tone } from "./composer";
-import { counted, DraftImages, drawImages, icon, imageBytes, imageCount, insertText, pasted, photosButton, type ImageStore, type StoredImage, type Strip } from "./images";
+import { attachmentCount, DraftImages, drawImages, filePicker, icon, imageBytes, imageCount, insertText, pasted, photosButton,
+  type ImageStore, type StoredAttachment, type Strip } from "./images";
+import { canAttach, confirmFiles, draftFiles } from "./draft-files";
+import type { Asset } from "../../packages/federation/src/pwf3-client/resources";
 import { connectKey, hostId } from "../../packages/federation/src/connect";
 import { bindBack, bindSheetDismiss, chooseProject, listControls, openModalDialog, reducedMotion } from "./list-controls";
 import type { Way } from "./carriers";
@@ -136,6 +139,8 @@ const footer = document.querySelector("footer")!;
 const editor = document.querySelector("textarea")!;
 const replyImages: Strip = { list: byId("shots") as HTMLUListElement, note: byId("shots-note"), field: editor,
   photos: byId("photos") as HTMLButtonElement };
+const replyFiles = filePicker();
+replyImages.photos.after(replyFiles.button, replyFiles.input);
 const send = byId("send") as HTMLButtonElement;
 const readOnlyLabel = document.querySelector("#read-only span")!;
 // The keyboard leaves less room: five lines instead of six. Refit a grown
@@ -455,7 +460,7 @@ async function readLocal(host: Computer) {
     const entries: [string, string][] = local.drafts.filter(([key]: [string, string]) => JSON.parse(key)[0] === host.id);
     for (const key of keys) watched.add(key);
     for (const [key, text] of entries) drafts.set(key, text);
-    const images: [string, StoredImage[]][] = local.images ?? [];
+    const images: [string, StoredAttachment[]][] = local.images ?? [];
     for (const [key, stored] of images) {
       if (JSON.parse(key)[0] === host.id) imagesOf(host, key).reopen(stored);
     }
@@ -489,13 +494,17 @@ function pendingTurn(host: Computer, { thread, id }: Pending) {
 
 const preparedReplies = new WeakMap<Pending, ReturnType<typeof prepareTurn>>();
 
-function prepareReply(host: Computer, item: Pending) {
+function prepareReply(host: Computer, item: Pending, assets?: Asset[]) {
   check(item.device === host.device && item.host === host.id);
   let prepared = preparedReplies.get(item);
   if (!prepared) {
     prepared = prepareTurn({
       ...pendingTurn(host, item), created: item.created, text: item.text, steer: item.steer,
-      images: item.images?.map(({ digest, type }) => ({ digest: imageBytes(digest), type })),
+      assets,
+      images: assets ? undefined : item.images?.map(({ digest, type }) => {
+        check(type !== "application/octet-stream");
+        return { digest: imageBytes(digest), type };
+      }),
     });
     preparedReplies.set(item, prepared);
   }
@@ -518,6 +527,7 @@ async function carry(host: Computer, item: Pending) {
   try {
     check(!!session && (session.scopes & 7) === 7);
     const send = await prepareReply(host, item);
+    await confirmFiles(item, session);
     check(activeDashboard?.viewer(host) === session && (session.scopes & 7) === 7);
     const { kind } = messageDecision(await send(session, thread.remote));
     if (kind === "queued") return toast("Queued · " + thread.title, { action });
@@ -1415,10 +1425,11 @@ function openDashboard(returnTo?: ReviewReturn) {
     promptInput.value = draft.text;
     const list = document.createElement("ul");
     list.className = "shots";
-    list.setAttribute("aria-label", "Images in this message");
+    list.setAttribute("aria-label", "Attachments in this message");
     const note = document.createElement("p");
     note.setAttribute("role", "status");
     const photos = photosButton();
+    const files = filePicker();
     const strip: Strip = { list, note, field: promptInput, photos };
     const setting = (picks: LaunchPicks) => {
       userPickedBackend = true;
@@ -1463,7 +1474,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     const dot = element("span", "", "dot");
     submitBtn.append(dot);
     const tools = element("div", "", "new-with");
-    tools.append(photos, model.node, submitBtn);
+    tools.append(photos, files.button, files.input, model.node, submitBtn);
     const box = element("div", "", "compose-box");
     box.append(list, note, promptInput, tools);
     const clear = button("Clear", () => {
@@ -1554,7 +1565,10 @@ function openDashboard(returnTo?: ReviewReturn) {
 
     const outdated = () => imagesNeedUpdate(selected.owner.host, selected.owner.viewer, selected.remote,
       selected.owner.window?.owners.get(selected.remote ?? ""), selected.name);
+    const fileAccess = () => canAttach(selected.owner.viewer, selected.remote,
+      selected.owner.window?.owners.get(selected.remote ?? ""));
     const blockedImages = () => !draft.images.count ? undefined
+      : draft.images.stored.some(item => item.name) && !fileAccess() ? "This computer doesn’t allow attachments. Remove the files or choose another computer."
       : outdated() ?? (refusedImages && refusedImages + " Remove them or pick another model.");
     // What this Start would ask for.
     const wanted = () => {
@@ -1581,6 +1595,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     const draw = () => {
       const starting = !!draft.starting;
       drawImages(strip, draft.images, starting, blockedImages());
+      files.draw(fileAccess(), starting || !!draft.images.converting);
       clear.hidden = starting || !(draft.images.count || promptInput.value);
       promptInput.readOnly = starting;
       // An unconfirmed Start is shown as it was sent, to be repeated.
@@ -1621,7 +1636,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       const ask = ++asked, viewer = selected.owner.viewer;
       refusedImages = undefined;
       draw();
-      if (!viewer || !cachedTargets || !backend || !draft.images.count || outdated()) return;
+      if (!viewer || !cachedTargets || !backend || !draft.images.stored.some(item => !item.name) || outdated()) return;
       const state = settings();
       if (state?.gone.includes("model")) return;
       const refusal = await imageRefusal(viewer, { backend, model: state ? state.model?.id : provider()?.defaultModel }, selected.remote);
@@ -1646,6 +1661,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     };
     promptInput.onpaste = event => void pasteImages(event, promptInput, draft.images, () => !draft.starting);
     photos.onclick = () => void pickPhotos(draft.images, outdated());
+    files.bind(draft.images, () => !signal.aborted && !draft.starting && fileAccess());
 
     const showProject = (targets: ConnectLaunchTargets) => {
       const projects = targets.projects.length ? targets.projects : [{ key: "scratch", label: "Scratch" }];
@@ -1764,7 +1780,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       let problem: string | undefined, stale = false;
       try {
         // A thread that cannot take its first message should never start.
-        if (draft.images.count) {
+        if (draft.images.stored.some(item => !item.name)) {
           refusedImages = await imageRefusal(viewer, { backend: asking, model }, remote);
           // This model never got as far as a thread. Ask with the next default.
           if (refusedImages) draft.request = undefined;
@@ -3826,18 +3842,22 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   const draftKey = (thread: Thread) => route(host, thread);
   const store = selected && saved.thread(host, draftKey(selected), remote);
   const shots = selected && imagesOf(host, draftKey(selected));
+  const files = selected && shots && draftFiles(shots, host, selected);
   let refusedImages: string | undefined, asked = 0;
   const behind = () => remote ? activeDashboard?.remote(host, remote) : undefined;
   const takesSteer = (session = viewer) => !!session?.steer && (!remote || (behind()?.version ?? 0) >= connectSteerVersion);
   const steerable = () => working && !away && replyScope && takesSteer();
-  const blockedImages = () => !shots?.count ? undefined : imagesNeedUpdate(host, viewer, remote, behind(), named())
-    ?? (refusedImages && refusedImages + " Remove them to send.");
+  const fileAccess = () => canAttach(viewer, remote, behind());
+  const blockedImages = () => !shots?.count ? undefined
+    : shots.stored.some(item => item.name) && !fileAccess() ? "This computer doesn’t allow attachments. Your files are still on this iPhone."
+    : fileAccess() ? undefined : imagesNeedUpdate(host, viewer, remote, behind(), named())
+      ?? (refusedImages && refusedImages + " Remove them to send.");
   // Ask when an image arrives, not after a message is written around it.
   async function askImages() {
     const ask = ++asked, session = viewer;
     refusedImages = undefined;
     updateSend();
-    if (!session || !selected || !shots?.count || !replyable() || blockedImages()) return;
+    if (!session || !selected || !shots?.count || !replyable() || fileAccess() || blockedImages()) return;
     const refusal = await imageRefusal(session, { thread: selected }, remote);
     if (ask !== asked || signal.aborted || session !== viewer) return;
     refusedImages = refusal;
@@ -4040,6 +4060,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     footer.classList.toggle("read-only", !replyScope);
     readOnlyLabel.textContent = "Read only · " + named();
     drawImages(replyImages, shots, submitting, blockedImages());
+    replyFiles.draw(!!shots && replyable() && fileAccess(), submitting || !!shots?.converting);
     drawDelivery();
     editor.readOnly = submitting && !!shots?.count;
     const reason = blocker();
@@ -4210,7 +4231,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     const text = first.text.trim().replace(/\s+/g, " ");
     const preview = text.length > 48 ? text.slice(0, 47) + "…" : text;
     line(undefined, "clock", [(items.length > 1 ? items.length + " replies queued on " : "Queued on ") + named(), preview,
-      first.images && counted(first.images.length)].filter(Boolean).join(" · "), checkButton());
+      first.images && attachmentCount(first.images)].filter(Boolean).join(" · "), checkButton());
     queuedLine = receipt.firstChild;
   }
   /** Drop a passing notice. A held reply keeps its own line. */
@@ -4270,7 +4291,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       recheck();
     }));
     if (item.text) receipt.append(original);
-    if (item.images) receipt.append(imageCount(item.images.length));
+    if (item.images) receipt.append(imageCount(item.images.length, attachmentCount(item.images)));
     if (!hasDraft()) {
       receipt.append(button("Restore draft", () => void resolve(true)));
     } else receipt.append(element("span", item.images ? "Send or clear your newer draft to restore this one."
@@ -4437,7 +4458,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   signal.addEventListener("abort", () => clearTimeout(nextCheck), { once: true });
 
   /** Send a new reply once its receipt is durable. */
-  async function dispatch(item: Pending) {
+  async function dispatch(item: Pending, assets?: Asset[]) {
     if (!same(item.thread) || submitting || resolving || !viewer || !replyable() || signal.aborted) return;
     submitting = true;
     line(undefined, "clock", "Sending…");
@@ -4445,8 +4466,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     try {
       check(item.device === host.device && item.host === host.id);
       try {
-        item.payloadHash = to64((await prepareReply(host, item)).payloadHash);
+        item.payloadHash = to64((await prepareReply(host, item, assets)).payloadHash);
         await replies(host).change(item, "hold", queued);
+        if (assets) files!.held(item, assets);
       } catch (error) {
         if (!signal.aborted) {
           if (unsettled()) showHeld();
@@ -4496,36 +4518,41 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     // The choice on screen at the tap. The turn may end while images upload.
     // The owner then starts a turn with the reply.
     const steer = steerable() && choice === "steer";
-    let images: StoredImage[] | undefined;
+    let images: StoredAttachment[] | undefined, assets: Asset[] | undefined;
     if (shots?.count) {
       const stop = new AbortController();
       const abort = () => stop.abort();
       signal.addEventListener("abort", abort, { once: true });
       submitting = true;
       const going = shots.list.map(() => 0);
-      let why = "The images didn’t reach " + named() + ".";
-      line(undefined, "clock", "Sending " + counted(shots.count) + "…", button("Stop", abort));
+      const native = fileAccess();
+      const kind = native ? "attachments" : "images";
+      let why = "The " + kind + " didn’t reach " + named() + ".";
+      line(undefined, "clock", "Sending " + attachmentCount(shots.stored) + "…", button("Stop", abort));
       updateSend();
       try {
         // The model can change on the computer after the image was pasted.
-        refusedImages = await imageRefusal(session, { thread }, remote);
+        refusedImages = native ? undefined : await imageRefusal(session, { thread }, remote);
         stop.signal.throwIfAborted();
         if (refusedImages) return clearNotice();
         // A new thread's images can still be on their way to this iPhone's
         // storage. A refused message comes back from there.
         await shots.saved().catch(error => {
-          why = "The images couldn’t be saved on this iPhone.";
+          why = "The " + kind + " couldn’t be saved on this iPhone.";
           throw error;
         });
         stop.signal.throwIfAborted();
-        for (const [i, { stored, bytes }] of shots.list.entries()) {
-          await sendImage(session, { digest: imageBytes(stored!.digest), type: stored!.type, bytes: bytes! }, remote, stop.signal, sent => {
-            going[i] = sent / stored!.size;
+        if (native) {
+          assets = await files!.stage(session, stop.signal, () => session === viewer && replyable() && fileAccess());
+        } else for (const [i, { stored, bytes }] of shots.list.entries()) {
+          check(stored && stored.type !== "application/octet-stream");
+          await sendImage(session, { digest: imageBytes(stored.digest), type: stored.type, bytes: bytes! }, remote, stop.signal, sent => {
+            going[i] = sent / stored.size;
             shots.progress(going);
           });
         }
         stop.signal.throwIfAborted();
-        check(session === viewer && replyable());
+        check(session === viewer && replyable() && (!native || fileAccess()));
         images = shots.stored;
       } catch (error) {
         if (signal.aborted) return;
@@ -4542,7 +4569,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       }
     }
     void dispatch({ id: crypto.randomUUID(), created: Date.now(), text, ...(images && { images }), ...(steer && { steer }),
-      thread, device: host.device, host: host.id });
+      thread, device: host.device, host: host.id }, assets);
   }
 
   function clearUpdate() {
@@ -5260,6 +5287,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     };
     editor.onpaste = event => void pasteImages(event, editor, shots, () => !signal.aborted && !editor.readOnly);
     replyImages.photos.onclick = () => void pickPhotos(shots, imagesNeedUpdate(host, viewer, remote, behind(), named()));
+    replyFiles.bind(shots, () => !signal.aborted && !editor.readOnly && replyable() && fileAccess());
+    const removed = shots.removed = id => files?.remove(viewer, id);
+    signal.addEventListener("abort", () => { if (shots.removed === removed) shots.removed = undefined; }, { once: true });
   }
 
   async function load(cursor?: Cursor, showDetails = false) {

@@ -46,7 +46,7 @@ type Checkpoint = {
   silent: ReadonlySet<string>;
 };
 export type Binding = { owners: Readers; local: string; grants: bigint; profile: number | undefined;
-  access: ReadonlyMap<string, number> | undefined; historyWindow?: boolean };
+  access: ReadonlyMap<string, number> | undefined; historyWindow?: boolean; services?: boolean };
 
 function compare(a: Candidate, b: Candidate) {
   const order = compareHeads(a, b);
@@ -87,7 +87,7 @@ export function removable({ profile = 0 }: Binding) {
 }
 
 export function sameAuthority(a: Binding, b: Binding) {
-  return a.local === b.local && a.grants === b.grants && a.profile === b.profile && a.historyWindow === b.historyWindow;
+  return a.local === b.local && a.grants === b.grants && a.profile === b.profile && a.historyWindow === b.historyWindow && a.services === b.services;
 }
 
 export function sameAccess(a: ReadonlyMap<string, number> | undefined, b: ReadonlyMap<string, number> | undefined) {
@@ -155,6 +155,7 @@ export class ConnectDashboard {
     const local = this.gateway.local();
     if (owners && local && !owners.has(local)) return { owners, local, grants: phone.receiveScopes,
       profile: phone.profiles?.get(Profile.CONNECT), access: this.gateway.access?.(phone),
+      services: !!((phone.features ?? 0n) & Pwf3CoreFeature.CORE_PHONE_OPERATIONS),
       historyWindow: !!((phone.features ?? 0n) & Pwf3CoreFeature.CORE_HISTORY_WINDOW) };
   }
 
@@ -290,7 +291,7 @@ export class ConnectDashboard {
   }
 
   // Coverage, revision and metadata always describe the same contributors.
-  private describe(phone: Session, { access, owners, local, profile = 0, historyWindow }: Binding,
+  private describe(phone: Session, { access, owners, local, profile = 0, historyWindow, services }: Binding,
     contributors: Head["contributors"], silent: ReadonlySet<string>) {
     const coverage: DetCbor[] = [];
     const detailed = profile >= 5;
@@ -306,11 +307,13 @@ export class ConnectDashboard {
       const safeLabel = detailed && id !== local
         ? sanitizeMachineDisplayName(labels?.get(id), { instanceId: id })
         : undefined;
-      const entry = detailed && id !== local ? tuple(id, shown, access?.get(id), safeLabel, version(id)) : tuple(id, shown);
+      const grant = access?.get(id);
+      const entry = detailed && id !== local ? tuple(id, shown, grant === undefined ? undefined : grant & 7, safeLabel, version(id)) : tuple(id, shown);
       if (profile >= connectInboxVersion && inbox) entry.set(6, inbox);
       // Link readers have connection lifetime. A replacement owner must
       // prove support again, even if its dashboard rows have not changed.
       if (historyWindow && detailed && access?.has(id) && owners.get(id)?.historyWindow) entry.set(7, true);
+      if (services && detailed && grant && (grant & ~15)) entry.set(8, grant & ~15);
       coverage.push(entry);
       digest.update(encodeCbor([entry, revision]));
     }

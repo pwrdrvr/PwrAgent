@@ -98,6 +98,7 @@ function desk(id) {
       const entries = messages.flatMap(message => [...desk.before.get(message.id) ?? [], { ...message, type: "message" }]);
       return { replay: { messages, entries: [...entries, ...desk.after ?? []], pagination: { hasPreviousPage: false } } };
     },
+    stageFile: owner.stageFile,
     images: {
       async refusal({ backend, model }) {
         desk.asked.push(model);
@@ -126,6 +127,7 @@ function desk(id) {
         const seeds = request.input.filter(item => item.type === "localImage")
           .map(item => seed(desk.stored.find(bytes => item.path.endsWith(createHash("sha256").update(bytes).digest("hex")))));
         const text = request.input.filter(item => item.type === "text").map(item => item.text).join("");
+        desk.input = request.input;
         desk.turns.push({ thread: request.threadId, text, images: seeds });
         desk.messages.set(request.threadId, [...desk.messages.get(request.threadId) ?? [],
           { id: clientRequest.id, role: "user", text, parts: seeds.map(seed => ({ type: "image", url: "image:" + seed, width: 300, height: 200 })) }]);
@@ -142,7 +144,7 @@ function desk(id) {
   return desk;
 }
 
-async function network({ box = 14 } = {}) {
+async function network({ box = 14, attachments = false } = {}) {
   const desks = { [gatewayId]: desk(gatewayId), [boxId]: desk(boxId) };
   const t = await topology(gatewayId, [boxId], id => desks[id].port);
   desks[gatewayId].changed = () => t.reads.invalidate();
@@ -159,6 +161,7 @@ async function network({ box = 14 } = {}) {
     items: desks[boxId].threads.map((thread, i) => tuple(thread, undefined, undefined, thread + " on " + boxId, undefined, 1, undefined, 1000 - i)
       .set(17, "codex").set(18, "recent").set(19, false)),
   } })), threads);
+  t.gateway.state.files = t.owners[0].state.files = attachments;
   if (box) await link(t.gateway, t.owners[0], box);
   return { ...t, studio: desks[gatewayId], box: desks[boxId], user: phoneIdentity(), scopes: 15n, keychain: new Map(), files: new Map(), clipboard: [] };
 }
@@ -214,6 +217,7 @@ async function launch(net, { frame, version } = {}) {
       const options = phoneOptions({
         identity: net.gateway.identity, origin: "null", signal: life.signal, dashboard: true,
         handle: net.reads.handle, closed: net.reads.closed, connected: net.gateway.connectBridge.phone,
+        services: net.reads.services,
         local: { pins: () => [pin], pairing: () => false, observe() {}, subscribe: () => () => {} },
       }, () => [{ ...pin, scopes: net.scopes }], true);
       if (version) options.profiles = new Map(options.profiles).set(13, version);
@@ -2347,3 +2351,61 @@ it.each([["an older computer behind the gateway", { box: 13 }, {}, boxId], ["an 
     await vi.waitFor(() => expect(page.$("#detail-main").textContent).toContain("The lock file is stale."), 5000);
     expect(page.$("#detail-main :is(.day, time, .worked, .recent)")).toBeNull();
   }, 20_000);
+
+function chooseFiles(page, box, files) {
+  const button = page.$(box + " button.add-files");
+  expect(button.hidden).toBe(false);
+  expect(button.disabled).toBe(false);
+  button.click();
+  const picker = page.$(box + ' input[type="file"]');
+  Object.defineProperty(picker, "files", { configurable: true, value: files });
+  picker.dispatchEvent(new window.Event("change"));
+}
+
+it.each([false, true])("stages a restored photo, a file and a second photo through Send (routed=%s)", async routed => {
+  const root = await mkdtemp(join(tmpdir(), "phone-file-spec-"));
+  vi.stubEnv("PWRAGENT_HOME", root);
+  vi.stubEnv("PWRAGENT_PROFILE", "compose");
+  onTestFinished(async () => {
+    vi.unstubAllEnvs();
+    await rm(root, { force: true, recursive: true });
+  });
+  const net = await network({ attachments: true, box: 17 });
+  net.scopes = 527n;
+  const destination = routed ? net.box : net.studio;
+  let page = await launch(net);
+  const row = "same on " + destination.id;
+  page.paste(await page.thread(row), { files: [png(1)] });
+  await page.ready(composer, 1);
+  await settled();
+  page = await launch(net);
+  const editor = await page.thread(row);
+  await page.ready(composer, 1);
+  const contents = Buffer.alloc(98305, 73);
+  chooseFiles(page, composer, [file("proof.txt", "text/plain", contents), png(3)]);
+  await page.ready(composer, 3);
+  expect(page.shots(composer)[1].textContent).toContain("proof.txt");
+  expect(note(page, composer)).toBe("3 attachments");
+  expect(destination.stored).toEqual([]);
+  page.type(editor, "Please read all three");
+  page.$("#send").click();
+  page.$("#send").click();
+  await vi.waitFor(() => expect(destination.turns).toHaveLength(1), 5000);
+  await said(page, "Sent");
+  expect(destination.turns[0].images).toEqual([1, 3]);
+  expect(destination.input.map(item => item.type)).toEqual(["text", "localImage", "localFile", "localImage"]);
+  expect(destination.input[2].path.startsWith(root)).toBe(true);
+  expect(readFileSync(destination.input[2].path).equals(contents)).toBe(true);
+  expect(page.shots(composer)).toHaveLength(0);
+  expect(puts()).toBe(0);
+  expect((routed ? net.studio : net.box).turns).toHaveLength(0);
+});
+
+it.each([[16, 527n], [17, 15n]])("hides the file picker if owner v%s or phone grant %s cannot stage files", async (version, scopes) => {
+  const net = await network({ box: version, attachments: true });
+  net.scopes = scopes;
+  const page = await launch(net);
+  await page.thread("same on " + boxId);
+  expect(page.$("#composer button.add-files").hidden).toBe(true);
+  expect(page.$("#photos").hidden).toBe(false);
+});

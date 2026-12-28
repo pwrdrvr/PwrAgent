@@ -963,3 +963,72 @@ it("removes a phone at once while a check of Cloudflare holds everything else up
   expect(state.ingress).toBeUndefined();
   expect(pins).toThrow("not active");
 });
+
+it("keeps optional phone permissions per device, including across restore and a delayed policy check", async () => {
+  const service = await linked();
+  const attach = vi.spyOn(gateway, "attachPhone");
+  await service.run({ action: "restore" });
+  const local = attach.mock.calls.at(-1)![1].local!;
+  const grants = () => local.pins().map(pin => pin.scopes);
+  const edit = (allow: boolean, key = phoneA) => service.run({ action: "connect-permission", permission: "attachments", key, allow });
+  expect(grants()).toEqual([15n, 3n]);
+  await expect(edit(true, phoneB)).rejects.toThrow(/sending/);
+  await expect(edit(true, "missing")).rejects.toThrow(/sending/);
+  await expect(service.run({ action: "connect-permission", permission: "admin", key: phoneA, allow: true } as never)).rejects.toThrow(/permission/);
+  await edit(true);
+  expect(grants()).toEqual([527n, 3n]);
+  expect(state.saved!.devices[0].permissions).toEqual(["attachments"]);
+  const checking = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<object[]>();
+  state.boundary.mockImplementationOnce(() => { checking.resolve(); return release.promise; });
+  const restoring = service.run({ action: "restore" });
+  await checking.promise;
+  let active!: () => readonly { scopes: bigint }[];
+  const refreshed = vi.fn();
+  vi.spyOn(PhoneRelay.prototype, "answer").mockImplementation(function (this: PhoneRelay) {
+    const { local } = (this as unknown as { options: { local: { pins: typeof active; subscribe(run: () => void): void } } }).options;
+    active = local.pins;
+    local.subscribe(refreshed);
+    return Promise.reject(new Error("not in this test"));
+  });
+  await expect(state.ingress!.answer(phoneA, {} as never, AbortSignal.timeout(1000))).rejects.toThrow();
+  expect(active()[0].scopes).toBe(527n);
+  const disabling = edit(false);
+  try {
+    expect(active()[0].scopes).toBe(15n);
+    expect(refreshed).toHaveBeenCalledOnce();
+  } finally {
+    release.resolve(Array.from({ length: 4 }, () => ({ passed: false, transient: true })));
+    await restoring;
+    await disabling;
+  }
+  expect(active()[0].scopes).toBe(15n);
+  expect(state.saved!.devices[0]).toEqual({ key: phoneA, send: true });
+});
+
+it.each([4, 8, 16])("never reopens attachments across queued grant changes on %i paired phones", async count => {
+  const service = await linked();
+  const devices = Array.from({ length: count }, (_, index) => ({
+    key: Buffer.alloc(32, index + 1).toString("base64url"), send: true,
+  }));
+  state.saved = { ...state.saved!, devices };
+  const attach = vi.spyOn(gateway, "attachPhone");
+  await service.run({ action: "restore" });
+  const local = attach.mock.calls.at(-1)![1].local!;
+  const observed: bigint[][] = [];
+  const stop = local.subscribe(() => observed.push(local.pins().map(pin => pin.scopes)));
+  const change = (allow: boolean) => service.run({ action: "connect-permission", permission: "attachments", key: phoneA, allow });
+  try {
+    // Deliberately queue both before the first approval has finished saving.
+    await Promise.all([change(true), change(false)]);
+    expect(observed.length).toBe(3);
+    expect(observed.flat()).toEqual(Array(count * 3).fill(15n));
+    await change(true);
+    expect(local.pins().map(pin => pin.scopes)).toEqual([527n, ...Array(count - 1).fill(15n)]);
+    await Promise.all([change(false), change(true), change(false)]);
+    expect(observed.slice(4).flat()).toEqual(Array(count * 5).fill(15n));
+    expect(state.saved!.devices).toEqual(devices);
+  } finally {
+    stop();
+  }
+});

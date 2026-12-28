@@ -186,6 +186,7 @@ it.each(["audit", "validate"] as const)("checks a closed phone route again after
 it.each([
   [{ action: "connect-retry" }, { action: "connect-revoke", key: "A".repeat(43) }],
   [{ action: "connect-gateway" }, { action: "connect-unlink" }],
+  [{ action: "connect-retry" }, { action: "connect-permission", key: "A".repeat(43), permission: "attachments", allow: false }],
 ])("takes phones away while another operation runs: %o", async (running, removal) => {
   const check = Promise.withResolvers<void>();
   ipc.run.mockImplementation((asked: { action: string }) => asked.action === running.action ? check.promise : Promise.resolve());

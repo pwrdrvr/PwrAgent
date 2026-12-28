@@ -2,6 +2,7 @@ import {
   PWF3_CONNECT_NAVIGATION_VERSION, Pwf3ConnectVersion, Pwf3PeerRole, Pwf3ProfileId as Profile, type DetCbor,
 } from "@pwragent/shared/contracts/pwf3";
 import { connectCallVersion, historyKeys, route as routeSchema, turnKeys } from "@pwragent/shared/contracts/pwf3-registry";
+import { phoneExtras, phoneOperations } from "@pwragent/shared/contracts/pwf3-phone";
 import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import type { Session } from "./session";
 
@@ -39,12 +40,12 @@ function owner(role: Pwf3PeerRole | undefined) {
  */
 export function connectGrants(link: bigint) {
   const shared = link & operate;
-  return shared === operate ? operate | manage : shared;
+  return shared === operate ? operate | manage | (link & phoneExtras) : shared;
 }
 
 /** The link scopes that a phone's call depends on, for admission and revocation. */
 export function connectLinkScopes(required: bigint) {
-  return required & manage ? operate : required;
+  return required & manage ? operate | (required & ~manage) : required;
 }
 
 /**
@@ -62,12 +63,15 @@ export function connectLeg(session: Session, incoming: boolean, method: string, 
     // The phone names itself on its own verified socket, and nobody else.
     if (!incoming || !session.authenticatedConnectIngress || device !== peer || peerRole !== Pwf3PeerRole.client
       || route.delegatedCaller !== undefined || (profiles!.get(Profile.NAVIGATION) ?? 0) < connectNavigationVersion) return;
-    return { kind: "phone" as const, version, grants: session.receiveScopes & route.effectiveScopeMask };
+    const grants = session.receiveScopes & route.effectiveScopeMask;
+    return { kind: "phone" as const, version,
+      grants: (grants & 15n) | phoneOperations(grants, session.features, profiles) };
   }
   const [from, to] = incoming ? [peer, localId] : [localId, peer];
   const [caller, responder] = incoming ? [peerRole, role] : [role, peerRole];
   if (route.path.length !== 2 || sender !== from || route.destination !== to || !gateway(caller) || !owner(responder)
     || route.delegatedCaller !== "phone:" + device) return;
+  const grants = connectGrants(session.receiveScopes & session.peerReceiveScopes) & route.effectiveScopeMask;
   return { kind: "owner" as const, version,
-    grants: connectGrants(session.receiveScopes & session.peerReceiveScopes) & route.effectiveScopeMask };
+    grants: (grants & 15n) | phoneOperations(grants, session.features, profiles) };
 }

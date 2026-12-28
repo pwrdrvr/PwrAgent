@@ -1,5 +1,6 @@
 import { inboxLimits } from "../action-inbox";
 import { nil } from "./pwf3-history-entry";
+import { phoneExtras } from "./pwf3-phone";
 import { validWindowReply, windowCursor, windowReply, windowRequest, windowThread, type WindowReply, type WindowRequest } from "./pwf3-history-window";
 import * as ownerWork from "./pwf3-owner-work";
 import { forgeRead, forgeReply } from "./pwf3-forge-reads";
@@ -553,12 +554,21 @@ const dashboardOwner = {
   // CONNECT v5: absent access means summaries only. v7 adds owner actions.
   access: opt(one(3, 7)), name: opt(units(64)), version: opt(integer(7, 255)), inbox: opt(inboxSummary),
 };
-const historyOwner = row({ ...dashboardOwner, historyWindow: opt(lit(true)) });
-function coverageMetadata(owner: Schema<Infer<typeof historyOwner>>) {
+const historyOwner = { ...dashboardOwner, historyWindow: opt(lit(true)) };
+const serviceOwner = row({ ...historyOwner, services: opt(refine(u16, "optional phone operations",
+  value => value > 0 && !(value & ~Number(phoneExtras)))) });
+function coverageMetadata(owner: Schema<Infer<typeof serviceOwner>>) {
   return row({ coverage: array(owner, 32), graceSeconds: lit(90), gatewayOwner: opt(peer), gatewayName: opt(units(64)) });
 }
 const portableDashboard = coverageMetadata(row(dashboardOwner));
-export const dashboardMetadata = coverageMetadata(historyOwner);
+const windowDashboard = coverageMetadata(row(historyOwner));
+const servicesDashboard = coverageMetadata(refine(serviceOwner, "without window coverage", entry => !entry.historyWindow));
+export const dashboardMetadata = coverageMetadata(serviceOwner);
+function dashboardFor(features: bigint) {
+  const windows = !!(features & Feature.CORE_HISTORY_WINDOW);
+  if (features & Feature.CORE_PHONE_OPERATIONS) return windows ? dashboardMetadata : servicesDashboard;
+  return windows ? windowDashboard : portableDashboard;
+}
 function changeSchema(metadata: typeof dashboardMetadata) {
   return row({
     collectionRev: digest, order: array(dashboardKey, 50), upserts: array(dashboardItem, 50),
@@ -582,7 +592,8 @@ function dashboardBefore(a: DashboardItem, b: DashboardItem) {
 function validDashboard(metadata: Infer<typeof dashboardMetadata>,
   items: DashboardItem[], order?: DashboardChange["order"]) {
   const coverage = new Map<string, boolean>();
-  for (const { owner, state, access, version, historyWindow } of metadata.coverage) {
+  for (const { owner, state, access, version, historyWindow, services } of metadata.coverage) {
+    if (services && (access !== 7 || (version ?? 0) < Connect.viewer)) return false;
     if (coverage.has(owner) || ((version !== undefined || historyWindow) && access === undefined)) return false;
     if (access !== undefined && (owner === metadata.gatewayOwner || (state !== "included" && state !== "catching-up"))) return false;
     coverage.set(owner, state === "included" || state === "catching-up");
@@ -1451,6 +1462,37 @@ function command(profileId: ProfileId, mask: bigint, phoneVersion?: number) {
 }
 
 const bindingId = integer(1, 0x7fffffff);
+const resourcePurposeKey = /* @__PURE__ */ recordKeys(resourceRef, "purpose").purpose;
+const resourceOpen = refine(row({
+  ref: resourceRef, direction: one("upload", "download"), streamId: bindingId,
+  verifiedOffset: u64, prefixDigest: opt(digest),
+}), "direction and verified prefix", v =>
+  (v.direction === "download") === isResourceDownload(v.ref.purpose)
+  && v.verifiedOffset <= v.ref.length && (!v.verifiedOffset || !!v.prefixDigest));
+const resourceOpened = row({ acceptedOffset: u64, streamId: bindingId });
+const resourcePrepared = row({
+  ref: resourceRef, status,
+  media: opt(tagged("kind", 1, [
+    ["pdf", row({ kind: lit("pdf"), offset: u53, totalBytes: u53, fileVersion: opt(id) })],
+    ["pdfCover", row({ kind: lit("pdfCover"), width: u32, height: u32, pageCount: u32 })],
+    ["image", row({ kind: lit("image"), preview: opt(lit(true)) })],
+  ] as const)),
+});
+const releaseResource = row({ ref: resourceRef, release: opt(lit(true)) });
+export const resourceOperations = {
+  "resource.prepare": { request: prepare, reply: resourcePrepared },
+  "resource.open": { request: resourceOpen, reply: resourceOpened },
+  "resource.commit": { request: ref, reply: resourceRef },
+  "resource.status": { request: ref, reply: status },
+  "resource.abort": { request: releaseResource, reply: status },
+} as const;
+export type ResourceMethod = keyof typeof resourceOperations;
+export function isResourceMethod(method: unknown): method is ResourceMethod {
+  return typeof method === "string" && Object.hasOwn(resourceOperations, method);
+}
+function isResourceDownload(purpose: ResourceRef["purpose"]) {
+  return purpose === "filePull" || purpose === "transcriptMedia" || purpose === "preview";
+}
 // Consumption belongs to one live terminal binding. It has no request ID,
 // receipt, replay or retry after a stream replacement.
 export const ptyStreamAck = row({ sessionId: id, lease: id, streamId: bindingId, bytes: integer(1, 0xffffffff) });
@@ -2316,7 +2358,7 @@ interface PhoneRoute {
   within?: number;
   cases: readonly {
     version: number;
-    equals?: readonly [number, string][];
+    equals?: readonly (readonly [number, string])[];
     has?: number;
     after?: number;
   }[];
@@ -2342,7 +2384,7 @@ export const dispatchKeys = /* @__PURE__ */ recordKeys(turnCommand.dispatch,
 export const lookupKeys = /* @__PURE__ */ recordKeys(turnCommand.lookup, "tag", "owner", "requestId", "target");
 const receiptKeys = /* @__PURE__ */ recordKeys(turnCommand.receipt, "requestId", "owner", "payloadHash", "target");
 export const todoReopenField = /* @__PURE__ */ recordKeys(commands["todo.resolve"].input, "reopen").reopen;
-export const turnKeys = /* @__PURE__ */ recordKeys(commands["turn.start"].input, "connectImages", "joinRunning");
+export const turnKeys = /* @__PURE__ */ recordKeys(commands["turn.start"].input, "connectImages", "joinRunning", "resources");
 export const historyKeys = /* @__PURE__ */ recordKeys(history, "images", "working", "pictures", "activity", "steps");
 export const activityField = /* @__PURE__ */ recordKeys(activityHistory, "activity").activity;
 export const stepsField = /* @__PURE__ */ recordKeys(stepHistory, "steps").steps;
@@ -2481,8 +2523,7 @@ function buildRegistry() {
           return {
             requiredGrantScopes: 3n, profileVersion: 3, additionalProfiles: [[ProfileId.CONNECT, 2]] as const,
             allowedCallerRoles: [PeerRole.client], requiresConnectIngress: true,
-            responseSchema: refine(collectionResponse(dashboardItem, features & Feature.CORE_HISTORY_WINDOW
-              ? dashboardMetadata : portableDashboard), "authorized dashboard", response =>
+            responseSchema: refine(collectionResponse(dashboardItem, dashboardFor(features)), "authorized dashboard", response =>
               response.kind === 3 && response.items.length <= (value.pageLimit ?? 50)
               && response.totalHint === undefined && response.stringTable === undefined && !!response.metadata
               && validDashboard(response.metadata, response.items)),
@@ -2918,6 +2959,13 @@ function buildRegistry() {
       if ("connectImages" in v.typedInput || "joinRunning" in v.typedInput) {
         // Previous paired sessions authorize key 25 under CONNECT 12. Their
         // staged images remain private to the authenticated device.
+        if (!gate && "joinRunning" in v.typedInput && !("connectImages" in v.typedInput) && attached(v.typedInput)
+          && v.typedInput.queuePolicy === "queue" && Object.keys(v.typedInput).every(key =>
+            ["input", "resources", "queuePolicy", "joinRunning"].includes(key))) {
+          return { additionalProfiles: [[ProfileId.CONNECT, Connect.viewer], [2, 2]] as const,
+            requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_BLOB_WRITE, coreFeatureBits: CORE_NATIVE | Feature.CORE_PHONE_OPERATIONS,
+            requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client] };
+        }
         if (gate || attached(v.typedInput)) throw new SchemaError("constraint", ["typedInput"], "one kind of attachment");
         return { additionalProfiles: [[ProfileId.CONNECT, "joinRunning" in v.typedInput ? Connect.steer : Connect.images]] as const,
           requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client] };
@@ -2950,6 +2998,7 @@ function buildRegistry() {
       };
     };
     const inputFloors: PhoneRoute["cases"] = tag === "turn.start" ? [
+      { has: turnKeys.resources, version: Connect.viewer },
       { has: turnKeys.joinRunning, version: Connect.steer },
       { has: turnKeys.connectImages, version: Connect.images },
     ] : tag === "thread.create" ? [
@@ -3003,7 +3052,9 @@ function buildRegistry() {
             : turnGate(v.target) ?? {});
   }
 
-  const bulk = { profileVersion: 2 };
+  const bulk = { profileVersion: 2, phoneRoute: {
+    within: 1, cases: [{ version: Connect.viewer, equals: [[resourcePurposeKey, "turnInput"]] }],
+  } } as const;
   // Earlier hops validate file.push receipts as u32. A reconnect may change
   // routes between prepare, resume, commit and the one-shot delivery command.
   function resourceFeatures(ref: { purpose: ResourceRef["purpose"]; length?: bigint }) {
@@ -3011,7 +3062,7 @@ function buildRegistry() {
   }
   function resourceGate(ref: { purpose: ResourceRef["purpose"]; length?: bigint }, resume = false) {
     const { purpose } = ref;
-    const read = purpose === "filePull" || purpose === "transcriptMedia" || purpose === "preview";
+    const read = isResourceDownload(purpose);
     return {
       requiredGrantScopes: (read ? 256n : 512n)
         | (purpose === "transcriptMedia" || purpose === "preview" ? 3n : 0n)
@@ -3021,14 +3072,9 @@ function buildRegistry() {
     };
   }
 
-  register("resource.prepare", 2, 512n, prepare, row({
-    ref: resourceRef, status,
-    media: opt(tagged("kind", 1, [
-      ["pdf", row({ kind: lit("pdf"), offset: u53, totalBytes: u53, fileVersion: opt(id) })],
-      ["pdfCover", row({ kind: lit("pdfCover"), width: u32, height: u32, pageCount: u32 })],
-      ["image", row({ kind: lit("image"), preview: opt(lit(true)) })],
-    ] as const)),
-  }), bulk, v => {
+  register("resource.prepare", 2, 512n, prepare, resourcePrepared, {
+    profileVersion: 2, phoneRoute: { cases: [{ version: Connect.viewer, equals: [[1, "upload"], [7, "turnInput"]] }] },
+  }, v => {
     const gate = resourceGate(v);
     if (v.direction === "download" && "url" in v.selector) {
       const { preview, offset, maxBytes, kind } = v.selector;
@@ -3040,23 +3086,16 @@ function buildRegistry() {
     }
     return gate;
   });
-  const open = refine(row({
-    ref: resourceRef, direction: one("upload", "download"), streamId: bindingId,
-    verifiedOffset: u64, prefixDigest: opt(digest),
-  }), "direction and verified prefix", v =>
-    (v.direction === "download") === !!(resourceGate(v.ref).requiredGrantScopes & 256n)
-    && v.verifiedOffset <= v.ref.length && (!v.verifiedOffset || !!v.prefixDigest));
-  const opened = row({ acceptedOffset: u64, streamId: bindingId });
-  register("resource.open", 2, 512n, open, opened,
+  register("resource.open", 2, 512n, resourceOpen, resourceOpened,
     { ...bulk, streaming: "bulk_lane5", streamItemSchema: bytes(262144, 8) },
     v => ({
       ...resourceGate(v.ref, !!v.verifiedOffset),
-      responseSchema: refine(opened, "offset within resource", reply => reply.acceptedOffset <= v.ref.length),
+      responseSchema: refine(resourceOpened, "offset within resource", reply => reply.acceptedOffset <= v.ref.length),
     }));
   // A normal abort preserves a committed receipt for recovery. A failed
   // upload batch can explicitly surrender unclaimed staging reservations.
   // Cleanup needs no delivery receipt, even on a downgraded route.
-  register("resource.abort", 2, 512n, row({ ref: resourceRef, release: opt(lit(true)) }), status, bulk,
+  register("resource.abort", 2, 512n, releaseResource, status, bulk,
     v => resourceGate({ purpose: v.ref.purpose }));
   for (const method of ["resource.status", "resource.commit"]) {
     register(method, 2, 512n, ref, method === "resource.commit" ? resourceRef : status, bulk,
@@ -3101,13 +3140,14 @@ function buildRegistry() {
   }
   const dashboardStream = (event: typeof dashboardChange) => dashboardBatch(refine(event, "matching dashboard", change =>
     validDashboard(change.metadata, change.upserts, change.order)));
-  const withCoverage = dashboardStream(dashboardChange);
+  const dashboards = new Map([portableDashboard, windowDashboard, servicesDashboard, dashboardMetadata]
+    .map(metadata => [metadata, dashboardStream(changeSchema(metadata))] as const));
   register("events.subscribe", ProfileId.CONNECT, 3n,
     refine(subscription("dashboard", dashboardScope), "direct dashboard", v => !v.route), ack, {
       variant: "dashboard", lane: 3, streaming: "server_stream", profileVersion: 2, requiresConnectIngress: true,
       additionalProfiles: [[ProfileId.NAVIGATION, 3]], allowedCallerRoles: [PeerRole.client],
-      streamItemSchema: dashboardStream(changeSchema(portableDashboard)),
-    }, (_, _navigation, features = CORE_NATIVE) => features & Feature.CORE_HISTORY_WINDOW ? { streamItemSchema: withCoverage } : {});
+      streamItemSchema: dashboards.get(portableDashboard)!,
+    }, (_, _navigation, features = CORE_NATIVE) => ({ streamItemSchema: dashboards.get(dashboardFor(features))! }));
   register("events.subscribe", 2, 1n, subscription("owner", watchScope), ack, {
     variant: "owner", profileVersion: 5, lane: 3, streaming: "server_stream", streamItemSchema: eventBatch(ownerEvent),
   }, request => ({

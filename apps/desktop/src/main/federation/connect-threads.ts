@@ -4,7 +4,11 @@ import { CborSizeError, encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { record, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { findLocalNavigationThread, type NavigationQueryIndex as Inventory } from "@pwragent/owner-core/navigation-query-projection";
 import type { DurableTurnPayload, DurableTurnReceipt, GetDurableTurnRequest, SubmitDurableTurnRequest } from "@pwragent/shared/contracts/durable-turn-requests";
-import type { AppServerReadThreadRequest, AppServerThreadReplay } from "@pwragent/shared/contracts/normalized-app-server";
+import { phoneUpload } from "@pwragent/shared/contracts/pwf3-phone";
+import type { ResourceRef, ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
+import type { Session } from "@pwragent/federation/pwf3-transport/session";
+import type { ResourceRpc } from "./pwf3-resource-rpc";
+import type { AppServerReadThreadRequest, AppServerThreadReplay, AppServerLocalFileInputItem } from "@pwragent/shared/contracts/normalized-app-server";
 import { WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
 import {
@@ -13,7 +17,7 @@ import {
 import { dispatchHashInput, turnCommand, validatePwf3Request } from "@pwragent/shared/contracts/pwf3-registry";
 import { encodeValue, recordKeys } from "@pwragent/shared/contracts/pwf3-schema";
 import type { ConnectFeed } from "./connect-feed";
-import { ImageRefusal, type ConnectImageDestination, type ConnectImages, type ConnectImagesPort, type TurnImage } from "./connect-images";
+import { ImageRefusal, stagePhoneImage, type ConnectImageDestination, type ConnectImages, type ConnectImagesPort, type TurnImage } from "./connect-images";
 import { liveAuthor, stepsBefore, threadActivity, withLive } from "./connect-activity";
 import { historyPage } from "./connect-history";
 import type { ConnectLive, LiveText } from "./connect-live";
@@ -28,6 +32,8 @@ export interface ConnectThreadOwner {
     submit(scope: string, submission: SubmitDurableTurnRequest, digest: string, current: () => boolean): Promise<DurableTurnReceipt>;
     get(scope: string, lookup: GetDurableTurnRequest): Promise<DurableTurnReceipt | null>;
   };
+  /** Materialize only a verified resource at turn redemption, never an arbitrary supplied path. */
+  stageFile?(data: Buffer, name: string, mimeType: string): Promise<AppServerLocalFileInputItem>;
   /** Absent where this owner cannot take images from a phone. */
   images?: ConnectImagesPort;
   /** Absent where this owner cannot show a phone the images of a message. */
@@ -198,18 +204,49 @@ async function readSteps(owner: ConnectThreadOwner, args: Fields, feed: ConnectF
   throw refusal(E.ERR_RESOURCE_NOT_FOUND);
 }
 
-/** Submit or look up one turn: its text, and images this phone already sent. */
+type Uploads = { rpc: ResourceRpc; session: Session };
+
+async function turnFiles(owner: ConnectThreadOwner, caller: ConnectCaller, transfer: Uploads | undefined,
+  thread: ThreadKey, model: string | undefined, refs: ResourceRef[], authorize: () => void) {
+  if (!transfer || !owner.stageFile) throw refusal(E.ERR_PROFILE_UNSUPPORTED);
+  const image = refs.some(ref => ref.mediaType.trim().toLowerCase().startsWith("image/"));
+  if (image) {
+    if (!owner.images) throw refusal(E.ERR_PROFILE_UNSUPPORTED);
+    const reason = await owner.images.refusal({ ...thread, model });
+    if (reason) throw new ImageRefusal(E.ERR_PROFILE_UNSUPPORTED, reason);
+  }
+  authorize();
+  const { attachments } = await transfer.rpc.redeemPhone(transfer.session, caller, thread, refs);
+  const items = [];
+  for (const { ref, bytes } of attachments) {
+    authorize();
+    const mime = ref.mediaType.trim().toLowerCase();
+    items.push(mime === "image/png" || mime === "image/jpeg"
+      ? await stagePhoneImage(owner.images!, bytes, mime, authorize)
+      : await owner.stageFile(bytes, ref.name, mime));
+  }
+  return items;
+}
+
+/** Submit or look up one turn. Prior paired image identities remain recoverable. */
 export async function replyConnect(owner: ConnectThreadOwner, method: "command.dispatch" | "command.receipt",
-  args: Fields, caller: ConnectCaller, signal: AbortSignal, uploads?: ConnectImages) {
+  args: Fields, caller: ConnectCaller, signal: AbortSignal, uploads?: ConnectImages, transfer?: Uploads) {
   const command = validatePwf3Request(method, args);
   const commands = owner.replies;
   if (!commands || !caller.allows(7n) || command.tag !== "turn.start" || Object.keys(command.target).length !== 2
     || command.owner !== caller.owner || command.callerScope !== undefined) throw refusal(E.ERR_SCOPE_DENIED);
   const { requestId, target } = command;
+  const refs = "typedInput" in command ? command.typedInput.resources : undefined;
+  const required = refs ? phoneUpload : 7n;
+  const authorize = () => {
+    signal.throwIfAborted();
+    if (!caller.allows(required)) throw refusal(E.ERR_SCOPE_DENIED);
+  };
+  authorize();
   const { threadId: id, backend: source } = target;
   if (!hostId.test(requestId)) throw refusal(E.ERR_INVALID_REQUEST);
   const thread = findLocalNavigationThread(await inventory(owner, signal), source, id);
-  const permitted = caller.allows(7n);
+  const permitted = caller.allows(required);
   signal.throwIfAborted();
   if (!thread || !permitted) throw refusal(E.ERR_SCOPE_DENIED);
   // Keep the existing durable identity and canonical local payload hash
@@ -217,27 +254,27 @@ export async function replyConnect(owner: ConnectThreadOwner, method: "command.d
   let receipt: DurableTurnReceipt | null;
   if ("typedInput" in command) {
     const input = command.typedInput;
-    if (input.queuePolicy !== "queue" || Object.keys(input).some(k =>
-      !["input", "queuePolicy", "connectImages", "joinRunning"].includes(k))) throw refusal(E.ERR_SCOPE_DENIED);
+    if (input.queuePolicy !== "queue" || (refs && (!refs.length || input.connectImages)) || Object.keys(input).some(k =>
+      !["input", "queuePolicy", "connectImages", "resources", "joinRunning"].includes(k))) throw refusal(E.ERR_SCOPE_DENIED);
     const createdAt = Number(command.createdAtMs);
     const images = (input.connectImages ?? []).map(({ digest, mediaType }) => ({ digest, type: mediaType }));
     const text = input.input;
     const digest = createHash("sha256").update(encodeCbor(dispatchHashInput(command))).digest();
     if (!digest.equals(command.payloadHash) || !Number.isSafeInteger(createdAt)
-      || (!text.trim() && !images.length) || Buffer.byteLength(text) > 16384) {
+      || (!text.trim() && !images.length && !refs) || Buffer.byteLength(text) > 16384) {
       throw refusal(E.ERR_INVALID_REQUEST);
     }
-    const known = images.length ? await repeated(commands, caller, uploads, images, digest,
+    const known = images.length || refs ? await repeated(commands, caller, refs ? undefined : uploads, images, digest,
       { id: requestId, backend: thread.source, threadId: thread.id }) : undefined;
     if (known) receipt = known;
     else {
       // Construct a local turn. No caller-selected modes, tools, paths, owner
       // override or arbitrary backend request fields. The files are ours.
-      const attached = !images.length ? [] : uploads ? await uploads.stage(caller.receipts, images,
+      const attached = refs ? await turnFiles(owner, caller, transfer, target, thread.model, refs, authorize)
+        : !images.length ? [] : uploads ? await uploads.stage(caller.receipts, images,
         { backend: thread.source, threadId: thread.id, model: thread.model })
         : (() => { throw new ImageRefusal(E.ERR_PROFILE_UNSUPPORTED, "That computer cannot take images."); })();
-      signal.throwIfAborted();
-      if (!caller.allows(7n)) throw refusal(E.ERR_SCOPE_DENIED);
+      authorize();
       const request: DurableTurnPayload = {
         backend: thread.source, threadId: thread.id,
         input: [...(text.trim() ? [{ type: "text" as const, text }] : []), ...attached],
@@ -247,13 +284,13 @@ export async function replyConnect(owner: ConnectThreadOwner, method: "command.d
       const canonical = canonicalDurableTurnRequest(commands.ownerId(), { clientRequest, request });
       const payloadHash = createHash("sha256").update(canonical).digest("hex");
       receipt = await commands.submit(caller.receipts, { request, clientRequest: { ...clientRequest, payloadHash } },
-        digest.toString("hex"), () => !signal.aborted && caller.allows(7n));
+        digest.toString("hex"), () => !signal.aborted && caller.allows(required));
       uploads?.release(caller.receipts, images);
     }
   } else {
     receipt = await commands.get(caller.receipts, { id: requestId, backend: thread.source, threadId: thread.id });
   }
-  const current = caller.allows(7n);
+  const current = caller.allows(required);
   signal.throwIfAborted();
   if (!current) throw refusal(E.ERR_SCOPE_DENIED);
   if (!receipt) throw refusal(E.ERR_RESOURCE_NOT_FOUND);

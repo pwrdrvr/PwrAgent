@@ -8,7 +8,7 @@ import { NativeSubscriptionServer } from "@pwragent/federation/pwf3-transport/na
 import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
 import { WireErrorCode as E, wireRetryable, type DetCbor, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
-import { route as routeSchema } from "@pwragent/shared/contracts/pwf3-registry";
+import { isResourceMethod, route as routeSchema } from "@pwragent/shared/contracts/pwf3-registry";
 import { deviceCallerNamespace } from "./pwf3-thread-authority";
 
 // Slots are separate from the local reads and counted per owner. A stalled
@@ -24,7 +24,10 @@ export class ConnectRelay {
   private readonly servers = new Map<Session, NativeSubscriptionServer>();
   private readonly active = new Map<string, number>();
 
-  constructor(private readonly port: { local(): string; threads: ConnectBridge["ownerThreads"] }) {}
+  constructor(private readonly port: {
+    local(): string; threads: ConnectBridge["ownerThreads"];
+    resources?(): import("./pwf3-resource-rpc").ResourceRpc | undefined;
+  }) {}
 
   private live(phone: Session, owner: string) {
     phone.refresh();
@@ -85,16 +88,33 @@ export class ConnectRelay {
     if (active >= maxRelayed) return failure(E.ERR_OVERLOADED_BUSY);
     this.active.set(destination, active + 1);
     try {
-      const reply = await owner.call(method, params, budget, signal, {
-        destination: route.destination, path: [phone.peer!, local], effectiveScopeMask: mask, delegatedCaller: caller,
-      });
+      let currentGrant = owner.currentGrant;
+      const currentOwner = () => {
+        phone.refresh();
+        const grant = currentGrant?.();
+        if (grant !== undefined) {
+          if ((grant & 3) !== 3 || (BigInt(grant) & phone.receiveScopes & required) !== required) return E.ERR_SCOPE_DENIED;
+          return;
+        }
+        const live = this.port.threads(phone, destination);
+        if (live === "offline" || (typeof live !== "string" && live.session !== owner.session)) return E.ERR_PEER_DISCONNECTED;
+        if (live === "denied" || (BigInt(live.grant) & phone.receiveScopes & required) !== required) return E.ERR_SCOPE_DENIED;
+        currentGrant = live.currentGrant;
+      };
+      const reply: Pwf3IpcResult<DetCbor> = isResourceMethod(method)
+        ? await this.port.resources?.()?.forwardPhone(phone, owner.session, call.value, {
+          target: destination, path: [phone.peer!], effectiveScopeMask: mask, delegatedCaller: caller,
+        }, signal, budget, () => {
+          const code = currentOwner();
+          if (code) throw Object.assign(new Error("Owner link changed"), { code });
+        }) ?? failure(E.ERR_PROFILE_UNSUPPORTED)
+        : await owner.call(method, params, budget, signal, {
+          destination, path: [phone.peer!, local], effectiveScopeMask: mask, delegatedCaller: caller,
+        });
       // The link or a grant can change while the owner works. A
       // stale authorization delivers nothing, including a refusal's detail.
-      const current = this.live(phone, route.destination);
-      if (current === "offline") return failure(E.ERR_PEER_DISCONNECTED);
-      if (current === "denied" || (BigInt(current.grant) & phone.receiveScopes & required) !== required) return failure(E.ERR_SCOPE_DENIED);
-      // A replaced link cannot vouch for an answer from the previous one.
-      if (current.session !== owner.session) return failure(E.ERR_PEER_DISCONNECTED);
+      const stale = currentOwner();
+      if (stale) return failure(stale);
       if (!reply.ok) {
         const { code, message } = reply.error;
         // An authorized owner explains why it refused an action.

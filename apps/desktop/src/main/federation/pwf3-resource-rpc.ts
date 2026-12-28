@@ -12,8 +12,10 @@ import {
 } from "@pwragent/federation/pwf3-transport/native-rpc";
 import type { FederationCapability } from "@pwragent/shared/contracts/federation";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
-import { WireErrorCode as E, wireRetryable, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
-import { PeerRole, resourceRef, type ResourceRef, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
+import { WireErrorCode as E, wireRetryable, type DetCbor, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
+import { phoneOperations, phoneScope, phoneUpload } from "@pwragent/shared/contracts/pwf3-phone";
+import type { ConnectCaller } from "./connect-threads";
+import { maxConnectImageBytes, maxConnectImages, PeerRole, resourceOperations, resourceRef, type ResourceMethod, type ResourceRef, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { MCP_RESOURCE_IMAGE_MIME_TYPES } from "@pwragent/shared/transcript-image-sources";
 import { getDesktopBackendRegistry } from "../app-server/backend-registry";
@@ -26,7 +28,7 @@ import {
 import { RemoteResourceAbort, type BlobBridge, type RawBinding } from "./pwf3-blob-bridge";
 import { remainingBudget, validPath, type Routing } from "./pwf3-stream-relay";
 
-export const resourceMethods = ["resource.prepare", "resource.open", "resource.status", "resource.commit", "resource.abort"];
+export const resourceMethods = Object.keys(resourceOperations);
 type Target = { kind: "thread"; thread: ThreadKey } | { kind: "project"; projectKey: string } | { kind: "owner"; owner: string };
 type UploadPurpose = "filePush" | "turnInput" | "messagingAttachment";
 type Download = {
@@ -131,6 +133,15 @@ function sameTarget(a: Target, b: Target) {
 
 function fail(code: E = E.ERR_SCOPE_DENIED): never {
   throw Object.assign(new Error("PWF3 resource operation failed"), { code });
+}
+
+function checkPhoneFile(file: Pick<ResourceRef, "mediaType" | "length">) {
+  const mime = file.mediaType.trim().toLowerCase();
+  const image = mime.startsWith("image/");
+  if (!mime || mime === THREAD_FILE_MIME || (image && (mime !== "image/jpeg" && mime !== "image/png" || !file.length))) {
+    fail(E.ERR_INVALID_REQUEST);
+  }
+  if (file.length > BigInt(maxConnectImageBytes * (image ? 1 : maxConnectImages))) fail(E.ERR_ITEM_TOO_LARGE);
 }
 
 function value<T>(result: Pwf3IpcResult<T>) {
@@ -338,6 +349,63 @@ export class ResourceRpc {
     if (result.streamId !== open.streamId || result.acceptedOffset !== open.verifiedOffset) fail(E.ERR_CONFLICT);
   }
 
+  /** Only already bound native streams enter here. No compatibility BLOB_OPEN. */
+  phoneBytes(session: Session, frame: Pwf3Frame, signal: AbortSignal) {
+    if (this.disposed || !session.authenticatedConnectIngress || frame.lane !== 5 || frame.frameType === 1
+      || frame.streamId < 0x40000000) fail();
+    return this.blobs.handle(frame, signal, session);
+  }
+
+  private phoneCheck(session: Session, caller: ConnectCaller) {
+    if (this.disposed || session.signal.aborted || !session.peer || session.peer !== caller.origin
+      || caller.owner !== this.host.routing?.local || !caller.allows(phoneUpload)
+      || !(phoneOperations(session.receiveScopes, session.features, session.profiles) & phoneScope.attachments)) fail();
+  }
+
+  /** Caller already came from a verified pairing or an admitted two-hop
+   * delegation. Keep device receipts separate even on the same owner link. */
+  async phoneRequest(session: Session, caller: ConnectCaller, method: ResourceMethod, params: DetCbor, route: DetCbor | undefined,
+    signal: AbortSignal, visible: (target: ThreadKey) => Promise<unknown>) {
+    const call = value(decodeNativeRequest(session, "incoming", method, params, route));
+    if (route === undefined ? !session.authenticatedConnectIngress : call.connect !== "owner") fail();
+    const check = () => this.phoneCheck(session, caller);
+    check();
+    const request = call.request as Prepare | Open | { ref: ResourceRef };
+    if ("ref" in request) {
+      if (request.ref.owner !== caller.owner || request.ref.purpose !== "turnInput"
+        || ("streamId" in request && (request.streamId < 0x40000000 || request.direction !== "upload"))) fail();
+    } else {
+      if (request.direction !== "upload" || request.purpose !== "turnInput" || request.target.kind !== "thread") fail();
+      checkPhoneFile(request);
+      await visible(request.target.thread);
+      signal.throwIfAborted();
+      check();
+    }
+    // Observe losing thread access as well as losing the upload grant.
+    const scoped = { ...call, operation: { ...call.operation, requiredGrantScopes: phoneUpload } };
+    const result = await this.serve(session, scoped, caller.receipts, check, signal);
+    signal.throwIfAborted();
+    check();
+    return value(encodeNativeResponse(call, result));
+  }
+
+  async forwardPhone(session: Session, owner: Session, call: NativeCall, route: CollectionRoute,
+    signal: AbortSignal, budget: number, check: () => void): Promise<Pwf3IpcResult<DetCbor>> {
+    try {
+      if (!session.authenticatedConnectIngress || call.connect !== "phone" || !route.delegatedCaller
+        || owner.peer !== route.target || route.path.length !== 1 || route.path[0] !== session.peer
+        || !(phoneOperations(route.effectiveScopeMask ?? 0n, owner.features, owner.profiles) & phoneScope.attachments)) fail();
+      if (call.method === "resource.open" && (call.request as Open).streamId < 0x40000000) fail();
+      check();
+      const result = await this.forward(session, call, route, signal, performance.now(), budget, check, owner);
+      return encodeNativeResponse(call, result);
+    } catch (error) {
+      const code = error instanceof Error && "code" in error && typeof error.code === "number"
+        && Object.hasOwn(wireRetryable, error.code) ? error.code as E : E.ERR_INVALID_REQUEST;
+      return { ok: false, error: { code, retryable: wireRetryable[code] } };
+    }
+  }
+
   async handle(session: Session, frame: Pwf3Frame, signal: AbortSignal) {
     if (frame.lane !== 2) return false;
     if (frame.frameType !== 1) {
@@ -395,13 +463,13 @@ export class ResourceRpc {
   }
 
   private async forward(session: Session, call: NativeCall, route: CollectionRoute, signal: AbortSignal,
-    started: number, budget: number, authorize: () => void) {
-    const next = this.next(route.target);
+    started: number, budget: number, authorize: () => void, selected?: Session) {
+    const next = selected ?? this.next(route.target);
     if (route.path.length >= 8 || route.path.includes(next.peer!)) fail();
     const onward = { ...route, path: [...route.path, this.host.routing!.local] };
     const check = () => {
       authorize();
-      if (next !== this.next(route.target) || call.operation.requiredGrantScopes & ~next.peerReceiveScopes) fail();
+      if (next.signal.aborted || next !== (selected ?? this.next(route.target)) || call.operation.requiredGrantScopes & ~next.peerReceiveScopes) fail();
     };
     if (call.method !== "resource.open") {
       const outgoing = value(decodeNativeRequest(next, "outgoing", call.method, call.params));
@@ -412,7 +480,7 @@ export class ResourceRpc {
     const request = call.request as Open;
     const open = { ...request, streamId: next.allocateBulkId() };
     const outgoing = value(encodeNativeRequest(next, call.method, open));
-    const scope = outgoing.operation.requiredGrantScopes;
+    const scope = call.operation.requiredGrantScopes | outgoing.operation.requiredGrantScopes;
     const common = { start: open.verifiedOffset, length: open.ref.length, routed: true, check: () => {
       check();
       if (open.ref.lifetime <= BigInt(Date.now())
@@ -853,7 +921,6 @@ export class ResourceRpc {
   }
 
   async redeemTurn(session: Session, caller: string, target: ThreadKey | string, refs: ResourceRef[], text: string) {
-    const destination: Target = typeof target === "string" ? { kind: "project", projectKey: target } : { kind: "thread", thread: target };
     const check = () => {
       const from = session.peer!;
       if (this.disposed || session.signal.aborted || (session.profiles?.get(2) ?? 0) < 2 || !(session.receiveScopes & 512n)
@@ -862,6 +929,23 @@ export class ResourceRpc {
         || this.host.routing?.revoked(caller) || this.host.routing?.revoked(from)
         || (caller !== from && !this.host.routing?.source(caller, from, "turn_input_blobs")?.includes("turn_input_blobs"))) fail();
     };
+    return this.claimTurn(session, caller, target, refs, text, check);
+  }
+
+  redeemPhone(session: Session, caller: ConnectCaller, target: ThreadKey, refs: ResourceRef[]) {
+    this.phoneCheck(session, caller);
+    let remaining = BigInt(maxConnectImages * maxConnectImageBytes);
+    for (const ref of refs) {
+      if (ref.purpose !== "turnInput" || ref.owner !== caller.owner) fail();
+      checkPhoneFile(ref);
+      if ((remaining -= ref.length) < 0n) fail(E.ERR_ITEM_TOO_LARGE);
+    }
+    return this.claimTurn(session, caller.receipts, target, refs, "", () => this.phoneCheck(session, caller));
+  }
+
+  private async claimTurn(session: Session, caller: string, target: ThreadKey | string, refs: ResourceRef[], text: string,
+    check: () => void) {
+    const destination: Target = typeof target === "string" ? { kind: "project", projectKey: target } : { kind: "thread", thread: target };
     try {
       check();
       if (!refs.length || refs.length > 8 || new Set(refs.map(ref => ref.transferId)).size !== refs.length) fail();

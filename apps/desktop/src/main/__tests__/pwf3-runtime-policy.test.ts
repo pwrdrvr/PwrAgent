@@ -57,7 +57,7 @@ it.each([
       app = bindApplication(policy, config, {
         originRoot: join(directory, "origins"), capabilities: () => undefined, callbacks: () => ({}), directory: () => [],
       } as unknown as Parameters<typeof bindApplication>[2]);
-      expect(config.features).toBe(uncompressed ? 0xdecn : 0xdedn);
+      expect(config.features).toBe(uncompressed ? 0x2decn : 0x2dedn);
     }
     const close = vi.fn();
     const queue: (() => void)[] = [];
@@ -94,10 +94,10 @@ it.each([
       } while (queue.length);
       const common = new Map(Array.from({ length: 13 }, (_, i) => [
         i + 1, i === 1 ? (current ? 19 : 2) : i === 0 && current ? 2
-          : i === 10 && current ? 4 : i === 6 && current ? 3 : i === 12 ? (current ? 16 : scenario.startsWith("v1.6.33") ? 3 : 1) : 1,
+          : i === 10 && current ? 4 : i === 6 && current ? 3 : i === 12 ? (current ? 17 : scenario.startsWith("v1.6.33") ? 3 : 1) : 1,
       ] as const));
       for (const session of [client, server]) {
-        expect(session.features).toBe(!current ? 0x1e8n : bare ? 0x1adn : uncompressed ? 0xdecn : 0xdedn);
+        expect(session.features).toBe(!current ? 0x1e8n : bare ? 0x1adn : uncompressed ? 0x2decn : 0x2dedn);
         expect(session.profiles).toEqual(common);
       }
       expect(client.peerRole).toBe(4);
@@ -165,6 +165,7 @@ it("makes the desktop and verified phone offers listed in RFC 6.1", async () => 
   const app = bindApplication(policy, config, {
     originRoot: join(directory, "origins"), capabilities: () => undefined, callbacks: () => ({}), directory: () => [],
     historySearch: () => { throw new Error("An offer cannot read history"); },
+    routing: { local: "host" }, connectThreads: { threads: {}, onChanged: () => () => {} },
   } as unknown as Parameters<typeof bindApplication>[2]);
   try {
     expect(offer(config)).toEqual(listed["Current desktop"]);
@@ -172,14 +173,15 @@ it("makes the desktop and verified phone offers listed in RFC 6.1", async () => 
 
     const identity = Pwf3IdentityKeyStore.fromPem(randomUUID(), keys.privateKeyPem);
     const ingress = (verified: boolean) => phoneOptions({
-      identity, origin: "null", signal: abort.signal, dashboard: true, historyWindow: true, handle: async () => {},
+      identity, origin: "null", signal: abort.signal, dashboard: true, historyWindow: true, services: true, handle: async () => {},
       local: { pins: () => [], pairing: () => false, observe() {}, subscribe: () => () => {} },
     }, () => [], verified);
     expect(offer(ingress(true))).toEqual(listed["Verified phone"]);
     // Verified ingress is required for delegated reads and negotiated windows.
     const unverified = new Map(listed["Verified phone"].profiles);
+    unverified.set(2, 1);
     unverified.delete(13);
-    expect(offer(ingress(false))).toEqual({ ...listed["Verified phone"], profiles: unverified, features: 0x120n });
+    expect(offer(ingress(false))).toEqual({ profiles: unverified, features: 0x120n, scopes: 15n });
 
     const sent = Promise.withResolvers<Uint8Array>();
     const phone = phoneIdentity();

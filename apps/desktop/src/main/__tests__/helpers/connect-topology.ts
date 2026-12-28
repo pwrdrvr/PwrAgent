@@ -50,7 +50,7 @@ export async function computer(id: string, extend: Partial<ConnectThreadOwner & 
   const submitted: string[] = [];
   const created: string[] = [], dismissed: string[] = [];
   // Answering another computer's requests is a permission of its own on a link.
-  const state = { text: "Hello from " + id, listed: true, decides: true, changed: () => {}, indexed: async () => {} };
+  const state = { text: "Hello from " + id, listed: true, decides: true, files: false, changed: () => {}, indexed: async () => {} };
   const owner: ConnectThreadOwner & ConnectActionsPort = {
     async index() {
       await state.indexed();
@@ -117,6 +117,7 @@ export async function computer(id: string, extend: Partial<ConnectThreadOwner & 
     capabilities: (peer: string) => {
       const grant = grants.get(peer) ?? 0;
       return [...(grant === 7 && state.decides ? [...capabilities[7], "pending_request_control"] : capabilities[grant]),
+        ...(grant === 7 && state.files ? ["turn_input_blobs"] : []),
         ...(preview && grant === 7 ? ["service_forward_v1", "service_forward_v2"] : [])];
     },
     permissions: () => permissions,
@@ -150,7 +151,7 @@ function port(remote: () => Session) {
 }
 
 export async function link(gateway: Computer, owner: Computer, version: number) {
-  const scopes = gateway.preview && owner.preview ? 135n : 7n;
+  const scopes = (gateway.preview && owner.preview ? 135n : 7n) | (gateway.state.files && owner.state.files ? 512n : 0n);
   const pin = ({ identity }: Computer) => ({ ...identity, name: identity.id, scopes });
   // A pairing outlives its connection.
   if (!gateway.paired.has(owner.id)) {
@@ -184,6 +185,7 @@ export async function topology(id = gatewayId, ids: readonly string[] = ownerIds
   const { connectBridge: bridge } = gateway;
   const reads = new ConnectReads({
     ...gateway.owner,
+    resources: () => gateway.app.resources,
     gateway: {
       local: () => gateway.id, owners: active => bridge.summaryOwners(active),
       access: active => bridge.threadAccess(active), threads: (active, owner) => bridge.ownerThreads(active, owner),
