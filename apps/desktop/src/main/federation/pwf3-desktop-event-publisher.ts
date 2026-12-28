@@ -325,8 +325,10 @@ export function createDesktopEventPublisher({
         case "turn/started": {
           const { turn } = notification.params;
           if (!turn || typeof turn !== "object" || !("id" in turn) || typeof turn.id !== "string") return reset();
-          // A short turn can end before its start is reported.
-          if (turn.id === ended || (active === turn.id && streamed)) return;
+          // A short turn can end before its start is reported. A feed that
+          // joined mid-turn can also have committed offsets without a hash
+          // of the whole turn. Never rewind them on a delayed start.
+          if (turn.id === ended || (active === turn.id && (streamed || window.hasCommittedOffsets))) return;
           start(turn.id);
           return;
         }

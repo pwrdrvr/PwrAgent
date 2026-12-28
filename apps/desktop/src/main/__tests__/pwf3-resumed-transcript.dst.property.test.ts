@@ -304,6 +304,13 @@ it.each([
   await replay(graph, fc.schedulerFor([...order, ...Array.from({ length: 8 }, (_, i) => order.length + i + 1)]), Array<Operation>(deltas).fill("delta"), 1);
 });
 
+// The first capture joins an already running turn. A duplicate start between
+// two deltas must not restart the item at byte zero.
+it.each([undefined, 15])("keeps the captured turn's prefix through a late start (version %s)", async version => {
+  const graph = await network(false, false, undefined, undefined, version);
+  await replay(graph, fc.schedulerFor(Array.from({ length: 40 }, (_, i) => i + 1)), ["delta", "duplicate", "delta"], 1);
+});
+
 it.each([undefined, 15])("converges across scheduled owner writes and late history replies (version %s)", async version => {
   const graph = await network(false, false, undefined, undefined, version);
   let run = 0;

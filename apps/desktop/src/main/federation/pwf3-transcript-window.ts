@@ -17,6 +17,10 @@ export class TranscriptWindow {
 
   private anchored = false;
 
+  get hasCommittedOffsets() {
+    return this.anchored && this.items.size > 0;
+  }
+
   clear(observedStart = false) {
     this.anchored = observedStart;
     this.items.clear();
