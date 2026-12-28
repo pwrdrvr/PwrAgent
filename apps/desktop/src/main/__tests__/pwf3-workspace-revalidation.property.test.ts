@@ -166,3 +166,18 @@ it.each([false, true])("shows the owner's current rows after any order of refres
     },
   ), { numRuns: Number(process.env.MBT_RUNS ?? 5), examples: [[[{ refresh: 0 }, { refresh: 0 }]], [[{ refresh: 1 }, { rename: 0 }, { refresh: 1 }, { refresh: 1 }]]] });
 });
+
+it.each([771, 1028])("only retries mounted pins for unsupported profiles (wire error %i)", async code => {
+  const { graph, replies } = await remoteWindow(true, page => {
+    if (replies.length === 1) throw new CommandError(code as WireErrorCode);
+    return page;
+  });
+  const read = graph.backend.getNavigationQueryPage({
+    protocol: 2, consumer: "main-sidebar", readReason: "pins", pageSize: 3, ownerPageBase: "",
+    query: { kind: "group-members", roots: [{ backend: "codex", threadId: "0" }] },
+  });
+  if (code === 771) await expect(read).resolves.toMatchObject({ entries: [expect.anything()] });
+  else await expect(read).rejects.toMatchObject({ code: 1028 });
+  expect(replies).toHaveLength(code === 771 ? 2 : 1);
+  expect(graph.legacy).not.toHaveBeenCalled();
+});

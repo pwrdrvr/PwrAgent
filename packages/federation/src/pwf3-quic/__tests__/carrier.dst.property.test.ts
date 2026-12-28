@@ -1,5 +1,7 @@
 import { createPublicKey, generateKeyPairSync, randomBytes, sign } from "node:crypto";
-import { Pwf3CoreFeature, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { authorizePwf3Operation } from "@pwragent/shared/contracts/pwf3-registry";
+import { tuple } from "../../pwf3-navigation/wire";
+import { Pwf3PeerRole, pwf3ProfileOffers, Pwf3CoreFeature, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { decodeHello, encodeHello, initiateExporter, respondExporter } from "../../pwf3-crypto/exporter-auth";
@@ -99,6 +101,57 @@ it("binds every negotiated field and direction to the proof", () => {
   expect(() => exchange.accept(exchange.hello)).toThrow();
   const other = initiateExporter(viewer, { ...offer, scopes: 1n }, host, exporter);
   expect(() => other.accept(ack)).toThrow();
+});
+
+// The old releases are literal peer offers. The oracle enumerates the shared
+// prefix of each profile independently and knows nothing about the registry.
+const releases = [
+  [17, 3, 12], [18, 3, 14], [17, 4, 15], [19, 4, 16],
+] as const;
+
+async function reconnect(sequence: readonly number[], pick: (bound: number) => number) {
+  for (const [step, index] of sequence.entries()) {
+    const [threads, tcp, connect] = releases[index]!;
+    const peer = new Map([[1, 2], [2, threads], [11, tcp], [13, connect]]);
+    const current = pwf3ProfileOffers("desktop");
+    const [left, right] = step % 2 ? [peer, current] : [current, peer];
+    const expected = new Map<number, number>();
+    for (const [id, ceiling] of [[1, 2], [2, 19], [11, 4], [13, 16]]) {
+      for (let v = 1; v <= ceiling && v <= peer.get(id)!; v++) expected.set(id, v);
+    }
+    const grant = step % 2 ? 1n : 129n;
+    const { network, client, server } = await established({
+      pick, viewer: { profiles: left }, host: { profiles: right }, pins: () => [{ ...viewer, scopes: grant }],
+    });
+    try {
+      expect(network.traffic.writes).toBe(6);
+      for (const session of [client, server]) {
+        expect(session.profiles).toEqual(expected);
+        expect(session.scopes).toBe(grant);
+        const check = (method: string, request: DetCbor) => authorizePwf3Operation(Pwf3PeerRole.client, {
+          profiles: session.profiles!, coreFeatureBits: session.features,
+        }, session.scopes, method, request);
+        const selector = tuple(tuple("group-members", [tuple("root", "codex")]), "main-sidebar", undefined, "pins", 3);
+        expect(check("domain.read", tuple("navigation.workspace", selector.set(10, true).set(11, ""))))
+          .toBe(threads >= 18 ? undefined : 771);
+        expect(check("command.receipt", tuple("tcp.declareLink", "x", "x", tuple("x", "x", true))))
+          .toBe(tcp < 4 ? 771 : grant === 1n ? 514 : undefined);
+      }
+    } finally {
+      client.close();
+      server.close();
+    }
+  }
+}
+
+it("renegotiates independent profiles after an upgrade, rollback and reconnect", () =>
+  reconnect([0, 1, 3, 2, 0], bound => bound - 1));
+
+it("selects the common prefix and current grant despite fragmented carrier flights", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.array(fc.integer({ min: 0, max: releases.length - 1 }), { minLength: 2, maxLength: 4, size: "max" }),
+    fc.infiniteStream(fc.nat()), (sequence, choices) => reconnect(sequence, bound => choices.next().value % bound),
+  ), { numRuns: Number(process.env.MBT_RUNS ?? 3) });
 });
 
 type Step = "terminal" | "exit" | "bulk" | "rpc";

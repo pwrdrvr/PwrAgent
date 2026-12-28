@@ -14,9 +14,11 @@ interface Chunk {
 export class LaneNetwork {
   private readonly queues: Chunk[][] = [];
   private readonly stalled = new Set<number>();
+  readonly traffic = { writes: 0, bytes: 0 };
   readonly ends: [LaneLink, LaneLink];
 
   constructor(exporters: [Buffer, Buffer], private readonly pick: (bound: number) => number) {
+    const { traffic } = this;
     const streams: [Duplex[], Duplex[]] = [[], []];
     let close!: () => void;
     const closed = new Promise<void>(resolve => { close = resolve; });
@@ -28,6 +30,8 @@ export class LaneNetwork {
         pair.push(new Duplex({
           read() {},
           write(bytes: Buffer, _, done) {
+            traffic.writes++;
+            traffic.bytes += bytes.length;
             // Fragment at arbitrary points. A stream has no message boundaries.
             for (let at = 0; at < bytes.length;) {
               const size = bytes.length > 4096 ? 65536 : 1 + pick(bytes.length);
