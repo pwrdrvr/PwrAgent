@@ -120,12 +120,12 @@ it("checks the record on disk before storing a messaging secret and always allow
 // a connection is paused and resumed. A saved credential plus an explicit
 // "off" is a paused connection.
 const providerCredentials = {
-  telegram: ["telegramBotToken", "TELEGRAM_BOT_TOKEN"],
-  discord: ["discordBotToken", "DISCORD_BOT_TOKEN"],
-  mattermost: ["mattermostBotToken", "MATTERMOST_BOT_TOKEN"],
-  slack: ["slackBotToken", "SLACK_BOT_TOKEN"],
-  feishu: ["feishuAppSecret", "FEISHU_APP_SECRET"],
-  line: ["lineChannelAccessToken", "LINE_CHANNEL_ACCESS_TOKEN"],
+  telegram: ["telegramBotToken", "PWRAGENT_MESSAGING_TELEGRAM_BOT_TOKEN"],
+  discord: ["discordBotToken", "PWRAGENT_MESSAGING_DISCORD_BOT_TOKEN"],
+  mattermost: ["mattermostBotToken", "PWRAGENT_MESSAGING_MATTERMOST_BOT_TOKEN"],
+  slack: ["slackBotToken", "PWRAGENT_MESSAGING_SLACK_BOT_TOKEN"],
+  feishu: ["feishuAppSecret", "PWRAGENT_MESSAGING_FEISHU_APP_SECRET"],
+  line: ["lineChannelAccessToken", "PWRAGENT_MESSAGING_LINE_CHANNEL_ACCESS_TOKEN"],
 } as const;
 type Provider = keyof typeof providerCredentials;
 
@@ -149,6 +149,21 @@ it.each(Object.keys(providerCredentials) as Provider[])(
     expect(saved()).toBe(false);
     await turn(true);
     expect(saved()).toBe(true);
+  },
+);
+
+it.each(Object.entries(providerCredentials))(
+  "resumes %s when its credential comes from the environment",
+  async (provider, [, envKey]) => {
+    const configPath = configPathForTest();
+    fs.writeFileSync(configPath, `[messaging.${provider}]\nenabled = false\n`);
+    const service = new DesktopSettingsService({
+      configPath,
+      env: { [envKey]: "env-credential" },
+      secretStore: new MemoryDesktopSecretStore(),
+    });
+    await service.writeConfigPatchTargeted({ messaging: { [provider]: { enabled: true } } });
+    expect(readDesktopSettingsConfig(configPath).messaging?.[provider as Provider]?.enabled).toBe(true);
   },
 );
 

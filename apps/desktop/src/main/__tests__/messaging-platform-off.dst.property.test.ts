@@ -143,6 +143,32 @@ describe("a platform switched off after its connection failed", () => {
     await runScenario(["messaging-off"], [true]);
   });
 
+  it("leaves a running channel that settings do not list alone", async () => {
+    const { DesktopMessagingRuntime: Runtime } = await import(
+      "../messaging/messaging-runtime"
+    );
+    const runtime = new Runtime({
+      adapterFactory: () => [{
+        authorizedActorIds: ["user-1"],
+        capabilityProfile: PERMISSIVE_CAPABILITY_PROFILE,
+        channel: "custom-channel",
+        start: async () => {},
+        stop: async () => {},
+      } as unknown as DesktopMessagingAdapter],
+      backendBridge: createBackendBridge(),
+      config: configFor("platform-off"),
+    });
+    try {
+      await runtime.start();
+      await runtime.applyConfig(configFor("platform-off"));
+      expect(runtime.getPlatformStatuses()).toEqual([
+        expect.objectContaining({ platform: "custom-channel", health: "enabled" }),
+      ]);
+    } finally {
+      await runtime.stop();
+    }
+  });
+
   it("matches the last switch for every order of starts, failures and switches", async () => {
     // The first start imports the controller. The scheduler counts turns, not
     // time, so it cannot wait for real module loading.

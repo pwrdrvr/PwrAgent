@@ -494,8 +494,12 @@ describe("MessagingStatusBar", () => {
         .mockRejectedValue(ipcError(MESSAGING_ACKNOWLEDGMENT_REQUIRED_MESSAGE));
       await flipTelegram(write);
       const dialog = await screen.findByRole("dialog", { name: "Turn on Telegram" });
+      // The box can sit below the fold in a short window.
+      const box = screen.getByRole("checkbox").closest("label")!;
+      box.scrollIntoView = vi.fn();
 
       fireEvent.click(screen.getByRole("button", { name: "Turn on Telegram" }));
+      expect(box.scrollIntoView).toHaveBeenCalledOnce();
       fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
 
       expect(dialog).not.toBeInTheDocument();
