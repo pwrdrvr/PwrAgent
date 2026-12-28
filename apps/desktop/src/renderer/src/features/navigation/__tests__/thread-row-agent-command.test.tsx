@@ -4,7 +4,10 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { ThreadRow } from "../ThreadRow";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 
 const thread: NavigationThreadSummary = {
   id: "thread-1",
@@ -63,7 +66,8 @@ it("leaves the owner's running-command flag to the scanner during a turn", () =>
 });
 
 it("shows the owner's return time as a chip and keeps the last update in the time lane", () => {
-  const at = new Date().setHours(22, 4, 0, 0);
+  vi.useFakeTimers({ now: new Date(2026, 11, 26, 21, 48) });
+  const at = new Date(2026, 11, 26, 22, 4).getTime();
   renderRow({ row: {
     source: "acp:antigravity", threadStatus: "active", scheduledReturn: { at, recurring: false, waiting: true },
   } });

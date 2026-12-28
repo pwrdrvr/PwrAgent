@@ -13,7 +13,8 @@ import { ThreadRow } from "../ThreadRow";
 // The owner sends one timer per thread and nothing when its time passes. So
 // each surface has to follow the clock itself, and all of them must agree:
 //   1. a check-in still ahead shows its time, dated once it is another day;
-//   2. a check-in whose time has passed is due, never a time still to come;
+//   2. a check-in whose time has passed is due, never a time still to come,
+//      and its full phrase keeps naming the right day;
 //   3. a thread that only waits for its timer is not thinking, and that never
 //      hides an unread update;
 //   4. a peer that is not connected shows no check-in.
@@ -63,6 +64,7 @@ function Surfaces({ thread }: { thread: NavigationThreadSummary }) {
 }
 
 const mark = (root: Element) => root.querySelector("[data-thread-status]")?.getAttribute("data-thread-status") ?? undefined;
+const phrase = (root: Element) => root.querySelector(".thread-row__chip--check-in")?.getAttribute("aria-label") ?? undefined;
 const chip = (root: Element) => root.querySelector(".thread-row__chip--check-in")?.textContent ?? undefined;
 
 /** What the operator should read, from the timer and the clock alone. */
@@ -73,7 +75,11 @@ function expected(state: State) {
     : timer.at === undefined ? timer.recurring ? "Recurring check-in" : "Check-in"
       : timer.at <= now ? "Check-in due" : `Check-in ${formatTranscriptTime(timer.at, now)}`;
   const mark = state.active && !timer?.waiting ? "thinking" : state.unread ? "unread" : undefined;
-  return { label, mark, due: label === "Check-in due" };
+  const due = label === "Check-in due";
+  const phrase = !label ? undefined
+    : timer?.at === undefined ? `${label} scheduled`
+      : `Check-in ${due ? "due since" : "around"} ${formatTranscriptTime(timer.at, now)}`;
+  return { label, phrase, mark, due };
 }
 
 function replay(steps: readonly Step[]): void {
@@ -97,8 +103,8 @@ function replay(steps: readonly Step[]): void {
       const want = expected(state);
       const row = view.getByTestId("row");
       const map = view.getByTestId("map");
-      expect({ index, row: [chip(row), mark(row)], map: [chip(map), mark(map)] }).toEqual({
-        index, row: [want.label, want.mark], map: [want.label, want.mark],
+      expect({ index, row: [chip(row), phrase(row), mark(row)], map: [chip(map), phrase(map), mark(map)] }).toEqual({
+        index, row: [want.label, want.phrase, want.mark], map: [want.label, want.phrase, want.mark],
       });
     }
     // The card opens after the steps, at the clock they left.
@@ -128,6 +134,8 @@ const timed = (inMinutes: number, waiting = true): Step => ({ kind: "timer", tim
 
 it("says a check-in is due once its time passes", () => replay([timed(16), { kind: "clock", minutes: 16 }]));
 it("drops the date of tomorrow's check-in at midnight", () => replay([timed(12 * 60), { kind: "clock", minutes: 90 }]));
+it("names the right day for an overdue check-in after each midnight", () =>
+  replay([timed(60), { kind: "clock", minutes: 65 }, { kind: "clock", minutes: 30 }, { kind: "clock", minutes: 24 * 60 }]));
 it("shows an unread update on a thread that waits for its timer", () => replay([{ kind: "unread", value: true }, timed(16)]));
 
 it("agrees with the clock on every surface", () => {
