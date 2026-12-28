@@ -542,3 +542,77 @@ it("forgets a secret when the app is left, and keeps the other answers", async (
   await press("Send answers");
   expect(fleet.decisions).toMatchObject([{ response: { answers: { token: { answers: ["again"] }, region: { answers: ["EU"] } } } }]);
 });
+
+it.each([0, 1])("checks an unconfirmed answer on the original owner without a second submission (owner %i)", async index => {
+  const fleet = pair();
+  const openLine = fleet.openViewer;
+  const owner = fleet.machines[index];
+  owner.version = 17;
+  const calls = [];
+  let original;
+  fleet.openViewer = async (...args) => Object.assign(await openLine(...args), {
+    decisions: true, decisionOrigin: "paired", operations(remote) {
+      const peer = remote ?? studio;
+      return {
+        peer,
+        async command(command) {
+          calls.push(["submit", peer]);
+          original = command;
+          throw new Error("lost after commit");
+        },
+        async receipt(key) {
+          calls.push(["lookup", peer]);
+          return { ...key, payloadHash: original.payloadHash, state: "completed", outcome: "completed",
+            result: { kind: "decide", value: { outcome: "answered" } } };
+        },
+      };
+    },
+  });
+  const { show, open, press, button, detail, tick } = await phone(fleet);
+  await show();
+  await open(owner.items[0].item.title);
+  const send = button("Approve once");
+  send.click();
+  send.click();
+  await tick();
+  expect(calls).toEqual([["submit", owner.id]]);
+  expect(decided(fleet)).toEqual([]);
+  expect(button("Approve once")).toBeUndefined();
+  expect(detail.textContent).not.toContain("safe to send");
+  await press("Check answer");
+  expect(calls).toEqual([["submit", owner.id], ["lookup", owner.id]]);
+  expect(decided(fleet)).toEqual([]);
+});
+
+it("starts a fresh decision after the owner confirms a pre-write refusal", async () => {
+  const fleet = pair();
+  const openLine = fleet.openViewer;
+  const owner = fleet.machines[0];
+  owner.version = 17;
+  const ids = [];
+  let original;
+  fleet.openViewer = async (...args) => Object.assign(await openLine(...args), {
+    decisions: true, decisionOrigin: "paired", operations() {
+      return {
+        peer: owner.id,
+        async command(command) {
+          original = command;
+          ids.push(command.requestId);
+          if (ids.length === 1) throw new Error("lost");
+          return { ...command, state: "completed", outcome: "completed", result: { kind: "decide", value: { outcome: "answered" } } };
+        },
+        async receipt(key) {
+          return { ...key, payloadHash: original.payloadHash, state: "completed", outcome: "failed", result: { kind: "decide", value: { refused: "invalid" } } };
+        },
+      };
+    },
+  });
+  const { show, open, press, button } = await phone(fleet);
+  await show();
+  await open(owner.items[0].item.title);
+  await press("Approve once");
+  await press("Check answer");
+  expect(button("Check answer")).toBeUndefined();
+  await press("Approve once");
+  expect(new Set(ids).size).toBe(2);
+});

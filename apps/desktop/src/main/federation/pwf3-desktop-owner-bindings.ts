@@ -96,6 +96,7 @@ export interface DesktopEngineServices extends Pick<DesktopServices,
 > {
   registry: DesktopBackendRegistry;
   launchpadAuthority: Pick<import("./pwf3-thread-origins").ThreadOrigins, "launchpad">;
+  decisions?: Pick<import("./connect-inbox").ConnectInbox, "answer">;
   overlay: DesktopPlatformServices["overlay"] & Pick<import("../storage/desktop-overlay-store").DesktopOwnerStorage, "readThreadPricing"> & {
     getDirectoryLaunchpad?: (request: { directoryKey: string }) => Promise<{ codexEnvironmentId?: string } | undefined>;
   };

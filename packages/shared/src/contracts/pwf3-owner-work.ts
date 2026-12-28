@@ -4,6 +4,7 @@ import {
 } from "./pwf3-schema";
 import { decimal, nil, providerValue } from "./pwf3-history-entry";
 import { backend } from "./pwf3-navigation-fields";
+import { inboxLimits } from "../action-inbox";
 
 // Desktop owner controls. Keys are positional and each operation has its
 // own closed request and reply, including the different empty results.
@@ -1002,15 +1003,29 @@ const submitThreadReplyResponse = row({ backend, threadId: valueText, queueStatu
 const markOperatorItemsSeenRequest = row({ keys: array(valueText, 4096) });
 const dismissOperatorQuestionRequest = row({ backend, threadId: valueText, messageId: valueText });
 
+// Identical fields on a native command and on a CONNECT 11 decision.
+// The receipt needs only the target and outcome, never the operator's text.
+export const inboxKey = text(1024, 1);
+export const decisionFields = {
+  key: inboxKey, digest: bytes(32, 32), choice: inboxKey,
+  answers: opt(array(row({
+    id: inboxKey, values: array(text(inboxLimits.answerBytes), inboxLimits.options), text: opt(text(inboxLimits.answerBytes)),
+  }), inboxLimits.fields, 1)),
+};
+export const decisionOutcome = row({ outcome: one("answered", "replied", "dismissed") });
+const decisionResult = union(decisionOutcome, row({ refused: one("changed", "gone", "invalid", "denied") }));
+
 export const operatorRespondRequest = tagged("kind", 1, [
   ["reply", row({ kind: lit("reply"), value: submitThreadReplyRequest })],
   ["markSeen", row({ kind: lit("markSeen"), value: markOperatorItemsSeenRequest })],
   ["dismiss", row({ kind: lit("dismiss"), value: dismissOperatorQuestionRequest })],
+  ["decide", row({ kind: lit("decide"), value: row(decisionFields) })],
 ]);
 export const operatorRespondReply = tagged("kind", 1, [
   ["reply", row({ kind: lit("reply"), value: submitThreadReplyResponse })],
   ["markSeen", row({ kind: lit("markSeen"), value: row({}) })],
   ["dismiss", row({ kind: lit("dismiss"), value: row({}) })],
+  ["decide", row({ kind: lit("decide"), value: decisionResult })],
 ]);
 const prepareResearchRequest = row({
   backend,

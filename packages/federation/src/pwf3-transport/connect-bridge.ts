@@ -1,7 +1,7 @@
 import {
   Pwf3ConnectVersion, Pwf3CoreFeature, Pwf3PeerRole, Pwf3ProfileId, type DetCbor, type Pwf3IpcResult, type CollectionResponse,
 } from "@pwragent/shared/contracts/pwf3";
-import { phoneOperations } from "@pwragent/shared/contracts/pwf3-phone";
+import { phoneOperations, phoneRouteVersion } from "@pwragent/shared/contracts/pwf3-phone";
 import type { NativeRoute } from "./native-rpc";
 import { connectActionsVersion, connectGrants } from "./connect-route";
 import type { Session } from "./session";
@@ -132,7 +132,7 @@ export class ConnectBridge {
   }
 
   private version(phone: Session, { session }: Link) {
-    const version = (active: Session) => active.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0;
+    const version = (active: Session) => phoneRouteVersion(active.features ?? 0n, active.profiles);
     return Math.min(version(phone), version(session));
   }
 

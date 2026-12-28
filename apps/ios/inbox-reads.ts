@@ -4,7 +4,7 @@ import {
   compareInboxItems, findInboxProjectGroup, groupInboxProjects, mergeInboxSources,
   type InboxOrder, type InboxPosition, type InboxProject, type InboxProjectGroup,
 } from "../../packages/shared/src/action-inbox";
-import { ReadError } from "../../packages/federation/relay/viewer";
+import { ReadError, type DecisionAttempt, type InboxAnswer } from "../../packages/federation/relay/viewer";
 import type { Computer } from "./dashboard";
 
 /** One computer, and what this iPhone can ask of it now. */
@@ -28,6 +28,7 @@ export type InboxRoute = {
   /** The session these calls run on. Another one may have another grant. */
   session?: object;
   read?(params: Map<number, DetCbor>): Promise<Map<number, DetCbor>>;
+  decide?(attempt: DecisionAttempt, item: InboxWireItem, answer: InboxAnswer): Promise<InboxReply<"decide">>;
 };
 
 export type InboxItem = InboxPosition & { route: InboxRoute; item: InboxWireItem; stale: boolean };
@@ -76,6 +77,7 @@ export const hex = (bytes: Uint8Array) => Array.from(bytes, byte => byte.toStrin
 export class InboxReads {
   private readonly entries = new Map<string, Entry>();
   private routes: InboxRoute[] = [];
+  private links = new Map<string, { route: InboxRoute; token: object }>();
   private active = false;
   private order: InboxOrder = "newest";
   private selected?: Pick<InboxProjectGroup, "repositoryKeys" | "members" | "label">;
@@ -90,14 +92,21 @@ export class InboxReads {
 
   get sort() { return this.order; }
   get project() { return this.selected; }
-  route(id: string) { return this.routes.find(route => route.id === id); }
+  route(id: string) { return this.links.get(id)?.route; }
+  /** Remote owners can go away and return on the same gateway connection. */
+  link(id: string) { return this.links.get(id)?.token; }
 
   /** The dashboard changed. Nothing is read while the inbox is not on screen. */
   follow(routes: InboxRoute[], active: boolean) {
     this.routes = routes;
     this.active = active;
-    const known = new Set(routes.map(({ id }) => id));
-    for (const id of this.entries.keys()) if (!known.has(id)) this.entries.delete(id);
+    this.links = new Map(routes.map(route => {
+      const last = this.links.get(route.id);
+      const same = last && last.route.session === route.session && last.route.state === route.state
+        && last.route.remote === route.remote && last.route.writable === route.writable;
+      return [route.id, { route, token: same ? last.token : {} }];
+    }));
+    for (const id of this.entries.keys()) if (!this.links.has(id)) this.entries.delete(id);
     // Items from a computer that took this iPhone's access away do not stay.
     for (const { id, state } of routes) if (state === "denied") this.entries.delete(id);
     this.drain();
@@ -165,7 +174,7 @@ export class InboxReads {
       const state = route.state === "update" || route.state === "denied" ? route.state
         : route.state === "offline" ? (entry?.loaded ? "stale" : "offline")
           : entry?.error === "denied" ? "denied" : entry?.error ? "failed"
-            : !entry?.loaded ? "loading" : route.state === "connecting" ? "stale" : "current";
+            : !entry?.loaded ? "loading" : route.state === "connecting" || entry.session !== this.link(route.id) ? "stale" : "current";
       return { route, state, hidden: entry?.hidden ?? 0, withheld: entry?.withheld ?? false };
     });
     return { items, more, coverage };
@@ -176,7 +185,7 @@ export class InboxReads {
     return routes.flatMap(route => {
       const entry = this.entries.get(route.id);
       if (!entry?.loaded) return [];
-      const stale = route.state !== "live" || !!entry.error;
+      const stale = route.state !== "live" || !!entry.error || entry.session !== this.link(route.id);
       // Nothing more can come from a computer that does not answer.
       return [{ more: !!entry.next && !stale, items: entry.items.map((item): InboxItem =>
         ({ owner: route.id, key: item.key, openedAt: item.openedAtMs, route, item, stale })) }];
@@ -209,7 +218,7 @@ export class InboxReads {
 
   private due(route: InboxRoute, entry: Entry, projects: string[] | undefined) {
     if (route.state !== "live" || !route.read || entry.reading) return;
-    const another = entry.session !== route.session;
+    const another = entry.session !== this.link(route.id);
     // An answer can be newer than what the dashboard last said. That is
     // announced next, unless the inbox changed back first. So look again, a
     // few times.
@@ -244,17 +253,19 @@ export class InboxReads {
   /** One computer's next page, or its pages again from the top. */
   private async read(route: InboxRoute, entry: Entry, extend: boolean) {
     // Another order or filter starts new entries, and so does a lost link.
-    const current = () => !this.signal.aborted && this.entries.get(route.id) === entry;
+    const session = this.link(route.id);
+    const current = () => !this.signal.aborted && this.entries.get(route.id) === entry && this.link(route.id) === session;
     const projects = this.filters()?.(route.id), filter = String(projects);
     entry.reading = true;
     entry.gone.clear();
     // The next page alone does not answer a refresh that waits for its turn.
     if (!extend) entry.dirty = false;
-    const depth = extend ? 0 : entry.items.length, asked = route.revision, { session } = route;
+    const depth = extend ? 0 : entry.items.length, asked = route.revision;
     this.running++;
     let revision: string | undefined;
     try {
       const items = extend ? [...entry.items] : [];
+      const seen = new Set(items.map(({ key }) => key));
       let after = extend ? entry.next : undefined, page: InboxReply<"list">;
       do {
         const call: InboxCall & { tag: "list" } = { tag: "list", ...(this.order === "oldest" && { oldestFirst: true as const }),
@@ -265,8 +276,11 @@ export class InboxReads {
         revision ??= hex(page.revision);
         // This computer has nothing in the project. Its own projects still count.
         if (projects && !projects.length) page = { ...page, items: [], next: undefined };
-        const seen = new Set(items.map(({ key }) => key));
-        items.push(...page.items.filter(({ key }) => !seen.has(key)));
+        for (const item of page.items) {
+          if (seen.has(item.key)) continue;
+          seen.add(item.key);
+          items.push(item);
+        }
         after = page.next;
       } while (after && items.length < depth);
       Object.assign(entry, { items: items.filter(({ key }) => !entry.gone.has(key)), next: after, projects: page.projects, loaded: true, hidden: page.hidden ?? 0, withheld: !!page.withheld,

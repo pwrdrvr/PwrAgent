@@ -6,7 +6,7 @@ import { connectCallVersion } from "@pwragent/federation/pwf3-transport/connect-
 import { decodeNativeRequest, decodeNativeResponse } from "@pwragent/federation/pwf3-transport/native-rpc";
 import { NativeSubscriptionServer } from "@pwragent/federation/pwf3-transport/native-subscriptions-server";
 import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
-import { WireErrorCode as E, wireRetryable, type DetCbor, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3ConnectVersion, WireErrorCode as E, wireRetryable, type DetCbor, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { isResourceMethod, route as routeSchema } from "@pwragent/shared/contracts/pwf3-registry";
 import { phoneGit, phoneTerminal } from "@pwragent/shared/contracts/pwf3-phone";
@@ -53,7 +53,8 @@ export class ConnectRelay {
 
   /** One call for this phone that starts here, such as from its voice call. It passes every check of a call the phone sent. */
   request(phone: Session, owner: string, method: string, params: DetCbor, signal: AbortSignal, budget: number) {
-    const required = method === "command.dispatch" || (params instanceof Map && params.get(1) === "decide") ? 15n : 3n;
+    const required = method === "command.dispatch" || method === "command.receipt"
+      || (params instanceof Map && params.get(1) === "decide") ? 15n : 3n;
     if (!phone.peer) return Promise.resolve(failure(E.ERR_SCOPE_DENIED));
     const route = encodeValue(routeSchema, { destination: owner, path: [phone.peer], effectiveScopeMask: required });
     return this.forward(new Map<number, DetCbor>([[1, method], [2, budget], [3, params], [5, route]]), signal, phone, performance.now());
@@ -81,6 +82,11 @@ export class ConnectRelay {
     if (owner === "offline") return failure(E.ERR_PEER_OFFLINE);
     // An older owner refuses what its build does not serve to phones.
     if (owner === "denied" || owner.version < version) return failure(E.ERR_SCOPE_DENIED);
+    // Only the gateway sees the versions on both legs. Preserve old phones
+    // reaching new owners and new phones reaching old owners.
+    if (method === "connect.inbox" && record(params).get(1) === "decide" && owner.version >= Pwf3ConnectVersion.viewer) {
+      return failure(E.ERR_PROFILE_UNSUPPORTED);
+    }
     const required = call.value.operation.requiredGrantScopes;
     const mask = BigInt(owner.grant) & route.effectiveScopeMask & phone.receiveScopes;
     if ((mask & required) !== required) return failure(E.ERR_SCOPE_DENIED);

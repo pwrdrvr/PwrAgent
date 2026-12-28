@@ -23,11 +23,17 @@ export const phoneTerminal = 7n | phoneScope.terminal;
 export const phoneGit = 7n | phoneScope.git;
 export const phoneMerge = phoneGit | phoneScope.merge;
 
+/** The negotiated revision for operations, on either leg of a phone route.
+ * A CONNECT profile alone is insufficient on an inventory-only owner. */
+export function phoneRouteVersion(features: bigint, profiles?: ReadonlyMap<number, number>) {
+  const version = profiles?.get(Profile.CONNECT) ?? 0;
+  return features & Pwf3CoreFeature.CORE_PHONE_OPERATIONS ? version : Math.min(version, Pwf3ConnectVersion.reopen);
+}
+
 /** A paired phone or a single desktop leg. Pin, runtime policy and negotiated
  * protocol all constrain new operations. A scope alone proves no support. */
 export function phoneOperations(grants: bigint, features: bigint, profiles?: ReadonlyMap<number, number>) {
-  if (!(features & Pwf3CoreFeature.CORE_PHONE_OPERATIONS) || (grants & 7n) !== 7n
-    || (profiles?.get(Profile.CONNECT) ?? 0) < Pwf3ConnectVersion.viewer) return 0n;
+  if ((grants & 7n) !== 7n || phoneRouteVersion(features, profiles) < Pwf3ConnectVersion.viewer) return 0n;
   let mask = 0n;
   if ((profiles?.get(Profile.THREADS_CORE) ?? 0) >= 2) mask |= phoneScope.attachments;
   if ((profiles?.get(Profile.REALTIME_PTY) ?? 0) >= 1 && (features & Pwf3CoreFeature.CORE_STREAM_RELAY)) mask |= phoneScope.terminal;

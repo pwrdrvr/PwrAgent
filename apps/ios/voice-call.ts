@@ -1,4 +1,5 @@
-import type { InboxCall, InboxReply, VoiceAsk, VoiceCall, VoiceEvent, VoiceReply, VoiceThread } from "../../packages/shared/src/contracts/pwf3-registry";
+import type { ViewerInboxCall as InboxCall } from "../../packages/federation/src/pwf3-client/operator";
+import type { InboxReply, VoiceAsk, VoiceCall, VoiceEvent, VoiceReply, VoiceThread } from "../../packages/shared/src/contracts/pwf3-registry";
 
 /** The encrypted line to the computer that holds the call. */
 export type VoiceLine = {

@@ -68,6 +68,12 @@ type Entry = {
   todo?: ThreadTodo;
 };
 type Outcome = InboxReply<"decide">;
+type Decision = Omit<Extract<InboxCall, { tag: "decide" }>, "tag" | "requestId">;
+type Admission = {
+  thread: { backend: string; threadId: string };
+  itemKind: "question" | "request";
+  recheck(): void;
+};
 type Receipt = { hash: string; outcome: Promise<Outcome> };
 
 const maxProjects = 64;
@@ -103,19 +109,28 @@ export class ConnectInbox {
     private readonly index: (signal: AbortSignal) => Promise<Inventory>) {}
 
   /** A reply that never reached its thread leaves the question to be answered. */
-  private hasReply({ key, question }: OperatorWait) {
+  private hasReply({ key, question }: OperatorWait, queues?: Map<string, Set<string>>) {
     if (!question) return false;
     const entry = this.port.replied.get(key);
     if (this.port.replied.has(key) && (entry === undefined || this.port.replying(entry))) return true;
-    // A desktop's answer waits in the same queue.
+    // Desktop replies wait in the same queue. Keep only message IDs and
+    // share one scan per thread within a single synchronous projection.
+    const thread = buildThreadIdentityKey(question.backend, question.threadId);
+    const cached = queues?.get(thread);
+    if (cached) return cached.has(question.messageId);
+    const answered = new Set<string>();
     for (const text of this.port.queued(question)) {
-      if (parseCodexAsyncQuestionReply(text)?.some(({ questionItemId }) =>
-        codexAsyncQuestionReplyMessageId(questionItemId) === question.messageId)) return true;
+      for (const { questionItemId } of parseCodexAsyncQuestionReply(text) ?? []) {
+        const id = codexAsyncQuestionReplyMessageId(questionItemId);
+        if (!queues && id === question.messageId) return true;
+        if (queues) answered.add(id);
+      }
     }
-    return false;
+    queues?.set(thread, answered);
+    return answered.has(question.messageId);
   }
 
-  private read(index: Inventory, decides: boolean) {
+  private read(index: Inventory, decides: boolean, only?: string) {
     const threads = inventoryThreads(index);
     const { serverRequests, questions } = this.port.requests();
     const waits = [...buildOperatorWaits({ serverRequests: decides ? serverRequests : [], questions, seenKeys: [] }),
@@ -130,24 +145,37 @@ export class ConnectInbox {
       if (thread && Buffer.byteLength(key) <= 1024) entries.push({ ...entry(thread), thread });
       else hidden++;
     };
-    for (const wait of waits) add(wait.key, wait.backend, wait.threadId, thread => {
-      const project = threadProject(thread, index);
-      return { wait, project: project ? { ...project, key: opaqueConnectProjectKey(project.key) } : noProject, item: {
-        key: wait.key, kind: wait.kind, label: boundedText(operatorWaitLabel(wait), 80), title: boundedText(wait.title, 200),
-        detail: wait.detail && boundedText(wait.detail, 200), openedAtMs: wait.createdAt,
-        ...place(thread), project: undefined,
-        blocking: isBlockingWait(wait) || undefined, answered: this.hasReply(wait) || undefined,
-      } };
-    });
-    for (const todo of this.port.todos()) if (todo.status === "open") add(operatorTodoItemKey(todo.id), todo.backend, todo.threadId, thread => {
-      const named = todo.targetProject ?? todo.sourceProject;
-      const project = threadProject(thread, index, named);
-      return { todo, project: project ? { ...project, key: opaqueConnectProjectKey(project.key) } : noProject, item: {
-        key: operatorTodoItemKey(todo.id), kind: "todo", label: "To-do", title: boundedText(todo.title, 200),
-        detail: todo.detail && boundedText(firstLine(todo.detail), 200), openedAtMs: todo.createdAt,
-        ...place(thread), project: undefined, blocking: undefined, answered: undefined,
-      } };
-    });
+    // Detail and decision reads must never inspect another thread's queued
+    // text. A dependency's key can move when one of its holds ends.
+    const queues = new Map<string, Set<string>>();
+    for (const wait of waits) {
+      if (only !== undefined && only !== wait.key && !(wait.dependency && dependencyRequestKeys(wait.dependency).includes(only))) continue;
+      add(wait.key, wait.backend, wait.threadId, thread => {
+        const project = threadProject(thread, index);
+        return { wait, project: project ? { ...project, key: opaqueConnectProjectKey(project.key) } : noProject, item: {
+          key: wait.key, kind: wait.kind, label: boundedText(operatorWaitLabel(wait), 80), title: boundedText(wait.title, 200),
+          detail: wait.detail && boundedText(wait.detail, 200), openedAtMs: wait.createdAt,
+          ...place(thread), project: undefined,
+          // Detail and answer calls check the queue after their last await.
+          blocking: isBlockingWait(wait) || undefined, answered: only === undefined && this.hasReply(wait, queues) || undefined,
+        } };
+      });
+    }
+    const cards = only === undefined || !entries.length ? this.port.todos() : [];
+    for (const todo of cards) {
+      if (todo.status !== "open") continue;
+      const key = operatorTodoItemKey(todo.id);
+      if (only !== undefined && only !== key) continue;
+      add(key, todo.backend, todo.threadId, thread => {
+        const named = todo.targetProject ?? todo.sourceProject;
+        const project = threadProject(thread, index, named);
+        return { todo, project: project ? { ...project, key: opaqueConnectProjectKey(project.key) } : noProject, item: {
+          key, kind: "todo", label: "To-do", title: boundedText(todo.title, 200),
+          detail: todo.detail && boundedText(firstLine(todo.detail), 200), openedAtMs: todo.createdAt,
+          ...place(thread), project: undefined, blocking: undefined, answered: undefined,
+        } };
+      });
+    }
     for (const entry of entries) entry.item.project = entry.project.key;
     return { entries, hidden, withheld: !decides && serverRequests.length > 0 };
   }
@@ -206,9 +234,7 @@ export class ConnectInbox {
   }
 
   private find(key: string, index: Inventory, decides: boolean) {
-    const entry = this.read(index, decides).entries.find(({ item, wait }) => item.key === key
-      // Its key follows its newest hold. A hold that joins or leaves is still the same request.
-      || (wait?.dependency && dependencyRequestKeys(wait.dependency).includes(key)));
+    const entry = this.read(index, decides, key).entries[0];
     if (!entry) throw new InboxRefusal(E.ERR_RESOURCE_NOT_FOUND, gone);
     return entry;
   }
@@ -223,6 +249,7 @@ export class ConnectInbox {
     }
     const { digest, detail } = this.present(wait!, await this.options(wait!, thread));
     const answered = this.hasReply(wait!);
+    item.answered = answered || undefined;
     return { item, digest, todo: undefined, request: {
       title: detail.title, sections: detail.sections,
       fields: answered ? [] : detail.fields.map(field => ({
@@ -272,20 +299,34 @@ export class ConnectInbox {
     }
   }
 
-  private async answer({ key, digest, choice, answers = [] }: InboxCall & { tag: "decide" }, caller: InboxCaller): Promise<Outcome> {
+  /** One writer for desktop, verified phones and the CONNECT 11 adapter.
+   * The latter alone uses the bounded legacy receipt map above. */
+  async answer({ key, digest, choice, answers = [] }: Decision, caller: InboxCaller | Admission): Promise<Outcome> {
+    const native = "thread" in caller;
+    const decides = () => native ? caller.itemKind === "request" : caller.decides();
+    const match = (wait: OperatorWait) => {
+      if (native && (wait.backend !== caller.thread.backend || wait.threadId !== caller.thread.threadId
+        || (wait.kind === "question") !== (caller.itemKind === "question"))) {
+        throw new InboxRefusal(E.ERR_SCOPE_DENIED, "This request belongs to a different thread.");
+      }
+    };
     // An accepted answer finishes even if the phone stops waiting for it.
     const index = await this.index(AbortSignal.timeout(20_000));
-    const asked = this.find(key, index, caller.decides());
+    const asked = this.find(key, index, decides());
     if (!asked.wait) throw new InboxRefusal(E.ERR_INVALID_REQUEST, "Use this to-do’s own action.");
+    match(asked.wait);
     const options = await this.options(asked.wait, asked.thread);
-    this.authorize(caller, 15n);
+    if (native) caller.recheck();
+    else this.authorize(caller, 15n);
     // The link may have lost the right to answer requests during these reads.
-    if (asked.wait.kind !== "question" && !caller.decides()) {
+    if (asked.wait.kind !== "question" && !decides()) {
       throw new InboxRefusal(E.ERR_SCOPE_DENIED, "This gateway can’t answer requests on that computer.");
     }
     // Another request may have taken this one's place, even under its ID. No
     // step from here to the answer waits for anything.
-    const wait = this.find(key, index, caller.decides()).wait!;
+    const wait = this.find(key, index, decides()).wait;
+    if (!wait) throw new InboxRefusal(E.ERR_RESOURCE_NOT_FOUND, gone);
+    match(wait);
     if (!this.present(wait, options).digest.equals(digest)) {
       throw new InboxRefusal(E.ERR_CONFLICT, "This request changed. Review it again before you answer.");
     }
@@ -311,6 +352,9 @@ export class ConnectInbox {
         this.port.replied.set(key, await this.port.reply({ backend, threadId, text: decision.text }));
       } catch (error) {
         this.port.replied.delete(key);
+        // An unexpected error after handing off to the writer cannot prove
+        // non-delivery. Keep the durable receipt uncertain in that case.
+        if (native) throw error;
         throw new InboxRefusal(E.ERR_INVALID_REQUEST, reason(error, "The answer was not sent."));
       }
       return { outcome: "replied" };
@@ -322,6 +366,7 @@ export class ConnectInbox {
       const text = error instanceof Error ? error.message : "";
       // The registry gives each request to the first answer that arrives.
       if (/^No pending server request|already being answered$/.test(text)) throw new InboxRefusal(E.ERR_CONFLICT, gone);
+      if (native) throw error;
       throw new InboxRefusal(E.ERR_INVALID_REQUEST, reason(error, "The answer was not taken."));
     }
     return { outcome: "answered" };

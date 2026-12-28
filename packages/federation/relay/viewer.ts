@@ -5,21 +5,22 @@ import {
 } from "@pwragent/shared/contracts/pwf3";
 import {
   commands, commandSchemas, connectImagePiece, connectImageScopes, connectImageType, dispatchKeys, getPwf3Operation, isResourceMethod, lookupKeys, phoneService, turnKeys,
-  replayCursor, sessionRole,
+  decodeInboxReply, encodeInboxCall, replayCursor, sessionRole, type InboxWireItem,
   turnCommand, validatePwf3Request, validatePwf3Response, type ConnectImageType, type DomainRead, type ReplayCursor,
 } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import { phoneExtras, phoneGit, phoneOperations, phoneScope, phoneTerminal, phoneUpload } from "@pwragent/shared/contracts/pwf3-phone";
 import { backend as nativeBackend } from "@pwragent/shared/contracts/pwf3-navigation-fields";
 import { deliverCommand, prepareCommand, threadCreation, type CommandAnswer, type Foreground } from "../src/pwf3-client/commands";
-import type { QueryResult } from "../src/pwf3-client/operations";
-import { gitOperations, type GitClient } from "../src/pwf3-client/git";
+import type { QueryResult, ReceiptClient } from "../src/pwf3-client/operations";
+import { gitOperations } from "../src/pwf3-client/git";
 import { terminalOperations } from "../src/pwf3-client/terminal";
 import { ViewerTerminals } from "../src/pwf3-client/terminal-streams";
 import { inventoryRequest, ViewerInterests } from "../src/pwf3-client/interests";
 import { ViewerBulk } from "../src/pwf3-client/bulk";
 import { references, turnAttachments } from "../src/pwf3-client/turn-attachments";
 import type { Asset } from "../src/pwf3-client/resources";
+import { bindDecision, decideOperator, type DecisionAttempt, type InboxAnswer } from "../src/pwf3-client/operator";
 import { messageCommand } from "../src/pwf3-client/messages";
 import { codexSpeedSettings, type CodexSpeed } from "@pwragent/shared/codex-speed";
 import { windowThread, windowRequest, windowReply } from "@pwragent/shared/contracts/pwf3-history-window";
@@ -380,15 +381,18 @@ async function commandAnswer(viewer: TurnReader, method: TurnMethod, params: Fie
  * policy lives here so individual features cannot resend an uncertain effect. */
 function viewerOperations(viewer: {
   services: number;
+  scopes: number;
+  decisions: boolean;
   read(method: string, params: Fields, owner?: string, cancel?: AbortSignal): Promise<Fields>;
-}, local: string, remote?: string): GitClient {
+}, local: string, remote?: string): ReceiptClient {
   const peer = remote ?? local;
   const request = (method: string, tag: string, value: unknown) => {
     const operation = getPwf3Operation(method, tag);
     if (!operation) throw new ReadError(WireErrorCode.ERR_PROFILE_UNSUPPORTED);
     const params = fields(encodeValue(operation.requestSchema, value));
     const required = phoneService(method, params);
-    if (!required || (BigInt(viewer.services) & required) !== (required & phoneExtras)) throw new ReadError(WireErrorCode.ERR_SCOPE_DENIED);
+    if (!required || (required === 15n && (!viewer.decisions || (viewer.scopes & 15) !== 15))
+      || (BigInt(viewer.services) & required) !== (required & phoneExtras)) throw new ReadError(WireErrorCode.ERR_SCOPE_DENIED);
     return { params, operation };
   };
   return {
@@ -634,7 +638,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
         encodeBytes(tuple(id, device, new Uint8Array(signature))));
       return {
         finish: encodeBytes(tuple(new Uint8Array(finish))),
-        scopes: granted, navigation, todos, routes,
+        scopes: granted, navigation, todos, routes, threads,
         services: Number(phoneOperations(BigInt(granted), BigInt(chosen), new Map([[Profile.THREADS_CORE, threads], [Profile.WORKSPACE_GIT, git], [Profile.REALTIME_PTY, terminal], [Profile.CONNECT, routes]]))),
         direct: (chosen & direct) !== 0, features: BigInt(chosen),
         tx: await application("app-c2s", "encrypt"), rx: await application("app-s2c", "decrypt"),
@@ -1117,6 +1121,11 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     get launch() { return !!keys && keys.routes >= connectLaunchVersion; },
     // Whether it can carry the action inbox, for itself or another owner.
     get inbox() { return !!keys && keys.routes >= connectInboxVersion; },
+    get decisions() {
+      return !!keys && keys.routes >= Pwf3ConnectVersion.viewer && keys.threads >= 2
+        && !!(keys.features & Pwf3CoreFeature.CORE_PHONE_OPERATIONS);
+    },
+    get decisionOrigin() { return JSON.stringify([host.id, caller]); },
     /** Whether a reply can join a running turn on this computer. */
     get steer() { return !!keys && keys.routes >= connectSteerVersion; },
     /** Whether this gateway can hold a live voice call. */
@@ -1185,7 +1194,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         });
       });
     },
-    operations(remote?: string): GitClient {
+    operations(remote?: string): ReceiptClient {
       return viewerOperations(this, host.id, remote);
     },
     get services() { return keys && !stopped && (keys.scopes & 7) === 7 ? keys.services & keys.scopes : 0; },
@@ -1372,6 +1381,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         const inbox = method === "connect.inbox";
         const resource = isResourceMethod(method);
         const service = phoneService(method, params);
+        if (service === 15n) check(this.decisions && (this.scopes & 15) === 15);
         if (service && !resource) check((BigInt(this.services) & service) === (service & phoneExtras));
         const attachment = dispatch && tag === "turn.start" && fields(params.get(dispatchKeys.typedInput)).has(turnKeys.resources);
         const deadline = (dispatch && "sign" in pair) || link || image || inbox || voice || resource ? 30000 : 10000;
@@ -1436,4 +1446,15 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       });
     },
   };
+}
+
+export type { DecisionAttempt, InboxAnswer };
+
+export async function answerInbox(viewer: Awaited<ReturnType<typeof openViewer>>, remote: string | undefined,
+  version: number | undefined, attempt: DecisionAttempt, item: InboxWireItem, answer: InboxAnswer) {
+  const native = !!viewer.decisions && (remote === undefined || (version ?? 0) >= Pwf3ConnectVersion.viewer);
+  if (!bindDecision(attempt, viewer.decisionOrigin, remote, native)) throw new ReadError(WireErrorCode.ERR_CONFLICT);
+  if (native) return decideOperator(viewer.operations(remote), attempt, item, answer, code => new ReadError(code));
+  const params = fields(encodeInboxCall({ ...answer, tag: "decide", requestId: attempt.id }));
+  return decodeInboxReply("decide", await viewer.read("connect.inbox", params, remote));
 }

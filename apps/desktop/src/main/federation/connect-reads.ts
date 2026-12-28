@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { Pwf3CollectionId as Id, Pwf3FrameType, WireErrorCode as E, wireRetryable } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CollectionId as Id, Pwf3ConnectVersion, Pwf3FrameType, WireErrorCode as E, wireRetryable } from "@pwragent/shared/contracts/pwf3";
+import { phoneRouteVersion } from "@pwragent/shared/contracts/pwf3-phone";
 import { inventoryScope, project, threadRow, withInbox } from "./connect-inventory";
 import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
 import { encodeWireError } from "@pwragent/federation/pwf3/codec";
@@ -74,6 +75,11 @@ export class ConnectReads {
     if (owner.voice && gateway && inbox && relay) {
       this.voice = new ConnectVoice(owner.voice, session => phoneReach({
         session, gateway, inbox, relay, actions: this.actions, caller: this.caller, name: () => owner.ownerName?.() ?? "This computer",
+        localCommand: async (phone, method, params, signal, budget) => {
+          const operations = this.owner.operations?.();
+          if (!operations) throw new Error("Owner unavailable");
+          return operations.request(phone, this.caller(phone), method, params, undefined, signal, budget, imageDestination(this.owner, signal));
+        },
       }));
     }
     if (owner.gateway) this.aggregate = new DashboardStreams(new ConnectDashboard(owner.gateway, async (session, cursor, signal, knownRev) => {
@@ -305,7 +311,12 @@ export class ConnectReads {
         return;
       }
       if (method === "connect.inbox") {
-        // A phone paired here answers for its operator, as the desktop does.
+        // Select the compatibility adapter at the authenticated ingress.
+        // A current route must not let the sender opt out of durable receipts.
+        if (record(envelope.get(3)).get(1) === "decide"
+          && phoneRouteVersion(session.features, session.profiles) >= Pwf3ConnectVersion.viewer) {
+          return refuse(E.ERR_PROFILE_UNSUPPORTED);
+        }
         const reply = await this.inbox!.call(envelope.get(3)!, { ...caller, decides: () => true }, signal);
         if (!signal.aborted) session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(reply) });
         return;

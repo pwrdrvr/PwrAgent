@@ -1,6 +1,6 @@
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
-import type { Dispatch, Lookup, Receipt, ReplayCursor, ThreadKey, ViewerWorkspace } from "@pwragent/shared/contracts/pwf3-registry";
-import { admission, type QueryResult, type ViewerOperations } from "./operations";
+import type { Dispatch, Receipt, ReplayCursor, ThreadKey, ViewerWorkspace } from "@pwragent/shared/contracts/pwf3-registry";
+import { admission, type QueryResult, type ReceiptClient } from "./operations";
 import { commandIdentity, prepareCommand } from "./commands";
 
 export type MergeRequest = Extract<Dispatch, { tag: "git.merge" }>;
@@ -9,9 +9,8 @@ export type MergeProposal = Extract<QueryResult<"git.preflight">, { proposal: ob
   & { owner: string; target: MergeRequest["target"] };
 export type GitInterest = (scope: { thread: ThreadKey; owner: string; selected: true }, snapshot: ReplayCursor,
   signal: AbortSignal, listener: { ready(): void; changed(): void; reset(error: unknown): void }) => void;
-export interface GitClient extends ViewerOperations {
+export interface GitClient extends ReceiptClient {
   watchGit?: GitInterest;
-  receipt(key: Lookup, signal?: AbortSignal): Promise<Receipt>;
 }
 
 /** One owner-bound selection for desktop and mobile. A failed preflight

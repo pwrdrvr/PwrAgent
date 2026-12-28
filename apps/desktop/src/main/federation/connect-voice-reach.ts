@@ -2,8 +2,11 @@ import { createHash } from "node:crypto";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
-import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
-import { decodeInboxReply, encodeInboxCall, type InboxCall, type InboxReply } from "@pwragent/shared/contracts/pwf3-registry";
+import { bindDecision, decideOperator, type ViewerInboxCall } from "@pwragent/federation/pwf3-client/operator";
+import { Pwf3ConnectVersion, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { phoneRouteVersion } from "@pwragent/shared/contracts/pwf3-phone";
+import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { commandSchemas, decodeInboxReply, encodeInboxCall, validatePwf3Response, type InboxCall, type InboxReply } from "@pwragent/shared/contracts/pwf3-registry";
 import { UnansweredError, type PhoneReach } from "../native-voice/phone-voice-call";
 import type { ConnectActions } from "./connect-actions";
 import type { DashboardGateway } from "./connect-dashboard";
@@ -19,7 +22,9 @@ const SHARES_MS = 10_000, SHARES_WAIT_MS = 5_000;
 function refused(code: E): string {
   return code === E.ERR_PEER_OFFLINE || code === E.ERR_PEER_DISCONNECTED ? "That computer is not connected."
     : code === E.ERR_SCOPE_DENIED ? "That computer doesn’t allow this from the phone, or it needs a newer PwrAgent."
-      : code === E.ERR_DEADLINE_EXCEEDED ? "That computer took too long to answer." : "That computer refused.";
+      : code === E.ERR_CONFLICT ? "This request changed. Review it again before you answer."
+      : code === E.ERR_RESOURCE_NOT_FOUND ? "This was already answered, or its thread stopped waiting."
+        : code === E.ERR_DEADLINE_EXCEEDED ? "That computer took too long to answer." : "That computer refused.";
 }
 
 /**
@@ -27,7 +32,7 @@ function refused(code: E): string {
  * screens make, with the phone's own grants, so voice can do nothing that a
  * tap could not.
  */
-export function phoneReach({ session, gateway, inbox, relay, actions, caller, name }: {
+export function phoneReach({ session, gateway, inbox, relay, actions, caller, name, localCommand }: {
   session: () => Session;
   gateway: DashboardGateway;
   inbox: ConnectInbox;
@@ -35,6 +40,7 @@ export function phoneReach({ session, gateway, inbox, relay, actions, caller, na
   actions: ConnectActions;
   caller: (session: Session) => ConnectCaller;
   name: () => string;
+  localCommand: (phone: Session, method: string, params: DetCbor, signal: AbortSignal, budget: number) => Promise<DetCbor>;
 }): PhoneReach {
   const remote = async (owner: string, method: string, params: DetCbor) => {
     const result = await relay.request(session(), owner, method, params, AbortSignal.timeout(BUDGET_MS), BUDGET_MS);
@@ -44,6 +50,38 @@ export function phoneReach({ session, gateway, inbox, relay, actions, caller, na
     }
     return result.value;
   };
+  async function request(owner: string | undefined, call: ViewerInboxCall) {
+    const phone = session();
+    const send = async (command: InboxCall) => {
+      const params = encodeInboxCall(command);
+      const reply = owner === undefined
+        ? await inbox.call(params, { ...caller(phone), decides: () => true }, AbortSignal.timeout(BUDGET_MS))
+        : await remote(owner, "connect.inbox", params);
+      return decodeInboxReply(command.tag, reply);
+    };
+    if (call.tag !== "decide") return send(call);
+    const { attempt, item, answer } = call;
+    const native = phone.authenticatedConnectIngress && phoneRouteVersion(phone.features, phone.profiles) >= Pwf3ConnectVersion.viewer
+      && (owner === undefined || (gateway.version?.(phone, owner) ?? 0) >= Pwf3ConnectVersion.viewer);
+    const peer = owner ?? phone.localId;
+    if (!peer || !bindDecision(attempt, JSON.stringify([phone.localId, phone.peer]), owner, native)) throw new UnansweredError(refused(E.ERR_CONFLICT));
+    if (!native) return send({ ...answer, tag: "decide", requestId: attempt.id });
+    const schemas = commandSchemas("operator.respond");
+    const run = async (method: "command.dispatch" | "command.receipt", params: DetCbor) => {
+      if (phone.signal.aborted || session() !== phone) throw new UnansweredError(refused(E.ERR_PEER_DISCONNECTED));
+      const result = owner === undefined
+        ? await localCommand(phone, method, params, AbortSignal.timeout(BUDGET_MS), BUDGET_MS)
+        : await remote(owner, method, params);
+      return validatePwf3Response(method, params, result);
+    };
+    return decideOperator({
+      peer, command: input => run("command.dispatch", encodeValue(schemas.dispatch, input)),
+      receipt: key => {
+        if (key.tag !== "operator.respond") throw new Error("Unexpected receipt");
+        return run("command.receipt", encodeValue(schemas.lookup, key));
+      },
+    }, attempt, item, answer, code => code === E.ERR_DEADLINE_EXCEEDED ? new UnansweredError(refused(code)) : new Error(refused(code)));
+  }
   const shares = new Map<string, { until: number; answer: Promise<boolean> }>();
   return {
     local: () => gateway.local(),
@@ -72,13 +110,8 @@ export function phoneReach({ session, gateway, inbox, relay, actions, caller, na
       void answer.then(yes => { if (!yes && shares.get(owner) === entry) shares.delete(owner); });
       return answer;
     },
-    inbox: async <K extends InboxCall["tag"]>(owner: string | undefined, call: Extract<InboxCall, { tag: K }>) => {
-      const params = encodeInboxCall(call);
-      const reply = owner === undefined
-        ? await inbox.call(params, { ...caller(session()), decides: () => true }, AbortSignal.timeout(BUDGET_MS))
-        : await remote(owner, "connect.inbox", params);
-      return decodeInboxReply(call.tag as K, reply) as InboxReply<K>;
-    },
+    inbox: async <K extends ViewerInboxCall["tag"]>(owner: string | undefined, call: Extract<ViewerInboxCall, { tag: K }>) =>
+      await request(owner, call) as InboxReply<K>,
     todo: async (owner, { todo }, action, as) => {
       const card = todo!.todo;
       const id = owner ?? session().localId;

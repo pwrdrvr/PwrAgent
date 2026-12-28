@@ -11,7 +11,7 @@ import {
   sanitizeUserVisibleErrorText,
 } from "../../packages/shared/src/connect-display-labels";
 import {
-  ReadError, startViewerThread, imageRefusal, inventory, openViewer, projectTargets, readHistory, readPicture, readSteps, selectedReview, selectedRow,
+  ReadError, answerInbox, startViewerThread, imageRefusal, inventory, openViewer, projectTargets, readHistory, readPicture, readSteps, selectedReview, selectedRow,
   lookupTurn, prepareTurn, sendImage, threadTodos, transcriptItems, tuple, type LiveChange, type PhoneIdentity,
 } from "../../packages/federation/relay/viewer";
 import { maxConnectImages } from "../../packages/shared/src/contracts/pwf3-registry";
@@ -2876,10 +2876,13 @@ function inboxRoutes(owners: Owner[], routes: ReturnType<typeof through<Owner>>,
     : state === "Connecting" || state === "Catching up" ? "connecting"
       : state === "Access removed" || state === "Identity changed" ? "denied" : "offline";
   const found = new Map<string, InboxRoute>();
-  const add = (owner: Owner, state: InboxRoute["state"], route: Omit<InboxRoute, "host" | "session" | "state" | "read">) => {
+  const add = (owner: Owner, state: InboxRoute["state"], route: Omit<InboxRoute, "host" | "session" | "state" | "read" | "decide">, version?: number) => {
     const { host, viewer } = owner, { remote } = route;
     found.set(route.id, { host, session: viewer, state,
-      ...(viewer && { read: params => viewer.read("connect.inbox", params, remote) }), ...route });
+      ...(viewer && {
+        read: params => viewer.read("connect.inbox", params, remote),
+        decide: (attempt, item, answer) => answerInbox(viewer, remote, version, attempt, item, answer),
+      }), ...route });
   };
   const manages = (owner: Owner) => ((owner.viewer?.scopes ?? 0) & 15) === 15;
   for (const [id, { view, owner }] of routes) {
@@ -2888,7 +2891,7 @@ function inboxRoutes(owners: Owner[], routes: ReturnType<typeof through<Owner>>,
     add(view, up !== "live" ? up : owner.state === "not-responding" ? "offline" : owner.state === "needs-update" ? "update"
       : owner.state !== "included" ? "connecting" : !owner.access ? "denied" : current ? "live" : "update",
     { id, remote: id, name, writable: manages(view) && owner.access === 7, count: owner.inbox?.count, revision: owner.inbox?.revision,
-      todos: serves(owner), ...(view.viewer && !view.viewer.inbox && { outdated: displayName(view.host) }) });
+      todos: serves(owner), ...(view.viewer && !view.viewer.inbox && { outdated: displayName(view.host) }) }, owner.version);
   }
   for (const owner of owners) {
     const id = owner.window?.local ?? "pairing:" + owner.host.id, up = link(owner);
@@ -5907,7 +5910,7 @@ const voice = new VoiceScreen({
       const viewer = await openViewer(host, { socket, key: from64(key), sign: async data => from64(await vault("sign", host.id, to64(data))) },
         signal, () => {}, lost);
       socket.ready();
-      return voiceLine(viewer);
+      return voiceLine(viewer, remote => activeDashboard?.remote(host, remote)?.version);
     } catch (error) {
       socket.close();
       throw error;

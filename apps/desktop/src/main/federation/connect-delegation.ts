@@ -154,7 +154,7 @@ export class ConnectDelegation {
         const operations = this.port.operations?.();
         if (!operations) throw refusal(E.ERR_PROFILE_UNSUPPORTED);
         const result = await operations.request(session, caller, method, envelope.get(3)!, envelope.get(5), signal,
-          Number(envelope.get(2)), imageDestination(this.port.threads, signal));
+          Number(envelope.get(2)), imageDestination(this.port.threads, signal), () => this.port.decides(session));
         reply(2, fields(result));
         return true;
       }

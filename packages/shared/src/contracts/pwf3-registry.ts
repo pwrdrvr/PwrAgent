@@ -1502,6 +1502,8 @@ function command(profileId: ProfileId, mask: bigint, phoneVersion?: number) {
   return define;
 }
 
+const operatorDecision = row({ owner: peer, operatorAction: lit("decide"), thread: threadKey, itemKind: one("question", "request") });
+const decisionKey = /* @__PURE__ */ recordKeys(operatorDecision, "operatorAction").operatorAction;
 const bindingId = integer(1, 0x7fffffff);
 const resourcePurposeKey = /* @__PURE__ */ recordKeys(resourceRef, "purpose").purpose;
 const resourceOpen = refine(row({
@@ -2053,7 +2055,7 @@ function buildCommands() {
       union(threadService, row({ refusalReason: one("port_unmentioned", "forwarding_disabled") }, { refusalReason: 13 }))),
     "tcp.stopServer": forward(threadKey, row(serverIdentity)),
     "todo.change": todos(ownerTarget, ownerWork.todoChangeRequest, ownerWork.todoChangeReply),
-    "operator.respond": operate(row({ owner: peer, operatorAction: one("reply", "markSeen", "dismiss") }),
+    "operator.respond": operate(union(row({ owner: peer, operatorAction: one("reply", "markSeen", "dismiss") }), operatorDecision),
       ownerWork.operatorRespondRequest, ownerWork.operatorRespondReply),
     "research.apply": investigate(ownerTarget, ownerWork.researchApplyRequest, ownerWork.researchApplyReply),
     "notifications.change": operate(ownerTarget, ownerWork.notificationsChangeRequest, ownerWork.notificationsChangeReply),
@@ -2125,6 +2127,14 @@ function commandRecords<K extends string, T extends Schema, I extends Schema, R 
     queueEntryId: opt(id), result: opt(result), outcome: opt(one("completed", "failed", "cancelled")),
     tag: lit(tag), target, snapshot: replayCursor,
   }), "owner receipt lifecycle", v => {
+    if (tag === "operator.respond") {
+      const { target, result } = v as { target: { operatorAction: string }; result?: Infer<typeof ownerWork.operatorRespondReply> };
+      if (target.operatorAction === "decide" || result?.kind === "decide") {
+        if (target.operatorAction !== "decide") return false;
+        if (!result && v.outcome === "completed") return false;
+        if (result && (result.kind !== "decide" || v.outcome !== ("refused" in result.value ? "failed" : "completed"))) return false;
+      }
+    }
     const r = v as { result?: unknown; target?: unknown };
     return (v.state === "completed") === (v.outcome !== undefined)
       && v.acceptedAtMs <= v.updatedAtMs && v.updatedAtMs <= v.expiresAtMs
@@ -2181,7 +2191,7 @@ const imageCalls = {
 // share of the action inbox: a page of what waits on the operator, everything
 // about one item, and the operator's decision on a request. A to-do's own
 // action still runs through the v7 commands.
-const inboxKey = text(1024, 1), inboxText = text(3 * 65536);
+const inboxKey = ownerWork.inboxKey, inboxText = text(3 * 65536);
 const inboxProjectKey = text(64, 1);
 export const inboxPageLimit = 50;
 const inboxItem = row({
@@ -2240,13 +2250,8 @@ const inboxCalls = {
       v => (v.item.kind === "todo") === !!v.todo && !v.request === !!v.todo),
   ],
   decide: [
-    row({
-      tag: lit("decide"), requestId: id, key: inboxKey, digest, choice: inboxKey,
-      answers: opt(array(row({
-        id: inboxKey, values: array(text(inboxLimits.answerBytes), inboxLimits.options), text: opt(text(inboxLimits.answerBytes)),
-      }), inboxLimits.fields, 1)),
-    }),
-    row({ outcome: one("answered", "replied", "dismissed") }),
+    row({ tag: lit("decide"), requestId: id, ...ownerWork.decisionFields }),
+    ownerWork.decisionOutcome,
   ],
 } as const;
 type InboxCalls = typeof inboxCalls;
@@ -2909,7 +2914,16 @@ function buildRegistry() {
       ...((tag === "tcp.stopServer" || tag === "messaging.unbind") && { profileVersion: 3 }),
       coreFeatureBits: tag === "pty.reattach" ? relayFeature : 0n,
     };
+    function commandRoute(within: number): PhoneRoute | undefined {
+      return tag === "operator.respond"
+        ? { within, cases: [{ equals: [[decisionKey, "decide"]], version: Connect.viewer }] }
+        : shared.phoneRoute;
+    }
     function turnGate(target: object) {
+      if (tag === "operator.respond" && "operatorAction" in target && target.operatorAction === "decide") {
+        return { profileVersion: 2, requiredGrantScopes: 7n, additionalProfiles: [],
+          coreFeatureBits: CORE_NATIVE | Feature.CORE_PHONE_OPERATIONS };
+      }
       if (tag === "tcp.declareLink" && "refusalReason" in target) {
         return { profileVersion: PWF3_LINK_REFUSAL_VERSION };
       }
@@ -3089,7 +3103,7 @@ function buildRegistry() {
       phoneRoute: phoneVersion && inputFloors.length ? {
         within: dispatchKeys.typedInput,
         cases: [...inputFloors, { version: phoneVersion }],
-      } : shared.phoneRoute,
+      } : commandRoute(dispatchKeys.target),
     }, (v, _navigation, features = CORE_NATIVE) => {
       if ("joinRunning" in v.typedInput && !("connectImages" in v.typedInput) && (features & Feature.CORE_JOIN_RUNNING)) {
         // No mode changes, attributed contacts, durable-file or Factory targets
@@ -3122,7 +3136,7 @@ function buildRegistry() {
           | (origin.causalMessagingSource ? Pwf3GrantScope.SCOPE_MESSAGING_MANAGE : 0n),
       };
     });
-    register("command.receipt", profileId, mask, lookup, receipt, shared, v =>
+    register("command.receipt", profileId, mask, lookup, receipt, { ...shared, phoneRoute: commandRoute(lookupKeys.target) }, v =>
       "creationKey" in v.target ? { profileVersion: 5 }
         : "gitThread" in v.target ? { additionalProfiles: [[2, 5]] as const }
           : "viewer" in v.target && v.target.viewer
@@ -3380,7 +3394,9 @@ export function connectCallVersion(method: unknown, params: DetCbor | undefined)
 export function phoneService(method: unknown, params: DetCbor | undefined) {
   if (typeof method !== "string" || !(params instanceof Map)) return;
   const spec = findOperation(method, params);
-  if (!spec?.phoneRoute || !(spec.requiredGrantScopes & phoneExtras) || !connectCallVersion(method, params)) return;
+  if (!spec?.phoneRoute || !connectCallVersion(method, params)) return;
+  if (spec.variant === "operator.respond") return 15n;
+  if (!(spec.requiredGrantScopes & phoneExtras)) return;
   return 7n | (method === "domain.read" ? spec.resolve(params).requiredGrantScopes : spec.requiredGrantScopes);
 }
 

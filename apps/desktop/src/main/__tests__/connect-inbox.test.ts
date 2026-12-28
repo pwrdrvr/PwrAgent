@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
+import { measureSqliteWrites } from "@pwragent/sqlite-storage/sqlite-write-metrics";
+import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { codexAsyncQuestionItemId, formatCodexAsyncQuestionReply } from "@pwragent/shared/codex-async-questions";
 import type { AppServerPendingRequestNotification, AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
@@ -8,6 +10,7 @@ import type { ThreadDependencyOperatorRequest } from "@pwragent/shared/contracts
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import type { ConnectTodoPort } from "../federation/connect-actions";
 import { ConnectInbox, type ConnectInboxPort } from "../federation/connect-inbox";
+import { answerInbox } from "../../../../../packages/federation/relay/viewer";
 import { gatewayId, link, ownerIds, topology } from "./helpers/connect-topology";
 import { connectPhone, phoneIdentity } from "./helpers/connect-phone";
 
@@ -58,14 +61,14 @@ function desk(name: string) {
   return { state, inbox, respond, reply, dismiss, entries };
 }
 
-async function connected(version = 11, scopes = 15n) {
+async function connected(version = 11, scopes = 15n, desktop = false) {
   const desks = new Map([gatewayId, ...ownerIds].map(id => [id, desk(id.at(-1)!)]));
-  const t = await topology(gatewayId, ownerIds, id => ({ inbox: desks.get(id)!.inbox }));
+  const t = await topology(gatewayId, ownerIds, id => ({ inbox: desks.get(id)!.inbox }), undefined, undefined, desktop);
   const [owner] = t.owners;
   t.gateway.grants.set(owner!.id, 7);
   owner!.grants.set(t.gateway.id, 7);
   const active = await link(t.gateway, owner!, version);
-  const dial = (allowed = scopes, user = phoneIdentity()) => connectPhone(t.gateway, t.reads, allowed, user);
+  const dial = (allowed = scopes, user = phoneIdentity()) => connectPhone(t.gateway, t.reads, allowed, user, true, desktop ? undefined : 16);
   const phone = await dial();
   return { ...t, owner: owner!, desks, phone, dial, link: active };
 }
@@ -326,3 +329,193 @@ it("names the computer that disconnected instead of an empty inbox", async () =>
   active.close();
   await expect(list(phone.viewer, owner.id)).rejects.toMatchObject({ code: E.ERR_PEER_OFFLINE });
 });
+
+describe.each([false, true])("operator decisions on a verified phone (routed %s)", routed => {
+  it("refuses a legacy mutation when this route supports durable decisions", async () => {
+    const { gateway, owner, phone, desks } = await connected(17, 15n, true);
+    const at = routed ? owner.id : gateway.id;
+    const shown = await open(phone.viewer, at, "approval");
+    const choice = shown.request!.choices.find(c => c.role === "primary")!.id;
+    await expect(decide(phone.viewer, at, shown, choice)).rejects.toMatchObject({ code: E.ERR_PROFILE_UNSUPPORTED });
+    expect(desks.get(at)!.respond).not.toHaveBeenCalled();
+    expect((await list(phone.viewer, at)).items.some(item => item.kind === "approval")).toBe(true);
+  });
+
+  it("recovers a compact approval by receipt after replacing the phone link", async () => {
+    const { gateway, owner, phone, desks, dial } = await connected(17, 15n, true);
+    const remote = routed ? owner.id : undefined;
+    const at = remote ?? gateway.id;
+    const { item, digest, request } = await open(phone.viewer, at, "approval");
+    const choice = request!.choices.find(c => c.role === "primary")!.id;
+    const attempt = { id: randomUUID(), at: Date.now() };
+    const run = (viewer: Viewer) => answerInbox(viewer, remote, 17, attempt, item, { key: item.key, digest, choice });
+    const sent = vi.spyOn(phone.viewer, "read");
+    expect(await run(phone.viewer)).toEqual({ outcome: "answered" });
+    phone.close();
+    const replacement = await dial(15n, phone.user);
+    const checked = vi.spyOn(replacement.viewer, "read");
+    expect(await run(replacement.viewer)).toEqual({ outcome: "answered" });
+    expect(desks.get(at)!.respond).toHaveBeenCalledExactlyOnceWith({
+      backend: "codex", threadId: item.threadId, requestId: at.at(-1), turnId: "turn", response: { decision: "accept" },
+    });
+    const calls = (reader: typeof sent) => reader.mock.calls.map(([method, params]) => [method, params.get(1)]);
+    expect(calls(sent)).toEqual([["command.dispatch", "operator.respond"]]);
+    expect(calls(checked)).toEqual([["command.receipt", "operator.respond"]]);
+  });
+});
+
+it.each([false, true])("reads a lost answer from the owner after both hosts restart (routed %s)", async routed => {
+  const desks = new Map([gatewayId, ownerIds[0]].map(id => [id, desk(id.at(-1)!)]));
+  async function network(saved?: Parameters<typeof topology>[6]) {
+    const graph = await topology(gatewayId, [ownerIds[0]], id => ({ inbox: desks.get(id)!.inbox }), undefined, undefined, true, saved);
+    const { gateway, owners: [owner] } = graph;
+    gateway.grants.set(owner!.id, 7);
+    owner!.grants.set(gateway.id, 7);
+    return { ...graph, owner: owner!, hop: await link(gateway, owner!, 17) };
+  }
+  const first = await network();
+  const remote = routed ? first.owner.id : undefined;
+  const id = remote ?? gatewayId;
+  const held = Promise.withResolvers<void>();
+  let withhold = false;
+  const phone = await connectPhone(first.gateway, first.reads, 15n, phoneIdentity(), true, undefined, {
+    deliver(direction, bytes, receive) {
+      if (withhold && direction === "down") held.resolve();
+      else queueMicrotask(() => receive(bytes));
+    },
+  });
+  const { item, digest, request } = await open(phone.viewer, id, "approval");
+  const choice = request!.choices.find(c => c.role === "primary")!.id;
+  const attempt = { id: randomUUID(), at: Date.now() };
+  const run = (viewer: Viewer, input = attempt) => answerInbox(viewer, remote, 17, input, item, { key: item.key, digest, choice });
+  const { respond } = desks.get(id)!;
+  const write = respond.getMockImplementation()!;
+  respond.mockImplementationOnce(async value => {
+    await write(value);
+    withhold = true;
+  });
+  const pending = run(phone.viewer).then(() => "delivered", () => "lost");
+  await held.promise;
+  phone.close();
+  expect(await pending).toBe("lost");
+  expect(respond).toHaveBeenCalledOnce();
+  first.hop.close();
+  first.reads.dispose();
+  const machines = [first.gateway, first.owner];
+  for (const node of machines) await node.stop();
+  const second = await network(new Map(machines.map(node => [node.id, node.profile])));
+  const same = await connectPhone(second.gateway, second.reads, 15n, phone.user);
+  const different = await connectPhone(second.gateway, second.reads, 15n);
+  await expect(run(different.viewer)).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+  const checked = vi.spyOn(same.viewer, "read");
+  const noWrites = await measureSqliteWrites(async () => {
+    expect(await run(same.viewer)).toEqual({ outcome: "answered" });
+    // A retry reconstructed by the sender also deduplicates at the owner.
+    expect(await run(same.viewer, { id: attempt.id, at: attempt.at })).toEqual({ outcome: "answered" });
+  });
+  expect(noWrites.writes.commits).toBe(0);
+  expect(checked.mock.calls.map(([method]) => method)).toEqual(["command.receipt", "command.dispatch"]);
+  expect(respond).toHaveBeenCalledOnce();
+});
+
+it.each([false, true])("does not execute an approval under a question grant (routed %s)", async routed => {
+  const { gateway, owner, phone, desks } = await connected(17, 15n, true);
+  const remote = routed ? owner.id : undefined;
+  const id = remote ?? gateway.id;
+  const { item, request, digest } = await open(phone.viewer, id, "approval");
+  const choice = request!.choices.find(c => c.role === "primary")!.id;
+  const target = { ...item, kind: "question" as const };
+  if (routed) owner.state.decides = false;
+  await expect(answerInbox(phone.viewer, remote, 17, { id: randomUUID(), at: Date.now() },
+    target, { key: item.key, digest, choice })).rejects.toMatchObject({ code: E.ERR_RESOURCE_NOT_FOUND });
+  expect(desks.get(id)!.respond).not.toHaveBeenCalled();
+  if (routed) {
+    const question = await open(phone.viewer, id, "question");
+    const answers = [{ id: question.request!.fields[0]!.id, values: ["Stable"] }];
+    expect(await answerInbox(phone.viewer, remote, 17, { id: randomUUID(), at: Date.now() }, question.item, {
+      key: question.item.key, digest: question.digest, choice: "submit", answers,
+    })).toEqual({ outcome: "replied" });
+    expect(desks.get(id)!.reply).toHaveBeenCalledOnce();
+  }
+});
+
+it.each(["grant", "request", "gateway"] as const)("rechecks the %s at the last await before answering a routed edit", async change => {
+  const { phone, owner, desks } = await connected(17, 15n, true);
+  const { state, entries, respond } = desks.get(owner.id)!;
+  const edit = (itemId: string): Pending => ({ backend: "codex", createdAt: 100, notification: { method: "item/fileChange/requestApproval",
+    params: { threadId: "same", turnId: "turn", requestId: "1", itemId, reason: itemId } } as AppServerPendingRequestNotification });
+  state.serverRequests = [edit("read")];
+  const { item, digest, request } = await open(phone.viewer, owner.id, "approval");
+  entries.mockImplementationOnce(async () => {
+    if (change === "grant") owner.state.decides = false;
+    if (change === "request") state.serverRequests = [edit("different")];
+    if (change === "gateway") {
+      phone.pin.scopes = 3n;
+      phone.session.refresh();
+    }
+    return [];
+  });
+  await expect(answerInbox(phone.viewer, owner.id, 17, { id: randomUUID(), at: Date.now() }, item, {
+    key: item.key, digest, choice: request!.choices.find(c => c.role === "primary")!.id,
+  })).rejects.toMatchObject({ code: change === "request" ? E.ERR_CONFLICT : E.ERR_SCOPE_DENIED });
+  // Wait past the owner's writer, even when the relay has already refused the reply.
+  const terminal = owner.db!.raw.prepare(`
+    SELECT receipt_json FROM pwf3_command_events WHERE json_extract(receipt_json, '$.tag') = 'operator.respond'
+      AND json_extract(receipt_json, '$.state') IN ('completed', 'uncertain')
+  `);
+  await vi.waitFor(() => expect(terminal.all()).toHaveLength(1));
+  expect(respond).not.toHaveBeenCalled();
+});
+
+it("keeps answer content out of the durable command log and writes nothing for receipt reads", async () => {
+  const { phone, owner, desks } = await connected(17, 15n, true);
+  const { state, reply } = desks.get(owner.id)!;
+  const secret = "selected-private-value-124691";
+  state.questions = [{ ...question("a", 123), questions: [{ title: "Private question", options: [secret, "no"] }] }];
+  const { item, digest, request } = await open(phone.viewer, owner.id, "question");
+  const identity = { id: randomUUID(), at: Date.now() };
+  const run = () => answerInbox(phone.viewer, owner.id, 17, identity, item, {
+    key: item.key, digest, choice: "submit", answers: [{ id: request!.fields[0]!.id, values: [secret] }],
+  });
+  const fresh = await measureSqliteWrites(run);
+  expect(reply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: expect.stringContaining(secret) }));
+  const events = owner.db!.raw.prepare("SELECT receipt_json FROM pwf3_command_events").all();
+  expect(events).toHaveLength(3);
+  expect(JSON.stringify(events)).not.toContain(secret);
+  expect(JSON.stringify(events)).not.toContain("Private question");
+  expect((await measureSqliteWrites(run)).writes.commits).toBe(0);
+  expectSqliteWriteBudget({ scenario: "connect-operator-decision", note: "First routed phone answer on the owner", writes: fresh.writes });
+});
+
+it.each([[17, 16], [16, 17]])("adapts a decision with phone CONNECT %i and owner CONNECT %i", async (local, remote) => {
+  const { gateway, owner, phone, desks, reads } = await connected(remote, 15n, true);
+  const viewer = local === 17 ? phone.viewer : (await connectPhone(gateway, reads, 15n, phoneIdentity(), true, local)).viewer;
+  const { item, request, digest } = await open(viewer, owner.id, "approval");
+  const sent = vi.spyOn(viewer, "read");
+  const choice = request!.choices.find(c => c.role === "primary")!.id;
+  expect(await answerInbox(viewer, owner.id, Math.min(local, remote), { id: randomUUID(), at: Date.now() },
+    item, { key: item.key, digest, choice })).toEqual({ outcome: "answered" });
+  expect(sent.mock.calls.map(([method]) => method)).toEqual(["connect.inbox"]);
+  expect(desks.get(owner.id)!.respond).toHaveBeenCalledOnce();
+});
+
+it.each([[4, 4], [8, 4], [16, 4], [4, 8], [4, 16], [8, 8], [16, 16]])(
+  "reads each thread queue once for %i questions and %i messages", async (count, queued) => {
+    const { phone, desks, owner } = await connected(17, 15n, true);
+    const { state, inbox } = desks.get(owner.id)!;
+    state.questions = Array.from({ length: count }, (_, i) => question("question-" + i, 300 + i));
+    state.queue = Array.from({ length: queued }, (_, i) => formatCodexAsyncQuestionReply([{
+      questionItemId: codexAsyncQuestionItemId("question-" + (2 * i), 0), question: "Which release?", answer: "Beta",
+    }])!);
+    let inspected = 0;
+    const scan = vi.spyOn(inbox, "queued").mockImplementation(function*() {
+      for (const text of state.queue) { inspected++; yield text; }
+    });
+    const result = await list(phone.viewer, owner.id);
+    expect(result.items.filter(item => item.kind === "question" && item.answered).map(item => item.openedAtMs))
+      .toEqual(Array.from({ length: Math.min(queued, count / 2) }, (_, i) => 300 + i * 2).reverse());
+    expect({ scans: scan.mock.calls.length, inspected }).toEqual({ scans: 1, inspected: queued });
+    state.queue.length = 0;
+    expect((await list(phone.viewer, owner.id)).items.some(item => item.answered)).toBe(false);
+  },
+);

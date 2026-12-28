@@ -7,8 +7,8 @@ import { NativeSubscriptionServer } from "@pwragent/federation/pwf3-transport/na
 import { eventFields, subscriptionReset } from "@pwragent/federation/pwf3-transport/subscriptions";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import type { FederationCapability } from "@pwragent/shared/contracts/federation";
-import { WireErrorCode as E, type DetCbor, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
-import { phoneGit, phoneMerge, phoneOperations, phoneTerminal } from "@pwragent/shared/contracts/pwf3-phone";
+import { Pwf3ConnectVersion, WireErrorCode as E, type DetCbor, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
+import { phoneGit, phoneMerge, phoneOperations, phoneRouteVersion, phoneTerminal } from "@pwragent/shared/contracts/pwf3-phone";
 import { threadAuthority } from "./pwf3-thread-authority";
 import {
   PeerRole, phoneService, route as routeSchema, validatePwf3Request, type ThreadKey,
@@ -163,30 +163,36 @@ export class ConnectOperations {
   }
 
   async request(session: Session, identity: ConnectCaller, method: string, params: DetCbor, route: DetCbor | undefined,
-    signal: AbortSignal, budget: number, visible: (thread: ThreadKey) => Promise<unknown>) {
+    signal: AbortSignal, budget: number, visible: (thread: ThreadKey) => Promise<unknown>,
+    decides: () => boolean = () => false) {
     const owner = this.port.owner;
     if (!owner) throw refusal(E.ERR_PROFILE_UNSUPPORTED);
     const call = value(decodeNativeRequest(session, "incoming", method, params, route));
     if (route === undefined ? !session.authenticatedConnectIngress : call.connect !== "owner") throw refusal(E.ERR_SCOPE_DENIED);
     const device = route === undefined ? session.peer : decodeValue(routeSchema, route).path[0];
     const required = phoneService(method, params);
-    if (!device || (required !== phoneTerminal && required !== phoneMerge && required !== phoneGit)) throw refusal(E.ERR_SCOPE_DENIED);
+    const decision = required === 15n;
+    if (!device || (!decision && required !== phoneTerminal && required !== phoneMerge && required !== phoneGit)) {
+      throw refusal(E.ERR_SCOPE_DENIED);
+    }
     const viewer = principal(identity.receipts);
     const allows = () => !session.signal.aborted && identity.allows(required) && (required !== phoneTerminal || this.port.shells())
-      && (phoneOperations(required, session.features, session.profiles) | 7n) === required;
+      && (decision ? phoneRouteVersion(session.features, session.profiles) >= Pwf3ConnectVersion.viewer
+        : (phoneOperations(required, session.features, session.profiles) | 7n) === required);
     const deadline = performance.now() + budget;
     signal.throwIfAborted();
     if (!allows()) throw refusal(E.ERR_SCOPE_DENIED);
     const actor = this.actor(session, identity, device);
     actor.allowed.set(required, allows);
-    const caps: FederationCapability[] = required === phoneTerminal ? ["remote_pty"]
+    const caps: FederationCapability[] = decision ? ["thread_navigation", "thread_detail", "turn_control", "operator_questions"]
+      : required === phoneTerminal ? ["remote_pty"]
       : required === phoneGit ? ["thread_navigation", "thread_detail"]
         : ["thread_navigation", "thread_detail", "turn_control", "thread_git_actions_v1", "thread_pull_request_merge_v1"];
     const deviceAuthority = threadAuthority(session.peer, required, { actor: device });
-    // Explicit Git permission covers the selected owner's ordinary threads.
+    // A selected Git view or inbox item can belong to an ordinary thread.
     // A stamped thread still requires its original device. Neither the phone
     // nor its gateway can claim another principal's work or change the stamp.
-    const authority: OwnerContext["threadAuthority"] = required === phoneMerge || required === phoneGit ? {
+    const authority: OwnerContext["threadAuthority"] = decision || required === phoneMerge || required === phoneGit ? {
       creationOrigin: deviceAuthority.creationOrigin,
       allows(origins) {
         const selected = [...origins()];
@@ -195,7 +201,8 @@ export class ConnectOperations {
     } : undefined;
     if (required === phoneGit) actor.gitAuthority = authority;
     const currentAccess = () => this.actors.get(viewer) === actor && allows()
-      ? { caps, grants: required, threadAuthority: authority } : undefined;
+      ? { caps: decision && (session.authenticatedConnectIngress || decides()) ? [...caps, "pending_request_control" as const] : caps,
+        grants: required, threadAuthority: authority } : undefined;
     this.issued.set(currentAccess, viewer);
     const context: OwnerContext = {
       role: PeerRole.client, authenticatedOrigin: viewer, currentAccess, grants: required,
@@ -223,7 +230,15 @@ export class ConnectOperations {
     } else if (method === "command.dispatch" || method === "command.receipt") {
       const request = validatePwf3Request(method, params);
       if (request.owner !== identity.owner || request.callerScope !== undefined) throw refusal(E.ERR_SCOPE_DENIED);
-      if (request.tag === "git.merge") {
+      if (decision) {
+        if (request.tag !== "operator.respond" || request.target.operatorAction !== "decide"
+          || request.target.owner !== identity.owner || ("typedInput" in request && request.typedInput.kind !== "decide")
+          || (request.target.itemKind === "request" && !session.authenticatedConnectIngress && !decides())) {
+          throw refusal(E.ERR_SCOPE_DENIED);
+        }
+        await visible(request.target.thread);
+        check();
+      } else if (request.tag === "git.merge") {
         if ("typedInput" in request && request.typedInput.rememberMethod !== undefined) throw refusal(E.ERR_SCOPE_DENIED);
         await visible(request.target.gitThread);
         check();
@@ -235,7 +250,7 @@ export class ConnectOperations {
           await visible(thread);
         } else if (request.tag === "pty.close") {
           if ("backgroundThread" in request.typedInput) throw refusal(E.ERR_SCOPE_DENIED);
-        } else if (request.tag !== "pty.reattach" && request.tag !== "pty.detach" && request.tag !== "git.merge") {
+        } else if (!decision && request.tag !== "pty.reattach" && request.tag !== "pty.detach" && request.tag !== "git.merge") {
           throw refusal(E.ERR_SCOPE_DENIED);
         }
         check();

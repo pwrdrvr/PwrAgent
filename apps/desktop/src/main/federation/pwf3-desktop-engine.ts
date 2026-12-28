@@ -4,6 +4,7 @@ import { ForgeReadError, validateForgeReadArgs } from "../pr-status/forge-tool-c
 import { dependency, dependencyMetadata, dependencyMutation, dependencySelection } from "@pwragent/shared/contracts/pwf3-dependencies";
 import { projectChildSummary } from "../app-server/pwf3-owner-projections";
 import { buildDesktopPlatformServices, readCheckoutViews, type DesktopEngineServices } from "./pwf3-desktop-owner-bindings";
+import { ConnectInbox } from "./connect-inbox";
 import type { FederationNavigationPagePatch, NavigationRow } from "@pwragent/shared/contracts/navigation";
 import { collections, commands, fullRow, queries, scheduleMetadata, type scheduleSelection } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
@@ -501,8 +502,10 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   const leaseTarget = new AsyncLocalStorage<string>();
   let acknowledge: ReturnType<typeof createDesktopPlatformHandlers>["acknowledgePty"];
   function dispatcher() {
+    const source = host.connectThreads?.threads;
+    const decisions = source?.inbox && source.todos ? new ConnectInbox(source.inbox, source.todos, signal => source.index(signal)) : undefined;
     const ports = buildDesktopPlatformServices({
-      owner, desktop: { ...desktop, launchpadAuthority: app.origins }, services: host.services(),
+      owner, desktop: { ...desktop, decisions, launchpadAuthority: app.origins }, services: host.services(),
       workspaceSession: viewer => ingress(viewer)?.signal,
       isThreadServices: (service): service is DesktopThreadServices => service instanceof DesktopThreadServices,
       pty: terminals.ports, leaseTarget,
@@ -831,6 +834,11 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           if (context.callerNamespace || request.target.owner !== owner) return false;
           if (request.tag === "operator.respond" && "typedInput" in request
             && request.target.operatorAction !== request.typedInput.kind) return false;
+          if (request.tag === "operator.respond" && request.target.operatorAction === "decide") {
+            const { backend, threadId } = request.target.thread;
+            if (!decisions || !caps.includes("thread_detail") || !caps.includes("turn_control")
+              || !context.threadAuthority?.allows(() => [app.origins.get(backend, threadId)])) return false;
+          }
           if ("typedInput" in request) {
             const { kind, value } = request.typedInput;
             if (!caps.includes(kind === "markSeen" ? "thread_detail" : "turn_control")) return false;

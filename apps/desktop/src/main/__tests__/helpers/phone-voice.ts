@@ -88,14 +88,14 @@ export function desk() {
   return { state, inbox, respond, answer };
 }
 
-export async function voiceGateway(grant: 0 | 3 | 7 = 7) {
+export async function voiceGateway(grant: 0 | 3 | 7 = 7, native = false) {
   const voice = fakeVoice();
   const desks = new Map([gatewayId, ...ownerIds].map(id => [id, desk()]));
-  const t = await topology(gatewayId, ownerIds, id => ({ inbox: desks.get(id)!.inbox }), { voice: voice.port, ownerName: () => "Laptop" }, ["Studio 1", "Studio 2"]);
+  const t = await topology(gatewayId, ownerIds, id => ({ inbox: desks.get(id)!.inbox }), { voice: voice.port, ownerName: () => "Laptop" }, ["Studio 1", "Studio 2"], true);
   const [owner] = t.owners;
   t.gateway.grants.set(owner!.id, grant || 7);
   owner!.grants.set(t.gateway.id, grant);
-  const peer = await link(t.gateway, owner!, 14);
+  const peer = await link(t.gateway, owner!, native ? 17 : 14);
   const dial = (scopes = 15n, user = phoneIdentity(), version?: number) => connectPhone(t.gateway, t.reads, scopes, user, true, version);
   return { ...t, voice, desks, dial, peer, remote: owner!.id };
 }

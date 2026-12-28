@@ -1,4 +1,5 @@
 {
+  "connect-operator-decision": {"commits": 3, "note": "First routed phone answer on the owner", "observedWalBytes": 24752, "rowsChanged": 3, "statements": 4},
   "connect-git-merge-first": {"commits": 3, "note": "First guarded phone merge through a gateway", "observedWalBytes": 24752, "rowsChanged": 3, "statements": 4},
   "connect-git-merge": {"commits": 3, "note": "One guarded phone merge through a gateway", "observedWalBytes": 32960, "rowsChanged": 3, "statements": 3},
   "connect-pty-lifecycle": {"commits": 12, "note": "One routed phone terminal open, detach, reattach and close", "observedWalBytes": 173072, "rowsChanged": 12, "statements": 13},

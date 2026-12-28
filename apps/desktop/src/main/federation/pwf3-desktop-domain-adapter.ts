@@ -1147,9 +1147,12 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
   const target = read ? request.selector : request.target;
   const viewerAdmin = viewerDesktopAdminPolicy(request);
   const mask = request.tag === "operator.respond" && request.target.operatorAction === "markSeen" ? 3n
+    : request.tag === "operator.respond" && request.target.operatorAction === "decide" ? 7n
     : viewerAdmin ? viewerAdmin.mask
     : read ? queries[request.tag].mask : commands[request.tag].mask;
   const capability = request.tag === "operator.queue" && request.selector.kind === "listDismissed" ? "operator_questions"
+    : request.tag === "operator.respond" && request.target.operatorAction === "decide"
+      ? request.target.itemKind === "question" ? "operator_questions" : "pending_request_control"
     : request.tag === "operator.respond" && request.target.operatorAction === "dismiss" ? "operator_questions"
     : request.tag === "thread.admission" && request.selector.ownerAdmission ? "messaging_route"
     : request.tag === "search.metadata" && request.selector.jump ? "thread_navigation"

@@ -265,3 +265,21 @@ it.each([16, 32, 64])("reads each of %i computers once, then only the one that c
   expect(asked.length).toBeLessThanOrEqual(2);
   stop.abort();
 });
+
+it("ignores a pending list on an old session, even at the same dashboard revision", async () => {
+  const fleet = new Fleet();
+  const machine = fleet.machines.get("a");
+  fleet.announce(machine);
+  fleet.open("a", 1, "one");
+  fleet.follow();
+  machine.session = {};
+  machine.items.clear();
+  fleet.follow();
+  const index = fleet.pending.findIndex(read => read.machine === machine);
+  expect(index).toBeGreaterThanOrEqual(0);
+  await fleet.run({ type: "answer", index, how: "reply" });
+  expect(fleet.reads.view().items.filter(item => item.owner === "a")).toEqual([]);
+  await fleet.run(rest);
+  expect(machine.asked).toBe(2);
+  fleet.stop.abort();
+});

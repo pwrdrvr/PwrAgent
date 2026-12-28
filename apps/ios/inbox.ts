@@ -2,7 +2,7 @@ import { findInboxProjectGroup, inboxLimits, INBOX_NO_PROJECT, type InboxAnswers
 import { sanitizeProjectDisplayName } from "../../packages/shared/src/connect-display-labels";
 import { decodeInboxReply, encodeInboxCall, type InboxReply } from "../../packages/shared/src/contracts/pwf3-registry";
 import { WireErrorCode, type DetCbor } from "../../packages/shared/src/contracts/pwf3";
-import { fields, ReadError, tuple, type openViewer } from "../../packages/federation/relay/viewer";
+import { fields, ReadError, tuple, type DecisionAttempt, type InboxAnswer, type openViewer } from "../../packages/federation/relay/viewer";
 import { age, type Computer, type Thread } from "./dashboard";
 import { failureSpacing, hex, type InboxCoverage, type InboxItem, type InboxReads, type InboxRoute } from "./inbox-reads";
 import { grow } from "./composer";
@@ -268,10 +268,11 @@ class InboxDetail {
   private actions = el("div", "", "inbox-actions");
   private readonly needs = el("p", "", "todo-sub inbox-needs");
   // The same answer keeps its ID, so asking again never answers twice.
-  private request?: { id: string; asks: string };
+  private request?: DecisionAttempt & { asks: string; choice: InboxChoice; answer: InboxAnswer };
   private revision?: string;
   private writable?: boolean;
   private session?: object;
+  private link?: object;
   /** The last read, if it failed: the link it ran on, if any, and what was said. */
   private failed?: { session?: object; text?: string };
   private reading = false;
@@ -327,14 +328,27 @@ class InboxDetail {
   /** Its computer's inbox moved, or the link to it did. */
   changed() {
     const { route } = this;
-    if (this.done || this.lifetime.aborted) return;
+    if (this.lifetime.aborted) return;
+    if (!route || route.state === "denied") {
+      this.forget();
+      this.answers.clear();
+      this.asked.clear();
+      this.shown = undefined;
+      this.link = undefined;
+      this.revision = undefined;
+      this.port.status.textContent = "";
+      this.say(route ? "This iPhone can’t read the inbox on " + route.name + "." : "That computer is no longer connected.");
+      return;
+    }
+    if (this.done) return;
     const writable = route?.state === "live" && route.writable;
     // A to-do's card holds the link it was made with.
     if (this.shown?.reply.todo && (writable !== this.writable || (route?.session && route.session !== this.session))) this.paint();
     else if (writable !== this.writable) this.paintActions();
     if (route?.state === "live") {
       // A new link may answer what the last one did not.
-      if (route.revision !== this.revision || (this.failed && route.session !== this.failed.session)) void this.read();
+      if (route.revision !== this.revision || this.link !== this.port.reads.link(this.owner)
+        || (this.failed && route.session !== this.failed.session)) void this.read();
     } else if (!this.shown && !this.reading) void this.read();
   }
 
@@ -356,9 +370,12 @@ class InboxDetail {
     const { failed } = this;
     this.failed = undefined;
     this.revision = route.revision;
+    const link = this.link = this.port.reads.link(this.owner);
+    const current = () => !this.lifetime.aborted && !this.done && link === this.port.reads.link(this.owner)
+      && this.route?.revision === route.revision;
     try {
       const raw = await route.read(encodeInboxCall({ tag: "item", key: this.key }) as Map<number, DetCbor>);
-      if (this.lifetime.aborted || this.done) return;
+      if (!current()) return;
       if (this.busy) { this.revision = undefined; return; }
       const reply = decodeInboxReply("item", raw);
       const same = this.shown && hex(this.shown.reply.digest) === hex(reply.digest) && this.item.answered === reply.item.answered;
@@ -383,7 +400,7 @@ class InboxDetail {
         }, 1000);
       }
     } catch (error) {
-      if (this.lifetime.aborted || this.done) return;
+      if (!current()) return;
       if (error instanceof ReadError && error.code === WireErrorCode.ERR_RESOURCE_NOT_FOUND) return this.finish(this.item.kind === "todo"
         ? "This to-do is closed." : "This was already answered, or its thread stopped waiting.");
       const text = refusalText(error, route.name) ?? "Couldn’t load this from " + route.name + ".";
@@ -574,6 +591,14 @@ class InboxDetail {
         ? (route?.name ?? "That computer") + " isn’t connected. You can answer when it reconnects."
         : "This iPhone can’t answer requests on " + route.name + ".", "todo-sub"));
     }
+    if (this.request?.checking) {
+      const { choice } = this.request;
+      const check = press("Check answer", () => void this.decide(choice), "primary");
+      check.dataset.effect = "check";
+      this.actions.replaceChildren(check);
+      this.gate();
+      return;
+    }
     const act = (choice: InboxChoice) => {
       const node = press(choice.label, () => void this.decide(choice), choice.role === "primary" ? "primary" : "");
       node.dataset.effect = choice.effect;
@@ -596,28 +621,36 @@ class InboxDetail {
 
   private async decide(choice: InboxChoice) {
     const { route, shown } = this;
-    if (this.busy || this.settling || this.done || !shown || !route?.read || route.state !== "live" || !route.writable) return;
+    if (this.busy || this.settling || this.done || !shown || !route?.decide || route.state !== "live" || !route.writable) return;
     const given: InboxAnswers = this.answers;
     // An emptied field is an answer too, or its default would be sent.
     const answers = choice.effect === "allow"
-      ? [...given].map(([id, { values, text }]) => ({ id, values, ...(text && { text }) })) : [];
-    if (answers.some(({ values, text = "" }) => [...values, text].some(value => new TextEncoder().encode(value).length > inboxLimits.answerBytes))) {
+      ? [...given].map(([id, { values, text }]) => ({ id, values: [...values], ...(text && { text }) })) : [];
+    if (!this.request?.checking && answers.some(({ values, text = "" }) =>
+      [...values, text].some(value => new TextEncoder().encode(value).length > inboxLimits.answerBytes))) {
       return this.say("This answer is too long to send from here. Shorten it, or answer in its thread on a computer.");
     }
     const asks = JSON.stringify([choice.id, answers]);
-    if (this.request?.asks !== asks) this.request = { id: crypto.randomUUID(), asks };
+    if (!this.request || (!this.request.checking && this.request.asks !== asks)) this.request = {
+      id: crypto.randomUUID(), at: Date.now(), asks, choice,
+      answer: { key: this.key, digest: shown.reply.digest, choice: choice.id, ...(answers.length && { answers }) },
+    };
+    const attempt = this.request;
+    const link = this.port.reads.link(this.owner);
     this.busy = true;
-    this.say("Sending to " + route.name + "…", true);
+    this.say(attempt.checking ? "Checking answer…" : "Sending to " + route.name + "…", true);
     this.gate();
     let taken: InboxReply<"decide"> | undefined;
     try {
-      taken = decodeInboxReply("decide", await route.read(encodeInboxCall({ tag: "decide", requestId: this.request.id, key: this.key,
-        digest: shown.reply.digest, choice: choice.id, ...(answers.length && { answers }) }) as Map<number, DetCbor>));
+      taken = await route.decide(attempt, shown.reply.item, attempt.answer);
     } catch (error) {
       const code = error instanceof ReadError ? error.code : undefined;
+      if (attempt.checking === false && this.request === attempt) this.request = undefined;
+      if (this.port.reads.link(this.owner) !== link) return;
       if (code === WireErrorCode.ERR_RESOURCE_NOT_FOUND) this.port.reads.refresh(route.id);
       const unheard = !(error instanceof ReadError) || code === WireErrorCode.ERR_PEER_DISCONNECTED || code === WireErrorCode.ERR_DEADLINE_EXCEEDED;
-      const why = unheard ? route.name + " didn’t confirm your answer. It is safe to send it again. It won’t count twice."
+      const why = attempt.checking ? route.name + " didn’t confirm your answer. Check it without sending again."
+        : unheard ? route.name + " didn’t confirm your answer. It is safe to send it again. It won’t count twice."
         : refusalText(error, route.name) ?? "Couldn’t send your answer to " + route.name + ".";
       // Someone who has moved on still has to know that the agent has no answer.
       if (this.lifetime.aborted) return this.port.announce(this.item.title + " · " + why, { action: { label: "Open", run: () => this.port.reopen(this.left()) }, warn: true });
@@ -626,11 +659,16 @@ class InboxDetail {
     } finally {
       this.busy = false;
       if (!taken && !this.lifetime.aborted) {
-        this.gate();
+        this.paintActions();
         if (this.revision === undefined) void this.read();
       }
     }
     if (!taken) return;
+    if (this.port.reads.link(this.owner) !== link) {
+      this.port.reads.refresh(route.id);
+      if (!this.lifetime.aborted) void this.read();
+      return;
+    }
     this.done = true;
     unsent.delete(unsentKey(this.from));
     const text = taken.outcome === "dismissed" ? "Dismissed." : taken.outcome === "replied" ? "Your answer is on its way to the thread."
