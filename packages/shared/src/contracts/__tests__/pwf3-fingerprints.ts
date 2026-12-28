@@ -19,7 +19,7 @@ export function fingerprints(operations: readonly Operation[], portable = false)
       // Strip only the negotiated tail for the historical comparison.
       // The unmodified descriptor is independently pinned in extensions.
       const tail = ["tcp.declareLink", "tcp.stopServer", "todo.change", "operator.respond", "research.apply", "notifications.change",
-        "messaging.unbind", "setup.decide"];
+        "messaging.unbind", "setup.decide", "git.merge"];
       if (key === "events.subscribe/command" && value?.kind === "tagged" && value.name === "tag"
         && tail.every((tag, i) => value.cases.at(i - tail.length)?.[0] === tag)) {
         return { ...value, cases: value.cases.slice(0, -tail.length) };
@@ -40,6 +40,9 @@ export function fingerprints(operations: readonly Operation[], portable = false)
       if (value?.kind === "union" && value.variants.length === 2
         && value.variants[1].fields?.[0]?.name === "authorityOutcome"
         && (key.includes("/checkout.") || key === "events.subscribe/command")) return value.variants[0];
+      if (key === "domain.read/git.preflight" && value?.kind === "union"
+        && (value.variants[1]?.type?.fields?.[0]?.name === "gitThread"
+          || (value.variants.length === 3 && value.variants[2]?.fields?.[1]?.name === "proposal"))) return value.variants[0];
       if ((key.includes("/git.") || key === "events.subscribe/command") && value?.kind === "union"
         && value.variants.length === 2 && ["scheduledCount", "gitThread", "gitPolicy", "gitMerge", "gitAction", "gitResult", "fingerprint", "watchCommand", "automation", "resolutions"].includes(
           value.variants[1].fields?.[0]?.name,

@@ -29,7 +29,7 @@ export type ThreadMergeOptions = {
     /** Compare the original head, base and branches with the current forge view. */
     refresh(): Promise<void>;
     /** Make the last synchronous authorization check before the write. */
-    admit(): void;
+    admit(queue: boolean): void;
   };
 };
 
@@ -61,7 +61,7 @@ export type ThreadPullRequestMergeDeps = {
     pullRequest: string;
     method: ThreadTodoMergeMethod;
     assertCanMerge: (url: string) => void;
-    beforeConditionalMerge?: (url: string) => Promise<void>;
+    beforeConditionalMerge?: (url: string, queue?: boolean) => Promise<void>;
     deadlineAt?: number;
     expectedHeadSha?: string;
     /** Operator explicitly chose to bypass branch protection / required checks (`--admin`). */
@@ -197,11 +197,11 @@ export async function mergeThreadPullRequest(
     method,
     assertCanMerge: (target) => deps.assertNotHeld(thread, target),
     ...(condition && {
-      beforeConditionalMerge: async (target: string) => {
+      beforeConditionalMerge: async (target: string, queue = false) => {
         if (pullRequestIdentity(target) !== identity) throw new Error("The pull request was redirected. Check its new destination.");
         await condition.refresh();
         checkAttachment();
-        condition.admit();
+        condition.admit(queue);
       },
     }),
     ...(options?.expectedHeadSha ? { expectedHeadSha: options.expectedHeadSha } : {}),

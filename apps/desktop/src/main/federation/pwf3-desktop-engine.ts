@@ -33,6 +33,7 @@ import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { deliverCommand, prepareCommand, threadCreation } from "@pwragent/federation/pwf3-client/commands";
 import { messageCommand, messageDecision, type Delivery } from "@pwragent/federation/pwf3-client/messages";
+import { gitOperations } from "@pwragent/federation/pwf3-client/git";
 import { terminalOperations } from "@pwragent/federation/pwf3-client/terminal";
 import { CommandError, commandHash, type CommandReceiptStore } from "@pwragent/owner-core/pwf3-command-receipts";
 import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
@@ -46,7 +47,7 @@ import {
   MESSAGING_BINDING_REVOKE_FORBIDDEN_MESSAGE, MESSAGING_BINDING_REVOKE_UNCONFIRMED_MESSAGE, MESSAGING_BINDING_REVOKE_UNSUPPORTED_MESSAGE,
 } from "@pwragent/shared/contracts/messaging-binding-revoke";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
-import { Pwf3CoreFeature, Pwf3GrantScope, Pwf3ProfileId, WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CoreFeature, Pwf3GrantScope, Pwf3ProfileId, PWF3_GIT_WORKSPACE_VERSION, WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { type Dispatch, type DomainRead, type Lookup, type Receipt, type ReplayCursor, type ResourceRef, type SubscriptionChange, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import type { AppServerThreadEntry, AppServerThreadMessage, AppServerThreadMessageOrigin, ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
 import { qualifyThreadUrlsInText } from "@pwragent/shared/contracts/thread-link";
@@ -100,6 +101,7 @@ type DesktopHost = Omit<Host, "domain" | "nativeScopes" | "historySearch" | "res
   routedThreadsVersion?(peer: string): number | undefined;
   routedHistory?(peer: string, via: string): { features: bigint; revision: string } | undefined;
   routedTcpVersion?(peer: string, via: string): number | undefined;
+  routedGitVersion?(peer: string, via: string): number | undefined;
   draining?(): boolean;
   allowPeerAdmin?: (viewer: string, target: string) => boolean;
   /** The access levels this owner's configuration allows. Undefined allows all. */
@@ -859,9 +861,15 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
             || !("threadId" in target.gitThread) || typeof target.gitThread.threadId !== "string" || typeof target.gitThread.backend !== "string") return false;
           const { backend, threadId } = target.gitThread;
           if (context.callerNamespace || !isAppServerBackendKind(backend) || !caps.includes("turn_control")) return false;
+          const merge = request.tag === "git.merge" || (request.tag === "git.preflight" && "proposal" in target && target.proposal);
+          if (merge && (!caps.includes("thread_git_actions_v1") || !caps.includes("thread_pull_request_merge_v1")
+            || !caps.includes("thread_detail"))) return false;
           if ("selector" in request) {
             const capability = request.tag === "git.preflight" ? "thread_pull_request_merge_v1" : "thread_git_actions_v1";
-            if (!caps.includes(capability) || !visible(viewer, { backend, threadId })) return false;
+            if (!caps.includes(capability)) return false;
+            if (merge && app.operations.source(viewer)) {
+              if (!authority?.allows(() => [app.origins.get(backend, threadId)])) return false;
+            } else if (!visible(viewer, { backend, threadId })) return false;
           } else if (!authority?.allows(() => [app.origins.get(backend, threadId)])) {
             throw new CommandError(E.ERR_LINK_ORIGIN_FENCED);
           }
@@ -1568,11 +1576,17 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         return Math.min(current.profiles?.get(Pwf3ProfileId.REALTIME_TCP) ?? 0,
           current.peer === peer ? Infinity : host.routedTcpVersion?.(peer, current.peer) ?? 0);
       };
+      const gitVersion = () => {
+        const current = ingress(peer);
+        if (!current?.peer || current.signal.aborted) return 0;
+        return Math.min(current.profiles?.get(Pwf3ProfileId.WORKSPACE_GIT) ?? 0,
+          current.peer === peer ? Infinity : host.routedGitVersion?.(peer, current.peer) ?? 0);
+      };
       const hasScope = (scope: bigint) => {
         const current = ingress(peer);
         return !!current && !current.signal.aborted && (current.peerReceiveScopes & scope) === scope;
       };
-      return desktopClient(app, peer, owner, digests, threadsVersion, tcpVersion, hasScope, session?.signal, session && (session.profiles?.get(2) ?? 0) >= 3
+      return desktopClient(app, peer, owner, digests, threadsVersion, tcpVersion, gitVersion, hasScope, session?.signal, session && (session.profiles?.get(2) ?? 0) >= 3
         ? (phase = "staging") => {
           const current = ingress(peer);
           if (!current || current.signal.aborted || (phase === "staging" && current !== session)) throw new CommandError(E.ERR_PEER_DISCONNECTED);
@@ -1791,7 +1805,7 @@ async function acrossRoutes<R, T>(first: R, route: () => R | undefined, signal: 
   return result;
 }
 
-function desktopClient(app: Application, peer: string, localInstanceId: string, digests: SubmissionDigests, threadsVersion: number, tcpVersion: () => number, hasScope: (scope: bigint) => boolean, sessionSignal: AbortSignal | undefined, fileSession: ((phase?: "staging" | "delivery") => Session) | undefined, reads: HistoryReads, refusesUnchanged: Map<string, string>, watchContactQueue?: (receipt: Extract<Receipt, { tag: "turn.start" }>, client: ContactQueueWatchClient) => void) {
+function desktopClient(app: Application, peer: string, localInstanceId: string, digests: SubmissionDigests, threadsVersion: number, tcpVersion: () => number, gitVersion: () => number, hasScope: (scope: bigint) => boolean, sessionSignal: AbortSignal | undefined, fileSession: ((phase?: "staging" | "delivery") => Session) | undefined, reads: HistoryReads, refusesUnchanged: Map<string, string>, watchContactQueue?: (receipt: Extract<Receipt, { tag: "turn.start" }>, client: ContactQueueWatchClient) => void) {
   const domains = () => app.domain(peer);
   const histories = () => app.history(peer);
   const readers = () => app.navigation(peer) ?? app.reader(peer);
@@ -1842,7 +1856,7 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
     }
   }
   return {
-    assertAccessSupported, peer, localInstanceId, sessionSignal, domain, history, desktopHistory: threadsVersion >= 4, threadsVersion, tcpVersion, hasScope, navigation, transfers, shareRead: reads.shareRead, viewport: reads.viewport, digests, fileSession, resources: app.resources, subscriptions: app.subscriptions,
+    assertAccessSupported, peer, localInstanceId, sessionSignal, domain, history, desktopHistory: threadsVersion >= 4, threadsVersion, tcpVersion, gitVersion, hasScope, navigation, transfers, shareRead: reads.shareRead, viewport: reads.viewport, digests, fileSession, resources: app.resources, subscriptions: app.subscriptions,
     watchContactQueue(receipt: Extract<Receipt, { tag: "turn.start" }>) {
       watchContactQueue?.(receipt, this);
     },
@@ -2126,7 +2140,7 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
         || input.tag === "todo.change" && (input.typedInput.kind === "runAction" || input.typedInput.kind === "reviewCiDeployment")
         || input.tag === "research.apply" && (input.typedInput.kind === "update" || input.typedInput.kind === "harnessStart"
           || input.typedInput.kind === "harnessReconcile");
-      const budget = input.tag === "git.squashMerge" ? MERGE_THREAD_PULL_REQUEST_TIMEOUT_MS
+      const budget = input.tag === "git.merge" || input.tag === "git.squashMerge" ? MERGE_THREAD_PULL_REQUEST_TIMEOUT_MS
         : long ? 600000 : input.tag === "git.clone" ? 300000 : input.tag === "outpost.update" ? 130000
         : input.tag === "turn.start" || input.tag.startsWith("review.") ? START_TURN_TIMEOUT_MS
         : input.tag === "thread.archive" || input.tag === "factory.step" ? 120000 : 60000;
@@ -5120,6 +5134,19 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async mergeThreadPullRequestV1(request: Input<"mergeThreadPullRequestV1">) {
     const client = this.native();
     if (!client) return super.mergeThreadPullRequestV1(request);
+    if (client.gitVersion() >= PWF3_GIT_WORKSPACE_VERSION && !request.bypassChecks) {
+      const git = gitOperations(client, code => new CommandError(code));
+      const offer = await git.preflight({ gitThread: identity(request), url: request.url });
+      if (!offer.proposal.methods.includes(request.method)) {
+        return { ok: false as const, message: "Pull request is not ready for the selected merge method." };
+      }
+      const receipt = await git.dispatch(git.prepare(offer, request.method, request.rememberMethod));
+      if (receipt.state !== "completed" || receipt.outcome !== "completed" || !receipt.result) {
+        throw Object.assign(new Error("Merge not confirmed. Check the original receipt."), { requestId: receipt.requestId });
+      }
+      return receipt.result;
+    }
+    // Compatibility for Git v1 and the explicit desktop-only admin action.
     if ((request.method !== "squash" || request.bypassChecks === true) && client.threadsVersion < 11) {
       return {
         ok: false as const,

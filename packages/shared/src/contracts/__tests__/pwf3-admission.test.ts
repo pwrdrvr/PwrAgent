@@ -23,14 +23,14 @@ function revision(operations: readonly Operation[]) {
 it("pins every registered variant's declared and minimum-request admission at application revision 1", () => {
   expect(revision(pwf3Operations)).toEqual({
     "collection.read": "euQ4S76KHFgV2An9p6t4kHG+Pwr44+29L4V6vnhG3Gw=",
-    "command.dispatch": "zJIjiFvcPpKgyMEy6yGGBGw4dQ0tmxADwBgjT/ZV5Vo=",
-    "command.receipt": "E8CbLqAhKnm38d6mDSo2C4dL34ZTuaWYVqiN/ldoc3Y=",
+    "command.dispatch": "YiqDx9ej17l9bagUqkZSQRqkysGn6oaHCLjmBdHcatg=",
+    "command.receipt": "X78DV8DiK1wJ9xP/BQONAnL66bIRKgeIm6CLqOkq++w=",
     "connect.image": "RxtZexCOJ4kjpqRpbtAVBdbOEJlSor7FUTEzeOkIb6w=",
     "connect.inbox": "uvEiJ/y0NO/okts5rKEZqMqw9Qj3HIszfUwaRfyeRgo=",
     "connect.link": "VcPlIIwV7tzEmcjKH1s4CzOChRlAU5nUS3XZ7qUTH10=",
     "connect.voice": "dX/vSQNJSMoNwfnuI+pr17BqDVB8mbr/92XMojIObzg=",
     "directory": "ICikzB7Vr9DpGCs/Gu5ST3o4PEqeCrU3J1g3xig6tcs=",
-    "domain.read": "vRsPKUUuDBw4SFHDHITffMJcgdYyrzXIkn0BJtorTUk=",
+    "domain.read": "q95pUy6h+g5knqAMM8NBicnDI2Xs+bbtqAjPEJMVELY=",
     // Dashboard batches now select their coverage schema using negotiated features.
     "events.subscribe": "O2RhEPOP+jk0O8bTIw0121/aroJWVOfvHNFawlTizKE=",
     "relay.pty": "TfBy3ErcO3N0jjBbtAqxOh+dXhHIYioemvbkxG4K8B8=",

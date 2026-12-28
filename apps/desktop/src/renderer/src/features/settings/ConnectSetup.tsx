@@ -14,6 +14,8 @@ type Removal = { action: "connect-unlink" } | { action: "connect-revoke"; key: s
 const permissionNames: Record<PhonePermission, string> = {
   attachments: "Attach files to messages",
   terminal: "Terminal access (run shell commands)",
+  git: "Read Git status and diffs",
+  merge: "Merge attached pull requests after checks pass",
 };
 type Status = NonNullable<CloudflareSetupStatus["connect"]>;
 type Repair = NonNullable<CloudflareSetupStatus["connectRepair"]>;
@@ -376,7 +378,8 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
                 const change = { action: "connect-permission", permission, key } as const;
                 return <small key={permission}><label>
                   <input type="checkbox" checked={checked} aria-label={permissionNames[permission] + " on iPhone " + key.slice(0, 8)}
-                    disabled={!configure || !!removing || (!checked && (!enabled || !!busy || status.state !== "online"))}
+                    disabled={!configure || !!removing || (!checked && (!enabled || !!busy || status.state !== "online"
+                      || (permission === "merge" && !permissions?.includes("git"))))}
                     onChange={() => checked ? void remove({ ...change, allow: false }) : void run({ ...change, allow: true })} />
                   {" "}{permissionNames[permission]}
                 </label></small>;

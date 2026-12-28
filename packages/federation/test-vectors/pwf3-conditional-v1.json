@@ -798,10 +798,11 @@
     "ogFoZ2l0LnBsYW4CoQGiAWF4AmF4"
   ],
   "domain.read/git.preflight": [
-    "ghKpGXWiCqL+L1eOvZSUDbxO6rCrkKahWsVbTXUbNdU=",
+    "Jh1fuV6ngViX0fy45z8OudR9gDLAhGbW0mkgsAtEA0Q=",
     "ogFtZ2l0LnByZWZsaWdodAKiAWF4AgE=",
     "ogFtZ2l0LnByZWZsaWdodAKhAaIBYXgCYXg=",
-    "ogFtZ2l0LnByZWZsaWdodAKiAaIBYXgCYXgDZnNxdWFzaA=="
+    "ogFtZ2l0LnByZWZsaWdodAKiAaIBYXgCYXgDZnNxdWFzaA==",
+    "ogFtZ2l0LnByZWZsaWdodAKjAaIBZnRocmVhZAJlY29kZXgCeCZodHRwczovL2dpdGh1Yi5jb20vZXhhbXBsZS9yZXBvL3B1bGwvNwX1"
   ],
   "domain.read/git.pullRequests": [
     "S2w8qJ//cC6Sf82y8N2bhy+mi7Cz0FTY2m5XxPRgeFo=",
@@ -970,7 +971,7 @@
     "pAEAAmpjb2xsZWN0aW9uA6IBDAKjAWRmZWVkAmF4A6EBZGxpc3QEogEAAgA="
   ],
   "events.subscribe/command": [
-    "J6iWmtJR/Ij5M6TzhD64zNM/c8tIozlSlqEDI6mjtX0=",
+    "P4RXR0c1XHwa4Pc9AnK31EeAqAbnyMC7igJF7yEqClk=",
     "pAEAAmdjb21tYW5kA6QBcmRpcmVjdG9yeS5yZWdpc3RlcgJheANheAShAWF4BKIBAAIA",
     "pAEAAmdjb21tYW5kA6QBcGRpcmVjdG9yeS5yZW1vdmUCYXgDYXgEoQFheASiAQACAA==",
     "pAEAAmdjb21tYW5kA6QBcWRpcmVjdG9yeS5hcmNoaXZlAmF4A2F4BKEBYXgEogEAAgA=",
@@ -1158,7 +1159,8 @@
     "pAEAAmdjb21tYW5kA6QBbnJlc2VhcmNoLmFwcGx5AmF4A2F4BKEBYXgEogEAAgA=",
     "pAEAAmdjb21tYW5kA6QBdG5vdGlmaWNhdGlvbnMuY2hhbmdlAmF4A2F4BKEBYXgEogEAAgA=",
     "pAEAAmdjb21tYW5kA6QBcG1lc3NhZ2luZy51bmJpbmQCYXgDYXgEogFheAJheASiAQACAA==",
-    "pAEAAmdjb21tYW5kA6QBbHNldHVwLmRlY2lkZQJheANheAShAWF4BKIBAAIA"
+    "pAEAAmdjb21tYW5kA6QBbHNldHVwLmRlY2lkZQJheANheAShAWF4BKIBAAIA",
+    "pAEAAmdjb21tYW5kA6QBaWdpdC5tZXJnZQJheANheASiAaIBYXgCYXgCYXgEogEAAgA="
   ],
   "events.subscribe/owner": [
     "v03WhPZlkykAnww74hEKtin5Ag/LeyONwY8vVvtix9k=",

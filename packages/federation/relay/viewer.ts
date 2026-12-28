@@ -1,5 +1,5 @@
 import {
-  PWF3_CONNECT_PHONE_VERSION, Pwf3ConnectVersion, Pwf3ProfileId as Profile,
+  PWF3_CONNECT_PHONE_VERSION, PWF3_GIT_WORKSPACE_VERSION, Pwf3ConnectVersion, Pwf3ProfileId as Profile,
   PWF3_MAGIC, PWF3_PRE_AUTH_BYTES, PWF3_REKEY_RECORDS, Pwf3CoreFeature, Pwf3FrameType, Pwf3PeerRole, WireErrorCode,
   type DetCbor,
 } from "@pwragent/shared/contracts/pwf3";
@@ -12,7 +12,8 @@ import { decodeValue, encodeValue, type Infer } from "@pwragent/shared/contracts
 import { phoneExtras, phoneOperations, phoneScope, phoneTerminal, phoneUpload } from "@pwragent/shared/contracts/pwf3-phone";
 import { backend as nativeBackend } from "@pwragent/shared/contracts/pwf3-navigation-fields";
 import { deliverCommand, prepareCommand, threadCreation, type CommandAnswer, type Foreground } from "../src/pwf3-client/commands";
-import type { QueryResult, ViewerOperations } from "../src/pwf3-client/operations";
+import type { QueryResult } from "../src/pwf3-client/operations";
+import { gitOperations, type GitClient } from "../src/pwf3-client/git";
 import { terminalOperations } from "../src/pwf3-client/terminal";
 import { ViewerTerminals } from "../src/pwf3-client/terminal-streams";
 import { ViewerInterests } from "../src/pwf3-client/interests";
@@ -380,7 +381,7 @@ async function commandAnswer(viewer: TurnReader, method: TurnMethod, params: Fie
 function viewerOperations(viewer: {
   services: number;
   read(method: string, params: Fields, owner?: string, cancel?: AbortSignal): Promise<Fields>;
-}, local: string, remote?: string): ViewerOperations {
+}, local: string, remote?: string): GitClient {
   const peer = remote ?? local;
   const request = (method: string, tag: string, value: unknown) => {
     const operation = getPwf3Operation(method, tag);
@@ -395,7 +396,12 @@ function viewerOperations(viewer: {
     async read<Q extends DomainRead>(query: Q, signal?: AbortSignal): Promise<QueryResult<Q["tag"]>> {
       const { params, operation } = request("domain.read", query.tag, query);
       const result = await viewer.read("domain.read", params, remote, signal);
-      return decodeValue(operation.responseSchema, result) as QueryResult<Q["tag"]>;
+      return decodeValue(operation.resolve(params).responseSchema, result) as QueryResult<Q["tag"]>;
+    },
+    async receipt(key, signal) {
+      if (key.owner !== peer) throw new ReadError(WireErrorCode.ERR_SCOPE_DENIED);
+      const { params } = request("command.receipt", key.tag, key);
+      return validatePwf3Response("command.receipt", params, await viewer.read("command.receipt", params, remote, signal));
     },
     async command(input, signal = new AbortController().signal) {
       if (input.owner !== peer) throw new ReadError(WireErrorCode.ERR_SCOPE_DENIED);
@@ -411,7 +417,8 @@ function viewerOperations(viewer: {
         kind: "deadline", long: true, signal, remaining: () => deadline - performance.now(),
         pause: ms => new Promise(resolve => setTimeout(resolve, ms)),
       });
-      if (!answer.ok) throw new ReadError(answer.error.code, answer.error.message, answer.error.retryable && !answer.uncertain);
+      if (!answer.ok) throw Object.assign(new ReadError(answer.error.code, answer.error.message,
+        answer.error.retryable && !answer.uncertain), { uncertain: answer.uncertain });
       return answer.value;
     },
   };
@@ -538,6 +545,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
   const paired = "sign" in identity && !identity.pairingNonce;
   const scopes = paired ? Number(15n | phoneExtras) : "sign" in identity ? 15 : 3;
   const offeredThreads = paired ? 2 : 1;
+  const offeredGit = paired ? PWF3_GIT_WORKSPACE_VERSION : 0;
   const ephemeral = await subtle.generateKey("X25519", false, ["deriveBits"]) as CryptoKeyPair;
   const pub = await raw(ephemeral.publicKey);
   const nonce = crypto.getRandomValues(new Uint8Array(32));
@@ -545,9 +553,10 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
   const offeredTodos = "sign" in identity ? 1 : 0;
   // A thread of the paired computer needs CONNECT too, to open its localhost links.
   const gateway = "sign" in identity && !identity.pairingNonce ? PWF3_CONNECT_PHONE_VERSION : 0;
-  const profiles = (navigation: number, todosVer: number, routes: number, threads: number, terminal: number) => {
+  const profiles = (navigation: number, todosVer: number, routes: number, threads: number, git: number, terminal: number) => {
     const entries: [number, number][] = [[Profile.NAVIGATION, navigation], [Profile.THREADS_CORE, threads]];
     if (todosVer) entries.push([Profile.THREAD_TODOS, todosVer]);
+    if (git) entries.push([Profile.WORKSPACE_GIT, git]);
     if (terminal) entries.push([Profile.REALTIME_PTY, terminal]);
     if (routes) entries.push([Profile.CONNECT, routes]);
     const bytes = new Uint8Array(2 + entries.length * 4);
@@ -562,6 +571,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
   };
   const request: Fields = new Map([[Profile.NAVIGATION, offered], [Profile.THREADS_CORE, offeredThreads]]);
   if (offeredTodos) request.set(Profile.THREAD_TODOS, offeredTodos);
+  if (offeredGit) request.set(Profile.WORKSPACE_GIT, offeredGit);
   if (paired) request.set(Profile.REALTIME_PTY, 1);
   if (gateway) request.set(Profile.CONNECT, gateway);
   return {
@@ -577,7 +587,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
       const serverNonce = binary(msg.get(3), 32);
       const sealed = binary(msg.get(5));
       const th = await digest(join("PWF3-transcript-v3\0", Uint8Array.of(3), pub, nonce, u64(features),
-        profiles(offered, offeredTodos, gateway, offeredThreads, Number(paired)), u64(scopes), remote, serverNonce, u64(chosen)));
+        profiles(offered, offeredTodos, gateway, offeredThreads, offeredGit, Number(paired)), u64(scopes), remote, serverNonce, u64(chosen)));
       const server = await subtle.importKey("raw", remote, "X25519", false, []);
       const secret = await subtle.deriveBits({ name: "X25519", public: server }, ephemeral.privateKey, 256);
       const ikm = await subtle.importKey("raw", secret, "HKDF", false, ["deriveKey", "deriveBits"]);
@@ -601,16 +611,18 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
       check(typeof routes === "number" && Number.isInteger(routes) && routes >= 0 && routes <= gateway);
       const threads = selected.get(Profile.THREADS_CORE);
       check(threads === 1 || (offeredThreads === 2 && threads === 2));
+      const git = selected.get(Profile.WORKSPACE_GIT) ?? 0;
+      check(typeof git === "number" && Number.isInteger(git) && git >= 0 && git <= offeredGit);
       const terminal = selected.get(Profile.REALTIME_PTY) ?? 0;
       check(terminal === 0 || (paired && terminal === 1));
       const granted = auth.get(4);
       check(typeof granted === "number" && Number.isInteger(granted) && granted > 0
         && (granted & ~scopes) === 0 && (granted & 3) === 3);
       check(auth.size === 5 && auth.get(1) === host.id && base64url(key) === host.key
-        && selected.size === 2 + (todos ? 1 : 0) + (routes ? 1 : 0) + terminal);
+        && selected.size === 2 + (todos ? 1 : 0) + (routes ? 1 : 0) + (git ? 1 : 0) + terminal);
       const pin = await subtle.importKey("raw", key, "Ed25519", false, ["verify"]);
       check(await subtle.verify("Ed25519", pin, binary(auth.get(5), 64),
-        join("PWF3-handshake-server-v3\0", th, lp(host.id), key, profiles(navigation, todos, routes, threads, terminal), u64(granted))));
+        join("PWF3-handshake-server-v3\0", th, lp(host.id), key, profiles(navigation, todos, routes, threads, git, terminal), u64(granted))));
       const full = await digest(join(th, sealed));
       const device = "sign" in identity ? identity.key : await raw(identity.publicKey);
       const id = "sign" in identity && identity.pairingNonce
@@ -623,7 +635,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
       return {
         finish: encodeBytes(tuple(new Uint8Array(finish))),
         scopes: granted, navigation, todos, routes,
-        services: Number(phoneOperations(BigInt(granted), BigInt(chosen), new Map([[Profile.THREADS_CORE, threads], [Profile.REALTIME_PTY, terminal], [Profile.CONNECT, routes]]))),
+        services: Number(phoneOperations(BigInt(granted), BigInt(chosen), new Map([[Profile.THREADS_CORE, threads], [Profile.WORKSPACE_GIT, git], [Profile.REALTIME_PTY, terminal], [Profile.CONNECT, routes]]))),
         direct: (chosen & direct) !== 0, features: BigInt(chosen),
         tx: await application("app-c2s", "encrypt"), rx: await application("app-s2c", "decrypt"),
       };
@@ -732,9 +744,13 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   const imageQueue: (() => void)[] = [];
   let sending = Promise.resolve(), receiving = Promise.resolve();
   let partial = new Uint8Array();
-  const pending = new Map<number, (reply?: Fields, error?: Error) => void>();
+  type Call = {
+    finish(reply?: Fields, error?: Error): void;
+    narrow(scopes: bigint): void;
+  };
+  const pending = new Map<number, Call>();
   // Timed-out requests, and whether each one named another owner.
-  const expired = new Map<number, boolean>();
+  const expired = new Map<number, { routed: boolean; narrowed: boolean }>();
   let probe: { timestamp: number; deadline: number; timeout: ReturnType<typeof setTimeout> } | undefined;
   const ready = Promise.withResolvers<void>();
   const timer = setTimeout(close, 15000);
@@ -778,7 +794,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     clearTimeout(dashboard?.timeout);
     dashboard = undefined;
     ws.close();
-    for (const finish of pending.values()) finish();
+    for (const call of pending.values()) call.finish();
     if (!established) ready.reject(new Error("Could not authenticate computer"));
     else if (!signal.aborted) disconnected(refusal);
   }
@@ -928,6 +944,9 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
           // Enforce monotonic grants here. The active view decides which
           // reductions require disconnecting, independently of feed events.
           keys.scopes = next;
+          // Session aborts pending RPCs that lose access. Their replies
+          // may never arrive. Retire those calls without dropping siblings.
+          for (const call of pending.values()) call.narrow(BigInt(next));
           if ((BigInt(next) & phoneUpload) !== phoneUpload) bulk.revoke();
           if ((BigInt(next) & phoneTerminal) !== phoneTerminal) terminals.narrow();
           interests.narrow(BigInt(next));
@@ -1012,22 +1031,22 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         }
       }
     } else {
-      const finish = pending.get(id);
+      const pendingCall = pending.get(id);
       check(lane === 2 && (type === 2 || type === 3));
-      if (!finish) {
+      if (!pendingCall) {
         // Return credit for one reply that crossed CANCEL. Never install
         // a subscription from it or silently discard a late access denial.
-        const routed = expired.get(id);
+        const previous = expired.get(id);
         check(expired.delete(id));
-        if (type === 3 && !routed) {
+        if (type === 3 && !previous?.routed) {
           const code = body.get(1);
-          if (code === WireErrorCode.ERR_SCOPE_DENIED || code === WireErrorCode.ERR_AUTH_FAILED
+          if ((code === WireErrorCode.ERR_SCOPE_DENIED && !previous?.narrowed) || code === WireErrorCode.ERR_AUTH_FAILED
             || code === WireErrorCode.ERR_PEER_REVOKED) return stop(new ReadError(code));
         }
-      } else if (type === 2) finish(fields(body.get(1)));
+      } else if (type === 2) pendingCall.finish(fields(body.get(1)));
       else {
         const detail = body.get(5);
-        finish(undefined, new ReadError(Number(body.get(1)), typeof detail === "string" ? detail : undefined, body.get(2) === true));
+        pendingCall.finish(undefined, new ReadError(Number(body.get(1)), typeof detail === "string" ? detail : undefined, body.get(2) === true));
       }
     }
     // Only lane 3 stream 0 persists. Even a maximum frame fits the
@@ -1126,7 +1145,10 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         },
       };
     },
-    operations(remote?: string): ViewerOperations {
+    git(remote?: string) {
+      return gitOperations(this.operations(remote), code => new ReadError(code));
+    },
+    operations(remote?: string): GitClient {
       return viewerOperations(this, host.id, remote);
     },
     get services() { return keys && !stopped && (keys.scopes & 7) === 7 ? keys.services & keys.scopes : 0; },
@@ -1331,9 +1353,10 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         // separately. Concurrent timeouts share one outstanding PING.
         const cancelCall = (code: WireErrorCode) => {
           if (!pending.has(id)) return;
-          pending.get(id)?.(undefined, new ReadError(code, undefined, true));
+          const narrowed = code === WireErrorCode.ERR_SCOPE_DENIED;
+          pending.get(id)?.finish(undefined, new ReadError(code, undefined, !narrowed));
           if (expired.size >= 32) expired.delete(expired.keys().next().value!);
-          expired.set(id, !!owner);
+          expired.set(id, { routed: !!owner, narrowed });
           try {
             send(2, Pwf3FrameType.InteractiveRpc.RPC_CANCEL, id, tuple(WireErrorCode.ERR_CANCELLED));
             if (code === WireErrorCode.ERR_DEADLINE_EXCEEDED) checkLiveness(20000);
@@ -1346,7 +1369,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         if (link) linking++;
         if (image) imaging++;
         if (voice) voicing++;
-        pending.set(id, (reply, error) => {
+        const finish: Call["finish"] = (reply, error) => {
           cancel?.removeEventListener("abort", abort);
           clearTimeout(timeout);
           if (link) linking--;
@@ -1374,6 +1397,11 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
             }
             resolve(reply);
           } catch (cause) { reject(cause); close(); }
+        };
+        pending.set(id, {
+          finish, narrow(scopes) {
+            if (service && (service & scopes) !== service) cancelCall(WireErrorCode.ERR_SCOPE_DENIED);
+          },
         });
         try { send(2, 1, id, tuple(method, deadline, params, dispatch ? params.get(dispatchKeys.requestId) : undefined,
           via(service ? Number(service) : resource || attachment ? Number(phoneUpload)

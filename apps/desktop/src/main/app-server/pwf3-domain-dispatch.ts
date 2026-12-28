@@ -232,6 +232,7 @@ export const commandHandlers: CommandHandlers = {
   "git.watch": (s, r, c, w) => s.gitWatch(r.target, r.typedInput, c, w),
   "git.automation": (s, r, c, w) => s.gitAutomation(r.target, r.typedInput, c, w),
   "git.resolveWake": (s, r, c, w) => s.gitResolveWake(r.target, r.typedInput, c, w),
+  "git.merge": (s, r, c, w) => s.gitMerge(r.target, r.typedInput, c, w),
   "git.squashMerge": (s, r, c, w) => s.gitSquashMerge(r.target, r.typedInput, c, w),
   "git.expectedBranch": (s, r, c, w) => s.gitExpectedBranch(r.target, r.typedInput, c, w),
   "git.retainDrift": (s, r, c, w) => s.gitRetainDrift(r.target, r.typedInput, c, w),

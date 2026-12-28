@@ -93,7 +93,7 @@ it.each([
         await Promise.resolve();
       } while (queue.length);
       const common = new Map(Array.from({ length: 13 }, (_, i) => [
-        i + 1, i === 1 ? (current ? 19 : 2) : i === 0 && current ? 2
+        i + 1, i === 1 ? (current ? 19 : 2) : (i === 0 || i === 4) && current ? 2
           : i === 10 && current ? 4 : i === 6 && current ? 3 : i === 12 ? (current ? 17 : scenario.startsWith("v1.6.33") ? 3 : 1) : 1,
       ] as const));
       for (const session of [client, server]) {
@@ -180,6 +180,7 @@ it("makes the desktop and verified phone offers listed in RFC 6.1", async () => 
     // Verified ingress is required for delegated reads and negotiated windows.
     const unverified = new Map(listed["Verified phone"].profiles);
     unverified.set(2, 1);
+    unverified.delete(5);
     unverified.delete(10);
     unverified.delete(13);
     expect(offer(ingress(false))).toEqual({ profiles: unverified, features: 0x120n, scopes: 15n });

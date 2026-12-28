@@ -31,7 +31,7 @@ type Host = Parameters<typeof bindDesktopEngine>[2];
 const thread = { backend: "codex", threadId: "t" } as const;
 export async function network(routed: boolean, queued = false, factoryGrant?: boolean,
   observe?: (receiver: string, sender: string, frame: Pwf3Frame) => void, ownerThreadsVersion?: number, peerAdmin = false, gitWrite = false,
-  published?: { side: "viewer" | "owner"; connect: 1 | 3 } | { side: "viewer" | "gateway" | "backup"; tcp: number },
+  published?: { side: "viewer" | "owner"; connect: 1 | 3 } | { side: "viewer" | "gateway" | "backup"; tcp: number } | { side: "owner"; git: 1 },
   servers?: Pick<import("../../federation/thread-servers").ThreadServers, "list" | "stop">, ownerTcpVersion?: number,
   readOnlyScopes?: bigint, ownerFeatureMask?: bigint) {
   const root = mkdtempSync(join(tmpdir(), "pwf3-engine-"));
@@ -52,6 +52,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     rmSync(root, { recursive: true, force: true });
   });
   let routedTcpVersion: () => number | undefined = () => undefined;
+  let routedGitVersion: () => number | undefined = () => undefined;
   let routedHistory: NonNullable<Host["routedHistory"]> = () => undefined;
   let bindingSequence = 0;
   function node(local: string) {
@@ -219,6 +220,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     const engine = bindDesktopEngine(policy, carrier, {
       routedThreadsVersion: () => ownerThreadsVersion ?? carrier.profiles.get(2),
       routedTcpVersion: () => routedTcpVersion(),
+      routedGitVersion: () => routedGitVersion(),
       routedHistory: (peer, via) => routedHistory(peer, via),
       desktop, inheritedOrigin, originRoot: join(root, local), directory: () => [], resourceCheckoutProtocol: () => undefined,
       full: () => true, capabilities: () => caps, permissions: () => permissions,
@@ -278,11 +280,12 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
       }, {
         ...here.carrier,
         ...(here === owner && ownerFeatureMask !== undefined && { features: here.carrier.features & ownerFeatureMask }),
-        ...(here === owner && (ownerThreadsVersion || ownerTcpVersion) && {
+        ...(here === owner && (ownerThreadsVersion || ownerTcpVersion || (published && "git" in published)) && {
           profiles: new Map([
             ...here.carrier.profiles,
             ...(ownerThreadsVersion ? [[2, ownerThreadsVersion] as const] : []),
             ...(ownerTcpVersion ? [[11, ownerTcpVersion] as const] : []),
+            ...(published && "git" in published ? [[5, published.git] as const] : []),
           ]),
         }),
         ...(published && "tcp" in published && here.identity.id === published.side && {
@@ -346,6 +349,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
   const last = await link(gateway ?? viewer, owner);
   const first = gateway ? await link(viewer, gateway) : last;
   routedTcpVersion = () => gateway?.engine.directorySupport("owner")?.profiles?.get(11);
+  routedGitVersion = () => gateway?.engine.directorySupport("owner")?.profiles?.get(5);
   function follow(relay: typeof viewer) {
     routedHistory = (peer, via) => {
       if (via !== relay.identity.id) return;
@@ -366,6 +370,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
     function select() {
       if (from === viewer) {
         routedTcpVersion = () => relay.engine.directorySupport("owner")?.profiles?.get(11);
+        routedGitVersion = () => relay.engine.directorySupport("owner")?.profiles?.get(5);
         follow(relay);
       }
       from.routes.set("owner", id);

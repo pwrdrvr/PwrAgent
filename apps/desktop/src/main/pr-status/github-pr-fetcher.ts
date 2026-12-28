@@ -63,7 +63,7 @@ type GithubMergeOptions = {
   thread?: ThreadPullRequestMergeTarget;
   assertCanMerge?: (url: string) => void;
   /** Run after stack/queue preflight, immediately before an automated write. */
-  beforeConditionalMerge?: (url: string) => Promise<void>;
+  beforeConditionalMerge?: (url: string, queue?: boolean) => Promise<void>;
   checkStackOrder?: boolean;
   /** Optional exact commit SHA required at merge time (enforced via `--match-head-commit` / API `sha`). */
   expectedHeadSha?: string;
@@ -729,7 +729,7 @@ export class GithubPrFetcher {
       throw new ForgeReadError("head_changed", "The pull request head changed while checking stack order. Read it again before merging.");
     }
     const result = await runGithubQueueMerge(gate, async (query, variables) => {
-      if (beforeConditionalMerge) await beforeConditionalMerge(reference.url);
+      if (beforeConditionalMerge) await beforeConditionalMerge(reference.url, true);
       return graphql(query, [
         "-f", `id=${variables.id}`, ...(variables.head ? ["-f", `head=${variables.head}`] : []),
       ]);

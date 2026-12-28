@@ -225,6 +225,9 @@ class ManagedConnect {
           || !this.service?.current() || !getRuntimeLeaseManager().snapshot("federation").leaseHeld
           || (allow && (!this.held || !this.active?.() || this.controller?.signal.aborted))) throw new Error("Connect is offline.");
         const permissions = new Set(current.permissions);
+        if (allow && permission === "merge" && (!permissions.has("git") || this.withdrawn.has(key + ":git"))) {
+          throw new Error("Allow Git reads before enabling merge.");
+        }
         if (allow) permissions.add(permission);
         else permissions.delete(permission);
         const device = pairedDevice({ ...current, permissions: [...permissions] });
@@ -290,6 +293,7 @@ class ManagedConnect {
       for (const permission of phonePermissions) {
         if (this.withdrawn.has(key + ":" + permission)) scopes &= ~phoneScope[permission];
       }
+      if (!(scopes & phoneScope.git)) scopes &= ~phoneScope.merge;
       return { id: "device-" + key, key: Buffer.from(key, "base64url"), scopes };
     });
     this.registration = record;

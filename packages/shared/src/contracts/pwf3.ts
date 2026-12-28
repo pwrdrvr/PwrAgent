@@ -113,6 +113,7 @@ export const Pwf3ConnectVersion = {
 export const PWF3_CONNECT_DESKTOP_VERSION = Pwf3ConnectVersion.viewer;
 export const PWF3_CONNECT_PHONE_VERSION = Pwf3ConnectVersion.viewer;
 export const PWF3_CONNECT_NAVIGATION_VERSION = 5;
+export const PWF3_GIT_WORKSPACE_VERSION = 2;
 
 export const Pwf3GrantScope = {
   SCOPE_NAV_READ: 1n,

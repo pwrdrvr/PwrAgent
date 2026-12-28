@@ -910,7 +910,7 @@ export class GitLabPrFetcher {
     method: ThreadTodoMergeMethod;
     thread?: ThreadPullRequestMergeTarget;
     assertCanMerge?: (url: string) => void;
-    beforeConditionalMerge?: (url: string) => Promise<void>;
+    beforeConditionalMerge?: (url: string, queue?: boolean) => Promise<void>;
     checkStackOrder?: boolean;
     stackCatalogs?: readonly GhStackCatalog[];
     expectedHeadSha?: string;
@@ -984,9 +984,9 @@ export class GitLabPrFetcher {
       if (verify && (!sha || !expectedHead || mr.head_pipeline?.status !== "success" || mr.head_pipeline.sha !== sha)) {
         throw new ForgeReadError("rejected", "A passing pipeline for the selected GitLab head is required.");
       }
-      const beforeWrite = verify && (async () => {
+      const beforeWrite = (train: boolean) => verify && (async () => {
         assertWithinDeadline();
-        await verify(mrUrl);
+        await verify(mrUrl, train);
         assertWithinDeadline();
       });
       const customCommitMessage = params.commitTitle || params.commitMessage
@@ -1011,7 +1011,7 @@ export class GitLabPrFetcher {
         await this.writeApi(canonicalRef.host, `${prefix}/merge_trains/merge_requests/${canonicalRef.number}`, "POST", {
           ...(matchSha ? { sha: matchSha } : {}),
           ...(waitForPipeline ? { auto_merge: true } : {}),
-        }, signal, beforeWrite);
+        }, signal, beforeWrite(true));
         return {
           queued: true,
           summary: waitForPipeline
@@ -1037,7 +1037,7 @@ export class GitLabPrFetcher {
             : {}),
         },
         signal,
-        beforeWrite,
+        beforeWrite(false),
       );
       const parsedResultUrl = typeof result?.web_url === "string" ? parseGitLabMrUrl(result.web_url) : undefined;
       const mergedUrl = parsedResultUrl && parsedResultUrl.host === canonicalRef.host

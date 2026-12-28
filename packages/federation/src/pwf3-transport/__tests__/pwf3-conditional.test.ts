@@ -39,8 +39,17 @@ function fingerprint(key: string, requests: string[]) {
 
 it("pins conditional admission and selected reply and stream schemas at application revision 1", () => {
   expect(Object.keys(baseline)).toHaveLength(191);
-  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(648);
+  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(650);
   for (const [key, [expected, ...requests]] of Object.entries(baseline)) {
+    if (key === "domain.read/git.preflight") {
+      // Only the route descriptor is new for the three published selectors.
+      const published = requests.slice(0, 3).map(request => {
+        const previous = resolve(key, Buffer.from(request, "base64"));
+        expect(previous.phone).toBeUndefined();
+        return [request, { ...previous, admission: { ...previous.admission, phone: undefined } }];
+      });
+      expect(hash(published)).toBe("ghKpGXWiCqL+L1eOvZSUDbxO6rCrkKahWsVbTXUbNdU=");
+    }
     expect(fingerprint(key, requests), key).toBe(expected);
   }
 });
@@ -67,6 +76,9 @@ function* candidates(op: (typeof pwf3Operations)[number]) {
     if (op.method === "thread.describe" && value instanceof Map && value.has(3)) {
       yield tuple(tuple("t", "codex"), true, value.get(3));
     }
+  }
+  if (op.method === "domain.read" && op.variant === "git.preflight") {
+    yield tuple("git.preflight", tuple(tuple("thread", "codex"), "https://github.com/example/repo/pull/7").set(5, true));
   }
   if (op.method === "domain.read" && op.variant === "navigation.workspace") {
     yield pinPage();
@@ -119,7 +131,7 @@ function discover() {
 
 it.runIf(process.env.PWF3_ADMISSION_SWEEP === "1")("reproduces the conditional witness set from descriptors", () => {
   const { result, nonMinimal } = discover();
-  expect(nonMinimal).toBe(4345);
+  expect(nonMinimal).toBe(4355);
   expect(result).toEqual(baseline);
 });
 

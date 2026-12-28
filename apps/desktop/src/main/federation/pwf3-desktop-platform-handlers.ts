@@ -202,6 +202,8 @@ export interface DesktopPlatformServices extends DesktopServices {
     watch: BackendOperation<"manageThreadPrWatchesV1">;
     automation: BackendOperation<"setProjectForgeAutomation">;
     resolveWake: BackendOperation<"resolveProjectHeldWakeups">;
+    merge(request: Infer<(typeof commands)["git.merge"]["target"]> & Input<"git.merge">,
+      caller: Write): Promise<Result<"git.merge">>;
     squashMerge(request: Infer<(typeof commands)["git.squashMerge"]["target"]> & Input<"git.squashMerge">,
       caller: Write): Promise<Result<"git.squashMerge"> | undefined>;
     expectBranch: BackendOperation<"updateThreadExpectedBranch">;
@@ -1390,6 +1392,9 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       if (!("resolutions" in i)) return failed;
       const { results } = omitUndefinedFields(await git.resolveWake({ directoryKey: t.projectKey, resolutions: i.resolutions }));
       return { ...completed, result: { revision: revision(results), results } };
+    },
+    async gitMerge(t, i, c, w) {
+      return { ...completed, result: await git.merge({ ...t, ...i }, { ...c, ...w }) };
     },
     async gitSquashMerge(t, i, c, w) {
       const result = await git.squashMerge({ ...t, ...i }, { ...c, ...w });

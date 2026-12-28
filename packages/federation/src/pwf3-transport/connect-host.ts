@@ -1,4 +1,4 @@
-import { PWF3_CONNECT_NAVIGATION_VERSION, PWF3_CONNECT_PHONE_VERSION, Pwf3CoreFeature, Pwf3PeerRole, Pwf3ProfileId as Profile } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_CONNECT_NAVIGATION_VERSION, PWF3_CONNECT_PHONE_VERSION, PWF3_GIT_WORKSPACE_VERSION, Pwf3CoreFeature, Pwf3PeerRole, Pwf3ProfileId as Profile } from "@pwragent/shared/contracts/pwf3";
 import { createServer, type IncomingMessage } from "node:http";
 import { isResourceMethod } from "@pwragent/shared/contracts/pwf3-registry";
 import { phoneExtras } from "@pwragent/shared/contracts/pwf3-phone";
@@ -91,6 +91,7 @@ export function phoneOptions(options: ConnectHostOptions, pins: Options["pins"],
   const services = dashboard && options.services;
   if (services) {
     profiles.set(Profile.THREADS_CORE, 2);
+    profiles.set(Profile.WORKSPACE_GIT, PWF3_GIT_WORKSPACE_VERSION);
     profiles.set(Profile.REALTIME_PTY, 1);
   }
   return {

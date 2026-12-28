@@ -7344,6 +7344,7 @@ export class DesktopFederationRuntime {
               if (revision && features !== undefined) return { revision, features };
             },
             routedTcpVersion: (peer, via) => this.routedProfileVersion(peer, Pwf3ProfileId.REALTIME_TCP, via),
+            routedGitVersion: (peer, via) => this.routedProfileVersion(peer, Pwf3ProfileId.WORKSPACE_GIT, via),
             routing: {
               local: localInstanceId,
               revoked: id => this.isPeerLocallyRevoked(id),

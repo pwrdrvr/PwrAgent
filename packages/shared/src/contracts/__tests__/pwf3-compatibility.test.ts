@@ -45,8 +45,12 @@ it("preserves v1.6.32 with the three published v1.6.33 Connect changes after rem
   const windows = pwf3Operations.filter(op => op.method === "thread.window");
   expect(windows.map(op => [op.profileId, op.profileVersion, op.requiredGrantScopes, op.coreFeatureBits]))
     .toEqual([[2, 1, 3n, 0x1100n]]);
+  const merges = pwf3Operations.filter(op => op.variant === "git.merge");
+  expect(merges.map(op => [op.method, op.profileId, op.profileVersion, op.requiredGrantScopes])).toEqual([
+    ["command.dispatch", 5, 2, 55n], ["command.receipt", 5, 2, 55n],
+  ]);
   const earlier = pwf3Operations.filter(op => !added.includes(op) && !serverOps.includes(op) && !unbindOps.includes(op)
-    && !windows.includes(op) && !work.includes(op));
+    && !windows.includes(op) && !work.includes(op) && !merges.includes(op));
   expect(earlier).toHaveLength(Object.keys(published).length);
   expect(fingerprints(earlier, true)).toEqual(published);
   expect(fingerprints(pwf3Operations)).toEqual({ ...published, ...extensions });

@@ -682,6 +682,9 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       if (!grants?.includes("gateway_relay") || !grants.includes("thread_navigation") || !grants.includes("thread_detail")) return 0;
       if (!grants.includes("turn_control")) return 3;
       return 15 | (grants.includes("turn_input_blobs") ? Number(Pwf3GrantScope.SCOPE_BLOB_WRITE) : 0)
+        | Number(Pwf3GrantScope.SCOPE_GIT_READ)
+        | (grants.includes("thread_git_actions_v1") && grants.includes("thread_pull_request_merge_v1")
+          ? Number(Pwf3GrantScope.SCOPE_GIT_WRITE) : 0)
         | (grants.includes("remote_pty") && host.permissions().remoteShells ? Number(Pwf3GrantScope.SCOPE_PTY_OPERATE) : 0);
     };
     connectGrants.set(session, connectGrant);

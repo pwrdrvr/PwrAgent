@@ -1,8 +1,8 @@
-import { Pwf3CoreFeature, Pwf3GrantScope, Pwf3ProfileId as Profile, Pwf3ConnectVersion } from "./pwf3";
+import { Pwf3CoreFeature, Pwf3GrantScope, Pwf3ProfileId as Profile, Pwf3ConnectVersion, PWF3_GIT_WORKSPACE_VERSION } from "./pwf3";
 
 /** Extra rights on an already paired sending phone. These are upper bounds.
  * Each consumer still restricts the operation, purpose, owner and thread. */
-export const phonePermissions = ["attachments", "terminal"] as const;
+export const phonePermissions = ["attachments", "terminal", "git", "merge"] as const;
 export type PhonePermission = typeof phonePermissions[number];
 export interface ConnectDevice {
   key: string;
@@ -13,11 +13,15 @@ export interface ConnectDevice {
 export const phoneScope: Record<PhonePermission, bigint> = {
   attachments: Pwf3GrantScope.SCOPE_BLOB_WRITE,
   terminal: Pwf3GrantScope.SCOPE_PTY_OPERATE,
+  git: Pwf3GrantScope.SCOPE_GIT_READ,
+  merge: Pwf3GrantScope.SCOPE_GIT_WRITE,
 };
 
 export const phoneExtras = phonePermissions.reduce((mask, permission) => mask | phoneScope[permission], 0n);
 export const phoneUpload = 7n | phoneScope.attachments;
 export const phoneTerminal = 7n | phoneScope.terminal;
+export const phoneGit = 7n | phoneScope.git;
+export const phoneMerge = phoneGit | phoneScope.merge;
 
 /** A paired phone or a single desktop leg. Pin, runtime policy and negotiated
  * protocol all constrain new operations. A scope alone proves no support. */
@@ -27,12 +31,16 @@ export function phoneOperations(grants: bigint, features: bigint, profiles?: Rea
   let mask = 0n;
   if ((profiles?.get(Profile.THREADS_CORE) ?? 0) >= 2) mask |= phoneScope.attachments;
   if ((profiles?.get(Profile.REALTIME_PTY) ?? 0) >= 1 && (features & Pwf3CoreFeature.CORE_STREAM_RELAY)) mask |= phoneScope.terminal;
+  if ((profiles?.get(Profile.WORKSPACE_GIT) ?? 0) >= PWF3_GIT_WORKSPACE_VERSION && (grants & phoneScope.git)) {
+    mask |= phoneScope.git | phoneScope.merge;
+  }
   return mask & grants;
 }
 
 export function pairedDevice({ key, send, permissions }: ConnectDevice): ConnectDevice {
   const allowed = send === true && Array.isArray(permissions)
-    ? phonePermissions.filter(permission => permissions.includes(permission)) : [];
+    ? phonePermissions.filter(permission => permissions.includes(permission)
+      && (permission !== "merge" || permissions.includes("git"))) : [];
   return { key, send: send === true, ...(allowed.length && { permissions: allowed }) };
 }
 

@@ -2051,7 +2051,7 @@ it.each([false, true])("carries migrated SCOPE_GIT_WRITE bidirectionally on full
   const ownerMerge = vi.fn(async () => ({ ok: true as const, summary: "Rebased and merged #9" }));
   const viewerMerge = vi.fn(async () => ({ ok: true as const, summary: "Merged #10" }));
   const pr = {
-    provider: "github.com", org: "p", repo: "r", number: 9, headSha: "a", baseSha: "b",
+    provider: "github.com", org: "p", repo: "r", number: 9, headSha: "a", baseSha: "b", headRefName: "work", baseRefName: "main",
     viewerCanMerge: true, checkState: "passing", mergeState: "mergeable", lifecycleState: "open",
     allowedMergeMethods: ["squash", "merge", "rebase"],
   };

@@ -22,7 +22,8 @@ import {
   Pwf3ConnectVersion as Connect, Pwf3PeerRole, Pwf3ProfileId, PWF3_CONNECT_NAVIGATION_VERSION,
   Pwf3CollectionId as Id, Pwf3CoreFeature as Feature, Pwf3GrantScope, PWF3_CORE_FEATURE_MASK, PWF3_LENS_RANGE_VERSION,
   PWF3_EARLIER_TURNS_VERSION, PWF3_LAUNCH_ORIGIN_VERSION, PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, PWF3_SHORT_LIVED_SERVERS_VERSION,
-  PWF3_PIN_PAGE_VERSION, PWF3_THREAD_LIST_WATCH_VERSION, PWF3_LINK_REFUSAL_VERSION, WireErrorCode as E, wireRetryable,
+  PWF3_PIN_PAGE_VERSION, PWF3_THREAD_LIST_WATCH_VERSION, PWF3_LINK_REFUSAL_VERSION, PWF3_GIT_WORKSPACE_VERSION,
+  WireErrorCode as E, wireRetryable,
   type DetCbor,
 } from "./pwf3";
 import {
@@ -954,6 +955,22 @@ const mergeSummary = row({
   fallback: prMethod, remembered: opt(prMethod), neverMergeProject: opt(label), mergeBranches: opt(array(label, 256)),
 });
 const mergeOutcome = union(row({ ok: lit(true), summary: body, queued: opt(bool) }), row({ ok: lit(false), message: body }));
+const previousPreflight = [
+  row({ head: id, base: id, mergeable: bool, checksPassed: bool }),
+  row({ gitPolicy: mergeSummary, snapshot: opt(row({ repository: id, pr: u32, head: id, base: id, ready: bool })) }),
+] as const;
+const mergeTarget = row({ gitThread: threadKey, url: text(1024, 1) });
+const mergeExpected = row({ head: id, base: id, sourceBranch: id, targetBranch: id, queue: bool });
+const mergeProposal = row({ gitPolicy: mergeSummary, proposal: row({
+  expected: mergeExpected, methods: array(prMethod, 3),
+}) });
+const mergeSelector = row({
+  gitThread: threadKey, url: opt(label), method: opt(prMethod), bypassChecks: opt(bool), proposal: opt(lit(true)),
+});
+const guardedMerge = refine(mergeSelector, "only the attached URL and thread select a merge proposal",
+  s => !s.proposal || (!!s.url && !("method" in s) && !("bypassChecks" in s)));
+const mergeScopes = Pwf3GrantScope.SCOPE_NAV_READ | Pwf3GrantScope.SCOPE_TRANSCRIPT_READ
+  | Pwf3GrantScope.SCOPE_THREAD_OPERATE | Pwf3GrantScope.SCOPE_GIT_READ | Pwf3GrantScope.SCOPE_GIT_WRITE;
 const pull = row({ repository: id, pr: integer(1, 0xffffffff) });
 const run = row({ runId: id });
 const service = row({ serviceId: id });
@@ -1250,10 +1267,7 @@ function buildQueries() {
     "files.browse": sensitive(row({ thread: threadKey, path: id, ...page }), list(file)),
     "git.forge": git(row({ projectKey: id, ...page, forgeRead: opt(forgeRead) }),
       row({ items: array(pr, 200), nextCursor: opt(cursor), forgeReply: opt(forgeReply) })),
-    "git.preflight": git(union(pull, row({ gitThread: threadKey, url: opt(label), method: opt(prMethod), bypassChecks: opt(bool) })), union(
-      row({ head: id, base: id, mergeable: bool, checksPassed: bool }),
-      row({ gitPolicy: mergeSummary, snapshot: opt(row({ repository: id, pr: u32, head: id, base: id, ready: bool })) }),
-    )),
+    "git.preflight": git(union(pull, guardedMerge), union(...previousPreflight, mergeProposal)),
     "git.heldWakes": git(row({ projectKey: id, ...page, detailed: opt(lit(true)) }),
       row({ items: array(state, 200), nextCursor: opt(cursor), wakeups: opt(array(heldWake, 200)) })),
     "git.drift": git(union(directory, row({ gitThread: threadKey, expectedBranch: opt(id) })),
@@ -2021,6 +2035,8 @@ function buildCommands() {
     "messaging.unbind": unbind(threadKey, row({ bindingId: text(1024, 1), connectionId: opt(text(1024, 1)) }),
       row({ outcome: one("revoked", "not_found"), notifiedPlatform: bool })),
     "setup.decide": operate(ownerTarget, ownerWork.setupDecideRequest, ownerWork.setupDecideReply),
+    "git.merge": command(5, mergeScopes, Connect.viewer)(mergeTarget,
+      row({ expected: mergeExpected, method: prMethod, rememberMethod: opt(bool) }), mergeOutcome),
   });
   return { ...placementCommands(), ...turnCommands(), ...workspaceCommands(), ...administration() };
 }
@@ -2692,10 +2708,21 @@ function buildRegistry() {
       continue;
     }
     if (tag === "git.preflight") {
-      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
-        "gitThread" in selector
-          ? { additionalProfiles: [[2, ("method" in selector || "bypassChecks" in selector) ? 11 : 5] as const] }
-          : {});
+      const request = queryRequest(tag);
+      register("domain.read", q.profileId, q.mask, request, q.result, {
+        variant: tag, phoneRoute: {
+          within: recordKeys(request, "selector").selector,
+          cases: [{ version: Connect.viewer, has: recordKeys(mergeSelector, "proposal").proposal }],
+        },
+      }, ({ selector }) => {
+        if ("gitThread" in selector && selector.proposal) return {
+          profileVersion: PWF3_GIT_WORKSPACE_VERSION, requiredGrantScopes: mergeScopes, responseSchema: mergeProposal,
+        };
+        return {
+          ...("gitThread" in selector && { additionalProfiles: [[2, ("method" in selector || "bypassChecks" in selector) ? 11 : 5] as const] }),
+          responseSchema: union(...previousPreflight),
+        };
+      });
       continue;
     }
     if (tag === "git.drift" || tag === "git.plan" || tag === "git.lock") {
@@ -2825,6 +2852,12 @@ function buildRegistry() {
   for (const tag of Object.keys(commands) as CommandTag[]) {
     const { profileId, mask, phoneVersion } = commands[tag];
     const { dispatch, lookup, receipt } = commandSchemas(tag);
+    if (tag === "git.merge") {
+      const options = { variant: tag, profileVersion: PWF3_GIT_WORKSPACE_VERSION, phoneRoute: viewerRoute };
+      register("command.dispatch", profileId, mask, dispatch, receipt, options);
+      register("command.receipt", profileId, mask, lookup, receipt, options);
+      continue;
+    }
     const additionalProfiles: Gate["additionalProfiles"] =
       tag === "tcp.declareLink" || tag === "tcp.stopServer" || tag === "messaging.unbind"
       || tag === "todo.change" || tag === "operator.respond" || tag === "research.apply"
@@ -3296,7 +3329,8 @@ export function connectCallVersion(method: unknown, params: DetCbor | undefined)
 export function phoneService(method: unknown, params: DetCbor | undefined) {
   if (typeof method !== "string" || !(params instanceof Map)) return;
   const spec = findOperation(method, params);
-  if (spec?.phoneRoute && (spec.requiredGrantScopes & phoneExtras)) return 7n | spec.requiredGrantScopes;
+  if (!spec?.phoneRoute || !(spec.requiredGrantScopes & phoneExtras) || !connectCallVersion(method, params)) return;
+  return 7n | (method === "domain.read" ? spec.resolve(params).requiredGrantScopes : spec.requiredGrantScopes);
 }
 
 /** Image reads and uploads share a method but require different delegated grants. */

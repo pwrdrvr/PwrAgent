@@ -219,6 +219,7 @@ const commandBindings = {
   "git.watch": ["gitWatch", "thread_pr_watch_control_v1"],
   "git.automation": ["gitAutomation", "project_forge_automation"],
   "git.resolveWake": ["gitResolveWake", "thread_git_actions_v1"],
+  "git.merge": ["gitMerge", "thread_pull_request_merge_v1"],
   "git.squashMerge": ["gitSquashMerge", "thread_pull_request_merge_v1"],
   "git.expectedBranch": ["gitExpectedBranch", "thread_git_actions_v1"],
   "git.retainDrift": ["gitRetainDrift", "thread_git_actions_v1"],
