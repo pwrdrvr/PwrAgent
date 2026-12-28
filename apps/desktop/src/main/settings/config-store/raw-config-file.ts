@@ -113,8 +113,9 @@ export function writeRawConfigPatch(
   patch: DesktopSettingsConfigPatch,
   appVersion?: string,
   guard?: DesktopConfigWriteGuard,
+  connectedProviders?: ReadonlySet<string>,
 ): ReturnType<typeof applyDesktopSettingsPatch> {
-  return applyDesktopSettingsPatch(configPath, patch, { appVersion, guard });
+  return applyDesktopSettingsPatch(configPath, patch, { appVersion, guard, connectedProviders });
 }
 
 export function requireSavedMessagingSafetyAcknowledgment(configPath: string): void {

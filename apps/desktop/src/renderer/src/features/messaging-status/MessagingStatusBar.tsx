@@ -1,7 +1,8 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
-import type {
-  DesktopSettingsConfigPatch,
-  DesktopMessagingSettingsProjection,
+import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  isMessagingAcknowledgmentRequired,
+  type DesktopSettingsConfigPatch,
+  type DesktopMessagingSettingsProjection,
 } from "@pwragent/shared/contracts/settings";
 import type {
   MessagingChannelKind,
@@ -14,16 +15,24 @@ import {
   formatMessagingPlatformName,
   MESSAGING_PLATFORM_ICONS,
 } from "../../lib/messaging-platform-branding";
+import { ipcErrorMessage } from "../../lib/open-path-failure";
 import { PathWrappingText } from "../../lib/path-wrapping-text";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import { useHoverTransitionGrace } from "../../lib/useHoverTransitionGrace";
 import { readRendererFederationTarget } from "../../lib/federation-window";
 import { useFederationPeerConnectivity } from "../../lib/useFederationPeerConnectivity";
+import { messagingAcknowledgmentPatch } from "../settings/guided-setup/messaging-acknowledgment";
 import { SettingsIcon } from "../../icons/SettingsIcon";
 import { useMessagingPlatformStatuses } from "./useMessagingPlatformStatuses";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { statusPulseRef } from "../../lib/status-pulse";
+
+// Only an operator who never acknowledged sees it, so it stays out of the
+// main window's first load.
+const MessagingAcknowledgmentDialog = lazy(
+  () => import("../settings/guided-setup/MessagingAcknowledgmentDialog"),
+);
 
 const HEALTH_LABEL: Record<MessagingPlatformHealth, string> = {
   enabled: "Enabled",
@@ -108,6 +117,9 @@ export function MessagingStatusBar(props: {
   const [platformToggleError, setPlatformToggleError] = useState<string | null>(
     null,
   );
+  // The platform whose switch is waiting on the safety principles.
+  const [acknowledging, setAcknowledging] =
+    useState<ConfigurableMessagingPlatform | null>(null);
   const [sessionOverride, setSessionOverride] = useState<boolean | null>(null);
   const [settingsSnapshot, setSettingsSnapshot] =
     useState<DesktopMessagingSettingsProjection | null>(null);
@@ -115,6 +127,7 @@ export function MessagingStatusBar(props: {
     Partial<Record<MessagingChannelKind, PlatformActivitySummary>>
   >({});
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const controllerRef = useRef<HTMLButtonElement | null>(null);
   const popoverId = useId();
   const {
     hide: hideSettingsTooltip,
@@ -173,6 +186,13 @@ export function MessagingStatusBar(props: {
   const showActivityFooter =
     !isFederationWindow
     && Boolean(props.onOpenActivity);
+
+  useEffect(() => {
+    if (open) return;
+    // An error the operator has seen says nothing about the next visit.
+    setToggleError(null);
+    setPlatformToggleError(null);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -295,11 +315,49 @@ export function MessagingStatusBar(props: {
     } catch (error) {
       setSessionOverride(null);
       setToggleError(
-        error instanceof Error ? error.message : "Messaging toggle failed.",
+        error instanceof Error ? ipcErrorMessage(error) : "Messaging toggle failed.",
       );
     } finally {
       setTogglePending(false);
     }
+  };
+
+  /** Saves a switch, with the acknowledgement it needed when there is one. */
+  const writePlatformEnabled = async (
+    platform: ConfigurableMessagingPlatform,
+    enabled: boolean,
+    acknowledgment?: DesktopSettingsConfigPatch,
+  ): Promise<void> => {
+    if (!desktopApi?.writeSettingsConfig) throw new Error("Settings are unavailable.");
+    await desktopApi.writeSettingsConfig({
+      patch: { ...acknowledgment, ...platformEnabledPatch(platform, enabled) },
+    });
+    try {
+      const response = await desktopApi.readMessagingSettings?.();
+      if (response) setSettingsSnapshot(response.snapshot);
+    } catch {
+      // The switch is saved. The next open or health change reads it again.
+    }
+  };
+
+  const handleAcknowledgeAndEnable = async (
+    platform: ConfigurableMessagingPlatform,
+  ): Promise<void> => {
+    const alreadyOn = CONFIGURABLE_MESSAGING_PLATFORMS.filter((entry) =>
+      platformEnabledFromSnapshot(settingsSnapshot, entry));
+    try {
+      await writePlatformEnabled(
+        platform,
+        true,
+        messagingAcknowledgmentPatch([...alreadyOn, platform]),
+      );
+    } catch (error) {
+      throw new Error(ipcErrorMessage(error), { cause: error });
+    }
+    setAcknowledging(null);
+    // Back where the switch was, so the connection result is in view.
+    setOpen(true);
+    setPinned(true);
   };
 
   const handleTogglePlatform = async (
@@ -320,14 +378,20 @@ export function MessagingStatusBar(props: {
       [platform]: true,
     }));
     try {
-      const patch = platformEnabledPatch(platform, enabled);
-      await desktopApi.writeSettingsConfig({ patch });
-      const response = await desktopApi.readMessagingSettings?.();
-      if (response) setSettingsSnapshot(response.snapshot);
+      await writePlatformEnabled(platform, enabled);
     } catch (error) {
+      if (enabled && isMessagingAcknowledgmentRequired(error)) {
+        // The switch lost focus when it went pending and is about to unmount.
+        // The dialog hands focus back to whatever holds it now.
+        controllerRef.current?.focus();
+        dismissImmediately();
+        setPinned(false);
+        setAcknowledging(platform);
+        return;
+      }
       setPlatformToggleError(
         error instanceof Error
-          ? error.message
+          ? ipcErrorMessage(error)
           : `Could not update ${formatMessagingPlatformName(platform)}.`,
       );
     } finally {
@@ -343,7 +407,7 @@ export function MessagingStatusBar(props: {
     return null;
   }
 
-  return (
+  const statusBar = (
     <div
       ref={rootRef}
       className="messaging-status-bar"
@@ -360,6 +424,7 @@ export function MessagingStatusBar(props: {
       }}
     >
       <button
+        ref={controllerRef}
         type="button"
         className={`messaging-status-controller${
           messagingOn ? "" : " is-off"
@@ -516,6 +581,23 @@ export function MessagingStatusBar(props: {
       ) : null}
       {settingsTooltipNode}
     </div>
+  );
+
+  return (
+    <>
+      {statusBar}
+      {/* Beside the bar, not inside it: a portal's pointer events would
+          otherwise reach the bar's hover handlers and reopen the popover. */}
+      {acknowledging ? (
+        <Suspense fallback={null}>
+          <MessagingAcknowledgmentDialog
+            platformName={formatMessagingPlatformName(acknowledging)}
+            onConfirm={() => handleAcknowledgeAndEnable(acknowledging)}
+            onClose={() => setAcknowledging(null)}
+          />
+        </Suspense>
+      ) : null}
+    </>
   );
 }
 

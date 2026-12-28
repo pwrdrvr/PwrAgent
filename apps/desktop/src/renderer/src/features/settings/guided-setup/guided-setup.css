@@ -45,6 +45,11 @@
   grid-template-rows: auto auto 1fr auto;
   overflow: hidden;
 }
+/* One question, no step rail. */
+.guided-setup--confirm {
+  width: min(760px, calc(100vw - 64px));
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
 /* Dismiss-confirmation modal — rendered on top of the wizard
    itself when the operator tries to bail out in bootstrap mode.
    Three actions: Cancel / Skip-and-default / Exit. The X close

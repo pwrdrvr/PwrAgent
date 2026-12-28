@@ -869,7 +869,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     this.previewScopesChangedUnsubscribe = undefined;
     if (!this.started) {
       if (!options.preserveStartupFailures) {
-        this.clearRetainedStartupFailures();
+        this.suspendPlatforms();
       }
       return;
     }
@@ -901,7 +901,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
       });
     }
     if (!options.preserveStartupFailures) {
-      this.clearRetainedStartupFailures();
+      this.suspendPlatforms();
     }
   }
 
@@ -927,7 +927,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     try {
       await this.applyConfigNow(config, options);
       await this.applyNamedConnections(config, options);
-      this.clearStartupFailuresForDisabledPlatforms(config);
+      this.suspendPlatforms(config);
     } catch (error) {
       // Config application can reject after adapters have already reported
       // enabled (for example, a post-start federation subscription sync).
@@ -944,21 +944,24 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     }
   }
 
-  private clearRetainedStartupFailures(): void {
-    for (const [platform, status] of this.platformStatuses) {
-      if (!status.startupFailure) continue;
-      this.setPlatformHealth(platform, "suspended");
-    }
-  }
-
-  private clearStartupFailuresForDisabledPlatforms(
-    config: DesktopMessagingConfig,
-  ): void {
-    const configuredPlatforms = new Set<MessagingChannelKind>(
+  /**
+   * Report platforms as off: all of them, or those `config` leaves switched
+   * off. A failed start leaves no running adapter behind, so stopping adapters
+   * alone would keep its last error on a platform the operator has turned off.
+   */
+  private suspendPlatforms(config?: DesktopMessagingConfig): void {
+    const configured = config && new Set<MessagingChannelKind>(
       configuredMessagingProviderIds(config),
     );
     for (const [platform, status] of this.platformStatuses) {
-      if (!status.startupFailure || configuredPlatforms.has(platform)) continue;
+      if (configured?.has(platform)) continue;
+      // Settings say nothing about a channel only the adapter factory knows.
+      // Its own start and stop report its health.
+      if (configured && !status.startupFailure
+        && !CONFIGURABLE_MESSAGING_CHANNELS.some((channel) => channel === platform)) {
+        continue;
+      }
+      if (status.health === "suspended" && !status.startupFailure) continue;
       this.setPlatformHealth(platform, "suspended");
     }
   }

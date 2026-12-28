@@ -1,9 +1,10 @@
 import "@testing-library/jest-dom/vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type {
-  DesktopMessagingSettingsProjection,
-  DesktopSettingsSnapshot,
+import {
+  MESSAGING_ACKNOWLEDGMENT_REQUIRED_MESSAGE,
+  type DesktopMessagingSettingsProjection,
+  type DesktopSettingsSnapshot,
 } from "@pwragent/shared/contracts/settings";
 import type {
   MessagingPlatformStatus,
@@ -13,6 +14,8 @@ import type { DesktopApi } from "../../lib/desktop-api";
 import { splitPathSegments } from "../../lib/path-wrapping-segments";
 import { HOVER_TRANSITION_GRACE_MS } from "../../lib/useHoverTransitionGrace";
 import discordBlurpleUrl from "../../assets/discord/symbol-blurple.svg";
+// Loaded here so the first test to open the dialog does not wait on a cold import.
+import "../settings/guided-setup/MessagingAcknowledgmentDialog";
 import { MessagingStatusBar } from "./MessagingStatusBar";
 
 afterEach(() => {
@@ -418,6 +421,111 @@ describe("MessagingStatusBar", () => {
       expect(writeSettingsConfig).toHaveBeenCalledWith({
         patch: { messaging: { telegram: { enabled: false } } },
       });
+    });
+  });
+
+  describe("turning a platform on before the safety principles are acknowledged", () => {
+    const ipcError = (message: string) =>
+      new Error(`Error invoking remote method 'settings:write-config': Error: ${message}`);
+    const saved = {
+      update: {
+        version: 2,
+        configRevision: "next",
+        changedDomains: ["messaging"] as const,
+        normalizedPatch: {},
+        scheduledProviderRefreshes: [],
+      },
+      snapshot: {} as DesktopSettingsSnapshot,
+    };
+
+    async function flipTelegram(writeSettingsConfig: NonNullable<DesktopApi["writeSettingsConfig"]>) {
+      let telegram = false;
+      render(<MessagingStatusBar desktopApi={{
+        getMessagingPlatformStatuses: vi.fn(async () => []),
+        onMessagingPlatformStatusEvent: vi.fn(() => () => {}),
+        readMessagingSettings: vi.fn(async () => ({
+          snapshot: messagingSettingsSnapshot(
+            { telegram, discord: true, mattermost: false, slack: false, feishu: false, line: false },
+            { configured: { telegram: true, discord: true } },
+          ),
+        })),
+        writeSettingsConfig: async (request) => {
+          const result = await writeSettingsConfig(request);
+          telegram = request.patch.messaging?.telegram?.enabled ?? telegram;
+          return result;
+        },
+      }} />);
+      fireEvent.click(await screen.findByRole("button", { name: /Telegram/ }));
+      fireEvent.click(await screen.findByRole("button", { name: "Enable Telegram" }));
+    }
+
+    it("asks on the spot and finishes the switch in two clicks and one save", async () => {
+      const write = vi.fn<NonNullable<DesktopApi["writeSettingsConfig"]>>()
+        .mockRejectedValueOnce(ipcError(MESSAGING_ACKNOWLEDGMENT_REQUIRED_MESSAGE))
+        .mockResolvedValue(saved);
+      await flipTelegram(write);
+
+      const dialog = await screen.findByRole("dialog", { name: "Turn on Telegram" });
+      expect(dialog).toHaveTextContent("Try personal first.");
+      expect(screen.queryByText(/remote method/)).not.toBeInTheDocument();
+      expect(screen.queryByRole("dialog", { name: "Messaging platforms" })).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("checkbox"));
+      fireEvent.click(screen.getByRole("button", { name: "Turn on Telegram" }));
+
+      expect(await screen.findByRole("button", { name: "Disable Telegram" })).toBeInTheDocument();
+      expect(dialog).not.toBeInTheDocument();
+      expect(write).toHaveBeenCalledTimes(2);
+      expect(write).toHaveBeenLastCalledWith({
+        patch: {
+          general: {
+            messagingAcknowledgment: {
+              acknowledgedAt: expect.any(String),
+              providers: ["discord", "telegram"],
+            },
+          },
+          messaging: { telegram: { enabled: true } },
+        },
+      });
+    });
+
+    it("saves nothing until the box is ticked, or after Cancel", async () => {
+      const write = vi.fn<NonNullable<DesktopApi["writeSettingsConfig"]>>()
+        .mockRejectedValue(ipcError(MESSAGING_ACKNOWLEDGMENT_REQUIRED_MESSAGE));
+      await flipTelegram(write);
+      const dialog = await screen.findByRole("dialog", { name: "Turn on Telegram" });
+      // The box can sit below the fold in a short window.
+      const box = screen.getByRole("checkbox").closest("label")!;
+      box.scrollIntoView = vi.fn();
+
+      fireEvent.click(screen.getByRole("button", { name: "Turn on Telegram" }));
+      expect(box.scrollIntoView).toHaveBeenCalledOnce();
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+      expect(dialog).not.toBeInTheDocument();
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("button", { name: /Telegram/ })).toHaveFocus();
+    });
+
+    it("stays open with a readable reason when the save fails, then retries", async () => {
+      const write = vi.fn<NonNullable<DesktopApi["writeSettingsConfig"]>>()
+        .mockRejectedValueOnce(ipcError(MESSAGING_ACKNOWLEDGMENT_REQUIRED_MESSAGE))
+        .mockRejectedValueOnce(ipcError("The disk is full."))
+        .mockResolvedValue(saved);
+      await flipTelegram(write);
+      await screen.findByRole("dialog", { name: "Turn on Telegram" });
+      fireEvent.click(screen.getByRole("checkbox"));
+      fireEvent.click(screen.getByRole("button", { name: "Turn on Telegram" }));
+      expect((await screen.findByRole("alert")).textContent).toBe("The disk is full.");
+
+      fireEvent.click(screen.getByRole("button", { name: "Turn on Telegram" }));
+      expect(await screen.findByRole("button", { name: "Disable Telegram" })).toBeInTheDocument();
+    });
+
+    it("shows any other failure in the popover, without the IPC wrapper", async () => {
+      await flipTelegram(vi.fn().mockRejectedValue(ipcError("The disk is full.")));
+      expect((await screen.findByRole("alert")).textContent).toBe("The disk is full.");
+      expect(screen.queryByRole("dialog", { name: "Turn on Telegram" })).not.toBeInTheDocument();
     });
   });
 
