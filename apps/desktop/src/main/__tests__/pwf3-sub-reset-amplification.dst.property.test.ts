@@ -15,6 +15,7 @@ import { FederationRpcEndpoint } from "../federation/federation-rpc";
 import { DesktopRemoteBackend, type DesktopNativeClient } from "../federation/pwf3-desktop-engine";
 import { createDesktopEventPublisher } from "../federation/pwf3-desktop-event-publisher";
 import { NativeEventSubscriptionManager } from "../federation/pwf3-desktop-remote-services";
+import { resetPwf3Telemetry, snapshotPwf3Telemetry } from "../federation/pwf3-telemetry";
 import { entrySegments } from "../federation/pwf3-history-entry";
 import { createHistoryJournal } from "../federation/pwf3-history-journal";
 import { dstRunCount } from "./helpers/dst-kit";
@@ -363,10 +364,13 @@ describe("PWFv3 SUB_RESET amplification controlled scaling probes (K = 5, 10, 20
       },
     );
 
+    installA?.();
     for (const resetCount of [5, 10, 20]) {
+      resetPwf3Telemetry();
       events.length = 0;
       for (let i = 0; i < resetCount; i += 1) installA?.();
       expect(events).toHaveLength(resetCount);
+      expect(snapshotPwf3Telemetry().history).toEqual({ "viewer.reset": resetCount });
 
       let navInvalidations = 0;
       let unrelatedThreadInvalidations = 0;

@@ -35,6 +35,7 @@ import type {
 import type { TelemetryExportStatusRequest } from "@pwragent/shared/otlp-export";
 import { formatPwf3CoreFeatures, Pwf3LiveSessions, sessionPath } from "./pwf3-live-sessions";
 import { Pwf3ObservabilityHub, pwf3WireErrorName } from "./pwf3-observability";
+import { countHistory } from "./pwf3-telemetry";
 import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
 import { bindDesktopEngine, desktopGatewayGrants, DesktopRemoteBackend, DesktopThreadServices, type DesktopNativeClient } from "./pwf3-desktop-engine";
@@ -12566,6 +12567,7 @@ export class DesktopFederationRuntime {
         || !desired || desired.id !== params.subscriptionId) return true;
       const previous = this.receivedEventStreams.get(envelope.sourceInstanceId);
       if (previous?.epoch === params.epoch) return true;
+      if (previous) countHistory("viewer.legacyReset");
       const navigationContinuous = previous && previous.epoch === params.previousNavigationCursor?.epoch
         && previous.sequence === params.previousNavigationCursor.sequence;
       this.receivedEventStreams.set(envelope.sourceInstanceId, {

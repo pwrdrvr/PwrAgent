@@ -478,8 +478,10 @@ it.each(["none", "before", "after"].flatMap(retire =>
     return release.promise;
   });
   Object.assign(graph.owner.reads, { has: () => true, get: capture });
+  resetPwf3Telemetry();
   const readers = Promise.allSettled([graph.backend.readThread(thread), graph.openBackend().readThread(thread)]);
   await started.promise;
+  expect(snapshotPwf3Telemetry().history).toMatchObject({ "viewer.latest": 2, "viewer.joined": 1 });
   if (retire === "before") graph.viewer.engine.retireReads("owner");
   replacement.select();
   graph.viewer.engine.refreshNative();
@@ -517,8 +519,12 @@ it("bounds repeated downstream disconnects by the original read budget", async (
       clock.advance(8000);
       throw Object.assign(new Error("disconnected"), { code: E.ERR_PEER_DISCONNECTED });
     });
+    resetPwf3Telemetry();
     await expect(reader(graph, graph.client).readThread(thread)).rejects.toMatchObject({ code: E.ERR_PEER_DISCONNECTED });
     expect(read.mock.calls.map(([, budget]) => budget)).toEqual([30000, 22000, 14000]);
+    expect(snapshotPwf3Telemetry().history).toMatchObject({
+      "viewer.latest": 1, "viewer.disconnect": 3, "viewer.reconnect": 2,
+    });
   } finally {
     monotonic.mockRestore();
     clock.restore();

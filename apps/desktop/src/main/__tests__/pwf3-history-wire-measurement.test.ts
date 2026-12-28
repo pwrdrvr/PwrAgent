@@ -12,6 +12,10 @@ const measure = it.runIf(process.env.PWRAGENT_MEASURE_HISTORY === "1");
 const thread = { threadId: "t", backend: "codex", limit: 1 } as const;
 const size = 16 * 1024;
 
+function selectedText(counters: Record<string, number>) {
+  return (counters["head.textBytes"] ?? 0) + (counters["gap.textBytes"] ?? 0);
+}
+
 function message(i: number, variable: boolean, active: boolean): AppServerThreadEntry {
   const id = "i" + i;
   let text = "answer-" + String(i).padStart(6, "0") + " ";
@@ -56,15 +60,25 @@ for (const routed of [false, true]) for (const variable of [false, true]) {
       expect(isDeepStrictEqual(actual.replay.entries, rows)).toBe(true);
       return elapsed;
     }
-    function report(stage: string, newBytes: number, elapsed: number) {
+    function report(phase: "append" | "active-reopen", elapsed: number) {
+      const n = rows.length;
+      const stage = phase === "append" ? "append-" + n : phase;
+      const newBytes = phase === "append" ? n * size : 0;
       const counters = snapshotPwf3Telemetry().history;
-      const selected = (counters["head.textBytes"] ?? 0) + (counters["gap.textBytes"] ?? 0);
-      expect(selected).toBeGreaterThanOrEqual(newBytes);
+      const selected = selectedText(counters);
+      // This baseline reads every prefix from 1 through n. Reopening
+      // repeats just the final prefix after the counters have been reset.
+      expect(selected).toBe(phase === "append" ? size * n * (n + 1) / 2 : size * n);
+      const viewerRecords = first.returnBytes() - viewerStart;
+      const ownerRecords = last.returnBytes() - ownerStart;
       expect(viewerPayload).toBeGreaterThan(0);
-      if (routed) expect(gatewayPayload).toBeGreaterThan(0);
+      expect(viewerRecords).toBeGreaterThan(0);
+      if (routed) {
+        expect(gatewayPayload).toBeGreaterThan(0);
+        expect(ownerRecords).toBeGreaterThan(0);
+      }
       console.log(JSON.stringify({ routed, variable, stage, newBytes, repeatedBytes: selected - newBytes,
-        ...counters, viewerPayload, viewerRecords: first.returnBytes() - viewerStart,
-        ...(routed && { gatewayPayload, ownerRecords: last.returnBytes() - ownerStart }),
+        ...counters, viewerPayload, viewerRecords, ...(routed && { gatewayPayload, ownerRecords }),
         lastReadMs: Math.round(elapsed) }));
     }
     baseline();
@@ -72,10 +86,10 @@ for (const routed of [false, true]) for (const variable of [false, true]) {
       rows.push(message(i, variable, true));
       owner.entries.push(message(i, variable, true));
       const elapsed = await read();
-      if ([16, 32, 64].includes(rows.length)) report("append-" + rows.length, rows.length * size, elapsed);
+      if ([16, 32, 64].includes(rows.length)) report("append", elapsed);
     }
     baseline();
-    report("active-reopen", 0, await read());
+    report("active-reopen", await read());
     expect(graph.legacy).not.toHaveBeenCalled();
   });
 }
@@ -90,7 +104,11 @@ measure("reports unchanged settled history separately from the live stream", asy
     const start = graph.first.returnBytes();
     const result = await graph.openBackend().readThread(thread);
     expect(isDeepStrictEqual(result.replay.entries, rows)).toBe(true);
-    console.log(JSON.stringify({ stage, ...snapshotPwf3Telemetry().history, viewerRecords: graph.first.returnBytes() - start }));
+    const { history } = snapshotPwf3Telemetry();
+    const viewerRecords = graph.first.returnBytes() - start;
+    expect(selectedText(history)).toBe(rows.length * size);
+    expect(viewerRecords).toBeGreaterThan(0);
+    console.log(JSON.stringify({ stage, ...history, viewerRecords }));
   }
 });
 

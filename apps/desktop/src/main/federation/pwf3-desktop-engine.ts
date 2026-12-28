@@ -1493,7 +1493,6 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     // A new event-stream epoch on the same session can follow owner changes
     // that a pending capture missed. Recovery reads must not join it.
     retireReads(peer: string) {
-      countHistory("viewer.reset");
       reads.retire(owner => owner === peer);
       const session = ingress(peer);
       const pages = session && nativeLatestPages.get(session.signal);

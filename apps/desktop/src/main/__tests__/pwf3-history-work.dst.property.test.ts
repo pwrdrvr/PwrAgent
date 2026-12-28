@@ -105,5 +105,5 @@ it("accounts for one shared provider read and only the readers that survived can
     expect(snapshotPwf3Telemetry().history).toMatchObject({
       "provider.calls": 1, "provider.rows": 1, "head.pages": published, "head.textBytes": 12 * published,
     });
-  }), { numRuns: dstRunCount(6), seed: 1076 });
+  }), { numRuns: dstRunCount(6) });
 });

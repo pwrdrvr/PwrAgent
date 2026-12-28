@@ -38,7 +38,8 @@ type HistoryCounter =
   | `tooLarge.${"provider" | "raw" | "header" | "record" | "index" | "page" | "gap" | "viewer" | "media" | "response"}`
   | "provider.calls" | "provider.rows" | "capture.live" | "capture.cached" | "capture.busy"
   | "viewer.latest" | "viewer.earlier" | "viewer.cold" | "viewer.warm" | "viewer.joined"
-  | "viewer.reset" | "viewer.reconnect" | "viewer.retry" | "viewer.deadline" | "viewer.disconnect";
+  | "viewer.install" | "viewer.reset" | "viewer.legacyReset"
+  | "viewer.reconnect" | "viewer.retry" | "viewer.deadline" | "viewer.disconnect";
 
 export function countHistory(metric: HistoryCounter, amount = 1) {
   if (amount > 0) add(counts.history, metric, amount);

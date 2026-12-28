@@ -19,6 +19,7 @@ import type { ServiceLinkDeclaration, ServiceThread, ThreadService } from "@pwra
 import { destinationCall, unpackDestination } from "./pwf3-destinations";
 import type { FederationMessagingDestinationOperation, FederationMessagingDestinationResult } from "./federation-messaging-tools";
 import { omitUndefinedFields } from "./pwf3-desktop-domain-adapter";
+import { countHistory } from "./pwf3-telemetry";
 
 type NativeClient = {
   peer: string;
@@ -653,6 +654,7 @@ export class NativeEventSubscriptionManager {
     this.peers.set(peerId, existing);
     for (const [key, thread] of wanted) {
       if (existing.has(key)) continue;
+      let installed = false;
       const sub = client.subscribeThread(
         { backend: thread.backend, threadId: thread.threadId },
         turn => {
@@ -690,6 +692,10 @@ export class NativeEventSubscriptionManager {
         },
         () => {
           if (this.peers.get(peerId) !== existing || existing.get(key) !== sub) return;
+          // Count only accepted snapshots. A reset can reinstall the same
+          // cursor, and an acknowledgement alone never refreshes history.
+          countHistory(installed ? "viewer.reset" : "viewer.install");
+          installed = true;
           // A one-turn snapshot cannot replace the renderer's transcript.
           // Invalidate only this thread's cached view before committing its cursor;
           // navigation, todo, and operator streams run on independent PWF3 topics,

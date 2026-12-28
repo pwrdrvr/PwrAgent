@@ -41,7 +41,9 @@ Use an isolated workload if you need attribution. Older hosts omit this group.
 | --- | --- |
 | `viewer.latest`, `viewer.earlier`, `viewer.joined` | Desktop reads requested and callers that joined an existing read |
 | `viewer.warm`, `viewer.cold` | Presence of a latest-page entry on the current viewer session at read start. A hit still requires owner validation. |
-| `viewer.reset`, `viewer.retry`, `viewer.reconnect` | Stream retirement, snapshot retry and retry on a re-resolved route |
+| `viewer.install`, `viewer.reset` | First accepted snapshot for a native thread subscription and subsequent reinstalls on that subscription, even when the cursor stays the same |
+| `viewer.legacyReset` | A previously established compatibility stream changed epoch. First and duplicate acknowledgements do not count. |
+| `viewer.retry`, `viewer.reconnect` | Snapshot retry and retry on a re-resolved route |
 | `viewer.disconnect`, `viewer.deadline` | Desktop read attempts returning 770 or 260 |
 | `provider.calls`, `provider.rows` | Owner snapshot calls and rows in the accepted provider pages, before filtering, including lookbehind |
 | `capture.live`, `capture.cached`, `capture.busy` | Live owner builds, satisfied index lookups and concurrent capture budget refusals |
