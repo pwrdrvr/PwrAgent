@@ -365,8 +365,10 @@ retained for the protected npm job; failure prevents desktop packaging.
     with npm's separately enabled OIDC dist-tag permission.
 12. `Verify desktop and Outpost release completion` runs even when a dependency
     fails or skips. It requires successful desktop publication and a verified
-    npm receipt. The first post-submission packument read waits at least 30
-    minutes under project policy. A pending receipt gives the earliest continuation time.
+    npm receipt. If the public tags still lag, the protected job reports a
+    suggested recheck time and exits. Once that job succeeds, the independent
+    verifier reads the packument once if due or records a pending deadline.
+    Neither job holds a runner until a cache deadline.
     Follow the [partial-failure recovery](headless-npm-release.md#partial-failures-and-retries)
     to resume verification on the original run with its tested bytes.
 

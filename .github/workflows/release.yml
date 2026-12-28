@@ -1129,7 +1129,7 @@ jobs:
           SUBMISSION: ${{ needs.outpost-publish.result }}
         run: |
           if [ "$PREFLIGHT" != success ] || [ "$PACKAGE" != success ] || [ "$DESKTOP" != success ] || [ "$SUBMISSION" != success ]; then
-            echo "::error::Shared release incomplete: preflight=$PREFLIGHT package=$PACKAGE desktop=$DESKTOP npm-submission=$SUBMISSION. See docs/headless-npm-release.md for recovery."
+            echo "::error::Shared release incomplete. preflight=$PREFLIGHT package=$PACKAGE desktop=$DESKTOP npm-job=$SUBMISSION. Check the npm job summary and retained attempt for publish acceptance before recovery. See docs/headless-npm-release.md."
             exit 1
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6

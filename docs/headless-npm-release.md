@@ -112,19 +112,24 @@ a higher base version, needs no change. Maintenance tags are independent.
 After submitting and retaining the attempt receipt, the protected `npm-pwragent`
 job checks the public dist-tags endpoint while it still holds the shared npm
 publication concurrency group. It requires a response that bypassed the public
-edge cache and waits for `latest` to reach at least the version from the receipt.
+edge cache and requires `latest` to reach at least the version from the receipt.
 Once visible, it compares the two current tags and advances an older `next`
 to the version public `latest` points to, including if a newer stable release
 is already visible on a retry. It then independently reads the tags to confirm
 the result. Prerelease, per-train maintenance and uncertain submissions do not
 write `next`.
 
-If `latest` still trails, the first recheck honors the receipt's cache deadline
-when present. The protected job allows up to six minutes for tag visibility
-and confirmation. If a recheck would exceed that budget, the job exits with the
-next eligible check time. Retry the failed job after that time using the retained
-receipt. An accepted write is sent once per job, even if confirmation takes
-multiple reads.
+If `latest` still trails, the protected job leaves `next` untouched and exits
+immediately. It stays red so that rerunning failed jobs includes the protected
+writer. The summary shows the publication status and suggests checking again
+in 20 minutes or at the receipt's cache deadline, whichever is later. This is
+guidance for an off-runner check. No retry is scheduled and there is no npm
+visibility guarantee. Check `npm dist-tag ls pwragent --registry https://registry.npmjs.org`
+before retrying. Once `latest` reaches the accepted version or higher, rerun
+failed jobs on the original run with the retained attempt and normal approval.
+The writer rechecks both tags under the same queue and never republishes
+accepted bytes. After a tag write it checks immediately and once more after
+15 seconds if needed. Unconfirmed changes block completion.
 
 npm's **Allow npm dist-tag** permission is disabled by default and covers all
 tags on the package. The protected job selects a Node 24 build that bundles
