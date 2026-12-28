@@ -26,31 +26,44 @@ const schema = `CREATE TABLE probe_claims (
   key BLOB PRIMARY KEY, token BLOB NOT NULL, issued INTEGER NOT NULL
 ) WITHOUT ROWID`;
 
-function acquire(db, store, pr, cacheKey, time) {
-  const key = createHash("sha256").update(JSON.stringify([pr, cacheKey])).digest();
-  const token = randomBytes(16);
-  const lookup = db.prepare("SELECT issued FROM probe_claims WHERE key = ?");
-  function occupied(now) {
-    const live = lookup.get(key);
-    return live && live.issued <= now && live.issued > now - leaseMs;
-  }
-  if (occupied(time())) return {};
+function claimKey(pr, cacheKey) {
+  return createHash("sha256").update(JSON.stringify([pr, cacheKey])).digest();
+}
+
+// A small backwards clock adjustment must not cancel every active writer.
+// Reserve future-dated claims for at most one extra term, without letting
+// their holders publish before issuance.
+function occupied(db, key, now) {
+  const live = db.prepare("SELECT issued FROM probe_claims WHERE key = ?").get(key);
+  return live && live.issued <= now + leaseMs && live.issued > now - leaseMs;
+}
+
+// Independent runtimes can assign identical start times. Preserve the
+// first durable answer until another evaluation is demonstrably newer.
+function hasEqualOrNewerVerdict(db, pr, startedAt) {
+  return db.prepare("SELECT 1 FROM factory_review_coverage_verdicts WHERE pr_key = ? AND judged_at >= ?")
+    .get(pr, startedAt);
+}
+
+function acquire(db, store, pr, cacheKey, time, startedAt = time()) {
+  const key = claimKey(pr, cacheKey);
+  if (occupied(db, key, time())) return {};
   return db.transaction(() => {
-    // Recheck after taking the writer slot. A peer may have finished since preflight.
+    // Recheck after taking the writer slot. A peer may have finished while we resolved the provider.
     const winner = store.read(pr, cacheKey);
     if (winner) return { winner };
     const now = time();
-    if (occupied(now)) return {};
-    // After a clock rollback a different key cannot replace this PR's
-    // future verdict. Wait for the clock to catch up before paying for it.
-    if (db.prepare("SELECT 1 FROM factory_review_coverage_verdicts WHERE pr_key = ? AND judged_at > ?")
-      .get(pr, now)) return {};
-    if (db.prepare("SELECT 1 FROM probe_claims WHERE issued <= ? OR issued > ?").get(now - leaseMs, now)) {
-      db.prepare("DELETE FROM probe_claims WHERE issued <= ? OR issued > ?").run(now - leaseMs, now);
+    if (occupied(db, key, now)) return {};
+    // A late transcript cannot start a fresh evaluation over a newer
+    // verdict. Also reject misses when the wall clock has rolled back.
+    if (hasEqualOrNewerVerdict(db, pr, Math.min(now, startedAt))) return {};
+    if (db.prepare("SELECT 1 FROM probe_claims WHERE issued <= ? OR issued > ?").get(now - leaseMs, now + leaseMs)) {
+      db.prepare("DELETE FROM probe_claims WHERE issued <= ? OR issued > ?").run(now - leaseMs, now + leaseMs);
     }
     if (db.prepare("SELECT count(*) AS n FROM probe_claims").get().n >= capacity) return {};
+    const token = randomBytes(16);
     db.prepare("INSERT INTO probe_claims VALUES (?, ?, ?)").run(key, token, now);
-    return { key, token };
+    return { key, token, startedAt };
   }).immediate();
 }
 
@@ -63,9 +76,10 @@ function publish(db, store, claim, pr, cacheKey, row, time) {
     if (own && row) {
       assert.equal(row.prKey, pr);
       assert.equal(row.cacheKey, cacheKey);
-      // A newer evaluation may also win while the model is running.
-      // Keep the losing key's original lease until expiry in that case.
-      if (store.record(row)) {
+      // Local sub-millisecond tie breakers cannot order different processes.
+      // Compare and store the same original clock sample used for admission.
+      if (!hasEqualOrNewerVerdict(db, pr, claim.startedAt)
+        && store.record({ ...row, judgedAt: claim.startedAt })) {
         db.prepare("DELETE FROM probe_claims WHERE key = ? AND token = ?").run(claim.key, claim.token);
       }
     }
@@ -73,17 +87,17 @@ function publish(db, store, claim, pr, cacheKey, row, time) {
   }).immediate();
 }
 
-// Isolate the spike from production code. A read-only preflight exposes the
-// exact runtime key through the real lookup. Only the claim holder can run a
-// second (writable) evaluation. Buffer its candidate and discard the private
-// runtime so even a resumed, fenced-out caller only sees durable evidence.
+// One private runtime per cold reader. Capture its final evidence key at
+// lookup, acquire at dispatch and expose only the fenced publication.
 async function evaluate(db, store, ports, op, time) {
   const req = { ...request, ...op.request };
   if (op.baseline || req.readOnly) {
     return new FactoryReviewCoverageRuntime({ ...ports, verdicts: store }).evaluate(req);
   }
+  const startedAt = time();
   let key;
-  let candidate;
+  let claim;
+  let publication;
   const runtime = new FactoryReviewCoverageRuntime({
     ...ports,
     verdicts: {
@@ -92,32 +106,53 @@ async function evaluate(db, store, ports, op, time) {
         return store.read(pr, cacheKey);
       },
       record(row) {
-        candidate = row;
-        return true;
+        // The runtime catches storage errors. A thrown transaction must
+        // never expose its uncommitted candidate to the caller.
+        publication = pending;
+        publication = publish(db, store, claim, req.prKey, key, row, time);
+        return publication !== pending;
       },
     },
+    resolveDecisionPort: async () => {
+      if (!key || occupied(db, claimKey(req.prKey, key), time())) return undefined;
+      const port = await ports.resolveDecisionPort();
+      if (!port) return undefined;
+      return {
+        label: port.label,
+        async ask(input, signal) {
+          claim = acquire(db, store, req.prKey, key, time, startedAt);
+          if (!claim.token) return undefined;
+          return port.ask(input, signal);
+        },
+      };
+    },
   });
-  const initial = await runtime.evaluate({ ...req, readOnly: true });
-  if (!key || initial.reasonCode !== pending.reasonCode || req.agentRunning) return initial;
-  const claim = acquire(db, store, req.prKey, key, time);
-  if (!claim.token) return claim.winner ?? pending;
-  await runtime.evaluate(req);
-  return publish(db, store, claim, req.prKey, key, candidate, time);
+  const result = await runtime.evaluate(req);
+  if (publication) return publication;
+  if (claim?.winner) return claim.winner;
+  return result.reasonCode === "decision_model_unavailable" ? pending : result;
 }
 
 function owner(filename) {
   process.env[SQLITE_WRITE_METRICS_ENV] = "1";
   const db = StateDb.open(filename);
   const store = new SqliteFactoryReviewCoverageStore(db);
-  let answer;
+  let reply;
+  function exchange(message) {
+    reply = Promise.withResolvers();
+    process.send(message);
+    return reply.promise;
+  }
   let now;
   process.once("disconnect", () => {
     db.close();
     process.exit(0);
   });
   process.on("message", async (op) => {
-    now = op.now ?? ("finish" in op ? now : 10_000);
-    if ("finish" in op) return answer.resolve(op.finish);
+    const responding = "finish" in op || "resume" in op;
+    now = op.now ?? (responding ? now : 10_000);
+    if (responding) return reply.resolve(op.finish);
+    let reads = 0;
     const { result, writes } = await measureSqliteWrites(async () => {
       const ports = {
         now: () => now,
@@ -126,24 +161,29 @@ function owner(filename) {
           files: [{ path: file, added: 12, deleted: 3 }],
           reviewedFootprint: [file], mergeBase: "e".repeat(40), interdiff: [],
         }),
-        readPostReviewTurns: async () => op.turns ?? [],
-        resolveDecisionPort: async () => ({
-          label: "in-memory",
-          async ask(input) {
-            answer = Promise.withResolvers();
-            process.send({ ask: input });
-            const matches = await answer.promise;
-            if (matches === "fail") throw new Error("simulated unavailable model");
-            return {
-              coverage: "covered", dominant_change: "review_finding_fix",
-              residual_risk: "medium", narrative_matches_diff: matches,
-            };
-          },
-        }),
+        readPostReviewTurns: async () => {
+          reads++;
+          if (op.pauseAt === "transcript" && reads === 1) await exchange({ paused: op.pauseAt });
+          return op.turns ?? [];
+        },
+        resolveDecisionPort: async () => {
+          if (op.pauseAt === "provider") await exchange({ paused: op.pauseAt });
+          return {
+            label: "in-memory",
+            async ask(input) {
+              const matches = await exchange({ ask: input });
+              if (matches === "fail") throw new Error("simulated unavailable model");
+              return {
+                coverage: "covered", dominant_change: "review_finding_fix",
+                residual_risk: "medium", narrative_matches_diff: matches,
+              };
+            },
+          };
+        },
       };
       return evaluate(db.raw, store, ports, op, () => now);
     });
-    process.send({ result, commits: writes.commits, statements: writes.statements, rows: writes.rowsChanged });
+    process.send({ result, reads, commits: writes.commits, statements: writes.statements, rows: writes.rowsChanged });
   });
   process.send({ ready: true, pid: process.pid });
 }
@@ -183,6 +223,7 @@ async function race(peers, db, filename, baseline) {
     }
   }
   const total = (k) => done.reduce((n, r) => n + r[k], 0);
+  assert.equal(total("reads"), peers.length, "one transcript snapshot per cold reader");
   assert.equal(total("commits"), baseline ? 1 : 2);
   assert.equal(total("statements"), baseline ? 1 : 3);
   assert.equal(total("rows"), baseline ? 1 : 3);
@@ -259,6 +300,46 @@ async function evidenceOrdering([first, other, reader], start) {
   noWrite(await send(reader, { request, now: start + 4 }), pending.reasonCode);
 }
 
+async function delayedTranscript([slow, fast], now) {
+  const request = { prKey: "test/transcript#1" };
+  const changed = { ...request, currentHead: "d".repeat(40) };
+  assert.equal((await send(slow, { now, request, pauseAt: "transcript" })).paused, "transcript");
+  assert.ok((await send(fast, { now: now + 1, request: changed })).ask);
+  assert.equal((await send(fast, { finish: false })).result.reasonCode, "decision_model_rejected");
+  noWrite(await send(slow, { now: now + 2, resume: true }), pending.reasonCode);
+  noWrite(await send(slow, { now: now + 3, request: { ...changed, readOnly: true } }), "decision_model_rejected");
+}
+
+async function delayedProvider([slow, fast], now) {
+  const request = { prKey: "test/provider#1" };
+  assert.equal((await send(slow, { now, request, pauseAt: "provider" })).paused, "provider");
+  assert.ok((await send(fast, { now: now + leaseMs, request })).ask);
+  assert.equal((await send(fast, { finish: true })).result.verdict, "covered");
+  noWrite(await send(slow, { now: now + leaseMs + 1, resume: true }), "decision_model_covered");
+}
+
+async function smallClockRollback([leader, follower], now) {
+  const request = { prKey: "test/skew#1" };
+  assert.ok((await send(leader, { now, request })).ask);
+  noWrite(await send(follower, { now: now - 1, request }), pending.reasonCode);
+  assert.equal((await send(leader, { now: now + 1, finish: true })).result.verdict, "covered");
+}
+
+async function simultaneousEvidence([slow, fast, reader], now, prKey) {
+  // Independent process clocks can tie. A late result cannot prove it
+  // supersedes a different row with exactly the same start time.
+  const request = { prKey };
+  const repair = { request, turns: [{ request: "Fix the guard", outcome: "Changed the condition" }] };
+  assert.ok((await send(slow, { now, request })).ask);
+  assert.ok((await send(fast, { now, ...repair })).ask);
+  assert.equal((await send(fast, { finish: false })).result.reasonCode, "decision_model_rejected");
+  assert.equal((await send(slow, { finish: true })).result.reasonCode, pending.reasonCode);
+  noWrite(await send(reader, { now: now + 1, ...repair, request: { ...request, readOnly: true } }),
+    "decision_model_rejected");
+  assert.ok((await send(reader, { now: now + leaseMs, request })).ask);
+  assert.equal((await send(reader, { finish: true })).result.verdict, "covered");
+}
+
 async function ownerDeath([first, other], db, start) {
   // Kill the owner at the external call boundary. No cleanup can execute.
   const crash = { now: start, request: { prKey: "test/crash#3" } };
@@ -281,14 +362,16 @@ async function limits([a, b], db, start) {
   }
   noWrite(await send(a, target), pending.reasonCode);
   assert.equal(count(), capacity);
-  // A backwards clock jump makes future grants invalid. Reclaim in one batch.
-  assert.ok((await send(a, { ...target, now: target.now - 1 })).ask);
+  // Skew within one term cannot evict active claims. Larger rollbacks
+  // must still recover the bounded table after a clock reset.
+  noWrite(await send(a, { ...target, now: target.now - leaseMs }), pending.reasonCode);
+  assert.ok((await send(a, { ...target, now: target.now - leaseMs - 1 })).ask);
   assert.equal(count(), 1);
   const failure = await send(a, { finish: "fail" });
   assert.equal(failure.result.verdict, "needs_review");
   assert.equal(failure.commits, 1);
-  noWrite(await send(b, target), pending.reasonCode);
-  const retry = { ...target, now: target.now + leaseMs };
+  noWrite(await send(b, { ...target, now: target.now - 2 }), pending.reasonCode);
+  const retry = { ...target, now: target.now + 1 };
   assert.ok((await send(b, retry)).ask);
   assert.equal((await send(b, { finish: true })).result.verdict, "covered");
   assert.equal(count(), 0);
@@ -350,7 +433,16 @@ async function run() {
     await limits(peers, db, 200_000);
     await takeoverDuringAsk(peers, 300_000);
     await evidenceOrdering(peers, 400_000);
-    await ownerDeath(peers, db, 500_000);
+    await delayedTranscript(peers, 500_000);
+    await delayedProvider(peers, 600_000);
+    await smallClockRollback(peers, 700_000);
+    console.log("PASS delayed transcript, delayed provider and small clock rollback");
+    await simultaneousEvidence(peers, 800_000, "test/tie#1");
+    // An unrelated read advances one process's local ordering token.
+    await send(peers[0], { now: 900_000, strict: true });
+    await simultaneousEvidence(peers, 900_000, "test/tie#2");
+    console.log("PASS concurrent evidence with equal clocks and unequal process histories");
+    await ownerDeath(peers, db, 1_000_000);
     console.log("PASS fleet, strict, status, expiry, fencing, changed evidence, process death");
   } finally {
     const live = peers.filter((p) => p.exitCode === null && p.signalCode === null);
