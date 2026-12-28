@@ -4,13 +4,14 @@ import path from "node:path";
 import { resolveActiveProfilePath } from "../profile";
 import { FORGE_ARTIFACT_MAX_BYTES } from "./forge-read-limits";
 import { ForgeReadError } from "./forge-tool-contract";
+import { describeForgeTransportFailure, FORGE_DOWNLOAD_SERVER, transportErrorCode } from "./forge-transport-failure";
 
 /**
  * Stream an opaque ZIP to `archivePath` through a unique partial file, then
  * rename it into place. A repeat download replaces the earlier archive.
  * Names from the archive or provider metadata never choose a path.
  */
-export async function saveForgeArtifact(response: Response, archivePath: string, signal: AbortSignal) {
+export async function saveForgeArtifact(response: Response, archivePath: string, signal: AbortSignal, onProgress?: () => void) {
   const reader = response.body?.getReader();
   if (!reader) throw new ForgeReadError("invalid_response", "The artifact response has no body.");
   const cancel = () => { void reader.cancel().catch(() => {}); };
@@ -34,6 +35,7 @@ export async function saveForgeArtifact(response: Response, archivePath: string,
         const part = await reader.read();
         signal.throwIfAborted();
         if (part.done) break;
+        onProgress?.();
         sizeBytes += part.value.byteLength;
         if (sizeBytes > FORGE_ARTIFACT_MAX_BYTES) {
           throw new ForgeReadError("response_too_large", "Artifact exceeds the 128 MiB download limit.");
@@ -60,7 +62,12 @@ export async function saveForgeArtifact(response: Response, archivePath: string,
   } catch (error) {
     if (signal.aborted) throw error;
     if (error instanceof ForgeReadError) throw error;
-    throw new ForgeReadError("download_failed", "Artifact download failed. Check connectivity, available disk space, and that the existing archive is not open on the thread owner.");
+    const transport = describeForgeTransportFailure(error, FORGE_DOWNLOAD_SERVER);
+    if (transport) throw new ForgeReadError("download_failed", transport.message);
+    const code = transportErrorCode(error);
+    throw new ForgeReadError("download_failed", code
+      ? `The thread owner could not save the artifact archive (${code}).`
+      : "The artifact download failed before it finished.");
   } finally {
     signal.removeEventListener("abort", cancel);
     await reader.cancel().catch(() => {});
