@@ -41,6 +41,10 @@ function acquire(db, store, pr, cacheKey, time) {
     if (winner) return { winner };
     const now = time();
     if (occupied(now)) return {};
+    // After a clock rollback a different key cannot replace this PR's
+    // future verdict. Wait for the clock to catch up before paying for it.
+    if (db.prepare("SELECT 1 FROM factory_review_coverage_verdicts WHERE pr_key = ? AND judged_at > ?")
+      .get(pr, now)) return {};
     if (db.prepare("SELECT 1 FROM probe_claims WHERE issued <= ? OR issued > ?").get(now - leaseMs, now)) {
       db.prepare("DELETE FROM probe_claims WHERE issued <= ? OR issued > ?").run(now - leaseMs, now);
     }
@@ -59,8 +63,11 @@ function publish(db, store, claim, pr, cacheKey, row, time) {
     if (own && row) {
       assert.equal(row.prKey, pr);
       assert.equal(row.cacheKey, cacheKey);
-      store.record(row);
-      db.prepare("DELETE FROM probe_claims WHERE key = ? AND token = ?").run(claim.key, claim.token);
+      // A newer evaluation may also win while the model is running.
+      // Keep the losing key's original lease until expiry in that case.
+      if (store.record(row)) {
+        db.prepare("DELETE FROM probe_claims WHERE key = ? AND token = ?").run(claim.key, claim.token);
+      }
     }
     return store.read(pr, cacheKey) ?? pending;
   }).immediate();
@@ -109,7 +116,7 @@ function owner(filename) {
     process.exit(0);
   });
   process.on("message", async (op) => {
-    now = op.now ?? ("finish" in op ? now : 100_000);
+    now = op.now ?? ("finish" in op ? now : 10_000);
     if ("finish" in op) return answer.resolve(op.finish);
     const { result, writes } = await measureSqliteWrites(async () => {
       const ports = {
@@ -148,6 +155,7 @@ async function send(peer, command) {
 }
 
 function noWrite(reply, reason) {
+  assert.ok(!reply.ask, "unexpected model call");
   assert.equal(reply.result?.reasonCode, reason);
   assert.equal(reply.commits, 0);
   assert.equal(reply.statements, 0);
@@ -185,13 +193,35 @@ async function race(peers, db, filename, baseline) {
     total("commits"), "commits", total("rows"), "rows", statSync(filename + "-wal").size, "WAL bytes");
 }
 
-async function boundaries([first, other, reader], db) {
-  const start = 100_000;
+async function rollbackAfterPublication([first, second, third]) {
+  const prKey = "test/clock#1";
+  const published = { request: { prKey }, now: 130_000 };
+  assert.ok((await send(first, published)).ask);
+  assert.equal((await send(first, { finish: true })).result.verdict, "covered");
+  const changed = { request: { prKey, currentHead: "c".repeat(40) }, now: 100_000 };
+  let calls = 0;
+  for (const peer of [second, third]) {
+    const reply = await send(peer, changed);
+    if (reply.ask) {
+      calls++;
+      assert.equal((await send(peer, { finish: true })).result.reasonCode, pending.reasonCode);
+    } else {
+      noWrite(reply, pending.reasonCode);
+    }
+  }
+  assert.equal(calls, 0, "neither owner can publish the changed head before the clock catches up");
+  noWrite(await send(second, { ...published, now: changed.now }), "decision_model_covered");
+  assert.ok((await send(third, { ...changed, now: published.now + 1 })).ask);
+  assert.equal((await send(third, { finish: false })).result.reasonCode, "decision_model_rejected");
+  console.log("PASS clock rollback after publication and recovery");
+}
+
+async function takeoverDuringAsk([first, other, reader], start) {
   const op = { now: start };
   assert.ok((await send(first, op)).ask);
-  noWrite(await send(reader, { request: { readOnly: true } }), pending.reasonCode);
+  noWrite(await send(reader, { ...op, request: { readOnly: true } }), pending.reasonCode);
   noWrite(await send(other, { ...op, turns: [{ request: "Check CI", outcome: "CI passed" }] }), pending.reasonCode);
-  const strict = await send(reader, { strict: true });
+  const strict = await send(reader, { ...op, strict: true });
   assert.equal(strict.result.verdict, "needs_review");
   assert.notEqual(strict.result.reasonCode, pending.reasonCode);
   assert.equal(strict.commits, 0);
@@ -202,39 +232,48 @@ async function boundaries([first, other, reader], db) {
   const late = await send(first, { finish: true, now: takeover.now });
   assert.equal(late.result.reasonCode, pending.reasonCode);
   assert.equal(late.commits, 1); // Its original claim only.
-  noWrite(await send(reader, { request: { readOnly: true } }), pending.reasonCode);
+  noWrite(await send(reader, { ...takeover, request: { readOnly: true } }), pending.reasonCode);
   noWrite(await send(reader, takeover), pending.reasonCode);
   assert.equal((await send(other, { finish: false })).result.reasonCode, "decision_model_rejected");
-  noWrite(await send(reader, { request: { readOnly: true } }), "decision_model_rejected");
+  noWrite(await send(reader, { ...takeover, request: { readOnly: true } }), "decision_model_rejected");
+}
 
+async function evidenceOrdering([first, other, reader], start) {
   // Different evidence at one head must proceed while the old model is blocked.
   const request = { prKey: "test/new#2" };
   const fix = { request, now: start + 2, turns: [{ request: "Fix the guard", outcome: "Changed the condition" }] };
-  assert.ok((await send(first, { request })).ask);
+  assert.ok((await send(first, { request, now: start })).ask);
   // A new head can proceed while the original call is still blocked.
   const head = { request: { ...request, currentHead: "c".repeat(40) }, now: start + 1 };
   assert.ok((await send(reader, head)).ask);
-  assert.equal((await send(reader, { finish: true })).result.verdict, "covered");
+  const changedHead = (await send(reader, { finish: true })).result;
+  assert.equal(changedHead.verdict, "covered");
+  assert.equal(Math.floor(changedHead.judgedAt), head.now);
   assert.ok((await send(other, fix)).ask);
-  assert.equal((await send(other, { finish: false })).result.verdict, "needs_review");
-  assert.equal((await send(first, { finish: true })).result.reasonCode, pending.reasonCode);
-  noWrite(await send(reader, { ...fix, request: { ...request, readOnly: true } }), "decision_model_rejected");
+  const changedEvidence = (await send(other, { finish: false })).result;
+  assert.equal(changedEvidence.reasonCode, "decision_model_rejected");
+  assert.equal(Math.floor(changedEvidence.judgedAt), fix.now);
+  assert.equal((await send(first, { finish: true, now: start + 3 })).result.reasonCode, pending.reasonCode);
+  noWrite(await send(reader, { ...fix, now: start + 4, request: { ...request, readOnly: true } }), "decision_model_rejected");
+  // The rejected publication must not immediately reopen its original key.
+  noWrite(await send(reader, { request, now: start + 4 }), pending.reasonCode);
+}
 
+async function ownerDeath([first, other], db, start) {
   // Kill the owner at the external call boundary. No cleanup can execute.
-  const crash = { ...op, request: { prKey: "test/crash#3" } };
+  const crash = { now: start, request: { prKey: "test/crash#3" } };
   assert.ok((await send(first, crash)).ask);
   const exited = once(first, "exit");
   first.kill("SIGKILL");
   await exited;
   noWrite(await send(other, { ...crash, now: start + leaseMs - 1 }), pending.reasonCode);
-  assert.ok((await send(other, { ...crash, ...takeover })).ask);
+  assert.ok((await send(other, { ...crash, now: start + leaseMs })).ask);
   assert.equal((await send(other, { finish: true })).result.verdict, "covered");
   assert.equal(db.raw.prepare("SELECT count(*) AS n FROM probe_claims").get().n, 0);
-  console.log("PASS fleet, strict, status, expiry, fencing, changed evidence, process death");
 }
 
-async function limits([a, b], db) {
-  const target = { request: { prKey: "test/limits#1" }, now: 100_000 };
+async function limits([a, b], db, start) {
+  const target = { request: { prKey: "test/limits#1" }, now: start };
   const store = new SqliteFactoryReviewCoverageStore(db);
   const count = () => db.raw.prepare("SELECT count(*) AS n FROM probe_claims").get().n;
   for (let i = 0; i < capacity; i++) {
@@ -253,12 +292,12 @@ async function limits([a, b], db) {
   assert.ok((await send(b, retry)).ask);
   assert.equal((await send(b, { finish: true })).result.verdict, "covered");
   assert.equal(count(), 0);
-  noWrite(await send(a, target), "decision_model_covered");
+  noWrite(await send(a, retry), "decision_model_covered");
   db.raw.exec("BEGIN IMMEDIATE");
   try {
     // A fresh fleet reader can see committed data even with a separate writer.
-    noWrite(await send(a, { request: { ...target.request, readOnly: true } }), "decision_model_covered");
-    const strict = await send(a, { ...target, strict: true });
+    noWrite(await send(a, { ...retry, request: { ...target.request, readOnly: true } }), "decision_model_covered");
+    const strict = await send(a, { ...retry, strict: true });
     assert.equal(strict.result.verdict, "needs_review");
     assert.equal(strict.statements, 0);
   } finally {
@@ -304,9 +343,15 @@ async function run() {
     for (const count of [1, 2, 4]) {
       for (const baseline of [true, false]) await race(peers.slice(0, count), db, filename, baseline);
     }
+    await rollbackAfterPublication(peers);
     rollback(db);
-    await limits(peers, db);
-    await boundaries(peers, db);
+    // evaluationStart is process-wide. Advance beyond each preceding
+    // scenario's high-water mark even when constructing a new runtime.
+    await limits(peers, db, 200_000);
+    await takeoverDuringAsk(peers, 300_000);
+    await evidenceOrdering(peers, 400_000);
+    await ownerDeath(peers, db, 500_000);
+    console.log("PASS fleet, strict, status, expiry, fencing, changed evidence, process death");
   } finally {
     const live = peers.filter((p) => p.exitCode === null && p.signalCode === null);
     const exits = live.map((p) => once(p, "exit"));
