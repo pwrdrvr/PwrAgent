@@ -1587,17 +1587,19 @@
    least ready PR's state. Reactions move to the title line too
    (`.thread-row__title-reactions`); there are rarely more than two, and the
    title ellipsizes to make room. An unsent draft becomes the Draft chip's
-   pencil before the title (`.thread-row__title-draft`). The row X-ray lifts
+   pencil before the title (`.thread-row__title-draft`), and a check-in its
+   chip's clock (`.thread-row__title-check-in`). The row X-ray lifts
    gets its full Mission Control chips back; its title-line copies hide
    again because the chips they stand for are back in the flow. */
 .thread-row__pr-rollup,
 .thread-row__title-reactions,
+.thread-row__title-check-in,
 .thread-row__title-draft {
   display: none;
 }
 
-:root[data-density="minimal"] .thread-row__title-draft:not(:is(.density-preview, [data-xray-target]) *),
-.density-preview--minimal .thread-row__title-draft {
+:root[data-density="minimal"] :is(.thread-row__title-check-in, .thread-row__title-draft):not(:is(.density-preview, [data-xray-target]) *),
+.density-preview--minimal :is(.thread-row__title-check-in, .thread-row__title-draft) {
   display: inline-flex;
   flex: 0 0 auto;
   align-items: center;

@@ -305,20 +305,26 @@ export type ThreadInfoContext = NonNullable<NavigationThreadSummary["contextWind
   compactAtPercent?: number;
 };
 
+/** The chip's text, and the full phrase for its name, its tooltip and the row's card. */
+export type ThreadCheckIn = { label: string; detail: string };
+
+/** The last time a `Date` holds. A peer's timestamp can be any safe integer. */
+const MAX_DATE_MS = 8.64e15;
+
 /**
- * When the agent's own timer resumes the thread: the row chip's text, and the
- * full phrase for its name, its tooltip and the row's card. A peer that is not
- * connected cannot vouch for its timer, so its rows show none.
+ * When the agent's own timer resumes the thread. A peer that is not connected
+ * cannot vouch for its timer, so its rows show none.
  */
 export function threadCheckIn(
   thread: Pick<NavigationThreadSummary, "federation" | "scheduledReturn">,
-  now = Date.now(),
-): { label: string; detail: string } | undefined {
+  now: number,
+): ThreadCheckIn | undefined {
   const scheduled = thread.scheduledReturn;
   const peerStatus = thread.federation?.peerStatus;
   if (!scheduled || (peerStatus && peerStatus !== "connected")) return undefined;
-  if (scheduled.at !== undefined) {
+  if (scheduled.at !== undefined && scheduled.at <= MAX_DATE_MS) {
     const time = formatTranscriptTime(scheduled.at, now);
+    if (scheduled.at <= now) return { label: "Check-in due", detail: `Check-in due since ${time}` };
     return { label: `Check-in ${time}`, detail: `Check-in around ${time}` };
   }
   return scheduled.recurring
@@ -367,7 +373,6 @@ export function threadInfoRowFacts(
   const upstreamBehind = !landedPr && git?.upstreamBranch ? git.upstreamBehindCommitCount ?? 0 : 0;
   const unpushed = landedPr ? 0 : (git?.unpushedCommits ?? 0);
   const detached = (thread.observedGitBranch?.trim() || thread.gitBranch?.trim()) === "HEAD";
-  const checkIn = threadCheckIn(thread);
   const model = thread.model
     ? [thread.model, thread.reasoningEffort, thread.fastMode ? "Fast" : undefined].filter(Boolean).join(" · ")
     : undefined;
@@ -425,7 +430,6 @@ export function threadInfoRowFacts(
       ? { movedTo: thread.lock.continuation.instanceLabel?.trim() || "another machine" }
       : {}),
     ...(options.queue ? { queue: options.queue } : {}),
-    ...(checkIn ? { checkIn: checkIn.detail } : {}),
     ...(options.draft ? { draft: true } : {}),
     ...(options.commandRunning ? { commandRunning: true } : {}),
   };
@@ -461,14 +465,14 @@ export function formatBaseDrift(base: NonNullable<ThreadInfoRowFacts["base"]>): 
 
 /**
  * The card rows for row marks whose state lives outside the row summary:
- * Continue After (the owner's registrations) and a wake from Snooze (the
- * card's clock).
+ * Continue After (the owner's registrations), a wake from Snooze and the
+ * agent's check-in (the card's clock).
  */
 export function threadInfoMarkFacts(
   thread: Pick<NavigationThreadSummary, "snoozedUntil" | "settledAt" | "inbox">,
-  options: { dependency?: ThreadDependencyIndicator; now: number },
-): Pick<ThreadInfoRowFacts, "continueAfter" | "woke"> {
-  const { dependency } = options;
+  options: { dependency?: ThreadDependencyIndicator; checkIn?: ThreadCheckIn; now: number },
+): Pick<ThreadInfoRowFacts, "continueAfter" | "checkIn" | "woke"> {
+  const { dependency, checkIn } = options;
   return {
     ...(dependency
       ? {
@@ -480,6 +484,7 @@ export function threadInfoMarkFacts(
           },
         }
       : {}),
+    ...(checkIn ? { checkIn: checkIn.detail } : {}),
     ...(isThreadWoken(thread, options.now) ? { woke: true } : {}),
   };
 }

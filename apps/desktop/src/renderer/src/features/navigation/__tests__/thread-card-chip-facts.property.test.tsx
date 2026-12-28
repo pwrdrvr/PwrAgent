@@ -11,6 +11,7 @@ import {
 } from "../../thread-dependencies/useThreadDependencyIndicators";
 import { ThreadInfoCard } from "../../thread-detail/ThreadInfoCard";
 import {
+  threadCheckIn,
   threadInfoFacts,
   threadInfoMarkFacts,
   threadInfoRowFacts,
@@ -41,6 +42,7 @@ const MARKS = [
   ".thread-row__moved",
   ".thread-row__agent-command",
   ".thread-row__title-draft",
+  ".thread-row__title-check-in",
 ].join(", ");
 
 type MarkState = {
@@ -143,7 +145,9 @@ function renderRowAndCard(state: MarkState) {
       draft: state.draft,
       commandRunning: state.command,
     }),
-    ...threadInfoMarkFacts(thread, { dependency: state.dependency ? dependency : undefined, now: NOW }),
+    ...threadInfoMarkFacts(thread, {
+      dependency: state.dependency ? dependency : undefined, checkIn: threadCheckIn(thread, NOW), now: NOW,
+    }),
   };
   const card = render(
     <ThreadInfoCard

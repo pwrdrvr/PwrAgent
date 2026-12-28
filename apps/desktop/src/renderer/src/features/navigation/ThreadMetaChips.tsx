@@ -54,7 +54,8 @@ import {
   extractThreadWorkProgress,
   resolveHeldValue,
 } from "./thread-row-work-progress";
-import { folderListTruncated, threadCheckIn } from "../thread-detail/thread-info";
+import { useThreadCheckIn } from "./use-thread-check-in";
+import { folderListTruncated } from "../thread-detail/thread-info";
 
 const NO_WAITS: OperatorWait[] = [];
 
@@ -101,7 +102,7 @@ type ThreadMetaChipsProps = {
   /**
    * The row's own hover card shows the folders, branch, Git state (drift,
    * uncommitted and unpushed work), to-dos and waits, Continue After, a
-   * queued or held message, an unsent draft and a wake from Snooze (sidebar
+   * queued or held message, a check-in, an unsent draft and a wake from Snooze (sidebar
    * rows; the card's settle row says when a snoozed thread wakes), so a
    * tooltip beside that card repeats it:
    * those chips show theirs only for keyboard focus. Surfaces without that
@@ -209,6 +210,31 @@ export function ThreadMetaChips(props: ThreadMetaChipsProps) {
   />;
 }
 
+/** Its own component, so only a thread with a check-in keeps a clock. */
+function CheckInChip(props: {
+  thread: NavigationThreadSummary;
+  onShowTooltip: (event: SyntheticEvent<HTMLElement>, content: () => string) => void;
+  onLeave: (event: SyntheticEvent<HTMLElement>) => void;
+}) {
+  const checkIn = useThreadCheckIn(props.thread);
+  if (!checkIn) return null;
+  return (
+    <span
+      aria-label={checkIn.detail}
+      role="img"
+      className="thread-row__chip thread-row__chip--check-in thread-row__chip--persistent"
+      data-card-fact="checkIn"
+      onMouseEnter={(event) => props.onShowTooltip(event, () => checkIn.detail)}
+      onMouseLeave={props.onLeave}
+    >
+      <span aria-hidden="true" className="thread-row__chip-icon">
+        <ClockIcon size={12} />
+      </span>
+      <span className="thread-row__chip-label">{checkIn.label}</span>
+    </span>
+  );
+}
+
 const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
   hasApprovalRequest = false,
   hasUnsentDraft = false,
@@ -278,7 +304,6 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
   const dependencyTooltipText = dependency
     ? openContinueAfter ? `${dependency.tooltip}\nClick to manage` : dependency.tooltip
     : "";
-  const checkIn = threadCheckIn(thread);
   const openItemCount = openTodos.length + waits.length;
   // With one wait and no cards, the wait chip already names the only open
   // item. The count chip would repeat it, so the wait chip carries the item's
@@ -670,20 +695,8 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
       ) : null}
 
       {/* The agent's own timer. "Scheduled" above is a message waiting to send. */}
-      {checkIn ? (
-        <span
-          aria-label={checkIn.detail}
-          role="img"
-          className="thread-row__chip thread-row__chip--check-in thread-row__chip--persistent"
-          data-card-fact="checkIn"
-          onMouseEnter={(event) => showCardFactTooltip(event, () => checkIn.detail)}
-          onMouseLeave={leaveTooltip}
-        >
-          <span aria-hidden="true" className="thread-row__chip-icon">
-            <ClockIcon size={12} />
-          </span>
-          <span className="thread-row__chip-label">{checkIn.label}</span>
-        </span>
+      {thread.scheduledReturn ? (
+        <CheckInChip thread={thread} onShowTooltip={showCardFactTooltip} onLeave={leaveTooltip} />
       ) : null}
 
       {!leadWait && hasApprovalRequest ? (

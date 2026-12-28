@@ -20,7 +20,7 @@ import {
 } from "@pwragent/shared/contracts/navigation";
 import { messagingUnbindOffered } from "@pwragent/shared/contracts/messaging-binding-revoke";
 import { isKeptAtTopThread } from "@pwragent/shared/thread-pins";
-import { DraftIcon, LockIcon, MoreVerticalIcon, PinIcon, SmileyIcon } from "../../icons";
+import { ClockIcon, DraftIcon, LockIcon, MoreVerticalIcon, PinIcon, SmileyIcon } from "../../icons";
 import { InstanceGlyph } from "../federation/InstanceGlyph";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
 import { isFederationViewerWindow } from "../../lib/federation-window";
@@ -49,6 +49,7 @@ import { LIST_LEAVING_LABELS, useListLeaving } from "./list-leaving-context";
 import { ReactionPicker } from "./ReactionPicker";
 import { ThreadMetaChips } from "./ThreadMetaChips";
 import {
+  getThreadRowMark,
   getThreadRowStatus,
   isAgentCommandRunning,
   isThreadRemoteWorkHere,
@@ -60,6 +61,7 @@ import { matchMoveHotkey } from "./thread-action-hotkeys";
 import { revealThreadRowAtNearestEdge } from "./reveal-selected-thread-row";
 import { threadRowInstanceKey, type ThreadRowInstance } from "./thread-row-instance";
 import { formatRelativeTime } from "./thread-time";
+import { useThreadCheckIn } from "./use-thread-check-in";
 import type { AnchoredMenuRequest } from "../chrome/anchored-menu-placement";
 
 const HOVER_PREFETCH_DELAY_MS = 750;
@@ -219,6 +221,17 @@ type ThreadRowProps = {
   onCommitRename?: (thread: NavigationThreadSummary, name: string | null) => void;
 };
 
+/** Minimal density's check-in mark: the chip's clock alone, as the draft's pencil is. */
+function CheckInTitleMark({ thread }: { thread: NavigationThreadSummary }) {
+  const checkIn = useThreadCheckIn(thread);
+  if (!checkIn) return null;
+  return (
+    <span aria-label={checkIn.detail} className="thread-row__title-check-in" data-card-fact="checkIn" role="img">
+      <ClockIcon size={12} aria-hidden="true" />
+    </span>
+  );
+}
+
 export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
   const threadKey = threadSummaryIdentityKey(props.thread);
   const active = threadKey === props.selectedThreadKey;
@@ -233,7 +246,6 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
     props.thread.federation?.peerStatus
     && props.thread.federation.peerStatus !== "connected",
   );
-  const scheduled = isRemoteOffline ? undefined : props.thread.scheduledReturn;
   const status = getThreadRowStatus(props.thread, props.thinkingThreadKeys);
   const agentCommandRunning = isAgentCommandRunning(
     props.thread,
@@ -625,8 +637,7 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
           <span className="thread-row__heading">
             <ThreadRowStatus
               remoteWork={isThreadRemoteWorkHere(props.thread)}
-              status={status === "thinking" && scheduled?.waiting && !props.thread.hasActiveSubAgent
-                && !props.thread.hasBackgroundTasks ? undefined : status}
+              status={getThreadRowMark(props.thread, status)}
             />
             {/* Minimal density's unsent-draft mark: the Draft chip's pencil
                 alone, before the title, so a draft costs no second line. CSS
@@ -642,6 +653,9 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
               >
                 <DraftIcon size={12} aria-hidden="true" />
               </span>
+            ) : null}
+            {density === "minimal" && props.thread.scheduledReturn ? (
+              <CheckInTitleMark thread={props.thread} />
             ) : null}
             {props.renaming && props.onCommitRename ? (
               <InlineRenameInput
