@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { WebContents } from "electron";
@@ -8,6 +9,8 @@ import { createHotCpuProfileSession } from "../diagnostics/hot-cpu-profile-sessi
 import { parseDesktopSettingsToml } from "../settings/desktop-config";
 import { captureHeapSnapshot } from "../shell/diagnostics/manual-heap-snapshot";
 import { createTemporaryTestDirectory } from "../shell/testing/test-harness";
+
+vi.mock("../shell/diagnostics/app-metrics", () => ({ readAppMetrics: () => ({ metrics: [] }) }));
 
 const HOUR_MS = 3_600_000;
 const NOW = Date.parse("2026-12-12T12:00:00.000Z");
@@ -257,14 +260,16 @@ it("prunes a completed manual snapshot but keeps an in-progress capture and old 
   let ready!: (filename: string) => void;
   const waiting = new Promise<void>((resolve) => { release = resolve; });
   const started = new Promise<string>((resolve) => { ready = resolve; });
-  const webContents = {
+  const webContents = Object.assign(new EventEmitter(), {
     isDestroyed: () => false,
+    isCrashed: () => false,
+    getOSProcessId: () => 8,
     takeHeapSnapshot: async (filename: string) => {
       await fs.writeFile(filename, "synthetic renderer heap");
       ready(filename);
       await waiting;
     },
-  } as unknown as WebContents;
+  }) as unknown as WebContents;
   vi.useFakeTimers({ toFake: ["Date"] });
   onTestFinished(() => { vi.useRealTimers(); });
   vi.setSystemTime(OLD);

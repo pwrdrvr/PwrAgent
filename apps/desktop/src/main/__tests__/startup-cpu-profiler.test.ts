@@ -1,4 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { EventEmitter } from "node:events";
+import { promises as fs } from "node:fs";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { StartupCpuProfileSession } from "../diagnostics/startup-cpu-profile-session";
 
 vi.mock("electron", () => ({
@@ -46,7 +49,12 @@ function createSession(): StartupCpuProfileSession {
 
 function createWindowTarget() {
   const windowHandlers = new Map<string, Handler[]>();
-  const webContentsHandlers = new Map<string, Handler[]>();
+  const webContents = Object.assign(new EventEmitter(), {
+    isDestroyed: () => false,
+    isCrashed: () => false,
+    getOSProcessId: () => 8,
+    takeHeapSnapshot: vi.fn((filePath: string) => fs.writeFile(filePath, "synthetic renderer")),
+  });
 
   return {
     window: {
@@ -55,14 +63,7 @@ function createWindowTarget() {
         handlers.push(handler);
         windowHandlers.set(event, handlers);
       }),
-      webContents: {
-        on: vi.fn((event: string, handler: Handler) => {
-          const handlers = webContentsHandlers.get(event) ?? [];
-          handlers.push(handler);
-          webContentsHandlers.set(event, handlers);
-        }),
-        takeHeapSnapshot: vi.fn(async () => undefined),
-      },
+      webContents,
     },
     emitWindow(event: string, ...args: unknown[]) {
       for (const handler of windowHandlers.get(event) ?? []) {
@@ -70,9 +71,7 @@ function createWindowTarget() {
       }
     },
     emitWebContents(event: string, ...args: unknown[]) {
-      for (const handler of webContentsHandlers.get(event) ?? []) {
-        handler(...args);
-      }
+      webContents.emit(event, ...args);
     },
   };
 }
@@ -203,9 +202,20 @@ describe("StartupCpuProfiler", () => {
     });
   });
 
-  it("captures startup heap snapshots when enabled", async () => {
-    const session = createSession();
+  it.each(["success", "exit"] as const)("finishes startup profiling with only confirmed heap files on renderer %s", async (outcome) => {
+    vi.useRealTimers();
+    const { createTemporaryTestDirectory } = await import("../shell/testing/test-harness");
+    const temp = await createTemporaryTestDirectory();
+    onTestFinished(temp.cleanup);
+    const session = { ...createSession(), rendererHeapSnapshotPath: path.join(temp.path, "renderer.heapsnapshot") };
     const { window, emitWebContents } = createWindowTarget();
+    if (outcome === "exit") {
+      window.webContents.takeHeapSnapshot.mockImplementation(async (filePath) => {
+        await fs.writeFile(filePath, "incomplete");
+        emitWebContents("render-process-gone", {}, { reason: "crashed", exitCode: 5 });
+        return new Promise<void>(() => {});
+      });
+    }
     const writeMainHeapSnapshot = vi.fn(() => session.mainHeapSnapshotPath);
 
     const { StartupCpuProfiler } = await import("../shell/diagnostics/startup-cpu-profiler");
@@ -233,15 +243,19 @@ describe("StartupCpuProfiler", () => {
 
     await profiler.start();
     profiler.attachWindow(window as never);
-    emitWebContents("did-finish-load");
-    await vi.advanceTimersByTimeAsync(5000);
+    await profiler.stop("startup-window-complete");
 
     expect(writeMainHeapSnapshot).toHaveBeenCalledWith(session.mainHeapSnapshotPath);
-    expect(window.webContents.takeHeapSnapshot).toHaveBeenCalledWith(
-      session.rendererHeapSnapshotPath,
-    );
+    expect(window.webContents.takeHeapSnapshot).toHaveBeenCalledOnce();
     expect(session.registerHeapSnapshot).toHaveBeenCalledWith("main.heapsnapshot");
-    expect(session.registerHeapSnapshot).toHaveBeenCalledWith("renderer.heapsnapshot");
+    expect(session.complete).toHaveBeenCalledOnce();
+    if (outcome === "exit") {
+      expect(session.registerHeapSnapshot).not.toHaveBeenCalledWith("renderer.heapsnapshot");
+      expect(await fs.readdir(temp.path)).toEqual([]);
+    } else {
+      expect(session.registerHeapSnapshot).toHaveBeenCalledWith("renderer.heapsnapshot");
+      expect(await fs.readFile(session.rendererHeapSnapshotPath, "utf8")).toBe("synthetic renderer");
+    }
   });
 
   it("quits the app after capture when requested by profiling config", async () => {
