@@ -14,6 +14,7 @@ import { ConnectImages, ImageRefusal } from "./connect-images";
 import { ConnectInbox, InboxRefusal } from "./connect-inbox";
 import { ConnectPictures } from "./connect-pictures";
 import { ConnectLinks, type ConnectLinksPort } from "./connect-links";
+import { viewerService, type ConnectOperations } from "./connect-operations";
 import { ConnectRelay } from "./connect-relay";
 import { ConnectVoice, type ConnectVoicePort } from "./connect-voice";
 import { phoneReach } from "./connect-voice-reach";
@@ -28,6 +29,7 @@ import { createCollectionService, MAX_PWF3_PROJECTION_BYTES, projectCollection }
 interface Owner extends ConnectThreadOwner, ConnectActionsPort {
   ownerName?(): string;
   gateway?: DashboardGateway;
+  operations?(): ConnectOperations | undefined;
   links?: ConnectLinksPort;
   resources?(): import("./pwf3-resource-rpc").ResourceRpc | undefined;
   voice?: ConnectVoicePort;
@@ -60,6 +62,7 @@ export class ConnectReads {
       this.invalidate(backend && threadId ? new Set([JSON.stringify([backend, threadId])]) : undefined));
     if (gateway?.threads) this.relay = new ConnectRelay({
       local: () => gateway.local(), threads: (phone, target) => gateway.threads!(phone, target), resources: () => owner.resources?.(),
+      operations: () => owner.operations?.(),
     });
     this.stopLive = owner.live?.follow({
       interested: thread => [...this.feeds.values()].some(feed => feed.thread === thread),
@@ -167,6 +170,11 @@ export class ConnectReads {
       if (!signal.aborted) session.send({ lane: 2, flags: 0, streamId, frameType: 3,
         payload: encodeWireError({ code, retryable: wireRetryable[code], ...(message ? { message } : {}) }) });
     };
+    if (frame.lane === 4) {
+      const operations = this.owner.operations?.();
+      if (!operations) return session.close();
+      return operations.bytes(session, frame);
+    }
     if (frame.lane === 5) {
       const resources = this.owner.resources?.();
       if (!resources) return session.close();
@@ -186,6 +194,13 @@ export class ConnectReads {
       if (envelope.has(5) && this.relay && frame.frameType === Pwf3FrameType.EventStream.SUB_OPEN) {
         return this.relay.open(frame, signal, session);
       }
+      if (!envelope.has(5) && envelope.get(2) === "terminal" && frame.frameType === Pwf3FrameType.EventStream.SUB_OPEN) {
+        const operations = this.owner.operations?.();
+        if (operations) {
+          await operations.subscribe(frame, signal, session, this.caller(session).receipts);
+          return;
+        }
+      }
       if (envelope.has(5) || !await feed.server.handle(frame, signal, session)) session.close();
       return;
     }
@@ -196,7 +211,8 @@ export class ConnectReads {
     // A page keeps one call waiting. It must not use up a slot for reads.
     if (method === "connect.link" && this.links) return this.links.handle(frame, signal, session);
     if (method === "connect.voice" && this.voice) return this.voice.handle(frame, signal, session);
-    if (method !== "collection.read" && method !== "thread.history" && method !== "thread.window"
+    const service = viewerService(method, envelope.get(3));
+    if (!service && method !== "collection.read" && method !== "thread.history" && method !== "thread.window"
       && method !== "command.dispatch" && method !== "command.receipt"
       && !(method === "connect.image" && (this.images || this.pictures))
       && !isResourceMethod(method) && !(method === "connect.inbox" && this.inbox)) return refuse(E.ERR_SCOPE_DENIED);
@@ -204,6 +220,14 @@ export class ConnectReads {
     this.busy++;
     try {
       const caller = this.caller(session);
+      if (service && typeof method === "string") {
+        const operations = this.owner.operations?.();
+        if (!operations) return refuse(E.ERR_PROFILE_UNSUPPORTED);
+        const result = await operations.request(session, caller, method, envelope.get(3)!, undefined, signal,
+          Number(envelope.get(2)), imageDestination(this.owner, signal));
+        if (!signal.aborted) session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(result) });
+        return;
+      }
       if (isResourceMethod(method)) {
         // The same restricted subset as a delegated call, even for a
         // gateway-local owner. A desktop resource type is not phone access.

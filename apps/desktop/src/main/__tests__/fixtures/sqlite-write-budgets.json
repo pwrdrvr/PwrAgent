@@ -1,4 +1,5 @@
 {
+  "connect-pty-lifecycle": {"commits": 12, "note": "One routed phone terminal open, detach, reattach and close", "observedWalBytes": 173072, "rowsChanged": 12, "statements": 13},
   "federation-gateway-retry": {"commits": 2, "note": "One repeated Connect failure with Access expired, including attempt and error audits.", "observedWalBytes": 24720, "rowsChanged": 2, "statements": 2},
   "send-message-claude-model-switch": {"commits": 2, "note": "One Claude send_message_to_thread turn with model change: one overlay commit for the new model plus turn origin/correspondence.", "observedWalBytes": 24720, "rowsChanged": 2, "statements": 2},
   "native-messaging-unbind": {"commits": 3, "note": "Durable acceptance, dispatch and terminal receipt for one peer's Unbind, excluding the revoke.", "observedWalBytes": 24752, "rowsChanged": 3, "statements": 4},

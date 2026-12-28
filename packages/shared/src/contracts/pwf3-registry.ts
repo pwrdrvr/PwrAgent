@@ -1517,7 +1517,7 @@ function buildCommands() {
   const unbind = command(7, Pwf3GrantScope.SCOPE_THREAD_OPERATE | Pwf3GrantScope.SCOPE_MESSAGING_MANAGE);
   const build = command(8, 1024n);
   const investigate = command(9, 1028n);
-  const shell = command(10, 64n);
+  const shell = command(10, 64n, Connect.viewer);
   const forward = command(11, 128n);
   const checkout = command(12, 1024n);
   const host = command(1, 4096n);
@@ -1889,7 +1889,7 @@ function buildCommands() {
       union(changed, row({ gitResult: row({ results: array(removed, 256) }) }))),
     "pty.open": shell(ownerTarget, row({ ...size, dirId: opt(id), thread: opt(threadKey),
       streamId: opt(bindingId), resumeSessionId: opt(id) }), pty),
-    "pty.resize": shell(terminal, row({ ...binding, ...size })),
+    "pty.resize": command(10, 64n)(terminal, row({ ...binding, ...size })),
     "pty.detach": shell(terminal, row(binding)),
     "pty.reattach": shell(terminal, row({ lease: opt(id), streamId: bindingId, lastOutputSeq: u64 }), snapshot),
     "pty.close": shell(terminal, union(row({ lease: id, retainHistory: opt(bool), streamId: opt(bindingId) }),
@@ -1951,7 +1951,7 @@ function buildCommands() {
       // resource.prepare requires CORE_BULK_WINDOW for the second size range.
       pushedFile(union(u32, integer(2 ** 32, Number.MAX_SAFE_INTEGER)))),
     "messaging.exportOriginal": deliver(originalContext, row({ attachmentId: id, receiptId: id }), original),
-    "pty.rename": shell(terminal, row({ lease: id, name: label })),
+    "pty.rename": command(10, 64n)(terminal, row({ lease: id, name: label })),
     "messaging.upload": deliver(destination, ref),
     "factory.step": build(project, union(row({ projectKey: id, runId: id, step: id, generation: u64, dispatch: opt(fleetDispatch) }),
       row({ factoryAction: factoryV2.advance })), row({ revision, dispatched: opt(fleetDispatched), factoryReply: opt(factoryV2.advanced) })),
@@ -2456,13 +2456,15 @@ function buildRegistry() {
   function subscription<S>(topic: string, scope: Schema<S>) {
     return row({ subId: u32, topic: lit(topic), scope, resume: replayCursor, route: opt(route) });
   }
+  const viewerRoute = { cases: [{ version: Connect.viewer }] };
   function subscribe<S, T>(
     topic: string, profile: ProfileId, mask: bigint, scope: Schema<S>, event: Schema<T>,
     matches?: (scope: S, event: T) => boolean,
   ) {
     register(topic === "thread" ? "thread.subscribe" : "events.subscribe", profile, mask,
       subscription(topic, scope), ack,
-      { variant: topic, lane: 3, streaming: "server_stream", streamItemSchema: eventBatch(event) },
+      { variant: topic, lane: 3, streaming: "server_stream", streamItemSchema: eventBatch(event),
+        ...(topic === "terminal" && { phoneRoute: viewerRoute }) },
       matches ? request => ({
         streamItemSchema: eventBatch(refine(event, "matching subscription scope", v => matches(request.scope, v))),
       }) : undefined);
@@ -2680,7 +2682,7 @@ function buildRegistry() {
       continue;
     }
     if (tag === "pty.list") {
-      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag, phoneRoute: viewerRoute }, ({ selector }) =>
         selector.background ? { additionalProfiles: [[2, 5]], requiredGrantScopes: q.mask | 1n } : {});
       continue;
     }
@@ -2801,7 +2803,9 @@ function buildRegistry() {
       }));
       continue;
     }
-    register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag });
+    register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, {
+      variant: tag, ...((tag === "pty.snapshot" || tag === "pty.state") && { phoneRoute: viewerRoute }),
+    });
   }
 
   function attached(input: unknown): boolean {
@@ -3104,6 +3108,7 @@ function buildRegistry() {
   for (const [method, profile, grant] of [["relay.pty", 10, 64n], ["relay.tcp", 11, 128n]] as const) {
     register(method, profile, grant, relay, relayed, {
       streaming: "duplex_lane4", coreFeatureBits: relayFeature, streamItemSchema: bytes(65536),
+      ...(method === "relay.pty" && { phoneRoute: viewerRoute }),
     });
   }
 
@@ -3285,6 +3290,13 @@ export function connectCallVersion(method: unknown, params: DetCbor | undefined)
     }
     return rule.version;
   }
+}
+
+/** Explicitly opted-in shared viewer services. A route floor never grants access on its own. */
+export function phoneService(method: unknown, params: DetCbor | undefined) {
+  if (typeof method !== "string" || !(params instanceof Map)) return;
+  const spec = findOperation(method, params);
+  if (spec?.phoneRoute && (spec.requiredGrantScopes & phoneExtras)) return 7n | spec.requiredGrantScopes;
 }
 
 /** Image reads and uploads share a method but require different delegated grants. */

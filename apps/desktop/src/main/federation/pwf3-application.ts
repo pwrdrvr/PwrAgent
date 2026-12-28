@@ -3,6 +3,7 @@ import type { DirectoryChange, DirectoryRow } from "@pwragent/owner-core/owner-d
 import type { PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain";
 import { nativeEntry } from "./pwf3-directory";
 import type { ConnectActionsPort } from "./connect-actions";
+import { ConnectOperations } from "./connect-operations";
 import { ConnectDelegation } from "./connect-delegation";
 import type { ConnectThreadOwner } from "./connect-threads";
 import { ownerNavigation } from "../app-server/owner-capabilities";
@@ -109,7 +110,13 @@ type RawWriter = (...args: Parameters<RawOutput>) => void;
 /** Counts the frames the viewer has yet to consume, so an exit can follow
  *  them. A viewer that consumes nothing for the grace period has stalled. It
  *  must not keep a finished shell, or a stream that blocks a carrier upgrade. */
-function rawSink(write: RawWriter | undefined) {
+function rawSink(write: RawWriter | undefined, overflow?: () => void) {
+  // The verified viewer decrypts at most 32 records concurrently. A byte
+  // window alone can send thousands of single-key echoes before the first
+  // acknowledgement. Give each of its eight shells two records in flight,
+  // leaving space for control traffic. Never stall an unrelated stream.
+  const queue = overflow && new Map<number, Parameters<RawOutput>>();
+  let head = 0, tail = 0;
   let outstanding = 0;
   let settle: (() => void) | undefined;
   let stalled: ReturnType<typeof setTimeout> | undefined;
@@ -122,8 +129,10 @@ function rawSink(write: RawWriter | undefined) {
   };
   const send: RawOutput = (...args) => {
     if (!write) return;
+    if (queue && queue.size >= 4096) return overflow!();
     outstanding++;
-    write(...args);
+    if (queue && outstanding > 2) queue.set(tail++, args);
+    else write(...args);
   };
   send.drained = () => {
     if (!write || !outstanding) return;
@@ -133,10 +142,19 @@ function rawSink(write: RawWriter | undefined) {
     });
   };
   send.closed = () => !write;
+  if (overflow) send.transient = true;
   return {
     send,
-    consumed: () => { outstanding--; progress(); },
-    mute: () => { write = undefined; progress(); },
+    consumed: () => {
+      outstanding--;
+      const next = queue?.get(head);
+      if (next && write) {
+        queue!.delete(head++);
+        write(...next);
+      }
+      progress();
+    },
+    mute: () => { write = undefined; queue?.clear(); progress(); },
   };
 }
 
@@ -283,12 +301,33 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       (navigation, source, owner) => navigation.serveDescription(source, request, signal, owner),
       (next, remaining, onward) => get(next).navigation.describe(request, remaining, signal, onward));
 
+  // A device is never a mesh peer. It shares only the owner side of the
+  // stream table, without installing peer navigation, a directory or routes.
+  type OwnerStreams = Pick<ReturnType<typeof get>, "terminals" | "ownerStreams" | "exits" | "draining" | "upstream">;
+  const devices = new WeakMap<Session, OwnerStreams>();
+  function ownerStreamsFor(session: Session) {
+    if (!session.authenticatedConnectIngress) return get(session);
+    const prior = devices.get(session);
+    if (prior) return prior;
+    const state: OwnerStreams = { terminals: new Map(), ownerStreams: new Map(), exits: new Set(), draining: new Map(), upstream: false };
+    devices.set(session, state);
+    return state;
+  }
   const realtime = new StreamRelay({
     routing: host.routing,
     full: peer => host.full(peer),
     direct: peer => byPeer.get(peer),
     upstream: session => get(session).upstream,
     clear(session, id, peer) {
+      const device = devices.get(session);
+      if (device) {
+        const terminal = device.terminals.get(id);
+        terminal?.detach?.();
+        const key = terminalKey(peer, terminal?.id ?? "");
+        if (device.ownerStreams.get(key) === id) device.ownerStreams.delete(key);
+        device.terminals.delete(id);
+        return;
+      }
       const state = sessions.get(session);
       if (!state) return;
       state.receivers.get(id)?.close();
@@ -317,7 +356,19 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   policy.assertApplicationLanesAvailable();
   const native = nativeApplication(host, byPeer);
   const connectGrants = new WeakMap<Session, () => number>();
+  const operations = new ConnectOperations({
+    owner: host.domain, streams: realtime, shells: () => !disposed && !!host.pty() && host.permissions().remoteShells,
+    input(session, viewer, event) {
+      const id = event.streamId;
+      const state = ownerStreamsFor(session);
+      const terminal = state.terminals.get(id)?.id;
+      if (!terminal || state.ownerStreams.get(terminalKey(viewer, terminal)) !== id) throw new Error("Retired terminal");
+      if (event.frameType === 1) host.pty()!.inputBytes(viewer, terminal, event.bytes);
+      else if (event.frameType === 2) host.pty()!.resize(viewer, { sessionId: terminal, cols: event.cols, rows: event.rows });
+    },
+  });
   const delegation = host.connectThreads && new ConnectDelegation({
+    operations: () => operations,
     resources: () => resources,
     threads: host.connectThreads.threads, grant: session => connectGrants.get(session)?.() ?? 0,
     decides: session => !!session.peer && !!host.capabilities(session.peer, get(session).upstream)?.includes("pending_request_control"),
@@ -325,6 +376,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   const stopThreadChanges = host.connectThreads?.onChanged((...thread) => delegation!.invalidate(...thread));
   const stopRefresh = carrier.subscribePins?.(() => {
     native.refresh();
+    operations.refresh();
     delegation?.refresh();
     host.connectBridge?.refresh();
   });
@@ -343,6 +395,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     if (!await delegation?.handle(frame, signal, session) && !await native.events(frame, signal, session)) await get(session).navigation.handle(frame, signal);
   });
   const streams: ReturnType<ProductionPolicy["attachStreams"]> = policy.attachStreams(async (session, event, signal, peer) => {
+    if ((event.frameType === 1 || event.frameType === 2) && operations.source(peer)) return operations.input(session, peer, event);
     const { terminals, draining, tunnels, outputs, upstream } = get(session);
     if (byPeer.get(session.peer!) !== session || !host.full(peer)) throw new Error("Remote stream denied");
     const { streamId } = event;
@@ -628,7 +681,8 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       const grants = host.capabilities(peer, upstream);
       if (!grants?.includes("gateway_relay") || !grants.includes("thread_navigation") || !grants.includes("thread_detail")) return 0;
       if (!grants.includes("turn_control")) return 3;
-      return 15 | (grants.includes("turn_input_blobs") ? Number(Pwf3GrantScope.SCOPE_BLOB_WRITE) : 0);
+      return 15 | (grants.includes("turn_input_blobs") ? Number(Pwf3GrantScope.SCOPE_BLOB_WRITE) : 0)
+        | (grants.includes("remote_pty") && host.permissions().remoteShells ? Number(Pwf3GrantScope.SCOPE_PTY_OPERATE) : 0);
     };
     connectGrants.set(session, connectGrant);
     const current = () => !session.signal.aborted && byPeer.get(peer) === session && !host.routing?.revoked(peer)
@@ -813,7 +867,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   }
 
   return {
-    origins,
+    origins, operations,
     history: native.history,
     domain: native.domain,
     subscriptions: {
@@ -843,6 +897,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     },
     refreshNative() {
       native.refresh();
+      operations.refresh();
       delegation?.refresh();
     },
     resources,
@@ -898,6 +953,16 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
      *  it already has. */
     terminalExited(peer: string, id: string, side: "owner" | "viewer"): Promise<unknown> | undefined {
       const key = terminalKey(peer, id);
+      const device = side === "owner" && operations.source(peer);
+      if (device) {
+        const { session } = device;
+        if (session.signal.aborted) return;
+        const state = ownerStreamsFor(session);
+        for (const opening of state.exits) opening.add(key);
+        const id = state.ownerStreams.get(key);
+        if (id !== undefined) realtime.stop(session, id);
+        return;
+      }
       const known = requestedSizes.has(key);
       if (side === "viewer") requestedSizes.delete(key);
       const session = realtime.resolve(peer);
@@ -930,12 +995,16 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       return settled;
     },
     async openRaw(peer: string, request: FederationPtyOpenRequest | FederationPtyCloseRequest, via = peer) {
-      const session = byPeer.get(via);
+      const device = operations.terminal(peer);
+      if (!device && operations.source(peer)) throw new Error("Terminal grant expired");
+      const session = device ?? byPeer.get(via);
       const service = host.pty();
       const streamId = request.pwf3StreamId!;
-      if (!session || !service || !host.full(peer) || !(session.receiveScopes & 64n) || !host.permissions().remoteShells
+      const allowed = () => device ? operations.terminal(peer) === device : host.full(peer);
+      if (!session || !service || !allowed() || !(session.receiveScopes & 64n) || !host.permissions().remoteShells
         || !Number.isInteger(streamId) || streamId <= 0 || streamId > 0x7fffffff) throw new Error("Terminal denied");
-      const { terminals, draining, exits, ownerStreams, upstream } = get(session);
+      if (device) operations.claim(session, streamId, peer);
+      const { terminals, draining, exits, ownerStreams, upstream } = ownerStreamsFor(session);
       if (!realtime.owns(session, streamId, peer) || streamId % 2 !== Number(!upstream) || terminals.has(streamId)) throw new Error("Invalid terminal stream");
       const grant = session.streamSignal(64n, streamId);
       grant.throwIfAborted();
@@ -947,7 +1016,10 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         const { send, consumed, mute } = rawSink((_id, seq, bytes) => {
           writing = writing.then(async () => {
             if (grant.aborted || !terminals.has(streamId) || !realtime.owns(session, streamId, peer)
-              || !(session.receiveScopes & 64n) || !host.full(peer) || !host.permissions().remoteShells) return consumed();
+              || !(session.receiveScopes & 64n) || !allowed() || !host.permissions().remoteShells) {
+              if (device) realtime.stop(session, streamId);
+              return consumed();
+            }
             // Only owner output has a replay sequence. Viewer input stays raw.
             const payload = Buffer.allocUnsafe(8 + bytes.length);
             payload.writeBigUInt64BE(BigInt(seq));
@@ -959,8 +1031,11 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
                 host.consumedPty?.(peer, session, streamId, _id, size);
               }
             });
-          }).catch(() => { if (!grant.aborted) session.close(); });
-        });
+          }).catch(() => {
+            if (device) realtime.stop(session, streamId);
+            else if (!grant.aborted) session.close();
+          });
+        }, device ? () => realtime.stop(session, streamId) : undefined);
         const result = "sessionId" in request ? await service.snapshot(peer, request, send) : await service.open(peer, request, send);
         const key = terminalKey(peer, result.sessionId);
         const revoke = () => {
@@ -972,8 +1047,10 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
           grant.removeEventListener("abort", revoke);
           if (grant.aborted) session.retireDirectStream(64n, streamId);
           mute();
-          if (exited) service.detachRawOutput(peer, result.sessionId, send);
+          if (device) service.suspendRawOutput(peer, result.sessionId, send);
+          else if (exited) service.detachRawOutput(peer, result.sessionId, send);
         };
+        if (device && !allowed()) realtime.stop(session, streamId);
         if (grant.aborted || !terminals.has(streamId)) {
           detach();
           // The viewer never received this shell's id, so nobody else can
@@ -996,7 +1073,8 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
           // Lane 4 is not ordered against the request that got here, so keep
           // taking input on this stream until some arrives on a newer one.
           // A relayed viewer also resets it, and the exit ends it.
-          draining.set(previous, result.sessionId);
+          if (device) realtime.stop(session, previous);
+          else draining.set(previous, result.sessionId);
         }
         grant.addEventListener("abort", revoke, { once: true });
         ownerStreams.set(terminalKey(peer, result.sessionId), streamId);
@@ -1004,6 +1082,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         return result;
       } catch (error) {
         terminals.delete(streamId);
+        if (device) realtime.stop(session, streamId);
         throw error;
       } finally {
         exits.delete(exited);

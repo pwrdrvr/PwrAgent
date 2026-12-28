@@ -89,18 +89,21 @@ export function phoneOptions(options: ConnectHostOptions, pins: Options["pins"],
   if (dashboard) profiles.set(Profile.CONNECT, PWF3_CONNECT_PHONE_VERSION);
   const window = dashboard && options.historyWindow;
   const services = dashboard && options.services;
-  if (services) profiles.set(Profile.THREADS_CORE, 2);
+  if (services) {
+    profiles.set(Profile.THREADS_CORE, 2);
+    profiles.set(Profile.REALTIME_PTY, 1);
+  }
   return {
     // Only the verified dashboard ingress can name another owner.
     identity: options.identity, role: dashboard ? Pwf3PeerRole.dual : Pwf3PeerRole.owner, profiles, scopes: services ? 15n | phoneExtras : options.local ? 15n : 3n,
     features: Pwf3CoreFeature.CORE_NATIVE | Pwf3CoreFeature.CORE_RPC_CANCEL | (window ? Pwf3CoreFeature.CORE_HISTORY_WINDOW : 0n)
-      | (services ? Pwf3CoreFeature.CORE_PHONE_OPERATIONS : 0n),
+      | (services ? Pwf3CoreFeature.CORE_PHONE_OPERATIONS | Pwf3CoreFeature.CORE_STREAM_RELAY : 0n),
     supportsNative: method => method === "collection.read" || method === "thread.history" || (!!window && method === "thread.window")
       || method === "events.subscribe" || method === "thread.subscribe"
       || (!!options.local && (method === "command.dispatch" || method === "command.receipt"))
-      || (!!services && isResourceMethod(method))
+      || (!!services && (isResourceMethod(method) || method === "domain.read" || method === "relay.pty"))
       || (dashboard && (method === "connect.link" || method === "connect.image" || method === "connect.inbox" || method === "connect.voice")),
-    pins, verifiedConnectIngress,
+    pins, verifiedConnectIngress, directionalStreams: !!services,
     ready: !dashboard ? options.connected : session => {
       enableSubscriptionRouting(session);
       options.connected?.(session);
@@ -112,7 +115,10 @@ export function phoneOptions(options: ConnectHostOptions, pins: Options["pins"],
       abort.throwIfAborted();
       const bulk = services && frame.lane === 5 && frame.frameType !== 1 && frame.streamId >= 0x40000000
         && !!(active.features & Pwf3CoreFeature.CORE_PHONE_OPERATIONS);
-      if (frame.route || !(bulk || frame.lane === 3 || (frame.lane === 2 && frame.frameType === 1))) return active.close();
+      const terminal = services && frame.lane === 4 && frame.streamId >= 0x40000000
+        && (frame.frameType === 1 || frame.frameType === 2 || frame.frameType === 6)
+        && !!(active.features & Pwf3CoreFeature.CORE_PHONE_OPERATIONS) && !!(active.features & Pwf3CoreFeature.CORE_STREAM_RELAY);
+      if (frame.route || !(bulk || terminal || frame.lane === 3 || (frame.lane === 2 && frame.frameType === 1))) return active.close();
       await options.handle(frame, abort, active);
     },
   };

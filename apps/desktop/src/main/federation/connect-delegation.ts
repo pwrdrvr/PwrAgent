@@ -7,9 +7,11 @@ import type { NavigationQueryIndex as Inventory } from "@pwragent/owner-core/nav
 import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
 import { eventFields, subscriptionReset } from "@pwragent/federation/pwf3-transport/subscriptions";
 import { Pwf3CollectionId as Id, Pwf3FrameType, Pwf3PeerRole, Pwf3ProfileId, WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { phoneTerminal } from "@pwragent/shared/contracts/pwf3-phone";
 import { isResourceMethod, route as routeSchema } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import { ConnectActions, type ConnectActionsPort } from "./connect-actions";
+import { viewerService, type ConnectOperations } from "./connect-operations";
 import { viewerCommand } from "./viewer-command";
 import { ConnectFeed } from "./connect-feed";
 import { readPhoneWindow } from "./connect-window";
@@ -58,6 +60,7 @@ export class ConnectDelegation {
   constructor(private readonly port: {
     threads: ConnectThreadOwner & ConnectActionsPort;
     resources?(): import("./pwf3-resource-rpc").ResourceRpc;
+    operations?(): ConnectOperations;
     /** This owner's live policy for the gateway link, before its wire grants. */
     grant(session: Session): number;
     /** Whether that policy also lets the gateway answer requests. */
@@ -157,6 +160,14 @@ export class ConnectDelegation {
         allows: mask => (principal.grants() & mask) === mask,
       };
       if (method === "collection.read") return await this.read(frame, envelope, signal, session, caller);
+      if (viewerService(method, envelope.get(3)) && typeof method === "string") {
+        const operations = this.port.operations?.();
+        if (!operations) throw refusal(E.ERR_PROFILE_UNSUPPORTED);
+        const result = await operations.request(session, caller, method, envelope.get(3)!, envelope.get(5), signal,
+          Number(envelope.get(2)), imageDestination(this.port.threads, signal));
+        reply(2, fields(result));
+        return true;
+      }
       if (isResourceMethod(method)) {
         const resources = this.port.resources?.();
         if (!resources) throw refusal(E.ERR_PROFILE_UNSUPPORTED);
@@ -232,6 +243,12 @@ export class ConnectDelegation {
       return true;
     };
     const principal = this.admit(session, decodeValue(routeSchema, params.get(5)!));
+    if (principal && params.get(2) === "terminal") {
+      if ((principal.grants() & phoneTerminal) !== phoneTerminal) return refuse(E.ERR_SCOPE_DENIED);
+      const operations = this.port.operations?.();
+      if (!operations) return refuse(E.ERR_PROFILE_UNSUPPORTED);
+      return operations.subscribe(frame, signal, session, principal.caller + "@" + session.peer);
+    }
     if (!principal || params.get(2) !== "thread" || (principal.grants() & 3n) !== 3n) return refuse(E.ERR_SCOPE_DENIED);
     const thread = record(params.get(3));
     const key = JSON.stringify([principal.caller, String(thread.get(2)), String(thread.get(1))]);

@@ -1,6 +1,6 @@
 import { Pwf3CoreFeature, Pwf3ProfileId, WireErrorCode as E, type DetCbor, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import {
-  authorizePwf3Operation, getPwf3Operation, isResourceMethod, PeerRole, route as routeSchema,
+  authorizePwf3Operation, getPwf3Operation, phoneService, PeerRole, route as routeSchema,
   validatePwf3Request, validatePwf3Response, validatePwf3StreamItem,
   type Operation, type Dispatch, type Lookup, type DomainRead, type Receipt,
   type describe, type detail, type history, type latestHistoryWindow,
@@ -108,7 +108,7 @@ function decodeConnect(session: Session, direction: Direction, method: string, p
   const navigationVersion = connectNavigationVersion;
   const resolved = family(method)?.resolve(params, navigationVersion);
   if (!resolved) return failure(E.ERR_INVALID_REQUEST);
-  const scopes = resolved.requiredGrantScopes | (isResourceMethod(method) ? 7n : 0n);
+  const scopes = resolved.requiredGrantScopes | (phoneService(method, params) ?? 0n);
   const code = connect === "phone" ? authorizeNative(session, direction, method, params)
     : session.features & Pwf3CoreFeature.CORE_NATIVE ? undefined : E.ERR_UNSUPPORTED_VERSION;
   if (code) return failure(code);

@@ -583,7 +583,7 @@ class ManagedConnect {
     const runtime = getConnectOwner();
     let name = ownerName();
     const reads = new ConnectReads({
-      resources: () => runtime.phoneResources?.(),
+      resources: () => runtime.phoneResources?.(), operations: () => runtime.phoneOperations?.(),
       ownerName,
       gateway: {
         local: () => runtime.localFederationInstanceId(),

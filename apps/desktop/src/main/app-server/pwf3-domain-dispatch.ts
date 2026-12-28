@@ -25,7 +25,7 @@ export interface OwnerContext extends CommandCaller {
   readonly threadAuthority?: ThreadAuthority;
   /** Recheck the admitted request just before a deferred owner effect. */
   recheck?: () => void;
-  currentAccess?(): {
+  readonly currentAccess?: () => {
     caps: readonly FederationCapability[];
     grants: bigint;
     threadAuthority?: ThreadAuthority;

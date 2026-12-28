@@ -1,6 +1,6 @@
 import { failure } from "@pwragent/federation/pwf3/cbor";
 import { encodeWireError, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
-import { body } from "@pwragent/federation/pwf3-navigation/wire";
+import { body, record, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import type { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import { connectCallVersion } from "@pwragent/federation/pwf3-transport/connect-route";
 import { decodeNativeRequest, decodeNativeResponse } from "@pwragent/federation/pwf3-transport/native-rpc";
@@ -9,6 +9,8 @@ import { fields, type Session } from "@pwragent/federation/pwf3-transport/sessio
 import { WireErrorCode as E, wireRetryable, type DetCbor, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { isResourceMethod, route as routeSchema } from "@pwragent/shared/contracts/pwf3-registry";
+import { phoneTerminal } from "@pwragent/shared/contracts/pwf3-phone";
+import type { ConnectOperations } from "./connect-operations";
 import { deviceCallerNamespace } from "./pwf3-thread-authority";
 
 // Slots are separate from the local reads and counted per owner. A stalled
@@ -27,6 +29,7 @@ export class ConnectRelay {
   constructor(private readonly port: {
     local(): string; threads: ConnectBridge["ownerThreads"];
     resources?(): import("./pwf3-resource-rpc").ResourceRpc | undefined;
+    operations?(): ConnectOperations | undefined;
   }) {}
 
   private live(phone: Session, owner: string) {
@@ -101,6 +104,25 @@ export class ConnectRelay {
         if (live === "denied" || (BigInt(live.grant) & phone.receiveScopes & required) !== required) return E.ERR_SCOPE_DENIED;
         currentGrant = live.currentGrant;
       };
+      if (method === "relay.pty") {
+        const operations = this.port.operations?.();
+        if (!operations) return failure(E.ERR_PROFILE_UNSUPPORTED);
+        const binding = operations.relay(phone, Number(record(params).get(1)), caller, owner.session, () => !currentOwner());
+        let bound = false;
+        try {
+          const result = await owner.call(method, tuple(binding.id), budget, AbortSignal.any([signal, binding.signal]), {
+            destination, path: [phone.peer!, local], effectiveScopeMask: mask, delegatedCaller: caller,
+          });
+          const stale = currentOwner();
+          if (stale || signal.aborted || binding.signal.aborted) return failure(stale ?? E.ERR_CANCELLED);
+          if (!result.ok) return result;
+          if (record(result.value).get(1) !== binding.id) return failure(E.ERR_PROTOCOL_VIOLATION);
+          bound = true;
+          return result;
+        } finally {
+          if (!bound) binding.stop();
+        }
+      }
       const reply: Pwf3IpcResult<DetCbor> = isResourceMethod(method)
         ? await this.port.resources?.()?.forwardPhone(phone, owner.session, call.value, {
           target: destination, path: [phone.peer!], effectiveScopeMask: mask, delegatedCaller: caller,
@@ -143,8 +165,9 @@ export class ConnectRelay {
         localId: local,
         authorize: (session, path, { owner, topic }) => {
           if (session !== phone || path.length !== 1 || path[0] !== phone.peer) return;
-          const target = topic === "thread" && owner !== local ? this.live(phone, owner) : "denied";
-          return { caller, grants: target === "denied" ? 0n : target === "offline" ? 3n : BigInt(target.grant) & 3n };
+          const required = topic === "terminal" ? phoneTerminal : topic === "thread" ? 3n : 0n;
+          const target = required && owner !== local ? this.live(phone, owner) : "denied";
+          return { caller, grants: target === "denied" ? 0n : target === "offline" ? 3n : BigInt(target.grant) & required };
         },
         routes: owner => {
           const target = this.live(phone, owner);

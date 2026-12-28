@@ -58,6 +58,7 @@ export class ConnectBridge {
   }
 
   private readonly peers = new Set<Link>();
+  private readonly byOwner = new Map<string, Set<Link>>();
   private readonly phones = new Set<Session>();
 
   phone = (session: Session) => {
@@ -75,7 +76,8 @@ export class ConnectBridge {
       supportsKnownRev: connectVersion >= 3,
       historyWindow: !!(session.features & Pwf3CoreFeature.CORE_HISTORY_WINDOW),
     });
-    if (!connectVersion || session.signal.aborted) return;
+    const identity = session.peer;
+    if (!connectVersion || !identity || session.signal.aborted) return;
     const link: Link = { session, summaries: reader, threads,
       grant: () => {
         if (session.signal.aborted) return 0;
@@ -83,8 +85,13 @@ export class ConnectBridge {
         return Number((grants & 7n) | phoneOperations(grants, session.features ?? 0n, session.profiles));
       } };
     this.peers.add(link);
+    const links = this.byOwner.get(identity) ?? new Set<Link>();
+    this.byOwner.set(identity, links);
+    links.add(link);
     session.signal.addEventListener("abort", () => {
       this.peers.delete(link);
+      links.delete(link);
+      if (!links.size) this.byOwner.delete(identity);
       this.refresh();
     }, { once: true });
     session.onConnectNarrowed(() => this.refresh());
@@ -111,16 +118,16 @@ export class ConnectBridge {
     return Number((phone.receiveScopes & 15n) | phoneOperations(phone.receiveScopes, phone.features ?? 0n, phone.profiles));
   }
 
-  private threadGrant(link: Link) {
+  private threadGrant(link: Link, current?: number) {
     if (!link.threads || !link.summaries || !supported(link, Pwf3ConnectVersion.threads)) return 0;
-    const grant = link.grant();
+    const grant = current ?? link.grant();
     if ((grant & 7) !== 7 && grant !== 3) return 0;
     return supported(link, connectActionsVersion) ? Number(connectGrants(BigInt(grant))) : grant & 7;
   }
 
   /** The CONNECT version a phone's calls to this owner can use, end to end. */
   ownerVersion(phone: Session, owner: string) {
-    const link = [...this.peers].find(entry => entry.session.peer === owner);
+    const link = this.byOwner.get(owner)?.values().next().value;
     return link ? this.version(phone, link) : 0;
   }
 
@@ -134,10 +141,20 @@ export class ConnectBridge {
   ownerThreads(phone: Session, owner: string): OwnerThreads | "denied" | "offline" {
     const allowed = this.phoneGrant(phone);
     if ((allowed & 3) !== 3) return "denied";
-    const links = [...this.peers].filter(link => link.session.peer === owner);
-    if (!links.length || !this.summaryLinks()?.has(owner)) return "offline";
-    const link = links[0]!;
-    const grant = links.length === 1 ? this.threadGrant(link) & allowed : 0;
+    const links = this.byOwner.get(owner);
+    if (!links) return "offline";
+    // Below capacity a unique eligible link is necessarily listed. Consult
+    // the aggregate only if ambiguity or the 31-owner ceiling can remove it.
+    // Cache identities only, never an authorization decision.
+    if (links.size > 1 || this.byOwner.size > 31) {
+      if (!this.summaryLinks()?.has(owner)) return "offline";
+      if (links.size > 1) return "denied";
+    }
+    const link = links.values().next().value!;
+    if (!link.summaries || !supported(link, 2)) return "offline";
+    const current = link.grant();
+    if ((current & 3) !== 3) return "offline";
+    const grant = this.threadGrant(link, current) & allowed;
     if ((grant & 3) !== 3) return "denied";
     const generation = this.generation;
     return {
@@ -164,7 +181,7 @@ export class ConnectBridge {
 
   // For this computer's own settings. Never send the result to a phone.
   contribution(owner: string): "none" | "update" | "access" | "list" | "open" {
-    const link = [...this.peers].find(entry => entry.session.peer === owner);
+    const link = this.byOwner.get(owner)?.values().next().value;
     if (!link) return "none";
     if (!link.summaries || !supported(link, 2)) return "update";
     if ((link.grant() & 3) !== 3) return "access";

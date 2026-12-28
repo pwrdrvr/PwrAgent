@@ -13,6 +13,7 @@ type Removal = { action: "connect-unlink" } | { action: "connect-revoke"; key: s
   | { action: "connect-permission"; key: string; permission: PhonePermission; allow: false };
 const permissionNames: Record<PhonePermission, string> = {
   attachments: "Attach files to messages",
+  terminal: "Terminal access (run shell commands)",
 };
 type Status = NonNullable<CloudflareSetupStatus["connect"]>;
 type Repair = NonNullable<CloudflareSetupStatus["connectRepair"]>;

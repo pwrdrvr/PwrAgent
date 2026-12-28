@@ -3279,6 +3279,7 @@ export class DesktopFederationRuntime {
 
   readonly connectBridge = new ConnectBridge();
   phoneResources() { return this.application?.resources; }
+  phoneOperations() { return this.application?.operations; }
 
   connectGateway(listenPort: number) {
     if (this.stopping || this.loopbackListenPort() !== listenPort
@@ -9250,6 +9251,9 @@ export class DesktopFederationRuntime {
         "exitCode" in params && typeof params.exitCode === "number" ? params.exitCode : null);
       if (this.application?.navigation(peerId) || this.application?.reader(peerId)) return true;
     }
+    // Paired viewers only have a credit-controlled native stream and an
+    // attached terminal subscription, including while the shell is reaping.
+    if (peerId.startsWith("phone:")) return true;
     try {
       this.sendEnvelopeToTarget(peerId, {
         id: `federation-pty:${randomUUID()}`,

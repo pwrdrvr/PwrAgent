@@ -33,6 +33,7 @@ import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { deliverCommand, prepareCommand, threadCreation } from "@pwragent/federation/pwf3-client/commands";
 import { messageCommand, messageDecision, type Delivery } from "@pwragent/federation/pwf3-client/messages";
+import { terminalOperations } from "@pwragent/federation/pwf3-client/terminal";
 import { CommandError, commandHash, type CommandReceiptStore } from "@pwragent/owner-core/pwf3-command-receipts";
 import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import { canonicalDurableSteerRequest, canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
@@ -487,7 +488,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   }, ingress, desktop.push);
   const filePushEnabled = (viewer: string, caps: readonly FederationCapability[] = capabilities(viewer)) => !!filePush
     && host.permissions().filePush && caps.includes("file_push");
-  const terminals = terminalLeases(host, ingress, () => publisher);
+  const terminalIngress = (viewer: string): Session | undefined =>
+    app.operations.source(viewer) ? app.operations.terminal(viewer) : ingress(viewer);
+  const terminals = terminalLeases(host, terminalIngress, () => publisher);
   // The adapter shares one lease table across commands and asks for
   // threads(viewer) during admission. Scope the lookup to this dispatch
   // across asynchronous receipt handling, including concurrent leases.
@@ -525,7 +528,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       return { state: "completed", outcome: "completed", result: { reactions } };
     };
     terminals.ports.open = async ({ thread, columns, rows, streamId, resumeSessionId, dirId }, { authenticatedOrigin: viewer }) => {
-      const session = ingress(viewer);
+      const session = terminalIngress(viewer);
       if (!session?.peer || !streamId || (!thread && dirId === undefined)) throw new CommandError(E.ERR_INVALID_REQUEST);
       let resolved = thread;
       if (!resolved && dirId !== undefined) {
@@ -538,7 +541,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       const result = await app.openRaw(viewer, {
         ...local(resolved), cols: columns, rows, pwf3StreamId: streamId, resumeSessionId,
       }, session.peer);
-      if (!result.snapshot || session !== ingress(viewer)) throw new CommandError(E.ERR_PEER_DISCONNECTED);
+      if (!result.snapshot || session !== terminalIngress(viewer)) throw new CommandError(E.ERR_PEER_DISCONNECTED);
       const running = result.status !== "exited";
       if (running) terminals.attach(viewer, session, streamId, result.sessionId, result.snapshot);
       const lease = running ? terminals.lease(viewer, result.sessionId, streamId) : terminals.history(viewer, result.sessionId, session);
@@ -550,19 +553,19 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       });
     };
     handlers.writes.ptyReattach = async ({ sessionId }, { streamId, lease, lastOutputSeq }, { authenticatedOrigin: viewer }) => {
-      const session = ingress(viewer);
+      const session = terminalIngress(viewer);
       if (!session?.peer || (lease && !terminals.ports.owns(viewer, sessionId, lease))) throw new CommandError(E.ERR_SCOPE_DENIED);
       // A surviving process has no live lease on a new connection. Only
       // snapshot(viewer, id) can prove ownership and install a new writer.
       const result = await app.openRaw(viewer, { sessionId, pwf3StreamId: streamId }, session.peer);
-      if (!result.snapshot || session !== ingress(viewer) || result.sessionId !== sessionId) throw new CommandError(E.ERR_PEER_DISCONNECTED);
+      if (!result.snapshot || session !== terminalIngress(viewer) || result.sessionId !== sessionId) throw new CommandError(E.ERR_PEER_DISCONNECTED);
       const { cols, rows, data, pendingEscape, seq, timestamp, truncated } = result.snapshot;
       const { screen, clipped } = terminalScreen(data, pendingEscape);
       if (result.status === "running") terminals.attach(viewer, session, streamId, sessionId, result.snapshot);
       const next = result.status === "running" ? terminals.lease(viewer, sessionId, streamId) : terminals.history(viewer, sessionId, session);
       if (!next) throw new CommandError(E.ERR_PEER_DISCONNECTED);
       return { state: "completed", outcome: "completed", result: {
-        session: omitUndefinedFields({ sessionId, lease: next, columns: cols, rows, outputSeq: BigInt(seq), cwd: result.cwd,
+        session: omitUndefinedFields({ sessionId, lease: next, columns: cols, rows, thread: result.thread, outputSeq: BigInt(seq), cwd: result.cwd,
           shell: result.shell, status: result.status, foregroundCommand: result.foregroundCommand }),
         screen, reset: lastOutputSeq !== BigInt(seq), timestamp, truncated: clipped || truncated, ...(pendingEscape !== undefined && { pendingEscape }),
       } };
@@ -585,7 +588,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         return omitUndefinedFields({ items: [], nextCursor, inventory: { supported, terminals: items } });
       }
       if (selector.thread) {
-        const session = ingress(viewer);
+        const session = terminalIngress(viewer);
         const service = host.pty();
         if (!session || !service) throw new CommandError(E.ERR_PEER_DISCONNECTED);
         const thread = local(selector.thread);
@@ -596,7 +599,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           if (summary.threadKey !== thread.backend + ":" + thread.threadId) throw new CommandError(E.ERR_SCOPE_DENIED);
           const { sessionId, createdAt, shell, cwd, status, panelHidden, exitCode, pid, name } = summary;
           const { snapshot } = service.describe(viewer, { sessionId });
-          if (!snapshot || session !== ingress(viewer)) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+          if (!snapshot || session !== terminalIngress(viewer)) throw new CommandError(E.ERR_CURSOR_EXPIRED);
           const lease = terminals.current(viewer, sessionId) ?? terminals.history(viewer, sessionId, session);
           items.push(omitUndefinedFields({ thread, sessionId, lease, createdAt, shell, cwd, status, panelHidden,
             exitCode: exitCode ?? undefined, ...(exitCode === null && { unknownExit: true as const }), pid, name, columns: snapshot.cols, rows: snapshot.rows, outputSeq: BigInt(snapshot.seq) }));
@@ -925,7 +928,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
             throw new CommandError(E.ERR_LINK_ORIGIN_FENCED);
           }
         }
-        return host.full(viewer) && !routing.revoked(viewer);
+        return app.operations.source(viewer) ? app.operations.authorized(context) : host.full(viewer) && !routing.revoked(viewer);
       },
     });
   }
@@ -1051,8 +1054,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     },
     consumedPty(viewer, session, streamId, sessionId, bytes) {
       const lease = terminals.lease(viewer, sessionId, streamId);
-      if (!lease || !session.peerRole || session !== ingress(viewer) || !host.permissions().remoteShells
-        || !capabilities(viewer).includes("remote_pty") || !(session.receiveScopes & Pwf3GrantScope.SCOPE_PTY_OPERATE)) return;
+      if (!lease || !session.peerRole || session !== terminalIngress(viewer) || !host.permissions().remoteShells
+        || (!app.operations.terminal(viewer) && !capabilities(viewer).includes("remote_pty")) || !(session.receiveScopes & Pwf3GrantScope.SCOPE_PTY_OPERATE)) return;
       get();
       acknowledge({ sessionId, lease, streamId, bytes }, {
         authenticatedOrigin: viewer, role: session.peerRole, grants: session.receiveScopes & Pwf3GrantScope.SCOPE_PTY_OPERATE,
@@ -1164,7 +1167,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     },
     server: {
       register(viewer, target, source) {
-        const unregister = app.subscriptions.register(viewer, target, {
+        const actor = app.operations.source(viewer);
+        const register = actor ? actor.server.register.bind(actor.server) : app.subscriptions.register;
+        const unregister = register(actor?.caller ?? viewer, target, {
           get current() { return source.current; },
           authorized: source.authorized?.bind(source),
           follow(after, abort, ack, deliver, expired) {
@@ -1217,7 +1222,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       },
     },
     authorized(viewer, target) {
-      const caps = capabilities(viewer);
+      const caps: readonly FederationCapability[] = app.operations.terminal(viewer) ? ["remote_pty"] : capabilities(viewer);
       switch (target.topic) {
         case "owner": {
           if (!caps.includes("thread_navigation") || target.scope.owner !== owner || !host.full(viewer)) return false;
@@ -1421,24 +1426,18 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           const lease = catalog.get(key(sessionId));
           return live ?? (!liveOnly && lease && { lease });
         }
+        const control = terminalOperations(client, code => new CommandError(code));
         return app.remotePty(peer, () => ({
           async open({ backend, threadId, cols, rows, pwf3StreamId, resumeSessionId }) {
             if (!pwf3StreamId) throw new CommandError(E.ERR_PEER_DISCONNECTED);
-            const receipt = await client.command({
-              ...admission(client), tag: "pty.open", target: { owner: peer },
-              typedInput: { thread: { backend, threadId }, columns: cols, rows, streamId: pwf3StreamId,
-                ...(resumeSessionId !== undefined && { resumeSessionId }) },
+            const terminal = await control.open({
+              thread: { backend, threadId }, columns: cols, rows, streamId: pwf3StreamId,
+              ...(resumeSessionId !== undefined && { resumeSessionId }),
             });
-            if (receipt.tag !== "pty.open" || receipt.outcome !== "completed" || !receipt.result) {
-              throw new Error(`Terminal open was not confirmed (${receipt.state}, ${receipt.outcome ?? "pending"}).`);
-            }
-            remember(receipt.result);
-            const { sessionId, lease, cwd, shell, foregroundCommand, status } = receipt.result;
-            const { session, screen, timestamp, truncated, pendingEscape } = await client.read({
-              tag: "pty.snapshot", selector: { sessionId, lease, lastOutputSeq: 0n },
-            });
-            if (cwd === undefined || shell === undefined || timestamp === undefined || truncated === undefined
-              || session.sessionId !== sessionId || session.lease !== lease || session.outputSeq > Number.MAX_SAFE_INTEGER) {
+            remember(terminal);
+            const { sessionId, cwd, shell, foregroundCommand, status } = terminal;
+            const { session, screen, timestamp, truncated, pendingEscape } = await control.snapshot(terminal);
+            if (cwd === undefined || shell === undefined || timestamp === undefined || truncated === undefined) {
               throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
             }
             if (status === "running") trackViewerTerminal(client, sessionId, session.lease);
@@ -1449,12 +1448,11 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
             } };
           },
           async list(thread) {
-            const result = await client.read({ tag: "pty.list", selector: { thread } });
-            if (result.nextCursor) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
-            return result.items.map(item => {
+            return (await control.list(thread)).map(item => {
               const { sessionId, shell, cwd, status, name, pid, panelHidden, createdAt, exitCode } = item;
-              if (shell === undefined || cwd === undefined || createdAt === undefined || panelHidden === undefined
-                || item.thread?.threadId !== thread.threadId || item.thread.backend !== thread.backend) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+              if (shell === undefined || cwd === undefined || createdAt === undefined || panelHidden === undefined) {
+                throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+              }
               remember(item);
               return omitUndefinedFields({ sessionId, shell, cwd, status, name, pid, panelHidden, createdAt, exitCode: item.unknownExit ? null : exitCode,
                 threadKey: thread.backend + ":" + thread.threadId });
@@ -1465,25 +1463,16 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
               if (!pwf3StreamId) {
                 const terminal = await binding(sessionId, true);
                 if (!terminal) throw new CommandError(E.ERR_PEER_DISCONNECTED);
-                return client.read({ tag: "pty.snapshot", selector: { sessionId, lease: terminal.lease, lastOutputSeq: 0n } });
+                return control.snapshot({ sessionId, lease: terminal.lease });
               }
-              // The owner proves ownership from the viewer and session id.
-              // Looking up a lease would list every terminal once per
-              // reattach, and it can be replaced before the owner checks it.
-              const receipt = await client.command({
-                ...admission(client), tag: "pty.reattach", target: { sessionId },
-                typedInput: { streamId: pwf3StreamId, lastOutputSeq: 0n },
-              });
-              if (receipt.tag !== "pty.reattach" || receipt.outcome !== "completed" || !receipt.result) {
-                throw new Error("Terminal reattachment was not confirmed.");
-              }
-              return receipt.result;
+              return control.reattach(sessionId, pwf3StreamId);
             };
             const { session, screen, timestamp, truncated, pendingEscape } = await capture();
             remember(session);
             const { cwd, shell, foregroundCommand, status } = session;
-            if (cwd === undefined || shell === undefined || timestamp === undefined || truncated === undefined
-              || session.sessionId !== sessionId || session.outputSeq > Number.MAX_SAFE_INTEGER) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+            if (cwd === undefined || shell === undefined || timestamp === undefined || truncated === undefined) {
+              throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+            }
             if (status === "running") trackViewerTerminal(client, sessionId, session.lease);
             else untrackViewerTerminal(peer, sessionId);
             return { sessionId, cwd, shell, foregroundCommand, status, snapshot: {
@@ -1502,11 +1491,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           async close({ sessionId, retainHistory }) {
             const terminal = await binding(sessionId);
             if (!terminal) throw new CommandError(E.ERR_RESOURCE_NOT_FOUND);
-            const result = await client.command({
-              ...admission(client), tag: "pty.close", target: { sessionId },
-              typedInput: { lease: terminal.lease, ...(retainHistory !== undefined && { retainHistory }) },
-            });
-            if (result.outcome !== "completed") throw new Error("Terminal close was not confirmed.");
+            await control.close({ sessionId, lease: terminal.lease }, retainHistory);
             untrackViewerTerminal(peer, sessionId);
           },
           async input() { throw new CommandError(E.ERR_PEER_DISCONNECTED); },

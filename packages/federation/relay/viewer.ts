@@ -4,14 +4,18 @@ import {
   type DetCbor,
 } from "@pwragent/shared/contracts/pwf3";
 import {
-  commands, commandSchemas, connectImagePiece, connectImageScopes, connectImageType, dispatchKeys, isResourceMethod, lookupKeys, turnKeys,
+  commands, commandSchemas, connectImagePiece, connectImageScopes, connectImageType, dispatchKeys, getPwf3Operation, isResourceMethod, lookupKeys, phoneService, turnKeys,
   replayCursor, replayDecision, reset, sessionRole,
-  turnCommand, validatePwf3Request, validatePwf3Response, validatePwf3StreamItem, type ConnectImageType, type ReplayCursor,
+  turnCommand, validatePwf3Request, validatePwf3Response, validatePwf3StreamItem, type ConnectImageType, type DomainRead, type ReplayCursor,
 } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
-import { phoneExtras, phoneOperations, phoneScope, phoneUpload } from "@pwragent/shared/contracts/pwf3-phone";
+import { phoneExtras, phoneOperations, phoneScope, phoneTerminal, phoneUpload } from "@pwragent/shared/contracts/pwf3-phone";
 import { backend as nativeBackend } from "@pwragent/shared/contracts/pwf3-navigation-fields";
 import { deliverCommand, prepareCommand, threadCreation, type CommandAnswer, type Foreground } from "../src/pwf3-client/commands";
+import type { QueryResult, ViewerOperations } from "../src/pwf3-client/operations";
+import { terminalOperations } from "../src/pwf3-client/terminal";
+import { ViewerTerminals } from "../src/pwf3-client/terminal-streams";
+import { ViewerInterests } from "../src/pwf3-client/interests";
 import { ViewerBulk } from "../src/pwf3-client/bulk";
 import { references, turnAttachments } from "../src/pwf3-client/turn-attachments";
 import type { Asset } from "../src/pwf3-client/resources";
@@ -371,6 +375,48 @@ async function commandAnswer(viewer: TurnReader, method: TurnMethod, params: Fie
   }
 }
 
+/** Project the registry onto one verified device / destination. Transport
+ * policy lives here so individual features cannot resend an uncertain effect. */
+function viewerOperations(viewer: {
+  services: number;
+  read(method: string, params: Fields, owner?: string, cancel?: AbortSignal): Promise<Fields>;
+}, local: string, remote?: string): ViewerOperations {
+  const peer = remote ?? local;
+  const request = (method: string, tag: string, value: unknown) => {
+    const operation = getPwf3Operation(method, tag);
+    if (!operation) throw new ReadError(WireErrorCode.ERR_PROFILE_UNSUPPORTED);
+    const params = fields(encodeValue(operation.requestSchema, value));
+    const required = phoneService(method, params);
+    if (!required || (BigInt(viewer.services) & required) !== (required & phoneExtras)) throw new ReadError(WireErrorCode.ERR_SCOPE_DENIED);
+    return { params, operation };
+  };
+  return {
+    peer,
+    async read<Q extends DomainRead>(query: Q, signal?: AbortSignal): Promise<QueryResult<Q["tag"]>> {
+      const { params, operation } = request("domain.read", query.tag, query);
+      const result = await viewer.read("domain.read", params, remote, signal);
+      return decodeValue(operation.responseSchema, result) as QueryResult<Q["tag"]>;
+    },
+    async command(input, signal = new AbortController().signal) {
+      if (input.owner !== peer) throw new ReadError(WireErrorCode.ERR_SCOPE_DENIED);
+      const command = await prepareCommand(input);
+      const { params } = request("command.dispatch", command.tag, command);
+      const reader: TurnReader = { read: (method, packet) => viewer.read(method, packet, remote, signal) };
+      const deadline = performance.now() + 60000;
+      signal.throwIfAborted();
+      const answer = await deliverCommand(command, {
+        dispatch: () => commandAnswer(reader, "command.dispatch", params),
+        receipt: key => commandAnswer(reader, "command.receipt", request("command.receipt", key.tag, key).params),
+      }, {
+        kind: "deadline", long: true, signal, remaining: () => deadline - performance.now(),
+        pause: ms => new Promise(resolve => setTimeout(resolve, ms)),
+      });
+      if (!answer.ok) throw new ReadError(answer.error.code, answer.error.message, answer.error.retryable && !answer.uncertain);
+      return answer.value;
+    },
+  };
+}
+
 /** The first call must use the selected connection. Only receipt reads may cross a reconnect. */
 export async function startViewerThread(
   connection: { selected: TurnReader; current(): TurnReader | undefined; remote?: string },
@@ -488,7 +534,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
   const base = Number(Pwf3CoreFeature.CORE_NATIVE | Pwf3CoreFeature.CORE_RPC_CANCEL);
   const direct = Number(Pwf3CoreFeature.CORE_CARRIER_UPGRADE);
   const features = base | ("sign" in identity && identity.socket.direct ? direct : 0)
-    | ("sign" in identity && !identity.pairingNonce ? Number(Pwf3CoreFeature.CORE_HISTORY_WINDOW | Pwf3CoreFeature.CORE_PHONE_OPERATIONS) : 0);
+    | ("sign" in identity && !identity.pairingNonce ? Number(Pwf3CoreFeature.CORE_HISTORY_WINDOW | Pwf3CoreFeature.CORE_PHONE_OPERATIONS | Pwf3CoreFeature.CORE_STREAM_RELAY) : 0);
   const paired = "sign" in identity && !identity.pairingNonce;
   const scopes = paired ? Number(15n | phoneExtras) : "sign" in identity ? 15 : 3;
   const offeredThreads = paired ? 2 : 1;
@@ -499,9 +545,10 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
   const offeredTodos = "sign" in identity ? 1 : 0;
   // A thread of the paired computer needs CONNECT too, to open its localhost links.
   const gateway = "sign" in identity && !identity.pairingNonce ? PWF3_CONNECT_PHONE_VERSION : 0;
-  const profiles = (navigation: number, todosVer: number, routes: number, threads: number) => {
+  const profiles = (navigation: number, todosVer: number, routes: number, threads: number, terminal: number) => {
     const entries: [number, number][] = [[Profile.NAVIGATION, navigation], [Profile.THREADS_CORE, threads]];
     if (todosVer) entries.push([Profile.THREAD_TODOS, todosVer]);
+    if (terminal) entries.push([Profile.REALTIME_PTY, terminal]);
     if (routes) entries.push([Profile.CONNECT, routes]);
     const bytes = new Uint8Array(2 + entries.length * 4);
     bytes[1] = entries.length;
@@ -515,6 +562,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
   };
   const request: Fields = new Map([[Profile.NAVIGATION, offered], [Profile.THREADS_CORE, offeredThreads]]);
   if (offeredTodos) request.set(Profile.THREAD_TODOS, offeredTodos);
+  if (paired) request.set(Profile.REALTIME_PTY, 1);
   if (gateway) request.set(Profile.CONNECT, gateway);
   return {
     init: encodeBytes(tuple(3, pub, nonce, features, request, scopes)),
@@ -529,7 +577,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
       const serverNonce = binary(msg.get(3), 32);
       const sealed = binary(msg.get(5));
       const th = await digest(join("PWF3-transcript-v3\0", Uint8Array.of(3), pub, nonce, u64(features),
-        profiles(offered, offeredTodos, gateway, offeredThreads), u64(scopes), remote, serverNonce, u64(chosen)));
+        profiles(offered, offeredTodos, gateway, offeredThreads, Number(paired)), u64(scopes), remote, serverNonce, u64(chosen)));
       const server = await subtle.importKey("raw", remote, "X25519", false, []);
       const secret = await subtle.deriveBits({ name: "X25519", public: server }, ephemeral.privateKey, 256);
       const ikm = await subtle.importKey("raw", secret, "HKDF", false, ["deriveKey", "deriveBits"]);
@@ -553,14 +601,16 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
       check(typeof routes === "number" && Number.isInteger(routes) && routes >= 0 && routes <= gateway);
       const threads = selected.get(Profile.THREADS_CORE);
       check(threads === 1 || (offeredThreads === 2 && threads === 2));
+      const terminal = selected.get(Profile.REALTIME_PTY) ?? 0;
+      check(terminal === 0 || (paired && terminal === 1));
       const granted = auth.get(4);
       check(typeof granted === "number" && Number.isInteger(granted) && granted > 0
         && (granted & ~scopes) === 0 && (granted & 3) === 3);
       check(auth.size === 5 && auth.get(1) === host.id && base64url(key) === host.key
-        && selected.size === 2 + (todos ? 1 : 0) + (routes ? 1 : 0));
+        && selected.size === 2 + (todos ? 1 : 0) + (routes ? 1 : 0) + terminal);
       const pin = await subtle.importKey("raw", key, "Ed25519", false, ["verify"]);
       check(await subtle.verify("Ed25519", pin, binary(auth.get(5), 64),
-        join("PWF3-handshake-server-v3\0", th, lp(host.id), key, profiles(navigation, todos, routes, threads), u64(granted))));
+        join("PWF3-handshake-server-v3\0", th, lp(host.id), key, profiles(navigation, todos, routes, threads, terminal), u64(granted))));
       const full = await digest(join(th, sealed));
       const device = "sign" in identity ? identity.key : await raw(identity.publicKey);
       const id = "sign" in identity && identity.pairingNonce
@@ -573,7 +623,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
       return {
         finish: encodeBytes(tuple(new Uint8Array(finish))),
         scopes: granted, navigation, todos, routes,
-        services: Number(phoneOperations(BigInt(granted), BigInt(chosen), new Map([[Profile.THREADS_CORE, threads], [Profile.CONNECT, routes]]))),
+        services: Number(phoneOperations(BigInt(granted), BigInt(chosen), new Map([[Profile.THREADS_CORE, threads], [Profile.REALTIME_PTY, terminal], [Profile.CONNECT, routes]]))),
         direct: (chosen & direct) !== 0, features: BigInt(chosen),
         tx: await application("app-c2s", "encrypt"), rx: await application("app-s2c", "decrypt"),
       };
@@ -662,7 +712,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   signal.throwIfAborted();
   const caller = "sign" in pair ? "device-" + base64url(pair.key) : undefined;
   const ws: ViewerSocket = "sign" in pair ? pair.socket : browserSocket(host.hostname);
-  let subscription = 0;
+  let lastSubscription = 0, subscription = 0;
+  const nextFeed = () => subscription = ++lastSubscription;
   let feed: Fields | undefined;
   let acknowledged = false;
   let applied: ReplayCursor | undefined;
@@ -698,6 +749,15 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     }, wait);
   }
   const bulk = new ViewerBulk((type, id, payload, current) => send(5, type, id, payload, current));
+  const interests = new ViewerInterests({
+    next: () => ++lastSubscription, features: () => keys?.features ?? 0n,
+    send: (type, body) => { if (!stopped) send(3, type, 0, body); },
+  });
+  const terminals = new ViewerTerminals({
+    interests, error: code => new ReadError(code),
+    send: (type, id, bytes, valid) => { if (!stopped) send(4, type, id, bytes, valid); },
+    credit: (id, size) => { if (!stopped) send(1, 6, 0, tuple(4, id, size)); },
+  });
   function close() { stop(); }
   function stop(refusal?: ReadError) {
     if (stopped) return;
@@ -705,6 +765,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     currentPage = appendText = feed = undefined;
     keys = undefined;
     bulk.revoke();
+    terminals.narrow(true);
+    interests.narrow(0n, true);
     signal.removeEventListener("abort", close);
     ws.removeEventListener("open", open);
     ws.removeEventListener("message", message);
@@ -831,6 +893,10 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       return;
     }
     if (lane === 4) {
+      if (id >= 0x40000000 && (type === 1 || type === 6) && (keys.services & Number(phoneScope.terminal))) {
+        terminals.receive(id, type, frame.subarray(16));
+        return;
+      }
       check(type === Pwf3FrameType.RealtimeIo.CONNECT && id === 1 && keys.routes && "sign" in pair);
       // Builds 1.6.32 to 1.6.35 still offer the retired private circuits.
       send(1, 6, 0, tuple(lane, id, length));
@@ -851,6 +917,9 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         return;
       }
       check(id === 0 && (type === 3 || type === 6 || type === 10));
+      if (type === Pwf3FrameType.Control.WINDOW_UPDATE && body.get(1) === 4) {
+        terminals.credit(Number(body.get(2)), Number(body.get(3)));
+      }
       if (type === 10) {
         const next = body.get(1);
         check(typeof next === "number" && Number.isInteger(next) && next >= 0
@@ -860,6 +929,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
           // reductions require disconnecting, independently of feed events.
           keys.scopes = next;
           if ((BigInt(next) & phoneUpload) !== phoneUpload) bulk.revoke();
+          if ((BigInt(next) & phoneTerminal) !== phoneTerminal) terminals.narrow();
+          interests.narrow(BigInt(next));
           grantReduced?.(next, close);
         }
       }
@@ -868,7 +939,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     }
     if (lane === 3) {
       const subId = body.get(1);
-      check(id === 0 && typeof subId === "number" && subId > 0 && subId <= subscription);
+      check(id === 0 && typeof subId === "number" && subId > 0 && subId <= lastSubscription);
+      interests.receive(subId, type, body);
       // A closed feed's last update may cross the replacement SUB_OPEN.
       if (feed && subId === subscription) {
         const method = feed.get(2) === "thread" ? "thread.subscribe" : "events.subscribe";
@@ -1024,7 +1096,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     },
     followDashboard(cursor: Fields, listener: DashboardListener) {
       check(!stopped && !!keys && keys.routes >= 3 && keys.navigation >= 3 && (keys.scopes & 3) === 3 && !feed);
-      const request = tuple(++subscription, "dashboard", tuple("gateway", "summary"), cursor);
+      const request = tuple(nextFeed(), "dashboard", tuple("gateway", "summary"), cursor);
       validatePwf3Request("events.subscribe", request);
       feed = request;
       acknowledged = false;
@@ -1033,6 +1105,30 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       send(3, 2, 0, feed);
     },
     get scopes() { return keys?.scopes ?? 0; },
+    terminals(remote?: string) {
+      if (!(this.services & Number(phoneScope.terminal)) || !caller || (remote && !this.routing)) {
+        throw new ReadError(WireErrorCode.ERR_SCOPE_DENIED);
+      }
+      const client = this.operations(remote);
+      const control = terminalOperations(client, code => new ReadError(code));
+      const reserve = async (id: number, signal: AbortSignal) => {
+        const answer = await this.read("relay.pty", tuple(id), remote, signal);
+        const ownerId = answer.get(1);
+        check(typeof ownerId === "number" && ownerId >= 0x40000000 && (remote || ownerId === id));
+        return ownerId;
+      };
+      const route = remote ? { destination: remote, path: [caller], effectiveScopeMask: phoneTerminal } : undefined;
+      return {
+        list: control.list, close: control.close,
+        attach(thread: Parameters<ViewerTerminals["attach"]>[1], size: Parameters<ViewerTerminals["attach"]>[2],
+          sink: Parameters<ViewerTerminals["attach"]>[3], signal: AbortSignal) {
+          return terminals.attach(client, thread, size, sink, signal, { route, reserve });
+        },
+      };
+    },
+    operations(remote?: string): ViewerOperations {
+      return viewerOperations(this, host.id, remote);
+    },
     get services() { return keys && !stopped && (keys.scopes & 7) === 7 ? keys.services & keys.scopes : 0; },
     async readWindow(cache: ViewerHistory, target: { id: string; backend: string; remote?: string }, before: string | undefined,
       access: () => number, saved?: readonly SavedText[], focus?: HistoryFocus): Promise<VerifiedWindow> {
@@ -1064,7 +1160,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
           applied = page.snapshot;
           currentPage = page;
           appendText = undefined;
-          feed = tuple(++subscription, "thread", encodeValue(windowThread, thread), encodeValue(replayCursor, applied),
+          feed = tuple(nextFeed(), "thread", encodeValue(windowThread, thread), encodeValue(replayCursor, applied),
             remote ? tuple(remote, [caller], 3) : undefined);
           acknowledged = false;
           send(3, 2, 0, feed);
@@ -1223,10 +1319,12 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         // may wait there for 8 seconds, then send 128 KB over a slow network.
         const inbox = method === "connect.inbox";
         const resource = isResourceMethod(method);
+        const service = phoneService(method, params);
+        if (service && !resource) check((BigInt(this.services) & service) === (service & phoneExtras));
         const attachment = dispatch && tag === "turn.start" && fields(params.get(dispatchKeys.typedInput)).has(turnKeys.resources);
         const deadline = (dispatch && "sign" in pair) || link || image || inbox || voice || resource ? 30000 : 10000;
         // Another owner can stall on any call. That never ends this session.
-        const phoneRpc = "sign" in pair && (method === "collection.read" || history || method === "thread.window" || dispatch || link || image || inbox || voice || resource || !!owner
+        const phoneRpc = "sign" in pair && (method === "collection.read" || history || method === "thread.window" || dispatch || link || image || inbox || voice || resource || !!service || !!owner
           || tag === "thread.create");
         // Session can abort a read or command silently at its deadline. Allow an error
         // to cross the wire, then cancel just this RPC and probe liveness
@@ -1269,7 +1367,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
               // Subscribe to exactly the snapshot we received. A missed
               // change between read and subscription forces an explicit reset.
               if (feed) send(3, 4, 0, tuple(subscription));
-              feed = tuple(++subscription, history ? "thread" : "collection",
+              feed = tuple(nextFeed(), history ? "thread" : "collection",
                 history ? params.get(1) : params, reply.get(history ? 4 : 3), via(3));
               acknowledged = false;
               send(3, 2, 0, feed);
@@ -1278,7 +1376,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
           } catch (cause) { reject(cause); close(); }
         });
         try { send(2, 1, id, tuple(method, deadline, params, dispatch ? params.get(dispatchKeys.requestId) : undefined,
-          via(resource || attachment ? Number(phoneUpload)
+          via(service ? Number(service) : resource || attachment ? Number(phoneUpload)
             : image ? Number(connectImageScopes(params)) : inbox ? 15 : !command ? 3 : tag === "turn.start" ? 7 : 15))); } catch { close(); }
       });
     },

@@ -407,7 +407,7 @@ async function terminalSnapshot(d: DesktopPlatformServices, viewer: string, sess
   const outputSeq = BigInt(seq);
   const { screen, clipped } = terminalScreen(data, pendingEscape);
   return {
-    session: omitUndefinedFields({ sessionId, lease, columns: cols, rows, outputSeq, cwd: result.cwd,
+    session: omitUndefinedFields({ sessionId, lease, columns: cols, rows, thread: result.thread, outputSeq, cwd: result.cwd,
       shell: result.shell, foregroundCommand: result.foregroundCommand, status: result.status }),
     screen, reset: last !== outputSeq, timestamp, truncated: clipped || truncated, ...(pendingEscape !== undefined && { pendingEscape }),
   };

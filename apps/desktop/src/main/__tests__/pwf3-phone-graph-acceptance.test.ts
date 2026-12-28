@@ -43,7 +43,7 @@ describe("shipping phone graph (separate from full graph contract client)", () =
         { repository: "repo", pr: 1 }, { expectedHead: "head", expectedBase: "base", strategy: "squash" }),
       ui: "to-do action is a separate operation", route: "unsupported" },
       { name: "PTY", method: "command.dispatch", input: command("pty.open", { owner }, { columns: 80, rows: 24 }),
-        ui: "no terminal screen", route: "unsupported" },
+        ui: "explicit terminal access required", route: "scope 7 cannot open" },
       { name: "generic TCP", method: "command.dispatch", input: command("tcp.open", { serviceId: "service" },
         { lease: "lease", streamId: 1, port: 8080, expiresAtMs: 1000n }),
       ui: "no arbitrary TCP UI", route: "unsupported" },
