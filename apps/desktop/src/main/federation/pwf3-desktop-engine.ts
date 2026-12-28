@@ -31,7 +31,8 @@ import type { QueryResult } from "../app-server/pwf3-domain-dispatch";
 import { FederationServices } from "./federation-services";
 import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
-import { CommandError, commandHash, endedUncertain, type CommandReceiptStore } from "@pwragent/owner-core/pwf3-command-receipts";
+import { deliverCommand, prepareCommand, threadCreation } from "@pwragent/federation/pwf3-client/commands";
+import { CommandError, commandHash, type CommandReceiptStore } from "@pwragent/owner-core/pwf3-command-receipts";
 import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import { canonicalDurableSteerRequest, canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
 import {
@@ -2146,65 +2147,26 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
       const started = performance.now();
       const deadline = AbortSignal.timeout(budget);
       const active = signal ? AbortSignal.any([signal, deadline]) : deadline;
-      // Hash, dispatch and recover the same payload even if the caller edits
-      // its nested command fields while the digest is pending.
-      const request = structuredClone(input);
-      if (request.owner !== peer) throw new CommandError(E.ERR_SCOPE_DENIED);
-      const access = requestedAccess(request);
+      if (input.owner !== peer) throw new CommandError(E.ERR_SCOPE_DENIED);
+      const access = requestedAccess(input);
       assertAccessSupported(access);
-      // THREADS_CORE v3 uses the V1 inbox hash, verified over reconstructed
-      // bytes at the owner. Transient resource handles never enter identity.
-      const payloadHash = request.tag === "turn.start" && request.target.durableFiles && request.typedInput.durableFiles
-        ? request.payloadHash : await commandHash(request, encodeCbor);
+      const request = await prepareCommand(input);
       // A synchronous route check must not yield again before selecting the dispatch path.
       const preparation = beforeDispatch?.();
       if (preparation) await preparation;
       if (!domains()) throw new CommandError(E.ERR_PEER_DISCONNECTED);
       const abortCode = () => active.reason?.name === "TimeoutError" ? E.ERR_DEADLINE_EXCEEDED : E.ERR_CANCELLED;
       if (active.aborted) throw new CommandError(abortCode());
-      const result = await domain.dispatch({ ...request, payloadHash }, budget, active);
+      const result = await deliverCommand(request, {
+        dispatch: command => domain.dispatch(command, budget, active),
+        receipt: (key, ms) => domains()?.receipt(key, ms, active),
+      }, {
+        kind: "deadline", long, signal: active, remaining: () => budget - (performance.now() - started),
+        pause: ms => waitForReceipt(ms, undefined, { signal: active }),
+      });
       if (result.ok) return result.value;
-      // Any code can hide finished work: an older owner refuses its own reply
-      // after the effect. Recover by identity only. A refusal before admission
-      // leaves no receipt, so a matching one means that the owner took the work.
-      let admitted = false;
-      const { owner, tag, target, requestId, callerScope } = request;
-      const identity = { owner, tag, target, requestId, ...(callerScope && { callerScope }) } as Lookup;
-      for (let delay = 100; !active.aborted; delay = Math.min(delay * 2, 2000)) {
-        const remaining = Math.floor(budget - (performance.now() - started));
-        if (remaining <= 0) break;
-        const found = await app.domain(peer)?.receipt(identity, Math.min(5000, remaining), active);
-        if (!found?.ok) {
-          // A reply that could not be read can have a receipt that cannot be
-          // read either. Only a missing receipt proves that nothing ran.
-          admitted ||= replyCodes.has(result.error.code) && found?.error.code !== E.ERR_RESOURCE_NOT_FOUND;
-          break;
-        }
-        if (!Buffer.from(payloadHash).equals(found.value.payloadHash)) break;
-        const { state, result: value, queueEntryId } = found.value;
-        // The owner can still be starting it. Calling that a failure invites
-        // the operator to send the same message twice.
-        const running = state === "dispatching" || (state === "accepted" && !value && !queueEntryId);
-        if (long ? state === "completed" || value || endedUncertain(found.value) : !running) return found.value;
-        admitted = true;
-        // A running receipt is not a final answer. Follow it only when the
-        // reply was lost. Otherwise the owner has already stopped answering.
-        if (!result.error.retryable) break;
-        try {
-          await waitForReceipt(delay, undefined, { signal: active });
-        } catch (error) {
-          if (!active.aborted) throw error;
-          break;
-        }
-      }
-      // Wire retryability applies to recovery reads. A lost dispatch
-      // response without matching evidence is not permission to repeat it.
-      // A local deadline (including time spent staging) aborts the same
-      // RPC signal as explicit cancellation. Only the latter is cancelled.
-      const error = active.aborted ? { code: abortCode(), retryable: false } : result.error;
-      const { code } = error;
-      if (admitted || code === E.ERR_PEER_DISCONNECTED || code === E.ERR_PEER_OFFLINE || code === E.ERR_DEADLINE_EXCEEDED
-        || code === E.ERR_INTERNAL || code === E.ERR_STORAGE_IO || code === E.ERR_BACKEND_UNAVAILABLE) {
+      const { error } = result, { code } = error;
+      if (result.uncertain) {
         throw Object.assign(new Error("PWF3 command outcome unknown (" + code + "). Check the original receipt before retrying."), {
           code, requestId: request.requestId, uncertain: true, retryable: false,
         });
@@ -2426,7 +2388,7 @@ function wireWorkspaceQuery(query: Parameters<Backend["getNavigationQueryPage"]>
   return query;
 }
 
-const replyCodes: ReadonlySet<E> = new Set([E.ERR_INVALID_REQUEST, E.ERR_ITEM_TOO_LARGE, E.ERR_FRAME_TOO_LARGE]);
+
 
 // A window echoes the mode of its last-read row with every reply. The owner
 // stores an explicit mode on the thread, so a stale window could change it. An
@@ -3396,10 +3358,9 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.startThread(request);
     const { directoryKey, ...settings } = pickFederatedStartThreadIngress(request);
-    const receipt = await client.command({
-      ...admission(client), tag: "thread.create", target: { owner: client.peer },
-      typedInput: { ...settings, ...(directoryKey !== undefined && { projectKey: directoryKey }) },
-    }, AbortSignal.timeout(600000));
+    const receipt = await client.command(threadCreation(admission(client), {
+      ...settings, ...(directoryKey !== undefined && { projectKey: directoryKey }),
+    }), AbortSignal.timeout(600000));
     if (receipt.tag !== "thread.create" || receipt.outcome !== "completed" || !receipt.result) {
       throw unconfirmedCreation("Thread creation was not confirmed.", receipt);
     }

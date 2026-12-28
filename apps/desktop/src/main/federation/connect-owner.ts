@@ -13,6 +13,7 @@ import {
 } from "@pwragent/shared/contracts/thread-todos";
 import { acpImageInputUnviewable } from "../acp/acp-image-input";
 import type { getDesktopBackendRegistry } from "../app-server/backend-registry";
+import { startOwnedThread } from "../app-server/pwf3-domain-dispatch";
 import { listBackgroundCodexEnvironmentOptions, listCodexEnvironmentOptions } from "../app-server/codex-environment-config";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { ownOperatorRequests } from "../app-server/thread-dependency-operator-requests";
@@ -182,7 +183,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
       }
       const worktree = choice?.workMode === "worktree";
       return async () => {
-        const created = await registry.startThread({
+        const created = await startOwnedThread(registry, {
           backend,
           cwd,
           directoryKey: projectKey,
@@ -213,21 +214,15 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
             },
           } : {}),
           executionMode: choice?.executionMode ?? "default",
-          // Only a person who chose Full Access gets it.
-          rejectExecutionModePromotion: true,
-        });
-        if (choice) {
-          await registry.rememberPhoneLaunchSettings(created.backend, {
+        }, {
+          title, optionalTitle: true,
+          created: choice ? thread => registry.rememberPhoneLaunchSettings(thread.backend, {
             executionMode: choice.executionMode ?? "default",
             model, reasoningEffort: choice.reasoningEffort, serviceTier: choice.serviceTier, fastMode: choice.fastMode,
             workMode: choice.workMode,
           }, projectKey && cwd && choice.environment !== undefined
-            ? { key: projectKey, label: projectLabel ?? projectKey, path: cwd, environmentId: environment?.id } : undefined);
-        }
-        if (title) {
-          await registry.renameThread({ backend: created.backend, threadId: created.threadId, name: title })
-            .catch(() => {});
-        }
+            ? { key: projectKey, label: projectLabel ?? projectKey, path: cwd, environmentId: environment?.id } : undefined) : undefined,
+        });
         return {
           backend: created.backend, threadId: created.threadId, executionMode: created.executionMode,
           ...(created.codexEnvironmentStartupFailure ? { setupFailure: created.codexEnvironmentStartupFailure } : {}),

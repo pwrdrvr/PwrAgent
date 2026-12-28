@@ -3,7 +3,7 @@ import {
 } from "@pwragent/shared/contracts/durable-turn-requests";
 import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import {
-  commands, commandSchemas, dispatchHashInput, getPwf3Operation, type Dispatch, type Lookup, type Receipt, type ReplayCursor,
+  commands, commandSchemas, dispatchHashInput, getPwf3Operation, staleDispatchMs, type Dispatch, type Lookup, type Receipt, type ReplayCursor,
 } from "@pwragent/shared/contracts/pwf3-registry";
 import { encodeValue, projectValue, SchemaError, type Schema } from "@pwragent/shared/contracts/pwf3-schema";
 import type { DurableRequestReceipt } from "./durable-turn-request-storage";
@@ -114,15 +114,7 @@ export function matchCommand(encode: Encode, request: Command, prior: Receipt, h
   }
 }
 
-const staleDispatchMs = 5n * 60_000n;
-
-/**
- * The owner's work ended without an outcome, so no later read can add one. An
- * uncertain receipt that only went stale can still be completed by its work.
- */
-export function endedUncertain({ state, acceptedAtMs, updatedAtMs }: Pick<Receipt, "state" | "acceptedAtMs" | "updatedAtMs">) {
-  return state === "uncertain" && updatedAtMs - acceptedAtMs < staleDispatchMs;
-}
+export { endedUncertain } from "@pwragent/shared/contracts/pwf3-registry";
 
 type Run = (work: CommandWork, request: Dispatch) => Promise<CommandProgress>;
 

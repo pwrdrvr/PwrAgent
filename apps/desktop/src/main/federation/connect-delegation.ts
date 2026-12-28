@@ -9,13 +9,14 @@ import { eventFields, subscriptionReset } from "@pwragent/federation/pwf3-transp
 import { Pwf3CollectionId as Id, Pwf3FrameType, Pwf3PeerRole, Pwf3ProfileId, WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { route as routeSchema } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
-import { actionRefusal, ConnectActions, isConnectAction, type ConnectActionsPort } from "./connect-actions";
+import { ConnectActions, type ConnectActionsPort } from "./connect-actions";
+import { viewerCommand } from "./viewer-command";
 import { ConnectFeed } from "./connect-feed";
 import { readPhoneWindow } from "./connect-window";
 import { ConnectImages, ImageRefusal } from "./connect-images";
 import { ConnectInbox, InboxRefusal } from "./connect-inbox";
 import { ConnectPictures } from "./connect-pictures";
-import { imageDestination, readConnectHistory, readConnectPicture, refusal, refusalCode, replyConnect, type ConnectCaller, type ConnectThreadOwner } from "./connect-threads";
+import { imageDestination, readConnectHistory, readConnectPicture, refusal, refusalCode, type ConnectCaller, type ConnectThreadOwner } from "./connect-threads";
 import { deviceCallerNamespace } from "./pwf3-thread-authority";
 
 type Route = Infer<typeof routeSchema>;
@@ -146,7 +147,7 @@ export class ConnectDelegation {
       const principal = this.admit(session, decodeValue(routeSchema, envelope.get(5)!));
       if (!principal || !version || connectVersion(session) < version) throw refusal(E.ERR_SCOPE_DENIED);
       const caller: ConnectCaller = {
-        owner: session.localId,
+        owner: session.localId, origin: session.peer,
         // Another gateway cannot read or occupy this one's receipts, even
         // when it attests the same phone.
         receipts: principal.caller + "@" + session.peer,
@@ -168,7 +169,7 @@ export class ConnectDelegation {
         return true;
       }
       const args = record(envelope.get(3));
-      const tag = args.get(1);
+
       if (method === "thread.history" || method === "thread.window") {
         if (!caller.allows(3n)) throw refusal(E.ERR_SCOPE_DENIED);
         const target = record(args.get(1));
@@ -178,19 +179,14 @@ export class ConnectDelegation {
         } else {
           await readConnectHistory(this.port.threads, args, feed, caller, signal, page => reply(2, fields(page)), this.pictures);
         }
-      } else if (isConnectAction(tag)) {
-        try {
-          const receipt = await this.actions.command(tag, method === "command.dispatch", args, caller);
-          if (!caller.allows(15n)) throw refusal(E.ERR_INTERNAL);
-          reply(2, fields(receipt));
-        } catch (error) {
-          const { code, message } = actionRefusal(error);
+      } else if (method === "command.dispatch" || method === "command.receipt") {
+        const answer = await viewerCommand({ ingress: "delegated", threads: this.port.threads, actions: this.actions, images: this.images },
+          caller, session, signal, method, args);
+        if (answer.refused) {
+          const { code, message } = answer.refused;
           reply(3, encodeWireError({ code, retryable: wireRetryable[code], ...(message && { message }) }));
-        }
-      } else {
-        const dispatch = method === "command.dispatch";
-        reply(2, fields(await replyConnect(this.port.threads, dispatch ? "command.dispatch" : "command.receipt", args, caller, signal, this.images)));
-      }
+        } else reply(2, fields(answer.receipt));
+      } else throw refusal(E.ERR_SCOPE_DENIED);
     } catch (error) {
       const code = refusalCode(error);
       reply(3, encodeWireError({ code, retryable: wireRetryable[code], ...((error instanceof ImageRefusal || error instanceof InboxRefusal) && { message: error.message }) }));

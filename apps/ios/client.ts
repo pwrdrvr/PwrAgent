@@ -11,13 +11,13 @@ import {
   sanitizeUserVisibleErrorText,
 } from "../../packages/shared/src/connect-display-labels";
 import {
-  ReadError, createThreadDispatch, createThreadLookup, imageRefusal, inventory, openViewer, projectTargets, readHistory, readPicture, readSteps, selectedReview, selectedRow,
+  ReadError, startViewerThread, imageRefusal, inventory, openViewer, projectTargets, readHistory, readPicture, readSteps, selectedReview, selectedRow,
   lookupTurn, prepareTurn, sendImage, threadTodos, transcriptItems, tuple, type LiveChange, type PhoneIdentity,
 } from "../../packages/federation/relay/viewer";
 import { maxConnectImages } from "../../packages/shared/src/contracts/pwf3-registry";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
 import {
-  activityField, connectActivityVersion, connectImageVersion, connectInboxVersion, connectLaunchVersion, connectPictureVersion, connectReopenVersion, connectSteerVersion, createdSetupFailureField, workingField,
+  activityField, connectActivityVersion, connectImageVersion, connectInboxVersion, connectLaunchVersion, connectPictureVersion, connectReopenVersion, connectSteerVersion, workingField,
 } from "../../packages/federation/src/pwf3-transport/connect-route";
 import type { OpenReview, ReviewLink } from "./forge-links";
 import { operatorTodoItemKey } from "../../packages/shared/src/contracts/operator-requests";
@@ -55,7 +55,7 @@ import { ThreadStrip } from "./thread-strip";
 import { hideToast, toast } from "./toast";
 import { mergeState, renderTodoCard, reviewFor } from "./todo-card";
 import { forgetOffers, type UndoPort } from "./todo-undo";
-import { followStart, LaunchControls, launchState, launchValues, lostAnswer, lostMisses, Pick, pickModel, pickSetting, type LaunchPicks, type LaunchPlace } from "./launch";
+import { LaunchControls, launchState, launchValues, Pick, pickModel, pickSetting, type LaunchPicks, type LaunchPlace } from "./launch";
 import { ModelPicker } from "./model-picker";
 import { recentRows, rememberRecent, storedRecents, type Recent } from "./recents";
 import { appFacts, type PhoneApp } from "./build";
@@ -1543,10 +1543,10 @@ function openDashboard(returnTo?: ReviewReturn) {
     // What this Start would ask for.
     const wanted = () => {
       const message = promptInput.value.trim(), state = settings();
-      const title = message ? message.split(/\r?\n/, 1)[0]!.slice(0, 80) : undefined;
+      const title = message ? message.split(/\r?\n/, 1)[0]!.slice(0, 80).replace(/[\uD800-\uDBFF]$/, "") : undefined;
       const choice = state && launchValues(state, picksOf());
       const { model, effort, speed, access } = picksOf(), { workspace, environment } = placeOf();
-      return { title, choice, asks: JSON.stringify([selected.id, backend, projectSelect.value, title]),
+      return { title, choice, asks: JSON.stringify([selected.owner.host.device, selected.id, backend, projectSelect.value, title]),
         picks: JSON.stringify([model, effort, speed, access, workspace, environment]) };
     };
     // An unconfirmed Start is repeated exactly while the person asks for the
@@ -1754,12 +1754,9 @@ function openDashboard(returnTo?: ReviewReturn) {
           if (refusedImages) draft.request = undefined;
           if (signal.aborted || refusedImages) return;
         }
-        const req = await createThreadDispatch(
-          remote ?? owner.host.id, reqId, created, asking, projectKey, model, titleHint, sent,
-        );
-        const lookup = createThreadLookup(remote ?? owner.host.id, reqId);
-        // The session can be another one by now, or none for a while.
-        const ask = () => activeDashboard?.viewer(owner.host)?.read("command.receipt", lookup, remote);
+        const device = owner.host.device;
+        const paired = () => !forgotten.has(owner.host) && owner.host.device === device
+          && computers.some(host => host.id === owner.host.id && host.device === device);
         // From here the Start has a life of its own, and New is free for another.
         const slow = () => {
           if (draft.following) return;
@@ -1767,25 +1764,15 @@ function openDashboard(returnTo?: ReviewReturn) {
           if (newThread === draft) newThread = emptyThread();
           draft.show?.();
         };
-        let receiptPage = await viewer.read("command.dispatch", req, remote).catch((error: unknown) => {
-          // An iPhone locked right after Start loses the answer, not the thread.
-          if (!sent || !lostAnswer(error)) throw error;
-          return followStart(ask, slow, lostMisses);
-        });
-        if (receiptPage.get(4) === "dispatching") {
-          slow();
-          receiptPage = await followStart(ask);
-        }
+        const result = await startViewerThread({
+          selected: viewer, remote, current: () => paired() ? activeDashboard?.viewer(owner.host) : undefined,
+        }, {
+          kind: "foreground", visible: () => !document.hidden, starting: slow, followLoss: !!sent, pause,
+        }, remote ?? owner.host.id, reqId, created, asking, projectKey, model, titleHint, sent);
         // The list can be another one by now, as this iPhone may have slept.
         const list = await listShown(draft);
-        if (!computers.some(({ id }) => id === owner.host.id)) throw new Error(name + " is no longer paired with this iPhone.");
-        check(receiptPage.get(1) === reqId && receiptPage.get(2) === (remote ?? owner.host.id));
-        const result = receiptPage.get(9);
-        if (!(result instanceof Map)) throw new Error("Unexpected response from computer.");
-        const createdThreadId = String(result.get(1) ?? "");
-        const createdBackend = String(result.get(2) ?? asking);
-        check(createdBackend === asking);
-        if (!createdThreadId) throw new Error("Computer returned no thread ID.");
+        if (!paired()) throw new Error(name + " is no longer paired with this iPhone.");
+        const { backend: createdBackend, threadId: createdThreadId } = result;
         newThreadSheet.close();
         if (newThread === draft) newThread = emptyThread();
         list.reconnect(owner.host);
@@ -1803,10 +1790,10 @@ function openDashboard(returnTo?: ReviewReturn) {
           void draft.images.keep(imageStore(owner.host)).catch(storageFailure);
         }
         // An agent must not begin in a workspace that is not ready. The message waits for the person.
-        const failed = result.get(createdSetupFailureField);
-        const why = failed instanceof Map
+        const failed = result.codexEnvironmentStartupFailure;
+        const why = failed
           ? "Setup failed on " + name + ". " + (initialPrompt || images ? "Your message wasn’t sent. " : "")
-            + sanitizeUserVisibleErrorText(String(failed.get(1))) : undefined;
+            + sanitizeUserVisibleErrorText(failed.message) : undefined;
         connect(owner.host, thread, undefined, undefined, !why && (initialPrompt || images) ? initialPrompt : undefined, why);
       } catch (error) {
         // Keep the request ID after any failure. Access can change after the

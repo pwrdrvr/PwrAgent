@@ -548,26 +548,24 @@ const inventoryLinkRow = refine(inventoryRow, "list links omit review details", 
 const dashboardKey = row({ owner: peer, backend: id, threadId: id });
 export const dashboardItem = row({ owner: peer, summary: inventoryLinkRow });
 export type DashboardItem = Infer<typeof dashboardItem>;
-export const dashboardMetadata = row({
-  coverage: array(row({
-    owner: peer, state: one("included", "catching-up", "not-responding", "needs-update"),
-    // CONNECT v5: what this phone may do with the owner's threads through
-    // the gateway. Absent means its summaries are read-only.
-    access: opt(one(3, 7)), name: opt(units(64)),
-    // CONNECT v7: the version this phone's calls to the owner can use, when
-    // that is at least v7. It adds to-dos, new threads and review checks.
-    version: opt(integer(7, 255)),
-    inbox: opt(inboxSummary),
-    historyWindow: opt(lit(true)),
-  }), 32),
-  graceSeconds: lit(90),
-  gatewayOwner: opt(peer),
-  gatewayName: opt(units(64)),
-});
-export const dashboardChange = row({
-  collectionRev: digest, order: array(dashboardKey, 50), upserts: array(dashboardItem, 50),
-  metadata: dashboardMetadata, nextCursor: opt(cursor),
-});
+const dashboardOwner = {
+  owner: peer, state: one("included", "catching-up", "not-responding", "needs-update"),
+  // CONNECT v5: absent access means summaries only. v7 adds owner actions.
+  access: opt(one(3, 7)), name: opt(units(64)), version: opt(integer(7, 255)), inbox: opt(inboxSummary),
+};
+const historyOwner = row({ ...dashboardOwner, historyWindow: opt(lit(true)) });
+function coverageMetadata(owner: Schema<Infer<typeof historyOwner>>) {
+  return row({ coverage: array(owner, 32), graceSeconds: lit(90), gatewayOwner: opt(peer), gatewayName: opt(units(64)) });
+}
+const portableDashboard = coverageMetadata(row(dashboardOwner));
+export const dashboardMetadata = coverageMetadata(historyOwner);
+function changeSchema(metadata: typeof dashboardMetadata) {
+  return row({
+    collectionRev: digest, order: array(dashboardKey, 50), upserts: array(dashboardItem, 50),
+    metadata, nextCursor: opt(cursor),
+  });
+}
+export const dashboardChange = changeSchema(dashboardMetadata);
 export type DashboardChange = Infer<typeof dashboardChange>;
 
 function dashboardBefore(a: DashboardItem, b: DashboardItem) {
@@ -1996,6 +1994,16 @@ export type Dispatch = CommandValue<"dispatch">;
 export type Lookup = CommandValue<"lookup">;
 export type Receipt = CommandValue<"receipt">;
 
+export const staleDispatchMs = 5n * 60_000n;
+
+/**
+ * The owner's work ended without an outcome, so no later read can add one. An
+ * uncertain receipt that only went stale can still be completed by its work.
+ */
+export function endedUncertain({ state, acceptedAtMs, updatedAtMs }: Pick<Receipt, "state" | "acceptedAtMs" | "updatedAtMs">) {
+  return state === "uncertain" && updatedAtMs - acceptedAtMs < staleDispatchMs;
+}
+
 type HashInput<D> = D extends Dispatch ? Pick<D, "tag" | "owner" | "target" | "typedInput"> : never;
 export function dispatchHashInput(dispatch: HashInput<Dispatch>): DetCbor {
   const spec = commands[dispatch.tag];
@@ -2326,7 +2334,7 @@ export interface Operation extends Gate {
   responseSchema: Schema;
   streamItemSchema?: Schema;
   errorCodes: readonly E[];
-  resolve: (request: DetCbor, navigationVersion?: number) => Operation;
+  resolve: (request: DetCbor, navigationVersion?: number, features?: bigint) => Operation;
 }
 export const turnCommand = /* @__PURE__ */ commandSchemas("turn.start");
 export const dispatchKeys = /* @__PURE__ */ recordKeys(turnCommand.dispatch,
@@ -2384,7 +2392,7 @@ function buildRegistry() {
 
   function register<T>(
     method: string, profileId: ProfileId, mask: bigint, requestSchema: Schema<T>, responseSchema: Schema,
-    options: Options = {}, specialize?: (request: T, navigationVersion?: number) =>
+    options: Options = {}, specialize?: (request: T, navigationVersion?: number, features?: bigint) =>
       Partial<Gate & Pick<Operation, "responseSchema" | "streamItemSchema" | "allowedCallerRoles">>,
   ) {
     const operation: Operation = {
@@ -2392,9 +2400,9 @@ function buildRegistry() {
       allowedCallerRoles: requesters, allowedResponderRoles: mask === 4096n ? servers : owners,
       requiredGrantScopes: mask, requestSchema, responseSchema, errorCodes: errors, ...options,
       coreFeatureBits: CORE_NATIVE | (options.coreFeatureBits ?? 0n),
-      resolve(request, navigationVersion) {
+      resolve(request, navigationVersion, features) {
         const value = decodeValue(requestSchema, request);
-        return specialize ? { ...operation, ...specialize(value, navigationVersion) } : operation;
+        return specialize ? { ...operation, ...specialize(value, navigationVersion, features) } : operation;
       },
     };
     const family = variants.get(method) ?? new Map();
@@ -2424,7 +2432,7 @@ function buildRegistry() {
     register("collection.read", profileId, mask, request, collectionResponse<unknown>(item), {
       variant: key, phoneRoute: collectionPhoneRoute(key, request), additionalProfiles: profileId === 1 ? [] : [[1, 1]],
       allowedResponderRoles: key === Id.PEER_DIRECTORY ? gateways : owners,
-    }, (value, navigationVersion) => {
+    }, (value, navigationVersion, features = CORE_NATIVE) => {
       let projection: Schema = item;
       let metadata: Schema | undefined;
       let profileVersion = 1;
@@ -2473,7 +2481,8 @@ function buildRegistry() {
           return {
             requiredGrantScopes: 3n, profileVersion: 3, additionalProfiles: [[ProfileId.CONNECT, 2]] as const,
             allowedCallerRoles: [PeerRole.client], requiresConnectIngress: true,
-            responseSchema: refine(collectionResponse(dashboardItem, dashboardMetadata), "authorized dashboard", response =>
+            responseSchema: refine(collectionResponse(dashboardItem, features & Feature.CORE_HISTORY_WINDOW
+              ? dashboardMetadata : portableDashboard), "authorized dashboard", response =>
               response.kind === 3 && response.items.length <= (value.pageLimit ?? 50)
               && response.totalHint === undefined && response.stringTable === undefined && !!response.metadata
               && validDashboard(response.metadata, response.items)),
@@ -3079,13 +3088,15 @@ function buildRegistry() {
       variant: tag, profileVersion: Connect.voice, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
     });
   }
+  const dashboardStream = (event: typeof dashboardChange) => dashboardBatch(refine(event, "matching dashboard", change =>
+    validDashboard(change.metadata, change.upserts, change.order)));
+  const withCoverage = dashboardStream(dashboardChange);
   register("events.subscribe", ProfileId.CONNECT, 3n,
     refine(subscription("dashboard", dashboardScope), "direct dashboard", v => !v.route), ack, {
       variant: "dashboard", lane: 3, streaming: "server_stream", profileVersion: 2, requiresConnectIngress: true,
       additionalProfiles: [[ProfileId.NAVIGATION, 3]], allowedCallerRoles: [PeerRole.client],
-      streamItemSchema: dashboardBatch(refine(dashboardChange, "matching dashboard", event =>
-        validDashboard(event.metadata, event.upserts, event.order))),
-    });
+      streamItemSchema: dashboardStream(changeSchema(portableDashboard)),
+    }, (_, _navigation, features = CORE_NATIVE) => features & Feature.CORE_HISTORY_WINDOW ? { streamItemSchema: withCoverage } : {});
   register("events.subscribe", 2, 1n, subscription("owner", watchScope), ack, {
     variant: "owner", profileVersion: 5, lane: 3, streaming: "server_stream", streamItemSchema: eventBatch(ownerEvent),
   }, request => ({
@@ -3179,7 +3190,7 @@ export function describePwf3Operation(op: Operation) {
 export function getPwf3Operation(method: string, variant: string | number): Operation | undefined;
 export function getPwf3Operation(method: string): {
   method: string; variants: Operation[]; requestSchema: Schema;
-  resolve: (request: DetCbor, navigationVersion?: number) => Operation;
+  resolve: (request: DetCbor, navigationVersion?: number, features?: bigint) => Operation;
 } | undefined;
 export function getPwf3Operation(method: string, variant?: string | number) {
   const family = variants.get(method);
@@ -3192,7 +3203,7 @@ export function getPwf3Operation(method: string, variant?: string | number) {
     method, variants: entries,
     requestSchema: entries.length === 1 ? entries[0].requestSchema
       : tagged(name, key, entries.map(v => [v.variant!, v.requestSchema] as const)),
-    resolve: (request: DetCbor, navigationVersion?: number) => resolveOperation(method, request, navigationVersion),
+    resolve: (request: DetCbor, navigationVersion?: number, features?: bigint) => resolveOperation(method, request, navigationVersion, features),
   };
 }
 
@@ -3236,8 +3247,8 @@ function operationFor(method: string, request: DetCbor) {
   return op;
 }
 
-function resolveOperation(method: string, request: DetCbor, navigationVersion?: number) {
-  return operationFor(method, request).resolve(request, navigationVersion);
+function resolveOperation(method: string, request: DetCbor, navigationVersion?: number, features?: bigint) {
+  return operationFor(method, request).resolve(request, navigationVersion, features);
 }
 
 export function validatePwf3Request(method: "command.dispatch", request: DetCbor): Dispatch;
@@ -3273,7 +3284,7 @@ export function validatePwf3Response(method: string, request: DetCbor, response:
   const operation = operationFor(method, request);
   const portableDirectory = method === "collection.read" && operation.variant === Id.PEER_DIRECTORY
     && !(features & Feature.CORE_PEER_DIR_DELTA);
-  const op = operation.resolve(request, portableDirectory ? undefined : navigationVersion);
+  const op = operation.resolve(request, portableDirectory ? undefined : navigationVersion, features);
   const result = decodeValue(op.responseSchema, response);
   if (method === "thread.window" && (!(features & Feature.CORE_HISTORY_WINDOW)
     || !validWindowReply(decodeValue(windowRequest, request), result as WindowReply))) {
@@ -3312,7 +3323,7 @@ export function validatePwf3StreamItem(method: string, request: DetCbor, item: D
 // attached to that request, including the ID and nested response bindings.
 // Live authorization and grant revocation remain the session's responsibility.
 export function resolvePwf3Stream(method: string, request: DetCbor, features: bigint, navigationVersion?: number) {
-  const op = resolveOperation(method, request, navigationVersion);
+  const op = resolveOperation(method, request, navigationVersion, features);
   function validate(item: DetCbor) {
     if (!op.streamItemSchema || (op.coreFeatureBits & ~features)) {
       throw new SchemaError("constraint", [method], "negotiated stream");

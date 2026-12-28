@@ -55,7 +55,7 @@ function consumers({ method, variant, phoneRoute, requiresConnectIngress }: Oper
   if (direct !== !!requiresConnectIngress) throw Error("wrong phone ingress");
   const delegated = command ? variant === "turn.start" || isConnectAction(variant)
     : method === "collection.read" ? variant === Id.PROJECT_DIRS || variant === Id.THREAD_LIST || variant === Id.THREAD_TODOS
-    : phone === "direct and delegated" || method === "thread.history";
+    : phone === "direct and delegated" || method === "thread.history" || method === "thread.window";
   if (delegated !== !!phoneRoute) throw Error("wrong delegated RPC consumer for " + method + "/" + variant);
   return {
     localOwner: direct ? "verified Connect ingress" : "native owner or transport service",

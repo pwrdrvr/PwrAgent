@@ -534,3 +534,25 @@ it("closes a live rename feed on relay navigation revocation even with thread de
   expect(changed).not.toHaveBeenCalled();
   watch.suspend();
 });
+
+it.each([false, true])("recovers a created thread across a route switch with one owner start, routed %s", async routed => {
+  const graph = await network(routed);
+  const { backend, first, last, methods, owner, legacy } = graph;
+  const replacement = await graph.alternate("backup");
+  const held = first.holdReply();
+  const pending = backend.startThread({ backend: "codex", executionMode: "auto", reasoningEffort: "high" });
+  const deliver = await held;
+  expect(owner.desktop.registry.startThread).toHaveBeenCalledOnce();
+  replacement.select();
+  first.disconnect();
+  last.disconnect();
+  const result = await pending;
+  deliver();
+  expect(result).toMatchObject({ backend: "codex", threadId: "created" });
+  expect(methods.filter(method => method === "command.dispatch")).toHaveLength(routed ? 2 : 1);
+  expect(methods.filter(method => method === "command.receipt")).toHaveLength(2);
+  expect(owner.desktop.registry.startThread).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    backend: "codex", executionMode: "auto", reasoningEffort: "high", rejectExecutionModePromotion: true,
+  }));
+  expect(legacy).not.toHaveBeenCalled();
+});

@@ -4,7 +4,8 @@ import { inventoryScope, project, threadRow, withInbox } from "./connect-invento
 import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
 import { encodeWireError } from "@pwragent/federation/pwf3/codec";
 import { CollectionRpc } from "@pwragent/federation/pwf3-navigation/rpc";
-import { actionRefusal, ConnectActions, deniedSources, isConnectAction, type ConnectActionsPort } from "./connect-actions";
+import { ConnectActions, deniedSources, type ConnectActionsPort } from "./connect-actions";
+import { viewerCommand } from "./viewer-command";
 import { ConnectDashboard, type DashboardGateway } from "./connect-dashboard";
 import { DashboardStreams } from "./connect-dashboard-streams";
 import { ConnectFeed } from "./connect-feed";
@@ -16,7 +17,7 @@ import { ConnectLinks, type ConnectLinksPort } from "./connect-links";
 import { ConnectRelay } from "./connect-relay";
 import { ConnectVoice, type ConnectVoicePort } from "./connect-voice";
 import { phoneReach } from "./connect-voice-reach";
-import { imageDestination, readConnectHistory, readConnectPicture, refusalCode, replyConnect, type ConnectCaller, type ConnectThreadOwner } from "./connect-threads";
+import { imageDestination, readConnectHistory, readConnectPicture, refusalCode, type ConnectCaller, type ConnectThreadOwner } from "./connect-threads";
 import { body, record, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { connectInboxVersion } from "@pwragent/federation/pwf3-transport/connect-route";
 import { fields, type Options, type Session } from "@pwragent/federation/pwf3-transport/session";
@@ -95,7 +96,7 @@ export class ConnectReads {
   }
 
   private readonly caller = (session: Session): ConnectCaller => ({
-    owner: session.localId, receipts: `phone:${session.peer}`,
+    owner: session.localId, origin: session.peer, receipts: `phone:${session.peer}`,
     allows(mask) {
       session.refresh();
       return !!session.peer && (session.scopes & mask) === mask;
@@ -269,26 +270,11 @@ export class ConnectReads {
         return;
       }
       const args = record(envelope.get(3));
-      const dispatch = method === "command.dispatch";
-      const reply = method !== "thread.history";
-      if (reply) {
-        const tag = args.get(1);
-        if (isConnectAction(tag)) {
-          if ((session.profiles?.get(1) ?? 0) < 5 || (tag !== "thread.create" && (session.profiles?.get(3) ?? 0) < 1)) {
-            return refuse(E.ERR_SCOPE_DENIED);
-          }
-          try {
-            const receipt = await this.actions.command(tag, dispatch, args, caller);
-            if (!caller.allows(15n)) return refuse(E.ERR_INTERNAL);
-            if (!signal.aborted) session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(receipt) });
-          } catch (error) {
-            const { code, message } = actionRefusal(error);
-            refuse(code, message);
-          }
-          return;
-        }
-        const snapshot = await replyConnect(this.owner, dispatch ? "command.dispatch" : "command.receipt", args, caller, signal, this.images);
-        session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(snapshot) });
+      if (method === "command.dispatch" || method === "command.receipt") {
+        const answer = await viewerCommand({ ingress: "paired", threads: this.owner, actions: this.actions, images: this.images },
+          caller, session, signal, method, args);
+        if (answer.refused) return refuse(answer.refused.code, answer.refused.message);
+        if (!signal.aborted) session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(answer.receipt) });
         return;
       }
       await readConnectHistory(this.owner, args, feed, caller, signal, page => {

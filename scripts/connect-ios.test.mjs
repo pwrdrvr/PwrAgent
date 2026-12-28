@@ -1619,6 +1619,28 @@ it("does not open or send to a thread from a mismatched create receipt", async (
   expect(document.getElementById("new-thread-sheet").open).toBe(true);
 });
 
+it("keeps the prompt local if a launch lookup returns the same key with another payload", async () => {
+  const answer = actionsAnswer({});
+  let dispatched;
+  const { routed, tick } = await startOnLaptop(async (method, owner, params) => {
+    if (params.get(1) !== "thread.create") return answer(method, owner, params);
+    if (method === "command.dispatch") {
+      dispatched = params;
+      return tuple(params.get(3), owner, params.get(5), "dispatching", 1, 1, 3,
+        undefined, undefined, undefined, "thread.create", params.get(6), tuple(1n, 0n));
+    }
+    const other = new Uint8Array(dispatched.get(5));
+    other[0] ^= 1;
+    return settled(dispatched, tuple("wrong", "codex", "default")).set(3, other);
+  });
+  await tick(3100);
+  expect(routed.filter(([method]) => method === "command.receipt")).toHaveLength(1);
+  expect(commands(routed)).toEqual([["thread.create", "remote-a", "remote-a"]]);
+  const sheet = document.getElementById("new-thread-sheet");
+  expect(sheet.open).toBe(true);
+  expect(sheet.querySelector("textarea").value).toBe("First message");
+});
+
 it("never repeats the first message when manually sent before history arrives", async () => {
   const history = Promise.withResolvers();
   const answer = actionsAnswer({});

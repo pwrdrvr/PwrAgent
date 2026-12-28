@@ -31,7 +31,7 @@ import {
 import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
 import { projectCodexEnvironmentRuntimeForWire, projectCreatedThread } from "../app-server/pwf3-owner-projections";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
-import { commandHandlers, DomainDispatcher, type OwnerCommands, type OwnerContext, type OwnerQueries } from "../app-server/pwf3-domain-dispatch";
+import { commandHandlers, DomainDispatcher, startOwnedThread, type OwnerCommands, type OwnerContext, type OwnerQueries } from "../app-server/pwf3-domain-dispatch";
 import { type FederationServices, ServiceLinkRefusal } from "./federation-services";
 import { SERVICE_LEASE_MS } from "./federation-service-socket";
 import type { FederationPtyService } from "./federation-pty-service";
@@ -652,11 +652,12 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
         if (cwd && cwd !== project.path) return failed;
         cwd = project.path;
       }
-      if (!options.recordCreation || !context.threadAuthority) return failed;
-      const created = await registry.startThread({ ...settings, backend, cwd, directoryKey: projectKey, rejectExecutionModePromotion: true });
-      const result = { backend: created.backend, threadId: created.threadId };
-      options.recordCreation(context.threadAuthority, result);
-      if (title !== undefined) await registry.renameThread({ ...result, name: title });
+      const { threadAuthority } = context;
+      if (!options.recordCreation || !threadAuthority) return failed;
+      const recordCreation = options.recordCreation.bind(options);
+      const created = await startOwnedThread(registry, { ...settings, backend, cwd, directoryKey: projectKey }, {
+        title, recheck: () => context.recheck?.(), created({ backend, threadId }) { recordCreation(threadAuthority, { backend, threadId }); },
+      });
       return { ...completed, result: omitUndefinedFields(projectCreatedThread("thread.create", created)) };
     },
     async threadFork(thread, { turnId, title, projectKey, ...settings }, context) {

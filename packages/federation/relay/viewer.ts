@@ -4,11 +4,13 @@ import {
   type DetCbor,
 } from "@pwragent/shared/contracts/pwf3";
 import {
-  commands, connectImagePiece, connectImageScopes, connectImageType, dispatchHashInput, dispatchKeys, lookupKeys,
+  commands, commandSchemas, connectImagePiece, connectImageScopes, connectImageType, dispatchHashInput, dispatchKeys, lookupKeys,
   replayCursor, replayDecision, reset, sessionRole,
   turnCommand, validatePwf3Request, validatePwf3Response, validatePwf3StreamItem, type ConnectImageType, type ReplayCursor,
 } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
+import { backend as nativeBackend } from "@pwragent/shared/contracts/pwf3-navigation-fields";
+import { deliverCommand, prepareCommand, threadCreation, type CommandAnswer, type Foreground } from "../src/pwf3-client/commands";
 import { codexSpeedSettings, type CodexSpeed } from "@pwragent/shared/codex-speed";
 import { windowThread, windowRequest, windowReply } from "@pwragent/shared/contracts/pwf3-history-window";
 import type { HistoryFocus, SavedText, ViewerHistory, VerifiedWindow } from "../src/pwf3-client/history";
@@ -17,7 +19,7 @@ import { connectKey, hostId } from "../src/connect";
 import {
   connectActionsVersion, connectActivityVersion, connectCallVersion, connectImageVersion, connectInboxVersion, connectLaunchVersion,
   connectLinkVersion, connectNavigationVersion, connectPictureVersion, connectReopenVersion, connectSteerVersion, connectVoiceVersion,
-  historyActivityField, historyImagesField, historyPicturesField, historyStepsField, historyWorkingField, launchFields, stepsField, todoReopenField,
+  historyActivityField, historyImagesField, historyPicturesField, historyStepsField, historyWorkingField, stepsField, todoReopenField,
 } from "../src/pwf3-transport/connect-route";
 
 export interface Machine {
@@ -323,21 +325,73 @@ export interface LaunchChoice {
   environment?: string;
 }
 
-export function createThreadDispatch(owner: string, id: string, created: number,
+const creation = commandSchemas("thread.create");
+
+function prepareCreation(owner: string, id: string, created: number,
   backend: string, projectKey?: string, model?: string, title?: string, choice: LaunchChoice = {}) {
-  const input = tuple(backend, projectKey || undefined, model || undefined, title || undefined, choice.access);
+  check(Number.isSafeInteger(created));
   const { serviceTier, fastMode } = choice.speed ? codexSpeedSettings(choice.speed) : {};
-  if (serviceTier) input.set(launchFields.serviceTier, serviceTier);
-  if (choice.effort) input.set(launchFields.reasoningEffort, choice.effort);
-  if (fastMode !== undefined) input.set(launchFields.fastMode, fastMode);
-  if (choice.workspace) input.set(launchFields.workMode, choice.workspace);
-  if (choice.environment !== undefined) input.set(launchFields.environment, tuple(choice.environment || undefined, undefined, "local"));
-  return commandDispatch("thread.create", owner, tuple(owner), id, created, input);
+  return prepareCommand(threadCreation({ owner, requestId: id, createdAtMs: BigInt(created) }, {
+    backend: decodeValue(nativeBackend, backend), ...(projectKey && { projectKey }), ...(model && { model }), ...(title && { title }),
+    ...(choice.access && { executionMode: choice.access }), ...(choice.effort && { reasoningEffort: choice.effort }),
+    ...(serviceTier && { serviceTier }), ...(fastMode !== undefined && { fastMode }), ...(choice.workspace && { workMode: choice.workspace }),
+    ...(choice.environment !== undefined && { codexEnvironmentRuntime: {
+      ...(choice.environment && { environmentId: choice.environment }), executionTarget: "local",
+    } }),
+  }));
 }
 
-/** Ask what became of a new thread that takes a while. It never starts one. */
-export function createThreadLookup(owner: string, id: string) {
-  return tuple("thread.create", owner, id, tuple(owner));
+/** Expose the same encoding to compatibility fixtures. */
+export async function createThreadDispatch(...args: Parameters<typeof prepareCreation>) {
+  const command = await prepareCreation(...args);
+  return fields(encodeValue(creation.dispatch, command)).set(dispatchKeys.createdAtMs, Number(command.createdAtMs));
+}
+
+export function createThreadLookup(owner: string, requestId: string) {
+  return fields(encodeValue(creation.lookup, { tag: "thread.create", owner, requestId, target: { owner } }));
+}
+
+async function commandAnswer(viewer: TurnReader, method: TurnMethod, params: Fields, remote?: string): Promise<CommandAnswer> {
+  let reply;
+  try {
+    reply = await viewer.read(method, structuredClone(params), remote);
+  } catch (error) {
+    return { ok: false, error: error instanceof ReadError
+      ? { code: error.code as WireErrorCode, message: error.detail, retryable: error.retryable }
+      : { code: WireErrorCode.ERR_PEER_DISCONNECTED, retryable: true } };
+  }
+  // A malformed answer is never proof of a refused effect.
+  try {
+    return { ok: true, value: validatePwf3Response(method, params, reply) };
+  } catch {
+    return { ok: false, error: { code: WireErrorCode.ERR_INTERNAL, message: "The command receipt did not match.", retryable: false } };
+  }
+}
+
+/** The first call must use the selected connection. Only receipt reads may cross a reconnect. */
+export async function startViewerThread(
+  connection: { selected: TurnReader; current(): TurnReader | undefined; remote?: string },
+  policy: Foreground, ...args: Parameters<typeof prepareCreation>
+) {
+  const { selected, remote } = connection;
+  const current = connection.current.bind(connection);
+  const command = await prepareCreation(...args);
+  if (remote !== undefined && remote !== command.owner) throw new ReadError(WireErrorCode.ERR_SCOPE_DENIED);
+  if (current() !== selected) throw new ReadError(WireErrorCode.ERR_PEER_DISCONNECTED);
+  const answer = await deliverCommand(command, {
+    dispatch: () => commandAnswer(selected, "command.dispatch", fields(encodeValue(creation.dispatch, command)), remote),
+    receipt: key => {
+      const viewer = current();
+      if (viewer && key.tag === "thread.create") {
+        return commandAnswer(viewer, "command.receipt", fields(encodeValue(creation.lookup, key)), remote);
+      }
+    },
+  }, policy);
+  if (!answer.ok) throw new ReadError(answer.error.code, answer.error.message, answer.error.retryable && !answer.uncertain);
+  const receipt = answer.value;
+  if (receipt.tag !== "thread.create" || receipt.outcome !== "completed" || !receipt.result
+    || receipt.result.backend !== command.typedInput.backend) throw new ReadError(WireErrorCode.ERR_INTERNAL);
+  return receipt.result;
 }
 
 export function todoRevision(updatedAtMs: number | bigint): Uint8Array {
@@ -827,7 +881,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
           }
         } else {
           check(acknowledged && type === 1);
-          const batch = validatePwf3StreamItem(method, feed, body, Pwf3CoreFeature.CORE_NATIVE, keys.navigation) as {
+          const batch = validatePwf3StreamItem(method, feed, body, keys.features, keys.navigation) as {
             epoch: bigint; baseSeq: bigint; newSeq: bigint;
           };
           if (dashboard) {

@@ -31,7 +31,8 @@ it("pins every registered variant's declared and minimum-request admission at ap
     "connect.voice": "dX/vSQNJSMoNwfnuI+pr17BqDVB8mbr/92XMojIObzg=",
     "directory": "ICikzB7Vr9DpGCs/Gu5ST3o4PEqeCrU3J1g3xig6tcs=",
     "domain.read": "pZcXnsWK4VrUQx4jwmG0c0u3Vodwbt9sTEP5n9/S17g=",
-    "events.subscribe": "IvO6jDFaEmnaCy5j+6hYNCm/8KenK8JmpTgtpdbi4Yg=",
+    // Dashboard batches now select their coverage schema using negotiated features.
+    "events.subscribe": "TY31vllra5zJBh4RgykCWc8KlUZiJQsv7dJEY+GOoHs=",
     "relay.pty": "TaLYo5RncCDsgF5dGNWRdAu6d99ZDcX1XPkVvwLmzTQ=",
     "relay.tcp": "TQYIZsliE4YoWuDbAUxqXqPxo3FVBuS0iWQgRRyKnAM=",
     "resource.abort": "E/ig/yVbig/V03fab85SJWdYN9QP/QlM5EEmBD+CmN0=",

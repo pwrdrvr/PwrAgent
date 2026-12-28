@@ -1,3 +1,4 @@
+import type { DesktopBackendRegistry } from "./backend-registry";
 import type { OwnerOperationContext } from "@pwragent/owner-core/owner-capabilities";
 import type { ThreadAuthority } from "@pwragent/owner-core/thread-origin";
 import type { FederationCapability } from "@pwragent/shared/contracts/federation";
@@ -49,7 +50,7 @@ type QueryHandlers = {
   [K in QueryTag]: (services: OwnerQueries, request: Query<K>, context: ReadContext) => Promise<QueryResult<K>>;
 };
 type CommandHandlers = {
-  [K in CommandTag]: (services: OwnerCommands, request: Command<K>, context: OwnerContext,
+  [K in CommandTag]: (services: Pick<OwnerCommands, Method<K>>, request: Command<K>, context: OwnerContext,
     work: CommandWork) => Promise<Progress<K>>;
 };
 
@@ -314,6 +315,27 @@ export const commandHandlers: CommandHandlers = {
   "outpost.update": (s, r, c, w) => s.outpostUpdate(r.target, r.typedInput, c, w),
   "outpost.shutdown": (s, r, c, w) => s.outpostShutdown(r.target, r.typedInput, c, w),
 };
+
+type CreationRegistry = Pick<DesktopBackendRegistry, "startThread" | "renameThread">;
+
+/** One effect for an admitted creation. Each ingress resolves its own project and allowed settings first. */
+export async function startOwnedThread(registry: CreationRegistry, settings: Parameters<CreationRegistry["startThread"]>[0],
+  options: {
+    recheck?: () => void;
+    created?: (thread: Awaited<ReturnType<CreationRegistry["startThread"]>>) => void | Promise<void>;
+    title?: string;
+    optionalTitle?: boolean;
+  }) {
+  options.recheck?.();
+  const thread = await registry.startThread({ ...settings, rejectExecutionModePromotion: true });
+  await options.created?.(thread);
+  if (options.title !== undefined) {
+    const name = registry.renameThread({ backend: thread.backend, threadId: thread.threadId, name: options.title });
+    if (options.optionalTitle) await name.catch(() => {});
+    else await name;
+  }
+  return thread;
+}
 
 export class DomainDispatcher {
   readonly receipts: CommandReceipts;

@@ -119,7 +119,7 @@ function discover() {
 
 it.runIf(process.env.PWF3_ADMISSION_SWEEP === "1")("reproduces the conditional witness set from descriptors", () => {
   const { result, nonMinimal } = discover();
-  expect(nonMinimal).toBe(4337);
+  expect(nonMinimal).toBe(4345);
   expect(result).toEqual(baseline);
 });
 

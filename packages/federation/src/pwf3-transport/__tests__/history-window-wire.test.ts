@@ -2,6 +2,7 @@ import { expect, it } from "vitest";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import {
   authorizePwf3Operation, connectCallVersion, getPwf3Operation, PeerRole, ProfileId, validatePwf3Request,
+  validatePwf3Response, validatePwf3StreamItem,
 } from "@pwragent/shared/contracts/pwf3-registry";
 import { tuple } from "../../pwf3-navigation/wire";
 
@@ -37,5 +38,25 @@ it("rejects oversized inventories, duplicate fragment claims and unknown screen 
   ];
   for (const wire of invalid) {
     expect(authorizePwf3Operation(PeerRole.client, support, 3n, method, wire)).toBe(E.ERR_INVALID_REQUEST);
+  }
+});
+
+it("keeps the old dashboard page and stream closed until both endpoints negotiate coverage", () => {
+  const scope = tuple("gateway", "summary"), read = tuple(1, scope), open = tuple(8, "dashboard", scope, tuple(1, 0));
+  const owner = tuple("remote", "included", 7, "Remote", 16);
+  const metadata = tuple([owner], 90);
+  const rev = new Uint8Array(32);
+  const page = tuple(3, rev, tuple(1, 0), rev, new Uint8Array(16), []).set(10, metadata);
+  const batch = tuple(8, 0, 1, [tuple(rev, [], [], metadata)], undefined, 1);
+  for (const validate of [
+    (features: bigint) => validatePwf3Response("collection.read", read, page, features),
+    (features: bigint) => validatePwf3StreamItem("events.subscribe", open, batch, features),
+  ]) {
+    owner.delete(7);
+    expect(validate(0x100n)).toBeDefined();
+    expect(validate(0x1100n)).toBeDefined();
+    owner.set(7, true);
+    expect(() => validate(0x100n)).toThrow();
+    expect(validate(0x1100n)).toBeDefined();
   }
 });

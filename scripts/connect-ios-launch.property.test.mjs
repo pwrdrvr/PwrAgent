@@ -1,9 +1,9 @@
 import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
-import { ReadError } from "../packages/federation/relay/viewer";
+import { deliverCommand, followEveryMs, followMisses, lostMisses, threadCreation } from "../packages/federation/src/pwf3-client/commands";
 import { WireErrorCode as E } from "../packages/shared/src/contracts/pwf3";
 import { recentRows, recentsKept, recentsShown, rememberRecent, storedRecents } from "../apps/ios/recents";
-import { followEveryMs, followMisses, followStart, launchState, launchValues, lostMisses, pickModel, pickSetting } from "../apps/ios/launch";
+import { launchState, launchValues, pickModel, pickSetting } from "../apps/ios/launch";
 
 const levels = ["low", "medium", "high"], speeds = ["standard", "fast", "ultrafast"], access = ["default", "auto", "full-access"];
 const list = values => fc.subarray(values);
@@ -137,13 +137,18 @@ async function follow(steps, heard = true) {
   vi.stubGlobal("document", page);
   const line = steps.flatMap(step => Array.from({ length: step.times }, (_, i) => ({ meets: step.meets, locked: i ? 0 : step.locked })));
   let at = 0, lastly;
+  const request = threadCreation({ requestId: "new", owner: "owner", createdAtMs: 1n }, { backend: "codex" });
+  const reply = state => ({ ok: true, value: { ...request, state } });
+  const lost = { ok: false, error: { code: E.ERR_PEER_DISCONNECTED, retryable: true } };
   const ask = () => {
     expect(page.hidden).toBe(false);
     const { meets } = line[at++] ?? { meets: "done" };
     if (meets === "none") return undefined;
-    if (meets === "working" || meets === "done") return Promise.resolve(new Map([[4, meets === "done" ? "completed" : "dispatching"]]));
-    return Promise.reject(meets === "dropped" ? new Error("Disconnected") : new ReadError({ offline: E.ERR_PEER_OFFLINE,
-      late: E.ERR_DEADLINE_EXCEEDED, refused: E.ERR_INVALID_REQUEST, unconfirmed: E.ERR_INTERNAL, restarted: E.ERR_RESOURCE_NOT_FOUND }[meets], meets));
+    if (meets === "working" || meets === "done") return Promise.resolve(reply(meets === "done" ? "completed" : "dispatching"));
+    return Promise.resolve(meets === "dropped" ? lost : { ok: false, error: {
+      code: { offline: E.ERR_PEER_OFFLINE, late: E.ERR_DEADLINE_EXCEEDED,
+        refused: E.ERR_INVALID_REQUEST, unconfirmed: E.ERR_INTERNAL, restarted: E.ERR_RESOURCE_NOT_FOUND }[meets], message: meets,
+    } });
   };
   // The person's view: every answer resets their patience, and a locked iPhone does not use it.
   let want, silence = 0, count = 0, started = 0, patience = heard ? followMisses : lostMisses;
@@ -157,7 +162,10 @@ async function follow(steps, heard = true) {
     else if (++silence === patience) want = E.ERR_PEER_DISCONNECTED;
     if (want) break;
   }
-  const done = followStart(ask, () => { started++; }, heard ? undefined : lostMisses).then(answer => { lastly = answer.get(4); }, error => { lastly = error.code; });
+  const done = deliverCommand(request, { dispatch: async () => heard ? reply("dispatching") : lost, receipt: ask }, {
+    kind: "foreground", starting: () => { started++; }, followLoss: true, visible: () => !page.hidden,
+    pause: ms => new Promise(resolve => setTimeout(resolve, ms)),
+  }).then(answer => { lastly = answer.ok ? answer.value.state : answer.error.code; });
   while (lastly === undefined) {
     const { locked } = line[at] ?? { locked: 0 };
     page.hidden = true;
@@ -169,7 +177,7 @@ async function follow(steps, heard = true) {
   expect(lastly).toBe(want);
   expect(at).toBe(count);
   // The sheet says it is being set up only once the computer has said so.
-  expect(started).toBe(line.slice(0, count).filter(({ meets }) => meets === "working").length);
+  expect(started).toBe(Number(heard) + line.slice(0, count).filter(({ meets }) => meets === "working").length);
 }
 
 it("property: following a Start ends with what the computer says, and gives up only on a computer that stays silent", async () => {

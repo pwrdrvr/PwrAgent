@@ -39,6 +39,8 @@ export interface ConnectThreadOwner {
 export interface ConnectCaller {
   /** The owner identity this caller must name in every command. */
   owner: string;
+  /** Authenticated first hop, distinct from a delegated caller. */
+  origin?: string;
   /** Durable receipt namespace. Bind every authority that attested the phone. */
   receipts: string;
   /** Recheck live authority. A grant can narrow during any awaited step. */
