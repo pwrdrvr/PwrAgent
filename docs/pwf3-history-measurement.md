@@ -147,6 +147,12 @@ It queried through App Server both before and after the final item completed.
   both the turn list and a full read with -32600 and did not support the
   item list. The passive port reports unsupported and does no eager retry.
 
+A fresh local Codex thread can have a confirmed start and no materialized
+turns yet. The four-node fixture checks that subscribing at that point
+works before the first turn. The owner uses the empty start result for a
+head read only. Older positions expire, forks still read inherited items,
+and an ephemeral start remains unsupported.
+
 Codex limits the number of items. A single provider response can still
 contain a large answer before the owner selects a piece. Claude seeks the
 existing ordered index including memory-only sessions. A cold Claude store

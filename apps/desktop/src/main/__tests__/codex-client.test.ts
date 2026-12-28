@@ -8078,6 +8078,77 @@ describe("CodexAppServerClient", () => {
     await client.close();
   });
 
+  it("serves only the empty head while a local start is waiting for its first turn", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
+    try {
+      const { threadId } = await client.startThread({ cwd: "/fixture" });
+      const transport = MockTransport.instances.at(-1)!;
+      const start = transport.sentMessages.length;
+      const request = { backend: "codex", threadId, items: 2, bytes: 32, signal: new AbortController().signal } as const;
+      const replay = await client.readThread({ threadId });
+      expect(replay.entries).toEqual([]);
+      expect(await client.readHistoryTail(request)).toMatchObject({
+        kind: "page", entries: replay.entries, textBytes: 0, visited: 0,
+      });
+      expect(await client.readHistoryTail({ ...request, before: { page: "retired" } }))
+        .toEqual({ kind: "unavailable", reason: "changed" });
+      expect(await client.readHistoryTail({ ...request, at: { turnId: "other", id: "old" } }))
+        .toEqual({ kind: "unavailable", reason: "changed" });
+      expect(transport.sentMessages.slice(start)).toEqual([]);
+      await client.startTurn({ threadId, input: [{ type: "text", text: "First" }] });
+      MockTransport.threadTurnsListResultByRequest.set(threadId + ":", { data: [], nextCursor: null });
+      const after = transport.sentMessages.length;
+      expect(await client.readHistoryTail(request)).toMatchObject({ kind: "page" });
+      expect(transport.sentMessages.slice(after).map(line => JSON.parse(line).method)).toEqual(["thread/turns/list"]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it.each([
+    { ephemeral: true, turns: [] },
+    { ephemeral: false, turns: [{ id: "unexpected", items: [] }] },
+  ])("does not assume an empty visible head for an unsupported thread/start result %#", async fields => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    MockTransport.threadStartResult = { thread: { id: "unexpected-start", cwd: "/fixture", ...fields } };
+    const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
+    try {
+      const { threadId } = await client.startThread({ cwd: "/fixture" });
+      const transport = MockTransport.instances.at(-1)!;
+      const start = transport.sentMessages.length;
+      expect(await client.readHistoryTail({
+        backend: "codex", threadId, items: 2, bytes: 32, signal: new AbortController().signal,
+      })).toEqual({ kind: "unavailable", reason: "unsupported" });
+      expect(transport.sentMessages.slice(start)).toEqual([]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("asks for the inherited tail before a fork starts its own first turn", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
+    try {
+      const { threadId } = await client.forkThread({ threadId: "parent" });
+      const transport = MockTransport.instances.at(-1)!;
+      const start = transport.sentMessages.length;
+      const turn = { id: "inherited", items: [], itemsView: "notLoaded", status: "completed" };
+      const item = { type: "agentMessage", id: "old", text: "Existing text" };
+      MockTransport.threadTurnsListResultByRequest.set(threadId + ":", { data: [turn], nextCursor: null });
+      MockTransport.threadItemsListResultByRequest.set(threadId + ":inherited:", {
+        data: [{ turnId: turn.id, item }], nextCursor: null,
+      });
+      expect(await client.readHistoryTail({
+        backend: "codex", threadId, items: 2, bytes: 32, signal: new AbortController().signal,
+      })).toMatchObject({ kind: "page", entries: [{ id: "old", text: "Existing text" }] });
+      expect(transport.sentMessages.slice(start).map(line => JSON.parse(line).method))
+        .toEqual(["thread/turns/list", "thread/items/list"]);
+    } finally {
+      await client.close();
+    }
+  });
+
   it("leaves an offline passive tail offline even when an item is requested", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
     const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });

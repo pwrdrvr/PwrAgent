@@ -13383,9 +13383,20 @@ export class CodexAppServerClient {
     const running = () => this.initialized && !this.pendingCloses && this.hasAppServerProcess()
       && generation === this.serverGeneration && !this.isAuthenticationRequired();
     if (!running()) return { kind: "unavailable", reason: "offline" };
-    if (!this.getProtocolCompatibility().supportsDeferredCommandOutput) return { kind: "unavailable", reason: "unsupported" };
-    if (this.threadsAwaitingFirstTurn.has(threadId)) return { kind: "unavailable", reason: "offline" };
     if (this.lifecycleBarrier) return { kind: "unavailable", reason: "busy" };
+    if (this.threadsAwaitingFirstTurn.has(threadId)) {
+      // A local thread/start can precede the first materialized turn. Just
+      // like readThread, use its result without asking Codex to create
+      // history. Forks with inherited turns never enter this set.
+      const thread = asRecord(asRecord(this.pendingFirstTurnThreadResults.get(threadId))?.thread);
+      if (thread?.id !== threadId || thread.ephemeral === true
+        || (thread.turns !== undefined && (!Array.isArray(thread.turns) || thread.turns.length))) {
+        return { kind: "unavailable", reason: "unsupported" };
+      }
+      if (before || request.at) return { kind: "unavailable", reason: "changed" };
+      return selectTail(request, { source: "items", length: 0, at: () => undefined, before: () => undefined });
+    }
+    if (!this.getProtocolCompatibility().supportsDeferredCommandOutput) return { kind: "unavailable", reason: "unsupported" };
     const deadline = performance.now() + Math.min(30000, this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
     const timeout = () => Math.max(1, Math.ceil(deadline - performance.now()));
     const turns = await this.connection.request("thread/turns/list", {
