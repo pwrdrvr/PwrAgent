@@ -341,7 +341,7 @@ export type NavigationDetailRegistry = Pick<
   | "readNavigationThreadLink"
   | "readSelectedWorkspaceGitStatus"
   | "resolveThread"
-> & Partial<Pick<DesktopBackendRegistry, "findUnrecordedWorktreeCheckpoint" | "resolveNativeSubAgentsForThread" | "queueGeneration">>;
+> & Partial<Pick<DesktopBackendRegistry, "getScheduledReturn" | "findUnrecordedWorktreeCheckpoint" | "resolveNativeSubAgentsForThread" | "queueGeneration">>;
 
 type ActionHistorySnapshot = {
   version: string;
@@ -765,8 +765,10 @@ export class NavigationDetailService {
     // exists. Viewers on other instances get the owner's answer.
     const workspaceHibernated = workspaceMissing ? undefined
       : checkoutHibernation.progress ?? describeHibernatedThreadWorkspace(thread, checkoutHibernation.restoring);
+    const scheduledReturn = this.registry.getScheduledReturn?.(thread);
     const configuration = {
       ...thread,
+      ...(scheduledReturn ? { scheduledReturn } : {}),
       ...(environmentOptions ? { codexEnvironmentOptions: environmentOptions } : {}),
       ...(primaryGitRepository ? { primaryGitRepository } : {}),
       ...(workspaceMissing ? { workspaceMissing } : {}),

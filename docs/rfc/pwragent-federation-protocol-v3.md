@@ -551,7 +551,7 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | Offer | Core features | Profiles | Scope ceiling |
 |---|---|---|---:|
 | Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
-| Current desktop | `0xded` | `{1:2,2:18,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:4,12:1,13:16}` | 8191 |
+| Current desktop | `0xded` | `{1:2,2:19,3:1,4:1,5:1,6:1,7:3,8:1,9:1,10:1,11:4,12:1,13:16}` | 8191 |
 | Verified phone | `0x120` | `{1:5,2:1,3:1,13:16}` | 15 |
 
 - *Desktop.* Clear bit 0 when compression is disabled (`0xdec`). Set bit 9 only while a native QUIC link is available (`0xfed` with compression).
@@ -961,6 +961,8 @@ For this variant alone, Dispatch and Receipt carry the V1 canonical SHA-256 dige
 **MCP authorization failures (THREADS_CORE v13).** When every hop supports v13, a viewer may request `mcpAuthorizationFailures: true` (selector key 5) alongside `mcpDetails: true` (key 4) on `mcp.describe`. The owner omits `authorizationFailures` (`mcpReport` key 7) unless the viewer opts in. The existing details request still requires only v5.
 
 **Star Map intake (THREADS_CORE v15).** A viewer sends `pwragentOrigin: true` on `launchpad.materialize` for a plain PwrAgent intake launch. It requires v15 at every hop. Reject the launch if the route cannot preserve its origin or if the request also carries `messageOrigin`.
+
+**Scheduled returns (THREADS_CORE v19).** Desktop list entries, selected headers and selected configurations may append an optional `scheduledReturn` record. Key 1 is the optional estimated return time in Unix milliseconds. Keys 2 and 3 are required booleans for recurrence and whether the agent is waiting. The owner reports its earliest live timer and omits the record when none remain. The viewer never starts a turn from this estimate. Omit the field for earlier versions, including when forwarding cached rows. The timer prompt stays out of the row.
 
 **Thread-list changes (THREADS_CORE v17).** The `thread_list` interest of the `owner` topic announces changes to any thread row, directory or pin of the owner. It needs v17 at every hop, `event_subscriptions` and `thread_navigation`, as the `navigation` class of a legacy subscription does. One marker serves every viewer. The owner sends the first change at once and then at most one marker per 250 ms.
 

@@ -145,7 +145,7 @@ const ROW_CHANGE_METHODS = new Set([
   // A row's Waiting mark (`dependencyWaiting`) follows its registrations.
   "thread/dependencies/updated",
   "thread/subthreadOrder/updated", "thread/subthreadsCollapsed/updated", "thread/subAgents/updated",
-  "thread/backgroundTasks/updated", "thread/modelSettings/updated", "thread/executionMode/updated", "thread/executionMode/queued",
+  "thread/backgroundTasks/updated", "thread/sessionWakes/updated", "thread/modelSettings/updated", "thread/executionMode/updated", "thread/executionMode/queued",
   "thread/executionMode/queueCleared", "thread/prAutoDispatch/updated", "thread/prAutoDispatch/pendingUpdated",
   "thread/prWatches/updated",
   "thread/automations/updated", "automation/run/updated",
@@ -163,6 +163,9 @@ const ROW_CHANGE_METHODS = new Set([
 
 /** Streamed text, token accounting and tool deltas do not refresh collection queries. */
 export function navigationQueryEventRequiresRefresh(method: string, params?: unknown): boolean {
+  if (method === "thread/sessionWakes/updated" && params && typeof params === "object") {
+    return "navigationChanged" in params && params.navigationChanged === true;
+  }
   if ((method === "thread/prWatches/updated" || method === "navigation/invalidated") && params && typeof params === "object") {
     const { ciWatchMarksChanged, sourceMethod, threadId } = params as { ciWatchMarksChanged?: unknown; sourceMethod?: unknown; threadId?: unknown };
     if (ciWatchMarksChanged === false && typeof threadId === "string" && threadId
@@ -224,7 +227,7 @@ const THREAD_ROW_ONLY_METHODS = new Set([
   "thread/subAgents/updated",
   // Background tasks only toggle the owning row's working marker.
   "thread/backgroundTasks/updated",
-  // A backend's own scheduled wakes refresh only that thread's Waiting for.
+  // A backend's own scheduled wakes refresh its row and Waiting for panel.
   "thread/sessionWakes/updated",
   "thread/taskMonitorWakeGuard/updated",
   "turn/started", "turn/completed", "turn/failed", "turn/cancelled",

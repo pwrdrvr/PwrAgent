@@ -250,6 +250,21 @@ describe("navigation query projection", () => {
     expect(inbox.entries.find(({ row }) => row.id === "finished")?.row).not.toHaveProperty("hasAgentCommands");
   });
 
+  it("changes the row revision when the provider arms or clears a timer without touching recency", () => {
+    const read = (waiting: boolean) => projectNavigationQuery({
+      index: snapshot([thread("build", { source: "acp:antigravity",
+        ...(waiting ? { scheduledReturn: { at: 960_000, recurring: false, waiting } } : {}),
+      })]),
+      request: request({ kind: "lens", lens: "inbox" }),
+    }).entries[0]!.row;
+    const active = read(true);
+    const cleared = read(false);
+    expect(active.scheduledReturn?.at).toBe(960_000);
+    expect(cleared.scheduledReturn).toBeUndefined();
+    expect(cleared.rowRevision).not.toBe(active.rowRevision);
+    expect(cleared.updatedAt).toBe(active.updatedAt);
+  });
+
   it("carries a row's CI watch marks and moves its revision when they change", () => {
     const mark = {
       prKey: "github.com/pwrdrvr/pwragent#3174", watchId: "watch-ci",

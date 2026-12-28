@@ -1,3 +1,4 @@
+import { antigravityScheduleLabel } from "./antigravity-schedules";
 import { threadTurnError, turnFailureEntry } from "@pwragent/shared/turn-error";
 import { isGrokWakeFailure, isGrokWakePrompt } from "./grok-native-turn.js";
 import { createHash } from "node:crypto";
@@ -2511,8 +2512,12 @@ export class AcpSessionReplayNormalizer {
     toolCallId: string | undefined,
   ): void {
     const rawName = readString(update.update, "name");
-    const declared =
-      readAcpProviderTool(update.update)
+    const scheduleLabel = this.fileEditOptions.antigravity
+      ? antigravityScheduleLabel(update.update, toolCallId ? this.providerTools.get(toolCallId) : undefined)
+      : undefined;
+    const declared = scheduleLabel
+      ? { name: "schedule", label: scheduleLabel }
+      : readAcpProviderTool(update.update)
       ?? (rawName === "read_file"
         ? { name: rawName, kind: "read" }
         : rawName === "list_dir"
@@ -2567,7 +2572,7 @@ export class AcpSessionReplayNormalizer {
       providerTool
         ? (label) => isProviderToolPlaceholder(label, providerTool)
         : undefined,
-      fileRead?.label ?? preferredMcpLabel,
+      scheduleLabel ?? fileRead?.label ?? preferredMcpLabel,
     );
   }
 
@@ -4182,6 +4187,7 @@ function toolActivity(
   const displayCommand = rawCommand ?? invocation;
   const titleText = unwrapAutomaticAcpTitle(readString(update.update, "title"));
   const titleCandidate =
+    (fileEditOptions?.antigravity && providerTool?.name === "schedule" ? providerTool.label : undefined) ??
     mcpToolLabel ??
     description ??
     titleText ??

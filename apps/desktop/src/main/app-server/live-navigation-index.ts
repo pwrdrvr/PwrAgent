@@ -125,7 +125,7 @@ type Source = {
  * including a field added later, can move a row between groups. */
 const ROW_ONLY_FIELDS: ReadonlySet<string> = new Set<keyof NavigationThreadSummary>([
   "title", "titleSource", "threadStatus", "updatedAt", "inbox", "summary", "contextWindow",
-  "gitWorkingState", "gitWorkingStateFetchedAt", "hasActiveSubAgent", "hasBackgroundTasks", "hasAgentCommands",
+  "gitWorkingState", "gitWorkingStateFetchedAt", "hasActiveSubAgent", "hasBackgroundTasks", "hasAgentCommands", "scheduledReturn",
   "model", "serviceTier", "reasoningEffort", "fastMode", "executionMode",
   "lastTurnFailedAt", "hasOpenQuestion", "queueHeld", "dependencyWaiting", "dependencyReview", "dependencyBlocked",
   "prAutoDispatchEnabled", "prAutoDispatchPending", "prAutoDispatchActive",

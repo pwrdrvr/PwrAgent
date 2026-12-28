@@ -1750,6 +1750,80 @@ describe("AcpBackendAdapter", () => {
     }
   });
 
+  it("publishes provider timers across prompt boundaries and clears them when the client closes", async () => {
+    const agent = buildAntigravityQuotaAgent("/fixture/agy");
+    const sessions = new Map<string, AcpSessionMetadata>();
+    const events: AgentEvent[] = [];
+    const finish = Promise.withResolvers<{ stopReason: string }>();
+    const settled = Promise.withResolvers<void>();
+    const transport = new FakeAcpAgentTransport({
+      initialize: { protocolVersion: 1, agentInfo: { name: "Antigravity", version: "1.5.19" } },
+      "session/new": { sessionId: "agy-session" },
+      "session/prompt": finish.promise,
+    });
+    const adapter = createTestAcpBackendAdapter({
+      acpAgentStore: {
+        getInstalledAgent: () => agent, listInstalledAgents: () => [agent], upsertInstalledAgent: vi.fn(),
+      },
+      acpSessionStore: {
+        listSessions: () => [...sessions.values()],
+        getSession: (_backend, id) => sessions.get(id),
+        upsertSession: row => { sessions.set(row.sessionId, row); },
+      },
+      captureStores: [],
+      createAcpTransport: () => transport,
+      emit: async event => {
+        events.push(event);
+        if (event.notification.method === "turn/completed") settled.resolve();
+        if (event.notification.method === "turn/failed") settled.reject(new Error(JSON.stringify(event.notification.params)));
+      },
+      handleServerRequest: async () => ({}),
+    });
+    try {
+      const client = await adapter.getClient("acp:antigravity");
+      const { sessionId } = await client.startSession({ cwd: "/repo", executionMode: "default" });
+      const start = {
+        sessionUpdate: "tool_call", name: "schedule", title: "Run schedule", status: "in_progress",
+        kind: "other", toolCallId: "timer", rawInput: { DurationSeconds: 960, Prompt: "Check build" },
+      };
+      transport.emitSessionUpdate(sessionId, { ...start, _meta: { isReplay: true } });
+      expect(adapter.antigravitySchedules(sessionId)).toBeUndefined();
+      await client.startPrompt({ sessionId, prompt: "Check the build later", turnId: "build" });
+      transport.emitSessionUpdate(sessionId, start);
+      transport.emitSessionUpdate(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Timer set" } });
+      transport.emitSessionUpdate(sessionId, { sessionUpdate: "usage_update", used: 12, size: 1024 });
+      finish.resolve({ stopReason: "end_turn" });
+      await settled.promise;
+      const state = adapter.antigravitySchedules(sessionId);
+      expect(state?.summary).toMatchObject({ waiting: true, recurring: false });
+      expect(state?.summary?.at).toBe(state!.wakes[0]!.createdAt! + 960_000);
+      expect(state?.wakes[0]?.prompt).toBe("Check build");
+      transport.emitSessionUpdate(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "timer", status: "completed" });
+      expect(adapter.antigravitySchedules(sessionId)).toBeUndefined();
+      const offset = events.length;
+      // Later timers change the detail list, but only the first changes the row.
+      const count = 8;
+      for (let i = 1; i <= count; i++) {
+        transport.emitSessionUpdate(sessionId, {
+          ...start, toolCallId: String(i), rawInput: { DurationSeconds: i, Prompt: "Follow up" },
+        });
+      }
+      const notices = events.slice(offset).flatMap(({ notification }) =>
+        notification.method === "thread/sessionWakes/updated" ? [notification.params] : []);
+      expect(notices).toHaveLength(count);
+      expect(notices.filter(notice => notice.navigationChanged)).toHaveLength(1);
+      expect(notices.every(notice => notice.wakes === undefined)).toBe(true);
+      const detail = adapter.antigravitySchedules(sessionId)?.wakes;
+      expect(detail).toHaveLength(count);
+      expect(adapter.antigravitySchedules(sessionId)?.wakes).toBe(detail);
+    } finally {
+      await adapter.close();
+    }
+    expect(adapter.antigravitySchedules("agy-session")).toBeUndefined();
+    const notices = events.filter(event => event.notification.method === "thread/sessionWakes/updated");
+    expect(notices.at(-1)?.notification.params).toMatchObject({ threadId: "agy-session", wakes: [], navigationChanged: true });
+  });
+
   it("advertises steerTurn for Antigravity and emits item/completed userMessage on overlapping-prompt steer", async () => {
     const backendId = "acp:antigravity" as AcpBackendId;
     let agent: AcpInstalledAgentRecord = {

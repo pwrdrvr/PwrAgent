@@ -138,6 +138,18 @@ describe("WaitingForPanel", () => {
     expect(within(running).getAllByText(/Ends if PwrAgent quits\./)).toHaveLength(2);
   });
 
+  it("attributes live timers to Antigravity and leaves cancellation with the provider", () => {
+    const timer: ThreadPendingWake = {
+      kind: "backend_wake", key: "backend_wake:timer", wakesAt: at(16, 40), createdBy: "agent", durable: false,
+      wake: { id: "timer", origin: "antigravity_schedule", schedule: "", recurring: false, prompt: "Check build" },
+    };
+    render(<WaitingForPanel thread={thread} controller={controller(ready([timer]))} now={NOW} />);
+    const group = within(screen.getByRole("group", { name: "Scheduled" }));
+    expect(group.getByRole("button", { name: "Antigravity check-in around 4:40 PM" })).toBeInTheDocument();
+    expect(group.getByText(/Ask Antigravity to cancel/)).toBeInTheDocument();
+    expect(group.queryByText(/Claude/)).toBeNull();
+  });
+
   it("lists Claude's own wake-ups under Scheduled, says only Claude can cancel them, and offers no stop", () => {
     render(<WaitingForPanel thread={thread} controller={controller(ready([WAKES[0]!, ...CLAUDE_WAKES]))} now={NOW} />);
 

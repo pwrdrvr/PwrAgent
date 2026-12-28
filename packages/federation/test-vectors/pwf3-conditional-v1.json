@@ -1,6 +1,6 @@
 {
   "collection.read/1": [
-    "g9wcqobjlQ1Kb2T6hT3+CJtjMhJ9ccEgQw/cRHCeEbM=",
+    "8faIEmpaEu7qNQvEfA1TgiTHqTZ65+3uQY2aTag+dLI=",
     "ogEBAqMBZGxlbnMCZ2NvbXBhY3QDoQFheA==",
     "ogEBAqMBZGxlbnMCZGZ1bGwDoQFheA==",
     "ogEBAqMBZGxlbnMCZ3N1bW1hcnkDoQFpaW52ZW50b3J5",
@@ -869,7 +869,7 @@
     "ogF0bmF2aWdhdGlvbi5sYXVuY2hwYWQCoQP1"
   ],
   "domain.read/navigation.workspace": [
-    "91PVCYnV4DNU2q7ZrwzvYKCk4gNDYKM3DtjPgpvgLFY=",
+    "EN2oBGnoMndXlpszatA0dDFJkJPGGO7W0xO+8fFVQ88=",
     "ogF0bmF2aWdhdGlvbi53b3Jrc3BhY2UCogGhAW9kaXJlY3RvcnktaW5kZXgCYXg=",
     "ogF0bmF2aWdhdGlvbi53b3Jrc3BhY2UCowGhAW9kaXJlY3RvcnktaW5kZXgCYXgK9Q==",
     "ogF0bmF2aWdhdGlvbi53b3Jrc3BhY2UCpgGiAW1ncm91cC1tZW1iZXJzAoGiAWRyb290AmVjb2RleAJsbWFpbi1zaWRlYmFyBGRwaW5zBQMK9Qtg"
@@ -896,7 +896,7 @@
     "ogFucmV3aW5kLnByZXZpZXcCowGiAWF4AmF4AmF4A6EBYXg="
   ],
   "domain.read/search.metadata": [
-    "8vS+A6zdfNVE9xmrHsjdjDv9dFFztVEMbvULrWVw7kg=",
+    "Dku0yNxNRokGOJHX0A1RD57VYjcMEBy5VS9cbMJ13q8=",
     "ogFvc2VhcmNoLm1ldGFkYXRhAqIBYAIB",
     "ogFvc2VhcmNoLm1ldGFkYXRhAqMBYAIBCfU="
   ],
@@ -947,7 +947,7 @@
     "ogFtdXNhZ2UucHJpY2luZwKjAWF4AmF4A/U="
   ],
   "events.subscribe/collection": [
-    "6b6AEmM5rueVj+GOkr75AmfWJXPDD7gUx6Drn1aD4JU=",
+    "BDXvYWsokBwX/EIZ8NuKHPq4MAM1u8SB86lpMkliGd4=",
     "pAEAAmpjb2xsZWN0aW9uA6IBAQKjAWRsZW5zAmdjb21wYWN0A6EBYXgEogEAAgA=",
     "pAEAAmpjb2xsZWN0aW9uA6IBAQKjAWRsZW5zAmRmdWxsA6EBYXgEogEAAgA=",
     "pAEAAmpjb2xsZWN0aW9uA6IBAQKjAWRsZW5zAmdzdW1tYXJ5A6EBaWludmVudG9yeQSiAQACAA==",
@@ -1199,7 +1199,7 @@
     "oQGoAWF4AlggAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAARheAVheAZheAcACG90cmFuc2NyaXB0TWVkaWE="
   ],
   "thread.describe": [
-    "ZNi0yQ3llw2fkvqXbyF8bK6fkrdPjwgjQMP908DCEZ4=",
+    "gwIiwlP2ahoY/HhuUtSgROiIxX9YJvmPrVNzzqcezVg=",
     "ogGiAWF0AmVjb2RleAL1",
     "owGiAWF0AmVjb2RleAL1A6EG9Q=="
   ],

@@ -61,3 +61,15 @@ it("leaves the owner's running-command flag to the scanner during a turn", () =>
   expect(screen.getByRole("img", { name: "Thinking" })).toBeInTheDocument();
   expect(screen.queryByRole("img", { name: "Agent command running" })).toBeNull();
 });
+
+it("puts the owner's return time in the existing time lane without hiding the actions", () => {
+  const at = new Date(2026, 11, 26, 22, 4).getTime();
+  renderRow({ row: {
+    source: "acp:antigravity", threadStatus: "active", scheduledReturn: { at, recurring: false, waiting: true },
+  } });
+  expect(screen.queryByRole("img", { name: "Thinking" })).toBeNull();
+  const time = new Date(at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  const clock = screen.getByRole("img", { name: `Check-in scheduled around ${time}` });
+  expect(clock.closest(".thread-row__time-lane")).toHaveTextContent(time);
+  expect(screen.getByRole("button", { name: "Open thread actions" })).toBeInTheDocument();
+});

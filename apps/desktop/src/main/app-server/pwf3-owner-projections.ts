@@ -1,3 +1,4 @@
+import { PWF3_SCHEDULED_RETURN_VERSION } from "@pwragent/shared/contracts/pwf3";
 import type { ThreadTurnError } from "@pwragent/shared/turn-error";
 import { dependency, dependencyMetadata, type dependencySelection } from "@pwragent/shared/contracts/pwf3-dependencies";
 import {
@@ -529,6 +530,7 @@ export async function describeThread(owner: AuthorizedInventory, request: Descri
     ...(thread.threadStatus && { providerState: thread.threadStatus }),
     ...(thread.title !== undefined && { selected: projectReply("thread.summary", selectedSummary, defined({
       title: thread.title, ...navigationFields(thread, summaryFields, git), linkedDirectories: selectedLinks,
+      scheduledReturn: thread.scheduledReturn,
     })).value }),
     workspaceCount: git ? thread.linkedDirectories.length : 0,
     inline: [],
@@ -701,7 +703,8 @@ async function selectList(owner: AuthorizedInventory, index: NavigationQueryInde
   const lens = selector?.kind === "lens" ? selector : undefined;
   const threadsVersion = owner.threadsVersion?.();
   const v11Pr = threadsVersion === undefined || threadsVersion >= 11;
-  const key = JSON.stringify([git, v11Pr, lens ?? null]);
+  const timers = threadsVersion === undefined || threadsVersion >= PWF3_SCHEDULED_RETURN_VERSION;
+  const key = JSON.stringify([git, v11Pr, timers, lens ?? null]);
   const exact = selector?.kind === "exact" ? authorizedPosition(index, lookups, selector.selector) : undefined;
   const live = lens && owner.scopeKey && (lens.attentionView !== undefined
     || (observation.hasAttachments ??= index.threads.some(thread => !!thread.prs?.length)));

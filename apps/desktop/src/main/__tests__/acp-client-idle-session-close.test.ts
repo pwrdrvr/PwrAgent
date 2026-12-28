@@ -299,6 +299,14 @@ it.each([
     running: { sessionUpdate: "tool_call", toolCallId: "one", name: "run_command", status: "in_progress" },
     ended: { sessionUpdate: "tool_call_update", toolCallId: "one", status: "completed" },
   },
+  {
+    backend: "acp:antigravity",
+    running: {
+      sessionUpdate: "tool_call", toolCallId: "one", name: "schedule", title: "Run schedule",
+      kind: "other", status: "in_progress", rawInput: { DurationSeconds: 960, Prompt: "Check the build" },
+    },
+    ended: { sessionUpdate: "tool_call_update", toolCallId: "one", status: "completed" },
+  },
 ] as const)("keeps native background work open across idle sweeps and requested refresh on $backend", async ({ backend, running, ended }) => {
   const { client, transport, onPromptError, toggleOff, listCurrentCatalog } = jobMonitorRefreshFixture(GROK_INITIALIZE, backend);
   const request = transport.request.bind(transport);

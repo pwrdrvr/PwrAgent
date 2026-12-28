@@ -203,9 +203,9 @@ function retainMissingMountRows(
     && (!thread.parentThreadInstanceId || thread.parentThreadInstanceId === instanceId)
     && missing.has(buildThreadIdentityKey(thread.parentThreadBackend ?? thread.source, thread.parentThreadId)));
   return [...roots, ...relayedChildren].map((thread) => {
-    if (thread.threadStatus !== "active" && !thread.hasActiveSubAgent && !thread.hasBackgroundTasks) return thread;
+    if (thread.threadStatus !== "active" && !thread.hasActiveSubAgent && !thread.hasBackgroundTasks && !thread.scheduledReturn) return thread;
     return { ...thread, threadStatus: thread.threadStatus === "active" ? undefined : thread.threadStatus,
-      hasActiveSubAgent: undefined, hasBackgroundTasks: undefined };
+      hasActiveSubAgent: undefined, hasBackgroundTasks: undefined, scheduledReturn: undefined };
   });
 }
 

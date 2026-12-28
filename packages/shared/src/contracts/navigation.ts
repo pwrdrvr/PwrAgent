@@ -182,6 +182,8 @@ export type NavigationThreadSummary = AppServerThreadSummary & {
    * dev server). The row shows a quiet mark; the thread is not working.
    */
   hasAgentCommands?: boolean;
+  /** Earliest live Antigravity timer. Never carries the wake prompt. */
+  scheduledReturn?: { at?: number; recurring: boolean; waiting: boolean };
   inbox: ThreadInboxState;
   /**
    * Normalized host/owner/repository identity resolved from the thread's
@@ -3011,6 +3013,7 @@ export type NavigationRow = {
   hasBackgroundTasks?: boolean;
   /** Owner-projected commands that outlived their turn without waking the agent. */
   hasAgentCommands?: boolean;
+  scheduledReturn?: NavigationThreadSummary["scheduledReturn"];
   inbox: ThreadInboxState;
   projectKey?: string;
   checkoutProject?: NavigationCheckoutProject;
