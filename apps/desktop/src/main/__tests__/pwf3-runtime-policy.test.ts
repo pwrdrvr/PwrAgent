@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { FEDERATION_CAPABILITIES, type FederationCapability } from "@pwragent/shared/contracts/federation";
-import { Pwf3GrantScope, WireErrorCode } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CoreFeature, Pwf3GrantScope, WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { authorizeNative } from "@pwragent/federation/pwf3-transport/native-rpc";
 import { decodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { decodeWireError } from "@pwragent/federation/pwf3/codec";
@@ -145,6 +145,10 @@ it.each([
 // misses the document leaves it describing a build that nobody ships.
 it("makes the desktop and verified phone offers listed in RFC 6.1", async () => {
   const rfc = readFileSync(new URL("../../../../../docs/rfc/pwragent-federation-protocol-v3.md", import.meta.url), "utf8");
+  const assigned = Array.from(rfc.matchAll(/^\| `(\d+)` \| `(CORE_[A-Z0-9_]+)` \|/gm),
+    ([, bit, name]) => [name, 1n << BigInt(bit)]);
+  expect(assigned).toEqual(Object.entries(Pwf3CoreFeature));
+  expect(rfc).toContain("| `" + assigned.length + "..63` | Reserved |");
   const listed = Object.fromEntries(Array.from(
     rfc.matchAll(/^\| (Current desktop|Verified phone) \| `(0x[\da-f]+)` \| `\{([\d:,]+)\}` \| (\d+) \|$/gm),
     ([, name, features, profiles, scopes]) => [name, {

@@ -525,7 +525,8 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | `11` | `CORE_THREAD_INSPECTION` | View-only thread inspection with owner evidence (§8.5) |
 | `12` | `CORE_HISTORY_WINDOW` | Read an authenticated bounded transcript viewport (§8.5) |
 | `13` | `CORE_JOIN_RUNNING` | Use the same join-at-admission choice on authenticated computer routes (§8.6) |
-| `14..63` | Reserved | Send zero and ignore unknown offers during intersection |
+| `14` | `CORE_PHONE_OPERATIONS` | Negotiate verified viewer operations and per-owner service coverage with CONNECT 17 (§6.1) |
+| `15..63` | Reserved | Send zero and ignore unknown offers during intersection |
 
 **Grant scopes** (`u64`, bit positions)
 
@@ -626,7 +627,7 @@ T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demons
 | 2 THREADS_CORE | — | 1 / 3 | `collection.read` | R→O | queue summary, subagents / audit, queue entry → page variants |
 | 2 THREADS_CORE | — | 1 / 3 | `thread.describe` / `thread.history` | R→O | §8.5 header / history window |
 | 2 THREADS_CORE v4 | — | 3 | `thread.history` | R→O | §8.5 optional desktop entries |
-| 2 THREADS_CORE | — | 3 | `thread.window` | R→O | feature bit 12, newest screen or one earlier interval |
+| 2 THREADS_CORE | 12 | 3 | `thread.window` | R→O | newest screen, one earlier interval or a point read |
 | 2 THREADS_CORE | — | 3 | `thread.subscribe` | R→O | transcript scope → §8.5 stream |
 | Topic's profile | — | source mask | `events.subscribe` | R→O/G | §8.5 typed topic → stream |
 | 2 THREADS_CORE | — | 1, 3 or 4 / 4, 7 or 8 | Q / D | R→O | thread metadata or sensitive read / operate, submit or manage (§8.6) |
@@ -635,6 +636,7 @@ T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demons
 | 3 THREAD_TODOS | — | 1 / 8 | `collection.read`, Q / D | R→O | todos and reviews / mutations |
 | 4 THREAD_DEPENDENCIES | — | 1 / 8 | `collection.read` / D | R→O | edges / mutations |
 | 5 WORKSPACE_GIT | — | 17 / 32 | `collection.read`, Q / D | R→O | dirs, branches, commits, PRs, status, diff / writes |
+| 5 WORKSPACE_GIT v2 | 14 on phone routes | 19 (23 on phone routes) / 55 | Q, `events.subscribe/git`, D | R→O via optional G | selected checkout reads and changes / conditional preflight, merge and receipt |
 | 6 SCHEDULED_ACTIONS | — | 1 / 8 | `collection.read` / D | R→O | actions / upsert, cancel, run |
 | 7 MESSAGING | — | 2048 | Q, D | R→O | destinations and bindings / delivery |
 | 8 FACTORY | — | 1024 | Q, D | R→O | projects, runs and policies / steps and fencing |
@@ -642,7 +644,7 @@ T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demons
 | 10 REALTIME_PTY | 7 for relay or rebind | 64 | Q, D, `relay.pty` | R→O via optional G | §8.8 terminal control and Lane 4 |
 | 11 REALTIME_TCP | 7 for relay | 128 | Q, D, `relay.tcp` | R→O via optional G | §8.8 service lease and Lane 4 |
 | 12 RESOURCE_CHECKOUTS | — | 1024 | Q, D | R→O | authority v2 state / allocation and generation |
-| 13 CONNECT | — | 3, 7 or 15 within current grants | v2 Lanes 2–3, v3 conditional owner head reads, v5 routed thread access, v6 removal of one owner’s dashboard rows (phone ingress only), v7 routed actions, v8 localhost pages (phone ingress only), v9 message images, v10 new-thread settings, v11 action inbox, v12 steering, v13 transcript pictures, v14 turn activity, v15 live voice (phone ingress only), v16 taking back a dismissed to-do | client↔gateway↔owner | trusted dashboard and thread access (§11.3.2) |
+| 13 CONNECT | — | 3, 7 or 15 within current grants | v2 Lanes 2–3, v3 conditional owner head reads, v5 routed thread access, v6 removal of one owner’s dashboard rows (phone ingress only), v7 routed actions, v8 localhost pages (phone ingress only), v9 message images, v10 new-thread settings, v11 action inbox, v12 steering, v13 transcript pictures, v14 turn activity, v15 live voice (phone ingress only), v16 taking back a dismissed to-do, v17 authorized viewer services and durable inbox decisions (§6.1) | client↔gateway↔owner | trusted dashboard and thread access (§11.3.2) |
 | 1 NAVIGATION + admin policy | — | 4096 | Q, D | R→O/G | host, peer and Outpost administration, including shutdown and update snapshots |
 
 Every collection additionally requires profile 1. Bit 2 gates RangeUnchanged and Delta for all collections. Without it return Page or Unchanged. Require bit 5 for cancellable operations and propagate RPC_CANCEL with the original route. Composite operations require the union of prerequisites, e.g. Git write for a Factory PR, profile 2 v2 and blob-write for attached files, transcript access for transcript media. Preserve stricter operation-specific policy. The table assigns **new** native semantics to existing numbers. No grant is inferred from a legacy capability.
@@ -925,6 +927,8 @@ Instead of `O(P²)`/`O(P³)` full peer-directory replacement broadcasts on every
 - The [shared runtime schema](../../packages/shared/src/contracts/pwf3-history-window.ts) defines ordering, optional fields and response checks. Provider positions stay with the owner. Treat viewer body bytes as disposable and scoped to the authenticated client. Revalidate membership after a route change even when digests match.
 - A verified phone uses this same operation with the compact projection. For another owner it also requires that owner's authenticated dashboard coverage key 7. A replaced link must supply a fresh offer. An unverified ingress never advertises this operation. Read grants stay unchanged.
 - Recheck inventory after the provider read and before sampling the writer. A live suffix can name the writer's absolute committed UTF-8 byte count in `liveEnd`. It must exceed the displayed fragment size, and is legal only on a sliced head. Compare the next offset against that count. Earlier pages cannot change the subscription. A new request for detailed activity or pictures is a separate user action.
+
+**Busy owner reads.** An owner may finish the latest screen while items complete in the same active turn. Keep the returned cut tied to the original selection. A desktop owner can try a strict read and then one protected read. It must signal any later completions. A phone whose subscription epoch advanced follows the original cut and refreshes on reset. Recheck the producer, route, grant and thread visibility before publication. A new writer, rewind or older edit invalidates the exception. A stale position returns `ERR_CURSOR_EXPIRED`. Revoked access returns `ERR_SCOPE_DENIED` and retires saved coverage.
 
 **Desktop entry projection (THREADS_CORE v4).** An explicitly negotiated desktop reader can append key 5 (`desktop: true`) to the request, including gap fills. Require v4 at each hop and repeat the same projection for a gap. Without this key the original history response schema applies. The subscription schema is unchanged. Desktop viewers that require full entries select compatibility before dispatch when the route lacks this projection. Provider cursors, viewer pagination tokens and wire turn anchors are distinct namespaces.
 
@@ -1548,13 +1552,15 @@ Offsets are multiples of 60 KiB, and only the last piece is shorter. `turn.start
 * *Memory.* The owner keeps the model, effort, speed, access and workspace of a start as New Chat’s last used for that provider, and the environment as the project’s.
 * *Versions.* Links between computers offer v10. A caller never sends these fields on a lower version. The phone then starts threads on the computer’s defaults and says which computer needs an update.
 
-**The action inbox (CONNECT ≥11, verified phone ingress).** `connect.inbox` lists what waits on the operator at one owner, shows all of one item and answers it. It is routed like the CONNECT v7 calls. A phone merges the owners itself, so no computer reads another one's items on its behalf.
+**The action inbox (CONNECT ≥11, verified phone ingress).** `connect.inbox` lists pending work at one owner and shows an individual item. A phone merges the lists. The gateway checks each leg before choosing the answer protocol.
+
+With CONNECT 17 and bit 14 on the required legs, use `command.dispatch` with tag `operator.respond`, target action `decide` and mask 15 for a phone or voice decision. Bind the device, owner, thread, request kind, request ID, creation time, item digest, choice and answers before sending. On an uncertain outcome look up the original identity with `command.receipt`. Verify the target and payload hash before accepting the result. Never resend an uncertain decision through the compatibility adapter. If the path lacks that revision, decide via the CONNECT 11 adapter from the outset.
 
 | Tag | Mask | Params | Result |
 | --- | --- | --- | --- |
 | `list` | 3 | order, optional project keys, optional position {openedAtMs, key}, up to 50 | items, next position, total, revision, projects, `hidden`, `withheld` |
 | `item` | 3 | item key | the item, a 32-byte digest and either `request` or `todo` |
-| `decide` | 15 | request ID, item key, digest, choice, answers | `answered`, `replied` or `dismissed` |
+| `decide` (compatibility) | 15 | request ID, item key, digest, choice, answers | `answered`, `replied` or `dismissed` |
 
 * *Items.* An approval, an MCP approval, an MCP input form, a questionnaire, an asynchronous question, a request from a thread that another thread waits on (`dependency`) or an open to-do. A `dependency` has no choices: its answer is a reply in its thread, and the wait can belong to a computer that has not verified the phone. `openedAtMs` is when the owner recorded the item. It never follows the thread, and reopening a to-do keeps it. Equal times are ordered by owner, then key.
 * *Paging.* A position is a time and a key, not an offset, so items that open or close between pages move no other item. A phone that merges owners shows nothing past the first unread position of any owner.
@@ -1562,7 +1568,7 @@ Offsets are multiples of 60 KiB, and only the last piece is shorter. `turn.start
 * *Coverage.* `hidden` counts items on threads that this phone cannot open. `withheld` says that requests wait here and that this link may not answer them. Neither describes an item.
 * *Decision.* The digest covers what the person read and what the owner would answer. The owner compares it again right before it answers and refuses a request that changed. It offers the choices that the thread's own card offers, and builds the response itself. A choice that was not offered is refused. A request too long to show in full offers no choice that allows it, and an MCP page that must be opened on the computer can only be declined.
 * *Answers.* An allowing choice sends one answer per field that was shown. `values` holds the chosen options, or the typed text of a field without options. `text` is the person's own answer beside the options. Empty `values` without `text` clear the field. The owner keeps a form's default only for a field that the answers leave out. A phone does not keep a `secret` field's answer after its form closes.
-* *One answer.* The first accepted answer closes a request. A repeated request ID returns the first outcome, and another payload under that ID is a conflict. An asynchronous question takes one reply, and stays listed as `answered` until its thread reads it. The receipts are in memory, like the requests that they answer.
+* *One answer.* The first accepted answer closes a request. A repeated request ID returns the first outcome, and another payload under that ID is a conflict. An asynchronous question takes one reply, and stays listed as `answered` until its thread reads it. CONNECT 17 decisions use the owner’s durable command receipts. The compatibility adapter keeps its receipts in memory.
 * *Authority.* On top of mask 15, a request on another computer needs that link's `pending_request_control`, as it does from a desktop. The owner checks it again right before it answers. A to-do keeps its own v7 commands and confirmations.
 * *Versions.* An owner below v11 refuses the call with `ERR_SCOPE_DENIED`. The phone reads its Coverage version first, names the computer that needs an update and still offers its to-dos on v7.
 

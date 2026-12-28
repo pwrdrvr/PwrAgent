@@ -38,6 +38,12 @@ const phoneConsumers = new Map<string, "direct" | "direct and delegated">([
   ["connect.inbox/decide", "direct and delegated"],
 ]);
 
+// ConnectOperations validates the selector, admission and paired principal
+// before forwarding these to the shared owner services. A tag identifies
+// the consumer. Only the supported request shapes may reach it.
+const serviceQueries = new Set(["git.workingState", "git.diff", "git.preflight", "pty.list", "pty.state", "pty.snapshot"]);
+const serviceCommands = new Set(["git.merge", "operator.respond", "pty.open", "pty.reattach", "pty.detach", "pty.close"]);
+
 // Classify the consumer boundary, not the permissions or services installed on
 // a particular machine. Desktop platform handler tests partition the domain
 // ports (including Outpost-only ports) and tier2-dispatch exercises each tag.
@@ -53,10 +59,12 @@ function consumers({ method, variant, phoneRoute, requiresConnectIngress }: Oper
   const direct = phone !== undefined;
   if (!native && !direct) throw Error("no consumer for " + key);
   if (direct !== !!requiresConnectIngress) throw Error("wrong phone ingress");
-  const delegated = command ? variant === "turn.start" || isConnectAction(variant)
+  const delegated = command ? variant === "turn.start" || isConnectAction(variant) || serviceCommands.has(String(variant))
+    : method === "domain.read" ? serviceQueries.has(String(variant))
+    : method === "events.subscribe" ? variant === "git" || variant === "terminal"
     : method === "collection.read" ? variant === Id.PROJECT_DIRS || variant === Id.THREAD_LIST || variant === Id.THREAD_TODOS
     : ["resource.prepare", "resource.open", "resource.status", "resource.commit", "resource.abort"].includes(method)
-      || phone === "direct and delegated" || method === "thread.history" || method === "thread.window";
+      || method === "relay.pty" || phone === "direct and delegated" || method === "thread.history" || method === "thread.window";
   if (delegated !== !!phoneRoute) throw Error("wrong delegated RPC consumer for " + method + "/" + variant);
   return {
     localOwner: direct ? "verified Connect ingress" : "native owner or transport service",
@@ -72,6 +80,13 @@ it("requires a consumer decision for every registered variant", () => {
   expect(ingress.map(op => op.method + "/" + op.variant).sort()).toEqual([...phoneConsumers.keys()].sort());
   for (const op of pwf3Operations) consumers(op);
   expect(() => consumers({ ...pwf3Operations[0]!, method: "future.read" })).toThrow("no consumer");
+});
+
+it("detects both a lost viewer command and an accidental new phone route", () => {
+  const known = getPwf3Operation("command.receipt", "git.merge")!;
+  const desktop = getPwf3Operation("command.receipt", "git.squashMerge")!;
+  expect(() => consumers({ ...known, phoneRoute: undefined })).toThrow("wrong delegated RPC consumer");
+  expect(() => consumers({ ...desktop, phoneRoute: known.phoneRoute })).toThrow("wrong delegated RPC consumer");
 });
 
 it.each([
