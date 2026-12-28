@@ -114,6 +114,19 @@ const CASES: Array<{ name: string; ids: string[]; html: string }> = [
       <label class="review-pr-picker__age" id="review-pr-age">opened 2h ago</label>
     </div>`,
   },
+  {
+    // Composer: the `#` picker's active thread row.
+    name: "hash picker thread",
+    ids: ["hash-picker-age"],
+    html: `<div class="composer__autocomplete composer__autocomplete--hash-references" style="position: relative">
+      <button type="button" class="composer__autocomplete-option is-active">
+        <span class="composer__autocomplete-title">
+          <span class="composer__autocomplete-label">Retry the lease renewal</span>
+          <span class="composer__autocomplete-time" id="hash-picker-age">42m</span>
+        </span>
+      </button>
+    </div>`,
+  },
 ];
 
 test("muted text on accent-tinted surfaces passes axe in every theme", async ({ page }) => {

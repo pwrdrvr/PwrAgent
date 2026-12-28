@@ -39,6 +39,7 @@ import {
   observeHashReferencePullRequests,
   useHashReferencePreferences,
 } from "../../lib/hash-reference-preferences";
+import { formatRelativeTime } from "../navigation/thread-time";
 import { HashReferencePickerHeader } from "./HashReferencePickerHeader";
 import { useHashReferenceDismissal } from "./useHashReferenceDismissal";
 import { buildSkillTooltip, findSkillTrigger } from "../../lib/skill-mentions";
@@ -1041,11 +1042,19 @@ export function useComposerMentions(params: {
           <>
             <span className="compact-composer__mention-title">
               <ThreadIcon size={12} aria-hidden="true" />
-              <HighlightedAutocompleteLabel
-                label={`#${formatHashReferenceThreadLabel(thread).replace(/^#/, "")}`}
-                matchAnywhere
-                query={query.trim()}
-              />
+              <span className="composer__autocomplete-label">
+                <HighlightedAutocompleteLabel
+                  label={`#${formatHashReferenceThreadLabel(thread).replace(/^#/, "")}`}
+                  matchAnywhere
+                  query={query.trim()}
+                />
+              </span>
+              {/* No date tooltip of its own: the row already has one. */}
+              {thread.updatedAt ? (
+                <span className="composer__autocomplete-time">
+                  {formatRelativeTime(thread.updatedAt)}
+                </span>
+              ) : null}
             </span>
             {/* The full composer separates peer rows with an "Other
                 instances" divider and an instance chip. Two rows fit in a

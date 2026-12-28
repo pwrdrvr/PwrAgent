@@ -7334,10 +7334,11 @@ describe("Composer", () => {
   ])("keeps the highlighted thread when owner results reorder the # picker before $key", async ({ key, moveSelection }) => {
     const first: NavigationThreadSummary = {
       id: "loaded-first", source: "codex", title: "Bound model notes", titleSource: "explicit",
-      linkedDirectories: [], inbox: { inInbox: false },
+      linkedDirectories: [], inbox: { inInbox: false }, updatedAt: 2_000,
     };
-    const second = { ...first, id: "loaded-second", title: "Earlier bound model thread" };
-    const ownerMatch = { ...first, id: "owner-match", title: "Bound model" };
+    const second = { ...first, id: "loaded-second", title: "Earlier bound model thread", updatedAt: 1_000 };
+    // Updated last, so the owner's answer puts it above both loaded rows.
+    const ownerMatch = { ...first, id: "owner-match", title: "Bound model", updatedAt: 3_000 };
     const selected = moveSelection ? second : first;
     const ownerReady = createDeferred<void>();
     const desktopApi: DesktopApi = {
@@ -7840,6 +7841,7 @@ describe("Composer", () => {
           ...currentThread,
           id,
           title: isAgent ? "Weekly triage" : "Weekly notes",
+          updatedAt: Date.now() - (isAgent ? 2 : 5) * 60 * 60_000,
           ...(isAgent ? {
             agent: {
               name: "Weekly triage",
@@ -7893,11 +7895,11 @@ describe("Composer", () => {
           const badge = row.getByLabelText("Agent thread");
           expect(badge).toHaveTextContent(/^Agent$/);
           expect(badge.closest("[title], [data-tooltip]")).toBeNull();
-          expect(row.queryByText("Thread", { exact: true })).not.toBeInTheDocument();
         } else {
-          expect(row.getByText("Thread", { exact: true })).toBeInTheDocument();
           expect(row.queryByText("Agent", { exact: true })).not.toBeInTheDocument();
         }
+        // Every thread row shows its age, as a ⌘K row does.
+        expect(row.getByText(result.agent ? "2h" : "5h", { exact: true })).toBeInTheDocument();
       }
     },
   );
