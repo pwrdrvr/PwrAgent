@@ -151,10 +151,11 @@ function buildApi(overrides: Partial<DesktopApi> = {}): DesktopApi {
     getNavigationQueueProjection: vi.fn(async (request: Parameters<NonNullable<DesktopApi["getNavigationQueueProjection"]>>[0]) => ({
       protocol: 2, ref: request.ref, revision: "fifo", readiness: "ready", complete: true, entries: [],
     })),
-    readThread: vi.fn(async () => ({
-      backend: "codex",
-      threadId: "t",
-      replay: { entries: [], pagination: undefined },
+    readThread: vi.fn<NonNullable<DesktopApi["readThread"]>>(async ({ backend, threadId }) => ({
+      backend: backend ?? "codex",
+      threadId,
+      fetchedAt: 1,
+      replay: { entries: [], messages: [], pagination: { supportsPagination: false, hasPreviousPage: false } },
     })),
     startTurn: vi.fn(async () => ({
       backend: "codex",
@@ -637,6 +638,26 @@ describe("StarMapChatCard transcript loading", () => {
     fireEvent.click(approve);
     await waitFor(() => expect(approval.isConnected).toBe(false));
     expect(submitServerRequest).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries the transcript in the same remote card without submitting a turn", async () => {
+    const thread = remoteThread();
+    const readThread = vi.fn<NonNullable<DesktopApi["readThread"]>>()
+      .mockRejectedValueOnce(new Error("PWF3 request failed (1030)"))
+      .mockResolvedValue({
+        backend: "codex", threadId: thread.id, fetchedAt: 1,
+        replay: { entries: [{ type: "message", id: "seen", role: "user", text: "Card recovered" }], messages: [],
+          pagination: { supportsPagination: false, hasPreviousPage: false } },
+      });
+    const desktopApi = buildApi({ readThread });
+    renderCard({ desktopApi, thread });
+    expect((await screen.findByRole("alert")).textContent).toBe("Couldn’t load this conversation.");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await screen.findByText("Card recovered");
+    expect(readThread).toHaveBeenCalledTimes(2);
+    expect(readThread.mock.calls[1]).toEqual(readThread.mock.calls[0]);
+    expect(readThread.mock.calls[1]![0].federationTarget).toEqual(thread.federation!.ref.target);
+    expect(desktopApi.startTurn).not.toHaveBeenCalled();
   });
 
   it.each([true, false])("reads a restored remote card once during Strict Mode mount replay (subscriptions: %s)", async (subscriptions) => {

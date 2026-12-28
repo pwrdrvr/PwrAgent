@@ -14229,6 +14229,15 @@ button.stack-display__thread,
   user-select: text;
 }
 
+.transcript-error--read {
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.transcript-error--read .transcript-error__text {
+  flex-basis: 14ch;
+}
+
 .transcript-error .transcript-copy-button--error {
   flex: 0 0 auto;
   opacity: 1;

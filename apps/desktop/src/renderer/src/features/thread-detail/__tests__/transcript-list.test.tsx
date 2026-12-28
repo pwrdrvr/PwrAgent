@@ -217,6 +217,49 @@ describe("TranscriptList", () => {
     expect(screen.queryByRole("button", { name: "Edited /work/rules.md" })).not.toBeInTheDocument();
   });
 
+  it.each([false, true])("keeps the owner diagnostic off screen and offers Retry with cached rows %s", async (hasHistory) => {
+    const diagnostic = "Error invoking remote method 'app-server:read-thread': Error: PWF3 request failed (772)";
+    const copyText = vi.fn(async () => undefined);
+    const retry = vi.fn(async () => undefined);
+    const loadOlder = vi.fn(async () => undefined);
+    const reload = vi.fn(async () => undefined);
+    const { container } = render(
+      <TranscriptList
+        desktopApi={{ copyText }}
+        entries={hasHistory ? [{ type: "message", id: "saved", role: "user", text: "Saved message" }] : []}
+        error={{ diagnostic, message: "The owner is busy.", retry }}
+        loading={false}
+        loadingMore={false}
+        pagination={{ supportsPagination: true, hasPreviousPage: true, previousCursor: "previous" }}
+        onLoadOlder={loadOlder}
+        onRetryLoad={reload}
+      />,
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent("The owner is busy.");
+    expect(container.textContent).not.toMatch(/PWF3|772|read-thread/);
+    if (hasHistory) expect(screen.getByText("Saved message")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Copy error" }));
+    await waitFor(() => expect(copyText).toHaveBeenCalledWith(diagnostic));
+    const button = screen.getByRole("button", { name: "Retry" });
+    button.focus();
+    expect(button).toHaveFocus();
+    fireEvent.click(button);
+    expect(retry).toHaveBeenCalledOnce();
+    expect(loadOlder).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it("leaves unrelated navigation errors alone", () => {
+    render(
+      <TranscriptList
+        entries={[]} error="Queue unavailable" loading={false} loadingMore={false}
+        onLoadOlder={async () => undefined} onRetryLoad={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Queue unavailable")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+  });
+
   it.each([false, true])("copies the full error with history present: %s", async (hasHistory) => {
     const error = "Error invoking remote method 'app-server:read-thread':\ninvalid paginated history lineage for fixture-thread: missing source rollout";
     const copyText = vi.fn(async () => undefined);

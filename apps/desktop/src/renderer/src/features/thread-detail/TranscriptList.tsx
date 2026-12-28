@@ -154,6 +154,7 @@ import {
   registerTranscriptBottomGlueDetacher,
 } from "./transcript-scroll-fit";
 import { TranscriptError } from "./TranscriptError";
+import type { TranscriptReadFailure } from "../../lib/transcript-read-failure";
 import { TranscriptLoadingState } from "./TranscriptLoadingState";
 import { formatBackendLabel } from "../../lib/backend-label";
 import type { PendingQuestionnaireState } from "@pwragent/shared/questionnaire";
@@ -232,7 +233,7 @@ type TranscriptListProps = {
   > & Partial<Pick<DesktopApi, "readMcpApp" | "callMcpAppTool" | "readAppMetadata" | "approveGuardianDeniedAction" | "normalizeImageForUpload" | "platform" | "openSubAgentTranscriptWindow">>;
   directoryPaths?: string[];
   entries: AppServerThreadEntry[];
-  error?: string;
+  error?: string | TranscriptReadFailure;
   expandedActivityIds?: string[];
   /** Opened group ids, plus `<id>:collapsed` for folded default-open groups. */
   expandedWorkPhaseGroupIds?: string[];
@@ -746,7 +747,9 @@ export function TranscriptList(props: TranscriptListProps) {
     props.onExpandedWorkPhaseGroupIdsChange;
   const onExpandedActivityIdsChange = props.onExpandedActivityIdsChange;
   const [renderNow, setRenderNow] = useState(() => Date.now());
-  const canLoadOlder = Boolean(
+  // Underflow, deep links and scroll events must not silently retry a
+  // refused page or clear the failure before the operator can act.
+  const canLoadOlder = typeof props.error !== "object" && Boolean(
     props.pagination?.supportsPagination && props.pagination.hasPreviousPage
   );
   const loading = props.loading;

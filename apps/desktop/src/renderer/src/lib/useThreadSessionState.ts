@@ -1,4 +1,5 @@
 import { useSetupApprovalKeys } from "./useSetupProposals";
+import { failedTranscriptRead, type FailedTranscriptRead, type TranscriptReadFailure } from "./transcript-read-failure";
 import { collectTranscriptMetrics } from "./transcript-metrics";
 import { codexAudioFilePart } from "@pwragent/shared/codex-audio";
 import { summarizeActivityLifecycle } from "@pwragent/shared/activity-lifecycle";
@@ -53,7 +54,7 @@ import {
 } from "@pwragent/shared/thread-usage-display";
 import { finalTurnOutputText } from "@pwragent/shared/turn-output";
 import { readUuidV7Timestamp } from "@pwragent/shared/uuid-v7";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type {
   AppServerNotification,
   AppServerBackendKind,
@@ -233,7 +234,7 @@ type ThreadSessionEntry = ThreadActiveTurnState & ThreadPendingInteractionState 
   turnRecovery?: AppServerThreadTurnRecoveryStatus;
   completionHydrationRetries: number;
   contextWindow?: ThreadContextWindowState;
-  error?: string;
+  failedRead?: FailedTranscriptRead;
   expectOwnUpdate: boolean;
   failedHydrationVersion?: string;
   /** Read ahead of selection by a sidebar hover and not opened since. */
@@ -8054,6 +8055,7 @@ export function useThreadSessionState(params: {
   clearPendingRequest: (requestId: string, nextStatus?: string) => void;
   entries: AppServerThreadEntry[];
   error?: string;
+  readFailure?: TranscriptReadFailure;
   expandedTranscriptActivityIds: string[];
   expandedTranscriptWorkPhaseGroupIds: string[];
   initialLoadDurationMs?: number;
@@ -8435,7 +8437,7 @@ export function useThreadSessionState(params: {
   const initialHistoryLimit = params.initialHistoryLimit;
 
   const loadLatest = useCallback(
-    async (targetThread: NavigationThreadSummary, details = false): Promise<void> => {
+    async (targetThread: NavigationThreadSummary, details = false, restart = false): Promise<void> => {
       if (suspended) {
         return;
       }
@@ -8447,7 +8449,7 @@ export function useThreadSessionState(params: {
       if (!readThread) {
         updateSession(targetThreadKey, (current) => ({
           ...current,
-          error: "Desktop bridge is missing readThread().",
+          failedRead: { diagnostic: "Desktop bridge is missing readThread().", message: "The desktop bridge is unavailable." },
           failedHydrationVersion: hydrationVersion,
           lastTouchedAt: Date.now(),
           loading: false,
@@ -8470,7 +8472,7 @@ export function useThreadSessionState(params: {
 
       updateSession(targetThreadKey, (current) => ({
         ...current,
-        error: undefined,
+        failedRead: undefined,
         failedHydrationVersion: undefined,
         // Preserve lastTouchedAt while expectOwnUpdate is active so starting a
         // read does not reset the own-update grace window on stale turns or
@@ -8484,13 +8486,13 @@ export function useThreadSessionState(params: {
         loadingMore: false,
       }));
 
+      const federationTarget = targetThread.federation?.ref.target ?? readRendererFederationTarget();
       try {
         desktopApi?.recordStartupProfileEvent?.("thread-hydration:start", {
           backend: targetThread.source,
           threadId: targetThread.id,
         });
-        const previousResponse = details ? undefined : conditionalReadsRef.current.get(targetThreadKey);
-        const federationTarget = targetThread.federation?.ref.target ?? readRendererFederationTarget();
+        const previousResponse = details || restart ? undefined : conditionalReadsRef.current.get(targetThreadKey);
         const hydrationStartedAt = performance.now();
         const fetchedResponse = await readThread({
           display: {
@@ -8531,6 +8533,8 @@ export function useThreadSessionState(params: {
         if (requestResolvedDuringRead) response = { ...response, pendingRequest: undefined };
         if (response.replayRevision) {
           conditionalReadsRef.current.set(targetThreadKey, response);
+        } else if (restart) {
+          conditionalReadsRef.current.delete(targetThreadKey);
         }
         if (
           !response.replay.pagination.supportsPagination
@@ -8608,12 +8612,13 @@ export function useThreadSessionState(params: {
           const oldWindow = current.response?.replay.pagination.window;
           const newWindow = response.replay.pagination.window;
           const unprovenWindow = oldWindow?.membership !== newWindow?.membership;
-          const skipsProviderTurns = bridgesRetainedRows && (unprovenWindow || (response.replay.pagination.supportsPagination
+          const skipsProviderTurns = restart || (bridgesRetainedRows && (unprovenWindow
+            || (response.replay.pagination.supportsPagination
             && response.replay.pagination.hasPreviousPage
             && (lostRetiredPageBridge
               || (!current.loadedHistory && !previousPageTurnIds?.size && pageTurnIds.size > 0)
               || (previousPageTurnIds && previousPageTurnIds.size > 0
-                && ![...previousPageTurnIds].some((turnId) => pageTurnIds.has(turnId))))));
+                && ![...previousPageTurnIds].some((turnId) => pageTurnIds.has(turnId)))))));
           if (skipsProviderTurns) {
             delete loadedHistoryIndexesRef.current[targetThreadKey];
           }
@@ -8905,7 +8910,7 @@ export function useThreadSessionState(params: {
               : {}),
             ...(snapshotContextWindow ? { contextWindow: snapshotContextWindow } : {}),
             ...nextActiveTurnState,
-            error: undefined,
+            failedRead: undefined,
             expectOwnUpdate: false,
             failedHydrationVersion: undefined,
             hydratedEnvironmentSetupVersion:
@@ -9009,7 +9014,7 @@ export function useThreadSessionState(params: {
 
         updateSession(targetThreadKey, (current) => isCurrentHydration(hydrationsRef.current.get(targetThreadKey), attempt) ? ({
           ...current,
-          error: error instanceof Error ? error.message : String(error),
+          failedRead: failedTranscriptRead(error, restart ? "restart" : details ? "details" : "latest", federationTarget?.scope === "remote"),
           failedHydrationVersion: hydrationVersion,
           lastTouchedAt: Date.now(),
           loading: false,
@@ -11147,7 +11152,6 @@ export function useThreadSessionState(params: {
               ...(nextTurnRootIds ? { turnRootIds: nextTurnRootIds } : {}),
               pendingUsageByTurn,
               browserCompletionDrafts,
-              error: undefined,
               lastTouchedAt: nextLastTouchedAt,
             };
           }
@@ -11415,7 +11419,6 @@ export function useThreadSessionState(params: {
             ...(nextTurnRootIds ? { turnRootIds: nextTurnRootIds } : {}),
             pendingUsageByTurn,
             browserCompletionDrafts,
-            error: undefined,
             expectOwnUpdate: true,
             hydratedUpdatedAt:
               !completedText ||
@@ -11500,7 +11503,6 @@ export function useThreadSessionState(params: {
             backendReportedActive: false,
             confirmedActiveTurnId: undefined,
             completionHydrationRetries: 0,
-            error: undefined,
             expectOwnUpdate: false,
             lastTouchedAt: nextLastTouchedAt,
             needsHydrationAfterCompletion: false,
@@ -11573,6 +11575,7 @@ export function useThreadSessionState(params: {
             confirmedActiveTurnId: undefined,
             contextWindow: event.backend === "claude" ? current.contextWindow : undefined,
             failedHydrationVersion: undefined,
+            failedRead: undefined,
             // Live rows can rebuild `response` before the next read, and the
             // active-turn guard then holds that read back until the turn
             // ends, leaving only post-reset rows on screen. Without an owner
@@ -11877,13 +11880,13 @@ export function useThreadSessionState(params: {
     const loadedHistoryResets = selectedSession?.loadedHistoryResets;
     updateSession(threadKey, (current) => ({
       ...current,
-      error: undefined,
+      failedRead: undefined,
       lastTouchedAt: Date.now(),
       loadingMore: true,
     }));
 
+    const federationTarget = thread.federation?.ref.target ?? readRendererFederationTarget();
     try {
-      const federationTarget = thread.federation?.ref.target ?? readRendererFederationTarget();
       const fetchedOlderResponse = await desktopApi.readThread({
         display: {
           resource: "transcript",
@@ -12019,7 +12022,7 @@ export function useThreadSessionState(params: {
         if (current.loadedHistoryResets !== loadedHistoryResets) return current;
         return {
           ...current,
-          error: error instanceof Error ? error.message : String(error),
+          failedRead: failedTranscriptRead(error, "older", federationTarget?.scope === "remote"),
           lastTouchedAt: Date.now(),
           loadingMore: false,
         };
@@ -13064,6 +13067,26 @@ export function useThreadSessionState(params: {
     ],
   );
 
+  const failedRead = selectedSession?.failedRead;
+  const retryableRead = useRef<FailedTranscriptRead | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (!failedRead || suspended || !desktopApi?.readThread) return;
+    retryableRead.current = failedRead;
+    return () => { retryableRead.current = undefined; };
+  }, [desktopApi?.readThread, failedRead, suspended]);
+  const readFailure: TranscriptReadFailure | undefined = failedRead && {
+    diagnostic: failedRead.diagnostic,
+    message: failedRead.message,
+    retry: !failedRead.action || suspended || !desktopApi?.readThread ? undefined : async () => {
+      // The same error message can recur after a different request. Only
+      // the matching failure can be retried, once, on the same selection.
+      if (!thread || !threadKey || selectedThreadKeyRef.current !== threadKey
+        || retryableRead.current !== failedRead || sessionCache.get(threadKey)?.failedRead !== failedRead) return;
+      if (failedRead.action === "older") return loadOlder();
+      return loadLatest(thread, failedRead.action === "details", failedRead.action === "restart");
+    },
+  };
+
   return {
     activeTurnConfirmed: Boolean(
       selectedSession?.activeTurnId
@@ -13078,7 +13101,8 @@ export function useThreadSessionState(params: {
     bindOptimisticUserMessageToTurn,
     clearPendingRequest,
     entries,
-    error: selectedSession?.error,
+    error: failedRead?.diagnostic,
+    readFailure,
     initialLoadDurationMs: selectedSession?.initialLoadDurationMs,
     loading: selectedSession?.loading ?? false,
     loadingMore: selectedSession?.loadingMore ?? false,

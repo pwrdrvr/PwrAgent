@@ -42,6 +42,7 @@ import { OpenThreadLinkProvider, useThreadLinks } from "../federation/thread-lin
 import { useThreadLinks as useAppThreadLinks } from "../../lib/thread-links";
 import type { BackgroundTerminalsViewProps } from "./BackgroundTerminalsView";
 import type { AgentCommandsStatus } from "../../lib/useThreadSessionState";
+import type { TranscriptReadFailure } from "../../lib/transcript-read-failure";
 import { useEventCallback } from "../../lib/useEventCallback";
 import { useThreadTerminalLayout } from "./useThreadTerminalLayout";
 import type { TerminalPlacement } from "./terminal-dock";
@@ -975,7 +976,7 @@ export type ThreadViewProps = {
   providerCommands?: ThreadProviderCommand[];
   skills: AppServerSkillSummary[];
   transcriptEntries: AppServerThreadEntry[];
-  transcriptError?: string;
+  transcriptError?: string | TranscriptReadFailure;
   /** Session-owned reading state; ThreadView may unmount while navigation resolves. */
   expandedTranscriptActivityIds?: string[];
   expandedTranscriptWorkPhaseGroupIds?: string[];
