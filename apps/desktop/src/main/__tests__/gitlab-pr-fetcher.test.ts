@@ -694,6 +694,15 @@ describe("GitLab merge permissions, cached project methods, and MR merging", () 
       },
     });
 
+    const guarded = {
+      pullRequest: mr.web_url, method: "squash" as const, expectedHeadSha: mr.sha,
+      beforeConditionalMerge: async (url: string) => {
+        expect(url).toBe(mr.web_url);
+        throw new Error("Owner interest expired");
+      },
+    };
+    await expect(fetcher.mergeMergeRequest(guarded)).rejects.toThrow("Owner interest expired");
+    expect(writes).toEqual([]);
     await expect(fetcher.mergeMergeRequest({ pullRequest: mr.web_url, method: "squash" }))
       .resolves.toEqual({ mergedUrl: mr.web_url, summary: "Squash-merged !17" });
     expect(writes).toEqual([{ method: "PUT", endpoint: `${projectEndpoint}/merge_requests/17/merge` }]);
@@ -709,10 +718,14 @@ describe("GitLab merge permissions, cached project methods, and MR merging", () 
     canMerge = true;
     mergeTrains = true;
     fetcher.invalidate();
+    await expect(fetcher.mergeMergeRequest(guarded)).rejects.toThrow("Owner interest expired");
+    expect(writes).toHaveLength(1);
     await expect(fetcher.mergeMergeRequest({ pullRequest: mr.web_url, method: "squash" }))
       .resolves.toEqual({ queued: true, summary: "Added !17 to the merge train" });
 
     pipelineStatus = "running";
+    await expect(fetcher.mergeMergeRequest(guarded)).rejects.toThrow(/pipeline/i);
+    expect(writes).toHaveLength(2);
     await expect(fetcher.mergeMergeRequest({ pullRequest: mr.web_url, method: "squash" }))
       .resolves.toEqual({
         queued: true,

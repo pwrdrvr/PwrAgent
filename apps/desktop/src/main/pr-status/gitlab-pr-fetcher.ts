@@ -545,17 +545,20 @@ export class GitLabPrFetcher {
    * travels in a private temp file, so it never appears in process arguments.
    * Writes are not coalesced: two identical requests are two changes.
    */
-  async writeApi<T>(host: string, endpoint: string, method: GitLabWriteMethod, body: unknown, signal?: AbortSignal): Promise<T> {
+  async writeApi<T>(host: string, endpoint: string, method: GitLabWriteMethod, body: unknown,
+    signal?: AbortSignal, beforeWrite?: () => Promise<void>): Promise<T> {
     signal?.throwIfAborted();
     if (!/^[a-z0-9][a-z0-9.-]*(?::[0-9]+)?$/i.test(host) || host === "github.com") throw new Error("Invalid GitLab hostname.");
     this.assertEnabled(host);
     this.assertCooldownElapsed(host);
     const command = (await this.discover()).selectedCommand;
     if (!command) throw new Error("GitLab CLI is unavailable. Install glab or select its path in Settings → Git.");
-    return await this.slotsFor(this.writeSlotsByHost, host).run(signal, () => this.runWrite<T>(command, host, endpoint, method, body, signal));
+    return await this.slotsFor(this.writeSlotsByHost, host).run(signal, () =>
+      this.runWrite<T>(command, host, endpoint, method, body, signal, beforeWrite));
   }
 
-  private async runWrite<T>(command: string, host: string, endpoint: string, method: GitLabWriteMethod, body: unknown, signal?: AbortSignal): Promise<T> {
+  private async runWrite<T>(command: string, host: string, endpoint: string, method: GitLabWriteMethod, body: unknown,
+    signal?: AbortSignal, beforeWrite?: () => Promise<void>): Promise<T> {
     this.assertEnabled(host);
     this.assertCooldownElapsed(host);
     let dir: string | undefined;
@@ -563,6 +566,12 @@ export class GitLabPrFetcher {
       dir = await fs.mkdtemp(path.join(os.tmpdir(), "pwragent-glab-"));
       const file = path.join(dir, "body.json");
       await fs.writeFile(file, JSON.stringify(body ?? {}), { encoding: "utf8", mode: 0o600 });
+      // Waiting for a host write slot and preparing the request can outlive
+      // both the selected revision and the caller's authority.
+      if (beforeWrite) {
+        signal?.throwIfAborted();
+        await beforeWrite();
+      }
       signal?.throwIfAborted();
       this.assertEnabled(host);
       this.assertCooldownElapsed(host);
@@ -901,6 +910,7 @@ export class GitLabPrFetcher {
     method: ThreadTodoMergeMethod;
     thread?: ThreadPullRequestMergeTarget;
     assertCanMerge?: (url: string) => void;
+    beforeConditionalMerge?: (url: string) => Promise<void>;
     checkStackOrder?: boolean;
     stackCatalogs?: readonly GhStackCatalog[];
     expectedHeadSha?: string;
@@ -970,6 +980,15 @@ export class GitLabPrFetcher {
         );
       }
       const matchSha = expectedHead || sha;
+      const verify = params.beforeConditionalMerge;
+      if (verify && (!sha || !expectedHead || mr.head_pipeline?.status !== "success" || mr.head_pipeline.sha !== sha)) {
+        throw new ForgeReadError("rejected", "A passing pipeline for the selected GitLab head is required.");
+      }
+      const beforeWrite = verify && (async () => {
+        assertWithinDeadline();
+        await verify(mrUrl);
+        assertWithinDeadline();
+      });
       const customCommitMessage = params.commitTitle || params.commitMessage
         ? [params.commitTitle, params.commitMessage].filter(Boolean).join("\n\n")
         : undefined;
@@ -992,7 +1011,7 @@ export class GitLabPrFetcher {
         await this.writeApi(canonicalRef.host, `${prefix}/merge_trains/merge_requests/${canonicalRef.number}`, "POST", {
           ...(matchSha ? { sha: matchSha } : {}),
           ...(waitForPipeline ? { auto_merge: true } : {}),
-        }, signal);
+        }, signal, beforeWrite);
         return {
           queued: true,
           summary: waitForPipeline
@@ -1018,6 +1037,7 @@ export class GitLabPrFetcher {
             : {}),
         },
         signal,
+        beforeWrite,
       );
       const parsedResultUrl = typeof result?.web_url === "string" ? parseGitLabMrUrl(result.web_url) : undefined;
       const mergedUrl = parsedResultUrl && parsedResultUrl.host === canonicalRef.host

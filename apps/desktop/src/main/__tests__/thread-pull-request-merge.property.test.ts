@@ -1,5 +1,6 @@
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
+import { dstRunCount } from "./helpers/dst-kit";
 import type { ThreadTodoMergeMethod } from "@pwragent/shared/contracts/thread-todos";
 import {
   resolveProjectForgeAutomation,
@@ -243,5 +244,74 @@ describe("mergeThreadPullRequest (property)", () => {
     await expect(mergeThreadPullRequest(deps, { ...THREAD, url: ghUrl, method: "squash", bypassChecks: true, mergeOpenLayersBelow: [20] }))
       .rejects.toThrow("Bypassing branch protection checks is not supported for GitHub stack merges.");
     expect(merge).toHaveBeenCalledOnce();
+  });
+});
+
+describe("conditional owner merge at the forge write", () => {
+  // The forge preflight can wait on a local checkout, a queue or a write slot.
+  // The initial permission and attachment say nothing about that later point.
+  async function observe(change: string, count: number, pause: "cwd" | "stack" | "refresh") {
+    const url = githubUrl({ repo: REPOS[0]!, number: 42 });
+    const attached = Array.from({ length: count }, (_, i) => githubUrl({ repo: REPOS[0]!, number: i + 43 }));
+    attached.push(url);
+    const held = new Set<string>();
+    const project: Project = {};
+    const { deps } = harness(attached, held, project);
+    let current = true;
+    let target = url;
+    let refreshes = 0;
+    let admissions = 0;
+    const writes: string[] = [];
+    function interleave(at: typeof pause) {
+      if (pause !== at) return;
+      if (change === "detach") attached.pop();
+      if (change === "hold") held.add(url);
+      if (change === "policy") project.neverMerge = true;
+      if (change === "revoke") current = false;
+      if (change === "redirect") target = githubUrl({ repo: REPOS[1]!, number: 42 });
+    }
+    deps.resolveCwd = async () => { interleave("cwd"); return "/work"; };
+    deps.merge = async params => {
+      params.assertCanMerge(url);
+      interleave("stack");
+      const canonical = target;
+      await params.beforeConditionalMerge?.(canonical);
+      writes.push(canonical);
+      return { mergedUrl: canonical, summary: "Merged" };
+    };
+    const result = await mergeThreadPullRequest(deps, { ...THREAD, url, method: "squash" }, {
+      expectedHeadSha: "1".repeat(40),
+      condition: {
+        refresh: async () => { refreshes++; interleave("refresh"); },
+        admit: () => {
+          if (!current) throw new Error("Pairing was revoked");
+          admissions++;
+        },
+      },
+    }).then(() => true, () => false);
+    // The write destination is fixed when the forge calls the guard.
+    const valid = change === "none" || (change === "redirect" && pause === "refresh");
+    expect({ result, admissions, writes }).toEqual({
+      result: valid, admissions: Number(valid), writes: valid ? [url] : [],
+    });
+    expect(refreshes).toBeLessThanOrEqual(1);
+    if (valid) expect(refreshes).toBe(1);
+  }
+
+  it("rejects a hold arriving during the last refresh, even on a previously attached PR", async () => {
+    await observe("hold", 1, "refresh");
+  });
+
+  it("keeps the number of forge checks and writes fixed as the attachment list grows", async () => {
+    for (const n of [4, 8, 16]) await observe("none", n, "refresh");
+  });
+
+  it("consults the current thread, permission and destination before each effect", async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.constantFrom("none", "hold", "detach", "policy", "revoke", "redirect"),
+      fc.constantFrom(4, 8, 16),
+      fc.constantFrom("cwd" as const, "stack" as const, "refresh" as const),
+      observe,
+    ), { numRuns: dstRunCount(50) });
   });
 });

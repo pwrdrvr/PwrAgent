@@ -30,6 +30,7 @@ export async function mergeForgePullRequest(params: {
   method: ThreadTodoMergeMethod;
   thread?: ThreadPullRequestMergeTarget;
   assertCanMerge?: (url: string) => void;
+  beforeConditionalMerge?: (url: string) => Promise<void>;
   checkStackOrder?: boolean;
   expectedHeadSha?: string;
   commitTitle?: string;
@@ -58,6 +59,7 @@ export async function mergeForgePullRequest(params: {
       method: params.method,
       ...(params.thread ? { thread: params.thread } : {}),
       ...(params.assertCanMerge ? { assertCanMerge: params.assertCanMerge } : {}),
+      ...(params.beforeConditionalMerge ? { beforeConditionalMerge: params.beforeConditionalMerge } : {}),
       ...(params.checkStackOrder !== undefined ? { checkStackOrder: params.checkStackOrder } : {}),
       ...(stackCatalogs.length ? { stackCatalogs } : {}),
       ...(params.expectedHeadSha ? { expectedHeadSha: params.expectedHeadSha } : {}),
