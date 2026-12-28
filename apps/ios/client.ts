@@ -228,6 +228,8 @@ type ActiveDashboard = {
   signal: AbortSignal;
   receiptsChanged(host: Computer): void;
   flushReceipts(): void;
+  /** The list is current, so ask about the replies that this iPhone still holds. */
+  settleReplies(owner: Owner): Promise<void>;
   purge(host: Computer, threadKey?: string): void;
   reconnect(host: Computer): void;
   route(host: Computer): ViewerRoute<Viewer> | undefined;
@@ -318,6 +320,8 @@ type NewThreadDraft = {
   /** Redraws the sheet that shows this draft now, with why a Start failed. */
   show?: (problem?: string, stale?: boolean) => void;
 };
+/** The list looks up held replies at most this often, and waits this long for an answer. */
+const settleSpacing = 3000, settleLimit = 5000;
 const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
 const emptyThread = (): NewThreadDraft => ({ text: "", images: new DraftImages() });
@@ -520,12 +524,16 @@ async function recoverReply(host: Computer, item: Pending) {
   return lookupTurn(pendingTurn(host, item), hash);
 }
 
+/** Replies on their way without a screen. No answer yet says nothing about them. */
+const carrying = new Set<string>();
+
 /**
  * Send a held reply whose screen is gone, on the dashboard's own link. Leaving
  * a thread right after Send must not leave the reply behind. It keeps its ID,
  * so whatever asks about it later finds the same one.
  */
 async function carry(host: Computer, item: Pending) {
+  carrying.add(item.id);
   const { thread } = item, session = activeDashboard?.viewer(host);
   const action = { label: "Open", run: () => connect(host, thread) };
   try {
@@ -543,6 +551,7 @@ async function carry(host: Computer, item: Pending) {
   } catch {
     if (replies(host).has(item)) toast("Reply not confirmed · " + thread.title, { action, warn: true });
   } finally {
+    carrying.delete(item.id);
     activeDashboard?.receiptsChanged(host);
     replyCarried?.(thread);
   }
@@ -923,6 +932,10 @@ type Owner = {
   updated?: number;
   lastSeen?: number;
   pending?: ReadonlyMap<string, Pending>;
+  /** Request IDs of held replies whose computer was asked, and did not say that it has them. */
+  unconfirmed?: ReadonlySet<string>;
+  /** The list's own lookups of held replies: one round at a time, spaced, and never losing the last ask. */
+  settling?: { busy?: boolean; again?: boolean; at?: number; timer?: ReturnType<typeof setTimeout> };
   viewer?: Viewer;
   viewerGen?: number;
   load?: (cursor?: Cursor) => Promise<void>;
@@ -2223,8 +2236,62 @@ function openDashboard(returnTo?: ReviewReturn) {
   // write can also finish after Back, when the list is already visible.
   let receiptsDirty = false;
   const flushReceipts = () => {
-    if (receiptsDirty && detailPane.hidden) render();
+    if (!detailPane.hidden) return;
+    if (receiptsDirty) render();
+    for (const owner of owners) void settleReplies(owner, true);
   };
+  /**
+   * Ask about replies that no open thread answers for, and release those that
+   * arrived. Never submits. A thread on screen asks about its own.
+   */
+  async function settleReplies(owner: Owner, now = false) {
+    const { host, viewer, pending } = owner;
+    if (signal.aborted || !viewer || !pending?.size || (viewer.scopes & 7) !== 7 || !detailPane.hidden) return;
+    const round = owner.settling ??= {};
+    if (round.busy) {
+      round.again = true;
+      return;
+    }
+    // A busy list refreshes all the time. The last refresh still gets its check.
+    const wait = now || round.at === undefined ? 0 : round.at + settleSpacing - performance.now();
+    if (wait > 0) {
+      round.timer ??= setTimeout(() => {
+        round.timer = undefined;
+        void settleReplies(owner);
+      }, wait);
+      return;
+    }
+    clearTimeout(round.timer);
+    round.timer = undefined;
+    round.busy = true;
+    round.again = false;
+    round.at = performance.now();
+    const unconfirmed = new Set<string>(), store = replies(host);
+    try {
+      await Promise.all([...pending.values()].filter(({ id }) => !carrying.has(id)).map(async item => {
+        // No answer in good time counts as none. The next refresh asks again.
+        const asked = (async () => lookupTurn(pendingTurn(host, item))(viewer, item.thread.remote))();
+        const answer = await Promise.race([asked, pause(settleLimit)]).catch(() => undefined);
+        const { state, outcome, queueEntryId } = answer ?? {};
+        if (state === "accepted" && queueEntryId !== undefined) return;
+        const sent = state === "dispatched" || state === "completed" && outcome !== "failed" && outcome !== "cancelled";
+        if (!sent || signal.aborted) return void unconfirmed.add(item.id);
+        // A thread that opened meanwhile settles its own.
+        if (!detailPane.hidden || !store.has(item)) return;
+        try { await store.change(item, "release"); }
+        catch { return void (store.has(item) && unconfirmed.add(item.id)); }
+        if (item.images) void sweepImages(host).catch(() => {});
+        replyCarried?.(item.thread);
+      }));
+    } finally { round.busy = false; }
+    if (signal.aborted) return;
+    if (owner.viewer === viewer) {
+      owner.unconfirmed = unconfirmed;
+      receiptsDirty = true;
+      if (detailPane.hidden) render();
+    }
+    if (round.again) void settleReplies(owner);
+  }
   activeDashboard = {
     signal,
     receiptsChanged(host) {
@@ -2233,6 +2300,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       flushReceipts();
     },
     flushReceipts,
+    settleReplies,
     forgotten(host) {
       if (!byHost.has(host)) return;
       const inSettings = settingsScreen.open;
@@ -2541,14 +2609,18 @@ function openDashboard(returnTo?: ReviewReturn) {
     if (panel) nodes.push(panel);
     for (const owner of pending) {
       const threads = new Map<string, { thread: Thread; count: number }>();
-      for (const { thread } of owner.pending!.values()) {
+      for (const { id, thread } of owner.pending!.values()) {
+        if (!owner.unconfirmed?.has(id)) continue;
         const key = route(owner.host, thread);
         threads.set(key, { thread, count: (threads.get(key)?.count ?? 0) + 1 });
       }
       for (const { thread, count } of threads.values()) {
         const machine = thread.remote ? nameOf(owner.host, thread.remote) : displayName(owner.host);
-        nodes.push(button("Check delivery · " + machine + " · " + thread.title + (count > 1 ? " · " + count + " replies" : ""),
-          () => connect(owner.host, thread), "notice"));
+        const notice = button("", () => connect(owner.host, thread), "notice unconfirmed");
+        const about = element("span", count > 1 ? count + " replies not confirmed" : "Reply not confirmed");
+        about.append(element("small", thread.title + " · " + machine));
+        notice.append(about, element("span", "Open thread ›", "go"));
+        nodes.push(notice);
       }
     }
     for (const owner of problems) {
@@ -3147,7 +3219,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
       clearTimeout(update);
       update = undefined;
       clearLoadRetry();
-      owner.viewer = owner.next = owner.pending = undefined;
+      owner.viewer = owner.next = owner.pending = owner.unconfirmed = undefined;
       owner.viewerGen = (owner.viewerGen ?? 0) + 1;
       owner.todoReads?.stop();
       owner.todos = owner.loadTodos = owner.todoReads = owner.targets = undefined;
@@ -3269,6 +3341,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
         owner.next = next;
         owner.state = "Live";
         listLive(owner);
+        void activeDashboard?.settleReplies(owner);
         schedule.applied();
         loadFailures = 0;
         if (!cursor) void owner.loadTodos?.();
@@ -3450,6 +3523,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
             owner.next = view.next;
             owner.state = "Live";
             listLive(owner);
+            void activeDashboard?.settleReplies(owner);
             schedule.applied();
             if (!refreshing) supervisor.recheck.settle(owner);
             render();
@@ -4041,9 +4115,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     receipt.replaceChildren();
     receipt.className = "";
   }
-  function deriveLine(tone: Tone, name: Icon, text: string) {
+  function deriveLine(tone: Tone, name: Icon, text: string, ...actions: HTMLElement[]) {
     if (!derived && receipt.firstChild) covered = { tone: receipt.className, nodes: [...receipt.childNodes] };
-    receiptLine(receipt, tone, name, text);
+    receiptLine(receipt, tone, name, text, ...actions);
     derived = true;
   }
   function uncover() {
@@ -4073,6 +4147,11 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   };
   // Send availability depends only on real blockers, never on transcript
   // freshness. aria-disabled is presentation; send.onclick re-checks.
+  // Whatever the line says of a reply that blocks Send, it can be resolved.
+  const resolveButton = () => {
+    const item = unsettled();
+    return item ? [button("Resolve", () => resolvePending(item))] : [];
+  };
   function updateSend() {
     if (signal.aborted) return;
     tools?.update();
@@ -4090,7 +4169,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (submitting) send.setAttribute("aria-busy", "true");
     else send.removeAttribute("aria-busy");
     send.querySelector("path")!.setAttribute("d", submitting ? SEND_ARC : SEND_ARROW);
-    if (reason === "offline") deriveLine("mute", "offline", "Not connected. Your draft stays on this iPhone.");
+    if (reason === "offline") {
+      // What the operator is resolving stays in reach without a connection.
+      if (!resolving) deriveLine("mute", "offline", "Not connected. Your draft stays on this iPhone.", ...submitting ? [] : resolveButton());
+    }
     else if (reason === "too-long") deriveLine("fail", "alert", "Too long to send · 16 KiB max");
     else if (derived) uncover();
     paintTurn();
@@ -4421,7 +4503,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       askAgain = true;
       if (tapped && !submitting && !resolving) {
         tell = true;
-        line(undefined, "clock", "Checking delivery…");
+        line(undefined, "clock", "Checking delivery…", ...resolveButton());
       }
       return;
     }
@@ -4429,7 +4511,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (!items.length) return;
     askAgain = false;
     tell = tapped || !!unsettled();
-    if (tell) line(undefined, "clock", "Checking delivery…");
+    if (tell) line(undefined, "clock", "Checking delivery…", ...resolveButton());
     updateSend();
     asking = session;
     askedAt = Date.now();

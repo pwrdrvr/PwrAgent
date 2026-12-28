@@ -394,8 +394,12 @@ The computer validates the pinned device, grant and local thread,
 constructs the turn itself and uses its durable request ledger. Only a confirmed
 queue result shows **Queued on computer**. On ambiguous delivery, use **Check
 delivery**. The phone checks the original receipt after reconnect and never
-resubmits automatically. The dashboard lists unconfirmed replies by machine
-and thread. Only the matching composer waits for resolution. **Resolve** lets
+resubmits automatically. The dashboard asks the same way, after each refresh
+and on return from a thread. It releases the receipts of replies that arrived
+and says nothing about those the computer queued. It lists the rest as **Reply
+not confirmed**, by machine and thread, and a tap opens that thread. **Resolve**
+stays available there while a check runs or the computer is away.
+Only the matching composer waits for resolution. **Resolve** lets
 you copy the original text or restore
 it to an empty draft before clearing the receipt. Check the thread before
 sending another copy. Clearing the receipt cannot cancel work on the computer.

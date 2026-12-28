@@ -101,8 +101,7 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
   }) } } };
   const turns = new Map();
   // The older phone fixtures start after the paired machine forwarded this reply.
-  if (pending?.thread?.remote) {
-    const { id, thread, created, text } = pending;
+  for (const { id, thread, created, text } of [pending].flat().filter(item => item?.thread?.remote)) {
     turns.set(thread.remote + " " + id, await turnDispatch(thread.remote, tuple(thread.id, thread.backend), id, created, text));
   }
   let live, invalidated;
@@ -344,7 +343,7 @@ it.each([1, 2, 4])("reopens storage once after a lock despite %i simultaneous re
   await tick();
   expect(readHosts).toHaveBeenCalledTimes(5);
   expect(opened).toEqual([ownerId]);
-  expect(main.textContent).toContain("Check delivery");
+  expect(main.textContent).toContain("Reply not confirmed");
   expect(local.get(ownerId)).toBe(saved);
   main.querySelector(".thread").click();
   await tick();
@@ -1216,9 +1215,11 @@ it("keeps the draft while another computer is away, and never sends a reply twic
 it("keeps a legacy single receipt through another machine's queued reply and clears only the confirmed one", async () => {
   const old = { id: "original", created: 1, text: "Older", device: phoneKey, host: ownerId,
     thread: { id: "same", backend: "codex", title: "Task A", remote: "remote-a", state: "running", group: "Running" } };
+  let confirmed = false;
   const { thread, tick, receipt, routed } = await remotePhone({ pending: old, durableVault: true,
     answer(method, owner, params) {
       if (owner === "remote-b" && method.startsWith("command.")) return ownerAnswer(params.get(3), owner, "queued");
+      if (method === "command.receipt" && !confirmed) throw new ReadError(WireErrorCode.ERR_PEER_DISCONNECTED);
     } });
   thread("Task B").click();
   await tick();
@@ -1228,11 +1229,14 @@ it("keeps a legacy single receipt through another machine's queued reply and cle
   expect(receipt()).toEqual([old, expect.objectContaining({ text: "Newer" })]);
   back();
   await tick();
+  confirmed = true;
   thread("Task A").click();
   await tick();
   expect(receipt().text).toBe("Newer");
   expect(commands(routed)).toEqual([["turn.start", "remote-b", "remote-b"]]);
-  expect(routed.filter(([method]) => method === "command.receipt").map(([, , p]) => p.get(3))).toEqual([old.id]);
+  // Each computer is asked only about the reply that it was sent.
+  const asked = new Set(routed.filter(([method]) => method === "command.receipt").map(([, owner, p]) => owner + " " + p.get(3)));
+  expect(asked).toEqual(new Set(["remote-a " + old.id, "remote-b " + receipt().id]));
 });
 
 it("isolates unresolved replies with identical thread ids on two machines, including manual recovery", async () => {
@@ -1826,7 +1830,7 @@ it.each([false, true])("updates dashboard delivery notices without an owner even
   await tick();
   if (!late) back();
   await tick();
-  const notice = () => [...main.querySelectorAll("button")].find(node => node.textContent.startsWith("Check delivery"));
+  const notice = () => [...main.querySelectorAll("button")].find(node => node.textContent.startsWith("Reply not confirmed"));
   expect(notice()?.textContent).toContain("Thread 0");
   notice().click();
   await tick();
@@ -5623,16 +5627,94 @@ it("keeps checking after the iPhone's clock is set back", async () => {
   expect(held()).toEqual([]);
 });
 
-it("lists one dashboard notice for a thread with several held replies", async () => {
-  const { thread, main, tick, send } = await queueingPhone();
+const notices = main => [...main.querySelectorAll(".notice.unconfirmed")].map(node => node.textContent);
+const heldFor = (thread, id) => ({ id, created: 1, text: "Held " + id, host: ownerId, device: phoneKey,
+  thread: { id: "same", backend: "codex", title: thread, remote: thread === "Task A" ? "remote-a" : "remote-b", machine: "Saved" } });
+
+it("asks about held replies from the list, and names only those no computer confirms", async () => {
+  // What the computer last said of each reply decides alone what the iPhone keeps and what the list says.
+  const said = fc.constantFrom("queued", "dispatched", "uncertain", "missing");
+  await fc.assert(fc.asyncProperty(fc.array(fc.record({ thread: fc.constantFrom("Task A", "Task B"), first: said, then: said }),
+    { minLength: 1, maxLength: 4 }), async plan => {
+    dom?.window.close();
+    vi.resetModules();
+    const items = plan.map(({ thread }, i) => heldFor(thread, "00000000-0000-4000-8000-00000000000" + i));
+    const says = new Map(items.map(({ id }, i) => [id, plan[i].first]));
+    const { main, tick, held, sent, setAccess } = await queueingPhone({ pending: items, answer(method, owner, params) {
+      if (method !== "command.receipt") return;
+      const state = says.get(params.get(3));
+      if (state === "missing") throw new ReadError(WireErrorCode.ERR_RESOURCE_NOT_FOUND);
+      return ownerAnswer(params.get(3), owner, state);
+    } });
+    let kept = items;
+    const agree = () => {
+      kept = kept.filter(({ id }) => says.get(id) !== "dispatched");
+      expect(held().map(({ id }) => id)).toEqual(kept.map(({ id }) => id));
+      const open = kept.filter(({ id }) => says.get(id) !== "queued").map(({ thread }) => thread.title);
+      expect(notices(main).sort()).toEqual([...new Set(open)].map(title => {
+        const count = open.filter(other => other === title).length;
+        return (count > 1 ? count + " replies" : "Reply") + " not confirmed" + title + " · " + (title === "Task A" ? "Laptop" : "Office") + "Open thread ›";
+      }).sort());
+    };
+    agree();
+    for (const [i, { id }] of items.entries()) says.set(id, plan[i].then);
+    await setAccess([7, 7]);
+    await tick(3000);
+    agree();
+    expect(sent()).toEqual([]);
+  }), { numRuns: 25, examples: [
+    [[{ thread: "Task A", first: "dispatched", then: "dispatched" }]],
+    [[{ thread: "Task A", first: "uncertain", then: "dispatched" }, { thread: "Task A", first: "missing", then: "missing" }]],
+  ] });
+});
+
+it("says nothing in the list of a reply its computer queued, and lets it go once it starts", async () => {
+  const { thread, main, tick, send, held, set, setAccess } = await queueingPhone();
   thread("Task A").click();
   await tick();
   await send("First", "queue");
   await send("Second", "queue");
   back();
   await tick();
-  expect([...main.querySelectorAll("button")].map(node => node.textContent).filter(text => text.startsWith("Check delivery")))
-    .toEqual(["Check delivery · Laptop · Task A · 2 replies"]);
+  expect(notices(main)).toEqual([]);
+  expect(held()).toHaveLength(2);
+  for (const item of held()) set(item, "dispatched");
+  await setAccess([7, 7]);
+  await tick(3000);
+  expect(held()).toEqual([]);
+});
+
+it("names a reply whose computer does not answer, and spaces the list's checks", async () => {
+  const { main, tick, routed, setAccess } = await queueingPhone({ pending: heldFor("Task A", "00000000-0000-4000-8000-000000000001"),
+    answer: method => method === "command.receipt" ? new Promise(() => {}) : undefined });
+  expect(notices(main)).toEqual([]);
+  await tick(5000);
+  expect(notices(main)).toEqual(["Reply not confirmedTask A · LaptopOpen thread ›"]);
+  const lookups = () => routed.filter(([method]) => method === "command.receipt").length;
+  const before = lookups();
+  for (let i = 0; i < 10; i++) await setAccess([7, 7]);
+  await tick(5000);
+  expect(lookups() - before).toBeLessThanOrEqual(2);
+});
+
+it.each([
+  ["a lookup that never returns", method => { if (method === "command.receipt") return new Promise(() => {}); }],
+  ["a computer that is away", () => { throw new ReadError(WireErrorCode.ERR_PEER_OFFLINE); }],
+])("lets the operator resolve an unconfirmed reply during %s", async (_name, answer) => {
+  const { main, thread, tick, held, line, click } = await queueingPhone({ answer,
+    pending: heldFor("Task A", "00000000-0000-4000-8000-000000000001") });
+  thread("Task A").click();
+  await tick();
+  click("Resolve");
+  // The thread keeps trying meanwhile. That must not take the choice away.
+  await tick(10000);
+  expect(line.querySelector("textarea").value).toContain("Held");
+  click("Clear local receipt");
+  await tick();
+  expect(held()).toEqual([]);
+  back();
+  await tick();
+  expect(notices(main)).toEqual([]);
 });
 
 it("counts every queued reply in the thread against the Keychain limit", async () => {
@@ -5771,6 +5853,9 @@ async function replayQueued(steps) {
     } else {
       back();
       await phone.tick();
+      // The list asks about the replies of both. It lets go of those that arrived, and names those that neither owner has.
+      for (const box of model) box.held = box.held.filter(item => item.owner !== "dispatched");
+      expect(notices(phone.main)).toHaveLength(model.filter(({ held }) => held.some(item => item.owner !== "queued")).length);
       at = 1 - at;
       phone.thread(names[at]).click();
       await phone.tick(500);
