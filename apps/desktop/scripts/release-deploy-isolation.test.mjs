@@ -194,12 +194,12 @@ it("isolates release stages and applies patches for deployed dependencies", () =
       // Model a root-only patch with a package that has no transitive dependencies.
       devDependencies: { khroma: "2.1.0" },
     }));
-    cpSync(fileURLToPath(new URL("../../../patches/playwright@1.63.0.patch", import.meta.url)), join(root, "development.patch"));
+    cpSync(fileURLToPath(new URL("../../../patches/playwright@1.66.1.patch", import.meta.url)), join(root, "development.patch"));
     cpSync(fileURLToPath(new URL("../../../patches/khroma@2.1.0.patch", import.meta.url)), join(root, "workspace.patch"));
     writeFileSync(join(root, "pnpm-workspace.yaml"), [
       "packages:", "  - desktop", "globalPnpmfile: null",
       "patchedDependencies:",
-      "  playwright@1.63.0: development.patch",
+      "  playwright@1.66.1: development.patch",
       "  khroma@2.1.0: workspace.patch",
       "",
     ].join("\n"));
@@ -207,7 +207,7 @@ it("isolates release stages and applies patches for deployed dependencies", () =
       name: "deploy-isolation-fixture",
       version: "1.0.0",
       private: true,
-      devDependencies: { playwright: "1.63.0" },
+      devDependencies: { playwright: "1.66.1" },
     }));
     // The strict workspace install uses both patches. A filtered deploy omits
     // the root-only tool, and a production deploy also omits Playwright.

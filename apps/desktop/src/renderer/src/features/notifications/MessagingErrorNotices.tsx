@@ -5,6 +5,7 @@ import type {
   MessagingPlatformStatusEvent,
 } from "@pwragent/shared/contracts/messaging";
 import { formatMessagingPlatformName } from "../../lib/messaging-platform-branding";
+import { plannedReconnect } from "../../lib/messaging-platform-reconnect";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { AppNoticeToast, type AppNoticeToastNotice } from "./AppNoticeToast";
 
@@ -150,6 +151,7 @@ function applyStatusEvent(
     changedAt: event.at,
     reason: event.reason,
     startupFailure: event.startupFailure,
+    degradationReasons: event.degradationReasons,
   }, "event");
 }
 
@@ -157,7 +159,7 @@ function applyPlatformHealth(
   current: Map<MessagingChannelKind, MessagingPlatformNoticeState>,
   status: Pick<
     MessagingPlatformStatus,
-    "changedAt" | "health" | "platform" | "reason" | "startupFailure"
+    "changedAt" | "degradationReasons" | "health" | "platform" | "reason" | "startupFailure"
   >,
   source: MessagingPlatformNoticeState["source"],
 ): Map<MessagingChannelKind, MessagingPlatformNoticeState> {
@@ -176,8 +178,10 @@ function applyPlatformHealth(
     return current;
   }
 
+  // Every attempt of an outage reports an error. The MSG status shows it; a
+  // notice that returns after each one would ask for an action nobody needs.
   const notice = (
-    status.health === "errored"
+    (status.health === "errored" && !plannedReconnect(status))
     || (status.health === "suspended" && status.startupFailure === true)
   )
     ? buildMessagingErrorNotice(status)

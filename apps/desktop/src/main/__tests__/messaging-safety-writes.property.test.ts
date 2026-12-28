@@ -115,3 +115,112 @@ it("checks the record on disk before storing a messaging secret and always allow
     },
   ));
 });
+
+// Rule: the principles are read before a provider is connected, not each time
+// a connection is paused and resumed. A saved credential plus an explicit
+// "off" is a paused connection.
+const providerCredentials = {
+  telegram: ["telegramBotToken", "PWRAGENT_MESSAGING_TELEGRAM_BOT_TOKEN"],
+  discord: ["discordBotToken", "PWRAGENT_MESSAGING_DISCORD_BOT_TOKEN"],
+  mattermost: ["mattermostBotToken", "PWRAGENT_MESSAGING_MATTERMOST_BOT_TOKEN"],
+  slack: ["slackBotToken", "PWRAGENT_MESSAGING_SLACK_BOT_TOKEN"],
+  feishu: ["feishuAppSecret", "PWRAGENT_MESSAGING_FEISHU_APP_SECRET"],
+  line: ["lineChannelAccessToken", "PWRAGENT_MESSAGING_LINE_CHANNEL_ACCESS_TOKEN"],
+} as const;
+type Provider = keyof typeof providerCredentials;
+
+async function connectedService(provider: Provider, toml: string, hasCredential = true) {
+  const configPath = configPathForTest();
+  fs.writeFileSync(configPath, toml);
+  const secretStore = new MemoryDesktopSecretStore();
+  if (hasCredential) await secretStore.setSecret(providerCredentials[provider][0], "saved-credential");
+  const service = new DesktopSettingsService({ configPath, env: {}, secretStore });
+  const turn = (enabled: boolean) =>
+    service.writeConfigPatchTargeted({ messaging: { [provider]: { enabled } } });
+  const saved = () => readDesktopSettingsConfig(configPath).messaging?.[provider]?.enabled;
+  return { configPath, secretStore, service, turn, saved };
+}
+
+it.each(Object.keys(providerCredentials) as Provider[])(
+  "turns %s off and on again for an operator connected before the acknowledgement existed",
+  async (provider) => {
+    const { turn, saved } = await connectedService(provider, `[messaging.${provider}]\nenabled = true\n`);
+    await turn(false);
+    expect(saved()).toBe(false);
+    await turn(true);
+    expect(saved()).toBe(true);
+  },
+);
+
+it.each(Object.entries(providerCredentials))(
+  "resumes %s when its credential comes from the environment",
+  async (provider, [, envKey]) => {
+    const configPath = configPathForTest();
+    fs.writeFileSync(configPath, `[messaging.${provider}]\nenabled = false\n`);
+    const service = new DesktopSettingsService({
+      configPath,
+      env: { [envKey]: "env-credential" },
+      secretStore: new MemoryDesktopSecretStore(),
+    });
+    await service.writeConfigPatchTargeted({ messaging: { [provider]: { enabled: true } } });
+    expect(readDesktopSettingsConfig(configPath).messaging?.[provider as Provider]?.enabled).toBe(true);
+  },
+);
+
+it("resumes a Telegram that an earlier version already left switched off", async () => {
+  const { turn, saved } = await connectedService("telegram", "[messaging.telegram]\nenabled = false\n");
+  await turn(true);
+  expect(saved()).toBe(true);
+});
+
+it("keeps the last switch when on and off are sent together", async () => {
+  const { turn, saved } = await connectedService("telegram", "[messaging.telegram]\nenabled = false\n");
+  await Promise.all([turn(true), turn(false)]);
+  expect(saved()).toBe(false);
+  await Promise.all([turn(false), turn(true)]);
+  expect(saved()).toBe(true);
+});
+
+it("asks for the acknowledgement exactly when a switch would connect something new", async () => {
+  type Step = "on" | "off" | "acknowledge" | "clear-acknowledgement" | "clear-credential";
+  await fc.assert(fc.asyncProperty(
+    fc.constantFrom(...Object.keys(providerCredentials) as Provider[]),
+    fc.constantFrom(undefined, false, true),
+    fc.boolean(),
+    fc.array(
+      fc.constantFrom<Step>("on", "off", "acknowledge", "clear-acknowledgement", "clear-credential"),
+      { minLength: 1, maxLength: 10, size: "max" },
+    ),
+    async (provider, initial, initialCredential, steps) => {
+      const { turn, saved, service, configPath } = await connectedService(
+        provider,
+        initial === undefined ? "" : `[messaging.${provider}]\nenabled = ${initial}\n`,
+        initialCredential,
+      );
+      const model = { enabled: initial, credential: initialCredential, acknowledged: false };
+      for (const step of steps) {
+        if (step === "off") {
+          await turn(false);
+          model.enabled = false;
+        } else if (step === "acknowledge" || step === "clear-acknowledgement") {
+          model.acknowledged = step === "acknowledge";
+          await service.writeConfigPatchTargeted({
+            general: { messagingAcknowledgment: model.acknowledged ? acknowledgment : null },
+          });
+        } else if (step === "clear-credential") {
+          await service.clearSecret(providerCredentials[provider][0]);
+          model.credential = false;
+        } else if (model.enabled === true || model.acknowledged
+          || (model.enabled === false && model.credential)) {
+          await turn(true);
+          model.enabled = true;
+        } else {
+          const before = fs.existsSync(configPath) ? fs.readFileSync(configPath, "utf8") : "";
+          await expect(turn(true)).rejects.toThrow(acknowledgmentRequired);
+          expect(fs.readFileSync(configPath, "utf8")).toBe(before);
+        }
+        expect(saved()).toBe(model.enabled);
+      }
+    },
+  ), { numRuns: Number(process.env.MBT_RUNS ?? 20) });
+});

@@ -5,6 +5,7 @@ import type { FactoryAdmission } from "@pwragent/owner-core/factory-admission";
 import { LiveCollections } from "../../app-server/pwf3-live-collections";
 import { localAttentionOrder } from "../../app-server/pwf3-attention-order";
 import { readPwf3Selection, readPwf3DetailPage, readPwf3DirectoryGitStatus, readPwf3Queue, readPwf3QueueGeneration, readPwf3QueueMode, readPwf3Scheduled } from "../../app-server/pwf3-owner-projections";
+import { getDesktopMessagingRuntime } from "../../messaging/messaging-runtime";
 import { localThreadTodoOperations } from "../../thread-todos/thread-todo-operations";
 import { describeThreadIpc, readCollectionIpc, readRemoteCollectionIpc } from "../../app-server/pwf3-collection-ipc";
 import { NavigationWindowPageDeltas } from "../../app-server/navigation-window-page-deltas";
@@ -1632,6 +1633,8 @@ export function registerAppServerIpcHandlers(
   ipcMain.handle(
     NAVIGATION_PROBE_PR_POLLING_AFTER_RECONNECT_CHANNEL,
     async (): Promise<void> => {
+      // The renderer's `online` event is the app's one network-return signal.
+      getDesktopMessagingRuntime().retryFailedStartsNow();
       await appServerService.probePullRequestPollingAfterReconnect();
     },
   );

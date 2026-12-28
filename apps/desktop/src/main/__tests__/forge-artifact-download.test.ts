@@ -199,6 +199,36 @@ describe("CI artifact downloads", () => {
     expect(await readdir(root).catch(() => [])).toEqual([]);
   });
 
+  describe("with a slow connection", () => {
+    beforeEach(() => { vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] }); });
+    afterEach(() => { vi.useRealTimers(); });
+    /** Each chunk arrives `gapMs` after the writer asks for it, so disk writes never race the clock. */
+    const slowly = (chunks: Uint8Array[], gapMs: number) => () => new Response(new ReadableStream<Uint8Array>({ pull(stream) {
+      vi.advanceTimersByTime(gapMs);
+      const chunk = chunks.shift();
+      if (chunk) stream.enqueue(chunk);
+      else stream.close();
+    } }, { highWaterMark: 0 }));
+    const bytes = (body: Buffer) => Array.from(body, (_, at) => body.subarray(at, at + 1));
+
+    it("saves an archive that takes minutes while data keeps arriving", async () => {
+      const result = await fixture({ response: slowly([zip.subarray(0, 3), zip.subarray(3, 9), zip.subarray(9, 20), zip.subarray(20)], 29_000) }).download();
+      expect(await readFile(result.archivePath)).toEqual(zip);
+      expect(result).toMatchObject({ sizeBytes: zip.length, sha256: createHash("sha256").update(zip).digest("hex") });
+      expect(await readdir(root)).toEqual(["9-12.zip"]);
+    });
+
+    it.each([
+      ["goes silent", 30_000, "sent no data for 30 seconds"],
+      ["never finishes", 20_000, "did not finish within 5 minutes"],
+    ])("removes the partial archive when the download %s", async (_case, gapMs, message) => {
+      await expect(fixture({ response: slowly(bytes(zip), gapMs) }).download())
+        .rejects.toMatchObject({ code: "provider_error", message: expect.stringContaining(message) });
+      // The folder proves that writing had started.
+      expect(await readdir(root)).toEqual([]);
+    });
+  });
+
   it("cleans up when a stream fails and reports disk errors without transport secrets", async () => {
     const h = fixture({ response: () => new Response(new ReadableStream({ start(stream) { stream.error(new Error(signedUrl)); } })) });
     await expect(h.download()).rejects.toMatchObject({ code: "download_failed", message: expect.not.stringContaining("fixture-secret") });

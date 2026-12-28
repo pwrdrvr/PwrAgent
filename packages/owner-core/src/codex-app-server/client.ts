@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { isCyberAccessProgram, isDaybreak, isRetiredDaybreakAlias, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
+import { cyberProgramLabel, isCyberAccessProgram, isDaybreak, isRetiredDaybreakAlias, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { ReplayConversationMessages } from "./replay-conversation-messages";
 import { callMcpAppTool, readMcpAppDocument, readMcpAppRegistration, resolveMcpAppItem } from "./mcp-app";
 import type { ReadMcpAppRequest, CallMcpAppToolRequest } from "@pwragent/shared/contracts/agent";
@@ -8489,6 +8489,12 @@ function buildTurnStartPayload(params: {
   collaborationFallbackModel?: string;
   collaborationFallbackReasoningEffort?: string;
 }, compatibility: CodexProtocolCompatibility): CodexTurnStartPayload {
+  // A saved program goes out even when the catalog has no answer for it, so
+  // a Codex that would silently drop it must refuse the turn here.
+  if (isDaybreak(params.cyberAccessProgram) && !compatibility.supportsCyberAccessProgram) {
+    const label = cyberProgramLabel(params.cyberAccessProgram);
+    throw new Error(`This Codex version cannot run ${label}. Update Codex, or turn ${label} off in the model picker.`);
+  }
   const base: CodexTurnStartPayload = {
     threadId: params.threadId,
     input: params.input,

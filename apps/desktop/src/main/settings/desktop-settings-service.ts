@@ -723,6 +723,15 @@ function emptyApplicationsSnapshot(): DesktopApplicationsSnapshot {
 }
 
 const DEFAULT_MESSAGING_INPUT_DEBOUNCE_MS = 500;
+/** The credential each messaging provider cannot connect without. */
+const MESSAGING_PROVIDER_CREDENTIALS = [
+  ["telegram", "telegramBotToken", TELEGRAM_BOT_TOKEN_ENV],
+  ["discord", "discordBotToken", DISCORD_BOT_TOKEN_ENV],
+  ["mattermost", "mattermostBotToken", MATTERMOST_BOT_TOKEN_ENV],
+  ["slack", "slackBotToken", SLACK_BOT_TOKEN_ENV],
+  ["feishu", "feishuAppSecret", FEISHU_APP_SECRET_ENV],
+  ["line", "lineChannelAccessToken", LINE_CHANNEL_ACCESS_TOKEN_ENV],
+] as const;
 const MAX_MESSAGING_INPUT_DEBOUNCE_MS = 5_000;
 const DEFAULT_HOT_CPU_HEAP_SNAPSHOT_LIMIT = 2;
 const MIN_HOT_CPU_HEAP_SNAPSHOT_LIMIT = 2;
@@ -3267,6 +3276,35 @@ export class DesktopSettingsService {
     );
   }
 
+  /**
+   * The providers this patch switches on whose credential is already here.
+   * Credentials cannot be saved before the safety principles are
+   * acknowledged, and ones older than that rule belong to an operator who was
+   * already connected. Either way, off and on again is not a new connection.
+   *
+   * Synchronous on purpose: awaiting here would let a later "off" write land
+   * before this "on".
+   */
+  private readConnectedMessagingProviders(
+    patch: DesktopSettingsConfigPatch,
+  ): ReadonlySet<string> {
+    return new Set(MESSAGING_PROVIDER_CREDENTIALS
+      .filter(([provider, secret, envKey]) =>
+        patch.messaging?.[provider]?.enabled === true
+        && (readEnvString(this.env, envKey) !== undefined
+          || this.hasStoredSecret(secret)))
+      .map(([provider]) => provider));
+  }
+
+  /** Presence only; an unreadable store counts as empty. */
+  private hasStoredSecret(secret: DesktopSettingsSecretName): boolean {
+    try {
+      return this.options.secretStore.hasSecretSync?.(secret) ?? false;
+    } catch {
+      return false;
+    }
+  }
+
   private async writeConfigPatchUnheld(
     patch: DesktopSettingsConfigPatch,
     discoveryPermit?: ProviderDiscoveryPermit,
@@ -3344,7 +3382,12 @@ export class DesktopSettingsService {
         throw new Error("Unlock Secure Storage before reassigning a proxy placeholder.");
       }
     }
-    const update = await this.configStore.write(patch, CONFIG_DOMAIN_KEYS, guard);
+    const update = await this.configStore.write(
+      patch,
+      CONFIG_DOMAIN_KEYS,
+      guard,
+      this.readConnectedMessagingProviders(patch),
+    );
     if (patch.models?.codex?.providers !== undefined) {
       this.emitCodexModelProviderKeysChanged();
     }

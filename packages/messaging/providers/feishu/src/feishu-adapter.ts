@@ -1987,6 +1987,12 @@ export function createFeishuApi(config: FeishuMessagingConfig): FeishuApi {
   return new DirectFeishuApi(config);
 }
 
+/** Keeps a failing HTTP status, which tells an outage from a refusal. */
+function feishuResponseError(response: Response, message: string): Error {
+  const error = new Error(message);
+  return response.ok ? error : Object.assign(error, { status: response.status });
+}
+
 class DirectFeishuApi implements FeishuApi {
   private readonly appId: string;
   private readonly appSecret: string;
@@ -2124,7 +2130,10 @@ class DirectFeishuApi implements FeishuApi {
       // Keep raw text below for error reporting.
     }
     if (!response.ok || (parsed.code !== undefined && parsed.code !== 0)) {
-      const error = new Error(parsed.msg || text || `Feishu request failed: ${response.status}`);
+      const error = feishuResponseError(
+        response,
+        parsed.msg || text || `Feishu request failed: ${response.status}`,
+      );
       const retryAfter = response.headers.get("retry-after");
       if (retryAfter) {
         Object.assign(error, { retryAfter: Number(retryAfter) });
@@ -2148,14 +2157,21 @@ class DirectFeishuApi implements FeishuApi {
         app_secret: this.appSecret,
       }),
     });
-    const payload = await response.json() as {
+    const payload = await response.json().catch((error: unknown) => {
+      // A gateway's error page is not JSON; report its status instead.
+      if (response.ok) throw error;
+      return {};
+    }) as {
       code?: number;
       expire?: number;
       msg?: string;
       tenant_access_token?: string;
     };
     if (!response.ok || payload.code !== 0 || !payload.tenant_access_token) {
-      throw new Error(payload.msg || `Feishu tenant token request failed: ${response.status}`);
+      throw feishuResponseError(
+        response,
+        payload.msg || `Feishu tenant token request failed: ${response.status}`,
+      );
     }
     this.tenantAccessToken = {
       value: payload.tenant_access_token,

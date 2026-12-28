@@ -51,6 +51,13 @@ function createFakeTimerHost(initialNow: number) {
         }
       }
     },
+    /** The pending timer fires while the wall clock reads `wallNow`. */
+    fireAt: (wallNow: number) => {
+      currentNow = wallNow;
+      const [handle, entry] = [...active][0]!;
+      active.delete(handle);
+      entry.callback();
+    },
     triggerVisibility: (nextNow: number) => {
       currentNow = nextNow;
       for (const listener of [...visibilityListeners]) listener();
@@ -59,6 +66,26 @@ function createFakeTimerHost(initialNow: number) {
 }
 
 describe("Single renderer snooze wake clock", () => {
+  // The timer is monotonic and the wake is wall time, so a timer can fire
+  // early. Nothing else runs then: the wake came only if the window was hidden
+  // and shown again.
+  it.each([
+    ["a wake past the browser's longest delay", MAX_SNOOZE_TIMER_DELAY_MS + 5_000, 0],
+    ["the wall clock moving back", 60_000, 10_000],
+  ])("still wakes after %s", (_, wakeAt, movedBack) => {
+    const fake = createFakeTimerHost(0);
+    const onWake = vi.fn();
+    const wakeTimestamps = [wakeAt];
+    const { result } = renderHook(() => useSnoozeWakeClock({ wakeTimestamps, onWake, host: fake.host }));
+    act(() => { fake.fireAt(fake.currentTimer()!.delayMs - movedBack); });
+    expect(onWake).not.toHaveBeenCalled();
+    expect(fake.activeCount()).toBe(1);
+    act(() => { fake.advanceTo(wakeAt); });
+    expect(onWake).toHaveBeenCalledExactlyOnceWith(wakeAt);
+    expect(result.current).toBe(wakeAt);
+    expect(fake.activeCount()).toBe(0);
+  });
+
   it("always schedules the exact earliest future wake clamped to browser max delay", () => {
     fc.assert(fc.property(
       fc.array(fc.integer({ min: 0, max: 5_000_000_000 }), { maxLength: 40 }),

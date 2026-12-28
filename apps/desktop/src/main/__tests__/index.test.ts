@@ -699,6 +699,7 @@ vi.mock("../messaging/messaging-runtime", () => { const mocked = {
     onPlatformStatus: vi.fn(() => () => {}),
     getPlatformStatuses: vi.fn(() => []),
     setAppUpdateControls: vi.fn(),
+    endStartRetries: vi.fn(),
   })),
   disposeDesktopMessagingRuntime: disposeDesktopMessagingRuntimeMock,
 }; return { ...mocked, initializeDesktopMessagingRuntime: mocked.getDesktopMessagingRuntime }; });

@@ -130,6 +130,12 @@ export type MessagingReconnectingDegradationReason = MessagingDegradationBase & 
   kind: "reconnecting";
   attemptCount?: number;
   lastFailureReason?: string;
+  /**
+   * Wall-clock ms of the next attempt, when this app plans it. The platform
+   * is then `errored`, not `degraded`: nothing is connected meanwhile. It
+   * stays on this machine, whose clock it was read from.
+   */
+  nextAttemptAt?: number;
 };
 
 export type MessagingMissingPermissionDegradationReason = MessagingDegradationBase & {

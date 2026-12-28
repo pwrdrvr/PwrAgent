@@ -450,6 +450,20 @@ Raw capture and probe:
 `apps/desktop/.local/protocol-captures/antigravity-ask-question/`; the
 client run is in `live-client-probe/`.
 
+### Antigravity schedule waits
+
+Antigravity 1.5.19 (`agy acp --process-per-session`, December 28, 2026) keeps
+the prompt open while a `schedule` call is pending, and sends no frame that
+says it is now only waiting. Each model step ends with a `usage_update`. In
+two turns, one with overlapping 15 s and 45 s timers and one that read a file
+while its timer ran, every wait followed an `agent_message_chunk` and then
+that step's `usage_update`. A step of thoughts alone was followed at once by a
+tool call, and no thought came after a timer fired. `AntigravitySchedules`
+therefore reads words, or a new timer, followed by `usage_update` as waiting
+while no other tool runs. A thought or another tool call ends the wait.
+
+Raw captures: `apps/desktop/.local/protocol-captures/antigravity-schedules/`.
+
 ### Grok ask_user_question
 
 Grok Build `1.0.45-pwragent.2` (`grok agent stdio`) asks the operator with

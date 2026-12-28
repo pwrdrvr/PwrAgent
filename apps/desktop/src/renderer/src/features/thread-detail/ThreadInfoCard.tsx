@@ -640,6 +640,13 @@ function ThreadInfoRowLayout(props: {
             <span />
           </FactRow>
         ) : null}
+        {row.checkIn ? (
+          <FactRow {...fact("checkIn")}>
+            <ClockIcon aria-hidden="true" size={13} />
+            <span className="thread-info-card__fact-value thread-info-card__fact-value--wrap">{row.checkIn}</span>
+            <span />
+          </FactRow>
+        ) : null}
         {row.draft ? (
           <FactRow {...fact("draft")}>
             <DraftIcon aria-hidden="true" size={13} />

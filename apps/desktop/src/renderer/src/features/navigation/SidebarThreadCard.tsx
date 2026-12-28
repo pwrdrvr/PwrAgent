@@ -73,6 +73,7 @@ import {
 import { PROJECT_CARD_HOVER_DELAY_MS } from "./ProjectHeaderCard";
 import type { ThreadCardOpenTarget } from "./thread-card-open-targets";
 import type { ThreadCardSettleButtonState } from "./thread-card-settle";
+import { useThreadCheckIn } from "./use-thread-check-in";
 
 /** Settle / Unsettle / Wake split button and inline Snooze choices on the card. */
 export type SidebarThreadCardSettleAction = {
@@ -769,6 +770,7 @@ function SidebarThreadCardContent(props: {
   const dependencies = useThreadDependencyIndicatorsContext();
   const dependency = readThreadDependencyIndicator(dependencies, thread);
   const manageContinueAfter = dependencies?.open;
+  const checkIn = useThreadCheckIn(thread);
   const info: ThreadInfo = { facts: threadInfoFacts(thread), factsState: "ready", cost };
   const now = props.snoozeClockNow ?? Date.now();
   const settled = thread.settledAt !== undefined;
@@ -784,7 +786,7 @@ function SidebarThreadCardContent(props: {
         ...(settled ? { settled: true } : {}),
         ...(snoozed ? { snoozed: true } : {}),
         ...(todos ? { todos } : {}),
-        ...threadInfoMarkFacts(thread, { dependency, now }),
+        ...threadInfoMarkFacts(thread, { dependency, checkIn, now }),
       }}
       pointedFact={props.pointedFact}
       pointedPulse={props.pointedPulse}

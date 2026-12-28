@@ -2,6 +2,10 @@ import { inspect } from "node:util";
 import { setImmediate, setTimeout as wait } from "node:timers/promises";
 import fc from "fast-check";
 import { GrammyError, HttpError } from "grammy";
+import {
+  isTransientMessagingConnectionError,
+  messagingConnectionRetryAfterMs,
+} from "@pwragent/messaging-interface";
 import { describe, expect, it, vi } from "vitest";
 import { TelegramAdapter, type TelegramBotApi } from "../telegram-adapter.ts";
 import type { TelegramMessagingConfig } from "../telegram-config.ts";
@@ -252,5 +256,45 @@ describe("Telegram startup retries", () => {
       expect(api[method]).toHaveBeenCalledTimes(1);
       expect(poll).not.toHaveBeenCalled();
     }));
+  });
+});
+
+describe("Telegram startup failures the host may repeat", () => {
+  const api = (code: number, parameters = {}) => new GrammyError("Call failed", {
+    ok: false, error_code: code, description: "refused", parameters,
+  }, "getWebhookInfo", {});
+  const failure = async (adapter: TelegramAdapter) =>
+    await adapter.start(vi.fn()).then(() => undefined, (error: unknown) => error);
+
+  it.each([
+    ["an outage", timeout("getWebhookInfo", syntheticToken), true],
+    ["a server error", api(502), true],
+    ["a rate limit", api(429, { retry_after: 120 }), true],
+    ["a rejected token", api(401), false],
+    ["an unknown token", api(404), false],
+  ])("tells %s from a refusal", async (_name, error, transient) => {
+    const { adapter, api: bot } = setup();
+    bot.getWebhookInfo.mockRejectedValue(error);
+    expect(isTransientMessagingConnectionError(await failure(adapter))).toBe(transient);
+  });
+
+  it("passes on the wait a rate limit names", async () => {
+    const { adapter, api: bot } = setup();
+    bot.getWebhookInfo.mockRejectedValue(api(429, { retry_after: 120 }));
+    expect(messagingConnectionRetryAfterMs(await failure(adapter))).toBe(120_000);
+  });
+
+  it.each([
+    ["no answer", timeout("getMe", syntheticToken), true],
+    ["a rejected token", api(401), false],
+  ])("does not read %s as another bot", async (_name, error, transient) => {
+    const { adapter, api: bot, poll } = setup(syntheticToken, undefined, undefined, {
+      configuredConnectionId: "fixture-name", expectedBotAccountId: "42",
+    });
+    bot.getMe.mockRejectedValue(error);
+    const started = await failure(adapter);
+    expect(started).toBeInstanceOf(Error);
+    expect(isTransientMessagingConnectionError(started)).toBe(transient);
+    expect(poll).not.toHaveBeenCalled();
   });
 });

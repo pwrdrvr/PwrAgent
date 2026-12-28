@@ -17,7 +17,9 @@ Density is `<html data-density>`: absent for Mission Control, `compact`, or
 - **Minimal** hides every flow chip without the `thread-row__chip--essential`
   marker (held messages, approvals, questions). The title line instead shows,
   each mounted only while `ThreadRowDensityContext` says `minimal`: a pencil
-  before the title for an unsent draft, the reactions, and `PrRollupChip`, one
+  before the title for an unsent draft, a clock there for an agent's check-in
+  (its row draws no working mark while it only waits for that timer), the
+  reactions, and `PrRollupChip`, one
   chip that wears the least ready PR's state (`pr-rollup.ts`) with a hover list
   of every PR. Add `--essential` only to a chip that is waiting on the
   operator.

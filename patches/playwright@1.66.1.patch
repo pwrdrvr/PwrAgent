@@ -1,8 +1,8 @@
 diff --git a/lib/worker/workerProcessEntry.js b/lib/worker/workerProcessEntry.js
-index 7d3bbde2d899645ad68684d9202d650243618ea7..f7473b84a8267c48d2b4750d19c40b6a508c2748 100644
+index 2b14f560e12fa24079dd64d09bee329d6cf65304..c9581003f4accc4882576f2141e435540e5ad01c 100644
 --- a/lib/worker/workerProcessEntry.js
 +++ b/lib/worker/workerProcessEntry.js
-@@ -1406,25 +1406,33 @@ var WorkerMain = class extends import_common3.ProcessRunner {
+@@ -1405,25 +1405,33 @@ var WorkerMain = class extends import_common3.ProcessRunner {
      return this._runFinished;
    }
    async gracefullyClose() {

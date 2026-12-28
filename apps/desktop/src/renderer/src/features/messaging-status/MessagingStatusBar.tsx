@@ -1,7 +1,8 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
-import type {
-  DesktopSettingsConfigPatch,
-  DesktopMessagingSettingsProjection,
+import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  isMessagingAcknowledgmentRequired,
+  type DesktopSettingsConfigPatch,
+  type DesktopMessagingSettingsProjection,
 } from "@pwragent/shared/contracts/settings";
 import type {
   MessagingChannelKind,
@@ -9,21 +10,31 @@ import type {
   MessagingPlatformActivitySummary,
   MessagingPlatformHealth,
   MessagingPlatformStatus,
+  MessagingReconnectingDegradationReason,
 } from "@pwragent/shared/contracts/messaging";
 import {
   formatMessagingPlatformName,
   MESSAGING_PLATFORM_ICONS,
 } from "../../lib/messaging-platform-branding";
+import { ipcErrorMessage } from "../../lib/open-path-failure";
 import { PathWrappingText } from "../../lib/path-wrapping-text";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import { useHoverTransitionGrace } from "../../lib/useHoverTransitionGrace";
 import { readRendererFederationTarget } from "../../lib/federation-window";
 import { useFederationPeerConnectivity } from "../../lib/useFederationPeerConnectivity";
+import { messagingAcknowledgmentPatch } from "../settings/guided-setup/messaging-acknowledgment";
 import { SettingsIcon } from "../../icons/SettingsIcon";
 import { useMessagingPlatformStatuses } from "./useMessagingPlatformStatuses";
+import { plannedReconnect } from "../../lib/messaging-platform-reconnect";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { statusPulseRef } from "../../lib/status-pulse";
+
+// Only an operator who never acknowledged sees it, so it stays out of the
+// main window's first load.
+const MessagingAcknowledgmentDialog = lazy(
+  () => import("../settings/guided-setup/MessagingAcknowledgmentDialog"),
+);
 
 const HEALTH_LABEL: Record<MessagingPlatformHealth, string> = {
   enabled: "Enabled",
@@ -108,6 +119,9 @@ export function MessagingStatusBar(props: {
   const [platformToggleError, setPlatformToggleError] = useState<string | null>(
     null,
   );
+  // The platform whose switch is waiting on the safety principles.
+  const [acknowledging, setAcknowledging] =
+    useState<ConfigurableMessagingPlatform | null>(null);
   const [sessionOverride, setSessionOverride] = useState<boolean | null>(null);
   const [settingsSnapshot, setSettingsSnapshot] =
     useState<DesktopMessagingSettingsProjection | null>(null);
@@ -115,6 +129,7 @@ export function MessagingStatusBar(props: {
     Partial<Record<MessagingChannelKind, PlatformActivitySummary>>
   >({});
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const controllerRef = useRef<HTMLButtonElement | null>(null);
   const popoverId = useId();
   const {
     hide: hideSettingsTooltip,
@@ -173,6 +188,13 @@ export function MessagingStatusBar(props: {
   const showActivityFooter =
     !isFederationWindow
     && Boolean(props.onOpenActivity);
+
+  useEffect(() => {
+    if (open) return;
+    // An error the operator has seen says nothing about the next visit.
+    setToggleError(null);
+    setPlatformToggleError(null);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -295,11 +317,49 @@ export function MessagingStatusBar(props: {
     } catch (error) {
       setSessionOverride(null);
       setToggleError(
-        error instanceof Error ? error.message : "Messaging toggle failed.",
+        error instanceof Error ? ipcErrorMessage(error) : "Messaging toggle failed.",
       );
     } finally {
       setTogglePending(false);
     }
+  };
+
+  /** Saves a switch, with the acknowledgement it needed when there is one. */
+  const writePlatformEnabled = async (
+    platform: ConfigurableMessagingPlatform,
+    enabled: boolean,
+    acknowledgment?: DesktopSettingsConfigPatch,
+  ): Promise<void> => {
+    if (!desktopApi?.writeSettingsConfig) throw new Error("Settings are unavailable.");
+    await desktopApi.writeSettingsConfig({
+      patch: { ...acknowledgment, ...platformEnabledPatch(platform, enabled) },
+    });
+    try {
+      const response = await desktopApi.readMessagingSettings?.();
+      if (response) setSettingsSnapshot(response.snapshot);
+    } catch {
+      // The switch is saved. The next open or health change reads it again.
+    }
+  };
+
+  const handleAcknowledgeAndEnable = async (
+    platform: ConfigurableMessagingPlatform,
+  ): Promise<void> => {
+    const alreadyOn = CONFIGURABLE_MESSAGING_PLATFORMS.filter((entry) =>
+      platformEnabledFromSnapshot(settingsSnapshot, entry));
+    try {
+      await writePlatformEnabled(
+        platform,
+        true,
+        messagingAcknowledgmentPatch([...alreadyOn, platform]),
+      );
+    } catch (error) {
+      throw new Error(ipcErrorMessage(error), { cause: error });
+    }
+    setAcknowledging(null);
+    // Back where the switch was, so the connection result is in view.
+    setOpen(true);
+    setPinned(true);
   };
 
   const handleTogglePlatform = async (
@@ -320,14 +380,20 @@ export function MessagingStatusBar(props: {
       [platform]: true,
     }));
     try {
-      const patch = platformEnabledPatch(platform, enabled);
-      await desktopApi.writeSettingsConfig({ patch });
-      const response = await desktopApi.readMessagingSettings?.();
-      if (response) setSettingsSnapshot(response.snapshot);
+      await writePlatformEnabled(platform, enabled);
     } catch (error) {
+      if (enabled && isMessagingAcknowledgmentRequired(error)) {
+        // The switch lost focus when it went pending and is about to unmount.
+        // The dialog hands focus back to whatever holds it now.
+        controllerRef.current?.focus();
+        dismissImmediately();
+        setPinned(false);
+        setAcknowledging(platform);
+        return;
+      }
       setPlatformToggleError(
         error instanceof Error
-          ? error.message
+          ? ipcErrorMessage(error)
           : `Could not update ${formatMessagingPlatformName(platform)}.`,
       );
     } finally {
@@ -343,7 +409,7 @@ export function MessagingStatusBar(props: {
     return null;
   }
 
-  return (
+  const statusBar = (
     <div
       ref={rootRef}
       className="messaging-status-bar"
@@ -360,6 +426,7 @@ export function MessagingStatusBar(props: {
       }}
     >
       <button
+        ref={controllerRef}
         type="button"
         className={`messaging-status-controller${
           messagingOn ? "" : " is-off"
@@ -517,6 +584,23 @@ export function MessagingStatusBar(props: {
       {settingsTooltipNode}
     </div>
   );
+
+  return (
+    <>
+      {statusBar}
+      {/* Beside the bar, not inside it: a portal's pointer events would
+          otherwise reach the bar's hover handlers and reopen the popover. */}
+      {acknowledging ? (
+        <Suspense fallback={null}>
+          <MessagingAcknowledgmentDialog
+            platformName={formatMessagingPlatformName(acknowledging)}
+            onConfirm={() => handleAcknowledgeAndEnable(acknowledging)}
+            onClose={() => setAcknowledging(null)}
+          />
+        </Suspense>
+      ) : null}
+    </>
+  );
 }
 
 function PlatformGlyph(props: {
@@ -526,7 +610,9 @@ function PlatformGlyph(props: {
 }) {
   const { status, active, forcedOff = false } = props;
   const Icon = MESSAGING_PLATFORM_ICONS[status.platform];
-  const effectiveHealth = forcedOff ? "suspended" : status.health;
+  const effectiveHealth = forcedOff
+    ? "suspended"
+    : plannedReconnect(status) ? "degraded" : status.health;
   const blink = !forcedOff && (active || isConnecting(status));
   return (
     <span
@@ -583,7 +669,7 @@ function PlatformStatusRow(props: {
     : platformEnabled === false ? "Off" : platformHealthLabel(status);
   const stateHealth = forcedOff || platformEnabled === false
     ? "suspended"
-    : status.health;
+    : plannedReconnect(status) ? "degraded" : status.health;
   const subline = forcedOff
     ? props.disabledReason ?? "Globally disabled"
     : formatPlatformSubline(status, now);
@@ -597,7 +683,7 @@ function PlatformStatusRow(props: {
       : undefined,
     ...formatPlatformActivity(props.activity, now),
     status.reason !== subline ? status.reason : undefined,
-    ...formatDegradationReasons(status.degradationReasons ?? [], now),
+    ...formatPlatformReasons(status, now),
   ]
     .filter((line): line is string => Boolean(line));
 
@@ -787,6 +873,7 @@ function isConnecting(status: DisplayPlatformStatus): boolean {
 }
 
 function platformHealthLabel(status: DisplayPlatformStatus): string {
+  if (plannedReconnect(status)) return "Reconnecting";
   return status.health === "unknown" && status.runtimeStatusMissing
     ? "Status unavailable"
     : HEALTH_LABEL[status.health];
@@ -830,10 +917,13 @@ function buildStatusSummary(
   if (!messagingOn) {
     return `${statuses.length} configured platform${statuses.length === 1 ? "" : "s"} off`;
   }
+  const reconnecting = statuses.filter((status) => plannedReconnect(status)).length;
+  const errored = counts.errored - reconnecting;
   const parts = [
     counts.enabled > 0 ? `${counts.enabled} online` : undefined,
     counts.degraded > 0 ? `${counts.degraded} degraded` : undefined,
-    counts.errored > 0 ? `${counts.errored} errored` : undefined,
+    reconnecting > 0 ? `${reconnecting} reconnecting` : undefined,
+    errored > 0 ? `${errored} errored` : undefined,
     counts.suspended > 0 ? `${counts.suspended} suspended` : undefined,
     statuses.some(isConnecting) ? "Connecting" : undefined,
     statuses.some((status) => status.health === "unknown" && status.runtimeStatusMissing)
@@ -859,6 +949,8 @@ function formatPlatformSubline(
       ? formatDegradationReason(firstReason, now)
       : status.reason ?? "Temporarily constrained";
   }
+  const reconnect = plannedReconnect(status);
+  if (reconnect) return formatPlannedReconnect(reconnect, now);
   if (status.health === "errored") {
     return status.reason ?? "Connection error";
   }
@@ -866,6 +958,29 @@ function formatPlatformSubline(
     return status.reason ?? "Configured, currently suspended";
   }
   return status.runtimeStatusMissing ? "No runtime status reported" : "Connecting";
+}
+
+/** The reasons below a platform's first line, which names a planned retry. */
+function formatPlatformReasons(status: DisplayPlatformStatus, now: number): string[] {
+  const reconnect = plannedReconnect(status);
+  const reasons = (status.degradationReasons ?? []).filter((reason) => reason !== reconnect);
+  return [
+    ...(reconnect
+      ? [`Down since ${formatClockTime(reconnect.startedAt)}${formatAttempt(reconnect.attemptCount)}`]
+      : []),
+    ...formatDegradationReasons(reasons, now),
+  ];
+}
+
+function formatPlannedReconnect(
+  reason: MessagingReconnectingDegradationReason,
+  now: number,
+): string {
+  // Another machine's status names no time: its clock is not this one.
+  if (reason.nextAttemptAt === undefined) return "Reconnecting";
+  return reason.nextAttemptAt > now
+    ? `Reconnecting, next try in ${formatRemaining(reason.nextAttemptAt, now)}`
+    : "Reconnecting now";
 }
 
 function formatDegradationReasons(

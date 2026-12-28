@@ -22,6 +22,7 @@ import {
   type BindingCardFact,
 } from "../../lib/messaging-binding-display";
 import { getThreadNamedBranch, getThreadPrimaryDirectory } from "../../lib/subthread-launchpads";
+import { formatTranscriptTime } from "../../lib/transcript-time";
 import { resolveThreadLeadPr } from "../stacks/stack-pr-data";
 export { readThreadInfoRow } from "../../lib/thread-link-rows";
 
@@ -255,6 +256,8 @@ export type ThreadInfoRowFacts = {
   };
   /** The thread's next message waits to send, or is held for the operator. */
   queue?: ThreadQueuedMessageState;
+  /** The agent set a timer to resume its own work. */
+  checkIn?: string;
   /** This window's composer holds text not yet sent. */
   draft?: boolean;
   /**
@@ -286,6 +289,7 @@ export type ThreadInfoFact =
   | "moved"
   | "continueAfter"
   | "queue"
+  | "checkIn"
   | "draft"
   | "woke";
 
@@ -300,6 +304,33 @@ export type ThreadInfoContext = NonNullable<NavigationThreadSummary["contextWind
   /** Compaction threshold as a percent of the effective window, when an auto-compaction rule applies. */
   compactAtPercent?: number;
 };
+
+/** The chip's text, and the full phrase for its name, its tooltip and the row's card. */
+export type ThreadCheckIn = { label: string; detail: string };
+
+/** The last time a `Date` holds. A peer's timestamp can be any safe integer. */
+const MAX_DATE_MS = 8.64e15;
+
+/**
+ * When the agent's own timer resumes the thread. A peer that is not connected
+ * cannot vouch for its timer, so its rows show none.
+ */
+export function threadCheckIn(
+  thread: Pick<NavigationThreadSummary, "federation" | "scheduledReturn">,
+  now: number,
+): ThreadCheckIn | undefined {
+  const scheduled = thread.scheduledReturn;
+  const peerStatus = thread.federation?.peerStatus;
+  if (!scheduled || (peerStatus && peerStatus !== "connected")) return undefined;
+  if (scheduled.at !== undefined && scheduled.at <= MAX_DATE_MS) {
+    const time = formatTranscriptTime(scheduled.at, now);
+    if (scheduled.at <= now) return { label: "Check-in due", detail: `Check-in due since ${time}` };
+    return { label: `Check-in ${time}`, detail: `Check-in around ${time}` };
+  }
+  return scheduled.recurring
+    ? { label: "Recurring check-in", detail: "Recurring check-in scheduled" }
+    : { label: "Check-in", detail: "Check-in scheduled" };
+}
 
 export function threadInfoRowFacts(
   thread: NavigationThreadSummary,
@@ -434,14 +465,14 @@ export function formatBaseDrift(base: NonNullable<ThreadInfoRowFacts["base"]>): 
 
 /**
  * The card rows for row marks whose state lives outside the row summary:
- * Continue After (the owner's registrations) and a wake from Snooze (the
- * card's clock).
+ * Continue After (the owner's registrations), a wake from Snooze and the
+ * agent's check-in (the card's clock).
  */
 export function threadInfoMarkFacts(
   thread: Pick<NavigationThreadSummary, "snoozedUntil" | "settledAt" | "inbox">,
-  options: { dependency?: ThreadDependencyIndicator; now: number },
-): Pick<ThreadInfoRowFacts, "continueAfter" | "woke"> {
-  const { dependency } = options;
+  options: { dependency?: ThreadDependencyIndicator; checkIn?: ThreadCheckIn; now: number },
+): Pick<ThreadInfoRowFacts, "continueAfter" | "checkIn" | "woke"> {
+  const { dependency, checkIn } = options;
   return {
     ...(dependency
       ? {
@@ -453,6 +484,7 @@ export function threadInfoMarkFacts(
           },
         }
       : {}),
+    ...(checkIn ? { checkIn: checkIn.detail } : {}),
     ...(isThreadWoken(thread, options.now) ? { woke: true } : {}),
   };
 }

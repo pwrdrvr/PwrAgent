@@ -158,6 +158,26 @@ export function getThreadRowStatus(
   return undefined;
 }
 
+/**
+ * The mark a row draws for its status. A turn that only waits for the agent's
+ * own timer is not thinking: the check-in chip says what it waits for, and an
+ * unread update shows as it would on an idle thread.
+ */
+export function getThreadRowMark(
+  thread: NavigationThreadSummary,
+  status: ThreadRowStatusKind | undefined,
+): ThreadRowStatusKind | undefined {
+  const peerStatus = thread.federation?.peerStatus;
+  if (
+    status !== "thinking"
+    || !thread.scheduledReturn?.waiting
+    || thread.hasActiveSubAgent === true
+    || thread.hasBackgroundTasks === true
+    || (peerStatus && peerStatus !== "connected")
+  ) return status;
+  return isThreadAwaitingReview(thread) ? "unread" : undefined;
+}
+
 type ThreadRowStatusProps = {
   status?: ThreadRowStatusKind;
   /**

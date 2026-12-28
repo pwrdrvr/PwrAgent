@@ -52,6 +52,12 @@ export type WorkbenchConfig = {
    */
   launchpadOnly?: boolean;
   daybreakCatalog?: boolean | "alias" | "locked";
+  /**
+   * A thread that saved Daybreak Blue on GPT-6-Sol, against a catalog that
+   * offers it, has no answer, or refuses it. `refused` turns it off as the
+   * app does; `refusedHeld` keeps it, as when that change fails.
+   */
+  savedAccess?: "offered" | "unconfirmed" | "refused" | "refusedHeld";
   /** Codex model providers, one with a long name and two that cannot run. */
   namedProviders?: boolean;
   composerReviewOpen?: boolean;
@@ -183,6 +189,14 @@ const LOCKED_DAYBREAK_BACKEND: BackendSummary = {
       ...model,
       availableAccessPrograms: { cyber: ["standard"], daybreakAvailability: "enrollmentRequired" },
     })),
+  },
+};
+
+// Codex's built-in list, its answer until it has fetched the account's own.
+const UNCONFIRMED_DAYBREAK_BACKEND: BackendSummary = {
+  ...DAYBREAK_BACKEND,
+  launchpadOptions: {
+    models: DAYBREAK_BACKEND.launchpadOptions!.models!.map((model) => ({ ...model, availableAccessPrograms: undefined })),
   },
 };
 
@@ -600,6 +614,13 @@ function WorkbenchApp({
         [threadSummaryIdentityKey(threads[1]!)]: true,
       }
     : { [defaultSelectedKey]: true };
+  const [savedProgram, setSavedProgram] = useState<NavigationThreadSummary["cyberAccessProgram"]>("daybreakBlue");
+  const threadCodexBackend = config.savedAccess === "offered" ? DAYBREAK_BACKEND
+    : config.savedAccess === "unconfirmed" ? UNCONFIRMED_DAYBREAK_BACKEND
+    : config.savedAccess ? LOCKED_DAYBREAK_BACKEND : CODEX_BACKEND;
+  const composerThread = config.savedAccess
+    ? { ...selectedThread, model: "gpt-6-sol", reasoningEffort: "xhigh", cyberAccessProgram: savedProgram }
+    : selectedThread;
   const codexBackend = config.daybreakCatalog === "locked" ? LOCKED_DAYBREAK_BACKEND
     : config.daybreakCatalog ? DAYBREAK_BACKEND
     : config.namedProviders ? NAMED_PROVIDERS_BACKEND : CODEX_BACKEND;
@@ -783,13 +804,18 @@ function WorkbenchApp({
                   )
                   : (
                     <Composer
-                      backends={[CODEX_BACKEND, CLAUDE_BACKEND]}
+                      backends={[threadCodexBackend, CLAUDE_BACKEND]}
+                      onSetThreadModelSettings={config.savedAccess
+                        ? async (patch) => {
+                            if (config.savedAccess !== "refusedHeld" && "cyberAccessProgram" in patch) setSavedProgram(patch.cyberAccessProgram);
+                          }
+                        : undefined}
                       desktopApi={WORKBENCH_DESKTOP_API}
                       dictationAvailable={config.composerDictationEnabled}
                       dictationProvider={config.composerDictationEnabled ? "apple" : undefined}
                       directories={directories}
                       directory={directories[0]}
-                      thread={selectedThread}
+                      thread={composerThread}
                       threadConfigurationReady={true}
                       fullAccessRiskWarningDismissed={false}
                       mcpConnectionCount={mcpSelection.connectionIds.length}

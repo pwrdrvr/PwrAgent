@@ -23,6 +23,8 @@ import {
 import { FORGE_ARTIFACT_MAX_BYTES, FORGE_JSON_MAX_BYTES, FORGE_LOG_MAX_BYTES } from "./forge-read-limits";
 import { saveForgeArtifact } from "./forge-artifact-download";
 import { ForgeRequestQueueFull, ForgeRequestSlots } from "./forge-request-slots";
+import { ForgeTransferDeadline } from "./forge-transfer-deadline";
+import { describeForgeTransportFailure, FORGE_DOWNLOAD_SERVER, transportErrorCode } from "./forge-transport-failure";
 import { getForgeHostRegistry } from "./forge-host-registry";
 import { ForgeHostTokenBuckets } from "./pr-status-token-bucket";
 
@@ -36,6 +38,11 @@ export const PROJECT_CARD_TOKEN_BUCKET_CAPACITY = 24;
 export const PROJECT_CARD_TOKEN_BUCKET_REFILL_PER_MINUTE = 24;
 
 const forgeCiLog = getMainLogger("pwragent:forge-ci");
+const GITHUB_REQUEST_TIMEOUT_MS = 30_000;
+/** Waits before an operator merge's stack read is sent again after it failed in transit. */
+export const MERGE_PREFLIGHT_RETRY_DELAYS_MS = [500, 1_500] as const;
+/** No retry starts later than this, so a click on a dead network still gets its answer. */
+export const MERGE_PREFLIGHT_RETRY_WINDOW_MS = 25_000;
 export const MAX_CONDITIONAL_CACHE_ENTRIES = 256;
 export const MAX_CONDITIONAL_CACHE_BYTES = 16 * 1024 * 1024;
 
@@ -93,6 +100,15 @@ export type GithubRequest = {
   /** Optional observer for successful HTTP status codes (e.g., 201 Created vs 200 OK). */
   onStatus?: (status: number) => void;
 };
+/** Where GitHub keeps a log or artifact. The signed URL is a credential: never log or report it. */
+class ForgeTransfer {
+  constructor(readonly url: URL) {}
+}
+/** Whether GitHub answers with a redirect to its storage: job logs and artifacts, but not a pull request's diff. */
+function isStorageDownload(request: GithubRequest): boolean {
+  return request.downloadArtifact !== undefined || request.raw === true && /\/logs$/.test(request.path.split("?")[0] ?? "");
+}
+const GH_COMMAND_TTL_MS = 5 * 60_000;
 const FAILED = new Set(["failure", "failed", "timed_out", "action_required", "startup_failure"]);
 function object(value: unknown): Payload {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new ForgeReadError("invalid_response", "The forge returned an invalid object.");
@@ -157,15 +173,89 @@ function check(r: ForgeRepository, p: Payload, headSha: string, kind: "check_run
   };
 }
 
+/** Whether sending a request twice does no more than sending it once. */
+function isRepeatableGithubRead(request: GithubRequest): boolean {
+  if (request.prepareDispatch || request.beforeDispatch || request.downloadArtifact) return false;
+  if (!request.graphql) return (request.method ?? "GET") === "GET";
+  const query = (request.body as { query?: unknown } | undefined)?.query;
+  return typeof query === "string" && /^\s*(?:query\b|\{)/.test(query);
+}
+
+function githubStatusCode(status: number, request: GithubRequest): string {
+  if (status === 401) return "unauthenticated";
+  if (status === 403) return "forbidden";
+  if (status === 404) return "not_found";
+  if (status === 409) return "conflict";
+  if (status === 410 && request.downloadArtifact) return "artifact_expired";
+  return status === 422 ? "rejected" : "provider_error";
+}
+
+/** Read a whole response body, refusing one over `maxBytes`. */
+async function readForgeBody(response: Response, maxBytes: number, onProgress?: (size: number) => void): Promise<Buffer> {
+  const reader = response.body?.getReader();
+  if (!reader) throw new ForgeReadError("invalid_response", "The provider response has no body.");
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (true) {
+      const part = await reader.read();
+      if (part.done) break;
+      size += part.value.byteLength;
+      if (size > maxBytes) throw new ForgeReadError("response_too_large", `Provider response exceeds the ${maxBytes / 1024 / 1024} MiB download limit. Open the source URL for the full content.`);
+      onProgress?.(size);
+      chunks.push(part.value);
+    }
+  } finally { await reader.cancel().catch(() => {}); }
+  return Buffer.concat(chunks);
+}
+
+/** Say what a bare HTTP status means for the operator, without listing causes it rules out. */
+function githubStatusMessage(status: number, host: string, write: boolean): string {
+  const lead = `GitHub returned HTTP ${status}`;
+  if (status >= 500) return `${lead}: GitHub had a problem answering. Try again shortly.`;
+  if (status === 401) return `${lead}. Sign in to ${host} again with GitHub CLI.`;
+  if (status === 403) return `${lead}. Your ${host} account is not allowed to ${write ? "make this change" : "read this"}.`;
+  if (status === 404) return `${lead}. It does not exist, or your ${host} account cannot access it.`;
+  if (status === 410) return `${lead}. It expired or was deleted.`;
+  return `${lead}.`;
+}
+
+function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
+    const cancel = () => {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", cancel);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", cancel, { once: true });
+  });
+}
+
+/*
+ * Logs are megabytes of text a pull request controls, redacted on the main
+ * thread. Each pattern below visits a run of key characters once: it starts
+ * only at the run's first character, or consumes the run when it has no secret.
+ */
+const SECRET_ASSIGNMENT = new RegExp(
+  String.raw`((?<![a-z0-9_-])(?=[a-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|(?<![a-z0-9_])authorization(?![a-z0-9_-])))`
+  + String.raw`[a-z0-9_-]*[a-z0-9_]["']?\s*[:=]\s*)`
+  + String.raw`(?:"(?:\\[\s\S]|[^"\\])*(?:"|$)|'(?:\\[\s\S]|[^'\\])*(?:'|$)|(?:Bearer\s+|Basic\s+)?[^\s,"']+)`, "gi");
+const SECRET_QUERY_VALUE = /([?&](?=[^=\s&]*(?:token|signature|credential|secret|key))[^=\s&]*=)[^\s&]+|[?&][^=\s&]*/gi;
+
 /** Log payloads are never instructions, and raw transport errors never cross this boundary. */
 export function redactForgeLog(value: string): string {
   return value.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "")
     .replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|$)/g, "[REDACTED PRIVATE KEY]")
     .replace(/\b(?:gh[oprsu]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|glpat-[A-Za-z0-9_-]+|AKIA[A-Z0-9]{16})\b/g, "[REDACTED TOKEN]")
-    .replace(/(\b(?:authorization|private-token|[a-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[a-z0-9_-]*)\b["']?\s*[:=]\s*)(?:"(?:\\[\s\S]|[^"\\])*(?:"|$)|'(?:\\[\s\S]|[^'\\])*(?:'|$)|(?:Bearer\s+|Basic\s+)?[^\s,"']+)/gi, "$1[REDACTED]")
-    .replace(/(https?:\/\/)[^\s/@]+:[^\s/@]+@/gi, "$1[REDACTED]@")
-    .replace(/([?&](?:[^=\s&]*(?:token|signature|credential|secret|key)[^=\s&]*)=)[^\s&]+/gi, "$1[REDACTED]");
+    .replace(SECRET_ASSIGNMENT, "$1[REDACTED]")
+    // The lookahead proves the authority ends in "@" before the two halves are matched.
+    .replace(/(https?:\/\/)(?=[^\s/@]*@)[^\s/@]+:[^\s/@]+@/gi, "$1[REDACTED]@")
+    .replace(SECRET_QUERY_VALUE, (match: string, key?: string) => key ? `${key}[REDACTED]` : match);
 }
 
 /** GitHub's own explanation of a refused write, redacted and bounded. Never the raw body. */
@@ -185,6 +275,8 @@ async function readGithubErrorReason(response: Response): Promise<string | undef
 
 export class ForgeCiClient {
   private readonly slotsByHost = new Map<string, ForgeRequestSlots>();
+  private readonly transferSlots = new ForgeRequestSlots(3);
+  private ghCommand?: { preference: string | undefined; expiresAt: number; command: Promise<string | undefined> };
   private readonly cooldowns = new Map<string, HostCooldownState>();
   private readonly conditionalCache = new Map<string, { etag?: string; value?: unknown; seq: number; bytes: number }>();
   private conditionalCacheBytes = 0;
@@ -397,7 +489,9 @@ export class ForgeCiClient {
     r: ForgeRepository, request: GithubRequest, signal: AbortSignal | undefined, source: ForgeRequestSource,
   ): Promise<unknown> {
     if (r.provider !== "github") throw new ForgeReadError("unsupported_provider", "This tool supports GitHub repositories only.");
-    return this.admit(r, signal, (refund) => this.github(r, request, signal, undefined, source, refund), source, request.graphql ? "graphql" : request.path);
+    return this.followToStorage(r, request, signal, source, () => this.admit(
+      r, signal, (refund) => this.github(r, request, signal, undefined, source, refund), source, request.graphql ? "graphql" : request.path,
+      source === "operator_merge_preflight" && isRepeatableGithubRead(request) ? MERGE_PREFLIGHT_RETRY_DELAYS_MS : []));
   }
 
   /** Bind the preflight and approval to one credential for the life of a card action. */
@@ -445,15 +539,90 @@ export class ForgeCiClient {
   private async read(
     r: ForgeRepository, endpoint: string, signal?: AbortSignal, raw = false, source: ForgeRequestSource = "shared",
   ): Promise<unknown> {
-    return this.admit(r, signal, async (refund) => {
+    return this.followToStorage(r, { path: endpoint, raw }, signal, source, () => this.admit(r, signal, async (refund) => {
       if (this.options.read) return await this.options.read(r, endpoint, signal, raw);
       if (r.provider === "gitlab") return await this.options.gitlab.readApi(r.host, endpoint, signal, raw);
       return await this.github(r, { path: endpoint, raw, conditional: !raw }, signal, undefined, source, refund);
-    }, source, endpoint);
+    }, source, endpoint));
+  }
+
+  /**
+   * Send a request and finish it at GitHub's storage when it redirects there.
+   * The signed URL soon expires, so a known download waits for its transfer
+   * slot before it asks GitHub for the URL. It holds no GitHub slot meanwhile.
+   */
+  private async followToStorage(
+    r: ForgeRepository, request: GithubRequest, signal: AbortSignal | undefined, source: ForgeRequestSource, send: () => Promise<unknown>,
+  ): Promise<unknown> {
+    if (r.provider !== "github") return await send();
+    const inSlot = async (work: () => Promise<unknown>) => {
+      try {
+        return await this.transferSlots.run(signal, work);
+      } catch (error) {
+        if (signal?.aborted) throw new ForgeReadError("cancelled", "Forge read cancelled.");
+        if (error instanceof ForgeRequestQueueFull) throw new ForgeReadError("busy", error.message);
+        throw error;
+      }
+    };
+    if (!isStorageDownload(request)) {
+      const answer = await send();
+      return answer instanceof ForgeTransfer ? await inSlot(() => this.transfer(answer, request, signal)) : answer;
+    }
+    this.assertAvailable(r.provider, r.host, forgeHostBucketKey(r.provider, r.host), source);
+    return await inSlot(async () => {
+      const answer = await send();
+      return answer instanceof ForgeTransfer ? await this.transfer(answer, request, signal) : answer;
+    });
+  }
+
+  /**
+   * Download from the storage GitHub redirected to. That is another service:
+   * it holds none of GitHub's request slots, and its failures say nothing
+   * about GitHub, so they start no cooldown.
+   */
+  private async transfer({ url }: ForgeTransfer, request: GithubRequest, signal?: AbortSignal): Promise<unknown> {
+    if (!this.options.enabled("github")) throw new ForgeReadError("provider_disabled", "GitHub was disabled before the download started.");
+    const deadline = new ForgeTransferDeadline(FORGE_DOWNLOAD_SERVER, signal);
+    const startedAt = Date.now();
+    let bytes = 0;
+    try {
+      // Never forward bearer credentials to the signed URL.
+      const response = await (this.options.fetch ?? fetch)(url, { signal: deadline.signal, redirect: "error" });
+      deadline.progress();
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        const { status } = response;
+        throw new ForgeReadError(status === 429 ? "rate_limited" : githubStatusCode(status, request),
+          `${FORGE_DOWNLOAD_SERVER} returned HTTP ${status}.${status === 404 || status === 410 ? " The file expired or was deleted." : ""}`);
+      }
+      if (request.downloadArtifact) {
+        if (!this.options.enabled("github")) throw new ForgeReadError("provider_disabled", "GitHub was disabled before the artifact was saved.");
+        request.onStatus?.(response.status);
+        return await saveForgeArtifact(response, request.downloadArtifact, deadline.signal, deadline.progress);
+      }
+      request.onStatus?.(response.status);
+      return (await readForgeBody(response, FORGE_LOG_MAX_BYTES, (size) => {
+        bytes = size;
+        deadline.progress();
+      })).toString("utf8");
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      const failure = deadline.expired ?? (error instanceof ForgeReadError ? error : new ForgeReadError("provider_error",
+        describeForgeTransportFailure(error, FORGE_DOWNLOAD_SERVER)?.message ?? `The download from ${FORGE_DOWNLOAD_SERVER} failed unexpectedly.`));
+      const causeCode = transportErrorCode(error);
+      (this.options.logger ?? forgeCiLog).warn("forge download failed", {
+        path: redactForgeLog(request.path).slice(0, 160), code: failure.code, error: failure.message,
+        ...(causeCode ? { causeCode } : {}), ...(request.downloadArtifact ? {} : { receivedBytes: bytes }), elapsedMs: Date.now() - startedAt,
+      });
+      throw failure;
+    } finally {
+      deadline.dispose();
+    }
   }
 
   private async admit<T>(
     r: ForgeRepository, signal: AbortSignal | undefined, work: (refund: () => void) => Promise<T>, source: ForgeRequestSource = "shared", path?: string,
+    retryDelays: readonly number[] = [],
   ): Promise<T> {
     signal?.throwIfAborted();
     const key = forgeHostBucketKey(r.provider, r.host);
@@ -461,24 +630,27 @@ export class ForgeCiClient {
     try {
       return await this.slotsFor(key).run(signal, async () => {
         this.assertAvailable(r.provider, r.host, key, source);
-        // GitLab owns admission in its transport. Keep the exact paying bucket
-        // for refunds, including requests that fell back to the shared budget.
-        const reserve = source === "operator_merge_preflight" ? this.operatorMergePreflightBudgets
-          : source === "factory_board" ? this.factoryBoardBudgets
-            : source === "project_card" ? this.projectCardBudgets : undefined;
-        const reserved = r.provider === "github" && reserve?.tryTake(key);
-        if (r.provider === "github" && !reserved && (source === "project_card" || !this.options.takeToken(source, key))) {
+        let refund = this.takeRequestToken(r, key, source);
+        if (!refund) {
           throw new ForgeReadError("rate_limited", "PwrAgent's local forge request budget for this host is empty. It refills continuously. Retry in a few seconds.");
         }
-        const refund = () => {
-          if (reserved) reserve!.forKey(key).refund();
-          else this.options.refundToken?.(key);
-        };
-        try {
-          return await work(refund);
-        } catch (error) {
-          if (signal?.aborted) throw new ForgeReadError("cancelled", "Forge read cancelled.");
-          throw this.requestError(r, key, error, source, path);
+        const startedAt = Date.now();
+        for (let attempt = 0; ; attempt++) {
+          try {
+            return await work(refund);
+          } catch (error) {
+            if (signal?.aborted) throw new ForgeReadError("cancelled", "Forge read cancelled.");
+            const delay = retryDelays[attempt];
+            const failure = delay === undefined ? undefined : describeForgeTransportFailure(error, r.host, GITHUB_REQUEST_TIMEOUT_MS);
+            if (delay === undefined || !failure?.retryable || Date.now() - startedAt + delay > MERGE_PREFLIGHT_RETRY_WINDOW_MS) {
+              throw this.requestError(r, key, error, source, path);
+            }
+            await abortableDelay(delay, signal);
+            // A retry is a new request: it honors a rate limit that arrived meanwhile and pays its own token.
+            this.assertAvailable(r.provider, r.host, key, source);
+            refund = this.takeRequestToken(r, key, source);
+            if (!refund) throw this.requestError(r, key, error, source, path);
+          }
         }
       }, source === "workflow_metadata" ? 1 : 0);
     } catch (error) {
@@ -486,6 +658,21 @@ export class ForgeCiClient {
       if (error instanceof ForgeRequestQueueFull) throw new ForgeReadError("busy", error.message);
       throw error;
     }
+  }
+
+  /** Pay for one request, from the source's reserve first. Undefined when the budget is empty; otherwise its refund. */
+  private takeRequestToken(r: ForgeRepository, key: string, source: ForgeRequestSource): (() => void) | undefined {
+    // GitLab owns admission in its transport. Keep the exact paying bucket
+    // for refunds, including requests that fell back to the shared budget.
+    const reserve = source === "operator_merge_preflight" ? this.operatorMergePreflightBudgets
+      : source === "factory_board" ? this.factoryBoardBudgets
+        : source === "project_card" ? this.projectCardBudgets : undefined;
+    const reserved = r.provider === "github" && reserve?.tryTake(key);
+    if (r.provider === "github" && !reserved && (source === "project_card" || !this.options.takeToken(source, key))) return undefined;
+    return () => {
+      if (reserved) reserve!.forKey(key).refund();
+      else this.options.refundToken?.(key);
+    };
   }
 
   private assertAvailable(provider: ForgeRepository["provider"], host: string, key: string, source: ForgeRequestSource): void {
@@ -580,6 +767,7 @@ export class ForgeCiClient {
       return new ForgeReadError(error.status === 429 ? "rate_limited" : error.status === 401 ? "unauthenticated" : error.status === 403 ? "forbidden" : error.status === 404 ? "not_found" : error.status === 413 ? "response_too_large" : "provider_error", error.message);
     }
     const annotated = error instanceof ForgeReadError ? error as AnnotatedForgeError : undefined;
+    const causeCode = annotated ? undefined : transportErrorCode(error);
     // GitHub's explicit rate-limit responses arm cooldowns in github() for all sources.
     if (source !== "workflow_metadata"
       && (!annotated || ["rate_limited", "provider_error"].includes(annotated.code) && !annotated.providerReported && !annotated.cooldownHandled)) {
@@ -591,11 +779,18 @@ export class ForgeCiClient {
         ...(annotated?.httpStatus !== undefined ? { status: annotated.httpStatus } : {}),
         ...(annotated ? { code: annotated.code } : {}),
         path,
-        error: error instanceof Error ? error.message : String(error),
+        error: `${error instanceof Error ? error.message : String(error)}${causeCode ? ` (${causeCode})` : ""}`,
       });
     }
     if (error instanceof ForgeReadError) return error;
-    return new ForgeReadError("provider_error", `${r.provider} request failed on ${r.host}. Check CLI login for this host, read permissions, connectivity, and response size (16 MiB logs, 2 MiB metadata).`);
+    const transport = describeForgeTransportFailure(error, r.host, GITHUB_REQUEST_TIMEOUT_MS);
+    if (transport) return new ForgeReadError("provider_error", transport.message);
+    if (error instanceof SyntaxError) return new ForgeReadError("provider_error", `${r.host} sent a response that is not valid JSON.`);
+    // The GitLab transport words its own failures and keeps glab's output out of them.
+    if (r.provider === "gitlab" && error instanceof Error && error.message.startsWith("GitLab ")) {
+      return new ForgeReadError("provider_error", error.message);
+    }
+    return new ForgeReadError("provider_error", `The request to ${r.host} failed unexpectedly${causeCode ? ` (${causeCode})` : ""}. The PwrAgent log has the details.`);
   }
 
   private async github(
@@ -622,7 +817,7 @@ export class ForgeCiClient {
       throw error;
     }
     const fetcher = this.options.fetch ?? fetch;
-    const timeout = AbortSignal.timeout(30_000);
+    const timeout = AbortSignal.timeout(GITHUB_REQUEST_TIMEOUT_MS);
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
     const root = githubRestApiRoot(r.host);
     const url = request.graphql ? githubGraphqlApiUrl(r.host) : `${root}/${request.path}`;
@@ -645,7 +840,7 @@ export class ForgeCiClient {
       refund();
       throw error;
     }
-    let response = await fetcher(url, { method, signal: requestSignal, redirect: "manual", headers, ...(requestBody !== undefined ? { body: requestBody } : {}) });
+    const response = await fetcher(url, { method, signal: requestSignal, redirect: "manual", headers, ...(requestBody !== undefined ? { body: requestBody } : {}) });
     if (response.status === 304 && conditionalKey && cachedConditional && cachedConditionalEtag) {
       const current = this.conditionalCache.get(conditionalKey);
       if (current && current.etag === cachedConditionalEtag && current.seq <= conditionalDispatchSeq) {
@@ -667,10 +862,8 @@ export class ForgeCiClient {
       let url: URL;
       try { url = new URL(location ?? ""); } catch { throw new ForgeReadError("invalid_response", "Missing forge download location."); }
       if (url.protocol !== "https:" || url.username || url.password) throw new ForgeReadError("invalid_response", "Unsafe forge download location.");
-      // Signed URL is provider-supplied. Never forward bearer credentials or expose it.
-      signal?.throwIfAborted();
-      if (!this.options.enabled("github")) throw new ForgeReadError("provider_disabled", "GitHub was disabled before the download started.");
-      response = await fetcher(url, { signal: requestSignal, redirect: "error" });
+      await response.body?.cancel().catch(() => {});
+      return new ForgeTransfer(url);
     }
     if (!response.ok) {
       if (method === "GET" && /^repos\/[^/]+\/[^/]+\/pulls\/\d+$/.test(request.path)
@@ -698,17 +891,16 @@ export class ForgeCiClient {
         throw Object.assign(error, { cooldownHandled: true });
       }
       const reason = method === "GET" ? undefined : await readGithubErrorReason(response);
-      const code = response.status === 401 ? "unauthenticated" : response.status === 403 ? "forbidden" : response.status === 404 ? "not_found" : response.status === 410 && request.downloadArtifact ? "artifact_expired" : response.status === 409 ? "conflict" : response.status === 422 ? "rejected" : "provider_error";
+      const code = githubStatusCode(response.status, request);
       const error = new ForgeReadError(code, reason
         ? `GitHub returned HTTP ${response.status}: ${reason}`
-        : method === "GET"
-          ? `GitHub returned HTTP ${response.status}. Check ${r.host} login, required read permissions (Actions, Checks or commit statuses) and repository access; expired logs may be unavailable.`
-          : `GitHub returned HTTP ${response.status}. Check ${r.host} login and that your account can write to this repository.`);
+        : githubStatusMessage(response.status, r.host, method !== "GET"));
       // A refusal GitHub explained is an answer, not an outage: no cooldown.
       Object.assign(error, { httpStatus: response.status, ...(reason ? { providerReported: true } : {}) });
       throw error;
     }
     if (request.downloadArtifact) {
+      // GitHub Enterprise can answer with the archive itself.
       signal?.throwIfAborted();
       if (!this.options.enabled("github")) throw new ForgeReadError("provider_disabled", "GitHub was disabled before the artifact was saved.");
       request.onStatus?.(response.status);
@@ -716,23 +908,11 @@ export class ForgeCiClient {
     }
     request.onStatus?.(response.status);
     if (response.status === 204) return null;
-    const reader = response.body?.getReader();
     // Actions rerun requests return 201 Created with an empty body.
-    if (!reader && method !== "GET" && response.status === 201) return null;
-    if (!reader) throw new ForgeReadError("invalid_response", "The provider response has no body.");
-    const chunks: Uint8Array[] = [];
-    const maxBytes = raw ? FORGE_LOG_MAX_BYTES : FORGE_JSON_MAX_BYTES;
-    let size = 0;
-    try {
-      while (true) {
-        const part = await reader.read();
-        if (part.done) break;
-        size += part.value.byteLength;
-        if (size > maxBytes) throw new ForgeReadError("response_too_large", `Provider response exceeds the ${raw ? 16 : 2} MiB download limit. Open the source URL for the full content.`);
-        chunks.push(part.value);
-      }
-    } finally { await reader.cancel().catch(() => {}); }
-    const body = Buffer.concat(chunks).toString("utf8");
+    if (!response.body && method !== "GET" && response.status === 201) return null;
+    const content = await readForgeBody(response, raw ? FORGE_LOG_MAX_BYTES : FORGE_JSON_MAX_BYTES);
+    const size = content.byteLength;
+    const body = content.toString("utf8");
     if (raw) return body;
     if (!body) return null;
     const parsed = JSON.parse(body) as unknown;
@@ -780,11 +960,13 @@ export class ForgeCiClient {
   }
 
   private async token(host: string, enterpriseCi?: boolean): Promise<string | null> {
-    const discovery = await discoverGhCommands({ configuredCommand: getDesktopSettingsService().resolveGhCommandPreference() });
-    if (!discovery.selectedCommand) throw new ForgeReadError("unavailable", "Install GitHub CLI or select its path in Settings → Git.");
+    const command = await this.resolveGhCommand();
+    if (!command) throw new ForgeReadError("unavailable", "Install GitHub CLI or select its path in Settings → Git.");
     if (enterpriseCi && host !== "github.com") {
       const login = getDesktopSettingsService().resolveGithubEnterpriseAccount(host);
-      const token = await readEnterpriseGithubToken(discovery.selectedCommand, host, login);
+      const token = await readEnterpriseGithubToken(command, host, login);
+      // gh may have been replaced or removed since it was found.
+      if (!token) this.ghCommand = undefined;
       if (getDesktopSettingsService().resolveGithubEnterpriseAccount(host) !== login) {
         throw new ForgeReadError("unauthenticated", "The GitHub account changed before the request started. Check again.");
       }
@@ -793,7 +975,30 @@ export class ForgeCiClient {
       }
       return token;
     }
-    return readGithubAuthToken(discovery.selectedCommand, host);
+    const token = await readGithubAuthToken(command, host);
+    // As above: gh may have been replaced or removed since it was found.
+    if (!token) this.ghCommand = undefined;
+    return token;
+  }
+
+  /**
+   * Finding gh runs every installed copy once. Its path rarely changes, so
+   * requests share one search; the sign-in is still read for each request.
+   */
+  private async resolveGhCommand(): Promise<string | undefined> {
+    const preference = getDesktopSettingsService().resolveGhCommandPreference();
+    const now = Date.now();
+    const cached = this.ghCommand;
+    if (cached && cached.preference === preference && cached.expiresAt > now && cached.expiresAt <= now + GH_COMMAND_TTL_MS) return await cached.command;
+    const entry = {
+      preference, expiresAt: now + GH_COMMAND_TTL_MS,
+      command: discoverGhCommands({ configuredCommand: preference }).then((found) => found.selectedCommand),
+    };
+    this.ghCommand = entry;
+    const forget = () => { if (this.ghCommand === entry) this.ghCommand = undefined; };
+    const command = await entry.command.catch((error: unknown) => { forget(); throw error; });
+    if (!command) forget();
+    return command;
   }
 }
 

@@ -43,6 +43,7 @@ import type {
   MessagingSurfaceIntent,
 } from "@pwragent/messaging-interface";
 import {
+  MessagingConnectionError,
   readAttachmentResponse,
   captureMessagingInboundReceipt,
   evictStaleStreamAnchors,
@@ -854,13 +855,15 @@ export class TelegramAdapter implements TelegramProviderAdapter {
 
     const { api } = this.bot;
     try {
-      const me = await this.readStartupIdentity(api, signal, tokenDiagnostics);
+      const { me, unreachable } = await this.readStartupIdentity(api, signal, tokenDiagnostics);
       if (signal.aborted) return;
       this.authenticatedBotId = me?.is_bot && Number.isSafeInteger(me.id) && me.id > 0
         ? me.id : undefined;
       if ((configuredConnectionId !== undefined || expectedBotAccountId !== undefined)
         && (this.authenticatedBotId === undefined || String(this.authenticatedBotId) !== expectedBotAccountId)) {
-        throw new Error("Telegram could not verify the bot account for this connection.");
+        const message = "Telegram could not verify the bot account for this connection.";
+        // No answer says nothing about which bot this is; try again later.
+        throw unreachable ? new MessagingConnectionError(message) : new Error(message);
       }
       if (me?.username) {
         this.botUsername = me.username.toLowerCase();
@@ -918,7 +921,7 @@ export class TelegramAdapter implements TelegramProviderAdapter {
     api: TelegramBotApi,
     startupSignal: AbortSignal,
     tokenDiagnostics: Record<string, unknown>,
-  ) {
+  ): Promise<{ me?: Awaited<ReturnType<TelegramBotApi["getMe"]>>; unreachable?: boolean }> {
     const lookup = new AbortController();
     const signal = AbortSignal.any([startupSignal, lookup.signal]);
     // Identity enables mention parsing. Bound the request and its retries
@@ -926,14 +929,16 @@ export class TelegramAdapter implements TelegramProviderAdapter {
     try {
       return await Promise.race([
         this.runStartupRequest("getMe", () => api.getMe(signal), signal, tokenDiagnostics)
-          .catch(() => undefined),
+          .then((me) => ({ me }), (error: unknown) => ({
+            unreachable: error instanceof MessagingConnectionError,
+          })),
         this.waitForStartupDelay(TELEGRAM_STARTUP_IDENTITY_TIMEOUT_MS, signal).then(() => {
           if (!startupSignal.aborted) {
             this.options.logger?.warn?.("telegram getMe timed out; @-mention commands disabled", {
               timeoutMs: TELEGRAM_STARTUP_IDENTITY_TIMEOUT_MS,
             });
           }
-          return undefined;
+          return { unreachable: true };
         }),
       ]);
     } finally {
@@ -962,7 +967,12 @@ export class TelegramAdapter implements TelegramProviderAdapter {
         if (delayMs === undefined || !isRetryableStartupError(error)) {
           const diagnostics = telegramHttpErrorDiagnostics(error);
           // The nested fetch error can contain the original credential URL.
-          const failure = new Error(errorMessage(error), { cause: diagnostics.cause });
+          const failure = isTransientStartupError(error)
+            ? new MessagingConnectionError(errorMessage(error), {
+                cause: diagnostics.cause,
+                retryAfterMs: telegramRetryAfterMs(error),
+              })
+            : new Error(errorMessage(error), { cause: diagnostics.cause });
           const warning = method === "getMe"
             ? "telegram getMe failed; @-mention commands disabled"
             : `telegram ${method} failed`;
@@ -3720,6 +3730,11 @@ function isRetryableStartupError(error: unknown): boolean {
   if (!(error instanceof HttpError)) return false;
   const status = readNumberProperty(error.error, "status");
   return status === undefined || (status >= 500 && status < 600);
+}
+
+/** A rate limit is not worth an immediate retry, but it does pass. */
+function isTransientStartupError(error: unknown): boolean {
+  return isRetryableStartupError(error) || telegramErrorCode(error) === 429;
 }
 
 function telegramHttpErrorDiagnostics(error: unknown) {

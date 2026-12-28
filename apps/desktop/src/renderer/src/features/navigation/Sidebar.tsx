@@ -299,6 +299,7 @@ import {
 } from "./useSidebarListChoreography";
 import {
   formatReviewThreadCount,
+  getThreadRowMark,
   getThreadRowStatus,
   isAgentCommandRunning,
   isThreadRemoteWorkHere,
@@ -5554,7 +5555,9 @@ function SidebarContent(props: SidebarProps) {
                 regionRef={scrollRegionRef}
                 thread={dockedThread}
                 threadKey={dockedThread ? selectedItemKey : undefined}
-                status={dockedThread ? getThreadRowStatus(dockedThread, props.thinkingThreadKeys) : undefined}
+                status={dockedThread
+                  ? getThreadRowMark(dockedThread, getThreadRowStatus(dockedThread, props.thinkingThreadKeys))
+                  : undefined}
                 remoteWork={dockedThread ? isThreadRemoteWorkHere(dockedThread) : false}
                 projectLabel={dockedThreadProjectLabel}
                 ancestorThreadKeys={dockedThreadAncestorKeys}

@@ -1832,6 +1832,24 @@ describe("CodexAppServerClient", () => {
     },
   );
 
+  it("refuses a Daybreak turn on a Codex that would silently ignore the program", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    MockTransport.serverVersion = "0.150.0";
+    const client = new CodexAppServerClient({ command: "codex" });
+    const input = [{ type: "text" as const, text: "Work" }];
+    try {
+      await expect(client.startTurn({ threadId: "old", input, cyberAccessProgram: "daybreakBlue" }))
+        .rejects.toThrow("This Codex version cannot run Daybreak Blue.");
+      const sent = () => MockTransport.instances.flatMap((transport) => transport.sentMessages.map((message) => JSON.parse(message)))
+        .filter((message) => message.method === "turn/start");
+      expect(sent()).toHaveLength(0);
+      await client.startTurn({ threadId: "old", input, cyberAccessProgram: "standard" });
+      expect(sent()).toHaveLength(1);
+    } finally {
+      await client.close();
+    }
+  });
+
   it.each(["root", null, undefined])("reads the exact parent root from metadata pages: %s", async (rootTurnId) => {
     const { CodexAppServerClient, extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
     MockTransport.threadTurnsListResultByRequest.set("source:", {
