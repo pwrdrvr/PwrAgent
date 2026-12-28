@@ -19804,6 +19804,13 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
 /* Linked iPhones read as one list; the stack's gap goes around it, not between rows. */
 .connect-devices { display: grid; }
 .connect-devices > .cloudflare-setup__client { padding-block: 8px; }
+.connect-devices label {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: baseline;
+  column-gap: 8px;
+  text-wrap: pretty;
+}
 /* The QR takes focus when it appears; its ring hugs the code, not the column. */
 .connect-qr { justify-self: start; line-height: 0; }
 .connect-qr-paused {
