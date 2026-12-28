@@ -2008,7 +2008,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
   ]);
 
   const resetUnavailable = composerReady && desktopApi?.setThreadModelSettings ? modelSettings?.model.cyber?.onReset : undefined;
-  const accessPending = useAccessReset(
+  const accessHold = useAccessReset(
     composerScopeKey,
     findModelOption(modelOptions, threadModel),
     // Keep Send blocked until the owner confirms an optimistic clear.
@@ -2508,11 +2508,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
           ref={queuedReorder.announcerRef}
         />
 
-        {accessPending && backendSummary?.launchpadOptions?.models && resetUnavailable ? (
-          <button className="composer__secondary-action" type="button" onClick={resetUnavailable}>
-            Use default settings
-          </button>
-        ) : null}
+        {accessHold.notice}
         <MemoizedCompactComposer
           busy={session.threadBusy}
           quoteThreadKey={quoteThreadKey}
@@ -2520,7 +2516,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
             !federationTarget || !isRemoteFederationTarget(federationTarget)
           }
           canSteer={canSteer}
-          disabled={composerDisabled || accessPending}
+          disabled={composerDisabled || accessHold.blocked}
           draftRestore={draftRestore}
           draftScopeKey={composerScopeKey}
           draftStore={ownedComposerDraftStore}

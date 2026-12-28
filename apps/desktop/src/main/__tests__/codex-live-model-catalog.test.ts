@@ -11,7 +11,11 @@ import { createOverlayStoreMock } from "./helpers/backend-registry-fixture";
 
 const minute = 60_000;
 const hour = 60 * minute;
-const sol = { id: "gpt-6.2-sol", current: true, reasoningEfforts: ["medium", "high"] };
+// Rows from an account's own catalog name its access programs. Codex's
+// built-in list, its answer before it has fetched one, names none.
+const eligible = { cyber: ["standard" as const, "daybreakBlue" as const], daybreakAvailability: "available" as const };
+const ineligible = { cyber: ["standard" as const], daybreakAvailability: "enrollmentRequired" as const };
+const sol = { id: "gpt-6.2-sol", current: true, reasoningEfforts: ["medium", "high"], availableAccessPrograms: eligible };
 // Contrived catalog row, not an observation of Astra on Codex 0.177.0.
 const astra = {
   id: "gpt-6.3-astra",
@@ -22,11 +26,13 @@ const astra = {
   supportsFast: true,
   supportsAudio: true,
   supportsImage: true,
+  availableAccessPrograms: eligible,
 };
 
-async function createFixture(providers: CodexModelProviderSettings[] = []) {
-  let models: BackendModelOption[] = [sol];
+async function createFixture(providers: CodexModelProviderSettings[] = [], initial: BackendModelOption[] = [sol]) {
+  let models = initial;
   let running = true;
+  let notify: ((notification: unknown) => unknown) | undefined;
   const readAccount = vi.fn(async () => ({ type: "chatgpt", planType: "pro" }));
   const providerFetch = vi.fn(async () => Response.json({ data: [] }));
   const getInitializeResult = vi.fn(async () => ({
@@ -45,7 +51,10 @@ async function createFixture(providers: CodexModelProviderSettings[] = []) {
     readRateLimits: async () => [],
     listThreads: async () => [],
     close: async () => { running = false; },
-    onNotification: () => () => undefined,
+    onNotification: (listener: (notification: unknown) => unknown) => {
+      notify = listener;
+      return () => undefined;
+    },
     onRequest: () => () => undefined,
     onAppServerUnexpectedExit: () => () => undefined,
   }) as unknown as CodexAppServerClient, {
@@ -89,11 +98,53 @@ async function createFixture(providers: CodexModelProviderSettings[] = []) {
     statusUpdate,
     getInitializeResult,
     setModels(next: BackendModelOption[]) { models = next; },
+    announceAccount: () => notify?.({ method: "account/updated", params: { authMode: "chatgpt", planType: "pro" } }),
     stop() { running = false; },
   };
 }
 
 describe("the live Codex model catalog", () => {
+  it("backs off while Codex only has its built-in list, and republishes nothing new", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
+    const builtIn = [{ ...sol, availableAccessPrograms: undefined }, { id: "gpt-5.5", label: "GPT-5.5" }];
+    const fixture = await createFixture([], builtIn);
+    try {
+      await vi.advanceTimersByTimeAsync(minute);
+      expect(fixture.listModelsIfRunning).toHaveBeenCalledOnce();
+      // 1, 2, 4, 9 and then every 10 minutes.
+      await vi.advanceTimersByTimeAsync(2 * hour);
+      expect(fixture.listModelsIfRunning.mock.calls.length).toBeLessThanOrEqual(16);
+      expect(fixture.statusUpdate).not.toHaveBeenCalled();
+      fixture.setModels([sol]);
+      await vi.advanceTimersByTimeAsync(10 * minute);
+      expect(await fixture.readModels()).toMatchObject([sol]);
+      expect(fixture.statusUpdate).toHaveBeenCalledOnce();
+      // Confirmed: back to the hourly read.
+      const reads = fixture.listModelsIfRunning.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(59 * minute);
+      expect(fixture.listModelsIfRunning).toHaveBeenCalledTimes(reads);
+    } finally {
+      await fixture.registry.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([1, 10, 40])("answers a burst of %i account announcements with a fixed number of reads and updates", async (count) => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
+    const fixture = await createFixture();
+    try {
+      for (let index = 0; index < count; index += 1) await fixture.announceAccount();
+      await vi.advanceTimersByTimeAsync(minute);
+      expect(await fixture.readModels()).toMatchObject([sol]);
+      expect(fixture.listModelsIfRunning.mock.calls.length).toBeLessThanOrEqual(2);
+      // One update drops the old answer, one publishes the new one.
+      expect(fixture.statusUpdate.mock.calls.length).toBeLessThanOrEqual(2);
+    } finally {
+      await fixture.registry.close();
+      vi.useRealTimers();
+    }
+  });
+
   it("serves the last published catalog to defaults while a failed Settings refresh recovers", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
     const fixture = await createFixture();

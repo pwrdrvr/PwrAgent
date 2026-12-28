@@ -1,6 +1,6 @@
 import { parseArtifactSlashCommand } from "@pwragent/shared/artifact-review";
 import { useAccessReset } from "./CyberAccess";
-import { isDaybreak, isRetiredDaybreakAlias, modelCyberPrograms, reviewCyberProgram, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
+import { cyberProgramStanding, isDaybreak, isRetiredDaybreakAlias, modelCyberPrograms, reviewCyberProgram, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { useTokenMiserComposerConsent } from "./useTokenMiserComposerConsent";
 import { codexAudioAttachmentLabel } from "@pwragent/shared/codex-audio";
 import { transcriptImagePreviewUrl } from "@pwragent/shared/transcript-image-sources";
@@ -12688,10 +12688,10 @@ function useComposerController(props: ComposerProps) {
     environmentSetupRetryId,
     composerErrorEntries,
   } = useComposerPresentation();
-  useComposerAccessReset();
+  const accessHold = useComposerAccessReset();
 
   function useComposerAccessReset() {
-    useAccessReset(
+    return useAccessReset(
       props.launchpad?.directoryKey ?? (props.thread ? threadSummaryIdentityKey(props.thread) : ""),
       selectedModelOption,
       (backend?.kind ?? props.thread?.source ?? props.launchpad?.backend) === "codex" && !isRetiredDaybreakAlias(currentSettings?.model)
@@ -13121,7 +13121,7 @@ function useComposerController(props: ComposerProps) {
     const cyberBlocked = (backend?.kind ?? props.thread?.source ?? props.launchpad?.backend) === "codex" && (
       isRetiredDaybreakAlias(currentSettings?.model)
       || (currentSettings?.cyberAccessProgram !== undefined
-        && !modelCyberPrograms(selectedModelOption).includes(currentSettings.cyberAccessProgram))
+        && cyberProgramStanding(currentSettings.cyberAccessProgram, selectedModelOption) === "denied")
     );
     // Only recognized commands that dispatch no chat turn can bypass admission.
     // Unknown slash-prefixed text still goes to the model.
@@ -14442,18 +14442,7 @@ function useComposerController(props: ComposerProps) {
             event.currentTarget.closest(".composer")?.querySelector<HTMLButtonElement>("#composer-model")?.click();
           }}>Choose model</button>
         </div>
-      ) : cyberBlocked ? (
-        !backend?.launchpadOptions?.models ? <span role="status">Loading models…</span> : (
-          <div className="composer__queued composer__queued--unavailable" role="status">
-            <span>Couldn’t confirm saved model settings.</span>
-            {props.launchpad || props.onSetThreadModelSettings ? (
-              <button className="composer__secondary-action" type="button" onClick={resetCyberAccess}>
-                Use default settings
-              </button>
-            ) : null}
-          </div>
-        )
-      ) : <ComposerUnavailableModelRow
+      ) : accessHold.notice ?? <ComposerUnavailableModelRow
         model={
           props.thread
           && !props.launchpad
@@ -16618,7 +16607,7 @@ function useComposerController(props: ComposerProps) {
       const codex = row.recent.backend === "codex";
       const base = value === providerValue ? {} : providerChangePatch(value) ?? {};
       const program = value === providerValue ? currentSettings?.cyberAccessProgram : undefined;
-      const keepAccess = isDaybreak(program) && modelCyberPrograms(row.model).includes(program);
+      const keepAccess = isDaybreak(program) && cyberProgramStanding(program, row.model) !== "denied";
       if (isDaybreak(program) && !keepAccess) picker.showUndo();
       // The row names its model, so an agent's catalog refresh keeps it
       // rather than adopting that agent's default.

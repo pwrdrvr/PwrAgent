@@ -16,6 +16,23 @@ export type BackendModelCatalogClient = {
   }): Promise<BackendModelOption[]>;
 };
 
+const HOUR_MS = 60 * 60_000;
+
+/**
+ * Codex answers `model/list` from its built-in list until it has fetched the
+ * account's catalog, and that list carries no access programs. The reply still
+ * succeeds, so without this check a start with no network looks current.
+ */
+export function isProvisionalCodexCatalog(models: readonly BackendModelOption[]): boolean {
+  const own = models.filter((model) => !model.providerId);
+  return own.length > 0 && !own.some((model) => model.availableAccessPrograms);
+}
+
+/** The account changed, so what the old one could use says nothing about the new one. */
+export function withoutAccountAccess(models: readonly BackendModelOption[]): BackendModelOption[] {
+  return models.map(({ availableAccessPrograms: _access, ...model }) => model);
+}
+
 type CatalogSnapshot = {
   models: BackendModelOption[];
   checkedAt: number;
@@ -34,6 +51,7 @@ export class BackendModelCatalog {
   private readonly states: Record<BackendModelCatalogBackend, ModelState> = {
     codex: {},
   };
+  private accountRevision = 0;
 
   constructor(
     private readonly clients: Record<BackendModelCatalogBackend, BackendModelCatalogClient>,
@@ -59,13 +77,24 @@ export class BackendModelCatalog {
       return Promise.resolve(state.snapshot.models);
     }
 
+    const accountRevision = this.accountRevision;
     state.promise = client
       .listModels({
         callerReason,
         ownerId: this.ownerId,
       })
-      .then((models) => {
-        state.snapshot = { models, checkedAt: performance.now() };
+      .then((reply) => {
+        const read = accountRevision === this.accountRevision ? reply : withoutAccountAccess(reply);
+        const previous = state.snapshot;
+        // Keep the account's own catalog, and its age, over the built-in list.
+        // Provider rows come from another source, so they are always current.
+        const retained = previous && !isProvisionalCodexCatalog(previous.models) && isProvisionalCodexCatalog(read)
+          ? previous
+          : undefined;
+        const models = retained
+          ? [...retained.models.filter((model) => !model.providerId), ...read.filter((model) => model.providerId)]
+          : read;
+        state.snapshot = { models, checkedAt: retained?.checkedAt ?? performance.now() };
         state.invalidated = false;
         state.promise = undefined;
         return models;
@@ -85,6 +114,20 @@ export class BackendModelCatalog {
   readSnapshot(backend: BackendModelCatalogBackend): CatalogSnapshot | undefined {
     const state = this.states[backend];
     return state.promise ? undefined : state.snapshot;
+  }
+
+  /** A catalog Codex could not confirm is due at once; a confirmed one hourly. */
+  isDue(backend: BackendModelCatalogBackend, now = performance.now()): boolean {
+    const snapshot = this.readSnapshot(backend);
+    return snapshot !== undefined
+      && (isProvisionalCodexCatalog(snapshot.models) || now - snapshot.checkedAt >= HOUR_MS);
+  }
+
+  /** Forget what the previous account could use, including in a read already in flight. */
+  forgetAccountAccess(backend: BackendModelCatalogBackend = "codex"): void {
+    this.accountRevision += 1;
+    const state = this.states[backend];
+    if (state.snapshot) state.snapshot = { ...state.snapshot, models: withoutAccountAccess(state.snapshot.models) };
   }
 
   /** A config change or another refresh owns the cache if the snapshot moved. */

@@ -11,7 +11,7 @@ import type { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-
 import { factoryWorkerGrants } from "../factory/factory-worker-grants";
 import { readFactoryContinuationWorktreeHead } from "../factory/factory-continuation-worktree-head";
 import type { WorkflowHandler } from "../agent-tools/pwragent-workflow-graph-agent-tools";
-import { isDaybreak, isRetiredDaybreakAlias, modelCyberPrograms, threadCyberProgram } from "@pwragent/shared/codex-daybreak";
+import { cyberProgramStanding, isDaybreak, isRetiredDaybreakAlias, threadCyberProgram } from "@pwragent/shared/codex-daybreak";
 import type { ScriptHandler } from "../agent-tools/pwragent-script-agent-tools";
 import { PendingServerRequests } from "./pending-server-requests";
 import { unwrapAutomaticTokenMiserCommand } from "@pwragent/shared/command-action-labels";
@@ -845,6 +845,8 @@ import { buildApprovalIntent } from "../messaging/core/messaging-approval-render
 import {
   BackendModelCatalog,
   type BackendModelCatalogCallerReason,
+  isProvisionalCodexCatalog,
+  withoutAccountAccess,
 } from "./backend-model-catalog";
 import {
   isCodexEnvironmentDiscoveryTimeout,
@@ -1233,6 +1235,8 @@ function logBackendLifecycleNotification(
 const ENVIRONMENT_TIMEOUT_THREAD_LIST_REUSE_WINDOW_MS = 5_000;
 /** A thread read at least this slow is logged, so a slow open can be traced. */
 const SLOW_THREAD_READ_MS = 500;
+
+const CODEX_ACCOUNT_REREAD_FLOOR_MS = 5_000;
 /** A starting row's setup output refreshes at most this often. */
 const PENDING_START_OUTPUT_REPORT_INTERVAL_MS = 100;
 let threadListCacheSequence = 0;
@@ -1394,6 +1398,9 @@ export class DesktopBackendRegistry {
   private codexModelRevalidationRunning = false;
   private codexModelRevalidationFailures = 0;
   private codexModelRevalidationRetryAt = 0;
+  private codexModelRevalidationStartedAt = Number.NEGATIVE_INFINITY;
+  /** Built-in lists Codex has answered with since its last confirmed catalog. */
+  private codexProvisionalCatalogReplies = 0;
   /** Serialized summary snapshot captured before unbroadcast synchronous mutations so version-only and runtimeBuild-only transitions still emit `backend/providerStatus/updated`. */
   private codexSummaryBroadcastBaseline?: string;
   private codexLiveSummaryRefresh?: Promise<void>;
@@ -11289,6 +11296,7 @@ export class DesktopBackendRegistry {
         && usageAccountKey(this.codexBackendSummary.account) !== usageAccountKey(account)) {
         this.codexBackendSummary = { ...this.codexBackendSummary, account };
         this.forgetCodexAccountRateLimits();
+        this.rereadCodexAccountAccess();
       }
       return usageAccountKey(account);
     } catch {
@@ -22602,7 +22610,7 @@ export class DesktopBackendRegistry {
     if (backend === "codex" && callerReason === "launchpad-defaults"
       && (isRetiredDaybreakAlias(settings.model) || settings.cyberAccessProgram !== undefined)) {
       const model = options?.models?.find((candidate) => candidate.id === settings.model);
-      if (!model || !modelCyberPrograms(model).includes(settings.cyberAccessProgram ?? "standard")) {
+      if (!model || cyberProgramStanding(settings.cyberAccessProgram ?? "standard", model) === "denied") {
         return { model: settings.model, reasoningEffort: settings.reasoningEffort, cyberAccessProgram: settings.cyberAccessProgram };
       }
     }
@@ -23922,8 +23930,49 @@ export class DesktopBackendRegistry {
   private invalidateCodexModelCatalog(): void {
     this.codexModelCatalogRevision += 1;
     this.modelCatalog.invalidate("codex");
+    this.resetCodexModelRevalidation();
+  }
+
+  private resetCodexModelRevalidation(): void {
     this.codexModelRevalidationFailures = 0;
+    this.codexProvisionalCatalogReplies = 0;
     this.codexModelRevalidationRetryAt = 0;
+  }
+
+  /**
+   * Access programs belong to an account. After a change they are unknown
+   * until Codex answers for the new one, so ask now rather than at the hour.
+   * Codex also announces a refreshed token this way; the floor keeps a reply
+   * that causes another announcement from repeating without end. While the
+   * floor or an older read defers the question, windows drop the old answer:
+   * an open thread would turn its saved program off on the strength of it.
+   */
+  private rereadCodexAccountAccess(): void {
+    this.modelCatalog.forgetAccountAccess("codex");
+    if (this.lastDiscoveredCodexOwnModels) {
+      this.lastDiscoveredCodexOwnModels = withoutAccountAccess(this.lastDiscoveredCodexOwnModels);
+    }
+    this.resetCodexModelRevalidation();
+    this.codexModelRevalidationRetryAt = this.codexModelRevalidationStartedAt + CODEX_ACCOUNT_REREAD_FLOOR_MS;
+    void (this.codexModelRevalidationRunning || performance.now() < this.codexModelRevalidationRetryAt
+      ? this.publishCodexModelSnapshot()
+      : this.revalidateLiveCodexModelCatalog()
+    ).catch((error: unknown) => {
+      backendRegistryLog.warn("Codex account access refresh failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  }
+
+  /** Publishes the current catalog snapshot when windows hold a different one. */
+  private async publishCodexModelSnapshot(): Promise<void> {
+    const summary = this.codexBackendSummary;
+    const models = this.modelCatalog.readSnapshot("codex")?.models;
+    if (!summary || !models) return;
+    const launchpadOptions = this.buildCodexLaunchpadOptions(models);
+    if (JSON.stringify(launchpadOptions) === JSON.stringify(summary.launchpadOptions)) return;
+    this.codexBackendSummary = { ...summary, launchpadOptions };
+    await this.emitCodexProviderStatusUpdated();
   }
 
   /** Reuses the live generation's heartbeat. Readers keep the last good catalog during I/O. */
@@ -23936,9 +23985,10 @@ export class DesktopBackendRegistry {
       || !summary?.available || !snapshot || this.codexLiveSummaryRefresh
       || !this.codexClient.hasAppServerProcess?.() || this.codexClient.isAuthenticationRequired?.()
       || this.codexModelRevalidationRunning || now < this.codexModelRevalidationRetryAt
-      || now - snapshot.checkedAt < 60 * 60_000
+      || !this.modelCatalog.isDue("codex", now)
     ) return;
     this.codexModelRevalidationRunning = true;
+    this.codexModelRevalidationStartedAt = now;
     const accountRevision = this.codexAccountRevision;
     const sameAccount = () => accountRevision === this.codexAccountRevision;
     const stillRunning = () => !this.closed && !this.shutdownRequested && this.codexOpenAiProviderEnabled
@@ -23947,17 +23997,21 @@ export class DesktopBackendRegistry {
       const ownModels = await this.codexClient.listModelsIfRunning?.({ callerReason: "live-catalog-revalidation" }, sameAccount);
       const currentSummary = this.codexBackendSummary;
       if (!ownModels || !stillRunning() || !currentSummary) return;
+      if (isProvisionalCodexCatalog(ownModels)) {
+        const retryMinutes = [1, 2, 5, 10];
+        const minutes = retryMinutes[this.codexProvisionalCatalogReplies] ?? 10;
+        this.codexProvisionalCatalogReplies += 1;
+        this.codexModelRevalidationRetryAt = performance.now() + minutes * 60_000;
+        // The account's own catalog outranks the built-in list at any age.
+        if (!isProvisionalCodexCatalog(snapshot.models)) return;
+      } else {
+        this.resetCodexModelRevalidation();
+      }
       const providerModels = currentSummary.launchpadOptions?.models?.filter((model) => model.providerId) ?? [];
       const models = [...ownModels, ...providerModels];
       if (!this.modelCatalog.replaceSnapshot("codex", snapshot, models)) return;
-      const launchpadOptions = this.buildCodexLaunchpadOptions(models);
       this.lastDiscoveredCodexOwnModels = ownModels;
-      this.codexModelRevalidationFailures = 0;
-      this.codexModelRevalidationRetryAt = 0;
-      if (JSON.stringify(launchpadOptions) !== JSON.stringify(currentSummary.launchpadOptions)) {
-        this.codexBackendSummary = { ...currentSummary, launchpadOptions };
-        await this.emitCodexProviderStatusUpdated();
-      }
+      await this.publishCodexModelSnapshot();
     } catch (error) {
       if (stillRunning() && this.modelCatalog.readSnapshot("codex") === snapshot) {
         const retryMinutes = [5, 10, 20, 40, 60];
@@ -23967,6 +24021,9 @@ export class DesktopBackendRegistry {
         backendRegistryLog.warn("Codex live model catalog revalidation failed", {
           error: error instanceof Error ? error.message : String(error),
         });
+        // After an account change the snapshot no longer claims the old
+        // account's access; windows must not keep acting on it either.
+        await this.publishCodexModelSnapshot();
       }
     } finally {
       this.codexModelRevalidationRunning = false;
@@ -24159,6 +24216,7 @@ export class DesktopBackendRegistry {
           if (archiveReferences) await archiveReferences;
           if (backend === "codex" && notification.method === "account/updated") {
             this.forgetCodexAccountRateLimits();
+            this.rereadCodexAccountAccess();
           }
           if (
             backend === "codex"
@@ -25347,6 +25405,7 @@ export class DesktopBackendRegistry {
           // A new account or plan has its own allowance; limits start over.
           this.forgetCodexAccountRateLimits();
         }
+        if (accountChanged) this.rereadCodexAccountAccess();
         skipChatgptQuotas = withoutChatgptQuotas;
       } else if (!this.codexBackendSummary) {
         this.codexBackendSummary = currentSummary;

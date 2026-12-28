@@ -60014,6 +60014,30 @@ button.details-row {
   gap: 2px;
 }
 
+.composer__access-notice {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.composer__access-notice .composer__queued-label {
+  color: var(--status-warning-text);
+}
+
+/* The app is already turning the refused program off. Hold the row back so a
+   normal round trip never flashes it; a change that fails leaves it showing. */
+.composer__access-notice--delayed {
+  animation: composer-access-notice-appear 1ms linear 600ms both;
+}
+
+@keyframes composer-access-notice-appear {
+  from {
+    visibility: hidden;
+  }
+
+  to {
+    visibility: visible;
+  }
+}
+
 /* Same uppercase-label idiom as `.live-work-rail__title` and
    `.live-strip__label`, tracking included — all three stack in the band above
    the composer, so a label that tracks differently reads as a different kind

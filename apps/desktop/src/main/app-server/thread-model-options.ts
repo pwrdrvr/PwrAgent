@@ -1,4 +1,4 @@
-import { isRetiredDaybreakAlias, modelCyberPrograms } from "@pwragent/shared/codex-daybreak";
+import { cyberProgramLabel, cyberProgramStanding, isRetiredDaybreakAlias } from "@pwragent/shared/codex-daybreak";
 import { acpRuntimeModeIsFullAccess, findAcpMirroredModeConfigOption } from "@pwragent/shared/acp-permission-mode";
 import { CODEX_GOAL_METHODS } from "@pwragent/shared/contracts/thread-goal";
 import {
@@ -845,9 +845,11 @@ export function resolveModelSettingsFromOptions(
   }
   const namedModel = findOfferedModelOption(models, settings.model);
   const selectedModel = namedModel ?? defaultModelOption(backend, { ...options, models });
-  const programs = modelCyberPrograms(selectedModel);
-  if (program !== undefined && ((settings.model && !namedModel) || !programs.includes(program))) {
-    throw new Error("The selected Cyber access option is unavailable for this account and model. Choose a supported model or change Cyber access.");
+  // Codex authorizes the turn itself, so only a refusal it has already given
+  // stops here. A catalog without an answer passes the saved choice through.
+  if (program !== undefined && ((settings.model && !namedModel) || cyberProgramStanding(program, selectedModel) === "denied")) {
+    const model = selectedModel && namedModel ? selectedModel.label ?? selectedModel.id : settings.model ?? "this model";
+    throw new Error(`Cyber access option ${cyberProgramLabel(program)} is unavailable for ${model} on this account. Turn it off in the model picker, or choose another model.`);
   }
   const supportsReasoning = Boolean(selectedModel?.supportsReasoning);
   const rememberedReasoningEffort = selectedModel

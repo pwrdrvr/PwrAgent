@@ -57,7 +57,7 @@ import {
 import { threadReviewTodo } from "@pwragent/shared/contracts/thread-reviews";
 import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
 import type { LegacyParentResolver } from "../agent-tools/pwragent-thread-todo-agent-tools";
-import { modelCyberPrograms, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
+import { cyberProgramStanding, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import type { PwrAgentFederationHandler } from "../agent-tools/pwragent-federation-agent-tools.js";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry.js";
 import { getMainLogger } from "../log.js";
@@ -1136,8 +1136,9 @@ export function createThreadTodoRunners(params: {
       const validated = resolveThreadTodoModel(catalog, selected, undefined, { requireCatalog: action.backend !== undefined, backend: selected.backend });
       if (!validated.ok) throw new ThreadTodoError("invalid_arguments", validated.message);
       const chosen = { backend: selected.backend, model: validated.model, reasoningEffort: validated.reasoningEffort };
+      const offered = catalog?.models?.find(option => option.id === chosen.model);
       if (cyberAccessProgram && (chosen.backend !== "codex" || !modelSettings?.model || chosen.model !== modelSettings.model
-        || !modelCyberPrograms(catalog?.models?.find(option => option.id === chosen.model)).includes(cyberAccessProgram))) {
+        || !offered || cyberProgramStanding(cyberAccessProgram, offered) === "denied")) {
         throw new ThreadTodoError("invalid_arguments", "The selected model no longer offers this Daybreak program.");
       }
       const sameBackend = chosen.backend === sourceBackend;
