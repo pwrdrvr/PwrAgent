@@ -94,27 +94,31 @@ for (const routed of [false, true]) for (const variable of [false, true]) {
   });
 }
 
-measure("reports unchanged settled history separately from the live stream", async () => {
-  const graph = await network(false);
+measure.each([false, true])("reports unchanged settled history separately from the live stream (routed=%s)", async routed => {
+  const graph = await network(routed);
   Object.assign(graph.owner.desktop.registry, { getActiveTurnForThread: () => undefined });
   const rows = Array.from({ length: 64 }, (_, i) => message(i, true, false));
   graph.owner.entries.splice(0, graph.owner.entries.length, ...rows);
   for (const stage of ["cold", "warm"]) {
     resetPwf3Telemetry();
     const start = graph.first.returnBytes();
+    const ownerStart = graph.last.returnBytes();
     const result = await graph.openBackend().readThread(thread);
     expect(isDeepStrictEqual(result.replay.entries, rows)).toBe(true);
     const { history } = snapshotPwf3Telemetry();
     const viewerRecords = graph.first.returnBytes() - start;
     expect(selectedText(history)).toBe(rows.length * size);
     expect(viewerRecords).toBeGreaterThan(0);
-    console.log(JSON.stringify({ stage, ...history, viewerRecords }));
+    const ownerRecords = graph.last.returnBytes() - ownerStart;
+    if (routed) expect(ownerRecords).toBeGreaterThan(0);
+    console.log(JSON.stringify({ routed, stage, ...history, viewerRecords, ...(routed && { ownerRecords }) }));
   }
+  expect(graph.legacy).not.toHaveBeenCalled();
 });
 
 for (const length of [1010, 1024, 1]) {
-  measure(`identifies the blocking stage for ${length} rows`, async () => {
-    const graph = await network(false);
+  measure.each([false, true])(`identifies the blocking stage for ${length} rows (routed=%s)`, async routed => {
+    const graph = await network(routed);
     const rows = Array.from({ length }, (_, i) => message(i, false, true));
     if (length === 1) Object.assign(rows[0]!, { text: "x".repeat(32 * 1024 * 1024) });
     graph.owner.entries.splice(0, graph.owner.entries.length, ...rows);
@@ -122,6 +126,7 @@ for (const length of [1010, 1024, 1]) {
     const { history } = snapshotPwf3Telemetry();
     expect(history["head.pages"]).toBeUndefined();
     expect(history[length === 1010 ? "tooLarge.index" : "tooLarge.raw"]).toBe(1);
-    console.log(JSON.stringify({ length, ...history }));
+    expect(graph.legacy).not.toHaveBeenCalled();
+    console.log(JSON.stringify({ routed, length, ...history }));
   });
 }

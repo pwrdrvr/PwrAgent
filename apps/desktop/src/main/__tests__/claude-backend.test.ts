@@ -475,6 +475,72 @@ describe("Claude SDK backend", () => {
     expect(f.run).not.toHaveBeenCalled();
   });
 
+  it.each([true, false])("seeks a passive tail without grouping the turn or loading attachments (memory=%s)", async memory => {
+    const f = await fixture();
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default",
+      ...(memory && { ephemeral: { title: "Test" } }) });
+    const entries = Array.from({ length: 1024 }, (_, n) => ({
+      id: String(n), type: "message" as const, role: "assistant" as const, text: "answer " + n,
+      turn: { id: "one", status: "in_progress" as const },
+    }));
+    await f.store.append(threadId, entries, { turnId: "one", status: "completed", completedAt: 1000 });
+    const read = await f.backend.readThread(threadId, { limit: 1 });
+    const view = await f.store.transcript(threadId);
+    const whole = vi.spyOn(view, "page").mockImplementation(() => { throw new Error("whole turn requested"); });
+    const all = vi.spyOn(view, "entries").mockImplementation(() => { throw new Error("whole transcript requested"); });
+    const req = { backend: "claude", threadId, signal: new AbortController().signal, items: 4, bytes: 128 } as const;
+    const head = await f.backend.readHistoryTail(req);
+    if (head.kind !== "page" || !head.before) throw new Error("missing head");
+    const prior = await f.backend.readHistoryTail({ ...req, items: 2, before: head.before });
+    if (prior.kind !== "page") throw new Error(prior.reason);
+    expect([...prior.entries, ...head.entries].map(entry => [entry.id, entry.type === "message" && entry.text, entry.status]))
+      .toEqual(read.entries.slice(-6).map(entry => [entry.id, entry.type === "message" && entry.text, entry.turn?.status]));
+    expect(head.entries.at(-1)?.createdAt).toBe(1000);
+    expect(whole).not.toHaveBeenCalled();
+    expect(all).not.toHaveBeenCalled();
+    expect(f.run).not.toHaveBeenCalled();
+  });
+
+  it("selects streamed and then settled Claude text in a long active turn", async () => {
+    const ready = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const f = await fixture(async function* () {
+      for (let i = 0; i < 40; i++) {
+        yield { type: "assistant", parent_tool_use_id: null, message: {
+          id: "saved-" + i, content: [{ type: "text", text: "answer " + i }],
+        } } as SDKMessage;
+      }
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "message_start", message: { id: "last" },
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "initial" },
+      } } as SDKMessage;
+      ready.resolve();
+      await finish.promise;
+      yield { type: "assistant", parent_tool_use_id: null, message: {
+        id: "last", content: [{ type: "text", text: "initial accepted" }],
+      } } as SDKMessage;
+      yield { type: "result", subtype: "success", is_error: false, result: "initial accepted" } as SDKMessage;
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    const { turnId } = await f.backend.startTurn({ threadId, input: [{ type: "text", text: "prompt" }] });
+    const request = { backend: "claude", threadId, items: 2, bytes: 64, signal: new AbortController().signal } as const;
+    try {
+      await ready.promise;
+      expect(await f.backend.readHistoryTail(request)).toMatchObject({ entries: [
+        { id: "saved-39", turnId, text: "answer 39" }, { id: "last", turnId, text: "initial" },
+      ] });
+    } finally {
+      finish.resolve();
+      await f.waitForTurn();
+    }
+    expect(await f.backend.readHistoryTail(request)).toMatchObject({ entries: [
+      { id: "saved-39", turnId }, { id: "last", turnId, status: "completed", text: "initial accepted" },
+    ] });
+    expect(f.run).toHaveBeenCalledOnce();
+  });
+
   it("isolates a monitor's MCP configuration from inherited native servers", async () => {
     const f = await fixture();
     const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "full-access", ephemeral: { title: "Task monitor" } });

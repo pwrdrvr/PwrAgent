@@ -164,6 +164,10 @@ export function fakeGeneration(
       call("interruptTurn", params.threadId);
       return params;
     }),
+    readHistoryTail: vi.fn(async (params: { threadId: string }) => {
+      call("readHistoryTail", params.threadId);
+      return { kind: "page" };
+    }),
     readThread: vi.fn(async (params: { threadId: string }) => {
       call("readThread", params.threadId);
       return { entries: [] };

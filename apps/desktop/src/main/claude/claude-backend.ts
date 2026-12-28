@@ -77,6 +77,7 @@ import { getMainLogger } from "../log";
 import { resolveActiveProfilePath } from "../profile";
 import { toTranscriptImageProtocolUrl } from "../transcript-images";
 import { withRetainedFilePaths } from "../app-server/retained-file-paths";
+import { checkTailBounds, tailMaxItems, type TailRequest, type TailResult } from "@pwragent/owner-core/history-tail";
 import { claudeMcpToolNames, claudeOutputSource, claudeResourceFiles, claudeResultFiles } from "./claude-output-files";
 import { ClaudeSessionReaderError, type ClaudeSessionReader, type ClaudeSessionReads } from "./claude-session-reader";
 import { buildClaudeSessionPrimer } from "./claude-session-primer";
@@ -1843,6 +1844,38 @@ export class ClaudeBackend {
     const live = this.sessions.get(threadId);
     if (!live || live.closing || live.released || this.hasActiveOperation(threadId) || !this.sessionSettled(live)) return;
     live.wake.wake();
+  }
+
+  async readHistoryTail(request: TailRequest): Promise<TailResult> {
+    checkTailBounds(request);
+    const { threadId, signal } = request;
+    await this.store.read(threadId);
+    signal.throwIfAborted();
+    const live = this.sessions.get(threadId);
+    const turn = live?.turn;
+    const saved = turn?.savedEntries.size;
+    const history = await this.store.transcript(threadId);
+    signal.throwIfAborted();
+    if (this.sessions.get(threadId) !== live || live?.turn !== turn || turn?.savedEntries.size !== saved) {
+      return { kind: "unavailable", reason: "changed" };
+    }
+    // A live revision overrides its persisted row by ID. Only rows not
+    // yet appended need ordering here. During an incomplete append the
+    // streamed set may not account for a new tool or prompt yet.
+    let pending: string[] = [];
+    if (turn) {
+      if (turn.entries.size <= tailMaxItems) pending = [...turn.entries.keys()];
+      else {
+        if (turn.unsavedStreamedIds.size > tailMaxItems) return { kind: "unavailable", reason: "busy" };
+        pending = [...turn.unsavedStreamedIds].filter(id => turn.entries.has(id) && !turn.savedEntries.has(id));
+        if (turn.savedEntries.size + pending.length !== turn.entries.size) return { kind: "unavailable", reason: "busy" };
+      }
+    }
+    return history.tail(request, pending, id => live?.toolRows.get(id)?.entry ?? turn?.entries.get(id), row => {
+      // Only the turn status is exposed. Do not settle every tool detail.
+      if (row.turn?.status !== "in_progress" || row.turn.id === turn?.turnId) return row;
+      return { ...row, turn: this.recentTurnEnds.get(row.turn.id) ?? { ...row.turn, status: "interrupted" } };
+    });
   }
 
   async readThread(threadId: string, options?: Pick<AppServerReadThreadRequest, "before" | "includeTurns" | "limit"> & {

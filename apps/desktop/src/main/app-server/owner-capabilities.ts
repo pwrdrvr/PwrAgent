@@ -25,13 +25,16 @@ export function localSidebarContext(owner: string, signal?: AbortSignal, deadlin
 }
 
 type Registry = Pick<DesktopBackendRegistry, "renameThread"> & Partial<Pick<DesktopBackendRegistry, "onEvent" | "readThread">>;
-type HistoryPort = Partial<Pick<DesktopBackendRegistry, "readThread">>;
+type HistoryPort = Partial<Pick<DesktopBackendRegistry, "readThread" | "readHistoryTail">>;
 const histories = new WeakMap<HistoryPort, OwnerHistory>();
 
 export function ownerHistory(registry: HistoryPort) {
   let service = histories.get(registry);
   if (!service) {
     service = new OwnerHistory({
+      async readHistoryTail(request) {
+        return registry.readHistoryTail?.(request) ?? { kind: "unavailable", reason: "unsupported" };
+      },
       readThread(request) {
         if (!registry.readThread) throw new Error("Missing owner history port");
         return registry.readThread(request);

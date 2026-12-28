@@ -31,6 +31,71 @@ reopen starts a fresh measurement. The settled run uses a separate graph.
 * `lastReadMs` measures the last backend call through reconstruction. It does
   not measure screen paint, mobile radio delay or how often a UI refreshes.
 
+## Passive owner window
+
+To measure the owner independently of the wire, reserve CPU as above and run
+
+```sh
+PWRAGENT_MEASURE_HISTORY=1 pnpm exec vitest run --config vitest.workspace.mts \
+  --maxWorkers=4 --silent=false --reporter=verbose pwf3-owner-tail-measurement.test.ts
+```
+
+This fixture calls the owner index with a synthetic ordered replay. Each
+request allows 32 items and 96 KiB of text. Six 16 KiB messages fill the
+window. The test checks every visible ID, writer, offset and body against
+the input, then reopens the same cut. See `pwf3-owner-tail.dst.property.test.ts`
+for gap filling against an independent replay.
+
+| Appends | Shared calls | Source rows visited | Text selected (bytes) | Pieces materialized | New text hashed (bytes) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 16 | 81 | 1,327,104 | 16 | 262,144 |
+| 32 | 32 | 177 | 2,899,968 | 32 | 524,288 |
+| 64 | 64 | 369 | 6,045,696 | 64 | 1,048,576 |
+
+These counts held for one, two and four simultaneous viewers, including
+four different identities with four requests each. A new flight revalidates
+the bounded slice even on the same journal sequence. The unchanged reopen
+made one more source call and hashed zero new body bytes. A warm first screen
+visited six rows for 16, 32, 64, 512, 1,024 and 2,048 source messages.
+A single 32 MiB answer returned a 16 KiB suffix and an earlier continuation.
+An activity with 100,000 details permitted only a count lookup.
+
+`pieceBytes` charges UTF-8 text, index keys and metadata. `cursorBytes`
+charges serialized provider positions. The index is memory-only and bounds
+both bytes and entry counts. These counters exclude JS object overhead and
+the provider's own storage. A source call in this test is one replay lookup.
+It says nothing about encoded network bytes. Keep the encrypted probe above
+as a separate control until viewers negotiate the window.
+
+## Provider observations
+
+On December 28, 2026 I exercised Codex App Server 0.180.0 with an isolated
+home, an empty workspace and a synthetic loopback Responses provider. The
+fixture completed one turn, then held the next turn at its last text delta.
+It queried through App Server both before and after the final item completed.
+
+* `thread/turns/list` with descending order, limit one and `itemsView` set
+  to `notLoaded` returned the latest turn, an empty item array and an older
+  cursor. `thread/items/list` scoped to that turn returned the newest stored
+  items first. The unfinished final delta became a stored item at settlement.
+  Keep the live feed for in-progress text.
+* A descending limit of two with an item cursor pointing at the third
+  fixture message returned the second and first messages in both states.
+  A completed `printf` command included its output by default and omitted
+  the fixture text with `deferOutput.commandExecution` enabled.
+* An ephemeral thread reported paginated history in metadata. It refused
+  both the turn list and a full read with -32600 and did not support the
+  item list. The passive port reports unsupported and does no eager retry.
+
+Codex limits the number of items. A single provider response can still
+contain a large answer before the owner selects a piece. Claude seeks the
+existing ordered index including memory-only sessions. A cold Claude store
+may have to build that index. A separate SDK subagent reader is outside the
+passive path. ACP selects from authorized replay with provider wake disabled.
+Its cold replay can still materialize the whole source. The only positions
+available to viewers are opaque, short-lived handles bound to the principal,
+grant generation, session, thread, projection and revision.
+
 ## Diagnosing a running host
 
 Compare two snapshots of `get_federation_telemetry` with counters included.

@@ -61,6 +61,7 @@ import {
   type CodexSilentWatchdogState,
 } from "./app-server-silent-watchdog";
 import { mkdir } from "node:fs/promises";
+import { checkTailBounds, selectTail, tailCandidate, tailPieceBytes, type TailRequest, type TailResult } from "../history-tail";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -13350,6 +13351,109 @@ export class CodexAppServerClient {
     await this.ensureInitialized();
     return await this.connection.request("thread/read", params,
       this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS) as CodexThreadReadResponse;
+  }
+
+  /** A passive display read. Never initialize, resume a thread or walk a second page. */
+  async readHistoryTail(request: TailRequest): Promise<TailResult> {
+    checkTailBounds(request);
+    try {
+      return await this.readHistoryTailPage(request);
+    } catch (error) {
+      request.signal.throwIfAborted();
+      // A paginated historyMode does not imply item access. In particular
+      // ephemeral Codex sessions explicitly refuse even the metadata page.
+      if (isMethodUnavailableError(error, "thread/turns/list") || isMethodUnavailableError(error, "thread/items/list")
+        || /ephemeral threads do not support thread\/turns\/list|unknown field.*deferOutput|deferOutput.*not supported/i.test(String(error))) {
+        return { kind: "unavailable", reason: "unsupported" };
+      }
+      if (isUnmaterializedThreadError(error)) return { kind: "unavailable", reason: "offline" };
+      throw error;
+    }
+  }
+
+  private async readHistoryTailPage(request: TailRequest): Promise<TailResult> {
+    const { threadId, signal, before } = request;
+    const generation = this.serverGeneration;
+    const running = () => this.initialized && !this.pendingCloses && this.hasAppServerProcess()
+      && generation === this.serverGeneration && !this.isAuthenticationRequired();
+    if (!running()) return { kind: "unavailable", reason: "offline" };
+    if (!this.getProtocolCompatibility().supportsDeferredCommandOutput) return { kind: "unavailable", reason: "unsupported" };
+    if (this.threadsAwaitingFirstTurn.has(threadId)) return { kind: "unavailable", reason: "offline" };
+    if (this.lifecycleBarrier) return { kind: "unavailable", reason: "busy" };
+    const deadline = performance.now() + Math.min(30000, this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
+    const timeout = () => Math.max(1, Math.ceil(deadline - performance.now()));
+    const turns = await this.connection.request("thread/turns/list", {
+      threadId, ...(before?.page && { cursor: before.page }), limit: 1, sortDirection: "desc", itemsView: "notLoaded",
+    } satisfies CodexThreadTurnsListParams, timeout()) as CodexThreadTurnsListResponse;
+    signal.throwIfAborted();
+    if (!Array.isArray(turns?.data) || turns.data.length > 1 || (turns.data.length && !turns.data[0])
+      || (turns.nextCursor != null && (typeof turns.nextCursor !== "string" || !turns.nextCursor))) {
+      return { kind: "unavailable", reason: "unsupported" };
+    }
+    const turn = turns.data[0];
+    if (!running() || (before?.turnId && turn?.id !== before.turnId)
+      || (turns.nextCursor && turns.nextCursor === before?.page)) return { kind: "unavailable", reason: "changed" };
+    const older = turns.nextCursor ? { page: turns.nextCursor } : undefined;
+    if (!turn) return selectTail(request, { source: "items", length: 0, at: () => { throw new RangeError(); }, before: () => older });
+    if (typeof turn.id !== "string" || !turn.id || turn.id.length > 512
+      || turn.itemsView !== "notLoaded" || !Array.isArray(turn.items) || turn.items.length) {
+      return { kind: "unavailable", reason: "unsupported" };
+    }
+    if (this.lifecycleBarrier || performance.now() >= deadline) return { kind: "unavailable", reason: "busy" };
+    const cursor = before?.beforeItem ? { type: "item" as const, itemId: before.beforeItem } : before?.items;
+    const page = await this.connection.request("thread/items/list", {
+      threadId, turnId: turn.id, ...(cursor && { cursor }), limit: request.items, sortDirection: "desc",
+      deferOutput: { commandExecution: true },
+    } satisfies CodexThreadItemsListParams, timeout()) as CodexThreadItemsListResponse;
+    signal.throwIfAborted();
+    if (!running() || (page?.nextCursor && page.nextCursor === cursor)) return { kind: "unavailable", reason: "changed" };
+    if (!Array.isArray(page?.data) || page.data.length > request.items
+      || (page.nextCursor != null && (typeof page.nextCursor !== "string" || !page.nextCursor))
+      || page.data.some(row => row?.turnId !== turn.id || typeof row.item?.id !== "string" || !row.item.id
+        || row.item.id.length > 512 || row.item.id === before?.beforeItem || typeof row.item.type !== "string")) {
+      return { kind: "unavailable", reason: "unsupported" };
+    }
+    const position = { ...(before?.page && { page: before.page }), turnId: turn.id };
+    return selectTail(request, {
+      source: "items", length: page.data.length,
+      before(i) {
+        if (i === page.data.length) return page.nextCursor ? { ...position, items: page.nextCursor } : older;
+        // Re-seek from the preceding item if the byte cap landed inside
+        // this provider page. The next cursor would skip unselected items.
+        return i ? { ...position, beforeItem: page.data[i - 1]!.item.id } : { ...before, ...position };
+      },
+      at(i) {
+        const record = page.data[i]!;
+        const item = record.item;
+        const identity = { id: item.id, turnId: turn.id, status: normalizeTurnStatus(turn.status),
+          ...(turn.rootTurnId && { rootTurnId: turn.rootTurnId }) };
+        // No output, tool result, image data or reasoning is needed for a
+        // locator. Never pass those payloads through the full normalizer.
+        if (item.type === "agentMessage" && typeof item.text === "string") {
+          // Avoid walking unrelated provider extensions. Apply moderation
+          // before choosing a piece, including a complete replacement.
+          const displayed = presentCodexAgentMessage({ type: item.type, text: item.text, moderation: item.moderation });
+          const text = typeof displayed.text === "string" ? displayed.text.trim() : "";
+          if (text && !isReviewActionText(text)) {
+            return { ...identity, type: "message", role: "assistant", text,
+              phase: normalizeAgentMessagePhase(item.phase ?? undefined),
+              ...(record.startedAtMs != null && { createdAt: record.startedAtMs }) };
+          }
+          return { ...identity, type: "deferred", kind: "message", count: 1 };
+        }
+        if (item.type === "userMessage" && Array.isArray(item.content) && item.content.length <= 32
+          && item.content.every(part => part?.type === "text" && typeof part.text === "string")
+          && item.content.reduce((sum, part) => sum + (part.type === "text" ? part.text.length : 0), 0) <= tailPieceBytes) {
+          // Preserve the same suppression and input presentation as replay.
+          const entry = extractThreadReplayFromReadResult({
+            thread: { id: threadId, turns: [{ ...turn, items: [{ ...item, ...codexItemTimes(item, record) }] }] },
+          }, { threadId }).entries[0];
+          if (entry?.type === "message") return tailCandidate(entry);
+        }
+        return { ...identity, type: "deferred", kind: item.type === "userMessage" ? "message"
+          : item.type === "reasoning" ? "reasoning" : item.type === "plan" ? "plan" : "activity", count: 1 };
+      },
+    });
   }
 
   async readThread(params: {
