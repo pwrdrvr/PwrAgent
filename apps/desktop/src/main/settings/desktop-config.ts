@@ -848,6 +848,12 @@ export function applyDesktopSettingsPatch(
   patch: DesktopSettingsConfigPatch,
   options?: {
     omitUnacknowledgedProviderEnables?: boolean;
+    /**
+     * Providers whose credential this profile already holds. Turning one back
+     * on resumes a connection that was paused, so it needs no new
+     * acknowledgement. The saved file must agree that it was switched off.
+     */
+    connectedProviders?: ReadonlySet<string>;
     appVersion?: string;
     guard?: DesktopConfigWriteGuard;
   },
@@ -873,7 +879,9 @@ export function applyDesktopSettingsPatch(
     && edit.path[0] === "messaging"
     && edit.path[2] === "enabled"
     && edit.value === true
-    && tables[`messaging.${edit.path[1]}`]?.enabled !== true,
+    && tables[`messaging.${edit.path[1]}`]?.enabled !== true
+    && !(tables[`messaging.${edit.path[1]}`]?.enabled === false
+      && options?.connectedProviders?.has(edit.path[1])),
   );
   let next = applyTomlEdits(source, edits);
   let savedTablesCache: TomlTables | undefined;

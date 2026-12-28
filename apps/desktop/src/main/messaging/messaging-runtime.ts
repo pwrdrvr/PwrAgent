@@ -869,7 +869,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     this.previewScopesChangedUnsubscribe = undefined;
     if (!this.started) {
       if (!options.preserveStartupFailures) {
-        this.clearRetainedStartupFailures();
+        this.suspendPlatformsExcept([]);
       }
       return;
     }
@@ -901,7 +901,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
       });
     }
     if (!options.preserveStartupFailures) {
-      this.clearRetainedStartupFailures();
+      this.suspendPlatformsExcept([]);
     }
   }
 
@@ -927,7 +927,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     try {
       await this.applyConfigNow(config, options);
       await this.applyNamedConnections(config, options);
-      this.clearStartupFailuresForDisabledPlatforms(config);
+      this.suspendPlatformsExcept(configuredMessagingProviderIds(config));
     } catch (error) {
       // Config application can reject after adapters have already reported
       // enabled (for example, a post-start federation subscription sync).
@@ -944,21 +944,17 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     }
   }
 
-  private clearRetainedStartupFailures(): void {
-    for (const [platform, status] of this.platformStatuses) {
-      if (!status.startupFailure) continue;
-      this.setPlatformHealth(platform, "suspended");
-    }
-  }
-
-  private clearStartupFailuresForDisabledPlatforms(
-    config: DesktopMessagingConfig,
+  /**
+   * Report every platform that is no longer switched on as off. A failed start
+   * leaves no running adapter behind, so stopping adapters alone would keep
+   * its last error on a platform the operator has since turned off.
+   */
+  private suspendPlatformsExcept(
+    configured: readonly MessagingChannelKind[],
   ): void {
-    const configuredPlatforms = new Set<MessagingChannelKind>(
-      configuredMessagingProviderIds(config),
-    );
     for (const [platform, status] of this.platformStatuses) {
-      if (!status.startupFailure || configuredPlatforms.has(platform)) continue;
+      if (configured.includes(platform)) continue;
+      if (status.health === "suspended" && !status.startupFailure) continue;
       this.setPlatformHealth(platform, "suspended");
     }
   }

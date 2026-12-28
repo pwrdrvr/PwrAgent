@@ -843,6 +843,20 @@ export const DESKTOP_FEDERATION_MODE_DEFAULT: DesktopFederationMode =
   "disabled";
 
 /**
+ * Why a messaging write was refused without an acknowledgement on record.
+ * Electron IPC keeps only an error's message, so the message is the contract:
+ * recognize it with `isMessagingAcknowledgmentRequired`.
+ */
+export const MESSAGING_ACKNOWLEDGMENT_REQUIRED_MESSAGE =
+  "Review and acknowledge the messaging safety principles in Settings → Messaging before enabling a provider or saving messaging credentials.";
+
+/** Whether a rejected write can go ahead once the operator acknowledges. */
+export function isMessagingAcknowledgmentRequired(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.endsWith(MESSAGING_ACKNOWLEDGMENT_REQUIRED_MESSAGE);
+}
+
+/**
  * Persisted record that the operator acknowledged the messaging-safety
  * preamble in the first-run wizard. Audit-trail oriented: timestamp + the
  * provider keys the operator chose to set up. `null` means the preamble

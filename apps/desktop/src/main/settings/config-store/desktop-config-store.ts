@@ -280,9 +280,10 @@ export class DesktopConfigStore {
     patch: DesktopSettingsConfigPatch,
     returnDomains: readonly K[],
     guard?: DesktopConfigWriteGuard,
+    connectedMessagingProviders?: ReadonlySet<string>,
   ): Promise<ConfigUpdateResult<K>> {
     const antigravityPath = patch.acpAgents?.antigravity?.cliPath;
-    const write = () => this.writePatch(patch, returnDomains, guard);
+    const write = () => this.writePatch(patch, returnDomains, guard, connectedMessagingProviders);
     return antigravityPath === undefined ? write() : await writeAntigravitySelection(this.options.configPath, antigravityPath, write);
   }
 
@@ -290,11 +291,18 @@ export class DesktopConfigStore {
     patch: DesktopSettingsConfigPatch,
     returnDomains: readonly K[],
     guard?: DesktopConfigWriteGuard,
+    connectedMessagingProviders?: ReadonlySet<string>,
   ): ConfigUpdateResult<K> {
     const previous = this.snapshot;
     let written: ReturnType<typeof writeRawConfigPatch>;
     try {
-      written = writeRawConfigPatch(this.options.configPath, patch, this.options.appVersion, guard);
+      written = writeRawConfigPatch(
+        this.options.configPath,
+        patch,
+        this.options.appVersion,
+        guard,
+        connectedMessagingProviders,
+      );
     } catch (error) {
       if (error instanceof Error && error.message === GITHUB_ENTERPRISE_HOSTS_CONFLICT) {
         this.reloadFromDisk("watch");
