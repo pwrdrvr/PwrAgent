@@ -14,7 +14,8 @@ import { dstRunCount } from "./helpers/dst-kit";
  *   2. At most three GitHub requests and three downloads run at once.
  *   3. A download that keeps arriving completes; a silent one ends 30 seconds
  *      after its last chunk, and any one ends at five minutes.
- *   4. Every call settles once, and every slot comes back.
+ *   4. A signed URL is used as soon as GitHub issues it, never after a wait.
+ *   5. Every call settles once, and every slot comes back.
  */
 const REPO: ForgeRepository = { provider: "github", host: "github.com", owner: "fixture", repo: "project" };
 const STORAGE = "https://storage.example.test/log?signature=fixture-secret";
@@ -29,7 +30,7 @@ type Command =
   | { kind: "answer" }
   | { kind: "advance"; ms: number }
   | { kind: "cancel"; pick: number };
-type Call = { kind: "api" | "log"; controller: AbortController; cancelled: boolean; dispatched: boolean; transfer?: Transfer; result?: { value?: unknown; error?: Error & { code?: string } } };
+type Call = { kind: "api" | "log"; controller: AbortController; cancelled: boolean; dispatched: boolean; issuedAt?: number; transfer?: Transfer; result?: { value?: unknown; error?: Error & { code?: string } } };
 
 const gap = fc.constantFrom(0, 1_000, 20_000, FORGE_TRANSFER_IDLE_MS - 1, FORGE_TRANSFER_IDLE_MS + 1);
 const transfer: fc.Arbitrary<Transfer> = fc.oneof(
@@ -98,6 +99,7 @@ async function replay(scheduler: fc.Scheduler, commands: readonly Command[]): Pr
       if (url.startsWith(STORAGE)) {
         downloads++;
         expect(downloads).toBeLessThanOrEqual(3);
+        expect(Date.now()).toBe(calls[id]!.issuedAt);
         const script = calls[id]!.transfer!;
         if (script.ending !== "silent") return new Response(stream(script, init!.signal!));
         return await new Promise<Response>((_, reject) => init!.signal!.addEventListener("abort", () => {
@@ -116,6 +118,7 @@ async function replay(scheduler: fc.Scheduler, commands: readonly Command[]): Pr
       } finally {
         api--;
       }
+      if (calls[id]) calls[id].issuedAt = Date.now();
       return calls[id]?.kind === "log"
         ? new Response(null, { status: 302, headers: { location: `${STORAGE}&call=${id}` } })
         : Response.json({ id });
@@ -125,14 +128,16 @@ async function replay(scheduler: fc.Scheduler, commands: readonly Command[]): Pr
     const id = calls.length;
     const call: Call = { kind, controller: new AbortController(), cancelled: false, dispatched: false, ...(script ? { transfer: script } : {}) };
     calls.push(call);
-    const request = { path: `repos/fixture/project/item?call=${id}`, ...(kind === "log" ? { raw: true } : {}) };
+    const request = { path: `repos/fixture/project/${kind === "log" ? "jobs/1/logs" : "item"}?call=${id}`, ...(kind === "log" ? { raw: true } : {}) };
     (merge ? client.requestGithubForOperatorMergePreflight(REPO, request, call.controller.signal) : client.requestGithub(REPO, request, call.controller.signal))
       .then((value) => { call.result = { value }; }, (error: Error) => { call.result = { error }; });
   };
   const check = async () => {
     await flush();
-    // Only GitHub requests may make a GitHub request wait.
-    if (api < 3) expect(calls.filter((call) => !call.dispatched && !call.result)).toEqual([]);
+    // Only GitHub requests may make a GitHub request wait, and only downloads a download.
+    const waiting = calls.filter((call) => !call.dispatched && !call.result);
+    const downloading = calls.filter((call) => call.kind === "log" && call.dispatched && !call.result).length;
+    if (api < 3) expect(waiting.filter((call) => call.kind === "api" || downloading < 3)).toEqual([]);
   };
 
   for (const step of commands) {
@@ -189,6 +194,25 @@ it("ends a download whose storage never answers", () => run([log([], "silent"), 
 
 it("sends an operator merge read while three slow downloads run", () =>
   run([log([], "stall"), log([], "stall"), log([], "stall"), answer, answer, answer, { kind: "merge-read" }, answer]));
+
+it("asks for a queued download's signed URL only once its slot opens", () =>
+  // All four are slow, so one has to queue whichever order GitHub answers in.
+  run([...Array.from({ length: 4 }, () => log([20_000, 20_000])), answer, answer, answer, answer]));
+
+it("reads a pull request's diff while three slow downloads run", async () => {
+  const fetcher = vi.fn<typeof fetch>(async (input, init) => String(input).endsWith("/logs")
+    ? new Response(null, { status: 302, headers: { location: STORAGE } })
+    : String(input) === STORAGE
+      ? await new Promise<Response>((_, reject) => init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason as Error), { once: true }))
+      : new Response("diff --git"));
+  const client = new ForgeCiClient({ githubToken: async () => "fixture-token", gitlab: { readApi: vi.fn() }, enabled: () => true, takeToken: () => true, fetch: fetcher });
+  const controller = new AbortController();
+  const logs = [1, 2, 3].map((id) => client.requestGithub(REPO, { path: `repos/fixture/project/actions/jobs/${id}/logs`, raw: true }, controller.signal).catch((error: Error) => error));
+  await flush();
+  await expect(client.requestGithub(REPO, { path: "repos/fixture/project/pulls/1", accept: "application/vnd.github.diff", raw: true })).resolves.toBe("diff --git");
+  controller.abort();
+  expect(await Promise.all(logs)).toMatchObject([{ code: "cancelled" }, { code: "cancelled" }, { code: "cancelled" }]);
+});
 
 it("keeps downloads and GitHub requests independent across orders, failures and cancellations", async () => {
   await fc.assert(fc.asyncProperty(fc.scheduler(), fc.array(command, { minLength: 1, maxLength: 24, size: "max" }), replay), { numRuns: dstRunCount(25) });

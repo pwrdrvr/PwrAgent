@@ -104,6 +104,10 @@ export type GithubRequest = {
 class ForgeTransfer {
   constructor(readonly url: URL) {}
 }
+/** Whether GitHub answers with a redirect to its storage: job logs and artifacts, but not a pull request's diff. */
+function isStorageDownload(request: GithubRequest): boolean {
+  return request.downloadArtifact !== undefined || request.raw === true && /\/logs$/.test(request.path.split("?")[0] ?? "");
+}
 const GH_COMMAND_TTL_MS = 5 * 60_000;
 const FAILED = new Set(["failure", "failed", "timed_out", "action_required", "startup_failure"]);
 function object(value: unknown): Payload {
@@ -485,9 +489,9 @@ export class ForgeCiClient {
     r: ForgeRepository, request: GithubRequest, signal: AbortSignal | undefined, source: ForgeRequestSource,
   ): Promise<unknown> {
     if (r.provider !== "github") throw new ForgeReadError("unsupported_provider", "This tool supports GitHub repositories only.");
-    const answer = await this.admit(r, signal, (refund) => this.github(r, request, signal, undefined, source, refund), source, request.graphql ? "graphql" : request.path,
-      source === "operator_merge_preflight" && isRepeatableGithubRead(request) ? MERGE_PREFLIGHT_RETRY_DELAYS_MS : []);
-    return answer instanceof ForgeTransfer ? await this.transfer(answer, request, signal) : answer;
+    return this.followToStorage(r, request, signal, source, () => this.admit(
+      r, signal, (refund) => this.github(r, request, signal, undefined, source, refund), source, request.graphql ? "graphql" : request.path,
+      source === "operator_merge_preflight" && isRepeatableGithubRead(request) ? MERGE_PREFLIGHT_RETRY_DELAYS_MS : []));
   }
 
   /** Bind the preflight and approval to one credential for the life of a card action. */
@@ -535,12 +539,40 @@ export class ForgeCiClient {
   private async read(
     r: ForgeRepository, endpoint: string, signal?: AbortSignal, raw = false, source: ForgeRequestSource = "shared",
   ): Promise<unknown> {
-    const answer = await this.admit(r, signal, async (refund) => {
+    return this.followToStorage(r, { path: endpoint, raw }, signal, source, () => this.admit(r, signal, async (refund) => {
       if (this.options.read) return await this.options.read(r, endpoint, signal, raw);
       if (r.provider === "gitlab") return await this.options.gitlab.readApi(r.host, endpoint, signal, raw);
       return await this.github(r, { path: endpoint, raw, conditional: !raw }, signal, undefined, source, refund);
-    }, source, endpoint);
-    return answer instanceof ForgeTransfer ? await this.transfer(answer, { path: endpoint, raw }, signal) : answer;
+    }, source, endpoint));
+  }
+
+  /**
+   * Send a request and finish it at GitHub's storage when it redirects there.
+   * The signed URL soon expires, so a known download waits for its transfer
+   * slot before it asks GitHub for the URL. It holds no GitHub slot meanwhile.
+   */
+  private async followToStorage(
+    r: ForgeRepository, request: GithubRequest, signal: AbortSignal | undefined, source: ForgeRequestSource, send: () => Promise<unknown>,
+  ): Promise<unknown> {
+    if (r.provider !== "github") return await send();
+    const inSlot = async (work: () => Promise<unknown>) => {
+      try {
+        return await this.transferSlots.run(signal, work);
+      } catch (error) {
+        if (signal?.aborted) throw new ForgeReadError("cancelled", "Forge read cancelled.");
+        if (error instanceof ForgeRequestQueueFull) throw new ForgeReadError("busy", error.message);
+        throw error;
+      }
+    };
+    if (!isStorageDownload(request)) {
+      const answer = await send();
+      return answer instanceof ForgeTransfer ? await inSlot(() => this.transfer(answer, request, signal)) : answer;
+    }
+    this.assertAvailable(r.provider, r.host, forgeHostBucketKey(r.provider, r.host), source);
+    return await inSlot(async () => {
+      const answer = await send();
+      return answer instanceof ForgeTransfer ? await this.transfer(answer, request, signal) : answer;
+    });
   }
 
   /**
@@ -549,50 +581,42 @@ export class ForgeCiClient {
    * about GitHub, so they start no cooldown.
    */
   private async transfer({ url }: ForgeTransfer, request: GithubRequest, signal?: AbortSignal): Promise<unknown> {
+    if (!this.options.enabled("github")) throw new ForgeReadError("provider_disabled", "GitHub was disabled before the download started.");
+    const deadline = new ForgeTransferDeadline(FORGE_DOWNLOAD_SERVER, signal);
+    const startedAt = Date.now();
+    let bytes = 0;
     try {
-      return await this.transferSlots.run(signal, async () => {
-        if (!this.options.enabled("github")) throw new ForgeReadError("provider_disabled", "GitHub was disabled before the download started.");
-        const deadline = new ForgeTransferDeadline(FORGE_DOWNLOAD_SERVER, signal);
-        const startedAt = Date.now();
-        let bytes = 0;
-        try {
-          // Never forward bearer credentials to the signed URL.
-          const response = await (this.options.fetch ?? fetch)(url, { signal: deadline.signal, redirect: "error" });
-          deadline.progress();
-          if (!response.ok) {
-            await response.body?.cancel().catch(() => {});
-            const { status } = response;
-            throw new ForgeReadError(status === 429 ? "rate_limited" : githubStatusCode(status, request),
-              `${FORGE_DOWNLOAD_SERVER} returned HTTP ${status}.${status === 404 || status === 410 ? " The file expired or was deleted." : ""}`);
-          }
-          if (request.downloadArtifact) {
-            if (!this.options.enabled("github")) throw new ForgeReadError("provider_disabled", "GitHub was disabled before the artifact was saved.");
-            request.onStatus?.(response.status);
-            return await saveForgeArtifact(response, request.downloadArtifact, deadline.signal, deadline.progress);
-          }
-          request.onStatus?.(response.status);
-          return (await readForgeBody(response, FORGE_LOG_MAX_BYTES, (size) => {
-            bytes = size;
-            deadline.progress();
-          })).toString("utf8");
-        } catch (error) {
-          if (signal?.aborted) throw error;
-          const failure = deadline.expired ?? (error instanceof ForgeReadError ? error : new ForgeReadError("provider_error",
-            describeForgeTransportFailure(error, FORGE_DOWNLOAD_SERVER)?.message ?? `The download from ${FORGE_DOWNLOAD_SERVER} failed unexpectedly.`));
-          const causeCode = transportErrorCode(error);
-          (this.options.logger ?? forgeCiLog).warn("forge download failed", {
-            path: redactForgeLog(request.path).slice(0, 160), code: failure.code, error: failure.message,
-            ...(causeCode ? { causeCode } : {}), ...(request.downloadArtifact ? {} : { receivedBytes: bytes }), elapsedMs: Date.now() - startedAt,
-          });
-          throw failure;
-        } finally {
-          deadline.dispose();
-        }
-      });
+      // Never forward bearer credentials to the signed URL.
+      const response = await (this.options.fetch ?? fetch)(url, { signal: deadline.signal, redirect: "error" });
+      deadline.progress();
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        const { status } = response;
+        throw new ForgeReadError(status === 429 ? "rate_limited" : githubStatusCode(status, request),
+          `${FORGE_DOWNLOAD_SERVER} returned HTTP ${status}.${status === 404 || status === 410 ? " The file expired or was deleted." : ""}`);
+      }
+      if (request.downloadArtifact) {
+        if (!this.options.enabled("github")) throw new ForgeReadError("provider_disabled", "GitHub was disabled before the artifact was saved.");
+        request.onStatus?.(response.status);
+        return await saveForgeArtifact(response, request.downloadArtifact, deadline.signal, deadline.progress);
+      }
+      request.onStatus?.(response.status);
+      return (await readForgeBody(response, FORGE_LOG_MAX_BYTES, (size) => {
+        bytes = size;
+        deadline.progress();
+      })).toString("utf8");
     } catch (error) {
-      if (signal?.aborted) throw new ForgeReadError("cancelled", "Forge read cancelled.");
-      if (error instanceof ForgeRequestQueueFull) throw new ForgeReadError("busy", error.message);
-      throw error;
+      if (signal?.aborted) throw error;
+      const failure = deadline.expired ?? (error instanceof ForgeReadError ? error : new ForgeReadError("provider_error",
+        describeForgeTransportFailure(error, FORGE_DOWNLOAD_SERVER)?.message ?? `The download from ${FORGE_DOWNLOAD_SERVER} failed unexpectedly.`));
+      const causeCode = transportErrorCode(error);
+      (this.options.logger ?? forgeCiLog).warn("forge download failed", {
+        path: redactForgeLog(request.path).slice(0, 160), code: failure.code, error: failure.message,
+        ...(causeCode ? { causeCode } : {}), ...(request.downloadArtifact ? {} : { receivedBytes: bytes }), elapsedMs: Date.now() - startedAt,
+      });
+      throw failure;
+    } finally {
+      deadline.dispose();
     }
   }
 
@@ -941,6 +965,8 @@ export class ForgeCiClient {
     if (enterpriseCi && host !== "github.com") {
       const login = getDesktopSettingsService().resolveGithubEnterpriseAccount(host);
       const token = await readEnterpriseGithubToken(command, host, login);
+      // gh may have been replaced or removed since it was found.
+      if (!token) this.ghCommand = undefined;
       if (getDesktopSettingsService().resolveGithubEnterpriseAccount(host) !== login) {
         throw new ForgeReadError("unauthenticated", "The GitHub account changed before the request started. Check again.");
       }
@@ -950,7 +976,7 @@ export class ForgeCiClient {
       return token;
     }
     const token = await readGithubAuthToken(command, host);
-    // gh may have been replaced or removed since it was found.
+    // As above: gh may have been replaced or removed since it was found.
     if (!token) this.ghCommand = undefined;
     return token;
   }
