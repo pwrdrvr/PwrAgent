@@ -9,7 +9,7 @@ import {
 import { SchemaError } from "@pwragent/shared/contracts/pwf3-schema";
 import { tuple } from "../../pwf3-navigation/wire";
 import { decodeCbor, encodeBytes } from "../../pwf3/cbor-values";
-import { choices } from "./pwf3-admission-corpus";
+import { choices, navigationCases } from "./pwf3-admission-corpus";
 
 const baseline: Record<string, string[]> = JSON.parse(
   readFileSync(new URL("../../../test-vectors/pwf3-conditional-v1.json", import.meta.url), "utf8"),
@@ -271,22 +271,10 @@ it("requires steering admission even when a turn also supplies phone images", ()
 });
 
 it("pins negotiated navigation replies and the stream selected by collection subscriptions", () => {
-  const roots = tuple(2, tuple("roots"));
-  const inventory = tuple(1, tuple("lens", "summary", tuple("inventory")));
-  const subscription = (scope: DetCbor) => tuple(1, "collection", scope, tuple(1, 0));
-  function versions(method: string, request: DetCbor, floor: number) {
-    return [floor - 1, floor].map(version => hash(resolve(method, encodeBytes(request), version)));
-  }
-  expect({
-    directory: versions("directory", tuple("visible"), 2),
-    peers: versions("collection.read", tuple(13, tuple("visible")), 2),
-    inventory: versions("collection.read", inventory, 3),
-    projects: versions("collection.read", roots, 5),
-    launch: versions("collection.read", tuple(2, tuple("roots", true)), 5),
-    todos: versions("collection.read", tuple(11, tuple("feed", "connect")), 5),
-    inventoryStream: versions("events.subscribe", subscription(inventory), 3),
-    projectStream: versions("events.subscribe", subscription(roots), 5),
-  }).toEqual({
+  const resolutions = Object.entries(navigationCases).map(([name, [method, request, floor]]) => [
+    name, [floor - 1, floor].map(version => hash(resolve(method, encodeBytes(request), version))),
+  ]);
+  expect(Object.fromEntries(resolutions)).toEqual({
     directory: ["weHC1d+XDcH9Lc44jSY6d29X7KCes7sII+uDTvwVIjA=", "tGRb4MxBI1NHrJh/15Ra3ZzXp8JK6EBuxP97mJKwsiw="],
     peers: ["oW/wucb+R82CNdL/ip0CesD1MJVXaGZQBZUmdjKk/2U=", "UmpoJWkEta5zA8LGcx1ds16i7yTpr2SiVW/9TdGKfto="],
     inventory: ["C3duEHfcYg7ueJLk/5/S9AX95sgBkaYtwcj2GgMD3TY=", "TRBCbWkLLXEkR6HHWLJ9fyb/NOGAHSQZWVIOrINOpI4="],

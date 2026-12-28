@@ -5,7 +5,7 @@ import {
   type DetCbor, Pwf3ProfileId, pwf3ProfileHistory, pwf3ProfileLegs,
 } from "@pwragent/shared/contracts/pwf3";
 import {
-  authorizePwf3Operation, connectCallVersion, CORE_NATIVE, describePwf3Operation, getPwf3Operation, PeerRole,
+  authorizePwf3Operation, connectCallVersion, CORE_NATIVE, describePwf3Operation, getPwf3Operation, type Operation, PeerRole,
   pwf3Operations, validatePwf3Request, validatePwf3Response, validatePwf3StreamItem,
 } from "@pwragent/shared/contracts/pwf3-registry";
 import { compatibleDesktopEntry, desktopEntry } from "@pwragent/shared/contracts/pwf3-navigation-fields";
@@ -14,7 +14,8 @@ import { sample } from "@pwragent/shared/contracts/__tests__/pwf3-minimal-reques
 import { tuple } from "../../pwf3-navigation/wire";
 import { decodeCbor, encodeBytes } from "../../pwf3/cbor-values";
 import { fingerprints } from "@pwragent/shared/contracts/__tests__/pwf3-fingerprints";
-import { checkIntegration, type Contract } from "./pwf3-profile-check";
+import { navigationCases } from "./pwf3-admission-corpus";
+import { checkIntegration, type Contract, requestGate } from "./pwf3-profile-check";
 
 const conditional: Record<string, string[]> = JSON.parse(
   readFileSync(new URL("../../../test-vectors/pwf3-conditional-v1.json", import.meta.url), "utf8"),
@@ -133,7 +134,7 @@ it("binds retained slots, activity and refusal events to the exact offer", () =>
   }
 });
 
-it("projects the same cached desktop row at THREADS_CORE 18 and 19", () => {
+function scheduledReturn() {
   const fields = {
     titleSource: "explicit" as const, inbox: { inInbox: false }, linkedDirectories: [], rowRevision: "r",
     ordinaryChildCount: 0, nativeSubAgentGroupPresent: false, queueCount: 0, queueState: "ready" as const,
@@ -141,9 +142,38 @@ it("projects the same cached desktop row at THREADS_CORE 18 and 19", () => {
   const row = encodeValue(desktopEntry, { fields: {
     ...fields, scheduledReturn: { at: 960000, recurring: false, waiting: true },
   }, orderKey: "a" });
-  expect(wire(compatibleDesktopEntry(row, 18))).toBe(wire(encodeValue(desktopEntry, { fields, orderKey: "a" })));
-  expect(wire(compatibleDesktopEntry(row, 19))).toBe(wire(row));
+  const request = tuple(1, tuple("lens", "full", tuple("x")));
+  function page(entry: DetCbor) {
+    const item = tuple("t", undefined, "t", "title", 0, 1, 0, 1, undefined, 0, 0, 0,
+      undefined, 0, undefined, new Uint8Array(16), "codex", entry);
+    return tuple(3, new Uint8Array(32), tuple(1, 2), new Uint8Array(32), new Uint8Array(16), [item]);
+  }
+  return {
+    request, row, page, ordinary: encodeValue(desktopEntry, { fields, orderKey: "a" }),
+    previousReply: page(compatibleDesktopEntry(row, 18)),
+    reply: page(compatibleDesktopEntry(row, 19)),
+  };
+}
+
+it("accepts the same full list read and projects the cached row at THREADS_CORE 18 and 19", () => {
+  const output = scheduledReturn();
+  const request = decode(wire(output.request));
+  for (const [version, reply] of [[18, output.previousReply], [19, output.reply]] as const) {
+    expect(authorizePwf3Operation(PeerRole.client, {
+      profiles: new Map([[1, 2], [2, version]]), coreFeatureBits: CORE_NATIVE,
+    }, 1n, "collection.read", request)).toBeUndefined();
+    validatePwf3Response("collection.read", request, decode(wire(reply)));
+    expect(wire(reply)).toBe(wire(output.page(version === 18 ? output.ordinary : output.row)));
+  }
 });
+
+function nameOf(op: Operation) {
+  return op.variant === undefined ? op.method : op.method + "/" + op.variant;
+}
+
+function fingerprint(value: unknown) {
+  return createHash("sha256").update(JSON.stringify(value)).digest("base64");
+}
 
 // One row per actual operation and resolution. Request identities survive
 // insertions or reordering in the discovery fixture. No cross product of
@@ -159,32 +189,45 @@ function contract(): Contract {
       revisions[key] = { profile, legs: pwf3ProfileLegs[scope], requires };
     }
   }
+  const routes: Contract["routes"] = {};
+  function gate(selected: Operation) {
+    const a = describePwf3Operation(selected).admission;
+    const floors = [[a.profile, a.minimum], ...a.additional].map(([id, version]) => id + "@" + version);
+    for (const floor of floors) if (!revisions[floor]) throw Error(nameOf(selected) + " unknown floor " + floor);
+    return floors.join("+") + " roles=" + a.from.join(",") + "->" + a.to.join(",")
+      + " features=" + a.features + " grants=" + a.grants
+      + (a.connectIngress ? " verified" : "") + (a.connectOwner ? " owner" : "");
+  }
+  function record(op: Operation, encoded: string, navigation?: number) {
+    const request = decode(encoded);
+    const selected = op.resolve(request, navigation);
+    const phone = connectCallVersion(op.method, request);
+    let key = requestGate(nameOf(op), encoded);
+    let decision = gate(selected) + (phone ? " phone=" + phone : "");
+    if (navigation !== undefined) {
+      key += " navigation=" + navigation;
+      decision += " response=" + fingerprint(selected.responseSchema.describe());
+      if (selected.streamItemSchema) decision += " stream=" + fingerprint(selected.streamItemSchema.describe());
+    }
+    gates[key] = decision;
+  }
   for (const op of pwf3Operations) {
-    const { method, variant } = op;
-    const name = variant === undefined ? method : method + "/" + variant;
+    const name = nameOf(op);
     const group = conditional[name];
     if (group) shapes[name] += " " + group[0];
-    function gate(selected: typeof op) {
-      const a = describePwf3Operation(selected).admission;
-      const floors = [[a.profile, a.minimum], ...a.additional].map(([id, version]) => id + "@" + version);
-      for (const floor of floors) if (!revisions[floor]) throw Error(name + " unknown floor " + floor);
-      return floors.join("+") + " roles=" + a.from.join(",") + "->" + a.to.join(",")
-        + " features=" + a.features + " grants=" + a.grants
-        + (a.connectIngress ? " verified" : "") + (a.connectOwner ? " owner" : "");
-    }
-    gates[name] = gate(op) + (op.phoneRoute ? " routes=" + JSON.stringify(op.phoneRoute) : "");
+    gates[name] = gate(op);
+    if (op.phoneRoute) routes[name] = op.phoneRoute;
     const minimum = wire(sample(op.requestSchema.describe()));
-    for (const encoded of new Set([minimum, ...(group?.slice(1) ?? [])])) {
-      const request = decode(encoded);
-      const phoneVersion = connectCallVersion(method, request);
-      const bytes = Buffer.from(encoded, "base64");
-      const id = bytes.length + "B " + createHash("sha256").update(bytes).digest("base64");
-      gates[name + " " + id] = gate(op.resolve(request)) + (phoneVersion ? " phone=" + phoneVersion : "");
-    }
+    for (const encoded of new Set([minimum, ...(group?.slice(1) ?? [])])) record(op, encoded);
+  }
+  for (const [method, request, floor] of Object.values(navigationCases)) {
+    const op = getPwf3Operation(method)!.resolve(request);
+    for (const version of [floor - 1, floor]) record(op, wire(request), version);
   }
   for (const w of witnesses) {
     const op = getPwf3Operation(w.method)!.resolve(w.request);
-    const operation = op.variant === undefined ? w.method : w.method + "/" + op.variant;
+    const operation = nameOf(op);
+    record(op, wire(w.request));
     const key = w.profile + "@" + w.floor + " " + w.change + " " + operation + " " + encodeBytes(w.request).length + "B";
     if (examples[key]) throw Error("Duplicate " + key);
     examples[key] = {
@@ -192,7 +235,14 @@ function contract(): Contract {
       request: wire(w.request), reply: wire(w.reply), ...(w.stream && { stream: wire(w.stream) }),
     };
   }
-  return { revisions, witnesses: examples, gates, shapes };
+  const output = scheduledReturn();
+  const operation = getPwf3Operation("collection.read", 1)!;
+  record(operation, wire(output.request));
+  examples["2@19 scheduledReturn collection.read/1"] = {
+    operation: nameOf(operation), below: 0, grant: "1", request: wire(output.request),
+    previousReply: wire(output.previousReply), reply: wire(output.reply),
+  };
+  return { revisions, witnesses: examples, gates, shapes, routes };
 }
 
 it("preserves the tested merge parent's published meanings and bytes", () => {
@@ -204,7 +254,7 @@ it("preserves the tested merge parent's published meanings and bytes", () => {
     });
     writeFileSync(fixture, "{\n" + rows.join(",\n") + "\n}\n");
   }
-  const approved = JSON.parse(readFileSync(fixture, "utf8"));
+  const approved = approvedContract();
   const base = process.env.PWF3_TARGET_CONTRACT;
   const target = base ? JSON.parse(readFileSync(base, "utf8")) : approved;
   expect(checkIntegration(target, next)).toEqual([]);
@@ -214,8 +264,11 @@ it("preserves the tested merge parent's published meanings and bytes", () => {
 it("rejects independently green siblings that repurpose 18 or skip its admission on integration", () => {
   // Use the shipped CBOR, but deliberately put the preview change in the
   // wrong namespace on the second branch, as in the original collision.
-  const actual: Contract = JSON.parse(readFileSync(fixture, "utf8"));
-  const parent: Contract = { revisions: {}, gates: {}, shapes: {}, witnesses: {} };
+  const actual = approvedContract();
+  const parent: Contract = { revisions: {}, gates: {}, shapes: {}, witnesses: {}, routes: {} };
+  for (const w of Object.values(actual.witnesses)) {
+    if (w.below === 0) parent.gates[requestGate(w.operation, w.request)] = "ordinary";
+  }
   for (const [key, row] of Object.entries(actual.revisions)) {
     if (key !== "2@18" && key !== "2@19" && key !== "11@4") parent.revisions[key] = row;
   }
@@ -227,7 +280,7 @@ it("rejects independently green siblings that repurpose 18 or skip its admission
       if (!key.startsWith(original + " ")) continue;
       result.witnesses[key.replace(original, proposed)] = w;
       result.shapes[w.operation] = actual.shapes[w.operation];
-      const id = w.operation + " " + Buffer.from(w.request, "base64").length + "B";
+      const id = requestGate(w.operation, w.request);
       result.gates[id] = w.below ? proposed : "ordinary";
     }
     return result;
@@ -242,8 +295,95 @@ it("rejects independently green siblings that repurpose 18 or skip its admission
   expect(checkIntegration(a, combined)).toEqual([]);
   // A locally refreshed snapshot still has to satisfy the parent's gate.
   // Truthiness instead of presence admits just the empty base at v5.
-  const empty = "domain.read/navigation.workspace 84B";
+  const empty = requestGate("domain.read/navigation.workspace", wire(pins("")));
   combined.gates[empty] = "2@5";
   expect(checkIntegration(combined, combined)).toEqual([]);
   expect(checkIntegration(a, combined)).toEqual(['gates ' + empty + ': "2@18" -> "2@5"']);
+});
+
+function approvedContract(): Contract {
+  return JSON.parse(readFileSync(fixture, "utf8"));
+}
+
+function beforeRevision(next: Contract, floor: string) {
+  const prior = structuredClone(next);
+  delete prior.revisions[floor];
+  for (const key of Object.keys(prior.witnesses)) {
+    if (key.startsWith(floor + " ")) delete prior.witnesses[key];
+  }
+  return prior;
+}
+
+it("does not let a TCP 4 subscription license another command gate at a published floor", () => {
+  const next = approvedContract();
+  const prior = beforeRevision(next, "11@4");
+  const marked = requestGate("events.subscribe/command", wire(links(true)[2].request));
+  delete prior.gates[marked];
+  expect(checkIntegration(prior, next)).toEqual([]);
+  const ordinary = links(false)[2];
+  const lookup = tuple("tcp.declareLink", "x", "other", tuple("x", "x"));
+  const unrelated = requestGate("events.subscribe/command", wire(tuple(0, "command", lookup, tuple(0, 0))));
+  next.gates[unrelated] = next.gates[requestGate("events.subscribe/command", wire(ordinary.request))];
+  expect(checkIntegration(prior, next)).toContain("unversioned gate " + unrelated);
+  delete next.gates[unrelated];
+  next.gates[marked] = next.gates[marked].replace("11@4", "11@3");
+  expect(checkIntegration(prior, next)).toContain("unversioned gate " + marked);
+});
+
+it("pins negotiated grants, replies and subscription items on each side of NAVIGATION floors", () => {
+  const next = approvedContract();
+  const negotiated = Object.keys(next.gates).filter(key => key.includes(" navigation="));
+  expect(negotiated).toHaveLength(16);
+  const prior = structuredClone(next);
+  for (const [name, field] of [
+    ["collection.read/2", "grants"], ["collection.read/11", "response"], ["events.subscribe/collection", "stream"],
+  ]) {
+    const key = negotiated.find(k => k.startsWith(name + " ") && k.endsWith(" navigation=5"))!;
+    expect(next.gates[key]).toContain(field + "=");
+    next.gates[key] = next.gates[key].replace(field + "=", field + "=changed");
+    expect(checkIntegration(prior, next)).toContainEqual(expect.stringContaining("gates " + key));
+    next.gates[key] = prior.gates[key];
+  }
+});
+
+it("accepts an output-only revision and protects both encodings from later changes", () => {
+  const next = approvedContract();
+  const prior = beforeRevision(next, "2@19");
+  expect(checkIntegration(prior, next)).toEqual([]);
+  const key = Object.keys(next.witnesses).find(k => k.startsWith("2@19 "))!;
+  const output = next.witnesses[key];
+  expect(output.previousReply).toBeTruthy();
+  expect(output.previousReply).not.toBe(output.reply);
+  const unchanged = structuredClone(next);
+  unchanged.witnesses[key].previousReply = output.reply;
+  expect(checkIntegration(prior, unchanged)).toContain("missing wire witness for 2@19 scheduledReturn");
+  for (const field of ["previousReply", "reply"] as const) {
+    const changed = structuredClone(next);
+    changed.witnesses[key][field] = wire(tuple("changed"));
+    expect(checkIntegration(next, changed)).toContainEqual(expect.stringContaining("witnesses " + key));
+  }
+});
+
+it("allows new CONNECT routing rules only for the exact witnessed selectors", () => {
+  const next = approvedContract();
+  const method = "thread.history";
+  for (const floor of ["13@15", "13@16"]) {
+    delete next.revisions[floor];
+    for (const key of Object.keys(next.witnesses)) if (key.startsWith(floor + " ")) delete next.witnesses[key];
+  }
+  const prior = beforeRevision(next, "13@14");
+  const route = next.routes[method];
+  prior.routes[method] = { cases: route.cases.filter(rule => rule.version < 14) };
+  for (const key of Object.keys(prior.gates)) {
+    if (key.startsWith(method + " ") && prior.gates[key].includes("phone=14")) delete prior.gates[key];
+  }
+  expect(checkIntegration(prior, next)).toEqual([]);
+  next.routes[method] = { cases: [{ version: 14, has: 12 }, ...route.cases] };
+  expect(checkIntegration(prior, next)).toContainEqual(expect.stringContaining("unwitnessed route"));
+  next.routes[method] = { cases: [...route.cases].reverse() };
+  expect(checkIntegration(prior, next)).toContain("lost or reordered route " + method);
+  next.routes[method] = route;
+  const oldKey = requestGate(method, wire(pictures));
+  next.gates[oldKey] = next.gates[oldKey].replace("phone=13", "phone=14");
+  expect(checkIntegration(prior, next)).toContainEqual(expect.stringContaining("gates " + oldKey));
 });

@@ -22,8 +22,11 @@ does not change branch protection, grant policy or the carrier.
    [wire witnesses](../packages/federation/src/pwf3-transport/__tests__/pwf3-revisions.test.ts)
    for each new requirement. Include correlated fields, an ordinary control,
    exact encoded replies and any stream events. Check the floor, one below,
-   missing grants and invalid inputs. For output-only changes compare the
-   actual encoders at both versions. Discovery alone cannot prove coverage.
+   missing grants and invalid inputs. Match each new conditional gate to the
+   exact encoded request and revision. An ordinary control must repeat a
+   published decision for the same operation. For output-only changes, keep
+   the request fixed and record both encoded replies in `previousReply` and
+   `reply`. Verify the older projection separately.
 3. With a local CPU checkout, generate the candidate ledger and compare it
    with the local target used for integration.
 
@@ -35,7 +38,10 @@ does not change branch protection, grant policy or the carrier.
 4. Review [the diff](../packages/federation/test-vectors/pwf3-revisions.json).
    `id@version` identifies a revision. The witness rows contain base64 CBOR.
    Gate rows name the operation, request size and SHA-256, required profiles,
-   caller and responder roles, features, grants and phone routing. Shape rows
+   caller and responder roles, features, grants and phone routing. Negotiated
+   navigation rows also pin the selected reply and stream schemas. Keep old
+   route rules in order. Each inserted rule needs a CONNECT witness that
+   selects it first and resolves to its advertised version. Shape rows
    pin the static and conditional fingerprints. An extended descriptor needs
    an explicit new witness for the affected operation. Check that the
    extension preserves older bytes. A digest cannot establish that by itself.
