@@ -1,0 +1,324 @@
+// Opt-in experiment, bundled with the real runtime and storage. No network port.
+import assert from "node:assert/strict";
+import { fork } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { FactoryReviewCoverageRuntime } from "../../apps/desktop/src/main/factory/factory-review-coverage-runtime";
+import { StateDb } from "../../packages/sqlite-storage/src/state-db";
+import { SqliteFactoryReviewCoverageStore } from "../../packages/sqlite-storage/src/factory-review-coverage-store";
+import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../../packages/sqlite-storage/src/sqlite-write-metrics";
+
+const file = "apps/desktop/src/main/factory/factory-board-loader.ts";
+const request = {
+  prKey: "test/repo#1", projectDir: "/example", currentHead: "b".repeat(40),
+  anchor: { reviewId: "r", reviewedHead: "a".repeat(40), settled: true, openFindings: 0, createdAt: 1, findings: [] },
+  threads: [], waitForModel: true,
+};
+
+// Experiment only. Every process owns a separate WAL connection.
+const leaseMs = 30_000;
+const capacity = 64;
+const pending = { verdict: "needs_review", reasonCode: "decision_model_pending" };
+const schema = `CREATE TABLE probe_claims (
+  key BLOB PRIMARY KEY, token BLOB NOT NULL, issued INTEGER NOT NULL
+) WITHOUT ROWID`;
+
+function acquire(db, store, pr, cacheKey, time) {
+  const key = createHash("sha256").update(JSON.stringify([pr, cacheKey])).digest();
+  const token = randomBytes(16);
+  const lookup = db.prepare("SELECT issued FROM probe_claims WHERE key = ?");
+  function occupied(now) {
+    const live = lookup.get(key);
+    return live && live.issued <= now && live.issued > now - leaseMs;
+  }
+  if (occupied(time())) return {};
+  return db.transaction(() => {
+    // Recheck after taking the writer slot. A peer may have finished since preflight.
+    const winner = store.read(pr, cacheKey);
+    if (winner) return { winner };
+    const now = time();
+    if (occupied(now)) return {};
+    if (db.prepare("SELECT 1 FROM probe_claims WHERE issued <= ? OR issued > ?").get(now - leaseMs, now)) {
+      db.prepare("DELETE FROM probe_claims WHERE issued <= ? OR issued > ?").run(now - leaseMs, now);
+    }
+    if (db.prepare("SELECT count(*) AS n FROM probe_claims").get().n >= capacity) return {};
+    db.prepare("INSERT INTO probe_claims VALUES (?, ?, ?)").run(key, token, now);
+    return { key, token };
+  }).immediate();
+}
+
+function publish(db, store, claim, pr, cacheKey, row, time) {
+  return db.transaction(() => {
+    const now = time();
+    const own = db.prepare(`SELECT 1 FROM probe_claims
+      WHERE key = ? AND token = ? AND issued <= ? AND issued > ?`)
+      .get(claim.key, claim.token, now, now - leaseMs);
+    if (own && row) {
+      assert.equal(row.prKey, pr);
+      assert.equal(row.cacheKey, cacheKey);
+      store.record(row);
+      db.prepare("DELETE FROM probe_claims WHERE key = ? AND token = ?").run(claim.key, claim.token);
+    }
+    return store.read(pr, cacheKey) ?? pending;
+  }).immediate();
+}
+
+// Isolate the spike from production code. A read-only preflight exposes the
+// exact runtime key through the real lookup. Only the claim holder can run a
+// second (writable) evaluation. Buffer its candidate and discard the private
+// runtime so even a resumed, fenced-out caller only sees durable evidence.
+async function evaluate(db, store, ports, op, time) {
+  const req = { ...request, ...op.request };
+  if (op.baseline || req.readOnly) {
+    return new FactoryReviewCoverageRuntime({ ...ports, verdicts: store }).evaluate(req);
+  }
+  let key;
+  let candidate;
+  const runtime = new FactoryReviewCoverageRuntime({
+    ...ports,
+    verdicts: {
+      read(pr, cacheKey) {
+        key = cacheKey;
+        return store.read(pr, cacheKey);
+      },
+      record(row) {
+        candidate = row;
+        return true;
+      },
+    },
+  });
+  const initial = await runtime.evaluate({ ...req, readOnly: true });
+  if (!key || initial.reasonCode !== pending.reasonCode || req.agentRunning) return initial;
+  const claim = acquire(db, store, req.prKey, key, time);
+  if (!claim.token) return claim.winner ?? pending;
+  await runtime.evaluate(req);
+  return publish(db, store, claim, req.prKey, key, candidate, time);
+}
+
+function owner(filename) {
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const db = StateDb.open(filename);
+  const store = new SqliteFactoryReviewCoverageStore(db);
+  let answer;
+  let now;
+  process.once("disconnect", () => {
+    db.close();
+    process.exit(0);
+  });
+  process.on("message", async (op) => {
+    now = op.now ?? ("finish" in op ? now : 100_000);
+    if ("finish" in op) return answer.resolve(op.finish);
+    const { result, writes } = await measureSqliteWrites(async () => {
+      const ports = {
+        now: () => now,
+        operatorRequiresExactHead: () => Boolean(op.strict),
+        readDelta: async () => ({
+          files: [{ path: file, added: 12, deleted: 3 }],
+          reviewedFootprint: [file], mergeBase: "e".repeat(40), interdiff: [],
+        }),
+        readPostReviewTurns: async () => op.turns ?? [],
+        resolveDecisionPort: async () => ({
+          label: "in-memory",
+          async ask(input) {
+            answer = Promise.withResolvers();
+            process.send({ ask: input });
+            const matches = await answer.promise;
+            if (matches === "fail") throw new Error("simulated unavailable model");
+            return {
+              coverage: "covered", dominant_change: "review_finding_fix",
+              residual_risk: "medium", narrative_matches_diff: matches,
+            };
+          },
+        }),
+      };
+      return evaluate(db.raw, store, ports, op, () => now);
+    });
+    process.send({ result, commits: writes.commits, statements: writes.statements, rows: writes.rowsChanged });
+  });
+  process.send({ ready: true, pid: process.pid });
+}
+
+async function send(peer, command) {
+  const reply = once(peer, "message", { signal: AbortSignal.timeout(10_000) });
+  peer.send(command);
+  return (await reply)[0];
+}
+
+function noWrite(reply, reason) {
+  assert.equal(reply.result?.reasonCode, reason);
+  assert.equal(reply.commits, 0);
+  assert.equal(reply.statements, 0);
+}
+
+async function race(peers, db, filename, baseline) {
+  const prKey = "test/race#" + peers.length + (baseline ? "-base" : "-claim");
+  db.raw.pragma("wal_checkpoint(TRUNCATE)");
+  const replies = await Promise.all(peers.map((p) => send(p, { baseline, request: { prKey } })));
+  const asks = replies.filter((r) => r.ask);
+  assert.equal(asks.length, baseline && !process.argv.includes("--red") ? peers.length : 1,
+    "one model call per simultaneous cold decision");
+  for (const { ask } of asks) assert.deepEqual(ask, asks[0].ask);
+  const first = replies.findIndex((r) => r.ask);
+  const done = [];
+  for (const [i, reply] of replies.entries()) {
+    if (!reply.ask) noWrite(reply, pending.reasonCode);
+    if (reply.ask) {
+      // The first answer covers, any duplicate disagrees. Readers must converge.
+      const result = await send(peers[i], { finish: i === first });
+      assert.equal(result.result.verdict, "covered");
+      done.push(result);
+    } else {
+      done.push(reply);
+    }
+  }
+  const total = (k) => done.reduce((n, r) => n + r[k], 0);
+  assert.equal(total("commits"), baseline ? 1 : 2);
+  assert.equal(total("statements"), baseline ? 1 : 3);
+  assert.equal(total("rows"), baseline ? 1 : 3);
+  for (const peer of peers) {
+    noWrite(await send(peer, { baseline, request: { prKey, readOnly: true } }), "decision_model_covered");
+  }
+  console.log(baseline ? "baseline" : "claim", peers.length, "owners", asks.length, "asks",
+    total("commits"), "commits", total("rows"), "rows", statSync(filename + "-wal").size, "WAL bytes");
+}
+
+async function boundaries([first, other, reader], db) {
+  const start = 100_000;
+  const op = { now: start };
+  assert.ok((await send(first, op)).ask);
+  noWrite(await send(reader, { request: { readOnly: true } }), pending.reasonCode);
+  noWrite(await send(other, { ...op, turns: [{ request: "Check CI", outcome: "CI passed" }] }), pending.reasonCode);
+  const strict = await send(reader, { strict: true });
+  assert.equal(strict.result.verdict, "needs_review");
+  assert.notEqual(strict.result.reasonCode, pending.reasonCode);
+  assert.equal(strict.commits, 0);
+
+  // Same key, new generation. A paused process cannot publish or clear its successor.
+  const takeover = { now: start + leaseMs };
+  assert.ok((await send(other, takeover)).ask);
+  const late = await send(first, { finish: true, now: takeover.now });
+  assert.equal(late.result.reasonCode, pending.reasonCode);
+  assert.equal(late.commits, 1); // Its original claim only.
+  noWrite(await send(reader, { request: { readOnly: true } }), pending.reasonCode);
+  noWrite(await send(reader, takeover), pending.reasonCode);
+  assert.equal((await send(other, { finish: false })).result.reasonCode, "decision_model_rejected");
+  noWrite(await send(reader, { request: { readOnly: true } }), "decision_model_rejected");
+
+  // Different evidence at one head must proceed while the old model is blocked.
+  const request = { prKey: "test/new#2" };
+  const fix = { request, now: start + 2, turns: [{ request: "Fix the guard", outcome: "Changed the condition" }] };
+  assert.ok((await send(first, { request })).ask);
+  // A new head can proceed while the original call is still blocked.
+  const head = { request: { ...request, currentHead: "c".repeat(40) }, now: start + 1 };
+  assert.ok((await send(reader, head)).ask);
+  assert.equal((await send(reader, { finish: true })).result.verdict, "covered");
+  assert.ok((await send(other, fix)).ask);
+  assert.equal((await send(other, { finish: false })).result.verdict, "needs_review");
+  assert.equal((await send(first, { finish: true })).result.reasonCode, pending.reasonCode);
+  noWrite(await send(reader, { ...fix, request: { ...request, readOnly: true } }), "decision_model_rejected");
+
+  // Kill the owner at the external call boundary. No cleanup can execute.
+  const crash = { ...op, request: { prKey: "test/crash#3" } };
+  assert.ok((await send(first, crash)).ask);
+  const exited = once(first, "exit");
+  first.kill("SIGKILL");
+  await exited;
+  noWrite(await send(other, { ...crash, now: start + leaseMs - 1 }), pending.reasonCode);
+  assert.ok((await send(other, { ...crash, ...takeover })).ask);
+  assert.equal((await send(other, { finish: true })).result.verdict, "covered");
+  assert.equal(db.raw.prepare("SELECT count(*) AS n FROM probe_claims").get().n, 0);
+  console.log("PASS fleet, strict, status, expiry, fencing, changed evidence, process death");
+}
+
+async function limits([a, b], db) {
+  const target = { request: { prKey: "test/limits#1" }, now: 100_000 };
+  const store = new SqliteFactoryReviewCoverageStore(db);
+  const count = () => db.raw.prepare("SELECT count(*) AS n FROM probe_claims").get().n;
+  for (let i = 0; i < capacity; i++) {
+    assert.ok(acquire(db.raw, store, "test/cap", String(i), () => target.now).token);
+  }
+  noWrite(await send(a, target), pending.reasonCode);
+  assert.equal(count(), capacity);
+  // A backwards clock jump makes future grants invalid. Reclaim in one batch.
+  assert.ok((await send(a, { ...target, now: target.now - 1 })).ask);
+  assert.equal(count(), 1);
+  const failure = await send(a, { finish: "fail" });
+  assert.equal(failure.result.verdict, "needs_review");
+  assert.equal(failure.commits, 1);
+  noWrite(await send(b, target), pending.reasonCode);
+  const retry = { ...target, now: target.now + leaseMs };
+  assert.ok((await send(b, retry)).ask);
+  assert.equal((await send(b, { finish: true })).result.verdict, "covered");
+  assert.equal(count(), 0);
+  noWrite(await send(a, target), "decision_model_covered");
+  db.raw.exec("BEGIN IMMEDIATE");
+  try {
+    // A fresh fleet reader can see committed data even with a separate writer.
+    noWrite(await send(a, { request: { ...target.request, readOnly: true } }), "decision_model_covered");
+    const strict = await send(a, { ...target, strict: true });
+    assert.equal(strict.result.verdict, "needs_review");
+    assert.equal(strict.statements, 0);
+  } finally {
+    db.raw.exec("ROLLBACK");
+  }
+  console.log("PASS capacity, clock rollback, provider failure, warm strict and concurrent WAL reads");
+}
+
+function rollback(db) {
+  const store = new SqliteFactoryReviewCoverageStore(db);
+  const time = () => 100_000;
+  const pr = "test/rollback#1";
+  const key = "synthetic";
+  const row = {
+    prKey: pr, cacheKey: key, headOid: request.currentHead, judgedAt: time(),
+    verdict: "needs_review", reasonCode: "decision_model_rejected", reason: "test",
+  };
+  const claim = acquire(db.raw, store, pr, key, time);
+  db.raw.exec(`CREATE TEMP TRIGGER fail_cleanup BEFORE DELETE ON probe_claims
+    BEGIN SELECT RAISE(ABORT, 'injected failure'); END`);
+  assert.throws(() => publish(db.raw, store, claim, pr, key, row, time), /injected failure/);
+  db.raw.exec("DROP TRIGGER fail_cleanup");
+  assert.equal(store.read(pr, key), undefined);
+  assert.equal(acquire(db.raw, store, pr, key, time).token, undefined);
+  assert.deepEqual(publish(db.raw, store, claim, pr, key, row, time), row);
+  assert.deepEqual(acquire(db.raw, store, pr, key, time).winner, row);
+  console.log("PASS publication rollback, atomic retry and acquisition recheck");
+}
+
+async function run() {
+  const dir = mkdtempSync(join(tmpdir(), "review-race-"));
+  const filename = join(dir, "state.db");
+  const db = StateDb.open(filename);
+  const peers = [];
+  try {
+    db.raw.exec(schema);
+    for (let i = 0; i < 4; i++) {
+      const peer = fork(process.argv[1], [filename]);
+      peers.push(peer);
+      const [ready] = await once(peer, "message", { signal: AbortSignal.timeout(10_000) });
+      assert.equal(ready.pid, peer.pid);
+    }
+    for (const count of [1, 2, 4]) {
+      for (const baseline of [true, false]) await race(peers.slice(0, count), db, filename, baseline);
+    }
+    rollback(db);
+    await limits(peers, db);
+    await boundaries(peers, db);
+  } finally {
+    const live = peers.filter((p) => p.exitCode === null && p.signalCode === null);
+    const exits = live.map((p) => once(p, "exit"));
+    for (const peer of live) if (peer.connected) peer.disconnect();
+    await Promise.all(exits);
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+if (process.send) owner(process.argv[2]);
+else run().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
