@@ -39,7 +39,7 @@ function fingerprint(key: string, requests: string[]) {
 
 it("pins conditional admission and selected reply and stream schemas at application revision 1", () => {
   expect(Object.keys(baseline)).toHaveLength(193);
-  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(659);
+  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(660);
   // Only the route descriptor is new for these published selectors.
   const legacyRoutes = new Map<string, [number, string]>([
     ["domain.read/git.preflight", [3, "ghKpGXWiCqL+L1eOvZSUDbxO6rCrkKahWsVbTXUbNdU="]],
@@ -108,6 +108,10 @@ function* candidates(op: (typeof pwf3Operations)[number]) {
   }
   // An action and its target move together. A single-field walk cannot
   // exercise these dispatches, even when it covers the lookup.
+  if (op.method === "command.dispatch" && op.variant === "turn.start") {
+    yield stagedTurn("queue", false);
+    yield stagedTurn("queue", true);
+  }
   if (op.method === "command.dispatch" && op.variant === "operator.respond") {
     yield tuple("operator.respond", "owner", "req", 1, new Uint8Array(32),
       tuple("owner", "markSeen"), tuple("markSeen", tuple([])));
@@ -154,7 +158,7 @@ function discover() {
 
 it.runIf(process.env.PWF3_ADMISSION_SWEEP === "1")("reproduces the conditional witness set from descriptors", () => {
   const { result, nonMinimal } = discover();
-  expect(nonMinimal).toBe(4365);
+  expect(nonMinimal).toBe(4367);
   expect(result).toEqual(baseline);
 });
 
@@ -232,6 +236,27 @@ it("keeps desktop history at v4 and requires v16 for its earlier revision cursor
   expect(desktop.admission.minimum).toBe(4);
   expect(earlier.admission.minimum).toBe(16);
   expect(hash(earlier)).toBe("nX7Zimpkmc5zvwqxuYQDQFLAFQEKIVp8f5I5++MEVXQ=");
+});
+
+function stagedTurn(policy: "queue" | "reject", join: boolean) {
+  const attachment = tuple("id", new Uint8Array(32), 1, "note", "text/plain", "owner", 30000, "turnInput");
+  const input = tuple("hello", [attachment], policy);
+  if (join) input.set(25, true);
+  return tuple("turn.start", "owner", "request", 123, new Uint8Array(32), tuple("thread", "codex"), input);
+}
+
+it("raises only the queued attachment route without changing earlier desktop admission", () => {
+  const key = "command.dispatch/turn.start";
+  // A published desktop request has a resource and rejects a busy turn.
+  // The verified viewer only stages references with the queue policy.
+  const published = resolve(key, Buffer.from(baseline[key][3], "base64"));
+  const ordinary = resolve(key, encodeBytes(stagedTurn("reject", false)));
+  const queued = resolve(key, encodeBytes(stagedTurn("queue", false)));
+  const joined = resolve(key, encodeBytes(stagedTurn("queue", true)));
+  expect([published.phone, ordinary.phone, queued.phone, joined.phone]).toEqual([5, 5, 17, 17]);
+  expect(ordinary.admission).toEqual(published.admission);
+  expect(queued.admission).toEqual(ordinary.admission);
+  expect(joined.admission).toMatchObject({ grants: "519", connectIngress: true, additional: [[13, 17], [2, 2]] });
 });
 
 it("requires steering admission even when a turn also supplies phone images", () => {

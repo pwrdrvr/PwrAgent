@@ -6,7 +6,9 @@ import { stageTurnInputAttachment, turnInputAttachmentRoot } from "../app-server
 import { connectOwnerPort } from "../federation/connect-owner";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
-import { resourceOperations } from "@pwragent/shared/contracts/pwf3-registry";
+import { prepareCommand } from "@pwragent/federation/pwf3-client/commands";
+import { messageCommand } from "@pwragent/federation/pwf3-client/messages";
+import { resourceOperations, turnCommand } from "@pwragent/shared/contracts/pwf3-registry";
 import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { fields, lookupTurn, prepareTurn, tuple } from "../../../../../packages/federation/relay/viewer";
 import { connectPhone } from "./helpers/connect-phone";
@@ -20,7 +22,7 @@ vi.mock("../app-server/navigation-query-source", () => ({
 
 async function graph(scopes = 527n, withFiles = true, verified = true) {
   const graph = await topology(gatewayId, [ownerIds[0]], () => ({
-    stageFile: connectOwnerPort({} as never, {} as never).stageFile,
+    stageFile: vi.fn(connectOwnerPort({} as never, {} as never).stageFile),
     images: {
       refusal: async () => undefined,
       stage: async (data, mimeType) => {
@@ -263,6 +265,32 @@ it("a stalled phone data stream leaves control, a second stream and cancellation
   expect(owner.submitted).toEqual([]);
 });
 
+it.each([false, true])("keeps staged files usable after refusing desktop busy policy on the phone (routed=%s)", async routed => {
+  await storage();
+  const { phone, owner, gateway } = await graph();
+  const chosen = routed ? owner : gateway;
+  const remote = routed ? owner.id : undefined;
+  const writer = phone.viewer.attachments(remote);
+  const signal = AbortSignal.timeout(5000);
+  const asset = await writer.upload(target, file(318), { signal });
+  const stage = chosen.owner.stageFile;
+  const submit = vi.spyOn(chosen.owner.replies!, "submit");
+  const command = await prepareCommand(messageCommand(
+    { owner: chosen.id, target, requestId: randomUUID(), createdAtMs: BigInt(Date.now()) },
+    { input: "test", resources: [asset.ref] }, { kind: "submit", busy: "reject" },
+  ));
+  const request = fields(encodeValue(turnCommand.dispatch, command));
+  await expect(phone.viewer.read("command.dispatch", request, remote)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(submit).not.toHaveBeenCalled();
+  expect(stage).not.toHaveBeenCalled();
+  await writer.confirm(target, asset, signal);
+  const send = await prepareTurn({ owner: chosen.id, target, requestId: randomUUID(), created: Date.now(), text: "test", assets: [asset] });
+  expect((await send(phone.viewer, remote)).state).toBe("dispatched");
+  expect(stage).toHaveBeenCalledOnce();
+  expect(submit).toHaveBeenCalledOnce();
+  expect((routed ? gateway : owner).submitted).toEqual([]);
+});
+
 it.each([false, true])("rejects an expired, changed or borrowed draft entry before turn admission (routed=%s)", async routed => {
   const { phone, owner, gateway, reads } = await graph();
   const chosen = routed ? owner : gateway;
@@ -271,7 +299,7 @@ it.each([false, true])("rejects an expired, changed or borrowed draft entry befo
   const source = file(318);
   const signal = AbortSignal.timeout(5000);
   const submit = vi.spyOn(chosen.owner.replies!, "submit");
-  const stage = vi.spyOn(chosen.owner, "stageFile");
+  const stage = chosen.owner.stageFile;
   const asset = await writer.upload(target, source, { signal });
   const sameAccess = await connectPhone(gateway, reads, 527n);
   onTestFinished(sameAccess.close);

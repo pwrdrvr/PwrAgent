@@ -2432,7 +2432,7 @@ export const dispatchKeys = /* @__PURE__ */ recordKeys(turnCommand.dispatch,
 export const lookupKeys = /* @__PURE__ */ recordKeys(turnCommand.lookup, "tag", "owner", "requestId", "target");
 const receiptKeys = /* @__PURE__ */ recordKeys(turnCommand.receipt, "requestId", "owner", "payloadHash", "target");
 export const todoReopenField = /* @__PURE__ */ recordKeys(commands["todo.resolve"].input, "reopen").reopen;
-export const turnKeys = /* @__PURE__ */ recordKeys(commands["turn.start"].input, "connectImages", "joinRunning", "resources");
+export const turnKeys = /* @__PURE__ */ recordKeys(commands["turn.start"].input, "connectImages", "joinRunning", "resources", "queuePolicy");
 export const historyKeys = /* @__PURE__ */ recordKeys(history, "images", "working", "pictures", "activity", "steps");
 export const activityField = /* @__PURE__ */ recordKeys(activityHistory, "activity").activity;
 export const stepsField = /* @__PURE__ */ recordKeys(stepHistory, "steps").steps;
@@ -3090,7 +3090,7 @@ function buildRegistry() {
       };
     };
     const inputFloors: PhoneRoute["cases"] = tag === "turn.start" ? [
-      { has: turnKeys.resources, version: Connect.viewer },
+      { has: turnKeys.resources, equals: [[turnKeys.queuePolicy, "queue"]], version: Connect.viewer },
       { has: turnKeys.joinRunning, version: Connect.steer },
       { has: turnKeys.connectImages, version: Connect.images },
     ] : tag === "thread.create" ? [
