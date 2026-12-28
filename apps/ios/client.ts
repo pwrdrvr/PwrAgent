@@ -320,8 +320,13 @@ type NewThreadDraft = {
   /** Redraws the sheet that shows this draft now, with why a Start failed. */
   show?: (problem?: string, stale?: boolean) => void;
 };
-/** The list looks up held replies at most this often, and waits this long for an answer. */
-const settleSpacing = 3000, settleLimit = 5000;
+/**
+ * How the list looks up held replies: rounds after a refresh are this far
+ * apart, one without an answer names its reply after this long, and what is
+ * unconfirmed is asked about again at least this often. A link takes 8 calls
+ * at once, and the list's own reads need most of them.
+ */
+const settleSpacing = 3000, settleLimit = 5000, settleRetry = 60000, settleLanes = 2;
 const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
 const emptyThread = (): NewThreadDraft => ({ text: "", images: new DraftImages() });
@@ -932,10 +937,10 @@ type Owner = {
   updated?: number;
   lastSeen?: number;
   pending?: ReadonlyMap<string, Pending>;
-  /** Request IDs of held replies whose computer was asked, and did not say that it has them. */
-  unconfirmed?: ReadonlySet<string>;
-  /** The list's own lookups of held replies: one round at a time, spaced, and never losing the last ask. */
-  settling?: { busy?: boolean; again?: boolean; at?: number; timer?: ReturnType<typeof setTimeout> };
+  /** Held replies by request ID whose computer was asked and did not confirm them, with how a turn that ran ended. */
+  unconfirmed?: ReadonlyMap<string, "failed" | "cancelled" | undefined>;
+  /** The list's own lookups of held replies on this connection. */
+  settling?: SettleRound;
   viewer?: Viewer;
   viewerGen?: number;
   load?: (cursor?: Cursor) => Promise<void>;
@@ -953,6 +958,12 @@ type Owner = {
   /** End this connection and make a new one now. With the person there, Access may ask them to sign in. */
   redial?: (interactive?: boolean) => void;
   deny?: () => void;
+};
+
+/** One round is out at a time. What asks meanwhile gets the next one. */
+type SettleRound = {
+  busy?: boolean; again?: "now" | "soon"; at?: number; misses: number;
+  timer?: ReturnType<typeof setTimeout>; due?: number;
 };
 
 /**
@@ -2247,50 +2258,74 @@ function openDashboard(returnTo?: ReviewReturn) {
   async function settleReplies(owner: Owner, now = false) {
     const { host, viewer, pending } = owner;
     if (signal.aborted || !viewer || !pending?.size || (viewer.scopes & 7) !== 7 || !detailPane.hidden) return;
-    const round = owner.settling ??= {};
+    const round = owner.settling ??= { misses: 0 };
     if (round.busy) {
-      round.again = true;
+      if (now || !round.again) round.again = now ? "now" : "soon";
       return;
     }
     // A busy list refreshes all the time. The last refresh still gets its check.
     const wait = now || round.at === undefined ? 0 : round.at + settleSpacing - performance.now();
-    if (wait > 0) {
-      round.timer ??= setTimeout(() => {
-        round.timer = undefined;
-        void settleReplies(owner);
-      }, wait);
-      return;
-    }
+    if (wait > 0) return settleLater(owner, round, wait);
     clearTimeout(round.timer);
-    round.timer = undefined;
+    round.timer = round.again = undefined;
     round.busy = true;
-    round.again = false;
     round.at = performance.now();
-    const unconfirmed = new Set<string>(), store = replies(host);
-    try {
-      await Promise.all([...pending.values()].filter(({ id }) => !carrying.has(id)).map(async item => {
-        // No answer in good time counts as none. The next refresh asks again.
-        const asked = (async () => lookupTurn(pendingTurn(host, item))(viewer, item.thread.remote))();
-        const answer = await Promise.race([asked, pause(settleLimit)]).catch(() => undefined);
-        const { state, outcome, queueEntryId } = answer ?? {};
-        if (state === "accepted" && queueEntryId !== undefined) return;
-        const sent = state === "dispatched" || state === "completed" && outcome !== "failed" && outcome !== "cancelled";
-        if (!sent || signal.aborted) return void unconfirmed.add(item.id);
-        // A thread that opened meanwhile settles its own.
-        if (!detailPane.hidden || !store.has(item)) return;
-        try { await store.change(item, "release"); }
-        catch { return void (store.has(item) && unconfirmed.add(item.id)); }
-        if (item.images) void sweepImages(host).catch(() => {});
-        replyCarried?.(item.thread);
-      }));
-    } finally { round.busy = false; }
-    if (signal.aborted) return;
-    if (owner.viewer === viewer) {
-      owner.unconfirmed = unconfirmed;
+    const store = replies(host);
+    const waiting = new Set([...pending.values()].filter(({ id }) => !carrying.has(id)));
+    const ended = new Map<string, "failed" | "cancelled" | undefined>();
+    // The connection can end, and another begin, while an answer is out.
+    const current = () => !signal.aborted && owner.settling === round;
+    const publish = () => {
+      if (!current()) return;
+      owner.unconfirmed = new Map([...[...waiting].map(({ id }) => [id, undefined] as const), ...ended]
+        .filter(([id]) => !carrying.has(id)));
       receiptsDirty = true;
       if (detailPane.hidden) render();
+    };
+    // A slow answer still counts when it comes. Nobody asks again meanwhile.
+    const slow = setTimeout(publish, settleLimit);
+    const items = [...waiting].values();
+    const lane = async () => {
+      for (const item of items) {
+        if (!current()) return;
+        await settle(item);
+        waiting.delete(item);
+      }
+    };
+    async function settle(item: Pending) {
+      const kind = await recoverReply(host, item).then(ask => ask(viewer!, item.thread.remote))
+        .then(receipt => messageDecision(receipt).kind, () => "unknown" as const);
+      if (!current() || kind === "queued") return;
+      if (kind !== "sent" && kind !== "completed") return void ended.set(item.id, kind === "unknown" ? undefined : kind);
+      // A thread that opened meanwhile settles its own.
+      if (!detailPane.hidden || !store.has(item)) return;
+      try { await store.change(item, "release"); }
+      catch { return void (store.has(item) && ended.set(item.id, undefined)); }
+      if (item.images) void sweepImages(host).catch(() => {});
+      replyCarried?.(item.thread);
     }
-    if (round.again) void settleReplies(owner);
+    await Promise.all(Array.from({ length: settleLanes }, lane));
+    clearTimeout(slow);
+    if (!current()) return;
+    round.busy = false;
+    publish();
+    const { again } = round;
+    round.again = undefined;
+    // A list where nothing changes must not keep a notice that is out of date.
+    if ([...ended.values()].includes(undefined)) settleLater(owner, round, Math.min(settleRetry, settleSpacing * 2 ** Math.min(5, round.misses++)));
+    else round.misses = 0;
+    if (again) void settleReplies(owner, again === "now");
+  }
+  /** The earlier of two checks that are to come is enough. */
+  function settleLater(owner: Owner, round: SettleRound, wait: number) {
+    const due = performance.now() + wait;
+    if (round.timer !== undefined && round.due! <= due) return;
+    clearTimeout(round.timer);
+    round.due = due;
+    round.timer = setTimeout(() => {
+      round.timer = undefined;
+      if (owner.settling === round) void settleReplies(owner);
+    }, wait);
   }
   activeDashboard = {
     signal,
@@ -2608,16 +2643,17 @@ function openDashboard(returnTo?: ReviewReturn) {
     const panel = tab === "Inbox" ? undefined : recoveryPanel(included);
     if (panel) nodes.push(panel);
     for (const owner of pending) {
-      const threads = new Map<string, { thread: Thread; count: number }>();
+      const threads = new Map<string, { thread: Thread; count: number; ended?: "failed" | "cancelled" }>();
       for (const { id, thread } of owner.pending!.values()) {
         if (!owner.unconfirmed?.has(id)) continue;
-        const key = route(owner.host, thread);
-        threads.set(key, { thread, count: (threads.get(key)?.count ?? 0) + 1 });
+        const key = route(owner.host, thread), known = threads.get(key);
+        threads.set(key, { thread, count: (known?.count ?? 0) + 1, ended: known?.ended ?? owner.unconfirmed.get(id) });
       }
-      for (const { thread, count } of threads.values()) {
+      for (const { thread, count, ended } of threads.values()) {
         const machine = thread.remote ? nameOf(owner.host, thread.remote) : displayName(owner.host);
         const notice = button("", () => connect(owner.host, thread), "notice unconfirmed");
-        const about = element("span", count > 1 ? count + " replies not confirmed" : "Reply not confirmed");
+        const about = element("span", count > 1 ? count + (ended ? " replies need attention" : " replies not confirmed")
+          : ended ? "Turn " + ended : "Reply not confirmed");
         about.append(element("small", thread.title + " · " + machine));
         notice.append(about, element("span", "Open thread ›", "go"));
         nodes.push(notice);
@@ -3219,7 +3255,8 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
       clearTimeout(update);
       update = undefined;
       clearLoadRetry();
-      owner.viewer = owner.next = owner.pending = owner.unconfirmed = undefined;
+      clearTimeout(owner.settling?.timer);
+      owner.viewer = owner.next = owner.pending = owner.unconfirmed = owner.settling = undefined;
       owner.viewerGen = (owner.viewerGen ?? 0) + 1;
       owner.todoReads?.stop();
       owner.todos = owner.loadTodos = owner.todoReads = owner.targets = undefined;
@@ -3424,6 +3461,8 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
       connection.way = socket.way;
       owner.viewerGen = (owner.viewerGen ?? 0) + 1;
       owner.load = load;
+      // The list can fail to load. What it holds still has to be said.
+      void activeDashboard?.settleReplies(owner);
       if ((viewer.navigation ?? 0) >= 5 && viewer.todos >= 1) {
         let readingTodos = false;
         let todoRefreshQueued = false;
@@ -4145,13 +4184,13 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     choice = (event.target as HTMLInputElement).value === "queue" ? "queue" : "steer";
     drawDelivery();
   };
-  // Send availability depends only on real blockers, never on transcript
-  // freshness. aria-disabled is presentation; send.onclick re-checks.
   // Whatever the line says of a reply that blocks Send, it can be resolved.
   const resolveButton = () => {
     const item = unsettled();
     return item ? [button("Resolve", () => resolvePending(item))] : [];
   };
+  // Send availability depends only on real blockers, never on transcript
+  // freshness. aria-disabled is presentation; send.onclick re-checks.
   function updateSend() {
     if (signal.aborted) return;
     tools?.update();
@@ -4172,8 +4211,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (reason === "offline") {
       // What the operator is resolving stays in reach without a connection.
       if (!resolving) deriveLine("mute", "offline", "Not connected. Your draft stays on this iPhone.", ...submitting ? [] : resolveButton());
-    }
-    else if (reason === "too-long") deriveLine("fail", "alert", "Too long to send · 16 KiB max");
+    } else if (reason === "too-long") deriveLine("fail", "alert", "Too long to send · 16 KiB max");
     else if (derived) uncover();
     paintTurn();
   }

@@ -5697,6 +5697,73 @@ it("names a reply whose computer does not answer, and spaces the list's checks",
   expect(lookups() - before).toBeLessThanOrEqual(2);
 });
 
+const heldId = n => "00000000-0000-4000-8000-0000000000" + String(n).padStart(2, "0");
+
+it("takes an answer that comes late, and does not ask again while it is out", async () => {
+  const answer = Promise.withResolvers();
+  const { main, tick, routed, held, setAccess } = await queueingPhone({ pending: heldFor("Task A", heldId(1)),
+    answer: (method, owner, params) => method === "command.receipt" ? answer.promise.then(() => ownerAnswer(params.get(3), owner, "dispatched")) : undefined });
+  await tick(5000);
+  expect(notices(main)).toHaveLength(1);
+  for (let i = 0; i < 4; i++) { await setAccess([7, 7]); await tick(3000); }
+  expect(routed.filter(([method]) => method === "command.receipt")).toHaveLength(1);
+  answer.resolve();
+  await tick();
+  expect(held()).toEqual([]);
+  expect(notices(main)).toEqual([]);
+});
+
+it("asks again by itself while nothing else changes, less and less often", async () => {
+  let away = true;
+  const { main, tick, routed, held } = await queueingPhone({ pending: heldFor("Task A", heldId(1)), answer(method, owner, params) {
+    if (method !== "command.receipt") return;
+    if (away) throw new ReadError(WireErrorCode.ERR_PEER_OFFLINE);
+    return ownerAnswer(params.get(3), owner, "dispatched");
+  } });
+  const lookups = () => routed.filter(([method]) => method === "command.receipt").length;
+  await tick(600_000);
+  expect(notices(main)).toHaveLength(1);
+  expect(lookups()).toBeGreaterThan(8);
+  expect(lookups()).toBeLessThan(20);
+  away = false;
+  await tick(60_000);
+  expect(held()).toEqual([]);
+  expect(notices(main)).toEqual([]);
+});
+
+it("leaves the link's slots to the list, however many replies it holds", async () => {
+  let out = 0, most = 0;
+  const { main, tick, held } = await queueingPhone({ pending: Array.from({ length: 12 }, (_, i) => heldFor("Task A", heldId(i))),
+    async answer(method, owner, params) {
+      if (method !== "command.receipt") return;
+      most = Math.max(most, ++out);
+      await new Promise(done => setTimeout(done, 100));
+      out--;
+      return ownerAnswer(params.get(3), owner, "queued");
+    } });
+  await tick(2000);
+  expect(most).toBe(2);
+  expect(notices(main)).toEqual([]);
+  expect(held()).toHaveLength(12);
+});
+
+it("names an unconfirmed reply while the list itself cannot load", async () => {
+  const pending = { id: "receipt", created: 1, text: "Old", host: ownerId, device: phoneKey, thread: { id: "1", backend: "codex", title: "Held" } };
+  const { main, tick } = await phone({ pending, configureViewer(viewer) {
+    viewer.read = async () => { throw new ReadError(WireErrorCode.ERR_PEER_DISCONNECTED); };
+  } });
+  await tick();
+  expect(main.querySelector(".thread")).toBeNull();
+  expect(notices(main)).toEqual([expect.stringContaining("Reply not confirmedHeld · ")]);
+});
+
+it.each(["failed", "cancelled"])("says that the turn of a held reply %s", async state => {
+  const { main, held } = await queueingPhone({ pending: heldFor("Task A", heldId(1)),
+    answer: (method, owner, params) => method === "command.receipt" ? ownerAnswer(params.get(3), owner, state) : undefined });
+  expect(notices(main)).toEqual(["Turn " + state + "Task A · LaptopOpen thread ›"]);
+  expect(held()).toHaveLength(1);
+});
+
 it.each([
   ["a lookup that never returns", method => { if (method === "command.receipt") return new Promise(() => {}); }],
   ["a computer that is away", () => { throw new ReadError(WireErrorCode.ERR_PEER_OFFLINE); }],
