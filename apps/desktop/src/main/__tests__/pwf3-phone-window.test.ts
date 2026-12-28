@@ -10,6 +10,7 @@ import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { Pwf3CoreFeature as Feature, Pwf3FrameType, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { windowRequest, type WindowReply } from "@pwragent/shared/contracts/pwf3-history-window";
+import { ConnectFeed, ConnectReaders } from "../federation/connect-feed";
 import { ConnectLive } from "../federation/connect-live";
 import { connectPhone } from "./helpers/connect-phone";
 import { gatewayId, link, ownerIds, thread, topology } from "./helpers/connect-topology";
@@ -41,7 +42,8 @@ async function graph(routed: boolean, version = 16, olderOwner = false) {
   const windows = new OwnerTailIndex(new OwnerHistoryTail({ readHistoryTail: physical }));
   const full = vi.fn(async () => { throw Error("Unexpected whole replay"); });
   let publish: (event: AgentEvent) => void = () => {};
-  const live = new ConnectLive(listener => { publish = listener; return () => {}; });
+  const active = vi.fn((): string | undefined => "a");
+  const live = new ConnectLive(listener => { publish = listener; return () => {}; }, Date.now, active);
   const watchers = vi.spyOn(live, "follow");
   const topologyGraph = await topology(gatewayId, [ownerIds[0]], id => ({
     windows: olderOwner && id === remote ? undefined : windows, ...(id === (remote ?? gatewayId) && { live }), read: full,
@@ -59,7 +61,16 @@ async function graph(routed: boolean, version = 16, olderOwner = false) {
   const emit = (method: string, params: object) => {
     publish({ backend: "codex", notification: { method, params: { threadId: thread.id, turnId: "a", ...params } } } as AgentEvent);
   };
-  return { ...topologyGraph, phone, remote, owner, hop, open, emit, cache, full, rows, live, physical,
+  // Deliver exactly the coalesced refresh from the local or delegated
+  // owner while the provider answer is still outstanding.
+  const invalidate = () => {
+    const changed = new Set([JSON.stringify([thread.backend, thread.id])]);
+    if (!routed) return reads.invalidate(changed);
+    const sink = watchers.mock.calls.find(([reader]) => reader instanceof ConnectReaders)?.[0];
+    if (!(sink instanceof ConnectReaders)) throw new Error("missing delegated owner reader");
+    sink.invalidate(changed);
+  };
+  return { ...topologyGraph, phone, remote, owner, hop, open, emit, cache, full, rows, live, physical, active, invalidate,
     interested: () => watchers.mock.calls.some(([sink]) => sink.interested(JSON.stringify([thread.backend, thread.id]))),
     stall(block: Promise<void>) { stalled = block; } };
 }
@@ -407,4 +418,97 @@ it.each([false, true])("recovers live text skipped by a failed head refresh exac
   expect((await g.open()).entries.at(-1)).toMatchObject({ text: "ABC" });
   expect(g.phone.closed).not.toHaveBeenCalled();
   start.abort();
+});
+
+it.each([false, true])("keeps the earlier phone cut while completions outpace the provider (routed=%s)", async routed => {
+  const g = await graph(routed);
+  const changed = vi.fn();
+  const reduced = vi.fn();
+  g.phone.viewer.focusThread(new AbortController().signal, changed, reduced);
+  for (let i = 1; i <= 1024; i++) g.rows.push(message(i));
+  const read = g.physical.getMockImplementation()!;
+  g.physical.mockImplementationOnce(async request => {
+    const page = await read(request);
+    for (let i = 1025; i <= 1028; i++) {
+      g.rows.push(message(i));
+      g.emit("item/completed", { item: { type: "agentMessage", id: "m" + i } });
+    }
+    g.invalidate();
+    return page;
+  });
+  const older = await g.open();
+  expect(older.entries.map(row => row.id)).toEqual(["m1023", "m1024"]);
+  expect(g.physical).toHaveBeenCalledOnce();
+  await vi.waitFor(() => expect(changed).toHaveBeenCalledTimes(1), { interval: 5 });
+  const current = await g.open();
+  expect(current.entries.map(row => row.id)).toEqual(["m1027", "m1028"]);
+  expect(current.snapshot!.epoch).not.toBe(older.snapshot!.epoch);
+  expect(g.physical).toHaveBeenCalledTimes(2);
+  g.active.mockClear();
+  for (let i = 0; i < 8; i++) g.emit("item/completed", { item: { type: "commandExecution", id: "idle" + i } });
+  expect(g.active).not.toHaveBeenCalled();
+  expect(reduced).not.toHaveBeenCalled();
+  expect(g.full).not.toHaveBeenCalled();
+  expect(g.phone.closed).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("distinguishes a rotated phone history from a real withdrawal (routed=%s)", async routed => {
+  const g = await graph(routed);
+  g.rows.push(message(1, "saved"));
+  await g.open();
+  const bytes = g.cache.pressure().bytes;
+  expect(bytes).toBeGreaterThan(0);
+  const read = g.physical.getMockImplementation()!;
+  for (const event of ["edit", "replace", "terminal", "withdraw", "withdraw-edit"]) {
+    const revoked = event.startsWith("withdraw");
+    g.active.mockReturnValue("a");
+    g.physical.mockImplementationOnce(async request => {
+      const page = await read(request);
+      if (event.endsWith("edit")) g.emit("item/completed", { turnId: "earlier", item: { id: "old" } });
+      if (event === "terminal") g.emit("turn/completed", {});
+      if (revoked) (routed ? g.owner : g.gateway).state.listed = false;
+      g.emit("item/completed", { item: { type: "agentMessage", id: "next" } });
+      // A replacement can become authoritative before its start is delivered.
+      if (event === "replace") g.active.mockReturnValue("b");
+      g.invalidate();
+      return page;
+    });
+    await expect(g.open()).rejects.toMatchObject({ code: revoked ? E.ERR_SCOPE_DENIED : E.ERR_CURSOR_EXPIRED });
+    expect(g.cache.pressure().bytes).toBe(revoked ? 0 : bytes);
+    if (event === "withdraw") {
+      (routed ? g.owner : g.gateway).state.listed = true;
+      await g.open();
+    }
+  }
+  expect(g.full).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("keeps a late phone answer bound to its own producer claim (routed=%s)", async routed => {
+  const g = await graph(routed);
+  const selection = vi.spyOn(ConnectFeed.prototype, "select");
+  const selected = () => {
+    const feed = selection.mock.contexts.at(-1);
+    if (!(feed instanceof ConnectFeed)) throw new Error("missing selected phone feed");
+    return feed;
+  };
+  const read = g.physical.getMockImplementation()!;
+  const newer = new AbortController();
+  g.rows.push(message(1, "before"));
+  try {
+    g.physical.mockImplementationOnce(async request => {
+      const page = await read(request);
+      // The same phone selected this thread again while its first answer
+      // was delayed. Only the newer request may finish across a refresh.
+      selected().select(target, true, newer.signal);
+      g.emit("item/completed", { item: { type: "agentMessage", id: "m2" } });
+      g.invalidate();
+      return page;
+    });
+    await expect(g.open()).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+    expect(g.cache.pressure().bytes).toBe(0);
+    expect(selected().holds(newer.signal)).toBe(true);
+  } finally {
+    newer.abort();
+    selection.mockRestore();
+  }
 });

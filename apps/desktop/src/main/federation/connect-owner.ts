@@ -63,7 +63,8 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
   };
   const pictureThread = ({ backend, threadId }: PictureThread) => ({ backend: backend as AppServerBackendKind, threadId });
   return {
-    live: new ConnectLive(listener => registry.onEvent(listener)),
+    live: new ConnectLive(listener => registry.onEvent(listener), Date.now,
+      thread => registry.getActiveTurnForThread?.(thread)?.turnId),
     windows: ownerHistory(registry).windows,
     canonicalReview: async (pr, signal) => {
       // The overlay owns membership. Consult the status registry without

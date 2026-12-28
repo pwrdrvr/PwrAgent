@@ -55,38 +55,53 @@ export async function readPhoneWindow(owner: ConnectThreadOwner, params: DetCbor
   };
   let selected = await visible();
   if (!head && feed.thread !== key) throw refusal(E.ERR_CURSOR_EXPIRED);
-  const { epoch } = head ? feed.select(thread, true, signal) : feed.log.current;
-  const current = () => feed.thread === key && feed.log.current.epoch === epoch;
-  let writers: readonly LiveText[] = [];
-  const result = await readOwnerWindow(owner.windows, request, signal, {
-    session: session.signal,
-    async revalidate() { selected = await visible(); },
-    current: () => !current() || !caller.allows(3n) ? undefined : {
-      subject: caller.receipts, generation: String(session.receiveScopes), projection: "text", revision: String(epoch),
-    },
-    join(rows) {
-      const committed = new Map<string, number>();
-      writers = owner.live?.read(key, committed).texts ?? [];
-      // Arm the producer at the cut, after inventory authorization. A
-      // subsequent delta now lives in the replay log even if SUB_OPEN is late.
-      if (head) feed.follow(new Set(), writers.find(writer => writer.kind === "thinking")?.id);
-      const snapshot = { ...feed.log.current };
-      return { entries: joinWriters(rows, writers, committed), cut: String(snapshot.epoch) + "/" + snapshot.seq,
-        snapshot, working: selected.threadStatus === "active" };
-    },
-  });
-  if (!result.ok) throw refusal(result.error.code);
-  if (!current()) throw refusal(E.ERR_CURSOR_EXPIRED);
-  if (!caller.allows(3n) || session.signal.aborted) throw refusal(E.ERR_SCOPE_DENIED);
-  const page = result.value;
-  send(encodeValue(windowReply, page));
-  if (head) {
-    const missing = new Set<string>();
-    for (const writer of writers) {
-      if (!page.entries.some(row => row.id === writer.id && row.type === "message" && (!row.partial || row.liveEnd))) {
-        missing.add(writer.id);
-      }
+  const capture = head ? feed.select(thread, true, signal) : feed.log.current;
+  const progress = head ? owner.live?.beginWindow(thread) : undefined;
+  try {
+    const current = () => feed.thread === key && (feed.log.current.epoch === capture.epoch
+      || (feed.holds(signal) && progress?.progressed()));
+    let writers: readonly LiveText[] = [];
+    const result = await readOwnerWindow(owner.windows, request, signal, {
+      session: session.signal,
+      async revalidate() { selected = await visible(); },
+      current: () => !caller.allows(3n) ? undefined : {
+        subject: caller.receipts, generation: String(session.receiveScopes), projection: "text",
+        revision: current() ? String(capture.epoch) : "expired",
+      },
+      join(rows) {
+        const committed = new Map<string, number>();
+        writers = owner.live?.read(key, committed).texts ?? [];
+        const now = feed.log.current;
+        // Never stamp an old answer with a newer epoch. Following its original
+        // cut yields a reset and a fresh screen, just like paged history.
+        const snapshot = now.epoch === capture.epoch ? now : capture;
+        // Arm only the current producer before SUB_OPEN can arrive.
+        if (head && now.epoch === capture.epoch) feed.follow(new Set(), writers.find(writer => writer.kind === "thinking")?.id);
+        return { entries: joinWriters(rows, writers, committed), cut: String(snapshot.epoch) + "/" + snapshot.seq,
+          snapshot, working: selected.threadStatus === "active" };
+      },
+    });
+    signal.throwIfAborted();
+    if (!caller.allows(3n) || session.signal.aborted) throw refusal(E.ERR_SCOPE_DENIED);
+    if (!current()) {
+      // A changed revision may stop the tail before its visibility callback.
+      // If access was also withdrawn the saved screen must still be retired.
+      await visible();
+      throw refusal(E.ERR_CURSOR_EXPIRED);
     }
-    feed.follow(missing, writers.find(writer => writer.kind === "thinking")?.id);
+    if (!result.ok) throw refusal(result.error.code);
+    const page = result.value;
+    send(encodeValue(windowReply, page));
+    if (head && feed.log.current.epoch === capture.epoch) {
+      const missing = new Set<string>();
+      for (const writer of writers) {
+        if (!page.entries.some(row => row.id === writer.id && row.type === "message" && (!row.partial || row.liveEnd))) {
+          missing.add(writer.id);
+        }
+      }
+      feed.follow(missing, writers.find(writer => writer.kind === "thinking")?.id);
+    }
+  } finally {
+    progress?.release();
   }
 }

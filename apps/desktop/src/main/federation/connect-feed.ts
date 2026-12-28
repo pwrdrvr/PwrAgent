@@ -137,6 +137,10 @@ export class ConnectFeed {
     signal?.addEventListener("abort", expire, { once: true });
   }
 
+  holds(signal: AbortSignal) {
+    return this.pending?.signal === signal && !signal.aborted;
+  }
+
   abandon(signal: AbortSignal) {
     if (this.pending?.signal !== signal) return;
     this.pending.release();
