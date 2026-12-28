@@ -1789,8 +1789,8 @@ function historyWatermark() {
 // A retired read can already have its reply and be waiting on the viewer.
 function nativeHistoryReads(ingress: (peer: string) => Session | undefined) {
   type Group = { key: string; peer: string; link: Session; users: number; watermark: ReturnType<typeof historyWatermark>; retired?: boolean };
-  // A route change detaches the old group from sharing. Until its last
-  // read settles, a stream retirement must still reach its retry guard.
+  // A route change detaches the old group from sharing. Keep it reachable
+  // until its last read settles or it permanently loses the right to retry.
   const inFlight = new Set<Group>();
   const groups = new Map<string, Group>();
   // "from" is the generation the returned page was requested in.
@@ -1892,7 +1892,10 @@ function nativeHistoryReads(ingress: (peer: string) => Session | undefined) {
         // A live replacement route permits a fresh RPC. An explicit
         // stream retirement or loss of access never does.
         const next = ingress(group.peer);
-        group.retired ||= reason === "stream" || !next || next === group.link;
+        group.retired = reason === "stream" || !next || next === group.link;
+        // Outstanding callers retain the guard. Later retirements have
+        // no work left for this group, even if delivery is still blocked.
+        if (group.retired) inFlight.delete(group);
         if (groups.get(group.key) === group) groups.delete(group.key);
       }
       for (const [id, { group }] of pending) if (reason === "refresh" || retired(group.peer, group.link)) pending.delete(id);

@@ -455,6 +455,28 @@ it("does not join a pre-edit read after a subscription installs the same cursor"
   }
 });
 
+it("bounds route lookups while retired history replies are still in flight", async () => {
+  const graph = await network(true);
+  const route = vi.spyOn(graph.viewer.routes, "get");
+  const pending = [];
+  let lookups = 0;
+  for (let epoch = 0; epoch < 4; epoch++) {
+    pending.push(await holdPage(graph, 1));
+    const before = route.mock.calls.length;
+    graph.viewer.engine.retireReads("owner");
+    lookups += route.mock.calls.length - before;
+  }
+  const fresh = await graph.openBackend().readThread(thread);
+  for (const { late, deliver } of pending.reverse()) {
+    deliver();
+    await expect(late).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  }
+  expect(fresh.replay.entries).toEqual(graph.owner.entries);
+  // One active group and one cache lookup per epoch. Older readers
+  // already lost the right to retry, even if their replies haven't drained.
+  expect(lookups).toBeLessThanOrEqual(2 * pending.length);
+});
+
 it("does not repopulate the active page cache from a retired read", async () => {
   const graph = await network(false);
   graph.owner.entries.splice(0, graph.owner.entries.length, row("first"), row("active", true));
