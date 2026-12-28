@@ -171,6 +171,16 @@ async function withinDeadline<T>(promise: Promise<T>, ms: number): Promise<T | u
 }
 const fetcherLog = getMainLogger("pwragent:pr-fetcher");
 
+/** A provider failure in a read a merge waits on: the operator's first question is whether the merge went through. */
+async function beforeMerge<T>(read: Promise<T>): Promise<T> {
+  try {
+    return await read;
+  } catch (error) {
+    if (!(error instanceof ForgeReadError) || error.code !== "provider_error") throw error;
+    throw Object.assign(new ForgeReadError(error.code, `${error.message} Nothing was merged.`), { cause: error });
+  }
+}
+
 /** Default re-probe cadence for `gh --version`. */
 const DEFAULT_GH_AVAILABLE_CACHE_TTL_MS = 60_000;
 /**
@@ -637,7 +647,7 @@ export class GithubPrFetcher {
     const transport = stackTransport;
     return async (route) => {
       if (read) return await read(repository, { path: endpoint + route }, signal);
-      if (transport) return await transport.requestGithubForOperatorMergePreflight(repository, { path: endpoint + route }, signal);
+      if (transport) return await beforeMerge(transport.requestGithubForOperatorMergePreflight(repository, { path: endpoint + route }, signal));
       const response = await run(["api", "--hostname", reference.provider, endpoint + route]);
       return JSON.parse(response.stdout);
     };
@@ -671,9 +681,9 @@ export class GithubPrFetcher {
         return (await stackRead(repository, { graphql: true, path: "", body: { query, variables } }, signal) as { data?: unknown }).data;
       }
       if (transport) {
-        return (await transport.requestGithubForOperatorMergePreflight(repository, {
+        return (await beforeMerge(transport.requestGithubForOperatorMergePreflight(repository, {
           graphql: true, path: "", body: { query, variables },
-        }, signal) as { data?: unknown }).data;
+        }, signal)) as { data?: unknown }).data;
       }
       try {
         const response = await run(["api", "graphql", "--hostname", reference.provider, "-f", `query=${query}`,

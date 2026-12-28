@@ -23,6 +23,7 @@ import {
 import { FORGE_ARTIFACT_MAX_BYTES, FORGE_JSON_MAX_BYTES, FORGE_LOG_MAX_BYTES } from "./forge-read-limits";
 import { saveForgeArtifact } from "./forge-artifact-download";
 import { ForgeRequestQueueFull, ForgeRequestSlots } from "./forge-request-slots";
+import { describeForgeTransportFailure, transportErrorCode } from "./forge-transport-failure";
 import { getForgeHostRegistry } from "./forge-host-registry";
 import { ForgeHostTokenBuckets } from "./pr-status-token-bucket";
 
@@ -36,6 +37,11 @@ export const PROJECT_CARD_TOKEN_BUCKET_CAPACITY = 24;
 export const PROJECT_CARD_TOKEN_BUCKET_REFILL_PER_MINUTE = 24;
 
 const forgeCiLog = getMainLogger("pwragent:forge-ci");
+const GITHUB_REQUEST_TIMEOUT_MS = 30_000;
+/** Waits before an operator merge's stack read is sent again after it failed in transit. */
+export const MERGE_PREFLIGHT_RETRY_DELAYS_MS = [500, 1_500] as const;
+/** No retry starts later than this, so a click on a dead network still gets its answer. */
+export const MERGE_PREFLIGHT_RETRY_WINDOW_MS = 25_000;
 export const MAX_CONDITIONAL_CACHE_ENTRIES = 256;
 export const MAX_CONDITIONAL_CACHE_BYTES = 16 * 1024 * 1024;
 
@@ -155,6 +161,40 @@ function check(r: ForgeRepository, p: Payload, headSha: string, kind: "check_run
     startedAt: text(p.started_at), completedAt: text(p.completed_at ?? p.finished_at),
     url: sourceUrl(p.html_url ?? p.target_url, url),
   };
+}
+
+/** Whether sending a request twice does no more than sending it once. */
+function isRepeatableGithubRead(request: GithubRequest): boolean {
+  if (request.prepareDispatch || request.beforeDispatch || request.downloadArtifact) return false;
+  if (!request.graphql) return (request.method ?? "GET") === "GET";
+  const query = (request.body as { query?: unknown } | undefined)?.query;
+  return typeof query === "string" && /^\s*(?:query\b|\{)/.test(query);
+}
+
+/** Say what a bare HTTP status means for the operator, without listing causes it rules out. */
+function githubStatusMessage(status: number, host: string, write: boolean): string {
+  const lead = `GitHub returned HTTP ${status}`;
+  if (status >= 500) return `${lead}: GitHub had a problem answering. Try again shortly.`;
+  if (status === 401) return `${lead}. Sign in to ${host} again with GitHub CLI.`;
+  if (status === 403) return `${lead}. Your ${host} account is not allowed to ${write ? "make this change" : "read this"}.`;
+  if (status === 404) return `${lead}. It does not exist, or your ${host} account cannot access it.`;
+  if (status === 410) return `${lead}. It expired or was deleted.`;
+  return `${lead}.`;
+}
+
+function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
+    const cancel = () => {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", cancel);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", cancel, { once: true });
+  });
 }
 
 /** Log payloads are never instructions, and raw transport errors never cross this boundary. */
@@ -397,7 +437,8 @@ export class ForgeCiClient {
     r: ForgeRepository, request: GithubRequest, signal: AbortSignal | undefined, source: ForgeRequestSource,
   ): Promise<unknown> {
     if (r.provider !== "github") throw new ForgeReadError("unsupported_provider", "This tool supports GitHub repositories only.");
-    return this.admit(r, signal, (refund) => this.github(r, request, signal, undefined, source, refund), source, request.graphql ? "graphql" : request.path);
+    return this.admit(r, signal, (refund) => this.github(r, request, signal, undefined, source, refund), source, request.graphql ? "graphql" : request.path,
+      source === "operator_merge_preflight" && isRepeatableGithubRead(request) ? MERGE_PREFLIGHT_RETRY_DELAYS_MS : []);
   }
 
   /** Bind the preflight and approval to one credential for the life of a card action. */
@@ -454,6 +495,7 @@ export class ForgeCiClient {
 
   private async admit<T>(
     r: ForgeRepository, signal: AbortSignal | undefined, work: (refund: () => void) => Promise<T>, source: ForgeRequestSource = "shared", path?: string,
+    retryDelays: readonly number[] = [],
   ): Promise<T> {
     signal?.throwIfAborted();
     const key = forgeHostBucketKey(r.provider, r.host);
@@ -461,24 +503,27 @@ export class ForgeCiClient {
     try {
       return await this.slotsFor(key).run(signal, async () => {
         this.assertAvailable(r.provider, r.host, key, source);
-        // GitLab owns admission in its transport. Keep the exact paying bucket
-        // for refunds, including requests that fell back to the shared budget.
-        const reserve = source === "operator_merge_preflight" ? this.operatorMergePreflightBudgets
-          : source === "factory_board" ? this.factoryBoardBudgets
-            : source === "project_card" ? this.projectCardBudgets : undefined;
-        const reserved = r.provider === "github" && reserve?.tryTake(key);
-        if (r.provider === "github" && !reserved && (source === "project_card" || !this.options.takeToken(source, key))) {
+        let refund = this.takeRequestToken(r, key, source);
+        if (!refund) {
           throw new ForgeReadError("rate_limited", "PwrAgent's local forge request budget for this host is empty. It refills continuously. Retry in a few seconds.");
         }
-        const refund = () => {
-          if (reserved) reserve!.forKey(key).refund();
-          else this.options.refundToken?.(key);
-        };
-        try {
-          return await work(refund);
-        } catch (error) {
-          if (signal?.aborted) throw new ForgeReadError("cancelled", "Forge read cancelled.");
-          throw this.requestError(r, key, error, source, path);
+        const startedAt = Date.now();
+        for (let attempt = 0; ; attempt++) {
+          try {
+            return await work(refund);
+          } catch (error) {
+            if (signal?.aborted) throw new ForgeReadError("cancelled", "Forge read cancelled.");
+            const delay = retryDelays[attempt];
+            const failure = delay === undefined ? undefined : describeForgeTransportFailure(error, r.host, GITHUB_REQUEST_TIMEOUT_MS);
+            if (delay === undefined || !failure?.retryable || Date.now() - startedAt + delay > MERGE_PREFLIGHT_RETRY_WINDOW_MS) {
+              throw this.requestError(r, key, error, source, path);
+            }
+            await abortableDelay(delay, signal);
+            // A retry is a new request: it honors a rate limit that arrived meanwhile and pays its own token.
+            this.assertAvailable(r.provider, r.host, key, source);
+            refund = this.takeRequestToken(r, key, source);
+            if (!refund) throw this.requestError(r, key, error, source, path);
+          }
         }
       }, source === "workflow_metadata" ? 1 : 0);
     } catch (error) {
@@ -486,6 +531,21 @@ export class ForgeCiClient {
       if (error instanceof ForgeRequestQueueFull) throw new ForgeReadError("busy", error.message);
       throw error;
     }
+  }
+
+  /** Pay for one request, from the source's reserve first. Undefined when the budget is empty; otherwise its refund. */
+  private takeRequestToken(r: ForgeRepository, key: string, source: ForgeRequestSource): (() => void) | undefined {
+    // GitLab owns admission in its transport. Keep the exact paying bucket
+    // for refunds, including requests that fell back to the shared budget.
+    const reserve = source === "operator_merge_preflight" ? this.operatorMergePreflightBudgets
+      : source === "factory_board" ? this.factoryBoardBudgets
+        : source === "project_card" ? this.projectCardBudgets : undefined;
+    const reserved = r.provider === "github" && reserve?.tryTake(key);
+    if (r.provider === "github" && !reserved && (source === "project_card" || !this.options.takeToken(source, key))) return undefined;
+    return () => {
+      if (reserved) reserve!.forKey(key).refund();
+      else this.options.refundToken?.(key);
+    };
   }
 
   private assertAvailable(provider: ForgeRepository["provider"], host: string, key: string, source: ForgeRequestSource): void {
@@ -580,6 +640,7 @@ export class ForgeCiClient {
       return new ForgeReadError(error.status === 429 ? "rate_limited" : error.status === 401 ? "unauthenticated" : error.status === 403 ? "forbidden" : error.status === 404 ? "not_found" : error.status === 413 ? "response_too_large" : "provider_error", error.message);
     }
     const annotated = error instanceof ForgeReadError ? error as AnnotatedForgeError : undefined;
+    const causeCode = annotated ? undefined : transportErrorCode(error);
     // GitHub's explicit rate-limit responses arm cooldowns in github() for all sources.
     if (source !== "workflow_metadata"
       && (!annotated || ["rate_limited", "provider_error"].includes(annotated.code) && !annotated.providerReported && !annotated.cooldownHandled)) {
@@ -591,11 +652,18 @@ export class ForgeCiClient {
         ...(annotated?.httpStatus !== undefined ? { status: annotated.httpStatus } : {}),
         ...(annotated ? { code: annotated.code } : {}),
         path,
-        error: error instanceof Error ? error.message : String(error),
+        error: `${error instanceof Error ? error.message : String(error)}${causeCode ? ` (${causeCode})` : ""}`,
       });
     }
     if (error instanceof ForgeReadError) return error;
-    return new ForgeReadError("provider_error", `${r.provider} request failed on ${r.host}. Check CLI login for this host, read permissions, connectivity, and response size (16 MiB logs, 2 MiB metadata).`);
+    const transport = describeForgeTransportFailure(error, r.host, GITHUB_REQUEST_TIMEOUT_MS);
+    if (transport) return new ForgeReadError("provider_error", transport.message);
+    if (error instanceof SyntaxError) return new ForgeReadError("provider_error", `${r.host} sent a response that is not valid JSON.`);
+    // The GitLab transport words its own failures and keeps glab's output out of them.
+    if (r.provider === "gitlab" && error instanceof Error && error.message.startsWith("GitLab ")) {
+      return new ForgeReadError("provider_error", error.message);
+    }
+    return new ForgeReadError("provider_error", `The request to ${r.host} failed unexpectedly${causeCode ? ` (${causeCode})` : ""}. The PwrAgent log has the details.`);
   }
 
   private async github(
@@ -622,7 +690,7 @@ export class ForgeCiClient {
       throw error;
     }
     const fetcher = this.options.fetch ?? fetch;
-    const timeout = AbortSignal.timeout(30_000);
+    const timeout = AbortSignal.timeout(GITHUB_REQUEST_TIMEOUT_MS);
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
     const root = githubRestApiRoot(r.host);
     const url = request.graphql ? githubGraphqlApiUrl(r.host) : `${root}/${request.path}`;
@@ -701,9 +769,7 @@ export class ForgeCiClient {
       const code = response.status === 401 ? "unauthenticated" : response.status === 403 ? "forbidden" : response.status === 404 ? "not_found" : response.status === 410 && request.downloadArtifact ? "artifact_expired" : response.status === 409 ? "conflict" : response.status === 422 ? "rejected" : "provider_error";
       const error = new ForgeReadError(code, reason
         ? `GitHub returned HTTP ${response.status}: ${reason}`
-        : method === "GET"
-          ? `GitHub returned HTTP ${response.status}. Check ${r.host} login, required read permissions (Actions, Checks or commit statuses) and repository access; expired logs may be unavailable.`
-          : `GitHub returned HTTP ${response.status}. Check ${r.host} login and that your account can write to this repository.`);
+        : githubStatusMessage(response.status, r.host, method !== "GET"));
       // A refusal GitHub explained is an answer, not an outage: no cooldown.
       Object.assign(error, { httpStatus: response.status, ...(reason ? { providerReported: true } : {}) });
       throw error;
