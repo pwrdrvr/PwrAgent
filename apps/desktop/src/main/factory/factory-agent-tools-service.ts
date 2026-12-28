@@ -1787,6 +1787,11 @@ export function createFactoryAgentToolsHandler(
       return { ok: false, error: { code: decision.code, message: decision.reason } };
     }
 
+    // Coverage can remain visible during a writer turn. As with assessment
+    // and conditional merge, wait for the writer's final evidence.
+    if (built.pr?.localState?.agentRunning) {
+      return { ok: false, error: { code: "policy_blocked", message: "Wait for the active PR turn to finish before merging." } };
+    }
     const merged = await deps.mergePullRequest({
       projectKey: project.key,
       repository: built.repository,

@@ -299,15 +299,51 @@ describe("FactoryReviewCoverageRuntime", () => {
     expect(await restarted.evaluate(request)).toMatchObject({ verdict: "covered", judgedBy: "decision_model" });
     expect(port.calls).toBe(1);
 
-    // New turns, same code: keep serving the last answer while re-asking.
+    // A newer timestamp alone adds no evidence.
     expect(await restarted.evaluate({ ...request, turnCursor: "42" }))
       .toMatchObject({ verdict: "covered", judgedBy: "decision_model" });
-    await vi.waitFor(() => expect(port.calls).toBe(2));
+    expect(port.calls).toBe(1);
+  });
+
+  it("resolves cold read-only evidence against the persisted decision without asking or writing", async () => {
+    let stored: FactoryReviewCoverageVerdictRow | undefined;
+    const record = vi.fn((row: FactoryReviewCoverageVerdictRow) => {
+      stored = row;
+      return true;
+    });
+    const port = covering();
+    const make = (outcome: string) => runtime({
+      readPostReviewTurns: async () => [{ request: "Fix the issue", outcome }],
+      resolveDecisionPort: async () => port,
+      verdicts: { read: (_, key) => stored?.cacheKey === key ? stored : undefined, record },
+    });
+    const first = await make("Fixed").evaluate(request);
+    expect(await make("Fixed").evaluate({ ...request, readOnly: true })).toEqual(first);
+    expect((await make("Rewrote").evaluate({ ...request, readOnly: true })).judgedBy).toBe("pending");
+    expect(port.calls).toBe(1);
+    expect(record).toHaveBeenCalledTimes(1);
+  });
+
+  it("backs off an incomplete read and retries the same cursor without reusing empty evidence", async () => {
+    let now = 100;
+    const port = covering();
+    const read = vi.fn().mockResolvedValueOnce([]).mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce([{ request: "Fix", outcome: "Changed feature" }]);
+    const coverage = runtime({ now: () => now, readPostReviewTurns: read, resolveDecisionPort: async () => port });
+    await coverage.evaluate(request);
+    const updated = { ...request, turnCursor: "2" };
+    expect((await coverage.evaluate(updated)).verdict).toBe("needs_review");
+    expect((await coverage.evaluate(updated)).verdict).toBe("needs_review");
+    expect(read).toHaveBeenCalledTimes(2);
+    now += 60_000;
+    expect((await coverage.evaluate(updated)).verdict).toBe("covered");
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(port.calls).toBe(2);
   });
 
   it("serves the last answer for the same head while an agent runs, and waits for background callers", async () => {
     const port = covering();
-    const coverage = runtime({ resolveDecisionPort: async () => port });
+    const coverage = runtime({ resolveDecisionPort: async () => port, readPostReviewTurns: async () => [] });
     expect(await coverage.evaluate({ ...request, waitForModel: true })).toMatchObject({ verdict: "covered" });
     expect(await coverage.evaluate({ ...request, turnCursor: "7", agentRunning: true }))
       .toMatchObject({ verdict: "covered", judgedBy: "decision_model" });
@@ -428,6 +464,26 @@ describe("review coverage helpers", () => {
     expect(turns[0]!.outcome.startsWith("Fixed the race")).toBe(true);
     expect(turns[0]!.outcome.length).toBeLessThanOrEqual(240);
     expect(summarizePostReviewTurns([{ role: "user", text: "x", createdAt: 1 }], 50)).toEqual([]);
+  });
+
+  it("ignores a successful watch report but retains a repair in the same kind of turn", () => {
+    const watch = {
+      role: "user" as const,
+      text: "PwrAgent resumed this thread because its one-shot pull request watch completed.",
+      createdAt: 100,
+      origin: {
+        kind: "pwragent" as const,
+        prAutomation: {
+          kind: "watch" as const, outcome: "success" as const,
+          prKey: "github.com/example/repo#10", prNumber: 10, headSha: BASE,
+        },
+      },
+    };
+    const fix = { role: "assistant" as const, text: "CI passed. I also fixed the retry." };
+    const report = { role: "assistant" as const, text: "CI is green for PR #10 at abc1234." };
+    expect(summarizePostReviewTurns([watch, report], 50)).toEqual([]);
+    expect(summarizePostReviewTurns([watch, fix, watch, report], 50, 1))
+      .toMatchObject([{ outcome: fix.text }]);
   });
 
   it("reads decision answers from either provider shape", () => {
@@ -598,11 +654,16 @@ describe("Factory agent tools and board review coverage agreement", () => {
     };
   }
 
-  it("agrees with the board on a rebase-only head move, reports verdict fields, and permits merge only when hard gates pass", async () => {
+  it.each(["rebase_only", "decision_model_covered"])("agrees with the board on %s and preserves hard merge gates", async (reasonCode) => {
     const reviewedHead = "a".repeat(40);
     const movedHead = "d".repeat(40);
     const review = makeReview({ id: "rev-rebase", headCommit: reviewedHead, createdAt: 5_000 });
-    const coverage = runtime({ readDelta: async () => delta({ patchEqual: true }) });
+    const port = covering();
+    const coverage = runtime({
+      readDelta: async () => reasonCode === "rebase_only" ? delta({ patchEqual: true }) : IN_SCOPE_LOGIC,
+      readPostReviewTurns: async () => [{ request: "Check CI", outcome: "CI is green." }],
+      resolveDecisionPort: async () => port,
+    });
 
     const boardStates = await collectFactoryLocalPrStates(
       REPO,
@@ -615,7 +676,7 @@ describe("Factory agent tools and board review coverage agreement", () => {
     expect(board?.reviewCoverage).toMatchObject({
       mode: "substantial",
       verdict: "covered",
-      reasonCode: "rebase_only",
+      reasonCode,
     });
 
     const mergePullRequest = vi.fn(async () => ({ merged: true, summary: "merged" }));
@@ -645,7 +706,7 @@ describe("Factory agent tools and board review coverage agreement", () => {
       readPolicy: async () => defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: BASE, found: true }),
       readGuards: async () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
       readThreadReviewsForPr: () => [review],
-      evaluateReviewCoverage: (req) => coverage.evaluate(req),
+      evaluateReviewCoverage: (req) => coverage.evaluate({ ...req, turnCursor: "new" }),
       readLivePrSnapshot: async () => riskSnapshot(movedHead),
       resolveDecisionAuthority: async () => ({
         provider: "openai",
@@ -693,7 +754,7 @@ describe("Factory agent tools and board review coverage agreement", () => {
       expect(assessed.data.reviewCoverage).toMatchObject({
         mode: "substantial",
         verdict: "covered",
-        reasonCode: "rebase_only",
+        reasonCode,
         reason: board!.reviewCoverage!.reason,
       });
       expect(assessed.data.reviewStaleness).toBeDefined();
@@ -723,7 +784,16 @@ describe("Factory agent tools and board review coverage agreement", () => {
       args: { repository: REPO_SLUG, prNumber: 10, expectedHeadSha: reviewedHead },
     });
     expect(staleAttempt).toMatchObject({ ok: false, error: { code: "stale_head" } });
+    // A settled display verdict during a writer turn cannot authorize a merge.
+    board!.agentRunning = true;
+    const activeAttempt = await handler({
+      operation: "merge_factory_pr",
+      context: { caller: { backend: "codex", threadId: "voice-manager" } },
+      args: { repository: REPO_SLUG, prNumber: 10, expectedHeadSha: movedHead },
+    });
+    expect(activeAttempt).toMatchObject({ ok: false, error: { code: "policy_blocked" } });
     expect(mergePullRequest).toHaveBeenCalledTimes(1);
+    expect(port.calls).toBe(reasonCode === "rebase_only" ? 0 : 1);
   });
 
   it("agrees with the board on an outside-scope change, blocks merge, and never persists diff or transcript text", async () => {

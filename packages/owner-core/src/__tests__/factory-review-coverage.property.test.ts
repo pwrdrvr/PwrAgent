@@ -254,7 +254,7 @@ describe("reviewCoverageCacheKey", () => {
     reviewedHead: sha,
     currentHead: sha,
     mergeBase: fc.option(sha, { nil: undefined }),
-    turnCursor: fc.option(fc.integer({ min: 1, max: 2 ** 40 }).map(String), { nil: undefined }),
+    evidenceHash: fc.option(fc.integer({ min: 1, max: 2 ** 40 }).map(String), { nil: undefined }),
     evaluatorVersion: fc.integer({ min: 1, max: 50 }),
     policyHash: fc.stringMatching(/^[0-9a-f]{8}$/),
   }) as fc.Arbitrary<ReviewCoverageCacheKeyInput>;
@@ -264,7 +264,7 @@ describe("reviewCoverageCacheKey", () => {
     "reviewedHead",
     "currentHead",
     "mergeBase",
-    "turnCursor",
+    "evidenceHash",
     "evaluatorVersion",
     "policyHash",
   ] as const;

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   combineModelAnswer,
   evaluateReviewCoverageDeterministic,
@@ -8,7 +9,7 @@ import {
   type ReviewCoverageClassifiedFile,
   type ReviewCoverageModelAnswer,
 } from "@pwragent/owner-core/factory-review-coverage";
-import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerBackendKind, AppServerThreadMessage } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import { resolveDecisionModelSettings } from "@pwragent/shared/decision-models";
 import {
@@ -61,6 +62,7 @@ const MAX_VERDICT_CACHE_ENTRIES = 512;
 const POLICY_CACHE_MS = 60_000;
 /** A failed or unavailable model answer is retried after this long. */
 const UNAVAILABLE_RETRY_MS = 10 * 60_000;
+const EVIDENCE_RETRY_MS = 30_000;
 const DEFAULT_MODEL_WAIT_MS = 6_000;
 const MODEL_TIMEOUT_MS = 20_000;
 /** Decision Model calls in flight at once, however many PRs need one. */
@@ -69,6 +71,8 @@ const MAX_CONCURRENT_MODEL_CALLS = 4;
 export interface ReviewCoverageThreadRef {
   backend: AppServerBackendKind;
   threadId: string;
+  /** Cross-branch watchers contribute only turns attributed to this PR. */
+  observerPrKey?: string;
 }
 
 export interface ReviewCoveragePostReviewTurn {
@@ -102,6 +106,7 @@ export interface FactoryReviewCoverageRuntimePorts {
   /** Bounded post-review turns, read through the owning backend's protocol. */
   readPostReviewTurns?: (params: {
     threads: readonly ReviewCoverageThreadRef[];
+    reviewId: string;
     since: number;
     limit: number;
   }) => Promise<ReviewCoveragePostReviewTurn[]>;
@@ -128,7 +133,7 @@ export interface ReviewCoverageRequest {
   anchor?: ReviewCoverageAnchorDetail;
   /** A linked thread is mid-turn; a model call would judge a moving head. */
   agentRunning?: boolean;
-  /** Changes when a linked thread finishes a turn; part of the cache key. */
+  /** Read hint only. A new cursor refreshes evidence, never the verdict itself. */
   turnCursor?: string;
   threads: readonly ReviewCoverageThreadRef[];
   /**
@@ -216,15 +221,23 @@ type ModelVerdict = {
   retryAt?: number;
 };
 
+// Different owners in one host can start in the same clock tick. Preserve
+// epoch milliseconds but order ties before any async work, never on reply.
+let lastStart = 0;
+function evaluationStart(now: number): number {
+  lastStart = Math.max(now, lastStart + 0.001);
+  return lastStart;
+}
+
 export class FactoryReviewCoverageRuntime {
   private readonly deltas = new Map<string, Promise<ReviewCoverageGitDelta>>();
   private readonly verdicts = new Map<string, ModelVerdict>();
-  /**
-   * The latest real model answer per (review, head, base, policy), whatever
-   * the turn cursor. Served while a newer turn cursor is re-asked, so new
-   * chatter in a linked thread never drops a covered PR out of readiness.
-   */
-  private readonly latestInScope = new Map<string, ModelVerdict>();
+  // The cheap cursor indexes a digest only. Different cursors can resolve
+  // to the same decision, even while the first model call is in flight.
+  private readonly evidenceKeys = new Map<string, string>();
+  private readonly retryEvidenceAt = new Map<string, number>();
+  private readonly lastVerified = new Map<string, { startedAt: number; verdict: ModelVerdict }>();
+  private readonly judgments = new Map<string, Promise<ModelVerdict>>();
   private readonly inFlight = new Map<string, Promise<ModelVerdict>>();
   private readonly inFlightNotifiers = new Map<string, Set<string>>();
   private readonly policies = new Map<string, {
@@ -260,6 +273,17 @@ export class FactoryReviewCoverageRuntime {
     return await value;
   }
 
+  async coverageMode(projectDir?: string): Promise<FactoryReviewCoverageMode> {
+    return this.resolveMode((await this.policy(projectDir)).coverage);
+  }
+
+  private resolveMode(coverage?: FactoryReviewCoverageMode): FactoryReviewCoverageMode {
+    return resolveFactoryReviewCoverageMode({
+      operatorRequiresExactHead: this.ports.operatorRequiresExactHead(),
+      ...(isFactoryReviewCoverageMode(coverage) ? { repositoryMode: coverage } : {}),
+    });
+  }
+
   private delta(request: ReviewCoverageRequest, anchorSha: string): Promise<ReviewCoverageGitDelta> {
     const key = `${request.projectDir}\0${anchorSha}\0${request.currentHead}\0${request.baseSha ?? ""}`;
     const cached = this.deltas.get(key);
@@ -280,12 +304,10 @@ export class FactoryReviewCoverageRuntime {
   }
 
   async evaluate(request: ReviewCoverageRequest): Promise<FactoryReviewCoverageSummary> {
+    const startedAt = evaluationStart(this.ports.now?.() ?? performance.timeOrigin + performance.now());
     const currentHead = request.currentHead.toLowerCase();
     const policy = await this.policy(request.projectDir);
-    const mode = resolveFactoryReviewCoverageMode({
-      operatorRequiresExactHead: this.ports.operatorRequiresExactHead(),
-      ...(isFactoryReviewCoverageMode(policy.coverage) ? { repositoryMode: policy.coverage } : {}),
-    });
+    const mode = this.resolveMode(policy.coverage);
     const anchor = request.anchor;
     const summary = (
       verdict: "covered" | "needs_review",
@@ -325,65 +347,74 @@ export class FactoryReviewCoverageRuntime {
       evaluatorVersion: FACTORY_REVIEW_COVERAGE_EVALUATOR_VERSION,
       policyHash: reviewCoveragePolicyHash({ mode, alwaysHumanPatterns: policy.alwaysHuman }),
     };
-    const scopeKey = reviewCoverageCacheKey(keyInput);
-    const cacheKey = reviewCoverageCacheKey({
-      ...keyInput,
-      ...(request.turnCursor ? { turnCursor: request.turnCursor } : {}),
+    const input = buildReviewCoverageDecisionInput({
+      anchor,
+      files: result.files,
+      logicLines: result.logicLines,
+      interdiff: buildReviewCoverageInterdiffExcerpt(delta.interdiff, { alwaysHumanPatterns: policy.alwaysHuman }),
+      turns: [],
     });
-    const previous = this.latestInScope.get(scopeKey);
-    const known = this.knownVerdict(request.prKey, cacheKey);
-    if (known) {
-      if (known.retryAt === undefined) {
-        boundedSet(this.latestInScope, scopeKey, known, MAX_VERDICT_CACHE_ENTRIES);
-      } else if (previous) {
-        // A failed re-ask never hides a real answer for the same code.
-        return summary(previous.verdict, previous.reasonCode, previous.reason, "decision_model");
+    const scopeKey = reviewCoverageCacheKey({
+      ...keyInput,
+      evidenceHash: digest([request.prKey, input]),
+    });
+    const readKey = JSON.stringify([scopeKey, request.threads, request.turnCursor]);
+    const cacheKey = this.ports.readPostReviewTurns
+      ? this.evidenceKeys.get(readKey)
+      : scopeKey;
+    const verified = (verdict: ModelVerdict) => {
+      if (verdict.retryAt === undefined && verdict.reasonCode !== "decision_model_pending"
+        && (this.lastVerified.get(scopeKey)?.startedAt ?? -1) < startedAt) {
+        boundedSet(this.lastVerified, scopeKey, { startedAt, verdict }, MAX_VERDICT_CACHE_ENTRIES);
       }
+      return verdict;
+    };
+    const known = cacheKey && this.knownVerdict(request.prKey, cacheKey);
+    if (known) {
+      verified(known);
       return summary(known.verdict, known.reasonCode, known.reason, "decision_model");
     }
     if (request.agentRunning) {
-      // The head may still move; judge it once the turn ends.
+      // Display only. The separate running gate blocks action until the
+      // turn ends, when the new cursor must still be read.
+      const previous = this.lastVerified.get(scopeKey)?.verdict;
       if (previous) return summary(previous.verdict, previous.reasonCode, previous.reason, "decision_model");
       return summary("needs_review", "agent_running", "Agent is still changing this PR; coverage is checked when it stops", "pending");
     }
 
-    let job = this.inFlight.get(cacheKey);
-    if (!job && request.readOnly) {
-      if (previous) return summary(previous.verdict, previous.reasonCode, previous.reason, "decision_model");
+    if ((this.retryEvidenceAt.get(readKey) ?? 0) > this.now()) {
+      return summary("needs_review", "decision_model_pending", "Post-review history could not be verified", "pending");
+    }
+    // A fleet read can join a writable job. A writable reader must never
+    // inherit a fleet-only cache miss.
+    const jobKey = request.readOnly && !this.inFlight.has(readKey) ? "fleet:" + readKey : readKey;
+    let job = this.inFlight.get(jobKey);
+    if (!job && request.readOnly && cacheKey && !this.judgments.has(cacheKey)) {
       return summary("needs_review", "decision_model_pending", "Review coverage needs evaluation", "pending");
     }
     if (!job) {
-      job = this.judge(request, anchor, result.files, result.logicLines, delta, policy.alwaysHuman, cacheKey, scopeKey)
+      job = this.evaluateEvidence(request, anchor.createdAt, input, scopeKey, readKey, startedAt)
+        .then(verified)
         .finally(() => {
-          this.inFlight.delete(cacheKey);
-          this.inFlightNotifiers.delete(cacheKey);
+          this.inFlight.delete(jobKey);
+          this.inFlightNotifiers.delete(jobKey);
         });
-      this.inFlight.set(cacheKey, job);
+      this.inFlight.set(jobKey, job);
     }
-    const notifyWhenSettled = (servedPrevious?: ModelVerdict) => {
+    const notifyWhenSettled = () => {
       const onSettled = request.onSettled;
       if (!onSettled) return;
       const listenerKey = request.onSettledKey;
       if (listenerKey !== undefined) {
-        let keys = this.inFlightNotifiers.get(cacheKey);
+        let keys = this.inFlightNotifiers.get(jobKey);
         if (keys?.has(listenerKey)) return;
         if (!keys) {
           keys = new Set();
-          this.inFlightNotifiers.set(cacheKey, keys);
+          this.inFlightNotifiers.set(jobKey, keys);
         }
         keys.add(listenerKey);
       }
-      const fire = (settled?: ModelVerdict) => {
-        if (
-          servedPrevious
-          && settled
-          && (settled.retryAt !== undefined
-            || (settled.verdict === servedPrevious.verdict
-              && settled.reasonCode === servedPrevious.reasonCode
-              && settled.reason === servedPrevious.reason))
-        ) {
-          return;
-        }
+      const fire = () => {
         try {
           onSettled();
         } catch (error) {
@@ -392,13 +423,8 @@ export class FactoryReviewCoverageRuntime {
           });
         }
       };
-      void job.then((settled) => fire(settled), () => fire());
+      void job.then(fire, fire);
     };
-    // Same code, newer turns: keep serving the last answer while re-asking.
-    if (previous && !request.waitForModel) {
-      notifyWhenSettled(previous);
-      return summary(previous.verdict, previous.reasonCode, previous.reason, "decision_model");
-    }
     const waitMs = request.waitForModel
       ? undefined
       : request.waitUntil !== undefined
@@ -419,10 +445,8 @@ export class FactoryReviewCoverageRuntime {
       notifyWhenSettled();
       return summary("needs_review", "decision_model_pending", "Checking whether the review covers the new head", "pending");
     }
-    if (answered.retryAt !== undefined && previous) {
-      return summary(previous.verdict, previous.reasonCode, previous.reason, "decision_model");
-    }
-    return summary(answered.verdict, answered.reasonCode, answered.reason, "decision_model");
+    return summary(answered.verdict, answered.reasonCode, answered.reason,
+      answered.reasonCode === "decision_model_pending" ? "pending" : "decision_model");
   }
 
   private knownVerdict(prKey: string, cacheKey: string): ModelVerdict | undefined {
@@ -445,15 +469,52 @@ export class FactoryReviewCoverageRuntime {
     return verdict;
   }
 
+  private async evaluateEvidence(
+    request: ReviewCoverageRequest,
+    since: number,
+    input: ReturnType<typeof buildReviewCoverageDecisionInput>,
+    scopeKey: string,
+    readKey: string,
+    startedAt: number,
+  ): Promise<ModelVerdict> {
+    if (this.ports.readPostReviewTurns) {
+      const turns = await this.ports.readPostReviewTurns({
+        threads: request.threads,
+        reviewId: request.anchor!.reviewId,
+        since,
+        limit: REVIEW_COVERAGE_MAX_TURNS,
+      }).catch(() => undefined);
+      if (!turns) {
+        // No digest for partial history. An unchanged cursor must retry.
+        boundedSet(this.retryEvidenceAt, readKey, this.now() + EVIDENCE_RETRY_MS, MAX_VERDICT_CACHE_ENTRIES);
+        return { verdict: "needs_review", reasonCode: "decision_model_pending", reason: "Post-review history could not be verified" };
+      }
+      this.retryEvidenceAt.delete(readKey);
+      input.postReviewTurns = decisionTurns(turns);
+    }
+    const cacheKey = input.postReviewTurns.length
+      ? scopeKey + ":" + digest(input.postReviewTurns)
+      : scopeKey;
+    if (this.ports.readPostReviewTurns) {
+      boundedSet(this.evidenceKeys, readKey, cacheKey, MAX_VERDICT_CACHE_ENTRIES);
+      const known = this.knownVerdict(request.prKey, cacheKey);
+      if (known) return known;
+    }
+    const pending = this.judgments.get(cacheKey);
+    if (pending) return pending;
+    if (request.readOnly) {
+      return { verdict: "needs_review", reasonCode: "decision_model_pending", reason: "Review coverage needs evaluation" };
+    }
+    const job = this.judge(request, input, cacheKey, startedAt).finally(() => this.judgments.delete(cacheKey));
+    this.judgments.set(cacheKey, job);
+    return job;
+  }
+
   private async judge(
     request: ReviewCoverageRequest,
-    anchor: ReviewCoverageAnchorDetail,
-    files: readonly ReviewCoverageClassifiedFile[],
-    logicLines: number,
-    delta: ReviewCoverageGitDelta,
-    alwaysHuman: readonly string[],
+    input: Record<string, unknown>,
     cacheKey: string,
-    scopeKey: string,
+    startedAt: number,
   ): Promise<ModelVerdict> {
     let port: ReviewCoverageDecisionPort | undefined;
     try {
@@ -461,21 +522,7 @@ export class FactoryReviewCoverageRuntime {
     } catch {
       port = undefined;
     }
-    if (!port) return this.remember(request, cacheKey, scopeKey, combineModelAnswer(undefined), false);
-    const turns = this.ports.readPostReviewTurns
-      ? await this.ports.readPostReviewTurns({
-        threads: request.threads,
-        since: anchor.createdAt,
-        limit: REVIEW_COVERAGE_MAX_TURNS,
-      }).catch(() => [])
-      : [];
-    const input = buildReviewCoverageDecisionInput({
-      anchor,
-      files,
-      logicLines,
-      interdiff: buildReviewCoverageInterdiffExcerpt(delta.interdiff, { alwaysHumanPatterns: alwaysHuman }),
-      turns,
-    });
+    if (!port) return this.remember(request, cacheKey, startedAt, combineModelAnswer(undefined));
     let answer: ReviewCoverageModelAnswer | { error: unknown };
     if (this.activeAsks >= MAX_CONCURRENT_MODEL_CALLS) {
       await new Promise<void>((resolve) => this.askQueue.push(resolve));
@@ -495,40 +542,73 @@ export class FactoryReviewCoverageRuntime {
       this.askQueue.shift()?.();
     }
     const combined = combineModelAnswer(answer);
-    return this.remember(request, cacheKey, scopeKey, combined, combined.reasonCode !== "decision_model_unavailable");
+    return this.remember(request, cacheKey, startedAt, combined);
   }
 
   private remember(
     request: ReviewCoverageRequest,
     cacheKey: string,
-    scopeKey: string,
+    startedAt: number,
     combined: ReturnType<typeof combineModelAnswer>,
-    persist: boolean,
   ): ModelVerdict {
+    const persisted = this.knownVerdict(request.prKey, cacheKey);
+    if (persisted) return persisted;
+    const persist = combined.reasonCode !== "decision_model_unavailable";
     const verdict: ModelVerdict = persist
       ? combined
       : { ...combined, retryAt: this.now() + UNAVAILABLE_RETRY_MS };
-    boundedSet(this.verdicts, cacheKey, verdict, MAX_VERDICT_CACHE_ENTRIES);
     if (persist) {
-      boundedSet(this.latestInScope, scopeKey, verdict, MAX_VERDICT_CACHE_ENTRIES);
       try {
-        this.ports.verdicts?.record({
+        const recorded = this.ports.verdicts?.record({
           prKey: request.prKey,
           headOid: request.currentHead.toLowerCase(),
           cacheKey,
           verdict: combined.verdict,
           reasonCode: combined.reasonCode,
           reason: clampFactoryReviewCoverageReason(combined.reason),
-          judgedAt: this.now(),
+          judgedAt: startedAt,
         });
+        // Another owner can finish the same decision between read and
+        // insert. Return the winning row to all readers, including this one.
+        if (recorded === false) {
+          const winner = this.knownVerdict(request.prKey, cacheKey);
+          if (winner) return winner;
+        }
       } catch (error) {
         this.ports.log?.("review coverage verdict not stored", {
           error: error instanceof Error ? error.message : String(error),
         });
       }
     }
+    boundedSet(this.verdicts, cacheKey, verdict, MAX_VERDICT_CACHE_ENTRIES);
     return verdict;
   }
+}
+
+function digest(value: unknown): string {
+  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+// Match only whole status exchanges. An instruction to fix CI, or a report
+// that also describes a change, is still evidence even if checks passed.
+const STATUS_REQUEST = /^(?:(?:please )?(?:check|watch|monitor|report|verify|get) )?(?:the )?(?:ci|checks|pr|build|status)(?: (?:checks|status|results))?[.?!]?$/i;
+const STATUS_REPORT = /^(?:(?:all |the )?(?:ci|checks|build|tests|workflows|ci checks)(?: (?:are|is|have|has))? )?(?:green|passing|passed|successful|succeeded|pending|running|failed|failing)[.!]?$/i;
+
+function statusReport(text: string): boolean {
+  const report = text.trim().replace(/(?: (?:for|on) (?:PR )?#\d+)?(?: (?:at|on) `?[0-9a-f]{7,64}`?)?[.!]?$/i, "");
+  return STATUS_REPORT.test(report);
+}
+
+function statusOnly(turn: ReviewCoveragePostReviewTurn): boolean {
+  return (!turn.request || STATUS_REQUEST.test(turn.request.trim()) || statusReport(turn.request))
+    && (!turn.outcome || statusReport(turn.outcome));
+}
+
+function decisionTurns(turns: readonly ReviewCoveragePostReviewTurn[]): ReviewCoveragePostReviewTurn[] {
+  return turns.filter((turn) => !statusOnly(turn)).slice(-REVIEW_COVERAGE_MAX_TURNS).map((turn) => ({
+    request: turn.request.slice(0, TURN_TEXT_MAX_CHARS),
+    outcome: turn.outcome.slice(0, TURN_TEXT_MAX_CHARS),
+  }));
 }
 
 /** The Decision Model input. Bounded: ≤20 findings, ≤12 turns, ≤12k chars of interdiff. */
@@ -538,7 +618,7 @@ export function buildReviewCoverageDecisionInput(params: {
   logicLines: number;
   interdiff: string;
   turns: readonly ReviewCoveragePostReviewTurn[];
-}): Record<string, unknown> {
+}) {
   return {
     review: {
       kind: "managed_review",
@@ -560,10 +640,7 @@ export function buildReviewCoverageDecisionInput(params: {
       logicLinesChanged: params.logicLines,
       interdiff: params.interdiff,
     },
-    postReviewTurns: params.turns.slice(-REVIEW_COVERAGE_MAX_TURNS).map((turn) => ({
-      request: turn.request.slice(0, TURN_TEXT_MAX_CHARS),
-      outcome: turn.outcome.slice(0, TURN_TEXT_MAX_CHARS),
-    })),
+    postReviewTurns: decisionTurns(params.turns),
   };
 }
 
@@ -747,9 +824,10 @@ export async function resolveReviewCoverageDecisionPort(options: {
  * message is its outcome. Text is truncated and never stored.
  */
 export function summarizePostReviewTurns(
-  messages: ReadonlyArray<{ role: "user" | "assistant"; text: string; createdAt?: number }>,
+  messages: ReadonlyArray<Pick<AppServerThreadMessage, "role" | "text" | "createdAt" | "origin">>,
   since: number,
   limit: number = REVIEW_COVERAGE_MAX_TURNS,
+  observer?: { prKey: string; reviewId: string },
 ): ReviewCoveragePostReviewTurn[] {
   const start = messages.findIndex((message) => message.createdAt !== undefined && message.createdAt >= since);
   if (start < 0) return [];
@@ -758,11 +836,19 @@ export function summarizePostReviewTurns(
   const flat = (text: string) => text.replace(/\s+/g, " ").trim().slice(0, TURN_TEXT_MAX_CHARS);
   for (const message of messages.slice(start)) {
     if (message.role === "user") {
-      current = { request: flat(message.text), outcome: "" };
+      // A successful one-shot CI watch supplies a generated prompt with
+      // timestamps and SHAs. Keep any substantive reply to that prompt.
+      const automation = message.origin?.prAutomation;
+      if (observer && automation?.prKey !== observer.prKey && message.origin?.reviewAutoFix?.reviewId !== observer.reviewId) {
+        current = undefined;
+        continue;
+      }
+      const success = automation?.kind === "watch" && automation.outcome === "success";
+      current = { request: success ? "" : flat(message.text), outcome: "" };
       turns.push(current);
     } else if (current) {
       current.outcome = flat(message.text);
     }
   }
-  return turns.filter((turn) => turn.request || turn.outcome).slice(-limit);
+  return turns.filter((turn) => !statusOnly(turn)).slice(-limit);
 }

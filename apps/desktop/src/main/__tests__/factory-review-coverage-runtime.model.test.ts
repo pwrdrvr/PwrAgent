@@ -12,17 +12,17 @@ import type { FactoryReviewCoverageVerdictRow } from "../storage/factory-admissi
 
 /**
  * Model test for FactoryReviewCoverageRuntime's caches: the delta cache, the
- * per-key verdict cache with its retry window, stale-while-revalidate across
- * turn cursors, the persisted one-row-per-PR store, and restarts.
+ * per-key verdict cache with its retry window, status-only turns, the
+ * persisted one-row-per-PR store, and restarts.
  *
  * Promises (from the design and docs/pr-review-readiness.md):
  * 1. Gates are exact: a policy, sensitive, outside-scope or oversized change
  *    is never covered, and rebase/tests/docs changes are always covered,
  *    whatever was cached before.
  * 2. Same code, same answer: a read returns the real model answer for this
- *    (head, turn cursor) once known, never one for another head.
+ *    (head, evidence) once known, never one for another head.
  * 3. A real answer for a head is never replaced by "unavailable" because a
- *    later re-ask (a newer turn cursor) failed while the model was down.
+ *    later status report arrived while the model was down.
  * 4. A background (coordinator) read never reports pending.
  */
 
@@ -142,13 +142,7 @@ async function replay(commands: readonly Command[]): Promise<void> {
   // Oracle state, mirroring what each promise allows.
   let lastReal = new Map<string, Exclude<Answer, "down">>();
   let downAt = new Map<string, number>();
-  let realByHead = new Map<string, { cursor: number; answer: Exclude<Answer, "down"> }>();
   let persisted: { key: string; answer: Exclude<Answer, "down"> } | undefined;
-
-  const noteReal = (key: string, current: string, answer: Exclude<Answer, "down">) => {
-    lastReal.set(key, answer);
-    realByHead.set(current, { cursor: world.cursor, answer });
-  };
 
   const read = async (reader: "board" | "coordinator", step: number) => {
     const current = head();
@@ -191,23 +185,19 @@ async function replay(commands: readonly Command[]): Promise<void> {
     // Model-judged change. Safety: covered only after a real covering answer for this head.
     if (actual.verdict === "covered") expect({ label, everCovered: world.everCovered.has(current) }).toEqual({ label, everCovered: true });
 
-    const key = `${current}|${world.cursor}`;
-    const previous = realByHead.get(current);
-    const previousExpected = previous ? ANSWERED[previous.answer] : undefined;
+    const key = current;
     const known = lastReal.get(key);
     if (known) {
-      realByHead.set(current, { cursor: world.cursor, answer: known });
       expect({ label, ...actual }).toEqual({ label, ...ANSWERED[known] });
       return;
     }
     const down = downAt.get(key);
     if (down !== undefined && world.time - down < RETRY_MS) {
-      // Promise 3: a failed re-ask never hides the real answer for this head.
-      expect({ label, ...actual }).toEqual({ label, ...(previousExpected ?? UNAVAILABLE) });
+      expect({ label, ...actual }).toEqual({ label, ...UNAVAILABLE });
       return;
     }
     if (reader === "board" && world.agentRunning) {
-      expect({ label, ...actual }).toEqual({ label, ...(previousExpected ?? AGENT_RUNNING) });
+      expect({ label, ...actual }).toEqual({ label, ...AGENT_RUNNING });
       return;
     }
     // A fresh ask happens now.
@@ -215,20 +205,20 @@ async function replay(commands: readonly Command[]): Promise<void> {
     if (answer === "down") {
       downAt.set(key, world.time);
       const allowed = reader === "board"
-        ? [previousExpected ?? UNAVAILABLE, ...(previousExpected ? [] : [PENDING])]
-        : [previousExpected ?? UNAVAILABLE];
+        ? [UNAVAILABLE, PENDING]
+        : [UNAVAILABLE];
       expect({ label, actual, allowed: allowed.some((entry) => entry.verdict === actual.verdict && entry.reasonCode === actual.reasonCode) })
         .toEqual({ label, actual, allowed: true });
       return;
     }
-    noteReal(key, current, answer);
+    lastReal.set(key, answer);
     persisted = { key, answer };
     const fresh = ANSWERED[answer];
     // Promise 4: a background read waits for the answer; a board read may see
-    // the answer, the last answer for this head, or pending.
+    // the answer or pending.
     const allowed = reader === "coordinator"
       ? [fresh]
-      : [fresh, ...(previousExpected ? [previousExpected] : [PENDING])];
+      : [fresh, PENDING];
     expect({ label, actual, allowed: allowed.some((entry) => entry.verdict === actual.verdict && entry.reasonCode === actual.reasonCode) })
       .toEqual({ label, actual, allowed: true });
   };
@@ -262,8 +252,6 @@ async function replay(commands: readonly Command[]): Promise<void> {
         runtime = makeRuntime();
         lastReal = new Map(persisted ? [[persisted.key, persisted.answer]] : []);
         downAt = new Map();
-        // A stored verdict re-enters memory only when a read hits its key.
-        realByHead = new Map();
         break;
       }
       case "read":
@@ -275,9 +263,9 @@ async function replay(commands: readonly Command[]): Promise<void> {
 
 describe("review coverage runtime model", () => {
   // Shrunk counterexample: a real covering answer, then a new turn while the
-  // model is down. The failed re-ask used to replace the real answer with
+  // model is down. A redundant re-ask used to replace the real answer with
   // "Decision model unavailable" for the same code.
-  it("keeps a real answer for the same head when a re-ask fails", async () => {
+  it("keeps a real answer for the same head across status turns during outages", async () => {
     await replay([
       { kind: "push", change: "inScope" },
       { kind: "read", reader: "coordinator" },

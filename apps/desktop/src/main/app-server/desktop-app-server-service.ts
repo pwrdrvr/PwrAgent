@@ -133,6 +133,7 @@ import {
   selectReviewCoverageAnchor,
   summarizePostReviewTurns,
   type FactoryReviewCoverageEvaluationRequest,
+  type ReviewCoverageThreadRef,
 } from "../factory/factory-review-coverage-runtime";
 import { recordOpenAIDecisionsAttemptsUsage } from "../openai-decisions/openai-decisions-runtime";
 import {
@@ -7387,6 +7388,9 @@ class DesktopAppServerService {
       },
       isArchived: (identity) => registry?.getThreadInfo(identity)?.archived === true,
       hasActiveTurn: (identity) => registry?.getActiveTurnForThread(identity) !== undefined,
+      activeTurnId: (identity) => registry?.getActiveTurnForThread(identity)?.turnId,
+      isObserver: (prKey, key) => this.isFactoryPrObserver(prKey, key, registry),
+      repairActive: async (identity) => await registry?.stackRepairActive?.(identity) ?? true,
       liveReviews: () => {
         if (!registry) return [];
         const live: FactoryLiveReviewRef[] = [];
@@ -7510,31 +7514,57 @@ class DesktopAppServerService {
     });
   }
 
-  /**
-   * The PR's attached threads, so Factory and the PR offer coordinator ask
-   * about the same turns under the same cache key. The cursor changes when
-   * one of them finishes a turn, so a model verdict is re-asked only after
-   * new post-review turns.
-   */
+  // A merge watch can explicitly attach a PR to a coordinator on a
+  // different branch. Keep branch-discovered links, possible authors and
+  // unknown placements conservative. A card alone says nothing about work.
+  private isFactoryPrObserver(
+    prKey: string,
+    key: string,
+    registry: ReturnType<typeof getDesktopBackendRegistry> | undefined,
+  ): boolean {
+    const canonical = this.prRepositoryAliases.canonicalizeKey(prKey);
+    if (!this.explicitGithubThreadsByKey.get(canonical)?.has(key)) return false;
+    const pr = this.prStatusRegistry.get(canonical)?.pr;
+    const identity = parseThreadIdentityKey(key);
+    const thread = identity && registry?.getCachedThreadSummary(identity);
+    const branch = thread?.observedGitBranch?.trim();
+    if (!branch || !pr?.headRefName || branch === "HEAD") return false;
+    return branch !== pr.headRefName && thread?.gitBranch !== pr.headRefName
+      && (!pr.headSha || thread?.gitWorkingState?.headCommit !== pr.headSha)
+      && !thread?.gitWorkingState?.upstreamBranch?.endsWith("/" + pr.headRefName);
+  }
+
+  /** All readers use the same writer list. Timestamps only refresh the read. */
   private reviewCoverageThreads(
     prKey: string,
     fallback: ReadonlyArray<{ backend: AppServerBackendKind; threadId: string }>,
-  ): { threads: Array<{ backend: AppServerBackendKind; threadId: string }>; turnCursor?: string } {
+  ): { threads: ReviewCoverageThreadRef[]; turnCursor?: string } {
     const keys = [...(this.primaryPrThreadsByKey.get(this.prRepositoryAliases.canonicalizeKey(prKey)) ?? [])].sort();
-    const linked = keys.slice(0, 8).flatMap((key) => {
-      const identity = parseThreadIdentityKey(key);
-      return identity ? [{ backend: identity.backend, threadId: identity.threadId }] : [];
-    });
-    const threads = linked.length ? linked : [...fallback];
     let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
     try {
       registry = getDesktopBackendRegistry();
     } catch {
       registry = undefined;
     }
-    let cursor = 0;
-    for (const thread of threads) cursor = Math.max(cursor, registry?.getCachedThreadSummary(thread)?.updatedAt ?? 0);
-    return { threads, ...(cursor > 0 ? { turnCursor: String(cursor) } : {}) };
+    // A watcher can also have repaired this PR. Prefer writers within the
+    // read budget, then include PR-specific automation from other branches.
+    const writers: ReviewCoverageThreadRef[] = [];
+    const watchers: ReviewCoverageThreadRef[] = [];
+    for (const key of keys) {
+      const identity = parseThreadIdentityKey(key);
+      if (!identity) continue;
+      const ref = { backend: identity.backend, threadId: identity.threadId };
+      if (this.isFactoryPrObserver(prKey, key, registry)) {
+        watchers.push({ ...ref, observerPrKey: prKey });
+      } else {
+        writers.push(ref);
+      }
+      if (writers.length === 4) break;
+    }
+    const threads = keys.length ? [...writers, ...watchers].slice(0, 4) : fallback.slice(0, 4);
+    // A max timestamp misses a turn on any less recently updated thread.
+    const cursors = threads.map((thread) => registry?.getCachedThreadSummary(thread)?.updatedAt ?? 0);
+    return { threads, turnCursor: JSON.stringify(cursors) };
   }
 
   /**
@@ -7565,19 +7595,36 @@ class DesktopAppServerService {
         settings: getDesktopSettingsService(),
         recordUsage: recordOpenAIDecisionsAttemptsUsage,
       }),
-      readPostReviewTurns: async ({ threads, since, limit }) => {
+      readPostReviewTurns: async ({ threads, reviewId, since, limit }) => {
         const registry = getDesktopBackendRegistry();
         const turns = await Promise.all(threads.slice(0, 4).map(async (thread) => {
-          const response = await registry.readThread({
-            backend: thread.backend,
-            threadId: thread.threadId,
-            includeTurns: true,
-            limit,
-            viewOnly: true,
-            countsAsActivity: false,
-            allowProviderWake: false,
-          }).catch(() => undefined);
-          return response ? summarizePostReviewTurns(response.replay.messages, since, limit) : [];
+          const observer = thread.observerPrKey ? { prKey: thread.observerPrKey, reviewId } : undefined;
+          const history: ReturnType<typeof summarizePostReviewTurns> = [];
+          const seen = new Set<string>();
+          let before: string | undefined;
+          // A page of status messages must not evict a fix. Stop at the
+          // review boundary, the substantive limit or the protocol budget.
+          for (let page = 0; page < 4; page++) {
+            const { replay } = await registry.readThread({
+              backend: thread.backend,
+              threadId: thread.threadId,
+              includeTurns: true,
+              limit: limit * 2,
+              ...(before ? { before } : {}),
+              viewOnly: true,
+              countsAsActivity: false,
+              allowProviderWake: false,
+            });
+            history.unshift(...summarizePostReviewTurns(replay.messages, since, limit - history.length, observer));
+            if (history.length >= limit || !replay.pagination?.hasPreviousPage
+              || replay.messages.some((message) => message.createdAt !== undefined && message.createdAt < since)) {
+              return history;
+            }
+            before = replay.pagination.previousCursor;
+            if (!before || seen.has(before)) break;
+            seen.add(before);
+          }
+          throw new Error("Incomplete post-review history");
         }));
         return turns.flat().slice(-limit);
       },
@@ -16872,12 +16919,14 @@ class DesktopAppServerService {
       recordFixedThrough: (reviewId, commit, settledAt) => {
         reviews.recordFixedThrough(reviewId, commit, settledAt);
       },
-      substantialCoverage: async (thread, pr, review) => {
+      substantialCoverage: async (thread, pr, review, reviewedTreeMatches) => {
         const anchor = selectReviewCoverageAnchor([review]);
         if (!anchor || !pr.headSha) return false;
         const prKey = getPrStatusKey(pr);
         const projectDir = this.prReviewOfferDirectories(thread, pr)[0];
-        const coverage = await this.factoryReviewCoverage().evaluate({
+        const runtime = this.factoryReviewCoverage();
+        if (reviewedTreeMatches) return await runtime.coverageMode(projectDir) !== "exact_head";
+        const coverage = await runtime.evaluate({
           prKey,
           ...(projectDir ? { projectDir } : {}),
           currentHead: pr.headSha,

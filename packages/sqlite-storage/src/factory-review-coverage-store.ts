@@ -13,6 +13,7 @@ export type FactoryReviewCoverageVerdictRow = {
   verdict: "covered" | "needs_review";
   reasonCode: string;
   reason: string;
+  /** Start of the evaluation, so late replies do not displace a newer head. */
   judgedAt: number;
 };
 
@@ -28,7 +29,7 @@ export class SqliteFactoryReviewCoverageStore {
     `).get(prKey, cacheKey) as FactoryReviewCoverageVerdictRow | undefined;
   }
 
-  /** One statement and one commit; an unchanged verdict for the same key writes nothing. */
+  /** One statement and one commit; the first answer for a key wins. */
   record(row: FactoryReviewCoverageVerdictRow): boolean {
     return this.state.raw.prepare(`
       INSERT INTO factory_review_coverage_verdicts
@@ -38,8 +39,7 @@ export class SqliteFactoryReviewCoverageStore {
         head_oid = excluded.head_oid, cache_key = excluded.cache_key, verdict = excluded.verdict,
         reason_code = excluded.reason_code, reason = excluded.reason, judged_at = excluded.judged_at
       WHERE factory_review_coverage_verdicts.cache_key <> excluded.cache_key
-        OR factory_review_coverage_verdicts.verdict <> excluded.verdict
-        OR factory_review_coverage_verdicts.reason <> excluded.reason
+        AND factory_review_coverage_verdicts.judged_at <= excluded.judged_at
     `).run(
       row.prKey,
       row.headOid,

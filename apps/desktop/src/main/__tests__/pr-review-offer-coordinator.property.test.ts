@@ -980,6 +980,72 @@ describe("PR review and merge offers", () => {
     }
   });
 
+  it("requires the exact SHA even for a matching reviewed working tree under strict mode", async () => {
+    const harness = createHarness(undefined, undefined, undefined, undefined, async () => false);
+    try {
+      const work = harness.world.newChange();
+      const tree = "8".repeat(40);
+      harness.world.changeOf.set(tree, work);
+      const review = recordReview(harness.world, 0);
+      review.context = { ...review.context!, reviewedTree: tree };
+      await reviewChanged(harness, review);
+      await push(harness, work);
+      harness.world.ci = "passing";
+      await transition(harness, CI_GREEN);
+      expect(openOfferCards(harness.todos).map((card) => card.action?.type)).toEqual(["start_review"]);
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("counts a dismissed completed review only on its exact head", async () => {
+    const harness = createHarness(undefined, undefined, undefined, undefined, async () => true);
+    try {
+      const review = recordReview(harness.world, 1);
+      review.status = "dismissed";
+      await reviewChanged(harness, review);
+      harness.world.ci = "passing";
+      await transition(harness, CI_GREEN);
+      expect(openOfferCards(harness.todos).map((card) => card.action?.type)).toEqual(["merge_pull_request"]);
+      await push(harness, harness.world.newChange());
+      harness.world.ci = "passing";
+      await transition(harness, CI_GREEN);
+      expect(openOfferCards(harness.todos).map((card) => card.action?.type)).toEqual(["start_review"]);
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("does not let patch identity override the shared exact-head requirement", async () => {
+    const harness = createHarness(undefined, undefined, undefined, undefined, async () => false);
+    try {
+      await reviewChanged(harness, recordReview(harness.world, 0));
+      await push(harness, harness.world.changeOf.get(harness.world.head)!);
+      harness.world.ci = "passing";
+      await transition(harness, CI_GREEN);
+      expect(openOfferCards(harness.todos).map((card) => card.action?.type)).toEqual(["start_review"]);
+      await expect(harness.coordinator.mergeOfferRefusal(THREAD, PR_KEY)).resolves.toEqual(expect.any(String));
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("never lets an older handled review override new findings after another push", async () => {
+    const harness = createHarness(undefined, undefined, undefined, undefined, async () => true);
+    try {
+      await reviewChanged(harness, recordReview(harness.world, 0));
+      await push(harness, harness.world.newChange());
+      await reviewChanged(harness, recordReview(harness.world, 1));
+      await push(harness, harness.world.newChange());
+      harness.world.ci = "passing";
+      await transition(harness, CI_GREEN);
+      expect(openOfferCards(harness.todos)).toEqual([]);
+      await expect(harness.coordinator.mergeOfferRefusal(THREAD, PR_KEY)).resolves.toEqual(expect.any(String));
+    } finally {
+      harness.close();
+    }
+  });
+
   it("asks the shared coverage evaluator about the newest settled review only, so thread chips match Factory", async () => {
     const asked: string[] = [];
     let covers = true;

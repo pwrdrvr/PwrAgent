@@ -169,13 +169,41 @@ describe("Factory review-coverage pending verdict notifications", () => {
       const publishLocalEvent = vi.fn(async (event: AgentEvent) => {
         published.push(event);
       });
+      let branch: string | undefined = "main";
+      let repair = false;
+      let updatedAt = 5_000;
+      let offline = false;
+      const readThread = vi.fn(async ({ threadId, before, limit }: { threadId: string; before?: string; limit: number }) => {
+        if (offline && threadId === "thread-1") throw new Error("offline");
+        const user = (text: string) => ({ role: "user", text, createdAt: 2_000 });
+        const reply = (text: string) => ({ role: "assistant", text, createdAt: 2_001 });
+        if (threadId === "watch") {
+          return { replay: { messages: [
+            user("Check unrelated projects"), reply("Other PRs are waiting"),
+            {
+              ...user("Generated watch notification"),
+              origin: { kind: "pwragent", prAutomation: { kind: "watch", prKey: PR_KEY, outcome: "success" } },
+            },
+            reply("Fixed a second guard after CI passed."),
+          ] } };
+        }
+        if (before === "older") return { replay: { messages: [user("Fix the bug"), reply("Fixed")] } };
+        return { replay: {
+          messages: Array.from({ length: limit }, () => [user("Check CI"), reply("CI passed")]).flat(),
+          pagination: { hasPreviousPage: true, previousCursor: "older" },
+        } };
+      });
       vi.mocked(getDesktopBackendRegistry).mockReturnValue({
         publishLocalEvent,
-        getCachedThreadSummary: () => ({ title: "Fix PR", model: "gpt-5", updatedAt: 5_000 }),
+        getCachedThreadSummary: ({ threadId }: { threadId: string }) => ({
+          title: "Fix PR", model: "gpt-5", updatedAt,
+          observedGitBranch: threadId === "watch" ? branch : "feature",
+        }),
         getThreadInfo: () => ({ archived: false }),
-        getActiveTurnForThread: () => undefined,
+        getActiveTurnForThread: ({ threadId }: { threadId: string }) => threadId === "watch" ? { turnId: "active" } : undefined,
+        stackRepairActive: async () => repair,
         reviewsInProgress: () => [],
-        readThread: vi.fn(async () => ({ replay: { messages: [] } })),
+        readThread,
       } as unknown as ReturnType<typeof getDesktopBackendRegistry>);
 
       vi.mocked(getDesktopSettingsService).mockReturnValue({
@@ -197,7 +225,7 @@ describe("Factory review-coverage pending verdict notifications", () => {
       } as unknown as ReturnType<typeof createGitDefaultBranchPolicyReader>);
       vi.mocked(readReviewCoverageDelta).mockResolvedValue(IN_SCOPE_DELTA);
       vi.mocked(createThreadReviewStorage).mockReturnValue({
-        iterate: () => [SETTLED_REVIEW],
+        iterate: ({ threadId }: { threadId: string }) => threadId === "watch" ? [] : [SETTLED_REVIEW],
         get: () => SETTLED_REVIEW,
       } as unknown as ReturnType<typeof createThreadReviewStorage>);
       const recordedVerdicts = new Map<string, unknown>();
@@ -210,17 +238,27 @@ describe("Factory review-coverage pending verdict notifications", () => {
       } as unknown as ReturnType<typeof createFactoryReviewCoverageStorage>);
 
       const modelAnswer = Promise.withResolvers<ReviewCoverageModelAnswer>();
-      const ask = vi.fn(async () => await modelAnswer.promise);
+      const ask = vi.fn(async (_input: unknown) => await modelAnswer.promise);
       const decisionPort: ReviewCoverageDecisionPort = { label: "test-model", ask };
       vi.mocked(resolveReviewCoverageDecisionPort).mockResolvedValue(decisionPort);
 
       const requestGithub = vi.spyOn(ForgeCiClient.prototype, "requestGithubForFactoryBoard")
         .mockResolvedValue(githubOpenPrResponse());
 
-      // Link the PR to the thread that owns the settled review.
-      (appServerService as unknown as {
-        primaryPrThreadsByKey: { set(threadKey: string, prKeys: Iterable<string>): void };
-      }).primaryPrThreadsByKey.set("codex:thread-1", [PR_KEY]);
+      // A merge watch auto-attaches the PR explicitly on another branch.
+      type Index = { set(threadKey: string, prKeys: Iterable<string>): void };
+      const service = appServerService as unknown as {
+        primaryPrThreadsByKey: Index;
+        explicitGithubThreadsByKey: Index;
+        prStatusRegistry: { set(key: string, entry: unknown): void };
+      };
+      service.primaryPrThreadsByKey.set("codex:thread-1", [PR_KEY]);
+      service.primaryPrThreadsByKey.set("codex:watch", [PR_KEY]);
+      service.explicitGithubThreadsByKey.set("codex:watch", [PR_KEY]);
+      service.prStatusRegistry.set(PR_KEY, {
+        pr: { ...SETTLED_REVIEW.context!.pullRequest, headRefName: "feature", headSha: MOVED_HEAD, state: "passing" },
+        fetchedAt: Date.now(),
+      });
 
       vi.useFakeTimers();
 
@@ -286,6 +324,32 @@ describe("Factory review-coverage pending verdict notifications", () => {
       expect(requestGithub).toHaveBeenCalledTimes(1);
       expect(ask).toHaveBeenCalledTimes(1);
       expect(published).toHaveLength(1);
+      expect(secondRead.pullRequests[0]?.localState?.agentRunning).toBe(false);
+      const input = ask.mock.calls[0]![0] as { postReviewTurns: Array<{ outcome: string }> };
+      const outcomes = input.postReviewTurns.map((turn) => turn.outcome);
+      expect.soft(outcomes).toContain("Fixed");
+      expect.soft(outcomes).toContain("Fixed a second guard after CI passed.");
+      expect.soft(outcomes).not.toContain("Other PRs are waiting");
+      expect.soft(readThread).toHaveBeenCalledTimes(3);
+      expect(readThread).toHaveBeenCalledWith(expect.objectContaining({ threadId: "thread-1", allowProviderWake: false }));
+
+      offline = true;
+      updatedAt++;
+      const incomplete = await appServerService.readFactoryProject({ projectKey: PROJECT_KEY, repository: "Aster" });
+      expect.soft(incomplete.pullRequests[0]?.localState?.reviewCoverage?.verdict).toBe("needs_review");
+      expect(ask).toHaveBeenCalledTimes(1);
+      offline = false;
+
+      const active = async () => (await appServerService.readFactoryProject({
+        projectKey: PROJECT_KEY, repository: "Aster", waitForReviewCoverage: false,
+      })).pullRequests[0]?.localState?.agentRunning;
+      repair = true;
+      expect(await active()).toBe(true);
+      repair = false;
+      branch = "feature";
+      expect(await active()).toBe(true);
+      branch = undefined;
+      expect(await active()).toBe(true);
     } finally {
       db.close();
       removeTempStateDbDir(fixture.tempDir);
@@ -386,20 +450,16 @@ describe("Factory review-coverage pending verdict notifications", () => {
 
   // Broken rule (pre-fix): stale-while-revalidate fired onSettled even when
   // the background re-ask failed or repeated the exact served verdict.
-  it("suppresses spurious onSettled notifications when a stale-while-revalidate re-ask fails or repeats the same verdict", async () => {
-    const answers = [
-      Promise.withResolvers<ReviewCoverageModelAnswer>(),
-      Promise.withResolvers<ReviewCoverageModelAnswer>(),
-      Promise.withResolvers<ReviewCoverageModelAnswer>(),
-      Promise.withResolvers<ReviewCoverageModelAnswer>(),
-    ];
-    let call = 0;
+  it("reuses a status verdict and notifies when new fix evidence resolves", async () => {
+    const next = Promise.withResolvers<ReviewCoverageModelAnswer>();
+    let changed = false;
     const runtime = new FactoryReviewCoverageRuntime({
       operatorRequiresExactHead: () => false,
       readDelta: async () => IN_SCOPE_DELTA,
+      readPostReviewTurns: async () => changed ? [{ request: "Fix the bug", outcome: "Rewrote feature.ts" }] : [],
       resolveDecisionPort: async () => ({
         label: "test-model",
-        ask: async () => await answers[call++]!.promise,
+        ask: async () => changed ? await next.promise : coveredAnswer,
       }),
       modelWaitMs: 0,
     });
@@ -428,25 +488,17 @@ describe("Factory review-coverage pending verdict notifications", () => {
       narrative_matches_diff: true,
       residual_risk: "low",
     };
-    answers[0]!.resolve(coveredAnswer);
     expect((await runtime.evaluate({ ...baseReq("1", () => {}), waitForModel: true })).verdict).toBe("covered");
 
-    // Failed re-ask leaves previous covered verdict intact -> 0 notifications.
     let notified = 0;
-    expect((await runtime.evaluate(baseReq("2", () => { notified += 1; }))).verdict).toBe("covered");
-    answers[1]!.reject(new Error("HTTP 503"));
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    const onSettled = () => { notified += 1; };
+    expect((await runtime.evaluate({ ...baseReq("2", onSettled), waitForModel: true })).verdict).toBe("covered");
+    expect(runtime.modelCallCount).toBe(1);
     expect(notified).toBe(0);
 
-    // Identical re-ask verdict -> 0 notifications.
-    expect((await runtime.evaluate(baseReq("3", () => { notified += 1; }))).verdict).toBe("covered");
-    answers[2]!.resolve(coveredAnswer);
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(notified).toBe(0);
-
-    // Changed verdict (covered -> needs_review) -> 1 notification.
-    expect((await runtime.evaluate(baseReq("4", () => { notified += 1; }))).verdict).toBe("covered");
-    answers[3]!.resolve({
+    changed = true;
+    expect((await runtime.evaluate(baseReq("3", onSettled))).judgedBy).toBe("pending");
+    next.resolve({
       coverage: "needs_review",
       dominant_change: "new_behavior_or_feature",
       narrative_matches_diff: true,

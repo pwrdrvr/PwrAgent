@@ -104,8 +104,11 @@ adds nothing. Only the verdict, its reason code, a reason of at most 280
 characters, and the cache key are stored: one row per PR in
 `factory_review_coverage_verdicts`, written once per Decision Model verdict
 (budget `factory-review-coverage-verdicts`). The cache key covers the review,
-fixed-through commit, head, merge base, the linked threads' turn cursor, the
-evaluator version, and the policy.
+fixed-through commit, head, merge base, evaluator version, policy and a
+digest of the bounded decision input. A writer's timestamp tells the owner
+when to refresh turn summaries. A status check alone does not change the
+decision. A request or outcome describing a fix still counts. Concurrent
+owners use the first stored answer for the same evidence.
 
 The strictest setting wins: Settings → Factory "Require review strictly on
 the exact final commit" (`[factory] require_exact_head_review` in the
