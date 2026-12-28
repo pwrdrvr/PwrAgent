@@ -103,7 +103,13 @@ it.each(dimensions)("keeps one gateway during %i owners and %i A–B–A cycles"
       controller.abort();
     }
   }
+  // The last abort can still be encrypting its close when the simulated
+  // wire goes idle. Observe that subscription at the gateway before
+  // inspecting either leg. Earlier swaps must still race their close.
+  await g.until(() => wire.received.some(frame => frame.lane === 3 && frame.frameType === SUB_CLOSE
+    && Number(body(frame.payload).get(1)) === prior));
   await g.drained();
+  await g.until(() => g.links.every(hop => hop.client.idle && hop.server.idle));
   expect(g.phones).toHaveLength(1);
   expect(ready).toBe(1);
   expect(changed).not.toHaveBeenCalled();
