@@ -5,8 +5,17 @@ import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf
 import type { Dispatch, Lookup, Receipt } from "@pwragent/shared/contracts/pwf3-registry";
 import type { DurableRequestReceipt } from "../durable-turn-request-storage";
 import {
-  CommandReceipts, commandHash, type CommandProgress, type CommandReceiptStore, type CommandWork, type ReplyDrift, type StoredCommand,
+  CommandError, CommandReceipts, commandHash, type CommandProgress, type CommandReceiptStore, type CommandWork, type ReplyDrift, type StoredCommand,
 } from "../pwf3-command-receipts";
+
+it("identifies a failed PWF3 read even after IPC drops the numeric field", () => {
+  for (const code of [E.ERR_CONFLICT, E.ERR_CURSOR_EXPIRED, E.ERR_DEADLINE_EXCEEDED, E.ERR_OVERLOADED_BUSY]) {
+    const error = new CommandError(code);
+    expect(error.code).toBe(code);
+    expect(error.message).toBe(`PWF3 request failed (${code})`);
+    expect(new CommandError(code, "Owner changed").message).toBe("Owner changed");
+  }
+});
 
 const caller = { authenticatedOrigin: "phone", callerNamespace: "phone:device-key", grants: 7n };
 const target = { backend: "codex", threadId: "t" };
