@@ -1556,7 +1556,15 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
 
 type ThreadRead = ReturnType<Backend["readThread"]>;
 type HistoryCut = { snapshot: ReplayCursor; earlier?: ReplayCursor; turns: DecodedNativeTurn[] };
-type CommitRead = (cut: HistoryCut) => void;
+type CommitRead = (cut: HistoryCut, response: Awaited<ThreadRead>) => void;
+
+// The owner answered, but the thread changed before the viewer took the page.
+// "accept" takes the page after all, if only streamed text has passed it.
+class HistoryMoved extends CommandError {
+  constructor(readonly accept: () => Awaited<ThreadRead> | undefined) {
+    super(E.ERR_CURSOR_EXPIRED, "The thread changed while it was being read.");
+  }
+}
 type HistoryReads = {
   shareRead: (request: Input<"readThread">, load: (commit?: CommitRead) => ThreadRead) => ThreadRead;
   observed(thread: ThreadKey, snapshot: ReplayCursor, source: "install" | "batch"): void;
@@ -1580,6 +1588,9 @@ function historyWatermark() {
   let invalidated = 0;
   let observed = 0;
   let latest: ReplayCursor | undefined;
+  // The newest page any reader took, unlike "latest", which also follows
+  // streamed text that no page has confirmed.
+  let accepted: ReplayCursor & { generation: number } | undefined;
   function invalidate() {
     invalidated = generation;
     rows.clear();
@@ -1599,30 +1610,31 @@ function historyWatermark() {
       if (source === "install" || (latest && latest.epoch !== snapshot.epoch)) invalidate();
       latest = snapshot;
     },
-    commit(baseline: number, { snapshot, earlier, turns }: HistoryCut, anchored: boolean, remember: boolean) {
-      if (baseline < invalidated) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+    // Returns false when the viewer already has something newer. With
+    // "behindText", streamed text alone does not count: a running turn can
+    // publish before every commit, and its own stream carries that text.
+    commit(baseline: number, { snapshot, earlier, turns }: HistoryCut, anchored: boolean, remember: boolean, behindText = false) {
+      if (baseline < invalidated) return false;
       if (latest && generation !== baseline) {
         // A stream delta advances the live edge but need not affect an
         // older page. Only compare rows the two requests have in common.
-        if (snapshot.epoch !== latest.epoch || (!anchored && snapshot.seq < latest.seq)) {
-          throw new CommandError(E.ERR_CURSOR_EXPIRED);
-        }
+        if (snapshot.epoch !== latest.epoch) return false;
+        const superseded = accepted && accepted.generation > baseline
+          && (accepted.epoch !== snapshot.epoch || accepted.seq > snapshot.seq);
+        if (!anchored && snapshot.seq < latest.seq && (superseded || !behindText)) return false;
         for (const turn of turns) {
           const prior = rows.get(turn.turnId);
           if (!prior || prior.generation <= baseline) continue;
           if (earlier && prior.earlier) {
-            if (earlier.epoch !== prior.earlier.epoch || earlier.seq < prior.earlier.seq) {
-              throw new CommandError(E.ERR_CURSOR_EXPIRED);
-            }
+            if (earlier.epoch !== prior.earlier.epoch || earlier.seq < prior.earlier.seq) return false;
             if (earlier.seq > prior.earlier.seq) continue;
           }
-          if (snapshot.seq <= prior.seq && !isDeepStrictEqual(turn.entries, prior.turn.entries)) {
-            throw new CommandError(E.ERR_CURSOR_EXPIRED);
-          }
+          if (snapshot.seq <= prior.seq && !isDeepStrictEqual(turn.entries, prior.turn.entries)) return false;
         }
       }
       generation++;
-      if (!remember) return;
+      if (!anchored && (!accepted || accepted.epoch !== snapshot.epoch || accepted.seq <= snapshot.seq)) accepted = { ...snapshot, generation };
+      if (!remember) return true;
       if (latest && latest.epoch !== snapshot.epoch) invalidate();
       if (!latest || latest.epoch !== snapshot.epoch || latest.seq < snapshot.seq) latest = snapshot;
       for (const turn of turns) {
@@ -1631,6 +1643,7 @@ function historyWatermark() {
       }
       // One slow reader must not pin every page of a long scroll.
       if (bytes > NATIVE_LATEST_CACHE_MAX_BYTES || rows.size > 200 * NATIVE_LATEST_CACHE_MAX_THREADS) invalidate();
+      return true;
     },
   };
 }
@@ -1661,13 +1674,35 @@ function nativeHistoryReads(ingress: (peer: string) => Session | undefined) {
       if (prior?.group === group && group.watermark.canJoin(prior.baseline)) return prior.read;
       const baseline = group.watermark.generation;
       group.users++;
-      const commit: CommitRead = cut => {
-        if (link.signal.aborted || ingress(peer) !== link || groups.get(key) !== group) {
-          throw new CommandError(E.ERR_CURSOR_EXPIRED);
+      const current = () => !link.signal.aborted && ingress(peer) === link && groups.get(key) === group;
+      const attempt = (from: number, behindText: boolean) => load((cut, response) => {
+        const commit = (behindText: boolean) => {
+          if (!current()) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+          return group.watermark.commit(from, cut, !!request.before, group.users > 1, behindText);
+        };
+        if (!commit(behindText)) throw new HistoryMoved(() => commit(true) ? response : undefined);
+      });
+      // Reread a page the thread has moved past. Hold the group throughout,
+      // so a retired reader still fails closed instead of asking again.
+      const read = attempt(baseline, false).catch(async (error: unknown) => {
+        let moved: HistoryMoved | undefined;
+        for (let rereads = 0; ; rereads++) {
+          if (error instanceof HistoryMoved) moved = error;
+          // A busy owner can refuse the reread after answering the first one.
+          else if (moved && current() && error instanceof Error && "code" in error && (error.code === E.ERR_CONFLICT
+            || error.code === E.ERR_CURSOR_EXPIRED || error.code === E.ERR_OVERLOADED_BUSY || error.code === E.ERR_DEADLINE_EXCEEDED)) {
+            const response = moved.accept();
+            if (response) return response;
+            throw error;
+          } else throw error;
+          if (rereads >= 3) throw error;
+          const from = group.watermark.generation;
+          const entry = pending.get(id);
+          if (entry?.read === read) entry.baseline = from;
+          try { return await attempt(from, true); }
+          catch (next) { error = next; }
         }
-        group.watermark.commit(baseline, cut, !!request.before, group.users > 1);
-      };
-      const read = load(commit).catch((error: unknown) => {
+      }).catch((error: unknown) => {
         // Retirement can race a disconnect on either side of a gateway.
         // Check the shared promise before any caller retries.
         if (error instanceof Error && "code" in error && error.code === E.ERR_PEER_DISCONNECTED
@@ -3523,9 +3558,17 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
           confirmsEarlier = false;
           continue;
         }
-        const retryable = error instanceof Error && "code" in error
-          && (error.code === E.ERR_CONFLICT || error.code === E.ERR_CURSOR_EXPIRED);
+        const busy = error instanceof Error && "code" in error && error.code === E.ERR_OVERLOADED_BUSY;
+        const retryable = busy || (error instanceof Error && "code" in error
+          && (error.code === E.ERR_CONFLICT || error.code === E.ERR_CURSOR_EXPIRED));
         if (attempt >= maxRetries || signal.aborted || remainingBudgetMs() <= 0 || !retryable) throw error;
+        if (busy) {
+          // Give the owner room, and spread out viewers it refused together.
+          const hint = "retry_after_ms" in error && typeof error.retry_after_ms === "number" ? error.retry_after_ms : 0;
+          const delay = Math.max(hint, 250 * 2 ** attempt) * (1 + Math.random() / 2);
+          if (delay >= remainingBudgetMs()) throw error;
+          await waitForReceipt(delay);
+        }
       }
     }
     const turns: DecodedNativeTurn[] = reusedTurns ?? [];
@@ -3555,7 +3598,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         pagination: { supportsPagination: true, hasPreviousPage: !!before, previousCursor: before && historyPrefix + before },
       },
     });
-    commit?.({ snapshot: snapshot!, earlier: earlierRevision, turns });
+    commit?.({ snapshot: snapshot!, earlier: earlierRevision, turns }, response);
     if (!request.before) {
       const { sessionSignal } = client;
       if (threadStatus === "active" && turns.length >= 2 && earlierRevision && sessionSignal && !sessionSignal.aborted) {
